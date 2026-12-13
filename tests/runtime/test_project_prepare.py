@@ -36,8 +36,8 @@ def _project(tmp_path: Path) -> tuple[Path, Path]:
     git(root, "init", "-b", "main")
     (root / ".gitignore").write_text("/generated.hex\n", encoding="utf-8")
     project = root / ".booley"
-    (project / "hooks").mkdir(parents=True)
-    (project / "hooks" / "post-setup.sh").write_text(
+    (project / "config" / "hooks").mkdir(parents=True)
+    (project / "config" / "hooks" / "post-setup.sh").write_text(
         "#!/bin/sh\nprintf 'firmware\\n' > generated.hex\n", encoding="utf-8"
     )
     git(root, "add", "-A")
@@ -61,7 +61,7 @@ def test_prepare_project_is_idempotent_and_never_commits_generated_files(tmp_pat
 @pytest.mark.parametrize("rc", [0, 7], ids=["succeeds", "fails"])
 def test_captured_hook_output_that_is_not_utf8_does_not_abort(tmp_path: Path, rc: int) -> None:
     root, project = _project(tmp_path)
-    (project / "hooks" / "post-setup.sh").write_bytes(
+    (project / "config" / "hooks" / "post-setup.sh").write_bytes(
         f"#!/bin/sh\nprintf 'broken\\377' >&2\nexit {rc}\n".encode()
     )
 
@@ -105,7 +105,7 @@ def test_booley_commands_from_checkout_hooks_reach_main_common_state(
     script.write_text(_REPORT_ROOTS, encoding="utf-8")
 
     if hook == "post-setup":
-        hooks = worktree / ".booley" / "hooks"
+        hooks = worktree / ".booley" / "config" / "hooks"
         hooks.mkdir(parents=True)
         (hooks / "post-setup.py").write_text(
             "import runpy, sys\n"
@@ -145,9 +145,9 @@ def test_booley_commands_from_checkout_hooks_reach_main_common_state(
 
 
 def _hook_checkout(tmp_path: Path, body: str) -> Path:
-    """A plain checkout whose ``.booley/hooks/post-setup.py`` runs *body*."""
+    """A plain checkout whose ``.booley/config/hooks/post-setup.py`` runs *body*."""
     root = tmp_path / "logged"
-    hooks = root / ".booley" / "hooks"
+    hooks = root / ".booley" / "config" / "hooks"
     hooks.mkdir(parents=True)
     (hooks / "post-setup.py").write_text(body, encoding="utf-8")
     return root

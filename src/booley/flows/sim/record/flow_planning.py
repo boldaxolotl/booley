@@ -371,7 +371,7 @@ def _variant_document(
     return {
         "build_variant_id": "variant:" + digest.removeprefix("sha256:"),
         "kind": recipe["kind"],
-        "sharing_eligible": workload["pre_sim_build_access"] == "immutable",
+        "sharing_eligible": True,
         "source_closure": sources,
         "recipe_sha256": digest,
     }
@@ -437,7 +437,7 @@ def _required_suite(
             raise SimulationRecordIntegrityError(
                 "registered Required Simulation Suite has no readable tests.toml"
             ) from exc
-        relative = f"{BOOLEY_DIR_NAME}/tests.toml"
+        relative = f"{BOOLEY_DIR_NAME}/{booley_dir_parts.TESTS_TOML.pattern}"
     return {
         "names": ordered,
         "default_invocation": not backed,

@@ -52,7 +52,7 @@ def _launched(tmp_path: Path, monkeypatch, *, files=None, **request):
             monkeypatch,
             {"sim": ["reset", "stress"]},
             PASS_PROCESS,
-            files={".booley/tests.toml": _TESTS_TOML, **(files or {})},
+            files={".booley/config/tests.toml": _TESTS_TOML, **(files or {})},
             target="sim",
             **request,
         )
@@ -82,7 +82,7 @@ def test_unseeded_target_refuses_a_seed_before_anything_runs(tmp_path, monkeypat
         "CAPI=2:\nname: ::sim:0\ntargets:\n  sim:\n    flow: sim\n"
         "    flow_options: {tool: icarus}\n    toplevel: tb\n"
     )
-    files = {"sim.core": core, ".booley/tests.toml": tests_toml}
+    files = {"sim.core": core, ".booley/config/tests.toml": tests_toml}
     result, runs = _launched(tmp_path, monkeypatch, files=files, seed=3)
     assert result.exit_code == EXIT_ERROR
     assert "is unseeded" in result.outcome.report_text

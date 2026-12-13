@@ -97,7 +97,8 @@ def _require_rules_in_commit(repository: Path, commit: str) -> None:
     """Fail unless the commit's own tree holds the Project's Booley Config, in either layout."""
     if commit_config_dir(repository, commit) is None:
         raise RulesNotVersionedError(
-            f"rules must be versioned: {BOOLEY_DIR_NAME}/booley.toml is not in commit {commit[:12]}"
+            f"rules must be versioned: {BOOLEY_DIR_NAME}/{booley_dir_parts.BOOLEY_TOML.pattern} "
+            f"is not in commit {commit[:12]}"
         )
 
 

@@ -181,7 +181,7 @@ def test_auth_cli_and_hidden_app_alias_parse_identically(monkeypatch, capsys):
 def host_main(tmp_path, monkeypatch):
     """Run `booley <argv>` through main() on the host, from a fresh Project checkout."""
     (tmp_path / ".git").mkdir()
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
     place(monkeypatch, RuntimeLocation.HOST)
@@ -393,8 +393,8 @@ def test_due_doctor_is_announced_instead_of_persisted_findings(
 def _health_project_views(tmp_path: Path, *, force_copy: bool) -> tuple[Path, Path, Path]:
     host = tmp_path / "host-project"
     directory = host / ".booley"
-    directory.mkdir(parents=True)
-    (directory / "booley.toml").write_text("[project]\nname = 'unit'\n")
+    (directory / "config").mkdir(parents=True, exist_ok=True)
+    (directory / "config" / "booley.toml").write_text("[project]\nname = 'unit'\n")
     (host / "design.core").write_text("authored core")
     sandbox = tmp_path / "work"
     try:
@@ -507,7 +507,7 @@ def test_session_up_does_not_repeat_doctor_for_unchanged_mount_view(
     assert run("adapter-current") is None
     assert calls == ["probe"]
     for view in (host, sandbox):
-        (view / ".booley" / "booley.toml").write_text("[project]\nname = 'edited'\n")
+        (view / ".booley" / "config" / "booley.toml").write_text("[project]\nname = 'edited'\n")
     assert "booley.toml" in health.due_reason(host)
     assert "booley.toml" in health.due_reason(sandbox)
     assert session_up() == 0
@@ -739,7 +739,7 @@ _MEMINFO = "MemTotal: 16777216 kB\nSwapTotal: 2097152 kB"
 def test_shell_runs_one_sandbox_container(
     host_main, isolated_home, tmp_path, monkeypatch, capsys, config, meminfo, rc, message, memory
 ):
-    (tmp_path / ".booley" / "booley.toml").write_text(config)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(config)
     docker = install_fake_docker(
         tmp_path / "docker", monkeypatch, {"--entrypoint=cat /proc/meminfo": meminfo}
     )
@@ -776,7 +776,7 @@ def flow_main(host_main, tmp_path, monkeypatch):
 
     `fakeflow` writes the argv it was handed to `argv.json` and exits with `FAKEFLOW_RC`.
     """
-    tools = tmp_path / ".booley" / "mcp_tools"
+    tools = tmp_path / ".booley" / "config" / "mcp_tools"
     tools.mkdir()
     (tools / "fakeflow.py").write_text(
         "import json, os\n"
@@ -1039,7 +1039,7 @@ def test_cheat_renders_committed_cheatsheet_without_runtime_splicing(
 ):
     """`cheat --all` renders the committed cheatsheet without importing or splicing project endpoints."""
     checkout = tmp_path / "checkout"
-    tools = checkout / ".booley" / "mcp_tools"
+    tools = checkout / ".booley" / "config" / "mcp_tools"
     tools.mkdir(parents=True)
     (checkout / ".git").mkdir()
     # host_main's own checkout must not own `elsewhere`: that directory is in no Project.
@@ -1120,8 +1120,8 @@ def auth_main(host_main, isolated_home, monkeypatch):
 def _checkout(path: Path, config: str | None = None) -> Path:
     (path / ".git").mkdir(parents=True)
     if config is not None:
-        (path / ".booley").mkdir()
-        (path / ".booley" / "booley.toml").write_text(config)
+        (path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (path / ".booley" / "config" / "booley.toml").write_text(config)
     return path
 
 
@@ -1161,14 +1161,14 @@ def test_auth_status_reports_the_selected_clis(
 ):
     """An omitted selection reports every Agent CLI (#1551)."""
     ancestor = tmp_path / "ancestor"
-    (ancestor / ".booley").mkdir(parents=True)
+    (ancestor / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     project = _checkout(ancestor / "project")
     monkeypatch.chdir(project)
     monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_CODEX_KEY")
     argv = ["--status"]
     if in_project:
-        (project / ".booley").mkdir()
-        (project / ".booley" / "booley.toml").write_text('[agent]\nauth="api_key"\n')
+        (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (project / ".booley" / "config" / "booley.toml").write_text('[agent]\nauth="api_key"\n')
         argv += ["--project", str(project)]
     if app:
         argv += ["--cli", app]
@@ -1183,7 +1183,7 @@ def test_auth_status_reports_the_selected_clis(
 
 
 def test_auth_clear_refuses_removed_claude_and_allows_codex(auth_main, tmp_path, capsys):
-    (tmp_path / ".booley" / "booley.toml").write_text(
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(
         '[agent]\nprovider="codex"\nauth="api_key"\n'
     )
     assert auth_main("--clear", "--project", str(tmp_path)) == 1
@@ -1196,7 +1196,7 @@ def test_auth_clear_refuses_removed_claude_and_allows_codex(auth_main, tmp_path,
     "configuration", ['[agent]\nauth="invalid"\n', '[agent]\nprovider="unknown"\n', "[agent\n"]
 )
 def test_auth_status_refuses_a_corrupt_owned_project(auth_main, tmp_path, capsys, configuration):
-    (tmp_path / ".booley" / "booley.toml").write_text(configuration)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(configuration)
     assert auth_main("--status", "--project", str(tmp_path)) == 1
     captured = capsys.readouterr()
     assert "agents run on" not in captured.out
@@ -1227,8 +1227,8 @@ def test_auth_status_runs_inside_sandbox(tmp_path, monkeypatch, capsys):
     for var in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"):
         monkeypatch.delenv(var, raising=False)
     project = _checkout(tmp_path / "project")
-    (project / ".booley").mkdir()
-    (project / ".booley" / "booley.toml").write_bytes(
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
         b'[agent]\nclis = ["claude"]\nauth = "subscription"\n'
     )
     monkeypatch.setattr(sys, "argv", ["booley", "-C", str(project), "auth", "--status"])
@@ -1242,8 +1242,8 @@ def test_auth_status_runs_inside_sandbox(tmp_path, monkeypatch, capsys):
 def test_auth_mutating_command_stays_host_only_inside_sandbox(tmp_path, monkeypatch, capsys):
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     project = _checkout(tmp_path / "project")
-    (project / ".booley").mkdir()
-    (project / ".booley" / "booley.toml").write_bytes(
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
         b'[agent]\nclis = ["codex"]\nauth = "api_key"\n'
     )
     monkeypatch.setattr(

@@ -15,7 +15,9 @@ from booley.core.booley_dir_parts import (
     JOB_LOGS,
     MOVED_BOOLEY_DIR_PATHS,
     PIPELINE_TOML,
+    BooleyDirClass,
     BooleyDirPart,
+    BooleyDirPath,
 )
 from booley.core.boundary import as_dict
 from booley.core.checkout_role import is_booley_source_checkout
@@ -72,7 +74,9 @@ class OldBooleyLayoutError(BooleyLayoutError):
 
     *remaining* lists those paths in map order; *moved* the top folders the move
     already created for them, empty for an old layout and not for a half-moved one;
-    *collisions* the old Common paths whose new path is already present.
+    *collisions* the old Common or Config paths whose new path is already present;
+    *linked_worktree_rebase* is ``True`` when a linked worktree is on a pre-move
+    branch and must rebase onto the migrated ``main`` instead of moving config locally.
     """
 
     def __init__(
@@ -81,11 +85,24 @@ class OldBooleyLayoutError(BooleyLayoutError):
         remaining: tuple[str, ...],
         moved: tuple[str, ...],
         collisions: tuple[str, ...] = (),
+        *,
+        linked_worktree_rebase: bool = False,
     ) -> None:
         self.booley_dir = booley_dir
         self.remaining = remaining
         self.moved = moved
         self.collisions = collisions
+        self.linked_worktree_rebase = linked_worktree_rebase
+        if linked_worktree_rebase:
+            super().__init__(
+                f"{booley_dir} is in a linked worktree on a pre-move branch: Booley Config "
+                f"remains at {len(remaining)} path(s) an earlier Booley used "
+                f"({', '.join(remaining)}); rebase this branch onto the migrated `main` "
+                "instead of moving Booley Config here (moving it locally creates "
+                "rename/rename conflicts on merge). Run `booley host doctor` on the host, "
+                "or `booley doctor` in the Sandbox, for the steps"
+            )
+            return
         state = "has a half-moved" if moved else "has the old"
         super().__init__(
             f"{booley_dir} {state} Booley Directory layout: Booley state remains at "
@@ -100,11 +117,22 @@ def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
+_PROJECT_CONFIG_MARKERS: tuple[BooleyDirPath, ...] = (
+    BOOLEY_TOML,
+    PIPELINE_TOML,
+    *(
+        BooleyDirPath(old, row.booley_class)
+        for old, row in MOVED_BOOLEY_DIR_PATHS.items()
+        if row in (BOOLEY_TOML, PIPELINE_TOML)
+    ),
+)
+
+
 def is_non_project_home_entry(candidate: Path) -> bool:
     """Whether *candidate* is a user-home ``~/.booley`` state directory without Project config."""
     lexical = Path(os.path.normpath(candidate.absolute()))
     return lexical == Path.home() / BOOLEY_DIR_NAME and not any(
-        entry.under(candidate).is_file() for entry in (BOOLEY_TOML, PIPELINE_TOML)
+        entry.under(candidate).is_file() for entry in _PROJECT_CONFIG_MARKERS
     )
 
 
@@ -136,6 +164,20 @@ def _owning_checkout(booley_dir: Path) -> Path | None:
     )
 
 
+def _linked_worktree_main(booley_dir: Path) -> Path | None:
+    """The main checkout root when *booley_dir* is a linked worktree's own ``.booley``."""
+    checkout = _owning_checkout(booley_dir)
+    if checkout is None:
+        return None
+    try:
+        main = main_checkout_root(checkout)
+    except BooleyLayoutError:
+        return None
+    if main is None or main.resolve() == checkout.resolve():
+        return None
+    return main
+
+
 def _common_state_routes_to_main(booley_dir: Path) -> bool:
     """Whether Common Booley State of *booley_dir* resolves in another Main Booley Directory.
 
@@ -144,14 +186,8 @@ def _common_state_routes_to_main(booley_dir: Path) -> bool:
     is a real directory. A separate Git directory, a submodule or an unreadable
     pointer keeps Common state in *booley_dir* itself.
     """
-    checkout = _owning_checkout(booley_dir)
-    if checkout is None:
-        return False
-    try:
-        main = main_checkout_root(checkout)
-    except BooleyLayoutError:
-        return False
-    if main is None or main.resolve() == checkout.resolve():
+    main = _linked_worktree_main(booley_dir)
+    if main is None:
         return False
     main_dir = main / BOOLEY_DIR_NAME
     return main_dir.is_dir() and not main_dir.is_symlink()
@@ -164,7 +200,7 @@ def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
     own refusal, and a user-home ``~/.booley`` without Project config is not one.
     Old Common paths count only where Common state resolves: a linked worktree's
     own Booley Directory, whose Common state lives in the Main one, is checked for
-    old Build paths only.
+    old Build and Config paths only.
     """
     if not booley_dir.is_dir() or booley_dir.is_symlink() or is_non_project_home_entry(booley_dir):
         return None
@@ -182,10 +218,21 @@ def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
     collisions = tuple(
         old
         for old in remaining
-        if MOVED_BOOLEY_DIR_PATHS[old].part is BooleyDirPart.COMMON
+        if MOVED_BOOLEY_DIR_PATHS[old].booley_class is not BooleyDirClass.SOURCE_TIED
         and _present(MOVED_BOOLEY_DIR_PATHS[old].under(booley_dir))
     )
-    return OldBooleyLayoutError(booley_dir, remaining, moved, collisions)
+    has_old_config = any(
+        MOVED_BOOLEY_DIR_PATHS[old].booley_class is BooleyDirClass.VERSIONED for old in remaining
+    )
+    has_new_config = any(
+        entry.under(booley_dir).is_file() for entry in (BOOLEY_TOML, PIPELINE_TOML)
+    )
+    linked_worktree_rebase = (
+        _linked_worktree_main(booley_dir) is not None and has_old_config and not has_new_config
+    )
+    return OldBooleyLayoutError(
+        booley_dir, remaining, moved, collisions, linked_worktree_rebase=linked_worktree_rebase
+    )
 
 
 def _require_moved_layout(booley_dir: Path) -> None:

@@ -16,7 +16,8 @@ def test_copy_snapshot_refuses_a_destination_link_that_aliases_the_source(tmp_pa
     record = source / "coverage" / "waivers" / "W1.toml"
     record.parent.mkdir(parents=True)
     record.write_text("keep\n", encoding="utf-8", newline="\n")
-    (source / "booley.toml").write_text(
+    (source / "config").mkdir(parents=True, exist_ok=True)
+    (source / "config" / "booley.toml").write_text(
         '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "coverage/waivers"\n',
         encoding="utf-8",
         newline="\n",

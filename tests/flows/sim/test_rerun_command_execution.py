@@ -72,7 +72,10 @@ def _invoke(
     """
     root.mkdir()
     catalog, registry_toml = registry
-    files = {"lite.core": _CORE.format(vlnv=vlnv, tool=tool), ".booley/tests.toml": registry_toml}
+    files = {
+        "lite.core": _CORE.format(vlnv=vlnv, tool=tool),
+        ".booley/config/tests.toml": registry_toml,
+    }
     files.update(extra_files or {})
     if any("#" in word for word in argv):
         # A second core with a Target of the same name: only the qualified
@@ -223,17 +226,12 @@ def test_executing_the_rerun_command_of_the_unnamed_invocation_reproduces_it(
     assert rerun in again.report_text
 
 
-@pytest.mark.parametrize("access", ["immutable", "legacy-per-test"])
 @pytest.mark.parametrize("stage", ["pre-sim", "build"])
 def test_an_unnamed_invocation_that_fails_before_the_simulator_is_named_by_its_test_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, access: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ):
-    """Pre-sim and build failures bind to the unnamed run in both build access modes."""
-    from tests.flows.sim.simulation_record_test_support import plan_legacy_per_test_access
-
+    """Pre-sim and build failures bind to the unnamed run."""
     config = '[flows.sim]\nrun_cwd = "."\n'
-    if access == "legacy-per-test":
-        plan_legacy_per_test_access(monkeypatch)
     if stage == "pre-sim":
         config += 'pre_run_commands = ["exit 3"]\n'
     outcome, runs, launches = _invoke(
@@ -243,7 +241,7 @@ def test_an_unnamed_invocation_that_fails_before_the_simulator_is_named_by_its_t
         "verilator",
         "::lite:0",
         registry=_UNNAMED,
-        extra_files={".booley/booley.toml": config},
+        extra_files={".booley/config/booley.toml": config},
         build=SubprocessResult(returncode=1, stdout="build broke\n") if stage == "build" else None,
         exit_code=EXIT_ERROR if stage == "build" else EXIT_FAILURE,
     )

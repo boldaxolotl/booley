@@ -90,7 +90,12 @@ class _ScaffoldHostProbe:
 
 def _plan_scaffold_files(ctx: InitContext, files: dict[str, str]) -> InitPlan:
     targets: list[InitTarget] = []
-    config_paths = frozenset({".booley/booley.toml", ".booley/tests.toml"})
+    config_paths = frozenset(
+        {
+            f"{BOOLEY_DIR_NAME}/{booley_dir_parts.BOOLEY_TOML.pattern}",
+            f"{BOOLEY_DIR_NAME}/{booley_dir_parts.TESTS_TOML.pattern}",
+        }
+    )
     for rel, content in sorted(files.items()):
         target = ctx.project_root / rel
         recognized: tuple[str, ...] = ()
@@ -442,7 +447,7 @@ def _sv_testbench(c: ScaffoldChoices) -> str:
 // Booley decides pass/fail by scanning stdout: print exactly ONE
 // `[SIM_RESULT] PASSED` or `[SIM_RESULT] FAILED` line, then $finish.
 // Test selection arrives as `+test_id=<index>` — the 0-based position of the
-// test name in `.booley/tests.toml` `[sim_{c.name}] tests = [...]`.
+// test name in `.booley/config/tests.toml` `[sim_{c.name}] tests = [...]`.
 `timescale 1ns / 1ps
 
 module tb_{c.name} #(
@@ -549,7 +554,7 @@ def _cocotb_testbench(c: ScaffoldChoices) -> str:
 # test_{c.name} — cocotb testbench for the scaffold counter (Cocotb Target).
 # The verdict comes from cocotb's results.xml: a test passes when its
 # coroutine returns and fails when it raises — assert, never print sentinels.
-# One @cocotb.test() per behavior; `.booley/tests.toml` lists exactly these
+# One @cocotb.test() per behavior; `.booley/config/tests.toml` lists exactly these
 # function names.
 
 import random
@@ -986,7 +991,7 @@ def _xdc_file(c: ScaffoldChoices) -> str:
 # constraints/{c.name}.xdc — FPGA constraints for the `fpga_{c.name}` Target.
 # Scaffolded for out-of-context implementation (no board pins). When targeting
 # a real board, add pin LOCs/IOSTANDARDs here and drop `out_of_context` from
-# [flows.fpga] in .booley/booley.toml.
+# [flows.fpga] in .booley/config/booley.toml.
 create_clock -name clk -period 10.000 [get_ports clk]
 """
 
@@ -998,9 +1003,11 @@ def scaffold_files(c: ScaffoldChoices) -> dict[str, str]:
         f"{c.name}.core": _core_file(c),
         "verif/booley_doctor_selftest.core": _lint_selftest_core(c),
         "verif/booley_doctor_selftest/lint_bad.sv": _lint_bad_source(c),
-        ".booley/booley.toml": _booley_toml(c),
-        ".booley/tests.toml": _tests_toml(c),
-        f".booley/selftest/sim/bad-overlay/{c.name}.sv": _sim_bad_overlay(c),
+        f"{BOOLEY_DIR_NAME}/{booley_dir_parts.BOOLEY_TOML.pattern}": _booley_toml(c),
+        f"{BOOLEY_DIR_NAME}/{booley_dir_parts.TESTS_TOML.pattern}": _tests_toml(c),
+        f"{BOOLEY_DIR_NAME}/{booley_dir_parts.SELFTEST.pattern}sim/bad-overlay/{c.name}.sv": (
+            _sim_bad_overlay(c)
+        ),
     }
     if c.tb_style == "cocotb":
         files[f"tb/test_{c.name}.py"] = _cocotb_testbench(c)
@@ -1094,7 +1101,7 @@ def _keep_agent_table(files: dict[str, str], existing_config: Path) -> None:
     agent_table.update(agent)
     kept = tomlkit.document()
     kept["agent"] = agent_table
-    files[".booley/booley.toml"] += "\n" + kept.as_string()
+    files[f"{BOOLEY_DIR_NAME}/{booley_dir_parts.BOOLEY_TOML.pattern}"] += "\n" + kept.as_string()
 
 
 # ---------------------------------------------------------------------------

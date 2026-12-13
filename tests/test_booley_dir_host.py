@@ -211,8 +211,8 @@ class TestCheckoutOwnBooleyDir:
         write_config(project_a / ".booley", "")
         target_b.mkdir(parents=True)
         monkeypatch.chdir(project_a)
-        assert resolve_booley_toml(Path()) == project_a / ".booley" / "booley.toml"
+        assert resolve_booley_toml(Path()) == project_a / ".booley" / "config" / "booley.toml"
 
         link = project_a / "link"
         symlink_or_skip(link, target_b, target_is_directory=True)
-        assert resolve_booley_toml(link / "..") == project_a / ".booley" / "booley.toml"
+        assert resolve_booley_toml(link / "..") == project_a / ".booley" / "config" / "booley.toml"

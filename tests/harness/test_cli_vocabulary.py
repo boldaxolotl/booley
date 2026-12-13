@@ -55,7 +55,7 @@ def projects(tmp_path, monkeypatch):
         root = tmp_path / name
         root.mkdir()
         run_bounded_child(["git", "init", "-q", str(root)], check=True)
-        (root / ".booley").mkdir()
+        (root / ".booley" / "config").mkdir(parents=True)
         (root / "rtl").mkdir()
         roots.append(root)
     monkeypatch.chdir(roots[0])
@@ -250,7 +250,7 @@ def test_real_handlers_run_in_the_selected_checkout(projects, monkeypatch, capsy
     a, b = projects
     write_core(b / "rtl")
     # Dispatch refuses retired config, so guarding the unselected checkout fails the run.
-    (a / ".booley/booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
+    (a / ".booley/config/booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     code = run_booley(monkeypatch, *argv)
     captured = capsys.readouterr()
@@ -427,7 +427,7 @@ def test_selected_checkout_supplies_project_flows_and_refuses_overrides(
     # Dispatch's loader registers the module; teardown removes it, also on failure.
     monkeypatch.setitem(sys.modules, "booley_custom_tools.override", None)
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    tools = projects[1] / ".booley/mcp_tools"
+    tools = projects[1] / ".booley/config/mcp_tools"
     tools.mkdir()
     (tools / "override.py").write_text(OVERRIDE_FLOW, encoding="utf-8")
     assert run_booley(monkeypatch, "flow", "override") == 2
@@ -511,7 +511,9 @@ def test_canonical_synth_help_uses_initialized_project(
     titles = ["Common:", "Output:", "Synthesis options:", "Expert: ABC:", "Expert: OpenROAD:"]
     positions = [output.index(title) for title in titles]
     assert positions == sorted(positions)
-    assert list(projects[0].joinpath(".booley").iterdir()) == []
+    assert list(projects[0].joinpath(".booley").iterdir()) == [
+        projects[0].joinpath(".booley", "config")
+    ]
 
 
 def test_duration_option_follows_endpoint_kind():

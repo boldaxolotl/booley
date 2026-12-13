@@ -50,8 +50,8 @@ def _clean_env(monkeypatch):
 def _write_toml(root: Path, body: str) -> Path:
     """Create a project whose .booley/booley.toml holds *body*."""
     project_data = root / ".booley"
-    project_data.mkdir(parents=True, exist_ok=True)
-    (project_data / "booley.toml").write_text(body)
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "booley.toml").write_text(body)
     return root
 
 

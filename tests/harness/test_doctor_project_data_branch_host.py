@@ -115,7 +115,7 @@ def test_common_state_in_worktree_passes_without_stale_copies(
 ):
     worktree = _linked_worktree(tmp_path, versioned=False, paired=False)
     if real_directory:
-        _plant(worktree / ".booley" / "cores" / "ip.core")  # Versioned state is fine.
+        _plant(worktree / ".booley" / "config" / "cores" / "ip.core")  # Versioned state is fine.
         _plant(
             worktree / ".booley" / "build" / "flow-reports" / "r.json"
         )  # So is Build Booley State.
@@ -166,13 +166,13 @@ def test_common_state_the_project_repository_tracks_is_not_reported(tmp_path, mo
 def test_unclassified_path_in_worktree_booley_directory_warns(tmp_path, monkeypatch, stray):
     worktree = _linked_worktree(tmp_path, versioned=False, paired=False)
     booley_dir = worktree / ".booley"
-    _plant(booley_dir / "cores" / "ip.core")
-    with (booley_dir / "booley.toml").open("a", encoding="utf-8") as config:
+    _plant(booley_dir / "config" / "cores" / "ip.core")
+    with (booley_dir / "config" / "booley.toml").open("a", encoding="utf-8") as config:
         # The Snapshot copies this directory, so it is classified.
         config.write('[coverage.waivers]\nanchor = "project_data_repository"\n')
         config.write('directory = "coverage-waivers"\n')
     # Booley writes these in a checkout's Booley Directory in normal use.
-    for written in ("build/dashboard.log", "reviews.toml"):
+    for written in ("build/dashboard.log", "config/reviews.toml"):
         _plant(booley_dir / written)
     if stray:
         # runtime/ is gitignored: Git's exclusions do not hide a missing row.

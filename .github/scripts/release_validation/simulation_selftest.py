@@ -57,7 +57,7 @@ def _doctor(project: Path, booley: Path) -> str:
 
 
 def _required_mcp_tools(project: Path) -> set[str]:
-    config_path = project / ".booley" / "booley.toml"
+    config_path = project / ".booley" / "config" / "booley.toml"
     try:
         config = tomllib.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:

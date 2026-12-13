@@ -1,8 +1,8 @@
 # Taxi 10G MAC port and evolution
 
-Port pinned upstream Taxi to Booley from a direct clone, then evolve `taxi_eth_mac_10g` through a
-verification work (exact PFC/FCS/underrun/statistics tests, mutation campaign)
-and a bugfix
+Port pinned upstream Taxi to Booley from a direct clone, then evolve
+`taxi_eth_mac_10g` through verification work (exact PFC/FCS/underrun/statistics
+tests, Mutation Flow run) and a bugfix
 for a seeded PFC fault, each accepted as a Measured Commit the upstream tests
 miss. Also covers Setup with a derived Cocotb
 image, Targets, Doctor, lint, logical/physical synthesis, Developer Agent
@@ -23,8 +23,8 @@ directory, findings format, and cleanup bookkeeping; this file says where to loo
 - Optional: Vivado on x86-64 Linux, plus a paid license and relay, for area 14.
 - Primary: Ubuntu x86-64 with Codex in T3 Code threads; rerun on Windows
   (Docker Desktop, WSL2) or with Claude for coverage.
-- Budget: 8 h for the primary run: 460 area minutes plus 20 contingency.
-  Areas 8 and 14 are optional follow-up work outside this timebox (75 minutes
+- Budget: 8 h for the primary run: 480 area minutes (no contingency).
+  Areas 8 and 14 are optional follow-up work outside this timebox (85 minutes
   total). Log them as skipped unless a follow-up is requested. Run primary areas sequentially;
   a child's measured work and Interactive children never share a worktree.
   Rerun on the other host/client only when asked.
@@ -71,7 +71,7 @@ Try:
   documented retry; opted-in disposable host skill is read-only.
 Look for: re-approval requests, Taxi edits, missing `cocotb_test`/`pytest`
 (imported at TB module scope), a `.booley/` hidden from Git, symlink loops,
-stale Session Runtime after `init` rebuilds the image.
+stale Sandbox after `init` rebuilds the image.
 
 ### 2. targets-doctor — Target catalog, selection and Doctor (~25 min)
 Intent: discovery shows exactly what will run, and CLI and MCP agree.
@@ -105,7 +105,7 @@ Try:
   fresh complete XML.
 Look for: skips counted as passes, import errors hidden as "results.xml not found", stale XML.
 
-### 4. lint-synth — Lint, logical and physical synthesis (~35 min)
+### 4. lint-synth — Lint, logical and physical synthesis (~45 min)
 Intent: honest lint/synthesis outcomes; physical timing never faked.
 Try:
 - Verilator `lint_mac_10g` (default warning set, flat wrapper top) is clean. Verible
@@ -117,9 +117,21 @@ Try:
 - `synth_mac_10g` is logical Yosys with slang; its top is a Project-owned flat wrapper around
   `taxi_eth_mac_10g`. It reports fresh metrics and the real tool provenance, and makes no STA
   claim. Every synthesis-only source copy has its diff against the Taxi file recorded.
-- Faults: missing or incompatible frontend → correct failure; latch fixture → critical; timing miss
-  without threshold → advisory; violated threshold → design failure; baseline vs candidate → delta
-  with both identities; restore → valid fresh metrics.
+- Faults: missing or incompatible frontend → correct failure; timing miss
+  without threshold → advisory; violated threshold → design failure; baseline vs
+  candidate → delta with both identities; restore → valid fresh metrics.
+- Synth Waivers: on `synth_mac_10g`, instantiate disposable leaf wrapper modules
+  in the Project-owned flat wrapper (keep Taxi RTL untouched): unwaived latch
+  and combinational-loop findings fail (`FAIL`, rc 1) as `CRITICAL` and print a
+  ready-to-paste `[[synth_waivers]]` entry (`module`, `kind`, `TODO` reason);
+  adding matching `[[synth_waivers]]` entries (`kind = "latch"` and
+  `kind = "comb_loop"`) in `.booley/config/booley.toml` for the wrapper modules
+  marks each finding `WAIVED` with its reason and passes (`PASS`, rc 0); an
+  unused `[[synth_waivers]]` entry prints `NOTE` without changing the verdict; a
+  cross-instance combinational loop (even with both modules waived) and a
+  multi-driven net remain `CRITICAL` with no copy-paste waiver and cannot be
+  waived. Restore the flat wrapper and `.booley/config/booley.toml` for a fresh
+  clean pass before running `synth_mac_10g_physical`.
 - `synth_mac_10g_physical` sets explicitly slang/Yosys → OpenROAD, `synth_mode: physical`,
   `ppa_profile: balanced`, `flatten: true`; the SDC puts four 6.4 ns clocks and 8 ns
   `ptp_sample_clk` on exact ports. A fresh baseline run gives timing/structural/PPA artifacts,
@@ -127,7 +139,10 @@ Try:
   unconstrained I/O and paths. Record image/tool/library/recipe identity; areas
   11 and 13 must
   match.
-Look for: `estimated_fmax_mhz` as physical timing, dropped clocks, false paths, forced passes.
+Look for: `estimated_fmax_mhz` as physical timing, dropped clocks, false paths,
+forced passes, unwaived latches or loops passing, missing copy-paste
+`[[synth_waivers]]` entries, cross-instance loops or multi-driven nets waived,
+or unused waivers changing the verdict.
 
 ### 5. interactive — Developer Agent session, MCP jobs and admission (~25 min)
 Intent: a read-only Interactive child drives everything over MCP and changes nothing.
@@ -184,14 +199,53 @@ Try:
   schemas.
 Look for: exit 0 with wrong values, ignored options, off-by-one markers, dropped signals.
 
-### 7. isolation — Sandbox security boundary (~15 min)
+### 7. isolation — Sandbox security boundary and Git safety policy (~25 min)
+Intent: the Sandbox enforces its filesystem, network, process, and Git safety
+boundaries without leaking credentials or misattributing commits.
 Try, inside the Sandbox:
-- No host home, SSH or Docker socket mounted; non-root user with restricted capabilities; a PDK
-  write is refused and the PDK unchanged.
-- An undeclared network route is blocked while provider calls work. A push to a run-owned Git server
-  works from outside; from inside, a push to a separate probe ref is blocked by the network (not Git
-  or auth) and the ref is unchanged.
+- No host home, SSH or Docker socket mounted; non-root user with restricted
+  capabilities; a PDK write is refused and the PDK unchanged.
+- An undeclared network route is blocked while provider calls work. A push to
+  a run-owned Git server works from outside; from inside, a push to a separate
+  probe ref is blocked by the network (not Git or auth) and the ref is
+  unchanged.
 - An interrupt leaves no descendant processes.
+- Git credential helpers: add two temporary global gitconfig credential helpers
+  carrying dummy secrets — one URL-scoped helper (for example,
+  `https://user:secret1@example.invalid` with `store`) and one inline-secret
+  helper (for example, `!f() { touch "$HOME/qa-cred-ran"; echo password=secret2; }; f`)
+  — and run `booley doctor`. Confirm it warns `sandbox.git-credential-helper`
+  once per helper with each redacted `<key>=<value>` subject, masks
+  logins/passwords as `***` so raw dummy secrets never appear, and never
+  executes the helper (no `$HOME/qa-cred-ran` file). Following Doctor's fix
+  hint, add a waiver in `.booley/config/doctor-waivers.toml` for one helper's
+  redacted `subject` and rerun `booley doctor`: the matching warning is waived
+  (`~`) with the reason shown, while the other helper stays an open `!`
+  warning. Remove the temporary helpers and `.booley/config/doctor-waivers.toml`
+  and confirm `booley doctor` is clean.
+- `[agent.git]` commit identity: on a disposable branch with `[agent.git]`
+  unset (if Setup configured `[agent.git]`, save it, remove it from
+  `.booley/config/booley.toml`, run `booley session refresh` on the host, and
+  re-enter the Sandbox first), confirm an empty commit carries
+  `Dev <dev@localhost>` and plain `booley doctor` is clean. Set `[agent.git]`
+  (`name` and `email`) in `.booley/config/booley.toml` and run `booley doctor`
+  before recreating the Sandbox: it warns `sandbox.git-identity-override`
+  and names the fix. Run `booley session refresh` on the host, then back in
+  the Sandbox confirm `booley doctor` is clean and a disposable empty commit
+  carries the configured `[agent.git]` identity while leaving host Git
+  config untouched. Set a foreign `user.name`/`user.email` in the Sandbox's
+  global gitconfig: `booley doctor` warns `sandbox.gitconfig-identity`, yet
+  commits still carry `[agent.git]`. Verify `git -c` and
+  `GIT_AUTHOR_*`/`GIT_COMMITTER_*` still override `[agent.git]`, and confirm
+  `env -u GIT_CONFIG_COUNT booley doctor` triggers
+  `sandbox.git-identity-override` naming the foreign identity. Unset the
+  temporary global gitconfig entries, restore `.booley/config/booley.toml`,
+  drop the disposable branch, run `booley session refresh` on the host, and
+  confirm inside the Sandbox that `booley doctor` is clean with no waivers.
+Look for: unmasked logins or passwords in Doctor output, executed credential
+helpers, a waiver hiding an unmatched helper, commits ignoring `[agent.git]` or
+`git -c`/`GIT_AUTHOR_*`, missing identity-mismatch warnings, or leftover config,
+waivers, or branches polluting later areas.
 
 ### 8. submodules — Disposable submodule companion Project (~35 min, optional follow-up)
 Intent: offline pinned-submodule rebuilds; a missing required one breaks simulation.
@@ -233,9 +287,9 @@ Try:
   metrics), a table with no metric; `[defaults.synth]` alone measures nothing.
   Restore.
 - Commit, `booley measure --base <the commit that registered the tests>` (the
-  default Base is the upstream pin, so the registry would read as "tests
+  default Base is the upstream pin, so the registry would read as "tests.toml
   changed"): one child Flow per table in a clean checkout, a stored Measurement
-  Run, green header, exit 0.
+  Run, amber "metrics.toml changed" header (no "tests.toml changed"), exit 0.
   Again: the stored run, no Flow, exit 0. `--again` stores a second run;
   `--again --target synth_mac_10g` is never stored or Measured (reports under
   `common/job_logs/standalone/<run_id>/`); `--json` matches the Markdown
@@ -251,7 +305,7 @@ Try:
 Look for: a bound judged on the wrong clock, an `error` row shown as met or
 unmet, uncommitted work measured, a `--target` run that makes a commit Measured.
 
-### 10. observability — Verification work as a Measured Commit, and a mutation campaign (~60 min)
+### 10. observability — Verification work as a Measured Commit, and a Mutation Flow run (~60 min)
 Intent: a child's verification work yields exact observability tests, a real
 mutation tally and a Measured Commit.
 Depends on: area 9's Measured baseline.
@@ -269,7 +323,8 @@ Try:
 - The child asks before adding the `[sim_mac_10g_observability.sim]` table:
   approve with a reason. The Measured Commit's report, measured with `--base`
   the commit the child started from, shows the new table with every bound met
-  and an amber "tests changed" for the approved registry addition.
+  and amber "metrics.toml changed" and "tests.toml changed" for the approved
+  table and registry additions.
 - Mutation on `src/eth/rtl/taxi_eth_mac_10g.sv` has explicit total 8/min 7. The
   report shows a pristine baseline, 8 Mutants each built and tested in
   isolation, each detected Mutant's first killing test, and an unchanged source
@@ -312,18 +367,18 @@ Try:
 - Message-only amend: amend the Measured repair commit's message; `booley
   measure` prints the stored run, starts no Flow and exits 0. Amend with a
   one-byte content change: measured again.
-- Loosened rules, each in a disposable commit with and without a `notes` entry,
-  measured with `--base <the commit holding area 9's final rules>` (the default
-  Base on this run-owned branch is the upstream pin, which has no
-  `metrics.toml`, so rules would read as additions): raise a `_max`, lower a
-  `_min`, `off = [...]`, move a bound to `track`, delete a table → amber "rules
-  loosened" with the note or "(no note)"; a `tests.toml` edit → "tests changed";
-  a `booley.toml` edit appears as a protected-set change. Restore byte-exactly.
+- Changed rules, tests, and config, each in a disposable commit measured with
+  `--base <the Measured repair commit>` (isolating each edit from earlier
+  config and registry changes): raise a `_max`, lower a `_min`, `off = [...]`,
+  move a bound to `track`, delete a table → amber "metrics.toml changed" with
+  `metrics.toml` listed under Changed files; a `tests.toml` edit → amber
+  "tests.toml changed"; a `booley.toml` edit appears under Changed files as a
+  protected-set change. Restore byte-exactly.
 - Integrate the repair using the shared rules; on failure keep its branch,
   report and diff, and restore the post-observability state.
 Look for: Δ against the wrong base, a base run deciding a verdict, a
-message-only amend measured again or a content amend kept Measured, a loosening
-shown green.
+message-only amend measured again or a content amend kept Measured, a
+`metrics.toml` change shown green.
 
 ### 12. sim-record — Simulation Records (~25 min)
 Intent: one shared build, memory-admitted parallel attempts, isolated attempts, resumable batches.
@@ -366,7 +421,7 @@ Try:
   expected syntax error), logical and fresh physical synthesis, B-Wave PFC checks. Pre-existing Taxi bytes match the pin; only `qa/taxi_eth_mac_10g/` and the ordinary
   Target changed.
 
-### 14. vivado-fpga — Provisioned Vivado, Grants, FPGA Flow, licenses (~40 min, Linux, optional follow-up)
+### 14. vivado-fpga — Provisioned Vivado, Grants, FPGA Flow, licenses (~50 min, Linux, optional follow-up)
 Intent: host EDA provisioning is exact, read-only and revocable, and the FPGA Flow grades honestly.
 Try:
 - Register host Vivado under a run-owned name, then list and show it (canonical paths match;
@@ -380,13 +435,27 @@ Try:
   top, XDC and sources. An uncached run gives a fresh PASS with a routed DCP plus timing and
   utilization reports; the same inputs hit the cache and `--no-cache` runs fresh; a bad design
   gives rc 1; a baseline/candidate pair gives a delta.
+- Synth Waivers: instantiate disposable leaf wrapper modules in the flat wrapper
+  and wire them to an observable wrapper output so Vivado does not optimize them
+  away: unwaived latch and combinational-loop findings fail (`FAIL`, rc 1) as
+  `CRITICAL` and print ready-to-paste `[[synth_waivers]]` entries; adding
+  matching `[[synth_waivers]]` entries (`kind = "latch"` and
+  `kind = "comb_loop"`) for the leaf wrapper modules plus an unused waiver in
+  `.booley/config/booley.toml` keeps each waived module's hierarchy through
+  Vivado synthesis, marks each finding `WAIVED` with its reason, prints `NOTE`
+  for the unused waiver without changing the verdict, and passes (`PASS`, rc 0);
+  removing or mismatching a waiver does not reuse the cached pass. Restore the
+  flat wrapper and `.booley/config/booley.toml` before continuing to the
+  Grant-revocation and Doctor checks.
 - Revoke the Grant and grade the Flow before recovering: exit 2, no Vivado run, no mount. Then
   re-grant, reissue, and Doctor is clean. `booley projects forget` on a granted root is refused;
   after revoking, it removes exactly that root.
 - With a paid license only: a License Profile attaches through the Grant; a relay fault fails,
   restoring the relay recovers, and unapproved destinations stay blocked.
-Look for: a stale Session spec after regrant, borrowed Grants or installations changed, cached
-results passed off as fresh.
+Look for: a stale Session spec after regrant, borrowed Grants or installations
+changed, cached results passed off as fresh, waived modules flattened by Vivado,
+unwaived latches or loops passing, or cached passes reused after a waiver stops
+covering a finding.
 
 ### 15. cleanup — Product cleanup (~20 min)
 - Save a git bundle of accepted/seed/repair history and the physical reports in `evidence/`.

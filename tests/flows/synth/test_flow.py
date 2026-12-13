@@ -146,8 +146,8 @@ def flow_and_state(state_file: Path, tmp_path: Path):
 def _write_execution_config(tmp_path: Path, body: str) -> None:
     """Write a ``[flows.synth]`` booley.toml with *body* lines."""
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir(exist_ok=True)
-    (booley_dir / "booley.toml").write_text(f"[flows.synth]\n{body}", encoding="utf-8")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(f"[flows.synth]\n{body}", encoding="utf-8")
 
 
 # A minimal synth `.core` for the real-fusesoc resolution e2e. The `arch`
@@ -237,7 +237,7 @@ def _fake_synth_resolved(
         "tool": "yosys",
         "synth_mode": "logical",
     }  # upstream FuseSoC flow_options fields
-    config_path = Path(work_dir) / ".booley" / "booley.toml"
+    config_path = Path(work_dir) / ".booley" / "config" / "booley.toml"
     if config_path.is_file():
         with config_path.open("rb") as config_file:
             flow_cfg = tomllib.load(config_file).get("flows", {}).get("synth", {})
@@ -752,8 +752,8 @@ def test_synth_plan_identity_matches_in_booley_worktree(
     root = tmp_path / "repo"
     _write_syn_demo_project(root)
     booley_dir = root / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text("[flows.synth]\n", encoding="utf-8")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text("[flows.synth]\n", encoding="utf-8")
     (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
     for args in (
         ("init",),
@@ -4603,7 +4603,7 @@ def test_a_baseline_is_judged_by_its_own_synth_waivers(
 ) -> None:
     _git_project(synth_cli.project)
     synth_cli.config(baseline_waivers)
-    for args in (("add", "-f", ".booley/booley.toml"), ("commit", "-q", "-m", "waivers")):
+    for args in (("add", "-f", ".booley/config/booley.toml"), ("commit", "-q", "-m", "waivers")):
         identity = ("-c", "user.name=Booley", "-c", "user.email=booley@example.invalid")
         argv = ["git", *identity, "-c", "commit.gpgsign=false", *args]
         run_bounded_child(argv, cwd=synth_cli.project, check=True)
@@ -5067,7 +5067,7 @@ def _setup_synth_reuse_project(
     install_stub_tool_versions(tmp_path, monkeypatch, {"yosys": "Yosys 0.45"})
     project, revision, rtl_rel = make_versioned_baseline_project(tmp_path)
     if baseline_toml:
-        (project / ".booley/booley.toml").write_bytes(baseline_toml.encode("utf-8"))
+        (project / ".booley/config/booley.toml").write_bytes(baseline_toml.encode("utf-8"))
         _commit_all(project, "baseline policy")
         revision = _git(project, "rev-parse", "HEAD")
     synth_cli.project = project
@@ -5225,7 +5225,7 @@ def test_stored_synth_baseline_matches_a_fresh_run(
     _, project, revision, runs = _setup_synth_reuse_project(
         synth_cli, tmp_path, monkeypatch, _REUSE_TOML + baseline
     )
-    (project / ".booley/booley.toml").write_bytes((_REUSE_TOML + candidate).encode("utf-8"))
+    (project / ".booley/config/booley.toml").write_bytes((_REUSE_TOML + candidate).encode("utf-8"))
     structure = {"structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/")}
 
     def run(argv: list[str]) -> _Run:

@@ -185,7 +185,7 @@ def _scanned_texts() -> list[tuple[str, str, bool]]:
     )
     scaffold = scaffold_files(
         ScaffoldChoices("my_ip", "verilator", "sv", "verilator", True, None)
-    )[".booley/booley.toml"]
+    )[".booley/config/booley.toml"]
     texts.extend(
         [
             ("BOOLEY_TOML_SKELETON", BOOLEY_TOML_SKELETON, False),
@@ -267,7 +267,7 @@ def test_setup_step0_and_booley_toml_cite_the_fixed_path() -> None:
     assert fixed("FLOW-SIM.md") in BOOLEY_TOML_SKELETON
     scaffold = scaffold_files(
         ScaffoldChoices("my_ip", "verilator", "sv", "verilator", True, None)
-    )[".booley/booley.toml"]
+    )[".booley/config/booley.toml"]
     assert f"# Knob reference: {fixed('CONFIG.md')}" in scaffold
     heal = (SKILLS / "booley-heal/SKILL.md").read_text(encoding="utf-8")
     assert fixed("TROUBLESHOOTING.md") in heal

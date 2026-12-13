@@ -55,7 +55,6 @@ from tests.flows.sim.simulation_record_test_support import (
     _executor,
     _handle,
     _hook_publication_request,
-    _legacy_disclosures,
     _manifest_for,
     _NoEdaExecutor,
     _publish_request_hook,
@@ -101,17 +100,10 @@ def _published_request(tmp_path: Path, manifest: Any, **request_options: Any) ->
     return store, project, build_root, request
 
 
-@pytest.mark.parametrize("access", ["immutable", "legacy-per-test"])
 def test_simulation_record_policy_carries_build_budget_into_execution_options(
-    tmp_path: Path, access: str
+    tmp_path: Path,
 ) -> None:
-    disclosures = {"alpha": _legacy_disclosures()["alpha"]} if access == "legacy-per-test" else {}
-    manifest = _manifest_for(("alpha",), access=access)
-    if disclosures:
-        document = json.loads(canonical_json_bytes(manifest.document))
-        document.pop("fingerprints")
-        document["planning_disclosures"] = list(disclosures.values())
-        manifest = finalize_manifest(document)
+    manifest = _manifest_for(("alpha",), access="immutable")
     _store, _project, build_root, request = _published_request(
         tmp_path,
         manifest,
@@ -122,7 +114,7 @@ def test_simulation_record_policy_carries_build_budget_into_execution_options(
 
     def factory(options: SimulationOptions) -> _Execution:
         captured.append(options)
-        return _Execution(build_root, counters, disclosures=disclosures)
+        return _Execution(build_root, counters)
 
     executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
@@ -354,9 +346,9 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
     )
     command = shlex.quote(sys.executable) + " hook.py"
     config = project / ".booley"
-    config.mkdir()
+    (config / "config").mkdir(parents=True, exist_ok=True)
     own = configured == "own"
-    (config / "booley.toml").write_text(
+    (config / "config" / "booley.toml").write_text(
         "[flows.sim]\n"
         + ("" if own else "run_cwd = " + json.dumps(configured))
         + "\npre_run_commands = "
@@ -384,21 +376,19 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
             "collision_template": "runs/test/attempt" if templated else configured,
         }
 
-    access = "legacy-per-test" if route == "legacy-per-test" else "immutable"
-    plan, disclosures = _pre_sim_plan(access, (command,), configure)
+    plan, disclosures = _pre_sim_plan("immutable", (command,), configure)
     return project, plan, disclosures
 
 
-@pytest.mark.parametrize("route", ["shared", "legacy-per-test"])
 @pytest.mark.parametrize("configured", ["runs/literal", "runs/{test}/{attempt}", "own"])
 def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, configured: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: str
 ) -> None:
     if configured == "own":
         require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     project, plan, disclosures = _project_relative_hook_simulation_record(
-        tmp_path, route, configured
+        tmp_path, "shared", configured
     )
     announced = announced_attempts(monkeypatch)
     store, _project, build, request = _published_request(
@@ -418,12 +408,9 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     assert [p for p in project.rglob("*") if "{" in p.name or "}" in p.name] == []
     own = configured == "own"
     assert captured["link"] is own  # the hook sees the Project's file through its own directory
-    if route != "legacy-per-test" or "{" in configured or own:
-        (attempt,) = announced
-        assert run.resolve() == Path(attempt["run_directory"]["resolved"]).resolve()
-        assert run.resolve() != project.resolve()
-    else:
-        assert run.resolve() == (project / configured).resolve()
+    (attempt,) = announced
+    assert run.resolve() == Path(attempt["run_directory"]["resolved"]).resolve()
+    assert run.resolve() != project.resolve()
     assert result.document["grade"] == "pass"
     assert counters["launch"] == 1
     if "{" in configured:
@@ -433,9 +420,7 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
         assert run.is_dir()  # the coordinator, not this executor, keeps or discards it
     builds = list(store.root.rglob("build-result.json"))
     assert len(builds) == 1
-    assert result.document["build_result"]["sharing"] == (
-        "shared_variant" if route == "shared" else "private_work_item"
-    )
+    assert result.document["build_result"]["sharing"] == "shared_variant"
 
 
 @pytest.mark.parametrize("linked", ["entry", "below"])

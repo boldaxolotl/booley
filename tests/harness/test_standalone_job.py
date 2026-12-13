@@ -83,7 +83,7 @@ KINDS = {
 
 def write_project(root: Path, booley_dir: Path) -> None:
     """Fill *booley_dir* with one Flow and one Specialist endpoint, mark *root* a Project, enter it."""
-    tools = booley_dir / "mcp_tools"
+    tools = booley_dir / "config" / "mcp_tools"
     tools.mkdir(parents=True)
     for kind, (module, base, abstract) in KINDS.items():
         source = STUB.format(module=module, base=base, abstract=abstract)

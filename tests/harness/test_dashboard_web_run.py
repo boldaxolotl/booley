@@ -130,7 +130,7 @@ def test_targets_equal_booley_targets_for_and_tests_list_variants(world, capsys)
         # A copy an older version left changes nothing: reading the Tests writes nothing.
         write_config(world.wt, "[stealth]\nenabled = true\n")
         (world.wt / ".booley-projected-old.core").write_bytes(
-            b"CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\nname: ::old:0\n"
+            b"CAPI=2:\n# Booley stealth core projection: .booley/config/cores/old.core\nname: ::old:0\n"
         )
         left = _get(client, "tests", world.wt, target="sim_fifo")
 
@@ -214,7 +214,8 @@ def test_run_routes_refuse_an_unaccepted_worktree_like_the_snapshot(world, tmp_p
 @pytest.mark.parametrize("booley_toml", ["no-features", "unparsable"])
 def test_served_app_serves_run_routes_without_feature_flags(world, monkeypatch, booley_toml):
     content = b'[project]\nname = "demo"\n' if booley_toml == "no-features" else b"not = [valid"
-    (world.booley / "booley.toml").write_bytes(content)
+    (world.booley / "config").mkdir(parents=True, exist_ok=True)
+    (world.booley / "config" / "booley.toml").write_bytes(content)
     _job(world, "serve-1", world.wt, session=None)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     served = capture_serving(monkeypatch)

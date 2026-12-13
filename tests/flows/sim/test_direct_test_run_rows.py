@@ -53,7 +53,7 @@ def _run(
         monkeypatch,
         {"lite": ["smoke", "stress"]},
         process,
-        files={".booley/tests.toml": _TESTS_HEAD + seed + _TESTS_VARIANTS},
+        files={".booley/config/tests.toml": _TESTS_HEAD + seed + _TESTS_VARIANTS},
         target="lite",
         test=tests or None,
         **request,

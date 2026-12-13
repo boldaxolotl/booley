@@ -142,12 +142,12 @@ failed, record and skip design work. Try:
   for full sim; its report holds clean RTL-bugs, protocol, spec
   (`spec/contract.md`) and TB-quality Reviewer reports and the mutation tally
   (`--count 10 --min-detected 8`) as real artifacts.
-- The Measured Commit has a green header and no "rules loosened" or "tests
-  changed". Save the SHA, report paths, Base, protected-set lines and inspect
-  the whole diff. Integrate the worktree branch per the child rules. Look for:
-  sources outside the clean-room list, corpus conflicts papered over, a Measured
-  Commit with uncommitted work, Reviewer findings dropped. Conformance is judged
-  independently in area 5.
+- The Measured Commit has a green header and no "metrics.toml changed",
+  "tests.toml changed", or "coverage waivers changed". Save the SHA, report
+  paths, Base, protected-set lines and inspect the whole diff. Integrate the
+  worktree branch per the child rules. Look for: sources outside the clean-room
+  list, corpus conflicts papered over, a Measured Commit with uncommitted work,
+  Reviewer findings dropped. Conformance is judged independently in area 5.
 
 ### 5. evaluate — Independent conformance evaluation (~30 min)
 Intent: grade the accepted RTL against the public contract. Most real design
@@ -203,32 +203,139 @@ commit, the local merge, ordinary source and core paths, and literal commit
 messages. Look for: stale reports, Doctor drift after the
 children's work.
 
-### 8. reviews-mutation — Specialist reviews, isolation, mutation (~35 min)
+### 8. reviews-mutation — Specialist reviews, isolation, mutation (~50 min)
 Try:
-- Seed a real RTL bug on a disposable branch. A `done` review only reports; an
-  unresolved MINOR-or-worse finding is reported by the Reviewer; a relevant edit
-  and rerun yield a fresh report on the fixed source.
-- The `rtl_spec`, `rtl_security` and `tb_quality` review reports each name their focus. A
-  conflicting Project `tb_style_guide.md` in the Booley Directory takes precedence over the
-  bundled TB guide, which stays present. Specialist workspaces and prompt manifests hold only
-  the allowed RTL or TB side; source is restored after success and after a bounded failure.
-- Mutation: a small explicit mutation criterion (`total`/`min_detected`) on the real UART, with
-  detected and surviving Mutants, shows a pristine baseline, per-Mutant outcomes and first
-  killing tests. Sizing, selection and seeds are the
-  [mutation mission](../mutation/MISSION.md)'s.
+- **Dry-run preview:** run `booley specialist reviewer --dry-run` on
+  dual-search focuses (`--category rtl --focus bugs`, `--category rtl --focus
+  optimization`, and `--category tb --focus quality`) and single-search
+  `--category rtl --focus code_style` over the UART files. Observe: exits `0`,
+  makes no model call, and writes no Reviewer evidence; dual-search previews
+  list both `checklist` and `hunt` guides (`bugs-checklist,bugs-hunt`;
+  `optimization-checklist,optimization-hunt`; `hdl-checklist,tb-hunt`),
+  whereas `rtl/code_style` lists only `code_style-checklist`.
+- **Discovery, `--fail-on`, `--recheck`, and `--waive`** (on a disposable
+  branch):
+  - Seed a real RTL bug (**Bug A**) in a UART RTL file plus a tiny disposable
+    helper submodule (`rtl/qa_recheck_probe.sv`, instantiated from the
+    disposable UART RTL file) containing a second seeded bug (**Bug B**). Run
+    a discovery review (`booley specialist reviewer --category rtl --focus bugs
+    --scope <UART RTL files>,rtl/qa_recheck_probe.sv`) without `--fail-on`:
+    exits `0` even with open MINOR-or-worse findings (covering Bug A and
+    Bug B) and prints `Reviewer evidence: <evidence.json>`. Verify
+    `--fail-on critical|major|minor` exits `1` when an open finding meets or
+    exceeds the threshold and exits `0` when none do (for example, against a
+    higher threshold when only a lower-severity finding is open, or once
+    resolved).
+  - **Conflicting-flag refusal:** run `--recheck <evidence.json>` together with
+    conflicting discovery flags (`--category`, `--focus`, `--scope`, `--base`,
+    `--spec`, `--spec-text`, `--steer`), and also run `--waive` without
+    `--recheck`: each exits `2` with an actionable error naming the conflict
+    and makes no model call.
+  - **Refused waiver, `still open`, and no new findings:** leave Bug A and
+    Bug B unfixed, introduce a third unrelated defect elsewhere in scope, and
+    run `--recheck <evidence.json> --waive <bug-A-id> "will fix later"
+    --fail-on minor`: the Reviewer refuses the weak waiver (`waiver refused:`
+    in the report), leaves Bug A judged `still open` (not `fixed` or
+    `waived`), omits it from `ACCEPTED WAIVERS`, reports no new findings for
+    the unrelated defect, and exits `1` under `--fail-on`.
+  - **Fix (`fixed`) and indeterminate context (`can't tell`):** fix Bug A in
+    the UART RTL file and delete `rtl/qa_recheck_probe.sv` while keeping its
+    instantiation in the disposable UART RTL file (so `qa_recheck_probe`'s
+    implementation is absent from the sources and the Reviewer cannot verify
+    whether Bug B was fixed). Run `--recheck <evidence.json> --fail-on minor`:
+    Bug A is judged `fixed` (evidence JSON `recheck_evidence` cites a current
+    `file:line`); Bug B is judged `can't tell` (report prints `— can't tell`,
+    evidence JSON records `"status": "cant_tell"` and
+    `recheck_sample.removed_scope` names `rtl/qa_recheck_probe.sv`; a
+    `still open` verdict does not satisfy this `can't tell` check); no new
+    findings are reported; and `--fail-on minor` exits `1` because `can't tell`
+    counts as open. Restore `rtl/qa_recheck_probe.sv` with Bug B fixed and run
+    `--recheck <recheck-evidence.json> --fail-on minor` against the
+    `can't tell` evidence file: Bug A stays carried over as `fixed`, Bug B
+    transitions from `can't tell` to `fixed` (with a current `file:line` in
+    `recheck_evidence`), and `--fail-on minor` exits `0`. Remove
+    `rtl/qa_recheck_probe.sv` and its instantiation before moving to the next
+    stimulus.
+  - **Accepted waiver and preservation across re-check:** on an open finding
+    with a concrete engineering rationale (such as an intentional construct
+    from an `rtl/code_style` or `rtl/optimization` run on the disposable
+    branch), run `--recheck <evidence.json> --waive <finding-id> "<technical
+    rationale>" --fail-on minor`: the Reviewer accepts the waiver (`waived`),
+    lists it under `ACCEPTED WAIVERS (user-visible):` with the finding ID and
+    reason, writes a new `<recheck-evidence.json>`, and does not fail
+    `--fail-on` for the waived finding. Run a subsequent
+    `--recheck <recheck-evidence.json>`: the accepted waiver remains preserved
+    under `ACCEPTED WAIVERS` without reopening (even when no other open
+    findings remain).
+- **Diff-scoped review (`--base <commit>`):**
+  - **No-changed-files clean exit:** on a clean checkout (or with edits only
+    outside `--scope`), run `booley specialist reviewer --category rtl --focus
+    bugs --scope <RTL files> --base HEAD`: exits `0` immediately with
+    `No changes in scope since ...; nothing to review.`, no model call, and no
+    evidence written.
+  - **Diff-scoped separation:** on the disposable branch, commit a known
+    pre-existing RTL defect in an in-scope file as `<base>`, then add a second
+    distinct RTL defect in that same file in a subsequent edit or commit and
+    run `booley specialist reviewer --category rtl --focus bugs --scope <all
+    RTL files> --base <base> --fail-on minor`: the report opens with
+    `Reviewing changes since ...`; the newly introduced defect is reported as
+    an open finding (exiting `1` under `--fail-on`), while the pre-existing
+    defect is listed separately under
+    `PRE-EXISTING (non-blocking; present before this change):` and does not
+    count as open. Replacing the introduced defect with a benign edit in that
+    same file (so it still differs from `<base>`) and rerunning
+    `--base <base> --fail-on minor` exits `0` while keeping the pre-existing
+    observation separate.
+- **Remaining focuses, style-guide precedence, and Specialist Source
+  Isolation:**
+  - Run `rtl/spec` (against `spec/contract.md`), `rtl/security`,
+    `rtl/optimization` (with a planted functionally dead or redundant RTL
+    construct on the disposable branch), `rtl/code_style`, and `tb/quality`:
+    each report names its `[review] <category>/<focus>` header (`rtl/spec`,
+    `rtl/security`, `rtl/optimization`, `rtl/code_style`, `tb/quality`).
+  - Author a conflicting Project `config/rtl_style_guide.md` in the Booley
+    Directory (overriding one bundled rule from `rtl_style_guide.md` while
+    leaving another bundled rule violated in RTL, such as permitting a
+    specific short signal name while keeping a contradictory comment or magic
+    number) and run `rtl/code_style`: confirm the Project overlay takes
+    precedence where the two conflict while the bundled RTL style guide stays
+    present and active for non-conflicting rules. Similarly, a conflicting
+    Project `config/tb_style_guide.md` in the Booley Directory takes
+    precedence over the bundled TB guide, which stays present. Remove
+    temporary overlays when finishing the disposable branch.
+  - Specialist snapshot workspaces and prompt artifacts hold only the allowed
+    RTL or TB side; the live worktree is unchanged and temporary snapshots are
+    cleaned up after success and after a bounded failure.
+- Mutation: a small explicit mutation criterion (`total`/`min_detected`) on the
+  real UART, with detected and surviving Mutants, shows a pristine baseline,
+  per-Mutant outcomes and first killing tests. Sizing, selection and seeds are
+  the [mutation mission](../mutation/MISSION.md)'s.
 - Mutation uses `--count 3 --min-detected 2 --scope <RTL files resolved by
-  sim_uart>`. Look for: stale review reports reused, TB content leaking into an
-  RTL-side workspace.
+  sim_uart>`.
+Look for: stale review reports reused, TB content leaking into an RTL-side
+workspace (or vice versa), `--recheck` reporting new findings or accepting
+conflicting flags, refused waivers hidden or accepted waivers dropped on a
+subsequent re-check, pre-existing findings under `--base` counted as open,
+`--fail-on` exit-code inversions, or Project style guides ignored or replacing
+non-conflicting bundled rules.
 
 ### 9. auth — Authentication and secret boundary (~15 min)
-Try: `booley auth --clear` on a disposable store, then `booley auth --status` reports no
-credential found and exits 1. Store a disposable credential with `--token-stdin`, and for Codex
-also through the prompt (for Claude, plain `booley auth` mints a real token through
-`claude setup-token`, so skip it). Status shows provider and auth class, never the secret.
-Record `subscription` and `api-key` in turn (`booley init --auth`); the reported class
-must follow the documented precedence. `booley init --auth auto` must be refused. Restore the credential: auth is ready and borrowed
-credentials are unchanged. Search the Project, logs and `evidence/` for credential material.
-Look for: secrets echoed in errors or logs, precedence that differs from the docs.
+Try: under `api_key` on a disposable store (no `OPENAI_API_KEY` exported), run
+`booley auth --cli codex --clear`, then confirm
+`booley auth --status --cli codex` reports no credential found and exits 1.
+Store a disposable Codex API key with `booley auth --cli codex --token-stdin`
+and also through the interactive prompt (`booley auth --cli codex`). Confirm
+`booley auth --status` shows the Agent CLI and auth class, never the secret.
+Verify that `booley auth --cli claude` (without `--status`) exits 1 with the
+removal error pointing to in-Sandbox sign-in (`Sign in to Claude` in Booley UI
+or `claude auth login`). Test `subscription` and `api-key` through
+`booley init --auth` on fresh or reset disposable Project configs (since init
+refuses a conflicting recorded policy); the reported class must follow the
+documented precedence. `booley init --auth auto` must be refused. Restore the
+credential: auth is ready and borrowed credentials are unchanged. Search the
+Project, logs and `evidence/` for credential material.
+Look for: secrets echoed in errors or logs, precedence that differs from the
+docs.
 
 ### 10. runtime-lifecycle — Sandbox lifecycle and Dev Containers refusal (~25 min)
 Try:

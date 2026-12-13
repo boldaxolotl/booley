@@ -6,12 +6,12 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from booley.core import booley_dir_parts
 
-WAIVER_FILENAME = booley_dir_parts.DOCTOR_WAIVERS_TOML.pattern
+WAIVER_FILENAME = PurePosixPath(booley_dir_parts.DOCTOR_WAIVERS_TOML.pattern).name
 _CHECK_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$")
 
 

@@ -12,8 +12,10 @@ from booley.flows.sim import config
 
 
 def _project(tmp_path: Path, toml: str) -> Path:
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_text(f"[flows.sim]\n{toml}", encoding="utf-8")
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(
+        f"[flows.sim]\n{toml}", encoding="utf-8"
+    )
     return tmp_path
 
 
@@ -32,7 +34,7 @@ def test_timeouts_default_accept_positive_integers_and_reject_the_rest(
     assert resolver(project) == 1_234_567
 
     for bad in ("true", "1.5", '"1000"', "0", "-1"):
-        (project / ".booley" / "booley.toml").write_text(
+        (project / ".booley" / "config" / "booley.toml").write_text(
             f"[flows.sim]\n{key} = {bad}\n", encoding="utf-8"
         )
         with pytest.raises(BoundaryError, match=rf"\[flows\.sim\]\.{key}"):
@@ -49,8 +51,8 @@ def test_sim_sentinels_come_from_project_config(tmp_path: Path) -> None:
 def test_resolvers_accept_a_string_project_root(tmp_path: Path) -> None:
     """The resolvers' declared ``str`` project root reads the same configuration as a Path."""
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
         '[flows.sim]\ntrace_args = ["--trace-depth=2"]\n', encoding="utf-8"
     )
 

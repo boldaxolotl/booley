@@ -84,7 +84,7 @@ class _Booley:
             return REAL_RUN(command, **kwargs)
         project = Path(kwargs["cwd"])
         env = kwargs["env"]
-        metrics = (Path(env["BOOLEY_DIR"]) / "metrics.toml").read_text(encoding="utf-8")
+        metrics = (Path(env["BOOLEY_DIR"]) / "config" / "metrics.toml").read_text(encoding="utf-8")
         run = _Run(command, project, env, metrics)
         if (project / ".gitmodules").is_file():
             run.pin = git(project, "rev-parse", "HEAD:rtl")
@@ -99,7 +99,7 @@ class _Booley:
 def _demo_source(root: Path) -> Path:
     """The demo checkout: upstream sources with the tracked Booley Directory."""
     source = repository(root / "source")
-    commit_files(source, {"README": "x\n", ".booley/booley.toml": "[project]\n"})
+    commit_files(source, {"README": "x\n", ".booley/config/booley.toml": "[project]\n"})
     return source
 
 
@@ -120,7 +120,7 @@ def test_demo_round_trip_commits_contract_metrics_and_requires_a_measured_commit
 
     clone = tmp_path / "workspace" / "demo"
     state = clone / ".booley"
-    committed = git(clone, "show", "HEAD:.booley/metrics.toml")
+    committed = git(clone, "show", "HEAD:.booley/config/metrics.toml")
     assert committed == trip.render_metrics(METRICS).strip()
     assert "[lint_core.lint]" in committed and "errors_max = 0" in committed
     assert evidence == {
@@ -141,14 +141,14 @@ def test_demo_round_trip_commits_contract_metrics_and_requires_a_measured_commit
     # The caller's checkout is only cloned.
     assert git(source, "rev-parse", "HEAD") == head
     assert git(clone, "rev-parse", "HEAD^") == head
-    assert not (source / ".booley" / "metrics.toml").exists()
+    assert not (source / ".booley" / "config" / "metrics.toml").exists()
 
 
 def test_demo_round_trip_commits_even_when_the_demo_declares_the_same_metrics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _demo_source(tmp_path)
-    before = commit_files(source, {".booley/metrics.toml": trip.render_metrics(METRICS)})
+    before = commit_files(source, {".booley/config/metrics.toml": trip.render_metrics(METRICS)})
     _Booley(monkeypatch, None, _AGAIN)
 
     evidence = _demo_leg(tmp_path, source)

@@ -21,8 +21,8 @@ def _worktree(tmp_path: Path) -> Path:
     git(repo, "commit", "-q", "-m", "init")
     wt = tmp_path / "wt"
     git(repo, "worktree", "add", "-q", str(wt))
-    (wt / ".booley").mkdir()
-    (wt / ".booley" / "booley.toml").write_bytes(
+    (wt / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (wt / ".booley" / "config" / "booley.toml").write_bytes(
         b'[stealth]\nenabled = true\nmax_body_lines = 0\nbanned_words = ["quokka"]\n'
     )
     (wt / "rtl.sv").write_bytes(b"module rtl; endmodule\n")

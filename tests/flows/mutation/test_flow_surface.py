@@ -101,8 +101,8 @@ def test_mcp_definition_is_a_flow_with_the_mutation_schema(monkeypatch) -> None:
 def test_specialist_command_no_longer_runs_mutation_tester(
     tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_text(
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(
         '[project]\nname = "demo"\n', encoding="utf-8"
     )
     monkeypatch.chdir(tmp_path)

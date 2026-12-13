@@ -34,9 +34,9 @@ _PATH_WITH_GIT = os.environ.get("PATH", "")
 
 def _write_image(root: Path, image: str | None) -> None:
     booley = root / ".booley"
-    booley.mkdir(exist_ok=True)
+    (booley / "config").mkdir(parents=True, exist_ok=True)
     text = f'[sandbox]\nimage = "{image}"\n' if image else ""
-    (booley / "booley.toml").write_bytes(text.encode())
+    (booley / "config" / "booley.toml").write_bytes(text.encode())
 
 
 @pytest.fixture
@@ -132,8 +132,8 @@ def test_an_unreadable_image_setting_counts_as_managed(
     host: SimpleNamespace, tmp_path: Path, setting: str
 ) -> None:
     if setting == "invalid-value":
-        (host.root / ".booley").mkdir()
-        (host.root / ".booley" / "booley.toml").write_bytes(b"[sandbox]\nimage = 5\n")
+        (host.root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (host.root / ".booley" / "config" / "booley.toml").write_bytes(b"[sandbox]\nimage = 5\n")
     else:
         require_symlinks(tmp_path)
         elsewhere = tmp_path / "elsewhere"

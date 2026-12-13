@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,14 +14,19 @@ import pytest
 from booley.core.file_hash import file_sha256
 from booley.flows.sim.backends import cocotb_results
 from booley.flows.sim.build_session import SimulationBuildLeaseTimeoutError
+from booley.flows.sim.coverage_invocation import (
+    CoverageInvocationRequest,
+    prepare_coverage_invocation,
+)
 from booley.flows.sim.coverage_sqlite import load_coverage_record
 from booley.flows.sim.execution.contract import (
     SimulationArtifactEvidence,
+    SimulationPreview,
     SimulationTargetOutcome,
     SimulationTestOutcome,
 )
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
-from booley.flows.sim.record import store_records
+from booley.flows.sim.record import coverage_execution, store_records
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import MAX_COMMAND_BYTES, SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import (
@@ -33,7 +38,15 @@ from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import SimulationResult, create_simulation_record_plan
 from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
+from booley.flows.sim.record_presentation import simulation_record_report
 from booley.flows.sim.verilator_coverage import SimulationCommandResult, SimulationRunResult
+from booley.flows.test_runs import build_test_run
+from booley.runtime.endpoint_execution import (
+    ExecutionResult,
+    execute_endpoint,
+    job_attempt,
+    note_job_oom_kill,
+)
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
 from tests.booley_checkouts_support import isolate_git
@@ -52,6 +65,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _run_coverage_simulation_record,
     _unfiltered_cocotb_manifest,
     handed_results,
+    project,
     recovery_of,
 )
 from tests.flows.sim.test_coverage_transaction import NativeExecution
@@ -282,7 +296,7 @@ def test_coverage_aggregate_executes_authenticated_bundle_not_original(tmp_path:
     _assert_native_build_scope(store)
 
 
-def test_coverage_attempt_launches_from_its_private_bundle_without_a_copy(
+def test_coverage_attempt_launches_from_its_bundle_without_a_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     native = NativeExecution()
@@ -301,16 +315,20 @@ def test_coverage_attempt_launches_from_its_private_bundle_without_a_copy(
 
     assert outcome.complete is True
     (attempt,) = store.root.glob("work-items/*/attempts/*")
-    assert read_opens.count((attempt / "private-build" / "simv").resolve()) == 1
-    assert native.executable.parent == attempt / "private-build"
+    build_dirs = list(store.root.glob("build-variants/*/attempts/*"))
+    assert len(build_dirs) == 1
+    assert list(store.root.rglob("private-build")) == []
+    build_dir = build_dirs[0]
+    assert read_opens.count((build_dir / "simv").resolve()) == 1
+    assert native.executable.parent == build_dir
     assert native.evidence_root == attempt / "execution-evidence"
     assert not (attempt / "snapshot").exists()
     copies = [
         path
-        for path in attempt.rglob("*")
+        for path in store.root.rglob("*")
         if path.is_file() and path.read_bytes() == b"authenticated simulator image"
     ]
-    assert copies == [attempt / "private-build" / "simv"]
+    assert copies == [build_dir / "simv"]
     (result,) = handed
     assert result.document["bundle_verification"]["verified_after_exit"] is True
 
@@ -379,21 +397,24 @@ def _committed_result(store: SimulatorBundleStore) -> SimulationResult:
 
 
 def _assert_native_build_scope(store: SimulatorBundleStore) -> None:
-    """Native coverage builds stay private to their work item, with no compiler record."""
-    (build_result,) = store.root.rglob("private-build/build-result.json")
+    """Native coverage builds live under shared build-variants with no compiler record."""
+    build_results = list(store.root.glob("build-variants/*/attempts/*/build-result.json"))
+    assert len(build_results) == 1
+    assert list(store.root.rglob("private-build")) == []
+    build_result = build_results[0]
     directory = build_result.parent
     attempt = json.loads((directory / "build-attempt.json").read_text())
     bundle = json.loads((directory / "evidence" / "bundle.json").read_text())
     result = json.loads(build_result.read_text())
-    simulation_attempt_id = directory.parent.name.split("-", 1)[1]
-    assert attempt["sharing"] == bundle["sharing"] == "private_work_item"
-    assert result["bundle"]["sharing"] == "private_work_item"
-    assert attempt["owner"] == bundle["owner"]
-    assert attempt["owner"]["simulation_attempt_id"] == simulation_attempt_id
-    assert attempt["owner"]["work_item_id"]
-    assert attempt["build_attempt_id"] == simulation_attempt_id
+    assert attempt["sharing"] == bundle["sharing"] == "shared_variant"
+    assert result["bundle"]["sharing"] == "shared_variant"
+    assert (
+        attempt["owner"]
+        == bundle["owner"]
+        == {"work_item_id": None, "simulation_attempt_id": None}
+    )
     assert attempt["build_attempt_ordinal"] == 1
-    assert result["build_attempt"]["build_attempt_id"] == simulation_attempt_id
+    assert result["build_attempt"]["build_attempt_id"] == attempt["build_attempt_id"]
     assert result["evidence"] == []
 
 
@@ -401,8 +422,7 @@ def _coverage_record_run(root: Path, native: NativeExecution, kind: str = "cover
     """Return the coverage executor, its first-run request, store and planned Target."""
     plan, target = _coverage_simulation_record_plan(root, kind=kind)
     executor = CoverageAggregateExecutor(
-        plans={target.handle.identity: target},
-        execution_factory=lambda _plan, _options, _commands, _access: native,
+        plans={target.handle.identity: target}, execution_factory=lambda *_args: native
     )
     invocation = root / "reports/1"
     invocation.mkdir(parents=True)
@@ -506,32 +526,96 @@ def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_t
     runtime = result.document["runtime_inputs"]
     assert len(runtime) == 1
     assert runtime[0]["destination"] == "data/stimulus.bin"
-    attempt = next(
-        store.work_item_directory(result.document["work_item_id"]).joinpath("attempts").iterdir()
-    )
-    build = json.loads((attempt / "private-build/build-result.json").read_bytes())
+    (build_result_path,) = store.root.glob("build-variants/*/attempts/*/build-result.json")
+    build = json.loads(build_result_path.read_bytes())
     assert build["elapsed_seconds"] > 0
 
 
 def test_coverage_design_build_failure_has_exact_blocked_matrix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    handed = handed_results(monkeypatch)
-    outcome, _store = _run_coverage_simulation_record(
-        tmp_path, _FailedCoverageBuild(infrastructure=False)
-    )
+    assert not hasattr(coverage_execution, "_failed_coverage_target")
+    assert not hasattr(coverage_execution, "_build_blocked_test")
+    assert "SimulationTargetOutcome" not in vars(coverage_execution)
 
+    for kind in ("coverage_aggregate", "coverage_test_run"):
+        root = tmp_path / kind
+        root.mkdir()
+        handed = handed_results(monkeypatch)
+        executor, request, store, _target = _coverage_record_run(
+            root, _FailedCoverageBuild(infrastructure=False), kind=kind
+        )
+        outcome = SimulationRecord(executor).run(request)
+
+        assert outcome.complete is True
+        build_results = list(store.root.glob("build-variants/*/attempts/*/build-result.json"))
+        assert len(build_results) == 1
+        assert list(store.root.rglob("private-build")) == []
+        assert json.loads(build_results[0].read_bytes())["state"] == "design_failure"
+        test_results = [r for r in handed if r.document["observations"]]
+        assert test_results
+        for result in test_results:
+            assert result.document["state"] == "blocked_by_build"
+            assert result.document["bundle_id"] is None
+            assert result.document["bundle_verification"] is None
+            assert result.document["runtime_inputs"] == ()
+            for observation in result.document["observations"]:
+                assert observation["execution"] == "blocked_by_build"
+                assert observation["failure_class"] == "design"
+                assert observation["functional"] == "not_observed"
+                assert observation["assertions"] == "not_observed"
+
+
+def _run_multi_seed_coverage_infra_failure(root: Path, reason: str) -> SimulationResult:
+    context = project(root)
+    project_data = root / ".booley"
+    (project_data / "config").mkdir(parents=True)
+    (project_data / "config" / "booley.toml").write_text("[flows.sim]\n", encoding="utf-8")
+    (project_data / "config" / "tests.toml").write_text(
+        '[sim_0]\ntests = ["reset"]\n', encoding="utf-8"
+    )
+    runs = (build_test_run("reset", seed=1), build_test_run("reset", seed=2))
+    prepared = prepare_coverage_invocation(
+        CoverageInvocationRequest(("sim_0",), test_runs={"sim_0": runs}), context
+    )
+    target = prepared.plan.targets[0]
+    inspection = TargetCatalog.build(root).inspect(target.handle)
+    preview = SimulationPreview(
+        commands=(("coverage", "reset"),),
+        groups=(("reset",),),
+        target_identity=target.handle.identity,
+        toplevel=inspection.toplevel,
+        eda_tool=inspection.eda_tool,
+        sources=tuple(item.path for item in inspection.inputs),
+        constraints=(),
+        parameters=inspection.parameters,
+        flow_options=inspection.flow_options,
+        run_groups=(target.test_runs,),
+    )
+    plan = plan_coarse_simulation_record(
+        handle=target.handle,
+        inspection=inspection,
+        preview=preview,
+        selected_tests=target.selected_tests,
+        required_suite=target.declared_tests,
+        revision="abc123",
+        invocation_id=1,
+        execution_id="9" * 32,
+        trace=False,
+        kind="coverage_aggregate",
+    )
+    executor = CoverageAggregateExecutor(
+        plans={target.handle.identity: target},
+        execution_factory=lambda *_args: _FailedCoverageBuild(infrastructure=True, reason=reason),
+    )
+    invocation = root / "reports/1"
+    invocation.mkdir(parents=True)
+    request = NewSimulationRecordRunRequest(
+        plan, root, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
+    )
+    outcome = SimulationRecord(executor).run(request)
     assert outcome.complete is True
-    (result,) = handed
-    assert result.document["state"] == "blocked_by_build"
-    assert result.document["bundle_id"] is None
-    assert result.document["bundle_verification"] is None
-    assert result.document["runtime_inputs"] == ()
-    for observation in result.document["observations"]:
-        assert observation["execution"] == "blocked_by_build"
-        assert observation["failure_class"] == "design"
-        assert observation["functional"] == "not_observed"
-        assert observation["assertions"] == "not_observed"
+    return _committed_result(SimulatorBundleStore(invocation / "targets/sim_0/record"))
 
 
 @pytest.mark.parametrize(
@@ -556,10 +640,14 @@ def test_coverage_infrastructure_build_failure_has_terminal_error_result(
 
     recovery = recovery_of(store)
     assert [item.state for item in recovery.items] == ["complete"]
-    directory = store.work_item_directory(recovery.items[0].work_item_id)
-    attempts = tuple((directory / "attempts").iterdir())
-    assert len(attempts) == 1
-    build = json.loads((attempts[0] / "private-build/build-result.json").read_bytes())
+    build_results = list(store.root.glob("build-variants/*/attempts/*/build-result.json"))
+    assert len(build_results) == 1
+    assert list(store.root.rglob("private-build")) == []
+    build_dir = build_results[0].parent
+    assert json.loads((build_dir / "build-attempt.json").read_bytes())["sharing"] == (
+        "shared_variant"
+    )
+    build = json.loads(build_results[0].read_bytes())
     assert build["state"] == "infrastructure_error"
     message = build["observation"]["message"]
     assert len(message.encode()) <= MAX_COMMAND_BYTES
@@ -576,6 +664,17 @@ def test_coverage_infrastructure_build_failure_has_terminal_error_result(
     assert SimulationRecord(executor).run(request).complete
     assert recovery_of(store).items[0].attempt_count == 1
 
+    multi_root = tmp_path / "multi-seed"
+    multi_root.mkdir()
+    multi_result = _run_multi_seed_coverage_infra_failure(multi_root, reason)
+    assert [
+        (obs["test"], obs["test_run"], obs["execution"], obs["failure_class"])
+        for obs in multi_result.document["observations"]
+    ] == [
+        ("reset", "reset@1", "aborted", "infrastructure"),
+        ("reset", "reset@2", "aborted", "infrastructure"),
+    ]
+
 
 @dataclass
 class _CocotbHarness:
@@ -584,6 +683,8 @@ class _CocotbHarness:
     launches: list[tuple[str, ...]]
     reported: tuple[SimulationTestOutcome, ...] | None = None
     raw: bytes | None = None  # written verbatim instead of the generated transport
+    batch_passed: bool = True
+    oom_kill: str | None = None
 
     @contextmanager
     def ordinary_group(self, _handle, names, _test_runs=None):
@@ -627,13 +728,15 @@ class _CocotbGroup:
             path.write_text(json.dumps(_transport(tests, transport_names)), encoding="utf-8")
         else:
             path.write_bytes(self._harness.raw)
+        if self._harness.oom_kill is not None:
+            note_job_oom_kill("vvp", host=self._harness.oom_kill == "host")
         return SimulationTargetOutcome(
             target="sim",
             target_identity=self._harness.handle.identity,
             toplevel="tb",
             eda_tool="icarus",
-            passed=True,
-            verdict="pass",
+            passed=self._harness.batch_passed,
+            verdict="pass" if self._harness.batch_passed else "inconclusive",
             elapsed_s=0.1,
             tests=tests,
             artifacts=(
@@ -955,4 +1058,133 @@ def test_flagged_merge_ignores_test_run_completion_order(tmp_path: Path) -> None
         first.runs,
         first.points,
         first.collection,
+    )
+
+
+def _run_cocotb_batch_job(
+    tmp_path: Path,
+    *,
+    batch_passed: bool,
+    oom_kill: str | None,
+    reported: tuple[SimulationTestOutcome, ...] | None = None,
+) -> tuple[ExecutionResult[object], SimulationResult]:
+    plan = _plan(tmp_path, kind="cocotb_batch", names=("count", "reset"), cocotb=True)
+    handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
+    build_root = tmp_path / "build"
+    build_root.mkdir()
+    (build_root / "simv").write_bytes(b"simulator")
+    execution = _CocotbHarness(
+        handle, build_root, [], reported=reported, batch_passed=batch_passed, oom_kill=oom_kill
+    )
+    executor = SimulationRecordExecutor(
+        invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
+        execution_factory=lambda _options: execution,  # type: ignore[arg-type,return-value]
+    )
+    invocation = tmp_path / "reports" / "1"
+    invocation.mkdir(parents=True)
+    request = NewSimulationRecordRunRequest(
+        plan, tmp_path, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
+    )
+
+    def _invoke(_r, admission):
+        del admission
+        with job_attempt(work_item=True):
+            outcome = SimulationRecord(executor).run(request)
+        return simulation_record_report((outcome,))
+
+    endpoint = SimpleNamespace(
+        admission=lambda _r: nullcontext(None),
+        invoke_endpoint=_invoke,
+        finish_execution=lambda _r, outcome: ExecutionResult(outcome.exit_code, outcome),
+    )
+    job = execute_endpoint(endpoint, request)  # type: ignore[arg-type]
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    return job, _committed_result(store)
+
+
+@pytest.mark.parametrize("kill", ["sandbox_limit", "host", None])
+def test_cocotb_batch_oom_killed_with_passing_rows_names_kill_on_job_and_item(
+    tmp_path: Path, kill: str | None
+) -> None:
+    job, result = _run_cocotb_batch_job(tmp_path, batch_passed=False, oom_kill=kill)
+    for obs in result.document["observations"]:
+        assert obs["functional"] == "pass"
+        assert obs["detail"]["reason"] == ""
+    if kill is None:
+        assert job.exit_code == 0, job.outcome.report_text
+        assert "Killed for " not in job.outcome.report_text
+        assert "OOM-killed" not in job.outcome.report_text
+        assert result.document["diagnostics"] == ()
+        return
+
+    assert job.exit_code == 2, job.outcome.report_text
+    if kill == "sandbox_limit":
+        expected_lead = (
+            "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
+            "and the OOM killer took work item count,reset; "
+        )
+        expected_diag = "OOM-killed at the Sandbox's [sandbox].memory limit; "
+    else:
+        expected_lead = (
+            "Killed for host out-of-memory: the host ran out of memory while the Sandbox "
+            "stayed within its [sandbox].memory limit, so work item count,reset is not retried."
+        )
+        expected_diag = "OOM-killed: the host ran out of memory"
+    assert job.outcome.report_text.startswith(expected_lead)
+    assert expected_diag in job.outcome.report_text
+    err_diags = [d for d in result.document["diagnostics"] if d["severity"] == "error"]
+    assert len(err_diags) == 1
+    assert err_diags[0]["message"].startswith(expected_diag)
+
+
+@pytest.mark.parametrize("kill", ["sandbox_limit", "host", None])
+def test_cocotb_batch_passing_grade_limit_oom_fallback_and_host_survival(
+    tmp_path: Path, kill: str | None
+) -> None:
+    job, result = _run_cocotb_batch_job(tmp_path, batch_passed=True, oom_kill=kill)
+    for obs in result.document["observations"]:
+        assert obs["functional"] == "pass"
+        assert obs["detail"]["reason"] == ""
+    if kill != "sandbox_limit":
+        assert job.exit_code == 0, job.outcome.report_text
+        assert "Killed for " not in job.outcome.report_text
+        assert result.document["diagnostics"] == ()
+        return
+
+    assert job.exit_code == 2, job.outcome.report_text
+    assert job.outcome.report_text.startswith(
+        "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
+        "and the OOM killer took work item count,reset; "
+    )
+    err_diags = [d for d in result.document["diagnostics"] if d["severity"] == "error"]
+    assert len(err_diags) == 1 and err_diags[0]["code"] == "oom_kill"
+    assert err_diags[0]["message"].startswith(
+        "OOM-killed at the Sandbox's [sandbox].memory limit; "
+    )
+
+
+def test_cocotb_batch_mixed_observations_only_prefixes_failing_observation(tmp_path: Path) -> None:
+    reported = (
+        SimulationTestOutcome(name="count", passed=True, verdict="pass", elapsed_s=0.1),
+        SimulationTestOutcome(
+            name="reset",
+            passed=False,
+            verdict="fail",
+            elapsed_s=0.1,
+            failure_kind="design",
+            reason="assertion failed",
+        ),
+    )
+    job, result = _run_cocotb_batch_job(
+        tmp_path, batch_passed=False, oom_kill="sandbox_limit", reported=reported
+    )
+    assert job.exit_code == 1, job.outcome.report_text
+    assert job.outcome.report_text.startswith(
+        "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
+        "and the OOM killer took work item count,reset; "
+    )
+    by_test = {obs["test"]: obs for obs in result.document["observations"]}
+    assert by_test["count"]["detail"]["reason"] == ""
+    assert by_test["reset"]["detail"]["reason"].startswith(
+        "OOM-killed at the Sandbox's [sandbox].memory limit; "
     )

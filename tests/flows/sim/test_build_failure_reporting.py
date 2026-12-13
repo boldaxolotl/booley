@@ -24,7 +24,6 @@ from booley.flows.base import SubprocessResult
 from booley.flows.sim.adapter_transport import AdapterResult, AdapterTestResult
 from booley.flows.sim.build import classify_build_outcome
 from booley.flows.sim.execution import SimulationOptions
-from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.execution.engine import SimulationExecution
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
@@ -51,7 +50,6 @@ from tests.flows.sim.simulation_record_test_support import (
     _named_manifest,
     _plan,
     _run_coverage_simulation_record,
-    plan_legacy_per_test_access,
     recovery_of,
 )
 from tests.flows.sim.simulation_record_test_support import _handle as _shared_handle
@@ -200,7 +198,8 @@ def test_build_failure_names_project_paths(
     pytest.importorskip("edalize")
     project = tmp_path / "project"
     state = _write_runtime_input_project(project)
-    (state / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
+    (state / "config").mkdir(parents=True, exist_ok=True)
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
     core = "src/acme_lib_runtime_input_1/tb.sv"
     printed = [line.format(core=core) for line in lines]
     put_failing_iverilog_on_path(tmp_path, monkeypatch, printed)
@@ -226,7 +225,8 @@ def test_runtime_failure_names_project_paths(tmp_path: Path, monkeypatch: pytest
     pytest.importorskip("edalize")
     project = tmp_path / "project"
     state = _write_runtime_input_project(project)
-    (state / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
+    (state / "config").mkdir(parents=True, exist_ok=True)
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
     raw = "src/acme_lib_runtime_input_1/tb.sv"
     fake_bin = _write_fake_icarus_tools(tmp_path)
     _write_vvp(fake_bin, raw)  # a vvp that fails naming the build-tree file
@@ -587,13 +587,67 @@ def test_build_owned_loader_startup_is_infrastructure(executable):
     assert "libx.so" in outcome.reason
 
 
-@pytest.mark.parametrize("access", ["legacy-per-test", "immutable"])
-def test_large_batch_build_failure_publishes_bounded_terminal_result(
-    tmp_path, monkeypatch, access
+def test_cocotb_multi_test_shared_build_design_failure_binds_every_test_run(
+    tmp_path: Path,
 ) -> None:
+    """Real engine Cocotb build design failure maps one observation per selected Test Run."""
+    import re
+
+    names = ("count", "reset")
+    plan = _plan(tmp_path, kind="cocotb_batch", cocotb=True, names=names)
+    engine_root = tmp_path / "engine"
+    engine_root.mkdir()
+    handle = _handle(engine_root)
+    prepared = _prepared(handle, cocotb=True)
+
+    def fail_design_build(command: list[str], timeout: float) -> SubprocessResult:
+        del timeout
+        match = re.search(r"BOOLEY_BUILD_STAGE token=(\S+)", command[-1])
+        assert match is not None
+        token = match.group(1)
+        return SubprocessResult(
+            returncode=1,
+            stdout=f"%Error: rtl/top.sv:4:3: syntax error\nBOOLEY_BUILD_STAGE token={token} rc=1\n",
+        )
+
+    engine_outcome = _run_execution(
+        handle,
+        prepared,
+        fail_design_build,
+        names,
+        cocotb=True,
+        canned_at="build",
+        options=SimulationOptions(build_timeout_ms=600_000),
+    )
+    assert engine_outcome.infrastructure_failure is None
+    assert [test.name for test in engine_outcome.tests] == [handle.selector]
+
+    failed_root = tmp_path / "failed-build"
+    failed_root.mkdir()
+    executor = _shared_executor(failed_root, engine_outcome)
+    invocation = tmp_path / "reports/1"
+    invocation.mkdir(parents=True)
+    simulation_record = SimulationRecord(executor).run(
+        NewSimulationRecordRunRequest(
+            plan, tmp_path, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
+        )
+    )
+    assert simulation_record.complete
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    result = recovery_of(store).items[0].result
+    assert result is not None
+    assert result["state"] == "blocked_by_build"
+    assert [
+        (obs["test"], obs["test_run"], obs["execution"], obs["failure_class"])
+        for obs in result["observations"]
+    ] == [
+        ("count", "count", "blocked_by_build", "design"),
+        ("reset", "reset", "blocked_by_build", "design"),
+    ]
+
+
+def test_large_batch_build_failure_publishes_bounded_terminal_result(tmp_path) -> None:
     names = tuple(f"test_{index}" for index in range(1000))
-    if access == "legacy-per-test":
-        plan_legacy_per_test_access(monkeypatch)
     plan = _plan(tmp_path, kind="cocotb_batch", cocotb=True, names=names)
     outcome = _engine_timeout_outcome(tmp_path / "engine")
     assert outcome.infrastructure_failure is not None
@@ -602,16 +656,6 @@ def test_large_batch_build_failure_publishes_bounded_terminal_result(
         infrastructure_failure=replace(outcome.infrastructure_failure, detail="界" * 4000),
         builds=(replace(outcome.builds[0], reason="compiler failed: " + "界" * 200),),
     )
-    if access == "legacy-per-test":
-        outcome = replace(
-            outcome,
-            tests=tuple(
-                SimulationTestOutcome(
-                    name, "elab_error", False, reason="x" * 500 + "tail sentinel"
-                )
-                for name in names
-            ),
-        )
     root = tmp_path / "failed-build"
     root.mkdir()
 
@@ -633,8 +677,6 @@ def test_large_batch_build_failure_publishes_bounded_terminal_result(
         "build_stage"
     ]["timed_out"]
     assert "compiler failed:" in simulation_record.observations[0]["detail"]["reason"]
-    if access == "legacy-per-test":
-        assert "tail sentinel" in simulation_record.observations[0]["detail"]["reason"]
 
 
 def test_escaped_build_metadata_stays_within_canonical_detail_budget(

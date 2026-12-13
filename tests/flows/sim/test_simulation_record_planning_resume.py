@@ -57,8 +57,8 @@ def test_run_directory_parser_rejects_an_unclosed_format_field() -> None:
 
 
 def test_pre_sim_build_access_is_strict(tmp_path: Path) -> None:
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_text(
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_text(
         '[flows.sim]\npre_sim_build_access = "unsafe"\n', encoding="utf-8"
     )
     with pytest.raises(ValueError, match="pre_sim_build_access"):
@@ -136,8 +136,8 @@ def _seed_authenticated_states(
         request = _request(store, manifest, item, project, invocation=1)
         attempt, build_attempt, build_result, result = executor.documents(request)
         executor.calls += 1
-        build_root = request.attempt_directory / "private-build"
-        build_root.mkdir()
+        build_root = executor.build_directory(request)
+        build_root.mkdir(parents=True, exist_ok=True)
         store.publish_build_attempt(build_root, build_attempt)
         store.publish_build_result(build_root, build_result)
         writer.record_active_attempt(attempt)

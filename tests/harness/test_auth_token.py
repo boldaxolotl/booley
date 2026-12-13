@@ -185,8 +185,8 @@ class TestInjection:
         cmd: list[str] = []
         runner = sandbox.DockerRunner.__new__(sandbox.DockerRunner)
         runner.worktree = home / "project"
-        (runner.worktree / ".booley").mkdir(parents=True)
-        (runner.worktree / ".booley" / "booley.toml").write_bytes(
+        (runner.worktree / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (runner.worktree / ".booley" / "config" / "booley.toml").write_bytes(
             b'[agent]\nclis = ["codex"]\nauth = "api_key"\n'
         )
         # DockerRunner's public run() starts Docker; writing the env-file is its last step before.
@@ -520,8 +520,8 @@ def auth_project(home, monkeypatch):
     (home / "config").mkdir(mode=0o700)
     project = home / "project"
     data = project / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text('[agent]\nprovider="codex"\nauth="api_key"\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text('[agent]\nprovider="codex"\nauth="api_key"\n')
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
     return project
@@ -704,7 +704,7 @@ class TestAuthReseed:
     def test_codex_store_says_whether_the_project_uses_it(
         self, auth_project, isolated_home, monkeypatch, capsys, agent, expected
     ):
-        (auth_project / ".booley" / "booley.toml").write_text(f"[agent]\n{agent}\n")
+        (auth_project / ".booley" / "config" / "booley.toml").write_text(f"[agent]\n{agent}\n")
         codex_home = isolated_home / ".codex"
         codex_home.mkdir()
         (codex_home / "auth.json").write_bytes(b'{"tokens": {"access_token": "SYNTHETIC"}}')

@@ -990,19 +990,6 @@ def _request(
     )
 
 
-def _legacy_disclosures():
-    return {
-        name: {
-            "planner": f"fake-{name}",
-            "scratch_inputs": [],
-            "generated_files": [],
-            "tool_provenance": {"kind": "fake", "version": "1", "contract_version": "1"},
-            "cleanup": {"removed": True},
-        }
-        for name in ("alpha", "beta")
-    }
-
-
 def _maximum_hook_selection_manifest(names):
     from tests.flows.sim.test_endpoint_record_lifecycle import _pre_sim_manifest
 
@@ -1442,26 +1429,19 @@ def _parallel_environment(tmp_path):
     return project, _ParallelState(build_root, run_log, handle)
 
 
-def plan_legacy_per_test_access(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Plan ``legacy-per-test`` access, which configuration now refuses.
-
-    The private per-test build route stays until #7394 deletes it with these tests.
-    """
-    monkeypatch.setattr(  # boundary: configuration refuses legacy-per-test; reaches the private route until #7394
-        "booley.flows.sim.record.flow_planning.resolve_pre_sim_build_access",
-        lambda _root: "legacy-per-test",
-    )
-
-
 def _facts(
     root: Path, *, cocotb: bool, preview_names: tuple[str, ...] = ("count", "reset")
 ) -> tuple[TargetHandle, TargetInspection, SimulationPreview]:
     project = root / ".booley"
-    project.mkdir()
+    (project / "config").mkdir(parents=True)
     if not (root / ".git").exists():
         init_repo(root)
-    (project / "booley.toml").write_text("[flows.sim]\nrun_cwd = '.'\n", encoding="utf-8")
-    (project / "tests.toml").write_text('[sim]\ntests = ["reset", "count"]\n', encoding="utf-8")
+    (project / "config" / "booley.toml").write_text(
+        "[flows.sim]\nrun_cwd = '.'\n", encoding="utf-8"
+    )
+    (project / "config" / "tests.toml").write_text(
+        '[sim]\ntests = ["reset", "count"]\n', encoding="utf-8"
+    )
     source = root / ("test_counter.py" if cocotb else "tb.sv")
     source.write_text("# cocotb\n" if cocotb else "module tb; endmodule\n", encoding="utf-8")
     if cocotb:
@@ -1587,15 +1567,15 @@ def _coverage_simulation_record_plan(
     if runtime_input:
         _coverage_runtime_input(root)
     project_data = root / ".booley"
-    project_data.mkdir()
-    (project_data / "booley.toml").write_text(
+    (project_data / "config").mkdir(parents=True)
+    (project_data / "config" / "booley.toml").write_text(
         "[flows.sim]\npre_run_commands = "
         + json.dumps(pre_sim_commands)
         + (f"\nrun_cwd = {json.dumps(run_cwd)}" if run_cwd else "")
         + "\n",
         encoding="utf-8",
     )
-    (project_data / "tests.toml").write_text(
+    (project_data / "config" / "tests.toml").write_text(
         '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
     )
     prepared = prepare_coverage_invocation(CoverageInvocationRequest(("sim_0",)), context)
@@ -1660,7 +1640,7 @@ def _run_coverage_simulation_record(
         "wrap",
     )
 
-    def execution_factory(_plan, _options, commands, _access):
+    def execution_factory(_plan, _options, commands):
         assert tuple(commands) == pre_sim_commands
         return native
 
@@ -1710,13 +1690,24 @@ class _NoEdaExecutor:
     def prepare_attempt(self, request: WorkExecutionRequest) -> None:
         raise AssertionError("unmanaged records must not prepare child attempts")
 
+    @staticmethod
+    def build_directory(request: WorkExecutionRequest) -> Path:
+        digest = cast(str, request.work_item["build_variant_id"]).removeprefix("variant:")
+        return (
+            request.bundle_store.root
+            / "build-variants"
+            / digest
+            / "attempts"
+            / f"0001-{request.attempt_id}"
+        )
+
     def execute(self, request: WorkExecutionRequest) -> SimulationResult:
         self.calls += 1
         attempt, build_attempt, build_result, result = self.documents(request)
         if request.attempt_published is not None:
             request.attempt_published(attempt)
-        build_root = request.attempt_directory / "private-build"
-        build_root.mkdir()
+        build_root = self.build_directory(request)
+        build_root.mkdir(parents=True, exist_ok=True)
         request.bundle_store.publish_build_attempt(build_root, build_attempt)
         request.bundle_store.publish_build_result(build_root, build_result)
         return result
@@ -1725,11 +1716,12 @@ class _NoEdaExecutor:
         common = _common(request)
         attempt = self._attempt(request, common, validate=validate)
         build_attempt = self._build_attempt(request, common, validate=validate)
-        build_path = request.attempt_directory / "private-build/build-attempt.json"
+        build_root = self.build_directory(request)
+        build_path = build_root / "build-attempt.json"
         build_result = self._build_result(
             request, common, build_path, build_attempt, validate=validate
         )
-        result_path = request.attempt_directory / "private-build/build-result.json"
+        result_path = build_root / "build-result.json"
         result = self._result(request, common, result_path, build_result, validate=validate)
         return attempt, build_attempt, build_result, result
 
@@ -1776,11 +1768,8 @@ class _NoEdaExecutor:
             "build_attempt_id": request.attempt_id,
             "build_attempt_ordinal": 1,
             "producer_invocation_id": request.producer_invocation_id,
-            "sharing": "private_work_item",
-            "owner": {
-                "work_item_id": request.work_item["work_item_id"],
-                "simulation_attempt_id": request.attempt_id,
-            },
+            "sharing": "shared_variant",
+            "owner": {"work_item_id": None, "simulation_attempt_id": None},
             "tool_provenance": {
                 "eda_kind": eda["kind"],
                 "eda_version": eda["version"],
@@ -1845,12 +1834,15 @@ class _NoEdaExecutor:
             "producer_invocation_id": request.producer_invocation_id,
             "state": "blocked_by_build",
             "build_result": _reference(
-                "private-build/" + result_path.name, raw, "bundle_build_result", request.attempt_id
+                result_path.relative_to(request.bundle_store.root).as_posix(),
+                raw,
+                "bundle_build_result",
+                request.attempt_id,
             )
             | {
                 "build_attempt_id": request.attempt_id,
                 "state": "design_failure",
-                "sharing": "private_work_item",
+                "sharing": "shared_variant",
             },
             "bundle_id": None,
             "finished_at": _STAMP,
@@ -1977,12 +1969,12 @@ def coverage_invocation(tmp_path, monkeypatch, *, prepare=None) -> CoverageInvoc
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     (prepare or project)(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8")
-    reports = tmp_path / "reports"
-    flow = SimulateFlow(
-        coverage_execution=lambda _handle, _options, _cmds, _access: NativeExecution()
+    (data / "config").mkdir(parents=True)
+    (data / "config" / "tests.toml").write_text(
+        '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
     )
+    reports = tmp_path / "reports"
+    flow = SimulateFlow(coverage_execution=lambda _handle, _options, _cmds: NativeExecution())
     request = SimRequest(target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports)
     assert flow.execute(request).exit_code == 0
     target = reports / "sim/1/targets/sim_0"

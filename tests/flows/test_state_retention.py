@@ -49,8 +49,10 @@ def _retention() -> ModuleType:
 
 
 def _booley_dir(root: Path, config: str = "") -> Path:
-    (root / ".booley").mkdir(exist_ok=True)
-    (root / ".booley" / "booley.toml").write_text(config, encoding="utf-8", newline="\n")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text(
+        config, encoding="utf-8", newline="\n"
+    )
     return BooleyPaths.for_checkout(root).checkout_dir
 
 
@@ -592,7 +594,7 @@ def test_sim_shared_tree_cleanup_stays_inside_checkout_build_state(tmp_path: Pat
     _clean(checkout, booley_dir, now)
     assert not _alive(sweep) and not _alive(elab) and relocated.is_symlink()
     assert _alive(other_sweep) and keep.read_bytes() == b"keep\n"
-    assert (booley_dir / "booley.toml").is_file()
+    assert (booley_dir / "config" / "booley.toml").is_file()
 
 
 def test_zero_days_keeps_everything(tmp_path: Path) -> None:

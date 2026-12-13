@@ -119,7 +119,6 @@ each evidence file once:
 ```text
 execution-evidence/    the run log, the trace and the adapter result, where the run wrote them
 evidence/              files Booley derives, and copies of files written outside the attempt
-private-build/         builds made per test only
 runtime-inputs/        the attempt's runtime inputs
 pre-sim/               pre-sim command evidence
 coverage-record/       coverage runs only
