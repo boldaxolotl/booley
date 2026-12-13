@@ -276,7 +276,7 @@ Try:
   amber "metrics.toml changed" and `metrics.toml` listed under Changed files.
 - Waivers, in a separate disposable Project: configure a tracked waiver
   directory (`anchor = "rtl_repository"`) and `[sim_waiver.coverage]
-  toggle_coverage_min = 100`, commit this pre-waiver baseline and save its SHA;
+  toggle_coverage_min = 100`, commit this pre-waiver Base and save its SHA;
   collect, the Analyst screens Waiver Candidates with each point's
   `source_lines_sha256` (record `sim_waiver`'s observed toggle
   numerator/denominator, not `sim_toggle`'s 8-point figures); measure → unmet.

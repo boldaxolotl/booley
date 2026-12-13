@@ -62,7 +62,7 @@ optional is not covered by a primary run.
 | Commit measurement | [gui/dashboard-live](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md) |
 | Unmet bounds | [coverage/cov-closure](missions/coverage/MISSION.md), [coverage/cov-metrics](missions/coverage/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Measurement `error` verdicts | [coverage/cov-metrics](missions/coverage/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md) |
-| Changed Booley config and coverage waivers | [coverage/cov-closure](missions/coverage/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
+| Changed Booley Config and coverage waivers | [coverage/cov-closure](missions/coverage/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Base runs | [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
 | Measured Commits kept by tree | [coverage/cov-closure](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Measurement cancellation and recovery | [gui/stop-resume](missions/gui/MISSION.md), [uart/measure-resume](missions/uart/MISSION.md) (optional) |
