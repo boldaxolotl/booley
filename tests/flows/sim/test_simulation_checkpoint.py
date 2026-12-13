@@ -83,8 +83,8 @@ def _obs(
 
 
 def _make_result(req: coordinator.WorkExecutionRequest, observations, *, state: str = "completed"):
-    bdir = req.attempt_directory / "private-build"
-    bdir.mkdir(exist_ok=True)
+    bdir = support._NoEdaExecutor.build_directory(req)
+    bdir.mkdir(parents=True, exist_ok=True)
     _, batt, bres, res = support._NoEdaExecutor().documents(req)
     req.bundle_store.publish_build_attempt(bdir, batt)
     req.bundle_store.publish_build_result(bdir, bres)
@@ -314,7 +314,7 @@ def test_dashboard_complete_remains_false_until_final_publication(tmp_path: Path
     sim_json = tdir / "simulation.json"
     exec_ = coverage_execution.CoverageAggregateExecutor(
         plans={target.handle.identity: target},
-        execution_factory=lambda _p, _o, _c, _a: test_coverage_transaction.NativeExecution(),
+        execution_factory=lambda _p, _o, _c: test_coverage_transaction.NativeExecution(),
     )
     req = _req(tmp_path, inv, plan.manifest)
     run = SimRun(invocation=inv, ended_at="2026-09-01T10:30:05Z")
@@ -1314,7 +1314,7 @@ def test_coordinator_final_recovery_coverage_and_facts_read_the_checkpoint(tmp_p
     cov_inv = cov_root / "reports/sim/1"
     cov_exec = coverage_execution.CoverageAggregateExecutor(
         plans={cov_target.handle.identity: cov_target},
-        execution_factory=lambda _p, _o, _c, _a: test_coverage_transaction.NativeExecution(),
+        execution_factory=lambda _p, _o, _c: test_coverage_transaction.NativeExecution(),
     )
     cov_req = _req(cov_root, cov_inv, cov_plan.manifest)
     cov_rec = coordinator.SimulationRecord(cov_exec)

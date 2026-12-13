@@ -335,7 +335,10 @@ Record**](../src/booley/flows/sim/GLOSSARY.md) ([ADR
 _Avoid_: Simulation Campaign, campaign, regression run, test batch
 
 **Simulator Bundle**:
-An authenticated simulator executable and its supporting build outputs, built for a declared build variant of one **Simulation Record**. Its scope is either shared by compatible work items in that Simulation Record or private to one simulation attempt; it is not a cross-record cache.
+An authenticated simulator executable and its supporting build outputs, built
+for a declared build variant of one **Simulation Record**. Its scope is shared
+by compatible work items in that Simulation Record; it is not a cross-record
+cache.
 _Avoid_: binary cache, global build cache, simulator image
 
 **Run View**:

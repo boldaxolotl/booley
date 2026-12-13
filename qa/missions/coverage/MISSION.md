@@ -17,7 +17,7 @@ it before area 1.
   `src/booley/data/docker/Dockerfile.base`) in the issued Sandbox, gcc, Python,
   Docker; ~8 GiB RAM and ~20 GiB free disk for the large `sim_scale` Coverage
   Record; a Codex or Claude client for the Analyst.
-- Budget: 8 h total: 405 area minutes plus 75 contingency. Areas run in
+- Budget: 8 h total: 420 area minutes plus 60 contingency. Areas run in
   priority order; log areas not reached as skipped. Run areas sequentially;
   a child's measured work and Interactive children never share a worktree.
   Rerun with the other client or on Windows only when asked.
@@ -102,7 +102,7 @@ Try:
 Look for: uninstrumented cache reuse, merged per-test databases, partial side effects after a rejection,
 cocotb batch verdicts reused as coverage truth.
 
-### 2. cov-numeric — Exact arithmetic, coverage window and native faults (~50 min)
+### 2. cov-numeric — Exact arithmetic, coverage window and native faults (~55 min)
 Intent: numbers must match `expected.json` exactly; windows and hooks must be enforced; broken native input
 must never become points.
 Try:
@@ -139,9 +139,24 @@ Try:
   points are never listed; a record whose collection failed lists with a
   WARNING that it is not a coverage result. The nested manifest, a Target name
   or `latest` → exit 2 with the `coverage.json` hint.
-Look for: averaged per-test percentages, reset-inflated counts, float rounding, stale or tampered data
-accepted, a zero that looks like "blocked", an uncovered list that disagrees
-with the measured numbers.
+- `booley coverage uncovered <t>/coverage.json --waiver-entries` on the
+  `sim_toggle` `half` record from inside the fixture Project Root exits 0 and
+  emits valid `[[waiver]]` TOML entries with each point's `point_id`,
+  `target`, placeholder `reason` and `justification`, and verified
+  `source_lines_sha256`, ending with `# 4 uncovered points`; prepending
+  `schema = "booley.coverage-waivers/v2"` and filling the placeholders yields a
+  valid v2 waiver file. In a separate disposable copy of the initialized fixture
+  Project, run from inside that copy's Project Root with both `BOOLEY_DIR` and
+  `RTL_PROJECT_ROOT` unset (leaving the shared fixture RTL untouched): edit
+  `rtl/toggle.sv` and rerun `--waiver-entries`, then delete `rtl/toggle.sv` and
+  rerun; both exit 0, omit `source_lines_sha256 = ...`, and emit
+  `# source_lines_sha256 unavailable: rtl/toggle.sv changed since collection`
+  on each entry. Discard the disposable copy and confirm the clean output still
+  holds in the fixture Project.
+Look for: averaged per-test percentages, reset-inflated counts, float rounding,
+stale or tampered data accepted, a zero that looks like "blocked", an uncovered
+list that disagrees with the measured numbers, or a digest emitted for changed
+or missing RTL.
 Depends on: baseline.native, baseline.custom.
 
 ### 3. cov-metrics — Coverage bounds: exact verdicts, `error`s and eligibility (~55 min)
@@ -173,7 +188,7 @@ Look for: 66.67 rounded to met, AND read as OR, TB points in the denominator, a
 collector error read as met or unmet.
 Depends on: baseline.policy, baseline.custom.
 
-### 4. cov-waivers — Per-point coverage waivers (~35 min)
+### 4. cov-waivers — Per-point coverage waivers (~45 min)
 Intent: only exact, current per-point waiver entries apply; file-level errors
 block the run, while a stale entry warns and is ignored without blocking valid
 siblings.
@@ -191,6 +206,20 @@ Try:
   directory, symlink, bad schema, duplicate scope, unknown field, bad reason,
   unconverted v1 file naming `booley coverage convert-waivers`) → blocked with
   exit 2, neither entry applied.
+- Point `[coverage.waivers]` at a disposable waiver directory populated per
+  RUNBOOK.md "Fixture waivers" (matching-digest v1 file with two valid
+  `sim_waiver` bit-zero entries plus one invalid-point sibling, changed-digest
+  v1 file, missing-RTL v1 file, and a non-TOML file) and run
+  `booley coverage convert-waivers`. Verify exit 0: the two valid entries
+  rewrite as `booley.coverage-waivers/v2` with fresh `source_lines_sha256`
+  while the invalid sibling is dropped and printed; the changed-digest and
+  missing-RTL files have their dropped entries printed and both all-dropped
+  files are deleted (`deleted <path>: no entry carried`); the non-TOML file is
+  untouched byte-for-byte and printed as
+  `proof file no longer used: proofs/waiver-note.md`. Recollect `sim_waiver`
+  `run` with `--coverage` against the converted directory → both converted v2
+  waivers apply cleanly (two bit-zero points waived, no waiver errors or
+  warnings, non-TOML file ignored), then restore and clean up per RUNBOOK.md.
 - In separate copies, keep one valid entry and stale the other (changed source
   lines, unknown Target identity, missing point, TB point) → valid sibling still
   applies, stale entry warns and is ignored.
@@ -198,7 +227,8 @@ Try:
   diagnostics, and a `--no-waivers` hint. The same run with `--no-waivers` → no
   reads, `not_requested`, dir unchanged.
 Look for: partial file-error application, stale entry blocking valid siblings,
-symlink/path escapes, hardcoded Booley Directory path.
+v1 conversion carrying stale entries, leaving all-dropped files behind, or
+altering non-TOML files, symlink/path escapes, hardcoded Booley Directory path.
 Depends on: baseline.waiver.
 
 ### 5. cov-storage — Coverage Record layout, integrity and publication faults (~45 min)

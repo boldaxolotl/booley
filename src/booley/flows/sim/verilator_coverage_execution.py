@@ -33,7 +33,7 @@ from booley.flows.sim.build_session import (
     snapshot_build_inputs,
     verify_existing_build_inputs,
 )
-from booley.flows.sim.config import resolve_pre_sim_build_access, resolve_pre_sim_commands
+from booley.flows.sim.config import resolve_pre_sim_commands
 from booley.flows.sim.coverage_record import CoverageFinding
 from booley.flows.sim.custom_metrics import CustomSimMetricsError
 from booley.flows.sim.execution.attempt import ProcessInvoker
@@ -131,14 +131,12 @@ class VerilatorCoverageExecution:
         options: SimulationOptions,
         provenance_path: Path | None = None,
         pre_sim_commands: tuple[str, ...] | None = None,
-        pre_sim_build_access: str | None = None,
     ) -> None:
         self._handle = handle
         self._invoke = invoke
         self._options = options
         self._provenance_path = provenance_path or _PROVENANCE_PATH
         self._pre_sim_commands = pre_sim_commands
-        self._pre_sim_build_access = pre_sim_build_access
         self._prepared: PreparedSimulationBuild | None = None
         self._group: PreparedOrdinaryGroup | None = None
         self._artifact_paths: tuple[Path, ...] = ()
@@ -181,13 +179,6 @@ class VerilatorCoverageExecution:
         self._evidence_root = None
         self._verify_bundle = None
         self._source_bytes = None
-        commands = self._commands()
-        if commands and self._build_access() == "legacy-per-test":
-            return SimulationBuildResult(
-                False,
-                "native coverage does not support legacy-per-test Pre-Sim build access; "
-                "use immutable access or remove Pre-Sim Commands",
-            )
         if request.target.identity != self._handle.identity:
             return SimulationBuildResult(False, "coverage Target identity does not match handle")
         identity, version_output = self._collector_identity()
@@ -331,11 +322,6 @@ class VerilatorCoverageExecution:
         if self._pre_sim_commands is not None:
             return self._pre_sim_commands
         return tuple(resolve_pre_sim_commands(self._handle.project_root))
-
-    def _build_access(self) -> str:
-        if self._pre_sim_build_access is not None:
-            return self._pre_sim_build_access
-        return resolve_pre_sim_build_access(self._handle.project_root)
 
     def command(self, request: SimulationCommandRequest) -> SimulationCommandResult:
         """Run one collector utility in its requested artifact directory."""
