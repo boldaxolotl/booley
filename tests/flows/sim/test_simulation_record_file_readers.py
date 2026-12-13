@@ -126,21 +126,24 @@ def test_record_reference_streams_file_bytes_identical_to_in_memory(tmp_path: Pa
     in_memory = record_files.record_reference(
         points, tmp_path, raw, "coverage_point_store", "attempt-1"
     )
+    expected_digest = "sha256:6a70d98b55f71fa10b6d012fbd7aebc45daa182bf722e9b7f07f855dabf2703f"
     assert (
         streamed
         == in_memory
         == {
             "path": "coverage-record/points.sqlite3",
-            "bytes": len(raw),
-            "sha256": content_digest(raw),
+            "bytes": 12,
+            "sha256": expected_digest,
             "kind": "coverage_point_store",
             "owner": "attempt-1",
         }
     )
 
     pre_sim_path = tmp_path / "pre-sim" / "0001.json"
-    assert pre_sim_evidence.pre_sim_reference(
-        pre_sim_path, raw, "attempt-1"
-    ) == record_files.record_reference(
-        Path("pre-sim") / "0001.json", Path(), raw, "pre_sim_commands", "attempt-1"
-    )
+    assert pre_sim_evidence.pre_sim_reference(pre_sim_path, raw, "attempt-1") == {
+        "path": "pre-sim/0001.json",
+        "bytes": 12,
+        "sha256": expected_digest,
+        "kind": "pre_sim_commands",
+        "owner": "attempt-1",
+    }

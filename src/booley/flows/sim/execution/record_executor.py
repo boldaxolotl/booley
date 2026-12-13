@@ -609,7 +609,7 @@ def _immutable_hook_failure(
         resource_flags=frozen_resource_flags(request.manifest),
     )
     pre_sim = run_immutable_pre_sim(
-        lambda expose_build_root: fire(expose_build_root=expose_build_root),
+        fire,
         publish=functools.partial(publish_pre_sim_firing, request),
         guard=functools.partial(compile_surface_guard, spec.group.compile_surface),
     )

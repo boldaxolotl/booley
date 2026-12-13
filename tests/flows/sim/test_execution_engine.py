@@ -1603,13 +1603,10 @@ def test_failed_private_build_is_returned_and_never_launched(
     assert not hasattr(SimulationExecution, "build_and_launch")
     execution = stale_icarus.execution()
     result = execution.build(handle, build_root=stale_icarus.project / ".booley" / "private")
-    launch = (
-        None
-        if result.handle is None
-        else execution.launch(result.handle, _default_runs(handle, "smoke"))
-    )
+    if result.handle is not None:
+        execution.launch(result.handle, _default_runs(handle, "smoke"))
 
-    assert not result.build.passed and result.handle is None and launch is None
+    assert not result.build.passed and result.handle is None
     assert stale_icarus.launched == []
 
 
