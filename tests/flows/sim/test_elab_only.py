@@ -296,7 +296,7 @@ def test_early_elab_error_names_available_report_destination(
         monkeypatch,
         {"sim_dut": _PASS},
         *(["--dry-run"] if dry_run else []),
-        files={".booley/booley.toml": "[flows.sim]\nenabled = false\n"},
+        files={".booley/config/booley.toml": "[flows.sim]\nenabled = false\n"},
     )
 
     expected = "sim is disabled ([flows.sim].enabled = false)."
@@ -314,7 +314,7 @@ def test_elab_only_refuses_legacy_per_test_build_access(
 ) -> None:
     config = '[flows.sim]\npre_sim_build_access = "legacy-per-test"\n'
     result, seen = elab_cli(
-        tmp_path, monkeypatch, {"sim_dut": _PASS}, files={".booley/booley.toml": config}
+        tmp_path, monkeypatch, {"sim_dut": _PASS}, files={".booley/config/booley.toml": config}
     )
 
     assert result.exit_code == EXIT_ERROR
@@ -560,7 +560,7 @@ def test_one_target_executes_only_authenticated_make_and_resolves_its_build_budg
         tmp_path,
         monkeypatch,
         {"sim_dut": _PASS},
-        files={".booley/booley.toml": "[flows.sim]\nbuild_timeout_ms = 7000\n"},
+        files={".booley/config/booley.toml": "[flows.sim]\nbuild_timeout_ms = 7000\n"},
     )
 
     assert result.exit_code == EXIT_SUCCESS
@@ -605,7 +605,7 @@ def test_elaboration_plan_discloses_build_budget_as_its_timeout(
         monkeypatch,
         {"sim_dut": _PASS},
         "--dry-run",
-        files={".booley/booley.toml": "[flows.sim]\nbuild_timeout_ms = 7000\n"},
+        files={".booley/config/booley.toml": "[flows.sim]\nbuild_timeout_ms = 7000\n"},
     )
 
     plan = json.loads((tmp_path / "reports/sim/flow_plan.json").read_text(encoding="utf-8"))
@@ -675,7 +675,7 @@ def test_early_elab_error_keeps_diagnosis_when_report_root_is_refused(
         {"sim_dut": _PASS},
         "--report-dir",
         str(tmp_path / "linked"),
-        files={".booley/booley.toml": "[flows.sim]\nenabled = false\n"},
+        files={".booley/config/booley.toml": "[flows.sim]\nenabled = false\n"},
     )
 
     assert result.exit_code == EXIT_ERROR
@@ -857,7 +857,7 @@ def test_elab_only_lease_wait_is_bounded_by_the_build_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A busy slot ends the elaboration after the build timeout, not 60 s (#4843)."""
-    files = {".booley/booley.toml": "[flows.sim]\nbuild_timeout_ms = 1000\n"}
+    files = {".booley/config/booley.toml": "[flows.sim]\nbuild_timeout_ms = 1000\n"}
     _write_project(tmp_path, monkeypatch, ["sim_dut"], files)
     handle = TargetCatalog.build(tmp_path).select("sim_dut", for_flow="sim")
     slot = simulation_build_slot(handle)

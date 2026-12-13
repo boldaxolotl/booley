@@ -378,8 +378,10 @@ def _local_eol(root: Path) -> str:
 def test_settings_repair_pins_autocrlf_on_a_tree_without_crlf(tmp_path: Path):
     _init(tmp_path, autocrlf="true")
     _commit_file(tmp_path, "a.v", b"module a;\nendmodule\n")
-    (tmp_path / ".booley").mkdir()  # Stealth on: Booley must still write no attributes file
-    (tmp_path / ".booley/booley.toml").write_text("[stealth]\nenabled = true\n")
+    (tmp_path / ".booley" / "config").mkdir(
+        parents=True
+    )  # Stealth on: Booley must still write no attributes file
+    (tmp_path / ".booley/config/booley.toml").write_text("[stealth]\nenabled = true\n")
 
     report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR_SETTINGS)
 

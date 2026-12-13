@@ -36,8 +36,8 @@ def main_project(tmp_path: Path, *, relative: str = ".booley", toml: str = "") -
     """A committed Git checkout whose Main Booley Directory is ``<root>/<relative>``."""
     main = tmp_path / "main"
     init_repo(main)
-    (main / relative).mkdir(parents=True)
-    (main / relative / "booley.toml").write_text("", encoding="utf-8")
+    (main / relative / "config").mkdir(parents=True)
+    (main / relative / "config" / "booley.toml").write_text("", encoding="utf-8")
     (main / "fixture.txt").write_text("fixture\n", encoding="utf-8")
     if toml:
         (main / "booley.toml").write_text(toml, encoding="utf-8")

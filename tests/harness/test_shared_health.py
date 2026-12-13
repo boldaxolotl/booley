@@ -27,8 +27,8 @@ NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)
 def project(tmp_path, monkeypatch):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     directory = tmp_path / ".booley"
-    directory.mkdir()
-    (directory / "booley.toml").write_text('[project]\nname="health-test"\n')
+    (directory / "config").mkdir(parents=True, exist_ok=True)
+    (directory / "config" / "booley.toml").write_text('[project]\nname="health-test"\n')
     yield tmp_path, directory
 
 
@@ -126,7 +126,7 @@ def test_upgrade_only_uses_weekly_cadence_and_drift_wins(project):
     _write(root, directory, result, age=timedelta(days=7))
     assert health.read_health(root, now=NOW - timedelta(seconds=1)).due is None
     assert health.read_health(root, now=NOW).due == "automatic Doctor result expired"
-    (directory / "booley.toml").write_text('[project]\nname="changed"\n')
+    (directory / "config" / "booley.toml").write_text('[project]\nname="changed"\n')
     assert health.read_health(root, now=NOW).due == "Doctor inputs changed: booley.toml"
 
 

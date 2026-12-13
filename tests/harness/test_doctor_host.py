@@ -106,7 +106,7 @@ def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
     """A .core under .booley/ can shadow the root source unless FUSESOC_IGNORE is set."""
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    core_dirs = {"stale-core": "common/worktrees/scalar_1bfe1733", "left-in-cores": "cores"}
+    core_dirs = {"stale-core": "common/worktrees/scalar_1bfe1733", "left-in-cores": "config/cores"}
     if row == "marker":
         (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
     if row in core_dirs:
@@ -644,9 +644,9 @@ def test_autocrlf_true_warns_before_a_checkout_breaks(tmp_path: Path, true_value
 def test_external_crlf_failure_names_the_booley_directory(tmp_path: Path):
     project, booley_dir = tmp_path / "project", tmp_path / "data"
     _line_endings_repo(project, "false", _LF_FILE)
-    booley_dir.mkdir()
-    hook = ("hooks/post-setup.sh", b"#!/bin/sh\nset -euo pipefail\n")
-    (booley_dir / "hooks").mkdir()
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    hook = ("config/hooks/post-setup.sh", b"#!/bin/sh\nset -euo pipefail\n")
+    (booley_dir / "config" / "hooks").mkdir()
     _line_endings_repo(booley_dir, "true", (hook,))
     _recheckout(booley_dir, hook[0])
 
@@ -804,7 +804,7 @@ def test_stale_output_check_skips_when_a_target_cannot_be_inspected(tmp_path, mo
 
 
 def test_stale_sim_output_finding_needs_run_views_and_a_stale_file(tmp_path, monkeypatch):
-    config = _stale_output_project(tmp_path, monkeypatch) / "booley.toml"
+    config = _stale_output_project(tmp_path, monkeypatch) / "config" / "booley.toml"
     default_toml = config.read_text(encoding="utf-8")
     assert len(_stale_findings(run_doctor(tmp_path))) == 1
 

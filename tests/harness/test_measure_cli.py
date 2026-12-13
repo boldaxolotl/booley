@@ -496,7 +496,7 @@ def test_a_load_error_in_the_checkout_exits_two_and_stores_nothing(
 ) -> None:
     project = committed_project(tmp_path, "[nope.lint]\nwarnings_max = 0\n")
     # The working tree's copy is valid: only the committed one is a load error.
-    (project / ".booley" / "metrics.toml").write_bytes(ONE_LINT_TABLE.encode())
+    (project / ".booley" / "config" / "metrics.toml").write_bytes(ONE_LINT_TABLE.encode())
     steps = script_children(monkeypatch, lambda *_: pytest.fail("no child may run"))
 
     assert run_command(monkeypatch, project) == 2
@@ -532,7 +532,7 @@ def test_a_preflight_refusal_exits_two_and_stores_nothing(
 def test_a_failing_post_setup_hook_refuses_with_its_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    hook = tmp_path / "proj" / ".booley" / "hooks" / "post-setup.py"
+    hook = tmp_path / "proj" / ".booley" / "config" / "hooks" / "post-setup.py"
     hook.parent.mkdir(parents=True)
     hook.write_bytes(b"import sys\nprint('hook-output')\nsys.exit(3)\n")
     project = committed_project(tmp_path, ONE_LINT_TABLE)
@@ -543,7 +543,7 @@ def test_a_failing_post_setup_hook_refuses_with_its_log(
     run_id = job_record(project).run_id
     log = standalone_log_root(project / ".booley") / run_id / "post-setup.log"
     err = capsys.readouterr().err
-    assert ".booley/hooks/post-setup.py" in err.replace("\\", "/")
+    assert ".booley/config/hooks/post-setup.py" in err.replace("\\", "/")
     assert f"post-setup hook failed (rc=3); log: {log}" in err
     assert "hook-output" in log.read_text(encoding="utf-8")
     assert steps == []
@@ -802,7 +802,7 @@ def test_the_waiver_section_never_changes_the_exit_code(
     code: int,
 ) -> None:
     project = write_metrics_project(tmp_path / "proj", ONE_LINT_TABLE)
-    booley_toml = project / ".booley" / "booley.toml"
+    booley_toml = project / ".booley" / "config" / "booley.toml"
     booley_toml.write_bytes(
         b'[project]\n[coverage.waivers]\nanchor = "rtl_repository"\ndirectory = "waivers"\n'
     )
@@ -1448,7 +1448,7 @@ def test_validate_init_defaults_bound_listed_sim_headers(
     from booley.measurement.metrics_listing import render_metrics_listing
 
     write_metrics_project(tmp_path)
-    (tmp_path / ".booley" / "tests.toml").write_bytes(
+    (tmp_path / ".booley" / "config" / "tests.toml").write_bytes(
         b'[sim_core]\ntests = ["smoke"]\n[sim_two]\ntests = ["a", "b"]\n[shared]\ntests = ["t"]\n'
     )
     headers: list[str] = []
@@ -1459,7 +1459,7 @@ def test_validate_init_defaults_bound_listed_sim_headers(
             headers.append(header)
     assert len(headers) == 4
     assert any(header.startswith('["') for header in headers)  # quoted identities
-    (tmp_path / ".booley" / "metrics.toml").write_bytes(
+    (tmp_path / ".booley" / "config" / "metrics.toml").write_bytes(
         (METRICS_TOML_SKELETON + "\n" + "\n\n".join(headers) + "\n").encode()
     )
     capsys.readouterr()
@@ -1519,7 +1519,7 @@ def test_a_mutation_table_runs_its_child_with_count_and_seed_and_keys_the_run(
     keys = [key_of(project)]
     assert run_command(monkeypatch, project) == 0
     for count, seed in ((5, 3), (5, 4)):  # change one setting at a time, each in its own commit
-        (project / ".booley" / "metrics.toml").write_bytes(
+        (project / ".booley" / "config" / "metrics.toml").write_bytes(
             MUTATION_TABLE.format(count=count, seed=seed).encode()
         )
         git(project, "commit", "-q", "-a", "-m", f"count {count} seed {seed}")
@@ -1546,7 +1546,9 @@ def test_measure_in_linked_worktree_stores_in_main(
     main = committed_project(tmp_path, "[sim_core.lint]\nwarnings_max = 0\n")
     linked = tmp_path / "linked"
     git(main, "worktree", "add", "-q", "-b", "feature", str(linked), "HEAD")
-    (linked / ".booley" / "metrics.toml").write_bytes(b"[sim_core.lint]\nwarnings_max = 3\n")
+    (linked / ".booley" / "config" / "metrics.toml").write_bytes(
+        b"[sim_core.lint]\nwarnings_max = 3\n"
+    )
     git(linked, "commit", "-q", "-a", "-m", "linked bound")
     commit, seen = git(linked, "rev-parse", "HEAD"), []
     script_children(

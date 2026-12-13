@@ -867,8 +867,8 @@ def test_command_killed_by_a_cancelled_scope_is_not_oom_killed(flow, tmp_path, m
 def test_oom_killed_simulator_counts_as_its_commands_oom_kill(flow, tmp_path, monkeypatch):
     _oom_counter(monkeypatch, iter([0, 1]))
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text("", encoding="utf-8")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text("", encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     monkeypatch.setenv("PYTHONPATH", str(Path(job_resources.__file__).parents[2]))
     # What a simulator adapter does: supervise the simulator, then exit by verdict.

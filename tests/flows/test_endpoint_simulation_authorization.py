@@ -79,8 +79,8 @@ def test_invalid_pre_run_commands_refuse_in_preflight(
 
     from booley.audit.flow_schema import audit_flow_tables
 
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_bytes(toml.encode())
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(toml.encode())
     handle = _handle("sim", "acme:lib:dut:1#sim", tmp_path)
     flow = SimulateFlow()
     # Private seam: Target preparation needs a resolved FuseSoC core; the stubs keep the test

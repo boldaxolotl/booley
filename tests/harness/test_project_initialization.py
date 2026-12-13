@@ -33,9 +33,11 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     root = tmp_path / "proj"
     root.mkdir()
     run_bounded_child(["git", "init", str(root)], check=True)
-    (root / ".booley").mkdir()
-    (root / ".booley" / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8")
-    (root / ".booley" / "booley.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8")
+    (root / ".booley" / "config" / "booley.toml").write_text(
+        "[project]\nname = 'demo'\n", encoding="utf-8"
+    )
     (root / "cpu.core").write_text(CORE_TEXT, encoding="utf-8")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     # Every host-private location points at a path that does not exist.
@@ -52,7 +54,7 @@ def _initialize(root: Path, *, check_only: bool = False) -> list[StepResult]:
     ctx = InitContext(
         project_root=root, interactive=False, show_step_banners=False, check_only=check_only
     )
-    config = root / ".booley" / "booley.toml"
+    config = root / ".booley" / "config" / "booley.toml"
     agent = init_cmd.AgentSelection({"claude": "subscription", "codex": "subscription"})
     request = init_cmd.ProjectInitialization(
         agent, config, lambda: init_cmd.ProjectFacts((2, 50, 0))

@@ -20,7 +20,7 @@ from tests.subprocess_budget import run_bounded_child
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     run_bounded_child(["git", "init", "-q", str(tmp_path)], check=True)
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
     for name in ("BOOLEY_DIR", "RTL_PROJECT_ROOT", "BOOLEY_CONTAINER"):
         monkeypatch.delenv(name, raising=False)
@@ -72,8 +72,8 @@ def register_custom(monkeypatch: pytest.MonkeyPatch, endpoint_type: type[McpTool
     matching class of the module, which is the imported one.
     """
     monkeypatch.setitem(globals(), "registered", endpoint_type)
-    tools = Path(".booley", "mcp_tools")  # the ``project`` fixture is the cwd
-    tools.mkdir()
+    tools = Path(".booley", "config", "mcp_tools")  # the ``project`` fixture is the cwd
+    tools.mkdir(parents=True, exist_ok=True)
     (tools / "custom.py").write_text(
         f"from {__name__} import registered as BooleyFlow\n\n\n"
         'class Entry(BooleyFlow):\n    name = "custom"\n    description = "Custom Flow"\n',

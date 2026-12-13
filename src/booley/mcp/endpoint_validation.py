@@ -119,7 +119,9 @@ def _load_endpoint_config(checkout_dir: Path) -> tuple[dict[str, Any], dict[str,
     """Load the ``[specialists]`` and ``[flows]`` sections from booley.toml."""
     from booley.mcp.endpoint_config import read_endpoint_config
 
-    return read_endpoint_config(booley_dir_parts.BOOLEY_TOML.under(checkout_dir))
+    return read_endpoint_config(
+        booley_dir_parts.BOOLEY_TOML.under(checkout_dir), booley_dir=checkout_dir
+    )
 
 
 def _extract_sandbox_attr(tree: ast.Module) -> str | None:

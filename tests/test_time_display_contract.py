@@ -178,8 +178,8 @@ def _protected_targets(root):
 
     root.mkdir(exist_ok=True)
     (root / "alpha.core").write_text(_CORE)
-    (root / ".booley").mkdir(exist_ok=True)
-    (root / ".booley" / "booley.toml").write_text("[flows.sim]\n")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text("[flows.sim]\n")
     targets = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")  # the CLI requires UTF-8 stdout
     with redirect_stdout(targets):
         assert _run(root, "--json") == 0

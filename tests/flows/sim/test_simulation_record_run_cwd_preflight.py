@@ -372,7 +372,7 @@ def _ordinary_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str
                 monkeypatch,
                 {"sim_0": ["reset"]},
                 PASS_PROCESS,
-                files={".booley/booley.toml": _toml(run_cwd)},
+                files={".booley/config/booley.toml": _toml(run_cwd)},
                 dry_run=dry_run,
             ).result
 
@@ -381,7 +381,7 @@ def _ordinary_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str
 
 def _coverage_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str):
     data = _coverage_project(tmp_path, monkeypatch)
-    (data / "booley.toml").write_text(_toml(run_cwd), newline="\n")
+    (data / "config" / "booley.toml").write_text(_toml(run_cwd), newline="\n")
     return lambda dry_run: _coverage(tmp_path, dry_run=dry_run)
 
 
@@ -424,7 +424,7 @@ def test_multi_target_coverage_missing_literal_run_cwd_fails_before_any_publicat
         '[sim_0]\ntests = ["reset"]\n[sim_1]\ntests = ["reset"]\n',
         tools=("verilator", "verilator"),
     )
-    (data / "booley.toml").write_text(_toml("run"), newline="\n")
+    (data / "config" / "booley.toml").write_text(_toml("run"), newline="\n")
     builds: list[object] = []
 
     class CountingNative(NativeExecution):
@@ -483,7 +483,7 @@ def test_missing_literal_run_cwd_fails_under_the_run_view_before_any_launch(
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
     commit_all(tmp_path)
-    files = {".booley/booley.toml": '[flows.sim]\nrun_cwd = "tests/work"\n'}
+    files = {".booley/config/booley.toml": '[flows.sim]\nrun_cwd = "tests/work"\n'}
     run = run_simulation_record_sim(
         tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", files=files
     )

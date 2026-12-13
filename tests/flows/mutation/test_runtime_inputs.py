@@ -72,7 +72,7 @@ def _configure_copyto_project(
     view: bool,
     seed_conflict: bool,
 ) -> None:
-    (tmp_path / ".booley").mkdir(exist_ok=True)
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     toml = '[project]\nname = "demo"\n\n[flows.sim]\n'
     if run_cwd == "run" and not view:
         toml += f"run_cwd = {json.dumps(str(run_dir.resolve()))}\n"
@@ -89,7 +89,7 @@ def _configure_copyto_project(
                 b".booley/\nfixture.core\nlogs/\nreports/\nstate.json\n"
             )
         commit_all(tmp_path)
-    (tmp_path / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(toml, encoding="utf-8")
     if run_cwd is not None and "{" not in run_cwd:
         run_dir.mkdir(exist_ok=True)
 

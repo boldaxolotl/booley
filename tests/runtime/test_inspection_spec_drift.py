@@ -96,7 +96,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         lambda image: image if image.startswith("sha256:") else _IMAGE_B,
     )
     root = tmp_path / "project"
-    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "config").mkdir(parents=True)
     return root
 
 
@@ -125,7 +125,7 @@ def _seed(
     if memory:
         toml += f'[sandbox]\nmemory = "{memory}"\n'
     toml += extra_toml
-    (root / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
+    (root / ".booley" / "config" / "booley.toml").write_text(toml, encoding="utf-8")
     _set_host_egress(egress)
     if app == sandbox_spec.APP_CLAUDE:
         init_cmd._step_sandbox(
@@ -268,8 +268,8 @@ def test_hand_written_sandbox_with_a_tracked_spec_keeps_compatibility_checks(
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("BOOLEY_AGENT_APP", sandbox_spec.APP_CLAUDE)
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_bytes(b'[agent]\nauth = "visitor"\n')
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(b'[agent]\nauth = "visitor"\n')
     spec = {
         "image": "booley-sandbox",
         "containerEnv": {"BOOLEY_EGRESS": "unproxied"},

@@ -247,7 +247,7 @@ def host(
 def project(host: FakeDocker, tmp_path: Path) -> Path:
     """A Git checkout with its Booley Directory."""
     root = repository(tmp_path / "project")
-    (root / ".booley").mkdir()
+    (root / ".booley" / "config").mkdir(parents=True)
     return root
 
 
@@ -328,7 +328,7 @@ def test_spec_applies_the_host_egress_mode(project: Path) -> None:
 def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
     # Each entry hides its /work view, so a .booley subtree has exactly one mask mount;
     # issuance creates the empty source dir (docker --mount refuses a missing bind source).
-    (project / ".booley" / "booley.toml").write_text(
+    (project / ".booley" / "config" / "booley.toml").write_text(
         '[sandbox]\nmask_paths = ["secret/oracle", ".booley/lanes/b"]\n',
         encoding="utf-8",
         newline="\n",
@@ -349,7 +349,7 @@ def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
 def test_invalid_mask_paths_reported_and_ignored(project: Path, capsys) -> None:
     # Whole-knob rejection: a partially applied
     # mask list would leave the user believing a path is hidden.
-    (project / ".booley" / "booley.toml").write_text(
+    (project / ".booley" / "config" / "booley.toml").write_text(
         '[sandbox]\nmask_paths = ["ok/path", "../escape"]\n', encoding="utf-8", newline="\n"
     )
 
@@ -441,7 +441,9 @@ def _mutations(calls: list[list[str]]) -> list[list[str]]:
 def test_rerun_reports_pending_work_and_check_only_does_none_of_it(
     host, project, tmp_path, monkeypatch, issued, damage, check_only, status, detail
 ):
-    (project / ".booley" / "booley.toml").write_bytes(b'[sandbox]\nmask_paths = ["secret"]\n')
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
+        b'[sandbox]\nmask_paths = ["secret"]\n'
+    )
     if issued:
         _sandbox(project)
     if damage is not None:

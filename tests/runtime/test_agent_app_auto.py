@@ -141,8 +141,8 @@ def _refusal(action) -> str:
 def _record_auth(sandbox, monkeypatch, toml: bytes = b'[agent]\nauth = "visitor"\n') -> None:
     """Write the Project's booley.toml and point BOOLEY_DIR at it (lazy and eager loaders)."""
     booley_dir = sandbox.project / ".booley"
-    booley_dir.mkdir(exist_ok=True)
-    (booley_dir / "booley.toml").write_bytes(toml)
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_bytes(toml)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
 
 
@@ -247,8 +247,8 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
     from booley.runtime import health
 
     booley_dir = sandbox.project / ".booley"
-    booley_dir.mkdir(exist_ok=True)
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
         '[project]\nname="auto-health"\n[agent]\nauth = "visitor"\n'
     )
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -639,8 +639,8 @@ def test_auto_choice_follows_the_recorded_policy(
     from booley.runtime import auth_token
 
     recorded = tmp_path / "recorded"  # outside the Project Root, read through BOOLEY_DIR
-    recorded.mkdir()
-    (recorded / "booley.toml").write_bytes(f"[agent]\n{agent_toml}".encode())
+    (recorded / "config").mkdir(parents=True)
+    (recorded / "config" / "booley.toml").write_bytes(f"[agent]\n{agent_toml}".encode())
     monkeypatch.setenv("BOOLEY_DIR", str(recorded))
     _give(kind.removeprefix("both-"), sandbox.home, monkeypatch)
     if kind == "both-gateway":

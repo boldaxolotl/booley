@@ -106,8 +106,8 @@ PICKER_FILES = {
     "fifo.v": "module fifo; endmodule\n",
     "tb.sv": "module tb; endmodule\n",
     "fifo.sdc": "# constraints\n",
-    ".booley/booley.toml": "[project]\n",
-    ".booley/tests.toml": PICKER_TESTS,
+    ".booley/config/booley.toml": "[project]\n",
+    ".booley/config/tests.toml": PICKER_TESTS,
 }
 
 
@@ -117,8 +117,8 @@ def write_picker_project(root: Path) -> None:
 
 
 def write_config(worktree: Path, text: str) -> None:
-    (worktree / ".booley").mkdir(exist_ok=True)
-    (worktree / ".booley" / "booley.toml").write_bytes(text.encode())
+    (worktree / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (worktree / ".booley" / "config" / "booley.toml").write_bytes(text.encode())
 
 
 WORK_UNIT_TIMEOUT = "Timeout: 30m 00s per work unit"

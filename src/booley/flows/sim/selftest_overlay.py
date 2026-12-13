@@ -3,7 +3,7 @@
 Simulation fail-path fixtures sometimes need to replace a file after FuseSoC
 has staged a Target. Keep that Doctor-only mechanism out of project Flow
 configuration: a project may mirror replacement files beneath
-``.booley/selftest/<flow>/bad-overlay/``, and the internal Doctor run
+``.booley/config/selftest/<flow>/bad-overlay/``, and the internal Doctor run
 copies that tree over the resolved build root.
 """
 

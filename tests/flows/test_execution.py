@@ -7,8 +7,8 @@ from booley.config.flow_enablement import FlowConfigError, flow_enabled, flow_en
 
 def _project(tmp_path, toml_text: str):
     state = tmp_path / ".booley"
-    state.mkdir()
-    (state / "booley.toml").write_text(toml_text, encoding="utf-8")
+    (state / "config").mkdir(parents=True, exist_ok=True)
+    (state / "config" / "booley.toml").write_text(toml_text, encoding="utf-8")
     return tmp_path
 
 
@@ -75,4 +75,4 @@ def test_flow_config_error_names_the_document_it_read(tmp_path):
     root = _project(tmp_path, "[flows.elab]\n")
     with pytest.raises(FlowConfigError, match="retired") as raised:
         flow_enabled("sim", root)
-    assert raised.value.path == root / ".booley" / "booley.toml"
+    assert raised.value.path == root / ".booley" / "config" / "booley.toml"

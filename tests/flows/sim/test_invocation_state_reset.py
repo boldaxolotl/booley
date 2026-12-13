@@ -74,8 +74,8 @@ def test_tool_identity_does_not_leak_between_invocations(tmp_path, monkeypatch):
 def test_build_timeout_is_resolved_again_for_the_next_invocation(tmp_path, monkeypatch):
     """A reused Flow object keeps no build budget from the previous request."""
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    config = tmp_path / ".booley" / "booley.toml"
-    config.parent.mkdir()
+    config = tmp_path / ".booley" / "config" / "booley.toml"
+    config.parent.mkdir(parents=True)
     (tmp_path / "sim.core").write_text(
         "CAPI=2:\nname: ::sim:0\ntargets:\n  sim:\n    flow: sim\n"
         "    flow_options: {tool: verilator}\n    toplevel: tb\n",

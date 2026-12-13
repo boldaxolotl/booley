@@ -299,7 +299,7 @@ def test_a_cancelled_review_stops_its_post_setup_hook(
 ) -> None:
     root = project_on_main(tmp_path, feature_flags, TWO_REVIEWS)
     pid_file = tmp_path / "hook.pid"
-    hook = root / ".booley" / "hooks" / "post-setup.py"
+    hook = root / ".booley" / "config" / "hooks" / "post-setup.py"
     write(hook, HOOK.format(pid=str(pid_file), seconds=2 * hang_guard_s()))
     write(root / "rtl" / "a.sv", A_V2)
     commit_all(root, "Edit a, add a hook")

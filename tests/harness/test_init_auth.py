@@ -209,8 +209,8 @@ def test_issued_policy_uses_authorized_source_not_ambient_auth_handoff(tmp_path,
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "subscription")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_SECRET")
     data = tmp_path / "project" / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text('[agent]\nprovider="claude"\nauth="api_key"\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text('[agent]\nprovider="claude"\nauth="api_key"\n')
     sources = session_issuance.current_sandbox_spec_sources(data.parent, None, agent_app="claude")
     assert sources.project_data_source == data
     (plan,) = [plan for plan in sources.credential_plans if plan.app == "claude"]

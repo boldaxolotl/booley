@@ -46,8 +46,8 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GATEWAY_TOKEN")
     pin_venue(monkeypatch, inside=True)
     install_agent_clis(tmp_path / "userhome")
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_text(_TOML, encoding="utf-8")
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(_TOML, encoding="utf-8")
     set_agent_settings(None)
     yield tmp_path
     set_agent_settings(None)
@@ -196,7 +196,7 @@ def test_gateway_model_vars_ignored_under_other_policies(project, monkeypatch):
     # (c) gateway in a Claude-only Sandbox keeps Claude models and no effort.
     pin_venue(monkeypatch, inside=True)
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
-    toml = project / ".booley" / "booley.toml"
+    toml = project / ".booley" / "config" / "booley.toml"
     toml.write_text("[agent]\n", encoding="utf-8")
     claude = _loaded(project)
     assert set(claude.model_settings()) == {"claude-opus-5-5"}

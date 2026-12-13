@@ -59,12 +59,12 @@ def test_explicit_ticket_identity_overrides_copied_global_config(
     tmp_path: Path, workspace: Path
 ) -> None:
     booley_dir = tmp_path / "project-data"
-    booley_dir.mkdir()
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     global_config = tmp_path / "global.gitconfig"
     for key, value in (("user.name", "Host Alias"), ("user.email", "host-identity.invalid")):
         configured = run_bounded_child(["git", "config", "--file", str(global_config), key, value])
         assert configured.returncode == 0, configured.stderr
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config" / "booley.toml").write_text(
         '[agent.git]\nname = "Expected Developer"\nemail = "developer-identity.invalid"\n',
         encoding="utf-8",
     )
@@ -120,7 +120,8 @@ def test_identity_defaults_are_resolved_per_field(
     tmp_path: Path, name: str, contents: str | None, expected: GitIdentity
 ) -> None:
     if contents is not None:
-        (tmp_path / name).write_text(contents, encoding="utf-8")
+        (tmp_path / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "config" / name).write_text(contents, encoding="utf-8")
 
     assert load_git_identity(tmp_path) == expected
 
@@ -143,7 +144,8 @@ def test_identity_defaults_are_resolved_per_field(
     ],
 )
 def test_identity_rejects_invalid_configuration(tmp_path: Path, contents: str, match: str) -> None:
-    (tmp_path / "booley.toml").write_text(contents, encoding="utf-8")
+    (tmp_path / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "config" / "booley.toml").write_text(contents, encoding="utf-8")
 
     with pytest.raises(GitIdentityError, match=match):
         load_git_identity(tmp_path)
@@ -284,7 +286,8 @@ def test_cleanup_linked_human_project_and_missing_file(tmp_path):
     "value", ["${localEnv:GITHUB_TOKEN}", "${containerEnv:SECRET}", "${anything}"]
 )
 def test_identity_rejects_devcontainer_interpolation(tmp_path, value):
-    (tmp_path / "booley.toml").write_text(f"[agent.git]\nname='{value}'\n")
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "booley.toml").write_text(f"[agent.git]\nname='{value}'\n")
     with pytest.raises(GitIdentityError, match="interpolation"):
         load_git_identity(tmp_path)
     with pytest.raises(GitIdentityError, match="interpolation"):
@@ -378,8 +381,10 @@ def test_sandbox_identity_preserves_host_and_waiver_guard(workspace):
     from booley.runtime.sandbox_spec import git_identity_command
 
     project = workspace / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text('[agent.git]\nname="Dev"\nemail="dev@localhost"\n')
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text(
+        '[agent.git]\nname="Dev"\nemail="dev@localhost"\n'
+    )
     _git(workspace, "config", "user.name", "Human")
     _git(workspace, "config", "user.email", "human@example.invalid")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}

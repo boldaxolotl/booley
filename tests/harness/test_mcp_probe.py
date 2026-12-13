@@ -26,8 +26,10 @@ def _definition(name: str) -> dict[str, object]:
 @pytest.mark.parametrize("writable", [True, False], ids=["writable", "unwritable"])
 def test_probe_entrypoint_builds_real_interactive_catalog(tmp_path: Path, writable: bool) -> None:
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text('[project]\nname = "probe"\n', encoding="utf-8")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
+        '[project]\nname = "probe"\n', encoding="utf-8"
+    )
     env = os.environ.copy()
     env["BOOLEY_DIR"] = str(booley_dir)
     env["BOOLEY_MCP_DEVELOPER_AGENT"] = "1"

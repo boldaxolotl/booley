@@ -50,8 +50,8 @@ def test_synthesis_flow_plans_declared_parameter_types(tmp_path, monkeypatch, ca
     monkeypatch.chdir(tmp_path)
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_bytes(b"")
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_bytes(b"")
     params = "".join(
         f"  {name}:\n    datatype: {datatype}\n    paramtype: vlogparam\n    default: {default}\n"
         for name, datatype, default in (

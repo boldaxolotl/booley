@@ -320,14 +320,22 @@ subsequent re-check, pre-existing findings under `--base` counted as open,
 non-conflicting bundled rules.
 
 ### 9. auth — Authentication and secret boundary (~15 min)
-Try: `booley auth --clear` on a disposable store, then `booley auth --status` reports no
-credential found and exits 1. Store a disposable credential with `--token-stdin`, and for Codex
-also through the prompt (for Claude, plain `booley auth` mints a real token through
-`claude setup-token`, so skip it). Status shows provider and auth class, never the secret.
-Record `subscription` and `api-key` in turn (`booley init --auth`); the reported class
-must follow the documented precedence. `booley init --auth auto` must be refused. Restore the credential: auth is ready and borrowed
-credentials are unchanged. Search the Project, logs and `evidence/` for credential material.
-Look for: secrets echoed in errors or logs, precedence that differs from the docs.
+Try: under `api_key` on a disposable store (no `OPENAI_API_KEY` exported), run
+`booley auth --cli codex --clear`, then confirm
+`booley auth --status --cli codex` reports no credential found and exits 1.
+Store a disposable Codex API key with `booley auth --cli codex --token-stdin`
+and also through the interactive prompt (`booley auth --cli codex`). Confirm
+`booley auth --status` shows the Agent CLI and auth class, never the secret.
+Verify that `booley auth --cli claude` (without `--status`) exits 1 with the
+removal error pointing to in-Sandbox sign-in (`Sign in to Claude` in Booley UI
+or `claude auth login`). Test `subscription` and `api-key` through
+`booley init --auth` on fresh or reset disposable Project configs (since init
+refuses a conflicting recorded policy); the reported class must follow the
+documented precedence. `booley init --auth auto` must be refused. Restore the
+credential: auth is ready and borrowed credentials are unchanged. Search the
+Project, logs and `evidence/` for credential material.
+Look for: secrets echoed in errors or logs, precedence that differs from the
+docs.
 
 ### 10. runtime-lifecycle — Sandbox lifecycle and Dev Containers refusal (~25 min)
 Try:

@@ -78,9 +78,9 @@ def _flow_env(logs_dir: Path, slug: str = "test-ticket") -> dict[str, str]:
 def _write_tests_toml(root: Path, text: str) -> None:
     """Give the checkout at *root* a Project directory with this ``tests.toml``."""
     project = root / ".booley"
-    project.mkdir(exist_ok=True)
-    (project / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-    (project / "tests.toml").write_text(text, encoding="utf-8")
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (project / "config" / "tests.toml").write_text(text, encoding="utf-8")
 
 
 def _ensure_git_repo(root: Path) -> None:
@@ -931,7 +931,7 @@ def test_sim_on_an_unseeded_target_passes_no_seed(tmp_path: Path, monkeypatch):
 def test_mutant_launch_forwards_the_project_sim_settings(tmp_path: Path, monkeypatch):
     """Verdict sentinels and project sim settings are forwarded to the adapter."""
     _write_tests_toml(tmp_path, _SMOKE_TESTS)
-    (tmp_path / ".booley" / "booley.toml").write_text(
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(
         '[project]\nname = "demo"\n\n[flows.sim]\n'
         'pass_sentinels = ["Correct operation validated."]\n'
         'fail_sentinels = ["ERROR!"]\n'
@@ -2167,7 +2167,7 @@ def _dry_run_scope(
     return endpoint.run_with_claims(CampaignClaims())
 
 
-_MIRROR = ".booley/cores/rtl/counter.sv"
+_MIRROR = ".booley/config/cores/rtl/counter.sv"
 
 
 @pytest.mark.parametrize(
@@ -2355,8 +2355,10 @@ def test_pristine_baseline_reports_missing_literal_run_cwd_before_elaboration(
 ) -> None:
     """Issue #881: the baseline must not build before it knows run_cwd is usable."""
     state = tmp_path / ".booley"
-    state.mkdir()
-    (state / "booley.toml").write_text('[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8")
+    (state / "config").mkdir(parents=True, exist_ok=True)
+    (state / "config" / "booley.toml").write_text(
+        '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
+    )
 
     _, result, fake = _campaign(tmp_path, monkeypatch, count=1)
 
@@ -2599,8 +2601,8 @@ def test_typed_request_refusal_comes_before_planning(
     """A typed request reaches the Flow's own option and configuration checks."""
     _prepare_scope_files(tmp_path, ["rtl/mod_a.sv"])
     if sim_config is not None:
-        (tmp_path / ".booley").mkdir(exist_ok=True)
-        (tmp_path / ".booley/booley.toml").write_text(f"[flows.sim]\n{sim_config}\n")
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley/config/booley.toml").write_text(f"[flows.sim]\n{sim_config}\n")
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
     fake = _patch_fake_simulation(monkeypatch)
