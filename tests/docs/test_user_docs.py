@@ -139,6 +139,12 @@ def _old_booley_dir_path() -> re.Pattern[str]:
     )
 
 
+# Lines that intentionally name a pre-move path to test stale-target repair.
+_ALLOWED_STALE_PATH_FRAGMENTS = (
+    ("qa/missions/uart/MISSION.md", "`.booley/AGENTS.md`, then rerun `booley worktree prepare`"),
+)
+
+
 def test_docs_and_skills_name_no_old_booley_dir_path() -> None:
     """Docs, cheatsheet, skills, templates and QA name moved paths under new folders (#7273)."""
     scope = (
@@ -147,10 +153,12 @@ def test_docs_and_skills_name_no_old_booley_dir_path() -> None:
     )
     old = _old_booley_dir_path()
     hits = [
-        f"{path.relative_to(ROOT).as_posix()}:{number}: {line.strip()}"
+        f"{rel}:{number}: {line.strip()}"
         for path in source_checkout_files(ROOT, *scope.split(), "qa/*.md", "qa/**/*.md")
+        for rel in (path.relative_to(ROOT).as_posix(),)
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
         if old.search(line)
+        and not any(rel == p and frag in line for p, frag in _ALLOWED_STALE_PATH_FRAGMENTS)
     ]
     assert not hits, "\n".join(hits)
 
