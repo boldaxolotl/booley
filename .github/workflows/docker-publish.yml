@@ -95,7 +95,6 @@ jobs:
           image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
           {
             echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
             echo "image_input_hash=${image_input_hash}"
             echo "tag=candidate-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           } >> "${GITHUB_OUTPUT}"
@@ -120,11 +119,6 @@ jobs:
             BOOLEY_IMAGE_SCHEMA=1
             BOOLEY_IMAGE_INPUT_HASH=${{ steps.candidate-metadata.outputs.image_input_hash }}
           labels: |
-            io.booley.provenance.schema=3
-            io.booley.artifact.role=runtime-base
-            io.booley.artifact.effective-inputs=${{ steps.decide.outputs.contract }}
-            io.booley.build.recipe-fingerprint=${{ steps.candidate-metadata.outputs.recipe_fingerprint }}
-            io.booley.build.origin=registry
             io.booley.image.schema=1
             io.booley.image.input-hash=${{ steps.candidate-metadata.outputs.image_input_hash }}
           cache-from: type=gha,scope=sandbox-runtime-base
@@ -201,9 +195,7 @@ jobs:
             echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
             echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
             echo "substrate_inputs=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-            echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.substrate"),)))')"
             echo "substrate_input_hash=${substrate_input_hash}"
-            echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           } >> "$GITHUB_OUTPUT"
 
       # This job builds the published wheel and images, so it restores no
@@ -264,13 +256,6 @@ jobs:
             BOOLEY_IMAGE_INPUT_HASH=${{ steps.version.outputs.substrate_input_hash }}
             BOOLEY_IMAGE_PARENT_ID=${{ needs.runtime-base.outputs.image }}
           labels: |
-            io.booley.provenance.schema=3
-            io.booley.artifact.role=standard-substrate
-            io.booley.artifact.effective-inputs=${{ steps.version.outputs.substrate_inputs }}
-            io.booley.build.recipe-fingerprint=${{ steps.version.outputs.substrate_recipe_fingerprint }}
-            io.booley.build.parent-artifact-kind=registry-digest
-            io.booley.build.parent-artifact=${{ needs.runtime-base.outputs.image }}
-            io.booley.build.origin=registry
             io.booley.image.schema=1
             io.booley.image.input-hash=${{ steps.version.outputs.substrate_input_hash }}
             io.booley.image.parent-id=${{ needs.runtime-base.outputs.image }}
@@ -310,17 +295,10 @@ jobs:
             BOOLEY_IMAGE_INPUT_HASH=${{ steps.overlay-contract.outputs.input_hash }}
             BOOLEY_IMAGE_PARENT_ID=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.substrate.outputs.digest }}
           labels: |
-            io.booley.provenance.schema=3
-            io.booley.artifact.role=wheel-overlay
-            io.booley.artifact.effective-inputs=${{ steps.version.outputs.wheel_source_fingerprint }}
             io.booley.wheel.source-fingerprint=${{ steps.version.outputs.wheel_source_fingerprint }}
             io.booley.wheel.sha256=${{ steps.wheel.outputs.wheel_sha256 }}
             io.booley.runtime-base.contract=${{ steps.version.outputs.runtime_base_contract }}
             io.booley.standard-substrate.contract=${{ steps.version.outputs.substrate_inputs }}
-            io.booley.build.recipe-fingerprint=${{ steps.version.outputs.overlay_recipe_fingerprint }}
-            io.booley.build.parent-artifact-kind=registry-digest
-            io.booley.build.parent-artifact=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.substrate.outputs.digest }}
-            io.booley.build.origin=registry
             io.booley.image.schema=1
             io.booley.image.input-hash=${{ steps.overlay-contract.outputs.input_hash }}
             io.booley.image.parent-id=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.substrate.outputs.digest }}
@@ -359,7 +337,6 @@ jobs:
             echo "standard_substrate_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
             echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.riscv"),)))')"
             echo "substrate_input_hash=${substrate_input_hash}"
-            echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           } >> "$GITHUB_OUTPUT"
 
       - name: Restore exact release wheel
@@ -382,7 +359,7 @@ jobs:
 
       # The substrate tag names the recipe and the first 16 hex of the exact
       # parent digest; the full parent digest stays in the
-      # io.booley.build.parent-artifact label.
+      # io.booley.image.parent-id label.
       - name: Derive RISC-V substrate tag key from its parent digest
         id: parent-key
         env:
@@ -412,13 +389,6 @@ jobs:
             BOOLEY_IMAGE_INPUT_HASH=${{ steps.version.outputs.substrate_input_hash }}
             BOOLEY_IMAGE_PARENT_ID=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ needs.build-and-push.outputs.substrate-digest }}
           labels: |
-            io.booley.provenance.schema=3
-            io.booley.artifact.role=riscv-substrate
-            io.booley.artifact.effective-inputs=${{ steps.version.outputs.substrate_recipe_fingerprint }}
-            io.booley.build.recipe-fingerprint=${{ steps.version.outputs.substrate_recipe_fingerprint }}
-            io.booley.build.parent-artifact-kind=registry-digest
-            io.booley.build.parent-artifact=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ needs.build-and-push.outputs.substrate-digest }}
-            io.booley.build.origin=registry
             io.booley.image.schema=1
             io.booley.image.input-hash=${{ steps.version.outputs.substrate_input_hash }}
             io.booley.image.parent-id=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ needs.build-and-push.outputs.substrate-digest }}
@@ -462,17 +432,10 @@ jobs:
             BOOLEY_IMAGE_INPUT_HASH=${{ steps.overlay-contract.outputs.input_hash }}
             BOOLEY_IMAGE_PARENT_ID=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.substrate.outputs.digest }}
           labels: |
-            io.booley.provenance.schema=3
-            io.booley.artifact.role=wheel-overlay
-            io.booley.artifact.effective-inputs=${{ steps.version.outputs.wheel_source_fingerprint }}
             io.booley.wheel.source-fingerprint=${{ steps.version.outputs.wheel_source_fingerprint }}
             io.booley.wheel.sha256=${{ steps.wheel.outputs.wheel_sha256 }}
             io.booley.runtime-base.contract=${{ steps.version.outputs.runtime_base_contract }}
             io.booley.standard-substrate.contract=${{ steps.version.outputs.standard_substrate_contract }}
-            io.booley.build.recipe-fingerprint=${{ steps.version.outputs.overlay_recipe_fingerprint }}
-            io.booley.build.parent-artifact-kind=registry-digest
-            io.booley.build.parent-artifact=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.substrate.outputs.digest }}
-            io.booley.build.origin=registry
             io.booley.image.schema=1
             io.booley.image.input-hash=${{ steps.overlay-contract.outputs.input_hash }}
             io.booley.image.parent-id=${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.substrate.outputs.digest }}
@@ -536,7 +499,6 @@ jobs:
           expected_wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
           expected_runtime_base_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
           expected_standard_substrate_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-          expected_recipe="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           expected_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer wheel-overlay --flavor standard --parent-id "${EXPECTED_PARENT}" --wheel-source-fingerprint "${expected_wheel_source}")"
           python .github/scripts/release_validation/image_provenance.py \
             --image "${IMAGE}" --candidate-sha "${GITHUB_SHA}" \
@@ -544,7 +506,7 @@ jobs:
             --expected-wheel-sha256 "${EXPECTED_WHEEL_SHA256}" \
             --expected-runtime-base-contract "${expected_runtime_base_contract}" \
             --expected-standard-substrate-contract "${expected_standard_substrate_contract}" \
-            --expected-recipe "${expected_recipe}" --expected-parent "${EXPECTED_PARENT}" \
+            --expected-parent "${EXPECTED_PARENT}" \
             --expected-revision "$(git rev-parse --short HEAD)" \
             --expected-version "${EXPECTED_VERSION}" \
             --expected-input-hash "${expected_input_hash}" \
@@ -848,7 +810,6 @@ jobs:
           expected_wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
           expected_runtime_base_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
           expected_standard_substrate_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-          expected_recipe="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           expected_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer wheel-overlay --flavor riscv --parent-id "${EXPECTED_PARENT}" --wheel-source-fingerprint "${expected_wheel_source}")"
           python .github/scripts/release_validation/image_provenance.py \
             --image "${RISCV_IMAGE}" --candidate-sha "${GITHUB_SHA}" \
@@ -856,7 +817,7 @@ jobs:
             --expected-wheel-sha256 "${EXPECTED_WHEEL_SHA256}" \
             --expected-runtime-base-contract "${expected_runtime_base_contract}" \
             --expected-standard-substrate-contract "${expected_standard_substrate_contract}" \
-            --expected-recipe "${expected_recipe}" --expected-parent "${EXPECTED_PARENT}" \
+            --expected-parent "${EXPECTED_PARENT}" \
             --expected-revision "$(git rev-parse --short HEAD)" \
             --expected-version "${EXPECTED_VERSION}" \
             --expected-input-hash "${expected_input_hash}" \

@@ -370,7 +370,7 @@ and what each one holds in Docker:
 booley projects                          # list known Projects and their EDA Grants
 booley projects discover <dir>...        # find existing Projects under these directories
 booley projects forget <project>         # forget a Project and list what it still holds in Docker
-booley projects forget --purge <project> # also remove its unused images and state volumes
+booley projects forget --purge <project> # also remove its unused managed image tags and state volumes
 ```
 
 Each successful host `booley init` remembers its Project Root. `booley projects`
@@ -380,13 +380,14 @@ marks each one `present`, `missing`, or `uninitialized`.
 It stops at each Project it finds, so it doesn't crawl that Project's RTL and
 build trees; to import a Project nested inside another, name its path directly.
 
-`forget` removes the Project from Booley's list, clears its Sandbox record, and
-cleans up its older unused Sandbox Images. It then lists what the Project still
-holds in Docker, with sizes: images, agent state volumes (the Sandbox's agent
-login and session history), Booley UI's state volume (its threads and browser
-pairings), containers, and networks. These stay until you add `--purge`, which
-removes the unused ones, even for a Project already forgotten or deleted.
-To use a forgotten Project again, run `booley init` in it.
+`forget` removes the Project from Booley's list and clears its Sandbox record.
+It then lists what the Project still holds in Docker, with sizes: managed image
+tags, agent state volumes (the Sandbox's agent login and session history),
+Booley UI's state volume (its threads and browser pairings), containers, and
+networks. These stay until you add `--purge`, which removes the Project's
+unused managed image tags (non-forcibly) and unused state volumes, even for a
+Project already forgotten or deleted. To use a forgotten Project again, run
+`booley init` in it.
 
 Purging deletes Booley UI's threads and pairings, but not its worktrees: they
 stay as plain Git worktrees in `t3-worktrees/` of the main checkout's Booley
@@ -400,10 +401,10 @@ Directory.
 
 </details>
 
-Images marked `unrecorded` are kept; remove one with `docker image rm <id>`
-once no other Project uses it. If you upgraded from a Booley release before
-0.6.0, list any leftover `booley-issued-*:session` tags with
-`docker images --format '{{.Repository}}:{{.Tag}}' 'booley-issued-*'` and
+`--purge` removes only the Project's unused managed image tags; run
+`docker image prune` to reclaim untagged dangling images. If you upgraded from
+a Booley release before 0.6.0, list any leftover `booley-issued-*:session` tags
+with `docker images --format '{{.Repository}}:{{.Tag}}' 'booley-issued-*'` and
 remove unused ones with `docker image rm <repository>:session`.
 
 A deleted Project that Booley no longer remembers can leave a Sandbox record

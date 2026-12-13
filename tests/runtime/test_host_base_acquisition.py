@@ -25,11 +25,10 @@ from booley.runtime.images.image_contract import (
     LABEL_IMAGE_PARENT_ID,
     LABEL_IMAGE_SCHEMA,
 )
-from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT, LABEL_SCHEMA
+from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
 
 ROOT = Path(__file__).resolve().parents[2]
 RECIPE = ROOT / "src/booley/data/docker/Dockerfile.base"
-ROLE = "io.booley.artifact.role"
 SKIP_PREFLIGHT = "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT"
 GIB = 2**30
 
@@ -56,8 +55,13 @@ def current(fake) -> dict:
 
 
 def _stale(current: dict) -> dict:
-    """The installed base with the current contract and one other label changed."""
-    return {owner.REFERENCE: {**current, "Labels": {**current["Labels"], ROLE: "stale"}}}
+    """The installed base with the current contract and stale schema-1 input hash."""
+    return {
+        owner.REFERENCE: {
+            **current,
+            "Labels": {**current["Labels"], LABEL_IMAGE_INPUT_HASH: "0" * 64},
+        }
+    }
 
 
 def _flags(command: list[str], flag: str) -> dict[str, str]:
@@ -104,8 +108,11 @@ def test_acquire_builds_missing_stale_or_refreshed_base(fake, current, case) -> 
     labels = _flags(build, "--label")
     contract = source_image_build_contracts(ROOT).runtime_base
     assert labels[LABEL_RUNTIME_BASE_CONTRACT] == contract
-    assert labels[ROLE] == "runtime-base"
-    assert labels[LABEL_SCHEMA] == "3"  # the persisted label format
+    assert not [
+        key
+        for key in labels
+        if key.startswith(("io.booley.provenance.", "io.booley.artifact.", "io.booley.build."))
+    ]
     assert labels[LABEL_IMAGE_SCHEMA] == "1"
     assert LABEL_IMAGE_PARENT_ID not in labels
     from booley.runtime.images.image_contract import (

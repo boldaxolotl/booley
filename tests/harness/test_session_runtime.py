@@ -1325,13 +1325,13 @@ _DIGEST = "sha256:" + "a" * 64
 _OTHER_DIGEST = "sha256:" + "b" * 64
 
 
-def _provenance(fingerprint: str) -> dict:
-    """Image record of a Booley-built Sandbox Image selected by *fingerprint*."""
+def _provenance(input_hash: str) -> dict:
+    """Image record of a Booley-built Sandbox Image with schema-1 *input_hash*."""
     labels = {
-        "io.booley.provenance.schema": "3",
-        "io.booley.artifact.role": "wheel-overlay",
-        "io.booley.build.recipe-fingerprint": "wheel-recipe",
-        "io.booley.sandbox.selection-fingerprint": fingerprint,
+        "io.booley.image.schema": "1",
+        "io.booley.image.input-hash": input_hash,
+        "io.booley.image.parent-id": "sha256:" + "1" * 64,
+        "io.booley.runtime-base.contract": input_hash,
     }
     return {"Labels": labels}
 
