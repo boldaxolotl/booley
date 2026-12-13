@@ -40,6 +40,7 @@ from booley.flows.sim.verilator_coverage import (
     SimulationBuildRequest,
     SimulationBuildResult,
     SimulationBuildVariant,
+    SimulationCommandRequest,
     SimulationRunRequest,
     collect,
 )
@@ -680,33 +681,6 @@ def test_pre_sim_missing_executable_is_an_infrastructure_error(
         assert "run_script" not in captured
 
 
-def test_legacy_build_access_with_commands_fails_before_coverage_build(
-    tmp_path: Path, monkeypatch
-) -> None:
-    _pre_sim_config(tmp_path, "[flows.sim]\npre_run_commands = ['true']\n")
-    execution, target, _raw_path, captured = _execution_fixture(
-        tmp_path, monkeypatch, pre_sim_build_access="legacy-per-test"
-    )
-
-    result = _build_coverage(execution, target)
-
-    assert result.success is False
-    assert result.infrastructure_error is False
-    assert "legacy-per-test" in result.output
-    assert "prepare" not in captured
-
-
-def test_legacy_build_access_without_commands_remains_compatible(
-    tmp_path: Path, monkeypatch
-) -> None:
-    _pre_sim_config(tmp_path, "[flows.sim]\n")
-    execution, target, _raw_path, _captured = _execution_fixture(
-        tmp_path, monkeypatch, pre_sim_build_access="legacy-per-test"
-    )
-
-    assert _build_coverage(execution, target).success
-
-
 @pytest.mark.parametrize(
     "surface",
     [
@@ -847,7 +821,6 @@ def _execution_fixture(
     cocotb: bool = False,
     options: SimulationOptions | None = None,
     files: tuple[ResolvedFile, ...] = (),
-    pre_sim_build_access: str | None = None,
 ):
     from tests.booley_checkouts_support import init_repo
 
@@ -896,7 +869,6 @@ def _execution_fixture(
         invoke=_fake_invoke(captured),
         options=options or SimulationOptions(),
         provenance_path=provenance,
-        pre_sim_build_access=pre_sim_build_access,
     )
     target = CoverageTarget(handle.identity, handle.selector, "counter_tb", "generated_main", ())
     return execution, target, raw_path, captured
@@ -1700,14 +1672,13 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
     (data / "config").mkdir(parents=True, exist_ok=True)
     (data / "config" / "tests.toml").write_text('[sim]\ntests = ["wrap"]\n', encoding="utf-8")
 
-    def factory(handle, options, commands, access):
+    def factory(handle, options, commands):
         return VerilatorCoverageExecution(
             handle,
             invoke=fixture._invoke,
             options=options,
             provenance_path=tmp_path / "BOOLEY-SOURCE.txt",
             pre_sim_commands=commands,
-            pre_sim_build_access=access,
         )
 
     outcome = SimulateFlow(coverage_execution=factory).execute(
@@ -1922,3 +1893,27 @@ def test_exported_header_collisions_and_provider_cores(tmp_path: Path) -> None:
         "src/acme_demo_prov_1/inc/prov.svh",
         "rtl/inc/dir_hdr.svh",
     }
+
+
+@pytest.mark.parametrize("host_oom_kill", [False, True], ids=["sandbox_limit", "host"])
+def test_command_forwards_oom_kill_flags_to_command_result(
+    tmp_path: Path, host_oom_kill: bool
+) -> None:
+    _write_target(tmp_path)
+    handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
+    execution = VerilatorCoverageExecution(
+        handle,
+        invoke=lambda _cmd, **_kw: SubprocessResult(
+            returncode=-9, stdout="", stderr="", oom_killed=True, host_oom_kill=host_oom_kill
+        ),
+        options=SimulationOptions(),
+    )
+    out = tmp_path / "artifacts" / "native" / "merged" / "coverage.dat"
+    result = execution.command(
+        SimulationCommandRequest(
+            argv=("verilator_coverage", "--write", str(out)), cwd=tmp_path, output_path=out
+        )
+    )
+    assert result.returncode == -9
+    assert result.oom_killed is True
+    assert result.host_oom_kill is host_oom_kill

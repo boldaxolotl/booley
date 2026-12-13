@@ -136,8 +136,8 @@ def _seed_authenticated_states(
         request = _request(store, manifest, item, project, invocation=1)
         attempt, build_attempt, build_result, result = executor.documents(request)
         executor.calls += 1
-        build_root = request.attempt_directory / "private-build"
-        build_root.mkdir()
+        build_root = executor.build_directory(request)
+        build_root.mkdir(parents=True, exist_ok=True)
         store.publish_build_attempt(build_root, build_attempt)
         store.publish_build_result(build_root, build_result)
         writer.record_active_attempt(attempt)

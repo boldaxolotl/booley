@@ -35,6 +35,7 @@ from booley.flows.sim.record_reports import (
 )
 from booley.runtime.endpoint_execution import (
     note_final_work_item_oom_kill,
+    work_item_limit_oom_killed,
     work_item_oom_kill_reason,
 )
 from booley.runtime.supervised_execution import current_supervised_execution
@@ -68,6 +69,7 @@ from .model import (
     SimulationResult,
     StrictGrade,
     aggregate_grade,
+    grade_observations,
 )
 from .own_run_directory import plans_own_run_directory
 from .planning import manifest_digest, verify_workload
@@ -554,7 +556,6 @@ class SimulationRecord:
         self,
         admission: AdmissionContext,
         store: SimulatorBundleStore,
-        manifest: SimulationRecordManifest,
         items: Iterable[Mapping[str, object]],
     ) -> None:
         """Tell the Flow's claim which shared builds *items* still need (memory admission only)."""
@@ -565,7 +566,7 @@ class SimulationRecord:
                 admission, admission.memory_sizing, self._work_item_request
             )
         if self._flow_claim is not None:
-            self._flow_claim.expect(store.root, manifest, items)
+            self._flow_claim.expect(store.root, items)
 
     def publish_new(self, request: NewSimulationRecordRunRequest) -> Path:
         """Atomically publish one planned manifest and checkpoint without starting work."""
@@ -574,7 +575,6 @@ class SimulationRecord:
         self._expect_builds(
             request.admission,
             store,
-            manifest,
             cast(tuple[Mapping[str, object], ...], manifest.document["work_items"]),
         )
         checkpoint_path = _checkpoint_path(store)
@@ -625,7 +625,7 @@ class SimulationRecord:
         if pending:
             _preflight_run_directory(manifest, project_root)
         self._raise_if_cancelled(request)
-        self._expect_builds(request.admission, store, manifest, pending)
+        self._expect_builds(request.admission, store, pending)
         flow_claim = self._flow_claim
         watch = ProjectWriteWatch.begin(
             manifest,
@@ -747,7 +747,11 @@ class SimulationRecord:
             result = self._execute_item(
                 store, manifest, attempt, invocation, request, child_execution_id
             )
-            passed = result.document["grade"] == "pass"
+            passed = (
+                result.document["grade"] == "pass"
+                and not _has_error_diagnostic(result)
+                and not work_item_limit_oom_killed()
+            )
             if not passed:
                 result = _with_oom_kill_reason(result)
             if self._flow_claim is not None:
@@ -1017,22 +1021,76 @@ def _with_kept_directory(result: SimulationResult, path: Path) -> SimulationResu
     return SimulationResult({**result.document, "kept_run_directory": str(path)})
 
 
-def _with_oom_kill_reason(result: SimulationResult) -> SimulationResult:
-    """*result*, a failed attempt's, with each observation's reason led by the OOM kill it suffered.
+def _is_error_diagnostic(item: object) -> bool:
+    return isinstance(item, Mapping) and item.get("severity") == "error"
 
-    Nothing changes for an attempt that was not killed. The reason keeps its
-    existing bound: the kill's text stays whole and the original reason loses its start.
+
+def _has_error_diagnostic(result: SimulationResult) -> bool:
+    diagnostics = result.document.get("diagnostics")
+    return isinstance(diagnostics, tuple | list) and any(
+        _is_error_diagnostic(item) for item in diagnostics
+    )
+
+
+def _observation_failed(observation: Mapping[str, FrozenJson]) -> bool:
+    failure_class = observation.get("failure_class")
+    return (
+        grade_observations(
+            ExecutionObservation(str(observation.get("execution", ""))),
+            FailureClass(str(failure_class)) if failure_class is not None else None,
+            FunctionalObservation(str(observation.get("functional", ""))),
+            AssertionObservation(str(observation.get("assertions", ""))),
+        )
+        is not StrictGrade.PASS
+    )
+
+
+def _with_oom_kill_reason(result: SimulationResult) -> SimulationResult:
+    """*result*, a failed attempt's, led by the OOM kill it suffered.
+
+    Nothing changes for an attempt that was not killed, or when an error
+    diagnostic already leads with the kill. Passing observations are left
+    untouched; results without a failing observation record the kill on
+    ``diagnostics``.
     """
     kill = work_item_oom_kill_reason()
     if not kill:
         return result
-    observations = tuple(
-        _led_by_kill(observation, kill)
-        for observation in cast(
-            tuple[Mapping[str, FrozenJson], ...], result.document["observations"]
+    diagnostics = cast(tuple[Mapping[str, FrozenJson], ...], result.document["diagnostics"])
+    if any(
+        _is_error_diagnostic(item) and str(item.get("message") or "").startswith(kill)
+        for item in diagnostics
+    ):
+        return result
+    observations = cast(tuple[Mapping[str, FrozenJson], ...], result.document["observations"])
+    if observations and result.document["grade"] != "pass":
+        updated = tuple(
+            _led_by_kill(obs, kill) if _observation_failed(obs) else obs for obs in observations
         )
+        return SimulationResult({**result.document, "observations": updated})
+    return SimulationResult(
+        {**result.document, "diagnostics": _diagnostics_with_oom_kill(diagnostics, kill)}
     )
-    return SimulationResult({**result.document, "observations": observations})
+
+
+def _diagnostics_with_oom_kill(
+    diagnostics: tuple[Mapping[str, FrozenJson], ...], kill: str
+) -> tuple[Mapping[str, FrozenJson], ...]:
+    """Prefix existing error diagnostics with *kill*, or append one if none exist."""
+    updated: list[Mapping[str, FrozenJson]] = []
+    prefixed = False
+    for item in diagnostics:
+        if _is_error_diagnostic(item):
+            original = str(item.get("message") or "")
+            room = _MAX_OBSERVATION_REASON_CHARS - len(kill) - 1
+            message = f"{kill}\n{original[-room:]}" if original else kill
+            updated.append({**item, "message": message})
+            prefixed = True
+        else:
+            updated.append(item)
+    if not prefixed:
+        updated.append({"severity": "error", "code": "oom_kill", "pointer": "", "message": kill})
+    return tuple(updated)
 
 
 def _led_by_kill(observation: Mapping[str, FrozenJson], kill: str) -> Mapping[str, FrozenJson]:

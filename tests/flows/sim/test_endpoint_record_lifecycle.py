@@ -28,7 +28,6 @@ from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.simulation_record_test_support import (
     _forge_firing_identity,
     committed_results,
-    plan_legacy_per_test_access,
 )
 from tests.flows.sim.test_simulation_record_characterization import _AdapterAbortExecution, _plan
 from tests.sandbox_venue_fake import place
@@ -71,7 +70,7 @@ def _refresh_hook_workload_identity(document):
 def _pre_sim_manifest(access, commands, transform):
     from booley.flows.sim.record.codec import canonical_json_bytes
     from booley.flows.sim.record.planning import finalize_manifest
-    from tests.flows.sim.simulation_record_test_support import _legacy_disclosures, _manifest_for
+    from tests.flows.sim.simulation_record_test_support import _manifest_for
 
     document = json.loads(canonical_json_bytes(_manifest_for(("alpha",), access=access).document))
     document.pop("fingerprints")
@@ -79,10 +78,7 @@ def _pre_sim_manifest(access, commands, transform):
         transform(document)
     document["workload"]["source_recipe"]["pre_sim_commands"] = list(commands)
     _refresh_hook_workload_identity(document)
-    disclosures = _legacy_disclosures() if access == "legacy-per-test" else {}
-    if disclosures:
-        document["planning_disclosures"] = [disclosures["alpha"]]
-    return finalize_manifest(document), disclosures
+    return finalize_manifest(document), {}
 
 
 def _pre_sim_plan(access, commands, transform):
@@ -1145,14 +1141,13 @@ def test_coverage_target_fault_keeps_completed_targets(tmp_path, monkeypatch, ca
     _assert_coverage_fault(fault, result, reports, returned, terminal_phases, monkeypatch, capsys)
 
 
-@pytest.mark.parametrize("access", ["immutable", "legacy-per-test"])
 def test_simulation_record_executor_uses_frozen_hook_commands_despite_live_config_change(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, access: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _invocation, outcome = _successful_pre_sim_record(
         tmp_path,
         monkeypatch,
-        access,
+        "immutable",
         commands=("echo frozen-hook",),
         live_commands=("echo live-hook; exit 7",),
     )
@@ -1191,18 +1186,15 @@ def _ordinary_public_hook_fixture(tmp_path, monkeypatch):
     return project, flow
 
 
-@pytest.mark.parametrize("access", ["immutable", "legacy-per-test"])
 @pytest.mark.parametrize("hook_exit", [0, 7])
 def test_public_ordinary_prepared_endpoint_reports_each_shared_build_launch(
-    tmp_path, monkeypatch, capsys, access, hook_exit
+    tmp_path, monkeypatch, capsys, hook_exit
 ):
     project, flow = _ordinary_public_hook_fixture(tmp_path, monkeypatch)
     command = "echo public-hook; echo public-err >&2" + ("; exit 7" if hook_exit else "")
     (project / ".booley/config/booley.toml").write_text(
         f"[flows.sim]\npre_run_commands = {json.dumps([command])}\n"
     )
-    if access == "legacy-per-test":
-        plan_legacy_per_test_access(monkeypatch)
     result = flow.execute_cli(
         [
             "--target",
@@ -1232,9 +1224,8 @@ def test_public_ordinary_prepared_endpoint_reports_each_shared_build_launch(
     firings = collect_pre_sim_firings(target_root / "simulation.json")
     assert len(firings) == 2
     simulation_record_root = target_root / "record"
-    # One shared build for immutable access; legacy access builds privately per test.
     shared_builds = simulation_record_root.glob("build-variants/*/attempts/*/build-result.json")
-    assert len(list(shared_builds)) == (1 if access == "immutable" else 0)
+    assert len(list(shared_builds)) == 1
     assert all(firing.document["stdout_tail"] == "public-hook\n" for firing in firings)
     assert all(firing.document["stderr_tail"] == "public-err\n" for firing in firings)
     assert all(firing.document["returncode"] == hook_exit for firing in firings)
@@ -1594,15 +1585,12 @@ def test_simulation_record_kind_failure_cards_name_published_manifests(
     assert card.splitlines().count(f"  manifest: {manifest.resolve()}") == 1
 
 
-@pytest.mark.parametrize("access", ["immutable", "legacy-per-test"])
 def test_prepared_ordinary_invoker_observes_owned_attempt_before_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, access: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from booley.flows.sim.request import SimRequest
 
     project, flow = _ordinary_public_hook_fixture(tmp_path, monkeypatch)
-    if access == "legacy-per-test":
-        plan_legacy_per_test_access(monkeypatch)
     original = flow._execute_boundary
     observations = []
     reports = tmp_path / "reports"
@@ -1688,46 +1676,6 @@ def test_prepared_simulation_record_active_write_failure_preserves_durable_succe
     final = json.loads((reports / "sim/1/progress.json").read_text())
     assert final["completed_targets"] == ["sim_a"]
     assert final["observation_health"]["error"] == "OSError: advisory checkpoint unavailable"
-
-
-def test_hook_success_survives_build_failure(tmp_path, monkeypatch):
-    from tests.flows.sim.simulation_record_test_support import _Group
-
-    def fail_build(group):
-        sidecars = list(
-            tmp_path.glob("reports/1/targets/sim/record/work-items/*/attempts/*/pre-sim/*.json")
-        )
-        assert len(sidecars) == 1, "hook must be published before the build fails"
-        return SimpleNamespace(passed=False)
-
-    from dataclasses import replace
-
-    from tests.flows.sim.simulation_record_test_support import _failed_shared_outcome
-
-    failed = _failed_shared_outcome()
-    failed = replace(failed, tests=(replace(failed.tests[0], name="alpha"),))
-    monkeypatch.setattr(_Group, "finish_build_failure", lambda self: failed, raising=False)
-    monkeypatch.setattr(_Group, "compile", fail_build)
-    invocation, simulation_record = _successful_pre_sim_record(
-        tmp_path, monkeypatch, "legacy-per-test"
-    )
-    flow = SimulateFlow()
-    flow._reserved_invocation_dir = invocation
-    flow._args = SimpleNamespace(target=["sim"])
-    # Private seam: projects a returned record; the fixture runs no flow around it.
-    result = flow._simulation_record_endpoint_outcome([simulation_record])
-    assert result.exit_code == 1
-    assert len(simulation_record.pre_sim_firings) == 1
-    firing = simulation_record.pre_sim_firings[0]
-    assert firing.document["status"] == "passed" and firing.document["returncode"] == 0
-    assert firing.document["stdout_tail"] == "hook-out\n"
-    assert firing.document["stderr_tail"] == "hook-err\n"
-    assert "rc=0" in result.detail["pre_sim_lines"][0]
-    (terminal,) = committed_results(SimulatorBundleStore(firing.target_root / "record")).values()
-    assert terminal["state"] == "blocked_by_build"
-    build = json.loads((firing.path.parent.parent / "private-build/build-result.json").read_text())
-    assert build["state"] == "design_failure"
-    assert build["observation"]["detail"]["text"] == "compiler tail"
 
 
 def completed_simulation_record_report(
