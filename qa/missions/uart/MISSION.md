@@ -33,8 +33,8 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   no `preview_*` tools); rerun on another host or client for coverage.
   Area 2's CRLF cases are Windows-only.
 - Budget: 8 h for the primary run: 460 area minutes, including 90 for feature
-  work and 45 for bounded repair, plus 20 contingency. Areas 12 and 16–19 are
-  optional follow-up work outside this timebox (105 minutes total); log them as
+  work and 45 for bounded repair, plus 20 contingency. Areas 12 and 17–19 are
+  optional follow-up work outside this timebox (75 minutes total); log them as
   skipped unless requested. Run primary areas sequentially; a child's measured
   work and Interactive children never share a worktree.
 
@@ -71,7 +71,7 @@ child rules](../../shared/DEVELOPER-CHILD.md).
 
 ## Areas
 
-### 1. install — Candidate install routes (~15 min)
+### 1. install — Candidate install routes (~10 min)
 Intent: the published install routes deliver exactly the declared build.
 Try:
 - Use the documented install route (`docs/user/INSTALL.md`: pipx). In a new
@@ -82,7 +82,7 @@ Try:
   documented isolated route then installs the same build.
 Look for: a stale `booley` on PATH, version/commit mismatch, docs that don't match the route.
 
-### 2. bootstrap-init — Bootstrap, scaffold and init variants (~30 min)
+### 2. bootstrap-init — Bootstrap, scaffold and init variants (~25 min)
 Intent: onboard a greenfield Project on an empty origin by the documented order: Host Bootstrap,
 then `init`.
 Try:
@@ -109,7 +109,7 @@ Try:
   unchanged, then fix and retry.
 Look for: check-only runs that change state, init overwriting user files, vague refusals.
 
-### 3. setup-interactive — Setup and Interactive MMIO baseline (~45 min)
+### 3. setup-interactive — Setup and Interactive MMIO baseline (~40 min)
 Intent: packaged Setup plus an Interactive child session give a green,
 committed baseline.
 Try:
@@ -142,12 +142,12 @@ failed, record and skip design work. Try:
   for full sim; its report holds clean RTL-bugs, protocol, spec
   (`spec/contract.md`) and TB-quality Reviewer reports and the mutation tally
   (`--count 10 --min-detected 8`) as real artifacts.
-- The Measured Commit has a green header and no "rules loosened" or "tests
-  changed". Save the SHA, report paths, Base, protected-set lines and inspect
-  the whole diff. Integrate the worktree branch per the child rules. Look for:
-  sources outside the clean-room list, corpus conflicts papered over, a Measured
-  Commit with uncommitted work, Reviewer findings dropped. Conformance is judged
-  independently in area 5.
+- The Measured Commit has a green header and no "metrics.toml changed",
+  "tests.toml changed", or "coverage waivers changed". Save the SHA, report
+  paths, Base, protected-set lines and inspect the whole diff. Integrate the
+  worktree branch per the child rules. Look for: sources outside the clean-room
+  list, corpus conflicts papered over, a Measured Commit with uncommitted work,
+  Reviewer findings dropped. Conformance is judged independently in area 5.
 
 ### 5. evaluate — Independent conformance evaluation (~30 min)
 Intent: grade the accepted RTL against the public contract. Most real design
@@ -196,31 +196,130 @@ Try:
   failures. Look for: weakened checks, protected-set changes in the report, new
   regressions, a repair that only passes the bounded-feedback subset.
 
-### 7. final-regression — Final tree health (~15 min)
+### 7. final-regression — Final tree health (~10 min)
 Try: on the final accepted tree, run the full developer sim, Verilator and
 Verible lint, Yosys synthesis and Doctor. In Git, confirm a clean accepted
 commit, the local merge, ordinary source and core paths, and literal commit
 messages. Look for: stale reports, Doctor drift after the
 children's work.
 
-### 8. reviews-mutation — Specialist reviews, isolation, mutation (~35 min)
+### 8. reviews-mutation — Specialist reviews, isolation, mutation (~50 min)
 Try:
-- Seed a real RTL bug on a disposable branch. A `done` review only reports; an
-  unresolved MINOR-or-worse finding is reported by the Reviewer; a relevant edit
-  and rerun yield a fresh report on the fixed source.
-- The `rtl_spec`, `rtl_security` and `tb_quality` review reports each name their focus. A
-  conflicting Project `tb_style_guide.md` in the Booley Directory takes precedence over the
-  bundled TB guide, which stays present. Specialist workspaces and prompt manifests hold only
-  the allowed RTL or TB side; source is restored after success and after a bounded failure.
-- Mutation: a small explicit mutation criterion (`total`/`min_detected`) on the real UART, with
-  detected and surviving Mutants, shows a pristine baseline, per-Mutant outcomes and first
-  killing tests. Sizing, selection and seeds are the
-  [mutation mission](../mutation/MISSION.md)'s.
+- **Dry-run preview:** run `booley specialist reviewer --dry-run` on
+  dual-search focuses (`--category rtl --focus bugs`, `--category rtl --focus
+  optimization`, and `--category tb --focus quality`) and single-search
+  `--category rtl --focus code_style` over the UART files. Observe: exits `0`,
+  makes no model call, and writes no Reviewer evidence; dual-search previews
+  list both `checklist` and `hunt` guides (`bugs-checklist,bugs-hunt`;
+  `optimization-checklist,optimization-hunt`; `hdl-checklist,tb-hunt`),
+  whereas `rtl/code_style` lists only `code_style-checklist`.
+- **Discovery, `--fail-on`, `--recheck`, and `--waive`** (on a disposable
+  branch):
+  - Seed a real RTL bug (**Bug A**) in a UART RTL file plus a tiny disposable
+    helper submodule (`rtl/qa_recheck_probe.sv`, instantiated from the
+    disposable UART RTL file) containing a second seeded bug (**Bug B**). Run
+    a discovery review (`booley specialist reviewer --category rtl --focus bugs
+    --scope <UART RTL files>,rtl/qa_recheck_probe.sv`) without `--fail-on`:
+    exits `0` even with open MINOR-or-worse findings (covering Bug A and
+    Bug B) and prints `Reviewer evidence: <evidence.json>`. Verify
+    `--fail-on critical|major|minor` exits `1` when an open finding meets or
+    exceeds the threshold and exits `0` when none do (for example, against a
+    higher threshold when only a lower-severity finding is open, or once
+    resolved).
+  - **Conflicting-flag refusal:** run `--recheck <evidence.json>` together with
+    conflicting discovery flags (`--category`, `--focus`, `--scope`, `--base`,
+    `--spec`, `--spec-text`, `--steer`), and also run `--waive` without
+    `--recheck`: each exits `2` with an actionable error naming the conflict
+    and makes no model call.
+  - **Refused waiver, `still open`, and no new findings:** leave Bug A and
+    Bug B unfixed, introduce a third unrelated defect elsewhere in scope, and
+    run `--recheck <evidence.json> --waive <bug-A-id> "will fix later"
+    --fail-on minor`: the Reviewer refuses the weak waiver (`waiver refused:`
+    in the report), leaves Bug A judged `still open` (not `fixed` or
+    `waived`), omits it from `ACCEPTED WAIVERS`, reports no new findings for
+    the unrelated defect, and exits `1` under `--fail-on`.
+  - **Fix (`fixed`) and indeterminate context (`can't tell`):** fix Bug A in
+    the UART RTL file and delete `rtl/qa_recheck_probe.sv` while keeping its
+    instantiation in the disposable UART RTL file (so `qa_recheck_probe`'s
+    implementation is absent from the sources and the Reviewer cannot verify
+    whether Bug B was fixed). Run `--recheck <evidence.json> --fail-on minor`:
+    Bug A is judged `fixed` (evidence JSON `recheck_evidence` cites a current
+    `file:line`); Bug B is judged `can't tell` (report prints `— can't tell`,
+    evidence JSON records `"status": "cant_tell"` and
+    `recheck_sample.removed_scope` names `rtl/qa_recheck_probe.sv`; a
+    `still open` verdict does not satisfy this `can't tell` check); no new
+    findings are reported; and `--fail-on minor` exits `1` because `can't tell`
+    counts as open. Restore `rtl/qa_recheck_probe.sv` with Bug B fixed and run
+    `--recheck <recheck-evidence.json> --fail-on minor` against the
+    `can't tell` evidence file: Bug A stays carried over as `fixed`, Bug B
+    transitions from `can't tell` to `fixed` (with a current `file:line` in
+    `recheck_evidence`), and `--fail-on minor` exits `0`. Remove
+    `rtl/qa_recheck_probe.sv` and its instantiation before moving to the next
+    stimulus.
+  - **Accepted waiver and preservation across re-check:** on an open finding
+    with a concrete engineering rationale (such as an intentional construct
+    from an `rtl/code_style` or `rtl/optimization` run on the disposable
+    branch), run `--recheck <evidence.json> --waive <finding-id> "<technical
+    rationale>" --fail-on minor`: the Reviewer accepts the waiver (`waived`),
+    lists it under `ACCEPTED WAIVERS (user-visible):` with the finding ID and
+    reason, writes a new `<recheck-evidence.json>`, and does not fail
+    `--fail-on` for the waived finding. Run a subsequent
+    `--recheck <recheck-evidence.json>`: the accepted waiver remains preserved
+    under `ACCEPTED WAIVERS` without reopening (even when no other open
+    findings remain).
+- **Diff-scoped review (`--base <commit>`):**
+  - **No-changed-files clean exit:** on a clean checkout (or with edits only
+    outside `--scope`), run `booley specialist reviewer --category rtl --focus
+    bugs --scope <RTL files> --base HEAD`: exits `0` immediately with
+    `No changes in scope since ...; nothing to review.`, no model call, and no
+    evidence written.
+  - **Diff-scoped separation:** on the disposable branch, commit a known
+    pre-existing RTL defect in an in-scope file as `<base>`, then add a second
+    distinct RTL defect in that same file in a subsequent edit or commit and
+    run `booley specialist reviewer --category rtl --focus bugs --scope <all
+    RTL files> --base <base> --fail-on minor`: the report opens with
+    `Reviewing changes since ...`; the newly introduced defect is reported as
+    an open finding (exiting `1` under `--fail-on`), while the pre-existing
+    defect is listed separately under
+    `PRE-EXISTING (non-blocking; present before this change):` and does not
+    count as open. Replacing the introduced defect with a benign edit in that
+    same file (so it still differs from `<base>`) and rerunning
+    `--base <base> --fail-on minor` exits `0` while keeping the pre-existing
+    observation separate.
+- **Remaining focuses, style-guide precedence, and Specialist Source
+  Isolation:**
+  - Run `rtl/spec` (against `spec/contract.md`), `rtl/security`,
+    `rtl/optimization` (with a planted functionally dead or redundant RTL
+    construct on the disposable branch), `rtl/code_style`, and `tb/quality`:
+    each report names its `[review] <category>/<focus>` header (`rtl/spec`,
+    `rtl/security`, `rtl/optimization`, `rtl/code_style`, `tb/quality`).
+  - Author a conflicting Project `config/rtl_style_guide.md` in the Booley
+    Directory (overriding one bundled rule from `rtl_style_guide.md` while
+    leaving another bundled rule violated in RTL, such as permitting a
+    specific short signal name while keeping a contradictory comment or magic
+    number) and run `rtl/code_style`: confirm the Project overlay takes
+    precedence where the two conflict while the bundled RTL style guide stays
+    present and active for non-conflicting rules. Similarly, a conflicting
+    Project `config/tb_style_guide.md` in the Booley Directory takes
+    precedence over the bundled TB guide, which stays present. Remove
+    temporary overlays when finishing the disposable branch.
+  - Specialist snapshot workspaces and prompt artifacts hold only the allowed
+    RTL or TB side; the live worktree is unchanged and temporary snapshots are
+    cleaned up after success and after a bounded failure.
+- Mutation: a small explicit mutation criterion (`total`/`min_detected`) on the
+  real UART, with detected and surviving Mutants, shows a pristine baseline,
+  per-Mutant outcomes and first killing tests. Sizing, selection and seeds are
+  the [mutation mission](../mutation/MISSION.md)'s.
 - Mutation uses `--count 3 --min-detected 2 --scope <RTL files resolved by
-  sim_uart>`. Look for: stale review reports reused, TB content leaking into an
-  RTL-side workspace.
+  sim_uart>`.
+Look for: stale review reports reused, TB content leaking into an RTL-side
+workspace (or vice versa), `--recheck` reporting new findings or accepting
+conflicting flags, refused waivers hidden or accepted waivers dropped on a
+subsequent re-check, pre-existing findings under `--base` counted as open,
+`--fail-on` exit-code inversions, or Project style guides ignored or replacing
+non-conflicting bundled rules.
 
-### 9. auth — Authentication and secret boundary (~20 min)
+### 9. auth — Authentication and secret boundary (~15 min)
 Try: under `api_key` on a disposable store (no `OPENAI_API_KEY` exported), run
 `booley auth --cli codex --clear`, then confirm
 `booley auth --status --cli codex` reports no credential found and exits 1.
@@ -238,7 +337,7 @@ Project, logs and `evidence/` for credential material.
 Look for: secrets echoed in errors or logs, precedence that differs from the
 docs.
 
-### 10. runtime-lifecycle — Sandbox lifecycle and Dev Containers refusal (~30 min)
+### 10. runtime-lifecycle — Sandbox lifecycle and Dev Containers refusal (~20 min)
 Try:
 - From no runtime: `booley session up`, `status`, `validate`; `down` leaves no owned
   descendants. `session enter -- <cmd>` passes the command's exit code through (0 and
@@ -259,7 +358,7 @@ Try:
 Look for: orphaned processes, a container stopped or removed, a failure that
 names no step or leaves a rerun unable to converge.
 
-### 11. doctor-upgrade — Doctor waivers and upgrade review (~20 min)
+### 11. doctor-upgrade — Doctor waivers and upgrade review (~15 min)
 Try:
 - A benign warning gives an actionable WARN; a matching unexpired waiver waives it; expiring
   the waiver, or separately changing the warning's identity, stops it applying. A waived hard
@@ -297,7 +396,7 @@ Try:
   down` and `up`; automatic Doctor persists its report. Look for: writable
   mounts that should be read-only, missing local lifecycle reports.
 
-### 14. interactive-surface — MCP, discovery, custom flows, feedback (~25 min)
+### 14. interactive-surface — MCP, discovery, custom flows, feedback (~20 min)
 Try:
 - Launch: a Developer Agent started in a T3 Code thread works in the thread's
   directory. Make a safe edit and commit it, and check the exact local diff
@@ -339,7 +438,63 @@ Try:
   It raises `ValueError` on a fault.
 Look for: global serialization, a leaked build root, a failed hook reported as a pass.
 
-### 16. external-image — Externally supplied image (~15 min, optional follow-up)
+### 16. sim-protocol — Simulation grades, test protocol, variants, seeds, reset/X, guards (~35 min)
+Intent: every simulation outcome gets the right verdict, Test Variants, seeded
+Test Runs, and Verilator reset and X checking (`xinit`) behave as documented,
+and the guards fire.
+Try (disposable Targets and TBs on a run-owned branch):
+- Pass, Fail, Inconclusive and Error get distinct verdicts; a pass+fail+pass
+  multi-Target run tries all three and keeps the strongest grade.
+- Simulation Sentinels: pass → pass, fail → fail, both → fail, none →
+  inconclusive (a Project that configures its own sentinels replaces the
+  built-in `[SIM_RESULT]` sentinels). A named cycle count parses exactly; a
+  malformed one never meets a `<test>.cycle_count_max` bound and never reads as
+  zero.
+- A plusarg or getopt token runs exactly that Test; good and bad standalone
+  modules grade differently.
+- Elab-only results persist and survive a later failing run; a run-only
+  argument to elab is rejected. A skipped-by-default Test runs only when named.
+- Test Variants: on a disposable Verilator HDL Target, declare a Test in
+  `tests.toml` with a default Variant (e.g. `default = "plain"`) and a second
+  Variant carrying runtime arguments and `env`. Confirm bare Test name and
+  whole-Target runs execute the default Variant at the Default Seed; running
+  `--test <test> --test <test>+<variant>` shares one Simulator Bundle across
+  both Variants, while a separate `--test <test>+<variant>` invocation records
+  `<test>+<variant>@<seed>` and reuses the compiled Verilator build without
+  recompiling; an unknown Variant (`<test>+missing`) is refused before building
+  (exit 2).
+- Seeded Test Runs and negative refusals: exercise `--test <test>@42`,
+  `--test <test>+<variant>@x3` (distinct concrete seeds recorded in the report
+  and `simulation.json`), `--seed <N>`, `--seed random` (separate concrete seed
+  per Test Run), and `default_seed` in `tests.toml` (unpinned run uses that
+  Default Seed and `booley doctor` reports it). Negative checks refused before
+  building (exit 2): duplicate selectors resolving to the same Test Run (both
+  repeated `<test>@42` and bare `<test>` alongside `<test>+<default>`), more
+  than 1000 Test Runs on one Target (both single-selector `<test>@x1001` and
+  aggregate `--test <test>@x600 --test <test>+<variant>@x401`), `--seed`
+  combined with a seeded `--test` selector, and any seed request (`@42`, `@x2`,
+  `--seed`, or `default_seed`) on an unseeded Target (such as a disposable
+  Icarus HDL Target without a `seed` template).
+- Verilator reset and X checking (`xinit`) and seed reproduction: on a
+  disposable Verilator HDL Target configured with `--x-assign unique` and
+  `--x-initial unique` in `verilator_options` and an `xinit` Test Variant
+  matching the scaffold (`xinit = ["+verilator+rand+reset+2"]`;
+  `+verilator+rand+reset+1` sets all ones rather than random `xinit`), plant an
+  unreset multi-bit register read before write where zero passes. Plain `reset`
+  passes; `--test reset+xinit@x8` fails on at least one seed and prints the
+  failing `reset+xinit@<seed>` rerun command. Rerun that exact
+  `reset+xinit@<seed>` to verify deterministic reproduction, then fix the reset
+  and rerun to pass.
+- Guards: exceeding the disk budget kills the run and names the largest files;
+  a frozen clock gets the documented verdict. Restore and rerun to fresh passes
+  with no leftover simulator.
+Look for: inconclusive runs graded as pass, stale artifacts, orphaned
+simulators, default Variant ignored, Variants rebuilding the simulator,
+duplicate / `>1000` / unseeded-Target seed requests not refused before
+building, `+verilator+rand+reset+1` used in place of `+verilator+rand+reset+2`
+for `xinit`, and a failing `reset+xinit@<seed>` that does not reproduce.
+
+### 17. external-image — Externally supplied image (~15 min, optional follow-up)
 Try: copy the MMIO smoke sources into a disposable Project with separate state and select the
 pinned image with `[sandbox].image`. Start the runtime and confirm the exact Booley version and
 image digest, then run Doctor and the smoke test. Stop and recreate the runtime through the
@@ -347,7 +502,7 @@ documented lifecycle: the digest is unchanged, the Project persists, and nothing
 Rerun the smoke test, then remove the owned runtime and Project but keep the image.
 Look for: hidden downloads or rebuilds, a digest that drifts.
 
-### 17. measure-resume — Interrupted measurement and a restarted child (~20 min, optional follow-up)
+### 18. measure-resume — Interrupted measurement and a restarted child (~20 min, optional follow-up)
 Intent: a restarted client recovers a running measurement without losing work.
 Try:
 - A child starts `booley_measure` on a committed harmless change; save the
@@ -362,23 +517,6 @@ Try:
 - A quiet child is never cancelled automatically. Look for: a cancelled run
   counted as Measured, Flows left running, a lost `run_id`.
 
-### 18. sim-protocol — Simulation grades, test protocol, guards (~30 min, optional follow-up)
-Intent: every simulation outcome gets the right verdict, and the guards fire.
-Try (disposable Targets and TBs on a run-owned branch):
-- Pass, Fail, Inconclusive and Error get distinct verdicts; a pass+fail+pass multi-Target run
-  tries all three and keeps the strongest grade.
-- Sentinels: pass → pass, fail → fail, both → fail, none → inconclusive (a
-  Project that configures its own sentinels replaces the built-in `[SIM_RESULT]`
-  markers). A named cycle count parses exactly; a malformed one never meets a
-  `<test>.cycle_count_max` bound and never reads as zero.
-- A plusarg or getopt token runs exactly that test; good and bad standalone modules grade
-  differently.
-- Elab-only results persist and survive a later failing run; a run-only argument to elab is
-  rejected. A skipped-by-default test runs only when named.
-- Guards: exceeding the disk budget kills the run and names the largest files; a frozen clock
-  gets the documented verdict. Restore and rerun to fresh passes with no leftover simulator.
-Look for: inconclusive runs graded as pass, stale artifacts, orphaned simulators.
-
 ### 19. project-inventory — Project discovery (~15 min, optional follow-up)
 Intent: host inventory imports exactly the real Projects.
 Try: `booley projects discover` on a bounded root holding real outer and nested Projects plus a
@@ -386,7 +524,7 @@ directory symlink imports only the real roots. A moved-aside root stays listed a
 Human and JSON views agree. Forget only the run-owned entries.
 Look for: symlinked roots imported, views that disagree.
 
-### 20. cleanup — Product cleanup (~20 min)
+### 20. cleanup — Product cleanup (~15 min)
 Exercise Booley's own cleanup: `booley session down`, worktree removal per the
 child rules, and `booley projects forget`. Record any owned process or container
 left behind and any unrelated state touched. Keep the evaluator seed, manifest

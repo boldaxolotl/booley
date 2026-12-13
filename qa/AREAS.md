@@ -1,12 +1,13 @@
 # Capability map
 
 Which mission areas exercise each Booley capability (the Capability Map in
-`GLOSSARY.md`). Read it when adding to QA, as the `booley-add-to-qa` skill
-does, to spot gaps and place new work. It is a breadth guide, not a pass/fail
-contract or execution evidence; each mission says how its areas run.
+[`qa/GLOSSARY.md`](GLOSSARY.md)). Read it when adding to QA, as the
+`booley-add-to-qa` skill does, to spot gaps and place new work. It is a breadth
+guide, not a pass/fail contract or execution evidence; each mission says how
+its areas run.
 
-Each link names `mission/area` and points at that mission's file. An area is
-marked (optional) exactly when its mission heading calls it an optional
+Each table link names `mission/area` and points at that mission's file. An area
+is marked (optional) exactly when its mission heading calls it an optional
 follow-up, outside the mission's primary timebox, so a row whose areas are all
 optional is not covered by a primary run.
 `test_capability_map_links_resolve_to_mission_areas` in
@@ -31,9 +32,12 @@ optional is not covered by a primary run.
 | Project setup | [taxi/setup](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Target catalog | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/targets-doctor](missions/taxi/MISSION.md) |
 | Target selection | [taxi/targets-doctor](missions/taxi/MISSION.md) |
-| Simulation test protocol | [uart/sim-protocol](missions/uart/MISSION.md) (optional) |
+| Simulation test protocol | [uart/sim-protocol](missions/uart/MISSION.md) |
+| Test Variants | [uart/sim-protocol](missions/uart/MISSION.md) |
+| Seeded Test Runs | [uart/sim-protocol](missions/uart/MISSION.md) |
+| Verilator reset and X checking | [uart/sim-protocol](missions/uart/MISSION.md) |
 | Cocotb test execution | [taxi/baseline](missions/taxi/MISSION.md) |
-| Simulation execution guards | [uart/sim-protocol](missions/uart/MISSION.md) (optional) |
+| Simulation execution guards | [uart/sim-protocol](missions/uart/MISSION.md) |
 | Project Sandbox Image | [taxi/setup](missions/taxi/MISSION.md) |
 | RISC-V toolchain | [picorv32/baseline](missions/picorv32/MISSION.md) |
 | Vendored core discovery | [taxi/submodules](missions/taxi/MISSION.md) (optional), [taxi/targets-doctor](missions/taxi/MISSION.md) |
@@ -49,19 +53,21 @@ optional is not covered by a primary run.
 | Build thread counts | [scheduler/sched-threads](missions/scheduler/MISSION.md) |
 | Retired `[jobs]` keys | [scheduler/sched-cutover](missions/scheduler/MISSION.md) |
 | Public capability discovery | [coverage/cov-collect](missions/coverage/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [uart/interactive-surface](missions/uart/MISSION.md) |
-| Simulation Flow | [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/baseline](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/evaluate](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/sim-protocol](missions/uart/MISSION.md) (optional) |
+| Simulation Flow | [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/baseline](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/evaluate](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/sim-protocol](missions/uart/MISSION.md) |
 | Simulation Record | [coverage/cov-retention](missions/coverage/MISSION.md), [picorv32/sim-record](missions/picorv32/MISSION.md), [scheduler/sched-records](missions/scheduler/MISSION.md), [taxi/sim-record](missions/taxi/MISSION.md), [uart/sim-record](missions/uart/MISSION.md) |
 | Lint Flow | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Synthesis Flow | [picorv32/baseline](missions/picorv32/MISSION.md), [scheduler/sched-shrink](missions/scheduler/MISSION.md), [taxi/cleanup](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | FPGA Flow | [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
+| Synth Waivers | [taxi/lint-synth](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
 | Specialist reviews | [taxi/repair](missions/taxi/MISSION.md), [uart/reviews-mutation](missions/uart/MISSION.md) |
 | Mutation testing | [mutation/mut-determinism](missions/mutation/MISSION.md), [mutation/mut-failures](missions/mutation/MISSION.md), [mutation/mut-removed](missions/mutation/MISSION.md), [mutation/mut-scope](missions/mutation/MISSION.md), [mutation/mut-scoring](missions/mutation/MISSION.md), [mutation/mut-selection](missions/mutation/MISSION.md), [mutation/mut-sites](missions/mutation/MISSION.md), [mutation/mut-timeouts](missions/mutation/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [uart/reviews-mutation](missions/uart/MISSION.md) |
 | Specialist isolation | [uart/reviews-mutation](missions/uart/MISSION.md) |
 | Target Metrics declaration | [coverage/cov-metrics](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
+| Custom simulation metrics | [picorv32/mdd](missions/picorv32/MISSION.md) |
 | Commit measurement | [gui/dashboard-live](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md) |
-| Unmet bounds | [coverage/cov-closure](missions/coverage/MISSION.md), [coverage/cov-metrics](missions/coverage/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
-| Measurement `error` verdicts | [coverage/cov-metrics](missions/coverage/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md) |
-| Loosened rules and protected-set changes | [coverage/cov-closure](missions/coverage/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
+| Unmet bounds | [coverage/cov-closure](missions/coverage/MISSION.md), [coverage/cov-metrics](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
+| Measurement `error` verdicts | [coverage/cov-metrics](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md) |
+| Changed Booley Config and coverage waivers | [coverage/cov-closure](missions/coverage/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Base runs | [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
 | Measured Commits kept by tree | [coverage/cov-closure](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Measurement cancellation and recovery | [gui/stop-resume](missions/gui/MISSION.md), [uart/measure-resume](missions/uart/MISSION.md) (optional) |
@@ -73,12 +79,12 @@ optional is not covered by a primary run.
 | Waveform queries | [gui/bwave-gui](missions/gui/MISSION.md), [taxi/bwave](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Waveform time model | [taxi/bwave](missions/taxi/MISSION.md) |
 | Waveform Viewer | [gui/bwave-gui](missions/gui/MISSION.md), [gui/waveform-viewer](missions/gui/MISSION.md) (optional), [taxi/bwave](missions/taxi/MISSION.md) |
-| T3 Code pairing and onboarding | [gui/docs-site](missions/gui/MISSION.md), [gui/setup](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
+| Booley UI | [gui/docs-site](missions/gui/MISSION.md), [gui/setup](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Managed Booley UI policy | [gui/ui-policy](missions/gui/MISSION.md) |
 | Dashboard | [gui/dashboard-default](missions/gui/MISSION.md), [gui/dashboard-live](missions/gui/MISSION.md), [gui/matrix](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
 | Terminal output rendering | [gui/terminal-output](missions/gui/MISSION.md) |
 | Dashboard Run form | [gui/run-wizard](missions/gui/MISSION.md) |
-| Git safety policy | none: taxi takes it over in #3899 |
+| Git safety policy | [taxi/isolation](missions/taxi/MISSION.md) |
 | Sandbox isolation | [coverage/cov-analyst](missions/coverage/MISSION.md), [taxi/isolation](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/sandbox-isolation](missions/uart/MISSION.md) |
 | Feedback reporting | [uart/interactive-surface](missions/uart/MISSION.md) |
 | Documentation usability | [gui/docs-site](missions/gui/MISSION.md), [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [picorv32/hunt](missions/picorv32/MISSION.md), [taxi/cleanup](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [taxi/setup](missions/taxi/MISSION.md), [uart/evaluate](missions/uart/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/interactive-surface](missions/uart/MISSION.md) |

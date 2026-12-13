@@ -70,7 +70,6 @@ from booley.flows.sim.build_session import (
     resolve_target_compile_surface,
     simulation_build_slot,
     snapshot_build_inputs,
-    snapshot_generation_files,
     verify_existing_build_inputs,
 )
 from booley.flows.sim.config import (
@@ -392,12 +391,11 @@ class SimulationLaunch:
 class PreparedOrdinaryGroup:
     """One ordinary-HDL build split from its later attempt-local launch.
 
-    Instances are yielded by :meth:`SimulationExecution.ordinary_group`.  The
-    caller may inspect ``build_root`` and run a legacy build-aware hook before
-    :meth:`compile`.  Compilation must happen while the context is active so
-    the Target build lease protects preparation and authentication.
-    :meth:`launch_bundle` happens after leaving the context; the
-    simulator therefore never needs the broad Target lease.
+    Instances are yielded by :meth:`SimulationExecution.ordinary_group`.
+    Compilation must happen while the context is active so the Target build
+    lease protects preparation and authentication. :meth:`launch_bundle`
+    happens after leaving the context; the simulator therefore never needs
+    the broad Target lease.
     """
 
     def __init__(
@@ -409,9 +407,7 @@ class PreparedOrdinaryGroup:
         started: float,
         compile_surface: TargetCompileSurface,
         sources_before: Mapping[str, str],
-        prepared_surface: Mapping[str, str],
         prepared_inputs: Mapping[str, str],
-        generation_before: Mapping[str, str],
         source_declarations: tuple[_SourceDeclaration, ...],
         *,
         lease_active: bool = True,
@@ -423,11 +419,7 @@ class PreparedOrdinaryGroup:
         self._started = started
         self._compile_surface = compile_surface
         self._sources_before = sources_before
-        self._prepared_surface = prepared_surface
         self._prepared_inputs = prepared_inputs
-        # Every candidate-generation file before any legacy per-test Pre-Sim
-        # Command ran; a hook that wrote into the candidate forbids reuse.
-        self._generation_before = generation_before
         self._source_declarations = source_declarations
         self._lease_active = lease_active
         self._build_process: SubprocessResult | None = None
@@ -442,7 +434,7 @@ class PreparedOrdinaryGroup:
 
     @property
     def build_root(self) -> Path:
-        """Private generated build root available to a legacy pre-build hook."""
+        """Generated build root of this prepared group."""
         return self._attempt.prepared.build_root
 
     @property
@@ -577,9 +569,7 @@ class PreparedOrdinaryGroup:
             time.monotonic(),
             self._compile_surface,
             self._sources_before,
-            self._prepared_surface,
             self._prepared_inputs,
-            self._generation_before,
             self._source_declarations,
             lease_active=False,
         )
@@ -601,13 +591,7 @@ class PreparedOrdinaryGroup:
             raise SimulationBuildSlotError(
                 "Project compile inputs changed during setup or Pre-Sim Commands; rerun the attempt"
             )
-        if project_compile_surface(self._compile_surface) != self._prepared_surface:
-            raise SimulationBuildSlotError(
-                "Project compile inputs changed during Pre-Sim Commands"
-            )
-        attempt = self._execution._select_generation_for_group(
-            self._handle, attempt, self._generation_before
-        )
+        attempt = self._execution._select_generation_for_group(self._handle, attempt)
         self._attempt = attempt
         if attempt.reused:
             return self._adopt_retained_image(attempt)
@@ -926,9 +910,7 @@ class SimulationExecution:
                     started,
                     compile_surface,
                     sources_before,
-                    project_compile_surface(compile_surface),
                     snapshot_build_inputs(attempt.prepared),
-                    snapshot_generation_files(attempt.prepared),
                     source_declarations,
                 )
                 yield group
@@ -1204,23 +1186,13 @@ class SimulationExecution:
             group.discard_prepared_generation()
         return disclosure
 
-    def _select_generation_for_group(
-        self, handle: TargetHandle, attempt: _Attempt, generation_before: Mapping[str, str]
-    ) -> _Attempt:
-        """Resolve a post-hook cache decision without leaking candidate paths.
-
-        Pre-Sim Commands that only write run-time inputs elsewhere (firmware in
-        the run directory, say) keep reuse; anything they wrote into the
-        candidate generation, under any name, would be lost with it, so that
-        candidate always builds. *generation_before* is the generation's
-        :func:`snapshot_generation_files` from before the Pre-Sim Commands ran.
-        """
+    def _select_generation_for_group(self, handle: TargetHandle, attempt: _Attempt) -> _Attempt:
+        """Resolve the build cache decision without leaking candidate paths."""
         if attempt.reused:
             return attempt
         session = self._leased_session()
-        hooks = snapshot_generation_files(attempt.prepared) != generation_before
         inputs = session.capture_inputs(attempt.prepared)
-        key = session.reusable_key(attempt.prepared, inputs, hooks=hooks)
+        key = session.reusable_key(attempt.prepared, inputs)
         selected = session.try_reuse(attempt.prepared, key)
         generation = (
             selected.work_root.name if selected is not None else attempt.prepared.work_root.name

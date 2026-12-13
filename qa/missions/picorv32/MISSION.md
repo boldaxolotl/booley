@@ -23,8 +23,8 @@ the findings format and cleanup bookkeeping.
   T3 Code threads. Optional: Vivado on x86-64 Linux.
 - Docs: drive Booley from the candidate's `README.md`, `docs/user/`, `--help`, cheat sheets and
   packaged skills. Read Booley's Python source and `docs/internals/` only to diagnose a finding.
-- Budget: 8 h: 460 area minutes (50 baseline, 70 mdd, 60 agent-clis, 40
-  sim-record, 220 hunt, 20 cleanup) plus 20 contingency.
+- Budget: 8 h: 460 area minutes (50 baseline, 80 mdd, 60 agent-clis, 40
+  sim-record, 210 hunt, 20 cleanup) plus 20 contingency.
 
 ## Mission-specific rules
 - Work on run-owned branches, worktrees and disposable copies. Send `prompts/*.md` verbatim;
@@ -50,7 +50,7 @@ Try:
   and the checkout stays clean.
 Look for: undocumented steps, stale images or reports, wrong tool resolution.
 
-### 2. mdd — Metric-Driven Development core (~70 min)
+### 2. mdd — Metric-Driven Development core (~80 min)
 Intent: a user declares Target Metrics on the demo and gets a Measured Commit,
 following
 [METRIC-DRIVEN-DEVELOPMENT.md](../../../docs/user/METRIC-DRIVEN-DEVELOPMENT.md).
@@ -75,9 +75,30 @@ Try:
 - Developer Agent: start a child per the child rules and send
   `prompts/continuity.md` (Dhrystone): its `"dhry.cycle_count_max"` bound,
   the approval it asks for, and the Measured Commit it reports.
+- Custom simulation metrics: in a disposable worktree cut from the
+  `sim_dhry_checked` commit (leave `fixtures/metrics.toml` untouched), declare
+  two `[sim_metrics.<name>]` entries in `.booley/config/metrics.toml` following
+  [FLOW-SIM.md](../../../docs/user/FLOW-SIM.md#custom-metrics) — one using the
+  default `[SIM_METRIC]` form and one using a custom `sentinel`, covering
+  `better` (`"higher"` and `"lower"`) and an optional `unit` — add bounds (and
+  optional `track`) for them in `[sim_dhry_checked.sim]`, and emit both on the
+  passing path of `dhrystone/testbench.v` beside `[SIM_CYCLES]`. Run
+  `booley measure --validate` (exit 0), then verify on a disposable edit that
+  referencing a custom metric in `[defaults.sim]` or a `[<target>.coverage]`
+  table is rejected (exit 2, naming each table and key). Commit the valid
+  change, run `booley flow sim --target sim_dhry_checked` and confirm both
+  values render beside `cycles=N` on the verdict card and Simulation Flow
+  report. Run `booley measure --target sim_dhry_checked`: met bounds exit 0 and
+  show the values with their declared `unit` alongside `cycle_count` in the
+  Measurement Report; tightening a bound on a disposable commit yields an
+  `unmet` row in Failing and Metrics (exit 1); emitting 0 values for one metric
+  and >1 for the other on a disposable commit yields an `error` verdict for
+  each with its reason (`its log has no record of it` / `its log has more than
+  one record of it`, exit 2). Remove the disposable worktree and branch
+  afterward.
 Look for: a stale stored run served for a changed tree, a verdict or exit
-status that disagrees with the report, and doc steps that don't work as
-written.
+status that disagrees with the report, a missing or duplicate custom metric
+not graded `error`, and doc steps that don't work as written.
 
 ### 3. agent-clis — Multiple Agent CLIs (~60 min)
 Intent: one Project uses both Claude Code and Codex, as
@@ -130,7 +151,7 @@ Try:
 Look for: leftover Campaign names, a resume that redoes finished work, and a
 refusal that doesn't say what to delete.
 
-### 5. hunt — Free bug hunt on the demo (~220 min)
+### 5. hunt — Free bug hunt on the demo (~210 min)
 Intent: find as many real Booley bugs as possible, guided only by the user docs.
 Go anywhere. Spend time where things feel fragile, and go past the happy path:
 bad input, interruption, repeats, wrong order, stale state. Check results, not
