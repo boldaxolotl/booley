@@ -26,8 +26,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
-from booley.core.booley_layout import old_layout_error
-from booley.core.boundary import as_dict, as_str, is_str_list, require_dict
+from booley.core.booley_layout import configured_project_data_waiver_dirs, old_layout_error
+from booley.core.boundary import is_str_list, require_dict
 from booley.core.config_paths import resolve_toml
 from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows, validate_pin
 
@@ -280,11 +280,14 @@ def _populate(repository: Path, commit: str, root: Path) -> tuple[SubmoduleDrift
     rows = _export_repository(repository, commit, root, is_project_root=True)
     _normalize_exported_booley_dir(root, rows, commit)
     booley_dir = root / BOOLEY_DIR_NAME
-    selected = (
-        configured_submodule_paths(resolve_toml(booley_dir))
-        if booley_dir.is_dir() and not booley_dir.is_symlink()
-        else None
-    )
+    selected: tuple[str, ...] | None = None
+    if booley_dir.is_dir() and not booley_dir.is_symlink():
+        toml_path = resolve_toml(booley_dir)
+        if toml_path.exists() and not toml_path.resolve().is_relative_to(root.resolve()):
+            raise CommitExportError(
+                f"commit {commit[:12]} redirects {BOOLEY_DIR_NAME}/ config outside the export"
+            )
+        selected = configured_submodule_paths(toml_path)
     drift: list[SubmoduleDrift] = []
     _export_gitlinks(repository, rows, root, PurePosixPath(), selected, drift)
     return tuple(drift)
@@ -320,46 +323,10 @@ def _refuse_unnormalizable_old_entries(rows: Mapping[bytes, bytes], commit: str)
             )
 
 
-def _configured_waiver_dirs(booley_dir: Path) -> tuple[PurePosixPath, ...]:
-    """Read safe ``project_data_repository`` waiver directories from an exported Booley Directory."""
-    groups: list[tuple[Path, ...]] = []
-    if not booley_dir_parts.CONFIG_FOLDER.under(booley_dir).is_symlink():
-        groups.append(
-            (
-                booley_dir_parts.BOOLEY_TOML.under(booley_dir),
-                booley_dir_parts.PIPELINE_TOML.under(booley_dir),
-            )
-        )
-    groups.append((booley_dir / "booley.toml", booley_dir / "pipeline.toml"))
-    found: list[PurePosixPath] = []
-    for candidates in groups:
-        chosen = next((path for path in candidates if path.is_file()), None)
-        if chosen is None:
-            continue
-        try:
-            with chosen.open("rb") as handle:
-                data = tomllib.load(handle)
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-            continue
-        coverage = as_dict(data.get("coverage"))
-        waivers = as_dict(coverage.get("waivers")) if coverage is not None else None
-        if waivers is None or waivers.get("anchor") != "project_data_repository":
-            continue
-        directory = as_str(waivers.get("directory"))
-        if directory and not directory.startswith("/") and "\\" not in directory:
-            rel = PurePosixPath(directory)
-            if (
-                rel.parts
-                and all(part not in {"", ".", ".."} for part in rel.parts)
-                and rel not in found
-            ):
-                found.append(rel)
-    return tuple(found)
-
-
-def _refuse_waiver_gitlinks(booley_dir: Path, rows: Mapping[bytes, bytes], commit: str) -> None:
+def _refuse_waiver_gitlinks(
+    waiver_dirs: tuple[PurePosixPath, ...], rows: Mapping[bytes, bytes], commit: str
+) -> None:
     """Refuse gitlinks under ``.booley/`` covered by a configured waiver directory."""
-    waiver_dirs = _configured_waiver_dirs(booley_dir)
     if not waiver_dirs:
         return
     prefix = f"{BOOLEY_DIR_NAME}/"
@@ -375,6 +342,26 @@ def _refuse_waiver_gitlinks(booley_dir: Path, rows: Mapping[bytes, bytes], commi
                 f"commit {commit[:12]} keeps waiver submodule {decoded} in the old Booley "
                 f"Directory layout; pick a commit after the move to {BOOLEY_DIR_NAME}/config/"
             )
+
+
+def _refuse_unnormalizable_waiver_entries(
+    booley_dir: Path, waiver_dirs: tuple[PurePosixPath, ...], commit: str
+) -> None:
+    """Refuse old-layout waiver paths blocked by a committed symlink or non-directory."""
+    for wd in waiver_dirs:
+        if wd.parts[0] == "config":
+            continue
+        current = booley_dir
+        for part in wd.parts:
+            current = current / part
+            if not os.path.lexists(current):
+                break
+            if current.is_symlink() or not current.is_dir():
+                raise CommitExportError(
+                    f"commit {commit[:12]} keeps {BOOLEY_DIR_NAME}/{wd.as_posix()} as a symlink "
+                    f"or non-directory in the old Booley Directory layout; pick a commit after "
+                    f"the move to {BOOLEY_DIR_NAME}/config/"
+                )
 
 
 def _map_moved_path(rel: PurePosixPath, move_rules: tuple[_MoveRule, ...]) -> PurePosixPath:
@@ -405,7 +392,10 @@ def _collect_retargeted_links(
             old_resolved = Path(os.path.normpath(entry.parent / raw_target))
             if old_resolved.is_relative_to(booley_dir):
                 target_old_rel = PurePosixPath(*old_resolved.relative_to(booley_dir).parts)
-                target_new_path = booley_dir / _map_moved_path(target_old_rel, move_rules)
+                mapped_target = _map_moved_path(target_old_rel, move_rules)
+                if mapped_target == target_old_rel:
+                    mapped_target = booley_dir_parts.current_relative_path(target_old_rel)
+                target_new_path = booley_dir / mapped_target
             else:
                 target_new_path = old_resolved
             new_link_path = booley_dir / new_rel
@@ -465,12 +455,28 @@ def _prune_empty_parents(directory: Path, *, stop: Path) -> None:
         current = current.parent
 
 
+def _apply_retargeted_links(retargets: list[tuple[Path, str]]) -> None:
+    for link_path, new_target in retargets:
+        link_path.unlink()
+        link_path.symlink_to(
+            new_target,
+            target_is_directory=Path(os.path.normpath(link_path.parent / new_target)).is_dir(),
+        )
+
+
 def _normalize_exported_booley_dir(root: Path, rows: Mapping[bytes, bytes], commit: str) -> None:
     """Normalize an exported old-layout ``.booley/`` to the current layout before overlays."""
-    booley_dir = root / BOOLEY_DIR_NAME
+    booley_dir = Path(os.path.normpath(root / BOOLEY_DIR_NAME))
     if booley_dir.is_symlink() or not booley_dir.is_dir():
         return
-    _refuse_waiver_gitlinks(booley_dir, rows, commit)
+    if booley_dir_parts.CONFIG_FOLDER.under(booley_dir).is_symlink():
+        raise CommitExportError(
+            f"commit {commit[:12]} cannot normalize {BOOLEY_DIR_NAME}/ through committed "
+            f"symlink {BOOLEY_DIR_NAME}/config"
+        )
+    waiver_dirs = tuple(PurePosixPath(d) for d in configured_project_data_waiver_dirs(booley_dir))
+    _refuse_waiver_gitlinks(waiver_dirs, rows, commit)
+    _refuse_unnormalizable_waiver_entries(booley_dir, waiver_dirs, commit)
     error = old_layout_error(booley_dir)
     if error is None:
         return
@@ -479,6 +485,11 @@ def _normalize_exported_booley_dir(root: Path, rows: Mapping[bytes, bytes], comm
         raise CommitExportError(
             f"commit {commit[:12]} has ambiguous [coverage.waivers] directory ({dirs}) in the "
             f"old Booley Directory layout; pick a commit after the move to {BOOLEY_DIR_NAME}/config/"
+        )
+    if error.collisions:
+        first = error.destination(error.collisions[0]).pattern.rstrip("/")
+        raise CommitExportError(
+            f"commit {commit[:12]} has both old and new paths colliding at {BOOLEY_DIR_NAME}/{first}"
         )
     ordered = sorted(
         error.remaining, key=lambda old: (-len(PurePosixPath(old.rstrip("/")).parts), old)
@@ -494,16 +505,13 @@ def _normalize_exported_booley_dir(root: Path, rows: Mapping[bytes, bytes], comm
     retargets = _collect_retargeted_links(booley_dir, move_rules)
     for old in ordered:
         source = booley_dir / old.rstrip("/")
+        if not os.path.lexists(source):
+            continue
         target = error.destination(old).under(booley_dir)
         _ensure_real_directory(booley_dir, target.parent, commit)
         _move_normalized_entry(booley_dir, source, target, commit)
         _prune_empty_parents(source.parent, stop=booley_dir)
-    for link_path, new_target in retargets:
-        link_path.unlink()
-        link_path.symlink_to(
-            new_target,
-            target_is_directory=Path(os.path.normpath(link_path.parent / new_target)).is_dir(),
-        )
+    _apply_retargeted_links(retargets)
 
 
 def require_real_placement(root: Path, place: Path) -> None:

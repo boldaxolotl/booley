@@ -235,10 +235,11 @@ def _remove_staging_entry(path: Path) -> None:
 def _drop_shadowed_snapshot_entries(staging: Path, dst: Path) -> None:
     """Drop Snapshot config entries that would shadow or dilute committed config in *dst*."""
     config_tomls = (booley_dir_parts.BOOLEY_TOML, booley_dir_parts.PIPELINE_TOML)
-    if any(os.path.lexists(row.under(dst)) for row in config_tomls):
+    has_committed_toml = any(os.path.lexists(row.under(dst)) for row in config_tomls)
+    if has_committed_toml:
         for row in config_tomls:
             _remove_staging_entry(row.under(staging))
-    waiver = _committed_waiver_dir(dst)
+    waiver = _committed_waiver_dir(dst if has_committed_toml else staging)
     atomic_dirs = (
         *(row.under(Path()) for row in _ATOMIC_SNAPSHOT_DIRS),
         *([waiver] if waiver is not None else ()),

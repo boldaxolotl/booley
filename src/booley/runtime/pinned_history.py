@@ -125,7 +125,8 @@ def commit_config_dir(repository: Path, commit: str) -> str | None:
 
     ``.booley`` when the commit's tree holds ``.booley/booley.toml`` or
     ``.booley/pipeline.toml``, else ``.booley/config`` when it holds either there
-    (ADR 0111). A commit with both reads ``.booley``, as every earlier release did.
+    (ADR 0111). A commit with both reads ``.booley`` for key resolution (as
+    earlier releases did), while commit export refuses colliding layouts.
     """
     for directory in _COMMIT_CONFIG_DIRS:
         if any(_in_tree(repository, commit, f"{directory}/{name}") for name in _CONFIG_MARKERS):

@@ -946,3 +946,29 @@ def test_baseline_worktree_refuses_old_commit_with_cores(
     ):
         pass
     assert list(temp_root.iterdir()) == []
+
+
+def test_new_layout_hooks_and_partial_waivers_atomicity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    _isolate_tmpdir(tmp_path, monkeypatch)
+    (repo / ".booley/config/hooks").mkdir(parents=True)
+    (repo / ".booley/config/hooks/post-setup.py").write_bytes(b"pass\n")
+    (repo / ".booley/config/waivers").mkdir(parents=True)
+    (repo / ".booley/config/waivers/a.toml").write_bytes(b"# committed\n")
+    _commit_all(repo, "partial new layout")
+    base_commit = _git(repo, "rev-parse", "HEAD")
+
+    (repo / ".booley/config/booley.toml").write_bytes(
+        b'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n'
+    )
+    (repo / ".booley/config/hooks/post-setup.sh").write_bytes(b"#!/bin/sh\nexit 1\n")
+    (repo / ".booley/config/waivers/b.toml").write_bytes(b"# today\n")
+    _commit_all(repo, "today")
+
+    with baseline_worktree(repo, base_commit) as wt:
+        assert [p.name for p in (wt / ".booley/config/hooks").iterdir()] == ["post-setup.py"]
+        assert [p.name for p in (wt / ".booley/config/waivers").iterdir()] == ["a.toml"]

@@ -566,3 +566,64 @@ def test_export_refuses_old_cores_and_normalization_conflicts(tmp_path: Path, ca
         assert ".booley/config/cores/top.core" in listing(
             export_commit(repo, migrated, tmp_path / "ok").root
         )
+
+
+def test_export_review_edge_cases(tmp_path: Path) -> None:
+    require_symlinks(tmp_path)
+    # Symlinked old waiver dir, new-layout symlinked config dir, escaping toml, dir collision.
+    for tag, setup, pattern in (
+        (
+            "waiver-link",
+            lambda r: (
+                write(
+                    r / ".booley/booley.toml",
+                    '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n',
+                ),
+                (r / ".booley/waivers").symlink_to("../outside"),
+            ),
+            "after the move",
+        ),
+        (
+            "new-config-link",
+            lambda r: ((r / ".booley").mkdir(), (r / ".booley/config").symlink_to("../outside")),
+            "symlink",
+        ),
+        (
+            "escaping-toml",
+            lambda r: (
+                (r / ".booley/config").mkdir(parents=True),
+                write(r.parent / "outside.toml", "[project]\n"),
+                (r / ".booley/config/booley.toml").symlink_to("../../../outside.toml"),
+            ),
+            "outside the export",
+        ),
+        (
+            "hooks-collision",
+            lambda r: (
+                write(r / ".booley/hooks/a.sh", "# a\n"),
+                write(r / ".booley/config/hooks/b.sh", "# b\n"),
+            ),
+            "colliding",
+        ),
+    ):
+        repo = new_repository(tmp_path / tag)
+        setup(repo)
+        head = commit_all(repo)
+        assert_refused(repo, head, tmp_path / f"out-{tag}", rf"{head[:12]}.*{pattern}")
+
+    # Pruned nested container (A2), untracked old-layout symlink target (A3), and '..' dest (S3).
+    repo = new_repository(tmp_path / "nested")
+    write(repo / ".booley/booley.toml", "[project]\n")
+    write(repo / ".booley/runtime/doctor/core-resolve/item.txt", "cr\n")
+    (repo / ".booley/hooks").mkdir(parents=True)
+    (repo / ".booley/hooks/link_cfg").symlink_to("../booley.toml")
+    (repo / ".booley/hooks/link_untracked").symlink_to("../.runtime/syn")
+    head = commit_all(repo)
+    (tmp_path / "sub").mkdir()
+    result = export_commit(repo, head, tmp_path / "sub" / ".." / "out-nested")
+    booley = result.root / ".booley"
+    assert (booley / "build/core-resolve/item.txt").is_file()
+    assert (booley / "config/hooks/link_cfg").resolve() == (
+        booley / "config/booley.toml"
+    ).resolve()
+    assert (booley / "config/hooks/link_untracked").readlink().as_posix() == "../../build/syn"
