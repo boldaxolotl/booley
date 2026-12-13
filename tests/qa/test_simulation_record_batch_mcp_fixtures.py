@@ -14,6 +14,7 @@ from tests.qa.simulation_checkpoint_support import (
     RECORD_ID,
     as_v4,
     attempt,
+    edit_item,
     result,
     rewrite,
     seal,
@@ -21,7 +22,7 @@ from tests.qa.simulation_checkpoint_support import (
     write_simulation_json,
 )
 
-from booley.flows.sim.record.checkpoint import checkpoint_manifest, decode_simulation_checkpoint
+from booley.flows.sim.record.checkpoint import decode_simulation_checkpoint
 from booley.flows.sim.record.projection import decode_simulation_projection
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,7 +52,7 @@ def _digest(raw: bytes) -> str:
 def _assert_booley_reads(simulation_path: Path) -> None:
     """Booley 0.6 itself resumes from and reports on the converted ``simulation.json``."""
     document = json.loads(simulation_path.read_bytes())
-    checkpoint_manifest(decode_simulation_checkpoint(document))
+    decode_simulation_checkpoint(document)
     decode_simulation_projection(document, coverage_expected=False)
 
 
@@ -110,7 +111,7 @@ def _item(mutate: Callable[[dict], object], *, copy: bool = False) -> BatchMutat
     def apply(resumed: Path, interrupted: Path) -> None:
         rewrite(
             interrupted if copy else resumed,
-            lambda document: mutate(document["checkpoint"]["work_items"][0]),
+            lambda document: edit_item(document["checkpoint"], 0, mutate),
         )
 
     return apply
@@ -134,7 +135,9 @@ def _foreign_copy(_: Path, interrupted: Path) -> None:
 
 def _stale_workload_digest(resumed: Path, interrupted: Path) -> None:
     for path in (resumed, interrupted):
-        rewrite(path, lambda document: document["checkpoint"].update(x=1))
+        rewrite(
+            path, lambda document: document["checkpoint"].update(created_at="2026-12-02T00:00:00Z")
+        )
 
 
 def _symlinked_work_item(resumed: Path, _: Path) -> None:
@@ -163,7 +166,9 @@ def _retired_attempt_copy(_: Path, interrupted: Path) -> None:
             id="work-item-differs",
         ),
         pytest.param(
-            _checkpoint(lambda value: value.update(x=1)), "do not bind", id="manifest-edited"
+            _checkpoint(lambda value: value.update(created_at="2026-12-02T00:00:00Z")),
+            "do not bind",
+            id="manifest-edited",
         ),
         pytest.param(
             _stale_workload_digest,
@@ -434,7 +439,9 @@ def _older_manifest_reference(simulation_record: dict) -> None:
 def _stale_checkpoint_digest(simulation_record: dict, invocation: Path) -> None:
     """Edit the retained frozen workload and re-authenticate it, keeping both digests."""
     retained = invocation / "targets/taxi/simulation.json"
-    rewrite(retained, lambda document: document["checkpoint"].update(x=1))
+    rewrite(
+        retained, lambda document: document["checkpoint"].update(created_at="2026-12-02T00:00:00Z")
+    )
     reference = _reference("simulation", "targets/taxi/simulation.json", retained.read_bytes())
     simulation_record["artifacts"]["simulation"] = reference
 

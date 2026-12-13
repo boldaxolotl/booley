@@ -18,7 +18,7 @@ def _linked_project(tmp_path: Path) -> tuple[Path, Path]:
     (store / "runtime").mkdir(parents=True)
     (store / "runtime" / "x.json").write_text("{}")
     symlink_or_skip(project / ".booley", store, target_is_directory=True)
-    return project / ".booley", project / ".booley" / "runtime" / "x.json"
+    return project / ".booley", project / ".booley" / "common" / "runtime" / "x.json"
 
 
 def test_refuse_symlinks_rejects_booley_directory_entry(tmp_path: Path) -> None:

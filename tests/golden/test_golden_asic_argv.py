@@ -119,7 +119,7 @@ def test_synth_planned_commands_golden(
     commands = outcome.detail["work_units"][0]["commands"]
     assert {command["cwd"] for command in commands} == {".booley/build/edalize/synth/lite/synth"}
     text = "\n\n".join("\n".join(command["argv"]) for command in commands)
-    assert_matches_golden(f"asic_synthesize/{golden_name}", text)
+    assert_matches_golden(f"synth/{golden_name}", text)
 
 
 @pytest.mark.parametrize(
@@ -146,7 +146,7 @@ def test_synth_configured_build_golden(
 ) -> None:
     """Snapshot what the configure half writes for the tools it launches (logical)."""
     text = _configured(tmp_path, monkeypatch, file_name, recipe, *argv, parameters=parameters)
-    assert_matches_golden(f"asic_synthesize/{golden_name}", text)
+    assert_matches_golden(f"synth/{golden_name}", text)
 
 
 @pytest.mark.parametrize(

@@ -43,6 +43,12 @@ import pytest
         ("build/flow-reports/sim/1/report.json", "source-tied"),
         ("build/.gitignore", "source-tied"),
         (".build.ab12.tmp", "source-tied"),  # create_build_folder's staging folder
+        # Common Booley State lives below common/, which ignores itself (ADR 0111).
+        ("common/runtime/jobs/x", "common"),
+        ("common/.gitignore", "common"),
+        (".common.ab12.tmp", "common"),  # create_common_folder's staging folder
+        # Old Common paths an earlier layout left stay classified through the map.
+        ("measurements/x", "common"),
         # Old Build paths an earlier layout left stay classified through the map.
         ("tmp/doctor/x", "source-tied"),
         ("tmp/setup/r/notes.md", "source-tied"),
@@ -80,15 +86,16 @@ def test_every_row_has_one_named_helper() -> None:
     assert sorted([entry.pattern for entry in named] + list(moved)) == sorted(BOOLEY_DIR_PATHS)
     for old, entry in moved.items():
         assert entry in named
-        assert entry.pattern.startswith(parts.BUILD.pattern), old
+        assert entry.pattern.startswith((parts.BUILD.pattern, parts.COMMON_FOLDER.pattern)), old
         assert BOOLEY_DIR_PATHS[old] is entry.booley_class
     checkout, common = Path("checkout"), Path("common")
     paths = BooleyPaths(project_root=None, checkout_dir=checkout, common_dir=common)
     for entry in named:
         base = common if entry.part is BooleyDirPart.COMMON else checkout
         assert paths.path(entry).is_relative_to(base)
-    assert parts.DOCTOR_STAMP.under(checkout) == checkout / "runtime" / "doctor_stamp.json"
-    assert paths.path(parts.DOCTOR_STAMP) == common / "runtime" / "doctor_stamp.json"
+    stamp = Path("common", "runtime", "doctor_stamp.json")
+    assert parts.DOCTOR_STAMP.under(checkout) == checkout / stamp
+    assert paths.path(parts.DOCTOR_STAMP) == common / stamp
     assert paths.path(parts.SETUP_TMP) == checkout / "build" / "setup"
 
 
@@ -99,13 +106,13 @@ def test_an_entry_resolves_under_any_booley_directory() -> None:
     from booley.core import booley_dir_parts as parts
 
     main = Path("main")
-    assert parts.JOB_SLOTS.under(main) == main / "runtime" / "jobs"
+    assert parts.JOB_SLOTS.under(main) == main / "common" / "runtime" / "jobs"
     assert parts.BOOLEY_TOML.under(main) == main / "booley.toml"
     # A pure path keeps its flavor, so a container mount path stays POSIX.
     mount = PurePosixPath("/work/.booley")
     resolved = parts.COMPILER_CACHE.under(mount)
     assert type(resolved) is PurePosixPath
-    assert resolved == mount / ".runtime" / "compiler-cache"
+    assert resolved == mount / "common" / ".runtime" / "compiler-cache"
 
 
 def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
@@ -135,7 +142,7 @@ def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
     assert {**LIVE_BOOLEY_DIR_PATHS, **moved} == BOOLEY_DIR_PATHS
     assert ".baseline-wt-*/" not in LINKED_WORKTREE_DIRECTORIES
     assert not in_linked_worktree(".baseline-wt-1-ab/x")
-    assert in_linked_worktree("worktrees/s1/x")
+    assert in_linked_worktree("common/worktrees/s1/x")
     assert in_linked_worktree("t3-worktrees/s1/x")
 
     for path in (
@@ -174,7 +181,7 @@ def _seed_legacy_project(root: Path) -> Path:
         "project/legacy.txt": b"old\n",
     }
     untracked = {
-        "runtime/jobs/j1/state.json": b"{}\n",
+        "common/runtime/jobs/j1/state.json": b"{}\n",
         ".baseline-wt-old/.git": b"gitdir: ../../.git/worktrees/old\n",
         ".baseline-wt-old/rtl.core": b"CAPI=2:\nname: ::old:0\n",
     }
@@ -208,7 +215,7 @@ def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_cl
     walked = dict(iter_booley_dir(booley_dir))
     assert walked["booley.toml"] is BooleyDirClass.VERSIONED
     assert walked["cores"] is BooleyDirClass.VERSIONED
-    assert walked["runtime/jobs"] is BooleyDirClass.COMMON
+    assert walked["common"] is BooleyDirClass.COMMON
     assert all(
         walked[name] is None for name in ("goals", "tickets", "project", ".baseline-wt-old")
     )
@@ -223,7 +230,7 @@ def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_cl
     assert not (dest / ".baseline-wt-old").exists()
     assert skipped.isdisjoint({"goals", "tickets", "project"})
 
-    assert untracked_common_paths(root, booley_dir) == ["runtime/jobs"]
+    assert untracked_common_paths(root, booley_dir) == ["common"]
     assert discover_cores(root) == [(root / "live.core").resolve()]
 
 
@@ -372,3 +379,24 @@ def test_copy_snapshot_replaces_existing_entries_without_following_links(tmp_pat
     (destination / "cores" / "run").mkdir()
     with pytest.raises(SnapshotError, match="copying the Snapshot failed"):
         copy_snapshot(source, destination)
+
+
+@pytest.mark.parametrize(
+    ("old", "current"),
+    [
+        ("measurements/tree/r1.json", "common/measurements/tree/r1.json"),
+        ("runtime/jobs/slots/admission.db", "common/runtime/jobs/slots/admission.db"),
+        (".runtime/transcripts/sim/3", "common/.runtime/transcripts/sim/3"),
+        ("worktrees", "common/worktrees"),
+        ("flow-reports/sim/1", "build/flow-reports/sim/1"),
+        ("cores/ip.core", "cores/ip.core"),
+        ("common/measurements/r.json", "common/measurements/r.json"),
+        ("", ""),
+    ],
+)
+def test_current_relative_path_names_where_the_current_layout_keeps_a_path(old, current):
+    from pathlib import PurePosixPath
+
+    from booley.core.booley_dir_parts import current_relative_path
+
+    assert current_relative_path(PurePosixPath(old)) == PurePosixPath(current)

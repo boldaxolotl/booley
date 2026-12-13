@@ -51,6 +51,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _named_manifest,
     _plan,
     _run_coverage_simulation_record,
+    plan_legacy_per_test_access,
     recovery_of,
 )
 from tests.flows.sim.simulation_record_test_support import _handle as _shared_handle
@@ -591,7 +592,9 @@ def test_large_batch_build_failure_publishes_bounded_terminal_result(
     tmp_path, monkeypatch, access
 ) -> None:
     names = tuple(f"test_{index}" for index in range(1000))
-    plan = _plan(tmp_path, kind="cocotb_batch", cocotb=True, names=names, access=access)
+    if access == "legacy-per-test":
+        plan_legacy_per_test_access(monkeypatch)
+    plan = _plan(tmp_path, kind="cocotb_batch", cocotb=True, names=names)
     outcome = _engine_timeout_outcome(tmp_path / "engine")
     assert outcome.infrastructure_failure is not None
     outcome = replace(

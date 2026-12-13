@@ -30,7 +30,6 @@ async def test_each_http_post_uses_its_own_thread_header_in_one_sdk_session(tmp_
         [{"name": "probe", "schema": {"type": "object"}}],
         dispatch=dispatch,
         request_dispatch=dispatch,
-        canonicalize=lambda n: n,
         on_discovery_error=lambda _: None,
     )
     lifetime = SimpleNamespace(

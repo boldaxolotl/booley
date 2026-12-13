@@ -98,7 +98,7 @@ def head_key(world: World):
 
 
 def stored_documents(world: World) -> list[dict[str, object]]:
-    paths = sorted((world.main / "measurements").glob("*/*.json"))
+    paths = sorted((world.main / "common" / "measurements").glob("*/*.json"))
     return [json.loads(path.read_text(encoding="utf-8")) for path in paths]
 
 
@@ -305,11 +305,11 @@ def test_a_target_run_measures_one_target_and_keeps_its_reports_with_the_job(
     assert measure(monkeypatch, world, "--target", "metrics_b") == 0
 
     assert started_targets(world) == ["metrics_b"]
-    assert not (world.main / "measurements").exists()
+    assert not (world.main / "common" / "measurements").exists()
     assert store_of(world).measured(head_key(world)) is None
     (record,) = measure_records(world)
     job_dir = standalone_log_root(world.main) / record.run_id
-    (document_path,) = (job_dir / "measurements").glob(f"*/{record.run_id}.json")
+    (document_path,) = (job_dir / "common" / "measurements").glob(f"*/{record.run_id}.json")
     document = json.loads(document_path.read_text(encoding="utf-8"))
     assert [table["identity"].split("#")[1] for table in document["tables"]] == ["metrics_b"]
     (report,) = [r for r in document["reports"] if r["name"] == "report.json"]

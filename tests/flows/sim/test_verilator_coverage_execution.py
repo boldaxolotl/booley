@@ -683,11 +683,10 @@ def test_pre_sim_missing_executable_is_an_infrastructure_error(
 def test_legacy_build_access_with_commands_fails_before_coverage_build(
     tmp_path: Path, monkeypatch
 ) -> None:
-    _pre_sim_config(
-        tmp_path,
-        "[flows.sim]\npre_run_commands = ['true']\npre_sim_build_access = 'legacy-per-test'\n",
+    _pre_sim_config(tmp_path, "[flows.sim]\npre_run_commands = ['true']\n")
+    execution, target, _raw_path, captured = _execution_fixture(
+        tmp_path, monkeypatch, pre_sim_build_access="legacy-per-test"
     )
-    execution, target, _raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
 
     result = _build_coverage(execution, target)
 
@@ -700,8 +699,10 @@ def test_legacy_build_access_with_commands_fails_before_coverage_build(
 def test_legacy_build_access_without_commands_remains_compatible(
     tmp_path: Path, monkeypatch
 ) -> None:
-    _pre_sim_config(tmp_path, "[flows.sim]\npre_sim_build_access = 'legacy-per-test'\n")
-    execution, target, _raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
+    _pre_sim_config(tmp_path, "[flows.sim]\n")
+    execution, target, _raw_path, _captured = _execution_fixture(
+        tmp_path, monkeypatch, pre_sim_build_access="legacy-per-test"
+    )
 
     assert _build_coverage(execution, target).success
 
@@ -846,6 +847,7 @@ def _execution_fixture(
     cocotb: bool = False,
     options: SimulationOptions | None = None,
     files: tuple[ResolvedFile, ...] = (),
+    pre_sim_build_access: str | None = None,
 ):
     from tests.booley_checkouts_support import init_repo
 
@@ -894,6 +896,7 @@ def _execution_fixture(
         invoke=_fake_invoke(captured),
         options=options or SimulationOptions(),
         provenance_path=provenance,
+        pre_sim_build_access=pre_sim_build_access,
     )
     target = CoverageTarget(handle.identity, handle.selector, "counter_tb", "generated_main", ())
     return execution, target, raw_path, captured
@@ -1014,6 +1017,7 @@ def test_coverage_record_outcomes_follow_the_flow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """A coverage build or Test Run records the Flow's verdict, not the exit alone (#4964)."""
+    (tmp_path / ".booley").mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     flow = measured_flow(tmp_path)

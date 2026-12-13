@@ -115,10 +115,7 @@ def test_listing_filters_disabled_and_discovers_project_specialist(tmp_path, mon
 
 @pytest.mark.parametrize(
     ("route", "name", "suggestion"),
-    [
-        ("specialist", "simulate", "booley flow sim"),
-        ("flow", "reviewer", "booley specialist reviewer"),
-    ],
+    [("specialist", "sim", "booley flow sim"), ("flow", "reviewer", "booley specialist reviewer")],
 )
 def test_wrong_kind_suggests_canonical_command(tmp_path, capsys, route, name, suggestion):
     # The route handlers are private; the CLI has no public per-route entry (see command()).
@@ -478,7 +475,6 @@ def invoke_mcp(tmp_path, verdict):
             }
         ],
         dispatch=dispatch,
-        canonicalize=lambda name: name,
         on_discovery_error=lambda _error: None,
     )
     asyncio.run(application.call_tool(ProjectSpecialist.name, {"work_dir": str(tmp_path)}))

@@ -10,7 +10,7 @@ from tests.subprocess_budget import run_bounded_child
 from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.runtime.session import inspection
 
-_LOGS_PASS = "job_logs/ is not tracked in git"
+_LOGS_PASS = "common/job_logs/ is not tracked in git"
 
 
 def _git(root: Path, *args: str) -> None:
@@ -38,7 +38,7 @@ def _tuples(
 
 
 def _seed_logs(booley_dir: Path) -> None:
-    logs = booley_dir / "job_logs"
+    logs = booley_dir / "common" / "job_logs"
     logs.mkdir(parents=True)
     (logs / "one.log").write_bytes(b"one\n")
     (logs / "two.log").write_bytes(b"two\n")
@@ -48,16 +48,16 @@ def test_tracked_job_logs_fail_with_count_and_fix(tmp_path: Path) -> None:
     _init_repo(tmp_path)
     booley_dir = tmp_path / ".booley"
     _seed_logs(booley_dir)
-    _git(tmp_path, "add", "-f", "--", ".booley/job_logs")
+    _git(tmp_path, "add", "-f", "--", ".booley/common/job_logs")
 
     findings = _inspect(booley_dir)
 
     assert _tuples(findings) == [
         (
             Severity.FAIL,
-            "job_logs/ has 2 tracked file(s); committed "
+            "common/job_logs/ has 2 tracked file(s); committed "
             "scratch breaks fresh clones in the sandbox",
-            "git rm -r --cached job_logs && commit the removal",
+            "git rm -r --cached common/job_logs && commit the removal",
             None,
             None,
         )

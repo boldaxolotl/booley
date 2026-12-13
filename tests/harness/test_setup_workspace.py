@@ -34,7 +34,7 @@ def _project(tmp_path: Path, booley_toml: str = "[submodules]\npaths = []\n") ->
 
 def _add_worktree(project_root: Path, name: str) -> subprocess.CompletedProcess[str]:
     """Add a plain Git worktree of *project_root* under its Booley Directory."""
-    worktree = project_root / ".booley" / "worktrees" / name
+    worktree = project_root / ".booley" / "common" / "worktrees" / name
     return _git(project_root, "worktree", "add", "-q", "-b", name, str(worktree), "HEAD")
 
 
@@ -44,7 +44,7 @@ def _create_and_set_up(project_root: Path, name: str) -> subprocess.CompletedPro
 
     result = _add_worktree(project_root, name)
     if result.returncode == 0:
-        worktree = project_root / ".booley" / "worktrees" / name
+        worktree = project_root / ".booley" / "common" / "worktrees" / name
         assert prepare_worktree(worktree) is not None
     return result
 
@@ -83,7 +83,7 @@ class TestWorktreeSetup:
             return
 
         assert _create_and_set_up(project_root, "identity").returncode == 0
-        worktree = project_data / "worktrees" / "identity"
+        worktree = project_data / "common" / "worktrees" / "identity"
         assert (
             _git(worktree, "config", "user.name").stdout.strip(),
             _git(worktree, "config", "user.email").stdout.strip(),
@@ -105,7 +105,7 @@ class TestWorktreeSetup:
         result = _create_and_set_up(project_root, slug)
 
         assert result.returncode == 0, result.stderr
-        worktree = project_data / "worktrees" / slug
+        worktree = project_data / "common" / "worktrees" / slug
         assert worktree.is_dir()
         assert _git(worktree, "status", "--short").returncode == 0
         # The worktree carries a copy of the project's .core files; the script
@@ -132,10 +132,10 @@ class TestWorktreeSetup:
 
         project_root, project_data = _project(tmp_path)
         assert _add_worktree(project_root, "locked").returncode == 0
-        worktree = project_data / "worktrees" / "locked"
+        worktree = project_data / "common" / "worktrees" / "locked"
         # Private on purpose: the bound is the only way to observe the wait deterministically.
         monkeypatch.setattr(_setup, "_PARENT_LOCK_TIMEOUT_S", 0.2)
-        lock = project_data / "worktrees" / ".locks" / "_parent_git.lock"
+        lock = project_data / "common" / "worktrees" / ".locks" / "_parent_git.lock"
         lock.parent.mkdir(parents=True)
 
         with lock.open("a+", encoding="utf-8") as handle, nonblocking_file_lock(handle):
@@ -151,7 +151,7 @@ class TestWorktreeSetup:
 
         project_root, project_data = _project(tmp_path)
         assert _add_worktree(project_root, "absolute").returncode == 0
-        worktree = project_data / "worktrees" / "absolute"
+        worktree = project_data / "common" / "worktrees" / "absolute"
         git_dir = _git(worktree, "rev-parse", "--absolute-git-dir").stdout.strip()
         pointer = worktree / ".git"
         # Git hides the pointer on Windows, and a hidden file refuses to be reopened for writing.

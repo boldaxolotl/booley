@@ -43,12 +43,6 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         5735,
     ),
     FeatureFlag(
-        "coverage-test-metrics-removal",
-        "metrics.toml: a coverage table declares coverage metrics only; "
-        "booley init writes the test bound under [defaults.sim]",
-        4387,
-    ),
-    FeatureFlag(
         "coverage-resume",
         "booley flow sim --coverage: one work item per Test Run and a separate merge step",
         2712,

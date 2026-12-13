@@ -278,7 +278,7 @@ def test_unreadable_history_reads_as_empty_and_the_job_runs_alone(
 ) -> None:
     pin_memory_budget(1200)
     booley_dir = _booley_dir(tmp_path)
-    db_path = booley_dir / "runtime" / "jobs" / "slots" / "admission.db"
+    db_path = booley_dir / "common" / "runtime" / "jobs" / "slots" / "admission.db"
     if case == "foreign-legacy-json":
         _write_history(booley_dir, {"$schema": "foreign", "records": []})
     else:
@@ -651,7 +651,7 @@ def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(
     booley_dir = _booley_dir(tmp_path)
     request = JobRequest("synth", "a")
     sizing = admission.MemorySizing(booley_dir)
-    db_path = booley_dir / "runtime" / "jobs" / "slots" / "admission.db"
+    db_path = booley_dir / "common" / "runtime" / "jobs" / "slots" / "admission.db"
 
     def append(target: str, peak: float) -> None:
         resource_history.append_records(

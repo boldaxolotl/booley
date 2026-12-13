@@ -46,7 +46,7 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -65,12 +65,12 @@ from booley.config.agent import (
     required_agent_clis,
     visitor_mode_honoured,
 )
-from booley.config.feature_flags import directory_features, feature_enabled
 from booley.config.host_config import retired_project_policy_message
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     BooleyPaths,
+    create_common_folder,
     init_booley_dir_scope,
     require_supported_layout,
 )
@@ -191,7 +191,7 @@ BOOLEY_TOML_SKELETON = f"""\
 # annotated TESTS_TEMPLATE.toml verbatim, which left the *example* test names
 # (`reset`, `basic`, `stress`) under a `[sim]` key in a real project. Doctor's
 # "tests.toml valid" check passes on that, so a half-finished setup read as
-# healthier than it was, and a simulate run would pin a test that never existed
+# healthier than it was, and a sim run would pin a test that never existed
 # (F-5). Scaffold nothing to declare instead; the template stays package data
 # for the booley-setup skill to read.
 TESTS_TOML_SKELETON = """\
@@ -208,22 +208,6 @@ METRICS_TOML_SKELETON = """\
 # metrics.toml - the Target Metrics that `booley measure` checks.
 #
 # Written by `booley init` with the default bounds only: they apply to a
-# `[<target>.sim]` or `[<target>.coverage]` table, and there is none yet, so
-# nothing is measured. `booley cheat --metrics` explains the file.
-
-[defaults.sim]
-tests_failed_max = 0
-
-[defaults.coverage]
-tests_failed_max = 0
-"""
-
-# With `coverage-test-metrics-removal` on; replaces METRICS_TOML_SKELETON when the
-# flag is deleted.
-SIM_ONLY_METRICS_TOML_SKELETON = """\
-# metrics.toml - the Target Metrics that `booley measure` checks.
-#
-# Written by `booley init` with the default bounds only: they apply to a
 # `[<target>.sim]` table, and there is none yet, so nothing is measured.
 # `booley cheat --metrics` explains the file.
 
@@ -237,17 +221,6 @@ tests_failed_max = 0
 # ---------------------------------------------------------------------------
 
 
-def _metrics_skeleton(booley_dir: Path) -> str:
-    """The ``metrics.toml`` init writes, chosen by the Feature Flags already in *booley_dir*."""
-    features: frozenset[str] = frozenset()
-    # Init also runs over a booley.toml that dispatch would refuse: no flag is on there.
-    with suppress(OSError, ValueError):
-        features = directory_features(booley_dir)
-    if feature_enabled("coverage-test-metrics-removal", features):
-        return SIM_ONLY_METRICS_TOML_SKELETON
-    return METRICS_TOML_SKELETON
-
-
 def _backfill_config_skeletons(
     booley_dir: Path, ctx: InitContext, content: str = BOOLEY_TOML_SKELETON
 ) -> None:
@@ -256,7 +229,7 @@ def _backfill_config_skeletons(
     skeletons = {
         booley_dir_parts.BOOLEY_TOML: content,
         booley_dir_parts.TESTS_TOML: TESTS_TOML_SKELETON,
-        booley_dir_parts.METRICS_TOML: _metrics_skeleton(booley_dir),
+        booley_dir_parts.METRICS_TOML: METRICS_TOML_SKELETON,
     }
     added = [
         entry.pattern
@@ -368,6 +341,33 @@ def _backfill_fusesoc_ignore(booley_dir: Path, ctx: InitContext) -> None:
     ok(f"added {marker} (worktree cores stay out of FuseSoC's --cores-root scan)")
 
 
+def _secure_booley_dir(ctx: InitContext, target: Path) -> bool | None:
+    """Secure *target* to 0700 (check-only: report it); ``None`` when it cannot be inspected."""
+    if os.name == "nt" or stat.S_IMODE(target.stat().st_mode) == 0o700:
+        return False
+    if not ctx.check_only:
+        target.chmod(0o700)
+        ok(f"secured Booley Directory permissions on {target} to 0700")
+        return False
+    warn(f"would secure Booley Directory permissions on {target} to 0700")
+    if os.access(target, os.R_OK | os.X_OK):
+        return True
+    warn(
+        f"backfill report is incomplete: cannot inspect {target} "
+        "without changing directory permissions"
+    )
+    return None
+
+
+def _make_common_folder(ctx: InitContext, target: Path) -> None:
+    """Make ``common/`` holding its ``.gitignore`` in the Main Booley Directory.
+
+    State a skill writes there before any Booley writer runs then stays out of Git.
+    """
+    if not ctx.check_only and BooleyPaths.for_init(ctx.project_root).common_dir == target:
+        create_common_folder(target)
+
+
 def _step_booley_dir(ctx: InitContext) -> None:
     ctx.step_banner("Booley Directory")
     info(f"{'checking' if ctx.check_only else 'initializing'} project at {ctx.project_root}")
@@ -381,25 +381,15 @@ def _step_booley_dir(ctx: InitContext) -> None:
     target = BooleyPaths.for_init(ctx.project_root).checkout_dir
 
     if target.is_dir():
-        permissions_pending = False
-        if os.name != "nt" and stat.S_IMODE(target.stat().st_mode) != 0o700:
-            if ctx.check_only:
-                warn(f"would secure Booley Directory permissions on {target} to 0700")
-                permissions_pending = True
-                if not os.access(target, os.R_OK | os.X_OK):
-                    warn(
-                        f"backfill report is incomplete: cannot inspect {target} "
-                        "without changing directory permissions"
-                    )
-                    ctx.record("booley_dir", "warn", "permissions need 0700")
-                    return
-            else:
-                target.chmod(0o700)
-                ok(f"secured Booley Directory permissions on {target} to 0700")
+        permissions_pending = _secure_booley_dir(ctx, target)
+        if permissions_pending is None:
+            ctx.record("booley_dir", "warn", "permissions need 0700")
+            return
         current(f"Booley Directory found at {target}")
         _backfill_config_skeletons(target, ctx)
         _backfill_project_gitignore(target, ctx)
         _backfill_fusesoc_ignore(target, ctx)
+        _make_common_folder(ctx, target)
         if permissions_pending:
             ctx.record("booley_dir", "warn", "permissions need 0700")
         elif not any(r.name == "booley_dir" and r.status == "warn" for r in ctx.results):
@@ -421,6 +411,7 @@ def _step_booley_dir(ctx: InitContext) -> None:
     # booley.toml + tests.toml + metrics.toml skeletons (idempotent, never overwrites).
     _backfill_config_skeletons(target, ctx, "# booley-init-origin: port\n" + BOOLEY_TOML_SKELETON)
     _backfill_fusesoc_ignore(target, ctx)
+    _make_common_folder(ctx, target)
 
     ok(f"Booley Directory created at {target}")
     info(
@@ -1190,13 +1181,10 @@ def _setup_step_done(key: str, project_root: Path, data: dict) -> bool:
         return booley_dir_parts.AGENTS_MD.under(project_root / BOOLEY_DIR_NAME).is_file()
     raw_flows = data.get("flows")
     flows = raw_flows if isinstance(raw_flows, dict) else {}
-    from booley.targets.flow_names import LEGACY_TO_CANONICAL, config_section
+    from booley.targets.flow_names import config_section
 
     section = config_section(flows, key)
-    section_present = key in flows or any(
-        old in flows and new == key for old, new in LEGACY_TO_CANONICAL.items()
-    )
-    if not section_present:
+    if key not in flows:
         return False
     if section.get("enabled") is False:
         return True

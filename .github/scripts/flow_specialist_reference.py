@@ -139,7 +139,7 @@ def _summarize(text: str) -> str:
 
     Keeps the first sentence, hard-capped. An endpoint's ``description`` is written
     for the *agent* that has to pick flags from it, so it spells out contracts
-    (asic_synthesize's SDC rules, simulate's --trace advice) at a length no
+    (synth's SDC rules, sim's --trace advice) at a length no
     reader wants in a reference table. Callers that render for humans summarize;
     the agent still gets the full text through the MCP schema and `--help`.
     """
@@ -301,7 +301,7 @@ def render_specialists_reference() -> str:
         "seconds (`90` or `90s`), minutes (`30m`), hours (`2h`), and combinations (`1h30m`). "
         "Model-call minimum budgets apply; seconds-only providers round up. "
         "A CLI run is a Standalone Job: it shows in "
-        "the Dashboard and copies its output to `job_logs/standalone/<run_id>/job.log` "
+        "the Dashboard and copies its output to `common/job_logs/standalone/<run_id>/job.log` "
         "in the Project's common Booley Directory (the main checkout's `.booley` from a linked "
         "worktree).",
         "",

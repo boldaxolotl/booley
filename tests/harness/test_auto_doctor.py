@@ -92,7 +92,9 @@ def test_unhealthy_result_cadence(tmp_path, finding, age, reason):
     "files,reason",
     [
         pytest.param(["booley.toml"], "booley.toml", id="config"),
-        pytest.param(["runtime/upgrade_review.json"], "upgrade review", id="upgrade-review"),
+        pytest.param(
+            ["common/runtime/upgrade_review.json"], "upgrade review", id="upgrade-review"
+        ),
         pytest.param(
             ["tests.toml", "configs.toml", "booley.toml", "doctor-waivers.toml"],
             "booley.toml, doctor-waivers.toml, tests.toml, +1 more",

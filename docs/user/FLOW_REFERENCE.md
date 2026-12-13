@@ -224,7 +224,7 @@ deletes them:
 
 | Run started by | Reports | Cleaned up |
 |---|---|---|
-| The Developer Agent | `job_logs/<session>/` in the Main Booley Directory, from any checkout | When any Flow starts in any checkout, once the session is old (see below). |
+| The Developer Agent | `common/job_logs/<session>/` in the Main Booley Directory, from any checkout | When any Flow starts in any checkout, once the session is old (see below). |
 | You, from the CLI | `build/flow-reports/` in the Booley Directory of the checkout you run in, or `--report-dir` | When the same Flow starts again in that checkout, once old (see below); and with the worktree, for a run in a linked worktree. A `--report-dir` is never cleaned. |
 
 When a Flow starts, Booley deletes that Flow's run folders under
@@ -243,12 +243,13 @@ everything. Booley always keeps:
 Each Flow deletes only its own run folders, so a Flow you no longer run keeps
 its old ones until you delete them.
 
-When any Flow starts, Booley also deletes the `job_logs/<session>/` folders
-whose newest file is older than `[retention] job_logs_days` days: 30 unless you
-set it. Set it to `0` to keep every session. A session with a running or queued
-Job is kept. `job_logs/standalone/`, which holds the output of your CLI
-Specialist and `measure` runs, is one such folder: it goes once everything in it
-is old, unless it holds a `measure --target` run, which is never deleted.
+When any Flow starts, Booley also deletes the `common/job_logs/<session>/`
+folders whose newest file is older than `[retention] job_logs_days` days: 30
+unless you set it. Set it to `0` to keep every session. A session with a running
+or queued Job is kept. `common/job_logs/standalone/`, which holds the output of
+your CLI Specialist and `measure` runs, is one such folder: it goes once
+everything in it is old, unless it holds a `measure --target` run, which is
+never deleted.
 
 ### Cleaning up build folders
 
@@ -257,11 +258,13 @@ Simulation keeps each Target's latest reusable build under
 [build reuse](FLOW-SIM.md#build-reuse). Within a Target's folder, Booley
 deletes a build once a newer one replaces it or nothing can reuse it.
 
-When a Flow starts, Booley also deletes the Simulation, FPGA and Synthesis
-build folders under `.booley/build/edalize/` in the checkout it runs in that no
-run has used for `[retention] build_trees_days` days: 14 unless you set it (see
+When a Flow starts, Booley also deletes the Simulation, FPGA, Synthesis, Lint
+and `booley targets <name>` build folders under `.booley/build/edalize/` in the
+checkout it runs in that no run has used for `[retention] build_trees_days`
+days: 14 unless you set it (see
 [Old Flow output](CONFIG.md#old-flow-output-retention)). Set it to `0` to keep
-them. Booley always keeps:
+them. On Windows, Booley keeps the Lint and `booley targets <name>` folders.
+Booley always keeps:
 
 - a folder a run is using;
 - the folders of the Targets the starting Flow is about to run;

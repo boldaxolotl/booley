@@ -31,18 +31,21 @@ def test_history_is_written_and_read_in_main_from_a_worktree(
 ):
     """Resource history is Common Booley State: a worktree neither forks nor hides it."""
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
-    main_db = main / ".booley" / "runtime" / "jobs" / "slots" / "admission.db"
-    worktree_db = worktree / ".booley" / "runtime" / "jobs" / "slots" / "admission.db"
+    main_db = main / ".booley" / "common" / "runtime" / "jobs" / "slots" / "admission.db"
+    worktree_db = worktree / ".booley" / "common" / "runtime" / "jobs" / "slots" / "admission.db"
     monkeypatch.chdir(worktree)
     monkeypatch.setattr(job_resources, "history_records", lambda *_args: [SAMPLE])
+    gitignore = main / ".booley" / "common" / ".gitignore"
 
     assert resources_cli.run(argparse.Namespace(json=False), worktree) == 0
     assert "No Job resource history yet" in capsys.readouterr().out
     assert not main_db.exists() and not worktree_db.exists()
+    assert not gitignore.exists()  # a read creates nothing in common/
 
     job_resources.record_command("sim", None, (), None, None)  # type: ignore[arg-type]
 
     assert main_db.is_file() and not worktree_db.exists()
+    assert gitignore.read_bytes() == b"*\n"
     assert len(resource_history.load_records(main / ".booley")) == 1
     assert not resource_history.history_path(worktree / ".booley").exists()
     assert resources_cli.run(argparse.Namespace(json=False), main) == 0

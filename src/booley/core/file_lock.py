@@ -56,13 +56,24 @@ def _raise_lock_error(exc: OSError) -> None:
     raise exc
 
 
-def acquire_file_lock(handle: IO[Any], *, preserve_contents: bool = False) -> None:
-    """Acquire an exclusive nonblocking lock or raise ``LockContentionError``.
+def shared_locks_supported() -> bool:
+    """Whether :func:`acquire_file_lock` can take a shared lock (``msvcrt`` cannot)."""
+    return sys.platform != "win32"
 
+
+def acquire_file_lock(
+    handle: IO[Any], *, preserve_contents: bool = False, shared: bool = False
+) -> None:
+    """Acquire a nonblocking lock or raise ``LockContentionError``.
+
+    The lock is exclusive; ``shared`` takes one that other shared holders coexist with
+    and an exclusive request is refused under, where :func:`shared_locks_supported`.
     ``preserve_contents`` locks existing Windows byte ranges beyond EOF without
     padding empty files. Errors from preparation or the platform API propagate,
     so broken storage never becomes ordinary contention.
     """
+    if shared and not shared_locks_supported():
+        raise OSError(errno.EOPNOTSUPP, "shared file locks are not supported on this platform")
     if sys.platform == "win32":
         import msvcrt
 
@@ -82,7 +93,7 @@ def acquire_file_lock(handle: IO[Any], *, preserve_contents: bool = False) -> No
     import fcntl
 
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle.fileno(), (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
     except OSError as exc:
         _raise_lock_error(exc)
 
@@ -107,6 +118,7 @@ def wait_for_file_lock(
     timeout_s: float,
     on_wait: Callable[[], None] | None = None,
     preserve_contents: bool = False,
+    shared: bool = False,
 ) -> None:
     """Acquire a lock within *timeout_s*, reporting contention periodically."""
     if not math.isfinite(timeout_s) or timeout_s < 0:
@@ -118,9 +130,9 @@ def wait_for_file_lock(
         first_attempt = False
         try:
             if preserve_contents:
-                acquire_file_lock(handle, preserve_contents=True)
+                acquire_file_lock(handle, preserve_contents=True, shared=shared)
             else:
-                acquire_file_lock(handle)
+                acquire_file_lock(handle, shared=shared)
             return
         except LockContentionError:
             now = monotonic()

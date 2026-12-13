@@ -33,7 +33,6 @@ from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
     MANIFEST_MAX_BYTES,
-    MANIFEST_SCHEMA,
     RESULT_SCHEMA,
     SimulationRecordIntegrityError,
     canonical_json_bytes,
@@ -48,6 +47,7 @@ from booley.flows.sim.record.coordinator import (
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
+from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 from booley.flows.sim.record.store_records import capture_private_image
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputError,
@@ -122,7 +122,7 @@ def test_shareable_variant_compiles_once_and_isolates_attempt_runtime_inputs(
         outcome, compile_count[0], launches, bindings, invocation, handed
     )
     assert [item["cycle_count"] for item in outcome.observations] == [1234, 1234]
-    assert recorded_manifest(store).document["$schema"] == MANIFEST_SCHEMA
+    assert recorded_manifest(store).document["$schema"] == SIMULATION_CHECKPOINT_SCHEMA
     results = _completed_result_documents(store)
     assert all(result.document["$schema"] == RESULT_SCHEMA for result in handed)
     assert [result["observations"][0]["test_run"] for result in results] == ["alpha", "beta"]

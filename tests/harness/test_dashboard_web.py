@@ -89,7 +89,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     git(main, "add", "base.txt")
     git(main, "commit", "-qm", "base")
     (main / ".booley").mkdir()
-    other = main / ".booley" / "worktrees" / "other"
+    other = main / ".booley" / "common" / "worktrees" / "other"
     git(main, "worktree", "add", "-q", "-b", "booley/other", str(other), "HEAD")
     wt = tmp_path / "wt"
     git(main, "worktree", "add", "-q", "-b", "booley/wt", str(wt), "HEAD")
@@ -170,7 +170,7 @@ def _job(
 
         root = standalone_jobs_dir(world.booley)
     else:
-        root = world.booley / "job_logs" / session / ".runtime" / "jobs"
+        root = world.booley / "common" / "job_logs" / session / ".runtime" / "jobs"
     identity = None if pid is None else _live_process(world, pid, rss_kb=rss_kb)
     running = status == "running"
     argv = ([] if target is None else ["--target", target]) + list(extra_argv)
@@ -987,12 +987,14 @@ def test_threads_a_snapshot_has_no_time_for_are_titled_by_a_later_one(
 
 def test_unfinished_jobs_of_old_sessions_are_listed_and_counted(world, monkeypatch):
     for index in range(65):
-        (world.booley / "job_logs" / f"new{index}" / ".runtime" / "jobs").mkdir(parents=True)
+        (world.booley / "common" / "job_logs" / f"new{index}" / ".runtime" / "jobs").mkdir(
+            parents=True
+        )
     _queued_world(world)
     _job(world, "run-s", world.wt, target="t_spawn", status="running")
     _job(world, "run-sa", world.wt, target="t_sa", session=None, status="running", pid=7003)
     # The roots holding the unfinished Jobs are the oldest of all 66.
-    for root in (world.booley / "job_logs").glob("*/.runtime/jobs"):
+    for root in (world.booley / "common" / "job_logs").glob("*/.runtime/jobs"):
         old = root.parent.parent.name in {"sess1", "standalone"}
         stamp = 1_000 if old else 2_000_000_000
         os.utime(root, (stamp, stamp))
@@ -2086,12 +2088,19 @@ def test_flow_declared_result_card_links_render_on_the_card(world, tmp_path):
 
 
 def _setup_viewer_files(world: World) -> dict[str, Path]:
-    log_dir = world.booley / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-view"
+    log_dir = world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-view"
     log_dir.mkdir(parents=True)
     log_file = log_dir / "job.log"
     log_file.write_bytes(b"line 1 <script>alert(1)</script>\n")
     art_dir = (
-        world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-view"
+        world.booley
+        / "common"
+        / "job_logs"
+        / "sess1"
+        / ".runtime"
+        / "flow-reports"
+        / "sim"
+        / "run-view"
     )
     files = {
         "txt": art_dir / "note_&'a.txt",
@@ -2116,6 +2125,7 @@ def _setup_viewer_files(world: World) -> dict[str, Path]:
     _job(world, "run-other", world.other, report={"artifacts": [str(nested_art)]})
     wt_note = (
         world.booley
+        / "common"
         / "job_logs"
         / "sess1"
         / ".runtime"
@@ -2188,7 +2198,16 @@ def test_file_viewer_renders_logs_text_markdown_json_and_binary(world, monkeypat
 def test_file_viewer_bounds_large_files_with_utf8_boundary_and_raw_stream(
     world, tmp_path, monkeypatch
 ):
-    art_dir = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-big"
+    art_dir = (
+        world.booley
+        / "common"
+        / "job_logs"
+        / "sess1"
+        / ".runtime"
+        / "flow-reports"
+        / "sim"
+        / "run-big"
+    )
     big = art_dir / "big.log"
     payload = b"a" * (262144 - 2) + "\U0001f680".encode() + b"tail-marker\n"
     _job(world, "run-big", world.main, report={"artifacts": [str(big)]})
@@ -2321,14 +2340,25 @@ def _setup_ownership_world(
     non_sess_other = world.booley / "build" / "flow-reports" / "sim" / "other-run" / "secret.txt"
     non_sess_other.parent.mkdir(parents=True)
     non_sess_other.write_bytes(b"TOP_SECRET_NON_SESS\n")
-    sess_reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    sess_reports = (
+        world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    )
     sibling_secret = sess_reports / "run-sibling" / "secret.txt"
     evicted_secret = sess_reports / "old-foreign" / "secret.txt"
     evicted_secret.parent.mkdir(parents=True)
     evicted_secret.write_bytes(b"TOP_SECRET_EVICTED\n")
     own_dir = sess_reports / "run-main"
     own_art = own_dir / "ok.txt"
-    own_log = world.booley / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-main" / "job.log"
+    own_log = (
+        world.booley
+        / "common"
+        / "job_logs"
+        / "sess1"
+        / ".runtime"
+        / "jobs"
+        / "run-main"
+        / "job.log"
+    )
     own_log.parent.mkdir(parents=True)
     own_log.write_bytes(b"own log\n")
     (world.main / "sub").mkdir()
@@ -2398,7 +2428,16 @@ def test_file_viewer_enforces_ownership_trusted_roots_and_symlink_safety(
 def test_file_viewer_rejects_symlink_artifacts_and_ancestors(world, tmp_path, monkeypatch):
     outside = tmp_path / "outside_secret.txt"
     outside.write_bytes(b"TOP_SECRET_OUTSIDE\n")
-    own_dir = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-sym"
+    own_dir = (
+        world.booley
+        / "common"
+        / "job_logs"
+        / "sess1"
+        / ".runtime"
+        / "flow-reports"
+        / "sim"
+        / "run-sym"
+    )
     sym_art, anc_dir = own_dir / "sym.txt", own_dir / "anc"
     _job(
         world,
@@ -2455,10 +2494,21 @@ def test_file_viewer_refuses_files_through_symlinked_booley_dir(tmp_path, monkey
     real_booley.mkdir()
     sym_booley = main / ".booley"
     symlink_or_skip(sym_booley, real_booley, target_is_directory=True)
-    log_file = sym_booley / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-sym" / "job.log"
+    log_file = (
+        sym_booley / "common" / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-sym" / "job.log"
+    )
     log_file.parent.mkdir(parents=True)
     log_file.write_bytes(b"symlink booley log\n")
-    rep_dir = sym_booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-sym"
+    rep_dir = (
+        sym_booley
+        / "common"
+        / "job_logs"
+        / "sess1"
+        / ".runtime"
+        / "flow-reports"
+        / "sim"
+        / "run-sym"
+    )
     rep_dir.mkdir(parents=True)
     art = rep_dir / "note.txt"
     art.write_bytes(b"symlink booley art\n")
@@ -2475,7 +2525,7 @@ def test_file_viewer_refuses_files_through_symlinked_booley_dir(tmp_path, monkey
             exit_code=0,
             work_dir=str(main),
         ),
-        sym_booley / "job_logs" / "sess1" / ".runtime" / "jobs",
+        sym_booley / "common" / "job_logs" / "sess1" / ".runtime" / "jobs",
     )
     from booley.harness.dashboard import web
 
@@ -2525,7 +2575,16 @@ def test_dashboard_refuses_symlinked_booley_dir_for_transcripts_and_side_artifac
 
 
 def _transcript_dir(world: World, run_id: str, seq: int, wd: Path | None = None) -> Path:
-    tdir = world.booley / "job_logs" / "sess1" / ".runtime" / "transcripts" / "sim" / str(seq)
+    tdir = (
+        world.booley
+        / "common"
+        / "job_logs"
+        / "sess1"
+        / ".runtime"
+        / "transcripts"
+        / "sim"
+        / str(seq)
+    )
     tdir.mkdir(parents=True, exist_ok=True)
     _job(
         world, run_id, world.main if wd is None else wd, extra_argv=("--transcript-dir", str(tdir))
@@ -2705,7 +2764,7 @@ def _setup_ownership_dirs(world: World, tmp_path: Path) -> tuple[Path, Path, Pat
     (main_t / "ok.jsonl").write_bytes(b"ok\n")
     symlink_or_skip(main_t / "sym.jsonl", secret)
     (other_t / "other.jsonl").write_bytes(b"TOP_SECRET\n")
-    base = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    base = world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
     a_own, a_oth, a_sym = (
         base / "run-own-a" / "a.txt",
         base / "run-oth-a" / "b.txt",
@@ -2781,7 +2840,14 @@ def test_transcript_and_artifact_index_enforce_ownership_and_symlink_safety(
             404,
         )
         own_dir = (
-            world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-own-a"
+            world.booley
+            / "common"
+            / "job_logs"
+            / "sess1"
+            / ".runtime"
+            / "flow-reports"
+            / "sim"
+            / "run-own-a"
         )
         shutil.rmtree(own_dir)
         symlink_or_skip(own_dir, outside_dir, target_is_directory=True)
@@ -2804,12 +2870,32 @@ def test_transcript_and_artifact_index_enforce_ownership_and_symlink_safety(
 def test_snapshot_results_include_card_links_overflow_and_flow_contributors(
     world, tmp_path, monkeypatch
 ):
-    log_f = world.booley / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-rich" / "job.log"
+    log_f = (
+        world.booley
+        / "common"
+        / "job_logs"
+        / "sess1"
+        / ".runtime"
+        / "jobs"
+        / "run-rich"
+        / "job.log"
+    )
     log_f.parent.mkdir(parents=True)
     log_f.write_bytes(b"log ok\n")
-    tdir = world.booley / "job_logs" / "sess1" / ".runtime" / "transcripts" / "sim" / "9"
+    tdir = (
+        world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "transcripts" / "sim" / "9"
+    )
     tdir.mkdir(parents=True)
-    rep = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-rich"
+    rep = (
+        world.booley
+        / "common"
+        / "job_logs"
+        / "sess1"
+        / ".runtime"
+        / "flow-reports"
+        / "sim"
+        / "run-rich"
+    )
     p_a = rep / "long_common_prefix_alpha_common_suffix_directory_name" / "out.txt"
     p_b = rep / "long_common_prefix_beta__common_suffix_directory_name" / "out.txt"
     p_c, p_d, p_e, outside = (
@@ -2976,6 +3062,7 @@ def test_web_snapshot_memory_claims_degrades_on_corrupt_admission_db(tmp_path: P
     from booley.runtime import admission_db
 
     booley_dir = tmp_path / ".booley"
+    booley_dir.mkdir()
     db_path = admission_db.admission_db_path(booley_dir)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db_path.write_bytes(b"corrupt-admission-db")

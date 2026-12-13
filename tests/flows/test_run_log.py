@@ -49,7 +49,7 @@ class TestWriteRunLog:
     def test_written_verbatim(self, tmp_path, writes, max_bytes, expected):
         for text in writes:
             path = run_log.write_run_log(tmp_path, text, max_bytes=max_bytes)
-        # CONTRACT: the simulate summary prints <work_dir>/run.log — the
+        # CONTRACT: the sim summary prints <work_dir>/run.log — the
         # filename must not drift.
         assert path == tmp_path / "run.log"
         assert path.read_text(encoding="utf-8") == expected
@@ -122,8 +122,8 @@ class TestRunLogHeader:
         assert raw.startswith(run_log.RUN_LOG_HEADER_PREFIX.encode())
 
     def test_run_token_prefers_the_job_run_id(self, monkeypatch):
-        monkeypatch.setenv("BOOLEY_RUN_ID", "simulate-20260726T120000-1")
-        assert run_log.current_run_token() == "simulate-20260726T120000-1"
+        monkeypatch.setenv("BOOLEY_RUN_ID", "sim-20260726T120000-1")
+        assert run_log.current_run_token() == "sim-20260726T120000-1"
         monkeypatch.delenv("BOOLEY_RUN_ID")
         assert run_log.current_run_token().startswith("pid")
 

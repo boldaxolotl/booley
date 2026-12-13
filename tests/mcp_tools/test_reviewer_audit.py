@@ -317,7 +317,7 @@ def test_actual_reviewer_evidence_keeps_versioned_project_clean(
     result, _ = run_review(argv(project))
     assert result.exit_code == code
     path = Path(result.detail["audit_evidence"])
-    assert path.parent == data / "reviewer-evidence"
+    assert path.parent == data / "common" / "reviewer-evidence"
     assert path.is_file()
     assert evidence(result) == result.detail
     assert_clean(project)

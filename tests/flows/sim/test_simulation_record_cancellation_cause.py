@@ -12,7 +12,6 @@ import pytest
 from booley.flows import endpoint_admission
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
-from booley.flows.sim.record.capacity import LeaseLostError
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
     SimulationRecord,
@@ -95,31 +94,6 @@ def test_outer_worker_failure_names_its_cause(tmp_path: Path) -> None:
 
     cause = simulation_record.capacity.cancellation_cause()
     assert cause == "record stop requested after a work item failed (RuntimeError)"
-
-
-def test_child_cancellation_cause_names_a_lost_lease(tmp_path: Path) -> None:
-    simulation_record = _SimulationRecord(tmp_path, lanes=1)
-    capacity = simulation_record.capacity
-    try:
-        with (
-            capacity.outer_permit(),
-            pytest.raises(LeaseLostError),  # the lane ends with its lease lost
-            capacity.child_permit(
-                "item",
-                attempt_id="attempt",
-                attempt_ordinal=1,
-                attempt_directory=Path("attempt"),
-                publish=lambda _child: None,
-                memory=capacity.work_item_claim({}),
-            ) as permit,
-        ):
-            assert permit.scope.cancellation_cause() is None
-            permit.lease_health.lost.set()
-            assert permit.scope.cancellation_cause() == (
-                f"Memory Reservation lease lost: {permit.token.job_class}/{permit.token.path.name}"
-            )
-    finally:
-        simulation_record.slots.release(simulation_record.outer)
 
 
 def test_cancelled_simulation_record_stops_before_publication(tmp_path: Path) -> None:

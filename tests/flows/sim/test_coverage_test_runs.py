@@ -200,7 +200,8 @@ def test_flow_records_every_test_run_in_one_coverage_aggregate(tmp_path, monkeyp
 
     assert result.exit_code == 0, result.outcome
     sim_json = next((tmp_path / "reports").rglob("sim_0/simulation.json"))
-    (item,) = json.loads(sim_json.read_text())["checkpoint"]["work_items"]
+    checkpoint = json.loads(sim_json.read_text())["checkpoint"]
+    item = checkpoint["work_items"][0] | checkpoint["work_item_states"][0]
     assert item["kind"] == "coverage_aggregate"
     assert item["selection"]["names"] == ["reset", "wrap"]
     recorded = [run["name"] for run in item["test_runs"]]

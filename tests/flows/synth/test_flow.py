@@ -158,7 +158,7 @@ def _write_execution_config(tmp_path: Path, body: str) -> None:
 _SYN_CORE_TEXT = """\
 CAPI=2:
 name: ::syn_demo:0
-description: asic_synthesize slice fixture
+description: synth slice fixture
 filesets:
   rtl:
     files:
@@ -192,7 +192,7 @@ targets:
 def _fake_synth_resolved(
     work_dir: Path, *, config: str = "lite", toplevel: str = "dut"
 ) -> target_setup.ResolvedTarget:
-    """A ResolvedTarget shaped like a real synth EDAM, under asic_synthesize's work root."""
+    """A ResolvedTarget shaped like a real synth EDAM, under synth's work root."""
     build_root = (
         Path(work_dir) / ".booley" / "build" / "edalize" / "synth" / config / "syn_demo_0" / "syn"
     )
@@ -1050,18 +1050,18 @@ def test_paths_resolve_from_a_worktree_behind_a_linked_ancestor(
 ) -> None:
     """A Codespace worktree sits under the symlinked ``.booley`` entry.
 
-    ``/workspaces/picorv32/.booley/worktrees/zbb`` is physically
-    ``/workspaces/booley-prj-picorv32/worktrees/zbb``. Resolved source
+    ``/workspaces/picorv32/.booley/common/worktrees/zbb`` is physically
+    ``/workspaces/booley-prj-picorv32/common/worktrees/zbb``. Resolved source
     paths are physical, so a relative path taken against the linked
     spelling climbed out of the checkout (``../../../../booley-prj-...``)
     and synthesis reported "Extra RTL file not found".
     """
-    physical = tmp_path / "workspaces" / "booley-prj" / "worktrees" / "zbb"
+    physical = tmp_path / "workspaces" / "booley-prj" / "common" / "worktrees" / "zbb"
     physical.mkdir(parents=True)
     project = tmp_path / "workspaces" / "picorv32"
     project.mkdir()
-    symlink_or_skip(project / ".booley", physical.parent.parent)
-    work_dir = project / ".booley" / "worktrees" / "zbb"
+    symlink_or_skip(project / ".booley", physical.parent.parent.parent)
+    work_dir = project / ".booley" / "common" / "worktrees" / "zbb"
     resolved = _with_synth_mode(_fake_synth_resolved(work_dir), "physical")
     synth_cli.project = work_dir
     # The work root is wiped before each resolution, so the files are staged per call.
@@ -1365,7 +1365,7 @@ def test_real_fusesoc_synth_setup(
     """End-to-end: a real `fusesoc run --setup` leaves a resolved synth EDAM.
 
     Proves the RTL sources/top/typed-params resolve, the build dir is
-    relocatable, and asic_synthesize feeds the resolved filelist + include
+    relocatable, and synth feeds the resolved filelist + include
     dir + defines to the synthesis spec.
     """
     pytest.importorskip("fusesoc")

@@ -378,7 +378,7 @@ Specialists) unless you pass `--report-dir`, and return the usual exit codes.
 ### Where its output goes
 
 A Developer Agent's MCP server writes its logs under
-`job_logs/<session-id>/` in the Main Booley Directory. Use the paths
+`common/job_logs/<session-id>/` in the Main Booley Directory. Use the paths
 the result returns rather than
 guessing.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import tomllib
 from enum import StrEnum
@@ -14,10 +15,13 @@ from booley.core.booley_dir_parts import (
     JOB_LOGS,
     MOVED_BOOLEY_DIR_PATHS,
     PIPELINE_TOML,
+    BooleyDirPart,
 )
 from booley.core.boundary import as_dict
 from booley.core.checkout_role import is_booley_source_checkout
 from booley.core.user_paths import config_dir
+
+logger = logging.getLogger(__name__)
 
 BOOLEY_DIR_NAME = ".booley"
 # Doctor's scratch root inside the Booley Directory; deep checks write Flow reports below it.
@@ -27,9 +31,9 @@ DOCTOR_CHECKS_DIR = DOCTOR_TMP_DIR / "checks"
 # The shared report root Doctor versions before #7247 wrote, at its old location
 # (before ``build/``, ADR 0111): Doctor still deletes what they left there.
 RETIRED_DOCTOR_REPORTS_DIR = Path("tmp", "doctor", "flow-reports")
-# Job logs inside the Booley Directory: one subdirectory per MCP session, whose Flow
-# reports live at ``<session>/.runtime/flow-reports``, plus ``standalone/`` for
-# Standalone Job logs.
+# Job logs inside the Booley Directory (``common/job_logs``): one subdirectory per MCP
+# session, whose Flow reports live at ``<session>/.runtime/flow-reports``, plus
+# ``standalone/`` for Standalone Job logs.
 JOB_LOGS_DIR_NAME = JOB_LOGS.under(Path()).as_posix()
 
 
@@ -63,31 +67,32 @@ class Layout(StrEnum):
     CURRENT = "current"
 
 
-# The top folders the move creates: the first segment of every new row.
-_MOVED_TO_FOLDERS = tuple(
-    dict.fromkeys(new.pattern.split("/", 1)[0] for new in MOVED_BOOLEY_DIR_PATHS.values())
-)
-
-
 class OldBooleyLayoutError(BooleyLayoutError):
-    """A Booley Directory still holds Build Booley State at an earlier version's paths.
+    """A Booley Directory still holds Booley state at an earlier version's paths.
 
     *remaining* lists those paths in map order; *moved* the top folders the move
-    already created, empty for an old layout and not for a half-moved one.
+    already created for them, empty for an old layout and not for a half-moved one;
+    *collisions* the old Common paths whose new path is already present.
     """
 
     def __init__(
-        self, booley_dir: Path, remaining: tuple[str, ...], moved: tuple[str, ...]
+        self,
+        booley_dir: Path,
+        remaining: tuple[str, ...],
+        moved: tuple[str, ...],
+        collisions: tuple[str, ...] = (),
     ) -> None:
         self.booley_dir = booley_dir
         self.remaining = remaining
         self.moved = moved
+        self.collisions = collisions
         state = "has a half-moved" if moved else "has the old"
         super().__init__(
-            f"{booley_dir} {state} Booley Directory layout: Build Booley State remains at "
+            f"{booley_dir} {state} Booley Directory layout: Booley state remains at "
             f"{len(remaining)} path(s) an earlier Booley used ({', '.join(remaining)}); "
-            "every command on this Project except Doctor refuses until they are deleted. Run "
-            "`booley host doctor` on the host, or `booley doctor` in the Sandbox, for the steps"
+            "every command on this Project except Doctor refuses until they are moved or "
+            "deleted. Run `booley host doctor` on the host, or `booley doctor` in the Sandbox, "
+            "for the steps"
         )
 
 
@@ -118,19 +123,69 @@ def _present_inside(booley_dir: Path, old: str) -> bool:
     return _present(path / leaf)
 
 
+def _top_folder(old: str) -> str:
+    """The folder of the current layout that holds what *old* held."""
+    return MOVED_BOOLEY_DIR_PATHS[old].pattern.split("/", 1)[0]
+
+
+def _owning_checkout(booley_dir: Path) -> Path | None:
+    """The checkout whose own ``.booley`` *booley_dir* is, else ``None``."""
+    checkout = booley_dir.parent
+    return (
+        checkout if booley_dir.name == BOOLEY_DIR_NAME and (checkout / ".git").exists() else None
+    )
+
+
+def _common_state_routes_to_main(booley_dir: Path) -> bool:
+    """Whether Common Booley State of *booley_dir* resolves in another Main Booley Directory.
+
+    The routing rule resolution uses: *booley_dir* is its checkout's own ``.booley``,
+    that checkout's main checkout is another directory, and that main's ``.booley``
+    is a real directory. A separate Git directory, a submodule or an unreadable
+    pointer keeps Common state in *booley_dir* itself.
+    """
+    checkout = _owning_checkout(booley_dir)
+    if checkout is None:
+        return False
+    try:
+        main = main_checkout_root(checkout)
+    except BooleyLayoutError:
+        return False
+    if main is None or main.resolve() == checkout.resolve():
+        return False
+    main_dir = main / BOOLEY_DIR_NAME
+    return main_dir.is_dir() and not main_dir.is_symlink()
+
+
 def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
-    """The refusal for a Booley Directory still holding old Build paths, else ``None``.
+    """The refusal for a Booley Directory still holding old Booley state paths, else ``None``.
 
     Only a real directory with a Project's state is classified: a link keeps its
     own refusal, and a user-home ``~/.booley`` without Project config is not one.
+    Old Common paths count only where Common state resolves: a linked worktree's
+    own Booley Directory, whose Common state lives in the Main one, is checked for
+    old Build paths only.
     """
     if not booley_dir.is_dir() or booley_dir.is_symlink() or is_non_project_home_entry(booley_dir):
         return None
-    remaining = tuple(old for old in MOVED_BOOLEY_DIR_PATHS if _present_inside(booley_dir, old))
+    skip_common = _common_state_routes_to_main(booley_dir)
+    remaining = tuple(
+        old
+        for old, row in MOVED_BOOLEY_DIR_PATHS.items()
+        if not (skip_common and row.part is BooleyDirPart.COMMON)
+        and _present_inside(booley_dir, old)
+    )
     if not remaining:
         return None
-    moved = tuple(folder for folder in _MOVED_TO_FOLDERS if _present(booley_dir / folder))
-    return OldBooleyLayoutError(booley_dir, remaining, moved)
+    folders = dict.fromkeys(_top_folder(old) for old in remaining)
+    moved = tuple(folder for folder in folders if _present(booley_dir / folder))
+    collisions = tuple(
+        old
+        for old in remaining
+        if MOVED_BOOLEY_DIR_PATHS[old].part is BooleyDirPart.COMMON
+        and _present(MOVED_BOOLEY_DIR_PATHS[old].under(booley_dir))
+    )
+    return OldBooleyLayoutError(booley_dir, remaining, moved, collisions)
 
 
 def _require_moved_layout(booley_dir: Path) -> None:
@@ -222,6 +277,24 @@ def git_common_directory(root: Path) -> Path | None:
             marker = (marker / common.read_text(encoding="utf-8").strip()).resolve()
         return marker.resolve()
     return marker.resolve() if marker.is_dir() else None
+
+
+def main_checkout_root(checkout: Path) -> Path | None:
+    """Return the main checkout of *checkout*'s repository, or ``None`` if unreadable.
+
+    A bare repository, submodule or separate git dir has no ``.git`` directory
+    to take the main checkout from. A malformed marker raises ``BooleyLayoutError``.
+    """
+    try:
+        common = git_common_directory(checkout)
+    except OSError:
+        return None
+    if common is not None and not common.is_dir():
+        logger.warning("Git pointer %s names a missing repository", checkout / ".git")
+        return None
+    if common is None or common.name != ".git":
+        return None
+    return common.parent
 
 
 def layout_metadata_location(root: Path) -> tuple[Path, Path | None]:

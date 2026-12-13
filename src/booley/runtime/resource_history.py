@@ -1,8 +1,8 @@
 """Per-Project Job resource history: transactional SQLite WAL store, ignored by Git.
 
 The history lives in the shared SQLite WAL database at
-``<Booley Directory>/runtime/jobs/slots/admission.db`` (``runtime/`` is
-Git-ignored). Writers serialize via ``BEGIN IMMEDIATE`` transactions and bump a
+``<Booley Directory>/common/runtime/jobs/slots/admission.db`` (``common/``
+is Git-ignored). Writers serialize via ``BEGIN IMMEDIATE`` transactions and bump a
 monotonic ``history_revision`` counter in ``store_meta`` on every commit. Each
 history key keeps its newest ``MAX_JOBS_PER_KEY`` Jobs' records, with no
 overall cap. A key whose newest record is older than ``MAX_KEY_AGE`` is deleted
@@ -20,6 +20,7 @@ from typing import Any, NamedTuple
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import keep_unreadable
+from booley.core.booley_dir import create_common_folder
 from booley.core.boundary import (
     as_dict,
     is_str_list,
@@ -273,6 +274,7 @@ def _prune_group(conn: Any, group: _GroupKey) -> None:
 def append_records(booley_dir: Path, records: list[dict[str, Any]]) -> None:
     """Validate and append *records* transactionally, applying retention and expiry."""
     new_rows = [_row_for_record(record) for record in records]
+    create_common_folder(booley_dir)
     db_path = admission_db.admission_db_path(booley_dir)
     with admission_db.open_write(db_path) as conn:
         meta = admission_db.ensure_resource_history_schema(conn, db_path)

@@ -1,4 +1,4 @@
-<!-- Template for .booley/SETUP-PLAN.md — written by the booley-setup
+<!-- Template for .booley/common/SETUP-PLAN.md — written by the booley-setup
      skill's Step 0 (plan phase). Copy, fill, and delete these comments.
      Statuses: draft → approved | auto-approved → executing → complete. -->
 

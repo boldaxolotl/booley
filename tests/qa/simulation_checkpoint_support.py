@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from booley.flows.sim.record.codec import MANIFEST_SCHEMA
+from booley.flows.sim.record.planning import PLAN_FIELDS
 from booley.flows.sim.record.projection import (
     SIMULATION_CHECKPOINT_SCHEMA,
     SIMULATION_PROJECTION_SCHEMA,
@@ -18,8 +18,6 @@ RECORD_ID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
 #: A digest of the right form only; ``seal`` records the value Booley computes.
 MANIFEST_SHA256 = "sha256:" + "a" * 64
 V4_PROJECTION_SCHEMA = "booley.simulation-projection/v4"
-#: Checkpoint keys outside the frozen workload.
-_ENVELOPE_KEYS = ("manifest_sha256", "checkout_root", "coverage_reference")
 _ITEM_STATE_KEYS = ("state", "attempt_count", "active_attempt", "result")
 
 
@@ -84,7 +82,12 @@ def write_simulation_json(
         "coverage_reference": None,
         "required_suite": {"names": [names[0] for names in _names(work_items)]},
         "fingerprints": {"workload_sha256": "sha256:" + "1" * 64},
-        "work_items": work_items,
+        "work_items": [
+            {k: v for k, v in item.items() if k not in _ITEM_STATE_KEYS} for item in work_items
+        ],
+        "work_item_states": [
+            {k: item[k] for k in ("work_item_id", *_ITEM_STATE_KEYS)} for item in work_items
+        ],
     }
     projection = {
         "$schema": SIMULATION_PROJECTION_SCHEMA,
@@ -104,6 +107,18 @@ def _names(work_items: list[dict[str, object]]) -> list[list[str]]:
     return [item["selection"]["names"] for item in work_items]  # type: ignore[index]
 
 
+def edit_item(
+    checkpoint: dict[str, Any], index: int, mutate: Callable[[dict[str, Any]], object]
+) -> None:
+    """Apply *mutate* to work item *index* as one dict of plan and run state, then split it back."""
+    item = checkpoint["work_items"][index] | checkpoint["work_item_states"][index]
+    mutate(item)
+    checkpoint["work_items"][index] = {k: v for k, v in item.items() if k not in _ITEM_STATE_KEYS}
+    checkpoint["work_item_states"][index] = {
+        k: v for k, v in item.items() if k in ("work_item_id", *_ITEM_STATE_KEYS)
+    }
+
+
 def rewrite(path: Path, mutate: Callable[[dict[str, Any]], object]) -> None:
     """Apply *mutate* to the JSON document at *path* and write it back canonically."""
     document = json.loads(path.read_bytes())
@@ -116,13 +131,9 @@ def seal(path: Path) -> Path:
 
     def mutate(document: dict[str, Any]) -> None:
         checkpoint = document["checkpoint"]
-        manifest = {k: v for k, v in checkpoint.items() if k not in _ENVELOPE_KEYS}
-        manifest["$schema"] = MANIFEST_SCHEMA
-        manifest["work_items"] = [
-            {k: v for k, v in item.items() if k not in _ITEM_STATE_KEYS}
-            for item in checkpoint["work_items"]
-        ]
-        checkpoint["manifest_sha256"] = document_digest(manifest)
+        checkpoint["manifest_sha256"] = document_digest(
+            {k: v for k, v in checkpoint.items() if k in PLAN_FIELDS}
+        )
 
     rewrite(path, mutate)
     return path

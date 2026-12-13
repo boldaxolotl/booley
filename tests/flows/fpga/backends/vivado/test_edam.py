@@ -1,6 +1,6 @@
 """Unit tests for booley.flows.fpga.backends.vivado.edam — Edalize vivado-flow helpers (ADR 0019).
 
-Covers the three Booley-side halves of the fpga_impl
+Covers the three Booley-side halves of the fpga
 conversion: the vivado EDAM build, the resolved run command, and the report
 post-processor (validated against a captured Vivado impl log). The actual
 live Vivado run is exercised separately.

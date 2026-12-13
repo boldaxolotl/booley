@@ -289,29 +289,15 @@ def test_fresh_booley_dir_is_private_lf_and_valid(repo, monkeypatch, capsys):  #
     for path in scaffolds:
         assert b"\r\n" not in path.read_bytes(), path.name
     metrics = tomllib.loads((booley_dir / "metrics.toml").read_text(encoding="utf-8"))
-    assert metrics == {
-        "defaults": {"sim": {"tests_failed_max": 0}, "coverage": {"tests_failed_max": 0}}
-    }
+    assert metrics == {"defaults": {"sim": {"tests_failed_max": 0}}}
     capsys.readouterr()
     assert _measure(monkeypatch, repo, "--validate") == 0
     assert "declares no `[<target>.<flow>]` table" in capsys.readouterr().out
 
-    with (booley_dir / "booley.toml").open("ab") as config:
-        config.write(b'\n[features]\nenable = ["coverage-test-metrics-removal"]\n')
-    (booley_dir / "metrics.toml").unlink()
+    earlier = b"[defaults.sim]\ntests_failed_max = 0\n[defaults.coverage]\ntests_failed_max = 0\n"
+    (booley_dir / "metrics.toml").write_bytes(earlier)
     _initialize(repo)
-
-    written = (booley_dir / "metrics.toml").read_bytes()
-    assert tomllib.loads(written.decode()) == {"defaults": {"sim": {"tests_failed_max": 0}}}
-    assert _measure(monkeypatch, repo, "--validate") == 0
-    _initialize(repo)
-    assert (booley_dir / "metrics.toml").read_bytes() == written
-
-    # Init runs over a [features] table that dispatch refuses: no flag is on there.
-    (booley_dir / "booley.toml").write_bytes(b'[features]\nenable = ["no-such-flag"]\n')
-    (booley_dir / "metrics.toml").unlink()
-    _initialize(repo)
-    assert (booley_dir / "metrics.toml").read_bytes() == init_cmd.METRICS_TOML_SKELETON.encode()
+    assert (booley_dir / "metrics.toml").read_bytes() == earlier
 
 
 @pytest.mark.parametrize("mode", [0o755, 0o700])

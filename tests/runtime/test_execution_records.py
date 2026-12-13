@@ -78,7 +78,9 @@ def _publish_malformed(booley_dir: Path) -> None:
 
 
 def _publish_elsewhere(booley_dir: Path) -> None:
-    _publish()(booley_dir.parent / "foreign")
+    foreign = booley_dir.parent / "foreign"
+    foreign.mkdir()
+    _publish()(foreign)
 
 
 def _descends(pid: int, ancestor: int) -> bool:
@@ -117,6 +119,7 @@ _INHERITED_CASES = {
 @pytest.mark.parametrize("case", _INHERITED_CASES.values(), ids=_INHERITED_CASES)
 def test_verified_inherited_execution(tmp_path: Path, case: _Inherited) -> None:
     booley_dir = tmp_path / "current"
+    booley_dir.mkdir()
     if case.publish is not None:
         case.publish(booley_dir)
 
@@ -155,7 +158,7 @@ def test_gc_keeps_slot_referenced_and_nonterminal_execution_records(tmp_path: Pa
     _old_terminal(tmp_path, unreferenced)
     _old_terminal(tmp_path, referenced)
     _old_terminal(tmp_path, running, state="running")
-    slots_root = tmp_path / "runtime" / "jobs" / "slots"
+    slots_root = tmp_path / "common" / "runtime" / "jobs" / "slots"
     store = job_slots.SlotStore(slots_root)
     store.submit(
         job_slots.CLASS_MEMORY,
@@ -415,13 +418,13 @@ def test_execution_paths_and_runtime_callers_in_linked_worktree(
     paths = execution_paths("a" * 32)
     assert (
         paths.root.resolve()
-        == (main / ".booley" / ".runtime" / "executions" / ("a" * 32)).resolve()
+        == (main / ".booley" / "common" / ".runtime" / "executions" / ("a" * 32)).resolve()
     )
     assert not (main / ".booley" / ".runtime").exists()
     assert worktree_state_dir(worktree).resolve() == (main / ".booley").resolve()
     sub = worktree / "sub"
     sub.mkdir()
-    worktree_runtime = (worktree / ".booley" / ".runtime").resolve()
+    worktree_runtime = (worktree / ".booley" / "common" / ".runtime").resolve()
     worktree_build = (worktree / ".booley" / "build").resolve()
     for target in (worktree, sub):
         roots = {p.resolve() for p in isolation.owned_copy_roots(target)}

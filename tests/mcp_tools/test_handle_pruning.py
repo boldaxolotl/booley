@@ -25,7 +25,7 @@ def pruning():
 
 
 def jobs_root(booley_dir: Path) -> Path:
-    return booley_dir / "job_logs/old/.runtime/jobs"
+    return booley_dir / "common/job_logs/old/.runtime/jobs"
 
 
 def add_job(

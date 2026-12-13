@@ -1,6 +1,6 @@
 """The Measurement Run store in Common Booley State (ADR 0092, #3045).
 
-Layout: ``<Main Booley Directory>/measurements/<project_tree>/<run_id>.json``, and a
+Layout: ``<Main Booley Directory>/common/measurements/<project_tree>/<run_id>.json``, and a
 run's text reports under ``.../<run_id>/<n>-<flow>/<name>`` (``n`` is the table's
 index, which keeps ``:`` and ``#`` of a VLNV out of Windows paths).
 
@@ -28,6 +28,7 @@ from typing import Any
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import WriteOnceConflictError, atomic_write_once
+from booley.core.booley_dir import common_path
 from booley.core.boundary import require_dict
 from booley.core.timefmt import parse_timestamp
 from booley.evidence.measurement_runs import MeasurementStoreError
@@ -175,6 +176,7 @@ class MeasurementStore:
 
         The directory is the Main Booley Directory, or a ``--target`` run's Job directory.
         """
+        self._booley_dir = main_booley_dir
         self._root = booley_dir_parts.MEASUREMENTS.under(main_booley_dir)
 
     def write(self, run: MeasurementRun, reports: Sequence[FlowReport]) -> StoredRun:
@@ -193,6 +195,7 @@ class MeasurementStore:
         if document_path.exists():
             raise WriteOnceConflictError(f"Measurement Run already stored: {document_path}")
         copies, kept, dropped = _plan_reports(run, reports)
+        common_path(self._booley_dir, booley_dir_parts.MEASUREMENTS)
         content = json.dumps(run_document(run, kept, dropped), indent=2, allow_nan=False)
         try:
             for source, relative in copies:

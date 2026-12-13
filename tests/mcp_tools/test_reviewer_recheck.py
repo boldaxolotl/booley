@@ -573,7 +573,7 @@ def test_recheck_reads_only_the_given_file_and_writes_only_its_evidence(
     elsewhere.parent.mkdir()
     evidence.replace(elsewhere)
     booley_dir = BooleyPaths.from_ambient(project).common_dir
-    assert not list((booley_dir / "reviewer-evidence").glob("*.json"))
+    assert not list((booley_dir / "common" / "reviewer-evidence").glob("*.json"))
     before = {p for p in booley_dir.rglob("*") if p.is_file()}
 
     result, _ = recheck(

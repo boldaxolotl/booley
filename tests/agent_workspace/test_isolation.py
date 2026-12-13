@@ -163,8 +163,10 @@ def test_owned_copy_roots_keep_every_disposable_booley_directory_copy(tmp_path, 
     (booley / "booley.toml").write_text('[project]\nname = "p"\n', encoding="utf-8")
     for name in ("BOOLEY_DIR", "BOOLEY_RUNTIME_DIR", "BOOLEY_LOGS_DIR"):
         monkeypatch.delenv(name, raising=False)
-    names = ("build", ".runtime", "runtime", "selftest", "worktrees", "t3-worktrees")
-    names += ("logs", "job_logs")
+    names = ("build", "common/.runtime", "common/runtime", "selftest", "common/worktrees")
+    names += ("t3-worktrees", "common/logs", "common/job_logs")
+    # Old Common paths an earlier layout left (ADR 0111) stay disposable too.
+    names += ("worktrees", "logs", "job_logs")
     # Old Build paths an earlier layout left (ADR 0111), such as a copied testbench.
     names += ("flow-reports", "mcp-tool-reports", "tmp/doctor", "tmp/setup")
     assert {booley / name for name in names} <= set(owned_copy_roots(tmp_path))
