@@ -179,11 +179,12 @@ Try:
   and `# reset:` line, with `--clock` (stderr override line in text mode,
   suppressed in `--format json`), `--reset`, and `--with-reset`. Cross-check
   one request-to-frame latency with Cocotb.
-- Build (`fixtures/known-trace.vcd`): run `bwave build` from positional VCD,
-  `--scope qa`, and stdin into disposable `.fst` outputs — exit 0, empty
-  stdout, stderr `# wrote <path>` plus clock header/verdict, no leftover
+- Build (`fixtures/known-trace.vcd`): run `bwave build` from positional VCD and
+  stdin into disposable `.fst` outputs, plus `--scope qa` on a disposable
+  multi-scope VCD (confirming out-of-scope signals are excluded) — exit 0,
+  empty stdout, stderr `# wrote <path>` plus clock header/verdict, no leftover
   `.progress` sidecar, and queryable stores. Negative `build` checks: unmatched
-  `--scope`, signal-less VCD, old `.bwave` output, and `--format json` each
+  `--scope`, signal-less VCD, a `.bwave` output path, and `--format json` each
   exit 2 without leaving a store; missing input VCD exits 1. Discard disposable
   files when done.
 - Oracle `fixtures/known-trace.vcd` (truth: `fixtures/known-trace-events.json`):
