@@ -38,11 +38,6 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "reviewed-commits", "booley review: Declared Reviews of a commit and its Review Runs", 3064
     ),
     FeatureFlag(
-        "egress-probes",
-        "booley doctor: in a proxy Sandbox, connect to the egress proxy and check that direct egress is blocked",
-        5939,
-    ),
-    FeatureFlag(
         "coverage-resume",
         "booley flow sim --coverage: one work item per Test Run and a separate merge step",
         2712,

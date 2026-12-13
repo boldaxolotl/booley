@@ -48,8 +48,6 @@ servers inherit none.
   - Both FAILs are unwaivable. The way out is to declare an Unproxied Sandbox.
   - The whole probe takes at most 3.5 s. It samples six targets and does not
     prove that all direct egress is blocked.
-  - The probes ship behind the Feature Flag `egress-probes` until the next
-    minor release.
 - The variable is a declaration, not the security boundary. Any process in a
   Sandbox can set it for itself, and Booley never removes a proxy variable the
   Sandbox delivered, so flipping it only stops Booley adding its own proxy

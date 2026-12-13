@@ -61,48 +61,24 @@ def _rows(root, needle):
 
 
 @pytest.mark.parametrize(
-    ("mode", "resolves", "needle", "severity", "check_id", "fix", "flag"),
+    ("mode", "needle", "severity", "check_id", "fix"),
     [
-        ("unproxied", False, "Unproxied Sandbox", Severity.WARN, "sandbox.unproxied", "", False),
-        (None, False, "does not resolve", Severity.FAIL, None, "`booley bootstrap`", False),
-        (None, True, "booley-proxy", Severity.PASS, None, "", False),
-        ("bogus", True, "BOOLEY_EGRESS", Severity.FAIL, None, "`proxy` or `unproxied`", False),
-        ("unproxied", True, "Unproxied Sandbox", Severity.WARN, "sandbox.unproxied", "", True),
-        ("bogus", True, "BOOLEY_EGRESS", Severity.FAIL, None, "`proxy` or `unproxied`", True),
-        (None, True, "accepts connections", Severity.PASS, None, "", True),
+        ("unproxied", "Unproxied Sandbox", Severity.WARN, "sandbox.unproxied", ""),
+        ("bogus", "BOOLEY_EGRESS", Severity.FAIL, None, "`proxy` or `unproxied`"),
+        (None, "accepts connections", Severity.PASS, None, ""),
     ],
-    ids=[
-        "unproxied",
-        "unresolved-proxy",
-        "resolved-proxy",
-        "invalid-mode",
-        "flag-unproxied",
-        "flag-invalid",
-        "flag-probed-proxy",
-    ],
+    ids=["unproxied", "invalid-mode", "probed-proxy"],
 )
 def test_egress_mode_row(
-    sandbox_doctor,
-    monkeypatch,
-    network,
-    feature_flags,
-    mode,
-    resolves,
-    needle,
-    severity,
-    check_id,
-    fix,
-    flag,
+    sandbox_doctor, monkeypatch, network, mode, needle, severity, check_id, fix
 ):
-    """Flag off, Doctor only resolves the proxy; with it on, an unproxied or invalid mode is unchanged."""
+    """An unproxied or invalid mode is not probed; a proxy Sandbox is, with no Feature Flag."""
     if mode:
         monkeypatch.setenv("BOOLEY_EGRESS", mode)
-    if flag:
-        feature_flags.enable(sandbox_doctor / ".booley", "egress-probes")
-    network.resolve = {"booley-proxy": ["127.0.0.1"]} if resolves else {}
-    probing = flag and mode is None and resolves
+    probing = mode is None
     # Where Doctor must not probe, every connect would show open egress and a dead proxy.
     proxy = "accept" if probing else ConnectionRefusedError()
+    network.resolve = {"booley-proxy": ["127.0.0.1"]}
     network.answers = {
         ("127.0.0.1", 8080): proxy,
         **_direct(TimeoutError() if probing else "accept"),
@@ -127,25 +103,6 @@ def test_unproxied_warning_is_waivable(sandbox_doctor, monkeypatch, network):
     [row] = _rows(sandbox_doctor, "Unproxied Sandbox")
 
     assert row.severity is Severity.WAIVED
-
-
-@pytest.mark.parametrize(
-    ("delivered", "host"),
-    [("http://proxy.corp:3128", "proxy.corp"), ("corp-gw:3128", "corp-gw")],
-    ids=["with-scheme", "scheme-less"],
-)
-def test_delivered_proxy_host_is_the_one_resolved(
-    sandbox_doctor, monkeypatch, network, delivered, host
-):
-    """A proxy the environment delivered (e.g. `booley shell`) is checked, not booley-proxy."""
-    monkeypatch.setenv("HTTPS_PROXY", delivered)
-    network.resolve = {host: ["127.0.0.1"]}
-
-    [passed] = _rows(sandbox_doctor, host)
-
-    assert passed.severity is Severity.PASS
-    assert host in network.lookups
-    assert "booley-proxy" not in network.lookups
 
 
 @pytest.mark.parametrize(
@@ -187,9 +144,8 @@ def test_delivered_proxy_host_is_the_one_resolved(
     ids=["named-proxy", "https-default-port", "loopback-literal", "loopback-name"],
 )
 def test_egress_probes_pass_when_the_proxy_answers_and_direct_egress_is_blocked(
-    sandbox_doctor, monkeypatch, network, feature_flags, url, resolve, port, v4, v6, phrases
+    sandbox_doctor, monkeypatch, network, url, resolve, port, v4, v6, phrases
 ):
-    feature_flags.enable(sandbox_doctor / ".booley", "egress-probes")
     monkeypatch.setenv("HTTPS_PROXY", url)
     host = url.split("//")[-1].split(":")[0]
     network.resolve = {host: resolve} if resolve else {}
@@ -206,6 +162,7 @@ def test_egress_probes_pass_when_the_proxy_answers_and_direct_egress_is_blocked(
     assert len(rows) == 1, "no PASS row says the proxy accepts connections"
     [row] = rows
     assert host in row.message
+    assert "booley-proxy" not in network.lookups
     assert all(phrase in row.message for phrase in phrases)
     targets = {address for address, _ in DIRECT_TARGETS}
     direct = [c for c in network.connects if c[0] in targets]
@@ -323,18 +280,8 @@ _BLOCK_OPEN = os.strerror(errno.EADDRNOTAVAIL)
     ],
 )
 def test_egress_probe_failures_are_not_waivable(
-    sandbox_doctor,
-    monkeypatch,
-    network,
-    feature_flags,
-    url,
-    resolve,
-    answers,
-    check_id,
-    needle,
-    fix,
+    sandbox_doctor, monkeypatch, network, url, resolve, answers, check_id, needle, fix
 ):
-    feature_flags.enable(sandbox_doctor / ".booley", "egress-probes")
     monkeypatch.setenv("HTTPS_PROXY", url)
     gate = threading.Event()
     network.resolve = {"proxy.corp": ["10.0.0.5"], **resolve}

@@ -14,7 +14,6 @@ import hashlib
 import json
 import mmap
 import os
-import socket
 import subprocess
 import sys
 import tomllib
@@ -36,7 +35,6 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings, Severity
 from booley.audit.doctor_waivers import warning
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
-from booley.config.feature_flags import feature_enabled, readable_features
 from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import GATEWAY_AUTH
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
@@ -1417,12 +1415,8 @@ def _effective_proxy_url() -> str:
     return next((url for url in proxy_urls if url), idk.PROXY_URL)
 
 
-def _check_current_runtime_egress(
-    _pass: Check, _warn: Check, _fail: FailWithId, *, probes: bool = False
-) -> None:
-    """Report the declared Sandbox egress mode and whether the proxy answers.
-
-    Without *probes* only the proxy host's resolution is checked."""
+def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: FailWithId) -> None:
+    """Report the declared Sandbox egress mode and probe a `proxy` Sandbox's egress."""
     from booley.runtime import runtime_context
 
     if os.environ.get("BOOLEY_CONTAINER") != "1":
@@ -1441,24 +1435,7 @@ def _check_current_runtime_egress(
             "egress proxy, so egress is not mediated by Booley"
         )
         return
-    proxy_url = _effective_proxy_url()
-    if probes:
-        _check_egress_probes(proxy_url, _pass, _fail)
-        return
-    # A scheme-less value such as `corp:3128` parses with no hostname unless
-    # given the netloc marker.
-    host = (
-        urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}").hostname or idk.PROXY_HOST
-    )
-    try:
-        socket.getaddrinfo(host, None)
-    except OSError:
-        _fail(
-            f"egress proxy {host} does not resolve; agent and model-service calls cannot leave this Sandbox",
-            "on the host, run `booley bootstrap` to restore the egress proxy, or `booley session up` to work in a Booley-issued Sandbox; a hand-written spec can instead declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in its containerEnv",
-        )
-        return
-    _pass(f"egress proxy {host} resolves")
+    _check_egress_probes(_effective_proxy_url(), _pass, _fail)
 
 
 _DEFAULT_PROXY_PORTS = {"": 80, "http": 80, "https": 443}
@@ -1477,6 +1454,8 @@ def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> Non
     """FAIL a `proxy` Sandbox whose proxy does not answer or whose direct egress is open.
 
     Neither FAIL is waivable: `_fail` never consults the Project's waivers."""
+    # A scheme-less value such as `corp:3128` parses with no hostname unless
+    # given the netloc marker.
     parts = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}")
     host = parts.hostname or idk.PROXY_HOST
     port = _proxy_port(parts)
@@ -1549,9 +1528,7 @@ def _run_container_checks(
     _check_current_runtime_git_identity(
         project, checkout, reporter.pass_, reporter.warn_, reporter.skip_
     )
-    flags = readable_features(None if checkout is None else checkout.project_root)
-    probes = feature_enabled("egress-probes", flags)
-    _check_current_runtime_egress(reporter.pass_, reporter.warn_, reporter.fail_, probes=probes)
+    _check_current_runtime_egress(reporter.pass_, reporter.warn_, reporter.fail_)
     _run_sandbox_payload_checks(project, checkout, image, verbose, reporter)
 
 
