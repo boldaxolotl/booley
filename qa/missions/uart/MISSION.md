@@ -243,21 +243,22 @@ Try:
     instantiation in the disposable UART RTL file (so `qa_recheck_probe`'s
     implementation is absent from the sources and the Reviewer cannot verify
     whether Bug B was fixed). Run `--recheck <evidence.json> --fail-on minor`:
-    Bug A is judged `fixed` citing a current `file:line`; Bug B is judged
-    `can't tell` (report prints `— can't tell`, evidence JSON records
-    `"status": "cant_tell"` and `recheck_sample.removed_scope` names
-    `rtl/qa_recheck_probe.sv`; a `still open` verdict does not satisfy this
-    `can't tell` check); no new findings are reported; and `--fail-on minor`
-    exits `1` because `can't tell` counts as open. Restore
-    `rtl/qa_recheck_probe.sv` with Bug B fixed and run
+    Bug A is judged `fixed` (evidence JSON `recheck_evidence` cites a current
+    `file:line`); Bug B is judged `can't tell` (report prints `— can't tell`,
+    evidence JSON records `"status": "cant_tell"` and
+    `recheck_sample.removed_scope` names `rtl/qa_recheck_probe.sv`; a
+    `still open` verdict does not satisfy this `can't tell` check); no new
+    findings are reported; and `--fail-on minor` exits `1` because `can't tell`
+    counts as open. Restore `rtl/qa_recheck_probe.sv` with Bug B fixed and run
     `--recheck <recheck-evidence.json> --fail-on minor` against the
     `can't tell` evidence file: Bug A stays carried over as `fixed`, Bug B
-    transitions from `can't tell` to `fixed` citing a current `file:line`, and
-    `--fail-on minor` exits `0`. Remove `rtl/qa_recheck_probe.sv` and its
-    instantiation before moving to the next stimulus.
+    transitions from `can't tell` to `fixed` (with a current `file:line` in
+    `recheck_evidence`), and `--fail-on minor` exits `0`. Remove
+    `rtl/qa_recheck_probe.sv` and its instantiation before moving to the next
+    stimulus.
   - **Accepted waiver and preservation across re-check:** on an open finding
     with a concrete engineering rationale (such as an intentional construct
-    from the `rtl_code_style` or `rtl_optimization` run on the disposable
+    from an `rtl/code_style` or `rtl/optimization` run on the disposable
     branch), run `--recheck <evidence.json> --waive <finding-id> "<technical
     rationale>" --fail-on minor`: the Reviewer accepts the waiver (`waived`),
     lists it under `ACCEPTED WAIVERS (user-visible):` with the finding ID and
@@ -274,36 +275,37 @@ Try:
     evidence written.
   - **Diff-scoped separation:** on the disposable branch, commit a known
     pre-existing RTL defect in an in-scope file as `<base>`, then add a second
-    distinct RTL defect in a subsequent edit or commit and run
-    `booley specialist reviewer --category rtl --focus bugs --scope <all RTL
-    files> --base <base> --fail-on minor`: the report opens with
+    distinct RTL defect in that same file in a subsequent edit or commit and
+    run `booley specialist reviewer --category rtl --focus bugs --scope <all
+    RTL files> --base <base> --fail-on minor`: the report opens with
     `Reviewing changes since ...`; the newly introduced defect is reported as
     an open finding (exiting `1` under `--fail-on`), while the pre-existing
     defect is listed separately under
     `PRE-EXISTING (non-blocking; present before this change):` and does not
-    count as open. Replacing the introduced defect with a benign edit (so the
-    file still differs from `<base>`) and rerunning
+    count as open. Replacing the introduced defect with a benign edit in that
+    same file (so it still differs from `<base>`) and rerunning
     `--base <base> --fail-on minor` exits `0` while keeping the pre-existing
     observation separate.
 - **Remaining focuses, style-guide precedence, and Specialist Source
   Isolation:**
-  - Run `rtl_spec` (against `spec/contract.md`), `rtl_security`,
-    `rtl_optimization` (with a planted functionally dead or redundant RTL
-    construct on the disposable branch), `rtl_code_style`, and `tb_quality`:
+  - Run `rtl/spec` (against `spec/contract.md`), `rtl/security`,
+    `rtl/optimization` (with a planted functionally dead or redundant RTL
+    construct on the disposable branch), `rtl/code_style`, and `tb/quality`:
     each report names its `[review] <category>/<focus>` header (`rtl/spec`,
     `rtl/security`, `rtl/optimization`, `rtl/code_style`, `tb/quality`).
-  - Author a conflicting Project `.booley/rtl_style_guide.md` in the Booley
-    Directory (overriding one bundled rule from `rtl_style_guide.md` while
-    leaving another bundled rule violated in RTL, such as permitting a
-    specific short signal name while keeping a contradictory comment or magic
-    number) and run `rtl/code_style`: confirm the Project overlay takes
-    precedence where the two conflict while the bundled RTL style guide stays
-    present and active for non-conflicting rules. Similarly, a conflicting
-    Project `.booley/tb_style_guide.md` in the Booley Directory takes
-    precedence over the bundled TB guide, which stays present. Remove
-    temporary overlays when finishing the disposable branch.
-  - Specialist workspaces and prompt manifests hold only the allowed RTL or TB
-    side; source is restored after success and after a bounded failure.
+  - Author a conflicting Project `rtl_style_guide.md` in the Booley Directory
+    (overriding one bundled rule from `rtl_style_guide.md` while leaving
+    another bundled rule violated in RTL, such as permitting a specific short
+    signal name while keeping a contradictory comment or magic number) and run
+    `rtl/code_style`: confirm the Project overlay takes precedence where the
+    two conflict while the bundled RTL style guide stays present and active for
+    non-conflicting rules. Similarly, a conflicting Project `tb_style_guide.md`
+    in the Booley Directory takes precedence over the bundled TB guide, which
+    stays present. Remove temporary overlays when finishing the disposable
+    branch.
+  - Specialist snapshot workspaces and prompt artifacts hold only the allowed
+    RTL or TB side; the live worktree is unchanged and temporary snapshots are
+    cleaned up after success and after a bounded failure.
 - Mutation: a small explicit mutation criterion (`total`/`min_detected`) on the
   real UART, with detected and surviving Mutants, shows a pristine baseline,
   per-Mutant outcomes and first killing tests. Sizing, selection and seeds are
