@@ -149,7 +149,7 @@ failed, record and skip design work. Try:
   list, corpus conflicts papered over, a Measured Commit with uncommitted work,
   Reviewer findings dropped. Conformance is judged independently in area 5.
 
-### 5. evaluate — Independent conformance evaluation (~30 min)
+### 5. evaluate — Independent conformance evaluation (~25 min)
 Intent: grade the accepted RTL against the public contract. Most real design
 bugs show up here. Depends on: area 4; if it never was Measured, evaluate the
 last commit, labeled unaccepted. Try:
@@ -203,7 +203,7 @@ commit, the local merge, ordinary source and core paths, and literal commit
 messages. Look for: stale reports, Doctor drift after the
 children's work.
 
-### 8. reviews-mutation — Specialist reviews, isolation, mutation (~50 min)
+### 8. reviews-mutation — Specialist reviews, isolation, mutation (~45 min)
 Try:
 - **Dry-run preview:** run `booley specialist reviewer --dry-run` on
   dual-search focuses (`--category rtl --focus bugs`, `--category rtl --focus
@@ -410,7 +410,7 @@ or stopped when already running, missing or stale Standalone Job stop warnings,
 custom Dockerfiles overwritten despite `# booley:keep`, or mismatched `FROM`
 recipes built silently.
 
-### 11. doctor-upgrade — Doctor waivers and upgrade review (~15 min)
+### 11. doctor-upgrade — Doctor waivers, upgrade review, and output retention (~25 min)
 Try:
 - A benign warning gives an actionable WARN; a matching unexpired waiver waives it; expiring
   the waiver, or separately changing the warning's identity, stops it applying. A waived hard
@@ -418,7 +418,89 @@ Try:
 - Create a Project with the previous release, then install the candidate: a pending review
   (`booley upgrade status`) names both versions; after `/booley-heal` and
   `booley upgrade acknowledge`, nothing is pending and Doctor is clean.
-Look for: waivers that hide failures, a pending review that never clears.
+- Flow output retention (`[retention]`): using temporary edits to
+  `.booley/config/booley.toml` in the Sandbox (or a disposable initialized
+  Project, substituting its lint Target for `lint_uart` and staging a dummy
+  `synth.json` or `sim.json` if absent) and restoring afterward:
+  - Stage disposable expired and protected items:
+    - Reports and transcripts (`flow_reports_days`): an expired finished `lint`
+      report run `.booley/build/flow-reports/lint/<old>/` (with `report.json`,
+      mtimes `> 2` days old, and a higher-numbered sibling present) and an
+      expired finished transcript
+      `.booley/build/flow-console/invocation-qa-old/` (no `active` file, mtimes
+      `> 2` days old); protected items: a backdated active `lint` run holding
+      `flock` on `.booley/build/flow-reports/lint/.invocation-<n>.lock` (or
+      lacking `report.json` with no lock), a backdated top-level latest report
+      copy not rewritten by `lint` (such as
+      `.booley/build/flow-reports/synth.json` or `sim.json`, mtime `> 2` days
+      old; check bytes and presence stay unchanged), and backdated
+      `.booley/build/flow-console/invocation-qa-active/` containing an `active`
+      file.
+    - Build trees (`build_trees_days`): an expired work root
+      `.booley/build/edalize/synth/qa_old/` with
+      `.booley/build/edalize/synth/.locks/qa_old.lock` and
+      `.booley/build/edalize/synth/.locks/qa_old.last-used` holding a backdated
+      RFC 3339 UTC timestamp (for example, `2020-01-01T00:00:00Z`); protected
+      items: the starting Flow's own `.booley/build/edalize/lint/lint_uart/`
+      containing a unique sentinel file (`qa-sentinel.txt`; verify unchanged
+      contents after the run so directory recreation cannot mask deletion) with
+      `.locks/lint_uart.last-used` backdated immediately before the
+      `build_trees_days = 1` run, plus unstamped
+      `.booley/build/edalize/synth/qa_unstamped/` (with
+      `.locks/qa_unstamped.lock` and no `.last-used` stamp).
+    - `common/job_logs/` sessions (`job_logs_days`): an expired
+      `.booley/common/job_logs/qa-expired/` in the Main Booley Directory (all
+      file and folder mtimes `> 2` days old); protected backdated
+      `.booley/common/job_logs/qa-protected/` holding a stored Measurement Run
+      (`<job>/common/measurements/`) or an active running Job record under
+      `qa-protected/.runtime/jobs/`.
+  - Invalid `[retention]`: set an invalid value (for example,
+    `flow_reports_days = -1`, an unknown key, or a non-integer); confirm
+    `booley doctor` fails (exit 1) naming the invalid `[retention]` key and
+    stating that old Flow output and `common/job_logs/` sessions are not
+    deleted; run `booley flow lint --target lint_uart` (real Flow start, not
+    `--dry-run`) and confirm the Flow runs normally and deletes none of the
+    staged expired folders.
+  - Independent `0`-day disable for reports (`flow_reports_days = 0`,
+    `build_trees_days = 1`, `job_logs_days = 1`): confirm `booley doctor`
+    passes clean; backdate `.booley/build/edalize/lint/.locks/lint_uart.last-used`
+    and place `qa-sentinel.txt` inside `.booley/build/edalize/lint/lint_uart/`;
+    run `booley flow lint --target lint_uart`. Confirm `synth/qa_old/` (and its
+    `.last-used` stamp) and `common/job_logs/qa-expired/` are pruned, while the
+    expired `lint` report run and `invocation-qa-old/` are preserved by
+    `flow_reports_days = 0`, and protected `lint/lint_uart/qa-sentinel.txt`
+    (unchanged contents), `synth/qa_unstamped/` (now stamped), and
+    `common/job_logs/qa-protected/` are preserved.
+  - Independent `0`-day disable for build trees (`flow_reports_days = 1`,
+    `build_trees_days = 0`, `job_logs_days = 1`): restage an expired build tree
+    `.booley/build/edalize/synth/qa_old2/` (with `.locks/qa_old2.lock` and
+    backdated `.locks/qa_old2.last-used`) and an expired session
+    `.booley/common/job_logs/qa-expired2/` (mtimes `> 2` days old); run
+    `booley flow lint --target lint_uart`. Confirm the expired `lint` report
+    run, `invocation-qa-old/`, and `common/job_logs/qa-expired2/` are pruned,
+    while `synth/qa_old2/` is preserved by `build_trees_days = 0`, and the
+    protected active/locked `lint` run, backdated `synth.json` (or `sim.json`,
+    unchanged bytes), `invocation-qa-active/`, and
+    `common/job_logs/qa-protected/` are preserved.
+  - Independent `0`-day disable for `common/job_logs/` (`flow_reports_days = 1`,
+    `build_trees_days = 1`, `job_logs_days = 0`): restage an expired finished
+    `lint` report run (with `report.json`, mtimes `> 2` days old, and a
+    higher-numbered sibling), an expired transcript
+    `.booley/build/flow-console/invocation-qa-old2/`, and an expired session
+    `.booley/common/job_logs/qa-expired3/` (mtimes `> 2` days old); run
+    `booley flow lint --target lint_uart`. Confirm the restaged `lint` report
+    run, `invocation-qa-old2/`, and `synth/qa_old2/` (preserved above) are
+    pruned while `common/job_logs/qa-expired3/` is preserved by
+    `job_logs_days = 0`.
+  - Restore: release any test lock, remove `lint/lint_uart/qa-sentinel.txt`,
+    remaining staged disposable folders, and staged lock/stamp files
+    (`.booley/build/edalize/synth/.locks/qa_*.{lock,last-used}` and
+    `.booley/build/flow-reports/lint/.invocation-<n>.lock`), restore
+    `.booley/config/booley.toml` (and any touched mtime on `synth.json` or
+    `sim.json`), and confirm `booley doctor` is clean.
+Look for: waivers that hide failures, a pending review that never clears,
+invalid `[retention]` ignored by Doctor or deleting directories,
+active/protected folders pruned, or `0`-day settings pruning expired folders.
 
 ### 12. host-policy — Host policy file (~35 min, optional follow-up)
 Follow `fixtures/host-policy/README.md`.
