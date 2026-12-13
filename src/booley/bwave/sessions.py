@@ -4,7 +4,7 @@ bwave trace-session + marker persistence.
 
 Owns the "persist/lookup registered traces and named markers on disk"
 responsibility, split out of ``cli.py`` (which keeps trace *discovery* and
-the CLI/flag-translation layer). Concretely this module holds:
+the CLI dispatch layer). Concretely this module holds:
 
   - The on-disk session store (``SessionStore``) and its load/save primitives.
   - Trace registration under named aliases (``register`` subcommand).
