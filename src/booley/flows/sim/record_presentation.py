@@ -12,7 +12,7 @@ from typing import cast
 
 from booley.flows.metric_declarations import metrics_document
 from booley.flows.sim.coverage_json import FrozenJson
-from booley.flows.sim.coverage_point_query import CoverageRecordMetadata
+from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
 from booley.flows.sim.coverage_policy import coverage_metrics
 from booley.flows.sim.coverage_record import CoverageRollup
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome

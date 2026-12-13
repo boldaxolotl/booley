@@ -13,6 +13,7 @@ from booley.core.boundary import BoundaryError
 from booley.flows.sim.coverage_analysis_input import (
     CoverageSourceClosure,
     coverage_sources,
+    open_coverage_point_query,
     verified_source_snapshot,
 )
 from booley.flows.sim.coverage_evidence import (
@@ -23,11 +24,10 @@ from booley.flows.sim.coverage_evidence import (
     decode_coverage_evidence_audit,
 )
 from booley.flows.sim.coverage_json import freeze_coverage_mapping
-from booley.flows.sim.coverage_point_query import (
+from booley.flows.sim.coverage_point_query_contract import (
     CoveragePointQueryError,
     CoverageSourceView,
     IndexedCoveragePoint,
-    open_coverage_point_query,
 )
 from booley.flows.sim.coverage_record import (
     CoverageCapability,
@@ -35,8 +35,7 @@ from booley.flows.sim.coverage_record import (
     encode_coverage_point,
     encode_coverage_point_id,
 )
-from booley.flows.sim.coverage_record_store import publish_coverage_record
-from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query, publish_coverage_record
 from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.test_coverage_record import _valid_document
 from tests.mcp_tools.test_coverage_analyst import LINE_10_SHA256, TEN_LINE_RTL, source_project
@@ -922,10 +921,7 @@ def test_mcp_dispatch_points_page_stays_within_response_budget(
     tmp_path, monkeypatch, fresh_evidence_session
 ):
     from booley.flows.sim.coverage_record import encode_coverage_point, encode_coverage_point_id
-    from booley.flows.sim.coverage_record_store import (
-        load_coverage_record,
-        publish_coverage_record,
-    )
+    from booley.flows.sim.coverage_sqlite import load_coverage_record, publish_coverage_record
     from booley.mcp._protocol_handlers import dispatch_coverage_evidence
 
     record_path = source_project(tmp_path, TEN_LINE_RTL)

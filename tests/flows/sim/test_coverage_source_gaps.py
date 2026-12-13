@@ -3,8 +3,8 @@
 from dataclasses import replace
 
 from booley.flows.sim.coverage_json import freeze_coverage_mapping
-from booley.flows.sim.coverage_record_store import load_coverage_record
 from booley.flows.sim.coverage_source_gaps import GAP_CODE, source_gap_report_lines
+from booley.flows.sim.coverage_sqlite import load_coverage_record
 from tests.flows.sim.test_coverage_transaction import NativeExecution, gap_plan, run_target
 
 

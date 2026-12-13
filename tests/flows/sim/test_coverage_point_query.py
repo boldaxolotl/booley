@@ -11,10 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.sim import coverage_point_query as cpq
-from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError, CoverageSourceClosure
+from booley.flows.sim import coverage_point_query_contract as cpq
+from booley.flows.sim.coverage_analysis_input import (
+    CoverageAnalysisError,
+    CoverageSourceClosure,
+    open_coverage_point_query,
+)
 from booley.flows.sim.coverage_json import content_digest, freeze_coverage_mapping
-from booley.flows.sim.coverage_point_query import coverage_point_detail
+from booley.flows.sim.coverage_point_query_contract import coverage_point_detail
 from booley.flows.sim.coverage_record import (
     CoverageCapability,
     CoverageFinding,
@@ -24,9 +28,8 @@ from booley.flows.sim.coverage_record import (
     DurableTargetIdentity,
     encode_coverage_point_id,
 )
-from booley.flows.sim.coverage_record_store import publish_coverage_record
 from booley.flows.sim.coverage_source_gaps import GAP_CODE
-from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query, publish_coverage_record
 from tests.flows.sim.coverage_record_test_support import (
     corrupt_coverage_record_with_invalid_thresholds,
     decode_document,
@@ -118,12 +121,7 @@ def _query_uncovered(
 def test_uncovered_points_helper_is_retired() -> None:
     from dataclasses import fields
 
-    from booley.flows.sim import (
-        coverage_json,
-        coverage_point_query_contract,
-        coverage_record_store,
-        coverage_record_types,
-    )
+    from booley.flows.sim import coverage_json, coverage_record_types, coverage_sqlite
 
     for name in (
         "uncovered_points",
@@ -134,8 +132,6 @@ def test_uncovered_points_helper_is_retired() -> None:
         "coverage_point_matches",
     ):
         assert not hasattr(cpq, name), name
-    for name in ("coverage_point_covered", "coverage_point_matches"):
-        assert not hasattr(coverage_point_query_contract, name), name
     for name in (
         "_LEGACY_GZIP_POINT_STORE_SCHEMA",
         "_LEGACY_GZIP_POINT_STORE_NAME",
@@ -144,7 +140,7 @@ def test_uncovered_points_helper_is_retired() -> None:
         "_load_legacy_gzip_record",
         "decode_coverage_record",
     ):
-        assert not hasattr(coverage_record_store, name), name
+        assert not hasattr(coverage_sqlite, name), name
     assert not hasattr(coverage_json, "POINT_STORE_LINE_JSON")
     ref_fields = {f.name for f in fields(coverage_record_types.CoveragePointStoreReference)}
     assert "uncompressed_bytes" not in ref_fields
@@ -515,7 +511,7 @@ def test_open_lifecycle_context_manager_and_unwrapped_open_errors(tmp_path: Path
     record = decode_document(_valid_document(), _TARGET_ID)
     coverage_path = _persist_record(tmp_path, record)
 
-    with cpq.open_coverage_point_query(coverage_path) as query:
+    with open_coverage_point_query(coverage_path) as query:
         assert isinstance(query, SqliteCoveragePointQuery)
         assert query.metadata.coverage_record_id == record.coverage_record_id
         assert query.metadata.total_points == len(record.points)
@@ -536,14 +532,12 @@ def test_open_lifecycle_context_manager_and_unwrapped_open_errors(tmp_path: Path
         query.__enter__()
 
     with pytest.raises(CoverageAnalysisError) as missing_exc:
-        cpq.open_coverage_point_query(
-            tmp_path / "reports/sim/99/targets/sim_counter/coverage.json"
-        )
+        open_coverage_point_query(tmp_path / "reports/sim/99/targets/sim_counter/coverage.json")
     assert missing_exc.value.__cause__ is not None
 
     corrupt_coverage_record_with_invalid_thresholds(coverage_path)
     with pytest.raises(CoverageAnalysisError) as corrupt_exc:
-        cpq.open_coverage_point_query(coverage_path)
+        open_coverage_point_query(coverage_path)
     assert corrupt_exc.value.__cause__ is not None
 
 
