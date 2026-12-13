@@ -13,6 +13,7 @@ from booley.flows.memory_admission import plan_memory_claim
 from booley.runtime import job_slots
 from booley.runtime.job_slots import HOLDING, QUEUED, SlotStore
 from booley.runtime.resource_history import HistoryKey
+from tests.adapter_call_support import adapter_call
 from tests.test_job_slots import FakeWorld, make_store, spawn
 
 BUDGET_MIB = 10_000.0
@@ -215,7 +216,9 @@ def test_synth_target_end_is_reported_unless_baseline(
     from booley.flows.synth.flow import SynthMetrics
 
     flow = _synth_flow(role)
-    flow.parse_args(["--target", "a", "--work-dir", str(tmp_path), "--timeout-ms", "1000"])
+    adapter_call(flow).parse_args(
+        ["--target", "a", "--work-dir", str(tmp_path), "--timeout-ms", "1000"]
+    )
 
     def synthesize(_target: str):
         if failure == "raises":
@@ -295,7 +298,7 @@ def test_synth_job_requests_plan_the_tools_the_target_runs(
     (tmp_path / "chip.sv").write_bytes(b"module chip; endmodule\n")
     (tmp_path / "chip.core").write_bytes(SYNTH_CORE.encode())
     flow = AsicSynthesizeFlow()
-    flow.parse_args(["--target", selector, "--work-dir", str(tmp_path), *argv])
+    adapter_call(flow).parse_args(["--target", selector, "--work-dir", str(tmp_path), *argv])
     handle = TargetCatalog.build(tmp_path).select(selector, for_flow="synth")
 
     assert flow.memory_job_requests((handle, handle)) == (
@@ -325,7 +328,9 @@ def test_fpga_target_end_is_reported_unless_baseline(
     from booley.flows.fpga.flow import FpgaImplFlow, FpgaMetrics
 
     flow = FpgaImplFlow()
-    flow.parse_args(["--target", "a", "--work-dir", str(tmp_path), "--timeout-ms", "1000"])
+    adapter_call(flow).parse_args(
+        ["--target", "a", "--work-dir", str(tmp_path), "--timeout-ms", "1000"]
+    )
     flow._execution_role = role
 
     def implement(_target: str):

@@ -73,8 +73,6 @@ def flow_schema(endpoint: Any) -> dict[str, Any]:
     properties = schema["properties"]
     properties["timeout_ms"].update(type="integer", minimum=1)
     if endpoint.name == "sim":
-        properties.pop("_legacy_elab_only", None)
-        properties.pop("_legacy_standalone", None)
         # Omission is semantic for manifest resume: even an explicit
         # ``simulate`` conflicts. The Flow defaults only after selecting the
         # non-resume path.

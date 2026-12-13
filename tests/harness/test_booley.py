@@ -928,18 +928,12 @@ def test_session_leaves_lifecycle_timeout_to_the_main_boundary(session_main, mon
         tlr._cmd_session(_parse_argv(monkeypatch, "session", "up"), Path.cwd())
 
 
-@pytest.mark.parametrize("command", ["up", "enter", "status", "validate", "refresh"])
-def test_project_root_is_not_exposed_on_unrelated_session_commands(command, monkeypatch):
-    with pytest.raises(SystemExit):
-        _parse_argv(monkeypatch, "session", command, "--project-root", "/tmp/project")
-
-
 @pytest.mark.parametrize("option", ["--project-root", "-p"])
-def test_removed_alias_still_runs_with_a_project_notice(session_main, tmp_path, capsys, option):
-    assert session_main.run("down", option, str(tmp_path)) == 0
-    notice = capsys.readouterr().err
-    assert option in notice
-    assert "--project" in notice
+def test_removed_project_root_alias_is_a_usage_error(session_main, tmp_path, capsys, option):
+    with pytest.raises(SystemExit) as error:
+        session_main.run("down", option, str(tmp_path))
+    assert error.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
 
 
 def test_session_refresh_capacity_refusal_precedes_spec_and_sandbox_change(

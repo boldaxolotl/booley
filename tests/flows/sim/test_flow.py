@@ -27,6 +27,7 @@ from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_unit
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime import runtime_context
 from booley.runtime.endpoint_execution import ExecutionResult
+from tests.adapter_call_support import adapter_call
 from tests.flows.sim.leased_session import canned_build_session
 from tests.flows.sim.simulation_record_boundary import (
     FAIL_PROCESS,
@@ -560,7 +561,7 @@ def test_default_report_root_uses_project_data(tmp_path: Path, monkeypatch):
 
 class TestTimeout:
     def test_mcp_default_timeout_allows_trace_retry(self, tmp_path: Path):
-        flow = SimulateFlow()
+        flow = adapter_call(SimulateFlow())
         flow.parse_args(["--work-dir", str(tmp_path), "--target", "lite"])
         # Private seam: the wrapper timeout is read only by the MCP watchdog, not by a result.
         default_run_s = flow._get_timeout()  # pyright: ignore[reportPrivateUsage]
@@ -569,7 +570,7 @@ class TestTimeout:
         assert SimulateFlow.default_timeout >= retry_allowance
 
     def test_custom_timeout(self, tmp_path: Path):
-        flow = SimulateFlow()
+        flow = adapter_call(SimulateFlow())
         flow.parse_args(
             ["--work-dir", str(tmp_path), "--target", "lite", "--timeout-ms", "120000"]
         )
@@ -588,7 +589,7 @@ class TestTimeout:
         test = _projection(tmp_path)["tests"][0]
         assert test["timed_out"] is True
         assert test["execution"] == "timeout"
-        hint = "raise --timeout-ms or [flows.sim].timeout_ms if the test legitimately needs longer"
+        hint = "raise --timeout or [flows.sim].timeout_ms if the test legitimately needs longer"
         assert "TIMEOUT: simulation exceeded" in test["error_tail"]
         assert hint in test["error_tail"]
         assert hint in run.result.outcome.report_text

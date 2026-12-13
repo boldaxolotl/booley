@@ -24,6 +24,7 @@ from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.mcp.flow_adapter import flow_schema
 from booley.targets.domain import FuseSocError
+from tests.adapter_call_support import adapter_call
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     committed_results,
@@ -189,7 +190,7 @@ COMPLETION_LABEL_CASES = (
 def test_simulation_record_completion_label_requires_complete_test_identity(
     tmp_path: Path,
 ) -> None:
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     flow.parse_args(["--work-dir", str(tmp_path), "--target", "sim_0,sim_1", "--coverage"])
 
     for observations, expected in COMPLETION_LABEL_CASES:
@@ -717,9 +718,11 @@ def test_multi_target_collector_error_preserves_completed_and_later_targets(tmp_
         "".join(f'[sim_{i}]\ntests = ["reset"]\n' for i in range(3)),
         tools=("verilator", "verilator", "verilator"),
     )
-    flow = SimulateFlow(
-        coverage_execution=lambda handle, options, _commands, _access: NativeExecution(
-            missing=handle.name == "sim_1"
+    flow = adapter_call(
+        SimulateFlow(
+            coverage_execution=lambda handle, options, _commands, _access: NativeExecution(
+                missing=handle.name == "sim_1"
+            )
         )
     )
     request = flow.parse_args(
@@ -1345,7 +1348,7 @@ def test_resume_refusal_command_repeats_the_record(
     assert shlex.split(line) == ["booley", "flow", "sim", "--target", "sim_0", *expected]
     assert "Add the original" not in text
     argv = shlex.split(line)[3:]
-    request = SimulateFlow().parse_args(["--work-dir", str(tmp_path), *argv])
+    request = adapter_call(SimulateFlow()).parse_args(["--work-dir", str(tmp_path), *argv])
     result = SimulateFlow(coverage_execution=lambda *_args: NativeExecution()).execute(request)
     assert result.exit_code == 0
 
@@ -1550,7 +1553,9 @@ def test_interactive_collection_then_exact_coverage_record_analysis(tmp_path, mo
     coverage_record = next(tmp_path.rglob("targets/sim_0/coverage.json"))
     model = Model()
     analyst = CoverageAnalystSpecialist(model=model)
-    analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(coverage_record)])
+    adapter_call(analyst).parse_args(
+        ["--work-dir", str(tmp_path), "--record", str(coverage_record)]
+    )
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     report = analyst.coverage_analyst(coverage_record).to_dict()
     assert report["$schema"] == "booley.coverage-analysis/v4"
@@ -1977,7 +1982,7 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
     )
     before = _tree_snapshot(tmp_path)
 
-    result = SimulateFlow(coverage_execution=execution_factory).execute_cli(
+    result = adapter_call(SimulateFlow(coverage_execution=execution_factory)).execute_cli(
         [
             "--work-dir",
             str(tmp_path),

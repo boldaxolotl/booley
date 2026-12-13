@@ -363,7 +363,7 @@ def _install_project_options(parser: argparse.ArgumentParser) -> None:
 
     def install(node, route):
         dest = "_cli_project_" + "_".join(route or ("root",))
-        add_project_option(node, dest, cheat=route == ("cheat",))
+        add_project_option(node, dest)
         for action in node._actions:
             if isinstance(action, argparse._SubParsersAction):
                 for name, child in action.choices.items():
@@ -379,9 +379,7 @@ def _install_project_options(parser: argparse.ArgumentParser) -> None:
 def _resolve_cli_selection(args: argparse.Namespace) -> Path:
     from booley.flows.cli_selection import resolve_selection
 
-    selection = args._cli_selection
-    root = resolve_selection(selection.value, legacy=selection.legacy)
-    return root
+    return resolve_selection(args._cli_selection.value)
 
 
 def _extract_endpoint_selection(parser, args) -> None:
@@ -397,7 +395,7 @@ def _extract_endpoint_selection(parser, args) -> None:
     # A superset of the tokens that can reach a selector, including short clusters
     # such as -qC../b; a false positive only costs one probe parse.
     if not any(
-        token.split("=", 1)[0] in {"--project", "--work-dir"}
+        token.split("=", 1)[0] == "--project"
         or (token.startswith("-") and not token.startswith("--") and "C" in token)
         for token in tail
     ):
@@ -585,22 +583,9 @@ def _describe_commands(
     parser.epilog = "\n".join(_wrap(_ROOT_FOOTER, width))
 
 
-def _project_root_parent(dest: str) -> argparse.ArgumentParser:
-    """A reusable ``--project-root``/``-p`` alias owned by one subcommand route."""
-    from booley.flows.cli_arguments import add_project_root_alias
-
-    parent = argparse.ArgumentParser(add_help=False)
-    add_project_root_alias(parent, dest, short=True)
-    return parent
-
-
 def _add_cheat_subparser(sub) -> None:
     """Add the `cheat` subparser: one `--<section>` flag per cheatsheet section."""
-    from booley.flows.cli_selection import ProjectHelpFormatter
-
-    cheat_p = sub.add_parser(
-        "cheat", help="Print quick-reference cheatsheet", formatter_class=ProjectHelpFormatter
-    )
+    cheat_p = sub.add_parser("cheat", help="Print quick-reference cheatsheet")
     cheat_sections = cheat_p.add_argument_group(
         "sections", "Print only these sections (combinable; default: list section flags)"
     )
@@ -664,7 +649,6 @@ def _add_host_subparser(sub) -> None:
     doctor_p = host_sub.add_parser(
         "doctor",
         help=help_text,
-        parents=[_project_root_parent("_cli_project_host_doctor")],
         description="Check host, Docker, Sandbox Image and Sandbox Issuance readiness. "
         "It changes nothing and never starts the Sandbox.",
     )
@@ -676,7 +660,6 @@ def _add_doctor_subparser(sub) -> None:
     doctor_p = sub.add_parser(
         "doctor",
         help="Run setup and environment health checks [may invoke provider probe]",
-        parents=[_project_root_parent("_cli_project_doctor")],
         description="Check setup and environment health. Deep checks may invoke a Specialist provider authorization and memory probe unless skipped.",
     )
     _add_report_mode_arguments(doctor_p)
@@ -999,7 +982,6 @@ _ENTER_HELP = (
 def _add_session_subparser(sub) -> None:
     """Add lifecycle controls for the Sandbox."""
 
-    root_opt = _project_root_parent("_cli_project_session_down")
     session_p = sub.add_parser("session", help="Start, enter, pair, refresh, or stop the Sandbox")
     session_sub = session_p.add_subparsers(
         dest="session_command", metavar="{up,enter,pair,down,status,validate,refresh}"
@@ -1022,7 +1004,7 @@ def _add_session_subparser(sub) -> None:
         nargs=argparse.REMAINDER,
         help="Optional command, e.g. `booley session enter -- booley doctor`",
     )
-    session_sub.add_parser("down", help="Stop and remove the Sandbox", parents=[root_opt])
+    session_sub.add_parser("down", help="Stop and remove the Sandbox")
     session_sub.add_parser("status", help="Print running/stopped/absent, or a pending recovery")
     session_sub.add_parser("validate", help="Validate the host-issued Sandbox specification")
     prepare_p = session_sub.add_parser("prepare")
@@ -1128,8 +1110,6 @@ def _normalize_project_options(parser, args) -> None:
     from booley.flows.cli_selection import collect_project_selection
 
     collect_project_selection(parser, args)
-    if args.command == "cleanup" and not hasattr(args, "project_root"):
-        args.project_root = ""
     if hasattr(args, "_cli_selection") and (
         _command_project_binding(args.command, args) is ProjectBinding.INDEPENDENT
     ):

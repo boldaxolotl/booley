@@ -166,12 +166,12 @@ def _run_flow(docker: str, container: str, report_dir: str) -> None:
         "booley.flows.fpga",
         "--target",
         "fpga",
-        "--work-dir",
+        "-C",
         "/work",
         "--report-dir",
         report_dir,
-        "--timeout-ms",
-        str(20 * hang_guard_s() * 1000),
+        "--timeout",
+        f"{20 * hang_guard_s()}s",
         timeout=22 * hang_guard_s(),
     )
     combined = result.stdout + result.stderr

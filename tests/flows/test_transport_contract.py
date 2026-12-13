@@ -14,6 +14,7 @@ from booley.flows.sim.verilator_identity import PINNED_VERILATOR
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
 from tests.flows.invocation_doubles import replace_run
 from tests.flows.report_headline import assert_paired_headline
 from tests.flows.run_root_removal_support import (
@@ -262,7 +263,7 @@ def test_removed_checkout_fails_a_standalone_job(runtime, monkeypatch, capsys):
     job = StandaloneJob.prepare(checkout, "lint", argv, report_root=None)
     assert job is not None
     try:
-        code = job.run(lambda: flow.main(argv))
+        code = job.run(lambda: adapter_call(flow).main(argv))
         removal.assert_stopped()
     finally:
         job.discard()
@@ -298,7 +299,7 @@ def test_removed_checkout_fails_an_mcp_job_and_booley_poll_names_it(runtime, mon
     replace_run(monkeypatch, flow, removal)
     argv = ["--target", "demo", "--work-dir", str(checkout)]
 
-    mcp_runner_fake.install(monkeypatch, in_process_child(monkeypatch, flow, argv))
+    mcp_runner_fake.install(monkeypatch, in_process_child(monkeypatch, adapter_call(flow), argv))
 
     async def scenario():
         jobs = _job_dispatch.JobManager()
@@ -590,7 +591,7 @@ def test_mutation_flow_and_specialist_reports_carry_no_criterion(runtime, monkey
     # Private seam: CoverageAnalystSpecialist is not a BuiltinFlow, so replace_run cannot double it.
     monkeypatch.setattr(endpoint_type, "_run", run)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(runtime / "runtime"))
-    result = endpoint_type().execute_cli(
+    result = adapter_call(endpoint_type()).execute_cli(
         ["--work-dir", str(runtime), "--report-dir", str(runtime / "reports"), *extras]
     )
     assert not hasattr(result.outcome, "criterion_key")

@@ -19,6 +19,7 @@ from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 from booley.flows.sim.request import SimRequest
 from booley.targets.domain import FuseSocError
+from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import require_symlinks
 from tests.flows.sim.simulation_record_boundary import (
@@ -222,7 +223,7 @@ def test_public_resume_refusal_names_the_changed_area_and_a_new_run_command(
     before = _snapshot(unchanged)
     argv = ["--resume-from", str(manifest), "--work-dir", str(tmp_path)]
     argv += ["--report-dir", str(reports), *(["--dry-run"] if dry_run else [])]
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     plain = flow.execute(parse_request(flow, argv))
     assert plain.exit_code == 2
     areas = plain.outcome.detail["mismatches"]
@@ -371,23 +372,18 @@ def test_resume_dry_run_lists_the_test_runs_it_runs_again(tmp_path, monkeypatch)
     assert not (reports / "sim/2").exists()
 
 
-_WORK_DIR_NOTICE = "booley: --work-dir is deprecated; use --project instead (removal after one compatibility release)\n"
-
-
 @pytest.mark.parametrize("mode", ["failure", "mismatch"])
 def test_cli_resume_announces_validated_origin_before_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
 ) -> None:
     _reports, manifest, _executions = _interrupted_simulation_record(tmp_path, monkeypatch)
     destination = tmp_path / "destination reports"
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     witnessed: list[str] = []
 
     def before_execution(*_args):
         witnessed.append(capsys.readouterr().err)
-        assert witnessed == [
-            _WORK_DIR_NOTICE + f"Simulation Record manifest: {manifest.resolve()}\n"
-        ]
+        assert witnessed == [f"Simulation Record manifest: {manifest.resolve()}\n"]
         assert manifest.is_file()
         raise RuntimeError("resume executor unavailable")
 

@@ -707,7 +707,6 @@ NOT_A_KEY: dict[str, str] = {
         "provider is still accepted as the old spelling of default; this refuses two "
         "conflicting values, not a retired key"
     ),
-    "src/booley/eda/cli.py::run": "a deprecated CLI command, not configuration",
     "src/booley/harness/setup/readiness.py::_check_project_setup": (
         "warns that a leftover configs.toml file is ignored; it names a file, not a key"
     ),
@@ -718,8 +717,6 @@ NOT_A_KEY: dict[str, str] = {
     "src/booley/core/directories.py::RemovedDirectoryError.__init__": (
         "refuses to recreate a removed checkout, not configuration"
     ),
-    "src/booley/flows/cli_selection.py::warn_alias": "a deprecated CLI option alias",
-    "src/booley/flows/sim/cli.py::SimArguments.normalize": "deprecated CLI flags",
     "src/booley/flows/synth/warnings.py::<module>": "a pattern for OpenROAD's own warning text",
     "src/booley/harness/auth_cmd.py::_clear": "reports a removed credential",
     "src/booley/harness/coverage_cli.py::_apply_conversion#proof file no longer used": (

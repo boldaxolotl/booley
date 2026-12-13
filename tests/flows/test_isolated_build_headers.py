@@ -25,6 +25,7 @@ from booley.flows.lint.flow import LintFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.flows.synth.recipe import synthesis_spec
 from booley.targets.catalog import TargetCatalog
+from tests.adapter_call_support import adapter_call
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -112,7 +113,7 @@ def _fake_vivado_tcl(_flow, edam, work_root) -> None:
 
 def _fpga_flow(root: Path) -> FpgaImplFlow:
     flow = FpgaImplFlow()
-    flow.parse_args(["--target", "fpga", "--work-dir", str(root)])
+    adapter_call(flow).parse_args(["--target", "fpga", "--work-dir", str(root)])
     return flow
 
 
@@ -143,7 +144,7 @@ def _lint_incdirs(root: Path) -> tuple[Path, list[Path], str]:
     """Run lint setup; return the build root, its ``+incdir+`` folders and the .vc text."""
     handle = TargetCatalog.build(root).select("lint", for_flow="lint")
     flow = LintFlow()
-    flow.parse_args(["--work-dir", str(root), "--target", "lint"])
+    adapter_call(flow).parse_args(["--work-dir", str(root), "--target", "lint"])
     prepared = flow._prepare_lint_command(handle)
     build_root = Path(prepared.resolved.build_root)
     vc = next(build_root.glob("*.vc")).read_text(encoding="utf-8")
@@ -246,7 +247,7 @@ def test_isolated_synth_include_dirs_hold_only_listed_headers(
     """AC1: synthesis include dirs and sources stay inside the synth work root."""
     root = _write_project(tmp_path / "proj")
     flow = AsicSynthesizeFlow()
-    flow.parse_args(["--target", "synth", "--work-dir", str(root)])
+    adapter_call(flow).parse_args(["--target", "synth", "--work-dir", str(root)])
     resolved = flow._resolve_synth_target("synth")
     liberty = tmp_path / "pdk" / "cell" / "lib" / "NangateOpenCellLibrary_typical_ccs.lib"
     liberty.parent.mkdir(parents=True)
@@ -363,7 +364,7 @@ def test_builds_keep_their_roots_and_keys(tmp_path: Path) -> None:
     _build_root, incdirs, _vc = _lint_incdirs(root)
     assert incdirs == [_export_inc(lint_root, "lint")]
     synth = AsicSynthesizeFlow()
-    synth.parse_args(["--target", "synth", "--work-dir", str(root)])
+    adapter_call(synth).parse_args(["--target", "synth", "--work-dir", str(root)])
     resolved = synth._resolve_synth_target("synth")
     assert [d.resolve() for d in resolved.rtl_include_dirs] == [
         _export_inc(work_root_for(root, "synth", "synth"), "synth")
@@ -409,7 +410,7 @@ def test_reused_flow_work_root_switches_layout(tmp_path: Path, flow_case: str) -
         )
         if is_lint:
             f = LintFlow()
-            f.parse_args(["--work-dir", str(root), "--target", "lint"])
+            adapter_call(f).parse_args(["--work-dir", str(root), "--target", "lint"])
             r = f._prepare_lint_command(
                 TargetCatalog.build(root).select("lint", for_flow="lint")
             ).resolved

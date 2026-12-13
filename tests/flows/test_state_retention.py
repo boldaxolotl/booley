@@ -28,6 +28,7 @@ from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.targets.catalog import PreparedTargetSelection
+from tests.adapter_call_support import adapter_call
 from tests.conftest import symlink_or_skip
 from tests.flows.invocation_doubles import replace_run
 from tests.sandbox_venue_fake import place
@@ -219,7 +220,7 @@ def _start(
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     replace_run(monkeypatch, flow, lambda: EndpointOutcome(report_text="ok"), select_targets=True)
-    return flow.execute_cli(["--target", target, "--work-dir", str(root), *extra])
+    return adapter_call(flow).execute_cli(["--target", target, "--work-dir", str(root), *extra])
 
 
 _LINT_CORE = (
@@ -237,7 +238,7 @@ def _start_lint(root: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> Exe
     replace_run(
         monkeypatch, flow, lambda: EndpointOutcome(report_text="lint ok"), select_targets=True
     )
-    return flow.execute_cli(["--target", "demo", "--work-dir", str(root), *extra])
+    return adapter_call(flow).execute_cli(["--target", "demo", "--work-dir", str(root), *extra])
 
 
 def _files(tree: Path) -> dict[str, bytes]:
@@ -880,7 +881,7 @@ def test_run_lock_is_released_when_publication_fails(
         return EndpointOutcome()
 
     replace_run(monkeypatch, flow, run)
-    result = flow.execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
+    result = adapter_call(flow).execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
 
     assert "publish report.json" in result.outcome.report_text
     [folder] = reserved

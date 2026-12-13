@@ -37,6 +37,7 @@ from booley.harness.setup.scaffold import (
 )
 from booley.targets.catalog import TargetCatalog
 from booley.targets.target_surface import collect_surface
+from tests.adapter_call_support import adapter_call
 from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import install_fake_docker
@@ -876,7 +877,7 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
         return SubprocessResult(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(AsicSynthesizeFlow, "_execute_boundary", boundary)
-    flow = AsicSynthesizeFlow()
+    flow = adapter_call(AsicSynthesizeFlow())
     flow.parse_args(
         [
             "--target",

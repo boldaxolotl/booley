@@ -38,6 +38,7 @@ from booley.flows.test_runs import build_test_run
 from booley.fusesoc.target_setup import ResolvedTarget
 from booley.mcp.base import EXIT_FAILURE
 from booley.targets.domain import TargetHandle
+from tests.adapter_call_support import adapter_call
 from tests.flows.report_headline import final_report_omits_headline
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.simulation_record_boundary import run_simulation_record_sim
@@ -428,7 +429,7 @@ def test_result_state_follows_observations(
     assert [item["execution"] for item in observations] == executions
     assert result.document["grade"] == grade
     assert all(item["failure_class"] == "design" for item in observations)
-    assert ("--timeout-ms" in observations[0]["detail"]["reason"]) is hint
+    assert ("--timeout" in observations[0]["detail"]["reason"]) is hint
     if state == "aborted" and not execution.first_timeout:
         # The adapter's abort detail reaches the observation unchanged.
         assert observations[0]["functional"] == "fail"
@@ -608,7 +609,7 @@ def test_backend_timeout_on_simulation_record_path_preserves_detail_and_adds_hin
     argv += ["--target", "sim"]
     for name in tests:
         argv += ["--test", name]
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     # Planning and execution share the fake build, so the planned source
     # disclosure matches what execution later prepares.
     # Private: the flow builds its execution internally; this is the only seam for the fake build.
@@ -616,7 +617,7 @@ def test_backend_timeout_on_simulation_record_path_preserves_detail_and_adds_hin
     result = flow.execute_cli(argv)
 
     assert result.exit_code == EXIT_FAILURE, result.outcome.report_text
-    hint = "raise --timeout-ms or [flows.sim].timeout_ms if the test legitimately needs longer"
+    hint = "raise --timeout or [flows.sim].timeout_ms if the test legitimately needs longer"
     timeout_line = next(
         line for line in result.outcome.report_text.splitlines() if backend_detail in line
     )

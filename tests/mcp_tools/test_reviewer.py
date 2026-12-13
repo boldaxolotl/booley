@@ -30,6 +30,7 @@ from booley.specialists.reviewer import (
     report_findings_to_mirror,
     validate_scope_category,
 )
+from tests.adapter_call_support import adapter_call
 from tests.mcp_tools.reviewer_support import (
     ScriptedAgent,
     guide_of,
@@ -1537,7 +1538,8 @@ def test_unbound_done_findings_do_not_claim_goal_approval(
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # an issued spec names its app
     agent.answer({"issues": [finding(severity="CRITICAL")]})
-    argv = ["--work-dir", str(tmp_path), *BUGS]
+    monkeypatch.chdir(tmp_path)
+    argv = [*BUGS]
     for _ in range(2):
         endpoint = ReviewerSpecialist()
         # Private seam: the transport origin is set only by the MCP server process, and
@@ -1711,7 +1713,7 @@ def test_protocol_cdc_hunt_guide_names_scenarios_and_scope() -> None:
 
 
 def _parsed(*argv: str) -> ReviewerSpecialist:
-    endpoint = ReviewerSpecialist()
+    endpoint = adapter_call(ReviewerSpecialist())
     endpoint.parse_args(list(argv))
     return endpoint
 
