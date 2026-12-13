@@ -174,8 +174,8 @@ Try:
   distance, find, sample, value, wave a malformed definition exits 2 with a diagnostic and a
   composite one matches the oracle.
 - Raw VCD, old `.bwave`, empty and truncated stores → actionable rejection; regenerate after. Also
-  try `--version`, `schema`, `docs topics`/`search`/`show`, `skill`, the old v0.1 flag form
-  (`--wave`, `--find`), a pattern miss, an ambiguous name, and a `--limit` output cap.
+  try `--version`, `schema`, `docs topics`/`search`/`show`, `skill`, a pattern
+  miss, an ambiguous name, and a `--limit` output cap.
 - `bwave gui` reports a bad selection (unknown trace, `--append`, no matching
   signal, bare `--time`/`--cursor` without `-s`, or `-s` with a time or cursor
   past the end) and exits non-zero; a valid or absent selection prints a

@@ -161,8 +161,14 @@ def _query(*extra_args: str) -> subprocess.CompletedProcess[str]:
             ["usage: bwave [@ALIAS | TRACE_PATH] <subcommand>", "bwave <subcommand> --help"],
             ["usage: bwave query", "bwave --help` (Rust binary)"],
         ),
+        (["register", "--help"], ['bwave @dut wave -s "*state*" -t 0:100'], ["--wave"]),
+        (
+            ["markers", "--help"],
+            ["diff A B", "In wave mode", 'bwave @dut wave -s "*err*" -t error_start:dma_done'],
+            ["--diff", "--wave"],
+        ),
     ],
-    ids=["top", "query"],
+    ids=["top", "query", "register", "markers"],
 )
 def test_help_surfaces(monkeypatch, capsys, argv, present, absent):
     out = _main(monkeypatch, capsys, *argv)
@@ -261,6 +267,80 @@ def test_grep_propagates_inner_exit_code(tmp_path, fake_native):
     assert exc.value.code == 2
 
 
+_RETIRED_V01_CASES: list[tuple[list[str], str, bool, bool]] = [
+    (["@dut", "--list"], "list", True, False),
+    (["@dut", "--wave"], "wave", True, False),
+    (["@dut", "--find", "sig", "1"], "find", True, False),
+    (["@dut", "--sample", "sig", "1"], "sample", True, False),
+    (["@dut", "--stats"], "stats", True, False),
+    (["@dut", "--stuck", "0"], "stuck", True, False),
+    (["@dut", "--diff", "1", "2"], "diff", True, False),
+    (["@dut", "--distance", "sig", "1"], "distance", True, False),
+    (["@dut", "--at", "10"], "value --at", True, False),
+    (["@dut", "--at-time", "10"], "value --at", True, False),
+    (["@dut", "--at-cycle", "10"], "value --at", True, False),
+    (["@dut", "--log"], "signal", True, False),
+    (["@dut", "--tree"], "list --tree", True, False),
+    (["@dut", "--at=10"], "value --at", True, False),
+    (["@dut", "--at-time=10"], "value --at", True, False),
+    (["@dut", "--at-cycle=10"], "value --at", True, False),
+    (["--wave"], "wave", False, False),
+    (["@dut", "-s", "*clk*", "--wave"], "wave", True, False),
+    (["@dut", "-s", "--wave", "--find", "sig", "1"], "find", True, False),
+    (["{trace}", "--wave"], "wave", True, False),
+    (["--wave", "--grep", "*"], "wave", False, False),
+    (["@dut", "--wave", "--grep", "*"], "wave", True, False),
+    (["@dut", "--grep", "*", "--wave"], "wave", True, False),
+    (["query", "--wave", "--help"], "wave", False, True),
+]
+
+
+def test_v01_mode_flags_exit_usage_naming_subcommand(monkeypatch, tmp_path, capsys, fake_native):
+    fake_native.answer()
+    for idx, (argv, expected, with_session, via_main) in enumerate(_RETIRED_V01_CASES):
+        case_dir = tmp_path / f"case_{idx}"
+        case_dir.mkdir()
+        isolate_temporary_store(monkeypatch, case_dir)
+        trace = _registered(case_dir) if with_session else case_dir / "unused.fst"
+        resolved = [str(trace) if token == "{trace}" else token for token in argv]
+        with pytest.raises(SystemExit) as exc:
+            if via_main:
+                monkeypatch.setattr(sys, "argv", ["bwave", *resolved])
+                cli.main()
+            else:
+                cli.cmd_query(argparse.Namespace(extra=resolved))
+        err = capsys.readouterr().err
+        assert exc.value.code == 2, f"{argv}: rc={exc.value.code!r} err={err!r}"
+        assert f"use 'bwave [@ALIAS] {expected} ...'" in err, f"{argv}: {err!r}"
+        assert fake_native.calls() == [], f"{argv}: unexpectedly called native binary"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [[], ["@dut"], ["@dut", "bogus"], ["@dut", "-s", "*clk*"]],
+    ids=["empty", "alias-only", "unknown-subcommand", "option-without-subcommand"],
+)
+def test_missing_or_unknown_query_subcommand_exits_usage(tmp_path, capsys, fake_native, extra):
+    _registered(tmp_path)
+    fake_native.answer()
+
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_query(argparse.Namespace(extra=list(extra)))
+
+    err = capsys.readouterr().err
+    assert exc.value.code == 2
+    assert "wave" in err and "find" in err
+    assert fake_native.calls() == []
+
+
+def test_grep_accepts_retired_flag_name_as_pattern(tmp_path, fake_native):
+    trace = _registered(tmp_path)
+
+    forwarded = _forwarded(fake_native, "@dut", "--grep", "--wave")
+
+    assert forwarded[:4] == ["list", str(trace), "-s", "--wave"]
+
+
 _NO_SESSION_HELP = [
     "No trace path given and no registered session",
     "bwave register SIM_DIR --as ALIAS",
@@ -352,15 +432,15 @@ def test_stale_check_falls_back_to_the_registration_time(capsys, trace, register
 @pytest.mark.parametrize(
     ("stored", "args", "signal"),
     [
-        ({"_last": "{trace}"}, ["--wave", "-t", "1:10", "-s", "*req*"], "req"),
+        ({"_last": "{trace}"}, ["wave", "-t", "1:10", "-s", "*req*"], "req"),
         (
             {"baseline": "{trace}", "_last": "/nonexistent/path.fst"},
-            ["@baseline", "--wave", "-t", "1:10", "-s", "*req*"],
+            ["@baseline", "wave", "-t", "1:10", "-s", "*req*"],
             "req",
         ),
         (
             {"_last": "/nonexistent/path.fst"},
-            ["{trace}", "--wave", "-t", "1:5", "-s", "*ack*"],
+            ["{trace}", "wave", "-t", "1:5", "-s", "*ack*"],
             "ack",
         ),
     ],
@@ -764,7 +844,6 @@ _MARKER_ROWS: list[tuple[list[str], list[str], list[str], str | None]] = [
         None,
     ),
     (["find", "sig", "1"], ["--before"], ["--before"], None),
-    ([], ["--diff", "start", "done"], ["10c", "20c"], None),
     (["diff"], ["start", "done"], ["10c", "20c"], None),
     (["diff"], ["-s", "start", "start", "done"], ["-s", "start", "10c", "20c"], None),
     (["diff"], ["--async", "start", "done"], ["--async", "10c", "20c"], None),
@@ -772,12 +851,9 @@ _MARKER_ROWS: list[tuple[list[str], list[str], list[str], str | None]] = [
     (["find", "sig", "1"], ["-t", "unknown:done"], ["-t", "unknown:20c"], None),
     (["find", "sig", "1"], ["-t", "start:10ns"], ["-t", "10c:10ns"], "10ns"),
     (["diff"], ["5c", "done"], ["5c", "20c"], "5c"),
-    ([], ["--diff", "10ns", "start"], ["10ns", "10c"], "10ns"),
     (["find", "sig", "1"], ["--before", "5c"], ["--before", "5c"], "5c"),
     (["find", "sig", "1"], ["--after=10ns"], ["--after=10ns"], "10ns"),
     (["find", "sig", "1"], ["--before", "5c", "--async"], ["--before", "5c", "--async"], "5c"),
-    (["find", "sig", "1"], ["--at-cycle", "5c"], ["--at-cycle", "5c"], "5c"),
-    (["find", "sig", "1"], ["--at-time", "10ns"], ["--at-time", "10ns"], "10ns"),
     (["find", "sig", "1"], ["--at", "5c"], ["--at", "5c"], "5c"),
 ]
 
@@ -789,8 +865,7 @@ def test_query_resolves_markers(tmp_path, capsys, fake_native, command, typed, r
 
     forwarded = _forwarded(fake_native, "@dut", *command, *typed)
 
-    # The wrapper puts the trace after the subcommand; `--diff` becomes `diff`.
-    subcommand, positionals = (command[0], command[1:]) if command else ("diff", [])
+    subcommand, *positionals = command
     expected = [subcommand, trace, *positionals, *resolved]
     assert forwarded[: len(expected)] == expected
     assert "--marker" not in forwarded
@@ -801,11 +876,10 @@ def test_query_resolves_markers(tmp_path, capsys, fake_native, command, typed, r
         assert f"marker '{warned}' on @dut does not apply" in err
 
 
-@pytest.mark.parametrize("wave", ["wave", "--wave"])
-def test_query_injects_marker_labels_into_wave(tmp_path, fake_native, wave):
+def test_query_injects_marker_labels_into_wave(tmp_path, fake_native):
     trace = _registered(tmp_path, {"start": 10, "done": 20})
 
-    forwarded = _forwarded(fake_native, "@dut", wave, "-s", "top.dut.state", "-t", "start:done")
+    forwarded = _forwarded(fake_native, "@dut", "wave", "-s", "top.dut.state", "-t", "start:done")
 
     assert forwarded == [
         "wave",
