@@ -11,19 +11,14 @@ Each row is one named :class:`BooleyDirPath` constant; callers resolve it with
 active checkout), or with ``BooleyDirPath.under`` in a Booley Directory the
 caller already chose, instead of spelling the pattern again.
 
-Patterns in :data:`BOOLEY_DIR_PATHS` are ``/``-separated and relative to the
-Booley Directory. A trailing ``/`` covers the directory and everything below it;
-otherwise a pattern names exactly that path. ``*`` matches within one segment.
-The pattern with the most segments wins, so the old ``runtime/doctor/`` (Common)
-and ``runtime/doctor/core-resolve/`` (Source-tied) coexist. Container
-directories (``.runtime``, ``runtime``, ``tmp``) are not state themselves: only
-their listed children are classified, so a new child must be added to the table
-explicitly.
-
-Build Booley State lives below ``build/`` and Common Booley State below
-``common/`` (ADR 0111), except ``t3-worktrees/``. :data:`MOVED_BOOLEY_DIR_PATHS`
-maps each path an older layout kept to the row that replaced it; lookups classify
-an old path as that row, so the old containers stay classified only through it.
+Classification follows from the top-level folder (ADR 0111): ``config/`` is
+versioned, ``common/`` and ``t3-worktrees/`` are Common, ``build/`` is Build
+Booley State, and ``.managed/`` and ``.git/`` keep their leftover classes,
+alongside the two root files ``FUSESOC_IGNORE`` and ``.gitignore``.
+:data:`MOVED_BOOLEY_DIR_PATHS` maps each path an older layout kept to the row
+that replaced it; lookups classify an old path through its destination folder,
+so old containers (``.runtime``, ``runtime``, ``tmp``) stay classified only
+through it.
 
 Stdlib-only.
 """
@@ -274,11 +269,19 @@ NAMED_BOOLEY_DIR_PATHS: tuple[BooleyDirPath, ...] = (
 # them are not the Main Booley Directory's own.
 LINKED_WORKTREE_DIRECTORIES: tuple[str, ...] = (WORKTREES.pattern, T3_WORKTREES.pattern)
 
-LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
-    {entry.pattern: entry.booley_class for entry in NAMED_BOOLEY_DIR_PATHS}
+_FOLDER_CLASSES: Mapping[str, BooleyDirClass] = MappingProxyType(
+    {
+        CONFIG_FOLDER.pattern.rstrip("/"): _VERSIONED,
+        COMMON_FOLDER.pattern.rstrip("/"): _COMMON,
+        T3_WORKTREES.pattern.rstrip("/"): _COMMON,
+        BUILD.pattern.rstrip("/"): _SOURCE_TIED,
+        MANAGED_HOOK_BUNDLE.pattern.rstrip("/"): _VERSIONED,
+        LEFTOVER_GIT.pattern.rstrip("/"): _SOURCE_TIED,
+    }
 )
-if len(LIVE_BOOLEY_DIR_PATHS) != len(NAMED_BOOLEY_DIR_PATHS):
-    raise ValueError("a Booley Directory pattern has more than one named row")
+_ROOT_FILE_CLASSES: Mapping[str, BooleyDirClass] = MappingProxyType(
+    {FUSESOC_IGNORE.pattern: _VERSIONED, GITIGNORE.pattern: _VERSIONED}
+)
 
 # Old→new path map (ADR 0111): each path an older layout kept, and the row that
 # replaced it: Build rows (deleted by Doctor's steps), Common rows (moved), then
@@ -360,16 +363,19 @@ MOVED_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirPath] = MappingProxyType(
         "reviews.toml": REVIEWS_TOML,
     }
 )
-if any(old in LIVE_BOOLEY_DIR_PATHS for old in MOVED_BOOLEY_DIR_PATHS):
-    raise ValueError("an old Booley Directory path is still a live row")
 
-# The rows every lookup reads: the live rows, and each old path as its new row's class.
-BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
-    {
-        **LIVE_BOOLEY_DIR_PATHS,
-        **{old: new.booley_class for old, new in MOVED_BOOLEY_DIR_PATHS.items()},
-    }
-)
+
+def _moved_row(segments: tuple[str, ...]) -> tuple[int, BooleyDirPath | None]:
+    """Return the deepest entry of :data:`MOVED_BOOLEY_DIR_PATHS` covering *segments*."""
+    return max(
+        (
+            (depth, row)
+            for old, row in MOVED_BOOLEY_DIR_PATHS.items()
+            if (depth := _covering_depth(old, segments)) is not None
+        ),
+        key=lambda found: found[0],
+        default=(0, None),
+    )
 
 
 def _covering_depth(pattern: str, parts: tuple[str, ...]) -> int | None:
@@ -397,15 +403,7 @@ def current_relative_path(relative: _PathT) -> _PathT:
     unchanged.
     """
     parts = relative.parts
-    depth, row = max(
-        (
-            (depth, row)
-            for old, row in MOVED_BOOLEY_DIR_PATHS.items()
-            if (depth := _covering_depth(old, parts)) is not None
-        ),
-        key=lambda found: found[0],
-        default=(0, None),
-    )
+    depth, row = _moved_row(parts)
     if row is None:
         return relative
     return row.under(type(relative)()).joinpath(*parts[depth:])
@@ -425,27 +423,39 @@ def booley_dir_class(relative: str | PurePath) -> BooleyDirClass:
 
     Raises:
         UnclassifiedBooleyPathError: the path is anchored, escapes with ``..``, or no
-            table pattern covers it.
+            folder, root file, or moved path covers it.
     """
     path = PurePath(relative)
     if path.anchor or ".." in path.parts:
         raise UnclassifiedBooleyPathError(f"not relative to the Booley Directory: {relative}")
-    best = _class_of(tuple(segment for segment in path.parts if segment != "."), BOOLEY_DIR_PATHS)
+    best = _class_of(tuple(segment for segment in path.parts if segment != "."))
     if best is None:
         raise UnclassifiedBooleyPathError(f"unclassified Booley Directory path: {relative}")
     return best
 
 
-def _class_of(
-    segments: tuple[str, ...], rows: Mapping[str, BooleyDirClass]
-) -> BooleyDirClass | None:
+def _direct_class(segments: tuple[str, ...]) -> BooleyDirClass | None:
+    """Classify *segments* from its top-level folder, root file, or moved-path destination."""
+    if not segments:
+        return None
+    if (folder_class := _FOLDER_CLASSES.get(segments[0])) is not None:
+        return folder_class
+    if len(segments) == 1 and (root_class := _ROOT_FILE_CLASSES.get(segments[0])) is not None:
+        return root_class
+    _depth, row = _moved_row(segments)
+    if row is not None:
+        return _FOLDER_CLASSES[row.pattern.split("/", 1)[0]]
+    return None
+
+
+def _class_of(segments: tuple[str, ...]) -> BooleyDirClass | None:
     """Return the class covering *segments*, an atomic-write temporary taking its target's."""
-    best = _best_class(segments, rows)
+    best = _direct_class(segments)
     # An atomic write's temporary file (``.<name>.<pid>.tmp``) belongs to ``<name>``.
     for target in _temp_file_targets(segments[-1] if segments else ""):
         if best is not None:
             break
-        best = _best_class((*segments[:-1], target), rows)
+        best = _direct_class((*segments[:-1], target))
     return best
 
 
@@ -463,30 +473,17 @@ def _temp_file_targets(leaf: str) -> Iterator[str]:
         yield f".{candidate}"
 
 
-def _best_class(
-    segments: tuple[str, ...], rows: Mapping[str, BooleyDirClass]
-) -> BooleyDirClass | None:
-    """Return the class of the deepest table pattern covering *segments*, if any."""
-    best_depth = 0
-    best: BooleyDirClass | None = None
-    for pattern, booley_class in rows.items():
-        depth = _covering_depth(pattern, segments)
-        if depth is not None and depth > best_depth:
-            best_depth, best = depth, booley_class
-    return best
+def _splits_below(segments: tuple[str, ...], own: BooleyDirClass | None) -> bool:
+    """Return whether a moved row below *segments* has a class other than *own*.
 
-
-def _splits_below(
-    segments: tuple[str, ...], own: BooleyDirClass | None, rows: Mapping[str, BooleyDirClass]
-) -> bool:
-    """Return whether a table row below *segments* has a class other than *own*.
-
-    An unclassified directory (*own* is ``None``) is a container: any row below
-    it splits it.
+    Top-level folders carry one uniform class and never split. An unclassified
+    directory (*own* is ``None``) is a container: any moved row below it splits it.
     """
-    for pattern, booley_class in rows.items():
+    if not segments or segments[0] in _FOLDER_CLASSES:
+        return False
+    for pattern, row in MOVED_BOOLEY_DIR_PATHS.items():
         pattern_segments = pattern.rstrip("/").split("/")
-        if len(pattern_segments) <= len(segments) or booley_class is own:
+        if len(pattern_segments) <= len(segments) or row.booley_class is own:
             continue
         if all(
             fnmatchcase(part, seg) for part, seg in zip(segments, pattern_segments, strict=False)
@@ -497,39 +494,36 @@ def _splits_below(
 
 def is_booley_reserved_path(relative: str) -> bool:
     """Return whether *relative* is classified by Booley or splits a Booley path below it."""
-    segments = tuple(relative.strip("/").split("/"))
-    return _class_of(segments, BOOLEY_DIR_PATHS) is not None or _splits_below(
-        segments, None, BOOLEY_DIR_PATHS
-    )
+    stripped = relative.strip("/")
+    if not stripped:
+        return False
+    segments = tuple(stripped.split("/"))
+    return _class_of(segments) is not None or _splits_below(segments, None)
 
 
-def iter_booley_dir(
-    root: Path, *, rows: Mapping[str, BooleyDirClass] = BOOLEY_DIR_PATHS
-) -> Iterator[tuple[str, BooleyDirClass | None]]:
+def iter_booley_dir(root: Path) -> Iterator[tuple[str, BooleyDirClass | None]]:
     """Yield the top-most entries of a Booley Directory whose whole subtree has one class.
 
     Paths are ``/``-separated and relative to *root*; ``None`` marks an entry no
-    table row covers. A real directory is entered only when a deeper table row
-    gives part of it another class (``runtime/doctor/`` holds
-    ``runtime/doctor/core-resolve/``) or when it is an unclassified container
-    (``runtime/``); a classified subtree is never walked. Symlinks are leaves.
-    Entries come in sorted order.
+    folder, root file, or moved path covers. A real directory is entered only
+    when a deeper moved row gives part of it another class (``runtime/doctor/``
+    holds ``runtime/doctor/core-resolve/``) or when it is an unclassified
+    container (``runtime/``); a classified subtree is never walked. Symlinks are
+    leaves. Entries come in sorted order.
 
     Raises:
         OSError: *root* or a walked directory cannot be listed.
     """
-    yield from _walk(root, (), rows)
+    yield from _walk(root, ())
 
 
-def _walk(
-    directory: Path, prefix: tuple[str, ...], rows: Mapping[str, BooleyDirClass]
-) -> Iterator[tuple[str, BooleyDirClass | None]]:
+def _walk(directory: Path, prefix: tuple[str, ...]) -> Iterator[tuple[str, BooleyDirClass | None]]:
     with os.scandir(directory) as entries:
         children = sorted(entries, key=lambda entry: entry.name)
     for child in children:
         segments = (*prefix, child.name)
-        own = _class_of(segments, rows)
-        if child.is_dir(follow_symlinks=False) and _splits_below(segments, own, rows):
-            yield from _walk(Path(child.path), segments, rows)
+        own = _class_of(segments)
+        if child.is_dir(follow_symlinks=False) and _splits_below(segments, own):
+            yield from _walk(Path(child.path), segments)
         else:
             yield "/".join(segments), own

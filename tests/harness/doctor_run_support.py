@@ -17,7 +17,7 @@ from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport,
 from booley.config.sandbox import project_image_name
 from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.harness import doctor, host_diagnostics
-from booley.runtime import project_gitignore, runtime_context
+from booley.runtime import runtime_context
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
 from tests.git_command_fake import REAL_RUN
@@ -120,7 +120,6 @@ auth = "subscription"
 """.lstrip().replace("{sandbox_section}", sandbox_section)
     (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     (booley_dir / "config" / "booley.toml").write_text(booley_toml, encoding="utf-8")
-    (booley_dir / ".gitignore").write_text(project_gitignore.PROJECT_GITIGNORE, encoding="utf-8")
     # ADR 0039: a resolvable .core Target is mandatory — without one the core
     # audit hard-FAILs and every doctor E2E fixture here would go red.
     (root / "unit.core").write_text(

@@ -19,7 +19,7 @@ import sys
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, urlsplit
 
@@ -119,7 +119,6 @@ from booley.runtime import host_docker as idk
 from booley.runtime.agents import ModelUnavailableError
 from booley.runtime.images import NativeDependencyRequest, inspect_native_dependencies
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
@@ -1704,13 +1703,7 @@ def _run_project_checks(project: ProjectAudit | None, reporter: Reporter) -> Non
 
     _check_unclassified_paths(project.booley_dir, reporter)
     _check_handle_map_size(project.common_booley_dir, reporter.warn_)
-    _check_project_gitignore(
-        project.booley_dir,
-        project.common_booley_dir,
-        reporter.pass_,
-        reporter.warn_,
-        checkout=project.project_root,
-    )
+    _note_legacy_project_gitignore(project.booley_dir, reporter.note_)
     _check_project_trackability(project.project_root, project.booley_dir, reporter.warn_)
     _check_git_state(project.project_root, reporter.pass_, reporter.note_, reporter.fail_)
     _check_repo_footprint(project.project_root, reporter.pass_, reporter.warn_)
@@ -1782,43 +1775,41 @@ def _check_handle_map_size(booley_dir: Path, _warn: Check) -> None:
         )
 
 
-def _check_project_gitignore(
-    booley_dir: Path, main_booley_dir: Path, _pass: Check, _warn: Warn, *, checkout: Path
-) -> None:
-    """Warn when ``.booley/.gitignore`` lacks a transient-state pattern ``init`` adds.
-
-    A linked worktree holds no Common Booley State, so patterns for that state
-    are skipped there, and the fix goes through a commit in the main checkout.
-    """
-    _warn = warning_sink(_warn, "project.gitignore")
-    main_dir = main_booley_dir.resolve()
-    linked = booley_dir.resolve() != main_dir
-    fix = (
-        f"add any missing pattern to .gitignore in {main_dir}, run `git add .gitignore` "
-        "and `git commit` there, then merge or rebase this branch"
-        if linked
-        else runtime_context.booley_init_hint(
-            checkout=runtime_context.booley_dir_init_checkout(booley_dir, checkout)
+def _is_retired_booley_gitignore_line(line: str) -> bool:
+    """Return whether a ``.booley/.gitignore`` line names an unversioned Booley path."""
+    pattern = line.strip()
+    if not pattern or pattern.startswith(("#", "!")):
+        return False
+    if any(ch in pattern for ch in "*?["):
+        return False
+    candidate = pattern.removeprefix("/")
+    if not candidate or candidate.startswith("/") or ".." in PurePath(candidate).parts:
+        return False
+    try:
+        return (
+            booley_dir_parts.booley_dir_class(candidate)
+            is not booley_dir_parts.BooleyDirClass.VERSIONED
         )
-    )
+    except booley_dir_parts.UnclassifiedBooleyPathError:
+        return booley_dir_parts.is_booley_reserved_path(candidate)
+
+
+def _note_legacy_project_gitignore(booley_dir: Path, _note: Callable[[str, str], None]) -> None:
+    """Note when ``.booley/.gitignore`` still carries retired Booley state patterns."""
     gitignore = booley_dir_parts.GITIGNORE.under(booley_dir)
-    if not gitignore.is_file():
-        _warn(".booley/.gitignore missing; transient Booley state may be tracked", fix)
+    if gitignore.is_symlink() or not gitignore.is_file():
         return
     try:
         content = gitignore.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        _warn(f"could not read {gitignore}: {exc}")
+    except OSError:
         return
-    missing = missing_gitignore_patterns(content)
-    if linked:
-        missing = [p for p in missing if not is_common_state_pattern(p)]
-    if missing:
-        _warn(
-            f".booley/.gitignore is missing {len(missing)} pattern(s): {', '.join(missing)}", fix
+    if any(_is_retired_booley_gitignore_line(line) for line in content.splitlines()):
+        _note(
+            f"{gitignore} still lists Booley state patterns; "
+            "common/, build/, and t3-worktrees/ now ignore themselves",
+            f"you may delete Booley's old pattern list from {gitignore} "
+            "(or remove the file if it has no project-specific rules)",
         )
-        return
-    _pass("transient Booley state is gitignored")
 
 
 def _check_project_trackability(root: Path, booley_dir: Path, _warn: Warn) -> None:

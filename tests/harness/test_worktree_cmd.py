@@ -19,7 +19,6 @@ from booley.core.worktree_lock import worktree_mutation_lock
 from booley.harness import booley as tlr
 from booley.harness import worktree_cmd
 from booley.runtime.runtime_context import RuntimeLocation
-from tests.project_runtime_git_support import NEW_RUNTIME_PATHS
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
@@ -89,7 +88,7 @@ def project(tmp_path: Path, monkeypatch) -> Path:
 @pytest.fixture
 def versioned_project(tmp_path):
     """A clean repository whose Booley Directory is its own Git repository."""
-    from booley.runtime.project_gitignore import PROJECT_GITIGNORE
+    from booley.core.booley_dir import create_common_folder
     from tests.git_support import CORE, git
 
     root = tmp_path / "user's project" / "main"
@@ -100,7 +99,6 @@ def versioned_project(tmp_path):
     git(root, "commit", "-qm", "RTL")
     _write(root / ".git/info/exclude", "/.booley\n/.booley-projected-*.core\n")
     source = root / ".booley"
-    _write(source / ".gitignore", PROJECT_GITIGNORE)
     _write(
         source / "config" / "booley.toml",
         "[agent.git]\nname='Worktree Test'\nemail='wt@test.invalid'\n",
@@ -110,39 +108,12 @@ def versioned_project(tmp_path):
         source / "config" / "cores/constraints/top.sdc",
         "create_clock -period 10 [get_ports clk]\n",
     )
+    create_common_folder(source)
     git(source, "init", "-q", "-b", "main")
     git(source, "add", ".")
     git(source, "commit", "-qm", "Project")
     _write(source / "common/runtime/doctor/stale.lock", "ignored\n")
     return root
-
-
-def test_canonical_transient_classifier_matches_git_including_reincludes(versioned_project):
-    from booley.runtime.project_gitignore import (
-        PROJECT_GITIGNORE_PATTERNS,
-        is_project_transient_path,
-    )
-
-    assert "/.baseline-wt-*/" not in PROJECT_GITIGNORE_PATTERNS
-    assert not is_project_transient_path(".baseline-wt-old/state")
-    paths = [
-        *NEW_RUNTIME_PATHS,
-        *(f"{prefix}/{path}" for prefix in ("cores", "selftest") for path in NEW_RUNTIME_PATHS),
-        "flow-reports/report.json",
-        "cores/flow-reports/report.json",
-        "logs/log",
-        "cores/logs/log",
-        "common/runtime/doctor_stamp.json",
-        "cores/top.core",
-        "foo/__pycache__/a.pyc",
-        "foo/a.pyc",
-        ".baseline-wt-old/state",
-        "foo/.baseline-wt-old/state",
-    ]
-    for path in paths:
-        result = _git(versioned_project / ".booley", "check-ignore", "--no-index", "--quiet", path)
-        assert result.returncode in {0, 1}
-        assert is_project_transient_path(path) == (result.returncode == 0), path
 
 
 _HOOK_MARKER = """\

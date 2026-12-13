@@ -253,18 +253,12 @@ class TestWindowsProjectDataLineEndings:
         self._assert_safe_and_linked(repo, hardlink=force_hardlink_fallback)
 
 
-def _assert_backfill_report(output: str, missing: list[str]) -> None:
+def _assert_backfill_report(output: str) -> None:
     assert "would add 3 config skeleton file(s)" in output
-    assert (
-        f"would add {len(missing)} missing ignore pattern(s) to .gitignore: {', '.join(missing)}"
-        in output
-    )
     assert "would add FUSESOC_IGNORE" in output
 
 
-def _assert_applied_backfills(repo: Path, target: Path, missing: list[str]) -> None:  # noqa: F811 -- shared fixture keeps its required name
-    from booley.runtime.project_gitignore import missing_gitignore_patterns
-
+def _assert_applied_backfills(repo: Path, target: Path) -> None:  # noqa: F811 -- shared fixture keeps its required name
     if os.name != "nt":
         assert stat.S_IMODE(target.stat().st_mode) == 0o700
     assert (
@@ -275,12 +269,7 @@ def _assert_applied_backfills(repo: Path, target: Path, missing: list[str]) -> N
         target / "config" / "metrics.toml"
     ).read_bytes() == init_cmd.METRICS_TOML_SKELETON.encode()
     assert (target / "FUSESOC_IGNORE").read_bytes() == init_cmd.FUSESOC_IGNORE_BODY.encode()
-    ignore = (target / ".gitignore").read_text(encoding="utf-8")
-    assert ignore.startswith("# custom ignore\ntmp/\n")
-    assert missing_gitignore_patterns(ignore) == []
-    assert set(ignore.splitlines()) - set("# custom ignore\ntmp/\n".splitlines()) == set(
-        missing
-    ) | {"", "# Added by booley init — transient Booley state."}
+    assert (target / ".gitignore").read_bytes() == b"# custom ignore\ntmp/\n"
     # Init creates no inner repository.
     assert not (target / ".git").exists()
 
@@ -292,7 +281,7 @@ def test_fresh_booley_dir_is_private_lf_and_valid(repo, monkeypatch, capsys):  #
     booley_dir = repo / ".booley"
     if os.name != "nt":
         assert stat.S_IMODE(booley_dir.stat().st_mode) == 0o700
-    (booley_dir / ".gitignore").write_bytes(b"# user rules\n")  # Windows text mode: #609
+    assert not (booley_dir / ".gitignore").exists()
     _initialize(repo)
 
     scaffolds = [
@@ -300,7 +289,7 @@ def test_fresh_booley_dir_is_private_lf_and_valid(repo, monkeypatch, capsys):  #
         for path in (*booley_dir.iterdir(), *(booley_dir / "config").iterdir())
         if path.is_file()
     ]
-    assert {".gitignore", "booley.toml", "FUSESOC_IGNORE"} <= {path.name for path in scaffolds}
+    assert {"booley.toml", "FUSESOC_IGNORE"} <= {path.name for path in scaffolds}
     for path in scaffolds:
         assert b"\r\n" not in path.read_bytes(), path.name
     metrics = tomllib.loads((booley_dir / "config" / "metrics.toml").read_text(encoding="utf-8"))
@@ -317,21 +306,18 @@ def test_fresh_booley_dir_is_private_lf_and_valid(repo, monkeypatch, capsys):  #
 
 @pytest.mark.parametrize("mode", [0o755, 0o700])
 def test_booley_dir_check_reports_backfills_then_converges(repo, capsys, mode):  # noqa: F811 -- shared fixture keeps its required name
-    from booley.runtime.project_gitignore import missing_gitignore_patterns
-
     posix = os.name != "nt"
     if mode == 0o755 and not posix:
         pytest.skip("POSIX permission repair")
     target = _stale_project(repo)
     if posix:
         _set_project_mode(target, mode)
-    missing = missing_gitignore_patterns((target / ".gitignore").read_text())
     before = _complete_snapshot(repo)
 
     results = _initialize(repo, check_only=True)
 
     output = capsys.readouterr().out
-    _assert_backfill_report(output, missing)
+    _assert_backfill_report(output)
     records = [r for r in results if r.name == "booley_dir"]
     assert records and all(r.status == "warn" for r in records)
     assert ("would secure Booley Directory permissions" in output) is (mode == 0o755)
@@ -340,7 +326,7 @@ def test_booley_dir_check_reports_backfills_then_converges(repo, capsys, mode): 
         assert any(skeleton in r.detail for r in records)
     assert _complete_snapshot(repo) == before
     _initialize(repo)
-    _assert_applied_backfills(repo, target, missing)
+    _assert_applied_backfills(repo, target)
     capsys.readouterr()
     again = _initialize(repo, check_only=True)
     assert "would" not in capsys.readouterr().out
@@ -351,24 +337,19 @@ def test_booley_dir_check_reports_backfills_then_converges(repo, capsys, mode): 
 
 @pytest.mark.timeout(120)
 def test_booley_dir_check_full_init_reports_backfills_without_mutation(repo, capsys):  # noqa: F811 -- shared fixture keeps its required name
-    from booley.runtime.project_gitignore import missing_gitignore_patterns
-
     posix = os.name != "nt"
     assert _run_full_init(repo) == 0
     target = repo / ".booley"
     (target / "config" / "tests.toml").unlink()
     (target / "FUSESOC_IGNORE").unlink()
-    (target / ".gitignore").write_bytes(b"# custom ignore\ntmp/\n")
     if posix:
         _set_project_mode(target, 0o755)
-    missing = missing_gitignore_patterns((target / ".gitignore").read_text())
     before = _complete_snapshot(repo)
     capsys.readouterr()
     assert _check_only(repo) == 1
     output = capsys.readouterr().out
     assert "would add 1 config skeleton file(s)" in output
     assert "would add FUSESOC_IGNORE" in output
-    assert f"would add {len(missing)} missing ignore pattern(s)" in output
     assert ("would secure Booley Directory permissions" in output) is posix
     assert "tests.toml" in output.splitlines()[-1]  # the verdict line names the pending backfill
     assert _complete_snapshot(repo) == before
@@ -379,11 +360,9 @@ def test_booley_dir_check_full_init_reports_backfills_without_mutation(repo, cap
         *([Path(".booley")] if posix else []),
         Path(".booley/config/tests.toml"),
         Path(".booley/FUSESOC_IGNORE"),
-        Path(".booley/.gitignore"),
     }
     assert (target / "config" / "tests.toml").read_bytes() == init_cmd.TESTS_TOML_SKELETON.encode()
     assert (target / "FUSESOC_IGNORE").read_bytes() == init_cmd.FUSESOC_IGNORE_BODY.encode()
-    assert missing_gitignore_patterns((target / ".gitignore").read_text()) == []
     capsys.readouterr()
     before = _complete_snapshot(repo)
     assert _check_only(repo) == 0
@@ -391,19 +370,19 @@ def test_booley_dir_check_full_init_reports_backfills_without_mutation(repo, cap
     assert _complete_snapshot(repo) == before
 
 
-@pytest.mark.parametrize("name", [".gitignore", "FUSESOC_IGNORE"])
-def test_symlinked_booley_dir_file_is_refused(repo, capsys, name):  # noqa: F811 -- shared fixture keeps its required name
+def test_symlinked_booley_dir_file_is_refused(repo, capsys):  # noqa: F811 -- shared fixture keeps its required name
     booley_dir = repo / ".booley"
     booley_dir.mkdir()
     outside = repo.parent / "outside"
     outside.write_bytes(b"# user rules\n")
-    symlink_or_skip(booley_dir / name, outside)
-    planted_target = (booley_dir / name).readlink()
+    marker = booley_dir / "FUSESOC_IGNORE"
+    symlink_or_skip(marker, outside)
+    planted_target = marker.readlink()
 
     results = _initialize(repo)
 
     assert outside.read_bytes() == b"# user rules\n"
-    assert (booley_dir / name).readlink() == planted_target
+    assert marker.readlink() == planted_target
     assert ("booley_dir", "warn") in [(r.name, r.status) for r in results]
     assert "refusing symlinked" in capsys.readouterr().out
 
@@ -431,9 +410,8 @@ class TestFullInitRerun:
             f.write_text(f.read_text(encoding="utf-8") + HAND_EDIT, encoding="utf-8")
 
         gitignore = pdir / ".gitignore"
-        gitignore.write_text(
-            gitignore.read_text(encoding="utf-8") + "my_custom_dir/\n", encoding="utf-8"
-        )
+        assert not gitignore.exists()
+        gitignore.write_bytes(b"my_custom_dir/\n")
 
         rc2 = _run_full_init(repo)
         assert rc2 in (0, 2)
@@ -442,7 +420,7 @@ class TestFullInitRerun:
             assert f.read_text(encoding="utf-8").endswith(HAND_EDIT), (
                 f"re-running init clobbered user-owned file {f}"
             )
-        assert "my_custom_dir/" in gitignore.read_text(encoding="utf-8"), (
-            "re-running init dropped a user line from .booley/.gitignore"
+        assert gitignore.read_bytes() == b"my_custom_dir/\n", (
+            "re-running init modified user-owned .booley/.gitignore"
         )
         assert not (repo / ".devcontainer").exists()

@@ -11,16 +11,15 @@ from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.git_environment import inherited_git_environment
-from booley.runtime.project_gitignore import project_transient_pattern
 from booley.runtime.project_repositories import is_git_worktree_root, run_git
 
 _SEEDS = (
-    booley_dir_parts.GITIGNORE,
     booley_dir_parts.BOOLEY_TOML,
     booley_dir_parts.TESTS_TOML,
     booley_dir_parts.FUSESOC_IGNORE,
 )
 _OPTIONAL = (
+    booley_dir_parts.GITIGNORE,
     booley_dir_parts.AGENTS_MD,
     booley_dir_parts.DOCTOR_WAIVERS_TOML,
     booley_dir_parts.PIPELINE_TOML,
@@ -210,17 +209,14 @@ def _walk_inputs(
         with os.scandir(directory) as entries:
             children = sorted(entries, key=lambda entry: entry.name)
         for entry in children:
-            path = Path(entry.path)
-            relative = path.relative_to(selected).as_posix()
-            if entry.name == ".git":
+            if entry.name in {".git", "__pycache__"}:
                 continue
+            path = Path(entry.path)
             if entry.is_dir(follow_symlinks=False):
-                if project_transient_pattern(relative + "/probe"):
-                    continue
                 if not _discover_owner(path, owners, errors):
                     continue
                 paths.extend(_walk_inputs(path, selected, owners, errors))
-            elif not project_transient_pattern(relative):
+            elif not entry.name.endswith(".pyc"):
                 paths.append(path)
     except OSError as exc:
         errors.append(f"trackability inspection incomplete at {directory}: {exc}")
@@ -297,8 +293,9 @@ def _inspect_owner(
     for link in links:
         if not any(link.is_relative_to(entry.under(selected)) for entry in _INPUT_TREES):
             continue
-        relative = link.relative_to(selected).as_posix()
-        if not project_transient_pattern(relative + "/probe") and not is_git_worktree_root(link):
+        if "__pycache__" not in link.relative_to(selected).parts and not is_git_worktree_root(
+            link
+        ):
             errors.append(f"trackability inspection incomplete at unavailable submodule {link}")
     paths, query_errors = _query_paths(owner, tuple(candidates), links)
     errors.extend(query_errors)

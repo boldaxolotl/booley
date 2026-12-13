@@ -99,9 +99,9 @@ def test_ignored_ancestor_grouping_and_bounded_preview(project):
     (root / ".gitignore").write_text(".booley/\n")
     result = pt.inspect_project_trackability(root, selected)
     group = result.ignored[0]
-    assert len(group.paths) == 14
+    assert len(group.paths) == 13
     assert f".booley/config/cores/input 0{separator}name.core" in group.paths
-    assert "+9 more" in group.message
+    assert "+8 more" in group.message
 
 
 def test_audited_inputs_and_transient_pruning(project, monkeypatch):
@@ -111,7 +111,8 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
         "handoffs/note.md",
         "output/report.txt",
         "cores/worktrees/huge/a",
-        "cores/__pycache__/cache.pyc",
+        "config/cores/__pycache__/cache.pyc",
+        "config/cores/compiled.pyc",
         "cores/tmp/scratch",
         ".git/objects/a",
         # Common Booley State: ignored, never a durable input.

@@ -36,7 +36,6 @@ from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.directories import safe_rmtree
 from booley.flows import job_resources
 from booley.runtime.commit_export import CommitExportError, export_commit, require_real_placement
-from booley.runtime.project_gitignore import is_project_transient_path
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
 from booley.runtime.worktrees import (
     WorktreeError,
@@ -248,8 +247,12 @@ def _is_transient_booley_target(relative: Path) -> bool:
             is not booley_dir_parts.BooleyDirClass.VERSIONED
         )
     except booley_dir_parts.UnclassifiedBooleyPathError:
-        posix = relative.as_posix()
-        return is_project_transient_path(posix) or is_project_transient_path(f"{posix}/_")
+        head = relative.parts[0]
+        try:
+            booley_dir_parts.booley_dir_class(head)
+        except booley_dir_parts.UnclassifiedBooleyPathError:
+            return booley_dir_parts.is_booley_reserved_path(head)
+        return False
 
 
 def _lexical_path(path: Path) -> Path:

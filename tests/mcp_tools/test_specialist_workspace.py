@@ -248,12 +248,10 @@ def test_reviewer_invokes_agent_in_snapshot(
 
 
 def test_snapshot_omits_ignored_managed_bundle_and_retains_authored_inputs(tmp_path):
-    from booley.runtime.project_gitignore import PROJECT_GITIGNORE
-
     repo = _repo(tmp_path)
     data = repo / ".booley"
     (data / "config" / "hooks").mkdir(parents=True)
-    (data / ".gitignore").write_text(PROJECT_GITIGNORE)
+    (data / ".gitignore").write_bytes(b".managed/\n")
     (data / "config" / "booley.toml").write_text("[project]\nname='fixture'\n")
     (data / "config" / "hooks/check.py").write_text("# authored lifecycle hook\n")
     bundle = data / ".managed/project-git-hooks.pyz"

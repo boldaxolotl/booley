@@ -32,7 +32,6 @@ from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.flows.terminal_progress import TerminalProgress
 from booley.runtime import resource_history
 from booley.runtime.job_slots import MemoryClaim
-from booley.runtime.project_gitignore import PROJECT_GITIGNORE
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.supervised_execution import (
     SupervisedExecutionScope,
@@ -1516,7 +1515,6 @@ def test_history_is_ignored_by_git(tmp_path):
     run_bounded_child(["git", "init", "-q", str(tmp_path)], check=True)
     booley_dir = tmp_path / ".booley"
     booley_dir.mkdir()
-    (booley_dir / ".gitignore").write_text(PROJECT_GITIGNORE)
     resource_history.append_records(booley_dir, [_record("x")])
     path = _admission_db_file(booley_dir)
     assert path.is_file()
