@@ -118,11 +118,13 @@ Try:
   worktree created with `git worktree add` (for example under
   `.booley/common/worktrees/`) exits 0 (`snapshot`), copies `.booley/config/`
   without `.booley/common/` or `.booley/build/`, creates root `AGENTS.md` and
-  `CLAUDE.md` symlinks to the worktree's `.booley/config/AGENTS.md`, and leaves
-  `git status` clean. Delete `CLAUDE.md` and repoint `AGENTS.md` to the
-  recognized stale target `.booley/AGENTS.md`, then rerun `booley worktree
-  prepare`: it exits 0 (`snapshot (kept)`), preserves the Snapshot, and repairs
-  both symlinks to `.booley/config/AGENTS.md` with clean `git status` (an
+  `CLAUDE.md` symlinks to the worktree's `.booley/config/AGENTS.md`, and keeps
+  `AGENTS.md` and `CLAUDE.md` excluded from `git status` (only the untracked
+  `.booley/` Snapshot appears unless the fixture ignores `.booley/`). Delete
+  `CLAUDE.md` and repoint `AGENTS.md` to the recognized stale target
+  `.booley/AGENTS.md`, then rerun `booley worktree prepare`: it exits 0
+  (`snapshot (kept)`), preserves the Snapshot, and repairs both symlinks to
+  `.booley/config/AGENTS.md`, keeping both excluded from `git status` (an
   arbitrary foreign symlink target is preserved as user-owned with a warning,
   not overwritten). Add a failing `.booley/config/hooks/post-setup.sh`
   (`exit 1`) in the disposable main checkout, create a fresh linked worktree,
@@ -546,16 +548,18 @@ Try:
   exits 2 (`Kept (not a deleted, forgotten Project)`) without touching its
   stamp. Then run `booley projects prune-stamps <root>`: it exits 0, removes
   the stamp (confirmed absent on rerun), and keeps its managed image tags;
-  `booley projects forget --purge <root>` then removes its unused managed image
-  tags (or keeps them as `in-use` if a borrowed container shares that published
-  image ID; never stop borrowed containers).
+  `booley projects forget --purge <root>` (passing the absolute `<root>` path)
+  then removes its unused managed image tags (or keeps them as `in-use` if the
+  UART Sandbox or a borrowed container shares that published image ID; never
+  stop borrowed containers).
 - `booley projects forget --purge` on a disposable Project: initialize a
-  disposable Project, customize `.booley/common/docker/Dockerfile` (remove
-  `# AUTO-GENERATED` and add a harmless `LABEL qa.disposable=1`), and rerun
-  `booley init` so its managed Sandbox Image has a distinct, run-owned image
-  ID. Run `booley session up` (creating its agent and Booley UI state volumes),
-  add a disposable linked worktree under `.booley/t3-worktrees/`, then run
-  `booley session down` and confirm its image ID has no container users.
+  disposable Git Project with an initial commit, create
+  `.booley/common/docker/Dockerfile` containing `FROM booley-sandbox` and a
+  harmless `LABEL qa.disposable=1`, and rerun `booley init` so its managed
+  Sandbox Image has a distinct, run-owned image ID. Run `booley session up`
+  (creating its agent and Booley UI state volumes), add a disposable linked
+  worktree under `.booley/t3-worktrees/`, then run `booley session down` and
+  confirm its overlay image ID has no container users.
   Register a disposable License Profile
   (`booley eda license register qa-cleanup-lic --server-ipv4 192.0.2.10
   --server-hostid qa-lic-host --lmgrd-port 2100 --vendor-port 2101`) and attach
@@ -569,13 +573,18 @@ Try:
   (`booley eda license remove qa-cleanup-lic`). Run
   `booley projects forget <root>` first to confirm it forgets the root and
   lists leftover managed image tags and state volumes without deleting them;
-  then run `booley projects forget --purge <root>` to confirm it exits 0,
-  removes the disposable Project's unused managed image tags and state volumes
-  (`No Docker resources left behind`), keeps `.booley/t3-worktrees/` intact on
-  disk as a plain Git worktree, and leaves borrowed images and resources
-  (shipped Booley base/substrate images, the supplied external image, the UART
-  Project's image and volumes, and untagged dangling images) untouched. Remove
-  the disposable worktree and directory afterward.
+  then run `booley projects forget --purge <root>` (passing the absolute
+  `<root>` path) to confirm it exits 0, removes the disposable Project's unused
+  overlay image tag and state volumes (printing
+  `No Docker resources left behind` when no other container shares
+  `booley-sandbox`'s image ID; if the UART Sandbox or a borrowed container
+  still uses that image ID, the Project's managed parent tag such as `-wheel`
+  or `-release` stays `in-use` while the overlay tag and state volumes are
+  removed), keeps `.booley/t3-worktrees/` intact on disk as a plain Git
+  worktree, and leaves borrowed images and resources (shipped Booley
+  base/substrate images, the supplied external image, the UART Project's image
+  and volumes, and untagged dangling images) untouched. Remove the disposable
+  worktree and directory afterward.
 - UART Project and run cleanup: exercise Booley's own cleanup:
   `booley session down`, worktree removal per the child rules, and
   `booley projects forget`. Record any owned process or container left behind
