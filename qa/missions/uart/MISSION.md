@@ -142,12 +142,12 @@ failed, record and skip design work. Try:
   for full sim; its report holds clean RTL-bugs, protocol, spec
   (`spec/contract.md`) and TB-quality Reviewer reports and the mutation tally
   (`--count 10 --min-detected 8`) as real artifacts.
-- The Measured Commit has a green header and no "rules loosened" or "tests
-  changed". Save the SHA, report paths, Base, protected-set lines and inspect
-  the whole diff. Integrate the worktree branch per the child rules. Look for:
-  sources outside the clean-room list, corpus conflicts papered over, a Measured
-  Commit with uncommitted work, Reviewer findings dropped. Conformance is judged
-  independently in area 5.
+- The Measured Commit has a green header and no "metrics.toml changed",
+  "tests.toml changed", or "coverage waivers changed". Save the SHA, report
+  paths, Base, protected-set lines and inspect the whole diff. Integrate the
+  worktree branch per the child rules. Look for: sources outside the clean-room
+  list, corpus conflicts papered over, a Measured Commit with uncommitted work,
+  Reviewer findings dropped. Conformance is judged independently in area 5.
 
 ### 5. evaluate — Independent conformance evaluation (~30 min)
 Intent: grade the accepted RTL against the public contract. Most real design

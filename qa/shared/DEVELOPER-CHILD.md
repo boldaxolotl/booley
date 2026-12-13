@@ -93,12 +93,15 @@ These rules apply when an area asks a child for a Measured Commit.
 - Check the result yourself. In the child's worktree,
   `booley measure --base <commit the worktree started from> <reported sha>`
   prints the stored Measurement Run against that Base, starts no Flow and
-  exits 0. The header is green; "rules loosened" or "tests changed" without an
-  approval is a finding. Name the Base explicitly: the default Base is the
-  merge-base with `origin/HEAD` or local `main`, which on a run-owned branch
-  of an upstream clone predates the QA rules, and a commit on the default
-  branch's own history has none. Save the Markdown and JSON Measurement Report
-  paths, and the stored run ID it names.
+  exits 0. The header is green when nothing changed in `metrics.toml`,
+  `tests.toml`, or coverage waivers; amber with "metrics.toml changed",
+  "tests.toml changed", or "coverage waivers changed" is allowed only when
+  each reported change has recorded approval (unapproved changes are a
+  finding). Name the Base explicitly: the default Base is the merge-base with
+  `origin/HEAD` or local `main`, which on a run-owned branch of an upstream
+  clone predates the QA rules, and a commit on the default branch's own history
+  has none. Save the Markdown and JSON Measurement Report paths, and the stored
+  run ID it names.
 - Check the GUI against that result. In the child's worktree's Dashboard
   (runbook step 5), take screenshots of the child's `measure` Job and the
   report it links. Compare them with the runbook's step 8 oracle for a
