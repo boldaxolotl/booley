@@ -14,6 +14,7 @@ import os
 import stat
 from pathlib import Path
 
+from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.boundary import BoundaryError, require_dict
 from booley.core.file_hash import file_sha256_and_size
 from booley.flows.sim.coverage_json import REFERENCE_JSON, SHA256_PREFIX, content_digest
@@ -47,6 +48,34 @@ def stream_digest(path: Path) -> tuple[int, str]:
     """
     digest, size = file_sha256_and_size(path)
     return size, SHA256_PREFIX + digest
+
+
+def create_immutable(path: Path, raw: bytes, *, mode: int = 0o600) -> None:
+    """Atomically create *path* with *mode* without replacing an existing entry."""
+    if os.path.lexists(path):
+        raise FileExistsError(path)
+    if os.name == "nt" and not (mode & stat.S_IWRITE):
+        atomic_replace_bytes(path, raw, mode=0o600, durability=Durability.NONE)
+        path.chmod(mode)
+        return
+    atomic_replace_bytes(path, raw, mode=mode, durability=Durability.NONE)
+
+
+def record_reference(
+    path: Path, root: Path, raw: bytes | None, kind: str, owner: str
+) -> dict[str, object]:
+    """Reference the record at *path* by digest, size and owner.
+
+    When *raw* is ``None``, stream *path* from disk instead of loading it into memory.
+    """
+    size, digest = stream_digest(path) if raw is None else (len(raw), content_digest(raw))
+    return {
+        "path": path.relative_to(root).as_posix(),
+        "bytes": size,
+        "sha256": digest,
+        "kind": kind,
+        "owner": owner,
+    }
 
 
 def read_bounded(path: Path, *, limit: int, error: type[Exception]) -> bytes:

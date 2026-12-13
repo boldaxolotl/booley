@@ -352,7 +352,8 @@ def _scenario(
     # Private seam: the fake simulators stand in for the Pre-Sim hook runner, which has no public
     # injection point on the executor.
     monkeypatch.setattr(
-        "booley.flows.sim.execution.record_executor._run_hook", lambda *_args, **_kwargs: None
+        "booley.flows.sim.execution.record_executor.run_pre_sim_commands",
+        lambda *_args, **_kwargs: None,
     )
     monkeypatch.setenv("BOOLEY_RUNTIME_EXECUTION_ID", "a" * 32)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
