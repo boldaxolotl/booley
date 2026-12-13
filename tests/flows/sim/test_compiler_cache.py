@@ -29,7 +29,7 @@ def project(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
     root.mkdir()
     data = root / ".booley"
-    data.mkdir()
+    (data / "config").mkdir(parents=True)
     monkeypatch.delenv(COMPILER_CACHE_ROOT_ENV, raising=False)
     return root, data
 
@@ -66,7 +66,7 @@ def test_defaults_use_issued_root_without_creating_storage(project, tmp_path):
     assert policy == CompilerCachePolicy(True, cache, "5G")
     assert policy.environment().keys() == MANAGED
     assert not cache.parent.exists()
-    (data / "booley.toml").write_text('[flows.sim.compiler_cache]\nmax_size="1Gi"\n')
+    (data / "config" / "booley.toml").write_text('[flows.sim.compiler_cache]\nmax_size="1Gi"\n')
     assert resolve_policy(root, {COMPILER_CACHE_ROOT_ENV: str(cache)}).max_size == "1Gi"
 
 
@@ -82,7 +82,7 @@ INVALID_SETTINGS = (
 def test_invalid_settings_fail(project):
     root, data = project
     for content in INVALID_SETTINGS:
-        (data / "booley.toml").write_text(content)
+        (data / "config" / "booley.toml").write_text(content)
         with pytest.raises(CompilerCacheConfigurationError):
             resolve_policy(root, {})
 
@@ -145,7 +145,7 @@ def test_cache_below_the_mounted_common_folder_makes_it_self_ignoring(
 
 def test_disabled_exports_no_cache_location_and_keeps_entries(project, tmp_path):
     root, data = project
-    (data / "booley.toml").write_text("[flows.sim.compiler_cache]\nenabled=false\n")
+    (data / "config" / "booley.toml").write_text("[flows.sim.compiler_cache]\nenabled=false\n")
     cache = tmp_path / "cache"
     cache.mkdir()
     (cache / "entry").write_text("keep")

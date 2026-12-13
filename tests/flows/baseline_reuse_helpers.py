@@ -33,7 +33,7 @@ def make_versioned_baseline_project(tmp_path: Path) -> tuple[Path, str, Path]:
     """Create a plain git repo whose baseline commit includes versioned ``.booley/booley.toml``."""
     project, _old_rev, rtl_rel = _make_baseline_topology_project(tmp_path, "plain")
     (project / rtl_rel).write_bytes(b"module top; // historical\nendmodule\n")
-    _git(project, "add", "-f", ".booley/booley.toml")
+    _git(project, "add", "-f", ".booley/config/booley.toml")
     _commit_all(project, "versioned baseline")
     revision = _git(project, "rev-parse", "HEAD")
     (project / rtl_rel).write_bytes(b"module top; // current\nendmodule\n")
@@ -92,7 +92,7 @@ def write_stored_baseline_run(
     metric_name = "area_kge" if flow == "synth" else "lut_count"
     bound = Bound(metric_key, metric_name, "max", 1000.0, None, None, None)
     rules = MetricsRules(
-        path=project / ".booley" / "metrics.toml",
+        path=project / ".booley" / "config" / "metrics.toml",
         tables=(TableRules(target, identity, flow, (bound,), ()),),
     )
     effective_verdict = Verdict.ERROR if errored else verdict

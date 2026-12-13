@@ -28,6 +28,7 @@ from booley.audit.doctor_waivers import (
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, old_layout_errors
 from booley.core.booley_layout import OldBooleyLayoutError
+from booley.core.host_shell import quote_arg
 from booley.harness import layout_preconditions
 from booley.harness import terminal_status as ts
 from booley.harness.setup import readiness
@@ -37,6 +38,7 @@ from booley.harness.setup.readiness import ProjectAudit
 from booley.presentation.colors import bold, bold_green, bold_red, dim, yellow
 from booley.presentation.terminal_table import render_table, width_budget
 from booley.runtime import runtime_context
+from booley.runtime.project_repositories import git_ls_files, run_git
 
 if TYPE_CHECKING:
     from booley.config.agent import DeclaredAgent
@@ -506,6 +508,11 @@ def booley_dir_link_failure(
 
 
 def _layout_clause(error: OldBooleyLayoutError) -> str:
+    if error.linked_worktree_rebase:
+        return (
+            f"{error.booley_dir} is in a linked worktree on a pre-move branch; "
+            "old Booley Config paths remain: " + ", ".join(error.remaining)
+        )
     if error.moved:
         moved = ", ".join(f"{folder}/" for folder in error.moved)
         return (
@@ -520,7 +527,22 @@ def _layout_clause(error: OldBooleyLayoutError) -> str:
 
 def _is_common(old: str) -> bool:
     return (
-        booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].part is booley_dir_parts.BooleyDirPart.COMMON
+        booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].booley_class
+        is booley_dir_parts.BooleyDirClass.COMMON
+    )
+
+
+def _is_source_tied(old: str) -> bool:
+    return (
+        booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].booley_class
+        is booley_dir_parts.BooleyDirClass.SOURCE_TIED
+    )
+
+
+def _is_versioned(old: str) -> bool:
+    return (
+        booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].booley_class
+        is booley_dir_parts.BooleyDirClass.VERSIONED
     )
 
 
@@ -539,6 +561,8 @@ def _common_steps(error: OldBooleyLayoutError) -> list[str]:
             "(Common Booley State; keep it)."
         )
     for old in error.collisions:
+        if not _is_common(old):
+            continue
         new = booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].under(directory)
         source = directory / old
         if not source.is_symlink() and new.resolve().is_relative_to(source.resolve()):
@@ -552,6 +576,114 @@ def _common_steps(error: OldBooleyLayoutError) -> list[str]:
             f"Both `{source}` and `{new}` hold Common Booley State: merge them by "
             f"hand, keeping every Measurement Run and Review Run, then delete `{source}`."
         )
+    return steps
+
+
+def _tracked_config_paths(directory: Path, moves: list[str]) -> set[str] | None:
+    """Which *moves* are Git-tracked in *directory*; ``None`` when Git could not answer."""
+    if not moves:
+        return set()
+    probe = run_git(directory, "rev-parse", "--is-inside-work-tree")
+    if probe.returncode != 0:
+        return set() if "not a git repository" in probe.stderr.lower() else None
+    if probe.stdout.strip().lower() != "true":
+        return set()
+    keys = [old.rstrip("/") for old in moves]
+    listed = git_ls_files(directory, ["--cached"], keys)
+    if listed is None:
+        return None
+    return {
+        old
+        for old, key in zip(moves, keys, strict=True)
+        if any(entry == key or entry.startswith(f"{key}/") for entry in listed)
+    }
+
+
+def _relative_config_symlinks(directory: Path, moves: list[str]) -> list[Path]:
+    """Relative symlinks in *moves* whose targets shift when moved one directory deeper."""
+    found: list[Path] = []
+    for old in moves:
+        src = directory / old.rstrip("/")
+        candidates = [src] if src.is_symlink() else list(src.rglob("*")) if src.is_dir() else []
+        for candidate in candidates:
+            if not candidate.is_symlink():
+                continue
+            try:
+                target = candidate.readlink()
+            except OSError:
+                continue
+            if not target.is_absolute():
+                found.append(candidate)
+    return found
+
+
+def _config_collision_steps(directory: Path, collisions: list[str]) -> list[str]:
+    """Hand-merge steps for old Booley Config paths whose target in ``config/`` already exists."""
+    steps: list[str] = []
+    for old in collisions:
+        src = directory / old.rstrip("/")
+        new = booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].under(directory)
+        if not src.is_symlink() and new.resolve().is_relative_to(src.resolve()):
+            steps.append(
+                f"`{new}` reaches `{src}` through a link, so both hold the same Booley "
+                f"Config and deleting `{src}` would delete it: delete nothing, remove "
+                f"the link on the way to `{new}`, then move `{src}` to `{new}`."
+            )
+            continue
+        steps.append(
+            f"Both `{src}` and `{new}` hold Booley Config: merge them by hand "
+            f"without overwriting `{new}`, then remove `{src}` (`git rm` if tracked)."
+        )
+    return steps
+
+
+def _config_steps(error: OldBooleyLayoutError) -> list[str]:
+    """Steps that move old Booley Config paths into ``config/`` or ask for a hand merge."""
+    directory = error.booley_dir
+    config_remaining = [old for old in error.remaining if _is_versioned(old)]
+    if not config_remaining:
+        return []
+    moves = [old for old in config_remaining if old not in error.collisions]
+    collisions = [old for old in error.collisions if _is_versioned(old)]
+    steps: list[str] = []
+    config_dir = booley_dir_parts.CONFIG_FOLDER.under(directory)
+    if moves and not config_dir.is_dir():
+        steps.append(f"Create `{config_dir}`.")
+    tracked = _tracked_config_paths(directory, moves)
+    git_dir = quote_arg(str(directory))
+    for old in moves:
+        src = directory / old.rstrip("/")
+        dst = booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].under(directory)
+        git_mv = f"git -C {git_dir} mv {quote_arg(str(src))} {quote_arg(str(dst))}"
+        if tracked is None:
+            steps.append(
+                f"Move `{src}` to `{dst}` with `{git_mv}` "
+                "if tracked, or move it without overwriting existing files if untracked "
+                "(Booley Config)."
+            )
+        elif old in tracked:
+            steps.append(f"Run `{git_mv}` (Booley Config; staged without committing).")
+        else:
+            steps.append(
+                f"Move `{src}` to `{dst}` without overwriting existing files "
+                "(untracked Booley Config)."
+            )
+    rel_links = _relative_config_symlinks(directory, moves)
+    if rel_links:
+        listed = ", ".join(f"`{link}`" for link in rel_links)
+        steps.append(
+            f"Retarget relative symlink(s) after moving them into `{config_dir}` "
+            f"(moving one directory deeper shifts relative targets): {listed}."
+        )
+    steps.extend(_config_collision_steps(directory, collisions))
+    steps.append(
+        "Switch any `post-setup` hook scripts that count parent directories to "
+        "`BOOLEY_PROJECT_ROOT` (Custom Flow and custom MCP tool scripts under "
+        "`.booley/config/mcp_tools/` use `self.args.work_dir` or `BOOLEY_DIR`), "
+        "update affected `.core` fileset paths (Booley never rewrites file contents), "
+        "and run `booley init` on the host to repair untracked root "
+        "`AGENTS.md`/`CLAUDE.md` links (or update tracked root guidance symlinks by hand)."
+    )
     return steps
 
 
@@ -612,10 +744,21 @@ def _layout_steps(errors: list[OldBooleyLayoutError], project_root: Path) -> str
             f"Delete `{error.booley_dir / old}` (Build Booley State; Booley now keeps it at "
             f"{booley_dir_parts.MOVED_BOOLEY_DIR_PATHS[old].pattern})."
             for old in error.remaining
-            if not _is_common(old)
+            if _is_source_tied(old)
         )
     for error in errors:
-        steps.extend(_common_steps(error))
+        if not error.linked_worktree_rebase:
+            steps.extend(_common_steps(error))
+    for error in errors:
+        if not error.linked_worktree_rebase:
+            steps.extend(_config_steps(error))
+    for error in errors:
+        if error.linked_worktree_rebase:
+            steps.append(
+                f"In linked worktree `{error.booley_dir.parent}`, rebase this branch onto "
+                "the migrated `main` instead of moving Booley Config here (moving it locally "
+                "creates rename/rename conflicts on merge)."
+            )
     steps.append("Rerun Doctor.")
     return _numbered(steps)
 

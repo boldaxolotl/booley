@@ -898,8 +898,9 @@ async def test_nested_codex_home_only_in_a_sandbox(tmp_path, monkeypatch, venue,
 
 
 def _write_toml(directory: Path, name: str, text: str) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / name).write_bytes(textwrap.dedent(text).encode("utf-8"))
+    config = directory / "config"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / name).write_bytes(textwrap.dedent(text).encode("utf-8"))
 
 
 def test_backend_for_builds_other_cli_once_with_its_auth():

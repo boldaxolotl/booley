@@ -83,11 +83,11 @@ def test_seed_ignores_other_project(tmp_path, monkeypatch):
 @pytest.mark.parametrize("child_guidance", [False, True])
 def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatch, child_guidance):
     parent_booley_dir = tmp_path / ".booley"
-    parent_config = parent_booley_dir / "booley.toml"
-    parent_config.parent.mkdir()
+    parent_config = parent_booley_dir / "config" / "booley.toml"
+    parent_config.parent.mkdir(parents=True)
     original = '[agent]\nprovider = "claude"\nauth = "auto"\n\n[interactive]\nidle_timeout_seconds = 600\n'
     parent_config.write_text(original, encoding="utf-8")
-    parent_guidance = parent_booley_dir / "AGENTS.md"
+    parent_guidance = parent_booley_dir / "config" / "AGENTS.md"
     parent_guidance.write_bytes(b"# Parent Project\r\n")
     child = tmp_path / "child"
     child.mkdir()
@@ -95,15 +95,15 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
         (child / "AGENTS.md").write_bytes(b"# Child Project\n")
     parent_git_config = _initialize_nested_git_repositories(parent_booley_dir, child)
     parent_entries = set(parent_booley_dir.iterdir())
-    monkeypatch.setenv("BOOLEY_DIR", str(parent_config.parent))
-    assert BooleyPaths.from_ambient().checkout_dir == parent_config.parent.resolve()
+    monkeypatch.setenv("BOOLEY_DIR", str(parent_booley_dir))
+    assert BooleyPaths.from_ambient().checkout_dir == parent_booley_dir.resolve()
 
     sandbox_calls, docker_calls = _stub_nested_init_services(tmp_path, monkeypatch)
 
     args = argparse.Namespace(seed=False, auth="api_key", skip_credentials=True)
     assert init_cmd.run_init(args, child) == 0
 
-    child_config = child / ".booley" / "booley.toml"
+    child_config = child / ".booley" / "config" / "booley.toml"
     content = child_config.read_text(encoding="utf-8")
     assert 'auth = "api_key"' in content
     assert not (child_config.parent / "tickets").exists()
@@ -405,7 +405,7 @@ def test_seed_reaches_the_sandbox_step(tmp_path, monkeypatch, capsys, check_only
     reached = []
 
     def sandbox_step(_ctx, **_kwargs):
-        reached.append((tmp_path / ".booley" / "booley.toml").exists())
+        reached.append((tmp_path / ".booley" / "config" / "booley.toml").exists())
 
     # private: Sandbox Issuance needs Docker.
     monkeypatch.setattr(init_cmd, "_step_sandbox", sandbox_step)
@@ -423,8 +423,8 @@ def test_seed_reaches_the_sandbox_step(tmp_path, monkeypatch, capsys, check_only
 def test_seed_stops_when_existing_guidance_cannot_be_inspected(
     tmp_path, monkeypatch, capsys, inspection
 ):
-    booley_dir = project_config(tmp_path, b'[agent]\ndefault = "claude"\n').parent
-    (booley_dir / "AGENTS.md").write_bytes(b"# Project\n")
+    booley_dir = project_config(tmp_path, b'[agent]\ndefault = "claude"\n').parents[1]
+    (booley_dir / "config" / "AGENTS.md").write_bytes(b"# Project\n")
     reached = stub_host_images(monkeypatch)
     if inspection == "fails":
 
@@ -436,7 +436,7 @@ def test_seed_stops_when_existing_guidance_cannot_be_inspected(
 
     seed_init(tmp_path, auth="api_key")
 
-    config = (booley_dir / "booley.toml").read_bytes()
+    config = (booley_dir / "config" / "booley.toml").read_bytes()
     if inspection == "fails":
         assert "initialization filesystem inspection failed: unreadable" in capsys.readouterr().out
         assert config == b'[agent]\ndefault = "claude"\n'
@@ -498,7 +498,7 @@ def test_terminal_prompts_resolve_or_abort(
     assert len(asked) == prompts
     assert all("auth for claude" in prompt for prompt in asked)
     assert not [prompt for prompt in asked if "visitor" in prompt]
-    config = tmp_path / ".booley" / "booley.toml"
+    config = tmp_path / ".booley" / "config" / "booley.toml"
     if written is None:
         assert "agent_config — agent selection aborted" in output
         assert config.read_bytes() == _AUTO_CLAUDE
@@ -538,7 +538,7 @@ def test_recorded_selection_is_kept_without_prompting(
     """A prompt would abort: the recorded selection is authoritative and not rewritten."""
     if "key" in credentials:
         api_key(monkeypatch, "claude")
-    config = tmp_path / ".booley" / "booley.toml"
+    config = tmp_path / ".booley" / "config" / "booley.toml"
 
     output = _select_at_terminal(tmp_path, monkeypatch, capsys, body=body)
 

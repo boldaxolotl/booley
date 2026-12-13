@@ -40,7 +40,8 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CoverageReposito
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
     (tmp_path / ".booley/coverage-waivers").mkdir(parents=True)
-    (tmp_path / ".booley/booley.toml").write_bytes(_CONFIG_TOML.encode())
+    (tmp_path / ".booley/config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_bytes(_CONFIG_TOML.encode())
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
     monkeypatch.chdir(tmp_path)
@@ -162,7 +163,7 @@ def test_undecodable_or_out_of_range_entries_are_dropped_and_siblings_carried(
 def test_without_a_usable_waiver_table(
     project, monkeypatch, capsys, table: str, code: int, message: str
 ) -> None:
-    config = project.project_data_repository / "booley.toml"
+    config = project.project_data_repository / "config" / "booley.toml"
     config.write_bytes(table.encode())
 
     result, out, err = _convert(monkeypatch, capsys)
@@ -208,7 +209,7 @@ def test_convert_waivers_writes_nothing_on_a_bad_input(
     elif case == "mirror":
         (waivers / named).write_bytes(before)
     else:
-        config = project.project_data_repository / "booley.toml"
+        config = project.project_data_repository / "config" / "booley.toml"
         config.write_bytes(config.read_bytes().replace(b'"coverage-waivers"', b'"absent"'))
         named = "waiver directory absent (project_data_repository) is missing"
 

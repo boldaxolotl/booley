@@ -150,7 +150,7 @@ def run_simulation_record_sim(
         data.rmdir()
         data = project_data
     if skip:
-        registry = data / "tests.toml"
+        registry = data / "config" / "tests.toml"
         text = registry.read_text(encoding="utf-8")
         for name, names in skip.items():
             text = text.replace(f"[{name}]\n", f"[{name}]\nskip = {json.dumps(names)}\n")

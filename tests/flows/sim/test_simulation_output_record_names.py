@@ -164,7 +164,7 @@ def test_an_old_run_cwd_placeholder_fails_validation_naming_record(
         monkeypatch,
         {"lite": ["smoke"]},
         PASS_PROCESS,
-        files={".booley/booley.toml": '[flows.sim]\nrun_cwd = "runs/{campaign}/{test}"\n'},
+        files={".booley/config/booley.toml": '[flows.sim]\nrun_cwd = "runs/{campaign}/{test}"\n'},
         target="lite",
     )
     assert literal_run_cwd_problem(tmp_path) == run_cwd_message(run.result.outcome.report_text)

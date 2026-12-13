@@ -202,13 +202,13 @@ def _assert_project_b_isolated(
 ) -> None:
     b_dir = proj_b / ".booley"
     assert registry.selected_directory() == b_dir
-    (b_dir / "tools").mkdir()
-    (b_dir / "mcp_tools").rename(b_dir / "_mcp_tools")
+    (b_dir / "config" / "tools").mkdir()
+    (b_dir / "config" / "mcp_tools").rename(b_dir / "_mcp_tools")
     # Private: exercises per-request boundary re-check on a long-lived server.
     with pytest.raises(RuntimeError, match="retired"):
         mcp_server._validate_project_boundary(True)
-    (b_dir / "tools").rmdir()
-    (b_dir / "_mcp_tools").rename(b_dir / "mcp_tools")
+    (b_dir / "config" / "tools").rmdir()
+    (b_dir / "_mcp_tools").rename(b_dir / "config" / "mcp_tools")
 
     assert endpoint_config.get_endpoint_config() == ({}, {"sim": {"enabled": False}})
     monkeypatch.setenv("BOOLEY_DIR", str(b_dir))
@@ -260,7 +260,7 @@ def test_long_lived_mcp_server_isolates_projects_and_worktree_routing(tmp_path, 
     monkeypatch.delenv("BOOLEY_MCP_NESTED", raising=False)
     main_a = main_project(tmp_path / "proj-a")
     wt_a = snapshot(main_a)
-    (wt_a / ".booley" / "booley.toml").write_text(
+    (wt_a / ".booley" / "config" / "booley.toml").write_text(
         "[flows.lint]\nenabled = false\n", encoding="utf-8", newline="\n"
     )
     assert caller_checkout.routable_checkout(wt_a, server_cwd=main_a) == wt_a
@@ -283,11 +283,13 @@ def test_long_lived_mcp_server_isolates_projects_and_worktree_routing(tmp_path, 
 
     proj_b = tmp_path / "proj-b"
     b_dir = proj_b / ".booley"
-    (b_dir / "mcp_tools").mkdir(parents=True)
-    (b_dir / "booley.toml").write_text(
+    (b_dir / "config" / "mcp_tools").mkdir(parents=True)
+    (b_dir / "config" / "booley.toml").write_text(
         "[flows.sim]\nenabled = false\n", encoding="utf-8", newline="\n"
     )
-    (b_dir / "mcp_tools" / "broken.py").write_text("def bad(:\n", encoding="utf-8", newline="\n")
+    (b_dir / "config" / "mcp_tools" / "broken.py").write_text(
+        "def bad(:\n", encoding="utf-8", newline="\n"
+    )
     uninit_root = tmp_path / "uninit-root"
     uninit_root.mkdir()
     monkeypatch.chdir(proj_b)

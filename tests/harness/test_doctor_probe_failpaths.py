@@ -140,7 +140,7 @@ def test_sim_dry_run_pins_the_first_test_of_the_selected_cores_section(project):
         b"    file_type: systemVerilogSource\ntargets:\n  sim_fast:\n    flow: sim\n"
         b"    flow_options: {tool: verilator}\n    filesets: [rtl]\n    toplevel: dut\n"
     )
-    (root / ".booley" / "tests.toml").write_bytes(
+    (root / ".booley" / "config" / "tests.toml").write_bytes(
         b'["::other:0#sim_fast"]\ntests = ["other_first"]\n'
         b'["::unit:0#sim_fast"]\ntests = ["unit_first"]\n'
     )
@@ -155,17 +155,20 @@ def test_sim_dry_run_pins_the_first_test_of_the_selected_cores_section(project):
 @pytest.mark.parametrize(
     ("source_checkout", "fix"),
     [
-        (False, "fix .booley/mcp_tools and the [flows]/[specialists] tables in booley.toml"),
+        (
+            False,
+            "fix .booley/config/mcp_tools and the [flows]/[specialists] tables in booley.toml",
+        ),
         (True, "run Doctor from the Project's workspace, not a Booley source checkout"),
     ],
     ids=["retired-config", "source-checkout"],
 )
 def test_custom_endpoint_validation_failure_fails_with_its_fix(tmp_path, source_checkout, fix):
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     if source_checkout:
         (tmp_path / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
     else:
-        (tmp_path / ".booley" / "booley.toml").write_bytes(
+        (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(
             b"[mcp_tools.custom_check]\nenabled = true\n"
         )
     rec = _Rec()

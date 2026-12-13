@@ -78,7 +78,7 @@ optional is not covered by a primary run.
 | Dashboard | [gui/dashboard-default](missions/gui/MISSION.md), [gui/dashboard-live](missions/gui/MISSION.md), [gui/matrix](missions/gui/MISSION.md), [gui/stop-resume](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [scheduler/sched-admission](missions/scheduler/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
 | Terminal output rendering | [gui/terminal-output](missions/gui/MISSION.md) |
 | Dashboard Run form | [gui/run-wizard](missions/gui/MISSION.md) |
-| Git safety policy | none: taxi takes it over in #3899 |
+| Git safety policy | [taxi/isolation](missions/taxi/MISSION.md) |
 | Sandbox isolation | [coverage/cov-analyst](missions/coverage/MISSION.md), [taxi/isolation](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/sandbox-isolation](missions/uart/MISSION.md) |
 | Feedback reporting | [uart/interactive-surface](missions/uart/MISSION.md) |
 | Documentation usability | [gui/docs-site](missions/gui/MISSION.md), [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [picorv32/hunt](missions/picorv32/MISSION.md), [taxi/cleanup](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [taxi/interactive](missions/taxi/MISSION.md), [taxi/setup](missions/taxi/MISSION.md), [uart/evaluate](missions/uart/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/interactive-surface](missions/uart/MISSION.md) |

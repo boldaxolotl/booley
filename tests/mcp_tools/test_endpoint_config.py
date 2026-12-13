@@ -32,10 +32,10 @@ ALL_FLOWS_OFF = "[project]\nname = 'fixture'\n" + "".join(
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[str], Path]:
     """Write the Project's ``booley.toml``; return its Project Root."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True)
 
     def write(config: str) -> Path:
-        (tmp_path / ".booley" / "booley.toml").write_text(config, encoding="utf-8")
+        (tmp_path / ".booley" / "config" / "booley.toml").write_text(config, encoding="utf-8")
         return tmp_path
 
     return write
@@ -139,8 +139,8 @@ def test_endpoint_validation_reads_the_resolved_booley_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = tmp_path / "project-data"
-    project.mkdir()
-    (project / "booley.toml").write_text("[specialists.reveiwer]\nenabled = false\n")
+    (project / "config").mkdir(parents=True)
+    (project / "config" / "booley.toml").write_text("[specialists.reveiwer]\nenabled = false\n")
     monkeypatch.setenv("BOOLEY_DIR", str(project))
 
     with pytest.raises(ValueError, match="reveiwer"):

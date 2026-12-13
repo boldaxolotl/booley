@@ -367,7 +367,7 @@ def sim_project(root: Path, toml: str = "") -> Path:
         "    flow_options: {tool: verilator, cocotb_module: test_dut}\n    toplevel: tb\n",
         encoding="utf-8",
     )
-    (data / "booley.toml").write_text(toml or "[project]\n", encoding="utf-8")
+    (data / "config" / "booley.toml").write_text(toml or "[project]\n", encoding="utf-8")
     return root
 
 
@@ -481,8 +481,8 @@ def test_tool_call_kill_timer_follows_the_flow_budget(
     if project:
         sim_project(tmp_path, config or "")
     elif config:
-        (tmp_path / ".booley").mkdir()
-        (tmp_path / ".booley" / "booley.toml").write_text(config, encoding="utf-8")
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley" / "config" / "booley.toml").write_text(config, encoding="utf-8")
     calls = fake.install(monkeypatch)
     app = fake.application(monkeypatch, tmp_path)
     if arguments.get("work_dir") is True or project:
@@ -862,8 +862,10 @@ def test_changed_health_warning_leads_the_result(monkeypatch, tmp_path, tool, an
     from booley.runtime import health
 
     booley = tmp_path / ".booley"
-    booley.mkdir()
-    (booley / "booley.toml").write_text('[project]\nname = "health-test"\n', encoding="utf-8")
+    (booley / "config").mkdir(parents=True, exist_ok=True)
+    (booley / "config" / "booley.toml").write_text(
+        '[project]\nname = "health-test"\n', encoding="utf-8"
+    )
     fake.install(monkeypatch, answer)
     app = fake.application(monkeypatch, tmp_path, definitions=[_INLINE_LINT])
     failing = DiagnosticFinding(Severity.FAIL, "probe unavailable", "reviewed", "test.health", "x")
@@ -1109,8 +1111,8 @@ class TestLoadAgentSettingsFromToml:
 
     def _write_project(self, tmp_path: Path, body: str) -> Path:
         bp = tmp_path / ".booley"
-        bp.mkdir()
-        (bp / "booley.toml").write_text(body)
+        (bp / "config").mkdir(parents=True, exist_ok=True)
+        (bp / "config" / "booley.toml").write_text(body)
         return tmp_path
 
     def test_claude_provider_from_booley_dir(self, tmp_path, monkeypatch):

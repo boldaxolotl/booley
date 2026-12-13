@@ -210,15 +210,15 @@ def test_agent_summary_is_bounded_and_keeps_verdict_and_paths(tmp_path: Path) ->
 
 def test_identical_tree_commit_reports_measured_as_and_its_own_base(tmp_path: Path) -> None:
     repo, _ = in_tree_repository(tmp_path / "repo")
-    write(repo / ".booley" / "metrics.toml", SYNTH + AREA)
+    write(repo / ".booley" / "config" / "metrics.toml", SYNTH + AREA)
     base_a = commit_all(repo, "rules")
     git(repo, "checkout", "-q", "-b", "feature")
     write(repo / "rtl.v", "module b; endmodule\n")
-    write(repo / ".booley" / "metrics.toml", SYNTH + "area_kge_max = 80\n")
+    write(repo / ".booley" / "config" / "metrics.toml", SYNTH + "area_kge_max = 80\n")
     first = commit_all(repo, "first")
     git(repo, "checkout", "-q", "main")
     write(repo / "rtl.v", "module b; endmodule\n")
-    write(repo / ".booley" / "metrics.toml", SYNTH + "area_kge_max = 70\n")
+    write(repo / ".booley" / "config" / "metrics.toml", SYNTH + "area_kge_max = 70\n")
     new_base = commit_all(repo, "main moved on")
     second = git(repo, "commit-tree", tree_of(repo, first), "-p", new_base, "-m", "same tree")
     store = MeasurementStore(repo / ".booley")
@@ -232,17 +232,20 @@ def test_identical_tree_commit_reports_measured_as_and_its_own_base(tmp_path: Pa
     assert seen["commit"]["measured_as"] == first
     assert (seen["commit"]["sha"], seen["commit"]["tree"]) == (second, tree_of(repo, first))
     assert seen["base"]["commit"] == new_base
-    assert [f["path"] for f in seen["changed"]["files"]] == [".booley/metrics.toml"]
+    assert [f["path"] for f in seen["changed"]["files"]] == [".booley/config/metrics.toml"]
     assert seen["amber"] == ["metrics.toml changed"]
     assert mine["commit"]["measured_as"] is None
     assert mine["base"]["commit"] == base_a
-    assert sorted(f["path"] for f in mine["changed"]["files"]) == [".booley/metrics.toml", "rtl.v"]
+    assert sorted(f["path"] for f in mine["changed"]["files"]) == [
+        ".booley/config/metrics.toml",
+        "rtl.v",
+    ]
     assert mine["amber"] == ["metrics.toml changed"]
 
     assert f"measured as `{first}`, identical tree" in other
     assert f"Base `{new_base}`" in other
     assert "1 file changed (1 modified), 0 submodules" in other
-    assert "- M .booley/metrics.toml (protected)" in other
+    assert "- M .booley/config/metrics.toml (protected)" in other
     assert "- M rtl.v" not in other
     assert "measured as" not in own
     assert f"Base `{base_a}`" in own
@@ -281,11 +284,14 @@ def test_loosened_rule_turns_header_amber_and_lists_its_note(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, _ = in_tree_repository(tmp_path / "repo")
-    write(repo / ".booley" / "metrics.toml", SYNTH + "area_kge_max = 60\ncell_count_max = 100\n")
+    write(
+        repo / ".booley" / "config" / "metrics.toml",
+        SYNTH + "area_kge_max = 60\ncell_count_max = 100\n",
+    )
     commit_all(repo, "rules")
     git(repo, "checkout", "-q", "-b", "feature")
     write(
-        repo / ".booley" / "metrics.toml",
+        repo / ".booley" / "config" / "metrics.toml",
         SYNTH
         + 'cell_count_max = 90\narea_kge_max = 80\nnotes = { area_kge_max = "after DSP sharing" }\n',
     )
@@ -306,7 +312,7 @@ def test_loosened_rule_turns_header_amber_and_lists_its_note(
     assert "Run r1: metrics.toml changed" in markdown
     assert markdown.splitlines()[2] == "**Amber: needs review (metrics.toml changed)**"
     assert "- metrics.toml changed" in section(markdown, "Warnings")
-    assert "- protected edits: .booley/metrics.toml" in section(markdown, "Changed files")
+    assert "- protected edits: .booley/config/metrics.toml" in section(markdown, "Changed files")
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
     terminal = terminal_report(view)
     assert colors.amber("Run r1: metrics.toml changed") in terminal
@@ -321,7 +327,7 @@ def test_thirty_changed_files_show_twenty_and_a_remainder(tmp_path: Path) -> Non
     for index in range(27):
         write(repo / f"f{index:02d}.v", "module m; endmodule\n")
     write(repo / "z.sdc", "create_clock\n")
-    write(repo / ".booley" / "metrics.toml", SYNTH + AREA)
+    write(repo / ".booley" / "config" / "metrics.toml", SYNTH + AREA)
     head = commit_all(repo, "many")
     store = MeasurementStore(repo / ".booley")
     run = make_run(key_of(repo, head), "r1", flow="synth")
@@ -336,7 +342,7 @@ def test_thirty_changed_files_show_twenty_and_a_remainder(tmp_path: Path) -> Non
     )
     assert "- ... and 10 more" in lines
     assert "- constraint edits: z.sdc" in lines
-    assert "- protected edits: .booley/metrics.toml" in lines
+    assert "- protected edits: .booley/config/metrics.toml" in lines
 
 
 def test_delta_reads_no_base_run_then_no_base_value(tmp_path: Path) -> None:
@@ -533,16 +539,16 @@ def test_a_stored_view_from_an_older_release_still_renders(tmp_path: Path) -> No
 def busy_view(tmp_path: Path) -> dict[str, Any]:
     """A view with submodule bumps, a tests diff, a failing and a never-started table."""
     repo, _ = in_tree_repository(tmp_path / "repo")
-    write(repo / ".booley" / "tests.toml", "a = 1\n")
-    git(repo, "add", "-f", ".booley/tests.toml")
+    write(repo / ".booley" / "config" / "tests.toml", "a = 1\n")
+    git(repo, "add", "-f", ".booley/config/tests.toml")
     add_gitlink(repo, "ip/sub", "a" * 40)
     add_gitlink(repo, "ip/gone", "d" * 40)
     commit_all(repo, "base", staged_only=True)
     git(repo, "checkout", "-q", "-b", "feature")
-    write(repo / ".booley" / "tests.toml", "a = 2\n")
-    write(repo / ".booley" / "metrics.toml", "[broken\n")
+    write(repo / ".booley" / "config" / "tests.toml", "a = 2\n")
+    write(repo / ".booley" / "config" / "metrics.toml", "[broken\n")
     write(repo / "top.sdc", "create_clock\n")
-    git(repo, "add", "-f", ".booley/tests.toml", ".booley/metrics.toml", "top.sdc")
+    git(repo, "add", "-f", ".booley/config/tests.toml", ".booley/config/metrics.toml", "top.sdc")
     add_gitlink(repo, "ip/sub", "b" * 40)
     add_gitlink(repo, "ip/new", "c" * 40)
     git(repo, "update-index", "--force-remove", "ip/gone")
@@ -569,7 +575,7 @@ def busy_view(tmp_path: Path) -> dict[str, Any]:
     toolchain = replace(fingerprint(), image="sha256:img", booley_note="dev install")
     run = build_run(keyed, "r1", (sim, synth), toolchain=toolchain)
     run = replace(run, tables=(run.tables[0], replace(run.tables[1], wall_time_s=None)))
-    run = replace(run, protected_paths=(".booley/tests.toml", "ip/sub"))
+    run = replace(run, protected_paths=(".booley/config/tests.toml", "ip/sub"))
     stored = store.write(run, [])
     (stored.path.parent / "rX.json").write_bytes(b"{not json")
     return view_of(repo, store, stored, head)
@@ -585,14 +591,14 @@ def test_submodules_tests_diff_and_failing_tests_render(tmp_path: Path) -> None:
     assert f"- submodule ip/sub {'a' * 7}..{'b' * 7}" in changed
     assert f"- submodule ip/new added {'c' * 7}" in changed
     assert f"- submodule ip/gone removed {'d' * 7}" in changed
-    assert "- protected edits: .booley/metrics.toml, .booley/tests.toml" in changed
+    assert "- protected edits: .booley/config/metrics.toml, .booley/config/tests.toml" in changed
     assert "- constraint edits: top.sdc" in changed
     assert "- 3 files changed (2 added, 1 modified), 3 submodules" in changed
     data = view["view"]["changed"]
     rows = [(f["path"], f["status"], f["protected"], f["constraint"]) for f in data["files"]]
     assert rows == [
-        (".booley/metrics.toml", "A", True, False),
-        (".booley/tests.toml", "M", True, False),
+        (".booley/config/metrics.toml", "A", True, False),
+        (".booley/config/tests.toml", "M", True, False),
         ("top.sdc", "A", False, True),
     ]
     (bumped,) = [s for s in data["submodules"] if s["path"] == "ip/sub"]
@@ -600,8 +606,8 @@ def test_submodules_tests_diff_and_failing_tests_render(tmp_path: Path) -> None:
     assert (bumped["files"], bumped["protected"]) == (None, False)
     assert (data["file_count"], data["submodule_count"]) == (3, 3)
     assert view["view"]["protected_edits"]["repository"] == [
-        ".booley/metrics.toml",
-        ".booley/tests.toml",
+        ".booley/config/metrics.toml",
+        ".booley/config/tests.toml",
     ]
     assert view["view"]["amber"] == ["metrics.toml changed", "tests.toml changed"]
     assert "````\n" in markdown  # the body's fence is shorter than the one around it

@@ -262,10 +262,12 @@ def make_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Worl
         monkeypatch.setattr(sandbox_layout, "WORK_DIR", str(live))
         ctl = tmp_path / "ctl"
         ctl.mkdir()
-        tools = live / ".booley" / "mcp_tools"
+        tools = live / ".booley" / "config" / "mcp_tools"
         tools.mkdir(parents=True)
         settings = "[jobs]\nmax_tickets = SLOTS\n" + config.replace("{live}", str(live))
-        (live / ".booley" / "booley.toml").write_bytes(settings.replace("SLOTS", "4").encode())
+        (live / ".booley" / "config" / "booley.toml").write_bytes(
+            settings.replace("SLOTS", "4").encode()
+        )
         (tools / f"{FLOW}.py").write_bytes(
             STUB_FLOW.format(
                 ctl=str(ctl), hang_s=hang_guard_s(), outer_s=2 * hang_guard_s()
@@ -283,7 +285,9 @@ def make_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Worl
         git(live, "commit", "-q", "-m", "stub")
         commit = git(live, "rev-parse", "HEAD")
         # Main's settings now differ from the checkout's committed ones.
-        (live / ".booley" / "booley.toml").write_bytes(settings.replace("SLOTS", "1").encode())
+        (live / ".booley" / "config" / "booley.toml").write_bytes(
+            settings.replace("SLOTS", "1").encode()
+        )
         checkout = tmp_path / "scratch" / "checkout"
         export_commit(live, commit, checkout)
         world = World(live, live / ".booley", checkout, tmp_path / "reports", ctl)

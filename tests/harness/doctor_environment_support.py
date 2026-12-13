@@ -154,6 +154,7 @@ def _answer_git(
     answer("config", "extensions.relativeWorktrees", returncode=1)
     if real_worktrees:
         fake.rewrite("-C", "worktree", "list", edit=lambda result, _kw: result)
+        fake.rewrite("ls-files", "--cached", edit=lambda result, _kw: result)
     answer("-C", stdout=b"ok\n")  # every other `git -C` command, as the default answers
     answer("rev-parse", "--is-inside-work-tree", stdout=b"true\n")
     answer("rev-parse", "--show-toplevel", stdout=top)
@@ -274,7 +275,7 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
 def _project_config(booley_dir: Path) -> dict[str, object]:
     """The Project's ``booley.toml`` as the Sandbox was issued for it; empty when unreadable."""
     try:
-        return tomllib.loads((booley_dir / "booley.toml").read_text(encoding="utf-8"))
+        return tomllib.loads((booley_dir / "config" / "booley.toml").read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
         return {}
 

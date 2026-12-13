@@ -117,8 +117,8 @@ def test_every_builtin_model_has_its_own_row(tmp_path, monkeypatch):
     # cache lets teardown restore whatever an earlier test installed.
     monkeypatch.setattr(agent_config, "_agent_settings", None)
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "booley.toml").write_text("[agent]\n")
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "booley.toml").write_text("[agent]\n")
     for cli in ("claude", "codex"):
         monkeypatch.setenv("BOOLEY_AGENT_APP", cli)
         agent_config.load_agent_settings(tmp_path)

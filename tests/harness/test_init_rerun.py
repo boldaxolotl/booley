@@ -134,17 +134,47 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
 
 
 def _write_booley_toml(repo: Path) -> None:
-    (repo / ".booley").mkdir(exist_ok=True)
-    (repo / ".booley/booley.toml").write_text("[project]\nname = 'test'\n")
+    (repo / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (repo / ".booley/config/booley.toml").write_text("[project]\nname = 'test'\n")
 
 
 @pytest.mark.timeout(120)
-def test_every_path_init_creates_is_classified(repo):
-    """Every file and empty directory of a full init has a Booley State part."""
+def test_every_path_init_creates_is_classified(repo, monkeypatch):
+    """Every file and empty directory of a full init has a Booley State part and passes Doctor."""
+    from booley.audit.diagnostic_results import Severity
     from booley.core.booley_dir_parts import booley_dir_part
+    from booley.harness import doctor_shared
+    from tests.harness.doctor_environment_support import patch_doctor_environment
+    from tests.harness.doctor_run_support import run_doctor
 
+    # Seed minimal RTL + .core (ADR 0039 requires a resolvable .core for Doctor to pass).
+    (repo / "rtl").mkdir()
+    (repo / "tb").mkdir()
+    (repo / "rtl" / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
+    (repo / "tb" / "tb.sv").write_text(
+        'module tb; initial $display("[SIM_RESULT] PASSED"); endmodule\n', encoding="utf-8"
+    )
+    (repo / "unit.core").write_text(
+        "CAPI=2:\nname: ::unit:0\nfilesets:\n"
+        "  rtl:\n    files: [rtl/dut.sv: {file_type: systemVerilogSource}]\n"
+        "  tb:\n    files: [tb/tb.sv: {file_type: systemVerilogSource}]\n    tags: [tb]\n"
+        "targets:\n"
+        "  sim_fast:\n    flow: sim\n"
+        "    flow_options: {tool: verilator, booley: {doctor: [sim]}}\n"
+        "    filesets: [rtl, tb]\n    toplevel: tb\n"
+        "  lint_fast:\n    flow: lint\n"
+        "    flow_options: {tool: verilator, booley: {doctor: [lint]}}\n"
+        "    filesets: [rtl]\n    toplevel: dut\n"
+        "  synth_fast:\n    flow: generic\n"
+        "    flow_options: {tool: yosys, arch: xilinx, booley: {doctor: [synth]}}\n"
+        "    filesets: [rtl]\n    toplevel: dut\n",
+        encoding="utf-8",
+    )
     assert _run_full_init(repo) == 0
     booley = repo / ".booley"
+    assert (booley / "config").is_dir()
+    for name in ("booley.toml", "tests.toml", "metrics.toml"):
+        assert (booley / "config" / name).is_file(), name
     created = [
         path
         for path in booley.rglob("*")
@@ -153,6 +183,16 @@ def test_every_path_init_creates_is_classified(repo):
     assert created, "init created nothing under the Booley Directory"
     for path in created:
         booley_dir_part(path.relative_to(booley))
+    assert (
+        doctor_shared.old_layout_failure(
+            repo, doctor_shared.DoctorProfile(), verbose=False, concise=False
+        )
+        is None
+    )
+    patch_doctor_environment(monkeypatch, repo, booley)
+    result = run_doctor(repo)
+    assert result.exit_code == 0
+    assert [f for f in result.findings if f.severity is Severity.FAIL] == []
 
 
 def _info_exclude(repo: Path) -> list[str]:
@@ -171,8 +211,8 @@ def test_fresh_init_keeps_booley_dir_trackable(repo):
 @pytest.mark.timeout(120)
 def test_init_never_hides_or_versions_booley_dir(repo):
     """The init step reached with a leftover ``[stealth]`` table acts on none of it."""
-    config = repo / ".booley/booley.toml"
-    config.parent.mkdir()
+    config = repo / ".booley/config/booley.toml"
+    config.parent.mkdir(parents=True)
     config.write_text("[stealth]\nenabled = true\n", encoding="utf-8")
 
     assert _run_full_init(repo) == 0
@@ -290,8 +330,8 @@ class TestFullInitRerun:
 
     def test_foreign_root_guidance_blocks_before_any_filesystem_mutation(self, repo: Path):
         booley_dir = repo / ".booley"
-        booley_dir.mkdir()
-        canon = booley_dir / "AGENTS.md"
+        (booley_dir / "config").mkdir(parents=True)
+        canon = booley_dir / "config" / "AGENTS.md"
         canon.write_text("# canonical\n", encoding="utf-8")
         foreign = repo / "AGENTS.md"
         foreign.write_text("# user-owned\n", encoding="utf-8")
@@ -308,8 +348,8 @@ class TestFullInitRerun:
 )
 def test_curated_override_advisory(repo, monkeypatch, capsys, base_packages):
     """F-13: a pin that re-versions a package the base image curated is named; no base, no noise."""
-    (repo / ".booley").mkdir()
-    (repo / ".booley/booley.toml").write_text(
+    (repo / ".booley" / "config").mkdir(parents=True)
+    (repo / ".booley/config/booley.toml").write_text(
         '[sandbox]\npip_requirements = ["requirements.txt"]\n'
     )
     (repo / "requirements.txt").write_text("cocotb==1.5.1\nnumpy==2.0\n")
@@ -397,7 +437,7 @@ def test_initial_authored_scaffolding_remains_uncommitted(repo):
     before = _managed_git(repo, "ls-files", "--stage", "-z")
     assert _run_full_init(repo) == 0
     data = repo / ".booley"
-    assert (data / "booley.toml").is_file()
+    assert (data / "config" / "booley.toml").is_file()
     assert _managed_git(repo, "ls-files", "--stage", "-z") == before
     assert not _managed_git(data, "ls-files", "--stage", "-z")
     assert "booley.toml" in _managed_git(data, "status", "--porcelain", "--untracked-files=all")
@@ -462,7 +502,7 @@ def _scaffold_args():
 
 def test_scaffold_origin_survives_plain_rerun(repo, monkeypatch, capsys):
     assert init_cmd.run_init(_scaffold_args(), repo) == 0
-    config = repo / ".booley/booley.toml"
+    config = repo / ".booley/config/booley.toml"
     assert "# booley-init-origin: scaffold" in config.read_text(), (
         "scaffold rerun must use greenfield guidance"
     )
@@ -496,7 +536,7 @@ def test_check_only_scaffold_reports_prospective_greenfield_route(repo, monkeypa
     assert "plan phase, here on the host" not in output
     assert "Checked initialization: pending or unresolved" in output.splitlines()[-1]
     assert _filesystem_snapshot(repo) == before
-    assert not (repo / ".booley/booley.toml").exists()
+    assert not (repo / ".booley/config/booley.toml").exists()
 
 
 def test_check_only_early_failures_end_with_matching_verdict(repo, monkeypatch, capsys):
@@ -517,8 +557,8 @@ def test_check_only_early_failures_end_with_matching_verdict(repo, monkeypatch, 
 
 
 def test_comment_only_port_skeleton_then_scaffold_updates_creation_origin(repo, monkeypatch):
-    config = repo / ".booley/booley.toml"
-    config.parent.mkdir(mode=0o700)
+    config = repo / ".booley/config/booley.toml"
+    config.parent.mkdir(parents=True, mode=0o700)
     config.write_text(
         "# booley-init-origin: port\n" + init_cmd.BOOLEY_TOML_SKELETON, encoding="utf-8"
     )
@@ -528,15 +568,15 @@ def test_comment_only_port_skeleton_then_scaffold_updates_creation_origin(repo, 
 
 
 def test_existing_directory_config_backfill_never_invents_port_origin(repo, monkeypatch):
-    (repo / ".booley").mkdir(mode=0o700)
+    (repo / ".booley" / "config").mkdir(parents=True, mode=0o700, exist_ok=True)
     assert _run_full_init(repo) == 0
-    assert "booley-init-origin:" not in (repo / ".booley/booley.toml").read_text()
+    assert "booley-init-origin:" not in (repo / ".booley/config/booley.toml").read_text()
 
 
 def test_legacy_init_modes_never_backfill_origin(repo, monkeypatch, capsys):
     monkeypatch.setattr(init_cmd.nangate_pdk, "is_ready", lambda: True)
     assert _run_full_init(repo) == 0
-    config = repo / ".booley/booley.toml"
+    config = repo / ".booley/config/booley.toml"
     original = config.read_text(encoding="utf-8").replace("# booley-init-origin: port\n", "")
     original = (
         "# booley.toml — generated by `booley init --scaffold` for the 'starter' starter IP.\n"
@@ -619,7 +659,7 @@ def _never_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_default_scaffold_omits_stealth_and_second_init_is_clean(repo, capsys):
     assert init_cmd.run_init(_scaffold_args(), repo) == 0
-    config = repo / ".booley/booley.toml"
+    config = repo / ".booley/config/booley.toml"
     initial_bytes = config.read_bytes()
     text = initial_bytes.decode("utf-8")
     assert "[stealth]" not in text
@@ -650,7 +690,7 @@ def test_scaffold_after_plain_init_opens_hidden_layout(repo, monkeypatch, capsys
     assert _run_full_init(repo) == 0
     add_git_excludes(repo, [".booley"])
     assert "/.booley" in _exclude_lines(repo)
-    config = repo / ".booley/booley.toml"
+    config = repo / ".booley/config/booley.toml"
     assert "agent" not in tomllib.loads(config.read_text(encoding="utf-8"))
     _never_prompt(monkeypatch)
     capsys.readouterr()
@@ -707,7 +747,7 @@ def test_scaffold_refuses_inner_git_repository(repo, capsys, tmp_path, mode):
     inner_git = repo / ".booley" / ".git"
     if mode == "with-commits":
         inner = repo / ".booley"
-        _git(inner, "add", "booley.toml")
+        _git(inner, "add", "config/booley.toml")
         _git(inner, "commit", "-qm", "history")
     elif mode == "symlink":
         real_git = tmp_path / "elsewhere.git"
@@ -751,7 +791,7 @@ def test_scaffold_ownership_conflict_keeps_hidden_layout(repo, capsys):
 
 def test_scaffold_after_init_refuses_rtl_and_other_config(repo, monkeypatch):
     assert _run_full_init(repo) == 0
-    config = repo / ".booley/booley.toml"
+    config = repo / ".booley/config/booley.toml"
 
     # The generated config holds non-ASCII comments: write it back as UTF-8
     # (Windows defaults to cp1252) and keep "\n" line endings.
@@ -772,12 +812,12 @@ def test_scaffold_after_init_refuses_rtl_and_other_config(repo, monkeypatch):
 
 def test_init_origin_ignores_external_booley_dir(repo, monkeypatch):
     external = repo.parent / "external"
-    external.mkdir()
-    config = external / "booley.toml"
+    (external / "config").mkdir(parents=True)
+    config = external / "config" / "booley.toml"
     config.write_text("# external\n")
     monkeypatch.setenv("BOOLEY_DIR", str(external))
     assert _run_full_init(repo) == 0
-    assert "# booley-init-origin: port" in (repo / ".booley/booley.toml").read_text()
+    assert "# booley-init-origin: port" in (repo / ".booley/config/booley.toml").read_text()
     assert config.read_text() == "# external\n"
     assert os.environ["BOOLEY_DIR"] == str(external)
 
@@ -835,7 +875,9 @@ def test_excludes_step_hides_projected_cores_and_sweeps_leftovers(tmp_path, monk
     # private: `initialize_project` also adds these exclusions from later steps, which would
     # mask this step dropping them.
     owned = root / ".booley-projected-old.core"
-    owned.write_bytes(b"CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n")
+    owned.write_bytes(
+        b"CAPI=2:\n# Booley stealth core projection: .booley/config/cores/old.core\n"
+    )
     registry = project / "tmp" / "fusesoc-isolated-cores"
     registry.mkdir(parents=True)
     init_cmd._step_stealth_excludes(InitContext(project_root=root, check_only=True))
@@ -961,9 +1003,9 @@ def test_full_init_output_order_is_unchanged(repo, monkeypatch, capsys):
     The literal sequences were captured from ``main`` before Project Initialization was
     extracted; a step that is dropped, duplicated or reordered changes them.
     """
-    (repo / ".booley").mkdir()
-    (repo / ".booley" / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8")
-    (repo / ".booley" / "booley.toml").write_text("[project]\nname = 'test'\n")
+    (repo / ".booley" / "config").mkdir(parents=True)
+    (repo / ".booley" / "config" / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8")
+    (repo / ".booley" / "config" / "booley.toml").write_text("[project]\nname = 'test'\n")
 
     fresh = _init_banners_and_results(repo, monkeypatch, capsys)
     rerun = _init_banners_and_results(repo, monkeypatch, capsys)
@@ -979,8 +1021,8 @@ def test_full_init_output_order_is_unchanged(repo, monkeypatch, capsys):
 )
 def test_gitignore_backfill_asks_for_a_commit_and_commits_nothing(repo, capsys, existing, status):
     ignore = repo / ".booley" / ".gitignore"
-    ignore.parent.mkdir(exist_ok=True)
-    (ignore.parent / "booley.toml").write_bytes(b"[project]\nname = 'test'\n")
+    (ignore.parent / "config").mkdir(parents=True, exist_ok=True)
+    (ignore.parent / "config" / "booley.toml").write_bytes(b"[project]\nname = 'test'\n")
     if existing is None:
         ignore.unlink(missing_ok=True)
     else:

@@ -40,7 +40,7 @@ def test_init_reports_global_ignored_booley_paths(repo, capsys):  # noqa: F811 -
     assert "trackability" in output and str(ignores) in output, (
         "init must warn with the excluding source"
     )
-    assert ":2" in output and ".booley/booley.toml" in output
+    assert ":2" in output and ".booley/config/booley.toml" in output
     assert "edit the reported" in output and "warn" in output.lower()
     assert ignores.read_text() == "# local policy\n.booley/\n"
 
@@ -67,7 +67,9 @@ def _crlf_checkout_booley_dir(booley_dir: Path, files: dict[str, bytes]) -> None
     """
     booley_dir.mkdir()
     for name, data in files.items():
-        (booley_dir / name).write_bytes(data)
+        target = booley_dir / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
     _git(booley_dir, "add", "-f", "--", *files)
     _git(booley_dir, *_IDENTITY, "commit", "-qm", "Booley Directory")
     _git(booley_dir, "config", "core.autocrlf", "true")
@@ -100,13 +102,13 @@ def test_agent_selection_write_does_not_block_line_ending_repair(
     """Init's own [agent] write to Booley configuration with CRLF line endings must not look like user work."""
     booley_dir = repo / ".booley"
     _crlf_checkout_booley_dir(
-        booley_dir, {"AGENTS.md": _GUIDANCE, "booley.toml": _CONFIG_WITHOUT_AGENT}
+        booley_dir, {"config/AGENTS.md": _GUIDANCE, "config/booley.toml": _CONFIG_WITHOUT_AGENT}
     )
 
     assert _run_full_init(repo, auth="api_key") == 0
     assert "refusing to normalize" not in capsys.readouterr().out
 
-    config = (booley_dir / "booley.toml").read_bytes()
+    config = (booley_dir / "config" / "booley.toml").read_bytes()
     assert config.startswith(_CONFIG_WITHOUT_AGENT)
     assert config.endswith(_AGENT_TABLE)
     assert _crlf_project_data(booley_dir) == []
@@ -151,7 +153,7 @@ class TestWindowsProjectDataLineEndings:
 
     def _assert_safe_and_linked(self, repo: Path, *, hardlink: bool) -> None:  # noqa: F811 -- shared fixture keeps its required name
         booley_dir = repo / ".booley"
-        canonical = booley_dir / "AGENTS.md"
+        canonical = booley_dir / "config" / "AGENTS.md"
         assert b"\r" not in canonical.read_bytes()
         assert _crlf_project_data(booley_dir) == []
         for name in ("AGENTS.md", "CLAUDE.md"):
@@ -170,9 +172,9 @@ class TestWindowsProjectDataLineEndings:
         force_hardlink_fallback: bool,
     ) -> None:
         booley_dir = repo / ".booley"
-        booley_dir.mkdir()
+        (booley_dir / "config").mkdir(parents=True, exist_ok=True)
         # booley-setup Step 3 authors the canonical guidance; init links it.
-        (booley_dir / "AGENTS.md").write_bytes(_GUIDANCE)
+        (booley_dir / "config" / "AGENTS.md").write_bytes(_GUIDANCE)
 
         assert _run_full_init(repo) == 0
         self._assert_safe_and_linked(repo, hardlink=force_hardlink_fallback)
@@ -198,7 +200,11 @@ class TestWindowsProjectDataLineEndings:
         #    every tracked file in the Booley Directory lands with CRLF, index clean.
         _crlf_checkout_booley_dir(
             booley_dir,
-            {"AGENTS.md": _GUIDANCE, "booley.toml": _AGENT_TABLE, "notes.md": b"# Notes\n"},
+            {
+                "config/AGENTS.md": _GUIDANCE,
+                "config/booley.toml": _AGENT_TABLE,
+                "notes.md": b"# Notes\n",
+            },
         )
 
         # 2. An uncommitted user edit makes the line-ending repair refuse, so
@@ -208,7 +214,7 @@ class TestWindowsProjectDataLineEndings:
             notes.write(b"work in progress\r\n")
         assert _run_full_init(repo) == 2
         assert "refusing to normalize" in capsys.readouterr().out
-        canonical = booley_dir / "AGENTS.md"
+        canonical = booley_dir / "config" / "AGENTS.md"
         assert b"\r\n" in canonical.read_bytes()
         assert (repo / "AGENTS.md").samefile(canonical)
         if force_hardlink_fallback:
@@ -237,12 +243,13 @@ class TestWindowsProjectDataLineEndings:
         """A tracked booley.toml without [agent]: init edits it, then repairs."""
         booley_dir = repo / ".booley"
         _crlf_checkout_booley_dir(
-            booley_dir, {"AGENTS.md": _GUIDANCE, "booley.toml": _CONFIG_WITHOUT_AGENT}
+            booley_dir,
+            {"config/AGENTS.md": _GUIDANCE, "config/booley.toml": _CONFIG_WITHOUT_AGENT},
         )
 
         assert _run_full_init(repo, auth="api_key") == 0
         assert "refusing to normalize" not in capsys.readouterr().out
-        assert (booley_dir / "booley.toml").read_bytes().endswith(_AGENT_TABLE)
+        assert (booley_dir / "config" / "booley.toml").read_bytes().endswith(_AGENT_TABLE)
         self._assert_safe_and_linked(repo, hardlink=force_hardlink_fallback)
 
 
@@ -260,9 +267,13 @@ def _assert_applied_backfills(repo: Path, target: Path, missing: list[str]) -> N
 
     if os.name != "nt":
         assert stat.S_IMODE(target.stat().st_mode) == 0o700
-    assert (target / "booley.toml").read_bytes() == init_cmd.BOOLEY_TOML_SKELETON.encode()
-    assert (target / "tests.toml").read_bytes() == init_cmd.TESTS_TOML_SKELETON.encode()
-    assert (target / "metrics.toml").read_bytes() == init_cmd.METRICS_TOML_SKELETON.encode()
+    assert (
+        target / "config" / "booley.toml"
+    ).read_bytes() == init_cmd.BOOLEY_TOML_SKELETON.encode()
+    assert (target / "config" / "tests.toml").read_bytes() == init_cmd.TESTS_TOML_SKELETON.encode()
+    assert (
+        target / "config" / "metrics.toml"
+    ).read_bytes() == init_cmd.METRICS_TOML_SKELETON.encode()
     assert (target / "FUSESOC_IGNORE").read_bytes() == init_cmd.FUSESOC_IGNORE_BODY.encode()
     ignore = (target / ".gitignore").read_text(encoding="utf-8")
     assert ignore.startswith("# custom ignore\ntmp/\n")
@@ -284,20 +295,24 @@ def test_fresh_booley_dir_is_private_lf_and_valid(repo, monkeypatch, capsys):  #
     (booley_dir / ".gitignore").write_bytes(b"# user rules\n")  # Windows text mode: #609
     _initialize(repo)
 
-    scaffolds = [path for path in booley_dir.iterdir() if path.is_file()]
+    scaffolds = [
+        path
+        for path in (*booley_dir.iterdir(), *(booley_dir / "config").iterdir())
+        if path.is_file()
+    ]
     assert {".gitignore", "booley.toml", "FUSESOC_IGNORE"} <= {path.name for path in scaffolds}
     for path in scaffolds:
         assert b"\r\n" not in path.read_bytes(), path.name
-    metrics = tomllib.loads((booley_dir / "metrics.toml").read_text(encoding="utf-8"))
+    metrics = tomllib.loads((booley_dir / "config" / "metrics.toml").read_text(encoding="utf-8"))
     assert metrics == {"defaults": {"sim": {"tests_failed_max": 0}}}
     capsys.readouterr()
     assert _measure(monkeypatch, repo, "--validate") == 0
     assert "declares no `[<target>.<flow>]` table" in capsys.readouterr().out
 
     earlier = b"[defaults.sim]\ntests_failed_max = 0\n[defaults.coverage]\ntests_failed_max = 0\n"
-    (booley_dir / "metrics.toml").write_bytes(earlier)
+    (booley_dir / "config" / "metrics.toml").write_bytes(earlier)
     _initialize(repo)
-    assert (booley_dir / "metrics.toml").read_bytes() == earlier
+    assert (booley_dir / "config" / "metrics.toml").read_bytes() == earlier
 
 
 @pytest.mark.parametrize("mode", [0o755, 0o700])
@@ -341,7 +356,7 @@ def test_booley_dir_check_full_init_reports_backfills_without_mutation(repo, cap
     posix = os.name != "nt"
     assert _run_full_init(repo) == 0
     target = repo / ".booley"
-    (target / "tests.toml").unlink()
+    (target / "config" / "tests.toml").unlink()
     (target / "FUSESOC_IGNORE").unlink()
     (target / ".gitignore").write_bytes(b"# custom ignore\ntmp/\n")
     if posix:
@@ -362,11 +377,11 @@ def test_booley_dir_check_full_init_reports_backfills_without_mutation(repo, cap
     changed = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
     assert changed == {
         *([Path(".booley")] if posix else []),
-        Path(".booley/tests.toml"),
+        Path(".booley/config/tests.toml"),
         Path(".booley/FUSESOC_IGNORE"),
         Path(".booley/.gitignore"),
     }
-    assert (target / "tests.toml").read_bytes() == init_cmd.TESTS_TOML_SKELETON.encode()
+    assert (target / "config" / "tests.toml").read_bytes() == init_cmd.TESTS_TOML_SKELETON.encode()
     assert (target / "FUSESOC_IGNORE").read_bytes() == init_cmd.FUSESOC_IGNORE_BODY.encode()
     assert missing_gitignore_patterns((target / ".gitignore").read_text()) == []
     capsys.readouterr()
@@ -406,9 +421,9 @@ class TestFullInitRerun:
         # NB: no adapters/ here — init scaffolds no adapter stubs (ADR 0039
         # dropped the project-native path; every Booley Flow uses built-in orchestration).
         user_owned = [
-            pdir / "booley.toml",
-            pdir / "tests.toml",
-            pdir / "metrics.toml",
+            pdir / "config" / "booley.toml",
+            pdir / "config" / "tests.toml",
+            pdir / "config" / "metrics.toml",
             pdir / "FUSESOC_IGNORE",
         ]
         for f in user_owned:

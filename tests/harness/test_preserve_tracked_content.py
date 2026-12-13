@@ -48,7 +48,8 @@ def _statuses(root: Path) -> list[tuple[str, str]]:
 
 def test_refresh_reports_pending_rewrites_without_writing(root: Path) -> None:
     gitignore = root / ".booley" / ".gitignore"
-    config = root / ".booley" / "booley.toml"
+    config = root / ".booley" / "config" / "booley.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
     gitignore.write_bytes(b"custom/\n")
     pending = b"[project]\nname = 'x'\n\n[agent]\nauth = \"auto\"\n"
     config.write_bytes(pending)

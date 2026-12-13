@@ -27,7 +27,7 @@ def test_doctor_prefers_linked_checkout_project_snapshot(tmp_path, monkeypatch):
     checkout_root.mkdir()
     canonical_dir = write_project(canonical_root)
     checkout_dir = write_project(checkout_root)
-    checkout_toml = checkout_dir / "booley.toml"
+    checkout_toml = checkout_dir / "config" / "booley.toml"
     checkout_toml.write_text(
         checkout_toml.read_text(encoding="utf-8").replace('name = "unit"', 'name = "ticket"'),
         encoding="utf-8",
@@ -97,22 +97,26 @@ def _core(name: str) -> str:
             {".booley/notes/worktrees/x.core": "n"}, "notes", False, id="nested-worktrees-name"
         ),
         pytest.param(
-            {"repo.core": "dup", ".booley/cores/s.core": "dup"},
+            {"repo.core": "dup", ".booley/config/cores/s.core": "dup"},
             None,
             True,
             id="same-vlnv-left-in-booley-cores",
         ),
-        pytest.param({".booley/cores/s.core": "old"}, None, True, id="left-in-booley-cores"),
+        pytest.param(
+            {".booley/config/cores/s.core": "old"}, None, True, id="left-in-booley-cores"
+        ),
         # The core scan reads cores/tmp too, so the transient-folder filter must not hide it.
-        pytest.param({".booley/cores/tmp/s.core": "old"}, None, True, id="left-in-cores-tmp"),
+        pytest.param(
+            {".booley/config/cores/tmp/s.core": "old"}, None, True, id="left-in-cores-tmp"
+        ),
     ],
 )
 def test_booley_dir_cores_are_graded(
     tmp_path: Path, cores: dict[str, str], failure: str | None, left: bool
 ):
-    """Cores left in .booley/cores warn; other cores in the Booley Directory fail."""
+    """Cores left in .booley/config/cores warn; other cores in the Booley Directory fail."""
     root = tmp_path / "repo"
-    (root / ".booley" / "cores").mkdir(parents=True)
+    (root / ".booley" / "config" / "cores").mkdir(parents=True)
     for rel, name in cores.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(_core(name) if rel.endswith(".core") else name, encoding="utf-8")
@@ -120,8 +124,12 @@ def test_booley_dir_cores_are_graded(
 
     findings = readiness.check_booley_dir_cores(audit).findings
 
-    warned = [f.check_id for f in findings if f.severity is Severity.WARN]
-    assert warned == (["stealth.booley-dir-cores"] if left else []), findings
+    warn_findings = [f for f in findings if f.severity is Severity.WARN]
+    assert [f.check_id for f in warn_findings] == (["stealth.booley-dir-cores"] if left else []), (
+        findings
+    )
+    if left:
+        assert warn_findings[0].subject == ".booley/config/cores"
     failures = [f.message for f in findings if f.severity is Severity.FAIL]
     if failure is None:
         assert failures == [], findings
@@ -155,10 +163,10 @@ def test_guidance_must_scope_booley_tools_to_the_sandbox(
     tmp_path: Path, body: str | None, links: bool, warnings: list[str]
 ):
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
+    (booley_dir / "config").mkdir(parents=True)
     template = skills_dir() / "booley-setup" / "AGENTS_TEMPLATE.md"
     text = template.read_text(encoding="utf-8") if body is None else body
-    (booley_dir / "AGENTS.md").write_text(text, encoding="utf-8")
+    (booley_dir / "config" / "AGENTS.md").write_text(text, encoding="utf-8")
     if links:
         ensure_guidance_links(tmp_path, booley_dir)
 
@@ -179,7 +187,7 @@ def test_linked_worktree_remedies_do_not_name_booley_init(tmp_path: Path, monkey
     main = main_project(tmp_path)
     worktree = snapshot(main)
     booley_dir = worktree / ".booley"
-    (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
+    (booley_dir / "config" / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
     audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
     [finding] = [
         f
@@ -229,7 +237,7 @@ def test_booley_toml_remedies_name_main_only_when_the_worktree_reads_mains_direc
     else:
         worktree = main / ".booley" / "t3-worktrees" / "t1"
         git(main, "worktree", "add", "-q", "--detach", str(worktree))
-    config = (worktree if own else main) / ".booley" / "booley.toml"
+    config = (worktree if own else main) / ".booley" / "config" / "booley.toml"
     if toml is None:
         config.unlink()
     else:

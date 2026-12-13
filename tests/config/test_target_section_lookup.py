@@ -41,9 +41,9 @@ def test_two_keys_for_one_target_are_refused_naming_both():
 
 def test_every_field_comes_from_the_one_section_of_the_target(tmp_path: Path):
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text("[project]\n", encoding="utf-8")
-    (booley_dir / "tests.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text("[project]\n", encoding="utf-8")
+    (booley_dir / "config" / "tests.toml").write_text(
         '["vendor:a:x#sim"]\ntests = ["a_test"]\n'
         '[sim]\ntests = ["b_test"]\nskip = ["b_test"]\nenv = { WHO = "default" }\n',
         encoding="utf-8",

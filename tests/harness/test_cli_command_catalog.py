@@ -219,8 +219,8 @@ def test_gated_command_exists_only_while_its_flag_is_on(
     monkeypatch.setitem(cli.GATED_COMMANDS, "cheat", "test-flag")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_bytes(b'[project]\nname = "unit"\n')
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_bytes(b'[project]\nname = "unit"\n')
     monkeypatch.chdir(tmp_path)
     feature_flags.register("test-flag")
 
@@ -250,8 +250,8 @@ def test_dispatch_refuses_a_gated_command_the_selected_project_keeps_off(
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     on_root, off_root = tmp_path / "on", tmp_path / "off"
     for root in (on_root, off_root):
-        (root / ".booley").mkdir(parents=True)
-        (root / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "unit"\n')
+        (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (root / ".booley" / "config" / "booley.toml").write_bytes(b'[project]\nname = "unit"\n')
     feature_flags.enable(on_root / ".booley", "test-flag")
     # The ambient Project enables the flag, so parsing accepts `targets`; the
     # selected Project keeps it off, so dispatch must refuse it.

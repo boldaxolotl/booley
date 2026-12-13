@@ -18,8 +18,8 @@ from booley.eda.provisioning.policies.vivado import wrapper_path
 def project(tmp_path: Path) -> Path:
     root = tmp_path / "project"
     (root / ".git").mkdir(parents=True)
-    (root / ".booley").mkdir()
-    (root / ".booley" / "booley.toml").write_text(
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text(
         '[eda.vivado]\nprovisioning = "image"\n', encoding="utf-8"
     )
     return root
@@ -59,7 +59,9 @@ def test_corrupt_authority_fails_requirements(project: Path) -> None:
 
 
 def test_requested_license_translates_config_failure(project: Path) -> None:
-    (project / ".booley" / "booley.toml").write_text("[eda.quartus]\n", encoding="utf-8")
+    (project / ".booley" / "config" / "booley.toml").write_text(
+        "[eda.quartus]\n", encoding="utf-8"
+    )
 
     with pytest.raises(requirements.SessionRequirementsError, match="unsupported EDA kind"):
         requirements.requested_license(project, vivado_enabled=True)

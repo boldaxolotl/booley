@@ -278,8 +278,8 @@ def test_retired_project_policy_fails_before_project_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], table: str
 ) -> None:
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    config = booley_dir / "booley.toml"
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    config = booley_dir / "config" / "booley.toml"
     config.write_text(
         f"[{table}]\nidle_timeout_seconds = 600\nmax_sessions = 2\n", encoding="utf-8"
     )
