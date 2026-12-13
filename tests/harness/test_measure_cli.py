@@ -1561,3 +1561,84 @@ def test_measure_in_linked_worktree_stores_in_main(
     monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
     assert run_measure(linked, MeasureRequest(commit, None, False, True, False, ())) == 0
     assert len(stored_runs(main)) == 2
+
+
+def _make_old_and_migrated_measure_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    project = write_metrics_project(tmp_path / "proj", None)
+    cfg = project / ".booley/config"
+    moved_names = [entry.name for entry in cfg.iterdir()]
+    for name in moved_names:
+        (cfg / name).replace(project / ".booley" / name)
+    cfg.rmdir()
+    (project / ".booley/metrics.toml").write_bytes(b"[sim_core.lint]\nwarnings_max = 1\n")
+    (project / ".booley/cores").mkdir()
+    (project / ".booley/cores/ip.core").write_bytes(b"CAPI=2:\nname: x:ip:old:1\n")
+    git(project, "init", "-q", "-b", "main")
+    git(project, "add", "-A", "-f")
+    git(project, "commit", "-q", "-m", "old with cores")
+    old_cores = git(project, "rev-parse", "HEAD")
+    git(project, "rm", "-q", "-r", ".booley/cores")
+    (project / ".booley/metrics.toml").write_bytes(b"[sim_core.lint]\nwarnings_max = 4\n")
+    git(project, "commit", "-q", "-a", "-m", "old without cores")
+    old_no_cores = git(project, "rev-parse", "HEAD")
+    cfg.mkdir()
+    for name in (*moved_names, "metrics.toml"):
+        git(project, "mv", f".booley/{name}", f".booley/config/{name}")
+    (cfg / "metrics.toml").write_bytes(b"[sim_core.lint]\nwarnings_max = 0\n")
+    git(project, "commit", "-q", "-a", "-m", "migrated")
+    return project, old_cores, old_no_cores
+
+
+def test_measure_old_layout_normalizes_and_refuses_cores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project, old_cores, old_no_cores = _make_old_and_migrated_measure_repo(tmp_path)
+    seen: list[float] = []
+    script_children(
+        monkeypatch, lambda t, _c: (seen.append(t[0].bounds[0].value), outcome_of(t, [2]))[1]
+    )
+
+    assert run_command(monkeypatch, project, old_no_cores) == 0
+    assert seen == [4]
+    capsys.readouterr()
+
+    assert run_command(monkeypatch, project, old_cores) == 2
+    err = capsys.readouterr().err
+    assert old_cores[:12] in err and "after the move" in err
+
+
+def test_measure_reads_stored_evidence_for_old_commit_with_cores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from booley.measurement.base_run import base_run_view
+    from booley.measurement.run_view import resolve_base, run_view
+    from tests.flows.baseline_reuse_helpers import write_stored_baseline_run
+
+    project, old_cores, _ = _make_old_and_migrated_measure_repo(tmp_path)
+    write_stored_baseline_run(
+        project,
+        old_cores,
+        flow="synth",
+        target="sim_core",
+        identity="sim_core",
+        payload=None,
+        run_id="old-1",
+    )
+    script_children(monkeypatch, lambda t, _c: outcome_of(t, [0]))
+
+    assert run_command(monkeypatch, project, old_cores) == 0
+    assert "old-1" in capsys.readouterr().err
+
+    assert run_command(monkeypatch, project) == 0
+    head = git(project, "rev-parse", "HEAD")
+    store = MeasurementStore(project / ".booley")
+    head_run = store.measured(resolve_measurement_key(project, head).key)
+    assert head_run is not None
+    view = run_view(project, store, head_run, head, base=old_cores)
+    assert view["view"]["base_run"]["base_run_id"] == "old-1"
+    assert (
+        base_run_view(
+            project, store, head_run.document, resolve_base(project, head, old_cores)
+        ).base_run_id
+        == "old-1"
+    )

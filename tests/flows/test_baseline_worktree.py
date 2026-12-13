@@ -789,16 +789,21 @@ def test_partially_tracked_booley_dir_preserves_committed_and_adds_snapshot(
     _isolate_tmpdir(tmp_path, monkeypatch)
     (repo / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     (repo / ".booley/config/booley.toml").write_text("# v1\n", encoding="utf-8")
+    (repo / ".booley/config/cores/ip").mkdir(parents=True)
+    (repo / ".booley/config/cores/ip/committed.core").write_text("v1-core\n", encoding="utf-8")
     _commit_all(repo, "commit v1 booley.toml")
     (repo / ".booley/config/booley.toml").write_text("# v2\n", encoding="utf-8")
+    (repo / ".booley/config/cores/ip/committed.core").write_text("v2-core\n", encoding="utf-8")
     _commit_all(repo, "commit v2 booley.toml")
-    (repo / ".booley/config/cores/ip").mkdir(parents=True)
     (repo / ".booley/config/cores/ip/top.core").write_text(
         "CAPI=2:\nname: x:ip:top:1\n", encoding="utf-8"
     )
 
     with baseline_worktree(repo, "HEAD~1") as wt:
         assert (wt / ".booley/config/booley.toml").read_text(encoding="utf-8") == "# v1\n"
+        assert (wt / ".booley/config/cores/ip/committed.core").read_text(
+            encoding="utf-8"
+        ) == "v1-core\n"
         assert (
             (wt / ".booley/config/cores/ip/top.core")
             .read_text(encoding="utf-8")
@@ -848,3 +853,127 @@ def test_main_booley_dir_ignores_other_project_env(
     monkeypatch.setenv("BOOLEY_DIR", str(project_a / ".booley"))
     assert BooleyPaths.from_ambient().checkout_dir == (project_a / ".booley").resolve()
     assert _main_booley_dir(project_b) == (project_b / ".booley").resolve()
+
+
+def _write_old_layout_case(booley: Path, case: str) -> None:
+    booley.mkdir()
+    if case == "pipeline.toml":
+        (booley / "pipeline.toml").write_bytes(b'[project]\nname = "old-pipe"\n')
+    elif case == "waiver-dir":
+        (booley / "booley.toml").write_bytes(
+            b'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n'
+        )
+        (booley / "waivers").mkdir()
+        (booley / "waivers/a.toml").write_bytes(b"# old\n")
+    else:
+        (booley / "booley.toml").write_bytes(b'[project]\nname = "old"\n')
+    if case == "post-setup-hook":
+        (booley / "hooks").mkdir()
+        (booley / "hooks/post-setup.py").write_bytes(
+            b"import os, pathlib\n"
+            b"pathlib.Path('.hook-ran.txt').write_text("
+            b"f\"{os.getcwd()}\\n{os.environ['BOOLEY_PROJECT_ROOT']}\\n\", encoding='utf-8')\n"
+        )
+    elif case == "generators-dir":
+        (booley / "generators").mkdir()
+        (booley / "generators/old.py").write_bytes(b"# old\n")
+
+
+@pytest.mark.parametrize(
+    "case", ["booley.toml", "pipeline.toml", "post-setup-hook", "waiver-dir", "generators-dir"]
+)
+def test_old_layout_baseline_uses_commit_config_over_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    _isolate_tmpdir(tmp_path, monkeypatch)
+    booley = repo / ".booley"
+    _write_old_layout_case(booley, case)
+    _commit_all(repo, "old layout")
+    old_commit = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "rm", "-q", "-rf", ".booley")
+    for rel, body in (
+        ("config/booley.toml", b'[project]\nname = "today"\n'),
+        ("config/tests.toml", b"# live-tests\n"),
+        ("config/hooks/post-setup.sh", b"#!/bin/sh\necho live > .live-hook\n"),
+        ("config/waivers/a.toml", b"# live-a\n"),
+        ("config/waivers/b.toml", b"# live-b\n"),
+        ("config/generators/old.py", b"# live-old\n"),
+        ("config/generators/new.py", b"# live-new\n"),
+    ):
+        target = booley / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+    _commit_all(repo, "migrated")
+
+    with baseline_worktree(repo, old_commit) as wt:
+        assert (wt / ".booley/config/tests.toml").read_text(encoding="utf-8") == "# live-tests\n"
+        if case == "booley.toml":
+            cfg = tomllib.loads((wt / ".booley/config/booley.toml").read_text(encoding="utf-8"))
+            assert cfg["project"]["name"] == "old"
+        elif case == "pipeline.toml":
+            assert not (wt / ".booley/config/booley.toml").exists()
+            cfg = tomllib.loads((wt / ".booley/config/pipeline.toml").read_text(encoding="utf-8"))
+            assert cfg["project"]["name"] == "old-pipe"
+        elif case == "post-setup-hook":
+            assert not (wt / ".booley/config/hooks/post-setup.sh").exists()
+            lines = (wt / ".hook-ran.txt").read_text(encoding="utf-8").splitlines()
+            assert [Path(line).resolve() for line in lines] == [wt.resolve(), wt.resolve()]
+        elif case == "waiver-dir":
+            assert [p.name for p in (wt / ".booley/config/waivers").iterdir()] == ["a.toml"]
+        else:
+            assert [p.name for p in (wt / ".booley/config/generators").iterdir()] == ["old.py"]
+
+
+def test_baseline_worktree_refuses_old_commit_with_cores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    (repo / ".booley/cores").mkdir(parents=True)
+    (repo / ".booley/booley.toml").write_bytes(b"[project]\n")
+    (repo / ".booley/cores/top.core").write_bytes(b"CAPI=2:\nname: x:ip:top:1\n")
+    _commit_all(repo, "old with cores")
+    old_commit = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "rm", "-q", "-rf", ".booley")
+    (repo / ".booley/config").mkdir(parents=True)
+    (repo / ".booley/config/booley.toml").write_bytes(b"[project]\n")
+    _commit_all(repo, "migrated")
+
+    with (
+        pytest.raises(BaselineWorktreeError, match=rf"{old_commit[:12]}.*after the move"),
+        baseline_worktree(repo, old_commit),
+    ):
+        pass
+    assert list(temp_root.iterdir()) == []
+
+
+def test_new_layout_hooks_and_partial_waivers_atomicity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    _isolate_tmpdir(tmp_path, monkeypatch)
+    (repo / ".booley/config/hooks").mkdir(parents=True)
+    (repo / ".booley/config/hooks/post-setup.py").write_bytes(b"pass\n")
+    (repo / ".booley/config/waivers").mkdir(parents=True)
+    (repo / ".booley/config/waivers/a.toml").write_bytes(b"# committed\n")
+    _commit_all(repo, "partial new layout")
+    base_commit = _git(repo, "rev-parse", "HEAD")
+
+    (repo / ".booley/config/booley.toml").write_bytes(
+        b'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n'
+    )
+    (repo / ".booley/config/hooks/post-setup.sh").write_bytes(b"#!/bin/sh\nexit 1\n")
+    (repo / ".booley/config/waivers/b.toml").write_bytes(b"# today\n")
+    _commit_all(repo, "today")
+
+    with baseline_worktree(repo, base_commit) as wt:
+        assert [p.name for p in (wt / ".booley/config/hooks").iterdir()] == ["post-setup.py"]
+        assert [p.name for p in (wt / ".booley/config/waivers").iterdir()] == ["a.toml"]

@@ -239,7 +239,7 @@ def _is_safe_relative_posix(value: object) -> bool:
     )
 
 
-def _configured_project_data_waiver_dirs(booley_dir: Path) -> tuple[str, ...]:
+def configured_project_data_waiver_dirs(booley_dir: Path) -> tuple[str, ...]:
     """Read configured ``project_data_repository`` waiver directories fail-soft."""
     groups: list[tuple[Path, ...]] = []
     if not CONFIG_FOLDER.under(booley_dir).is_symlink():
@@ -308,7 +308,7 @@ def _waiver_dir_findings(booley_dir: Path) -> tuple[dict[str, BooleyDirPath], tu
     """Classify configured waiver directories into dynamic moves and ambiguous config prefixes."""
     unmigrated: list[str] = []
     ambiguous: list[str] = []
-    for directory in _configured_project_data_waiver_dirs(booley_dir):
+    for directory in configured_project_data_waiver_dirs(booley_dir):
         if directory == "config" or directory.startswith("config/"):
             if _dir_present_inside(booley_dir, directory) and not _dir_present_inside(
                 booley_dir, f"config/{directory}"
