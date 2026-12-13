@@ -19,10 +19,12 @@ directory. Nothing below a link or Windows reparse point is followed. Every fail
 is logged and left for a later start; a Flow's outcome never depends on the cleanup.
 
 A build tree is a Simulation slot (``sim/<20 hex>``, leased on its ``lease.lock``) or a
-work root of FPGA, Synthesis, Lint or Target inspection (``<flow>/<leaf>`` and its
-``<leaf>-*`` siblings, leased on ``<flow>/.locks/<leaf>.lock``). Lint and Target inspection
+work root of FPGA, Synthesis, Lint, Target inspection or Simulation's shared roots
+(``<flow>/<leaf>``, plus ``<leaf>-*`` siblings outside ``sim``, leased on
+``<flow>/.locks/<leaf>.lock``). Lint, Target inspection and Simulation's shared roots
 lease shared (:func:`booley.core.build_paths.shared_work_root_lease`); where the platform
-has no shared lock they take none, so their folders (``lint``, ``targets``) are skipped there.
+has no shared lock they take none, so ``lint``, ``targets`` and Simulation's shared roots
+are skipped there while Simulation slots still retire.
 Each lease writes a stamp (:func:`booley.core.build_paths.write_build_tree_stamp`),
 inside the slot or beside the lock, and the stamp, not a file time, gives the tree's age. A
 tree is retired only under its lease lock, taken without waiting, and never when the
@@ -816,6 +818,22 @@ def _clean_build_trees(root: _Directory, own: frozenset[Path], sweep: _Sweep, no
                 )
 
 
+def _retire_trees(
+    flow_dir: _Directory,
+    trees: list[str],
+    own: frozenset[Path],
+    retire: Callable[[_Directory, str, _Sweep, float], None],
+    sweep: _Sweep,
+    now: float,
+) -> None:
+    """Retire each build tree in *trees* except *own*, stopping when the sweep budget is spent."""
+    for tree in trees:
+        if sweep.spent():
+            return
+        if (flow_dir.path / tree).resolve() not in own:
+            _attempt(flow_dir, tree, lambda leaf: retire(flow_dir, leaf, sweep, now))
+
+
 def _clean_flow_builds(
     builds: _Directory, name: str, own: frozenset[Path], sweep: _Sweep, now: float
 ) -> None:
@@ -832,15 +850,29 @@ def _clean_flow_builds(
             if not sweep.spent():
                 _attempt(flow_dir, dead, lambda old: _drop(flow_dir, old, sweep))
         if name == _SIMULATION_SLOTS:
-            trees, retire = [entry for entry in names if _SLOT_NAME.fullmatch(entry)], _retire_slot
+            slots = [entry for entry in names if _SLOT_NAME.fullmatch(entry)]
+            _retire_trees(flow_dir, slots, own, _retire_slot, sweep, now)
+            if file_lock.shared_locks_supported():
+                shared = [
+                    entry
+                    for entry in names
+                    if not entry.startswith(".") and not _SLOT_NAME.fullmatch(entry)
+                ]
+                _retire_trees(
+                    flow_dir,
+                    shared,
+                    own,
+                    lambda directory, leaf, budget, ts: _retire_work_root(
+                        directory, leaf, budget, ts, with_siblings=False
+                    ),
+                    sweep,
+                    now,
+                )
         else:
-            leaves = {entry.split("-", 1)[0] for entry in names if not entry.startswith(".")}
-            trees, retire = sorted(leaves), _retire_work_root
-        for tree in trees:
-            if sweep.spent():
-                return
-            if (flow_dir.path / tree).resolve() not in own:
-                _attempt(flow_dir, tree, lambda leaf: retire(flow_dir, leaf, sweep, now))
+            leaves = sorted(
+                {entry.split("-", 1)[0] for entry in names if not entry.startswith(".")}
+            )
+            _retire_trees(flow_dir, leaves, own, _retire_work_root, sweep, now)
 
 
 def _stamp_time(stamps: _Directory, name: str) -> float | None:
@@ -899,8 +931,10 @@ def _used_since(stamps: _Directory, name: str, sweep: _Sweep) -> bool:
     return when is None or when >= sweep.cutoff
 
 
-def _retire_work_root(flow_dir: _Directory, leaf: str, sweep: _Sweep, now: float) -> None:
-    """Retire work root *leaf* and its ``<leaf>-*`` siblings when its stamp is old and its lease is free.
+def _retire_work_root(
+    flow_dir: _Directory, leaf: str, sweep: _Sweep, now: float, *, with_siblings: bool = True
+) -> None:
+    """Retire work root *leaf* (and ``<leaf>-*`` siblings when *with_siblings*) if aged and free.
 
     A *leaf* that is a link is a relocated root: its lessees lock the link's target, so the
     lock and stamp named *leaf* say nothing about use, and the root is kept.
@@ -926,7 +960,7 @@ def _retire_work_root(flow_dir: _Directory, leaf: str, sweep: _Sweep, now: float
             if not taken or _used_since(locks, stamp, sweep):
                 return
             for member in flow_dir.names():
-                if member == leaf or member.startswith(f"{leaf}-"):
+                if member == leaf or (with_siblings and member.startswith(f"{leaf}-")):
                     tombstone = f"{_TOMBSTONE}{member}-{secrets.token_hex(4)}"
                     flow_dir.rename(member, tombstone)
                     tombstones.append(tombstone)
