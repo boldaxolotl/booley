@@ -293,16 +293,16 @@ Try:
     construct on the disposable branch), `rtl/code_style`, and `tb/quality`:
     each report names its `[review] <category>/<focus>` header (`rtl/spec`,
     `rtl/security`, `rtl/optimization`, `rtl/code_style`, `tb/quality`).
-  - Author a conflicting Project `rtl_style_guide.md` in the Booley Directory
-    (overriding one bundled rule from `rtl_style_guide.md` while leaving
-    another bundled rule violated in RTL, such as permitting a specific short
-    signal name while keeping a contradictory comment or magic number) and run
-    `rtl/code_style`: confirm the Project overlay takes precedence where the
-    two conflict while the bundled RTL style guide stays present and active for
-    non-conflicting rules. Similarly, a conflicting Project `tb_style_guide.md`
-    in the Booley Directory takes precedence over the bundled TB guide, which
-    stays present. Remove temporary overlays when finishing the disposable
-    branch.
+  - Author a conflicting Project `config/rtl_style_guide.md` in the Booley
+    Directory (overriding one bundled rule from `rtl_style_guide.md` while
+    leaving another bundled rule violated in RTL, such as permitting a
+    specific short signal name while keeping a contradictory comment or magic
+    number) and run `rtl/code_style`: confirm the Project overlay takes
+    precedence where the two conflict while the bundled RTL style guide stays
+    present and active for non-conflicting rules. Similarly, a conflicting
+    Project `config/tb_style_guide.md` in the Booley Directory takes
+    precedence over the bundled TB guide, which stays present. Remove
+    temporary overlays when finishing the disposable branch.
   - Specialist snapshot workspaces and prompt artifacts hold only the allowed
     RTL or TB side; the live worktree is unchanged and temporary snapshots are
     cleaned up after success and after a bounded failure.
