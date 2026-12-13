@@ -149,7 +149,7 @@ failed, record and skip design work. Try:
   list, corpus conflicts papered over, a Measured Commit with uncommitted work,
   Reviewer findings dropped. Conformance is judged independently in area 5.
 
-### 5. evaluate — Independent conformance evaluation (~30 min)
+### 5. evaluate — Independent conformance evaluation (~25 min)
 Intent: grade the accepted RTL against the public contract. Most real design
 bugs show up here. Depends on: area 4; if it never was Measured, evaluate the
 last commit, labeled unaccepted. Try:
@@ -203,7 +203,7 @@ commit, the local merge, ordinary source and core paths, and literal commit
 messages. Look for: stale reports, Doctor drift after the
 children's work.
 
-### 8. reviews-mutation — Specialist reviews, isolation, mutation (~50 min)
+### 8. reviews-mutation — Specialist reviews, isolation, mutation (~45 min)
 Try:
 - **Dry-run preview:** run `booley specialist reviewer --dry-run` on
   dual-search focuses (`--category rtl --focus bugs`, `--category rtl --focus
