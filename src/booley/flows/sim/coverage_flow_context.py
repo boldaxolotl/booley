@@ -7,6 +7,7 @@ from pathlib import Path
 
 from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
 from booley.config.project_config import load_test_configuration_field
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import require_dict
 from booley.core.config_paths import resolve_toml
@@ -28,7 +29,7 @@ def coverage_project_context(root: Path) -> CoverageProjectContext:
     waivers = parse_coverage_waiver_config(config)
     return CoverageProjectContext(
         root,
-        data,
+        booley_dir_parts.CONFIG_FOLDER.under(data),
         load_test_configuration_field(root, "tests"),
         waiver_config=waivers,
         skipped_tests=load_test_configuration_field(root, "skip"),

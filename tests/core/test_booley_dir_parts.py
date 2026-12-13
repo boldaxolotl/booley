@@ -301,29 +301,6 @@ def test_unclassified_paths_names_every_path_when_git_cannot_answer(
     assert unclassified_paths(tmp_path) == ["README.md", "sim"]
 
 
-def test_a_configured_directory_never_reclassifies_booley_state(tmp_path: Path) -> None:
-    from booley.core.booley_dir_parts import (
-        BOOLEY_DIR_PATHS,
-        BooleyDirClass,
-        iter_booley_dir,
-        with_versioned_directory,
-    )
-
-    for relative in ("waivers/approved/a.toml", "waivers/other/x"):
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("x\n", encoding="utf-8")
-
-    rows = with_versioned_directory("waivers/approved")
-
-    assert dict(iter_booley_dir(tmp_path, rows=rows)) == {
-        "waivers/approved": BooleyDirClass.VERSIONED,
-        "waivers/other": None,
-    }
-    for name in ("worktrees", "tmp", "cores/waivers"):
-        assert with_versioned_directory(name) is BOOLEY_DIR_PATHS
-
-
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_copy_snapshot_names_unclassified_paths_and_skips_tool_state(tmp_path: Path) -> None:
     from booley.runtime.worktrees import copy_snapshot
