@@ -181,13 +181,13 @@ Try:
   readout), and open that finished traced simulation Job's **Waveform** link
   from the Dashboard.
 - Hierarchy signal picker: confirm the **Signals** panel opens by default with
-  the root scope, row count (`N/256`), and signal names and `<width>b` widths
-  matching `bwave @<alias> list` (runbook step 8); confirm the `Updated link:`
-  bar stays hidden before any signal toggle. Expand a collapsed child scope
-  (`▸` to `▾`), filter loaded scopes with `Filter loaded scopes…` (a matching
-  substring, a non-matching query showing `No matching signals in loaded
-  scopes.`, then clear), and toggle the **Signals** header button to hide and
-  reopen the panel.
+  the collapsed top-level scope (`▸`), row count (`N/256`), and `Updated
+  link:` bar hidden before any signal toggle. Expand the top-level scope and a
+  nested child scope (`▸` to `▾`), then check signal names and `<width>b`
+  widths against `bwave @<alias> list` (runbook step 8), filter loaded scopes
+  with `Filter loaded scopes…` (a matching substring, a non-matching query
+  showing `No matching signals in loaded scopes.`, then clear), and toggle the
+  **Signals** header button to hide and reopen the panel.
 - Add/remove signals, updated link, and last-row guard: with a zoomed range and
   placed cursor, click an unselected signal (`+`) to add it (check `✓`,
   incremented count, new waveform row, and cursor value against `bwave @<alias>
@@ -196,11 +196,12 @@ Try:
   it (do not press **Copy link** per runbook Hard rules; log the copy itself as
   a standing gap). Click the link anchor in the `Updated link:` bar and confirm
   the reopened view loads cleanly with the modified signal list, viewport
-  range, and cursor values matching the CLI oracle. Click a selected signal
-  (`✓`) to remove it (check `+`, decremented count, row removal, and refreshed
-  `Updated link:` bar); once one row remains (or on a single-signal view),
-  click that last selected signal and confirm the panel keeps the row and shows
-  `At least one signal row must remain in the view.`.
+  range, and cursor values matching the CLI oracle (and `Updated link:` hidden
+  again). Re-expand the scope and click a selected signal (`✓`) to remove it
+  (check `+`, decremented count, row removal, and that `Updated link:`
+  reappears); once one row remains (or on a single-signal view), click that
+  last selected signal and confirm the panel keeps the row and shows `At least
+  one signal row must remain in the view.`.
 - CLI faults: run `bwave gui` with a missing trace, `--append`, `-s` globs that
   all match nothing, bare `--time`/`--cursor` without `-s`, and `-s` with a
   `--time` start past the trace end or a `--cursor` past the trace end.
