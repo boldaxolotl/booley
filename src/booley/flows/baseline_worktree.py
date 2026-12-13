@@ -26,13 +26,17 @@ import os
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.booley_layout import BooleyLayoutError
+from booley.core.config_paths import resolve_toml
 from booley.core.directories import safe_rmtree
 from booley.flows import job_resources
 from booley.runtime.commit_export import CommitExportError, export_commit, require_real_placement
@@ -46,6 +50,13 @@ from booley.runtime.worktrees import (
 )
 
 logger = logging.getLogger(__name__)
+
+_ATOMIC_SNAPSHOT_DIRS = (
+    booley_dir_parts.HOOKS,
+    booley_dir_parts.GENERATORS,
+    booley_dir_parts.MCP_TOOLS,
+    booley_dir_parts.SELFTEST,
+)
 
 
 class BaselineWorktreeError(RuntimeError):
@@ -90,9 +101,12 @@ def baseline_worktree(project_root: Path, ref: str) -> Iterator[Path]:
         except CommitExportError as exc:
             raise BaselineWorktreeError(str(exc)) from exc
         dangling = _prepare_baseline_booley_dir(project_root, checkout, scratch)
-        marker = BooleyPaths.for_checkout(checkout).build_path(
-            booley_dir_parts.COMMIT_EXPORT_MARKER
-        )
+        try:
+            marker = BooleyPaths.for_checkout(checkout).build_path(
+                booley_dir_parts.COMMIT_EXPORT_MARKER
+            )
+        except BooleyLayoutError as exc:
+            raise BaselineWorktreeError(str(exc)) from exc
         marker.touch(exist_ok=True)
         copy_root_fusesoc_ignore(project_root, checkout)
         with job_resources.common_booley_dir_scope(_main_booley_dir(project_root)):
@@ -183,6 +197,7 @@ def _populate_snapshot_booley_dir(src: Path, dst: Path, scratch: Path) -> None:
         else:
             staging = scratch / ".snapshot-staging"
             skipped = copy_snapshot(src, staging)
+            _drop_shadowed_snapshot_entries(staging, dst)
             _merge_missing_entries(staging, dst)
             safe_rmtree(staging, protect_git_root=False)
     except (WorktreeError, OSError) as exc:
@@ -191,6 +206,46 @@ def _populate_snapshot_booley_dir(src: Path, dst: Path, scratch: Path) -> None:
         ) from exc
     for path in skipped:
         logger.info("%s", skipped_line(path))
+
+
+def _committed_waiver_dir(dst: Path) -> Path | None:
+    """Return the committed ``project_data_repository`` waiver dir relative to *dst*, if any."""
+    toml_path = resolve_toml(dst)
+    if not toml_path.is_file():
+        return None
+    try:
+        with toml_path.open("rb") as handle:
+            waiver = parse_coverage_waiver_config(tomllib.load(handle))
+    except (OSError, UnicodeDecodeError, ValueError, tomllib.TOMLDecodeError):
+        return None
+    if waiver is None or waiver.anchor != "project_data_repository":
+        return None
+    return booley_dir_parts.CONFIG_FOLDER.under(Path()) / waiver.directory
+
+
+def _remove_staging_entry(path: Path) -> None:
+    if not os.path.lexists(path):
+        return
+    if not path.is_symlink() and path.is_dir():
+        safe_rmtree(path, protect_git_root=False)
+    else:
+        path.unlink()
+
+
+def _drop_shadowed_snapshot_entries(staging: Path, dst: Path) -> None:
+    """Drop Snapshot config entries that would shadow or dilute committed config in *dst*."""
+    config_tomls = (booley_dir_parts.BOOLEY_TOML, booley_dir_parts.PIPELINE_TOML)
+    if any(os.path.lexists(row.under(dst)) for row in config_tomls):
+        for row in config_tomls:
+            _remove_staging_entry(row.under(staging))
+    waiver = _committed_waiver_dir(dst)
+    atomic_dirs = (
+        *(row.under(Path()) for row in _ATOMIC_SNAPSHOT_DIRS),
+        *([waiver] if waiver is not None else ()),
+    )
+    for rel in atomic_dirs:
+        if os.path.lexists(dst / rel):
+            _remove_staging_entry(staging / rel)
 
 
 def _merge_missing_entries(source: Path, destination: Path) -> None:

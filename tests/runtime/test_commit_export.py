@@ -266,7 +266,7 @@ def test_export_reads_the_submodule_selection_of_either_layout(
 
     result = export_commit(repo, head, tmp_path / "out")
 
-    assert listing(result.root) == {"rtl.v", f"{config_dir}/booley.toml"}
+    assert listing(result.root) == {"rtl.v", ".booley/config/booley.toml"}
 
 
 def make_versioned_booley_directory(tmp_path: Path) -> tuple[Path, Path]:
@@ -446,3 +446,123 @@ def test_untracked_live_core_is_not_an_exported_target(tmp_path: Path) -> None:
     # `.booley/config/cores/` is retired: its files declare no Target, live or exported.
     assert live == {"acme:ip:alpha:1.0", "acme:ip:live_rtl:1.0"}
     assert exported == {"acme:ip:alpha:1.0"}
+
+
+def test_export_normalizes_old_layout_and_retargets_symlinks(tmp_path: Path) -> None:
+    from booley.core.booley_dir import BooleyPaths
+    from booley.core.booley_layout import old_layout_error
+
+    require_symlinks(tmp_path)
+    repo = new_repository(tmp_path / "repo")
+    write(
+        repo / ".booley/booley.toml",
+        '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n',
+    )
+    write(repo / ".booley/tests.toml", "[tests]\n")
+    write(repo / ".booley/metrics.toml", "[defaults.sim]\n")
+    write(repo / ".booley/waivers/sim.toml", "# waiver\n")
+    write(repo / ".booley/runtime/doctor/core-resolve/item.txt", "cr\n")
+    write(repo / ".booley/runtime/doctor/state.json", "{}\n")
+    write(repo / ".booley/FUSESOC_IGNORE", "")
+    write(repo / "scripts/setup.sh", "#!/bin/sh\n")
+    (repo / ".booley/hooks").mkdir(parents=True)
+    (repo / ".booley/hooks/post-setup.sh").symlink_to("../../scripts/setup.sh")
+    (repo / ".booley/hooks/link_cfg").symlink_to("../booley.toml")
+    (repo / ".booley/hooks/link_nested").symlink_to("../runtime/doctor/core-resolve/item.txt")
+    head = commit_all(repo)
+
+    result = export_commit(repo, head, tmp_path / "out")
+    booley = result.root / ".booley"
+
+    assert old_layout_error(booley) is None
+    assert BooleyPaths.for_checkout(result.root).checkout_dir == booley.resolve()
+    assert listing(result.root) == {
+        ".booley/FUSESOC_IGNORE",
+        ".booley/build/core-resolve/item.txt",
+        ".booley/common/runtime/doctor/state.json",
+        ".booley/config/booley.toml",
+        ".booley/config/hooks/link_cfg",
+        ".booley/config/hooks/link_nested",
+        ".booley/config/hooks/post-setup.sh",
+        ".booley/config/metrics.toml",
+        ".booley/config/tests.toml",
+        ".booley/config/waivers/sim.toml",
+        "scripts/setup.sh",
+    }
+    assert (booley / "config/hooks/post-setup.sh").resolve() == (
+        result.root / "scripts/setup.sh"
+    ).resolve()
+    assert (booley / "config/hooks/link_cfg").resolve() == (
+        booley / "config/booley.toml"
+    ).resolve()
+    assert (booley / "config/hooks/link_nested").resolve() == (
+        booley / "build/core-resolve/item.txt"
+    ).resolve()
+
+
+def _commit_refusal_case(repo: Path, case: str) -> str:
+    staged_only = False
+    if case == "old-cores-dir":
+        write(repo / ".booley/cores/top.core", "CAPI=2:\nname: x:ip:top:1\n")
+    elif case == "old-cores-symlink":
+        (repo / ".booley").mkdir()
+        (repo / ".booley/cores").symlink_to("../rtl.v")
+    elif case in {"old-booley-gitlink", "old-hooks-nested-gitlink"}:
+        git(repo, "add", "rtl.v")
+        add_gitlink(repo, ".booley" if case == "old-booley-gitlink" else ".booley/hooks/vendor")
+        staged_only = True
+    elif case == "old-waiver-gitlink":
+        write(
+            repo / ".booley/config/booley.toml",
+            '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n',
+        )
+        git(repo, "add", "rtl.v", ".booley/config/booley.toml")
+        add_gitlink(repo, ".booley/waivers")
+        staged_only = True
+    elif case == "colliding-booley-toml":
+        write(repo / ".booley/booley.toml", "[project]\n")
+        write(repo / ".booley/config/booley.toml", "[project]\n")
+    elif case == "symlink-config-dir":
+        write(repo / ".booley/booley.toml", "[project]\n")
+        (repo / ".booley/config").symlink_to("../outside")
+    else:
+        write(
+            repo / ".booley/booley.toml",
+            '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "config/waivers"\n',
+        )
+        write(repo / ".booley/config/waivers/w.toml", "# w\n")
+    return commit_all(repo, staged_only=staged_only)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "old-cores-dir",
+        "old-cores-symlink",
+        "old-booley-gitlink",
+        "old-hooks-nested-gitlink",
+        "old-waiver-gitlink",
+        "colliding-booley-toml",
+        "symlink-config-dir",
+        "ambiguous-waiver-dir",
+    ],
+)
+def test_export_refuses_old_cores_and_normalization_conflicts(tmp_path: Path, case: str) -> None:
+    repo = new_repository(tmp_path / "repo")
+    write(repo / "rtl.v", "module m; endmodule\n")
+    if case in {"old-cores-symlink", "symlink-config-dir"}:
+        require_symlinks(tmp_path)
+    head = _commit_refusal_case(repo, case)
+    pattern = {
+        "old-booley-gitlink": rf"{head[:12]}.*submodule",
+        "colliding-booley-toml": rf"{head[:12]}.*booley\.toml",
+        "symlink-config-dir": rf"{head[:12]}.*symlink",
+    }.get(case, rf"{head[:12]}.*after the move")
+    assert_refused(repo, head, tmp_path / "out", pattern)
+    if case == "old-cores-dir":
+        git(repo, "rm", "-q", "-r", ".booley/cores")
+        write(repo / ".booley/config/cores/top.core", "CAPI=2:\nname: x:ip:top:1\n")
+        migrated = commit_all(repo, "migrated")
+        assert ".booley/config/cores/top.core" in listing(
+            export_commit(repo, migrated, tmp_path / "ok").root
+        )
