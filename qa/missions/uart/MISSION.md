@@ -331,16 +331,16 @@ Try:
   It raises `ValueError` on a fault.
 Look for: global serialization, a leaked build root, a failed hook reported as a pass.
 
-### 16. sim-protocol — Simulation grades, test protocol, variants, seeds, xinit, guards (~35 min)
+### 16. sim-protocol — Simulation grades, test protocol, variants, seeds, reset/X, guards (~35 min)
 Intent: every simulation outcome gets the right verdict, Test Variants, seeded
-Test Runs and Verilator `xinit` checks behave as documented, and the guards
-fire.
+Test Runs, and Verilator reset and X checking (`xinit`) behave as documented,
+and the guards fire.
 Try (disposable Targets and TBs on a run-owned branch):
 - Pass, Fail, Inconclusive and Error get distinct verdicts; a pass+fail+pass
   multi-Target run tries all three and keeps the strongest grade.
 - Simulation Sentinels: pass → pass, fail → fail, both → fail, none →
   inconclusive (a Project that configures its own sentinels replaces the
-  built-in `[SIM_RESULT]` markers). A named cycle count parses exactly; a
+  built-in `[SIM_RESULT]` sentinels). A named cycle count parses exactly; a
   malformed one never meets a `<test>.cycle_count_max` bound and never reads as
   zero.
 - A plusarg or getopt token runs exactly that Test; good and bad standalone
@@ -348,12 +348,14 @@ Try (disposable Targets and TBs on a run-owned branch):
 - Elab-only results persist and survive a later failing run; a run-only
   argument to elab is rejected. A skipped-by-default Test runs only when named.
 - Test Variants: on a disposable Verilator HDL Target, declare a Test in
-  `tests.toml` with a `default` Variant and a second Variant carrying runtime
-  arguments and `env`. Confirm bare Test name and whole-Target runs execute the
-  `default` Variant at the Default Seed; `--test <test>+<variant>` executes the
-  named Variant, records `<test>+<variant>@<seed>`, and reuses the same
-  Simulator Bundle; an unknown Variant (`<test>+missing`) is refused before
-  building (exit 2).
+  `tests.toml` with a default Variant (e.g. `default = "plain"`) and a second
+  Variant carrying runtime arguments and `env`. Confirm bare Test name and
+  whole-Target runs execute the default Variant at the Default Seed; running
+  `--test <test> --test <test>+<variant>` shares one Simulator Bundle across
+  both Variants, while a separate `--test <test>+<variant>` invocation records
+  `<test>+<variant>@<seed>` and reuses the compiled Verilator build without
+  recompiling; an unknown Variant (`<test>+missing`) is refused before building
+  (exit 2).
 - Seeded Test Runs and negative refusals: exercise `--test <test>@42`,
   `--test <test>+<variant>@x3` (distinct concrete seeds recorded in the report
   and `simulation.json`), `--seed <N>`, `--seed random` (separate concrete seed
@@ -361,24 +363,26 @@ Try (disposable Targets and TBs on a run-owned branch):
   Default Seed and `booley doctor` reports it). Negative checks refused before
   building (exit 2): duplicate selectors resolving to the same Test Run (both
   repeated `<test>@42` and bare `<test>` alongside `<test>+<default>`), more
-  than 1000 Test Runs on one Target (e.g. `<test>@x1001`), `--seed` combined
-  with a seeded `--test` selector, and any seed request (`@42`, `@x2`,
+  than 1000 Test Runs on one Target (both single-selector `<test>@x1001` and
+  aggregate `--test <test>@x600 --test <test>+<variant>@x401`), `--seed`
+  combined with a seeded `--test` selector, and any seed request (`@42`, `@x2`,
   `--seed`, or `default_seed`) on an unseeded Target (such as a disposable
   Icarus HDL Target without a `seed` template).
 - Verilator reset and X checking (`xinit`) and seed reproduction: on a
   disposable Verilator HDL Target configured with `--x-assign unique` and
-  `--x-initial unique` in `verilator_options` and the scaffolded `xinit` Test
-  Variant (`xinit = ["+verilator+rand+reset+2"]`; `+verilator+rand+reset+1`
-  sets all ones rather than random `xinit`), plant an unreset multi-bit
-  register read before write where zero passes. Plain `reset` passes;
-  `--test reset+xinit@x8` fails on at least one seed and prints the failing
-  `reset+xinit@<seed>` rerun command. Rerun that exact `reset+xinit@<seed>` to
-  verify deterministic reproduction, then fix the reset and rerun to pass.
+  `--x-initial unique` in `verilator_options` and an `xinit` Test Variant
+  matching the scaffold (`xinit = ["+verilator+rand+reset+2"]`;
+  `+verilator+rand+reset+1` sets all ones rather than random `xinit`), plant an
+  unreset multi-bit register read before write where zero passes. Plain `reset`
+  passes; `--test reset+xinit@x8` fails on at least one seed and prints the
+  failing `reset+xinit@<seed>` rerun command. Rerun that exact
+  `reset+xinit@<seed>` to verify deterministic reproduction, then fix the reset
+  and rerun to pass.
 - Guards: exceeding the disk budget kills the run and names the largest files;
   a frozen clock gets the documented verdict. Restore and rerun to fresh passes
   with no leftover simulator.
 Look for: inconclusive runs graded as pass, stale artifacts, orphaned
-simulators, default Variant ignored, Variants rebuilding the Simulator Bundle,
+simulators, default Variant ignored, Variants rebuilding the simulator,
 duplicate / `>1000` / unseeded-Target seed requests not refused before
 building, `+verilator+rand+reset+1` used in place of `+verilator+rand+reset+2`
 for `xinit`, and a failing `reset+xinit@<seed>` that does not reproduce.
