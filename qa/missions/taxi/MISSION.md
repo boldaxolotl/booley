@@ -125,13 +125,13 @@ Try:
   and combinational-loop findings fail (`FAIL`, rc 1) as `CRITICAL` and print a
   ready-to-paste `[[synth_waivers]]` entry (`module`, `kind`, `TODO` reason);
   adding matching `[[synth_waivers]]` entries (`kind = "latch"` and
-  `kind = "comb_loop"`) in `.booley/booley.toml` for the wrapper modules marks
-  each finding `WAIVED` with its reason and passes (`PASS`, rc 0); an unused
-  `[[synth_waivers]]` entry prints `NOTE` without changing the verdict; a
+  `kind = "comb_loop"`) in `.booley/config/booley.toml` for the wrapper modules
+  marks each finding `WAIVED` with its reason and passes (`PASS`, rc 0); an
+  unused `[[synth_waivers]]` entry prints `NOTE` without changing the verdict; a
   cross-instance combinational loop (even with both modules waived) and a
   multi-driven net remain `CRITICAL` with no copy-paste waiver and cannot be
-  waived. Restore the flat wrapper and `.booley/booley.toml` for a fresh clean
-  pass before running `synth_mac_10g_physical`.
+  waived. Restore the flat wrapper and `.booley/config/booley.toml` for a fresh
+  clean pass before running `synth_mac_10g_physical`.
 - `synth_mac_10g_physical` sets explicitly slang/Yosys → OpenROAD, `synth_mode: physical`,
   `ppa_profile: balanced`, `flatten: true`; the SDC puts four 6.4 ns clocks and 8 ns
   `ptp_sample_clk` on exact ports. A fresh baseline run gives timing/structural/PPA artifacts,
@@ -440,11 +440,11 @@ Try:
   `CRITICAL` and print ready-to-paste `[[synth_waivers]]` entries; adding
   matching `[[synth_waivers]]` entries (`kind = "latch"` and
   `kind = "comb_loop"`) for the leaf wrapper modules plus an unused waiver in
-  `.booley/booley.toml` keeps each waived module's hierarchy through Vivado
-  synthesis, marks each finding `WAIVED` with its reason, prints `NOTE` for the
-  unused waiver without changing the verdict, and passes (`PASS`, rc 0);
+  `.booley/config/booley.toml` keeps each waived module's hierarchy through
+  Vivado synthesis, marks each finding `WAIVED` with its reason, prints `NOTE`
+  for the unused waiver without changing the verdict, and passes (`PASS`, rc 0);
   removing or mismatching a waiver does not reuse the cached pass. Restore the
-  flat wrapper and `.booley/booley.toml` before continuing to the
+  flat wrapper and `.booley/config/booley.toml` before continuing to the
   Grant-revocation and Doctor checks.
 - Revoke the Grant and grade the Flow before recovering: exit 2, no Vivado run, no mount. Then
   re-grant, reissue, and Doctor is clean. `booley projects forget` on a granted root is refused;
