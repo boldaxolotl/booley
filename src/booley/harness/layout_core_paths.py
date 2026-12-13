@@ -158,9 +158,16 @@ def _scan_cores_root(
                 escaping.append(core_file)
 
 
+_LEGACY_CORES_PATHS: tuple[booley_dir_parts.BooleyDirPath, ...] = tuple(
+    booley_dir_parts.BooleyDirPath(old, row.booley_class)
+    for old, row in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items()
+    if row == booley_dir_parts.CORES
+)
+
+
 def escaping_core_files(booley_dir: Path) -> CorePathAudit:
     """Inspect `.core` files under `cores/` and `config/cores/` without modifying them."""
-    candidates = [booley_dir / "cores"]
+    candidates = [entry.under(booley_dir) for entry in _LEGACY_CORES_PATHS]
     if not booley_dir_parts.CONFIG_FOLDER.under(booley_dir).is_symlink():
         candidates.append(booley_dir_parts.CORES.under(booley_dir))
     escaping: list[Path] = []

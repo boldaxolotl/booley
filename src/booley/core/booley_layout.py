@@ -147,14 +147,15 @@ def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
+_LEGACY_PROJECT_CONFIG_MARKERS: tuple[BooleyDirPath, ...] = tuple(
+    BooleyDirPath(old, row.booley_class)
+    for old, row in MOVED_BOOLEY_DIR_PATHS.items()
+    if row in (BOOLEY_TOML, PIPELINE_TOML)
+)
 _PROJECT_CONFIG_MARKERS: tuple[BooleyDirPath, ...] = (
     BOOLEY_TOML,
     PIPELINE_TOML,
-    *(
-        BooleyDirPath(old, row.booley_class)
-        for old, row in MOVED_BOOLEY_DIR_PATHS.items()
-        if row in (BOOLEY_TOML, PIPELINE_TOML)
-    ),
+    *_LEGACY_PROJECT_CONFIG_MARKERS,
 )
 
 
@@ -240,10 +241,10 @@ def _is_safe_relative_posix(value: object) -> bool:
 
 def _configured_project_data_waiver_dirs(booley_dir: Path) -> tuple[str, ...]:
     """Read configured ``project_data_repository`` waiver directories fail-soft."""
-    groups: list[tuple[Path, Path]] = []
+    groups: list[tuple[Path, ...]] = []
     if not CONFIG_FOLDER.under(booley_dir).is_symlink():
         groups.append((BOOLEY_TOML.under(booley_dir), PIPELINE_TOML.under(booley_dir)))
-    groups.append((booley_dir / "booley.toml", booley_dir / "pipeline.toml"))
+    groups.append(tuple(entry.under(booley_dir) for entry in _LEGACY_PROJECT_CONFIG_MARKERS))
     found: list[str] = []
     for candidates in groups:
         chosen = next((path for path in candidates if path.is_file()), None)

@@ -748,21 +748,21 @@ def test_old_layout_ignores_non_refused_and_symlink_leaf_waiver_dirs(
             target.mkdir(parents=True, exist_ok=True)
         assert booley_layout.old_layout_error(case_booley) is None, name
 
-    if os.name == "nt":
-        return
     outside = tmp_path / "outside"
     outside.mkdir()
     linked = tmp_path / "linked-leaf" / ".booley"
     write_config(linked, _waiver_cfg("project_data_repository", "waivers"))
-    (linked / "waivers").symlink_to(outside, target_is_directory=True)
+    symlink_or_skip(linked / "waivers", outside, target_is_directory=True)
     assert booley_layout.old_layout_error(linked) is None
 
     amb_link = tmp_path / "ambiguous-link" / ".booley"
     write_config(amb_link, _waiver_cfg("project_data_repository", "config/waivers"))
     (amb_link / "config" / "waivers").mkdir(parents=True)
     (amb_link / "config" / "config").mkdir()
-    (amb_link / "config" / "config" / "waivers").symlink_to(
-        amb_link / "config" / "waivers", target_is_directory=True
+    symlink_or_skip(
+        amb_link / "config" / "config" / "waivers",
+        amb_link / "config" / "waivers",
+        target_is_directory=True,
     )
     err = booley_layout.old_layout_error(amb_link)
     assert err is not None and err.ambiguous_waiver_dirs == ("config/waivers",)
