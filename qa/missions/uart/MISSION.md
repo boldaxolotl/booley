@@ -109,7 +109,7 @@ Try:
   unchanged, then fix and retry.
 Look for: check-only runs that change state, init overwriting user files, vague refusals.
 
-### 3. setup-interactive — Setup and Interactive MMIO baseline (~45 min)
+### 3. setup-interactive — Setup and Interactive MMIO baseline (~40 min)
 Intent: packaged Setup plus an Interactive child session give a green,
 committed baseline.
 Try:
@@ -337,7 +337,7 @@ Project, logs and `evidence/` for credential material.
 Look for: secrets echoed in errors or logs, precedence that differs from the
 docs.
 
-### 10. runtime-lifecycle — Sandbox lifecycle and Dev Containers refusal (~25 min)
+### 10. runtime-lifecycle — Sandbox lifecycle and Dev Containers refusal (~20 min)
 Try:
 - From no runtime: `booley session up`, `status`, `validate`; `down` leaves no owned
   descendants. `session enter -- <cmd>` passes the command's exit code through (0 and
@@ -396,7 +396,7 @@ Try:
   down` and `up`; automatic Doctor persists its report. Look for: writable
   mounts that should be read-only, missing local lifecycle reports.
 
-### 14. interactive-surface — MCP, discovery, custom flows, feedback (~25 min)
+### 14. interactive-surface — MCP, discovery, custom flows, feedback (~20 min)
 Try:
 - Launch: a Developer Agent started in a T3 Code thread works in the thread's
   directory. Make a safe edit and commit it, and check the exact local diff
