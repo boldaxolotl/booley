@@ -19,10 +19,10 @@ skim `../../shared/mutation/RUNBOOK.md` before area 1.
 
 ## Staging the fixture
 Follow RUNBOOK.md "Staging": a fresh disposable Project (add it to
-`resources.md`), initialized through the public route, `tests.toml` installed
-in the resolved Booley Directory, fixture and initialized files committed.
-Run both baselines first; a failing baseline is a finding, and the closest
-manual state replaces the skipped area.
+`resources.md`), initialized through the public route, `config/tests.toml`
+installed in the resolved Booley Directory, fixture and initialized files
+committed. Run both baselines first; a failing baseline is a finding, and the
+closest manual state replaces the skipped area.
 
 ## Mission-specific rules
 - Fixture bytes, the registry and `expected.json` are fixed. A mismatch

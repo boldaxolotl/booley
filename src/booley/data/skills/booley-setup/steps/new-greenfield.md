@@ -108,9 +108,10 @@ the public design Targets; do not remove or defer them while presenting the
 scaffold as Doctor-clean.
 
 When replacing the scaffold RTL/interface or testbench, refresh the simulation
-bad overlay under the resolved Booley Directory's `selftest/sim/bad-overlay/`
-to match the current interface while retaining one deliberate behavioral defect
-that builds and fails the selected smoke Test.
+bad overlay under the resolved Booley Directory's
+`config/selftest/sim/bad-overlay/` to match the current interface while
+retaining one deliberate behavioral defect that builds and fails the selected
+smoke Test.
 
 ## Additional recipe requests
 

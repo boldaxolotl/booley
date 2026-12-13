@@ -203,7 +203,7 @@ targets:
 ```
 
 ```toml
-# .booley/tests.toml
+# .booley/config/tests.toml
 [sim_cocotb]
 tests = ["test_reset", "test_basic"]   # cocotb test IDs
 ```
@@ -300,7 +300,8 @@ The paths:
   file. Pass it to `--resume-from` to
   [resume an interrupted run](#resuming-an-interrupted-run).
 - **`report`** is the run's own `report.json`. Booley also keeps a copy of the
-  newest run's report at `flow-reports/sim.json`; the next run overwrites it.
+  newest run's report at `build/flow-reports/sim.json`; the next run overwrites
+  it.
 - **`log`** is the full simulator output of that Test Run. A Test Run that did
   not pass always names it, unless it never got as far as starting a simulator
   (a build failure, for example): then there is no log and no `log:` line.
@@ -413,7 +414,7 @@ card and in the report.
 
 To track another number your testbench knows, such as
 instructions per cycle or a peak queue depth, declare it in
-`.booley/metrics.toml`:
+`.booley/config/metrics.toml`:
 
 ```toml
 [sim_metrics.ipc]
@@ -688,7 +689,8 @@ example `$BOOLEY_DIR/build/pre-sim/fw-cache`) and copy or link what the Test
 reads into `$BOOLEY_RUN_CWD`.
 
 For a setup step that runs per checkout rather than before every test, use
-the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyhooks) instead.
+the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyconfighooks)
+instead.
 
 ## Sim working directory (`[flows.sim].run_cwd`)
 
@@ -796,8 +798,8 @@ Booley's ccache settings override your shell and the Target's `env`.
 
 ## Configuration (`[flows.sim]`)
 
-Simulation settings live in `.booley/booley.toml`. All are optional; the values
-shown are the defaults. Coverage settings are on the
+Simulation settings live in `.booley/config/booley.toml`. All are optional; the
+values shown are the defaults. Coverage settings are on the
 [Coverage](COVERAGE.md) page, and the Tests themselves are in
 [`tests.toml`](TESTS.md).
 

@@ -3,8 +3,8 @@
 Use this concise Project-level `AGENTS.md` structure. Keep only facts that change
 RTL work; omit unknown or low-value details.
 
-Write it to canonical `<booley_dir>/AGENTS.md`; the Project Root normally gets
-generated links.
+Write it to canonical `<booley_dir>/config/AGENTS.md`; the Project Root
+normally gets generated links.
 
 The RISC-V and worktree bullets are conditional; `steps/3-agents-md.md`
 says when to keep each. The Metric-Driven Development bullet is unconditional.
@@ -14,8 +14,8 @@ says when to keep each. The Metric-Driven Development bullet is unconditional.
 
 Root `AGENTS.md` and `CLAUDE.md` normally link to the canonical Booley Directory
 guide; editing either link edits that guide. Stage it with
-`git add .booley/AGENTS.md` (substitute the configured Booley Directory). Root
-links remain ignored.
+`git add .booley/config/AGENTS.md` (substitute the configured Booley
+Directory). Root links remain ignored.
 
 ## Project-Specific Instructions
 

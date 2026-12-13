@@ -25,9 +25,9 @@ first line of the report.
 8. `bwave` lists signals from a trace the simulation produced.
 9. One Metric-Driven Development round trip succeeds: commit
    [`missions/picorv32/fixtures/metrics.toml`](missions/picorv32/fixtures/metrics.toml)
-   as `metrics.toml` in the Booley Directory and commit it (`git add
-   .booley/metrics.toml`, `git commit`); `booley measure --validate` lists no
-   error;
+   as `config/metrics.toml` in the Booley Directory and commit it (`git add
+   .booley/config/metrics.toml`, `git commit`); `booley measure --validate`
+   lists no error;
    in a new T3 Code thread worktree commit a harmless change
    and run `booley measure`: exit 0, green header, the commit Measured; read the
    Measurement Report; run it again: it prints the stored run and starts no

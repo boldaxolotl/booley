@@ -20,10 +20,10 @@ owns verification-intent (what to verify) and Sandbox Policy:**
    (`filesets`), top modules (`toplevel`), build-time parameters/defines
    (`vlogdefine`/`vlogparam`), the EDA tool (`flow_options.tool`), and the
    build targets themselves.
-2. **`.booley/tests.toml`** — *verification-intent*: per-Target test
+2. **`.booley/config/tests.toml`** — *verification-intent*: per-Target test
    lists, the run-time `select` plusarg template, Test Variants, and the seed
    mechanism.
-3. **`.booley/booley.toml`** (slimmed) — *execution policy + project
+3. **`.booley/config/booley.toml`** (slimmed) — *execution policy + project
    meta*: each Booley Flow's `enabled` setting, the Sandbox Image,
    optional approved EDA provisioning, and `[project].name`.
 
@@ -71,7 +71,7 @@ python -c "import booley, pathlib; print(pathlib.Path(booley.__file__).parent / 
 
 Two project-side extension points:
 
-- **`post-setup` hook** — `.booley/hooks/post-setup.sh`, `….py`, or
+- **`post-setup` hook** — `.booley/config/hooks/post-setup.sh`, `….py`, or
   extensionless `post-setup` runs in each worktree that
   `booley worktree prepare` prepares, and in the main checkout when
   `booley session up` starts the Sandbox; make it idempotent. A failure in a
@@ -92,7 +92,7 @@ host-provisioned EDA installation. The plan must already name the opaque
 registration, canonical installation root, exact Project Root, and whether an
 approved License Profile is available.
 
-First put the provisioning request in `.booley/booley.toml`; for the
+First put the provisioning request in `.booley/config/booley.toml`; for the
 current policy:
 
 ```toml
@@ -168,7 +168,7 @@ instead of silently widening the mapping.
   remedy in the evidence grid (bake the toolchain into a project image +
   rebuild on demand — see "Data files & built artifacts" below). **Never**
   compile it once and vendor the prebuilt blob.
-- Inspect `.booley/hooks/post-setup.*` if present — evidence of
+- Inspect `.booley/config/hooks/post-setup.*` if present — evidence of
   project-specific sandbox setup.
 - Inspect the sandbox build recipes (the bundled `data/docker/Dockerfile.*`
   files above) and `/booley-docs/SANDBOX.md` when considering image
@@ -177,8 +177,8 @@ instead of silently widening the mapping.
   evidence exists.
 - Read representative RTL/testbench headers only as needed to identify source
   dirs, include dirs, top modules, packages, and testbench tops.
-- Read any existing `.core`, `.booley/tests.toml`, and
-  `.booley/booley.toml`.
+- Read any existing `.core`, `.booley/config/tests.toml`, and
+  `.booley/config/booley.toml`.
 
 Keep the evidence as a Markdown table with columns `Topic`, `Evidence`,
 `Chosen value`, `Source` (a `SETUP-PLAN.md` row, or this step's evidence);
@@ -527,7 +527,7 @@ staged into the build tree at that name.
        auto-generated `<slug>-booley-sandbox` (which `booley init` regenerates
        and would overwrite).
   2. Regenerate the artifact in each checkout from a
-     `.booley/hooks/post-setup` hook (or a `.core` build step), e.g.
+     `.booley/config/hooks/post-setup` hook (or a `.core` build step), e.g.
      `make TOOLCHAIN_PREFIX=riscv64-unknown-elf- firmware/firmware.hex`, so
      each checkout builds it from source rather than reading a stale
      committed blob.
@@ -741,10 +741,10 @@ What goes here:
   keep an existing `[agent.git]` identity unchanged: it controls the default
   author and committer for Developer Agent checkouts.
 - **MCP tool availability — exactly what the plan decided.** Every installed
-  built-in and every valid MCP tool under `.booley/mcp_tools/` is discovered
-  automatically. Write `[flows.<name>].enabled = false` for an explicit Flow
-  opt-out; use `[specialists.<name>].enabled = false` for a Specialist.
-  Protocol utilities have no Project enable switch.
+  built-in and every valid MCP tool under `.booley/config/mcp_tools/` is
+  discovered automatically. Write `[flows.<name>].enabled = false` for an
+  explicit Flow opt-out; use `[specialists.<name>].enabled = false` for a
+  Specialist. Protocol utilities have no Project enable switch.
   There is no source allowlist.
 - **First-run Flows start disabled** (`enabled = false`) for `sim`,
   `lint`, and `synth` unless the user explicitly asks
@@ -777,10 +777,10 @@ What goes here:
 - **Author fail-path self-tests now, before Step 4.** Every enabled verification
   Flow needs a conventional deliberately bad fixture that the Flow grades as a
   design failure; Doctor infers each known-good case from the Flow's configured
-  first Doctor Target. For simulation, mirror replacement build-tree files beneath
-  `.booley/selftest/sim/bad-overlay/` (Project input: commit it with the
-  rest of the Booley Directory); the overlay must build and then fail the
-  selected smoke Test behaviorally — a compile-only failure is insufficient.
+  first Doctor Target. For simulation, mirror replacement build-tree files
+  beneath `.booley/config/selftest/sim/bad-overlay/` (Project input: commit it
+  with the rest of the Booley Directory); the overlay must build and then fail
+  the selected smoke Test behaviorally — a compile-only failure is insufficient.
   Doctor applies the overlay only
   to its bad run, so do not leak this internal fixture through a
   `pre_run_commands` branch. Lint uses a Target named `lint_selftest_bad` in a
@@ -819,10 +819,10 @@ What goes here:
 
 ### 2d. metrics.toml (row 6a)
 
-`booley init` writes `.booley/metrics.toml` with the default bounds and no
-table. With row 6a `later` or `pre-set`, do not edit it. With `now`, after the
-`.core` files and `tests.toml` are written, run `booley cheat --metrics` and
-copy the `[<target>.sim]` header line, spelled exactly as listed, of every
+`booley init` writes `.booley/config/metrics.toml` with the default bounds and
+no table. With row 6a `later` or `pre-set`, do not edit it. With `now`, after
+the `.core` files and `tests.toml` are written, run `booley cheat --metrics`
+and copy the `[<target>.sim]` header line, spelled exactly as listed, of every
 Target that has at least one registered Test. The listing writes a selector
 that reaches exactly that Target: the bare name, or the quoted `vlnv#name`
 identity when a bare name (such as a `tests.toml` key shared by several cores)
@@ -849,7 +849,7 @@ and why those capabilities start disabled, then cover the project-specific bits:
   `booley doctor` can verify the actual image. Licensed EDA support exists only
   through a built-in provisioning policy (currently Vivado 2025.2), not an
   environment module or arbitrary Project extension.
-- Whether `.booley/hooks/post-setup.*` exists or should be proposed
+- Whether `.booley/config/hooks/post-setup.*` exists or should be proposed
   later to prepare project-specific sandbox dependencies.
 - Whether `[sandbox].image` is needed because the project depends on EDA tools
   that must be installed before any sandbox command starts.

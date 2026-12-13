@@ -366,13 +366,15 @@ on. GTKWave and Surfer read it, so a viewer needs no export step.
 
 ## State
 
-A Project's Booley Directory splits into two kinds of state. Common Booley
-State, which every checkout shares (Session and Job coordination, Project-wide
-records and evidence, shared caches), lives only in the main checkout's Booley
-Directory, and a command run in any worktree reaches it there. Checkout Booley
-State belongs to one checkout: configuration versioned with its code
-(`booley.toml`, `cores/`, hooks) and the build trees and Flow reports of its
-sources. The MCP server records evidence for each call.
+A Project's Booley Directory splits into three folders (plus `t3-worktrees/` at
+the root for T3 Code worktrees). Common Booley State, which every checkout
+shares (Session and Job coordination, Project-wide records and evidence, shared
+caches), lives under `common/` in the main checkout's Booley Directory, and a
+command run in any worktree reaches it there. Checkout Booley State belongs to
+one checkout: Booley Config versioned with its code under `config/`
+(`booley.toml`, `cores/`, hooks) and Build Booley State under `build/` (build
+trees and Flow reports of its sources). The MCP server records evidence for
+each call.
 
 ### Why plain files
 

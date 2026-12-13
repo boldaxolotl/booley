@@ -151,10 +151,12 @@ overwrites the first one's decisions.
 prior port. A plain `init` (which already ran — it is what deployed this skill)
 leaves all of this on a blank slate:
 
-- `.booley/booley.toml` and `tests.toml` — **comment-only placeholders
-  with zero keys**;
+- `.booley/config/booley.toml` and `config/tests.toml` — **comment-only
+  placeholders with zero keys**, plus `.booley/config/metrics.toml` containing
+  only the default `[defaults.sim]` bound (`tests_failed_max = 0`) and no
+  Target tables;
 - `.booley/.gitignore`, a `FUSESOC_IGNORE` marker, and Project-authored
-  `hooks/`;
+  `config/hooks/`;
 - **no inner git repo** and no `/.booley` exclusion, so `.booley/` shows as
   untracked in the RTL repo until Step 4 commits it;
 - the issued Sandbox specification;
@@ -166,7 +168,7 @@ leaves all of this on a blank slate:
 Tell-tales of a **prior setup** are therefore only things init never writes:
 any actual key in `booley.toml`/`tests.toml` (a `[sandbox].image`,
 `[flows]`, or `[agent]` block), a `.booley/common/docker/` dir, a
-`.booley/AGENTS.md` (and its second exclude block,
+`.booley/config/AGENTS.md` (and its second exclude block,
 `# Booley guidance links` → `/AGENTS.md`, `/CLAUDE.md`), an existing
 `SETUP-PLAN.md`, `<axis>_<subject>` targets in a `.core`, or a **tracked**
 `SETUP-REPORT.md` at the Project Root. Then branch:
@@ -634,8 +636,8 @@ separate columns (see "How a row resolves"). The standard checklist:
    default `later` (adoption is optional; never nag). `now` adds exactly one
    `[<target>.sim]` table for every Target row 6 gives at least one Test, and
    no other table; `later` changes nothing beyond the defaults `booley init`
-   wrote to `.booley/metrics.toml`. Resolves `evidence-forced: later` when no
-   Target has Tests (nothing to enable). Unattended: `later`,
+   wrote to `.booley/config/metrics.toml`. Resolves `evidence-forced: later`
+   when no Target has Tests (nothing to enable). Unattended: `later`,
    `inferred`/high, no review star (a Developer Agent never adds tables
    unasked). A Project-authored `metrics.toml` wins, because init never
    overwrites it: Part A reads the file. When it already holds a
@@ -949,7 +951,7 @@ compile-flag probe.
    the project at it with the normal image selector:
 
    ```toml
-   # .booley/booley.toml
+   # .booley/config/booley.toml
    [sandbox]
    image = "booley-sandbox-riscv"
    ```
@@ -964,7 +966,7 @@ compile-flag probe.
    the repo's software build (Ibex's is a Make target):
 
    ```bash
-   # .booley/hooks/post-setup.sh — the riscv toolchain is on PATH
+   # .booley/config/hooks/post-setup.sh — the riscv toolchain is on PATH
    make -C <path/to/sw-build-dir> ARCH=rv32imc_zicsr   # e.g. Ibex's coremark make target
    ```
 
@@ -975,7 +977,7 @@ compile-flag probe.
    Keep the hook thin — have it call a **tracked** script in the repo
    (`booley/build_firmware.sh`) rather than holding the build recipe itself,
    so the recipe lives with the sources it builds. The hook is Project
-   configuration: commit `.booley/hooks/` with the rest of the Booley
+   configuration: commit `.booley/config/hooks/` with the rest of the Booley
    Directory. A hook file Git does not track yet still reaches a new worktree
    through its Snapshot, where Git shows it as untracked.
 

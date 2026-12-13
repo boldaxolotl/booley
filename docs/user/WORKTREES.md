@@ -24,14 +24,15 @@ booley worktree prepare [PATH]
 `PATH` is any folder in the worktree (default: the current directory). The
 worktree gets the Booley Directory (the `.booley/` folder): nothing when Git
 tracks it, otherwise a **Snapshot**, a copy of the Booley Directory's
-configuration (settings, `cores/`, and hooks).
+configuration (`config/`: settings, `cores/`, and hooks).
 
-Then the Project's `post-setup` hook (`.booley/hooks/post-setup.sh`, `.py`, or
-no suffix), if it has one, runs in the worktree. Its output is shown and saved
-to `.booley/common/worktrees/.logs/<folder>.log` in the main Booley Directory,
-where `<folder>` is the worktree's folder name. If the hook fails, Booley
-removes what the run created and exits nonzero. After the hook, Prepare links
-the worktree's root `AGENTS.md` and `CLAUDE.md` to the guidance file in the
+Then the Project's `post-setup` hook (`.booley/config/hooks/post-setup.sh`,
+`.py`, or no suffix), if it has one, runs in the worktree. Its output is shown
+and saved to `common/worktrees/.logs/<folder>.log` in the Main Booley Directory
+(`.booley/common/worktrees/.logs/<folder>.log` in the main checkout), where
+`<folder>` is the worktree's folder name. If the hook fails, Booley removes
+what the run created and exits nonzero. After the hook, Prepare links the
+worktree's root `AGENTS.md` and `CLAUDE.md` to the guidance file in the
 worktree's own Booley Directory, if it has one. Running the command again keeps
 what exists, repairs those links, and runs the hook again. Git submodules are
 not filled in.

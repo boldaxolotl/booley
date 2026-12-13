@@ -111,9 +111,9 @@ Target overwrites it, and when a Flow starts, Booley deletes it once no run
 has used it for 14 days (`[retention] build_trees_days`; see
 [Cleaning up build folders](FLOW_REFERENCE.md#cleaning-up-build-folders)).
 
-`flow-reports/synth_<target>.json`, next to `synth/`, is a copy of the latest
-run's `targets/<target>.json`. A VLNV-qualified Target selector becomes a
-sanitized file name with a hash suffix.
+`build/flow-reports/synth_<target>.json`, next to `synth/`, is a copy of the
+latest run's `targets/<target>.json`. A VLNV-qualified Target selector becomes
+a sanitized file name with a hash suffix.
 
 | Verdict | Meaning | Exit |
 |---|---|---:|
@@ -166,8 +166,8 @@ A latch or a combinational loop fails the run unless a Synth Waiver accepts
 it. Most are mistakes, such as a signal an `always_comb` block assigns in
 only some branches. A few are on purpose, such as the latch in a clock gate
 or the loop of a ring oscillator. A Synth Waiver lets one module hold them,
-with the reason, in `.booley/booley.toml`; it is reviewed and merged like
-any other change:
+with the reason, in `.booley/config/booley.toml`; it is reviewed and merged
+like any other change:
 
 ```toml
 [[synth_waivers]]

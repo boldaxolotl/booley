@@ -60,7 +60,7 @@ provides.
   `booley doctor` fails on it.
 - With `BOOLEY_AGENT_APP=auto` and no `BOOLEY_PRIMARY_AUTH`, the start-time
   registrar and the in-container credential setup look up each CLI's
-  credential under the policy the Project records (`booley.toml` in
+  credential under the policy the Project records (`config/booley.toml` in
   `BOOLEY_DIR`, else the Project's own Booley Directory). A CLI recorded
   `subscription`, or with no `auth`, is not chosen for an exported API key, so
   a key cannot bill an API account behind a `subscription` record. The gateway
