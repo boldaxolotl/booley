@@ -31,7 +31,7 @@ from booley.flows.metric_declarations import (
 )
 from booley.flows.sim.backends.cocotb_results import IMPORT_FAILURE_PREFIX
 from booley.flows.sim.coverage_record import CoverageRecordValidationError
-from booley.flows.sim.coverage_record_store import CoverageRecordStoreError
+from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReferenceError,
     open_coverage_record_reference_query,

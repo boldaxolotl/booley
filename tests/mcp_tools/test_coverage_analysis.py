@@ -33,7 +33,7 @@ from fractions import Fraction
 
 import pytest
 
-from booley.flows.sim.coverage_record_store import load_coverage_record, publish_coverage_record
+from booley.flows.sim.coverage_sqlite import load_coverage_record, publish_coverage_record
 from booley.specialists.coverage_analysis import CoverageAnalysisError
 
 
@@ -652,7 +652,7 @@ def test_analyze_coverage_query_requires_persisted_summary_and_uses_metadata_for
 
 
 def test_analyze_coverage_query_fetches_referenced_and_candidate_ids_in_bounded_batches(tmp_path):
-    from booley.flows.sim.coverage_point_query import COVERAGE_POINT_QUERY_CONTRACT
+    from booley.flows.sim.coverage_point_query_contract import COVERAGE_POINT_QUERY_CONTRACT
     from booley.specialists.coverage_analysis import CoverageModelResult
 
     total = COVERAGE_POINT_QUERY_CONTRACT.max_point_limit + 5

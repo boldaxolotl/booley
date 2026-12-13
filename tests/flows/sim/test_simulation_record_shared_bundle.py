@@ -17,12 +17,12 @@ import pytest
 from booley.core.file_lock import LockContentionError
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.coverage_record import DurableTargetIdentity
-from booley.flows.sim.coverage_record_store import publish_coverage_record
 from booley.flows.sim.coverage_reference import (
     build_coverage_record_reference,
     publish_coverage_record_reference,
     resolve_coverage_record_reference,
 )
+from booley.flows.sim.coverage_sqlite import publish_coverage_record
 from booley.flows.sim.execution import record_executor
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, SimulationBuildSlotError

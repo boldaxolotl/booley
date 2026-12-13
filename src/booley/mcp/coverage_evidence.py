@@ -9,11 +9,11 @@ from booley.core.boundary import require_dict, require_str
 from booley.flows.sim.coverage_analysis_input import (
     CoverageSourceClosure,
     coverage_sources,
+    open_coverage_point_query,
     verified_source_snapshot,
 )
 from booley.flows.sim.coverage_evidence import CoverageEvidenceError, CoverageEvidenceSession
 from booley.flows.sim.coverage_json import freeze_coverage_mapping
-from booley.flows.sim.coverage_point_query import open_coverage_point_query
 
 _SessionKey = tuple[str, str, str, str]
 

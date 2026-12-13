@@ -22,7 +22,7 @@ from booley.flows.sim.coverage_json import coverage_mapping_document
 
 from .coverage_analysis_input import CoverageSourceClosure
 from .coverage_json import FrozenJson, freeze_coverage_mapping
-from .coverage_point_query import (
+from .coverage_point_query_contract import (
     COVERAGE_POINT_QUERY_CONTRACT,
     CoveragePointQuery,
     CoveragePointQueryError,

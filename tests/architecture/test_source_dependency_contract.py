@@ -45,6 +45,8 @@ _RETIRED_REEXPORT_SHIM_SCAN = "retired-reexport-shim-imports"
 _RETIRED_SHIM_SHORTS = (
     "eda.config",
     "flows.execution",
+    "flows.sim.coverage_point_query",
+    "flows.sim.coverage_record_store",
     "flows.synth.profiles",
     "harness.setup.plan",
     "runtime.checkout_role",

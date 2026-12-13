@@ -15,7 +15,7 @@ from booley.flows.sim.coverage_metrics import SCORED_METRICS
 
 if TYPE_CHECKING:
     from booley.config.coverage_waiver_inputs import CoverageWaiverConfig
-    from booley.flows.sim.coverage_point_query import CoveragePointQuery
+    from booley.flows.sim.coverage_point_query_contract import CoveragePointQuery
     from booley.flows.sim.coverage_record import CoveragePoint
     from booley.flows.sim.coverage_waiver_conversion import DroppedEntry, WaiverConversion
     from booley.flows.sim.coverage_waiver_files import SecureTree
@@ -70,7 +70,7 @@ def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€
     """
     if args.coverage_command == "convert-waivers":
         return _convert_waivers()
-    from booley.flows.sim.coverage_point_query import open_coverage_point_query
+    from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
 
     # `..` is normalized lexically so a typed relative path works; the shared reader
     # refuses every symlinked folder.
@@ -212,7 +212,7 @@ def _iter_uncovered_points(
     query: CoveragePointQuery, *, metric: str | None, source: str | None
 ) -> Iterator[CoveragePoint]:
     """Stream uncovered eligible points in listing order across bounded pages."""
-    from booley.flows.sim.coverage_point_query import COVERAGE_POINT_QUERY_CONTRACT
+    from booley.flows.sim.coverage_point_query_contract import COVERAGE_POINT_QUERY_CONTRACT
 
     page_size = COVERAGE_POINT_QUERY_CONTRACT.max_point_limit
     max_pages = query.metadata.total_points + 1
@@ -318,7 +318,10 @@ def _collection_problem(query: CoveragePointQuery) -> str | None:
 
 def _line(point: CoveragePoint) -> str:
     """One listing line: `source:line  metric  detail  hierarchy`."""
-    from booley.flows.sim.coverage_point_query import coverage_point_detail, coverage_point_line
+    from booley.flows.sim.coverage_point_query_contract import (
+        coverage_point_detail,
+        coverage_point_line,
+    )
 
     identity = point.identity
     where = f"{identity.source}:{coverage_point_line(point)}"
