@@ -1064,7 +1064,7 @@ def test_wrapper_help_command_lists_match_accepted_commands(monkeypatch, capsys)
     # (d) Public `commands/overview.md` tables, file-input list, and command sections.
     overview = (BOOLEY_ROOT / "crates/bwave/docs/public/commands/overview.md").read_text("utf-8")
     assert set(re.findall(r"^\| `([a-z]+)` \|", overview, re.M)) == subcommands | wrapper_only
-    rule = overview.split("first positional argument:", 1)[1].split(".", 1)[0]
+    rule = re.split(r"\.(?:\s|$)", overview.split("## File-input rule", 1)[1], maxsplit=1)[0]
     assert set(re.findall(r"`([a-z]+)`", rule)) == cli._V02_CONSUMER_SUBCOMMANDS
     assert set(re.findall(r"^## The `([a-z]+)` command$", overview, re.M)) <= subcommands
 
