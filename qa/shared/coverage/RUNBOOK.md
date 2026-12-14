@@ -280,14 +280,17 @@ process group with `boundary.so` preloaded:
 ```bash
 python3 <asset>/faults/filesystem.py --owned <owned-root> --control <new-control-dir> \
   --library <owned>/boundary.so --operation {link,rename,unlink} --suffix <exact-suffix> \
-  [--gate {any,complete,interrupt}] \
+  [--gate {any,complete,interrupt}] [--after-completed <count>] \
   [--timeout <seconds>] -- <command...>
 ```
 
 The library intercepts `link`, `linkat`, `rename`, `renameat`, `renameat2`,
 `unlink`, `unlinkat` and `rmdir` (reported as `unlink`); `*at` paths resolve
-through their directory descriptors. `--gate` defaults to `any`, and
-`--control` must not exist yet. It matches the owned root, the operation and the exact suffix,
+through their directory descriptors. `--gate` defaults to `any`,
+`--after-completed` (default `0`; unsupported with `unlink`) passes checkpoint
+events through until the staged JSON reports at least `<count>` completed work
+items, and `--control` must not exist yet. It matches the owned root, the
+operation and the exact suffix,
 writes and fsyncs an event naming the operation, source and destination, then
 waits at most 20 seconds for the controller's answer. An exclusive shared
 `consumed` marker allows exactly one EIO across all descendants. The
@@ -318,8 +321,9 @@ without the injection environment; restore only copied fixture inputs, confirm
 their bytes and original permissions, then run the matching valid public
 operation:
 
-- A publication retry for an incomplete collection is a **new invocation
-  number**; never resume a partial Coverage Record.
+- A fresh-run publication retry (`booley flow sim --coverage ...`, without
+  `--resume-from`) gets a **new invocation number** without reusing the
+  interrupted invocation.
 Never delete a lock to get past active production, and never restore
 by writing state files: the valid public Flow produces new
 authoritative evidence. Keep every failed transaction for inspection.
