@@ -1042,10 +1042,7 @@ def test_flagged_coverage_resume_collector_unavailable_preserves_pending_merge(
     attempts_before = sorted((sim_json.parent / "record" / "work-items").rglob("attempts/*"))
 
     class _UnpinnedResume(NativeExecution):
-        def bind_recovered_bundle(self, bundle_root, executable_paths, build_execution, *, trace):
-            super().bind_recovered_bundle(
-                bundle_root, executable_paths, build_execution, trace=trace
-            )
+        def check_collector_identity(self):
             return SimulationBuildResult(
                 True, collector=VerilatorCollectorIdentity("v5.000", "0" * 40)
             )
@@ -1068,6 +1065,32 @@ def test_flagged_coverage_resume_collector_unavailable_preserves_pending_merge(
     resumed = _coverage(tmp_path, recovered_exec, resume_from=sim_json)
     assert resumed.exit_code == 0, resumed.outcome.report_text
     assert recovered_exec.builds == 0 and recovered_exec.runs == []
+
+
+def test_flagged_coverage_resume_bind_collector_race_preserves_kept_runs(
+    tmp_path, monkeypatch, feature_flags
+):
+    from booley.flows.sim.verilator_coverage import VerilatorCollectorIdentity
+
+    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(tmp_path, _StopAfterRuns(1), test=("reset", "wrap"))
+
+    class _CollectorChangesAtBind(NativeExecution):
+        def bind_recovered_bundle(self, bundle_root, executable_paths, build_execution, *, trace):
+            super().bind_recovered_bundle(
+                bundle_root, executable_paths, build_execution, trace=trace
+            )
+            return SimulationBuildResult(
+                True, collector=VerilatorCollectorIdentity("v5.000", "0" * 40)
+            )
+
+    raced = _coverage(tmp_path, _CollectorChangesAtBind(), resume_from=_sim_json(tmp_path))
+    assert raced.exit_code == 2
+    target = raced.outcome.detail["targets"]["sim_0"]
+    assert target["collection"] == "infrastructure_error"
+    assert target["tests"][0]["verdict"] == "pass"
+    assert target["tests"][1]["execution"] == "not_run"
 
 
 def test_coverage_record_validates_run_provenance_boundary_types(

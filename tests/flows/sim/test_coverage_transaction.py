@@ -94,6 +94,9 @@ class NativeExecution:
             },
         }
 
+    def check_collector_identity(self):
+        return SimulationBuildResult(True, collector=PINNED_VERILATOR)
+
     def bind_recovered_bundle(self, bundle_root, executable_paths, build_execution, *, trace):
         del trace
         if build_execution.get("$schema") != "booley.simulation-build-execution/v1":

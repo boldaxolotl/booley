@@ -52,7 +52,10 @@ if TYPE_CHECKING:
     from booley.flows.sim.coverage_invocation import CoverageTargetPlan
     from booley.flows.sim.mode import SimulationMode
     from booley.flows.sim.request import SimRequest
-    from booley.flows.sim.verilator_coverage import AuthenticatedSimulationExecutionPort
+    from booley.flows.sim.verilator_coverage import (
+        AuthenticatedSimulationExecutionPort,
+        SimulationBuildResult,
+    )
     from booley.flows.target_test_plan import TargetTestPlan
     from booley.targets.domain import TargetHandle
 
@@ -402,19 +405,22 @@ class SimulationRecordResumeMixin:
         identity = f"{target['vlnv']}#{target['name']}"
         plans = {plan.handle.identity: plan for plan in self._coverage_prepared.targets}
         target_plan = plans.get(identity)
-        commands = frozen_pre_sim_commands(validated.manifest)
-        bind_check = (
-            None
-            if target_plan is None
-            else lambda root, exes, doc, run_trace: self._coverage_simulation_record_execution(
-                target_plan, SimulationOptions(trace=run_trace), commands
-            ).bind_recovered_bundle(root, exes, doc, trace=run_trace)
+        assert target_plan is not None, "prepared coverage resume has a target plan"
+        trace = cast(
+            bool, cast(Mapping[str, object], validated.manifest.document["workload"])["trace"]
         )
+        commands = frozen_pre_sim_commands(validated.manifest)
+
+        def collector_check() -> SimulationBuildResult:
+            return self._coverage_simulation_record_execution(
+                target_plan, SimulationOptions(trace=trace), commands
+            ).check_collector_identity()
+
         try:
             SimulationRecord.verify_resumed_coverage_bundle(
                 validated,
                 lambda store, manifest, recovery: verify_resumed_coverage_bundle(
-                    store, manifest, recovery, bind_check=bind_check
+                    store, manifest, recovery, collector_check=collector_check
                 ),
             )
         except (CoverageBundleVerificationError, CoverageCollectorUnavailableError) as exc:

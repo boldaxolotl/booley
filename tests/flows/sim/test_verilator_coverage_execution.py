@@ -1943,12 +1943,17 @@ def test_verilator_coverage_execution_binds_recovered_bundle_without_rebuilding(
             executable_paths.append(dest)
 
     captured["timeouts"].clear()
+    captured.pop("prepare", None)
     resumed = VerilatorCoverageExecution(
         execution._handle,
         invoke=execution._invoke,
         options=SimulationOptions(),
         provenance_path=tmp_path / "BOOLEY-SOURCE.txt",
     )
+    checked = resumed.check_collector_identity()
+    assert checked.success and checked.collector == PINNED_VERILATOR
+    assert captured["timeouts"] == [(("verilator", "--version"), 30)]
+    assert "prepare" not in captured
     bound = resumed.bind_recovered_bundle(
         bundle_root, tuple(executable_paths), build_execution, trace=False
     )

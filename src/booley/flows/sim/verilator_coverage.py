@@ -296,6 +296,10 @@ class AuthenticatedSimulationExecutionPort(SimulationExecutionPort, Protocol):
         """Return the ``booley.simulation-build-execution/v1`` evidence of the last build."""
         ...
 
+    def check_collector_identity(self) -> SimulationBuildResult:
+        """Verify the pinned Verilator collector without acquiring a build slot."""
+        ...
+
     def bind_recovered_bundle(
         self,
         bundle_root: Path,

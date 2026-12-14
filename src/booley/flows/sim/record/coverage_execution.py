@@ -24,7 +24,11 @@ from booley.core.directories import make_directories
 from booley.core.file_hash import file_sha256
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
-from booley.flows.sim.build_session import SimulationBuildSlotError
+from booley.flows.sim.build_session import (
+    SimulationBuildLeaseStoppedError,
+    SimulationBuildLeaseTimeoutError,
+    SimulationBuildSlotError,
+)
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
 from booley.flows.sim.coverage_json import FrozenJson, content_digest
 from booley.flows.sim.coverage_record import CoverageFinding, CoverageRun
@@ -349,29 +353,37 @@ def _collector_unavailable_detail(build_result: SimulationBuildResult) -> tuple[
     )
 
 
+def _verify_build_execution_success(build_execution: Mapping[str, object] | None) -> None:
+    if build_execution is None:
+        raise CoverageBundleVerificationError(
+            "build result lacks simulation_build_execution evidence"
+        )
+    process = build_execution.get("process")
+    build = build_execution.get("build")
+    if (
+        not isinstance(process, Mapping)
+        or not isinstance(build, Mapping)
+        or build.get("verdict") != "pass"
+        or process.get("returncode") != 0
+        or bool(process.get("timed_out"))
+    ):
+        raise CoverageBundleVerificationError("recovered bundle evidence is not successful")
+
+
 def _verify_ready_coverage_bind(
     directory: Path,
     bundle: SimulatorBundle,
     build_execution: Mapping[str, object] | None,
-    manifest: SimulationRecordManifest,
-    bind_check: Callable[
-        [Path, tuple[Path, ...], Mapping[str, object], bool], SimulationBuildResult
-    ]
-    | None,
+    collector_check: Callable[[], SimulationBuildResult] | None,
 ) -> None:
-    executable_paths = _executable_paths(directory, bundle)
-    if not executable_paths:
+    if not _executable_paths(directory, bundle):
         raise CoverageBundleVerificationError(
             "recovered coverage build has no simulator executable"
         )
-    if bind_check is None:
+    _verify_build_execution_success(build_execution)
+    if collector_check is None:
         return
-    assert build_execution is not None
-    trace = cast(bool, cast(Mapping[str, object], manifest.document["workload"])["trace"])
-    try:
-        build_result = bind_check(directory, executable_paths, build_execution, trace)
-    except SimulationBuildSlotError as exc:
-        raise CoverageBundleVerificationError(str(exc)) from exc
+    build_result = collector_check()
     if not build_result.success or build_result.collector != PINNED_VERILATOR:
         _, message = _collector_unavailable_detail(build_result)
         raise CoverageCollectorUnavailableError(
@@ -392,10 +404,7 @@ def verify_resumed_coverage_bundle(
     manifest: SimulationRecordManifest,
     recovery: CheckpointRecovery,
     *,
-    bind_check: Callable[
-        [Path, tuple[Path, ...], Mapping[str, object], bool], SimulationBuildResult
-    ]
-    | None = None,
+    collector_check: Callable[[], SimulationBuildResult] | None = None,
 ) -> None:
     """Verify a resumed per-Test-Run coverage record's original build before executing."""
     items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
@@ -434,27 +443,8 @@ def verify_resumed_coverage_bundle(
         manifest, variant_id, recovered.bundle, recovered.result, kept
     )
     _verify_ready_coverage_bind(
-        recovered.directory, recovered.bundle, recovered.build_execution, manifest, bind_check
+        recovered.directory, recovered.bundle, recovered.build_execution, collector_check
     )
-
-
-class _StaticBuildExecution:
-    """Return one pre-computed build result so ``build_collection`` formats its failure."""
-
-    def __init__(self, build_result: SimulationBuildResult) -> None:
-        self._build_result = build_result
-
-    def build(self, request: SimulationBuildRequest) -> SimulationBuildResult:
-        del request
-        return self._build_result
-
-    def run(self, request: SimulationRunRequest) -> SimulationRunResult:
-        del request
-        raise AssertionError("static build execution never runs tests")
-
-    def command(self, request: SimulationCommandRequest) -> SimulationCommandResult:
-        del request
-        raise AssertionError("static build execution never runs commands")
 
 
 @dataclass(frozen=True, slots=True)
@@ -662,11 +652,13 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
             build_result = execution.bind_recovered_bundle(
                 base.directory, executable_paths, base.build_execution, trace=trace
             )
+        except (SimulationBuildLeaseTimeoutError, SimulationBuildLeaseStoppedError):
+            raise
         except SimulationBuildSlotError as exc:
             raise CoverageBundleVerificationError(str(exc)) from exc
         if not build_result.success or build_result.collector != PINNED_VERILATOR:
             self._abort_on_recovered_collector_failure(
-                request, base, recovery, kept, execution, build_result
+                request, base, recovery, execution, build_result
             )
         return base.with_state(_CoverageBuildState(execution, build_result))
 
@@ -675,16 +667,9 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
         request: WorkExecutionRequest,
         base: SharedReadyBundle[None],
         recovery: CheckpointRecovery,
-        kept: _KeptBuildExpectations,
         execution: AuthenticatedSimulationExecutionPort,
         build_result: SimulationBuildResult,
     ) -> None:
-        if not kept.has_kept_results:
-            _, failure = build_collection(
-                self._collection_request(request), _StaticBuildExecution(build_result)
-            )
-            assert failure is not None
-            self._raise_coverage_abort(request, failure, build_result)
         code, message = _collector_unavailable_detail(build_result)
         committed_indices, replay_kept = _committed_runs_for_abort(
             request, recovery, base.bundle.document["bundle_id"]
@@ -1334,6 +1319,7 @@ def _run_result(document: Mapping[str, Any]) -> SimulationRunResult:
 __all__ = [
     "CoverageAggregateError",
     "CoverageAggregateExecutor",
+    "CoverageCollectorUnavailableError",
     "endpoint_collection",
     "verify_resumed_coverage_bundle",
 ]

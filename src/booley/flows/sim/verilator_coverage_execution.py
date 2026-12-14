@@ -244,6 +244,13 @@ class VerilatorCoverageExecution:
         assert self._group is not None, "a built coverage group has build recovery evidence"
         return self._group.build_recovery_document()
 
+    def check_collector_identity(self) -> SimulationBuildResult:
+        """Verify the pinned Verilator collector without acquiring a build slot."""
+        identity, version_output = self._collector_identity()
+        if identity is None:
+            return SimulationBuildResult(False, version_output, infrastructure_error=True)
+        return SimulationBuildResult(True, collector=identity)
+
     def bind_recovered_bundle(
         self,
         bundle_root: Path,
@@ -253,9 +260,9 @@ class VerilatorCoverageExecution:
         trace: bool,
     ) -> SimulationBuildResult:
         """Bind a verified Simulator Bundle recovered from disk without recompiling."""
-        identity, version_output = self._collector_identity()
-        if identity is None:
-            return SimulationBuildResult(False, version_output, infrastructure_error=True)
+        checked = self.check_collector_identity()
+        if not checked.success:
+            return checked
         if not executable_paths:
             raise SimulationBuildSlotError("recovered coverage build has no simulator executable")
         execution = SimulationExecution(
@@ -273,7 +280,7 @@ class VerilatorCoverageExecution:
         self._source_bytes = resolved_source_bytes(group.prepared.resolved)
         self._lease_held = False
         self._bundle_bound = False
-        return SimulationBuildResult(True, collector=identity)
+        return checked
 
     def _run_prepared(
         self, request: SimulationRunRequest, built: PreparedOrdinaryGroup
