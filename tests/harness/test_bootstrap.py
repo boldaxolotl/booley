@@ -1339,7 +1339,6 @@ def _inspection_installation(monkeypatch, tmp_path, recorded):
     monkeypatch.setattr(host_install, "_eligibility_error", lambda _source: None)
     monkeypatch.setattr(host_install, "current_host_installation", lambda _source: identity)
     monkeypatch.setattr(bootstrap, "skills_dir", lambda: source)
-    monkeypatch.setattr(bootstrap, "active_qa_source_root", lambda: None)
     monkeypatch.setattr(bootstrap, "load_host_policy", lambda **_kwargs: SandboxHostPolicy())
     path = host_install.host_installation_path()
     if recorded:
