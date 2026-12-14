@@ -14,9 +14,9 @@ checks in [session-runtime.toml](../contracts/session-runtime.toml).
 
 ## Which Python and OS runs which tests
 
-A pull request covers each Python version and each OS at least once, not every
-combination. That keeps the required gate to many short parallel jobs instead
-of a full OS-by-Python matrix:
+A pull request covers Python 3.11, 3.13, and 3.14 and each OS at least once,
+not every combination. That keeps the required gate to many short parallel jobs
+instead of a full OS-by-Python matrix:
 
 - Python 3.14 on Windows runs the registered [OS-specific](#os-specific-tests)
   modules in four duration-balanced shards, skipping
@@ -41,8 +41,9 @@ Windows for Python 3.11, 3.13, and 3.15. Most Booley code runs in the Sandbox,
 so a Windows failure outside those modules is rarely a host bug: register a test
 that meets the [OS-specific](#os-specific-tests) rule instead of relying on a
 Windows run of everything. The Tests workflow already covers Windows Python
-3.14. This weekly run is the only complete-suite run on Python 3.13 and 3.15
-and the only OS-specific run on Windows Python 3.11, 3.13, and 3.15.
+3.14. This weekly run is the only CI run on Python 3.15 (Ubuntu and Windows),
+the only complete-suite run on Python 3.13, and the only full OS-specific run
+on Windows Python 3.11 and 3.13.
 
 Each leg runs as four duration-balanced shards, because one job per leg outgrew
 the 30-minute job limit. A `verify` job per leg proves the shards together
