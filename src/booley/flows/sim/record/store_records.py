@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
@@ -55,6 +55,7 @@ from .codec import (
     reads_simulation_record_documents,
 )
 from .coordinator import WorkExecutionRequest
+from .manifest_view import SimulationRecordManifestView
 from .model import (
     AssertionObservation,
     BundleBuildAttempt,
@@ -101,6 +102,14 @@ _ARTIFACT_MODES = {
 }
 
 
+_StateT = TypeVar("_StateT")
+_NextStateT = TypeVar("_NextStateT")
+
+
+class CoverageBundleVerificationError(SimulationRecordIntegrityError):
+    """A resumed coverage Simulation Record's original Simulator Bundle failed verification."""
+
+
 @dataclass(frozen=True, slots=True)
 class SharedBuildFailure:
     """Cached or recovered failure of a shared variant build."""
@@ -109,6 +118,152 @@ class SharedBuildFailure:
     result: BundleBuildResult
     failure_class: FailureClass
     detail: str
+    raw_output_tail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SharedReadyBundle(Generic[_StateT]):
+    """One verified ready Simulator Bundle paired with executor-specific launch state."""
+
+    directory: Path
+    result: BundleBuildResult
+    bundle: SimulatorBundle
+    build_execution: Mapping[str, object]
+    state: _StateT
+    verification_cache: BundleVerificationCache | None = None
+
+    def with_state(self, state: _NextStateT) -> SharedReadyBundle[_NextStateT]:
+        """Attach executor-specific launch state to this verified bundle."""
+        return SharedReadyBundle(
+            self.directory,
+            self.result,
+            self.bundle,
+            self.build_execution,
+            state,
+            verification_cache=self.verification_cache,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SettledSharedBuild(Generic[_StateT]):
+    """Outcome of settling a shared build variant through :class:`SharedBuildMemo`."""
+
+    ready: SharedReadyBundle[_StateT] | None = None
+    failure: SharedBuildFailure | None = None
+    fresh: bool = False
+
+
+class RecoveredSharedBuild(Protocol):
+    """Structural view of ``SharedBuildRecovery`` without importing ``bundle_store``."""
+
+    @property
+    def directory(self) -> Path: ...
+
+    @property
+    def result(self) -> BundleBuildResult: ...
+
+    @property
+    def bundle(self) -> SimulatorBundle | None: ...
+
+    @property
+    def build_execution(self) -> Mapping[str, object] | None: ...
+
+
+class SharedBuildMemo(Generic[_StateT]):
+    """Single per-record, per-variant shared-build memo for all Simulation Record executors."""
+
+    def __init__(self) -> None:
+        self._ready: dict[tuple[Path, str, int], SharedReadyBundle[_StateT]] = {}
+        self._failure: dict[tuple[Path, str, int], SharedBuildFailure] = {}
+        self._locks: dict[tuple[Path, str, int], threading.Lock] = {}
+        self._locks_gate = threading.Lock()
+
+    def _lock(self, key: tuple[Path, str, int]) -> threading.Lock:
+        with self._locks_gate:
+            return self._locks.setdefault(key, threading.Lock())
+
+    def settle(
+        self,
+        request: WorkExecutionRequest,
+        *,
+        build: Callable[[], SharedReadyBundle[_StateT] | SharedBuildFailure],
+        recover: Callable[[SharedReadyBundle[None]], SharedReadyBundle[_StateT]],
+        validate_failure: Callable[[SharedBuildFailure], None] | None = None,
+        cross_invocation: bool = False,
+    ) -> SettledSharedBuild[_StateT]:
+        """Settle the work item's shared build once per key under its variant lock."""
+        variant_id = cast(str, request.work_item["build_variant_id"])
+        scope_id = (
+            SimulationRecordManifestView(request.manifest).origin_invocation_id
+            if cross_invocation
+            else request.producer_invocation_id
+        )
+        key = (request.bundle_store.root, variant_id, scope_id)
+        with self._lock(key):
+            return self._settle_locked(
+                request,
+                key,
+                variant_id,
+                build=build,
+                recover=recover,
+                validate_failure=validate_failure,
+                cross_invocation=cross_invocation,
+            )
+
+    def _settle_locked(
+        self,
+        request: WorkExecutionRequest,
+        key: tuple[Path, str, int],
+        variant_id: str,
+        *,
+        build: Callable[[], SharedReadyBundle[_StateT] | SharedBuildFailure],
+        recover: Callable[[SharedReadyBundle[None]], SharedReadyBundle[_StateT]],
+        validate_failure: Callable[[SharedBuildFailure], None] | None,
+        cross_invocation: bool,
+    ) -> SettledSharedBuild[_StateT]:
+        if (failed := self._failure.get(key)) is not None:
+            return SettledSharedBuild(failure=failed)
+        if (cached := self._ready.get(key)) is not None:
+            return SettledSharedBuild(ready=cached, fresh=False)
+        recovered = request.bundle_store.recover_shared_build(
+            variant_id, None if cross_invocation else request.producer_invocation_id
+        )
+        if recovered is not None:
+            return self._adopt_recovered(key, recovered, recover, validate_failure)
+        built = build()
+        if isinstance(built, SharedBuildFailure):
+            self._failure[key] = built
+            return SettledSharedBuild(failure=built)
+        self._ready[key] = built
+        return SettledSharedBuild(ready=built, fresh=True)
+
+    def _adopt_recovered(
+        self,
+        key: tuple[Path, str, int],
+        recovered: RecoveredSharedBuild,
+        recover: Callable[[SharedReadyBundle[None]], SharedReadyBundle[_StateT]],
+        validate_failure: Callable[[SharedBuildFailure], None] | None,
+    ) -> SettledSharedBuild[_StateT]:
+        if recovered.result.document["state"] == "design_failure":
+            failure = recovered_shared_failure(recovered.directory, recovered.result)
+            if validate_failure is not None:
+                validate_failure(failure)
+            self._failure[key] = failure
+            return SettledSharedBuild(failure=failure)
+        assert recovered.bundle is not None and recovered.build_execution is not None
+        cache = BundleVerificationCache()
+        verify_bundle_in_place(recovered.bundle, recovered.result, recovered.directory, cache)
+        base = SharedReadyBundle(
+            recovered.directory,
+            recovered.result,
+            recovered.bundle,
+            recovered.build_execution,
+            None,
+            verification_cache=cache,
+        )
+        ready = recover(base)
+        self._ready[key] = ready
+        return SettledSharedBuild(ready=ready, fresh=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +277,7 @@ class BuildFailureInfo:
     message: str = "Simulation build failed"
     missing_executable: str = ""
     build_stage: BuildOutcome | None = None
+    raw_output_tail: str | None = None
 
 
 def build_failure_from_outcome(outcome: SimulationTargetOutcome) -> BuildFailureInfo:
@@ -441,8 +597,15 @@ def recovered_shared_failure(directory: Path, result: BundleBuildResult) -> Shar
     text = detail.get("text", observation["message"])
     if not isinstance(text, str):
         raise SimulationRecordIntegrityError("shared build failure text must be a string")
+    raw_output_tail = detail.get("raw_output_tail")
+    if raw_output_tail is not None and not isinstance(raw_output_tail, str):
+        raise SimulationRecordIntegrityError("shared build raw_output_tail must be a string")
     return SharedBuildFailure(
-        directory, result, FailureClass(cast(str, observation["class"])), text
+        directory,
+        result,
+        FailureClass(cast(str, observation["class"])),
+        text,
+        raw_output_tail=raw_output_tail,
     )
 
 
@@ -713,11 +876,18 @@ def publish_shared_build_failure(
             if failure.infrastructure
             else failure.observation_detail[-1536:]
         ),
+        raw_output_tail=failure.raw_output_tail,
     )
 
 
 def _failed_build_observation(failure: BuildFailureInfo) -> dict[str, object]:
     detail = failure.build_detail or BUILD_FAILED_REASON
+    if failure.infrastructure:
+        payload: dict[str, object] = _build_failure_detail(failure)
+    elif failure.raw_output_tail is not None:
+        payload = {"text": detail[-1536:], "raw_output_tail": failure.raw_output_tail}
+    else:
+        payload = {"text": detail[:1536]}
     return {
         "class": "infrastructure" if failure.infrastructure else "design",
         "code": failure.code,
@@ -726,9 +896,7 @@ def _failed_build_observation(failure: BuildFailureInfo) -> dict[str, object]:
             if failure.infrastructure
             else "Simulation build failed"
         ),
-        "detail": (
-            _build_failure_detail(failure) if failure.infrastructure else {"text": detail[:1536]}
-        ),
+        "detail": payload,
     }
 
 

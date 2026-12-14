@@ -1364,12 +1364,18 @@ def test_simulation_record_kinds_refuse_without_admission(tmp_path: Path, kind: 
     )
     flow._coverage_prepared = SimpleNamespace(targets=[])
     if kind == "resume":
+        from booley.flows.sim.record import SimulationRecordManifest
+
         # Keeps the private call: a public resume needs a validated manifest on disk.
         recovery = SimpleNamespace(
             manifest_sha256="sha256:x", completed=("a",), interrupted=(), pending=("b",)
         )
         planning = OrdinarySimulationRecordPlanning((), {})
-        validated = SimpleNamespace(path=tmp_path / "manifest.json", record_directory=tmp_path)
+        validated = SimpleNamespace(
+            path=tmp_path / "manifest.json",
+            record_directory=tmp_path,
+            manifest=SimulationRecordManifest({"work_items": ()}),
+        )
         result = flow._execute_simulation_record(
             None, flow._resume_simulation_record_run(validated, recovery, planning)
         )
@@ -1403,7 +1409,9 @@ def test_coverage_failure_without_a_prepared_target_reports_the_unmatched_target
         "revision": "0" * 40,
     }
     document = {"target": target}
-    request = SimpleNamespace(plan=SimpleNamespace(manifest=SimpleNamespace(document=document)))
+    request = SimpleNamespace(
+        plan=SimpleNamespace(manifest=SimpleNamespace(document=document)), record_directory=None
+    )
     progress = SimpleNamespace(invocation_dir=tmp_path, checkpoint=lambda **_kwargs: None)
 
     result = flow._execute_coverage_simulation_record_requests(

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar, cast
 
-from booley.core.directories import make_directories
+from booley.core.directories import make_directories, safe_rmtree
 from booley.core.file_lock import nonblocking_file_lock
 from booley.flows.artifact_durability import discard_published_staging, discard_staged_files
 from booley.flows.sim.record_files import create_immutable, read_bounded, read_json_object
@@ -112,8 +112,12 @@ def _variant_digest(build_variant_id: str) -> str:
 
 def _load_build_execution(directory: Path, result: Mapping[str, object]) -> Mapping[str, object]:
     references = cast(tuple[Mapping[str, object], ...], result["evidence"])
-    (match,) = [item for item in references if item["kind"] == "simulation_build_execution"]
-    relative = validate_relative_path(match["path"])
+    matches = [item for item in references if item["kind"] == "simulation_build_execution"]
+    if len(matches) != 1:
+        raise SimulationRecordIntegrityError(
+            "build result lacks simulation_build_execution evidence"
+        )
+    relative = validate_relative_path(matches[0]["path"])
     path = directory / relative
     require_safe_parents(path, directory)
     discard_published_staging(path)
@@ -181,6 +185,16 @@ class SimulatorBundleStore:
             attempts, attempt_id, ceiling_message="work-item attempt ceiling exceeded"
         )
 
+    def discard_prior_attempt_subtrees(self, current_attempt: Path, subtree: str) -> None:
+        """Discard *subtree* directories left inside earlier uncommitted sibling attempts."""
+        for sibling in attempt_directories(current_attempt.parent):
+            if sibling == current_attempt:
+                continue
+            stale = sibling / subtree
+            if stale.is_dir():
+                require_safe_parents(stale, self.root)
+                safe_rmtree(stale)
+
     def allocate_build_attempt_directory(
         self, build_variant_id: str, build_attempt_id: str
     ) -> tuple[int, Path]:
@@ -212,9 +226,9 @@ class SimulatorBundleStore:
 
     @reads_simulation_record_documents
     def recover_shared_build(
-        self, build_variant_id: str, producer_invocation_id: int
+        self, build_variant_id: str, producer_invocation_id: int | None
     ) -> SharedBuildRecovery | None:
-        """Return the one settled build of this invocation, if its records state one."""
+        """Return the one settled build of this invocation (or any invocation when ``None``)."""
         digest = _variant_digest(build_variant_id)
         attempts_root = self.root / "build-variants" / digest / "attempts"
         require_safe_parents(attempts_root, self.root)
@@ -231,7 +245,7 @@ class SimulatorBundleStore:
         return recovered[0] if recovered else None
 
     def _recover_shared_attempt(
-        self, directory: Path, invocation_id: int
+        self, directory: Path, invocation_id: int | None
     ) -> SharedBuildRecovery | None:
         attempt_path = directory / "build-attempt.json"
         if not attempt_path.exists() and not is_report_link(attempt_path):
@@ -243,7 +257,10 @@ class SimulatorBundleStore:
         if not result_path.exists() and not is_report_link(result_path):
             return None
         result = decode_bundle_build_result(read_record_bytes(result_path, limit=RECORD_MAX_BYTES))
-        if attempt.document["producer_invocation_id"] != invocation_id:
+        if (
+            invocation_id is not None
+            and attempt.document["producer_invocation_id"] != invocation_id
+        ):
             return None
         state = result.document["state"]
         if state == "infrastructure_error":

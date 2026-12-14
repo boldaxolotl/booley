@@ -40,7 +40,9 @@ class NativeExecution:
     def __init__(self, *, verdict="pass", hits=2, missing=False, cycles=None):
         self.verdict, self.hits, self.missing = verdict, hits, missing
         self.cycles = cycles
+        self.builds = 0
         self.runs = []
+        self.commands: list = []
         self.build_root = Path(tempfile.mkdtemp(prefix="booley-coverage-test-"))
         self.executable = self.build_root / "simv"
         self.executable.write_bytes(b"authenticated simulator image")
@@ -61,6 +63,49 @@ class NativeExecution:
         self.pre_sim_sink = sink
 
     def build(self, request):
+        self.builds += 1
+        return SimulationBuildResult(True, collector=PINNED_VERILATOR)
+
+    def build_recovery_document(self):
+        return {
+            "$schema": "booley.simulation-build-execution/v1",
+            "process": {
+                "returncode": 0,
+                "stdout": "",
+                "stderr": "",
+                "timed_out": False,
+                "duration_s": 0.0,
+                "dispatched_unix": 0.0,
+                "peak_rss_mb": None,
+                "oom_kill_delta": 0,
+            },
+            "build": {
+                "ran": True,
+                "verdict": "pass",
+                "failure_kind": "",
+                "elapsed_s": 0.0,
+                "output": "",
+                "returncode": 0,
+                "timed_out": False,
+                "peak_rss_mb": None,
+                "oom_kill_delta": 0,
+                "terminal_record": True,
+                "reason": "",
+                "cache_decision": "miss",
+            },
+        }
+
+    def check_collector_identity(self):
+        return SimulationBuildResult(True, collector=PINNED_VERILATOR)
+
+    def bind_recovered_bundle(self, bundle_root, executable_paths, build_execution, *, trace):
+        del trace
+        if build_execution.get("$schema") != "booley.simulation-build-execution/v1":
+            raise ValueError("build execution evidence schema disagrees")
+        if not executable_paths:
+            raise ValueError("recovered coverage build has no simulator executable")
+        self.build_root = bundle_root
+        self.executable = executable_paths[0]
         return SimulationBuildResult(True, collector=PINNED_VERILATOR)
 
     def payload(self, hits):
@@ -81,8 +126,15 @@ class NativeExecution:
         return SimulationRunResult(self.verdict, cycles=self.cycles)
 
     def command(self, request):
+        self.commands.append(request)
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
-        request.output_path.write_text(self.payload(self.hits * len(self.runs)))
+        inputs = [
+            arg
+            for arg in request.argv[1:]
+            if arg.endswith(".dat") and Path(arg) != request.output_path
+        ]
+        count = len(inputs) if inputs else len(self.runs)
+        request.output_path.write_text(self.payload(self.hits * count))
         return SimulationCommandResult(0)
 
     def authenticated_image(self):

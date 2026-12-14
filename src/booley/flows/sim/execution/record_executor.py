@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import functools
-import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -32,6 +31,8 @@ from booley.flows.sim.record.run_directory import RunDirectory
 from booley.flows.sim.record.store_records import (
     RecordWorkExecutor,
     SharedBuildFailure,
+    SharedBuildMemo,
+    SharedReadyBundle,
     authenticate_planning_disclosure,
     blocked_shared_result,
     build_failure_from_outcome,
@@ -43,7 +44,6 @@ from booley.flows.sim.record.store_records import (
     publish_ready_build_result,
     publish_shared_build_attempt,
     publish_shared_build_failure,
-    recovered_shared_failure,
     request_workload,
     setup_result,
     staged_runtime_inputs,
@@ -74,17 +74,6 @@ class _LaunchSpec:
     names: tuple[str, ...]
     run_directory: RunDirectory
     started: float
-    verification_cache: BundleVerificationCache | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _SharedReady:
-    directory: Path
-    result: BundleBuildResult
-    bundle: SimulatorBundle
-    build_execution: Mapping[str, object]
-    # The retained launch preparation every other lane of this build derives from.
-    preparation: PreparedOrdinaryGroup | None = None
     verification_cache: BundleVerificationCache | None = None
 
 
@@ -123,29 +112,20 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         super().__init__(custom_metrics=custom_metrics)
         self._invoke = invoke
         self._execution_factory = execution_factory
-        self._shared_ready: dict[tuple[Path, str, int], _SharedReady] = {}
-        self._shared_failure: dict[tuple[Path, str, int], SharedBuildFailure] = {}
-        self._shared_locks: dict[tuple[Path, str, int], threading.Lock] = {}
-        self._shared_locks_gate = threading.Lock()
+        self._shared: SharedBuildMemo[PreparedOrdinaryGroup] = SharedBuildMemo()
 
     def _execute_item(
         self, request: WorkExecutionRequest, run_directory: RunDirectory
     ) -> SimulationResult:
         """Compile one record/invocation variant and launch one isolated item."""
-        key = (
-            request.bundle_store.root,
-            cast(str, request.work_item["build_variant_id"]),
-            request.producer_invocation_id,
-        )
         started = time.monotonic()
         inputs = self._group_inputs(request)
         handle = inputs.handle
         try:
-            with self._shared_lock(key):
-                settled = self._settle_shared(request, key, inputs, started)
-                if isinstance(settled, SimulationResult):
-                    return settled
-                ready, launch_group = settled
+            settled = self._settle_shared(request, inputs, started)
+            if isinstance(settled, SimulationResult):
+                return settled
+            ready, launch_group = settled
         finally:
             # The shared build is settled (built, reused, recovered or failed). Pre-Sim
             # Commands are a phase of their own, so the build's estimate ends here.
@@ -157,55 +137,38 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         return self._launch_shared(request, run_directory, ready, launch_group, inputs, started)
 
     def _settle_shared(
-        self,
-        request: WorkExecutionRequest,
-        key: tuple[Path, str, int],
-        inputs: _GroupInputs,
-        started: float,
-    ) -> SimulationResult | tuple[_SharedReady, PreparedOrdinaryGroup | None]:
-        """Settle the build under the shared lock; the one lane that configures gets its group.
-
-        A lane that finds the retained preparation already made gets ``None``
-        and derives its launch from it without the Target slot lease.
-        """
-        failed = self._shared_failure.get(key)
-        if failed is not None:
-            return blocked_shared_result(request, failed, time.monotonic() - started)
-        ready = self._recover_shared(request, key)
-        recovered_failure = self._shared_failure.get(key)
-        if recovered_failure is not None:
-            return blocked_shared_result(request, recovered_failure, time.monotonic() - started)
-        if ready is None:
-            return self._build_shared(
-                request,
-                key,
-                inputs.handle,
-                inputs.names,
-                inputs.execution,
-                inputs.workload,
-                started,
-            )
-        if ready.preparation is not None:
-            return ready, None
-        # A recovered build is configured once here, by the first lane that needs it.
-        group = self._prepare_shared_launch(
-            request, ready, inputs.execution, inputs.handle, inputs.names
+        self, request: WorkExecutionRequest, inputs: _GroupInputs, started: float
+    ) -> (
+        SimulationResult
+        | tuple[SharedReadyBundle[PreparedOrdinaryGroup], PreparedOrdinaryGroup | None]
+    ):
+        """Settle the build through the shared memo; the one lane that configures gets its group."""
+        settled = self._shared.settle(
+            request,
+            build=lambda: self._build_shared(request, inputs, started),
+            recover=lambda base: base.with_state(
+                self._prepare_shared_launch(
+                    request, base, inputs.execution, inputs.handle, inputs.names
+                )
+            ),
+            cross_invocation=False,
         )
-        self._shared_ready[key] = replace(ready, preparation=group)
-        return self._shared_ready[key], group
+        if settled.failure is not None:
+            return blocked_shared_result(request, settled.failure, time.monotonic() - started)
+        assert settled.ready is not None
+        return settled.ready, settled.ready.state if settled.fresh else None
 
     def _launch_shared(
         self,
         request: WorkExecutionRequest,
         run_directory: RunDirectory,
-        ready: _SharedReady,
+        ready: SharedReadyBundle[PreparedOrdinaryGroup],
         launch_group: PreparedOrdinaryGroup | None,
         inputs: _GroupInputs,
         started: float,
     ) -> SimulationResult:
         if launch_group is None:
-            assert ready.preparation is not None
-            launch_group = ready.preparation.for_work_item(
+            launch_group = ready.state.for_work_item(
                 inputs.names, work_item_test_runs(request.work_item)
             )
             authenticate_planning_disclosure(request, launch_group.planning_disclosure)
@@ -222,57 +185,23 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         with claimed_attempt_run_directory(request, spec.run_directory) as run_cwd:
             return self._run_ready_group(request, ready.directory, run_cwd, spec)
 
-    def _shared_lock(self, key: tuple[Path, str, int]) -> threading.Lock:
-        with self._shared_locks_gate:
-            return self._shared_locks.setdefault(key, threading.Lock())
-
-    def _recover_shared(
-        self, request: WorkExecutionRequest, key: tuple[Path, str, int]
-    ) -> _SharedReady | None:
-        ready = self._shared_ready.get(key)
-        if ready is not None:
-            return ready
-        recovered = request.bundle_store.recover_shared_build(key[1], key[2])
-        if recovered is None:
-            return None
-        if recovered.result.document["state"] == "design_failure":
-            self._shared_failure[key] = recovered_shared_failure(
-                recovered.directory, recovered.result
-            )
-            return None
-        assert recovered.bundle is not None and recovered.build_execution is not None
-        # Reuse authenticates the bundle in place before runtime inputs are copied
-        # from it (ADR 0102).
-        cache = BundleVerificationCache()
-        verify_bundle_in_place(recovered.bundle, recovered.result, recovered.directory, cache)
-        ready = _SharedReady(
-            recovered.directory,
-            recovered.result,
-            recovered.bundle,
-            recovered.build_execution,
-            verification_cache=cache,
-        )
-        self._shared_ready[key] = ready
-        return ready
-
     def _build_shared(
-        self,
-        request: WorkExecutionRequest,
-        key: tuple[Path, str, int],
-        handle: TargetHandle,
-        names: tuple[str, ...],
-        execution: SimulationExecution,
-        workload: Mapping[str, object],
-        started: float,
-    ) -> tuple[_SharedReady, PreparedOrdinaryGroup] | SimulationResult:
+        self, request: WorkExecutionRequest, inputs: _GroupInputs, started: float
+    ) -> SharedReadyBundle[PreparedOrdinaryGroup] | SharedBuildFailure:
         directory, attempt = publish_shared_build_attempt(request)
-        with execution.ordinary_group(
-            handle, names, work_item_test_runs(request.work_item)
+        with inputs.execution.ordinary_group(
+            inputs.handle, inputs.names, work_item_test_runs(request.work_item)
         ) as group:
             authenticate_planning_disclosure(request, group.planning_disclosure)
-            captured = self._compile_and_capture(directory, attempt, group, workload)
+            captured = self._compile_and_capture(directory, attempt, group, inputs.workload)
             if captured is None:
-                return self._shared_build_failure(request, key, directory, attempt, group, started)
+                return publish_shared_build_failure(
+                    request,
+                    directory,
+                    attempt,
+                    build_failure_from_outcome(group.finish_build_failure()),
+                    time.monotonic() - started,
+                )
         result, bundle = publish_ready_build_result(
             request,
             directory,
@@ -283,11 +212,9 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         )
         cache = BundleVerificationCache()
         verify_bundle_in_place(bundle, result, directory, cache)
-        ready = _SharedReady(
+        return SharedReadyBundle(
             directory, result, bundle, captured.build_execution, group, verification_cache=cache
         )
-        self._shared_ready[key] = ready
-        return ready, group
 
     def _compile_and_capture(
         self,
@@ -308,30 +235,10 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         )
         return _CapturedBuild(artifacts, execution_ref, build_execution)
 
-    def _shared_build_failure(
-        self,
-        request: WorkExecutionRequest,
-        key: tuple[Path, str, int],
-        directory: Path,
-        attempt: BundleBuildAttempt,
-        group: PreparedOrdinaryGroup,
-        started: float,
-    ) -> SimulationResult:
-        elapsed = time.monotonic() - started
-        failure = publish_shared_build_failure(
-            request,
-            directory,
-            attempt,
-            build_failure_from_outcome(group.finish_build_failure()),
-            elapsed,
-        )
-        self._shared_failure[key] = failure
-        return blocked_shared_result(request, failure, elapsed)
-
     @staticmethod
     def _prepare_shared_launch(
         request: WorkExecutionRequest,
-        ready: _SharedReady,
+        ready: SharedReadyBundle[None],
         execution: SimulationExecution,
         handle: TargetHandle,
         names: tuple[str, ...],

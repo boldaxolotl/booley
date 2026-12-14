@@ -21,6 +21,7 @@ from booley.flows.sim.coverage_record import CoverageRecordValidationError
 from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReference,
+    CoverageRecordReferenceError,
     build_coverage_record_reference,
     encode_coverage_record_reference,
     publish_coverage_record_reference,
@@ -339,6 +340,20 @@ class SimulationRecord:
         return simulation_record_invocation_lock(validated.origin_invocation)
 
     @staticmethod
+    def verify_resumed_coverage_bundle(
+        validated: ValidatedResumeManifest,
+        verify: Callable[
+            [SimulatorBundleStore, SimulationRecordManifest, CheckpointRecovery], None
+        ],
+    ) -> None:
+        """Verify a resumed coverage record's original Simulator Bundle through its store."""
+        verify(
+            SimulatorBundleStore(validated.record_directory),
+            validated.manifest,
+            recover_simulation_checkpoint(validated.path),
+        )
+
+    @staticmethod
     def _inspect_resume(validated: ValidatedResumeManifest) -> SimulationRecordRecoveryStatus:
         recovery = recover_simulation_checkpoint(validated.path)
         return SimulationRecordRecoveryStatus(
@@ -545,10 +560,15 @@ class SimulationRecord:
                 origin_target_directory=store.root.parent,
                 coverage_record_path=nested_path,
             )
-        except (CoverageRecordStoreError, CoverageRecordValidationError) as exc:
+        except (
+            CoverageRecordReferenceError,
+            CoverageRecordStoreError,
+            CoverageRecordValidationError,
+        ) as exc:
             raise SimulationRecordIntegrityError(
                 "nested Coverage Record cannot be authenticated"
             ) from exc
+        _verify_committed_coverage_evidence(result, reference)
         faults.fault_point("before:coverage_reference")
         return publish_coverage_record_reference(store.root.parent / "coverage.json", reference)
 
@@ -911,6 +931,27 @@ def _scheduling_phases(
     merges = [item for item in pending if item["kind"] == "coverage_merge"]
     others = [item for item in pending if item["kind"] != "coverage_merge"]
     return tuple(phase for phase in (others, merges) if phase)
+
+
+def _verify_committed_coverage_evidence(
+    result: Mapping[str, object], reference: CoverageRecordReference
+) -> None:
+    nested = cast(Mapping[str, object], reference.document["coverage_record"])
+    expected = [(nested["bytes"], nested["sha256"], Path(cast(str, nested["path"])).parts[5:])]
+    evidence = result.get("evidence")
+    if not isinstance(evidence, list | tuple):
+        raise SimulationRecordIntegrityError(
+            "nested Coverage Record disagrees with checkpoint evidence"
+        )
+    actual = [
+        (item.get("bytes"), item.get("sha256"), Path(str(item.get("path", ""))).parts)
+        for item in evidence
+        if isinstance(item, Mapping) and item.get("kind") == "coverage_record_manifest"
+    ]
+    if actual != expected:
+        raise SimulationRecordIntegrityError(
+            "nested Coverage Record disagrees with checkpoint evidence"
+        )
 
 
 def _committed_coverage_result(

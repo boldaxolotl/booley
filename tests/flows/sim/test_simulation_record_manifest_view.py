@@ -122,8 +122,23 @@ def test_view_reads_a_coverage_aggregate_plan_unchanged(tmp_path: Path) -> None:
     assert view.test_run_groups == ((_RESET, _SOAK),)
     assert view.selected_name_groups == (("reset", "count"),)
     assert view.work_item_ids == plan.work_item_ids
+    assert view.coverage_merge_work_item_ids == ()
     assert view.trace is True
     assert view.no_waivers is True
+
+
+def test_view_lists_coverage_merge_work_item_ids() -> None:
+    manifest = SimulationRecordManifest(
+        {
+            "work_items": (
+                {"work_item_id": "item:0000:a", "kind": "coverage_test_run"},
+                {"work_item_id": "item:0001:b", "kind": "coverage_merge"},
+            )
+        }
+    )
+    view = sim_record.SimulationRecordManifestView(manifest)
+
+    assert view.coverage_merge_work_item_ids == ("item:0001:b",)
 
 
 def test_a_manifest_without_no_waivers_reads_as_waivers_apply(tmp_path: Path) -> None:
