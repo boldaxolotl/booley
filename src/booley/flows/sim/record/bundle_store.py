@@ -112,8 +112,12 @@ def _variant_digest(build_variant_id: str) -> str:
 
 def _load_build_execution(directory: Path, result: Mapping[str, object]) -> Mapping[str, object]:
     references = cast(tuple[Mapping[str, object], ...], result["evidence"])
-    (match,) = [item for item in references if item["kind"] == "simulation_build_execution"]
-    relative = validate_relative_path(match["path"])
+    matches = [item for item in references if item["kind"] == "simulation_build_execution"]
+    if len(matches) != 1:
+        raise SimulationRecordIntegrityError(
+            "build result lacks simulation_build_execution evidence"
+        )
+    relative = validate_relative_path(matches[0]["path"])
     path = directory / relative
     require_safe_parents(path, directory)
     discard_published_staging(path)
@@ -212,9 +216,9 @@ class SimulatorBundleStore:
 
     @reads_simulation_record_documents
     def recover_shared_build(
-        self, build_variant_id: str, producer_invocation_id: int
+        self, build_variant_id: str, producer_invocation_id: int | None
     ) -> SharedBuildRecovery | None:
-        """Return the one settled build of this invocation, if its records state one."""
+        """Return the one settled build of this invocation (or any invocation when ``None``)."""
         digest = _variant_digest(build_variant_id)
         attempts_root = self.root / "build-variants" / digest / "attempts"
         require_safe_parents(attempts_root, self.root)
@@ -231,7 +235,7 @@ class SimulatorBundleStore:
         return recovered[0] if recovered else None
 
     def _recover_shared_attempt(
-        self, directory: Path, invocation_id: int
+        self, directory: Path, invocation_id: int | None
     ) -> SharedBuildRecovery | None:
         attempt_path = directory / "build-attempt.json"
         if not attempt_path.exists() and not is_report_link(attempt_path):
@@ -243,7 +247,10 @@ class SimulatorBundleStore:
         if not result_path.exists() and not is_report_link(result_path):
             return None
         result = decode_bundle_build_result(read_record_bytes(result_path, limit=RECORD_MAX_BYTES))
-        if attempt.document["producer_invocation_id"] != invocation_id:
+        if (
+            invocation_id is not None
+            and attempt.document["producer_invocation_id"] != invocation_id
+        ):
             return None
         state = result.document["state"]
         if state == "infrastructure_error":
