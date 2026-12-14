@@ -567,18 +567,23 @@ fn window_resolves_open_negative_and_large_bounds() {
 }
 
 #[test]
-fn window_appears_in_help() {
+fn window_is_hidden_from_help() {
     for args in [["--help"], ["help"]] {
         let (out, _, code) = run(&args);
         assert_eq!(code, 0);
         assert!(
-            out.lines().any(|l| l.trim_start().starts_with("window")),
+            !out.lines().any(|l| l.trim_start().starts_with("window")),
             "{out}"
         );
     }
     let (out, _, code) = run(&["window", "--help"]);
     assert_eq!(code, 0);
-    assert!(out.contains("--columns"));
+    assert!(
+        out.contains("--columns")
+            && out.contains("Internal Dashboard engine command")
+            && out.contains("not part of the public surface"),
+        "{out}"
+    );
 }
 
 /// Build `vcd` into `<dir>/<name>.fst` with the hidden size overrides.

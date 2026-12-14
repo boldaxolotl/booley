@@ -601,7 +601,7 @@ def _reject_non_subcommand_query(extra: list[str]) -> None:
     if rest and rest[0] in _V02_CONSUMER_SUBCOMMANDS:
         return
     _reject_retired_mode_flag(rest)
-    if _find_grep_flag_index(rest) is not None:
+    if rest and rest[0].startswith("-") and _find_grep_flag_index(rest) is not None:
         return
     valid = ", ".join(sorted(_V02_CONSUMER_SUBCOMMANDS))
     _exit_usage(

@@ -335,7 +335,7 @@ questions about signals, events, values, and time ranges in an FST store;
 
 For visual inspection, the Booley Dashboard serves a scoped
 [Waveform Viewer](../../crates/bwave/GLOSSARY.md) page in T3 Code's preview
-panel backed by B-Wave's `window` mode
+panel backed by B-Wave data
 ([ADR 0098](../adr/0098-draw-scoped-waveform-views-from-b-wave-data.md),
 [Viewing waveforms](../user/USAGE.md#viewing-waveforms)).
 
