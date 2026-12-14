@@ -13,7 +13,6 @@ from booley.core.directories import safe_rmtree
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.coverage_progress import CoverageProgress
 from booley.flows.sim.coverage_reference import REFERENCE_SCHEMA, resolve_coverage_record_reference
-from booley.flows.sim.coverage_sqlite import load_coverage_record
 from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.flow import SimulateFlow
@@ -263,7 +262,7 @@ def _assert_enclosing_result_is_authenticated(coverage_record_path, resolved) ->
     projection_path = coverage_record_path.with_name("simulation.json")
     projection_raw = projection_path.read_bytes()
     hostile = json.loads(projection_raw)
-    hostile["checkpoint"]["work_item_states"][0]["result"]["evidence"][0]["sha256"] = (
+    hostile["checkpoint"]["work_item_states"][-1]["result"]["evidence"][0]["sha256"] = (
         "sha256:" + "0" * 64
     )
     projection_path.write_bytes(canonical_json_bytes(hostile))
@@ -433,7 +432,7 @@ def test_many_current_coverage_firings_keep_all_lines_and_bounded_preview(tmp_pa
 
     def transform(document):
         document["workload"]["coverage"] = True
-        document["work_items"][0]["kind"] = "coverage_aggregate"
+        document["work_items"][0]["kind"] = "coverage_test_run"
 
     commands = ("echo hook-out; echo hook-err >&2",)
     plan, _disclosures = _pre_sim_plan("immutable", commands, transform)
@@ -839,23 +838,20 @@ def test_shared_execution_failure_terminalizes_without_losing_completed_reports(
     assert result.exit_code == 2
     assert result.outcome.detail["targets"]["sim_0"]["collection"] == "complete"
     failed = result.outcome.detail["targets"]["sim_1"]
-    assert failed["abort_remaining"] is False
-    assert failed["passed"] is False
-    assert failed["simulation"] == "aborted"
-    assert failed["collection"] == "collector_error"
-    outer = result.outcome.detail["targets"]["sim_1"]["evaluation"]
+    assert failed["abort_remaining"] is True
+    assert failed["passed"] is None
+    assert failed["simulation"] == "not_run"
+    assert failed["collection"] == "infrastructure_error"
+    assert failed["evaluation"] == "not_requested"
     target_root = tmp_path / "reports/sim/1/targets/sim_1"
-    nested_path = next(
-        target_root.glob("record/work-items/*/attempts/*/coverage-record/coverage.json")
+    assert (
+        list(target_root.glob("record/work-items/*/attempts/*/coverage-record/coverage.json"))
+        == []
     )
-    nested = load_coverage_record(nested_path).coverage_record
-    assert outer == nested.evaluation["status"] == "not_requested"
-    assert set(result.outcome.detail["records"]) == {"sim_0", "sim_1", "sim_2"}
-    assert result.outcome.detail["records"]["sim_1"]["grade"] == "error"
-    assert result.outcome.detail["records"]["sim_2"]["grade"] == "pass"
-    assert result.outcome.detail["pending_targets"] == []
+    assert set(result.outcome.detail["records"]) == {"sim_0"}
+    assert result.outcome.detail["pending_targets"] == ["sim_1", "sim_2"]
     assert "completion_error" not in result.outcome.detail
-    assert committed_results(SimulatorBundleStore(target_root / "record"))
+    assert recovery_of(SimulatorBundleStore(target_root / "record")).interrupted
 
 
 def test_nested_coverage_publication_failure_preserves_simulation_truth(tmp_path, monkeypatch):
@@ -1024,19 +1020,19 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
     result = _coverage(tmp_path, target="sim_0,sim_1", factory=lambda *_args: Unavailable())
     assert result.exit_code == 2
     assert "Verilator 5.050 is not the pinned coverage collector" in result.outcome.report_text
-    assert len(built) == 2
-    assert result.outcome.detail["pending_targets"] == []
+    assert len(built) == 1
+    assert result.outcome.detail["pending_targets"] == ["sim_0", "sim_1"]
     target = result.outcome.detail["targets"]["sim_0"]
-    assert target["passed"] is False
-    assert target["simulation"] == "aborted"
-    assert result.outcome.detail["records"]["sim_0"]["grade"] == "error"
+    assert target["passed"] is None
+    assert target["simulation"] == "not_run"
+    assert target["collection"] == "infrastructure_error"
     assert "completion_error" not in result.outcome.detail
-    assert "coverage_record" in target
+    assert "coverage_record" not in target
     progress = json.loads((tmp_path / "reports/sim/1/progress.json").read_text())
     assert progress["phase"] == "aborted"
     assert progress["complete"] is True
-    assert progress["completed_targets"] == ["sim_0", "sim_1"]
-    assert progress["pending_targets"] == []
+    assert progress["completed_targets"] == []
+    assert progress["pending_targets"] == ["sim_0", "sim_1"]
 
 
 def _pre_change_execution(old: str, infrastructure: bool, stage: str):
@@ -1060,20 +1056,6 @@ def _pre_change_execution(old: str, infrastructure: bool, stage: str):
     return Stored()
 
 
-def _pre_change_record(invocation: Path, stage: str):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
-    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
-
-    store = SimulatorBundleStore(invocation / "record")
-    # A failed launch leaves its coverage work item to be resumed; a failed build finishes it.
-    assert bool(recovery_of(store).interrupted) is (stage == "run")
-    if stage == "build":
-        return read_coverage_record(invocation / "coverage.json").coverage_record
-    # A launch failure ends the collection before a Target projection is published.
-    (retained,) = (invocation / "record").rglob("coverage-record/coverage.json")
-    return load_coverage_record(retained).coverage_record
-
-
 @pytest.mark.parametrize(
     ("old", "infrastructure", "stage"),
     [
@@ -1086,6 +1068,7 @@ def _pre_change_record(invocation: Path, stage: str):
 def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evaluates(
     tmp_path, monkeypatch, old: str, infrastructure: bool, stage: str
 ):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
     from booley.flows.sim.coverage_policy import (
         CoverageCriterion,
         CoverageThreshold,
@@ -1093,25 +1076,27 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         evaluate_coverage_record,
     )
     from booley.flows.sim.coverage_record import DurableTargetIdentity
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 
     data = _coverage_project(tmp_path, monkeypatch)
     result = _coverage(tmp_path, _pre_change_execution(old, infrastructure, stage))
+    invocation = data.parent / "reports/sim/1/targets/sim_0"
+    store = SimulatorBundleStore(invocation / "record")
 
-    record = _pre_change_record(data.parent / "reports/sim/1/targets/sim_0", stage)
-    assert record.target.selector == "sim_0"
     assert result.exit_code == 2
-    code = "COV_INFRASTRUCTURE_ERROR" if infrastructure else "COV_COVERAGE_BUILD_FAILED"
-    if stage == "build":
-        assert code in result.outcome.report_text
-    else:
-        assert code in {item["code"] for item in record.collection["diagnostics"]}
-    # The report quotes the failure, as a plain run's report does.
     assert old in result.outcome.report_text
-    if stage == "build":
-        grade = result.outcome.detail["records"]["sim_0"]["grade"]
-    else:
+    if infrastructure:
+        assert recovery_of(store).interrupted
+        assert list((invocation / "record").rglob("coverage-record/coverage.json")) == []
         (grade,) = [run["grade"] for run in result.outcome.detail["targets"]["sim_0"]["test_runs"]]
-    assert grade == ("error" if infrastructure else "fail")
+        assert grade == "error"
+        return
+
+    assert not recovery_of(store).interrupted
+    record = read_coverage_record(invocation / "coverage.json").coverage_record
+    assert record.target.selector == "sim_0"
+    assert "COV_COVERAGE_BUILD_FAILED" in result.outcome.report_text
+    assert result.outcome.detail["records"]["sim_0"]["grade"] == "fail"
     assert record.evaluation["status"] == "not_requested"
     diagnostics = record.collection["diagnostics"]
     assert diagnostics and all(item["message"].endswith(old) for item in diagnostics)
@@ -1242,14 +1227,16 @@ def _simulation_record_bytes(root):
 @pytest.mark.parametrize("dry_run", [False, True])
 @pytest.mark.parametrize("state", ["interrupted", "pending", "completed"])
 def test_resume_refuses_every_coverage_record(tmp_path, monkeypatch, state, dry_run):
-    if state == "completed":
-        reports = _interrupt_coverage_publication(tmp_path, monkeypatch)
-    else:
-        reports, _request = _interrupt_coverage_collection(
-            tmp_path, monkeypatch, boundary="after:manifest_commit" if state == "pending" else None
-        )
+    from tests.flows.sim.simulation_record_test_support import (
+        rewrite_as_pre_cutover_coverage_aggregate,
+    )
+
+    reports, _request = _interrupt_coverage_collection(
+        tmp_path, monkeypatch, boundary="after:manifest_commit"
+    )
     simulation_record = reports / "sim/1/targets/sim_0/record"
     sim_json = reports / "sim/1/targets/sim_0/simulation.json"
+    rewrite_as_pre_cutover_coverage_aggregate(sim_json, checkout_root=tmp_path, state=state)
     observed = recovery_of(SimulatorBundleStore(simulation_record))
     items = getattr(observed, state)
     assert len(items) == 1
@@ -1266,9 +1253,9 @@ def test_resume_refuses_every_coverage_record(tmp_path, monkeypatch, state, dry_
     assert result.exit_code == 2
     text = result.outcome.report_text
     assert "booley flow sim --target sim_0 --coverage" in text
-    assert (
-        "a coverage run never resumes" if state == "completed" else "no recorded result"
-    ) in text
+    assert "one whole-Target coverage work item" in text
+    assert "start a new run" in text
+    assert "never resumes" not in text
     assert factory_calls == []
     assert set(reports.rglob("*")) == tree_before
     assert _simulation_record_bytes(simulation_record) == bytes_before
@@ -1320,6 +1307,10 @@ def test_coverage_resume_with_legacy_build_access_names_the_migration(tmp_path, 
 def test_resume_refusal_command_repeats_the_record(
     tmp_path, monkeypatch, selected, no_waivers, root, expected
 ):
+    from tests.flows.sim.simulation_record_test_support import (
+        rewrite_as_pre_cutover_coverage_aggregate,
+    )
+
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     report_root = tmp_path / (root or ".booley/build/flow-reports")
     if root == "RUNTIME":
@@ -1329,6 +1320,9 @@ def test_resume_refusal_command_repeats_the_record(
         tmp_path, monkeypatch, selected=selected, no_waivers=no_waivers, report_dir=report_root
     )
     manifest = reports / "sim/1/targets/sim_0/simulation.json"
+    rewrite_as_pre_cutover_coverage_aggregate(
+        manifest, checkout_root=tmp_path, state="interrupted"
+    )
     texts = {
         _coverage(tmp_path, resume_from=manifest, dry_run=dry_run).outcome.report_text
         for dry_run in (False, True)
@@ -1347,7 +1341,8 @@ def test_resume_refusal_command_repeats_the_record(
 
     def frozen(root_dir, number):
         path = root_dir / f"sim/{number}/targets/sim_0/simulation.json"
-        return json.loads(path.read_text())["checkpoint"]["work_items"][0]["test_runs"]
+        cp = json.loads(path.read_text())["checkpoint"]
+        return [run for item in cp["work_items"] for run in item["test_runs"]]
 
     assert frozen(report_root, 2) == frozen(report_root, 1)
 
@@ -1380,52 +1375,6 @@ def _crash_coverage_publication(tmp_path, monkeypatch, boundary):
     return tmp_path / "reports/sim/1/targets/sim_0/coverage.json", interrupted
 
 
-@pytest.mark.parametrize(
-    "boundary",
-    [
-        "before:coverage_record",
-        "after:coverage_record",
-        "before:simulation_result",
-        "after:simulation_result",
-        "before:coverage_reference",
-        "after:coverage_reference",
-    ],
-)
-def test_coverage_crash_refuses_resume(tmp_path, monkeypatch, boundary):
-    """Wherever a coverage run crashed, its record is refused, never resumed or re-run."""
-    public, interrupted = _crash_coverage_publication(tmp_path, monkeypatch, boundary)
-    collected = boundary not in {
-        "before:coverage_record",
-        "after:coverage_record",
-        "before:simulation_result",
-    }
-    if collected:
-        assert public.exists() is (boundary == "after:coverage_reference")
-        failed = interrupted.outcome.detail["targets"]["sim_0"]
-        assert failed["passed"] is True
-        assert failed["simulation"] == "pass"
-        assert failed["collection"] == "complete"
-        assert failed["evaluation"] == "not_requested"
-        assert ("coverage_record" in failed) is (boundary == "after:coverage_reference")
-        line = {"percent": 100.0, "threshold": None, "met": None}
-        assert failed["coverage_metrics"]["line"] == line
-    tree_before = set((tmp_path / "reports").rglob("*"))
-    factory_calls = []
-
-    resumed = _coverage(
-        tmp_path,
-        factory=lambda *args: factory_calls.append(args),
-        resume_from=public.parent / "simulation.json",
-    )
-
-    assert resumed.exit_code == 2
-    text = resumed.outcome.report_text
-    assert "booley flow sim --target sim_0 --coverage" in text
-    assert ("a coverage run never resumes" if collected else "no recorded result") in text
-    assert factory_calls == []
-    assert set((tmp_path / "reports").rglob("*")) == tree_before
-
-
 def test_failure_reference_encoding_cannot_mask_original_error(tmp_path, monkeypatch):
     def fail_reference(*_args, **_kwargs):
         raise OSError("injected report reference failure")
@@ -1453,7 +1402,9 @@ def test_unreadable_publication_evidence_preserves_simulation_truth(tmp_path, mo
     monkeypatch.setattr(
         "booley.flows.sim.record_presentation.open_coverage_sqlite_query", unreadable
     )
-    _public, result = _crash_coverage_publication(tmp_path, monkeypatch, "after:simulation_result")
+    _public, result = _crash_coverage_publication(
+        tmp_path, monkeypatch, "before:coverage_reference"
+    )
 
     assert "targets" in result.outcome.detail
     detail = result.outcome.detail["targets"]["sim_0"]
@@ -1997,7 +1948,7 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
         # The refusal publishes its report; no Simulation Record is started.
         assert [path.name for path in (tmp_path / "reports/sim/1").iterdir()] == ["report.json"]
         return
-    lines = ["sim_0: 1 pending work item(s)", "sim_1: 1 pending work item(s)"]
+    lines = ["sim_0: 2 pending work item(s)", "sim_1: 2 pending work item(s)"]
     if failing:
         lines[1] = "Dry-run planning failed: sim_1: broken"
         assert result.exit_code == 2, result.outcome.report_text
@@ -2014,7 +1965,7 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
         "sim_0",
         "sim_1",
     ]
-    assert all(entry["work_items"] == 1 for entry in detail["record_preview"])
+    assert all(entry["work_items"] == 2 for entry in detail["record_preview"])
     assert all(entry["build_variants"] >= 1 for entry in detail["record_preview"])
     assert detail["mutated"] is False
     assert detail["coverage"] is True

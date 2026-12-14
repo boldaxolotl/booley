@@ -34,7 +34,6 @@ from .planning import derive_runtime_input_declarations, finalize_manifest
 from .projection import SIMULATION_CHECKPOINT_SCHEMA
 
 _PER_TEST_RUN = "coverage_test_run"
-_COVERAGE_KINDS = frozenset({"coverage_aggregate", _PER_TEST_RUN})
 
 
 def _require_ordinary_hdl_inputs(
@@ -102,13 +101,11 @@ def plan_ordinary_hdl_simulation_record(
 
 def _item_runs(
     kind: str, run_groups: Sequence[tuple[TestRun, ...]]
-) -> tuple[str, Sequence[tuple[TestRun, ...]]]:
+) -> Sequence[tuple[TestRun, ...]]:
     """Split one coverage group into per-Test-Run items plus an empty merge item."""
     if kind != _PER_TEST_RUN:
-        return kind, run_groups
-    if len(run_groups[0]) + 1 > MAX_WORK_ITEMS:
-        return "coverage_aggregate", run_groups
-    return kind, (*((run,) for run in run_groups[0]), ())
+        return run_groups
+    return (*((run,) for run in run_groups[0]), ())
 
 
 def _coarse_variant_and_items(
@@ -152,14 +149,14 @@ def plan_coarse_simulation_record(
     _validate_coarse_inputs(
         handle, inspection, preview, selected_tests, kind, no_waivers, evaluation_sha256
     )
-    kind, runs = _item_runs(kind, preview.run_groups)
+    runs = _item_runs(kind, preview.run_groups)
     root = handle.project_root.resolve()
     workload, sources, warnings = _workload_document(
         handle,
         inspection,
         _source_entries(root, inspection.inputs),
         trace,
-        coverage=kind in _COVERAGE_KINDS,
+        coverage=kind == _PER_TEST_RUN,
         no_waivers=no_waivers,
         evaluation_sha256=evaluation_sha256 if kind == _PER_TEST_RUN else None,
         recorded_run_cwd=recorded_run_cwd,
@@ -193,11 +190,11 @@ def _validate_coarse_inputs(
     evaluation_sha256: str | None = None,
 ) -> None:
     run_groups = preview.run_groups
-    if kind not in {"cocotb_batch", *_COVERAGE_KINDS}:
+    if kind not in {"cocotb_batch", _PER_TEST_RUN}:
         raise SimulationRecordIntegrityError("coarse record kind is invalid")
-    if no_waivers and kind not in _COVERAGE_KINDS:
-        raise SimulationRecordIntegrityError("no_waivers requires a coverage aggregate")
-    if evaluation_sha256 is not None and kind not in _COVERAGE_KINDS:
+    if no_waivers and kind != _PER_TEST_RUN:
+        raise SimulationRecordIntegrityError("no_waivers requires a coverage record")
+    if evaluation_sha256 is not None and kind != _PER_TEST_RUN:
         raise SimulationRecordIntegrityError("evaluation_sha256 requires a coverage record")
     if inspection.handle != handle or preview.target_identity != handle.identity:
         raise SimulationRecordIntegrityError("record planning Target facts disagree")
@@ -206,11 +203,11 @@ def _validate_coarse_inputs(
         raise SimulationRecordIntegrityError("coarse record kind disagrees with Target")
     names = tuple(selected_tests)
     planned = tuple(_selection_names(group) for group in run_groups)
-    if kind in _COVERAGE_KINDS:
+    if kind == _PER_TEST_RUN:
         # One coverage run collects every selected Test Run, however many of one Test.
         if len(run_groups) != 1 or planned != (names,) or not names:
             raise SimulationRecordIntegrityError(
-                "coverage aggregate requires one group of named Test Runs"
+                "coverage record requires one group of named Test Runs"
             )
     elif preview.groups != planned or tuple(name for group in planned for name in group) != names:
         raise SimulationRecordIntegrityError(

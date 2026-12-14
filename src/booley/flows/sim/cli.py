@@ -28,11 +28,11 @@ class SimArguments(BuiltinArguments):
             (
                 HelpOption(
                     "coverage",
-                    "Default: off for new Simulation Records; resume rejects this flag, and a coverage Simulation Record never resumes.",
+                    "Default: off for new Simulation Records; resume restores the manifest's coverage policy and rejects this flag.",
                 ),
                 HelpOption(
                     "no_waivers",
-                    "When omitted, approved waivers apply on new coverage-collecting Simulation Records; resume rejects this flag, and a coverage Simulation Record never resumes.",
+                    "When omitted, approved waivers apply on new coverage-collecting Simulation Records; resume restores the manifest's waiver policy and rejects this flag.",
                 ),
                 HelpOption(
                     "mode",
@@ -50,7 +50,10 @@ class SimArguments(BuiltinArguments):
                     "tests_file",
                     "When omitted, use --test or the configured suite and skip policy. Cannot combine with --test or --resume-from.",
                 ),
-                HelpOption("resume_from", "When omitted, start a new Simulation Record."),
+                HelpOption(
+                    "resume_from",
+                    "When omitted, start a new Simulation Record; resumes ordinary, Cocotb, and coverage Simulation Records from unfinished work items.",
+                ),
                 HelpOption(
                     "trace",
                     "Default: off for new Simulation Records; resume restores the manifest's trace policy and rejects this flag.",

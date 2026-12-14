@@ -15,10 +15,12 @@ the findings format and cleanup bookkeeping.
 - Upstream RTL (outer repo): https://github.com/YosysHQ/picorv32 @
   `ef203c2b0a3fb793280f5114941416c425c5b461`.
 - Demo project: https://github.com/boldaxolotl/booley-prj-picorv32 @
-  `5ba976cfc9355c28a5b42e53c4486f13bc220e44`. The demo README's Quick start
-  commits its `overlay/` (`.booley/` and the root `.core` files) on top of the
-  upstream checkout.
-- Host: Docker with at least 6 GB free, and both Claude Code and Codex logged
+  `0b716595a9e02033cc97c972f9eb6e17ade33fb9`. The demo README's Quick start
+  commits its `overlay/` (`.booley/config/` and the root `.core` files) on top
+  of the upstream checkout.
+- Host: Docker with free storage matching `docs/user/INSTALL.md` (up to 47 GiB
+  free for a cold local `booley-sandbox-riscv` build, 35 GiB once the base
+  image exists, about 6 GB once built), and both Claude Code and Codex logged
   in. An operator client with the `preview_*` tools, for Developer Agents in
   T3 Code threads. Optional: Vivado on x86-64 Linux.
 - Docs: drive Booley from the candidate's `README.md`, `docs/user/`, `--help`, cheat sheets and
@@ -148,10 +150,13 @@ Try:
   authority in `targets/<t>/simulation.json`, interruption and
   `--resume-from <...>/targets/<t>/simulation.json`, and measurement scope.
   Output, JSON fields and schema names use Record names throughout.
-- Old records: in a run-owned venv, install the published 0.4.0 wheel and
-  write one Simulation Campaign run with it. The candidate reports that run
-  directory as written by an older Booley, never as corrupt, and names the
-  directory to delete, for `--resume-from` on that run's Target
+- Old records: test an authentic Booley 0.4.0 Simulation Campaign run — either
+  generate one with the published 0.4.0 wheel in a separate disposable Project,
+  or copy `tests/flows/fixtures/booley_0_4_0/complete/sim/1` from the source
+  checkout. Never substitute a hand-written `simulation.json` document; save
+  the tested `simulation.json` under `evidence/sim-record/`. The candidate
+  reports that run directory as written by an older Booley, never as corrupt,
+  and names the directory to delete, for `--resume-from` on that run's Target
   `simulation.json`.
 Look for: leftover Campaign names, a resume that redoes finished work, and a
 refusal that doesn't say what to delete.

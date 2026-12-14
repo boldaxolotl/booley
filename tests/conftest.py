@@ -676,6 +676,27 @@ def _isolate_directory_layout_metadata(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 @pytest.fixture(autouse=True)
+def _isolate_qa_skill_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the host's ``~/.agents/booley-qa-skills.json`` out of tests.
+
+    Tests that redirect ``Path.home`` (or ``HOME``/``USERPROFILE``) still resolve
+    through it; reads against the real host home land under ``tmp_path``.
+    """
+    from booley.runtime import qa_skill_selection
+
+    real_home = Path.home()
+    real_selection_path = qa_skill_selection.selection_path
+    isolated = tmp_path / "qa-skill-selection" / "booley-qa-skills.json"
+
+    def _selection_path() -> Path:
+        return isolated if Path.home() == real_home else real_selection_path()
+
+    monkeypatch.setattr(  # boundary: host ~/.agents/booley-qa-skills.json selection file
+        qa_skill_selection, "selection_path", _selection_path
+    )
+
+
+@pytest.fixture(autouse=True)
 def _isolate_bwave_sessions(
     request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

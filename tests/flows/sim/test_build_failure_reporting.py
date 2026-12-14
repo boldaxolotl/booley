@@ -34,7 +34,6 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
-from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import TerminalProgress
 from booley.fusesoc.target_setup import ResolvedFile
@@ -46,10 +45,8 @@ from tests.flows.sim.prepared_group import run_prepared_group
 from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
-    _FailedCoverageBuild,
     _named_manifest,
     _plan,
-    _run_coverage_simulation_record,
     recovery_of,
 )
 from tests.flows.sim.simulation_record_test_support import _handle as _shared_handle
@@ -494,33 +491,6 @@ def test_coverage_relay_and_run_output_name_project_paths(
     assert raw not in result.output
     assert "rtl/counter.sv:1:8: mismatch" in sink.stream.getvalue()
     assert raw not in sink.stream.getvalue()
-
-
-@pytest.mark.parametrize(
-    ("reason", "output", "message"),
-    [
-        (TIMEOUT_REASON, f"{TIMEOUT_REASON}\n--- output tail ---\n{LAST_LINE}", TIMEOUT_REASON),
-        (None, "coverage Verilator identity mismatch", "coverage Verilator identity mismatch"),
-        (None, "", "build failed"),
-    ],
-    ids=["reason", "reasonless", "silent"],
-)
-def test_coverage_simulation_record_build_failure_message_is_reason(
-    tmp_path: Path, reason: str | None, output: str, message: str
-) -> None:
-    failing = _FailedCoverageBuild(infrastructure=True)
-    failing.build = lambda _request: SimulationBuildResult(  # type: ignore[method-assign]
-        False, output, infrastructure_error=True, reason=reason
-    )
-    simulation_record, _invocation = _run_coverage_simulation_record(tmp_path, failing)
-    assert simulation_record.complete is True
-    assert simulation_record.aggregate_grade == "error"
-
-    store = SimulatorBundleStore(tmp_path / "reports/1/targets/sim_0/record")
-    observation = _first_build_result(SimulatorBundleStore(store.root))["observation"]
-    assert observation["message"] == message
-    assert (output.splitlines() or [message])[-1] in observation["detail"]["text"]
-    assert recovery_of(store).interrupted == ()
 
 
 def test_prepared_build_failure_reports_missing_executable(tmp_path: Path) -> None:

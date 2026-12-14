@@ -84,9 +84,9 @@ _FLOW_KEY_CONTROLS: dict[str, str] = {
         "A Developer Agent's MCP tool call passes the same suite as a `test` array. "
         "Resume one exact durable "
         "Simulation Record with `--resume-from <simulation.json>` (optionally with "
-        "`--dry-run`): Cocotb retries the whole batch; a coverage Simulation Record never "
-        "resumes (exit 2: the refusal prints the new `booley flow sim --coverage` run that "
-        "repeats its Test Runs, seeds and report directory). "
+        "`--dry-run`): ordinary HDL and coverage runs skip finished Test Runs "
+        "(coverage reuses the verified original build and redoes an interrupted merge "
+        "without rerunning tests); Cocotb outside coverage retries the whole batch. "
         "`--coverage` / `--cov` collects a native Coverage Record, "
         "and `--trace` captures waveforms for the simulation run. "
         "Each attempt runs in its own Run View by default so a Target's Test Runs run in "
@@ -208,7 +208,10 @@ _REVIEWER_RECHECK = (
     "`fail_on`, only `still open` and `can't tell` findings count. To leave a "
     'finding as it is, pass `waive=[["<finding-id>", "<reason>"]]` (CLI: `--waive '
     '<finding-id> "<reason>"`) with `recheck`; the Reviewer accepts or refuses '
-    "each proposal, and an accepted `waived` finding never counts for `fail_on`."
+    "each proposal, and an accepted `waived` finding never counts for `fail_on`. "
+    "On a `still open` finding, the Reviewer may re-grade severity up or down "
+    "with a reason; `fail_on` uses the new severity, re-grades are listed under "
+    "`RE-GRADES`, and neither you nor the Developer Agent can supply a severity."
 )
 
 

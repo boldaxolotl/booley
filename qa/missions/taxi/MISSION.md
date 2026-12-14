@@ -18,8 +18,10 @@ directory, findings format, and cleanup bookkeeping; this file says where to loo
 - Booley: the candidate under test (set by the run skill; not pinned here).
 - Taxi: https://github.com/fpganinja/taxi @ `cc70b270b910d369ab1ad7b3855e76399fd461f1`, fresh direct
   clone on a run-owned branch (no wrapper; no submodules).
-- Needs: Docker ≥6 GB free plus run-dir room; Codex or Claude login; Sandbox Image with Verilator,
-  Cocotb, Verible, Yosys+slang, OpenROAD.
+- Needs: Docker with free storage matching `docs/user/INSTALL.md` for local
+  Sandbox Image builds (about 6 GB once built) plus run-dir room; Codex or
+  Claude login; Sandbox Image with Verilator, Cocotb, Verible, Yosys+slang,
+  OpenROAD.
 - Optional: Vivado on x86-64 Linux, plus a paid license and relay, for area 14.
 - Primary: Ubuntu x86-64 with Codex in T3 Code threads; rerun on Windows
   (Docker Desktop, WSL2) or with Claude for coverage.

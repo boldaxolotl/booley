@@ -14,16 +14,13 @@ import re
 import tomllib
 from pathlib import Path
 
+from booley.config.flow_enablement import RetiredConfigError
 from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import resolve_toml
 from booley.core.sandbox_detection import sandbox_doctor
 
 TABLE_HEADER = re.compile(r"^\s*\[\[?\s*([^\[\]]*?)\s*\]\]?\s*(?:#.*)?$")
 _STRING = re.compile(r"\"(?:\\.|[^\"\\])*\"|'[^']*'")
-
-
-class RetiredConfigError(ValueError):
-    """``booley.toml`` still sets configuration that was retired."""
 
 
 def normalized_name(raw: str) -> str:

@@ -301,3 +301,49 @@ def test_any_gate_preserves_attempted_publication_bytes(tmp_path, library):
     captures = list((tmp_path / "control").glob("*.source.json"))
     assert len(captures) == 1
     assert json.loads(captures[0].read_text()) == {"complete": True}
+
+
+def test_after_completed_interrupt_waits_for_checkpoint_threshold(tmp_path, library):
+    script = """import json,os,sys
+from pathlib import Path
+p=Path(sys.argv[1])
+for count in (0, 1, 2):
+ states=[{'state':'complete'} for _ in range(count)]+[{'state':'running'}]
+ (p/'temp').write_text(json.dumps({'checkpoint':{'work_item_states':states}}))
+ os.replace(p/'temp',p/'simulation.json')
+"""
+    code = controller.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        tmp_path,
+        tmp_path / "control",
+        library,
+        "rename",
+        "/simulation.json",
+        "interrupt",
+        hang_guard_s(),
+        after_completed=2,
+    )
+    assert code == -15
+    on_disk = json.loads((tmp_path / "simulation.json").read_text())
+    assert sum(s["state"] == "complete" for s in on_disk["checkpoint"]["work_item_states"]) == 1
+    assert (tmp_path / "control/interrupted").is_file()
+    captures = list((tmp_path / "control").glob("*.source.json"))
+    assert len(captures) == 1
+    captured = json.loads(captures[0].read_text())
+    assert sum(s["state"] == "complete" for s in captured["checkpoint"]["work_item_states"]) == 2
+    for operation, threshold in [("rename", -1), ("rename", True), ("unlink", 1)]:
+        with pytest.raises(ValueError, match="after_completed"):
+            controller.run(
+                [sys.executable, "-c", "pass"],
+                tmp_path,
+                tmp_path / f"control-bad-{operation}-{threshold}",
+                library,
+                operation,
+                "/simulation.json",
+                "interrupt",
+                hang_guard_s(),
+                after_completed=threshold,
+            )
+    non_dict = tmp_path / "non-dict.json"
+    non_dict.write_text("[1, 2]", encoding="utf-8")
+    assert controller._completed_work_items(non_dict) == 0
