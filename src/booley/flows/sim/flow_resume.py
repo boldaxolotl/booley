@@ -10,8 +10,9 @@ import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
+from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_session import default_report_root
 from booley.flows.test_runs import TestRun
@@ -29,11 +30,13 @@ from .record import (
     ValidatedResumeManifest,
     mark_resumed,
 )
+from .record.coverage_execution import verify_resumed_coverage_bundle
 from .record.planning import (
     SimulationRecordWorkloadMismatchError,
     WorkloadDiagnostic,
     workload_diagnostic,
 )
+from .record.store_records import CoverageBundleVerificationError
 from .record_scaffold import SimulationRecordRun, SimulationRecordSteps
 from .test_selection import get_test_names
 
@@ -100,6 +103,13 @@ class SimulationRecordResumeMixin:
         def _plan_ordinary_simulation_records(
             self, targets: list[str], test_names_map: dict[str, list[str]]
         ) -> OrdinarySimulationRecordPlanning: ...
+        def _coverage_simulation_record_planning(self) -> OrdinarySimulationRecordPlanning: ...
+        def _coverage_resume_plan(
+            self, planning: OrdinarySimulationRecordPlanning
+        ) -> SimulationRecordPlan: ...
+        def _coverage_simulation_record_run(
+            self, planning: OrdinarySimulationRecordPlanning, record_directory: Path | None = None
+        ) -> SimulationRecordRun: ...
         def _planning_failure(
             self, errors: Sequence[str], detail: dict[str, Any]
         ) -> EndpointOutcome: ...
@@ -123,7 +133,7 @@ class SimulationRecordResumeMixin:
     def _refuse_coverage_resume(
         self, validated: ValidatedResumeManifest
     ) -> EndpointOutcome | None:
-        """Refuse every coverage Simulation Record, naming the new run that repeats it."""
+        """Refuse unsupported coverage Simulation Records, naming the fresh run command."""
         manifest = validated.manifest
         view = SimulationRecordManifestView(manifest)
         if not view.is_coverage:
@@ -134,20 +144,10 @@ class SimulationRecordResumeMixin:
             return EndpointOutcome(
                 exit_code=EXIT_ERROR, report_text=f"Simulation Record integrity failure: {exc}"
             )
-        unfinished = view.unfinished_work_item_ids(status)
-        if unfinished:
-            item_id = unfinished[0]
-            state = "interrupted" if item_id in status.interrupted else "pending"
-            reason = (
-                f"its coverage collection has no recorded result (work item {item_id} is "
-                f"{state}; the run was interrupted or is still running). Resuming would "
-                "rebuild and re-run every test, so start a new run instead:"
-            )
-        else:
-            reason = (
-                "its coverage collection finished, but a coverage run never resumes, "
-                "so start a new run instead:"
-            )
+        flag_on = feature_enabled("coverage-resume", enabled_features(Path(self.args.work_dir)))
+        reason = _coverage_resume_refusal_reason(manifest, view, status, flag_on=flag_on)
+        if reason is None:
+            return None
         command, note = self._new_run_command(validated, view)
         return EndpointOutcome(
             exit_code=EXIT_ERROR,
@@ -279,6 +279,8 @@ class SimulationRecordResumeMixin:
             test=tuple(run.name for run in runs if run.test is not None) or None,
             seed=next((run.seed for run in runs if run.test is None), None),
             trace=view.trace,
+            coverage=view.is_coverage,
+            no_waivers=view.no_waivers,
         )
         request.slug = self.args.slug  # init=False, so replace() dropped it
         self._args = request
@@ -301,8 +303,13 @@ class SimulationRecordResumeMixin:
             return EndpointOutcome(
                 exit_code=EXIT_ERROR, report_text=f"Simulation Record integrity failure: {exc}"
             )
-        planning = self._plan_ordinary_simulation_records(
-            list(prepared.selected_targets), prepared.test_names_map
+        view = SimulationRecordManifestView(validated.manifest)
+        planning = (
+            self._coverage_simulation_record_planning()
+            if view.is_coverage
+            else self._plan_ordinary_simulation_records(
+                list(prepared.selected_targets), prepared.test_names_map
+            )
         )
         if planning.aggregate_errors:
             return self._planning_failure(planning.aggregate_errors, {"mode": self._mode.value})
@@ -317,9 +324,17 @@ class SimulationRecordResumeMixin:
         planning: OrdinarySimulationRecordPlanning,
     ) -> EndpointOutcome:
         status = _simulation_record_recovery_detail(observed)
+        view = SimulationRecordManifestView(validated.manifest)
         try:
-            plan = self._ordinary_simulation_record_plan(
-                planning.candidates[0], planning.test_names_map, invocation_id=1, execution_id=""
+            plan = (
+                self._coverage_resume_plan(planning)
+                if view.is_coverage
+                else self._ordinary_simulation_record_plan(
+                    planning.candidates[0],
+                    planning.test_names_map,
+                    invocation_id=1,
+                    execution_id="",
+                )
             )
             diagnostic = workload_diagnostic(validated.manifest, plan.manifest)
         except (OSError, ValueError, RuntimeError) as exc:
@@ -329,34 +344,52 @@ class SimulationRecordResumeMixin:
                 detail=status,
             )
         status.update(diagnostic.detail)
-        # The real run reports a mismatch before its run_cwd check.
-        if not diagnostic.areas:
-            request = NewSimulationRecordPreviewRequest(
-                plan,
-                Path(self.args.work_dir),
-                self.args.report_dir,
-                self._simulation_record_policy(),
-                record_directory=validated.record_directory,
+        if not diagnostic.areas and (
+            refusal := self._preview_resume_preflight_refusal(
+                validated, observed, plan, view, status
             )
-            if (refusal := _resume_run_cwd_refusal(request, status)) is not None:
-                return refusal
-        areas = diagnostic.areas
-        lines = [
-            f"manifest: {validated.path}",
-            f"completed: {len(observed.completed)}",
-            f"interrupted: {len(observed.interrupted)}",
-            *_unfinished_test_run_lines(validated.manifest, observed.interrupted),
-            f"pending: {len(observed.pending)}",
-            *_unfinished_test_run_lines(validated.manifest, observed.pending),
-            f"mismatches: {len(areas)}",
-        ]
-        if areas:
+        ):
+            return refusal
+        lines = _resume_preview_lines(validated, observed, diagnostic.areas)
+        if diagnostic.areas:
             lines.append(self._workload_mismatch_report(validated, diagnostic))
         return EndpointOutcome(
-            exit_code=EXIT_ERROR if areas else EXIT_SUCCESS,
+            exit_code=EXIT_ERROR if diagnostic.areas else EXIT_SUCCESS,
             detail=status,
             report_text="\n".join(lines),
         )
+
+    def _preview_resume_preflight_refusal(
+        self,
+        validated: ValidatedResumeManifest,
+        observed: SimulationRecordRecoveryStatus,
+        plan: SimulationRecordPlan,
+        view: SimulationRecordManifestView,
+        status: dict[str, object],
+    ) -> EndpointOutcome | None:
+        request = NewSimulationRecordPreviewRequest(
+            plan,
+            Path(self.args.work_dir),
+            self.args.report_dir,
+            self._simulation_record_policy(),
+            record_directory=validated.record_directory,
+        )
+        if (refusal := _resume_run_cwd_refusal(request, status)) is not None:
+            return refusal
+        if view.is_coverage:
+            return self._verify_coverage_resume_bundle(validated, observed)
+        return None
+
+    def _verify_coverage_resume_bundle(
+        self, validated: ValidatedResumeManifest, observed: SimulationRecordRecoveryStatus
+    ) -> EndpointOutcome | None:
+        try:
+            SimulationRecord.verify_resumed_coverage_bundle(
+                validated, verify_resumed_coverage_bundle
+            )
+        except CoverageBundleVerificationError as exc:
+            return self._simulation_record_resume_failure(validated, observed, exc)
+        return None
 
     def _resume_simulation_record_run(
         self,
@@ -364,9 +397,16 @@ class SimulationRecordResumeMixin:
         observed: SimulationRecordRecoveryStatus,
         planning: OrdinarySimulationRecordPlanning,
     ) -> SimulationRecordRun:
-        """The ordinary run into the record's own directory, behind its origin lock."""
-        ordinary = self._ordinary_simulation_record_run(
-            planning, record_directory=validated.record_directory
+        """The resumed run into the record's own directory, behind its origin lock."""
+        view = SimulationRecordManifestView(validated.manifest)
+        record_run = (
+            self._coverage_simulation_record_run(
+                planning, record_directory=validated.record_directory
+            )
+            if view.is_coverage
+            else self._ordinary_simulation_record_run(
+                planning, record_directory=validated.record_directory
+            )
         )
 
         def start(
@@ -377,8 +417,12 @@ class SimulationRecordResumeMixin:
             lock_error = self._lock_simulation_record_resume_origin(validated, observed)
             if lock_error is not None:
                 return lock_error
-            steps = ordinary.start(admission, invocation, manifest_published)
-            assert isinstance(steps, SimulationRecordSteps), "an ordinary start never refuses"
+            if view.is_coverage:
+                bundle_error = self._verify_coverage_resume_bundle(validated, observed)
+                if bundle_error is not None:
+                    return bundle_error
+            steps = record_run.start(admission, invocation, manifest_published)
+            assert isinstance(steps, SimulationRecordSteps), "a resumed start never refuses"
 
             def run() -> EndpointOutcome:
                 result = steps.run()
@@ -388,7 +432,7 @@ class SimulationRecordResumeMixin:
             return replace(steps, run=run)
 
         return replace(
-            ordinary,
+            record_run,
             refusal="sim: no admission context",
             refusal_detail=_simulation_record_recovery_detail(observed),
             progress_operation="publish Simulation progress",
@@ -431,11 +475,65 @@ class SimulationRecordResumeMixin:
         if isinstance(error, SimulationRecordWorkloadMismatchError):
             detail.update(error.diagnostic.detail)
             message = self._workload_mismatch_report(validated, error.diagnostic)
+        elif isinstance(error, CoverageBundleVerificationError):
+            command, note = self._new_run_command(
+                validated, SimulationRecordManifestView(validated.manifest)
+            )
+            message = f"{error}\nStart a new run instead:\n  {command}\n{note}"
         return EndpointOutcome(
             exit_code=EXIT_ERROR,
             report_text=f"Simulation Record resume failed: {message}",
             detail=detail,
         )
+
+
+def _coverage_resume_refusal_reason(
+    manifest: SimulationRecordManifest,
+    view: SimulationRecordManifestView,
+    status: SimulationRecordRecoveryStatus,
+    *,
+    flag_on: bool,
+) -> str | None:
+    if flag_on and view.work_item_kind == "coverage_test_run":
+        items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
+        merge_ids = [
+            cast(str, item["work_item_id"]) for item in items if item["kind"] == "coverage_merge"
+        ]
+        if merge_ids and all(item_id in status.pending for item_id in merge_ids):
+            return None
+        return (
+            "an interrupted or completed coverage merge cannot be redone yet, "
+            "so start a new run instead:"
+        )
+    unfinished = view.unfinished_work_item_ids(status)
+    if unfinished:
+        item_id = unfinished[0]
+        state = "interrupted" if item_id in status.interrupted else "pending"
+        return (
+            f"its coverage collection has no recorded result (work item {item_id} is "
+            f"{state}; the run was interrupted or is still running). Resuming would "
+            "rebuild and re-run every test, so start a new run instead:"
+        )
+    return (
+        "its coverage collection finished, but a coverage run never resumes, "
+        "so start a new run instead:"
+    )
+
+
+def _resume_preview_lines(
+    validated: ValidatedResumeManifest,
+    observed: SimulationRecordRecoveryStatus,
+    areas: Sequence[str],
+) -> list[str]:
+    return [
+        f"manifest: {validated.path}",
+        f"completed: {len(observed.completed)}",
+        f"interrupted: {len(observed.interrupted)}",
+        *_unfinished_test_run_lines(validated.manifest, observed.interrupted),
+        f"pending: {len(observed.pending)}",
+        *_unfinished_test_run_lines(validated.manifest, observed.pending),
+        f"mismatches: {len(areas)}",
+    ]
 
 
 def _unfinished_test_run_lines(

@@ -506,7 +506,33 @@ def _validate_run_shapes(runs: list[object], findings: list[CoverageFinding]) ->
             )
         if "raw_artifact" in run:
             _check_field(run, "raw_artifact", "string", pointer, findings)
+        _validate_run_provenance_shape(run, pointer, findings)
         _validate_run_identity_shape(run, pointer, findings)
+
+
+def _validate_run_provenance_shape(
+    run: Mapping[str, object], pointer: str, findings: list[CoverageFinding]
+) -> None:
+    if "producer_invocation_id" in run:
+        inv = run["producer_invocation_id"]
+        if isinstance(inv, bool) or not isinstance(inv, int) or inv < 1:
+            findings.append(
+                _error(
+                    "COV_SCHEMA_TYPE_ERROR",
+                    f"{pointer}/producer_invocation_id",
+                    "producer_invocation_id must be a positive integer.",
+                )
+            )
+    if "attempt_id" in run:
+        aid = run["attempt_id"]
+        if not isinstance(aid, str) or not aid:
+            findings.append(
+                _error(
+                    "COV_SCHEMA_TYPE_ERROR",
+                    f"{pointer}/attempt_id",
+                    "attempt_id must be a non-empty string.",
+                )
+            )
 
 
 #: What every run records about its Test Run (storage v5).

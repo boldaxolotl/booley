@@ -1181,3 +1181,166 @@ def test_bundle_store_shared_build_persistence_and_recovery_without_manifest(
     _assert_large_bundle_and_invalid_state_recovery(
         tmp_path, completed.build_dir, result_json, variant_id, attempt_id
     )
+
+
+def _assert_coverage_cross_invocation_recovery(tmp_path: Path):
+    from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
+    from tests.flows.sim.test_coverage_transaction import NativeExecution
+    from tests.flows.sim.test_simulation_record_cocotb_coverage_items import (
+        _coverage_simulation_record_plan,
+    )
+
+    cov_root = tmp_path / "cov"
+    cov_root.mkdir()
+    cov_plan, cov_target = _coverage_simulation_record_plan(cov_root, kind="coverage_test_run")
+
+    class _StopOnSecond(NativeExecution):
+        def run(self, req):
+            if self.runs:
+                raise KeyboardInterrupt("stop after first Test Run")
+            return super().run(req)
+
+    first_native = _StopOnSecond()
+    cov_exec_1 = CoverageAggregateExecutor(
+        plans={cov_target.handle.identity: cov_target}, execution_factory=lambda *_a: first_native
+    )
+    inv1 = cov_root / "reports/1"
+    inv1.mkdir(parents=True)
+    cov_req_1 = NewSimulationRecordRunRequest(
+        cov_plan, cov_root, inv1.parent, SimulationRecordPolicy(), inv1, _admission()
+    )
+    with pytest.raises(KeyboardInterrupt):
+        SimulationRecord(cov_exec_1).run(cov_req_1)
+    assert first_native.builds == 1 and len(first_native.runs) == 1
+
+    resumed_native = NativeExecution()
+    cov_exec_2 = CoverageAggregateExecutor(
+        plans={cov_target.handle.identity: cov_target},
+        execution_factory=lambda *_a: resumed_native,
+    )
+    inv2 = cov_root / "reports/2"
+    inv2.mkdir(parents=True)
+    cov_store = SimulatorBundleStore(inv1 / "targets/sim_0/record")
+    cov_req_2 = NewSimulationRecordRunRequest(
+        cov_plan,
+        cov_root,
+        inv1.parent,
+        SimulationRecordPolicy(),
+        inv2,
+        _admission(),
+        record_directory=cov_store.root,
+    )
+    cov_outcome = SimulationRecord(cov_exec_2).run(cov_req_2)
+    assert cov_outcome.complete is True
+    assert resumed_native.builds == 0 and len(resumed_native.runs) == 1
+    return cov_exec_2
+
+
+def _gated_shared_executor(build_root: Path, handle, entered, release, compile_count, launches):
+    from contextlib import contextmanager
+
+    from tests.time_budget import hang_guard_s
+
+    base_exec = _shared_executor(build_root, "ok", handle, launches, compile_count, [])
+    orig_factory = base_exec._execution_factory
+
+    def _gated_factory(options):
+        exec_obj = orig_factory(options)
+        orig_group = exec_obj.ordinary_group
+
+        @contextmanager
+        def _group(*args, **kwargs):
+            with orig_group(*args, **kwargs) as group:
+                orig_compile = group.compile
+
+                def _compile():
+                    entered.set()
+                    assert release.wait(timeout=hang_guard_s())
+                    return orig_compile()
+
+                group.compile = _compile
+                yield group
+
+        exec_obj.ordinary_group = _group
+        return exec_obj
+
+    base_exec._execution_factory = _gated_factory
+    return base_exec
+
+
+def _run_concurrent_hdl_lanes(tmp_path: Path):
+    import threading
+
+    from booley.flows.sim.record.coordinator import WorkExecutionRequest
+    from tests.time_budget import hang_guard_s
+
+    hdl_root = tmp_path / "hdl"
+    hdl_root.mkdir()
+    project, build_root = _project_with_build(hdl_root)
+    (build_root / "input.bin").write_bytes(b"data")
+    handle = _handle(project)
+    manifest = _two_item_manifest()
+    store = SimulatorBundleStore(hdl_root / "reports/1/targets/sim/record")
+    store.ensure_root()
+    entered, release = threading.Event(), threading.Event()
+    compile_count, launches = [0], []
+    base_exec = _gated_shared_executor(
+        build_root, handle, entered, release, compile_count, launches
+    )
+    items = manifest.document["work_items"]
+    results: list[object] = []
+    errors: list[BaseException] = []
+
+    def _run_lane(idx: int, inv_id: int) -> None:
+        try:
+            item = items[idx]
+            aid = str(uuid.uuid4())
+            ordinal, adir = store.allocate_attempt_directory(item["work_item_id"], aid)
+            req = WorkExecutionRequest(
+                manifest=manifest,
+                work_item=item,
+                project_root=project,
+                bundle_store=store,
+                policy=SimulationRecordPolicy(),
+                attempt_id=aid,
+                attempt_ordinal=ordinal,
+                attempt_directory=adir,
+                admission=_admission(),
+                producer_invocation_id=inv_id,
+                target_handle=handle,
+            )
+            results.append(base_exec.execute(req))
+        except BaseException as exc:  # noqa: BLE001 — capture thread failures for main thread assert
+            errors.append(exc)
+            entered.set()
+
+    t0, t1 = (
+        threading.Thread(target=_run_lane, args=(0, 1)),
+        threading.Thread(target=_run_lane, args=(1, 1)),
+    )
+    t0.start()
+    assert entered.wait(timeout=hang_guard_s())
+    t1.start()
+    release.set()
+    t0.join(timeout=hang_guard_s())
+    t1.join(timeout=hang_guard_s())
+    assert not t0.is_alive() and not t1.is_alive() and not errors, errors
+    assert len(results) == 2 and compile_count == [1] and len(launches) == 2
+    assert results[0].document["bundle_id"] == results[1].document["bundle_id"]
+    _run_lane(0, 2)
+    assert not errors and compile_count == [2]
+    return base_exec
+
+
+def test_both_executors_use_one_shared_build_memo_and_concurrent_hdl_lanes_build_once(
+    tmp_path: Path,
+) -> None:
+    cov_exec_2 = _assert_coverage_cross_invocation_recovery(tmp_path)
+    base_exec = _run_concurrent_hdl_lanes(tmp_path)
+
+    from booley.flows.sim.record.store_records import SharedBuildMemo
+
+    assert isinstance(base_exec._shared, SharedBuildMemo)
+    assert isinstance(cov_exec_2._shared, SharedBuildMemo)
+    assert not hasattr(base_exec, "_shared_ready")
+    assert not hasattr(base_exec, "_shared_locks")

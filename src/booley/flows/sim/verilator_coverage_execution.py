@@ -72,6 +72,7 @@ from booley.targets.domain import FuseSocError, TargetHandle, TargetInput, Targe
 from .coverage_record import SimulationVerdict
 from .verilator_coverage import (
     PINNED_VERILATOR,
+    VERILATOR_COVERAGE_INSTRUMENTATION,
     CoverageCollectionRequest,
     CoverageCollectionResult,
     CoverageHarness,
@@ -80,6 +81,7 @@ from .verilator_coverage import (
     SelectedCoverageRun,
     SimulationBuildRequest,
     SimulationBuildResult,
+    SimulationBuildVariant,
     SimulationCommandRequest,
     SimulationCommandResult,
     SimulationRunRequest,
@@ -236,6 +238,42 @@ class VerilatorCoverageExecution:
     def set_pre_sim_evidence_sink(self, sink: Callable[[PreSimEvidence], None]) -> None:
         """Install an attempt-owned publisher before any coverage run starts."""
         self._pre_sim_evidence_sink = sink
+
+    def build_recovery_document(self) -> Mapping[str, object]:
+        """Return the ``booley.simulation-build-execution/v1`` evidence of the last build."""
+        assert self._group is not None, "a built coverage group has build recovery evidence"
+        return self._group.build_recovery_document()
+
+    def bind_recovered_bundle(
+        self,
+        bundle_root: Path,
+        executable_paths: tuple[Path, ...],
+        build_execution: Mapping[str, object],
+        *,
+        trace: bool,
+    ) -> SimulationBuildResult:
+        """Bind a verified Simulator Bundle recovered from disk without recompiling."""
+        identity, version_output = self._collector_identity()
+        if identity is None:
+            return SimulationBuildResult(False, version_output, infrastructure_error=True)
+        if not executable_paths:
+            raise SimulationBuildSlotError("recovered coverage build has no simulator executable")
+        execution = SimulationExecution(
+            invoke=self._launch_invoke, options=replace(self._options, trace=trace)
+        )
+        variant = CoverageBuildVariant(
+            SimulationBuildVariant(trace=trace, coverage=True).name,
+            VERILATOR_COVERAGE_INSTRUMENTATION,
+        )
+        with execution.ordinary_group(self._handle, (), coverage=variant) as group:
+            group.bind_authenticated_bundle(build_execution)
+        self._group = group
+        self._prepared = replace(group.prepared, work_root=bundle_root, build_root=bundle_root)
+        self._artifact_paths = executable_paths
+        self._source_bytes = resolved_source_bytes(group.prepared.resolved)
+        self._lease_held = False
+        self._bundle_bound = False
+        return SimulationBuildResult(True, collector=identity)
 
     def _run_prepared(
         self, request: SimulationRunRequest, built: PreparedOrdinaryGroup
