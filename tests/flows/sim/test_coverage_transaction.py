@@ -42,6 +42,7 @@ class NativeExecution:
         self.cycles = cycles
         self.builds = 0
         self.runs = []
+        self.commands: list = []
         self.build_root = Path(tempfile.mkdtemp(prefix="booley-coverage-test-"))
         self.executable = self.build_root / "simv"
         self.executable.write_bytes(b"authenticated simulator image")
@@ -125,6 +126,7 @@ class NativeExecution:
         return SimulationRunResult(self.verdict, cycles=self.cycles)
 
     def command(self, request):
+        self.commands.append(request)
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
         inputs = [
             arg

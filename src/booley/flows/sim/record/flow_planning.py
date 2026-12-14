@@ -111,6 +111,25 @@ def _item_runs(
     return kind, (*((run,) for run in run_groups[0]), ())
 
 
+def _coarse_variant_and_items(
+    handle: TargetHandle,
+    root: Path,
+    revision: str,
+    runs: Sequence[tuple[TestRun, ...]],
+    workload: Mapping[str, object],
+    sources: list[dict[str, object]],
+    *,
+    trace: bool,
+    kind: str,
+) -> tuple[dict[str, object], dict[str, object], list[dict[str, object]]]:
+    target = _target_document(handle, root, revision)
+    variant = _variant_document(workload, sources, trace)
+    work_items = _work_items(
+        runs, target, variant, cast(Mapping[str, object], workload["run_cwd"]), kind=kind
+    )
+    return target, variant, work_items
+
+
 def plan_coarse_simulation_record(
     *,
     handle: TargetHandle,
@@ -126,37 +145,30 @@ def plan_coarse_simulation_record(
     planning_disclosures: Sequence[Mapping[str, object]] = (),
     required_suite_catalog_backed: bool | None = None,
     no_waivers: bool = False,
+    evaluation_sha256: str | None = None,
     recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> SimulationRecordPlan:
-    """Plan honest coarse work: Cocotb batches, or one Target's native coverage.
-
-    ``preview.run_groups`` holds each work item's Test Runs: one group per Cocotb
-    batch (shared environment and seed), or the one group a coverage run
-    collects. ``coverage_test_run`` (Feature Flag ``coverage-resume``) plans that
-    group as one item per Test Run plus a ``coverage_merge`` item, or as today's
-    ``coverage_aggregate`` when those would exceed the record's work-item
-    ceiling. Only coverage may freeze ``no_waivers`` into its workload.
-    """
-    _validate_coarse_inputs(handle, inspection, preview, selected_tests, kind, no_waivers)
+    """Plan coarse work (Cocotb batches or native coverage); only coverage freezes waivers."""
+    _validate_coarse_inputs(
+        handle, inspection, preview, selected_tests, kind, no_waivers, evaluation_sha256
+    )
     kind, runs = _item_runs(kind, preview.run_groups)
     root = handle.project_root.resolve()
-    sources = _source_entries(root, inspection.inputs)
     workload, sources, warnings = _workload_document(
         handle,
         inspection,
-        sources,
+        _source_entries(root, inspection.inputs),
         trace,
         coverage=kind in _COVERAGE_KINDS,
         no_waivers=no_waivers,
+        evaluation_sha256=evaluation_sha256 if kind == _PER_TEST_RUN else None,
         recorded_run_cwd=recorded_run_cwd,
     )
-    target = _target_document(handle, root, revision)
+    target, variant, work_items = _coarse_variant_and_items(
+        handle, root, revision, runs, workload, sources, trace=trace, kind=kind
+    )
     suite = _required_suite(
         root, required_suite, handle.identity, catalog_backed=required_suite_catalog_backed
-    )
-    variant = _variant_document(workload, sources, trace)
-    work_items = _work_items(
-        runs, target, variant, cast(Mapping[str, object], workload["run_cwd"]), kind=kind
     )
     manifest = _manifest_document(
         invocation_id,
@@ -178,12 +190,15 @@ def _validate_coarse_inputs(
     selected_tests: Sequence[str],
     kind: str,
     no_waivers: bool,
+    evaluation_sha256: str | None = None,
 ) -> None:
     run_groups = preview.run_groups
     if kind not in {"cocotb_batch", *_COVERAGE_KINDS}:
         raise SimulationRecordIntegrityError("coarse record kind is invalid")
     if no_waivers and kind not in _COVERAGE_KINDS:
         raise SimulationRecordIntegrityError("no_waivers requires a coverage aggregate")
+    if evaluation_sha256 is not None and kind not in _COVERAGE_KINDS:
+        raise SimulationRecordIntegrityError("evaluation_sha256 requires a coverage record")
     if inspection.handle != handle or preview.target_identity != handle.identity:
         raise SimulationRecordIntegrityError("record planning Target facts disagree")
     is_cocotb = bool(inspection.flow_options.get("cocotb_module"))
@@ -312,6 +327,7 @@ def _workload_document(
     *,
     coverage: bool,
     no_waivers: bool = False,
+    evaluation_sha256: str | None = None,
     recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], list[dict[str, object]], tuple[str, ...]]:
     root = handle.project_root.resolve()
@@ -339,6 +355,8 @@ def _workload_document(
     if no_waivers:
         # Written only when requested and never as ``false``: absence means waivers apply.
         workload["no_waivers"] = True
+    if evaluation_sha256 is not None:
+        workload["evaluation_sha256"] = evaluation_sha256
     return workload, sources, (warning,) if warning is not None else ()
 
 

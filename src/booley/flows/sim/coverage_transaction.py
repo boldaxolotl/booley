@@ -16,6 +16,7 @@ from .coverage_policy import coverage_metrics, evaluate_coverage_record, thresho
 from .coverage_provenance import coverage_digest, validate_coverage_sources
 from .coverage_record import (
     CoverageCollector,
+    CoverageFinding,
     CoverageRecord,
     CoverageRecordValidationError,
     CoverageRun,
@@ -24,7 +25,7 @@ from .coverage_record import (
 )
 from .coverage_source_gaps import source_gap_findings
 from .coverage_sqlite import SQLITE_POINT_STORE_NAME, publish_coverage_record
-from .coverage_waivers import CoverageWaiverValidationError, load_approved_waiver_set
+from .coverage_waivers import CoverageWaiverValidationError, WaiverSet, load_approved_waiver_set
 from .execution.contract import PreSimStatus, pre_sim_failure_message
 from .verilator_coverage import CoverageCollectionResult, SimulationExecutionPort, collect
 
@@ -261,12 +262,50 @@ def _publish(
     return outcome
 
 
-def _evaluate(plan: CoverageTargetPlan, coverage_record: CoverageRecord) -> CoverageRecord:
-    """Evaluate the Coverage Record; approved waivers load in every run unless ``--no-waivers``."""
+def _load_waivers_snapshot(plan: CoverageTargetPlan) -> WaiverSet | tuple[CoverageFinding, ...]:
+    if plan.frozen_waivers is not None:
+        return plan.frozen_waivers
     assert plan.roots is not None
     try:
-        waivers = load_approved_waiver_set(plan.waiver_config, plan.roots, plan.known_targets)
+        return load_approved_waiver_set(plan.waiver_config, plan.roots, plan.known_targets)
     except CoverageWaiverValidationError as exc:
+        return exc.findings
+
+
+def freeze_coverage_evaluation(plan: CoverageTargetPlan) -> CoverageTargetPlan:
+    """Bind one immutable Waiver Set snapshot to *plan* before planning and evaluation."""
+    return replace(plan, frozen_waivers=_load_waivers_snapshot(plan))
+
+
+def coverage_evaluation_digest(plan: CoverageTargetPlan) -> str:
+    """Hash frozen evaluation inputs (Waiver Set and Coverage Criterion) for resume."""
+    snapshot = _load_waivers_snapshot(plan)
+    if isinstance(snapshot, WaiverSet):
+        waivers_payload: object = {
+            "digest": snapshot.digest,
+            "advisories": [(f.code, f.pointer, f.message) for f in snapshot.advisories],
+        }
+    else:
+        waivers_payload = {"error": [(f.code, f.pointer, f.message) for f in snapshot]}
+    criterion = (
+        None
+        if plan.criterion is None
+        else {
+            "target": str(plan.criterion.target),
+            "thresholds": sorted(
+                (item.metric, threshold_number(item.minimum_percent))
+                for item in plan.criterion.thresholds
+            ),
+            "tests": None if plan.criterion.tests is None else sorted(plan.criterion.tests),
+        }
+    )
+    return coverage_digest({"waivers": waivers_payload, "criterion": criterion})
+
+
+def _evaluate(plan: CoverageTargetPlan, coverage_record: CoverageRecord) -> CoverageRecord:
+    """Evaluate the Coverage Record; Waiver Set loads unless ``--no-waivers``."""
+    snapshot = _load_waivers_snapshot(plan)
+    if not isinstance(snapshot, WaiverSet):
         evaluation: dict[str, object] = dict(coverage_record.evaluation)
         evaluation.update(
             status="blocked",
@@ -278,16 +317,16 @@ def _evaluate(plan: CoverageTargetPlan, coverage_record: CoverageRecord) -> Cove
             else {},
             diagnostics=[
                 {"code": finding.code, "pointer": finding.pointer, "message": finding.message}
-                for finding in exc.findings
+                for finding in snapshot
             ],
         )
         return replace(
             coverage_record,
             evaluation=freeze_coverage_mapping(evaluation),
-            findings=(*coverage_record.findings, *exc.findings),
+            findings=(*coverage_record.findings, *snapshot),
         )
-    evaluated = evaluate_coverage_record(coverage_record, plan.criterion, waivers)
-    return replace(evaluated, findings=(*evaluated.findings, *waivers.advisories))
+    evaluated = evaluate_coverage_record(coverage_record, plan.criterion, snapshot)
+    return replace(evaluated, findings=(*evaluated.findings, *snapshot.advisories))
 
 
 def _transaction_error(

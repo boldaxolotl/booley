@@ -83,6 +83,7 @@ from ..base import BuiltinFlow
 from ..baseline_worktree import git_full_sha
 from ..invocation import default_timeout_ms
 from .build import SimulationBuildPreparationError
+from .coverage_transaction import coverage_evaluation_digest, freeze_coverage_evaluation
 from .elab_only import ElabOnlyMixin
 from .execution import (
     SelectedTestRuns,
@@ -957,7 +958,14 @@ class SimulateFlow(
     ) -> tuple[SimulationRecord, list[NewSimulationRecordRunRequest]]:
         """Build the coverage coordinator and its planned Target requests."""
         prepared = self._coverage_prepared
-        plans = {plan.handle.identity: plan for plan in prepared.targets}
+        plans = {
+            plan.handle.identity: (
+                freeze_coverage_evaluation(plan)
+                if feature_enabled("coverage-resume", enabled_features(plan.handle.project_root))
+                else plan
+            )
+            for plan in prepared.targets
+        }
         executor = CoverageAggregateExecutor(
             plans=plans,
             execution_factory=self._coverage_simulation_record_execution,
@@ -1138,6 +1146,11 @@ class SimulateFlow(
     ) -> SimulationRecordPlan:
         inspection = TargetCatalog.build(plan.handle.project_root).inspect(plan.handle)
         preview = replace(preview, groups=(plan.selected_tests,), run_groups=(plan.test_runs,))
+        kind = (
+            "coverage_test_run"
+            if feature_enabled("coverage-resume", enabled_features(plan.handle.project_root))
+            else "coverage_aggregate"
+        )
         return plan_coarse_simulation_record(
             handle=plan.handle,
             inspection=inspection,
@@ -1148,13 +1161,12 @@ class SimulateFlow(
             invocation_id=invocation_id,
             execution_id=execution_id,
             trace=self.args.trace,
-            kind=(
-                "coverage_test_run"
-                if feature_enabled("coverage-resume", enabled_features(plan.handle.project_root))
-                else "coverage_aggregate"
-            ),
+            kind=kind,
             required_suite_catalog_backed=True,
             no_waivers=self.args.no_waivers,
+            evaluation_sha256=(
+                coverage_evaluation_digest(plan) if kind == "coverage_test_run" else None
+            ),
             recorded_run_cwd=self._resumed_run_cwd,
         )
 

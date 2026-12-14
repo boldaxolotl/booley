@@ -26,6 +26,7 @@ from booley.flows.sim.record_layout import (
 )
 
 if TYPE_CHECKING:
+    from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
     from booley.flows.sim.coverage_sqlite import SqliteCoveragePointQuery
 
 REFERENCE_SCHEMA = "booley.coverage-record-reference/v1"
@@ -214,6 +215,22 @@ def _verify_resolved_query_identity(
         )
 
 
+def _verify_nested_metadata(
+    meta: CoverageRecordMetadata,
+    target_identity: str,
+    target_selector: str,
+    origin_invocation_id: int,
+) -> None:
+    if (
+        meta.target.identity != target_identity
+        or meta.target.selector != target_selector
+        or meta.invocation["id"] != origin_invocation_id
+    ):
+        raise CoverageRecordReferenceError(
+            "nested Coverage Record identity disagrees with Simulation Record"
+        )
+
+
 def build_coverage_record_reference(
     *,
     simulation_record_id: str,
@@ -234,6 +251,9 @@ def build_coverage_record_reference(
         coverage_record_path, limit=MAX_MANIFEST_BYTES, error=CoverageRecordReferenceError
     )
     with open_coverage_sqlite_query_bytes(coverage_record_path, raw) as query:
+        _verify_nested_metadata(
+            query.metadata, target_identity, target_selector, origin_invocation_id
+        )
         summary = query.metadata.summary
         assert summary is not None
         coverage_record_id = query.metadata.coverage_record_id

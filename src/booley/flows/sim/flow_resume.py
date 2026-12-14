@@ -525,14 +525,12 @@ class SimulationRecordResumeMixin:
 def _coverage_resume_refusal_reason(
     view: SimulationRecordManifestView, status: SimulationRecordRecoveryStatus, *, flag_on: bool
 ) -> str | None:
-    if flag_on and view.work_item_kind == "coverage_test_run":
-        merge_ids = view.coverage_merge_work_item_ids
-        if merge_ids and all(item_id in status.pending for item_id in merge_ids):
-            return None
-        return (
-            "an interrupted or completed coverage merge cannot be redone yet, "
-            "so start a new run instead:"
-        )
+    if (
+        flag_on
+        and view.work_item_kind == "coverage_test_run"
+        and view.coverage_merge_work_item_ids
+    ):
+        return None
     unfinished = view.unfinished_work_item_ids(status)
     if unfinished:
         item_id = unfinished[0]
