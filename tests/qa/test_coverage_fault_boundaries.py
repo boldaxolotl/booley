@@ -331,15 +331,19 @@ for count in (0, 1, 2):
     assert len(captures) == 1
     captured = json.loads(captures[0].read_text())
     assert sum(s["state"] == "complete" for s in captured["checkpoint"]["work_item_states"]) == 2
-    with pytest.raises(ValueError, match="after_completed"):
-        controller.run(
-            [sys.executable, "-c", "pass"],
-            tmp_path,
-            tmp_path / "control-bad",
-            library,
-            "rename",
-            "/simulation.json",
-            "interrupt",
-            hang_guard_s(),
-            after_completed=-1,
-        )
+    for operation, threshold in [("rename", -1), ("rename", True), ("unlink", 1)]:
+        with pytest.raises(ValueError, match="after_completed"):
+            controller.run(
+                [sys.executable, "-c", "pass"],
+                tmp_path,
+                tmp_path / f"control-bad-{operation}-{threshold}",
+                library,
+                operation,
+                "/simulation.json",
+                "interrupt",
+                hang_guard_s(),
+                after_completed=threshold,
+            )
+    non_dict = tmp_path / "non-dict.json"
+    non_dict.write_text("[1, 2]", encoding="utf-8")
+    assert controller._completed_work_items(non_dict) == 0

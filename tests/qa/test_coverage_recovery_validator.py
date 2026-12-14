@@ -109,6 +109,27 @@ def test_rejects_a_restored_control_that_failed(tmp_path: Path) -> None:
         )
 
 
+def test_corrupt_terminal_rejects_bool_eda_and_incomplete_archive(tmp_path: Path) -> None:
+    archived, restored, rejection = _evidence(tmp_path / "bool", "refused")
+    doc = json.loads(rejection.read_text(encoding="utf-8"))
+    doc["control_exit_code"] = False
+    _write(rejection, doc)
+    with pytest.raises(ValueError, match="restored control did not exit 0"):
+        recovery.validate_corrupt_terminal(archived, restored, rejection)
+
+    doc["control_exit_code"] = 0
+    doc["control_eda_processes_started"] = ["verilator"]
+    _write(rejection, doc)
+    with pytest.raises(ValueError, match="restored control launched EDA"):
+        recovery.validate_corrupt_terminal(archived, restored, rejection)
+
+    archived2, restored2, rejection2 = _evidence(tmp_path / "inc", "refused")
+    rewrite(archived2, lambda d: d.update(complete=False))
+    restored2.write_bytes(archived2.read_bytes())
+    with pytest.raises(ValueError, match=r"archived simulation\.json is not complete"):
+        recovery.validate_corrupt_terminal(archived2, restored2, rejection2)
+
+
 def _resume_items(merge_only: bool) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     half = work_item(0, "half", kind="coverage_test_run", item_result=result(bundle_id=BUNDLE))
     upper_done = work_item(
@@ -266,9 +287,36 @@ def _rm_active(interrupted: Path, _resumed: Path, _ev: Path) -> None:
             id="mismatched-bundle-id",
         ),
         pytest.param(
+            _mut_resumed(
+                lambda d: (
+                    d.update(simulation_record_id="other-record"),
+                    d["checkpoint"].update(simulation_record_id="other-record"),  # type: ignore[union-attr]
+                )
+            ),
+            "simulation_record_id changed",
+            id="record-id-changed",
+        ),
+        pytest.param(
+            _mut_resumed(
+                lambda d: edit_item(d["checkpoint"], 1, lambda i: i.update(attempt_count=3))  # type: ignore[arg-type]
+            ),
+            "did not record one resume attempt",
+            id="unfinished-attempt-count",
+        ),
+        pytest.param(
             _mut_ev(lambda d: d.update(dry_run_exit_code=2)),
             "dry-run did not exit 0",
             id="dry-run-exit",
+        ),
+        pytest.param(
+            _mut_ev(lambda d: d.update(dry_run_exit_code=False)),
+            "dry-run did not exit 0",
+            id="dry-run-exit-bool",
+        ),
+        pytest.param(
+            _mut_ev(lambda d: d.update(dry_run_eda_launches=1)),
+            "dry-run launched EDA",
+            id="dry-run-eda",
         ),
         pytest.param(
             _mut_ev(lambda d: d.update(dry_run_sha256="sha256:" + "0" * 64)),
@@ -299,6 +347,22 @@ def _rm_active(interrupted: Path, _resumed: Path, _ev: Path) -> None:
             _mut_ev(lambda d: d.update(unfinished_attempts_after=["0001-first"])),
             "unfinished work item attempt inventory count is wrong",
             id="unfinished-attempts-wrong",
+        ),
+        pytest.param(
+            _mut_ev(
+                lambda d: d.update(unfinished_attempts_after=["replacement", "0002-second", "m1"])
+            ),
+            "dropped a prior attempt",
+            id="unfinished-attempts-dropped",
+        ),
+        pytest.param(
+            _mut_ev(
+                lambda d: d.update(
+                    unfinished_attempts_after=["0001-first", "0001-first", "0002-second"]
+                )
+            ),
+            "contains duplicates",
+            id="unfinished-attempts-duplicate",
         ),
         pytest.param(_rm_active, "interrupted attempt directory is missing", id="missing-dir"),
     ],

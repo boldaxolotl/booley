@@ -24,6 +24,8 @@ def _read_source_document(source: Path, attempts: int = 100) -> dict:
 
 def _completed_work_items(source: Path) -> int:
     document = _read_source_document(source)
+    if not isinstance(document, dict):
+        return 0
     checkpoint = document.get("checkpoint")
     states = checkpoint.get("work_item_states") if isinstance(checkpoint, dict) else None
     if not isinstance(states, list):
@@ -125,8 +127,10 @@ def run(
 ) -> int:
     """Bound the child process group and preserve handshake evidence on every exit."""
     owned = owned.resolve(strict=True)
-    if after_completed < 0:
-        raise ValueError("after_completed must be non-negative")
+    if type(after_completed) is not int or after_completed < 0:
+        raise ValueError("after_completed must be a non-negative int")
+    if after_completed > 0 and operation == "unlink":
+        raise ValueError("after_completed is not supported with unlink")
     if not command or not suffix or any(c in str(owned) + suffix for c in "\n\t"):
         raise ValueError("command, safe owned root and nonempty exact suffix required")
     control.mkdir(mode=0o700, parents=False, exist_ok=False)

@@ -24,6 +24,10 @@ def _need(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _is_int(value: object, expected: int) -> bool:
+    return type(value) is int and value == expected
+
+
 def _digest(value: bytes) -> str:
     return "sha256:" + hashlib.sha256(value).hexdigest()
 
@@ -96,7 +100,7 @@ def _validate_interrupted_items(
             _need(state == "pending", f"unexpected interrupted work item state: {state!r}")
             _need(item.get("result") is None, "pending work item has a terminal result")
             _need(
-                item.get("attempt_count") == 0 and item.get("active_attempt") is None,
+                _is_int(item.get("attempt_count"), 0) and item.get("active_attempt") is None,
                 "pending work item has an active attempt",
             )
             unfinished.append(item)
@@ -139,12 +143,36 @@ def _validate_resumed_items(
     _need(len(bundles) == 1, "resumed coverage items do not share one bundle_id")
 
 
+def _check_unfinished_attempts(before: object, after: object, added: int) -> None:
+    _need(
+        isinstance(before, list)
+        and isinstance(after, list)
+        and all(isinstance(entry, str) and bool(entry) for entry in before)
+        and all(isinstance(entry, str) and bool(entry) for entry in after),
+        "unfinished work item attempt inventory is invalid",
+    )
+    before_list = cast("list[str]", before)
+    after_list = cast("list[str]", after)
+    _need(
+        len(set(before_list)) == len(before_list) and len(set(after_list)) == len(after_list),
+        "unfinished work item attempt inventory contains duplicates",
+    )
+    _need(
+        set(before_list).issubset(after_list),
+        "unfinished work item attempt inventory dropped a prior attempt",
+    )
+    _need(
+        len(after_list) == len(before_list) + added,
+        "unfinished work item attempt inventory count is wrong",
+    )
+
+
 def _validate_resume_evidence(
     evidence_path: Path, interrupted_raw: bytes, unfinished: list[dict[str, object]]
 ) -> None:
     evidence = _load(evidence_path)
-    _need(evidence.get("dry_run_exit_code") == 0, "coverage resume dry-run did not exit 0")
-    _need(evidence.get("dry_run_eda_launches") == 0, "coverage resume dry-run launched EDA")
+    _need(_is_int(evidence.get("dry_run_exit_code"), 0), "coverage resume dry-run did not exit 0")
+    _need(_is_int(evidence.get("dry_run_eda_launches"), 0), "coverage resume dry-run launched EDA")
     _need(
         evidence.get("dry_run_sha256") == _digest(interrupted_raw),
         "coverage resume dry-run mutated simulation.json",
@@ -161,21 +189,21 @@ def _validate_resume_evidence(
                 test_name in output,
                 f"coverage resume dry-run output missing unfinished test {test_name}",
             )
-    _need(evidence.get("resume_exit_code") == 0, "coverage resume did not exit 0")
-    _need(evidence.get("builds_on_resume") == 0, "coverage resume rebuilt the simulator bundle")
+    _need(_is_int(evidence.get("resume_exit_code"), 0), "coverage resume did not exit 0")
+    _need(
+        _is_int(evidence.get("builds_on_resume"), 0),
+        "coverage resume rebuilt the simulator bundle",
+    )
     completed_before = evidence.get("completed_attempts_before")
     _need(
         isinstance(completed_before, list)
         and completed_before == evidence.get("completed_attempts_after"),
         "completed work item attempt inventory changed on resume",
     )
-    unfinished_before = evidence.get("unfinished_attempts_before")
-    unfinished_after = evidence.get("unfinished_attempts_after")
-    _need(
-        isinstance(unfinished_before, list)
-        and isinstance(unfinished_after, list)
-        and len(unfinished_after) == len(unfinished_before) + len(unfinished),
-        "unfinished work item attempt inventory count is wrong",
+    _check_unfinished_attempts(
+        evidence.get("unfinished_attempts_before"),
+        evidence.get("unfinished_attempts_after"),
+        len(unfinished),
     )
 
 
@@ -222,7 +250,7 @@ def validate_corrupt_terminal(
         "archived simulation.json has no terminal result",
     )
     rejection = _load(rejection_path)
-    _need(rejection.get("exit_code") == 2, "corrupt resume did not exit 2")
+    _need(_is_int(rejection.get("exit_code"), 2), "corrupt resume did not exit 2")
     diagnostic = rejection.get("diagnostic")
     _need(
         isinstance(diagnostic, str) and bool(diagnostic.strip()),
@@ -234,7 +262,7 @@ def validate_corrupt_terminal(
         "corrupt resume created an attempt",
     )
     _need(rejection.get("eda_processes_started") == [], "corrupt resume launched EDA")
-    _need(rejection.get("control_exit_code") == 0, "restored control did not exit 0")
+    _need(_is_int(rejection.get("control_exit_code"), 0), "restored control did not exit 0")
     _need(
         attempts == rejection.get("attempts_after_restore"), "restored completed work item reran"
     )

@@ -270,19 +270,20 @@ Intent: resume and recovery never duplicate or lose evidence.
 Try:
 - Follow `../../shared/coverage/simulation-record/RUNBOOK.md` on `sim_toggle`
   (`--test half --test upper --coverage`):
-  - Per-Test-Run interruption and resume: interrupt after `half` commits while
-    `upper` runs (`faults/filesystem.py --operation rename --suffix
-    /simulation.json --gate interrupt --after-completed 2`); verify
-    `coverage_test_run` items (`half`, `upper`) and `coverage_merge` in
-    `simulation.json`; run `--resume-from
-    <...>/targets/sim_toggle/simulation.json --dry-run` → rc0, no EDA launch,
-    unchanged `simulation.json`, lists unfinished `upper@1`; confirm combining
+  - Per-Test-Run interruption and resume: interrupt `upper`'s result-commit
+    rename (`faults/filesystem.py --operation rename --suffix /simulation.json
+    --gate interrupt --after-completed 2`, leaving `half` complete and `upper`
+    uncommitted as `running` on disk); verify `coverage_test_run` items
+    (`half`, `upper`) and `coverage_merge` in `simulation.json`; run
+    `--resume-from <...>/targets/sim_toggle/simulation.json --dry-run` → rc0,
+    no build/sim/merge launch (only read-only `verilator --version`), unchanged
+    `simulation.json`, lists unfinished `upper@1`; confirm combining
     `--resume-from` with `--coverage` exits 2 (`simulation.json` restores
     coverage and waiver policy); resume with `--resume-from
-    <...>/targets/sim_toggle/simulation.json` → rc0, reuses the original
-    instrumented Simulator Bundle without rebuilding, skips `half`, finishes
-    `upper` and `coverage_merge`, and matches `expected.json` case `union`
-    (8/8) via `measurements.py`.
+    <...>/targets/sim_toggle/simulation.json --report-dir <owned>` → rc0,
+    reuses the original instrumented Simulator Bundle without rebuilding, skips
+    `half`, finishes `upper` and `coverage_merge`, and matches `expected.json`
+    case `union` (8/8) via `measurements.py`.
   - Merge-only resume: interrupt `coverage_merge` publication
     (`faults/filesystem.py --operation link --suffix
     /coverage-record/coverage.json --gate interrupt`), then resume with

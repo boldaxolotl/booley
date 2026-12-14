@@ -40,7 +40,10 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
 ## Per-Test-Run interruption and resume
 
 1. Use the shared fixture's `sim_toggle` Target with `--test half --test
-   upper`. Interrupt after `half` commits while `upper` is running:
+   upper`. Interrupt `upper`'s result-commit rename before it replaces
+   `simulation.json` (`--after-completed 2` lets `half` commit and `upper`'s
+   `running` checkpoint land, leaving `half` complete and `upper` uncommitted
+   on disk):
 
    ```bash
    python3 <asset>/faults/filesystem.py --owned <owned> --control <ctrl-1> \
@@ -56,7 +59,9 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
    byte-exact copy of the interrupted `simulation.json` and record the attempt
    inventories for completed and unfinished items.
 3. Run `booley flow sim --resume-from <...>/targets/sim_toggle/simulation.json
-   --dry-run`. It must exit 0, launch no EDA processes, leave `simulation.json`
+   --dry-run`. It must exit 0, launch no simulator builds, Test Runs, or
+   `verilator_coverage` merges (only the read-only `verilator --version`
+   collector probe runs when work remains), leave `simulation.json`
    byte-identical, and print `mismatches: 0` with `upper@1` listed as
    interrupted.
 4. Confirm `booley flow sim --resume-from
@@ -64,13 +69,15 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
    launching EDA (`simulation.json` restores the frozen coverage and waiver
    policy).
 5. Resume in place with `booley flow sim --resume-from
-   <...>/targets/sim_toggle/simulation.json`. It must exit 0, reuse the
-   original instrumented Simulator Bundle without rebuilding, skip `half`,
-   finish `upper` and `coverage_merge`, and record the shared `bundle_id`
-   across all three work-item results (with `producer_invocation_id` showing
-   the original invocation on `half` and the resumed invocation on `upper`).
+   <...>/targets/sim_toggle/simulation.json --report-dir <owned>`. It must exit
+   0, reuse the original instrumented Simulator Bundle without rebuilding, skip
+   `half`, finish `upper` and `coverage_merge`, and record the shared
+   `bundle_id` across all three work-item results (with `producer_invocation_id`
+   showing the original invocation on `half` and the resumed invocation on
+   `upper`).
 6. Write a resume evidence JSON with `dry_run_exit_code`,
-   `dry_run_eda_launches`, `dry_run_sha256`, `dry_run_output`,
+   `dry_run_eda_launches` (builds, Test Runs, and merges; excludes the
+   read-only `verilator --version` probe), `dry_run_sha256`, `dry_run_output`,
    `resume_exit_code`, `builds_on_resume`, `completed_attempts_before`,
    `completed_attempts_after`, `unfinished_attempts_before`, and
    `unfinished_attempts_after`. Call
@@ -103,8 +110,9 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
 2. Confirm `half` and `upper` are `complete` in `simulation.json` while
    `coverage_merge` is `running` with an active attempt directory. Save the
    interrupted `simulation.json` copy, run `--resume-from ... --dry-run` (rc 0,
-   no EDA launch, `mismatches: 0`), then resume with `booley flow sim
-   --resume-from <...>/targets/sim_toggle/simulation.json`.
+   no simulator builds, Test Runs, or merges, `mismatches: 0`), then resume with
+   `booley flow sim --resume-from <...>/targets/sim_toggle/simulation.json
+   --report-dir <owned>`.
 3. Confirm resume exits 0, completes the merge from kept Test Runs without
    rebuilding or rerunning `half` or `upper`, passes
    `validate_recovery.validate_coverage_resume(...)`, and passes
@@ -117,13 +125,13 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
    `checkpoint.work_item_states[]` (`"pass"` → `"Pass"`). Save the valid and
    corrupt digests, the attempt inventory, and a timestamped process sample.
 2. Resume with `booley flow sim --resume-from
-   <...>/targets/sim_toggle/simulation.json`. It must exit 2 with an unchanged
-   attempt inventory and no EDA process launch. Save the diagnostic and the
-   rejected corrupt bytes.
+   <...>/targets/sim_toggle/simulation.json --report-dir <owned>`. It must exit
+   2 with an unchanged attempt inventory and no EDA process launch. Save the
+   diagnostic and the rejected corrupt bytes.
 3. Restore only the archived `simulation.json` bytes, verify their digest, and
-   resume again from the same `simulation.json`. It must exit 0 without
-   launching EDA, without rerunning any Test Run or merge, and with an
-   unchanged attempt inventory.
+   resume again from the same `simulation.json` with `--report-dir <owned>`. It
+   must exit 0 without launching EDA, without rerunning any Test Run or merge,
+   and with an unchanged attempt inventory.
 4. Build the rejection record from captured exit codes, diagnostic, process
    samples, inventories, and digests: `exit_code`, `diagnostic`,
    `attempts_before`, `attempts_after`, `attempts_after_restore`,
@@ -139,10 +147,10 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
    keeping the `sim/<N>/targets/sim_toggle/simulation.json` layout.
 2. Locate the `simulator_executable` recorded under `record/build-variants/`,
    set mode `0600` on the copied executable, and alter its bytes.
-3. Run `booley flow sim --resume-from <copy>/targets/sim_toggle/simulation.json`
-   and the same command with `--dry-run`. Each must exit 2 before any EDA
-   launch, print a fresh `booley flow sim ... --coverage` command, and leave
-   `simulation.json` and the attempt inventory unchanged.
+3. Run `booley flow sim --resume-from <copy>/targets/sim_toggle/simulation.json
+   --report-dir <owned>` and the same command with `--dry-run`. Each must exit
+   2 before any EDA launch, print a fresh `booley flow sim ... --coverage`
+   command, and leave `simulation.json` and the attempt inventory unchanged.
 
 ## Resources and cleanup
 

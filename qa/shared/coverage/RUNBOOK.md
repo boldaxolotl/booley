@@ -287,10 +287,10 @@ python3 <asset>/faults/filesystem.py --owned <owned-root> --control <new-control
 The library intercepts `link`, `linkat`, `rename`, `renameat`, `renameat2`,
 `unlink`, `unlinkat` and `rmdir` (reported as `unlink`); `*at` paths resolve
 through their directory descriptors. `--gate` defaults to `any`,
-`--after-completed` (default `0`) passes checkpoint events through until the
-staged JSON reports at least `<count>` completed work items, and `--control`
-must not exist yet. It matches the owned root, the operation and the exact
-suffix,
+`--after-completed` (default `0`; unsupported with `unlink`) passes checkpoint
+events through until the staged JSON reports at least `<count>` completed work
+items, and `--control` must not exist yet. It matches the owned root, the
+operation and the exact suffix,
 writes and fsyncs an event naming the operation, source and destination, then
 waits at most 20 seconds for the controller's answer. An exclusive shared
 `consumed` marker allows exactly one EIO across all descendants. The
