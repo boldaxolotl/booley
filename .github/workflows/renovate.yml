@@ -46,7 +46,7 @@ jobs:
       - name: Run Renovate
         env:
           # Moved by Renovate itself (custom manager in .github/renovate.json).
-          IMAGE: renovate/renovate:45.23.2@sha256:160dba96ab1334b6834bdcb33bea918178b358633d8e127a1aa03c3872640a80
+          IMAGE: renovate/renovate:45.32.5@sha256:96a5f517a981449ae2096c5c773056b333909859c26de77a5231af22511254ec
           # The token reaches the container by name (--env), never on the command line.
           RENOVATE_TOKEN: ${{ steps.app-token.outputs.token }}
           RENOVATE_PLATFORM: github
