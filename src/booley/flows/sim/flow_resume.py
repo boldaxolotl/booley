@@ -11,7 +11,7 @@ import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.flows.endpoint_admission import AdmissionContext
@@ -163,7 +163,7 @@ class SimulationRecordResumeMixin:
                 exit_code=EXIT_ERROR, report_text=f"Simulation Record integrity failure: {exc}"
             )
         flag_on = feature_enabled("coverage-resume", enabled_features(Path(self.args.work_dir)))
-        reason = _coverage_resume_refusal_reason(manifest, view, status, flag_on=flag_on)
+        reason = _coverage_resume_refusal_reason(view, status, flag_on=flag_on)
         if reason is None:
             return None
         command, note = self._new_run_command(validated, view)
@@ -395,20 +395,19 @@ class SimulationRecordResumeMixin:
         if (refusal := _resume_run_cwd_refusal(request, status)) is not None:
             return refusal
         if view.is_coverage:
-            return self._verify_coverage_resume_bundle(validated, observed)
+            return self._verify_coverage_resume_bundle(validated, observed, view)
         return None
 
     def _verify_coverage_resume_bundle(
-        self, validated: ValidatedResumeManifest, observed: SimulationRecordRecoveryStatus
+        self,
+        validated: ValidatedResumeManifest,
+        observed: SimulationRecordRecoveryStatus,
+        view: SimulationRecordManifestView,
     ) -> EndpointOutcome | None:
-        target = cast(Mapping[str, str], validated.manifest.document["target"])
-        identity = f"{target['vlnv']}#{target['name']}"
         plans = {plan.handle.identity: plan for plan in self._coverage_prepared.targets}
-        target_plan = plans.get(identity)
+        target_plan = plans.get(view.target.identity)
         assert target_plan is not None, "prepared coverage resume has a target plan"
-        trace = cast(
-            bool, cast(Mapping[str, object], validated.manifest.document["workload"])["trace"]
-        )
+        trace = view.trace
         commands = frozen_pre_sim_commands(validated.manifest)
 
         def collector_check() -> SimulationBuildResult:
@@ -454,7 +453,7 @@ class SimulationRecordResumeMixin:
             if lock_error is not None:
                 return lock_error
             if view.is_coverage:
-                bundle_error = self._verify_coverage_resume_bundle(validated, observed)
+                bundle_error = self._verify_coverage_resume_bundle(validated, observed, view)
                 if bundle_error is not None:
                     return bundle_error
             steps = record_run.start(admission, invocation, manifest_published)
@@ -524,17 +523,10 @@ class SimulationRecordResumeMixin:
 
 
 def _coverage_resume_refusal_reason(
-    manifest: SimulationRecordManifest,
-    view: SimulationRecordManifestView,
-    status: SimulationRecordRecoveryStatus,
-    *,
-    flag_on: bool,
+    view: SimulationRecordManifestView, status: SimulationRecordRecoveryStatus, *, flag_on: bool
 ) -> str | None:
     if flag_on and view.work_item_kind == "coverage_test_run":
-        items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
-        merge_ids = [
-            cast(str, item["work_item_id"]) for item in items if item["kind"] == "coverage_merge"
-        ]
+        merge_ids = view.coverage_merge_work_item_ids
         if merge_ids and all(item_id in status.pending for item_id in merge_ids):
             return None
         return (
