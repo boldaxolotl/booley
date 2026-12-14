@@ -84,6 +84,12 @@ lists it under `ACCEPTED WAIVERS` with your reason, and later re-checks keep it
 waived. A refused waiver leaves the finding judged as
 `fixed`, `still open` or `can't tell`, and the report says why it was refused.
 
+During a re-check, the Reviewer may also re-grade a `still open` finding's
+severity up or down with a reason when inspecting the current files justifies
+it. Gated runs (`--fail-on`) use the new severity, and the report lists
+re-grades with their reasons under `RE-GRADES`. Only the Reviewer can re-grade
+a finding.
+
 ### Reviewing only a change
 
 Ask for a review of what changed since a commit or branch, for example

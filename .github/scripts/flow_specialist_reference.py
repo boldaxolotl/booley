@@ -208,7 +208,10 @@ _REVIEWER_RECHECK = (
     "`fail_on`, only `still open` and `can't tell` findings count. To leave a "
     'finding as it is, pass `waive=[["<finding-id>", "<reason>"]]` (CLI: `--waive '
     '<finding-id> "<reason>"`) with `recheck`; the Reviewer accepts or refuses '
-    "each proposal, and an accepted `waived` finding never counts for `fail_on`."
+    "each proposal, and an accepted `waived` finding never counts for `fail_on`. "
+    "On a `still open` finding, the Reviewer may re-grade severity up or down "
+    "with a reason; `fail_on` uses the new severity, re-grades are listed under "
+    "`RE-GRADES`, and the Developer Agent cannot supply a severity."
 )
 
 

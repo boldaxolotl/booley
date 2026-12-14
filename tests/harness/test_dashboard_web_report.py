@@ -458,6 +458,7 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         exit_code=1,
     )
     rev_issue = {
+        "finding_id": f"F-{xss}",
         "severity": f"sev-{xss}",
         "status": f"st-{xss}",
         "category": xss,
@@ -465,6 +466,12 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         "line": 7,
         "summary": xss,
         "fix_suggestion": xss,
+        "regrade": {
+            "original_severity": f"orig-{xss}",
+            "severity": f"sev-{xss}",
+            "reason": xss,
+            "actor": "reviewer",
+        },
     }
     rev_contract = {
         "category": xss,
@@ -1943,6 +1950,15 @@ def _review_verify_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
                     _rrow(f"F-OPEN{s}", "MAJOR", "still_open", f"still open{s}", 5),
                     _rrow("F-FIX", "CRITICAL", "fixed", "fixed ok", 6),
                     _rrow("F-WOK", "MAJOR", "waived", "waived ok", 7),
+                    {
+                        **_rrow("F-REG", "MINOR", "still_open", f"regraded{s}", 9),
+                        "regrade": {
+                            "original_severity": "MAJOR",
+                            "severity": "MINOR",
+                            "reason": f"bounded{s}",
+                            "actor": "reviewer",
+                        },
+                    },
                 ],
                 waivers=waivers,
             ),
@@ -2111,6 +2127,10 @@ def test_report_page_renders_review_reports(world, monkeypatch):
         "accepted",
         "refused",
         "not judged",
+        "<h2>Re-grades</h2>",
+        "F-REG",
+        "MAJOR → MINOR",
+        "bounded",
         "<h2>Needs you</h2>",
         "unverified (review errored)",
         "<h2>Fixed</h2>",
@@ -2146,3 +2166,36 @@ def test_report_page_renders_review_reports(world, monkeypatch):
         monkeypatch.setattr(obj, attr, _forbid)
     view = render_root_report("review", verify_doc)
     assert view is not None and "F-FIX" in view.body_html
+    assert view.body_html.index("<h2>Waivers</h2>") < view.body_html.index("<h2>Re-grades</h2>")
+
+    from booley.harness.dashboard.web_job_report_specialists import render_specialist_sections
+
+    spec_html = render_specialist_sections(
+        "reviewer",
+        {
+            "issue_list": [
+                {
+                    **_rrow("F-R1", "MINOR", "still_open", "downgraded", 3),
+                    "regrade": {
+                        "original_severity": "MAJOR",
+                        "severity": "MINOR",
+                        "reason": "bounded <ok>",
+                        "actor": "reviewer",
+                    },
+                },
+                {
+                    **_rrow("F-R2", "MAJOR", "still_open", "restored", 4),
+                    "regrade": {
+                        "original_severity": "MAJOR",
+                        "severity": "MAJOR",
+                        "reason": "back to major",
+                        "actor": "reviewer",
+                    },
+                },
+            ]
+        },
+    )
+    assert spec_html is not None
+    assert "<h2>Re-grades</h2>" in spec_html
+    assert "MAJOR → MINOR" in spec_html and "bounded &lt;ok&gt;" in spec_html
+    assert "MAJOR → MAJOR (restored)" in spec_html

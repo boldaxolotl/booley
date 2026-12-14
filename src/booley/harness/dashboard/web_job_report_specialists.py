@@ -208,6 +208,33 @@ def _render_reviewer_findings(raw_list: Sequence[object]) -> str:
     )
 
 
+def _render_reviewer_regrades(raw_list: Sequence[object]) -> str | None:
+    rows: list[tuple[str, Sequence[str]]] = []
+    for item in _dicts(raw_list):
+        rg = as_dict(item.get("regrade"))
+        if rg is None:
+            continue
+        orig, sev, reason = (
+            _s(rg, "original_severity").upper(),
+            _s(rg, "severity").upper(),
+            _s(rg, "reason"),
+        )
+        if not (orig and sev and reason):
+            continue
+        move = f"{orig} → {sev} (restored)" if orig == sev else f"{orig} → {sev}"
+        rows.append(
+            (
+                "row-warn",
+                (_cell(item, "finding_id", mono=True), _clip_esc(move), _clip_esc(reason)),
+            )
+        )
+    if not rows:
+        return None
+    shown = rows[:_MAX_ROWS]
+    note = _notes(len(shown), len(rows), len(rows), "re-grades")
+    return _card("Re-grades", _table(("Finding ID", "Severity", "Reason"), shown) + note)
+
+
 def _render_reviewer_refused_waivers(raw: Sequence[object]) -> str:
     if not (refused := _dicts(raw)):
         return _malformed_card("Refused Waivers", "refused waivers")
@@ -231,6 +258,8 @@ def _render_reviewer(detail: Mapping[str, Any], *, mode: str = "") -> str | None
     parts = [_kv_card("Review Summary", summary)] if summary else []
     if isinstance(raw_list, list):
         parts.append(_render_reviewer_findings(raw_list))
+        if regrades_card := _render_reviewer_regrades(raw_list):
+            parts.append(regrades_card)
     if isinstance(raw_refused := detail.get("refused_waivers"), list) and raw_refused:
         parts.append(_render_reviewer_refused_waivers(raw_refused))
     return "".join(parts)
