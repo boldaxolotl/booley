@@ -268,17 +268,43 @@ on: baseline.analysis, baseline.policy, baseline.multi.
 ### 6. cov-retention — Simulation Record recovery (~40 min)
 Intent: resume and recovery never duplicate or lose evidence.
 Try:
-- Follow `../../shared/coverage/simulation-record/RUNBOOK.md`: interrupt
-  `sim_toggle half --coverage` mid-collection; resume and `--dry-run` from the
-  Target's `simulation.json` → rc2 before any EDA launch naming a new
-  `--coverage` run, attempt inventory unchanged; the fresh run is the control;
-  break the grade of the terminal checkpoint result in `simulation.json` → rc2
-  before any EDA launch; restore the exact `simulation.json` bytes → the same
-  resume refuses like any coverage record (rc2, naming a new `--coverage` run)
-  before any EDA launch.
-  Cross-check with `validate_aggregate.py` and `validate_recovery.py` in
+- Follow `../../shared/coverage/simulation-record/RUNBOOK.md` on `sim_toggle`
+  (`--test half --test upper --coverage`):
+  - Per-Test-Run interruption and resume: interrupt `upper`'s result-commit
+    rename (`faults/filesystem.py --operation rename --suffix /simulation.json
+    --gate interrupt --after-completed 2`, leaving `half` complete and `upper`
+    uncommitted as `running` on disk); verify `coverage_test_run` items
+    (`half`, `upper`) and `coverage_merge` in `simulation.json`; run
+    `--resume-from <...>/targets/sim_toggle/simulation.json --dry-run` → rc0,
+    no build/sim/merge launch (only read-only `verilator --version`), unchanged
+    `simulation.json`, lists unfinished `upper@1`; confirm combining
+    `--resume-from` with `--coverage` exits 2 (`simulation.json` restores
+    coverage and waiver policy); resume with `--resume-from
+    <...>/targets/sim_toggle/simulation.json --report-dir <owned>` → rc0,
+    reuses the original instrumented Simulator Bundle without rebuilding, skips
+    `half`, finishes `upper` and `coverage_merge`, and matches `expected.json`
+    case `union` (8/8) via `measurements.py`.
+  - Merge-only resume: interrupt `coverage_merge` publication
+    (`faults/filesystem.py --operation link --suffix
+    /coverage-record/coverage.json --gate interrupt`), then resume with
+    `--resume-from` → rc0, finishes merge from kept Test Runs without
+    rebuilding or rerunning `half`/`upper`, and passes `measurements.py --case
+    union`.
+  - Corrupt terminal checkpoint and complete-record resume: break `"pass"` →
+    `"Pass"` on a terminal result in `checkpoint.work_item_states[]` →
+    `--resume-from` exits 2 before any EDA launch with unchanged attempt
+    inventory; restore the exact archived `simulation.json` bytes →
+    `--resume-from` exits 0 with no EDA launch, no merge, and unchanged attempt
+    inventory.
+  - Tampered-build refusal: on a separate copy of the interrupted invocation,
+    modify the simulator executable under `record/build-variants/` →
+    `--resume-from` and `--dry-run` exit 2 before any EDA launch naming a fresh
+    `booley flow sim ... --coverage` command, leaving `simulation.json` and the
+    attempt inventory unchanged.
+  Cross-check with `validate_recovery.py` in
   `../../shared/coverage/simulation-record/`.
-Look for: number reuse, a restored work item that reruns.
+Look for: number reuse, a completed Test Run that reruns, an unnecessary
+rebuild on resume, or a corrupt checkpoint that launches EDA.
 Depends on: baseline.retention.
 
 ### 7. cov-closure — Test-gap closure as a Measured Commit; waivers decided by the operator (~65 min)
