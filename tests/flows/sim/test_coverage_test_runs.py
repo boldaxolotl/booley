@@ -772,8 +772,9 @@ def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupte
 
 
 def _mutate_resumed_build_for_scenario(sim_json: Path, scenario: str) -> None:
-    import shutil
     import uuid
+
+    from booley.core.directories import safe_rmtree
 
     record_root = sim_json.parent / "record"
     build_dir = next((record_root / "build-variants").rglob("build-result.json")).parent
@@ -782,7 +783,7 @@ def _mutate_resumed_build_for_scenario(sim_json: Path, scenario: str) -> None:
         simv.chmod(0o600)
         simv.write_bytes(b"tampered simulator")
     elif scenario in {"missing-bundle-ready", "missing-bundle-blocked"}:
-        shutil.rmtree(build_dir)
+        safe_rmtree(build_dir)
     elif scenario == "bundle-id-mismatch":
         cp_doc = json.loads(sim_json.read_text(encoding="utf-8"))
         cp_doc["checkpoint"]["work_item_states"][0]["result"]["bundle_id"] = str(uuid.uuid4())
@@ -824,10 +825,12 @@ def test_flagged_coverage_resume_refuses_unverified_or_missing_original_build(
                 raise KeyboardInterrupt("stop after first blocked item")
 
         with pytest.raises(KeyboardInterrupt):
-            _coverage(tmp_path, _FailBuild(), checkpoint=stop_after_first, test=("reset", "wrap"))
+            _coverage(
+                tmp_path, _FailBuild(), checkpoint=stop_after_first, test=("reset+short", "wrap@5")
+            )
     else:
         with pytest.raises(KeyboardInterrupt):
-            _coverage(tmp_path, _StopAfterRuns(1), test=("reset", "wrap"))
+            _coverage(tmp_path, _StopAfterRuns(1), test=("reset+short", "wrap@5"))
 
     sim_json = _sim_json(tmp_path)
     _mutate_resumed_build_for_scenario(sim_json, scenario)
@@ -840,6 +843,8 @@ def test_flagged_coverage_resume_refuses_unverified_or_missing_original_build(
     )
     assert resumed.exit_code == 2 and expected_error in resumed.outcome.report_text
     assert "booley flow sim --target sim_0" in resumed.outcome.report_text
+    assert "--test=reset+short@" in resumed.outcome.report_text
+    assert "--test=wrap@5" in resumed.outcome.report_text
     assert "--coverage" in resumed.outcome.report_text
     assert exec_obj.builds == 0 and exec_obj.runs == [] and sim_json.read_bytes() == frozen
     assert sorted((record_root / "work-items").rglob("attempts/*")) == attempts_before
@@ -848,6 +853,8 @@ def test_flagged_coverage_resume_refuses_unverified_or_missing_original_build(
         dry = _coverage(tmp_path, exec_obj, resume_from=sim_json, dry_run=True)
         assert dry.exit_code == 2 and expected_error in dry.outcome.report_text
         assert "booley flow sim --target sim_0" in dry.outcome.report_text
+        assert "--test=reset+short@" in dry.outcome.report_text
+        assert "--test=wrap@5" in dry.outcome.report_text
 
 
 @pytest.mark.parametrize(
@@ -984,7 +991,6 @@ def test_coverage_resume_flag_and_record_kind_gate(tmp_path, monkeypatch, featur
         _coverage(flag_root, _StopAfterRuns(1), test=("reset", "wrap"))
     flag_json = _sim_json(flag_root)
     (flag_root / ".booley/config/booley.toml").unlink(missing_ok=True)
-    monkeypatch.delenv("BOOLEY_FEATURES", raising=False)
     refused_off = _coverage(flag_root, resume_from=flag_json)
     assert refused_off.exit_code == 2
 
@@ -1008,3 +1014,92 @@ def test_coverage_resume_flag_and_record_kind_gate(tmp_path, monkeypatch, featur
     feature_flags.enable(flag_root / ".booley", "coverage-resume")
     resumed = _coverage(flag_root, NativeExecution(), resume_from=flag_json)
     assert resumed.exit_code == 0, resumed.outcome.report_text
+
+
+def test_flagged_coverage_resume_collector_unavailable_preserves_pending_merge(
+    tmp_path, monkeypatch, feature_flags
+):
+    from booley.flows.sim.verilator_coverage import VerilatorCollectorIdentity
+
+    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+
+    def stop_before_merge(boundary):
+        if boundary == "before:simulation_attempt" and _checkpoint_states(_sim_json(tmp_path)) == [
+            "complete",
+            "complete",
+            "pending",
+        ]:
+            raise KeyboardInterrupt("stop before merge")
+
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(
+            tmp_path,
+            NativeExecution(cycles=7),
+            checkpoint=stop_before_merge,
+            test=("reset", "wrap"),
+        )
+    sim_json = _sim_json(tmp_path)
+    attempts_before = sorted((sim_json.parent / "record" / "work-items").rglob("attempts/*"))
+
+    class _UnpinnedResume(NativeExecution):
+        def bind_recovered_bundle(self, bundle_root, executable_paths, build_execution, *, trace):
+            super().bind_recovered_bundle(
+                bundle_root, executable_paths, build_execution, trace=trace
+            )
+            return SimulationBuildResult(
+                True, collector=VerilatorCollectorIdentity("v5.000", "0" * 40)
+            )
+
+    dry = _coverage(tmp_path, _UnpinnedResume(), resume_from=sim_json, dry_run=True)
+    assert dry.exit_code == 2
+    assert "Fix the Verilator environment and resume again" in dry.outcome.report_text
+    assert "Start a new run instead" not in dry.outcome.report_text
+
+    failed = _coverage(tmp_path, _UnpinnedResume(), resume_from=sim_json)
+    assert failed.exit_code == 2
+    assert "Fix the Verilator environment and resume again" in failed.outcome.report_text
+    assert "Start a new run instead" not in failed.outcome.report_text
+    assert _checkpoint_states(sim_json) == ["complete", "complete", "pending"]
+    assert (
+        sorted((sim_json.parent / "record" / "work-items").rglob("attempts/*")) == attempts_before
+    )
+
+    recovered_exec = NativeExecution(cycles=7)
+    resumed = _coverage(tmp_path, recovered_exec, resume_from=sim_json)
+    assert resumed.exit_code == 0, resumed.outcome.report_text
+    assert recovered_exec.builds == 0 and recovered_exec.runs == []
+
+
+def test_coverage_record_validates_run_provenance_boundary_types(
+    tmp_path, monkeypatch, feature_flags
+):
+    from booley.flows.sim.coverage_record import (
+        CoverageRecordValidationError,
+        DurableTargetIdentity,
+        decode_manifest,
+    )
+
+    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+    result = _coverage(tmp_path, NativeExecution(cycles=7), test=("reset",))
+    assert result.exit_code == 0
+    record_path = next((tmp_path / "reports").rglob("coverage-record/coverage.json"))
+    doc = json.loads(record_path.read_text(encoding="utf-8"))
+    target_id = DurableTargetIdentity(doc["target"]["identity"])
+    for bad_inv in (True, 0, -1, "1"):
+        bad = json.loads(json.dumps(doc))
+        bad["tests"]["runs"][0]["producer_invocation_id"] = bad_inv
+        with pytest.raises(CoverageRecordValidationError) as exc_info:
+            decode_manifest(bad, [], target_id)
+        assert any(
+            f.code == "COV_FIELD_TYPE" and f.pointer.endswith("/producer_invocation_id")
+            for f in exc_info.value.findings
+        ), f"expected COV_FIELD_TYPE for producer_invocation_id={bad_inv!r}"
+    for bad_aid in ("", 123, None):
+        bad = json.loads(json.dumps(doc))
+        bad["tests"]["runs"][0]["attempt_id"] = bad_aid
+        with pytest.raises(CoverageRecordValidationError) as exc_info:
+            decode_manifest(bad, [], target_id)
+        assert any(
+            f.code == "COV_FIELD_TYPE" and f.pointer.endswith("/attempt_id")
+            for f in exc_info.value.findings
+        ), f"expected COV_FIELD_TYPE for attempt_id={bad_aid!r}"

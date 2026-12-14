@@ -1653,19 +1653,21 @@ def collect_aborted_snapshot(
     execution: SimulationExecutionPort,
     *,
     committed_indices: Sequence[int],
-    aborted_index: int,
+    aborted_index: int | None,
+    abort_message: str = "infrastructure error",
+    abort_code: str = "COV_INFRASTRUCTURE_ERROR",
 ) -> CoverageCollectionResult:
     """Build an infrastructure-abort collection snapshot in frozen plan order."""
     variant = SimulationBuildVariant(trace=request.trace, coverage=True)
     build = CoverageBuildEvidence(variant, VERILATOR_COVERAGE_INSTRUMENTATION)
     committed = set(committed_indices)
     collected: list[_CollectedRun] = []
-    message = "infrastructure error"
-    code = "COV_INFRASTRUCTURE_ERROR"
+    message = abort_message
+    code = abort_code
     for index, selected in enumerate(request.selected_tests, start=1):
         if index in committed:
             collected.append(_collect_one_run(request, execution, index, selected))
-        elif index == aborted_index:
+        elif aborted_index is not None and index == aborted_index:
             try:
                 item = _collect_one_run(request, execution, index, selected)
             except OSError as exc:

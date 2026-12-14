@@ -1268,18 +1268,51 @@ def _gated_shared_executor(build_root: Path, handle, entered, release, compile_c
     return base_exec
 
 
+def _lane_request(manifest, item, project, store, handle, inv_id: int):
+    from booley.flows.sim.record.coordinator import WorkExecutionRequest
+
+    aid = str(uuid.uuid4())
+    ordinal, adir = store.allocate_attempt_directory(item["work_item_id"], aid)
+    return WorkExecutionRequest(
+        manifest=manifest,
+        work_item=item,
+        project_root=project,
+        bundle_store=store,
+        policy=SimulationRecordPolicy(),
+        attempt_id=aid,
+        attempt_ordinal=ordinal,
+        attempt_directory=adir,
+        admission=_admission(),
+        producer_invocation_id=inv_id,
+        target_handle=handle,
+    )
+
+
+def _install_settle_signal(base_exec):
+    import threading
+
+    entering, in_settle = threading.Event(), threading.Event()
+    orig_settle = base_exec._shared.settle
+
+    def _observed_settle(*args, **kwargs):
+        if entering.is_set():
+            in_settle.set()
+        return orig_settle(*args, **kwargs)
+
+    base_exec._shared.settle = _observed_settle  # type: ignore[method-assign]
+    return entering, in_settle
+
+
 def _run_concurrent_hdl_lanes(tmp_path: Path):
     import threading
 
-    from booley.flows.sim.record.coordinator import WorkExecutionRequest
     from tests.time_budget import hang_guard_s
 
     hdl_root = tmp_path / "hdl"
     hdl_root.mkdir()
     project, build_root = _project_with_build(hdl_root)
     (build_root / "input.bin").write_bytes(b"data")
-    handle = _handle(project)
-    manifest = _two_item_manifest()
+    handle, manifest = _handle(project), _two_item_manifest()
     store = SimulatorBundleStore(hdl_root / "reports/1/targets/sim/record")
     store.ensure_root()
     entered, release = threading.Event(), threading.Event()
@@ -1287,46 +1320,43 @@ def _run_concurrent_hdl_lanes(tmp_path: Path):
     base_exec = _gated_shared_executor(
         build_root, handle, entered, release, compile_count, launches
     )
-    items = manifest.document["work_items"]
-    results: list[object] = []
-    errors: list[BaseException] = []
+    t1_entering, t1_in_settle = _install_settle_signal(base_exec)
+    items, results, errors = manifest.document["work_items"], [], []
 
     def _run_lane(idx: int, inv_id: int) -> None:
         try:
-            item = items[idx]
-            aid = str(uuid.uuid4())
-            ordinal, adir = store.allocate_attempt_directory(item["work_item_id"], aid)
-            req = WorkExecutionRequest(
-                manifest=manifest,
-                work_item=item,
-                project_root=project,
-                bundle_store=store,
-                policy=SimulationRecordPolicy(),
-                attempt_id=aid,
-                attempt_ordinal=ordinal,
-                attempt_directory=adir,
-                admission=_admission(),
-                producer_invocation_id=inv_id,
-                target_handle=handle,
-            )
+            req = _lane_request(manifest, items[idx], project, store, handle, inv_id)
+            if idx == 1:
+                t1_entering.set()
             results.append(base_exec.execute(req))
         except BaseException as exc:  # noqa: BLE001 — capture thread failures for main thread assert
             errors.append(exc)
             entered.set()
+            t1_in_settle.set()
 
     t0, t1 = (
         threading.Thread(target=_run_lane, args=(0, 1)),
         threading.Thread(target=_run_lane, args=(1, 1)),
     )
     t0.start()
-    assert entered.wait(timeout=hang_guard_s())
-    t1.start()
-    release.set()
-    t0.join(timeout=hang_guard_s())
-    t1.join(timeout=hang_guard_s())
-    assert not t0.is_alive() and not t1.is_alive() and not errors, errors
-    assert len(results) == 2 and compile_count == [1] and len(launches) == 2
-    assert results[0].document["bundle_id"] == results[1].document["bundle_id"]
+    try:
+        assert entered.wait(timeout=hang_guard_s())
+        t1.start()
+        assert t1_in_settle.wait(timeout=hang_guard_s())
+    finally:
+        release.set()
+        t0.join(timeout=hang_guard_s())
+        if t1.ident is not None:
+            t1.join(timeout=hang_guard_s())
+    assert (
+        not t0.is_alive()
+        and not t1.is_alive()
+        and not errors
+        and len(results) == 2
+        and compile_count == [1]
+        and len(launches) == 2
+        and results[0].document["bundle_id"] == results[1].document["bundle_id"]
+    ), errors
     _run_lane(0, 2)
     assert not errors and compile_count == [2]
     return base_exec
@@ -1342,5 +1372,3 @@ def test_both_executors_use_one_shared_build_memo_and_concurrent_hdl_lanes_build
 
     assert isinstance(base_exec._shared, SharedBuildMemo)
     assert isinstance(cov_exec_2._shared, SharedBuildMemo)
-    assert not hasattr(base_exec, "_shared_ready")
-    assert not hasattr(base_exec, "_shared_locks")

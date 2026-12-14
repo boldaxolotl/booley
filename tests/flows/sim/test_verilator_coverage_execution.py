@@ -1931,7 +1931,6 @@ def test_verilator_coverage_execution_binds_recovered_bundle_without_rebuilding(
     )
     with _built_coverage(execution, target) as built:
         assert built.success
-        assert hasattr(execution, "build_recovery_document")
         build_execution = execution.build_recovery_document()
         source_root, artifacts = execution.authenticated_image()
         bundle_root = tmp_path / "recovered-bundle"
@@ -1950,7 +1949,6 @@ def test_verilator_coverage_execution_binds_recovered_bundle_without_rebuilding(
         options=SimulationOptions(),
         provenance_path=tmp_path / "BOOLEY-SOURCE.txt",
     )
-    assert hasattr(resumed, "bind_recovered_bundle")
     bound = resumed.bind_recovered_bundle(
         bundle_root, tuple(executable_paths), build_execution, trace=False
     )

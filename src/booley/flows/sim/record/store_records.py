@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar, Generic, TypeVar, cast
+from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
@@ -153,6 +153,22 @@ class SettledSharedBuild(Generic[_StateT]):
     fresh: bool = False
 
 
+class RecoveredSharedBuild(Protocol):
+    """Structural view of ``SharedBuildRecovery`` without importing ``bundle_store``."""
+
+    @property
+    def directory(self) -> Path: ...
+
+    @property
+    def result(self) -> BundleBuildResult: ...
+
+    @property
+    def bundle(self) -> SimulatorBundle | None: ...
+
+    @property
+    def build_execution(self) -> Mapping[str, object] | None: ...
+
+
 class SharedBuildMemo(Generic[_StateT]):
     """Single per-record, per-variant shared-build memo for all Simulation Record executors."""
 
@@ -224,7 +240,7 @@ class SharedBuildMemo(Generic[_StateT]):
     def _adopt_recovered(
         self,
         key: tuple[Path, str, int],
-        recovered: Any,
+        recovered: RecoveredSharedBuild,
         recover: Callable[[SharedReadyBundle[None]], SharedReadyBundle[_StateT]],
         validate_failure: Callable[[SharedBuildFailure], None] | None,
     ) -> SettledSharedBuild[_StateT]:

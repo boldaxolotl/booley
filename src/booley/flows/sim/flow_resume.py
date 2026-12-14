@@ -1,7 +1,8 @@
 """Simulation Record resume (`--resume-from`) for the Simulation Flow.
 
 The validated manifest, never ``progress.json``, decides what resume recovers.
-A coverage Simulation Record never resumes.
+Per-Test-Run coverage Simulation Records resume behind the ``coverage-resume``
+Feature Flag; aggregate coverage records remain refused.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from booley.flows.test_runs import TestRun
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_SUCCESS, EndpointOutcome
 from booley.targets.domain import FuseSocError
 
+from .execution.contract import SimulationOptions
 from .record import (
     NewSimulationRecordPreviewRequest,
     SimulationRecord,
@@ -30,7 +32,11 @@ from .record import (
     ValidatedResumeManifest,
     mark_resumed,
 )
-from .record.coverage_execution import verify_resumed_coverage_bundle
+from .record.coverage_execution import (
+    CoverageCollectorUnavailableError,
+    verify_resumed_coverage_bundle,
+)
+from .record.model import frozen_pre_sim_commands
 from .record.planning import (
     SimulationRecordWorkloadMismatchError,
     WorkloadDiagnostic,
@@ -43,8 +49,10 @@ from .test_selection import get_test_names
 if TYPE_CHECKING:
     from contextlib import ExitStack
 
+    from booley.flows.sim.coverage_invocation import CoverageTargetPlan
     from booley.flows.sim.mode import SimulationMode
     from booley.flows.sim.request import SimRequest
+    from booley.flows.sim.verilator_coverage import AuthenticatedSimulationExecutionPort
     from booley.flows.target_test_plan import TargetTestPlan
     from booley.targets.domain import TargetHandle
 
@@ -94,12 +102,19 @@ class SimulationRecordResumeMixin:
         _target_handles: dict[str, TargetHandle]
         _resumed_run_cwd: Mapping[str, object] | None
         _test_runs: TestRunInvocation
+        _coverage_prepared: Any
 
         @property
         def args(self) -> SimRequest: ...
         @property
         def _mode(self) -> SimulationMode: ...
         def _target_test_plan(self, target: str) -> TargetTestPlan: ...
+        def _coverage_simulation_record_execution(
+            self,
+            plan: CoverageTargetPlan,
+            options: SimulationOptions,
+            pre_sim_commands: tuple[str, ...],
+        ) -> AuthenticatedSimulationExecutionPort: ...
         def _plan_ordinary_simulation_records(
             self, targets: list[str], test_names_map: dict[str, list[str]]
         ) -> OrdinarySimulationRecordPlanning: ...
@@ -383,11 +398,26 @@ class SimulationRecordResumeMixin:
     def _verify_coverage_resume_bundle(
         self, validated: ValidatedResumeManifest, observed: SimulationRecordRecoveryStatus
     ) -> EndpointOutcome | None:
+        target = cast(Mapping[str, str], validated.manifest.document["target"])
+        identity = f"{target['vlnv']}#{target['name']}"
+        plans = {plan.handle.identity: plan for plan in self._coverage_prepared.targets}
+        target_plan = plans.get(identity)
+        commands = frozen_pre_sim_commands(validated.manifest)
+        bind_check = (
+            None
+            if target_plan is None
+            else lambda root, exes, doc, run_trace: self._coverage_simulation_record_execution(
+                target_plan, SimulationOptions(trace=run_trace), commands
+            ).bind_recovered_bundle(root, exes, doc, trace=run_trace)
+        )
         try:
             SimulationRecord.verify_resumed_coverage_bundle(
-                validated, verify_resumed_coverage_bundle
+                validated,
+                lambda store, manifest, recovery: verify_resumed_coverage_bundle(
+                    store, manifest, recovery, bind_check=bind_check
+                ),
             )
-        except CoverageBundleVerificationError as exc:
+        except (CoverageBundleVerificationError, CoverageCollectorUnavailableError) as exc:
             return self._simulation_record_resume_failure(validated, observed, exc)
         return None
 
