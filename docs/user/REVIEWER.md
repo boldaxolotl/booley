@@ -86,9 +86,9 @@ waived. A refused waiver leaves the finding judged as
 
 During a re-check, the Reviewer may also re-grade a `still open` finding's
 severity up or down with a reason when inspecting the current files justifies
-it. Gated runs (`--fail-on`) use the new severity, and the report lists
-re-grades with their reasons under `RE-GRADES`. Only the Reviewer can re-grade
-a finding.
+it. Runs that fail on a severity threshold use the new severity, and the report
+lists re-grades with their reasons under `RE-GRADES`. Only the Reviewer can
+re-grade a finding.
 
 ### Reviewing only a change
 

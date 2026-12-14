@@ -211,7 +211,7 @@ _REVIEWER_RECHECK = (
     "each proposal, and an accepted `waived` finding never counts for `fail_on`. "
     "On a `still open` finding, the Reviewer may re-grade severity up or down "
     "with a reason; `fail_on` uses the new severity, re-grades are listed under "
-    "`RE-GRADES`, and the Developer Agent cannot supply a severity."
+    "`RE-GRADES`, and neither you nor the Developer Agent can supply a severity."
 )
 
 

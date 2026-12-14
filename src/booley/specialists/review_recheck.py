@@ -322,12 +322,14 @@ def recheck_prompt(
     sections.append(
         "Emit one JSON object with a ``verdicts`` array holding one entry per finding above: "
         f'{{"verdicts": [{{"finding_id": "<id>", "verdict": {verdicts}, '
-        '"evidence": {"file": "<path>", "line": <positive integer>, "reason": "<one sentence>"}, '
-        '"regrade": {"severity": "CRITICAL" | "MAJOR" | "MINOR", "reason": "<one sentence>"}}]}. '
-        "``evidence`` is required for ``fixed`` and omitted otherwise. ``regrade`` is optional on "
-        "``still_open`` only, omitted when keeping the current severity, and forbidden on "
-        "``fixed``, ``waived``, or ``cant_tell``; both ``severity`` and a non-empty ``reason`` "
-        "are required." + extra + " Prose outside the JSON does not count."
+        '"evidence": {"file": "<path>", "line": <positive integer>, "reason": "<one sentence>"}}]}. '
+        "``evidence`` is required for ``fixed`` and omitted otherwise. On ``still_open`` only, "
+        'you may add "regrade": {"severity": "CRITICAL" | "MAJOR" | "MINOR", '
+        '"reason": "<one sentence>"} to change the severity (both ``severity`` and a non-empty '
+        "``reason`` are required); omit ``regrade`` when keeping the current severity and on "
+        "``fixed``, ``waived``, or ``cant_tell``."
+        + extra
+        + " Prose outside the JSON does not count."
     )
     return "\n".join(sections)
 

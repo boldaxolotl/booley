@@ -475,7 +475,7 @@ def test_verify_regrade_updates_blocking_and_reports(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     feature_flags: FeatureFlagHelper,
-    agent: ScriptedAgent,  # noqa: F811
+    agent: ScriptedAgent,  # noqa: F811 - pytest fixture parameter shadows imported fixture
     capsys: pytest.CaptureFixture[str],
     resolve: str,
     new_severity: str,

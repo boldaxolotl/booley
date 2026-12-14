@@ -1966,7 +1966,17 @@ def _review_verify_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
                 "rtl",
                 "spec",
                 "error",
-                [_rrow("F-ERRFIX", "CRITICAL", "fixed", "must not be fixed", 8)],
+                [
+                    {
+                        **_rrow("F-ERRFIX", "CRITICAL", "fixed", "must not be fixed", 8),
+                        "regrade": {
+                            "original_severity": "MAJOR",
+                            "severity": "CRITICAL",
+                            "reason": "must not appear in re-grades",
+                            "actor": "reviewer",
+                        },
+                    }
+                ],
                 waivers=[],
                 error=f"crash{s}",
             ),
@@ -2144,6 +2154,8 @@ def test_report_page_renders_review_reports(world, monkeypatch):
     )
     fixed_sec = ver_html.split("<h2>Fixed</h2>", 1)[1].split("</section>", 1)[0]
     assert "F-FIX" in fixed_sec and "F-ERRFIX" not in fixed_sec
+    regrades_sec = ver_html.split("<h2>Re-grades</h2>", 1)[1].split("</section>", 1)[0]
+    assert "F-REG" in regrades_sec and "F-ERRFIX" not in regrades_sec
     assert (
         "report-banner-pass" in pages["rev-ver-ok"].text
         and ">REVIEWED<" in pages["rev-ver-ok"].text
@@ -2199,3 +2211,16 @@ def test_report_page_renders_review_reports(world, monkeypatch):
     assert "<h2>Re-grades</h2>" in spec_html
     assert "MAJOR → MINOR" in spec_html and "bounded &lt;ok&gt;" in spec_html
     assert "MAJOR → MAJOR (restored)" in spec_html
+
+
+def test_verify_report_malformed_regrade_needs_review() -> None:
+    """Malformed re-grade fields on a pass verify report downgrade the banner to Needs Review."""
+    from booley.harness.dashboard.web_job_report_runs import render_root_report
+
+    for bad_regrade in ("not-a-mapping", {"original_severity": "MAJOR", "severity": "MINOR"}):
+        bad_doc = _review_verify_doc(clean=True)
+        bad_doc["reviews"][0]["introduced"][0]["regrade"] = bad_regrade
+        bad_view = render_root_report("review", bad_doc)
+        assert bad_view is not None
+        assert bad_view.pill_label == "NEEDS REVIEW" and "Needs Review" in bad_view.state_text
+        assert "<h2>Re-grades</h2>" not in bad_view.body_html
