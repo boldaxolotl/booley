@@ -317,7 +317,7 @@ def test_coverage_aggregate_boundary_resume_matrix(tmp_path: Path, crash_point: 
     assert crash.tripped is True
     # The crashed attempt stays on disk; the resume adds exactly one.
     assert recovery_of(store).items[0].attempt_count == 2
-    assert len(committed_results(store)) == 1
+    assert len(committed_results(store)) == 3
 
 
 # --- Process death in the middle of a durable write (#4213) -------------------------
@@ -711,7 +711,7 @@ def _coverage_kill_case(root: Path, boundary: str, phase: str) -> None:
 
 @_needs_fork
 def test_coverage_aggregate_killed_mid_write_resumes(tmp_path: Path) -> None:
-    """The coverage aggregate's staged writes survive a SIGKILL like the serial executor's."""
+    """Coverage per-Test-Run staged writes survive a SIGKILL like the serial executor's."""
     cases = [
         (boundary, phase)
         for boundary in ("simulation_attempt", "runtime_inputs", "coverage_reference")

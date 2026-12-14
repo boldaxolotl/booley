@@ -21,7 +21,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
-from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.config.project_config import lookup_target_section
 from booley.core.boundary import BoundaryError
 from booley.core.build_paths import work_root_for
@@ -820,8 +819,8 @@ class SimulateFlow(
     def _coverage_simulation_record_planning(self) -> OrdinarySimulationRecordPlanning:
         """Preview every prepared coverage Target before anything is reserved."""
         plans = {plan.handle.selector: plan for plan in self._coverage_prepared.targets}
-        # One aggregate work item records every Test Run the plan collects,
-        # in collection order, so each observation binds to its own run.
+        # Each coverage Test Run gets its own work item, in collection order,
+        # so each observation binds to its own run.
         candidates, errors = self._preview_targets(
             list(plans), lambda target: SelectedTestRuns(plans[target].test_runs)
         )
@@ -900,7 +899,7 @@ class SimulateFlow(
     def _coverage_simulation_record_run(
         self, planning: OrdinarySimulationRecordPlanning, record_directory: Path | None = None
     ) -> SimulationRecordRun:
-        """Describe running each native coverage selection as one durable aggregate item."""
+        """Describe running each native coverage selection as per-Test-Run items plus merge."""
         prepared = self._coverage_prepared
         assert self.args.report_dir is not None, "prepared Flow requires a report root"
 
@@ -959,12 +958,7 @@ class SimulateFlow(
         """Build the coverage coordinator and its planned Target requests."""
         prepared = self._coverage_prepared
         plans = {
-            plan.handle.identity: (
-                freeze_coverage_evaluation(plan)
-                if feature_enabled("coverage-resume", enabled_features(plan.handle.project_root))
-                else plan
-            )
-            for plan in prepared.targets
+            plan.handle.identity: freeze_coverage_evaluation(plan) for plan in prepared.targets
         }
         executor = CoverageAggregateExecutor(
             plans=plans,
@@ -1001,7 +995,7 @@ class SimulateFlow(
         requests: list[NewSimulationRecordRunRequest],
         progress: CoverageProgress,
     ) -> EndpointOutcome:
-        """Preflight, publish, and execute coverage aggregates in Target order."""
+        """Preflight, publish, and execute coverage Simulation Records in Target order."""
         outcomes: list[SimulationRecordOutcome] = []
         try:
             for index, outcome in enumerate(simulation_record.iter_batch(requests)):
@@ -1085,7 +1079,7 @@ class SimulateFlow(
         *,
         failed_outcome: SimulationRecordOutcome | None = None,
     ) -> EndpointOutcome:
-        """Report a fatal aggregate without inventing a terminal Simulation result."""
+        """Report a fatal coverage run without inventing a terminal Simulation result."""
         self._simulation_record_outcomes = tuple(outcomes)
         self._capture_cycle_report(
             (*outcomes, failed_outcome) if failed_outcome is not None else outcomes
@@ -1146,11 +1140,6 @@ class SimulateFlow(
     ) -> SimulationRecordPlan:
         inspection = TargetCatalog.build(plan.handle.project_root).inspect(plan.handle)
         preview = replace(preview, groups=(plan.selected_tests,), run_groups=(plan.test_runs,))
-        kind = (
-            "coverage_test_run"
-            if feature_enabled("coverage-resume", enabled_features(plan.handle.project_root))
-            else "coverage_aggregate"
-        )
         return plan_coarse_simulation_record(
             handle=plan.handle,
             inspection=inspection,
@@ -1161,12 +1150,10 @@ class SimulateFlow(
             invocation_id=invocation_id,
             execution_id=execution_id,
             trace=self.args.trace,
-            kind=kind,
+            kind="coverage_test_run",
             required_suite_catalog_backed=True,
             no_waivers=self.args.no_waivers,
-            evaluation_sha256=(
-                coverage_evaluation_digest(plan) if kind == "coverage_test_run" else None
-            ),
+            evaluation_sha256=coverage_evaluation_digest(plan),
             recorded_run_cwd=self._resumed_run_cwd,
         )
 

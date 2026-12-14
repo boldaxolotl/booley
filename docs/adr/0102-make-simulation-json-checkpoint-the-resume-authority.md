@@ -47,8 +47,8 @@ reading.
 - Coverage resume reuses the original build, verified in place, and refuses
   (exit 2, with a fresh command) when verification fails. Data from two
   builds is never merged.
-- Per-Test-Run coverage stays behind the `coverage-resume` Feature Flag until
-  a minor release; without it a coverage run is one work item per Target.
+- Per-Test-Run coverage is always on; single whole-Target coverage records are
+  refused on `--resume-from` with a fresh-run command.
 
 ## Rejected alternatives
 
@@ -62,9 +62,8 @@ reading.
 
 ## Consequences
 
-- Resume refuses workload, revision, checkout or simulator changes and Cycle
-  Count baseline records. It refuses coverage records until coverage resume
-  ships behind its Feature Flag.
-- Ordinary HDL tests, and coverage Test Runs under the flag, checkpoint one
-  per work item; Cocotb batches checkpoint per batch.
+- Resume refuses workload, revision, checkout or simulator changes, Cycle Count
+  baseline records, and single whole-Target coverage records.
+- Ordinary HDL tests and coverage Test Runs checkpoint one per work item;
+  Cocotb batches outside coverage checkpoint per batch.
 - Dashboard and Measurement readers consume one `simulation.json` per Target.

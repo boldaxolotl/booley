@@ -587,16 +587,15 @@ booley flow sim --resume-from <simulation.json>
 - One resume continues one Target. For a run of several Targets, resume each
   unfinished Target's `simulation.json`.
 - Only Test Runs without a result run again.
-- A `--coverage` run never resumes: Booley refuses (exit `2`).
-  Start a new `booley flow sim --coverage` run instead: the refusal prints the
-  command, with the same Test Runs, seeds and report directory.
+- A `--coverage` run resumes per Test Run, reuses its verified instrumented
+  build, and redoes an interrupted merge or publication without rerunning tests;
+  see [Resuming a coverage run](COVERAGE.md#resuming-a-coverage-run).
 - A test with a recorded result is finished, even if it failed. Resume never
   re-runs failures; start a new run for that.
 - Resume refuses (exit `2`) after a new commit, or when the Target's sources,
   Tests or simulation settings have changed since the original run: start a new
-  run. For uncommitted changes the refusal names what changed and, like the
-  coverage refusal above, prints the command. A moved checkout or a changed
-  simulator refuses too.
+  run. For uncommitted changes the refusal names what changed and prints the
+  command. A moved checkout or a changed simulator refuses too.
 - If you remove `run_cwd` from `booley.toml`, a resume still runs in the run
   directory the original run used.
 - Don't edit Simulation Record files by hand: resume checks that they are
@@ -605,11 +604,12 @@ booley flow sim --resume-from <simulation.json>
 <details markdown>
 <summary>With a cocotb testbench</summary>
 
-On a [Cocotb Target](#cocotb-targets-python-testbenches) the unit of work is
-the whole batch. Finished batches are skipped; an interrupted batch reruns all
-its tests. A Cocotb batch is every test that shares a seed and Test Variant,
-run in one simulator process. A run with several seeds (`@x20`) or Test
-Variants has several batches.
+On a [Cocotb Target](#cocotb-targets-python-testbenches) outside coverage, the
+unit of work is the whole batch. Finished batches are skipped; an interrupted
+batch reruns all its tests. A Cocotb batch is every test that shares a seed and
+Test Variant, run in one simulator process. A run with several seeds (`@x20`) or
+Test Variants has several batches. Under `--coverage`, each Cocotb Test Run gets
+its own work item.
 
 </details>
 

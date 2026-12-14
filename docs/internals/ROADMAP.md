@@ -102,8 +102,6 @@ Still missing:
   neither.
 - Combined coverage across Targets, such as unit and top level
   ([#2748](https://github.com/boldaxolotl/booley/issues/2748)).
-- Resuming an interrupted coverage run per Test Run instead of refusing it
-  ([#2712](https://github.com/boldaxolotl/booley/issues/2712)).
 - Waivers as plain per-file waiver files reviewed in the diff, without
   approval records
   ([#3605](https://github.com/boldaxolotl/booley/issues/3605)).

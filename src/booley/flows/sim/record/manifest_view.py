@@ -20,6 +20,7 @@ from .model import SimulationRecordManifest
 if TYPE_CHECKING:
     from .coordinator import SimulationRecordRecoveryStatus
 
+# Keep "coverage_aggregate" so pre-cutover single-work-item records are recognized and refused on --resume-from.
 _COVERAGE_KINDS = frozenset({"coverage_aggregate", "coverage_test_run"})
 
 

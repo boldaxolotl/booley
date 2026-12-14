@@ -58,6 +58,36 @@ therefore run once per Test Run, each with one Test in `BOOLEY_TEST_NAMES`.
 
 </details>
 
+### Resuming a coverage run
+
+If a coverage run is interrupted, resume that Target from its `simulation.json`
+path (see
+[Resuming an interrupted run](FLOW-SIM.md#resuming-an-interrupted-run)):
+
+```bash
+booley flow sim --resume-from <simulation.json> --dry-run   # list unfinished work; runs nothing
+booley flow sim --resume-from <simulation.json>
+```
+
+Do not pass `--coverage` or `--no-waivers` on resume; `simulation.json` restores
+the run's coverage and waiver policy.
+
+- **What is kept:** finished Test Runs (including failures) and their raw
+  coverage data, the verified original instrumented build, and the frozen Test
+  Runs, seeds, thresholds, and waivers. Resuming an already-completed record
+  skips execution and merge while preserving the recorded verdict and exit code.
+- **What reruns:** unfinished Test Runs, and any interrupted merge or
+  `coverage.json` publication (redone from the kept data without rerunning
+  tests). If the run stopped before the instrumented build finished, resume
+  builds it once and continues.
+- **When resume is refused:** Booley exits `2` and prints the exact
+  `booley flow sim ... --coverage` command for a fresh run (preserving the
+  frozen Test Runs, seeds, and report directory) when the original instrumented
+  build fails verification, when a new commit or changes to sources, Tests,
+  simulation settings, thresholds, or waivers occur, or when the record was
+  written as one whole-Target coverage work item. If the pinned Verilator
+  collector is unavailable, fix Verilator and re-run `--resume-from`.
+
 ## Reading results
 
 Each Target gets its own **Coverage Record**: the coverage evidence of one
