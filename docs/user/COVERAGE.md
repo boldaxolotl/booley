@@ -32,7 +32,8 @@ threshold applies to it.
    RTL and skews the numbers.
 2. Ask the agent for a coverage run, for example "Run sim_soc with coverage."
    The agent runs `booley flow sim --target sim_soc --coverage` (short form
-   `--cov`). It runs the same Test Runs as a plain `sim` run
+   `--cov`). It runs the same Test Runs as a plain `sim` run, up to 999 per
+   Target
    ([selecting Test Runs](FLOW-SIM.md#test-runs-test-variants-and-seeds)).
 3. Read the result (next section).
 4. To find out what is missing and why, ask the agent to run the
@@ -57,6 +58,30 @@ seed and Test Variant. Its
 therefore run once per Test Run, each with one Test in `BOOLEY_TEST_NAMES`.
 
 </details>
+
+### Resuming a coverage run
+
+If a coverage run is interrupted, ask the Developer Agent to resume that Target
+or run `booley flow sim --resume-from <simulation.json>` (add `--dry-run` to
+list unfinished Test Runs without running them). Do not pass `--coverage` or
+`--no-waivers`; `simulation.json` restores the run's coverage and waiver policy.
+Shared resume rules live in
+[Resuming an interrupted run](FLOW-SIM.md#resuming-an-interrupted-run); for
+coverage specifically:
+
+- **What is kept:** finished Test Runs (including failures), their raw coverage
+  data, the verified original instrumented build, and the frozen waiver policy.
+  Resuming a completed record skips execution and merge while preserving the
+  recorded verdict and exit code.
+- **What reruns:** unfinished Test Runs, and any interrupted merge (redone from
+  the kept data without rerunning tests).
+- **When resume is refused:** in addition to the shared refusals in
+  [Resuming an interrupted run](FLOW-SIM.md#resuming-an-interrupted-run) (a new
+  commit or removed registered Test fails preflight with exit `2`; uncommitted
+  source, Test, or setting changes print a fresh-run command), Booley exits `2`
+  and prints the exact `booley flow sim ... --coverage` command for a fresh run
+  when the original instrumented build fails verification or approved waivers
+  change.
 
 ## Reading results
 

@@ -162,7 +162,9 @@ def test_a_coverage_run_writes_coverage_record_names(
     assert record["point_store"]["sha256"] == content_digest(sqlite_path.read_bytes())
 
     # The Simulation result names the nested record under the Coverage Record evidence kind.
-    (result,) = committed_results(SimulatorBundleStore(run.target / "record")).values()
+    result = committed_results(SimulatorBundleStore(run.target / "record"))[
+        reference["simulation_work_item_id"]
+    ]
     evidence = result["evidence"]
     kinds = {item["kind"] for item in evidence}
     assert "coverage_record_manifest" in kinds

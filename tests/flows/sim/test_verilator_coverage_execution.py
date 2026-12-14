@@ -1701,7 +1701,7 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
         for item in recover_simulation_checkpoint(path).items
         for entry in (item.result or {}).get("evidence", [])
     }
-    assert kinds == {"coverage_record_manifest", "coverage_point_store"}
+    assert kinds == {"coverage_test_run", "coverage_record_manifest", "coverage_point_store"}
 
 
 def _observations(node) -> list[dict]:

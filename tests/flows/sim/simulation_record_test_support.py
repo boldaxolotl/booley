@@ -70,7 +70,7 @@ from booley.flows.sim.record.model import (
     SimulationResult,
     create_simulation_record_plan,
 )
-from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
+from booley.flows.sim.record.planning import PLAN_FIELDS, finalize_manifest, manifest_digest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.test_runs import TestRun, build_test_run, discovered_test_run
@@ -998,7 +998,7 @@ def _maximum_hook_selection_manifest(names):
         workload["coverage"] = True
         item = document["work_items"][0]
         item.update(
-            kind="coverage_aggregate",
+            kind="coverage_test_run",
             selection={"kind": "named", "names": names},
             test_runs=_selection_test_runs(names),
             arguments=list(names),
@@ -1559,7 +1559,7 @@ def _coverage_simulation_record_plan(
     pre_sim_commands: tuple[str, ...] = (),
     own: bool = False,
     run_cwd: str | None = None,
-    kind: str = "coverage_aggregate",
+    kind: str = "coverage_test_run",
 ):
     """Plan the coverage record; *own* commits a tracked ``data/stimulus.bin`` (below *run_cwd*)
     of other bytes than the runtime input in a Git Project."""
@@ -1635,10 +1635,9 @@ def _run_coverage_simulation_record(
     assert tuple(plan.manifest.document["workload"]["source_recipe"]["pre_sim_commands"]) == (
         pre_sim_commands
     )
-    assert tuple(plan.manifest.document["work_items"][0]["selection"]["names"]) == (
-        "reset",
-        "wrap",
-    )
+    assert [
+        tuple(item["selection"]["names"]) for item in plan.manifest.document["work_items"]
+    ] == [("reset",), ("wrap",), ()]
 
     def execution_factory(_plan, _options, commands):
         assert tuple(commands) == pre_sim_commands
@@ -2010,3 +2009,42 @@ def prerequisite_documents(plan: Any, manifest_path: Path) -> list[Mapping[str, 
         }
         for item in cast(tuple[Mapping[str, object], ...], plan.manifest.document["work_items"])
     ]
+
+
+def rewrite_as_pre_cutover_coverage_aggregate(
+    sim_json: Path, *, checkout_root: Path, state: str = "interrupted"
+) -> None:
+    """Rewrite *sim_json* as a sealed pre-cutover single-work-item coverage_aggregate checkpoint."""
+    cp = json.loads(sim_json.read_text(encoding="utf-8"))["checkpoint"]
+    old_items = cp["work_items"]
+    test_runs = [run for item in old_items for run in item["test_runs"]]
+    names: list[str] = []
+    for item in old_items:
+        for name in item["selection"]["names"]:
+            if name not in names:
+                names.append(name)
+    first = copy.deepcopy(old_items[0])
+    first["kind"] = "coverage_aggregate"
+    first["selection"] = {**first["selection"], "names": names}
+    first["test_runs"] = test_runs
+    plan_doc = {k: copy.deepcopy(cp[k]) for k in PLAN_FIELDS if k != "fingerprints"}
+    plan_doc["work_items"] = [first]
+    manifest = finalize_manifest(plan_doc)
+    sim_json.unlink()
+    SimulationCheckpointWriter.open(
+        sim_json.parent, manifest, checkout_root=checkout_root
+    ).publish_initial()
+    if state == "pending":
+        return
+    envelope = json.loads(sim_json.read_text(encoding="utf-8"))
+    item_state = envelope["checkpoint"]["work_item_states"][0]
+    if state == "interrupted":
+        item_state["attempt_count"] = 1
+    elif state == "completed":
+        item_state["state"] = "complete"
+        item_state["attempt_count"] = 1
+        item_state["result"] = {"status": "completed", "grade": "pass"}
+        envelope["complete"] = True
+    else:
+        raise ValueError(f"unsupported pre-cutover checkpoint state {state!r}")
+    sim_json.write_bytes(canonical_json_bytes(envelope))

@@ -41,14 +41,14 @@ reading.
   Test Run has a terminal result. Each Test Run result keeps its raw coverage
   data's digest or why it has none; failures are kept.
 - The merge replays the kept Test Runs, in frozen plan order, through the
-  same collection and Coverage Record publication as one whole-Target run.
-  `coverage.json` is the commit marker: a partial merge is never published,
-  and an interrupted merge is redone from kept data.
+  collector and Coverage Record publication. `coverage.json` is the commit
+  marker: a partial merge is never published, and an interrupted merge is
+  redone from kept data.
 - Coverage resume reuses the original build, verified in place, and refuses
   (exit 2, with a fresh command) when verification fails. Data from two
   builds is never merged.
-- Per-Test-Run coverage stays behind the `coverage-resume` Feature Flag until
-  a minor release; without it a coverage run is one work item per Target.
+- Single whole-Target coverage records are refused on `--resume-from` with a
+  fresh-run command.
 
 ## Rejected alternatives
 
@@ -62,9 +62,8 @@ reading.
 
 ## Consequences
 
-- Resume refuses workload, revision, checkout or simulator changes and Cycle
-  Count baseline records. It refuses coverage records until coverage resume
-  ships behind its Feature Flag.
-- Ordinary HDL tests, and coverage Test Runs under the flag, checkpoint one
-  per work item; Cocotb batches checkpoint per batch.
+- Resume refuses workload, revision, checkout or simulator changes, Cycle Count
+  baseline records, and single whole-Target coverage records.
+- Ordinary HDL tests and coverage Test Runs checkpoint one per work item;
+  Cocotb batches outside coverage checkpoint per batch.
 - Dashboard and Measurement readers consume one `simulation.json` per Target.

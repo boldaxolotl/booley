@@ -1,10 +1,8 @@
 """Work-item adapter for serial native coverage collection and merge.
 
-A ``coverage_aggregate`` item builds, runs every Test Run, merges and publishes
-one Coverage Record in one attempt. Under the ``coverage-resume`` Feature Flag
-each Test Run is a ``coverage_test_run`` item on one shared instrumented build,
+Each Test Run is a ``coverage_test_run`` item on one shared instrumented build,
 and a ``coverage_merge`` item replays the kept runs, in plan order, through the
-same collector and Coverage Record transaction as the aggregate.
+collector and Coverage Record transaction.
 """
 
 from __future__ import annotations
@@ -159,15 +157,10 @@ class _CapturingExecution:
     """Capture the exact collector-built simulator before its first run."""
 
     def __init__(
-        self,
-        delegate: AuthenticatedSimulationExecutionPort,
-        ready: Callable[[float], _Launch],
-        *,
-        require_pinned: bool = False,
+        self, delegate: AuthenticatedSimulationExecutionPort, ready: Callable[[float], _Launch]
     ):
         self._delegate = delegate
         self._ready = ready
-        self._require_pinned = require_pinned
         self.launch: _Launch | None = None
         self.build_result: SimulationBuildResult | None = None
         self.build_elapsed = 0.0
@@ -186,10 +179,7 @@ class _CapturingExecution:
             result = SimulationBuildResult(False, str(exc), infrastructure_error=True)
         self.build_elapsed = time.monotonic() - started
         self.build_result = result
-        should_capture = result.success and (
-            not self._require_pinned or result.collector == PINNED_VERILATOR
-        )
-        if should_capture:
+        if result.success and result.collector == PINNED_VERILATOR:
             try:
                 self.launch = self._ready(self.build_elapsed)
             except Exception as exc:
@@ -454,9 +444,9 @@ class _KeptRun:
 
 
 class CoverageAggregateExecutor(RecordWorkExecutor):
-    """Execute one complete Coverage Record as one Simulation Work Item."""
+    """Execute per-Test-Run coverage items and their final merge item."""
 
-    _supported_kinds = frozenset({"coverage_aggregate", "coverage_test_run", "coverage_merge"})
+    _supported_kinds = frozenset({"coverage_test_run", "coverage_merge"})
     _unsupported_kind_message = "coverage executor received another work-item kind"
 
     def __init__(
@@ -477,44 +467,9 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
     def _execute_item(
         self, request: WorkExecutionRequest, run_directory: RunDirectory
     ) -> SimulationResult:
-        kind = request.work_item["kind"]
-        if kind == "coverage_aggregate":
-            return self._execute_observed(request, run_directory)
-        if kind == "coverage_test_run":
+        if request.work_item["kind"] == "coverage_test_run":
             return self._execute_test_run(request, run_directory)
         return self._execute_merge(request)
-
-    def _execute_observed(
-        self, request: WorkExecutionRequest, run_directory: RunDirectory
-    ) -> SimulationResult:
-        """Collect, merge and commit one nested Coverage Record atomically."""
-        started = time.monotonic()
-        build_directory, build_attempt = publish_shared_build_attempt(request)
-        execution = self._execution(request)
-        # The run directory claim and runtime inputs last until the collector returns.
-        with ExitStack() as stack:
-            capturing = _CapturingExecution(
-                execution,
-                lambda elapsed: _launch_ready(
-                    request,
-                    (build_directory, build_attempt, elapsed),
-                    execution,
-                    run_directory,
-                    stack,
-                ),
-            )
-            outcome = self._collect(request, capturing)
-        if capturing.launch is None:
-            return _publish_coverage_build_failure(
-                request,
-                build_directory,
-                build_attempt,
-                outcome,
-                capturing.build_result,
-                capturing.build_elapsed,
-            )
-        _raise_if_coverage_aborted(outcome, capturing.build_result)
-        return _completed_result(request, capturing.launch, outcome, started)
 
     def _execute_test_run(
         self, request: WorkExecutionRequest, run_directory: RunDirectory
@@ -704,7 +659,6 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
             lambda elapsed: _capture_shared_coverage_ready(
                 request, directory, attempt, execution, elapsed, captured_doc
             ),
-            require_pinned=True,
         )
         with _carried_failures():
             _, failure = build_collection(self._collection_request(request), capturing)
@@ -721,7 +675,7 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
                 request,
                 directory,
                 attempt,
-                _coverage_build_failure(build, include_raw_output_tail=True),
+                _coverage_build_failure(build),
                 capturing.build_elapsed,
             )
         checked = capturing.launch.checked
@@ -845,27 +799,6 @@ def _capture_shared_coverage_ready(
     return _Launch(verified_before_launch(directory, result, bundle), ())
 
 
-def _launch_ready(
-    request: WorkExecutionRequest,
-    build: tuple[Path, BundleBuildAttempt, float],
-    execution: AuthenticatedSimulationExecutionPort,
-    run_directory: RunDirectory,
-    stack: ExitStack,
-) -> _Launch:
-    """Take the built image through the ordinary record steps and bind runs to it."""
-    directory, attempt, elapsed = build
-    source_root, paths = execution.authenticated_image()
-    workload = cast(Mapping[str, object], request.manifest.document["workload"])
-    artifacts = capture_bundle_evidence(paths, source_root, directory, workload)
-    # Native coverage records no compiler process, so the Build Result has no evidence.
-    result, bundle = publish_ready_build_result(
-        request, directory, attempt, artifacts, None, elapsed
-    )
-    return _bind_attempt(
-        request, (directory, result, bundle, None), execution, run_directory, stack
-    )
-
-
 def _bind_attempt(
     request: WorkExecutionRequest,
     built: tuple[Path, BundleBuildResult, SimulatorBundle, BundleVerificationCache | None],
@@ -899,82 +832,14 @@ def _verify_or_carry(checked: VerifiedBundle) -> None:
         raise _LaunchCarrierError(str(exc)) from exc
 
 
-def _completed_result(
-    request: WorkExecutionRequest, launch: _Launch, outcome: CoverageTargetOutcome, started: float
-) -> SimulationResult:
-    checked = launch.checked
-    verification = checked.after_exit()
-    observations = [_coverage_observation(item) for item in _coverage_tests(outcome)]
-    evidence, errors = _coverage_evidence_and_errors(request, outcome)
-    return simulation_result(
-        request,
-        checked.directory,
-        checked.result,
-        state=settled_state(observations),
-        bundle_id=checked.bundle.document["bundle_id"],
-        verification=verification,
-        observations=observations,
-        elapsed=time.monotonic() - started,
-        evidence=evidence,
-        runtime_inputs=runtime_input_documents(request, launch.bindings),
-        error_diagnostics=errors,
+def _coverage_build_failure(build: SimulationBuildResult) -> BuildFailureInfo:
+    detail = build.output.rstrip()[-1536:] or BUILD_FAILED_REASON
+    return BuildFailureInfo(
+        infrastructure=False,
+        build_detail=detail,
+        observation_detail=detail,
+        raw_output_tail=build.output.strip()[-1000:],
     )
-
-
-def _coverage_build_failure(
-    build: SimulationBuildResult, *, include_raw_output_tail: bool = False
-) -> BuildFailureInfo:
-    if build.infrastructure_error:
-        message = build.reason or build.output or BUILD_FAILED_REASON
-        detail = build.output or message
-        return BuildFailureInfo(
-            infrastructure=True,
-            build_detail=detail,
-            observation_detail=detail,
-            code="build_transport",
-            message=message,
-        )
-    if include_raw_output_tail:
-        detail = build.output.rstrip()[-1536:] or BUILD_FAILED_REASON
-        return BuildFailureInfo(
-            infrastructure=False,
-            build_detail=detail,
-            observation_detail=detail,
-            raw_output_tail=build.output.strip()[-1000:],
-        )
-    detail = build.output or BUILD_FAILED_REASON
-    return BuildFailureInfo(infrastructure=False, build_detail=detail, observation_detail=detail)
-
-
-def _publish_coverage_build_failure(
-    request: WorkExecutionRequest,
-    directory: Path,
-    attempt: BundleBuildAttempt,
-    outcome: CoverageTargetOutcome,
-    build: SimulationBuildResult | None,
-    elapsed: float,
-) -> SimulationResult:
-    if build is None or build.success:
-        detail = outcome.detail.get("error") or outcome.detail.get("collection")
-        raise SimulationRecordIntegrityError(
-            "coverage collection has no authenticated simulator build"
-            f" (build={build!r}, detail={detail!r})"
-        )
-    failure = publish_shared_build_failure(
-        request, directory, attempt, _coverage_build_failure(build), elapsed
-    )
-    return blocked_shared_result(
-        request, failure, elapsed, evidence=_coverage_evidence_and_errors(request, outcome)[0]
-    )
-
-
-def _coverage_tests(outcome: CoverageTargetOutcome) -> tuple[Mapping[str, object], ...]:
-    tests = outcome.detail.get("tests", ())
-    if not isinstance(tests, tuple):
-        raise SimulationRecordIntegrityError("Coverage Record returned invalid test evidence")
-    if not tests:
-        raise SimulationRecordIntegrityError("Coverage Record returned no test evidence")
-    return cast(tuple[Mapping[str, object], ...], tests)
 
 
 def _coverage_observation(item: Mapping[str, object]) -> dict[str, object]:

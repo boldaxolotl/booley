@@ -84,11 +84,14 @@ def test_flow_reference_uses_the_executable_target_filter() -> None:
 
 def test_simulation_record_resume_granularity_stays_documented() -> None:
     section = _flow_section("sim")
+    coverage = _reference_text(USER_DOCS / "COVERAGE.md")
     assert "One resume continues one Target" in section
     assert "- Only Test Runs without a result run again." in section
     flat = " ".join(section.split())
     assert "Finished batches are skipped; an interrupted batch reruns all its tests." in flat
-    assert "Start a new `booley flow sim --coverage` run instead" in section
+    assert "A `--coverage` run never resumes" not in section
+    assert "COVERAGE.md#resuming-a-coverage-run" in section
+    assert "### Resuming a coverage run" in coverage
     assert "Resume never\n  re-runs failures" in section
 
 

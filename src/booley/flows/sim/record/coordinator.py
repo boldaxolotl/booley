@@ -959,11 +959,7 @@ def _committed_coverage_result(
 ) -> tuple[str, Mapping[str, object]]:
     """The committed result that holds the Target's nested Coverage Record."""
     items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
-    publishing = {
-        item["work_item_id"]
-        for item in items
-        if item["kind"] in {"coverage_aggregate", "coverage_merge"}
-    }
+    publishing = {item["work_item_id"] for item in items if item["kind"] == "coverage_merge"}
     completed = [
         item
         for item in recovery.items

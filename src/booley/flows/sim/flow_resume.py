@@ -1,8 +1,8 @@
 """Simulation Record resume (`--resume-from`) for the Simulation Flow.
 
 The validated manifest, never ``progress.json``, decides what resume recovers.
-Per-Test-Run coverage Simulation Records resume behind the ``coverage-resume``
-Feature Flag; aggregate coverage records remain refused.
+Per-Test-Run coverage Simulation Records resume from unfinished work items;
+pre-cutover single-work-item coverage records are refused with a fresh command.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_session import default_report_root
 from booley.flows.test_runs import TestRun
@@ -162,8 +161,7 @@ class SimulationRecordResumeMixin:
             return EndpointOutcome(
                 exit_code=EXIT_ERROR, report_text=f"Simulation Record integrity failure: {exc}"
             )
-        flag_on = feature_enabled("coverage-resume", enabled_features(Path(self.args.work_dir)))
-        reason = _coverage_resume_refusal_reason(view, status, flag_on=flag_on)
+        reason = _coverage_resume_refusal_reason(view, status)
         if reason is None:
             return None
         command, note = self._new_run_command(validated, view)
@@ -523,26 +521,22 @@ class SimulationRecordResumeMixin:
 
 
 def _coverage_resume_refusal_reason(
-    view: SimulationRecordManifestView, status: SimulationRecordRecoveryStatus, *, flag_on: bool
+    view: SimulationRecordManifestView, status: SimulationRecordRecoveryStatus
 ) -> str | None:
-    if (
-        flag_on
-        and view.work_item_kind == "coverage_test_run"
-        and view.coverage_merge_work_item_ids
-    ):
+    if view.work_item_kind == "coverage_test_run" and view.coverage_merge_work_item_ids:
         return None
     unfinished = view.unfinished_work_item_ids(status)
     if unfinished:
         item_id = unfinished[0]
         state = "interrupted" if item_id in status.interrupted else "pending"
         return (
-            f"its coverage collection has no recorded result (work item {item_id} is "
-            f"{state}; the run was interrupted or is still running). Resuming would "
-            "rebuild and re-run every test, so start a new run instead:"
+            f"it was recorded as one whole-Target coverage work item with no recorded result "
+            f"(work item {item_id} is {state}; the run was interrupted or is still running). "
+            "Resuming would rebuild and re-run every test, so start a new run instead:"
         )
     return (
-        "its coverage collection finished, but a coverage run never resumes, "
-        "so start a new run instead:"
+        "it was recorded as one whole-Target coverage work item and cannot be resumed; "
+        "start a new run instead:"
     )
 
 

@@ -871,8 +871,8 @@ def _with_pre_sim_commands(manifest: SimulationRecordManifest, item: dict) -> tu
     return SimpleNamespace(document=document), item
 
 
-def _as_coverage_aggregate(manifest: SimulationRecordManifest, item: dict) -> tuple[object, dict]:
-    return manifest, {**item, "kind": "coverage_aggregate"}
+def _as_coverage_test_run(manifest: SimulationRecordManifest, item: dict) -> tuple[object, dict]:
+    return manifest, {**item, "kind": "coverage_test_run"}
 
 
 def _under_coverage_and_trace(
@@ -887,7 +887,7 @@ def _under_coverage_and_trace(
 @pytest.mark.parametrize(
     ("variant", "reservation", "run_alone"),
     [
-        pytest.param(_as_coverage_aggregate, 500.0, False, id="coverage-aggregate-builds"),
+        pytest.param(_as_coverage_test_run, 500.0, False, id="coverage-test-run-builds"),
         # No history under the coverage and trace flags: the item runs alone.
         pytest.param(_under_coverage_and_trace, None, True, id="no-history-runs-alone"),
     ],
