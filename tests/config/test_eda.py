@@ -14,14 +14,14 @@ from booley.runtime import shared_infra
 
 
 @pytest.fixture
-def document(tmp_path, monkeypatch):
+def document(tmp_path, monkeypatch, pin_project_root):
+    del pin_project_root
     booley_dir = tmp_path / ".booley"
     (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     monkeypatch.chdir(tmp_path)
     # private: no public function empties the memoized Project configuration
     monkeypatch.setattr(project_config, "_CONFIG_CACHE", None)
-    monkeypatch.setattr(shared_infra, "_TOML_CACHE", None)
     yield booley_dir / "config" / "booley.toml"
 
 
