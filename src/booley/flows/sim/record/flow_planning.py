@@ -28,7 +28,7 @@ from booley.flows.test_runs import TestRun, TestRunLimitError, test_run_document
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 
 from .codec import MAX_OBSERVATIONS, MAX_WORK_ITEMS, SimulationRecordIntegrityError
-from .model import SimulationRecordManifest, SimulationRecordPlan, create_simulation_record_plan
+from .model import SimulationRecordPlan, create_simulation_record_plan
 from .own_run_directory import probe_run_view_symlinks, run_view_fallback_warning
 from .planning import derive_runtime_input_declarations, finalize_manifest
 from .projection import SIMULATION_CHECKPOINT_SCHEMA
@@ -111,38 +111,23 @@ def _item_runs(
     return kind, (*((run,) for run in run_groups[0]), ())
 
 
-def _coarse_manifest(
-    *,
+def _coarse_variant_and_items(
     handle: TargetHandle,
     root: Path,
     revision: str,
-    required_suite: Sequence[str],
-    catalog_backed: bool | None,
+    runs: Sequence[tuple[TestRun, ...]],
     workload: Mapping[str, object],
     sources: list[dict[str, object]],
+    *,
     trace: bool,
-    runs: Sequence[tuple[TestRun, ...]],
     kind: str,
-    invocation_id: int,
-    execution_id: str,
-    planning_disclosures: Sequence[Mapping[str, object]],
-) -> SimulationRecordManifest:
+) -> tuple[dict[str, object], dict[str, object], list[dict[str, object]]]:
     target = _target_document(handle, root, revision)
-    suite = _required_suite(root, required_suite, handle.identity, catalog_backed=catalog_backed)
     variant = _variant_document(workload, sources, trace)
     work_items = _work_items(
         runs, target, variant, cast(Mapping[str, object], workload["run_cwd"]), kind=kind
     )
-    return _manifest_document(
-        invocation_id,
-        execution_id,
-        target,
-        workload,
-        suite,
-        variant,
-        planning_disclosures,
-        work_items,
-    )
+    return target, variant, work_items
 
 
 def plan_coarse_simulation_record(
@@ -163,15 +148,7 @@ def plan_coarse_simulation_record(
     evaluation_sha256: str | None = None,
     recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> SimulationRecordPlan:
-    """Plan honest coarse work: Cocotb batches, or one Target's native coverage.
-
-    ``preview.run_groups`` holds each work item's Test Runs: one group per Cocotb
-    batch (shared environment and seed), or the one group a coverage run
-    collects. ``coverage_test_run`` (Feature Flag ``coverage-resume``) plans that
-    group as one item per Test Run plus a ``coverage_merge`` item, or as today's
-    ``coverage_aggregate`` when those would exceed the record's work-item
-    ceiling. Only coverage may freeze ``no_waivers`` or ``evaluation_sha256``.
-    """
+    """Plan coarse work (Cocotb batches or native coverage); only coverage freezes waivers."""
     _validate_coarse_inputs(
         handle, inspection, preview, selected_tests, kind, no_waivers, evaluation_sha256
     )
@@ -187,20 +164,21 @@ def plan_coarse_simulation_record(
         evaluation_sha256=evaluation_sha256 if kind == _PER_TEST_RUN else None,
         recorded_run_cwd=recorded_run_cwd,
     )
-    manifest = _coarse_manifest(
-        handle=handle,
-        root=root,
-        revision=revision,
-        required_suite=required_suite,
-        catalog_backed=required_suite_catalog_backed,
-        workload=workload,
-        sources=sources,
-        trace=trace,
-        runs=runs,
-        kind=kind,
-        invocation_id=invocation_id,
-        execution_id=execution_id,
-        planning_disclosures=planning_disclosures,
+    target, variant, work_items = _coarse_variant_and_items(
+        handle, root, revision, runs, workload, sources, trace=trace, kind=kind
+    )
+    suite = _required_suite(
+        root, required_suite, handle.identity, catalog_backed=required_suite_catalog_backed
+    )
+    manifest = _manifest_document(
+        invocation_id,
+        execution_id,
+        target,
+        workload,
+        suite,
+        variant,
+        planning_disclosures,
+        work_items,
     )
     return create_simulation_record_plan(manifest, diagnostics=warnings)
 
