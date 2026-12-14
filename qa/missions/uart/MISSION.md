@@ -22,8 +22,10 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   definitions and the MMIO addendum; the developer reads timing, serial behavior, theory and
   programmer guidance from the other allowed sources. Origin: a new, empty, run-owned Git
   repository.
-- Host: Docker with at least 6 GB free, plus artifact space; Verilator, Verible and Yosys come
-  from the standard image. The evaluator needs cocotb 2.1.0 and Icarus outside the Sandbox.
+- Host: Docker with free storage matching `docs/user/INSTALL.md` for local
+  Sandbox Image builds (about 6 GB once built), plus artifact space; Verilator,
+  Verible and Yosys come from the standard image. The evaluator needs cocotb
+  2.1.0 and Icarus outside the Sandbox.
 - Also: Codex or Claude signed in; the previous
   published Booley release (upgrade cases); a digest-pinned
   external image with the same Booley build and EDA tools. Optional: a
