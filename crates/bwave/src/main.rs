@@ -59,7 +59,9 @@ enum Command {
     /// Horizontal waveform table (rows=signals, cols=cycles)
     #[command(long_about = include_str!("../docs/public/commands/wave.md"))]
     Wave(WaveArgs),
-    /// Every change of exact signals in a tick window, thinned to columns
+    /// Internal Dashboard engine command (not part of the public surface):
+    /// every change of exact signals in a tick window, thinned to columns.
+    #[command(hide = true)]
     Window(WindowArgs),
     /// Snapshot all signals at a single time point
     #[command(long_about = include_str!("../docs/public/commands/value.md"))]

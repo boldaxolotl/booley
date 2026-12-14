@@ -1,5 +1,6 @@
-//! The `window` mode: every change of exact signals inside a tick
-//! window, thinned to a number of columns.
+//! The hidden `window` mode (internal Dashboard engine command, not part of
+//! the public surface): every change of exact signals inside a tick window,
+//! thinned to a number of columns.
 
 use serde::Serialize;
 
