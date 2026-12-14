@@ -330,6 +330,12 @@ def _no_open(data: dict[str, Any]) -> None:
         row["status"] = "fixed"
 
 
+def _rg_rec(
+    severity: str = "MAJOR", reason: str = "ok", actor: str = "reviewer", original: str = "MAJOR"
+) -> dict[str, Any]:
+    return {"original_severity": original, "severity": severity, "reason": reason, "actor": actor}
+
+
 UNUSABLE = {
     "missing": (lambda p: p.unlink(), "evidence file not found"),
     "directory": (lambda p: (p.unlink(), p.mkdir()), "evidence file not found"),
@@ -370,6 +376,18 @@ UNUSABLE = {
         "no usable review contract",
     ),
     "no-open-findings": (_edit(_no_open), "has no open findings"),
+    "bad-regrade-actor": (
+        _edit(lambda d: d["detail"]["issue_list"][0].update(regrade=_rg_rec(actor="developer"))),
+        "finding 1 is malformed",
+    ),
+    "bad-regrade-severity-mismatch": (
+        _edit(lambda d: d["detail"]["issue_list"][0].update(regrade=_rg_rec(severity="MINOR"))),
+        "finding 1 is malformed",
+    ),
+    "bad-regrade-blank-reason": (
+        _edit(lambda d: d["detail"]["issue_list"][0].update(regrade=_rg_rec(reason="   "))),
+        "finding 1 is malformed",
+    ),
 }
 
 
@@ -902,3 +920,205 @@ def test_recheck_rejects_scope_path_escaping_work_dir(
     assert result.exit_code == 2
     assert "escapes" in result.report_text
     assert "recheck_sample" not in result.detail
+
+
+def test_regrade_updates_fail_on_records_metadata_and_chains(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC2, AC4, AC5, AC7, AC8: re-grade updates --fail-on, preserves metadata, and chains."""
+    evidence, ids = full_review(
+        project, monkeypatch, [finding(RESET, "MAJOR", line=3), finding(ENABLE, "MAJOR", line=5)]
+    )
+    fid = ids[RESET]
+    r1_arg = {"severity": "minor", "reason": "bounded by handshake", "actor": "developer"}
+    first, invoke = recheck(
+        project,
+        monkeypatch,
+        evidence,
+        [{**verdict(fid, "still_open"), "regrade": r1_arg}, verdict(ids[ENABLE], "fixed", line=5)],
+        "--fail-on",
+        "major",
+    )
+    assert first.exit_code == 0, first.report_text
+    invoke.assert_called_once()
+    params = invoke.call_args.args[0]
+    assert "regrade" in params.prompt
+    assert "waiver proposal or source comment never decides severity" in params.system_prompt
+    row = next(r for r in first.detail["issue_list"] if r["finding_id"] == fid)
+    assert (row["status"], row["severity"], first.detail["MAJOR"], first.detail["MINOR"]) == (
+        "still_open",
+        "MINOR",
+        0,
+        1,
+    )
+    assert row["regrade"] == _rg_rec("MINOR", "bounded by handshake")
+    assert "RE-GRADES (user-visible):" in first.report_text
+    assert (
+        f"  [MAJOR → MINOR] rtl/dut.sv:3 — {RESET} (ID: {fid}) — reason: bounded by handshake"
+        in first.report_text
+    )
+    assert "(earlier re-check)" not in first.report_text and "(restored)" not in first.report_text
+
+    r2_arg = {"severity": "CRITICAL", "reason": "corrupts bus on reset"}
+    second, invoke2 = recheck(
+        project,
+        monkeypatch,
+        Path(first.detail["audit_evidence"]),
+        [{**verdict(fid, "still_open"), "regrade": r2_arg}],
+        "--fail-on",
+        "critical",
+    )
+    assert second.exit_code == 1, second.report_text
+    invoke2.assert_called_once()
+    assert "- original_severity: MAJOR" in invoke2.call_args.args[0].prompt
+    row2 = next(r for r in second.detail["issue_list"] if r["finding_id"] == fid)
+    assert (row2["severity"], row2["regrade"]) == (
+        "CRITICAL",
+        _rg_rec("CRITICAL", "corrupts bus on reset"),
+    )
+    assert (
+        f"  [MAJOR → CRITICAL] rtl/dut.sv:3 — {RESET} (ID: {fid}) — reason: corrupts bus on reset"
+        in second.report_text
+    )
+
+    third, _ = recheck(
+        project,
+        monkeypatch,
+        Path(second.detail["audit_evidence"]),
+        [verdict(fid, "still_open")],
+        "--fail-on",
+        "critical",
+    )
+    assert third.exit_code == 1
+    assert (
+        f"  [MAJOR → CRITICAL] rtl/dut.sv:3 — {RESET} (ID: {fid}) — "
+        "reason: corrupts bus on reset (earlier re-check)" in third.report_text
+    )
+
+    r4_arg = {"severity": "MAJOR", "reason": "mitigated to single cycle"}
+    fourth, _ = recheck(
+        project,
+        monkeypatch,
+        Path(third.detail["audit_evidence"]),
+        [{**verdict(fid, "still_open"), "regrade": r4_arg}],
+        "--fail-on",
+        "major",
+    )
+    assert fourth.exit_code == 1
+    row4 = next(r for r in fourth.detail["issue_list"] if r["finding_id"] == fid)
+    assert row4["regrade"] == _rg_rec("MAJOR", "mitigated to single cycle")
+    assert (
+        f"  [MAJOR → MAJOR (restored)] rtl/dut.sv:3 — {RESET} (ID: {fid}) — "
+        "reason: mitigated to single cycle" in fourth.report_text
+    )
+
+
+_FIXED_EV = {"file": "rtl/dut.sv", "line": 3, "reason": "fixed"}
+_OK_RG = {"severity": "MINOR", "reason": "no"}
+MALFORMED_REGRADES: list[tuple[str, dict[str, Any], bool, str]] = [
+    (
+        "missing-reason",
+        {"verdict": "still_open", "regrade": {"severity": "MINOR"}},
+        False,
+        "invalid_regrade",
+    ),
+    (
+        "blank-reason",
+        {"verdict": "still_open", "regrade": {"severity": "MINOR", "reason": "  "}},
+        False,
+        "invalid_regrade",
+    ),
+    (
+        "non-str-reason",
+        {"verdict": "still_open", "regrade": {"severity": "MINOR", "reason": 1}},
+        False,
+        "invalid_regrade",
+    ),
+    (
+        "bad-sev",
+        {"verdict": "still_open", "regrade": {"severity": "BLOCKER", "reason": "x"}},
+        False,
+        "invalid_regrade",
+    ),
+    ("no-sev", {"verdict": "still_open", "regrade": {"reason": "x"}}, False, "invalid_regrade"),
+    (
+        "same-sev",
+        {"verdict": "still_open", "regrade": {"severity": "MAJOR", "reason": "x"}},
+        False,
+        "invalid_regrade",
+    ),
+    ("non-obj", {"verdict": "still_open", "regrade": "MINOR"}, False, "invalid_regrade"),
+    (
+        "on-fixed",
+        {"verdict": "fixed", "evidence": _FIXED_EV, "regrade": _OK_RG},
+        False,
+        "regrade_not_still_open",
+    ),
+    (
+        "on-waived",
+        {"verdict": "waived", "waiver_ruling": "ok", "regrade": _OK_RG},
+        True,
+        "regrade_not_still_open",
+    ),
+    ("on-cant-tell", {"verdict": "cant_tell", "regrade": _OK_RG}, False, "regrade_not_still_open"),
+]
+
+
+def test_malformed_regrade_is_rejected_and_keeps_original_severity(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC3: malformed re-grades are recorded in rejected, keep original severity, and stay open."""
+    path, ids = full_review(project, monkeypatch, [finding(RESET, "MAJOR")])
+    fid = ids[RESET]
+    for case, entry, waive, expected_reason in MALFORMED_REGRADES:
+        extra = ["--waive", fid, "by design"] if waive else []
+        result, _ = recheck(
+            project,
+            monkeypatch,
+            path,
+            [{"finding_id": fid, **entry}],
+            "--fail-on",
+            "major",
+            *extra,
+        )
+        record = result.detail["issue_list"][0]
+        assert (result.exit_code, record["status"], record["severity"], "regrade" in record) == (
+            1,
+            "still_open",
+            "MAJOR",
+            False,
+        ), case
+        assert [row["reason"] for row in result.detail["rejected"]] == [expected_reason], case
+
+
+def test_developer_agent_supplied_severity_is_rejected() -> None:
+    """AC6: all four Developer Agent input surfaces reject a supplied severity."""
+    from jsonschema import Draft202012Validator
+
+    from booley.harness.booley import _build_parser
+    from booley.mcp.flow_adapter import flow_schema
+    from booley.mcp.review_tool import review_tool_def
+
+    rev_val = Draft202012Validator(review_tool_def()["schema"])
+    assert list(rev_val.iter_errors({"verify": True, "severity": "MINOR"}))
+    assert list(
+        rev_val.iter_errors(
+            {
+                "verify": True,
+                "waive": [{"finding_id": "f1", "justification": "ok", "severity": "MINOR"}],
+            }
+        )
+    )
+    spec_val = Draft202012Validator(flow_schema(ReviewerSpecialist()))
+    assert list(spec_val.iter_errors({"recheck": "e.json", "severity": "MINOR"}))
+    assert list(spec_val.iter_errors({"recheck": "e.json", "waive": [["f1", "ok", "MINOR"]]}))
+    cli = _build_parser(frozenset({"reviewed-commits"}))
+    for parser, argv in (
+        (cli, ["review", "--verify", "--severity", "MINOR"]),
+        (cli, ["review", "--verify", "--regrade", "MINOR"]),
+        (ReviewerSpecialist(), ["--recheck", "e.json", "--severity", "MINOR"]),
+        (ReviewerSpecialist(), ["--recheck", "e.json", "--regrade", "MINOR"]),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(argv)
+        assert exc.value.code == 2

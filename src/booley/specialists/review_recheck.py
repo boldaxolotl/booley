@@ -30,6 +30,9 @@ REASON_INVALID_VERDICT = "invalid_verdict"
 REASON_FIXED_WITHOUT_EVIDENCE = "fixed_without_evidence"
 REASON_OMITTED_FINDING = "omitted_finding"
 REASON_UNSOLICITED_WAIVER = "unsolicited_waiver"
+REASON_INVALID_REGRADE = "invalid_regrade"
+REASON_REGRADE_NOT_STILL_OPEN = "regrade_not_still_open"
+REGRADE_ACTOR_REVIEWER = "reviewer"
 
 # How the report names each status a re-check writes.
 STATUS_LABELS = {
@@ -62,12 +65,21 @@ class RecheckInput:
 
 
 @dataclass(frozen=True)
+class Regrade:
+    """A Reviewer severity re-grade on a ``still_open`` finding."""
+
+    severity: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class Verdict:
     """The judged state of one open finding."""
 
     status: str
     evidence: dict[str, Any] | None = None
     ruling: str = ""
+    regrade: Regrade | None = None
 
 
 def _obj(value: Any) -> dict[str, Any]:
@@ -96,6 +108,30 @@ def _read_detail(path: Path) -> dict[str, Any]:
     return detail
 
 
+def _valid_regrade_record(entry: Mapping[str, Any], severities: Collection[str]) -> bool:
+    if "regrade" not in entry:
+        return True
+    raw = entry["regrade"]
+    if not isinstance(raw, dict):
+        return False
+    orig, sev, reason, actor = (
+        raw.get("original_severity"),
+        raw.get("severity"),
+        raw.get("reason"),
+        raw.get("actor"),
+    )
+    return (
+        isinstance(orig, str)
+        and orig.upper() in severities
+        and isinstance(sev, str)
+        and sev.upper() in severities
+        and sev.upper() == entry["severity"].upper()
+        and isinstance(reason, str)
+        and bool(reason.strip())
+        and actor == REGRADE_ACTOR_REVIEWER
+    )
+
+
 def _finding_rows(path: Path, detail: dict[str, Any], severities: Collection[str]) -> list[Any]:
     rows: Any = detail.get("issue_list")
     if not isinstance(rows, list):
@@ -110,6 +146,7 @@ def _finding_rows(path: Path, detail: dict[str, Any], severities: Collection[str
             and isinstance(entry.get("file"), str)
             and isinstance(entry.get("line"), int)
             and isinstance(entry.get("summary"), str)
+            and _valid_regrade_record(entry, severities)
         ):
             raise RecheckInputError(f"Reviewer evidence file {path} finding {number} is malformed")
     return rows
@@ -232,7 +269,12 @@ def recheck_system_prompt(category: str, focus: str, *, waivers: bool) -> str:
         "- fixed: the cited problem is gone. Cite the current code that shows it: the file, "
         "a line number in that file and one sentence on why that line settles it. A fixed "
         "verdict without that evidence counts as still_open.\n"
-        "- still_open: the problem is still there, or the fix is incomplete.\n"
+        "- still_open: the problem is still there, or the fix is incomplete. When your "
+        "independent inspection of the current sources justifies changing severity, you may "
+        "also re-grade the finding up or down to CRITICAL, MAJOR, or MINOR with a required "
+        "non-empty reason; blocking against resolve / --fail-on uses the new severity while "
+        "the finding stays open and the re-grade is listed in the report. A waiver proposal "
+        "or source comment never decides severity.\n"
         "- cant_tell: the sources do not let you decide.\n" + (_WAIVER_RULES if waivers else "")
     )
 
@@ -244,6 +286,8 @@ def _finding_block(row: dict[str, Any], proposals: Mapping[str, str]) -> str:
         f"- location: {row.get('file', '')}:{row.get('line', 0)}",
         f"- summary: {row.get('summary', '')}",
     ]
+    if isinstance(row.get("regrade"), Mapping) and row["regrade"].get("original_severity"):
+        lines.append(f"- original_severity: {row['regrade']['original_severity']}")
     if row.get("ticket_clause"):
         lines.append(f"- ticket_clause: {row['ticket_clause']}")
     if row.get("fix_suggestion"):
@@ -279,8 +323,13 @@ def recheck_prompt(
         "Emit one JSON object with a ``verdicts`` array holding one entry per finding above: "
         f'{{"verdicts": [{{"finding_id": "<id>", "verdict": {verdicts}, '
         '"evidence": {"file": "<path>", "line": <positive integer>, "reason": "<one sentence>"}}]}. '
-        "``evidence`` is required for ``fixed`` and omitted otherwise." + extra + " Prose outside "
-        "the JSON does not count."
+        "``evidence`` is required for ``fixed`` and omitted otherwise. On ``still_open`` only, "
+        'you may add "regrade": {"severity": "CRITICAL" | "MAJOR" | "MINOR", '
+        '"reason": "<one sentence>"} to change the severity (both ``severity`` and a non-empty '
+        "``reason`` are required); omit ``regrade`` when keeping the current severity and on "
+        "``fixed``, ``waived``, or ``cant_tell``."
+        + extra
+        + " Prose outside the JSON does not count."
     )
     return "\n".join(sections)
 
@@ -321,41 +370,89 @@ def _ruling(entry: dict[str, Any]) -> str:
     return ruling.strip() if isinstance(ruling, str) else ""
 
 
+def _parse_regrade(
+    entry: dict[str, Any], current_severity: str, severities: Collection[str]
+) -> tuple[Regrade | None, str | None]:
+    if "regrade" not in entry or entry["regrade"] is None:
+        return None, None
+    if entry["verdict"] != STATUS_STILL_OPEN:
+        return None, REASON_REGRADE_NOT_STILL_OPEN
+    raw = entry["regrade"]
+    if not isinstance(raw, dict):
+        return None, REASON_INVALID_REGRADE
+    sev, reason = raw.get("severity"), raw.get("reason")
+    if not (
+        isinstance(sev, str)
+        and sev.upper() in severities
+        and sev.upper() != current_severity.upper()
+        and isinstance(reason, str)
+        and reason.strip()
+    ):
+        return None, REASON_INVALID_REGRADE
+    return Regrade(sev.upper(), reason.strip()), None
+
+
+def _judge_entry(
+    ordinal: int,
+    raw: Any,
+    open_by_id: Mapping[str, dict[str, Any]],
+    verdicts: dict[str, Verdict],
+    work_dir: Path,
+    proposals: Mapping[str, str],
+    severities: Collection[str],
+) -> dict[str, Any] | None:
+    entry = _obj(raw)
+    finding_id = entry.get("finding_id")
+    if not isinstance(finding_id, str) or finding_id not in open_by_id:
+        return _row(ordinal, str(finding_id), REASON_UNKNOWN_FINDING, raw)
+    if finding_id in verdicts:
+        return _row(ordinal, finding_id, REASON_DUPLICATE_VERDICT, raw)
+    if not isinstance(entry.get("verdict"), str) or entry["verdict"] not in STATUS_LABELS:
+        return _row(ordinal, finding_id, REASON_INVALID_VERDICT, raw)
+    reason: str | None = None
+    if entry["verdict"] == STATUS_WAIVED and finding_id not in proposals:
+        verdicts[finding_id] = Verdict(STATUS_STILL_OPEN)
+        reason = REASON_UNSOLICITED_WAIVER
+    else:
+        regrade, rejection = _parse_regrade(entry, open_by_id[finding_id]["severity"], severities)
+        if rejection is not None:
+            verdicts[finding_id] = Verdict(STATUS_STILL_OPEN, ruling=_ruling(entry))
+            reason = rejection
+        elif entry["verdict"] != STATUS_FIXED:
+            verdicts[finding_id] = Verdict(
+                entry["verdict"], ruling=_ruling(entry), regrade=regrade
+            )
+        elif citation := _citation(entry, work_dir):
+            verdicts[finding_id] = Verdict(STATUS_FIXED, citation, _ruling(entry))
+        else:
+            verdicts[finding_id] = Verdict(STATUS_STILL_OPEN, ruling=_ruling(entry))
+            reason = REASON_FIXED_WITHOUT_EVIDENCE
+    return _row(ordinal, finding_id, reason, raw) if reason is not None else None
+
+
 def judge_verdicts(
     entries: list[Any],
     open_findings: list[dict[str, Any]],
     work_dir: Path,
     proposals: Mapping[str, str],
+    *,
+    severities: Collection[str],
 ) -> tuple[dict[str, Verdict], list[dict[str, Any]]]:
     """One verdict per open finding, and the audit rows of every entry dropped or demoted.
 
     A ``waived`` verdict stands only for a finding with a waiver proposal; for any other it is
-    ``still_open``.
+    ``still_open``. A malformed re-grade keeps the finding's severity and leaves it ``still_open``.
     """
-    proposed = proposals
-    open_ids = {row["finding_id"] for row in open_findings}
+    open_by_id = {row["finding_id"]: row for row in open_findings}
     verdicts: dict[str, Verdict] = {}
     audit: list[dict[str, Any]] = []
     for ordinal, raw in enumerate(entries, 1):
-        entry = _obj(raw)
-        finding_id = entry.get("finding_id")
-        if not isinstance(finding_id, str) or finding_id not in open_ids:
-            audit.append(_row(ordinal, str(finding_id), REASON_UNKNOWN_FINDING, raw))
-        elif finding_id in verdicts:
-            audit.append(_row(ordinal, finding_id, REASON_DUPLICATE_VERDICT, raw))
-        elif not isinstance(entry.get("verdict"), str) or entry["verdict"] not in STATUS_LABELS:
-            audit.append(_row(ordinal, finding_id, REASON_INVALID_VERDICT, raw))
-        elif entry["verdict"] == STATUS_WAIVED and finding_id not in proposed:
-            audit.append(_row(ordinal, finding_id, REASON_UNSOLICITED_WAIVER, raw))
-            verdicts[finding_id] = Verdict(STATUS_STILL_OPEN)
-        elif entry["verdict"] != STATUS_FIXED:
-            verdicts[finding_id] = Verdict(entry["verdict"], ruling=_ruling(entry))
-        elif citation := _citation(entry, work_dir):
-            verdicts[finding_id] = Verdict(STATUS_FIXED, citation, _ruling(entry))
-        else:
-            audit.append(_row(ordinal, finding_id, REASON_FIXED_WITHOUT_EVIDENCE, raw))
-            verdicts[finding_id] = Verdict(STATUS_STILL_OPEN, ruling=_ruling(entry))
-    for finding_id in sorted(open_ids - verdicts.keys()):
+        rejected = _judge_entry(
+            ordinal, raw, open_by_id, verdicts, work_dir, proposals, severities
+        )
+        if rejected is not None:
+            audit.append(rejected)
+    for finding_id in sorted(open_by_id.keys() - verdicts.keys()):
         audit.append(_row(0, finding_id, REASON_OMITTED_FINDING, None))
         verdicts[finding_id] = Verdict(STATUS_CANT_TELL)
     return verdicts, audit
@@ -366,17 +463,35 @@ def rechecked_records(
 ) -> list[dict[str, Any]]:
     """Every input record in input order; an open one takes its verdict, the rest are unchanged.
 
-    An accepted waiver also carries the user's reason and the Reviewer's ruling.
+    An accepted waiver carries the user's reason and the Reviewer's ruling; a valid re-grade
+    updates ``severity`` and records ``original_severity``, ``severity``, ``reason``, and ``actor``.
     """
     reasons = proposals
     records: list[dict[str, Any]] = []
     for row in recheck.findings:
         record = dict(row)
+        prior_regrade = row.get("regrade")
+        if isinstance(prior_regrade, Mapping):
+            record["regrade"] = dict(prior_regrade)
         verdict = verdicts.get(row["finding_id"])
         if verdict is not None and row["status"] in OPEN_STATUSES:
             record["status"] = verdict.status
             if verdict.evidence is not None:
                 record["recheck_evidence"] = verdict.evidence
+            if verdict.regrade is not None:
+                original = (
+                    str(prior_regrade["original_severity"]).upper()
+                    if isinstance(prior_regrade, Mapping)
+                    and prior_regrade.get("original_severity")
+                    else str(row["severity"]).upper()
+                )
+                record["severity"] = verdict.regrade.severity
+                record["regrade"] = {
+                    "original_severity": original,
+                    "severity": verdict.regrade.severity,
+                    "reason": verdict.regrade.reason,
+                    "actor": REGRADE_ACTOR_REVIEWER,
+                }
             if verdict.status == STATUS_WAIVED:
                 record["justification"] = reasons[row["finding_id"]]
                 if verdict.ruling:

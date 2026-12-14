@@ -225,3 +225,40 @@ def test_the_state_line_tells_whether_anything_needs_the_user(case: str, state: 
     if case != "target":  # the Markdown file exists only for a stored run
         assert f"**{state}" in markdown_report(chain)
     assert "Needs you" in shown if case == "one-open" else "Needs you" not in shown
+
+
+def test_review_report_lists_regrades_next_to_waivers() -> None:
+    """AC7: Review Reports list re-grades right after Waivers, marking superseded and restored."""
+    from booley.review.review_report import markdown_report, terminal_report
+
+    chain = verify_chain()
+    first, errored, last = chain[1], chain[2], chain[3]
+    for target_run, fid, sev, orig, why in (
+        (first, MAJOR_OPEN, "MINOR", "MAJOR", "initial downgrade"),
+        (errored, MINOR_OPEN, "MAJOR", "MINOR", "errored run must be ignored"),
+        (last, MAJOR_OPEN, "MAJOR", "MAJOR", "restored on closer look"),
+    ):
+        found = next(r for r in target_run["reviews"][0]["introduced"] if r["finding_id"] == fid)
+        found.update(
+            severity=sev,
+            regrade={
+                "original_severity": orig,
+                "severity": sev,
+                "reason": why,
+                "actor": "reviewer",
+            },
+        )
+
+    md, term = markdown_report(chain), terminal_report(chain)
+    assert "## Re-grades" in md
+    assert md.index("## Waivers") < md.index("## Re-grades") < md.index("## Needs you")
+    assert (
+        f"`{MAJOR_OPEN}` rtl/a.sv:2 MAJOR → MINOR re-graded: {MAJOR_OPEN} summary; "
+        f"reason: initial downgrade; verify Review Run {first['run_id']}; superseded"
+    ) in md
+    assert (
+        f"`{MAJOR_OPEN}` rtl/a.sv:2 MAJOR → MAJOR (restored) re-graded: {MAJOR_OPEN} summary; "
+        f"reason: restored on closer look; verify Review Run {last['run_id']}"
+    ) in md
+    assert "errored run must be ignored" not in md
+    assert "Re-grades" in term and "restored on closer look" in term
