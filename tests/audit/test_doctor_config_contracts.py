@@ -295,3 +295,32 @@ def test_doctor_reports_every_retired_flow_key_and_a_command_refuses_with_the_fi
         flow_enabled("sim", tmp_path)
     assert str(refusal.value).startswith(fails[0])
     assert "standalone_frontend is retired" not in str(refusal.value)
+
+
+def test_doctor_fails_on_retired_protected_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    booley_dir = tmp_path / ".booley"
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    toml_path = booley_dir / "config" / "booley.toml"
+    base_toml = '[project]\nname = "demo"\n[flows.sim]\n[flows.lint]\n[flows.synth]\n'
+    toml_path.write_bytes(
+        b'[project]\nname = "demo"\nprotected_inputs = []\n'
+        b"[flows.sim]\n[flows.lint]\n[flows.synth]\n"
+    )
+
+    result = readiness.load_project(tmp_path)
+
+    assert result.project is None
+    fails = [f for f in result.report.findings if f.severity is Severity.FAIL]
+    assert len(fails) == 1
+    assert "[project].protected_inputs" in fails[0].message
+    assert "retired" in fails[0].message
+    assert "delete" in (fails[0].fix or "")
+
+    toml_path.write_bytes(base_toml.encode("utf-8"))
+    clean = readiness.load_project(tmp_path)
+
+    assert clean.project is not None
+    assert [f for f in clean.report.findings if f.severity is Severity.FAIL] == []

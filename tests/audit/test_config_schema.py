@@ -99,6 +99,43 @@ def test_valid_project_name_produces_pass_finding() -> None:
 
 
 @pytest.mark.parametrize(
+    "value", [[], ["Makefile"], "bad"], ids=["empty-list", "non-empty-list", "scalar"]
+)
+def test_project_protected_inputs_fails_as_retired(value: object) -> None:
+    audit = project_schema.audit_project_table(
+        {"project": {"name": "demo", "protected_inputs": value}}
+    )
+
+    assert not audit.is_valid
+    fails = [
+        finding
+        for finding in audit.findings
+        if finding.severity is config_common.ConfigFindingSeverity.FAIL
+    ]
+    assert len(fails) == 1
+    assert "[project].protected_inputs" in fails[0].message
+    assert "retired" in fails[0].message
+    assert fails[0].fix is not None
+    assert "delete" in fails[0].fix
+
+
+def test_non_table_project_fails_while_omitted_project_warns() -> None:
+    omitted = project_schema.audit_project_table({})
+    assert omitted.is_valid
+    assert [finding.severity for finding in omitted.findings] == [
+        config_common.ConfigFindingSeverity.WARN
+    ]
+    assert "missing [project] table" in omitted.findings[0].message
+
+    non_table = project_schema.audit_project_table({"project": "oops"})
+    assert not non_table.is_valid
+    assert [finding.severity for finding in non_table.findings] == [
+        config_common.ConfigFindingSeverity.FAIL
+    ]
+    assert "[project] must be a table" in non_table.findings[0].message
+
+
+@pytest.mark.parametrize(
     "raw",
     [
         {"feedback": {}},
