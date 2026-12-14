@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar, cast
 
-from booley.core.directories import make_directories
+from booley.core.directories import make_directories, safe_rmtree
 from booley.core.file_lock import nonblocking_file_lock
 from booley.flows.artifact_durability import discard_published_staging, discard_staged_files
 from booley.flows.sim.record_files import create_immutable, read_bounded, read_json_object
@@ -184,6 +184,16 @@ class SimulatorBundleStore:
         return self._allocate_numbered_directory(
             attempts, attempt_id, ceiling_message="work-item attempt ceiling exceeded"
         )
+
+    def discard_prior_attempt_subtrees(self, current_attempt: Path, subtree: str) -> None:
+        """Discard *subtree* directories left inside earlier uncommitted sibling attempts."""
+        for sibling in attempt_directories(current_attempt.parent):
+            if sibling == current_attempt:
+                continue
+            stale = sibling / subtree
+            if stale.is_dir():
+                require_safe_parents(stale, self.root)
+                safe_rmtree(stale)
 
     def allocate_build_attempt_directory(
         self, build_variant_id: str, build_attempt_id: str

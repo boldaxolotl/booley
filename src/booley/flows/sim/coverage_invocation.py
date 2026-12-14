@@ -18,7 +18,7 @@ from .coverage_policy import CoverageCriterion
 from .coverage_provenance import coverage_digest, coverage_source_closure
 from .coverage_record import CoverageFinding, DurableTargetIdentity
 from .coverage_source_gaps import rtl_module_candidates
-from .coverage_waivers import CoverageRepositoryRoots, CoverageWaiverConfig
+from .coverage_waivers import CoverageRepositoryRoots, CoverageWaiverConfig, WaiverSet
 from .verilator_coverage import CoverageCollectionRequest, coverage_request_finding
 from .verilator_coverage_execution import prepare_coverage_collection
 
@@ -93,6 +93,8 @@ class CoverageTargetPlan:
     known_targets: tuple[DurableTargetIdentity, ...] = ()
     #: Sorted module-bearing RTL paths from the Preflight lexical scan.
     rtl_candidates: tuple[str, ...] = ()
+    #: Snapshotted Waiver Set (or validation findings) bound to ``workload["evaluation_sha256"]``.
+    frozen_waivers: WaiverSet | tuple[CoverageFinding, ...] | None = None
 
 
 @dataclass(frozen=True)
