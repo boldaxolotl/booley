@@ -59,10 +59,12 @@ from booley.config.agent import (
     DEFAULT_AUTH,
     RETIRED_AUTH,
     VISITOR_AUTH,
+    BackendConfigError,
     DeclaredAgent,
     encode_cli_policies,
     parse_agent_section,
     required_agent_clis,
+    retired_cli_keys,
     visitor_mode_honoured,
 )
 from booley.config.host_config import retired_project_policy_message
@@ -428,7 +430,9 @@ def _read_agent_selection(path: Path) -> tuple[DeclaredAgent, object]:
         data = tomllib.load(config_file)
     agent = require_dict(data.get("agent", {}), field="booley.toml [agent]")
     # A retired ``auth = "auto"`` is read, not refused: init replaces it.
-    return parse_agent_section(agent, keep_retired_auth=True), data.get("models")
+    declared = parse_agent_section(agent, keep_retired_auth=True)
+    retired_cli_keys(data)
+    return declared, data.get("models")
 
 
 def _prompt_agent_choice(label: str, choices: tuple[str, ...], *, default: str) -> str | None:
@@ -562,7 +566,7 @@ def _resolve_agent_selection(
     """
     try:
         declared, models = _read_agent_selection(config_path)
-    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, ValueError, tomllib.TOMLDecodeError, BackendConfigError) as exc:
         err(f"cannot select an agent from {config_path}: {exc}")
         ctx.record("agent_config", "err", "invalid booley.toml")
         return None
@@ -2223,7 +2227,7 @@ def _initialize_sandbox_project(ctx: InitContext) -> int:
         return _print_summary(ctx)
     try:
         selection = _sandbox_agent_selection(ctx, config_path)
-    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, ValueError, tomllib.TOMLDecodeError, BackendConfigError) as exc:
         err(f"cannot select an agent from {config_path}: {exc}")
         ctx.record("agent_config", "err", "invalid booley.toml")
         return _print_summary(ctx)
