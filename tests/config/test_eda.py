@@ -21,6 +21,7 @@ def document(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     # private: no public function empties the memoized Project configuration
     monkeypatch.setattr(project_config, "_CONFIG_CACHE", None)
+    monkeypatch.setattr(shared_infra, "_TOML_CACHE", None)
     yield booley_dir / "config" / "booley.toml"
 
 
@@ -191,8 +192,16 @@ def test_config_readers_read_the_target_project(
         lambda _root: project_config.project_name(),
         project_config.project_name,
         shared_infra.load_rtl_config,
+        lambda _root: shared_infra.load_rtl_config(),
     ],
-    ids=["eda", "settings", "project-ambient", "project-checkout", "shared-infra"],
+    ids=[
+        "eda",
+        "settings",
+        "project-ambient",
+        "project-checkout",
+        "shared-infra",
+        "shared-infra-ambient",
+    ],
 )
 @pytest.mark.parametrize(
     "toml",
@@ -222,8 +231,16 @@ def test_retired_protected_inputs_is_refused_by_project_loaders(
         lambda _root: project_config.project_name(),
         project_config.project_name,
         shared_infra.load_rtl_config,
+        lambda _root: shared_infra.load_rtl_config(),
     ],
-    ids=["eda", "settings", "project-ambient", "project-checkout", "shared-infra"],
+    ids=[
+        "eda",
+        "settings",
+        "project-ambient",
+        "project-checkout",
+        "shared-infra",
+        "shared-infra-ambient",
+    ],
 )
 def test_non_table_project_is_refused_by_project_loaders(document: Path, reader) -> None:
     document.write_bytes(b'project = "oops"\n')
