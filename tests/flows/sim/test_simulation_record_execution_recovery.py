@@ -512,27 +512,29 @@ def test_coverage_aggregate_preserves_pre_sim_failure_observation(tmp_path: Path
     )
 
     assert outcome.complete is True
-    result = recovery_of(store).items[0].result
-    assert result is not None
-    observations = result["observations"]
-    assert observations[0]["execution"] == "completed"
-    assert observations[0]["detail"]["reason"] == (
-        "Pre-Sim Commands failed (failed): vector generator rejected input"
-    )
+    items = recovery_of(store).items
+    for item in items[:2]:
+        assert item.result is not None
+        observations = item.result["observations"]
+        assert len(observations) == 1
+        assert observations[0]["execution"] == "completed"
+        assert observations[0]["detail"]["reason"] == (
+            "Pre-Sim Commands failed (failed): vector generator rejected input"
+        )
+        assert [
+            reference["path"]
+            for reference in item.result["evidence"]
+            if reference["kind"] == "pre_sim_commands"
+        ] == ["pre-sim/0001.json"]
 
     firings = collect_pre_sim_firings(store.root.parent / "simulation.json")
-    assert [f.document["ordinal"] for f in firings] == [1, 2]
+    assert [f.document["ordinal"] for f in firings] == [1, 1]
     assert [f.document["test_names"] for f in firings] == [("reset",), ("wrap",)]
     assert all(f.document["status"] == "failed" for f in firings)
     assert all(f.document["command_count"] == 1 for f in firings)
     assert all(f.document["returncode"] == 1 for f in firings)
     assert all(f.document["producer_invocation_id"] == 1 for f in firings)
     assert all(f.terminal for f in firings)
-    assert [
-        reference["path"]
-        for reference in result["evidence"]
-        if reference["kind"] == "pre_sim_commands"
-    ] == ["pre-sim/0001.json", "pre-sim/0002.json"]
 
 
 def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Path) -> None:
@@ -551,14 +553,15 @@ def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Pa
         )
 
     assert raised.value.detail["evaluation"] == "not_requested"
-    nested = next(
-        (tmp_path / "reports/1/targets/sim_0").glob(
-            "record/work-items/*/attempts/*/coverage-record/coverage.json"
+    assert (
+        list(
+            (tmp_path / "reports/1/targets/sim_0").glob(
+                "record/work-items/*/attempts/*/coverage-record/coverage.json"
+            )
         )
+        == []
     )
-    document = json.loads(nested.read_text(encoding="utf-8"))
-    assert document["collection"]["status"] == "collector_error"
-    never_run = document["tests"]["runs"][1]
+    never_run = raised.value.detail["tests"][1]
     assert never_run["execution"] == "not_run"
     assert never_run["failure_kind"] == "infrastructure"
     assert "termination" not in never_run
@@ -568,6 +571,7 @@ def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Pa
     (firing,) = collect_pre_sim_firings(store.root.parent / "simulation.json")
     assert firing.document["status"] == "spawn_error"
     assert firing.document["returncode"] is None
+    assert firing.terminal is False
     assert firing.document["command_count"] == 1
     assert firing.document["test_names"] == ("reset",)
     assert firing.document["producer_invocation_id"] == 1

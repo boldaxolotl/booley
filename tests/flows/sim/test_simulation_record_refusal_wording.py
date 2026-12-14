@@ -131,7 +131,7 @@ def test_coarse_planning_refuses_duplicate_test_runs(tmp_path: Path) -> None:
             invocation_id=1,
             execution_id="",
             trace=False,
-            kind="coverage_aggregate",
+            kind="coverage_test_run",
         )
 
 

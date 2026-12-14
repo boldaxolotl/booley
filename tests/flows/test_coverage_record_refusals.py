@@ -19,21 +19,6 @@ def _any(**fields: object) -> Any:
     return SimpleNamespace(**fields)
 
 
-@pytest.mark.parametrize(
-    ("detail", "message"),
-    [
-        ({"tests": [{}]}, "Coverage Record returned invalid test evidence"),
-        ({"tests": ()}, "Coverage Record returned no test evidence"),
-    ],
-)
-def test_coverage_execution_refuses_unusable_test_lists(
-    detail: dict[str, object], message: str
-) -> None:
-    with pytest.raises(coverage_execution.SimulationRecordIntegrityError, match=message):
-        # Private seam: it runs only inside a Coverage Record execution's publication.
-        coverage_execution._coverage_tests(_any(detail=detail))
-
-
 def test_coverage_execution_refuses_an_invalid_test_item() -> None:
     with pytest.raises(
         coverage_execution.SimulationRecordIntegrityError,

@@ -307,6 +307,7 @@ def test_source_lines_digest_is_pinned() -> None:
 def _waiver_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A coverage Project with a waiver directory; return the waiver file path."""
     data = _coverage_project(root, monkeypatch)
+    monkeypatch.setenv("BOOLEY_DIR", str(data))
     (data / "config").mkdir(parents=True, exist_ok=True)
     (data / "config" / "booley.toml").write_bytes(
         b'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n'
