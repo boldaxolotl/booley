@@ -169,18 +169,14 @@ def audit_specialist_table(
 
 
 def audit_project_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Audit Project metadata and validate its Protected Input declarations."""
-    from booley.config.protected_inputs import parse_protected_inputs
-
-    try:
-        parse_protected_inputs(data)
-    except ValueError as exc:
-        return failure(
-            str(exc), "fix [project].protected_inputs using Project-relative file paths or globs"
-        )
-    project = as_dict(data.get("project"))
-    if project is None:
+    """Audit Project metadata and refuse retired ``[project]`` keys."""
+    if "project" not in data:
         return ConfigTableAudit((_project_warning("booley.toml missing [project] table"),))
+    project = as_dict(data["project"])
+    if project is None:
+        return failure(
+            "booley.toml [project] must be a table", "rewrite [project] as a TOML table"
+        )
     findings: list[ConfigFinding] = []
     name = as_str(project.get("name"))
     if name is not None and name.strip():
@@ -196,6 +192,11 @@ def audit_project_table(data: Mapping[str, Any]) -> ConfigTableAudit:
                 "move the Booley Directory to .booley at the Project Root and delete the key",
             )
         )
+    from booley.config.flow_enablement import retired_protected_inputs_message
+
+    protected_refusal = retired_protected_inputs_message(data)
+    if protected_refusal is not None:
+        findings.append(fail_finding(*protected_refusal))
     if "description" in project:
         findings.append(
             _project_warning(

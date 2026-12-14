@@ -1,11 +1,10 @@
 # Configuration reference
 
 `.booley/config/booley.toml` holds your Project's Booley settings. This page
-covers the Project-wide ones: Project identity, extra Protected Inputs, turning
-Flows and Specialists off, Job limits, the Agent CLIs and their billing,
-models, Git submodules and worktree hooks, and how long old Flow output is
-kept. Settings for one Flow or the Sandbox live on their own pages; the table
-below says where.
+covers the Project-wide ones: Project identity, turning Flows and Specialists
+off, Job limits, the Agent CLIs and their billing, models, Git submodules and
+worktree hooks, and how long old Flow output is kept. Settings for one Flow or
+the Sandbox live on their own pages; the table below says where.
 
 You rarely edit this file by hand. The `booley-setup` skill writes it during
 [setup](SETUP.md), and afterwards you ask the Developer Agent to change a
@@ -38,36 +37,6 @@ here to look up what a setting means and what its default is.
 The file sits at `config/booley.toml` in the Booley Directory
 (`.booley/config/booley.toml` at the top of your repository).
 `[project].name` is the Project's name; `booley init` shows it in its output.
-
-### Additional Protected Inputs: `[project].protected_inputs`
-
-Booley's own configuration files (`booley.toml`, `metrics.toml`, `tests.toml`,
-`reviews.toml`, `pipeline.toml`) and coverage waivers are always flagged in
-Measurement Reports. List your own files here when they also shape the result,
-such as a Makefile a hook runs, firmware sources, or reference vectors:
-
-```toml
-[project]
-name = "example"
-protected_inputs = ["Makefile", "firmware/**/*.c", "vectors/"]
-```
-
-Leaving the key out or the list empty adds nothing. Paths are relative to the
-Project Root and use `/` on every host.
-
-| Form | Example | Matches |
-|---|---|---|
-| File | `Makefile` | that file |
-| Glob | `firmware/**/*.c` | `*` and `?` stay within one folder; `**` alone spans any number of folders, including none; dotfiles match |
-| Directory | `vectors/` | every file below it; the trailing `/` is required |
-
-Booley rejects an entry that is absolute, contains `..`, a backslash, `[]`,
-`{}`, or `**` joined to other characters (`**.c`), or names a directory without
-the trailing `/`.
-
-Keep build outputs out of the patterns. A build that writes into a protected
-folder counts as an edit, so prefer `firmware/**/*.c` to `firmware/` when
-compilation writes there.
 
 ## Flow and Specialist availability: `enabled`
 

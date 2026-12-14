@@ -615,19 +615,13 @@ separate columns (see "How a row resolves"). The standard checklist:
    firmware compile, vector staging)? — use repo evidence or the defaults
    block; ask when the build recipe is unresolved. If yes, the
    command lines become `[flows.sim].pre_run_commands` and the toolchain
-   they need goes into the sandbox image (row 7). When a hook or generator
-   invokes a recipe (for example `make <target>`), propose the tracked recipe
-   file and its stimulus sources as additional Protected Inputs: tell the human
-   that a Measurement reports their edits, check that no build output lands
-   inside a
-   proposed pattern, and record their agreement in this row. Step 2 writes
-   `[project].protected_inputs` only from that agreement; see `/booley-docs/CONFIG.md` →
-   "Additional Protected Inputs". Two shape constraints to plan against, both
-   from `/booley-docs/FLOW-SIM.md`: `pre_run_commands` and `run_cwd` live under
-   `[flows.sim]` and are therefore **global to the Flow — one value shared
-   by every sim Target**, not per-Target knobs. Per-Target behavior has to come
-   from *inside* the commands, branching on the exported `$BOOLEY_TARGET` (also
-   `$BOOLEY_TEST_NAME`, `$BOOLEY_TEST_NAMES`, `$BOOLEY_RUN_CWD`). And `run_cwd`
+   they need goes into the sandbox image (row 7). Two shape constraints to
+   plan against, both from `/booley-docs/FLOW-SIM.md`: `pre_run_commands` and
+   `run_cwd` live under `[flows.sim]` and are therefore **global to the Flow —
+   one value shared by every sim Target**, not per-Target knobs. Per-Target
+   behavior has to come from *inside* the commands, branching on the exported
+   `$BOOLEY_TARGET` (also `$BOOLEY_TEST_NAME`, `$BOOLEY_TEST_NAMES`,
+   `$BOOLEY_RUN_CWD`). And `run_cwd`
    is one directory for all sim Targets, relative to the Project Root — if two
    Targets need different input dirs, the commands stage into the one `run_cwd`,
    they do not each get their own. (The commands themselves run from the **Project Root**, not from `run_cwd`, and nothing auto-creates directories — a staging
