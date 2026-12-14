@@ -79,7 +79,7 @@ jobs:
           persist-credentials: false
 
       # Release jobs restore no cache; see .github/ci/README.md#release-jobs-restore-no-cache.
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-unknown-linux-gnu
 
