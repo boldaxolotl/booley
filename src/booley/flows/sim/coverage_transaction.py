@@ -38,7 +38,28 @@ class CoverageTargetOutcome:
     abort_remaining: bool = False
 
 
-def _coverage_record(plan: CoverageTargetPlan, result: CoverageCollectionResult) -> CoverageRecord:
+def _runs_with_provenance(
+    runs: tuple[CoverageRun, ...], run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None
+) -> tuple[CoverageRun, ...]:
+    if run_provenance is None:
+        return runs
+    return tuple(
+        replace(
+            run,
+            attributes=freeze_coverage_mapping({**run.attributes, **run_provenance[run.test_run]}),
+        )
+        if run.test_run in run_provenance
+        else run
+        for run in runs
+    )
+
+
+def _coverage_record(
+    plan: CoverageTargetPlan,
+    result: CoverageCollectionResult,
+    *,
+    run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None = None,
+) -> CoverageRecord:
     assert plan.invocation_dir is not None
     build = _build_metadata(plan, result)
     incompatible = result.native_format.compatibility == "incompatible"
@@ -62,7 +83,7 @@ def _coverage_record(plan: CoverageTargetPlan, result: CoverageCollectionResult)
         source_closure=plan.source_closure,
         declared_tests=plan.declared_tests,
         selected_tests=plan.selected_tests,
-        runs=result.runs,
+        runs=_runs_with_provenance(result.runs, run_provenance),
         artifacts=result.artifacts,
         normalization=_normalization(result),
         points=points,
@@ -136,7 +157,11 @@ def _normalization(result: CoverageCollectionResult) -> Mapping[str, FrozenJson]
 
 
 def run_coverage_target(
-    plan: CoverageTargetPlan, execution: SimulationExecutionPort, *, embedded_root: Path
+    plan: CoverageTargetPlan,
+    execution: SimulationExecutionPort,
+    *,
+    embedded_root: Path,
+    run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None = None,
 ) -> CoverageTargetOutcome:
     """Collect, evaluate and publish one Target's Coverage Record under the attempt-owned root.
 
@@ -148,11 +173,17 @@ def run_coverage_target(
     collection and evaluation and never turn them into ``blocked``.
     """
     assert plan.invocation_dir is not None and plan.collection_request is not None
-    return _execute_coverage_transaction(plan, execution, embedded_root)
+    return _execute_coverage_transaction(
+        plan, execution, embedded_root, run_provenance=run_provenance
+    )
 
 
 def _execute_coverage_transaction(
-    plan: CoverageTargetPlan, execution: SimulationExecutionPort, root: Path
+    plan: CoverageTargetPlan,
+    execution: SimulationExecutionPort,
+    root: Path,
+    *,
+    run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None = None,
 ) -> CoverageTargetOutcome:
     result = None
     coverage_record = None
@@ -169,7 +200,9 @@ def _execute_coverage_transaction(
         _start_target(root)
         result = collect(replace(request, artifact_root=root), execution)
         validate_coverage_sources(plan)
-        coverage_record = _evaluate(plan, _coverage_record(plan, result))
+        coverage_record = _evaluate(
+            plan, _coverage_record(plan, result, run_provenance=run_provenance)
+        )
         outcome = _publish(
             plan,
             result,
@@ -348,11 +381,31 @@ def _ungated_evaluation() -> Mapping[str, FrozenJson]:
     )
 
 
+def project_coverage_abort(
+    plan: CoverageTargetPlan, result: CoverageCollectionResult
+) -> CoverageTargetOutcome:
+    """Project an aborted collection in memory without publishing ``coverage.json``."""
+    assert plan.invocation_dir is not None
+    coverage_record = _evaluate(plan, _coverage_record(plan, result))
+    observed = _has_completed_run(result)
+    passed = all(run.simulation_verdict == "pass" for run in result.runs) if observed else None
+    detail = _simulation_projection(plan, coverage_record, result, passed, published=False)
+    return CoverageTargetOutcome(
+        plan.handle.selector,
+        2,
+        plan.invocation_dir / "coverage.json",
+        freeze_coverage_mapping(detail),
+        abort_remaining=True,
+    )
+
+
 def _simulation_projection(
     plan: CoverageTargetPlan,
     coverage_record: CoverageRecord,
     result: CoverageCollectionResult,
     passed: bool | None,
+    *,
+    published: bool = True,
 ) -> dict[str, object]:
     tests = [coverage_test_projection(run) for run in result.runs]
     document: dict[str, object] = {
@@ -371,9 +424,10 @@ def _simulation_projection(
         "test_runs": coverage_test_run_rows(plan.test_runs, result.runs),
         "collection": _public_collection_status(coverage_record, result),
         "evaluation": coverage_record.evaluation["status"],
-        "coverage_record": "coverage.json",
         "coverage_metrics": coverage_metrics(coverage_record),
     }
+    if published:
+        document["coverage_record"] = "coverage.json"
     infrastructure_error = next(
         (finding.message for finding in result.findings if finding.severity == "error"), ""
     )

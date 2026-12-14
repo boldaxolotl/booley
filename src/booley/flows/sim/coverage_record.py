@@ -25,6 +25,7 @@ from booley.core.boundary import (
     require_finite_number,
     require_int,
     require_list,
+    require_positive_int,
     require_sha256_digest,
     require_str,
     require_str_value,
@@ -506,7 +507,25 @@ def _validate_run_shapes(runs: list[object], findings: list[CoverageFinding]) ->
             )
         if "raw_artifact" in run:
             _check_field(run, "raw_artifact", "string", pointer, findings)
+        _validate_run_provenance_shape(run, pointer, findings)
         _validate_run_identity_shape(run, pointer, findings)
+
+
+def _validate_run_provenance_shape(
+    run: Mapping[str, object], pointer: str, findings: list[CoverageFinding]
+) -> None:
+    if "producer_invocation_id" in run:
+        try:
+            require_positive_int(run["producer_invocation_id"], field="producer_invocation_id")
+        except BoundaryError as exc:
+            findings.append(
+                _error("COV_FIELD_TYPE", f"{pointer}/producer_invocation_id", str(exc))
+            )
+    if "attempt_id" in run:
+        try:
+            require_str_value(run["attempt_id"], field="attempt_id")
+        except BoundaryError as exc:
+            findings.append(_error("COV_FIELD_TYPE", f"{pointer}/attempt_id", str(exc)))
 
 
 #: What every run records about its Test Run (storage v5).

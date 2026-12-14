@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -201,6 +201,7 @@ class SimulationBuildResult:
     collector: VerilatorCollectorIdentity | None = None
     infrastructure_error: bool = False
     reason: str = ""
+    output_is_tail: bool = False
 
 
 @dataclass(frozen=True)
@@ -289,6 +290,25 @@ class AuthenticatedSimulationExecutionPort(SimulationExecutionPort, Protocol):
 
         Runs write only under *evidence_root* and call *verify_bundle* before each launch.
         """
+        ...
+
+    def build_recovery_document(self) -> Mapping[str, object]:
+        """Return the ``booley.simulation-build-execution/v1`` evidence of the last build."""
+        ...
+
+    def check_collector_identity(self) -> SimulationBuildResult:
+        """Verify the pinned Verilator collector without acquiring a build slot."""
+        ...
+
+    def bind_recovered_bundle(
+        self,
+        bundle_root: Path,
+        executable_paths: tuple[Path, ...],
+        build_execution: Mapping[str, object],
+        *,
+        trace: bool,
+    ) -> SimulationBuildResult:
+        """Bind a verified Simulator Bundle recovered from disk without recompiling."""
         ...
 
 
@@ -1325,18 +1345,22 @@ def _preflight_error_result(
 
 
 def _build_error_result(
-    request: CoverageCollectionRequest, build: CoverageBuildEvidence, output: str
+    request: CoverageCollectionRequest,
+    build: CoverageBuildEvidence,
+    output: str,
+    *,
+    output_is_tail: bool = False,
 ) -> CoverageCollectionResult:
     runs = tuple(
         _coverage_run(index, selected, "elab_error", "collector_error", None, MappingProxyType({}))
         for index, selected in enumerate(request.selected_tests, start=1)
     )
+    tail = output if output_is_tail else output.strip()[-1000:]
     finding = CoverageFinding(
         "error",
         "COV_COVERAGE_BUILD_FAILED",
         "/build",
-        "Verilator rejected or could not build the coverage-instrumented model. "
-        + output.strip()[-1000:],
+        "Verilator rejected or could not build the coverage-instrumented model. " + tail,
     )
     return CoverageCollectionResult(
         status="collector_error",
@@ -1446,7 +1470,9 @@ def build_collection(
     if build_result.infrastructure_error:
         return build, _infrastructure_failure(request, build, (), build_result.output)
     if not build_result.success:
-        return build, _build_error_result(request, build, build_result.output)
+        return build, _build_error_result(
+            request, build, build_result.output, output_is_tail=build_result.output_is_tail
+        )
     if build_result.collector != PINNED_VERILATOR:
         finding = CoverageFinding(
             "error",
@@ -1624,6 +1650,41 @@ def not_run_test_run(request: CoverageCollectionRequest, index: int) -> Coverage
             }
         ),
     )
+
+
+def collect_aborted_snapshot(
+    request: CoverageCollectionRequest,
+    execution: SimulationExecutionPort,
+    *,
+    committed_indices: Sequence[int],
+    aborted_index: int | None,
+    abort_message: str = "infrastructure error",
+    abort_code: str = "COV_INFRASTRUCTURE_ERROR",
+) -> CoverageCollectionResult:
+    """Build an infrastructure-abort collection snapshot in frozen plan order."""
+    variant = SimulationBuildVariant(trace=request.trace, coverage=True)
+    build = CoverageBuildEvidence(variant, VERILATOR_COVERAGE_INSTRUMENTATION)
+    committed = set(committed_indices)
+    collected: list[_CollectedRun] = []
+    message = abort_message
+    code = abort_code
+    for index, selected in enumerate(request.selected_tests, start=1):
+        if index in committed:
+            collected.append(_collect_one_run(request, execution, index, selected))
+        elif aborted_index is not None and index == aborted_index:
+            try:
+                item = _collect_one_run(request, execution, index, selected)
+            except OSError as exc:
+                collected.append(_CollectedRun(not_run_test_run(request, index), None, ()))
+                message = str(exc)
+            else:
+                collected.append(item)
+                message = item.infrastructure_detail or message
+                if item.findings:
+                    code = item.findings[0].code
+        else:
+            collected.append(_CollectedRun(not_run_test_run(request, index), None, ()))
+    return _infrastructure_failure(request, build, tuple(collected), message, code=code)
 
 
 def _infrastructure_failure(

@@ -339,6 +339,20 @@ class SimulationRecord:
         return simulation_record_invocation_lock(validated.origin_invocation)
 
     @staticmethod
+    def verify_resumed_coverage_bundle(
+        validated: ValidatedResumeManifest,
+        verify: Callable[
+            [SimulatorBundleStore, SimulationRecordManifest, CheckpointRecovery], None
+        ],
+    ) -> None:
+        """Verify a resumed coverage record's original Simulator Bundle through its store."""
+        verify(
+            SimulatorBundleStore(validated.record_directory),
+            validated.manifest,
+            recover_simulation_checkpoint(validated.path),
+        )
+
+    @staticmethod
     def _inspect_resume(validated: ValidatedResumeManifest) -> SimulationRecordRecoveryStatus:
         recovery = recover_simulation_checkpoint(validated.path)
         return SimulationRecordRecoveryStatus(
