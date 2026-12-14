@@ -22,6 +22,15 @@ def _read_source_document(source: Path, attempts: int = 100) -> dict:
     raise AssertionError("unreachable")
 
 
+def _completed_work_items(source: Path) -> int:
+    document = _read_source_document(source)
+    checkpoint = document.get("checkpoint")
+    states = checkpoint.get("work_item_states") if isinstance(checkpoint, dict) else None
+    if not isinstance(states, list):
+        return 0
+    return sum(isinstance(item, dict) and item.get("state") == "complete" for item in states)
+
+
 def should_fail(source: Path, gate: str) -> bool:
     if gate == "any":
         return True
@@ -36,7 +45,9 @@ def publish_reply(event: Path, answer: str) -> None:
     staging.replace(event.with_suffix(".reply"))
 
 
-def service(control: Path, gate: str, seen: set[Path], producer: int) -> None:
+def service(
+    control: Path, gate: str, seen: set[Path], producer: int, after_completed: int = 0
+) -> None:
     for event in sorted(control.glob("event-*")):
         if event in seen or "." in event.name:
             continue
@@ -45,6 +56,10 @@ def service(control: Path, gate: str, seen: set[Path], producer: int) -> None:
         if not text.endswith("\n"):
             continue
         _, source, _ = text.rstrip("\n").split("\t")
+        if after_completed > 0 and _completed_work_items(Path(source)) < after_completed:
+            publish_reply(event, "P")
+            seen.add(event)
+            continue
         if gate == "interrupt":
             if source and Path(source).is_file():
                 event.with_suffix(".source.json").write_bytes(Path(source).read_bytes())
@@ -105,9 +120,13 @@ def run(
     suffix: str,
     gate: str,
     timeout: int,
+    *,
+    after_completed: int = 0,
 ) -> int:
     """Bound the child process group and preserve handshake evidence on every exit."""
     owned = owned.resolve(strict=True)
+    if after_completed < 0:
+        raise ValueError("after_completed must be non-negative")
     if not command or not suffix or any(c in str(owned) + suffix for c in "\n\t"):
         raise ValueError("command, safe owned root and nonempty exact suffix required")
     control.mkdir(mode=0o700, parents=False, exist_ok=False)
@@ -124,11 +143,11 @@ def run(
     try:
         deadline = time.monotonic() + timeout
         while child.poll() is None and time.monotonic() < deadline:
-            service(control, gate, seen, child.pid)
+            service(control, gate, seen, child.pid, after_completed)
             time.sleep(0.01)
         if child.poll() is None:
             raise TimeoutError("owned fault command exceeded operational ceiling")
-        service(control, gate, seen, child.pid)
+        service(control, gate, seen, child.pid, after_completed)
         if not (control / ("interrupted" if gate == "interrupt" else "consumed")).exists():
             raise ValueError("fault not injected: intended publication boundary was not reached")
         return child.returncode
@@ -144,6 +163,7 @@ def main() -> None:
     parser.add_argument("--operation", choices=["link", "rename", "unlink"], required=True)
     parser.add_argument("--suffix", required=True)
     parser.add_argument("--gate", choices=["any", "complete", "interrupt"], default="any")
+    parser.add_argument("--after-completed", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -158,6 +178,7 @@ def main() -> None:
             args.suffix,
             args.gate,
             args.timeout,
+            after_completed=args.after_completed,
         )
     )
 

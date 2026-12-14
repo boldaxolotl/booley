@@ -33,19 +33,24 @@ def attempt(ordinal: int = 1, attempt_id: str = "first") -> dict[str, object]:
     }
 
 
-def result(ordinal: int = 1, attempt_id: str = "first") -> dict[str, object]:
+def result(
+    ordinal: int = 1, attempt_id: str = "first", *, bundle_id: str | None = None
+) -> dict[str, object]:
     """Return a checkpoint work-item ``result`` document."""
-    return {
+    doc: dict[str, object] = {
         "grade": "pass",
         "attempt_id": attempt_id,
         "attempt_ordinal": ordinal,
         "observations": [],
     }
+    if bundle_id is not None:
+        doc["bundle_id"] = bundle_id
+    return doc
 
 
 def work_item(
     ordinal: int,
-    test: str,
+    test: str | None = None,
     *,
     kind: str = "simulation",
     state: str = "complete",
@@ -53,12 +58,12 @@ def work_item(
     active_attempt: dict[str, object] | None = None,
     item_result: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    """Return one checkpoint work item selecting *test*."""
+    """Return one checkpoint work item selecting *test* (or none for merge items)."""
     return {
         "work_item_id": f"item:{ordinal:04d}:{ordinal:016x}",
         "ordinal": ordinal,
         "kind": kind,
-        "selection": {"kind": "named", "names": [test]},
+        "selection": {"kind": "named", "names": [] if test is None else [test]},
         "state": state,
         "attempt_count": attempt_count,
         "active_attempt": active_attempt,
@@ -80,7 +85,7 @@ def write_simulation_json(
         "manifest_sha256": MANIFEST_SHA256,
         "checkout_root": str(target_dir),
         "coverage_reference": None,
-        "required_suite": {"names": [names[0] for names in _names(work_items)]},
+        "required_suite": {"names": [name for names in _names(work_items) for name in names]},
         "fingerprints": {"workload_sha256": "sha256:" + "1" * 64},
         "work_items": [
             {k: v for k, v in item.items() if k not in _ITEM_STATE_KEYS} for item in work_items
