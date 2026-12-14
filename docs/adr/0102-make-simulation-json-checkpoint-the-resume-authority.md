@@ -41,14 +41,14 @@ reading.
   Test Run has a terminal result. Each Test Run result keeps its raw coverage
   data's digest or why it has none; failures are kept.
 - The merge replays the kept Test Runs, in frozen plan order, through the
-  same collection and Coverage Record publication as one whole-Target run.
-  `coverage.json` is the commit marker: a partial merge is never published,
-  and an interrupted merge is redone from kept data.
+  collector and Coverage Record publication. `coverage.json` is the commit
+  marker: a partial merge is never published, and an interrupted merge is
+  redone from kept data.
 - Coverage resume reuses the original build, verified in place, and refuses
   (exit 2, with a fresh command) when verification fails. Data from two
   builds is never merged.
-- Per-Test-Run coverage is always on; single whole-Target coverage records are
-  refused on `--resume-from` with a fresh-run command.
+- Single whole-Target coverage records are refused on `--resume-from` with a
+  fresh-run command.
 
 ## Rejected alternatives
 

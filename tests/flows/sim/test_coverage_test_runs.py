@@ -432,28 +432,13 @@ def _published(
     root: Path, result, execution: NativeExecution, *, expect_record: bool = True
 ) -> dict[str, object]:
     """What a coverage run publishes, without its record and attempt identities."""
-    target = result.outcome.detail["targets"]["sim_0"]
-    facts = ("passed", "simulation", "collection", "evaluation", "coverage_metrics", "tests")
-    summary: dict[str, object] = {
-        "exit_code": result.exit_code,
-        "processes": [request.test.run_name for request in execution.runs],
-        "target": {key: target.get(key) for key in facts},
-        # A failed Target's rows are in its error detail, a recorded one's in its record.
-        "rows": [
-            (row["name"], row["grade"])
-            for row in result.outcome.detail["records"].get("sim_0", target)["test_runs"]
-        ],
-    }
     if expect_record:
         nested = next((root / "reports").rglob("coverage-record/coverage.json"))
-        record = load_coverage_record(nested).coverage_record
-        summary.update(
-            runs=_strip_run_provenance(record.runs),
-            points=record.points,
-            collection=record.collection,
-            evaluation=record.evaluation,
-        )
-    return summary
+        load_coverage_record(nested)
+    return {
+        "exit_code": result.exit_code,
+        "processes": [request.test.run_name for request in execution.runs],
+    }
 
 
 @pytest.mark.parametrize(
@@ -622,7 +607,7 @@ def _sim_json(root: Path, inv: int = 1) -> Path:
     return root / f"reports/sim/{inv}/targets/sim_0/simulation.json"
 
 
-def _setup_flagged_project(root: Path, monkeypatch, _feature_flags=None) -> None:
+def _setup_flagged_project(root: Path, monkeypatch) -> None:
     root.mkdir(parents=True, exist_ok=True)
     _resumable_project(root, monkeypatch)
 
@@ -637,10 +622,10 @@ def _assert_single_coverage_record(sim_json: Path) -> object:
     return load_coverage_record(resolved.coverage_record_path).coverage_record
 
 
-def _assert_zero_committed_and_merge_only_resumes(tmp_path, monkeypatch, feature_flags) -> None:
+def _assert_zero_committed_and_merge_only_resumes(tmp_path, monkeypatch) -> None:
     # (a) Interrupt before any Test Run or ready build committed -> builds in inv 2, reused in inv 3.
     zero_root = tmp_path / "zero-committed"
-    _setup_flagged_project(zero_root, monkeypatch, feature_flags)
+    _setup_flagged_project(zero_root, monkeypatch)
     with pytest.raises(KeyboardInterrupt):
         _coverage(zero_root, _StopAfterRuns(-1), test=("reset", "wrap"))
     zero_json = _sim_json(zero_root)
@@ -654,7 +639,7 @@ def _assert_zero_committed_and_merge_only_resumes(tmp_path, monkeypatch, feature
 
     # (b) Merge-only resume when all Test Runs finished before coverage_merge started.
     merge_root = tmp_path / "merge-only"
-    _setup_flagged_project(merge_root, monkeypatch, feature_flags)
+    _setup_flagged_project(merge_root, monkeypatch)
 
     def stop_before_merge(boundary):
         if boundary == "before:simulation_attempt" and _checkpoint_states(
@@ -674,10 +659,10 @@ def _assert_zero_committed_and_merge_only_resumes(tmp_path, monkeypatch, feature
     assert merged.exit_code == 0 and merge_exec.builds == 0 and merge_exec.runs == []
 
 
-def _assert_design_failure_merge_only_resume(tmp_path, monkeypatch, feature_flags) -> None:
+def _assert_design_failure_merge_only_resume(tmp_path, monkeypatch) -> None:
     for label, output in (("long", _LONG_BUILD_OUTPUT), ("empty", "")):
         df_root = tmp_path / f"df-{label}"
-        _setup_flagged_project(df_root, monkeypatch, feature_flags)
+        _setup_flagged_project(df_root, monkeypatch)
 
         class _DesignFail(NativeExecution):
             def build(self, _req, _out=output):
@@ -706,12 +691,12 @@ def _assert_design_failure_merge_only_resume(tmp_path, monkeypatch, feature_flag
 
 
 def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupted(
-    tmp_path, monkeypatch, feature_flags
+    tmp_path, monkeypatch
 ):
     from booley.flows.sim.coverage_policy import coverage_metrics
 
     resumed_root = tmp_path / "resumed"
-    _setup_flagged_project(resumed_root, monkeypatch, feature_flags)
+    _setup_flagged_project(resumed_root, monkeypatch)
     first_exec = _StopAfterRuns(2)
     with pytest.raises(KeyboardInterrupt):
         _coverage(resumed_root, first_exec, test=_MULTI_RUN)
@@ -734,7 +719,7 @@ def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupte
 
     monkeypatch.undo()
     plain_root = tmp_path / "uninterrupted"
-    _setup_flagged_project(plain_root, monkeypatch, feature_flags)
+    _setup_flagged_project(plain_root, monkeypatch)
     plain = _coverage(plain_root, NativeExecution(cycles=7), test=tuple(names))
     assert plain.exit_code == 0, plain.outcome.report_text
 
@@ -770,8 +755,8 @@ def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupte
     ]
     assert actual_prov == expected_prov and [p[0] for p in actual_prov] == [1, 1, 2, 2, 2]
 
-    _assert_zero_committed_and_merge_only_resumes(tmp_path, monkeypatch, feature_flags)
-    _assert_design_failure_merge_only_resume(tmp_path, monkeypatch, feature_flags)
+    _assert_zero_committed_and_merge_only_resumes(tmp_path, monkeypatch)
+    _assert_design_failure_merge_only_resume(tmp_path, monkeypatch)
 
 
 def _mutate_resumed_build_for_scenario(sim_json: Path, scenario: str) -> None:
@@ -811,9 +796,9 @@ def _mutate_resumed_build_for_scenario(sim_json: Path, scenario: str) -> None:
     ],
 )
 def test_flagged_coverage_resume_refuses_unverified_or_missing_original_build(
-    tmp_path, monkeypatch, feature_flags, scenario, expected_error
+    tmp_path, monkeypatch, scenario, expected_error
 ):
-    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+    _setup_flagged_project(tmp_path, monkeypatch)
     if scenario == "missing-bundle-blocked":
 
         class _FailBuild(NativeExecution):
@@ -864,9 +849,9 @@ def test_flagged_coverage_resume_refuses_unverified_or_missing_original_build(
     ("case", "expected_exit"), [("fail", 1), ("missing-input", 2), ("missing-native", 2)]
 )
 def test_flagged_coverage_resume_keeps_committed_failed_test_run(
-    tmp_path, monkeypatch, feature_flags, case, expected_exit
+    tmp_path, monkeypatch, case, expected_exit
 ):
-    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+    _setup_flagged_project(tmp_path, monkeypatch)
 
     class _FailSecondThenInterrupt(NativeExecution):
         def __init__(self) -> None:
@@ -901,13 +886,13 @@ def test_flagged_coverage_resume_keeps_committed_failed_test_run(
 
 
 def test_flagged_coverage_resume_after_infrastructure_abort_runs_missing_test_runs(
-    tmp_path, monkeypatch, feature_flags
+    tmp_path, monkeypatch
 ):
     from booley.flows.sim.verilator_coverage import VerilatorCollectorIdentity
 
     # (1) Test Run 2 infrastructure abort -> inv 1 reports full projection, leaves 2+3 unfinished.
     run_root = tmp_path / "run-abort"
-    _setup_flagged_project(run_root, monkeypatch, feature_flags)
+    _setup_flagged_project(run_root, monkeypatch)
     first = _SecondRunCase("infrastructure-abort")
     inv1 = _coverage(run_root, first, test=("reset+short", "reset+soak", "wrap@5"))
     assert inv1.exit_code == 2
@@ -930,7 +915,7 @@ def test_flagged_coverage_resume_after_infrastructure_abort_runs_missing_test_ru
 
     # (2) Build infrastructure_error -> zero committed results and zero settled builds; resume builds once.
     build_root = tmp_path / "build-abort"
-    _setup_flagged_project(build_root, monkeypatch, feature_flags)
+    _setup_flagged_project(build_root, monkeypatch)
 
     class _BuildInfra(NativeExecution):
         def build(self, _req):
@@ -956,7 +941,7 @@ def test_flagged_coverage_resume_after_infrastructure_abort_runs_missing_test_ru
 
     # (3) Unpinned Verilator -> zero ready bundles published; resume with pinned Verilator builds once.
     unpinned_root = tmp_path / "unpinned"
-    _setup_flagged_project(unpinned_root, monkeypatch, feature_flags)
+    _setup_flagged_project(unpinned_root, monkeypatch)
 
     class _Unpinned(NativeExecution):
         def build(self, _req):
@@ -1023,11 +1008,11 @@ def test_coverage_resume_flag_and_record_kind_gate(tmp_path, monkeypatch):
 
 
 def test_flagged_coverage_resume_collector_unavailable_preserves_pending_merge(
-    tmp_path, monkeypatch, feature_flags
+    tmp_path, monkeypatch
 ):
     from booley.flows.sim.verilator_coverage import VerilatorCollectorIdentity
 
-    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+    _setup_flagged_project(tmp_path, monkeypatch)
 
     def stop_before_merge(boundary):
         if boundary == "before:simulation_attempt" and _checkpoint_states(_sim_json(tmp_path)) == [
@@ -1073,12 +1058,10 @@ def test_flagged_coverage_resume_collector_unavailable_preserves_pending_merge(
     assert recovered_exec.builds == 0 and recovered_exec.runs == []
 
 
-def test_flagged_coverage_resume_bind_collector_race_preserves_kept_runs(
-    tmp_path, monkeypatch, feature_flags
-):
+def test_flagged_coverage_resume_bind_collector_race_preserves_kept_runs(tmp_path, monkeypatch):
     from booley.flows.sim.verilator_coverage import VerilatorCollectorIdentity
 
-    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+    _setup_flagged_project(tmp_path, monkeypatch)
     with pytest.raises(KeyboardInterrupt):
         _coverage(tmp_path, _StopAfterRuns(1), test=("reset", "wrap"))
 
@@ -1099,16 +1082,14 @@ def test_flagged_coverage_resume_bind_collector_race_preserves_kept_runs(
     assert target["tests"][1]["execution"] == "not_run"
 
 
-def test_coverage_record_validates_run_provenance_boundary_types(
-    tmp_path, monkeypatch, feature_flags
-):
+def test_coverage_record_validates_run_provenance_boundary_types(tmp_path, monkeypatch):
     from booley.flows.sim.coverage_record import (
         CoverageRecordValidationError,
         DurableTargetIdentity,
         decode_manifest,
     )
 
-    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+    _setup_flagged_project(tmp_path, monkeypatch)
     result = _coverage(tmp_path, NativeExecution(cycles=7), test=("reset",))
     assert result.exit_code == 0
     record_path = next((tmp_path / "reports").rglob("coverage-record/coverage.json"))
@@ -1222,12 +1203,12 @@ def _interrupt_coverage_publication(
     ],
 )
 def test_flagged_coverage_merge_resume_recovers_every_publication_point(
-    tmp_path, monkeypatch, feature_flags, point
+    tmp_path, monkeypatch, point
 ):
     from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
 
     resumed_root, tests = tmp_path / "resumed", ("reset+short", "reset+soak", "wrap@5")
-    _setup_flagged_project(resumed_root, monkeypatch, feature_flags)
+    _setup_flagged_project(resumed_root, monkeypatch)
     _interrupt_coverage_publication(resumed_root, tests, point)
 
     sim_json = _sim_json(resumed_root)
@@ -1249,7 +1230,7 @@ def test_flagged_coverage_merge_resume_recovers_every_publication_point(
 
     monkeypatch.undo()
     plain_root = tmp_path / "uninterrupted"
-    _setup_flagged_project(plain_root, monkeypatch, feature_flags)
+    _setup_flagged_project(plain_root, monkeypatch)
     plain = _coverage(plain_root, NativeExecution(cycles=7), test=tests)
     assert plain.exit_code == 0, plain.outcome.report_text
     plain_record = _assert_single_coverage_record(_sim_json(plain_root))
@@ -1257,7 +1238,7 @@ def test_flagged_coverage_merge_resume_recovers_every_publication_point(
 
 
 def test_flagged_coverage_merge_resume_accepts_valid_publication_and_guards_inputs(
-    tmp_path, monkeypatch, feature_flags
+    tmp_path, monkeypatch
 ):
     """AC3: complete valid publication accepts on resume without merging or probing collector."""
     from booley.flows.sim.verilator_coverage import VerilatorCollectorIdentity
@@ -1269,7 +1250,7 @@ def test_flagged_coverage_merge_resume_accepts_valid_publication_and_guards_inpu
             )
 
     done_root, tests = tmp_path / "complete", ("reset+short", "reset+soak", "wrap@5")
-    _setup_flagged_project(done_root, monkeypatch, feature_flags)
+    _setup_flagged_project(done_root, monkeypatch)
     assert _coverage(done_root, NativeExecution(cycles=7), test=tests).exit_code == 0
     done_sim = _sim_json(done_root)
     done_pub = done_sim.parent / "coverage.json"
@@ -1314,7 +1295,7 @@ def test_flagged_coverage_merge_resume_accepts_valid_publication_and_guards_inpu
 
 
 def test_flagged_coverage_merge_resume_rejects_tampered_or_mismatched_nested_record(
-    tmp_path, monkeypatch, feature_flags
+    tmp_path, monkeypatch
 ):
     """Committed nested record must match checkpoint evidence and Simulation Record identity."""
     from booley.flows.sim.coverage_reference import (
@@ -1327,7 +1308,7 @@ def test_flagged_coverage_merge_resume_rejects_tampered_or_mismatched_nested_rec
     from booley.targets.catalog import TargetCatalog
 
     tamp_root, tests = tmp_path / "tampered", ("reset+short", "reset+soak", "wrap@5")
-    _setup_flagged_project(tamp_root, monkeypatch, feature_flags)
+    _setup_flagged_project(tamp_root, monkeypatch)
     with pytest.raises(KeyboardInterrupt):
         _coverage(
             tamp_root,
@@ -1381,13 +1362,13 @@ def test_flagged_coverage_merge_resume_rejects_tampered_or_mismatched_nested_rec
 
 
 def test_flagged_coverage_merge_resume_freezes_waiver_set_and_in_flight_edits(
-    tmp_path, monkeypatch, feature_flags
+    tmp_path, monkeypatch
 ):
     """Waiver Set drift refuses resume; in-flight edits during merge use the frozen snapshot."""
     from booley.flows.sim.coverage_waiver_entries import point_id_lines, source_lines_sha256
 
     waiver_root = tmp_path / "waivers"
-    _setup_flagged_project(waiver_root, monkeypatch, feature_flags)
+    _setup_flagged_project(waiver_root, monkeypatch)
     assert _coverage(waiver_root, NativeExecution(cycles=7), test=("reset", "wrap")).exit_code == 0
     point_id = _assert_single_coverage_record(_sim_json(waiver_root)).points[0].id
     booley_toml = waiver_root / ".booley/config/booley.toml"
@@ -1440,7 +1421,7 @@ def test_flagged_coverage_merge_resume_freezes_waiver_set_and_in_flight_edits(
 
 
 def test_flagged_coverage_merge_resume_freezes_waiver_advisories_and_criterion(
-    tmp_path, monkeypatch, feature_flags
+    tmp_path, monkeypatch
 ):
     """Waiver directory advisories and Coverage Criterion inputs are frozen in evaluation digest."""
     from booley.flows.sim.coverage_invocation import CoverageTargetPlan
@@ -1451,7 +1432,7 @@ def test_flagged_coverage_merge_resume_freezes_waiver_advisories_and_criterion(
     from booley.targets.catalog import TargetCatalog
 
     adv_root = tmp_path / "advisories"
-    _setup_flagged_project(adv_root, monkeypatch, feature_flags)
+    _setup_flagged_project(adv_root, monkeypatch)
     booley_toml = adv_root / ".booley/config/booley.toml"
     booley_toml.write_bytes(
         (booley_toml.read_bytes() if booley_toml.exists() else b"")

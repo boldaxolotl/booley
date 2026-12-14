@@ -95,7 +95,7 @@ Naming Tests runs exactly those, skipped or not.
 
 Booley refuses a request before anything builds when a named Test or Variant
 doesn't exist, two selectors mean the same Test Run, it asks for more than 1000
-Test Runs of one Target, or it asks for a seed on an
+Test Runs of one Target (999 with `--coverage`), or it asks for a seed on an
 [unseeded](TESTS.md#seeds-seed-default_seed) Target. `--seed` can't be combined
 with a `--test` that already names a seed, with an elaboration check, or with
 `--resume-from`.
@@ -587,9 +587,9 @@ booley flow sim --resume-from <simulation.json>
 - One resume continues one Target. For a run of several Targets, resume each
   unfinished Target's `simulation.json`.
 - Only Test Runs without a result run again.
-- A `--coverage` run resumes per Test Run, reuses its verified instrumented
-  build, and redoes an interrupted merge or publication without rerunning tests;
-  see [Resuming a coverage run](COVERAGE.md#resuming-a-coverage-run).
+- A `--coverage` run resumes per Test Run, reuses its instrumented build, and
+  finishes an interrupted merge without rerunning tests; see
+  [Resuming a coverage run](COVERAGE.md#resuming-a-coverage-run).
 - A test with a recorded result is finished, even if it failed. Resume never
   re-runs failures; start a new run for that.
 - Resume refuses (exit `2`) after a new commit, or when the Target's sources,
@@ -608,8 +608,8 @@ On a [Cocotb Target](#cocotb-targets-python-testbenches) outside coverage, the
 unit of work is the whole batch. Finished batches are skipped; an interrupted
 batch reruns all its tests. A Cocotb batch is every test that shares a seed and
 Test Variant, run in one simulator process. A run with several seeds (`@x20`) or
-Test Variants has several batches. Under `--coverage`, each Cocotb Test Run gets
-its own work item.
+Test Variants has several batches. Under `--coverage`, each Cocotb Test Run
+runs and resumes on its own.
 
 </details>
 

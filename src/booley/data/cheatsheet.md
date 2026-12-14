@@ -131,9 +131,9 @@ Target in `tests.toml`.
 | `--test stress@x20` | 20 Test Runs with different drawn seeds (N is 1 to 1000) |
 | `--seed 42` / `--seed random` | One seed for every selected Test Run / a drawn seed per Test Run; not with `@seed` or `@xN` |
 
-A request may run at most 1000 Test Runs of one Target. An unseeded Target
-refuses every seed: an HDL-testbench Target on Icarus without a `seed`
-template.
+A request may run at most 1000 Test Runs of one Target (999 with `--coverage`).
+An unseeded Target refuses every seed: an HDL-testbench Target on Icarus without
+a `seed` template.
 
 ### Specialists
 
