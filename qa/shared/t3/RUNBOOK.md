@@ -285,15 +285,16 @@ nothing prunable in `git -C /work worktree list`.
 ## 6. Interaction rules
 
 - **Clicking:** click T3 Code's own UI by role or text locator or by an
-  `aria-ref` from `preview_snapshot`, never at coordinates: screenshots come
-  back scaled (a 1440×900 viewport gives a 1280×800 image). Check the result
+  `aria-ref` from `preview_snapshot`, never at coordinates. Check the result
   right after every click (the thread opened, the dialog closed): a missed
   click fails silently.
   - Exception, inside the preview panel only: it streams a remote browser,
     so its links, buttons (Run, Review, Submit) and form fields can be
-    clicked only at x/y. Read the point off a fresh screenshot, scale it by
-    viewport width ÷ screenshot width (×1.125 at 1440×900; see "Not yet
-    verified"), and confirm the click with a screenshot.
+    clicked only at x/y. Check the saved screenshot's pixel dimensions (for
+    example with `file`) against the viewport size, scale by
+    viewport width ÷ screenshot width only when they differ (at 1440×900,
+    saved PNGs are 1440×900, i.e., 1:1), and confirm the click with a
+    screenshot.
   - A native `<select>` in the panel draws no list: click it to focus it,
     press ArrowDown until the screenshot shows the choice, then Enter.
   - The panel ignores the mouse wheel, so content below its fold, such as
@@ -412,9 +413,6 @@ QA Host, the candidate revision, and the finding. Item 7 still runs.
 No run has confirmed these yet. The first run that reaches them records each
 in its `log.md`; fix this file where it is wrong:
 
-- Clicks inside the preview panel land where a screenshot point scaled to
-  the viewport (×1.125 at 1440×900) says, rather than at the screenshot's
-  own coordinates.
 - Two tabs paired with two Projects' T3 Code at once, one in the QA Host
   and one on the host, both stay paired across a reload: Booley names each
   Project's session cookie after the Project.
