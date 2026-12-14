@@ -970,12 +970,11 @@ class _HitsPerTest(NativeExecution):
         super().__init__(missing=missing)
         self.hits_by_test = {"reset": 2, "wrap": 5}
         self.lease_busy = lease_busy_once
-        self.builds = 0
         self.total = 0
 
     def build(self, request):
-        self.builds += 1
         if self.lease_busy:
+            self.builds += 1
             self.lease_busy = False
             raise SimulationBuildLeaseTimeoutError("Simulation slot busy for 1s (#4843)")
         return super().build(request)
@@ -1054,8 +1053,19 @@ def test_flagged_merge_ignores_test_run_completion_order(tmp_path: Path) -> None
     assert states[1]["attempt_count"] == 1, "the committed wrap Test Run is skipped"
     first, second = _merged(store), _merged(late_store)
     assert first.collection["status"] == "complete"
-    assert (second.runs, second.points, second.collection) == (
-        first.runs,
+    for record_obj in (first, second):
+        for run in record_obj.runs:
+            assert run.attributes["producer_invocation_id"] == 1
+            assert isinstance(run.attributes["attempt_id"], str) and run.attributes["attempt_id"]
+
+    def _without_attempt_id(runs):
+        return tuple(
+            replace(run, attributes={k: v for k, v in run.attributes.items() if k != "attempt_id"})
+            for run in runs
+        )
+
+    assert (_without_attempt_id(second.runs), second.points, second.collection) == (
+        _without_attempt_id(first.runs),
         first.points,
         first.collection,
     )

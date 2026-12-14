@@ -90,6 +90,15 @@ class SimulationRecordManifestView:
         return tuple(cast(str, item["work_item_id"]) for item in self._items)
 
     @property
+    def coverage_merge_work_item_ids(self) -> tuple[str, ...]:
+        """The ``coverage_merge`` work-item ids in manifest order."""
+        return tuple(
+            cast(str, item["work_item_id"])
+            for item in self._items
+            if item["kind"] == "coverage_merge"
+        )
+
+    @property
     def work_item_kind(self) -> str | None:
         """The first work item's kind; ``None`` when the manifest has no work items."""
         items = self._items

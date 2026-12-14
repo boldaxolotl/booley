@@ -54,6 +54,7 @@ __all__ = [
     "require_int",
     "require_list",
     "require_opt_str",
+    "require_positive_int",
     "require_sha256_digest",
     "require_str",
     "require_str_value",

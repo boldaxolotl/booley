@@ -1920,3 +1920,59 @@ def test_command_forwards_oom_kill_flags_to_command_result(
     assert result.returncode == -9
     assert result.oom_killed is True
     assert result.host_oom_kill is host_oom_kill
+
+
+@pytest.mark.parametrize("cocotb", [False, True], ids=["hdl", "cocotb"])
+def test_verilator_coverage_execution_binds_recovered_bundle_without_rebuilding(
+    tmp_path: Path, monkeypatch, cocotb: bool
+) -> None:
+    execution, target, raw_path, captured = _execution_fixture(
+        tmp_path, monkeypatch, cocotb=cocotb
+    )
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        build_execution = execution.build_recovery_document()
+        source_root, artifacts = execution.authenticated_image()
+        bundle_root = tmp_path / "recovered-bundle"
+        bundle_root.mkdir()
+        executable_paths = []
+        for artifact in artifacts:
+            dest = bundle_root / artifact.relative_to(source_root)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(artifact, dest)
+            executable_paths.append(dest)
+
+    captured["timeouts"].clear()
+    captured.pop("prepare", None)
+    resumed = VerilatorCoverageExecution(
+        execution._handle,
+        invoke=execution._invoke,
+        options=SimulationOptions(),
+        provenance_path=tmp_path / "BOOLEY-SOURCE.txt",
+    )
+    checked = resumed.check_collector_identity()
+    assert checked.success and checked.collector == PINNED_VERILATOR
+    assert captured["timeouts"] == [(("verilator", "--version"), 30)]
+    assert "prepare" not in captured
+    bound = resumed.bind_recovered_bundle(
+        bundle_root, tuple(executable_paths), build_execution, trace=False
+    )
+    assert bound.success and bound.collector == PINNED_VERILATOR
+    evidence_root = tmp_path / "attempt2" / "execution-evidence"
+    evidence_root.mkdir(parents=True)
+    run_cwd = tmp_path / "attempt2" / "run"
+    run_cwd.mkdir(parents=True)
+    verified = []
+    resumed.bind_authenticated_attempt(
+        bundle_root, evidence_root, run_cwd, lambda: verified.append(True)
+    )
+
+    result = resumed.run(_run_request(target, raw_path))
+
+    assert result.verdict == "pass"
+    assert verified == [True]
+    assert not any("BOOLEY_BUILD_STAGE" in " ".join(cmd) for cmd, _ in captured["timeouts"])
+    assert (tmp_path / captured["work"].build_dir).resolve() == bundle_root.resolve()
+    assert Path(captured["work"].work_dir) == evidence_root
+    if cocotb:
+        assert captured["work"].adapter == "cocotb"

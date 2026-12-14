@@ -120,6 +120,8 @@ from .record.flow_planning import (
     plan_coarse_simulation_record,
     plan_ordinary_hdl_simulation_record,
 )
+from .record.planning import SimulationRecordWorkloadMismatchError
+from .record.store_records import CoverageBundleVerificationError
 from .record_presentation import (
     FailedCoverageTarget,
     coverage_failure_outcome,
@@ -518,6 +520,11 @@ class SimulateFlow(
             return refusal
         selected, test_names_map = self._replay_simulation_record(resume)
         self._validate_simulation_knobs()
+        if (
+            SimulationRecordManifestView(resume.manifest).is_coverage
+            and (refusal := self._prepare_coverage()) is not None
+        ):
+            return refusal
         return PreparedSimulationEndpoint(resume.target_handles, resume, selected, test_names_map)
 
     def _build_access_refusal(self) -> EndpointOutcome | None:
@@ -799,20 +806,38 @@ class SimulateFlow(
         test_names_map = get_test_names(self.args.work_dir)
         resolved: dict[str, tuple[TestRun, ...]] = {}
         for handle in handles:
-            runs = self._resolve_test_runs(handle.selector, test_names_map)
+            cached = self._test_runs.resolved.get((str(Path(self.args.work_dir)), handle.selector))
+            runs = (
+                cached
+                if cached is not None
+                else self._resolve_test_runs(handle.selector, test_names_map)
+            )
             if all(run.test is not None for run in runs):
                 resolved[handle.selector] = runs
         return resolved
 
-    def _coverage_simulation_record(self) -> EndpointOutcome | SimulationRecordRun:
-        """Plan the prepared coverage run: a refusal, a preview or the run."""
+    def _coverage_simulation_record_planning(self) -> OrdinarySimulationRecordPlanning:
+        """Preview every prepared coverage Target before anything is reserved."""
         plans = {plan.handle.selector: plan for plan in self._coverage_prepared.targets}
         # One aggregate work item records every Test Run the plan collects,
         # in collection order, so each observation binds to its own run.
         candidates, errors = self._preview_targets(
             list(plans), lambda target: SelectedTestRuns(plans[target].test_runs)
         )
-        planning = OrdinarySimulationRecordPlanning(tuple(candidates), {}, tuple(errors))
+        return OrdinarySimulationRecordPlanning(tuple(candidates), {}, tuple(errors))
+
+    def _coverage_resume_plan(
+        self, planning: OrdinarySimulationRecordPlanning
+    ) -> SimulationRecordPlan:
+        plans = {plan.handle.identity: plan for plan in self._coverage_prepared.targets}
+        planned = planning.candidates[0]
+        return self._coverage_simulation_record_plan(
+            plans[planned.handle.identity], planned.preview, invocation_id=1, execution_id=""
+        )
+
+    def _coverage_simulation_record(self) -> EndpointOutcome | SimulationRecordRun:
+        """Plan the prepared coverage run: a refusal, a preview or the run."""
+        planning = self._coverage_simulation_record_planning()
         outcome = self._finish_planning(
             planning.aggregate_errors,
             lambda: self._preview_coverage_simulation_records(planning),
@@ -872,7 +897,7 @@ class SimulateFlow(
         return outcome
 
     def _coverage_simulation_record_run(
-        self, planning: OrdinarySimulationRecordPlanning
+        self, planning: OrdinarySimulationRecordPlanning, record_directory: Path | None = None
     ) -> SimulationRecordRun:
         """Describe running each native coverage selection as one durable aggregate item."""
         prepared = self._coverage_prepared
@@ -890,7 +915,11 @@ class SimulateFlow(
             def run() -> EndpointOutcome:
                 progress.checkpoint()
                 simulation_record, requests = self._coverage_simulation_record_session(
-                    planning, admission, invocation, manifest_published
+                    planning,
+                    admission,
+                    invocation,
+                    manifest_published,
+                    record_directory=record_directory,
                 )
                 return self._execute_coverage_simulation_record_requests(
                     simulation_record, requests, progress
@@ -923,6 +952,8 @@ class SimulateFlow(
         admission: AdmissionContext,
         invocation: Path,
         manifest_published: Callable[[Path], None] | None = None,
+        *,
+        record_directory: Path | None = None,
     ) -> tuple[SimulationRecord, list[NewSimulationRecordRunRequest]]:
         """Build the coverage coordinator and its planned Target requests."""
         prepared = self._coverage_prepared
@@ -949,6 +980,7 @@ class SimulateFlow(
                 self._simulation_record_policy(),
                 invocation,
                 admission,
+                record_directory=record_directory,
                 pre_sim_firing_published=self._record_pre_sim_firing,
             )
             for identity, plan in plans.items()
@@ -993,6 +1025,10 @@ class SimulateFlow(
         error: SimulationRecordBatchError,
     ) -> EndpointOutcome:
         if error.phase == "publish":
+            raise error.cause from error.cause.__cause__
+        if error.request.record_directory is not None and isinstance(
+            error.cause, (SimulationRecordWorkloadMismatchError, CoverageBundleVerificationError)
+        ):
             raise error.cause from error.cause.__cause__
         if error.phase == "preflight":
             return coverage_failure_outcome(
@@ -1119,6 +1155,7 @@ class SimulateFlow(
             ),
             required_suite_catalog_backed=True,
             no_waivers=self.args.no_waivers,
+            recorded_run_cwd=self._resumed_run_cwd,
         )
 
     def _ordinary_simulation_record(

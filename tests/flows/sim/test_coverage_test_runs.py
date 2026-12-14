@@ -299,8 +299,14 @@ def _forbid_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("booley.flows.test_runs.secrets.SystemRandom", refuse)
 
 
-@pytest.mark.parametrize("flagged", [False, True], ids=["aggregate", "per-test-run"])
-@pytest.mark.parametrize("interruption", ["collection", "publication"])
+@pytest.mark.parametrize(
+    ("flagged", "interruption"),
+    [
+        pytest.param(False, "collection", id="aggregate-collection"),
+        pytest.param(False, "publication", id="aggregate-publication"),
+        pytest.param(True, "publication", id="per-test-run-publication"),
+    ],
+)
 def test_interrupted_multi_run_coverage_names_its_frozen_test_runs_for_the_new_run(
     tmp_path, monkeypatch, feature_flags, interruption, flagged
 ):
@@ -360,6 +366,9 @@ def test_interrupted_multi_run_coverage_names_its_frozen_test_runs_for_the_new_r
     )
 
 
+_LONG_BUILD_OUTPUT = "x" * 700 + "   \n" + "y" * 996
+
+
 class _SecondRunCase(NativeExecution):
     """The build, or the second Test Run, behaves as *case* says; everything else passes."""
 
@@ -370,6 +379,10 @@ class _SecondRunCase(NativeExecution):
     def build(self, request):
         if self.case == "build-failure":
             return SimulationBuildResult(False, "rtl/counter.sv:1: syntax error")
+        if self.case == "build-failure-long":
+            return SimulationBuildResult(False, _LONG_BUILD_OUTPUT)
+        if self.case == "build-failure-empty":
+            return SimulationBuildResult(False, "")
         return super().build(request)
 
     def run(self, request):
@@ -390,19 +403,29 @@ class _SecondRunCase(NativeExecution):
         return result
 
 
-def _published(root: Path, result, execution: NativeExecution) -> dict[str, object]:
+def _strip_run_provenance(runs):
+    return tuple(
+        replace(
+            run,
+            attributes={
+                k: v
+                for k, v in run.attributes.items()
+                if k not in {"producer_invocation_id", "attempt_id"}
+            },
+        )
+        for run in runs
+    )
+
+
+def _published(
+    root: Path, result, execution: NativeExecution, *, expect_record: bool = True
+) -> dict[str, object]:
     """What a coverage run publishes, without its record and attempt identities."""
-    nested = next((root / "reports").rglob("coverage-record/coverage.json"))
-    record = load_coverage_record(nested).coverage_record
     target = result.outcome.detail["targets"]["sim_0"]
     facts = ("passed", "simulation", "collection", "evaluation", "coverage_metrics", "tests")
-    return {
+    summary: dict[str, object] = {
         "exit_code": result.exit_code,
         "processes": [request.test.run_name for request in execution.runs],
-        "runs": record.runs,
-        "points": record.points,
-        "collection": record.collection,
-        "evaluation": record.evaluation,
         "target": {key: target.get(key) for key in facts},
         # A failed Target's rows are in its error detail, a recorded one's in its record.
         "rows": [
@@ -410,6 +433,16 @@ def _published(root: Path, result, execution: NativeExecution) -> dict[str, obje
             for row in result.outcome.detail["records"].get("sim_0", target)["test_runs"]
         ],
     }
+    if expect_record:
+        nested = next((root / "reports").rglob("coverage-record/coverage.json"))
+        record = load_coverage_record(nested).coverage_record
+        summary.update(
+            runs=_strip_run_provenance(record.runs),
+            points=record.points,
+            collection=record.collection,
+            evaluation=record.evaluation,
+        )
+    return summary
 
 
 @pytest.mark.parametrize(
@@ -420,6 +453,8 @@ def _published(root: Path, result, execution: NativeExecution) -> dict[str, obje
         "missing-input",
         "infrastructure-abort",
         "build-failure",
+        "build-failure-long",
+        "build-failure-empty",
         "missing-native",
     ],
 )
@@ -427,6 +462,7 @@ def test_flagged_coverage_publishes_what_the_aggregate_publishes(
     tmp_path, monkeypatch, feature_flags, case
 ):
     published = {}
+    checkpoints = {}
     for flagged in (False, True):
         root = tmp_path / ("flagged" if flagged else "aggregate")
         root.mkdir()
@@ -435,11 +471,27 @@ def test_flagged_coverage_publishes_what_the_aggregate_publishes(
             feature_flags.enable(root / ".booley", "coverage-resume")
         execution = _SecondRunCase(case)
         result = _coverage(root, execution, test=("reset+short", "reset+soak", "wrap@5"))
-        published[flagged] = _published(root, result, execution)
-        checkpoint = json.loads(next((root / "reports").rglob("simulation.json")).read_text())
-        kinds = [item["kind"] for item in checkpoint["checkpoint"]["work_items"]]
-    assert kinds == ["coverage_test_run"] * 3 + ["coverage_merge"]
-    assert published[True] == published[False]
+        expect_record = not (flagged and case == "infrastructure-abort")
+        published[flagged] = _published(root, result, execution, expect_record=expect_record)
+        checkpoints[flagged] = json.loads(
+            next((root / "reports").rglob("simulation.json")).read_text()
+        )["checkpoint"]
+        if not expect_record:
+            assert list((root / "reports").rglob("coverage-record/coverage.json")) == []
+    assert [item["kind"] for item in checkpoints[True]["work_items"]] == [
+        "coverage_test_run",
+        "coverage_test_run",
+        "coverage_test_run",
+        "coverage_merge",
+    ]
+    if case == "infrastructure-abort":
+        assert _checkpoint_states(
+            next((tmp_path / "flagged" / "reports").rglob("simulation.json"))
+        ) == ["complete", "interrupted", "pending", "pending"]
+        for key in ("exit_code", "processes", "target", "rows"):
+            assert published[True][key] == published[False][key]
+    else:
+        assert published[True] == published[False]
 
 
 class _OomMergeExecution(NativeExecution):
@@ -536,3 +588,541 @@ def test_oom_killed_coverage_merge_names_kill_on_job_and_item_result(
         for obs in item["result"]["observations"]:
             assert obs["functional"] == "pass"
             assert obs["detail"]["reason"] == ""
+
+
+class _StopAfterRuns(NativeExecution):
+    """Stop with KeyboardInterrupt after *limit* completed runs (or before build when limit < 0)."""
+
+    def __init__(self, limit: int, *, missing: bool = False) -> None:
+        super().__init__(missing=missing, cycles=7)
+        self._limit = limit
+
+    def build(self, request):
+        if self._limit < 0:
+            raise KeyboardInterrupt("interrupted before build")
+        return super().build(request)
+
+    def run(self, request):
+        if len(self.runs) >= self._limit:
+            raise KeyboardInterrupt("interrupted before next Test Run")
+        return super().run(request)
+
+
+def _checkpoint_states(sim_json: Path) -> list[str]:
+    from booley.flows.sim.record import recover_simulation_checkpoint
+
+    return [item.state for item in recover_simulation_checkpoint(sim_json).items]
+
+
+def _sim_json(root: Path, inv: int = 1) -> Path:
+    return root / f"reports/sim/{inv}/targets/sim_0/simulation.json"
+
+
+def _setup_flagged_project(root: Path, monkeypatch, feature_flags) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    _resumable_project(root, monkeypatch)
+    feature_flags.enable(root / ".booley", "coverage-resume")
+
+
+def _assert_single_coverage_record(sim_json: Path) -> object:
+    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+    from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
+
+    ref_path = sim_json.parent / "coverage.json"
+    resolved = resolve_coverage_record_reference(ref_path)
+    authenticate_coverage_record_owner(resolved)
+    return load_coverage_record(resolved.coverage_record_path).coverage_record
+
+
+def _assert_zero_committed_and_merge_only_resumes(tmp_path, monkeypatch, feature_flags) -> None:
+    # (a) Interrupt before any Test Run or ready build committed -> builds in inv 2, reused in inv 3.
+    zero_root = tmp_path / "zero-committed"
+    _setup_flagged_project(zero_root, monkeypatch, feature_flags)
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(zero_root, _StopAfterRuns(-1), test=("reset", "wrap"))
+    zero_json = _sim_json(zero_root)
+    inv2_exec = _StopAfterRuns(1)
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(zero_root, inv2_exec, resume_from=zero_json)
+    assert inv2_exec.builds == 1 and len(inv2_exec.runs) == 1
+    inv3_exec = NativeExecution(cycles=7)
+    inv3 = _coverage(zero_root, inv3_exec, resume_from=zero_json)
+    assert inv3.exit_code == 0 and inv3_exec.builds == 0 and len(inv3_exec.runs) == 1
+
+    # (b) Merge-only resume when all Test Runs finished before coverage_merge started.
+    merge_root = tmp_path / "merge-only"
+    _setup_flagged_project(merge_root, monkeypatch, feature_flags)
+
+    def stop_before_merge(boundary):
+        if boundary == "before:simulation_attempt" and _checkpoint_states(
+            _sim_json(merge_root)
+        ) == ["complete", "complete", "pending"]:
+            raise KeyboardInterrupt("stop before merge")
+
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(
+            merge_root,
+            NativeExecution(cycles=7),
+            checkpoint=stop_before_merge,
+            test=("reset", "wrap"),
+        )
+    merge_exec = NativeExecution(cycles=7)
+    merged = _coverage(merge_root, merge_exec, resume_from=_sim_json(merge_root))
+    assert merged.exit_code == 0 and merge_exec.builds == 0 and merge_exec.runs == []
+
+
+def _assert_design_failure_merge_only_resume(tmp_path, monkeypatch, feature_flags) -> None:
+    for label, output in (("long", _LONG_BUILD_OUTPUT), ("empty", "")):
+        df_root = tmp_path / f"df-{label}"
+        _setup_flagged_project(df_root, monkeypatch, feature_flags)
+
+        class _DesignFail(NativeExecution):
+            def build(self, _req, _out=output):
+                self.builds += 1
+                return SimulationBuildResult(False, _out)
+
+        def stop_df_merge(boundary, _root=df_root):
+            if boundary == "before:simulation_attempt" and _checkpoint_states(
+                _sim_json(_root)
+            ) == ["complete", "complete", "pending"]:
+                raise KeyboardInterrupt("stop before design-failure merge")
+
+        with pytest.raises(KeyboardInterrupt):
+            _coverage(df_root, _DesignFail(), checkpoint=stop_df_merge, test=("reset", "wrap"))
+        df_resume_exec = NativeExecution()
+        df_resumed = _coverage(df_root, df_resume_exec, resume_from=_sim_json(df_root))
+        assert df_resumed.exit_code == 2 and df_resume_exec.builds == 0
+        df_rec = load_coverage_record(
+            next((df_root / "reports").rglob("coverage-record/coverage.json"))
+        ).coverage_record
+        assert df_rec.findings[0].code == "COV_COVERAGE_BUILD_FAILED"
+        assert df_rec.findings[0].message == (
+            "Verilator rejected or could not build the coverage-instrumented model. "
+            + output.strip()[-1000:]
+        )
+
+
+def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupted(
+    tmp_path, monkeypatch, feature_flags
+):
+    from booley.flows.sim.coverage_policy import coverage_metrics
+
+    resumed_root = tmp_path / "resumed"
+    _setup_flagged_project(resumed_root, monkeypatch, feature_flags)
+    first_exec = _StopAfterRuns(2)
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(resumed_root, first_exec, test=_MULTI_RUN)
+    sim_json = _sim_json(resumed_root)
+    names = [run["name"] for run in _recorded_runs(sim_json)]
+    assert len(names) == 5 and len(first_exec.runs) == 2 and first_exec.builds == 1
+
+    frozen = sim_json.read_bytes()
+    dry_exec = NativeExecution(cycles=7)
+    dry = _coverage(resumed_root, dry_exec, resume_from=sim_json, dry_run=True)
+    assert dry.exit_code == 0, dry.outcome.report_text
+    assert dry_exec.builds == 0 and dry_exec.runs == [] and sim_json.read_bytes() == frozen
+    assert all(name in dry.outcome.report_text for name in names[2:])
+
+    _forbid_resolution(monkeypatch)
+    resume_exec = NativeExecution(cycles=7)
+    resumed = _coverage(resumed_root, resume_exec, resume_from=sim_json)
+    assert resumed.exit_code == 0, resumed.outcome.report_text
+    assert resume_exec.builds == 0 and [r.test.run_name for r in resume_exec.runs] == names[2:]
+
+    monkeypatch.undo()
+    plain_root = tmp_path / "uninterrupted"
+    _setup_flagged_project(plain_root, monkeypatch, feature_flags)
+    plain = _coverage(plain_root, NativeExecution(cycles=7), test=tuple(names))
+    assert plain.exit_code == 0, plain.outcome.report_text
+
+    resumed_record = _assert_single_coverage_record(sim_json)
+    plain_record = load_coverage_record(
+        next((plain_root / "reports").rglob("coverage-record/coverage.json"))
+    ).coverage_record
+    assert (
+        _strip_run_provenance(resumed_record.runs),
+        resumed_record.points,
+        resumed_record.rollups,
+        coverage_metrics(resumed_record),
+        resumed_record.collection,
+        resumed_record.evaluation,
+    ) == (
+        _strip_run_provenance(plain_record.runs),
+        plain_record.points,
+        plain_record.rollups,
+        coverage_metrics(plain_record),
+        plain_record.collection,
+        plain_record.evaluation,
+    )
+
+    cp = json.loads(sim_json.read_text(encoding="utf-8"))["checkpoint"]
+    expected_prov = [
+        (s["result"]["producer_invocation_id"], s["result"]["attempt_id"])
+        for item, s in zip(cp["work_items"], cp["work_item_states"], strict=True)
+        if item["kind"] == "coverage_test_run"
+    ]
+    actual_prov = [
+        (run.attributes["producer_invocation_id"], run.attributes["attempt_id"])
+        for run in resumed_record.runs
+    ]
+    assert actual_prov == expected_prov and [p[0] for p in actual_prov] == [1, 1, 2, 2, 2]
+
+    _assert_zero_committed_and_merge_only_resumes(tmp_path, monkeypatch, feature_flags)
+    _assert_design_failure_merge_only_resume(tmp_path, monkeypatch, feature_flags)
+
+
+def _mutate_resumed_build_for_scenario(sim_json: Path, scenario: str) -> None:
+    import uuid
+
+    from booley.core.directories import safe_rmtree
+
+    record_root = sim_json.parent / "record"
+    build_dir = next((record_root / "build-variants").rglob("build-result.json")).parent
+    if scenario in {"tampered-bundle", "dry-run-tampered"}:
+        simv = build_dir / "simv"
+        simv.chmod(0o600)
+        simv.write_bytes(b"tampered simulator")
+    elif scenario in {"missing-bundle-ready", "missing-bundle-blocked"}:
+        safe_rmtree(build_dir)
+    elif scenario == "bundle-id-mismatch":
+        cp_doc = json.loads(sim_json.read_text(encoding="utf-8"))
+        cp_doc["checkpoint"]["work_item_states"][0]["result"]["bundle_id"] = str(uuid.uuid4())
+        sim_json.write_text(json.dumps(cp_doc), encoding="utf-8")
+    elif scenario == "missing-build-execution":
+        br_path = build_dir / "build-result.json"
+        br_doc = json.loads(br_path.read_text(encoding="utf-8"))
+        br_doc["evidence"] = []
+        br_path.chmod(0o600)
+        br_path.write_text(json.dumps(br_doc), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("tampered-bundle", "bundle artifact changed"),
+        ("missing-bundle-ready", "original instrumented Simulator Bundle is missing"),
+        ("missing-bundle-blocked", "original instrumented Simulator Bundle is missing"),
+        ("bundle-id-mismatch", "disagrees with kept Test Run results"),
+        ("missing-build-execution", "simulation_build_execution evidence"),
+        ("dry-run-tampered", "bundle artifact changed"),
+    ],
+)
+def test_flagged_coverage_resume_refuses_unverified_or_missing_original_build(
+    tmp_path, monkeypatch, feature_flags, scenario, expected_error
+):
+    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+    if scenario == "missing-bundle-blocked":
+
+        class _FailBuild(NativeExecution):
+            def build(self, _req):
+                self.builds += 1
+                return SimulationBuildResult(False, "rtl/counter.sv:1: syntax error")
+
+        def stop_after_first(boundary):
+            if boundary == "before:simulation_attempt" and _checkpoint_states(
+                _sim_json(tmp_path)
+            ) == ["complete", "pending", "pending"]:
+                raise KeyboardInterrupt("stop after first blocked item")
+
+        with pytest.raises(KeyboardInterrupt):
+            _coverage(
+                tmp_path, _FailBuild(), checkpoint=stop_after_first, test=("reset+short", "wrap@5")
+            )
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            _coverage(tmp_path, _StopAfterRuns(1), test=("reset+short", "wrap@5"))
+
+    sim_json = _sim_json(tmp_path)
+    _mutate_resumed_build_for_scenario(sim_json, scenario)
+    record_root = sim_json.parent / "record"
+    frozen = sim_json.read_bytes()
+    attempts_before = sorted((record_root / "work-items").rglob("attempts/*"))
+    exec_obj = NativeExecution()
+    resumed = _coverage(
+        tmp_path, exec_obj, resume_from=sim_json, dry_run=scenario == "dry-run-tampered"
+    )
+    assert resumed.exit_code == 2 and expected_error in resumed.outcome.report_text
+    assert "booley flow sim --target sim_0" in resumed.outcome.report_text
+    assert "--test=reset+short@" in resumed.outcome.report_text
+    assert "--test=wrap@5" in resumed.outcome.report_text
+    assert "--coverage" in resumed.outcome.report_text
+    assert exec_obj.builds == 0 and exec_obj.runs == [] and sim_json.read_bytes() == frozen
+    assert sorted((record_root / "work-items").rglob("attempts/*")) == attempts_before
+
+    if scenario == "missing-build-execution":
+        dry = _coverage(tmp_path, exec_obj, resume_from=sim_json, dry_run=True)
+        assert dry.exit_code == 2 and expected_error in dry.outcome.report_text
+        assert "booley flow sim --target sim_0" in dry.outcome.report_text
+        assert "--test=reset+short@" in dry.outcome.report_text
+        assert "--test=wrap@5" in dry.outcome.report_text
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_exit"), [("fail", 1), ("missing-input", 2), ("missing-native", 2)]
+)
+def test_flagged_coverage_resume_keeps_committed_failed_test_run(
+    tmp_path, monkeypatch, feature_flags, case, expected_exit
+):
+    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+
+    class _FailSecondThenInterrupt(NativeExecution):
+        def __init__(self) -> None:
+            super().__init__(missing=case == "missing-native", cycles=7)
+
+        def run(self, request):
+            if len(self.runs) == 2:
+                raise KeyboardInterrupt("stop after second Test Run committed")
+            result = super().run(request)
+            if len(self.runs) == 2:
+                if case == "fail":
+                    return SimulationRunResult("fail", "scoreboard mismatch", cycles=3)
+                if case == "missing-input":
+                    return SimulationRunResult(
+                        "fail",
+                        "Cannot open memory.hex",
+                        termination="fatal_init",
+                        failure_kind="missing_input",
+                    )
+            return result
+
+    first = _FailSecondThenInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(tmp_path, first, test=("reset+short", "reset+soak", "wrap@5"))
+    assert len(first.runs) == 2
+
+    resume_exec = NativeExecution(missing=case == "missing-native", cycles=7)
+    resumed = _coverage(tmp_path, resume_exec, resume_from=_sim_json(tmp_path))
+    assert resumed.exit_code == expected_exit, resumed.outcome.report_text
+    assert resume_exec.builds == 0
+    assert [r.test.run_name for r in resume_exec.runs] == ["wrap@5"]
+
+
+def test_flagged_coverage_resume_after_infrastructure_abort_runs_missing_test_runs(
+    tmp_path, monkeypatch, feature_flags
+):
+    from booley.flows.sim.verilator_coverage import VerilatorCollectorIdentity
+
+    # (1) Test Run 2 infrastructure abort -> inv 1 reports full projection, leaves 2+3 unfinished.
+    run_root = tmp_path / "run-abort"
+    _setup_flagged_project(run_root, monkeypatch, feature_flags)
+    first = _SecondRunCase("infrastructure-abort")
+    inv1 = _coverage(run_root, first, test=("reset+short", "reset+soak", "wrap@5"))
+    assert inv1.exit_code == 2
+    target = inv1.outcome.detail["targets"]["sim_0"]
+    assert target["collection"] == "infrastructure_error"
+    assert target["simulation"] == "inconclusive"
+    assert len(target["test_runs"]) == 3
+    assert list((run_root / "reports").rglob("coverage-record/coverage.json")) == []
+    assert _checkpoint_states(_sim_json(run_root)) == [
+        "complete",
+        "interrupted",
+        "pending",
+        "pending",
+    ]
+    resumed_exec = NativeExecution(cycles=7)
+    resumed = _coverage(run_root, resumed_exec, resume_from=_sim_json(run_root))
+    assert resumed.exit_code == 0, resumed.outcome.report_text
+    assert resumed_exec.builds == 0
+    assert [r.test.run_name for r in resumed_exec.runs] == ["reset+soak@1", "wrap@5"]
+
+    # (2) Build infrastructure_error -> zero committed results and zero settled builds; resume builds once.
+    build_root = tmp_path / "build-abort"
+    _setup_flagged_project(build_root, monkeypatch, feature_flags)
+
+    class _BuildInfra(NativeExecution):
+        def build(self, _req):
+            self.builds += 1
+            return SimulationBuildResult(
+                False, "verilator transport lost", infrastructure_error=True
+            )
+
+    inv_b = _coverage(build_root, _BuildInfra(), test=("reset+short", "reset+soak", "wrap@5"))
+    assert inv_b.exit_code == 2
+    tb = inv_b.outcome.detail["targets"]["sim_0"]
+    assert tb["collection"] == "infrastructure_error" and tb["evaluation"] == "not_requested"
+    assert len(tb["test_runs"]) == 3
+    assert _checkpoint_states(_sim_json(build_root)) == [
+        "interrupted",
+        "pending",
+        "pending",
+        "pending",
+    ]
+    b_res_exec = NativeExecution(cycles=7)
+    b_res = _coverage(build_root, b_res_exec, resume_from=_sim_json(build_root))
+    assert b_res.exit_code == 0 and b_res_exec.builds == 1 and len(b_res_exec.runs) == 3
+
+    # (3) Unpinned Verilator -> zero ready bundles published; resume with pinned Verilator builds once.
+    unpinned_root = tmp_path / "unpinned"
+    _setup_flagged_project(unpinned_root, monkeypatch, feature_flags)
+
+    class _Unpinned(NativeExecution):
+        def build(self, _req):
+            self.builds += 1
+            return SimulationBuildResult(
+                True, collector=VerilatorCollectorIdentity("v5.000", "0" * 40)
+            )
+
+    inv_u = _coverage(unpinned_root, _Unpinned(), test=("reset+short", "reset+soak", "wrap@5"))
+    assert inv_u.exit_code == 2
+    tu = inv_u.outcome.detail["targets"]["sim_0"]
+    assert tu["collection"] == "infrastructure_error" and len(tu["test_runs"]) == 3
+    assert list((unpinned_root / "reports").rglob("evidence/bundle.json")) == []
+    u_res_exec = NativeExecution(cycles=7)
+    u_res = _coverage(unpinned_root, u_res_exec, resume_from=_sim_json(unpinned_root))
+    assert u_res.exit_code == 0 and u_res_exec.builds == 1 and len(u_res_exec.runs) == 3
+
+
+def test_coverage_resume_flag_and_record_kind_gate(tmp_path, monkeypatch, feature_flags):
+    # (1) & (2) Unflagged (coverage_aggregate) record refused with flag off and flag on.
+    agg_root = tmp_path / "agg"
+    agg_root.mkdir()
+    _resumable_project(agg_root, monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(agg_root, _StopAfterRuns(1), test=("reset", "wrap"))
+    agg_json = _sim_json(agg_root)
+    assert _coverage(agg_root, resume_from=agg_json).exit_code == 2
+    feature_flags.enable(agg_root / ".booley", "coverage-resume")
+    assert _coverage(agg_root, resume_from=agg_json).exit_code == 2
+
+    # (3) Flagged (coverage_test_run) record refused when flag is off.
+    flag_root = tmp_path / "flagged"
+    _setup_flagged_project(flag_root, monkeypatch, feature_flags)
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(flag_root, _StopAfterRuns(1), test=("reset", "wrap"))
+    flag_json = _sim_json(flag_root)
+    (flag_root / ".booley/config/booley.toml").unlink(missing_ok=True)
+    refused_off = _coverage(flag_root, resume_from=flag_json)
+    assert refused_off.exit_code == 2
+
+    # (4) Flagged record with interrupted coverage_merge refused even with flag on (#7042 boundary).
+    merge_int_root = tmp_path / "merge-interrupted"
+    _setup_flagged_project(merge_int_root, monkeypatch, feature_flags)
+
+    def crash_merge(boundary):
+        if boundary == "before:coverage_record":
+            raise KeyboardInterrupt("interrupted during merge")
+
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(
+            merge_int_root, NativeExecution(), checkpoint=crash_merge, test=("reset", "wrap")
+        )
+    refused_merge = _coverage(merge_int_root, resume_from=_sim_json(merge_int_root))
+    assert refused_merge.exit_code == 2
+    assert "merge" in refused_merge.outcome.report_text.lower()
+
+    # (5) Flagged record with pending coverage_merge and flag on resumes (exit 0).
+    feature_flags.enable(flag_root / ".booley", "coverage-resume")
+    resumed = _coverage(flag_root, NativeExecution(), resume_from=flag_json)
+    assert resumed.exit_code == 0, resumed.outcome.report_text
+
+
+def test_flagged_coverage_resume_collector_unavailable_preserves_pending_merge(
+    tmp_path, monkeypatch, feature_flags
+):
+    from booley.flows.sim.verilator_coverage import VerilatorCollectorIdentity
+
+    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+
+    def stop_before_merge(boundary):
+        if boundary == "before:simulation_attempt" and _checkpoint_states(_sim_json(tmp_path)) == [
+            "complete",
+            "complete",
+            "pending",
+        ]:
+            raise KeyboardInterrupt("stop before merge")
+
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(
+            tmp_path,
+            NativeExecution(cycles=7),
+            checkpoint=stop_before_merge,
+            test=("reset", "wrap"),
+        )
+    sim_json = _sim_json(tmp_path)
+    attempts_before = sorted((sim_json.parent / "record" / "work-items").rglob("attempts/*"))
+
+    class _UnpinnedResume(NativeExecution):
+        def check_collector_identity(self):
+            return SimulationBuildResult(
+                True, collector=VerilatorCollectorIdentity("v5.000", "0" * 40)
+            )
+
+    dry = _coverage(tmp_path, _UnpinnedResume(), resume_from=sim_json, dry_run=True)
+    assert dry.exit_code == 2
+    assert "Fix the Verilator environment and resume again" in dry.outcome.report_text
+    assert "Start a new run instead" not in dry.outcome.report_text
+
+    failed = _coverage(tmp_path, _UnpinnedResume(), resume_from=sim_json)
+    assert failed.exit_code == 2
+    assert "Fix the Verilator environment and resume again" in failed.outcome.report_text
+    assert "Start a new run instead" not in failed.outcome.report_text
+    assert _checkpoint_states(sim_json) == ["complete", "complete", "pending"]
+    assert (
+        sorted((sim_json.parent / "record" / "work-items").rglob("attempts/*")) == attempts_before
+    )
+
+    recovered_exec = NativeExecution(cycles=7)
+    resumed = _coverage(tmp_path, recovered_exec, resume_from=sim_json)
+    assert resumed.exit_code == 0, resumed.outcome.report_text
+    assert recovered_exec.builds == 0 and recovered_exec.runs == []
+
+
+def test_flagged_coverage_resume_bind_collector_race_preserves_kept_runs(
+    tmp_path, monkeypatch, feature_flags
+):
+    from booley.flows.sim.verilator_coverage import VerilatorCollectorIdentity
+
+    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(tmp_path, _StopAfterRuns(1), test=("reset", "wrap"))
+
+    class _CollectorChangesAtBind(NativeExecution):
+        def bind_recovered_bundle(self, bundle_root, executable_paths, build_execution, *, trace):
+            super().bind_recovered_bundle(
+                bundle_root, executable_paths, build_execution, trace=trace
+            )
+            return SimulationBuildResult(
+                True, collector=VerilatorCollectorIdentity("v5.000", "0" * 40)
+            )
+
+    raced = _coverage(tmp_path, _CollectorChangesAtBind(), resume_from=_sim_json(tmp_path))
+    assert raced.exit_code == 2
+    target = raced.outcome.detail["targets"]["sim_0"]
+    assert target["collection"] == "infrastructure_error"
+    assert target["tests"][0]["verdict"] == "pass"
+    assert target["tests"][1]["execution"] == "not_run"
+
+
+def test_coverage_record_validates_run_provenance_boundary_types(
+    tmp_path, monkeypatch, feature_flags
+):
+    from booley.flows.sim.coverage_record import (
+        CoverageRecordValidationError,
+        DurableTargetIdentity,
+        decode_manifest,
+    )
+
+    _setup_flagged_project(tmp_path, monkeypatch, feature_flags)
+    result = _coverage(tmp_path, NativeExecution(cycles=7), test=("reset",))
+    assert result.exit_code == 0
+    record_path = next((tmp_path / "reports").rglob("coverage-record/coverage.json"))
+    doc = json.loads(record_path.read_text(encoding="utf-8"))
+    target_id = DurableTargetIdentity(doc["target"]["identity"])
+    for bad_inv in (True, 0, -1, "1"):
+        bad = json.loads(json.dumps(doc))
+        bad["tests"]["runs"][0]["producer_invocation_id"] = bad_inv
+        with pytest.raises(CoverageRecordValidationError) as exc_info:
+            decode_manifest(bad, [], target_id)
+        assert any(
+            f.code == "COV_FIELD_TYPE" and f.pointer.endswith("/producer_invocation_id")
+            for f in exc_info.value.findings
+        ), f"expected COV_FIELD_TYPE for producer_invocation_id={bad_inv!r}"
+    for bad_aid in ("", 123, None):
+        bad = json.loads(json.dumps(doc))
+        bad["tests"]["runs"][0]["attempt_id"] = bad_aid
+        with pytest.raises(CoverageRecordValidationError) as exc_info:
+            decode_manifest(bad, [], target_id)
+        assert any(
+            f.code == "COV_FIELD_TYPE" and f.pointer.endswith("/attempt_id")
+            for f in exc_info.value.findings
+        ), f"expected COV_FIELD_TYPE for attempt_id={bad_aid!r}"
