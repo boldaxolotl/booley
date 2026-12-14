@@ -9,7 +9,7 @@ from typing import Any
 
 from booley.config import flow_knobs
 from booley.core.booley_dir import BooleyPaths
-from booley.core.boundary import BoundaryError, as_dict
+from booley.core.boundary import BoundaryError, as_dict, require_dict
 from booley.core.config_paths import (
     BooleyTomlError,
     main_repository_root,
@@ -21,6 +21,10 @@ from booley.targets.flow_names import config_section
 
 class FlowConfigError(BooleyTomlError):
     """Project Flow configuration contains a retired key or an invalid ``enabled``."""
+
+
+class RetiredConfigError(ValueError):
+    """``booley.toml`` still sets configuration that was retired."""
 
 
 def flow_enabled(flow_name: str, work_dir: Path | None) -> bool:
@@ -74,6 +78,25 @@ def retired_config_errors(raw: Mapping[str, Any]) -> list[str]:
                     "each Target's simulator"
                 )
     return errors
+
+
+def retired_protected_inputs_message(data: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The refusal and its fix when *data* declares ``[project].protected_inputs``."""
+    project = as_dict(data.get("project"))
+    if project is None or "protected_inputs" not in project:
+        return None
+    return (
+        "booley.toml [project].protected_inputs is retired",
+        "delete [project].protected_inputs from booley.toml",
+    )
+
+
+def refuse_protected_inputs(data: Mapping[str, Any]) -> None:
+    """Validate ``[project]`` is a table when present and refuse ``protected_inputs``."""
+    require_dict(data.get("project", {}), field="[project]")
+    refusal = retired_protected_inputs_message(data)
+    if refusal is not None:
+        raise RetiredConfigError("; ".join(refusal))
 
 
 def _load_config(work_dir: Path | None) -> tuple[Path | None, dict[str, Any]]:

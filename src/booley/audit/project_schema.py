@@ -192,7 +192,7 @@ def audit_project_table(data: Mapping[str, Any]) -> ConfigTableAudit:
                 "move the Booley Directory to .booley at the Project Root and delete the key",
             )
         )
-    from booley.config.retired import retired_protected_inputs_message
+    from booley.config.flow_enablement import retired_protected_inputs_message
 
     protected_refusal = retired_protected_inputs_message(data)
     if protected_refusal is not None:

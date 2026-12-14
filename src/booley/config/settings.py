@@ -54,14 +54,12 @@ def _load_booley_toml(project_root: Path) -> dict:
     if not isinstance(data, dict):
         return {}
     from booley.config.eda import EdaConfigError, parse_eda_config
-    from booley.config.flow_enablement import retired_config_error
+    from booley.config.flow_enablement import refuse_protected_inputs, retired_config_error
 
     migration = retired_config_error(data)
     if migration:
         raise EdaConfigError(migration)
     parse_eda_config(data.get("eda"))
-    from booley.config.retired import refuse_protected_inputs
-
     refuse_protected_inputs(data)
     return data
 

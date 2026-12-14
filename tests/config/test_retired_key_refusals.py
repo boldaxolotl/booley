@@ -459,14 +459,14 @@ CASES: list[Refusal] = [
     ),
     Refusal(
         "project-protected-inputs-load",
-        ("src/booley/config/retired.py::retired_protected_inputs_message",),
+        ("src/booley/config/flow_enablement.py::retired_protected_inputs_message",),
         "[project].protected_inputs",
         None,
         _project_protected_inputs_load,
     ),
     Refusal(
         "project-protected-inputs-doctor",
-        ("src/booley/config/retired.py::retired_protected_inputs_message",),
+        ("src/booley/config/flow_enablement.py::retired_protected_inputs_message",),
         "[project].protected_inputs",
         None,
         lambda _env: _audit(

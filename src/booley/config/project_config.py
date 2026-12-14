@@ -85,14 +85,12 @@ def _load_config() -> dict[str, Any]:
         with toml_path.open("rb") as f:
             toml = tomllib.load(f)
         from booley.config.eda import EdaConfigError, parse_eda_config
-        from booley.config.flow_enablement import retired_config_error
+        from booley.config.flow_enablement import refuse_protected_inputs, retired_config_error
 
         migration = retired_config_error(toml)
         if migration:
             raise EdaConfigError(migration)
         parse_eda_config(toml.get("eda"))
-        from booley.config.retired import refuse_protected_inputs
-
         refuse_protected_inputs(toml)
     except (FileNotFoundError, OSError, SourceCheckoutProjectError) as exc:
         _logger.debug("booley.toml not found -- using empty config: %s", exc)
@@ -189,7 +187,7 @@ def configured_project_name(booley_dir: Path) -> str | None:
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         _logger.warning("could not read Project name in %s: %s", booley_dir, exc)
         return None
-    from booley.config.retired import refuse_protected_inputs
+    from booley.config.flow_enablement import refuse_protected_inputs
 
     refuse_protected_inputs(document)
     name = as_str((as_dict(document.get("project")) or {}).get("name"))

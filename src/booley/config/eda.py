@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.config.flow_enablement import retired_config_error
+from booley.config.flow_enablement import refuse_protected_inputs, retired_config_error
 from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import BooleyTomlError, resolve_toml
 
@@ -96,8 +96,6 @@ def load_eda_config(project_root: Path) -> dict[str, EdaConfig]:
         migration = retired_config_error(raw)
         if migration:
             raise EdaConfigError(migration)
-        from booley.config.retired import refuse_protected_inputs
-
         try:
             refuse_protected_inputs(raw)
         except ValueError as exc:
