@@ -461,3 +461,79 @@ def test_review_and_verify_store_in_main(
             agent.answer(ans)
         assert run_review(linked, req) == code
     assert [r["kind"] for r in stored_runs(root, commit)] == ["discovery", "discovery", "verify"]
+
+
+@pytest.mark.parametrize(
+    ("resolve", "new_severity", "reason", "expected_exit", "expected_outcome"),
+    [
+        ("major", "MINOR", "bounded by handshake", 0, "pass"),
+        ("critical", "CRITICAL", "corrupts bus on reset", 1, "open"),
+    ],
+    ids=["downgrade-makes-reviewed", "upgrade-blocks-critical"],
+)
+def test_verify_regrade_updates_blocking_and_reports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811 - pytest fixture parameter shadows imported fixture
+    capsys: pytest.CaptureFixture[str],
+    resolve: str,
+    new_severity: str,
+    reason: str,
+    expected_exit: int,
+    expected_outcome: str,
+) -> None:
+    """AC1, AC4, AC5, AC7, AC8: verify re-grade updates blocking, metadata, and reports in one call."""
+    root, _first, run = discovered(
+        tmp_path,
+        monkeypatch,
+        feature_flags,
+        agent,
+        {"issues": [finding(summary=RESET, severity="MAJOR", line=2)]},
+        BUGS.format(resolve=resolve),
+    )
+    fid = ids_of(run)[RESET]
+    child = commit_source(root, FIX_1, "Fix 1")
+    agent.answer(
+        [
+            {
+                "verdicts": [
+                    {
+                        **verdict(fid, "still_open"),
+                        "regrade": {"severity": new_severity, "reason": reason},
+                    }
+                ]
+            }
+        ]
+    )
+    calls = len(agent.calls)
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--verify") == expected_exit
+    assert len(agent.calls) == calls + 1
+    (stored,) = stored_runs(root, child)
+    (row,) = stored["reviews"][0]["introduced"]
+    assert (stored["outcome"], row["finding_id"], row["status"], row["severity"]) == (
+        expected_outcome,
+        fid,
+        "still_open",
+        new_severity,
+    )
+    assert row["regrade"] == {
+        "original_severity": "MAJOR",
+        "severity": new_severity,
+        "reason": reason,
+        "actor": "reviewer",
+    }
+    report = stored_markdown(root, child, stored)
+    assert "## Re-grades" in report
+    assert (
+        f"`{fid}` rtl/a.sv:2 MAJOR → {new_severity} re-graded: {RESET}; "
+        f"reason: {reason}; verify Review Run {stored['run_id']}"
+    ) in report
+    assert ("**Reviewed**" in report) == (expected_exit == 0)
+    assert ("## Needs you" in report) == bool(expected_exit)
+    assert ("## Non-blocking: introduced" in report) == (expected_exit == 0)
+    capsys.readouterr()
+    assert review(monkeypatch, root, "--status", child) == expected_exit
+    assert ("not Reviewed" in capsys.readouterr().out) == bool(expected_exit)

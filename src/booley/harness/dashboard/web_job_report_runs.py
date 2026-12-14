@@ -346,6 +346,7 @@ def _verify_run_section(report: Mapping[str, Any]) -> Section:
 class _VerifyBuckets:
     errored: list[Block]
     waivers: list[Block]
+    regrades: list[Block]
     needs_you: list[Block]
     fixed: list[Block]
     non_blocking: list[Block]
@@ -357,6 +358,29 @@ class _VerifyBuckets:
     had_malformed: bool = False
 
 
+def _collect_regrade(row: Mapping[str, Any], buckets: _VerifyBuckets) -> None:
+    raw = row.get("regrade")
+    if raw is None:
+        return
+    if not isinstance(raw, Mapping):
+        buckets.had_malformed = True
+        return
+    orig, sev, reason = (
+        _s(raw, "original_severity").upper(),
+        _s(raw, "severity").upper(),
+        _s(raw, "reason"),
+    )
+    if not (orig and sev and reason):
+        buckets.had_malformed = True
+        return
+    move = f"{orig} → {sev} (restored)" if orig == sev else f"{orig} → {sev}"
+    fid, path, line = _s(row, "finding_id") or "?", _s(row, "file"), row.get("line")
+    loc = f" {path}:{line}" if path and _strict_int(line) else (f" {path}" if path else "")
+    summary = _s(row, "summary")
+    tail = f": {summary}" if summary else ""
+    buckets.regrades.append(Text(f"`{fid}`{loc} {move} re-graded{tail}; reason: {reason}", "warn"))
+
+
 def _classify_finding(
     row: Mapping[str, Any], review: Mapping[str, Any], errored: bool, buckets: _VerifyBuckets
 ) -> None:
@@ -365,6 +389,8 @@ def _classify_finding(
     blocking, sev_ok = _is_blocking(row.get("severity"), review.get("resolve"))
     if status is None or not sev_ok:
         buckets.had_malformed = True
+    if not errored and "regrade" in row:
+        _collect_regrade(row, buckets)
     if status == STATUS_WAIVED:
         return
     where, summary = _where_verify(row), _s(row, "summary")
@@ -443,7 +469,7 @@ def _collect_review_entries(
 
 
 def _collect_verify_buckets(reviews: Sequence[Mapping[str, Any]]) -> _VerifyBuckets:
-    buckets, by_id = _VerifyBuckets([], [], [], [], [], []), {}
+    buckets, by_id = _VerifyBuckets([], [], [], [], [], [], []), {}
     for review in reviews:
         err = review.get("error")
         bad_err = err is not None and not isinstance(err, str)
@@ -520,6 +546,7 @@ def _render_review_verify(report: Mapping[str, Any], *, stored: bool) -> RootRep
         _verify_run_section(report),
         ("Errored verifications", buckets.errored),
         ("Waivers", buckets.waivers),
+        ("Re-grades", buckets.regrades),
         ("Needs you", buckets.needs_you),
         ("Fixed", buckets.fixed),
         ("Non-blocking: introduced", buckets.non_blocking),

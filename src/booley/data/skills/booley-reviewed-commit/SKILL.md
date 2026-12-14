@@ -39,8 +39,8 @@ as `work_dir`.
    `<commit>` and `<run id>` are those of the last Review Run (verify, or
    discovery when it was clean); check that the file exists before you
    cite it. Then summarize: waivers first, each with its justification; then
-   every finding still open; then what you fixed, and the measurement
-   verdict when you measured.
+   any Reviewer re-grades with their reasons; then every finding still open;
+   then what you fixed, and the measurement verdict when you measured.
 
 ## Never
 

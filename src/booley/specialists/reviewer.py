@@ -2674,12 +2674,36 @@ object, even after calling the capability.
         if isinstance(entries, McpToolResult):
             return entries
         verdicts, rows = judge_verdicts(
-            entries, recheck.open_findings, Path(self.args.work_dir), proposals
+            entries,
+            recheck.open_findings,
+            Path(self.args.work_dir),
+            proposals,
+            severities=ALL_SEVERITIES,
         )
         self._record_rejections(rows, "recheck")
         records = rechecked_records(recheck, verdicts, proposals)
         refused = refused_waivers(proposals, verdicts)
-        return self._recheck_result(recheck, records, refused, elapsed=time.monotonic() - start)
+        regraded_ids = {fid for fid, verdict in verdicts.items() if verdict.regrade is not None}
+        return self._recheck_result(
+            recheck, records, refused, regraded_ids, elapsed=time.monotonic() - start
+        )
+
+    @staticmethod
+    def _regrade_lines(records: list[dict[str, Any]], regraded_ids: set[str]) -> list[str]:
+        regraded = [row for row in records if isinstance(row.get("regrade"), Mapping)]
+        if not regraded:
+            return []
+        lines = ["RE-GRADES (user-visible):"]
+        for row in regraded:
+            rg = row["regrade"]
+            orig, new = str(rg["original_severity"]).upper(), str(rg["severity"]).upper()
+            move = f"{orig} → {new} (restored)" if orig == new else f"{orig} → {new}"
+            earlier = "" if row["finding_id"] in regraded_ids else " (earlier re-check)"
+            lines.append(
+                f"  [{move}] {row['file']}:{row['line']} — {row['summary']} "
+                f"(ID: {row['finding_id']}) — reason: {rg['reason']}{earlier}"
+            )
+        return lines
 
     @staticmethod
     def _recheck_lines(
@@ -2687,8 +2711,9 @@ object, even after calling the capability.
         records: list[dict[str, Any]],
         judged: list[dict[str, Any]],
         refused: list[dict[str, str]],
+        regraded_ids: set[str],
     ) -> list[str]:
-        """The report: one line per judged finding, the accepted waivers, then the RESULT."""
+        """The report: judged findings, accepted waivers, re-grades, then the RESULT."""
         rulings = {
             row["finding_id"]: row["ruling"] or "the Reviewer gave no reason" for row in refused
         }
@@ -2714,6 +2739,7 @@ object, even after calling the capability.
                 f"(ID: {row['finding_id']}) — reason: {row['justification']}"
                 for row in accepted
             )
+        lines.extend(ReviewerSpecialist._regrade_lines(records, regraded_ids))
         counts = Counter(row["status"] for row in judged)
         lines.append(
             f"RESULT: {counts[STATUS_FIXED]} fixed, {counts[STATUS_WAIVED]} waived, "
@@ -2726,6 +2752,7 @@ object, even after calling the capability.
         recheck: RecheckInput,
         records: list[dict[str, Any]],
         refused: list[dict[str, str]],
+        regraded_ids: set[str],
         *,
         elapsed: float,
     ) -> McpToolResult:
@@ -2744,7 +2771,7 @@ object, even after calling the capability.
         still_open = [
             row for row in judged if row["status"] in (STATUS_STILL_OPEN, STATUS_CANT_TELL)
         ]
-        lines = self._recheck_lines(recheck, records, judged, refused)
+        lines = self._recheck_lines(recheck, records, judged, refused, regraded_ids)
         exit_code = self._completed_exit_code([row["severity"] for row in still_open])
         report_text = "\n".join(lines)
         detail = {
