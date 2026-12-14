@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -330,6 +331,23 @@ def test_missing_or_unknown_query_subcommand_exits_usage(tmp_path, capsys, fake_
     err = capsys.readouterr().err
     assert exc.value.code == 2
     assert "wave" in err and "find" in err
+    assert fake_native.calls() == []
+
+
+def test_window_is_refused_without_invoking_native(monkeypatch, tmp_path, capsys, fake_native):
+    trace = str(_registered(tmp_path))
+    fake_native.answer()
+    for argv in (
+        ["window", trace, "-s", "clk", "-t", "0t:9t", "--columns", "4"],
+        [trace, "window", "-s", "clk"],
+        ["@dut", "window", "-s", "clk"],
+        ["window", "--help"],
+        ["@dut", "window", "--grep", "*"],
+    ):
+        monkeypatch.setattr(sys, "argv", ["bwave", *argv])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2 and "window" not in capsys.readouterr().err
     assert fake_native.calls() == []
 
 
@@ -1042,6 +1060,13 @@ def test_wrapper_help_command_lists_match_accepted_commands(monkeypatch, capsys)
     query_help = _help_entry_names(_help_section_lines(query_text, ("Subcommands",)))
     # Private: same tables, split into the two kinds the query help lists.
     assert query_help == cli._V02_CONSUMER_SUBCOMMANDS | cli._V02_META_SUBCOMMANDS
+
+    # (d) Public `commands/overview.md` tables, file-input list, and command sections.
+    overview = (BOOLEY_ROOT / "crates/bwave/docs/public/commands/overview.md").read_text("utf-8")
+    assert set(re.findall(r"^\| `([a-z]+)` \|", overview, re.M)) == subcommands | wrapper_only
+    rule = overview.split("first positional argument:", 1)[1].split(".", 1)[0]
+    assert set(re.findall(r"`([a-z]+)`", rule)) == cli._V02_CONSUMER_SUBCOMMANDS
+    assert set(re.findall(r"^## The `([a-z]+)` command$", overview, re.M)) <= subcommands
 
 
 _MARKER_CYCLE_PAIRS = [
