@@ -36,13 +36,13 @@ repeats only the changed modules that are registered, and is absent when none
 is.
 
 The weekly `full-python-matrix.yml` runs the complete suite on Ubuntu for
-Python 3.11, 3.13, and 3.14, and the registered OS-specific modules on Windows
-for Python 3.11 and 3.13. Most Booley code runs in the Sandbox, so a Windows
-failure outside those modules is rarely a host bug: register a test that meets
-the [OS-specific](#os-specific-tests) rule instead of relying on a Windows run
-of everything. The Tests workflow
-already covers Windows Python 3.14. This weekly run is the only complete-suite
-run on Python 3.13 and the only OS-specific run on Windows Python 3.11 and 3.13.
+Python 3.11, 3.13, 3.14, and 3.15, and the registered OS-specific modules on
+Windows for Python 3.11, 3.13, and 3.15. Most Booley code runs in the Sandbox,
+so a Windows failure outside those modules is rarely a host bug: register a test
+that meets the [OS-specific](#os-specific-tests) rule instead of relying on a
+Windows run of everything. The Tests workflow already covers Windows Python
+3.14. This weekly run is the only complete-suite run on Python 3.13 and 3.15
+and the only OS-specific run on Windows Python 3.11, 3.13, and 3.15.
 
 Each leg runs as four duration-balanced shards, because one job per leg outgrew
 the 30-minute job limit. A `verify` job per leg proves the shards together
