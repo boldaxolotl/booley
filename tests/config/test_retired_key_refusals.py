@@ -26,6 +26,7 @@ from tests.source_checkout_support import source_checkout_files
 from booley.audit import agent_schema, flow_schema, project_schema
 from booley.audit.config_common import ConfigTableAudit
 from booley.config import agent as agent_config
+from booley.config import settings
 from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.flow_knobs import pre_sim_build_access
 from booley.config.host_config import (
@@ -171,6 +172,12 @@ def _jobs_doctor(toml: str) -> Callable[[Env], str]:
 def _stealth_doctor(env: Env) -> str:
     path = _booley_dir(env, "[stealth]\nenabled = false\n") / "config" / "booley.toml"
     return _audit(project_schema.audit_retired_stealth_table(path))
+
+
+def _project_protected_inputs_load(env: Env) -> str:
+    _booley_dir(env, "[project]\nprotected_inputs = []\n")
+    env.mp.setenv("BOOLEY_DIR", str(env.tmp / ".booley"))
+    return _raised(lambda: settings.load_submodule_config(env.tmp))
 
 
 def _host_file(toml: str) -> Callable[[Env], Path]:
@@ -449,6 +456,24 @@ CASES: list[Refusal] = [
         "[stealth]",
         None,
         _stealth_doctor,
+    ),
+    Refusal(
+        "project-protected-inputs-load",
+        ("src/booley/config/retired.py::retired_protected_inputs_message",),
+        "[project].protected_inputs",
+        None,
+        _project_protected_inputs_load,
+    ),
+    Refusal(
+        "project-protected-inputs-doctor",
+        ("src/booley/config/retired.py::retired_protected_inputs_message",),
+        "[project].protected_inputs",
+        None,
+        lambda _env: _audit(
+            project_schema.audit_project_table(
+                {"project": {"name": "demo", "protected_inputs": []}}
+            )
+        ),
     ),
     Refusal(
         "host-interactive",

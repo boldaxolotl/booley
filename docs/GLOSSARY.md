@@ -88,11 +88,11 @@ The host-owned act of sealing and vouching for one exact Sandbox specification, 
 _Avoid_: Session Runtime Issuance, EDA runtime spec, provisioning issuance
 
 **Protected Input**:
-A file that decides how evidence is produced and is therefore a protected input:
-Project configuration, `booley.toml`, hooks, generators, Project MCP tool code
-under `config/mcp_tools/`, and files the Project lists in
-`[project].protected_inputs`.
-A Measurement reports edits to them as protected-set changes.
+A file that decides how evidence is produced: Booley configuration
+(`booley.toml`, `tests.toml`, `metrics.toml`, `reviews.toml`) and coverage
+waivers. A Measurement Report flags edits to them as protected edits, and
+switches to an amber header when `metrics.toml`, `tests.toml`, or coverage
+waivers changed.
 _Avoid_: frozen file, locked config, Scope
 
 **Session**:

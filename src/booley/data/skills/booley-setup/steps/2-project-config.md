@@ -724,17 +724,6 @@ What goes here:
   and none when the plan records none. Never add a waiver to make a run
   pass: a failing run prints a ready-to-paste entry, but each entry is a
   claim about the design that review approves.
-- **Additional Protected Inputs — write only what the human agreed to.**
-  `[project].protected_inputs` lists the tracked recipe file a hook or generator
-  invokes and the stimulus sources that recipe consumes. A Measurement reports
-  edits to them as protected-set changes. Write the entries that plan row 6
-  records. A candidate you find
-  only now is a decision-level deviation: propose it, explain the reporting, and
-  get approval before adding it. Before writing, confirm that every entry
-  matches tracked files and that no build output lands inside a pattern; prefer
-  `firmware/**/*.c` to `firmware/` when compilation writes into `firmware/`.
-  Keep existing entries. Entry forms and refusals: `/booley-docs/CONFIG.md` → "Additional
-  Protected Inputs".
 - **Agent backend — preserve row 19 exactly.** Carry a recorded `auth` value
   forward unchanged; when it is missing, write only the value settled during
   planning. Write no other `[agent]` key;

@@ -7,12 +7,13 @@ the (role, focus) reviews with the files they cover.
 
 from __future__ import annotations
 
+import fnmatch
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
-from booley.config.protected_inputs import declaration_matches
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.measurement.metrics_file import table_header
@@ -63,6 +64,26 @@ def _checkout_files(checkout: Path) -> frozenset[str]:
         base = Path(directory).relative_to(checkout)
         found.update((base / name).as_posix() for name in files)
     return frozenset(found)
+
+
+def declaration_matches(declaration: str, path: str) -> bool:
+    """Segment-local wildcards; ** matches zero or more complete path components."""
+    pattern = declaration + "**" if declaration.endswith("/") else declaration
+    parts, candidate = pattern.split("/"), path.split("/")
+
+    @cache
+    def match(i: int, j: int) -> bool:
+        if i == len(parts):
+            return j == len(candidate)
+        if parts[i] == "**":
+            return match(i + 1, j) or (j < len(candidate) and match(i, j + 1))
+        return (
+            j < len(candidate)
+            and fnmatch.fnmatchcase(candidate[j], parts[i])
+            and match(i + 1, j + 1)
+        )
+
+    return match(0, 0)
 
 
 def _matches(globs: Iterable[str], paths: Iterable[str]) -> frozenset[str]:

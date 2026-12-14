@@ -72,10 +72,14 @@ def _load_toml_from_root(root: Path) -> dict | None:
             continue
         try:
             with path.open("rb") as f:
-                return tomllib.load(f)
+                data = tomllib.load(f)
         except (OSError, tomllib.TOMLDecodeError) as e:
             logger.warning("Failed to read %s: %s", path, e)
             return None
+        from booley.config.retired import refuse_protected_inputs
+
+        refuse_protected_inputs(data)
+        return data
     return None
 
 
@@ -108,7 +112,11 @@ def load_rtl_config(project_root: Path | None = None) -> dict | None:
     if not toml_path.exists():
         return None
     with toml_path.open("rb") as f:
-        _TOML_CACHE = tomllib.load(f)
+        data = tomllib.load(f)
+    from booley.config.retired import refuse_protected_inputs
+
+    refuse_protected_inputs(data)
+    _TOML_CACHE = data
     return _TOML_CACHE
 
 

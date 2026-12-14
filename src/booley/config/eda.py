@@ -96,6 +96,12 @@ def load_eda_config(project_root: Path) -> dict[str, EdaConfig]:
         migration = retired_config_error(raw)
         if migration:
             raise EdaConfigError(migration)
+        from booley.config.retired import refuse_protected_inputs
+
+        try:
+            refuse_protected_inputs(raw)
+        except ValueError as exc:
+            raise EdaConfigError(str(exc)) from exc
         return parse_eda_config(raw.get("eda"))
     except EdaConfigError as exc:
         raise EdaConfigError(str(exc), path=path) from exc

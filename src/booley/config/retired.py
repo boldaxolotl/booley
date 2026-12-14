@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import re
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from booley.core.booley_dir import BooleyPaths
+from booley.core.boundary import as_dict, require_dict
 from booley.core.config_paths import resolve_toml
 from booley.core.sandbox_detection import sandbox_doctor
 
@@ -77,6 +80,25 @@ def retired_stealth_message(path: Path) -> tuple[str, str] | None:
         "or allowed_authors into your own push-time filter if you still need them, then "
         f"delete the [stealth] table from {path}",
     )
+
+
+def retired_protected_inputs_message(data: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The refusal and its fix when *data* declares ``[project].protected_inputs``."""
+    project = as_dict(data.get("project"))
+    if project is None or "protected_inputs" not in project:
+        return None
+    return (
+        "booley.toml [project].protected_inputs is retired",
+        "delete [project].protected_inputs from booley.toml",
+    )
+
+
+def refuse_protected_inputs(data: Mapping[str, Any]) -> None:
+    """Validate ``[project]`` is a table when present and refuse ``protected_inputs``."""
+    require_dict(data.get("project", {}), field="[project]")
+    refusal = retired_protected_inputs_message(data)
+    if refusal is not None:
+        raise RetiredConfigError("; ".join(refusal))
 
 
 def refuse_retired_config(project_root: Path | None) -> None:

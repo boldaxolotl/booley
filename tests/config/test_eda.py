@@ -10,6 +10,7 @@ import pytest
 from tests.subprocess_budget import run_bounded_child
 
 from booley.config import eda, project_config, settings
+from booley.runtime import shared_infra
 
 
 @pytest.fixture
@@ -156,7 +157,7 @@ def test_toml_error_line_reads_only_the_trailing_location_suffix():
 def test_config_readers_read_the_target_project(
     document: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.config import feature_flags, flow_enablement, protected_inputs, retired, sandbox
+    from booley.config import feature_flags, flow_enablement, retired, sandbox
 
     del document
     target = tmp_path / "target"
@@ -164,7 +165,7 @@ def test_config_readers_read_the_target_project(
     (target / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     nested.mkdir()
     (target / ".booley" / "config" / "booley.toml").write_bytes(
-        b'[project]\nname = "target"\nprotected_inputs = ["rtl/dut.sv"]\n'
+        b'[project]\nname = "target"\n'
         b'[eda.vivado]\nprovisioning = "image"\n[flows.sim]\nenabled = true\n'
         b'[sandbox]\nimage = "target-img"\n'
     )
@@ -178,6 +179,53 @@ def test_config_readers_read_the_target_project(
     assert flow_enablement.flow_enabled("sim", None) is True
     assert project_config.project_name() == "target"
     assert sandbox.project_sandbox_image(nested) == "target-img"
-    assert protected_inputs.protected_input_declarations(nested) == ("rtl/dut.sv",)
     assert "t1" in project_config.load_test_configuration(nested)
     assert feature_flags.enabled_features(nested) == frozenset()
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        eda.load_eda_config,
+        settings.load_submodule_config,
+        lambda _root: project_config.project_name(),
+        project_config.project_name,
+        shared_infra.load_rtl_config,
+    ],
+    ids=["eda", "settings", "project-ambient", "project-checkout", "shared-infra"],
+)
+@pytest.mark.parametrize(
+    "toml",
+    [
+        '[project]\nname = "demo"\nprotected_inputs = []\n',
+        '[project]\nname = "demo"\nprotected_inputs = ["Makefile"]\n',
+    ],
+    ids=["empty-list", "non-empty-list"],
+)
+def test_retired_protected_inputs_is_refused_by_project_loaders(
+    document: Path, reader, toml: str
+) -> None:
+    document.write_bytes(toml.encode("utf-8"))
+    with pytest.raises(ValueError) as raised:
+        reader(document.parents[2])
+    message = str(raised.value)
+    assert "[project].protected_inputs" in message
+    assert "retired" in message
+    assert "delete" in message
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        eda.load_eda_config,
+        settings.load_submodule_config,
+        lambda _root: project_config.project_name(),
+        project_config.project_name,
+        shared_infra.load_rtl_config,
+    ],
+    ids=["eda", "settings", "project-ambient", "project-checkout", "shared-infra"],
+)
+def test_non_table_project_is_refused_by_project_loaders(document: Path, reader) -> None:
+    document.write_bytes(b'project = "oops"\n')
+    with pytest.raises(ValueError, match=r"\[project\]"):
+        reader(document.parents[2])
