@@ -155,7 +155,7 @@ jobs:
           name: sandbox-image-sarif-${{ matrix.flavor }}
           path: sarif
 
-      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: sarif/trivy.sarif
           category: sandbox-image-${{ matrix.flavor }}
@@ -178,7 +178,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: ./.github/actions/install-cargo-deny # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
       # cargo-deny's records name what it found, so they go to a file that is
@@ -245,7 +245,7 @@ jobs:
           name: workflow-audit-sarif
           path: sarif
 
-      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: sarif/zizmor.sarif
           category: zizmor
