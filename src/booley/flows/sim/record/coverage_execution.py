@@ -408,11 +408,6 @@ def verify_resumed_coverage_bundle(
 ) -> None:
     """Verify a resumed per-Test-Run coverage record's original build before executing."""
     items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
-    merges = {item["work_item_id"] for item in items if item["kind"] == "coverage_merge"}
-    if any(item.work_item_id in merges and item.state != "pending" for item in recovery.items):
-        raise CoverageBundleVerificationError(
-            "an interrupted or completed coverage merge cannot be redone yet"
-        )
     kept = _kept_test_run_builds(manifest, recovery)
     variant_id = cast(str, items[0]["build_variant_id"])
     try:
@@ -443,7 +438,10 @@ def verify_resumed_coverage_bundle(
         manifest, variant_id, recovered.bundle, recovered.result, kept
     )
     _verify_ready_coverage_bind(
-        recovered.directory, recovered.bundle, recovered.build_execution, collector_check
+        recovered.directory,
+        recovered.bundle,
+        recovered.build_execution,
+        collector_check if (recovery.pending or recovery.interrupted) else None,
     )
 
 
@@ -741,6 +739,9 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
         started = time.monotonic()
         settled = self._shared_build(request)
         kept, grades, provenance = _kept_test_runs(request, settled)
+        request.bundle_store.discard_prior_attempt_subtrees(
+            request.attempt_directory, COVERAGE_RECORD_DIRECTORY
+        )
         root = request.attempt_directory / COVERAGE_RECORD_DIRECTORY
         if settled.failure is not None:
             raw_tail = settled.failure.raw_output_tail

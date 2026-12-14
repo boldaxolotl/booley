@@ -261,6 +261,32 @@ def _publish(
     return outcome
 
 
+def coverage_evaluation_digest(plan: CoverageTargetPlan) -> str:
+    """Hash frozen evaluation inputs (approved Waiver Set and Coverage Criterion) for resume."""
+    assert plan.roots is not None
+    try:
+        waivers_digest = load_approved_waiver_set(
+            plan.waiver_config, plan.roots, plan.known_targets
+        ).digest
+    except CoverageWaiverValidationError as exc:
+        waivers_digest = coverage_digest(
+            [(finding.code, finding.pointer, finding.message) for finding in exc.findings]
+        )
+    criterion = (
+        None
+        if plan.criterion is None
+        else {
+            "target": str(plan.criterion.target),
+            "thresholds": [
+                (item.metric, threshold_number(item.minimum_percent))
+                for item in plan.criterion.thresholds
+            ],
+            "tests": None if plan.criterion.tests is None else list(plan.criterion.tests),
+        }
+    )
+    return coverage_digest({"waivers": waivers_digest, "criterion": criterion})
+
+
 def _evaluate(plan: CoverageTargetPlan, coverage_record: CoverageRecord) -> CoverageRecord:
     """Evaluate the Coverage Record; approved waivers load in every run unless ``--no-waivers``."""
     assert plan.roots is not None

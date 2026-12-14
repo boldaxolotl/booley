@@ -26,6 +26,7 @@ from booley.core.file_hash import file_sha256_and_size
 from booley.flows.artifact_durability import durable_in_place, fsync_directory
 from booley.runtime.regular_file import open_regular_nofollow
 
+from . import faults
 from .coverage_json import (
     MANIFEST_JSON,
     SQLITE_TEXT_JSON,
@@ -467,6 +468,7 @@ def write_coverage_sqlite(path: Path, coverage_record: CoverageRecord) -> Covera
         durable_in_place(staged)
         _validate_staged_sqlite(staged, coverage_record)
         digest, size = file_sha256_and_size(staged)
+        faults.fault_point("after:coverage_sqlite_staged")
         try:
             os.link(staged, dest)
             linked = True
@@ -544,6 +546,7 @@ def publish_coverage_record(
     _reject_sqlite_sidecars(sqlite_path)
     ref = write_coverage_sqlite(sqlite_path, coverage_record)
     try:
+        faults.fault_point("after:coverage_sqlite")
         manifest_bytes = MANIFEST_JSON.encode(_sqlite_manifest(coverage_record, ref))
         if len(manifest_bytes) > limit:
             raise CoverageRecordStoreError(
