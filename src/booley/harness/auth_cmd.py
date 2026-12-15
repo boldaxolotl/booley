@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
+import logging
 import os
 import sys
 from pathlib import Path
@@ -24,6 +25,8 @@ from booley.harness.setup.common import banner, err, hint, info, note, ok, warn
 from booley.runtime import auth_token
 from booley.runtime.auth_token import APP_CLAUDE, APP_CODEX, AppCredential
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+
+_LOG = logging.getLogger(__name__)
 
 # Where Codex's stored API key comes from, in words.
 _ACQUIRE_HINT = {
@@ -129,6 +132,62 @@ def _status_booley_dir(project_root: Path) -> Path:
     return BooleyPaths.for_authoritative_root(project_root).checkout_dir
 
 
+def _status_policies_and_drifts(
+    project_root: Path, booley_dir: Path, clis: tuple[str, ...]
+) -> tuple[tuple[tuple[str, str], ...], dict[str, tuple[tuple[str, str], ...]]]:
+    """Resolve effective per-CLI policies and ``(warning, fix)`` drift notices."""
+    from booley.config.agent import (
+        BackendConfigError,
+        DeclaredAgent,
+        effective_project_cli_policies,
+    )
+    from booley.core.booley_dir import BooleyPaths
+    from booley.core.sandbox_detection import inside_session_runtime
+    from booley.runtime import runtime_context
+
+    resolved = effective_project_cli_policies(project_root, booley_dir=booley_dir, clis=clis)
+    if not inside_session_runtime():
+        return resolved.policies, {}
+    main = runtime_context.linked_worktree_owner(project_root)
+    if main is None:
+        return resolved.policies, {d.cli: ((d.message(), d.fix_for()),) for d in resolved.drifts}
+
+    def _secondary(root: Path, target_dir: Path):
+        if not target_dir.is_dir():
+            return ()
+        try:
+            return effective_project_cli_policies(
+                root, booley_dir=target_dir, clis=clis, keep_retired_auth=True
+            ).drifts
+        except BackendConfigError as exc:
+            _LOG.debug("Skipping auth drift check for %s (%s): %s", root, target_dir, exc)
+            return ()
+
+    main_booley_dir = BooleyPaths.for_authoritative_root(main).checkout_dir
+    if booley_dir.resolve() == main_booley_dir.resolve():
+        main_drifts = resolved.drifts
+        checkout_dir = BooleyPaths.for_authoritative_root(project_root).checkout_dir
+        wt_drifts = (
+            _secondary(project_root, checkout_dir)
+            if checkout_dir.resolve() != booley_dir.resolve()
+            else ()
+        )
+    else:
+        main_drifts = _secondary(main, main_booley_dir)
+        wt_drifts = resolved.drifts
+    by_cli: dict[str, list[tuple[str, str]]] = {}
+    for drift, main_checkout in DeclaredAgent.merge_linked_worktree_drifts(
+        main_drifts, wt_drifts, main_checkout=main
+    ):
+        by_cli.setdefault(drift.cli, []).append(
+            (
+                drift.message(linked_worktree=main_checkout is not None),
+                drift.fix_for(main_checkout=main_checkout),
+            )
+        )
+    return resolved.policies, {cli: tuple(items) for cli, items in by_cli.items()}
+
+
 def _report_status(app: str | None = None, project_root: Path | None = None) -> int:
     """Report the launching process's credential for each Agent CLI the Sandbox offers.
 
@@ -137,7 +196,7 @@ def _report_status(app: str | None = None, project_root: Path | None = None) -> 
     is not offered, or no reported CLI has a usable credential.
     """
     from booley.config import agent_app
-    from booley.config.agent import NO_AGENT_CLI_OFFERED, offered_agent_clis, project_cli_policies
+    from booley.config.agent import NO_AGENT_CLI_OFFERED, offered_agent_clis
 
     banner("Agent auth status")
     # Under BOOLEY_AGENT_APP=auto the start's choice is the offered set; it refuses
@@ -151,15 +210,18 @@ def _report_status(app: str | None = None, project_root: Path | None = None) -> 
     booley_dir = _status_booley_dir(project_root) if project_root is not None else None
     if project_root is None or booley_dir is None or not booley_dir.is_dir():
         policies = tuple((cli, _ambient_policy(cli)) for cli in clis)
+        drifts: dict[str, tuple[tuple[str, str], ...]] = {}
     else:
-        found = project_cli_policies(project_root, booley_dir=booley_dir)
-        policies = tuple((cli, policy) for cli, policy in found if cli in clis)
+        policies, drifts = _status_policies_and_drifts(project_root, booley_dir, clis)
     usable = 0
     for cli, policy in policies:
         try:
             usable += _report_policy((cli,), policy, label=cli)
         except ValueError as exc:  # one CLI's unplannable credential must not hide the others
             err(f"{cli}: {exc}")
+        for message, fix in drifts.get(cli, ()):
+            warn(message)
+            hint(fix)
     return 0 if usable else 1
 
 
