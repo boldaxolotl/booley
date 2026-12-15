@@ -15,7 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from booley.harness import auth_cmd
+from booley.harness import auth_cmd, init_cmd
 from booley.harness import booley as tlr
 from booley.runtime import auth_token
 from booley.runtime.platform_paths import docker_mount_path
@@ -521,7 +521,7 @@ def auth_project(home, monkeypatch):
     project = home / "project"
     data = project / ".booley"
     (data / "config").mkdir(parents=True, exist_ok=True)
-    (data / "config" / "booley.toml").write_text('[agent]\nprovider="codex"\nauth="api_key"\n')
+    (data / "config" / "booley.toml").write_text('[agent]\nauth="api_key"\n', encoding="utf-8")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
     return project
@@ -679,7 +679,7 @@ class TestAuthReseed:
         ("agent", "expected"),
         [
             pytest.param(
-                'default = "codex"\nauth = "subscription"',
+                'auth = "subscription"',
                 [
                     "This Project's codex auth policy 'subscription' does not use the stored "
                     "credential, so its agents will not use it.",
@@ -689,7 +689,7 @@ class TestAuthReseed:
                 id="subscription",
             ),
             pytest.param(
-                'default = "codex"\nauth = "api_key"',
+                'auth = "api_key"',
                 ["This Project's codex auth policy 'api_key' uses the stored credential."],
                 id="api_key",
             ),
@@ -729,6 +729,18 @@ class TestAuthReseed:
         seed = docker_mount_path(auth_token.token_path(auth_token.APP_CODEX))
         assert seed not in {m.source for m in captured[0].sandbox_spec.bind_mounts}
         assert "rebuild" in capsys.readouterr().out
+
+    def test_reseed_refuses_retired_agent_cli_keys(self, auth_project, monkeypatch, capsys):
+        (auth_project / ".booley" / "config" / "booley.toml").write_text(
+            '[agent]\ndefault = "codex"\n', encoding="utf-8"
+        )
+        _, captured = _auth_reseed_boundaries(auth_project, monkeypatch)
+
+        rc = init_cmd.reseed_auth_spec(auth_project)
+
+        assert rc == 2
+        assert "booley.toml uses retired [agent] default" in capsys.readouterr().out
+        assert captured == []
 
 
 class TestAuthStorageAdmission:
