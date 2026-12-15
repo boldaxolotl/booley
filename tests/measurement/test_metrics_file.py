@@ -621,3 +621,13 @@ def test_as_written_mode_needs_no_checkout() -> None:
         with pytest.raises(MetricsFileError) as raised:
             parse_metrics_as_written(bad.encode())
         assert fragment in raised.value.errors[0].message
+
+
+def test_coverage_table_unknown_metric_omits_test_counts(tmp_path: Path) -> None:
+    text = '[sim_core.coverage]\nbogus_max = 1\ntests_failed_max = 0\ntrack = ["tests_total"]\n'
+    unknown, failed, total = _errors(tmp_path, text)
+    tail = "branch_coverage, expression_coverage, toggle_coverage, cover_property_coverage"
+    assert unknown.message == f"unknown metric 'bogus'; coverage declares: line_coverage, {tail}"
+    assert {failed.message, total.message} == {"a `coverage` table declares coverage metrics only"}
+    assert failed.corrected_line == "[sim_core.sim]\ntests_failed_max = 0"
+    assert total.corrected_line == '[sim_core.sim]\ntrack = ["tests_total"]'
