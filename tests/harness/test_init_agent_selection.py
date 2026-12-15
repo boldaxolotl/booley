@@ -123,6 +123,7 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
             "nangate_pdk_root": tmp_path / "pdk",
             "runtime_image_id": _SANDBOX_IMAGE,
             "init_will_create_booley_dir": True,
+            "sandbox_image_available": True,
         }
     ]
     assert str(child.resolve()) in inventory.known_roots()
@@ -162,6 +163,7 @@ def test_full_init_without_a_verified_image_probes_no_git_version(tmp_path, monk
 
     assert docker_calls == []
     assert [call["runtime_image_id"] for call in sandbox_calls] == [None]
+    assert [call["sandbox_image_available"] for call in sandbox_calls] == [True]
     assert "trackability inspection incomplete" in capsys.readouterr().out
 
 

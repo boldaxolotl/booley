@@ -951,6 +951,7 @@ def _sandbox_precondition_failed(
     nangate_pdk_root: Path | object | None,
     *,
     init_will_create_booley_dir: bool = False,
+    sandbox_image_available: bool = True,
 ) -> bool:
     if _init_owned_booley_dir_missing(
         ctx, init_will_create_booley_dir=init_will_create_booley_dir
@@ -961,6 +962,10 @@ def _sandbox_precondition_failed(
     if nangate_pdk_root is None:
         err("Sandbox not seeded because the Nangate45 setup download failed")
         ctx.record("interactive", "err", "Nangate45 cache unavailable")
+        return True
+    if not sandbox_image_available:
+        err("Sandbox not seeded because the Sandbox Image is unavailable")
+        ctx.record("interactive", "err", "Sandbox Image unavailable")
         return True
     return False
 
@@ -1024,11 +1029,15 @@ def _step_sandbox(
     nangate_pdk_root: Path | object | None = NANGATE_PDK_NOT_REQUESTED,
     runtime_image_id: str | None = None,
     init_will_create_booley_dir: bool = False,
+    sandbox_image_available: bool = True,
 ) -> None:
     """Issue the Sandbox spec and ensure the long-lived Docker objects (ADR 0018)."""
     ctx.step_banner("Sandbox")
     if _sandbox_precondition_failed(
-        ctx, nangate_pdk_root, init_will_create_booley_dir=init_will_create_booley_dir
+        ctx,
+        nangate_pdk_root,
+        init_will_create_booley_dir=init_will_create_booley_dir,
+        sandbox_image_available=sandbox_image_available,
     ):
         return
 
@@ -2058,6 +2067,7 @@ def _run_project_init_steps(
         nangate_pdk_root=host.pdk_root,
         runtime_image_id=host.runtime_image_id,
         init_will_create_booley_dir=True,
+        sandbox_image_available=host.image_result is not None,
     )
     _step_project_inventory(ctx)
     _step_project_trackability(ctx)
