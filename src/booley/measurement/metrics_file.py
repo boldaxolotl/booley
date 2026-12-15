@@ -563,11 +563,11 @@ class _Loader:
         if split is None:
             return None
         metric, limit, prefix = split
+        # Keep flow declarations so `coverage` test counts still reach `_coverage_only`.
         declared = {item.name: item for item in metric_declarations(flow, self.custom)}
         if metric not in declared:
-            self.error(
-                header, key, f"unknown metric {metric!r}; {flow} declares: {', '.join(declared)}"
-            )
+            names = ", ".join(item.name for item in table_metric_declarations(flow, self.custom))
+            self.error(header, key, f"unknown metric {metric!r}; {flow} declares: {names}")
             return None
         kind = declared[metric].kind
         if kind is MetricKind.PLAIN and prefix is not None:
