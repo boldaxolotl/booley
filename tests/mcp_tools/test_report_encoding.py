@@ -386,3 +386,32 @@ def test_split_report_keeps_report_text_when_warning_absent_from_stderr() -> Non
     }
     text = ReportEncoder().text_result(1, f"{_FAIL_TABLE}\n", "", report)
     assert "report_text:" in text and _MEM_WARN in text
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "report_text", "detail"),
+    [
+        pytest.param(
+            f"{_FAIL_TABLE}\n",
+            f"{_OOM_LINE}\n",
+            f"{_OOM_LINE}\n{_FAIL_TABLE}",
+            {},
+            id="oom-kill-only",
+        ),
+        pytest.param(
+            f"{_FAIL_TABLE}\nintervening line\n{_MEM_WARN}\n",
+            "",
+            f"{_FAIL_TABLE}\n{_MEM_WARN}",
+            {"memory_admission_warning": _MEM_WARN},
+            id="noncontiguous-stdout-memory-warning",
+        ),
+    ],
+)
+def test_split_stream_oom_only_and_noncontiguous_stdout_are_deduplicated(
+    stdout: str, stderr: str, report_text: str, detail: dict[str, str]
+) -> None:
+    """OOM-only split streams and non-contiguous stdout suffixes avoid repeating report_text."""
+    text = ReportEncoder().text_result(
+        1, stdout, stderr, {"report_text": report_text, "detail": detail}
+    )
+    assert "report_text:" not in text and text.count("RESULT: FAIL") == 1
