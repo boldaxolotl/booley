@@ -504,6 +504,28 @@ def test_init_on_a_fresh_checkout_writes_nothing(
         assert f"Checked initialization: {verdict}" in out
 
 
+@pytest.mark.parametrize("check_only", [False, True], ids=["init", "check-only"])
+def test_init_skips_sandbox_probes_when_image_step_fails(
+    tmp_path, monkeypatch, capsys, check_only
+):
+    empty_host(tmp_path, monkeypatch)
+    err = "docker: Error response from daemon: No such image\n\nRun 'docker run --help'\n"
+    docker = install_fake_docker(tmp_path / "docker", monkeypatch, {"run": (125, err)})
+    project = repository(tmp_path / "project")
+    (project / ".booley" / "config").mkdir(parents=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(b'[sandbox]\nmemory = "8g"\n')
+    stub_host_images(monkeypatch, None)
+
+    assert seed_init(project, seed=False, check_only=check_only, skip_credentials=True) == 2
+
+    out = capsys.readouterr().out
+    assert docker.calls == []
+    assert "Sandbox not seeded because the Sandbox Image is unavailable" in out
+    assert "interactive — Sandbox Image unavailable" in out
+    assert "No such image" not in out and "docker run --help" not in out
+    assert check_only or (project / ".booley" / "config" / "tests.toml").is_file()
+
+
 @pytest.mark.parametrize("check_only", [False, True])
 @pytest.mark.parametrize("explicit_override", [False, True])
 def test_seed_without_project_data_fails_closed(
