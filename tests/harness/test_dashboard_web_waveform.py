@@ -475,7 +475,12 @@ def _page(client, worktree, trace, **headers):
 def _assert_waveform_assets(client: TestClient, html_text: str) -> None:
     refs = web_tests._References()
     refs.feed(html_text)
-    assert refs.urls == ["/assets/dashboard.css", "/assets/waveform.css", "/assets/waveform.js"]
+    assert refs.urls == [
+        "/assets/dashboard.css",
+        "/assets/waveform.css",
+        "/assets/theme.js",
+        "/assets/waveform.js",
+    ]
     for url in refs.urls:
         asset = client.get(url)
         assert asset.status_code == 200, url

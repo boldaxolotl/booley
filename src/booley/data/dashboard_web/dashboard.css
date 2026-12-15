@@ -1,5 +1,22 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
+  --background: #0a0a0a; --foreground: #f5f5f5; --card: #111111; --muted: #111111;
+  --muted-foreground: #818181; --border: #191919; --input: #1e1e1e; --ring: #346bf1;
+  --primary: #346bf1; --primary-foreground: #ffffff; --accent-surface: #141414;
+  --destructive: #fb414a; --destructive-foreground: #ff6467; --destructive-surface: #301214;
+  --warning: #fe9a00; --warning-foreground: #ffb900; --warning-surface: #312108;
+  --success: #10b981; --success-foreground: #34d399; --success-surface: #0d2a20;
+  --info: #3b82f6; --info-foreground: #60a5fa; --info-surface: #0f1d36;
+  --code-background: #141414; --radius: 0.625rem;
+  --scroll-shadow: rgba(255, 255, 255, 0.14);
+  --table-head-bg: rgba(255, 255, 255, 0.04);
+  --scrollbar-thumb: #3f3f46;
+  --font-sans: system-ui, -apple-system, "Segoe UI", "Liberation Sans", Arimo, Arial, Helvetica, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "Liberation Mono", Cousine, Menlo, Consolas, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
   --background: #fcfcfc; --foreground: #27272a; --card: #ffffff; --muted: #fafafa;
   --muted-foreground: #71717b; --border: #e4e4e7; --input: #d4d4d8; --ring: #1b4ed8;
   --primary: #1b4ed8; --primary-foreground: #ffffff; --accent-surface: #f4f4f5;
@@ -7,28 +24,10 @@
   --warning: #fe9a00; --warning-foreground: #bb4d00; --warning-surface: #fcf4e8;
   --success: #10b981; --success-foreground: #047857; --success-surface: #e8f8f1;
   --info: #3b82f6; --info-foreground: #1d4ed8; --info-surface: #eaf1fe;
-  --code-background: #f4f4f5; --radius: 0.625rem;
+  --code-background: #f4f4f5;
   --scroll-shadow: rgba(24, 24, 27, 0.16);
   --table-head-bg: rgba(24, 24, 27, 0.035);
   --scrollbar-thumb: #a1a1aa;
-  --font-sans: system-ui, -apple-system, "Segoe UI", "Liberation Sans", Arimo, Arial, Helvetica, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, "Liberation Mono", Cousine, Menlo, Consolas, monospace;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a; --foreground: #f5f5f5; --card: #111111; --muted: #111111;
-    --muted-foreground: #818181; --border: #191919; --input: #1e1e1e; --ring: #346bf1;
-    --primary: #346bf1; --primary-foreground: #ffffff; --accent-surface: #141414;
-    --destructive: #fb414a; --destructive-foreground: #ff6467; --destructive-surface: #301214;
-    --warning: #fe9a00; --warning-foreground: #ffb900; --warning-surface: #312108;
-    --success: #10b981; --success-foreground: #34d399; --success-surface: #0d2a20;
-    --info: #3b82f6; --info-foreground: #60a5fa; --info-surface: #0f1d36;
-    --code-background: #141414;
-    --scroll-shadow: rgba(255, 255, 255, 0.14);
-    --table-head-bg: rgba(255, 255, 255, 0.04);
-    --scrollbar-thumb: #3f3f46;
-  }
 }
 
 * {

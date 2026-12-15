@@ -93,12 +93,16 @@ def render_report_page(worktree: Path, branch: str | None, kind: str, markdown_t
         '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"<title>{html.escape(title)} — Booley Dashboard</title>\n"
-        '<link rel="stylesheet" href="/assets/dashboard.css">\n</head>\n<body>\n'
+        '<link rel="stylesheet" href="/assets/dashboard.css">\n'
+        '<script src="/assets/theme.js"></script>\n</head>\n<body>\n'
         '<header class="topbar"><div class="topbar-inner"><div class="topbar-row">'
         f'<div class="wt-identity"><span class="brand">{html.escape(title)}</span>'
         f'<span class="wt-path mono" title="{path_text}">'
         f'<span class="{branch_cls}">{branch_text}</span> · {path_text}</span></div>'
-        f'<div class="topbar-actions"><a class="btn" href="{back_href}">Back to Dashboard</a>'
+        '<div class="topbar-actions">'
+        '<button id="theme-toggle" type="button" data-theme-toggle'
+        ' aria-label="Switch to light theme" title="Switch to light theme">Light</button>'
+        f'<a class="btn" href="{back_href}">Back to Dashboard</a>'
         "</div></div></div></header>\n"
         f'<main class="report-page"><article class="card markdown-body">{rendered}'
         "</article></main>\n</body>\n</html>\n"

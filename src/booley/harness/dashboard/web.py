@@ -240,9 +240,14 @@ def _picker(choices: list[tuple[Path, str | None]]) -> Response:
         '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         "<title>Booley Dashboard</title>\n"
-        '<link rel="stylesheet" href="/assets/dashboard.css">\n</head>\n<body>\n'
+        '<link rel="stylesheet" href="/assets/dashboard.css">\n'
+        '<script src="/assets/theme.js"></script>\n</head>\n<body>\n'
         '<header class="topbar"><div class="topbar-inner"><div class="topbar-row">'
-        '<span class="brand">Booley Dashboard</span></div></div></header>\n'
+        '<span class="brand">Booley Dashboard</span>'
+        '<div class="topbar-actions">'
+        '<button id="theme-toggle" type="button" data-theme-toggle'
+        ' aria-label="Switch to light theme" title="Switch to light theme">Light</button>'
+        "</div></div></div></header>\n"
         '<main class="picker">\n<h2>Which worktree?</h2>\n'
         f'<div class="picker-list">\n{"".join(cards)}</div>\n</main>\n</body>\n</html>\n'
     )
