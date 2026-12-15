@@ -441,9 +441,8 @@ function labelElements(sel, drawnRows) {
   const items = [], rowEl = (spec, drawn) => {
     const name = drawn ? drawn.name : spec.name, el = Object.assign(document.createElement('div'), { className: 'wave-label', title: name });
     if (spec.color) el.dataset.color = spec.color;
-    const kids = [Object.assign(document.createElement('span'), { className: 'wave-name', textContent: name })];
-    if (drawn?.cursorValue != null) { const v = Object.assign(document.createElement('span'), { className: 'wave-value', textContent: drawn.cursorValue }); if (drawn.cursorState) v.dataset.state = drawn.cursorState; kids.push(v); }
-    el.replaceChildren(...kids); return el;
+    el.replaceChildren(Object.assign(document.createElement('span'), { className: 'wave-name', textContent: name }));
+    return el;
   };
   let i = 0;
   for (const r of sel.rows || []) items.push(rowEl(r, drawnRows?.[i++]));
