@@ -1215,6 +1215,7 @@ def test_page_and_its_assets_are_served_from_this_server(world, monkeypatch):
     assert page.headers["content-security-policy"] == "default-src 'self'"
     assert references.urls == [
         "/assets/dashboard.css",
+        "/assets/theme.js",
         "/assets/dashboard.js",
         "/assets/run.js",
         "/",
@@ -1224,15 +1225,20 @@ def test_page_and_its_assets_are_served_from_this_server(world, monkeypatch):
         assert "http://" not in response.text
         assert "https://" not in response.text
     assert assets["/assets/dashboard.css"].headers["content-type"].startswith("text/css")
+    assert "javascript" in assets["/assets/theme.js"].headers["content-type"]
     assert "javascript" in assets["/assets/dashboard.js"].headers["content-type"]
     assert "javascript" in assets["/assets/run.js"].headers["content-type"]
     css = assets["/assets/dashboard.css"].text
     assert "url(" not in css
     assert "@import" not in css
-    # ADR 0093: match T3 Code's default light and dark theme palette.
-    assert "prefers-color-scheme: dark" in css
+    # ADR 0093: match T3 Code's default dark and light theme palette, dark by default.
+    assert "prefers-color-scheme" not in css
+    assert "color-scheme: dark;" in css
+    assert ':root[data-theme="light"]' in css
     for color in ("#fcfcfc", "#0a0a0a", "#1b4ed8", "#346bf1"):
         assert color in css, color
+    assert "prefers-color-scheme" not in waveform_css.text
+    assert ':root[data-theme="light"]' in waveform_css.text
     assert "color: var(--muted);" not in waveform_css.text
     assert "color: var(--muted-foreground)" in waveform_css.text
 
@@ -3082,3 +3088,115 @@ def test_web_snapshot_memory_claims_degrades_on_corrupt_admission_db(tmp_path: P
     db_path.write_bytes(b"corrupt-admission-db")
     assert web_snapshot._memory_claims(None, tmp_path / "proc") == (0, False)
     assert web_snapshot._memory_claims(db_path.parent, tmp_path / "proc") == (0, False)
+
+
+_THEME_PROBE_JS = """'use strict';
+const fs = require('fs');
+const vm = require('vm');
+const [scriptPath, initial] = process.argv.slice(2);
+const store = new Map();
+if (initial !== 'NONE') store.set('booley-dashboard-theme', initial);
+const rootAttrs = new Map();
+const btnAttrs = new Map();
+const btnListeners = {};
+const winListeners = {};
+const dispatched = [];
+const button = {
+  textContent: 'Light',
+  setAttribute: (k, v) => btnAttrs.set(k, String(v)),
+  getAttribute: (k) => btnAttrs.get(k) ?? null,
+  addEventListener: (t, fn) => { (btnListeners[t] = btnListeners[t] || []).push(fn); },
+};
+const context = {
+  document: {
+    readyState: 'complete',
+    documentElement: {
+      setAttribute: (k, v) => rootAttrs.set(k, String(v)),
+      getAttribute: (k) => rootAttrs.get(k) ?? null,
+      removeAttribute: (k) => rootAttrs.delete(k),
+    },
+    querySelectorAll: (sel) => (sel === '[data-theme-toggle]' ? [button] : []),
+    addEventListener: () => {},
+  },
+  window: {
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+    },
+    addEventListener: (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); },
+    dispatchEvent: (e) => { dispatched.push(e); },
+  },
+  CustomEvent: function CustomEvent(type, init) { this.type = type; this.detail = init && init.detail; },
+};
+vm.runInNewContext(fs.readFileSync(scriptPath, 'utf8'), context);
+const snap = () => ({
+  attr: rootAttrs.get('data-theme') ?? null,
+  stored: store.get('booley-dashboard-theme') ?? null,
+  label: button.textContent,
+  pressed: btnAttrs.get('aria-pressed') ?? null,
+});
+const before = snap();
+for (const fn of btnListeners.click || []) fn();
+const afterClick1 = snap();
+for (const fn of btnListeners.click || []) fn();
+const afterClick2 = snap();
+for (const fn of winListeners.storage || []) fn({ key: 'booley-dashboard-theme', newValue: 'light' });
+const afterStorage = snap();
+process.stdout.write(JSON.stringify({ before, afterClick1, afterClick2, afterStorage, dispatched }));
+"""
+
+
+def _run_theme_probe(theme_js: str, initial_storage: str | None, tmp_path: Path) -> dict:
+    node = shutil.which("node")
+    if node is None:
+        if os.environ.get("CI"):
+            pytest.fail("CI must run the Dashboard theme probe: install Node.js")
+        pytest.skip("Node.js is required for the Dashboard theme probe")
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    script = tmp_path / "theme.js"
+    script.write_text(theme_js, encoding="utf-8")
+    probe = tmp_path / "probe.cjs"
+    probe.write_text(_THEME_PROBE_JS, encoding="utf-8")
+    done = run_bounded_child(
+        [node, str(probe), str(script), "NONE" if initial_storage is None else initial_storage]
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    return json.loads(done.stdout)
+
+
+def test_theme_script_defaults_to_dark_and_toggles_with_persistence(
+    world, monkeypatch, tmp_path
+) -> None:
+    with _client(world, monkeypatch) as client:
+        theme_js = client.get("/assets/theme.js").text
+        picker = client.get("/", params={"worktree": ""})
+        dashboard = client.get("/", params={"worktree": str(world.wt)})
+    assert 'src="/assets/theme.js"' in picker.text and "data-theme-toggle" in picker.text
+    assert 'src="/assets/theme.js"' in dashboard.text and "data-theme-toggle" in dashboard.text
+
+    fresh = _run_theme_probe(theme_js, None, tmp_path / "fresh")
+    assert fresh["before"] == {"attr": None, "stored": None, "label": "Light", "pressed": "false"}
+    assert fresh["afterClick1"] == {
+        "attr": "light",
+        "stored": "light",
+        "label": "Dark",
+        "pressed": "true",
+    }
+    assert fresh["afterClick2"] == {
+        "attr": None,
+        "stored": "dark",
+        "label": "Light",
+        "pressed": "false",
+    }
+    assert fresh["afterStorage"]["attr"] == "light" and fresh["afterStorage"]["label"] == "Dark"
+    assert [e["detail"]["theme"] for e in fresh["dispatched"]] == ["light", "dark", "light"]
+
+    saved_light = _run_theme_probe(theme_js, "light", tmp_path / "saved-light")
+    assert saved_light["before"] == {
+        "attr": "light",
+        "stored": "light",
+        "label": "Dark",
+        "pressed": "true",
+    }
+    assert saved_light["afterClick1"]["attr"] is None
+    assert saved_light["afterClick1"]["stored"] == "dark"

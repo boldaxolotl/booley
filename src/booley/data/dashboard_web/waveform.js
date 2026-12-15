@@ -892,8 +892,7 @@ function boot() {
     else if (e.key === '0' || e.key === 'f' || e.key === 'F') { e.preventDefault(); navigateTo(fitWindow(latestInfo.end_tick)); }
   });
 
-  const media = matchMedia('(prefers-color-scheme: dark)');
-  if (media && media.addEventListener) media.addEventListener('change', () => redraw());
+  window.addEventListener('booley-theme-change', () => redraw());
   window.addEventListener('resize', () => {
     if (fatal || !selection) return;
     const nextWidth = currentWidth();

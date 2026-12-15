@@ -569,11 +569,15 @@ def _viewer_shell(title: str, subtitle: str, actions_html: str, main_html: str) 
         '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"<title>{esc_title} — Booley Dashboard</title>\n"
-        '<link rel="stylesheet" href="/assets/dashboard.css">\n</head>\n<body>\n'
+        '<link rel="stylesheet" href="/assets/dashboard.css">\n'
+        '<script src="/assets/theme.js"></script>\n</head>\n<body>\n'
         '<header class="topbar"><div class="topbar-inner"><div class="topbar-row">'
         f'<div class="wt-identity"><span class="brand">{esc_title}</span>'
         f'<span class="wt-path mono" title="{esc_sub}">{esc_sub}</span></div>'
-        f'<div class="topbar-actions">{actions_html}</div>'
+        '<div class="topbar-actions">'
+        '<button id="theme-toggle" type="button" data-theme-toggle'
+        ' aria-label="Switch to light theme" title="Switch to light theme">Light</button>'
+        f"{actions_html}</div>"
         "</div></div></header>\n"
         f'<main class="viewer-main">\n{main_html}\n</main>\n</body>\n</html>\n'
     )
