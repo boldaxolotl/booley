@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -323,6 +323,29 @@ class DeclaredAgent:
     clis: tuple[str, ...] | None = None
     default: str | None = None
     auth: str | Mapping[str, str] | None = None
+
+    def issued_policy_drifts(
+        self, *, clis: Iterable[str] = AGENT_CLIS
+    ) -> tuple[AuthPolicyDrift, ...]:
+        """Return drift records where this declaration differs from the issued Sandbox record."""
+        if not inside_session_runtime():
+            return ()
+        recorded = _recorded_cli_policies()
+        if not recorded:
+            return ()
+        declared_map = _declared_policies(self)
+        raw_auth = self.auth
+        drifts: list[AuthPolicyDrift] = []
+        for cli in clis:
+            issued = recorded.get(cli)
+            if issued is None:
+                continue
+            raw = raw_auth if isinstance(raw_auth, str) else (raw_auth or {}).get(cli)
+            if raw in (RETIRED_AUTH, VISITOR_AUTH):
+                continue
+            if declared_map[cli] != issued:
+                drifts.append(AuthPolicyDrift(cli=cli, issued=issued, declared=declared_map[cli]))
+        return tuple(drifts)
 
 
 def _checked(
@@ -948,6 +971,40 @@ def _env_auth() -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class AuthPolicyDrift:
+    """A mismatch between declared ``booley.toml`` ``[agent.auth]`` and the issued Sandbox."""
+
+    cli: str
+    issued: str
+    declared: str
+
+    def message(self, *, linked_worktree: bool = False) -> str:
+        """Human-readable drift summary for *cli*."""
+        source = "this linked worktree's booley.toml" if linked_worktree else "booley.toml"
+        return (
+            f"{self.cli}: {source} declares [agent.auth] '{self.declared}', "
+            f"but this Sandbox was issued with '{self.issued}'"
+        )
+
+    def fix_for(self, *, main_checkout: Path | None = None) -> str:
+        """Actionable remedy naming ``booley session refresh`` (and the main checkout when linked)."""
+        if main_checkout is not None:
+            return (
+                f"update [agent.auth] in the main checkout's booley.toml ({main_checkout}), "
+                "then run `booley session refresh` on the host"
+            )
+        return "run `booley session refresh` on the host to apply the [agent.auth] change"
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedProjectCliPolicies:
+    """Effective per-CLI auth policies and any issued-Sandbox drift for a Project."""
+
+    policies: tuple[tuple[str, str], ...]
+    drifts: tuple[AuthPolicyDrift, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectCredentialPolicies:
     """Every Agent CLI's declared policy, Claude first."""
 
@@ -958,14 +1015,10 @@ class ProjectCredentialPolicies:
         return tuple(self.policies) if app in AGENT_CLIS else (app,)
 
 
-def project_credential_policies(
+def _project_declared_agent(
     project_root: Path, *, booley_dir: Path | None = None
-) -> ProjectCredentialPolicies:
-    """Every Agent CLI's declared policy at an already-selected root.
-
-    Reads booley.toml, and the environment only to tell where ``visitor`` runs
-    (:func:`policy_in_force`), and fails closed on invalid input.
-    """
+) -> DeclaredAgent:
+    """Read and validate the ``[agent]`` section of a Project's ``booley.toml``."""
     import tomllib
 
     if booley_dir is None:
@@ -983,7 +1036,20 @@ def project_credential_policies(
     agent = data.get("agent", {})
     if not isinstance(agent, dict):
         raise BackendConfigError("booley.toml [agent] must be a table")
-    return ProjectCredentialPolicies(_declared_policies(parse_agent_section(agent)))
+    return parse_agent_section(agent)
+
+
+def project_credential_policies(
+    project_root: Path, *, booley_dir: Path | None = None
+) -> ProjectCredentialPolicies:
+    """Every Agent CLI's declared policy at an already-selected root.
+
+    Reads booley.toml, and the environment only to tell where ``visitor`` runs
+    (:func:`policy_in_force`), and fails closed on invalid input.
+    """
+    return ProjectCredentialPolicies(
+        _declared_policies(_project_declared_agent(project_root, booley_dir=booley_dir))
+    )
 
 
 def project_cli_policies(
@@ -992,3 +1058,24 @@ def project_cli_policies(
     """Each Agent CLI with its declared auth policy, Claude first."""
     found = project_credential_policies(project_root, booley_dir=booley_dir)
     return tuple((name, found.policies.get(name, DEFAULT_AUTH)) for name in AGENT_CLIS)
+
+
+def effective_project_cli_policies(
+    project_root: Path, *, booley_dir: Path | None = None, clis: Iterable[str] = AGENT_CLIS
+) -> ResolvedProjectCliPolicies:
+    """Each selected Agent CLI's effective auth policy and any issued-Sandbox drift.
+
+    Outside a Sandbox, returns declared ``booley.toml`` policies (keeping ``gateway``
+    unmapped for host-side reporting) with no drift. Inside a Sandbox, applies the
+    issued ``BOOLEY_AGENT_CLIS`` record or hand-off via :func:`_auth_policies` and
+    surfaces any mismatch against ``booley.toml``.
+    """
+    declared = _project_declared_agent(project_root, booley_dir=booley_dir)
+    selected = tuple(clis)
+    if inside_session_runtime():
+        policies = _auth_policies(declared, lazy=False)
+        drifts = declared.issued_policy_drifts(clis=selected)
+    else:
+        policies = _declared_policies(declared)
+        drifts = ()
+    return ResolvedProjectCliPolicies(tuple((cli, policies[cli]) for cli in selected), drifts)

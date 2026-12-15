@@ -966,3 +966,168 @@ def test_auth_status_host_external_booley_dir_expands_tilde_and_rejects_retired(
     monkeypatch.setenv("BOOLEY_DIR", str(invalid))
     with pytest.raises(BooleyLayoutError):
         auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
+
+
+@pytest.mark.parametrize(
+    ("record", "toml", "env", "app", "expected_code", "expected", "forbidden"),
+    [
+        pytest.param(
+            "claude=subscription,codex=subscription",
+            '[agent.auth]\nclaude = "subscription"\ncodex = "api_key"\n',
+            {"OPENAI_API_KEY": "SYNTHETIC_API_KEY"},
+            None,
+            1,
+            [
+                "codex: auth policy 'subscription'",
+                "not signed in inside the Sandbox",
+                "codex: booley.toml declares [agent.auth] 'api_key', "
+                "but this Sandbox was issued with 'subscription'",
+                "booley session refresh",
+            ],
+            ["bills per token", "claude: booley.toml declares"],
+            id="drifted-api-key-repro",
+        ),
+        pytest.param(
+            "claude=api_key,codex=api_key",
+            "# omitted [agent] declares subscription\n",
+            {"OPENAI_API_KEY": "SYNTHETIC_API_KEY"},
+            None,
+            0,
+            [
+                "codex: auth policy 'api_key'",
+                "OPENAI_API_KEY",
+                "claude: booley.toml declares [agent.auth] 'subscription', "
+                "but this Sandbox was issued with 'api_key'",
+                "codex: booley.toml declares [agent.auth] 'subscription', "
+                "but this Sandbox was issued with 'api_key'",
+                "booley session refresh",
+            ],
+            ["not signed in inside the Sandbox"],
+            id="drifted-deleted-agent",
+        ),
+        pytest.param(
+            "claude=subscription,codex=subscription",
+            '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n',
+            {"BOOLEY_GATEWAY_URL": "https://gw.example/v1", "BOOLEY_GATEWAY_TOKEN": "tok"},
+            None,
+            1,
+            [
+                "codex: auth policy 'subscription'",
+                "not signed in inside the Sandbox",
+                "codex: booley.toml declares [agent.auth] 'gateway', "
+                "but this Sandbox was issued with 'subscription'",
+                "booley session refresh",
+            ],
+            ["agents run on the gateway", "claude: booley.toml declares"],
+            id="drifted-gateway",
+        ),
+        pytest.param(
+            "claude=subscription,codex=subscription",
+            '[agent]\nauth = "api_key"\n',
+            {"OPENAI_API_KEY": "SYNTHETIC_API_KEY"},
+            "codex",
+            1,
+            [
+                "codex: auth policy 'subscription'",
+                "codex: booley.toml declares [agent.auth] 'api_key', "
+                "but this Sandbox was issued with 'subscription'",
+                "booley session refresh",
+            ],
+            ["claude:"],
+            id="drifted-filtered-codex",
+        ),
+        pytest.param(
+            None,
+            '[agent]\nauth = "subscription"\n',
+            {
+                "BOOLEY_AGENT_APP": "codex",
+                "BOOLEY_PRIMARY_AUTH": "api_key",
+                "OPENAI_API_KEY": "SYNTHETIC_API_KEY",
+            },
+            None,
+            0,
+            ["codex: auth policy 'api_key'", "OPENAI_API_KEY"],
+            ["booley session refresh", "not signed in inside the Sandbox"],
+            id="hand-written-env-handoff",
+        ),
+    ],
+)
+def test_auth_status_in_sandbox_drifted_and_handoff(
+    clean_env, monkeypatch, capsys, record, toml, env, app, expected_code, expected, forbidden
+):
+    """In-Sandbox auth --status grades under the issued/hand-off policy and warns on drift."""
+    import argparse
+
+    from booley.harness import auth_cmd
+
+    if record is None:
+        pin_venue(monkeypatch, inside=True)
+    else:
+        pin_issued(monkeypatch, record)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    root = clean_env / "project"
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_bytes(toml.encode("utf-8"))
+    code = auth_cmd.run_auth(argparse.Namespace(status=True, app=app), root)
+    output = capsys.readouterr().out
+    assert code == expected_code
+    assert all(text in output for text in expected)
+    assert all(text not in output for text in forbidden)
+
+
+@pytest.mark.parametrize(
+    ("inside", "record", "toml", "env", "expected_code", "expected"),
+    [
+        pytest.param(
+            True,
+            "claude=subscription,codex=subscription",
+            '[agent]\nauth = "subscription"\n',
+            {},
+            1,
+            ["claude: auth policy 'subscription'"],
+            id="sandbox-matching-subscription",
+        ),
+        pytest.param(
+            True,
+            "claude=api_key,codex=api_key",
+            '[agent]\nauth = "api_key"\n',
+            {"OPENAI_API_KEY": "SYNTHETIC_API_KEY"},
+            0,
+            ["codex: auth policy 'api_key'", "OPENAI_API_KEY"],
+            id="sandbox-matching-api-key",
+        ),
+        pytest.param(
+            False,
+            "claude=api_key,codex=api_key",
+            '[agent]\nauth = "subscription"\n',
+            {},
+            0,
+            ["checked inside the Sandbox"],
+            id="host-ignores-ambient-record",
+        ),
+    ],
+)
+def test_auth_status_matching_and_host_no_drift(
+    clean_env, monkeypatch, capsys, inside, record, toml, env, expected_code, expected
+):
+    """Matching Sandbox policies and host runs emit no issued-Sandbox drift warning."""
+    import argparse
+
+    from booley.harness import auth_cmd
+
+    if inside:
+        pin_issued(monkeypatch, record)
+    else:
+        pin_venue(monkeypatch, inside=False)
+        monkeypatch.setenv("BOOLEY_AGENT_CLIS", record)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    root = clean_env / "project"
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_bytes(toml.encode("utf-8"))
+    code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
+    output = capsys.readouterr().out
+    assert code == expected_code
+    assert all(text in output for text in expected)
+    assert "booley session refresh" not in output

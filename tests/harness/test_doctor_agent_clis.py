@@ -538,3 +538,144 @@ def test_sandbox_login_in_sandbox_mounted_booley_dir(home, tmp_path, monkeypatch
     (missing,) = _with_id(findings, "agent.credential-missing", "claude")
     assert missing.severity is Severity.FAIL  # neither offered CLI is signed in
     assert "Sign in to Claude" in missing.message
+
+
+def _drift_warns(findings: list[DiagnosticFinding]) -> list[DiagnosticFinding]:
+    return [f for f in findings if f.check_id == _PIN and f.severity is Severity.WARN]
+
+
+@pytest.mark.parametrize(
+    ("record", "agent", "expected_drifts"),
+    [
+        pytest.param(
+            "claude=subscription,codex=subscription",
+            {"auth": {"claude": "subscription", "codex": "api_key"}},
+            {"codex": ("api_key", "subscription")},
+            id="drifted-table-api-key",
+        ),
+        pytest.param(
+            "claude=api_key,codex=api_key",
+            None,
+            {"claude": ("subscription", "api_key"), "codex": ("subscription", "api_key")},
+            id="drifted-deleted-agent",
+        ),
+        pytest.param(
+            "claude=subscription,codex=subscription",
+            {"auth": {"claude": "subscription", "codex": "gateway"}},
+            {"codex": ("gateway", "subscription")},
+            id="drifted-gateway",
+        ),
+    ],
+)
+def test_doctor_in_sandbox_policy_drift(
+    home, tmp_path, monkeypatch, record, agent, expected_drifts
+):
+    """Doctor WARNs on issued-vs-declared [agent.auth] drift and names booley session refresh."""
+    pin_issued(monkeypatch, record)
+    if agent is None:
+        path = tmp_path / ".booley" / "config" / "booley.toml"
+        doc = tomlkit.parse(path.read_bytes().decode("utf-8"))
+        doc.pop("agent", None)
+        path.write_bytes(tomlkit.dumps(doc).encode("utf-8"))
+        findings = list(run_doctor(tmp_path).findings)
+    else:
+        findings = _findings(tmp_path, **agent)
+
+    warns = {f.subject: f for f in _drift_warns(findings)}
+    assert set(warns) == set(expected_drifts)
+    for cli, (declared, issued) in expected_drifts.items():
+        row = warns[cli]
+        assert f"'{declared}'" in row.message
+        assert f"'{issued}'" in row.message
+        assert "booley session refresh" in row.fix
+
+
+def _set_agent_auth(root: Path, auth: str | dict[str, str]) -> None:
+    path = root / ".booley" / "config" / "booley.toml"
+    doc = tomlkit.parse(path.read_bytes().decode("utf-8"))
+    doc["agent"] = {"auth": auth}
+    path.write_bytes(tomlkit.dumps(doc).encode("utf-8"))
+
+
+def test_doctor_and_auth_status_report_linked_worktree_only_policy_drift(
+    home, tmp_path, monkeypatch, capsys
+):
+    """Linked-worktree-only [agent.auth] drift is surfaced by both Doctor and auth --status."""
+    import argparse
+
+    from booley.harness import auth_cmd
+    from tests.git_support import git, repository
+
+    main = repository(tmp_path / "main")
+    write_project(main)
+    _set_agent_auth(main, "subscription")
+    git(main, "add", "-A")
+    git(main, "commit", "-q", "-m", "init")
+    wt = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", str(wt), "-b", "wt-branch")
+    if not (wt / ".booley").exists():
+        shutil.copytree(main / ".booley", wt / ".booley")
+    drifted = {"claude": "subscription", "codex": "api_key"}
+    _set_agent_auth(wt, drifted)
+
+    pin_issued(monkeypatch, "claude=subscription,codex=subscription")
+    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_API_KEY")
+
+    warns = _drift_warns(list(run_doctor(wt).findings))
+    assert len(warns) == 1
+    assert warns[0].subject == "codex"
+    assert "linked worktree" in warns[0].message
+    assert str(main) in warns[0].fix and "booley session refresh" in warns[0].fix
+
+    capsys.readouterr()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    assert auth_cmd.run_auth(argparse.Namespace(status=True, app=None), wt) == 1
+    out = capsys.readouterr().out
+    assert "linked worktree" in out and str(main) in out and "booley session refresh" in out
+
+    # When BOOLEY_DIR points at main/.booley (Sandbox layout), linked-worktree drift is still
+    # surfaced, and deduplicated once main declares the same drifted policy.
+    monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
+    assert auth_cmd.run_auth(argparse.Namespace(status=True, app=None), wt) == 1
+    out_mounted = capsys.readouterr().out
+    assert "linked worktree" in out_mounted and str(main) in out_mounted
+
+    _set_agent_auth(main, drifted)
+    assert len(_drift_warns(list(run_doctor(wt).findings))) == 1
+    capsys.readouterr()
+    auth_cmd.run_auth(argparse.Namespace(status=True, app=None), wt)
+    out_both = capsys.readouterr().out
+    assert out_both.count("booley session refresh") == 1
+    assert "linked worktree" not in out_both
+
+
+def test_doctor_in_sandbox_malformed_agent_keeps_issued_policy(home, tmp_path, monkeypatch):
+    """Malformed [agent] in booley.toml still grades credentials under issued BOOLEY_AGENT_CLIS."""
+    from tests.harness.agent_auth_support import credential_findings
+
+    pin_issued(monkeypatch, "claude=api_key,codex=api_key")
+    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_API_KEY")
+
+    findings = credential_findings(tmp_path, {"agent": {"auth": "bogus"}})
+
+    assert any(
+        f.severity is Severity.PASS
+        and f.message.startswith("Codex auth:")
+        and "OPENAI_API_KEY" in f.message
+        for f in findings
+    )
+    assert _drift_warns(findings) == []
+
+
+def test_doctor_matching_retired_and_host_no_drift(home, tmp_path, monkeypatch):
+    """Matching issued policy, retired auth='auto', and host runs emit no policy-drift WARN."""
+    pin_issued(monkeypatch, "claude=subscription,codex=subscription")
+    assert _drift_warns(_findings(tmp_path, auth="subscription")) == []
+
+    retired = _findings(tmp_path, auth="auto")
+    assert _pin_fails(retired)
+    assert _drift_warns(retired) == []
+
+    pin_venue(monkeypatch, inside=False)
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", "claude=api_key,codex=api_key")
+    assert _drift_warns(_findings(tmp_path, auth="subscription")) == []
