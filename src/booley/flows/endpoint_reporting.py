@@ -7,6 +7,7 @@ import logging
 import os
 import subprocess
 import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from time import monotonic
 from typing import IO, TYPE_CHECKING, Any, ClassVar, Protocol
@@ -563,20 +564,112 @@ def _publish_console_verdict(endpoint: ReportingEndpoint, result: EndpointOutcom
         if kill_lines:
             print(kill_lines, file=sys.stderr, flush=True)
         return
-    # A note appended after the report the witness already saw is all that is new.
-    original, separator, rest = text.partition("\nCompletion failure (")
-    if separator and witness is not None and witness.saw(original):
-        print(
-            "\n".join(filter(None, (kill_lines, f"Completion failure ({rest}"))),
-            file=sys.stderr,
-            flush=True,
-        )
-        return
+    if witness is not None:
+        suffix = _strip_witnessed_base(text, result.detail, witness.saw)
+        if suffix is not None:
+            unseen = "\n".join(filter(None, (kill_lines, suffix)))
+            if result.exit_code != EXIT_SUCCESS or kill_lines:
+                print(unseen, file=sys.stderr, flush=True)
+            elif endpoint.endpoint_kind == "flow" or endpoint.announce_success_report:
+                print(unseen, flush=True)
+            return
     if result.exit_code != EXIT_SUCCESS:
         print(result.report_text, file=sys.stderr, flush=True)
         return
     if endpoint.endpoint_kind == "flow" or endpoint.announce_success_report:
         print(result.report_text, flush=True)
+
+
+def report_text_shown_in_streams(
+    report_text: str,
+    detail: Mapping[str, Any] | None,
+    *,
+    shown_stdout: str,
+    stdout_truncated: bool = False,
+    shown_stderr: str,
+    stderr_truncated: bool = False,
+) -> bool:
+    """Return whether *report_text* is already shown in the displayed stream tails."""
+    if contains_whole_line_block(
+        shown_stdout, report_text, leading_truncated=stdout_truncated
+    ) or contains_whole_line_block(shown_stderr, report_text, leading_truncated=stderr_truncated):
+        return True
+    kill_lines, text = _split_oom_kill_lines(report_text)
+
+    def saw_stdout(block: str) -> bool:
+        return contains_whole_line_block(shown_stdout, block, leading_truncated=stdout_truncated)
+
+    suffix = "" if saw_stdout(text) else _strip_witnessed_base(text, detail or {}, saw_stdout)
+    if suffix is None:
+        return False
+    unseen = "\n".join(filter(None, (kill_lines, suffix)))
+    return contains_whole_line_block(
+        shown_stderr, unseen, leading_truncated=stderr_truncated
+    ) or contains_whole_line_block(shown_stdout, unseen, leading_truncated=stdout_truncated)
+
+
+def _strip_witnessed_base(
+    text: str, detail: Mapping[str, Any], saw: Callable[[str], bool]
+) -> str | None:
+    """Peel post-execution suffixes from *text* until *saw* matches the base verdict."""
+    candidates = _detail_report_suffixes(detail)
+    remaining = text
+    stripped: list[str] = []
+    while remaining:
+        matched = _peel_suffix(remaining, candidates)
+        if matched is None:
+            break
+        remaining, piece = matched
+        stripped.append(piece)
+        if saw(remaining):
+            return "\n".join(reversed(stripped))
+    return None
+
+
+def _peel_suffix(remaining: str, candidates: list[str]) -> tuple[str, str] | None:
+    for index in range(len(candidates) - 1, -1, -1):
+        suffix = candidates[index]
+        marker = f"\n{suffix}"
+        if remaining.endswith(marker):
+            candidates.pop(index)
+            return remaining[: -len(marker)], suffix
+    if "\nCompletion failure (" in remaining:
+        head, tail = remaining.rsplit("\nCompletion failure (", 1)
+        return head, f"Completion failure ({tail}"
+    return None
+
+
+def _detail_report_suffixes(detail: Mapping[str, Any]) -> list[str]:
+    suffixes: list[str] = []
+    warning = detail.get("memory_admission_warning")
+    if isinstance(warning, str) and warning:
+        suffixes.append(warning)
+    fallback = _specialist_fallback_summary(detail)
+    if fallback is not None:
+        suffixes.append(fallback)
+    return suffixes
+
+
+def _specialist_fallback_summary(detail: Mapping[str, Any]) -> str | None:
+    model_note = detail.get("specialist_model")
+    if not isinstance(model_note, Mapping):
+        return None
+    fallback = model_note.get("fallback")
+    model = model_note.get("model")
+    if not isinstance(fallback, Mapping) or not isinstance(model, str):
+        return None
+    first_choice = fallback.get("first_choice")
+    skipped = fallback.get("skipped")
+    if not isinstance(first_choice, str) or not isinstance(skipped, list):
+        return None
+    reasons = [
+        f"{item['model']}: {item['reason']}"
+        for item in skipped
+        if isinstance(item, Mapping)
+        and isinstance(item.get("model"), str)
+        and isinstance(item.get("reason"), str)
+    ]
+    return f"Ran on {model} instead of {first_choice} ({'; '.join(reasons)})."
 
 
 def _split_oom_kill_lines(report_text: str) -> tuple[str, str]:

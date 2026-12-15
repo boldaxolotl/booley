@@ -661,6 +661,34 @@ def test_specialist_result_and_evidence_record_model_and_fallback(
     assert "Ran on gpt-6-luna instead of claude-opus-5-5" in result.report_text
 
 
+def test_specialist_fallback_note_does_not_duplicate_self_printed_verdict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], per_cli_backends, logins
+) -> None:
+    """A Specialist that prints its verdict gets only the fallback note appended on stdout."""
+    logins.update({"codex"})
+    _built, _calls = per_cli_backends(_list_settings())
+    verdict = "  Target   Status\n  top      PASS\n\nRESULT: PASS"
+
+    class SelfPrintingSpecialist(ReviewSpecialist):
+        name = "reviewer"
+        announce_success_report = True
+
+        def _interpret_output(self, output: str, structured: dict | None) -> McpToolResult:
+            print(verdict)
+            return McpToolResult(exit_code=EXIT_SUCCESS, report_text=verdict)
+
+    result = _launch(SelfPrintingSpecialist(), tmp_path)
+    captured = capsys.readouterr()
+    expected_note = (
+        "Ran on gpt-6-luna instead of claude-opus-5-5 "
+        "(claude-opus-5-5: Agent CLI claude is not logged in)."
+    )
+
+    assert captured.out == f"{verdict}\n{expected_note}\n"
+    assert captured.err == ""
+    assert result.report_text == f"{verdict}\n{expected_note}"
+
+
 @pytest.mark.parametrize("with_dir", [True, False])
 def test_transcript_path_exists_only_when_a_directory_is_given(tmp_path: Path, with_dir: bool):
     endpoint = ReviewSpecialist()
