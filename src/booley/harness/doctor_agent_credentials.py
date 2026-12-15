@@ -211,19 +211,13 @@ def _check_auth_recorded(
 
 def _declared_agent_for_drift(project: ProjectAudit | None) -> DeclaredAgent | None:
     """The project's ``[agent]`` declaration for drift checks; absent ``[agent]`` is default."""
-    from booley.config.agent import BackendConfigError, DeclaredAgent, parse_agent_section
+    from booley.config.agent import DeclaredAgent
 
     if project is None:
         return None
-    raw = project.booley_toml.get("agent")
-    if raw is None:
+    if project.booley_toml.get("agent") is None:
         return DeclaredAgent()
-    if not isinstance(raw, dict):
-        return None
-    try:
-        return parse_agent_section(raw, keep_retired_auth=True)
-    except BackendConfigError:
-        return None
+    return doctor_shared.declared_agent(project)
 
 
 def _check_issued_policy_drift(
@@ -234,30 +228,34 @@ def _check_issued_policy_drift(
     checkout_project: ProjectAudit | None = None,
 ) -> None:
     """WARN when ``booley.toml`` ``[agent.auth]`` differs from the issued Sandbox record."""
+    from booley.config.agent import DeclaredAgent
+
     main_declared_agent = _declared_agent_for_drift(project)
     main_drifts = (
         main_declared_agent.issued_policy_drifts(clis=clis) if main_declared_agent else ()
     )
-    for drift in main_drifts:
-        reporter.warn_(
-            warning("agent.credential-policy", drift.message(), subject=drift.cli), drift.fix_for()
+    wt_declared_agent = (
+        _declared_agent_for_drift(checkout_project)
+        if checkout_project is not None and project is not None
+        else None
+    )
+    wt_drifts = wt_declared_agent.issued_policy_drifts(clis=clis) if wt_declared_agent else ()
+    entries = (
+        DeclaredAgent.merge_linked_worktree_drifts(
+            main_drifts, wt_drifts, main_checkout=project.project_root
         )
-    if checkout_project is None or project is None:
-        return
-    wt_declared_agent = _declared_agent_for_drift(checkout_project)
-    if wt_declared_agent is None:
-        return
-    main_declared = {drift.cli: drift.declared for drift in main_drifts}
-    for drift in wt_declared_agent.issued_policy_drifts(clis=clis):
-        if main_declared.get(drift.cli) != drift.declared:
-            reporter.warn_(
-                warning(
-                    "agent.credential-policy",
-                    drift.message(linked_worktree=True),
-                    subject=drift.cli,
-                ),
-                drift.fix_for(main_checkout=project.project_root),
-            )
+        if checkout_project is not None and project is not None
+        else tuple((drift, None) for drift in main_drifts)
+    )
+    for drift, main_checkout in entries:
+        reporter.warn_(
+            warning(
+                "agent.credential-policy",
+                drift.message(linked_worktree=main_checkout is not None),
+                subject=drift.cli,
+            ),
+            drift.fix_for(main_checkout=main_checkout),
+        )
 
 
 def _check_gateway_cli(
@@ -435,7 +433,7 @@ class _AgentAudit:
 
 
 def _resolved_policies(project: ProjectAudit | None) -> dict[str, str]:
-    """Each Agent CLI's policy as the runtime resolves it; empty when ``[agent]`` is refused.
+    """Each Agent CLI's policy as the runtime resolves it; falls back to issued/default policies when ``[agent]`` is refused.
 
     The config audit FAILs a refused table.
     """

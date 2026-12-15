@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
+import logging
 import os
 import sys
 from pathlib import Path
@@ -24,6 +25,8 @@ from booley.harness.setup.common import banner, err, hint, info, note, ok, warn
 from booley.runtime import auth_token
 from booley.runtime.auth_token import APP_CLAUDE, APP_CODEX, AppCredential
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+
+_LOG = logging.getLogger(__name__)
 
 # Where Codex's stored API key comes from, in words.
 _ACQUIRE_HINT = {
@@ -133,7 +136,11 @@ def _status_policies_and_drifts(
     project_root: Path, booley_dir: Path, clis: tuple[str, ...]
 ) -> tuple[tuple[tuple[str, str], ...], dict[str, tuple[tuple[str, str], ...]]]:
     """Resolve effective per-CLI policies and ``(warning, fix)`` drift notices."""
-    from booley.config.agent import BackendConfigError, effective_project_cli_policies
+    from booley.config.agent import (
+        BackendConfigError,
+        DeclaredAgent,
+        effective_project_cli_policies,
+    )
     from booley.core.booley_dir import BooleyPaths
     from booley.core.sandbox_detection import inside_session_runtime
     from booley.runtime import runtime_context
@@ -144,41 +151,40 @@ def _status_policies_and_drifts(
     main = runtime_context.linked_worktree_owner(project_root)
     if main is None:
         return resolved.policies, {d.cli: ((d.message(), d.fix_for()),) for d in resolved.drifts}
-    main_booley_dir = BooleyPaths.for_authoritative_root(main).checkout_dir
-    if booley_dir.resolve() != main_booley_dir.resolve():
-        main_drifts = {}
-        if main_booley_dir.is_dir():
-            with contextlib.suppress(BackendConfigError):
-                main_drifts = {
-                    d.cli: d
-                    for d in effective_project_cli_policies(
-                        main, booley_dir=main_booley_dir, clis=clis
-                    ).drifts
-                }
-        return resolved.policies, {
-            d.cli: (
-                (
-                    d.message(linked_worktree=main_drifts.get(d.cli) != d),
-                    d.fix_for(main_checkout=None if main_drifts.get(d.cli) == d else main),
-                ),
-            )
-            for d in resolved.drifts
-        }
-    by_cli: dict[str, list[tuple[str, str]]] = {
-        d.cli: [(d.message(), d.fix_for())] for d in resolved.drifts
-    }
-    main_declared = {d.cli: d.declared for d in resolved.drifts}
-    checkout_dir = BooleyPaths.for_authoritative_root(project_root).checkout_dir
-    if checkout_dir.is_dir() and checkout_dir.resolve() != booley_dir.resolve():
-        with contextlib.suppress(BackendConfigError):
-            wt_drifts = effective_project_cli_policies(
-                project_root, booley_dir=checkout_dir, clis=clis
+
+    def _secondary(root: Path, target_dir: Path):
+        if not target_dir.is_dir():
+            return ()
+        try:
+            return effective_project_cli_policies(
+                root, booley_dir=target_dir, clis=clis, keep_retired_auth=True
             ).drifts
-            for drift in wt_drifts:
-                if main_declared.get(drift.cli) != drift.declared:
-                    by_cli.setdefault(drift.cli, []).append(
-                        (drift.message(linked_worktree=True), drift.fix_for(main_checkout=main))
-                    )
+        except BackendConfigError as exc:
+            _LOG.debug("Skipping auth drift check for %s (%s): %s", root, target_dir, exc)
+            return ()
+
+    main_booley_dir = BooleyPaths.for_authoritative_root(main).checkout_dir
+    if booley_dir.resolve() == main_booley_dir.resolve():
+        main_drifts = resolved.drifts
+        checkout_dir = BooleyPaths.for_authoritative_root(project_root).checkout_dir
+        wt_drifts = (
+            _secondary(project_root, checkout_dir)
+            if checkout_dir.resolve() != booley_dir.resolve()
+            else ()
+        )
+    else:
+        main_drifts = _secondary(main, main_booley_dir)
+        wt_drifts = resolved.drifts
+    by_cli: dict[str, list[tuple[str, str]]] = {}
+    for drift, main_checkout in DeclaredAgent.merge_linked_worktree_drifts(
+        main_drifts, wt_drifts, main_checkout=main
+    ):
+        by_cli.setdefault(drift.cli, []).append(
+            (
+                drift.message(linked_worktree=main_checkout is not None),
+                drift.fix_for(main_checkout=main_checkout),
+            )
+        )
     return resolved.policies, {cli: tuple(items) for cli, items in by_cli.items()}
 
 

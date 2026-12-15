@@ -347,6 +347,22 @@ class DeclaredAgent:
                 drifts.append(AuthPolicyDrift(cli=cli, issued=issued, declared=declared_map[cli]))
         return tuple(drifts)
 
+    @staticmethod
+    def merge_linked_worktree_drifts(
+        main_drifts: Iterable[AuthPolicyDrift],
+        worktree_drifts: Iterable[AuthPolicyDrift],
+        *,
+        main_checkout: Path,
+    ) -> tuple[tuple[AuthPolicyDrift, Path | None], ...]:
+        """Return main-checkout drifts first, then distinct linked-worktree drifts."""
+        main_list = tuple(main_drifts)
+        main_declared = {drift.cli: drift.declared for drift in main_list}
+        merged: list[tuple[AuthPolicyDrift, Path | None]] = [(drift, None) for drift in main_list]
+        for drift in worktree_drifts:
+            if main_declared.get(drift.cli) != drift.declared:
+                merged.append((drift, main_checkout))
+        return tuple(merged)
+
 
 def _checked(
     value: object, key: str, allowed: tuple[str, ...], offered: tuple[str, ...] | None = None
@@ -1016,7 +1032,7 @@ class ProjectCredentialPolicies:
 
 
 def _project_declared_agent(
-    project_root: Path, *, booley_dir: Path | None = None
+    project_root: Path, *, booley_dir: Path | None = None, keep_retired_auth: bool = False
 ) -> DeclaredAgent:
     """Read and validate the ``[agent]`` section of a Project's ``booley.toml``."""
     import tomllib
@@ -1036,7 +1052,7 @@ def _project_declared_agent(
     agent = data.get("agent", {})
     if not isinstance(agent, dict):
         raise BackendConfigError("booley.toml [agent] must be a table")
-    return parse_agent_section(agent)
+    return parse_agent_section(agent, keep_retired_auth=keep_retired_auth)
 
 
 def project_credential_policies(
@@ -1061,7 +1077,11 @@ def project_cli_policies(
 
 
 def effective_project_cli_policies(
-    project_root: Path, *, booley_dir: Path | None = None, clis: Iterable[str] = AGENT_CLIS
+    project_root: Path,
+    *,
+    booley_dir: Path | None = None,
+    clis: Iterable[str] = AGENT_CLIS,
+    keep_retired_auth: bool = False,
 ) -> ResolvedProjectCliPolicies:
     """Each selected Agent CLI's effective auth policy and any issued-Sandbox drift.
 
@@ -1070,7 +1090,9 @@ def effective_project_cli_policies(
     issued ``BOOLEY_AGENT_CLIS`` record or hand-off via :func:`_auth_policies` and
     surfaces any mismatch against ``booley.toml``.
     """
-    declared = _project_declared_agent(project_root, booley_dir=booley_dir)
+    declared = _project_declared_agent(
+        project_root, booley_dir=booley_dir, keep_retired_auth=keep_retired_auth
+    )
     selected = tuple(clis)
     if inside_session_runtime():
         policies = _auth_policies(declared, lazy=False)

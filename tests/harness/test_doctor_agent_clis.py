@@ -679,3 +679,51 @@ def test_doctor_matching_retired_and_host_no_drift(home, tmp_path, monkeypatch):
     pin_venue(monkeypatch, inside=False)
     monkeypatch.setenv("BOOLEY_AGENT_CLIS", "claude=api_key,codex=api_key")
     assert _drift_warns(_findings(tmp_path, auth="subscription")) == []
+
+
+def test_auth_status_linked_worktree_main_drift_and_retired_secondary(
+    home, tmp_path, monkeypatch, capsys
+):
+    """Linked-worktree auth --status surfaces main-only/distinct drift and tolerates retired entries."""
+    import argparse
+
+    from booley.harness import auth_cmd
+    from tests.git_support import git, repository
+
+    main = repository(tmp_path / "main")
+    write_project(main)
+    _set_agent_auth(main, "subscription")
+    git(main, "add", "-A")
+    git(main, "commit", "-q", "-m", "init")
+    wt = tmp_path / "wt"
+    git(main, "worktree", "add", "-q", str(wt), "-b", "wt-branch")
+    if not (wt / ".booley").exists():
+        shutil.copytree(main / ".booley", wt / ".booley")
+
+    pin_issued(monkeypatch, "claude=subscription,codex=subscription")
+
+    # Main-only drift with BOOLEY_DIR unset still warns about main's drift.
+    _set_agent_auth(main, {"claude": "subscription", "codex": "api_key"})
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    capsys.readouterr()
+    assert auth_cmd.run_auth(argparse.Namespace(status=True, app=None), wt) == 1
+    out_main = capsys.readouterr().out
+    assert "codex: booley.toml declares [agent.auth] 'api_key'" in out_main
+    assert "booley session refresh" in out_main
+    assert "linked worktree" not in out_main
+
+    # Distinct main and worktree drifts with BOOLEY_DIR unset surface both.
+    _set_agent_auth(wt, {"claude": "subscription", "codex": "gateway"})
+    assert auth_cmd.run_auth(argparse.Namespace(status=True, app=None), wt) == 1
+    out_both = capsys.readouterr().out
+    assert "codex: booley.toml declares [agent.auth] 'api_key'" in out_both
+    assert "linked worktree's booley.toml declares [agent.auth] 'gateway'" in out_both
+
+    # A retired entry in the secondary worktree must not hide another CLI's valid drift.
+    _set_agent_auth(main, "subscription")
+    _set_agent_auth(wt, {"claude": "auto", "codex": "api_key"})
+    monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
+    assert auth_cmd.run_auth(argparse.Namespace(status=True, app=None), wt) == 1
+    out_retired = capsys.readouterr().out
+    assert "linked worktree's booley.toml declares [agent.auth] 'api_key'" in out_retired
+    assert "claude:" not in out_retired.split("codex:", 1)[1]
