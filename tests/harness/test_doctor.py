@@ -786,9 +786,8 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
         rel = folder.relative_to(booley_dir).as_posix()
         return f".booley/{rel} (under the Project Root)" if mounted else str(folder)
 
-    deep_rows = [
-        (f.severity, f.message, f.fix) for f in result.findings if "sim deep check" in f.message
-    ]
+    deep_findings = [f for f in result.findings if "sim deep check" in f.message]
+    deep_rows = [(f.severity, f.message, f.fix) for f in deep_findings]
     assert deep_rows == [
         (
             Severity.FAIL,
@@ -807,12 +806,19 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
         ),
         (Severity.PASS, "sim deep check [sim_fast] passed", ""),
     ]
+    assert [(f.check_id, f.subject) for f in deep_findings if f.severity is Severity.FAIL] == [
+        ("flow.deep-check", "sim:sim_exit"),
+        ("flow.deep-check", "sim:sim_hang"),
+        ("flow.deep-check", "sim:sim_noexec"),
+    ]
     # A failing run's excerpt always shows, right after its fix line.
     assert f"     → see {report_dir('sim_exit')}\n      line 0\n      line 1\n" in output
     # A timeout and a launch failure leave their checks due; a graded exit does not.
     record = doctor_deep.load_deep_record(booley_dir)
     assert record is not None
     assert len([reason for reason in record.reasons if reason.startswith("sim.smoke.")]) == 2
+    assert "flow.deep-check" in record.reasons
+    assert "unidentified-failure" not in record.reasons
 
 
 # Doctor's per-check report folders in the Booley Directory.
@@ -2138,7 +2144,7 @@ def _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, *, inside=False, 
         )
 
     launches = script_flow(monkeypatch, "sim", answer)
-    result = run_doctor(tmp_path, deep=True)
+    result = run_doctor(tmp_path, deep=True, record_clean=True)
     selftest = [(argv, env) for argv, env in launches if doctor_selftest.INTERNAL_KIND_ENV in env]
     return result, [(argv, env, text) for (argv, env), text in zip(selftest, printed, strict=True)]
 
@@ -2208,6 +2214,11 @@ def test_deep_selftest_grades_each_fail_path(
             kind = "good" if f.message.startswith(_GOOD_CASE) else "bad"
             assert folders[kind].parent.parent.name == f"sim.sim_fast+selftest-{kind}"
             assert f.fix.endswith(f"; see {folders[kind]}")
+            assert (f.check_id, f.subject) == ("flow.selftest", f"sim:{kind}")
+    record = doctor_deep.load_deep_record(tmp_path / ".booley")
+    assert record is not None
+    assert "flow.selftest" in record.reasons
+    assert "unidentified-failure" not in record.reasons
     # The kind reaches the Flow, which runs in this Sandbox's interpreter, in its environment.
     for (argv, env, _text), kind in zip(launches, ("good", "bad"), strict=True):
         assert argv[:3] == [sys.executable, "-m", "booley.flows.sim"]
@@ -2351,6 +2362,7 @@ class TestDeveloperProbe:
                 " usage unknown for 1 failed call.",
             ),
         ],
+        ids=["measured", "limitation", "agent-failure", "unknown-usage"],
     )
     def test_deep_probe_outcomes(self, tmp_path, monkeypatch, capsys, row, expected, summary):
         runtime_setup(tmp_path, monkeypatch)
@@ -2376,16 +2388,26 @@ class TestDeveloperProbe:
 
         monkeypatch.setattr(developer_probe, "measure_developer_rss", measure)
 
-        result = run_doctor(tmp_path, deep=True)
+        result = run_doctor(tmp_path, deep=True, record_clean=True)
 
         output = colors.strip_ansi(capsys.readouterr().out)
-        rows = [
-            (f.severity, f.message)
+        probe_findings = [
+            f
             for f in result.findings
             if "provider CLI peak RSS" in f.message or "Specialist provider" in f.message
         ]
-        assert rows == expected
+        assert [(f.severity, f.message) for f in probe_findings] == expected
         assert f"Agent-backed checks: {summary}" in output
+        if row in {"agent-failure", "unknown-usage"}:
+            assert [(f.check_id, f.subject) for f in probe_findings] == [
+                ("agent.developer-probe", None)
+            ]
+            assert "agent.developer-probe" in output
+            assert "unidentified-failure" not in output
+            record = doctor_deep.load_deep_record(tmp_path / ".booley")
+            assert record is not None
+            assert "agent.developer-probe" in record.reasons
+            assert "unidentified-failure" not in record.reasons
         if row == "measured":
             # Issue #885: the running-step line precedes the (slow) provider call.
             announced = colors.strip_ansi(printed_before_call[0]).rstrip().splitlines()[-1]
@@ -2790,6 +2812,10 @@ def test_deep_synthesis_evidence_is_graded_per_target(tmp_path, monkeypatch, cap
         "s_malformed": unreadable,
         "s_missing": unreadable,
     }
+    for f in result.findings:
+        match = re.fullmatch(r"synth deep check \[(s_\w+)\] (.*)", f.message, re.S)
+        if match and f.severity is Severity.FAIL:
+            assert (f.check_id, f.subject) == ("flow.deep-check", f"synth:{match[1]}")
     # A Flow that is not synth needs no report: lint's deep check passes without one.
     assert "lint deep check [lint_fast] passed" in finding_messages(result, Severity.PASS)
 

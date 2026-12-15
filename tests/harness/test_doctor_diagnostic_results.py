@@ -744,7 +744,7 @@ def test_core_audit_stops_when_targets_cannot_be_enumerated(tmp_path, monkeypatc
 
 _CORE_RESOLUTION_BLOCK = [
     "  ✓  .core Target 'lint_fast' resolves",
-    "  ✗  .core Target 'sim_fast' fails to resolve",
+    "  ✗  .core Target 'sim_fast' fails to resolve" + " " * 34 + "core.resolve:sim_fast",
     "     → fix unit.core (declares Target 'sim_fast') or its depends graph",
     "      Parse error. Ignoring file /work/unit.core:",
     "      filesets.tb.depend must be array",
@@ -782,8 +782,9 @@ def test_core_resolution_deep_output_is_pinned(tmp_path, monkeypatch, capsys):
     lines = colors.strip_ansi(capsys.readouterr().out).splitlines()
     start = lines.index(_CORE_RESOLUTION_BLOCK[0])
     assert lines[start : start + len(_CORE_RESOLUTION_BLOCK)] == _CORE_RESOLUTION_BLOCK
-    assert [f.message for f in result.findings if f.message.endswith("fails to resolve")] == [
-        ".core Target 'sim_fast' fails to resolve"
+    failing = [f for f in result.findings if f.message.endswith("fails to resolve")]
+    assert [(f.message, f.check_id, f.subject) for f in failing] == [
+        (".core Target 'sim_fast' fails to resolve", "core.resolve", "sim_fast")
     ]
     assert not result.clean
 

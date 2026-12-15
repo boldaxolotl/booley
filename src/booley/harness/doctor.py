@@ -207,6 +207,10 @@ _SELFTEST_FOOTPRINT_NOTE = {
 # 0 = pass, 1 = graded design failure (fail/elab_error), 2 = infra/contract error.
 _TOOL_EXIT_PASS = 0
 _TOOL_EXIT_DESIGN_FAIL = 1
+_DEVELOPER_PROBE_CHECK_ID = "agent.developer-probe"
+_MODEL_ACCESS_CHECK_ID = "agent.model-access"
+_DEEP_FLOW_CHECK_ID = "flow.deep-check"
+_SELFTEST_CHECK_ID = "flow.selftest"
 FailWithId = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
 
@@ -1045,11 +1049,37 @@ def _probe_runs_on_hidden_gateway(project: ProjectAudit) -> bool:
     return cli == auth_token.APP_CODEX and settings.auth_for(cli) == GATEWAY_AUTH
 
 
+def _report_developer_probe_error(
+    project: ProjectAudit, exc: Exception, _skip: Check, _fail: FailWithId
+) -> AgentCallRecord | None:
+    record = (
+        AgentCallRecord("agent probe", getattr(exc, "usage", None), exc.__cause__ or exc)
+        if getattr(exc, "agent_called", False)
+        else None
+    )
+    if record is not None and isinstance(record.error, ModelUnavailableError):
+        _fail(str(record.error), _MODEL_REFUSAL_FIX, check_id=_DEVELOPER_PROBE_CHECK_ID)
+        return record
+    if getattr(exc, "agent_failure", False):
+        if _probe_runs_on_hidden_gateway(project):
+            _skip(HIDDEN_GATEWAY_NOTE)  # this session cannot reach the gateway by design
+        else:
+            _fail(
+                f"Specialist provider probe could not complete a trivial call — every "
+                f"Specialist using this provider will fail the same way at launch: {exc}",
+                _DEVELOPER_PROBE_FIX,
+                check_id=_DEVELOPER_PROBE_CHECK_ID,
+            )
+        return record
+    _skip(f"Specialist provider memory probe skipped - {exc}")
+    return record
+
+
 def _run_developer_probe(
     project: ProjectAudit,
     _pass: Check,
     _skip: Check,
-    _fail: Fail,
+    _fail: FailWithId,
     *,
     completeness: doctor_deep.DeepCheckTracker | None = None,
 ) -> AgentCallRecord | None:
@@ -1082,26 +1112,7 @@ def _run_developer_probe(
     try:
         measurement = developer_probe.measure_developer_rss(project.project_root)
     except Exception as exc:  # noqa: BLE001 — fail-soft by contract (Decision 12); SKIP, never crash
-        record = (
-            AgentCallRecord("agent probe", getattr(exc, "usage", None), exc.__cause__ or exc)
-            if getattr(exc, "agent_called", False)
-            else None
-        )
-        if record is not None and isinstance(record.error, ModelUnavailableError):
-            _fail(str(record.error), _MODEL_REFUSAL_FIX)
-            return record
-        if getattr(exc, "agent_failure", False):
-            if _probe_runs_on_hidden_gateway(project):
-                _skip(HIDDEN_GATEWAY_NOTE)  # this session cannot reach the gateway by design
-            else:
-                _fail(
-                    f"Specialist provider probe could not complete a trivial call — every "
-                    f"Specialist using this provider will fail the same way at launch: {exc}",
-                    _DEVELOPER_PROBE_FIX,
-                )
-            return record
-        _skip(f"Specialist provider memory probe skipped - {exc}")
-        return record
+        return _report_developer_probe_error(project, exc, _skip, _fail)
     record = AgentCallRecord("agent probe", measurement.usage)
     bound = "" if measurement.exact else " (upper bound)"
     _pass(
@@ -1209,6 +1220,10 @@ def _run_model_probe(project: ProjectAudit, reporter: Reporter, model: str) -> _
     return _ModelProbe("accepted")
 
 
+def _fail_model_probe(reporter: Reporter, probe: _ModelProbe, model: str) -> None:
+    reporter.fail_(probe.message, probe.fix, check_id=_MODEL_ACCESS_CHECK_ID, subject=model)
+
+
 def _probe_one_model(
     project: ProjectAudit,
     reporter: Reporter,
@@ -1222,10 +1237,10 @@ def _probe_one_model(
         reporter.pass_(f"Specialist model {model} accepted by the provider ({', '.join(keys)})")
         return True
     if probe.outcome == "refused":
-        reporter.fail_(probe.message, probe.fix)
+        _fail_model_probe(reporter, probe, model)
         return True
     if probe.outcome == "failed":
-        reporter.fail_(probe.message, probe.fix)
+        _fail_model_probe(reporter, probe, model)
     else:
         reporter.skip_(probe.message)
     return False
@@ -1277,7 +1292,7 @@ def _probe_model_list(
             continue
         if probe.outcome != "accepted":
             if probe.outcome == "failed":
-                reporter.fail_(probe.message, probe.fix)
+                _fail_model_probe(reporter, probe, model)
             else:
                 reporter.skip_(probe.message)
             return False
@@ -2620,7 +2635,7 @@ def _run_deep_checks(
     _pass: Check,
     _warn: Check,
     _skip: Check,
-    _fail: Fail,
+    _fail: FailWithId,
     *,
     _diagnostics: Diagnostics,
     completeness: doctor_deep.DeepCheckTracker | None = None,
@@ -2737,7 +2752,7 @@ def _run_selftest_checks(
     folders: DoctorReportFolders,
     _pass: Check,
     _warn: Check,
-    _fail: Fail,
+    _fail: FailWithId,
     *,
     completeness: doctor_deep.DeepCheckTracker | None = None,
 ) -> None:
@@ -2986,7 +3001,7 @@ def _run_one_selftest(
     folders: DoctorReportFolders,
     _pass: Check,
     _warn: Check,
-    _fail: Fail,
+    _fail: FailWithId,
 ) -> bool:
     kind = "good" if expect_pass else "bad"
     label = f"{flow_name} self-test {kind} case '{case.display}'"
@@ -2999,7 +3014,12 @@ def _run_one_selftest(
 
     def fail(message: str, fix: str) -> None:
         failures.append(message)
-        _fail(message, f"{fix}; see {_display_report_dir(project, check.root)}")
+        _fail(
+            message,
+            f"{fix}; see {_display_report_dir(project, check.root)}",
+            check_id=_SELFTEST_CHECK_ID,
+            subject=f"{flow_name}:{kind}",
+        )
 
     _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
     result = _execute_selftest(project, cmd, env, timeout_s, label, flow_name, _fail=fail)
@@ -3087,6 +3107,8 @@ def _run_flow_check_subprocess(
     label: str,
     report_dir: Path,
     findings: Findings,
+    check_id: str | None = None,
+    subject: str | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run *cmd* for a Flow check; ``None`` means a FAIL was already recorded."""
     env = _doctor_subprocess_env(project)
@@ -3096,13 +3118,41 @@ def _run_flow_check_subprocess(
         findings.fail(
             f"{label} timed out after {timeout_s}s",
             f"see {_display_report_dir(project, report_dir)}",
+            check_id=check_id,
+            subject=subject,
         )
         return None
     except OSError as exc:
         findings.fail(
-            f"{label} failed to start: {exc}", f"see {_display_report_dir(project, report_dir)}"
+            f"{label} failed to start: {exc}",
+            f"see {_display_report_dir(project, report_dir)}",
+            check_id=check_id,
+            subject=subject,
         )
         return None
+
+
+def _flow_fail_sink(
+    findings: Findings,
+    project: ProjectAudit,
+    report_dir: Path,
+    *,
+    flow_name: str,
+    target: str,
+    dry_run: bool,
+) -> Callable[[str], None]:
+    check_id = None if dry_run else _DEEP_FLOW_CHECK_ID
+    subject = None if dry_run else f"{flow_name}:{target}"
+
+    def fail(message: str) -> None:
+        findings.fail(
+            message,
+            f"see {_display_report_dir(project, report_dir)}",
+            check_id=check_id,
+            subject=subject,
+        )
+
+    return fail
 
 
 def _grade_flow_check_result(
@@ -3122,12 +3172,12 @@ def _grade_flow_check_result(
     against this project at all" — so a *graded* nonzero exit is not
     automatically a setup defect (see :func:`_is_lint_findings_exit`).
     """
+    fail = _flow_fail_sink(
+        findings, project, report_dir, flow_name=flow_name, target=target, dry_run=dry_run
+    )
     synth_error = _synth_deep_report_error(flow_name, target, dry_run, report_dir)
     if result.returncode == 0 and synth_error:
-        findings.fail(
-            f"{label} produced incomplete synthesis evidence: {synth_error}",
-            f"see {_display_report_dir(project, report_dir)}",
-        )
+        fail(f"{label} produced incomplete synthesis evidence: {synth_error}")
     elif _is_synth_warning_verdict(flow_name, dry_run, result):
         findings.warn(
             f"{label} returned a WARN verdict",
@@ -3157,10 +3207,7 @@ def _grade_flow_check_result(
         )
         _record_output_excerpt(findings, result)
     else:
-        findings.fail(
-            f"{label} failed with exit {result.returncode}",
-            f"see {_display_report_dir(project, report_dir)}",
-        )
+        fail(f"{label} failed with exit {result.returncode}")
         # A failure's excerpt is the evidence the reader needs: shown always.
         _record_output_excerpt(findings, result, verbose_only=False)
 
@@ -3290,7 +3337,14 @@ def _run_flow_check(
     )
     reports = _prepare_flow_report_dir(folders, flow_name, target, dry_run)
     result = _run_flow_check_subprocess(
-        project, cmd, timeout_s=timeout_s, label=label, report_dir=reports.root, findings=findings
+        project,
+        cmd,
+        timeout_s=timeout_s,
+        label=label,
+        report_dir=reports.root,
+        findings=findings,
+        check_id=None if dry_run else _DEEP_FLOW_CHECK_ID,
+        subject=None if dry_run else f"{flow_name}:{target}",
     )
     if result is None:
         reports.finish(failed=True)
