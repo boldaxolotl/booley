@@ -2159,7 +2159,14 @@ def test_file_viewer_renders_logs_text_markdown_json_and_binary(world, monkeypat
 
         for key, needles in (
             ("txt", ("note_&amp;&#x27;a.txt", "&lt;b&gt;text&lt;/b&gt;")),
-            ("md", ("<table>",)),
+            (
+                "md",
+                (
+                    '<article class="card markdown-body viewer-md">',
+                    '<div class="table-wrap" tabindex="0"><table>',
+                    "</table></div>",
+                ),
+            ),
             ("json", ("  &quot;k&quot;: &quot;&lt;tag&gt;&quot;",)),
             ("bad_json", ("{not json &lt;x&gt;",)),
             ("deep_json", ("[[[[",)),
@@ -2623,7 +2630,14 @@ def test_transcript_directory_and_entry_viewer_render_safely(world, tmp_path, mo
                 "01_a&b.jsonl",
                 ("&lt;script&gt;x&lt;/script&gt;", "Back to Transcripts", "raw=1", "download=1"),
             ),
-            ("02_notes.md", ("<table>",)),
+            (
+                "02_notes.md",
+                (
+                    '<article class="card markdown-body viewer-md">',
+                    '<div class="table-wrap" tabindex="0"><table>',
+                    "</table></div>",
+                ),
+            ),
             ("03_prompt.json", ("  &quot;k&quot;: &quot;&lt;v&gt;&quot;",)),
         )
         for entry, needles in checks:

@@ -334,11 +334,16 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
 def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeypatch):
     wt_head = _commit_metrics(world.wt, REVIEW_FLAG_TOML)
     other_head = _commit_metrics(world.other)
+    digest = "a" * 64
     md_body = (
         "# Heading One\n\n## Subheading\n\n"
-        "| Metric | Value |\n|---|---|\n| cycles | 42 |\n\n"
+        "| Target | Flow | Clock/Test | Metric | Value | Bound | Δ | Verdict |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| core | sim | smoke | cycles | 42 | <= 50 | -8 | PASS |\n\n"
+        f"- **Toolchain:** `ghcr.io/example/toolchain@sha256:{digest}`\n"
         "- item `inline_code`\n\n"
-        "```verilog\nmodule m; endmodule\n```\n\n"
+        "Report path: `/workspace/very/long/nested/measurement/report/summary.md`\n\n"
+        "```verilog\nmodule m; // <table>\nendmodule\n```\n\n"
         "<script>alert(1)</script>\n<img src=x onerror=alert(1)>\n"
         "[bad](javascript:alert(1))\n"
     )
@@ -348,7 +353,13 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
     other_md = _write_measurement(
         world.booley, world.other, other_head, "m2", [("met", 100)], markdown="# OTHER SECRET\n"
     )
-    rev_md = _write_review(world.booley, wt_head, "rv1", PASS, markdown="# Review OK\n")
+    rev_md = _write_review(
+        world.booley,
+        wt_head,
+        "rv1",
+        PASS,
+        markdown="# Review OK\n\n| Check | Status |\n|---|---|\n| lint | pass |\n",
+    )
     secret = world.wt / "secret.md"
     secret.write_bytes(b"# TOP SECRET\n")
 
@@ -362,24 +373,49 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
         for fragment in (
             "/assets/dashboard.css",
             "Back to Dashboard",
+            '<article class="card markdown-body">',
             "<h1>Heading One</h1>",
             "<h2>Subheading</h2>",
-            "<table>",
+            '<div class="table-wrap" tabindex="0"><table>',
+            "</table></div>",
             "<thead>",
             "<th>Metric</th>",
+            "<th>Verdict</th>",
             "<td>42</td>",
             "<ul>",
             "<li>item <code>inline_code</code></li>",
             '<pre><code class="language-verilog">',
+            "&lt;table&gt;",
             "&lt;script&gt;alert(1)&lt;/script&gt;",
             "&lt;img src=x onerror=alert(1)&gt;",
         ):
             assert fragment in body, fragment
+        assert body.count('<div class="table-wrap" tabindex="0"><table>') == 1
         assert "<script>" not in body
         assert 'href="javascript:' not in body
+        css = client.get("/assets/dashboard.css").text
+        assert ".report-page .markdown-body {" not in css
+        assert ".viewer-md {" not in css
+        for rule in (
+            ".markdown-body { padding: 1rem 1.2rem; min-width: 0; overflow-wrap: anywhere; }",
+            "background-attachment: local, local, scroll, scroll;",
+            ".table-wrap::-webkit-scrollbar",
+            "@supports not selector(::-webkit-scrollbar)",
+            ".markdown-body table { width: 100%; border-collapse: collapse; margin: 0; font-size: 0.82rem; overflow-wrap: normal; }",
+            ".markdown-body th { background: var(--table-head-bg); font-weight: 600; white-space: nowrap; }",
+            ".viewer-pre, .markdown-body { padding: 0.65rem 0.75rem; }",
+            ".markdown-body table { font-size: 0.78rem; }",
+            ".markdown-body th, .markdown-body td { padding: 0.28rem 0.42rem; }",
+        ):
+            assert rule in css, rule
+        assert "overflow-x: auto; overflow-wrap: normal;" in css
+        assert "display: block; overflow-x: auto;" not in css
         # Review report viewer works with flag on, 404 with flag off
         rev_url = snap["review"]["report_url"]
-        assert client.get(rev_url).status_code == 200
+        rev_resp = client.get(rev_url)
+        assert rev_resp.status_code == 200
+        assert '<article class="card markdown-body">' in rev_resp.text
+        assert '<div class="table-wrap" tabindex="0"><table>' in rev_resp.text
         (world.wt / ".booley" / "config" / "booley.toml").unlink()
         assert client.get(rev_url).status_code == 404
         # 400 validation

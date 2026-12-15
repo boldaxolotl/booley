@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import html
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import urlencode
 
 from markdown_it import MarkdownIt
+from markdown_it.renderer import RendererHTML
+from markdown_it.token import Token
+from markdown_it.utils import EnvType, OptionsDict
 
 from booley.config.feature_flags import feature_enabled, readable_features
 from booley.harness.dashboard.measurement import stored_measurement_status
@@ -14,7 +18,39 @@ from booley.harness.dashboard.reviewed_commit import FLAG as REVIEW_FLAG
 from booley.harness.dashboard.reviewed_commit import read_review_status
 
 REPORT_KINDS: dict[str, str] = {"measurement": "Measurement Report", "review": "Review Report"}
-_MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table")
+
+
+def _table_open(
+    renderer: RendererHTML, tokens: Sequence[Token], idx: int, options: OptionsDict, env: EnvType
+) -> str:
+    return '<div class="table-wrap" tabindex="0">' + renderer.renderToken(
+        tokens, idx, options, env
+    )
+
+
+def _table_close(
+    renderer: RendererHTML, tokens: Sequence[Token], idx: int, options: OptionsDict, env: EnvType
+) -> str:
+    return renderer.renderToken(tokens, idx, options, env).rstrip("\n") + "</div>\n"
+
+
+def _markdown_renderer(*, allow_images: bool) -> MarkdownIt:
+    md = MarkdownIt("commonmark", {"html": False}).enable("table")
+    if not allow_images:
+        md.disable("image")
+    md.add_render_rule("table_open", _table_open)
+    md.add_render_rule("table_close", _table_close)
+    return md
+
+
+_MARKDOWN = _markdown_renderer(allow_images=True)
+_MARKDOWN_NO_IMAGES = _markdown_renderer(allow_images=False)
+
+
+def render_markdown(markdown_text: str, *, allow_images: bool = True) -> str:
+    """Render *markdown_text* to safe HTML with scrollable wrappers around tables."""
+    renderer = _MARKDOWN if allow_images else _MARKDOWN_NO_IMAGES
+    return renderer.render(markdown_text)
 
 
 def kind_error_detail(worktree: Path) -> tuple[str, str]:
@@ -48,7 +84,7 @@ def resolve_markdown_report(
 def render_report_page(worktree: Path, branch: str | None, kind: str, markdown_text: str) -> bytes:
     """Render *markdown_text* into a Booley UI-themed HTML page with a link back to *worktree*."""
     title = REPORT_KINDS[kind]
-    rendered = _MARKDOWN.render(markdown_text)
+    rendered = render_markdown(markdown_text)
     branch_cls = "wt-branch" if branch is not None else "wt-branch muted"
     branch_text = html.escape(branch or "detached HEAD")
     path_text = html.escape(str(worktree))
