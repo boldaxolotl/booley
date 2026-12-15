@@ -657,11 +657,13 @@ def _assert_thinned_cursor_page(assets: tuple[str, str], tmp_path: Path) -> None
     assert win_qs[1]["view"][0] == f"{win_qs[0]['view'][0]}-cursor"
     assert page_thin["labels"][0]["className"] == "wave-group"
     assert page_thin["labels"][1]["color"] == "red"
-    assert page_thin["labels"][1]["parts"][1] == {
-        "className": "wave-value",
-        "text": "1",
-        "state": "known",
-    }
+    assert page_thin["labels"][1]["parts"] == [
+        {"className": "wave-name", "text": "tb.clk", "state": None}
+    ]
+    assert page_thin["values"] == [
+        {"text": "", "title": "", "state": ""},
+        {"text": "1", "title": "1", "state": "known"},
+    ]
     page_exact = _run_probe(
         assets,
         {
@@ -676,7 +678,10 @@ def _assert_thinned_cursor_page(assets: tuple[str, str], tmp_path: Path) -> None
         tmp_path / "unthinned",
     )
     assert len([f for f in page_exact["fetches"] if "/window" in f["url"]]) == 1
-    assert page_exact["labels"][0]["parts"][1]["text"] == "0"
+    assert page_exact["labels"][0]["parts"] == [
+        {"className": "wave-name", "text": "tb.clk", "state": None}
+    ]
+    assert page_exact["values"] == [{"text": "0", "title": "0", "state": "known"}]
 
 
 def test_page_annotations_at_window_endpoints_stay_inside_canvas(world, tmp_path):
@@ -760,7 +765,10 @@ def test_page_exact_cursor_handles_overlap_409_and_error_notice(world, tmp_path)
         tmp_path / "overlap",
     )
     assert overlap["errorHidden"] is True and overlap["viewState"] == "ready"
-    assert overlap["labels"][0]["parts"][1]["text"] == "1"
+    assert overlap["labels"][0]["parts"] == [
+        {"className": "wave-name", "text": "tb.clk", "state": None}
+    ]
+    assert overlap["values"] == [{"text": "1", "title": "1", "state": "known"}]
     # Non-409 cursor fetch error shows a non-fatal notice without hiding the view.
     err_page = _run_probe(
         assets,
@@ -783,7 +791,7 @@ def test_page_exact_cursor_handles_overlap_409_and_error_notice(world, tmp_path)
     assert "could not read exact values" in "\n".join(err_page["notices"])
 
 
-def test_page_u64_max_exact_cursor_and_label_width_remeasure(world, tmp_path):
+def test_page_u64_max_exact_cursor(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
     u64_max = "18446744073709551615"
@@ -831,32 +839,6 @@ def test_page_u64_max_exact_cursor_and_label_width_remeasure(world, tmp_path):
         tmp_path / "u64_max",
     )
     assert out["drawing"]["rows"][0]["cursorValue"] == "1"
-    # Adding cursor values that shrink plotEl.clientWidth re-measures canvas width.
-    info_100, _, _ = _thinned_fixtures()
-    win = {
-        "start": 0,
-        "end": 100,
-        "columns": 600,
-        "rows": [
-            {"name": "tb.clk", "width": 1, "initial": {"bits": "1", "value": "1"}, "changes": []}
-        ],
-    }
-    shrunk = _run_probe(
-        assets,
-        {
-            "mode": "page",
-            "url": "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:100&cursor=10",
-            "width": 600,
-            "valueShrinkWidth": 460,
-            "routes": {
-                "/api/waveform/info": [{"status": 200, "body": info_100}],
-                "/api/waveform/window": [{"status": 200, "body": win}],
-            },
-        },
-        tmp_path / "shrink",
-    )
-    assert shrunk["canvas"]["styleWidth"] == "460px"
-    assert shrunk["canvas"]["width"] == 920
 
 
 @pytest.mark.parametrize(
@@ -1118,13 +1100,13 @@ def test_click_places_cursor_and_displays_exact_point_values(world, tmp_path, mo
                 "url": url,
                 "width": 400,
                 "shrinkPlotOnValues": 320,
-                "steps": [{"clickCanvas": {"x": 100}}],
+                "steps": [{"clickCanvas": {"x": 100}}, {"release": "/api/waveform/point"}],
                 "routes": {
                     "/api/waveform/info": [_ok(info)],
                     "/api/waveform/window": [
                         _ok({**point_window, "start": 0, "end": 100, "columns": 400})
                     ],
-                    "/api/waveform/point": [_ok(pt_resp.json())],
+                    "/api/waveform/point": [{**_ok(pt_resp.json()), "held": True}],
                 },
             },
             tmp_path / "cursor",
@@ -1133,8 +1115,12 @@ def test_click_places_cursor_and_displays_exact_point_values(world, tmp_path, mo
             f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/point"
         ]
         assert len(pt_fetches) == 1 and client.get(pt_fetches[0]["url"]).json() == pt_resp.json()
+    expected_labels = [[{"className": "wave-name", "text": "tb.data[7:0]", "state": None}]] * 2
+    assert [v["text"] for v in out["views"][1]["values"]] == ["…", "…"]
+    assert [lbl["parts"] for lbl in out["views"][1]["labels"]] == expected_labels
     assert out["url"] == url and "25t" in out["cursorText"] and "250ps" in out["cursorText"]
     assert [v["text"] for v in out["values"]] == ["0A", "10"]
+    assert [lbl["parts"] for lbl in out["labels"]] == expected_labels
     assert out["canvas"]["styleWidth"] == "320px"
     assert any(o["op"] == "lineTo" and o["stroke"] == "oklch(58% 0.20 55)" for o in out["ops"])
 
