@@ -47,10 +47,15 @@ def test_detail_is_verbose_only_unless_marked() -> None:
     findings = Findings()
     findings.pass_("first")
     findings.detail("hidden unless verbose")
-    findings.fail("second", "fix it")
+    findings.fail("second", "fix it", check_id="core.resolve", subject="sim_fast")
     findings.detail("always shown", verbose_only=False)
 
-    assert findings.report().details == (
+    report = findings.report()
+    assert (report.findings[1].check_id, report.findings[1].subject) == (
+        "core.resolve",
+        "sim_fast",
+    )
+    assert report.details == (
         DiagnosticDetail(1, "hidden unless verbose", True),
         DiagnosticDetail(2, "always shown", False),
     )

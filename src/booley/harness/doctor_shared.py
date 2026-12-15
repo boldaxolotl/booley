@@ -235,7 +235,12 @@ class Reporter:
             elif finding.severity is Severity.SKIP:
                 self.skip_(finding.message)
             elif finding.severity is Severity.FAIL:
-                self.fail_(finding.message, finding.fix)
+                self.fail_(
+                    finding.message,
+                    finding.fix,
+                    check_id=finding.check_id,
+                    subject=finding.subject,
+                )
             elif finding.severity is Severity.WAIVED:
                 self.waived_(finding)
             else:

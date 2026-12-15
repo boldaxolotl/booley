@@ -98,12 +98,20 @@ def _resolution_hint(catalog: TargetCatalog, handle: TargetHandle) -> str:
     return f"fix {handle.core_file.name} (declares Target '{handle.name}') or its depends graph"
 
 
+_CORE_RESOLVE_CHECK_ID = "core.resolve"
+
+
 def _report_target(findings: Findings, name: str, ok: bool, err: str, hint: str = "") -> None:
     """Grade one Doctor-selected Target resolution; *hint* is the FAIL's fix."""
     if ok:
         findings.pass_(f".core Target '{name}' resolves")
         return
-    findings.fail(f".core Target '{name}' fails to resolve", hint)
+    findings.fail(
+        f".core Target '{name}' fails to resolve",
+        hint,
+        check_id=_CORE_RESOLVE_CHECK_ID,
+        subject=name if name.strip() else None,
+    )
     # A failure's excerpt is the evidence the reader needs: shown always. The
     # Sandbox resolver's message already ends with the hint the FAIL shows.
     for line in output_excerpt_lines(err.removesuffix(f"\n{hint}")):
@@ -131,7 +139,9 @@ def _execute(
         )
     except (OSError, subprocess.SubprocessError) as exc:
         findings.fail(
-            f".core resolvability could not complete in the Sandbox: {exc}", "check the Sandbox"
+            f".core resolvability could not complete in the Sandbox: {exc}",
+            "check the Sandbox",
+            check_id=_CORE_RESOLVE_CHECK_ID,
         )
         return ()
     return _grade(proc, refs, findings, catalog)
@@ -171,6 +181,7 @@ def _grade(
         findings.fail(
             ".core resolvability produced incomplete Sandbox evidence",
             "check the Sandbox / FuseSoC",
+            check_id=_CORE_RESOLVE_CHECK_ID,
         )
         return ()
 

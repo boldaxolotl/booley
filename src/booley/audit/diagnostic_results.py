@@ -131,8 +131,10 @@ class Findings:
     def skip(self, message: str) -> None:
         self._findings.append(DiagnosticFinding(Severity.SKIP, message))
 
-    def fail(self, message: str, fix: str) -> None:
-        self._findings.append(DiagnosticFinding(Severity.FAIL, message, fix))
+    def fail(
+        self, message: str, fix: str, *, check_id: str | None = None, subject: str | None = None
+    ) -> None:
+        self._findings.append(DiagnosticFinding(Severity.FAIL, message, fix, check_id, subject))
 
     def warn(
         self,

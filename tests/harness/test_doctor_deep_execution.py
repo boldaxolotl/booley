@@ -284,6 +284,11 @@ def test_core_resolution_requires_and_completes_one_identifier_per_selected_targ
         ("fail", ".core Target 'sim_bad' fails to resolve"),
     } <= rows
     assert {_SIM_OK_ID, _SIM_BAD_ID}.isdisjoint(record.reasons)
+    (sim_bad,) = [
+        f for f in result.findings if f.message == ".core Target 'sim_bad' fails to resolve"
+    ]
+    assert (sim_bad.check_id, sim_bad.subject) == ("core.resolve", "sim_bad")
+    assert "core.resolve" in record.reasons
 
 
 _MODEL_CONFIG = """
@@ -400,6 +405,15 @@ def _messages(result, severity, text):
         ("gateway", ["claude-opus-5-5"], [], ()),
         ("scratch-unusable", [], [], ("model-access",)),
     ],
+    ids=[
+        "accepted",
+        "refused",
+        "internal-refused",
+        "provider-probe-failed",
+        "model-probe-failed",
+        "gateway",
+        "scratch-unusable",
+    ],
 )
 def test_deep_probes_each_specialist_model(
     tmp_path, monkeypatch, request, row, probed, failures, incomplete
@@ -442,6 +456,23 @@ def test_deep_probes_each_specialist_model(
         assert all(text in finding.message for text in texts)
     if row == "internal-refused":
         assert "check agent auth" not in found[0].fix
+    if row in {"provider-probe-failed", "internal-refused"}:
+        probe_fails = [
+            f
+            for f in result.findings
+            if f.severity is Severity.FAIL
+            and ("Specialist provider probe" in f.message or _INTERNAL in f.message)
+        ]
+        assert [(f.check_id, f.subject) for f in probe_fails] == [("agent.developer-probe", None)]
+        assert "agent.developer-probe" in record.reasons
+        assert "unidentified-failure" not in record.reasons
+    if row in {"refused", "model-probe-failed"}:
+        expected_subject = "gpt-6-astra" if row == "refused" else seen[0]
+        assert [(f.check_id, f.subject) for f in found] == [
+            ("agent.model-access", expected_subject)
+        ]
+        assert "agent.model-access" in record.reasons
+        assert "unidentified-failure" not in record.reasons
     if row == "scratch-unusable":
         # No model call was made, so the probe skips and stops instead of failing.
         assert len(_messages(result, Severity.SKIP, "probe skipped - model probe failed")) == 1
@@ -468,6 +499,14 @@ def test_deep_probes_each_specialist_model(
             ("claude-opus-5-5", "gpt-6-luna"),
             ["claude-opus-5-5", "gpt-6-luna"],
         ),
+        ("probe-failed", ("claude", "codex"), (), ["claude-opus-5-5"]),
+    ],
+    ids=[
+        "first-accepted",
+        "refused-falls-back",
+        "no-login-falls-back",
+        "none-works",
+        "probe-failed",
     ],
 )
 def test_deep_probes_each_model_list_entry(
@@ -478,11 +517,16 @@ def test_deep_probes_each_model_list_entry(
     monkeypatch.setattr(auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in)
 
     result, seen, _calls, record = _model_probe_run(
-        tmp_path, monkeypatch, request, config=_MODEL_LIST_CONFIG, refused=refused
+        tmp_path,
+        monkeypatch,
+        request,
+        config=_MODEL_LIST_CONFIG,
+        refused=refused,
+        failing=("claude-opus-5-5",) if row == "probe-failed" else (),
     )
 
     assert seen == probed  # one probe serves both lists
-    assert "model-access" not in record.reasons
+    assert ("model-access" in record.reasons) is (row == "probe-failed")
     names = ("reviewer", "coverage_analyst")
     warnings = _messages(result, Severity.WARN, "Specialist model list for")
     failures = _messages(result, Severity.FAIL, "No model in")
@@ -498,6 +542,21 @@ def test_deep_probes_each_model_list_entry(
         assert "'claude-opus-5-5' (refused by the provider)" in reviewer
         assert "'gpt-6-luna' (refused by the provider)" in reviewer
         assert len(failures) == 2
+        assert "agent.model-fallback" in record.reasons
+        assert "unidentified-failure" not in record.reasons
+    elif row == "probe-failed":
+        assert not warnings
+        assert not failures
+        probe_fails = [
+            f
+            for f in result.findings
+            if f.severity is Severity.FAIL and "could not complete a trivial call" in f.message
+        ]
+        assert [(f.check_id, f.subject) for f in probe_fails] == [
+            ("agent.model-access", "claude-opus-5-5")
+        ]
+        assert "agent.model-access" in record.reasons
+        assert "unidentified-failure" not in record.reasons
     else:
         why = (
             "refused by the provider"

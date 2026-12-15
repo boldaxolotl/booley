@@ -80,7 +80,10 @@ class _Rec:
     def s(self, m: str) -> None:
         self.events.append(("skip", m))
 
-    def f(self, m: str, fix: str = "") -> None:
+    def f(
+        self, m: str, fix: str = "", *, check_id: str | None = None, subject: str | None = None
+    ) -> None:
+        del check_id, subject
         self.events.append(("fail", m))
         if fix:
             self.fix_hints.append(fix)
