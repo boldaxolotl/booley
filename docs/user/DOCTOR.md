@@ -125,11 +125,12 @@ receives. The full output of the last saved run is in
 
 `booley doctor --deep` adds checks that run real tools:
 
-- one short, paid call on your default Agent CLI and one on each model a
-  Specialist runs on, which proves the credentials work in this Sandbox. A
-  model the provider refuses fails Doctor and names the `[models]` entry to
-  change, instead of failing a run later. `--skip-agent-checks` skips these
-  calls;
+- one short, paid call on the first usable Agent CLI offered by the Sandbox
+  (Claude Code before Codex; Claude Code when both are offered and none is
+  usable) and one on each model a Specialist runs on, which proves the
+  credentials work in this Sandbox. A model the provider refuses fails Doctor
+  and names the `[models]` entry to change, instead of failing a run later.
+  `--skip-agent-checks` skips these calls;
 - a short simulation, lint, and ASIC synthesis, and an FPGA implementation when
   the Project uses the FPGA Flow, on each Target marked for Doctor (see
   [Marking Targets for Doctor](TARGETS.md#marking-targets-for-doctor)). An FPGA

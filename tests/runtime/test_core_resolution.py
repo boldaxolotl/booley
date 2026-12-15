@@ -144,6 +144,10 @@ def test_failing_target_fails_with_an_always_shown_excerpt(tmp_path, monkeypatch
         ),
         (Severity.PASS, ".core Target 'sim_ok' resolves", ""),
     ]
+    assert (result.report.findings[0].check_id, result.report.findings[0].subject) == (
+        "core.resolve",
+        "sim_bad",
+    )
     assert [(d.after_finding, d.message, d.verbose_only) for d in result.report.details] == [
         (1, "    Parse error. Ignoring file unit.core:", False),
         (1, "    filesets.tb.depend must be array", False),
@@ -227,6 +231,10 @@ def test_unselectable_target_fails_before_dispatch(tmp_path, monkeypatch):
         ".core Target 'removed_target' fails to resolve",
         "fix the .core / depends graph",
     )
+    assert (result.report.findings[0].check_id, result.report.findings[0].subject) == (
+        "core.resolve",
+        "removed_target",
+    )
     assert rows[1] == (Severity.PASS, ".core Target 'sim_ok' resolves", "")
     assert result.report.details, "the selection error is shown as an excerpt"
     assert all(not d.verbose_only and d.after_finding == 1 for d in result.report.details)
@@ -268,6 +276,10 @@ def test_missing_incomplete_or_duplicate_verdicts_fail_closed(tmp_path, monkeypa
             ".core resolvability produced incomplete Sandbox evidence",
             "check the Sandbox / FuseSoC",
         ), label
+        assert (result.report.findings[-1].check_id, result.report.findings[-1].subject) == (
+            "core.resolve",
+            None,
+        ), label
         assert result.completed == (), label
 
 
@@ -290,6 +302,10 @@ def test_resolver_that_cannot_start_or_finish_fails(tmp_path, monkeypatch, failu
 
     [(severity, message, fix)] = _rows(result)
     assert (severity, fix) == (Severity.FAIL, "check the Sandbox")
+    assert (result.report.findings[0].check_id, result.report.findings[0].subject) == (
+        "core.resolve",
+        None,
+    )
     assert message.startswith(".core resolvability could not complete in the Sandbox: ")
     assert cause in message
     assert result.completed == ()

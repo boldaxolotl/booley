@@ -319,10 +319,12 @@ def _deep_probe_failure(project, monkeypatch):
         )
 
     monkeypatch.setattr(developer_probe, "measure_developer_rss", fail)
-    events: list[tuple[str, str]] = []
+    events: list[tuple[str, str, str | None]] = []
 
     def record(kind):
-        return lambda message, *_fix: events.append((kind, message))
+        return lambda message, *_fix, **kwargs: events.append(
+            (kind, message, kwargs.get("check_id"))
+        )
 
     # private: run_doctor_result(deep=True) runs every deep check and a real agent; this is the
     # probe step alone.
@@ -344,24 +346,30 @@ def test_doctor_deep_in_claude_session_skips_gateway_developer_probe(claude_sess
 
     events = _deep_probe_failure(project, monkeypatch)
 
-    assert [kind for kind, _ in events] == ["skip"]
+    assert [kind for kind, _, _ in events] == ["skip"]
     assert _HIDDEN_NOTE in events[0][1]
 
     monkeypatch.delenv("BOOLEY_HIDDEN_GATEWAY")
     events = _deep_probe_failure(project, monkeypatch)
-    assert [kind for kind, _ in events] == ["fail"]
+    assert [(kind, check_id) for kind, _, check_id in events] == [
+        ("fail", "agent.developer-probe")
+    ]
 
     # The internal model on Claude is not the gateway's: the failure stays a FAIL.
     monkeypatch.setenv("BOOLEY_HIDDEN_GATEWAY", "1")
     monkeypatch.setenv("BOOLEY_AGENT_CLIS", _RECORD)
-    assert [kind for kind, _ in _deep_probe_failure(project, monkeypatch)] == ["fail"]
+    assert [
+        (kind, check_id) for kind, _, check_id in _deep_probe_failure(project, monkeypatch)
+    ] == [("fail", "agent.developer-probe")]
 
     # An unreadable Project config is graded by its own check, not hidden behind the note.
     def unreadable(*_args, **_kwargs):
         raise agent_config.BackendConfigError("cannot read booley.toml")
 
     monkeypatch.setattr(agent_config, "load_agent_settings", unreadable)
-    assert [kind for kind, _ in _deep_probe_failure(project, monkeypatch)] == ["fail"]
+    assert [
+        (kind, check_id) for kind, _, check_id in _deep_probe_failure(project, monkeypatch)
+    ] == [("fail", "agent.developer-probe")]
 
 
 def test_auth_status_for_claude_ignores_codex_gateway(claude_session, monkeypatch, capsys):
