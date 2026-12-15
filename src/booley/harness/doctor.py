@@ -1661,7 +1661,10 @@ def _run_mcp_checks(
         return
     _inspect_sandbox_runtime_inside(project, sandbox, image, reporter)
     doctor_agent_credentials.run_agent_credential_checks(
-        sandbox, reporter, checkout=project.project_root
+        sandbox,
+        reporter,
+        checkout=project.project_root,
+        checkout_project=project if project is not sandbox else None,
     )
 
 

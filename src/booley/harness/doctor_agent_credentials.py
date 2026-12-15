@@ -69,7 +69,12 @@ _NO_CLI_FIX = (
 
 
 def run_agent_credential_checks(
-    project: ProjectAudit, reporter: Reporter, *, checkout: Path | None = None, host: bool = False
+    project: ProjectAudit,
+    reporter: Reporter,
+    *,
+    checkout: Path | None = None,
+    checkout_project: ProjectAudit | None = None,
+    host: bool = False,
 ) -> None:
     """Run credential checks when the invocation profile includes agents.
 
@@ -82,6 +87,7 @@ def run_agent_credential_checks(
         return
     audit = _agent_audit(project)
     _check_auth_recorded(project, audit.graded, reporter, checkout=checkout)
+    _check_issued_policy_drift(project, audit.graded, reporter, checkout_project=checkout_project)
     if host:
         reporter.diagnostics(host_doctor.inspect_host_gateway_handoff())
     # Gateway model pins apply to Codex only where the Sandbox offers it:
@@ -200,6 +206,55 @@ def _check_auth_recorded(
             ),
             check_id="agent.credential-policy",
             subject=cli,
+        )
+
+
+def _declared_agent_for_drift(project: ProjectAudit | None) -> DeclaredAgent | None:
+    """The project's ``[agent]`` declaration for drift checks; absent ``[agent]`` is default."""
+    from booley.config.agent import DeclaredAgent
+
+    if project is None:
+        return None
+    if project.booley_toml.get("agent") is None:
+        return DeclaredAgent()
+    return doctor_shared.declared_agent(project)
+
+
+def _check_issued_policy_drift(
+    project: ProjectAudit | None,
+    clis: tuple[str, ...],
+    reporter: Reporter,
+    *,
+    checkout_project: ProjectAudit | None = None,
+) -> None:
+    """WARN when ``booley.toml`` ``[agent.auth]`` differs from the issued Sandbox record."""
+    from booley.config.agent import DeclaredAgent
+
+    main_declared_agent = _declared_agent_for_drift(project)
+    main_drifts = (
+        main_declared_agent.issued_policy_drifts(clis=clis) if main_declared_agent else ()
+    )
+    wt_declared_agent = (
+        _declared_agent_for_drift(checkout_project)
+        if checkout_project is not None and project is not None
+        else None
+    )
+    wt_drifts = wt_declared_agent.issued_policy_drifts(clis=clis) if wt_declared_agent else ()
+    entries = (
+        DeclaredAgent.merge_linked_worktree_drifts(
+            main_drifts, wt_drifts, main_checkout=project.project_root
+        )
+        if checkout_project is not None and project is not None
+        else tuple((drift, None) for drift in main_drifts)
+    )
+    for drift, main_checkout in entries:
+        reporter.warn_(
+            warning(
+                "agent.credential-policy",
+                drift.message(linked_worktree=main_checkout is not None),
+                subject=drift.cli,
+            ),
+            drift.fix_for(main_checkout=main_checkout),
         )
 
 
@@ -378,7 +433,7 @@ class _AgentAudit:
 
 
 def _resolved_policies(project: ProjectAudit | None) -> dict[str, str]:
-    """Each Agent CLI's policy as the runtime resolves it; empty when ``[agent]`` is refused.
+    """Each Agent CLI's policy as the runtime resolves it; falls back to issued/default policies when ``[agent]`` is refused.
 
     The config audit FAILs a refused table.
     """
@@ -390,7 +445,7 @@ def _resolved_policies(project: ProjectAudit | None) -> dict[str, str]:
     try:
         return resolve_cli_policies({"agent": agent}, lazy=False, keep_retired_auth=True)
     except BackendConfigError:
-        return {}
+        return resolve_cli_policies({}, lazy=False)
 
 
 def _models_pins(project: ProjectAudit | None) -> dict[str, tuple[str, ...]]:

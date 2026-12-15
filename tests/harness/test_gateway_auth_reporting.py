@@ -56,14 +56,14 @@ def gateway_env(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _doctor_findings(root, *, host=False):
+def _doctor_findings(root, *, host=False, auth="subscription"):
     """Doctor's Codex credential findings for a Project whose Reviewer runs on Codex.
 
     Claude's findings, where the Sandbox offers Claude or on the host, are left out.
     """
     (root / ".booley").mkdir(parents=True, exist_ok=True)
     findings = credential_findings(
-        root, {"agent": {"auth": "subscription"}, "models": {"reviewer": "gpt-5"}}, host=host
+        root, {"agent": {"auth": auth}, "models": {"reviewer": "gpt-5"}}, host=host
     )
     return [
         f for f in findings if f.subject != "claude" and not f.message.startswith("Claude Code")
@@ -184,8 +184,10 @@ def test_gateway_handoff_grades_claude_under_its_own_policy(gateway_env, monkeyp
     """The gateway hand-off routes Codex only: Claude keeps its own policy (ADR 0110)."""
     pin_issued(monkeypatch, _RECORD)
     (gateway_env / ".booley").mkdir(parents=True, exist_ok=True)
-    findings = credential_findings(gateway_env, {"agent": {"auth": "subscription"}})
-    _write_toml(gateway_env, '[agent]\nauth = "subscription"\n')
+    findings = credential_findings(
+        gateway_env, {"agent": {"auth": {"claude": "subscription", "codex": "gateway"}}}
+    )
+    _write_toml(gateway_env, '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n')
     code, captured = _auth_status(gateway_env, capsys, app=None)
 
     # Claude is graded under `subscription`: it is not signed in inside this Sandbox, and
@@ -280,7 +282,8 @@ def _write_toml(root, text):
 
 
 def test_doctor_in_claude_session_notes_hidden_gateway(claude_session, monkeypatch):
-    findings = _doctor_findings(claude_session)
+    auth = {"claude": "subscription", "codex": "gateway"}
+    findings = _doctor_findings(claude_session, auth=auth)
 
     assert [f.severity.value for f in findings] == ["note"]
     assert _HIDDEN_NOTE in findings[0].message
@@ -289,7 +292,7 @@ def test_doctor_in_claude_session_notes_hidden_gateway(claude_session, monkeypat
 
     # A VS Code terminal whose localEnv was empty has no marker: that Sandbox cannot reach it.
     monkeypatch.delenv("BOOLEY_HIDDEN_GATEWAY")
-    findings = _doctor_findings(claude_session)
+    findings = _doctor_findings(claude_session, auth=auth)
     assert [(f.severity.value, f.check_id) for f in findings] == [
         ("fail", "agent.credential-missing")
     ]
