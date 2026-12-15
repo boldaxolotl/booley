@@ -249,6 +249,19 @@ def test_unselectable_target_fails_before_dispatch(tmp_path, monkeypatch):
     assert alone.built == []
     assert only.completed == ()
 
+    for blank in ("", "   "):
+        blank_sandbox = _Sandbox(monkeypatch, tmp_path, _ok_for_all)
+        blank_result = _inspect(tmp_path, (blank,))
+        assert [row[:2] for row in _rows(blank_result)] == [
+            (Severity.FAIL, f".core Target '{blank}' fails to resolve")
+        ]
+        assert (
+            blank_result.report.findings[0].check_id,
+            blank_result.report.findings[0].subject,
+        ) == ("core.resolve", None)
+        assert blank_sandbox.built == []
+        assert blank_result.completed == ()
+
 
 def test_missing_incomplete_or_duplicate_verdicts_fail_closed(tmp_path, monkeypatch):
     """No bounded verdict per selected Target means incomplete evidence and no completion."""
