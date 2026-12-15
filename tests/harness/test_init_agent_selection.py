@@ -54,14 +54,14 @@ def test_initial_line_ending_baseline_does_not_warn_for_uncreated_data(tmp_path)
 
 
 def test_seed_retains_ancestor_project_resolution(tmp_path, monkeypatch):
-    parent_config = project_config(tmp_path, b'[agent]\nprovider = "codex"\n')
+    parent_config = project_config(tmp_path, b'[agent]\nprovider = "claude"\n')
     child = tmp_path / "ticket-checkout"
     child.mkdir()
     stub_host_images(monkeypatch)
 
     seed_init(child, auth="api_key")
 
-    assert parent_config.read_bytes() == b'[agent]\nprovider = "codex"\nauth = "api_key"\n'
+    assert parent_config.read_bytes() == b'[agent]\nprovider = "claude"\nauth = "api_key"\n'
     assert not (child / ".booley").exists()
 
 
@@ -284,34 +284,34 @@ _API_KEY = {"auth": "api_key"}
         ),
         pytest.param(_AUTH_TABLE, {}, _AUTH_TABLE, id="auth-table-kept"),
         pytest.param(
-            b'[agent]\nprovider = "codex"\n\n[sandbox]\nenabled = true\n',
+            b'[agent]\nprovider = "claude"\n\n[sandbox]\nenabled = true\n',
             _API_KEY,
-            b'[agent]\nprovider = "codex"\nauth = "api_key"\n\n[sandbox]\nenabled = true\n',
+            b'[agent]\nprovider = "claude"\nauth = "api_key"\n\n[sandbox]\nenabled = true\n',
             id="trailing-blank",
         ),
         pytest.param(
-            b'[agent]\nprovider = "codex"\n[sandbox]\nenabled = true\n',
+            b'[agent]\nprovider = "claude"\n[sandbox]\nenabled = true\n',
             _API_KEY,
-            b'[agent]\nprovider = "codex"\nauth = "api_key"\n[sandbox]\nenabled = true\n',
+            b'[agent]\nprovider = "claude"\nauth = "api_key"\n[sandbox]\nenabled = true\n',
             id="no-blank",
         ),
         pytest.param(
-            b'[sandbox]\nenabled = true\n\n[agent]\nprovider = "codex"\n\n',
+            b'[sandbox]\nenabled = true\n\n[agent]\nprovider = "claude"\n\n',
             _API_KEY,
-            b'[sandbox]\nenabled = true\n\n[agent]\nprovider = "codex"\nauth = "api_key"\n\n',
+            b'[sandbox]\nenabled = true\n\n[agent]\nprovider = "claude"\nauth = "api_key"\n\n',
             id="last-table",
         ),
         pytest.param(
-            b'[agent]\nprovider = "codex"\nnotes = [\n  ["a", "b"],\n]\n\n[sandbox]\n',
+            b'[agent]\nprovider = "claude"\nnotes = [\n  ["a", "b"],\n]\n\n[sandbox]\n',
             _API_KEY,
-            b'[agent]\nprovider = "codex"\nnotes = [\n  ["a", "b"],\n]\n'
+            b'[agent]\nprovider = "claude"\nnotes = [\n  ["a", "b"],\n]\n'
             b'auth = "api_key"\n\n[sandbox]\n',
             id="nested-array",
         ),
         pytest.param(
-            b'[agent]\nprovider = "codex"\n\n# sandbox settings\n[sandbox]\nenabled = true\n',
+            b'[agent]\nprovider = "claude"\n\n# sandbox settings\n[sandbox]\nenabled = true\n',
             _API_KEY,
-            b'[agent]\nprovider = "codex"\n\n# sandbox settings\nauth = "api_key"\n'
+            b'[agent]\nprovider = "claude"\n\n# sandbox settings\nauth = "api_key"\n'
             b"[sandbox]\nenabled = true\n",
             id="comment-before-header",
         ),
@@ -512,13 +512,13 @@ def test_terminal_prompts_resolve_or_abort(
     ("body", "credentials", "label"),
     [
         pytest.param(
-            b'[agent]\nprovider = "codex"\nauth = "subscription"\n',
+            b'[agent]\nprovider = "claude"\nauth = "subscription"\n',
             (),
             "claude=subscription,codex=subscription",
             id="retired-key-and-string",
         ),
         pytest.param(
-            b'[agent]\nclis = ["claude", "codex"]\ndefault = "codex"\n\n'
+            b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n\n'
             b'[agent.auth]\nclaude = "api_key"\ncodex = "subscription"\n',
             (),
             "claude=api_key,codex=subscription",
@@ -645,3 +645,98 @@ def test_unchanged_sandbox_is_recorded_as_current(tmp_path):
     init_cmd._report_sandbox_changes(ctx, SimpleNamespace(changed=False))
 
     assert ctx.results[-1] == init_cmd.StepResult("interactive", "current", "current")
+
+
+_CONFIGURED_PROJECT_HEADER = (
+    b'[project]\nname = "demo"\n\n'
+    b"[flows.sim]\nenabled = false\n"
+    b"[flows.lint]\nenabled = false\n"
+    b"[flows.synth]\nenabled = false\n"
+    b"[flows.fpga]\nenabled = false\n\n"
+)
+
+
+def _configured_project(tmp_path, agent_toml: bytes):
+    project = tmp_path / "project"
+    project.mkdir()
+    run_bounded_child(["git", "-C", str(project), "init", "-q"], check=True)
+    config = project_config(project, _CONFIGURED_PROJECT_HEADER + agent_toml)
+    (project / ".booley" / "config" / "AGENTS.md").write_bytes(b"# Project guidance\n")
+    return project, config
+
+
+@pytest.mark.parametrize(
+    ("mode", "agent_toml", "expected_snippets"),
+    [
+        pytest.param(
+            "full",
+            b'[agent]\nclis = ["codex", "claude"]\ndefault = "codex"\nauth = "auto"\n',
+            (
+                "booley.toml uses retired [agent] clis, default:",
+                "[models]",
+                "coverage_analyst",
+                "reviewer",
+                "then delete [agent] clis, default.",
+            ),
+            id="full-init-codex-default",
+        ),
+        pytest.param(
+            "check_only",
+            b'[agent]\nclis = ["codex"]\n',
+            (
+                "booley.toml uses retired [agent] clis:",
+                "[models]",
+                "Checked initialization: failed",
+            ),
+            id="check-only-clis-without-claude",
+        ),
+        pytest.param(
+            "seed",
+            b'[agent]\nprovider = "codex"\n'
+            b'[models]\ncoverage_analyst = "gpt-6.1-sol"\nreviewer = "gpt-6.1-sol"\n',
+            ("booley.toml uses retired [agent] provider:", "Delete [agent] provider."),
+            id="seed-provider-codex-all-pinned",
+        ),
+    ],
+)
+def test_init_refuses_retired_agent_cli_keys(
+    tmp_path, monkeypatch, capsys, mode, agent_toml, expected_snippets
+):
+    project, config = _configured_project(tmp_path, agent_toml)
+    original = config.read_bytes()
+    if mode == "seed":
+        reached = stub_host_images(monkeypatch)
+        rc = seed_init(project)
+        assert reached == []
+    else:
+        _stub_nested_init_services(tmp_path, monkeypatch)
+        args = argparse.Namespace(
+            seed=False, check_only=mode == "check_only", auth=None, skip_credentials=True
+        )
+        rc = init_cmd.run_init(args, project)
+
+    output = capsys.readouterr().out
+    assert rc == 2
+    for snippet in expected_snippets:
+        assert snippet in output
+    assert "Booley setup complete" not in output
+    assert "this project is ready" not in output
+    assert config.read_bytes() == original
+
+
+def test_init_allows_harmless_retired_agent_keys_and_repairs_auth(tmp_path, monkeypatch, capsys):
+    agent_toml = b'[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\nauth = "auto"\n'
+    project, config = _configured_project(tmp_path, agent_toml)
+    _stub_nested_init_services(tmp_path, monkeypatch)
+
+    rc = init_cmd.run_init(
+        argparse.Namespace(seed=False, auth=None, skip_credentials=True), project
+    )
+
+    output = capsys.readouterr().out
+    assert rc == 0
+    assert "Booley setup complete — this project is ready." in output
+    updated = config.read_text(encoding="utf-8")
+    assert 'clis = ["claude", "codex"]' in updated
+    assert 'default = "claude"' in updated
+    assert 'auth = "subscription"' in updated
