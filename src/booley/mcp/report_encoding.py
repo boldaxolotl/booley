@@ -11,9 +11,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Mapping
 from typing import Any
 
-from booley.flows.endpoint_reporting import contains_whole_line_block
+from booley.flows.endpoint_reporting import report_text_shown_in_streams
 
 logger = logging.getLogger(__name__)
 _DEFAULT_MAX_STDOUT_BYTES = 12_000
@@ -285,22 +286,22 @@ def _append_report_section(
     """Append durable report fields not already visible in displayed streams."""
     if not report:
         return
+    detail = report.get("detail")
+    detail_map = detail if isinstance(detail, Mapping) else None
     report_lines = []
     for field in ("status", "summary", "errors", "report_text"):
         if field not in report:
             continue
-        if field == "report_text":
-            report_text = str(report[field])
-            shown_in_stdout = contains_whole_line_block(
-                shown_stdout, report_text, leading_truncated=stdout_truncated
-            )
-            shown_in_stderr = contains_whole_line_block(
-                shown_stderr, report_text, leading_truncated=stderr_truncated
-            )
-            if shown_in_stdout or shown_in_stderr:
-                continue
+        if field == "report_text" and report_text_shown_in_streams(
+            str(report[field]),
+            detail_map,
+            shown_stdout=shown_stdout,
+            stdout_truncated=stdout_truncated,
+            shown_stderr=shown_stderr,
+            stderr_truncated=stderr_truncated,
+        ):
+            continue
         report_lines.append(f"{field}: {report[field]}")
-    detail = report.get("detail")
     if isinstance(detail, dict):
         for field in ("reason", "error"):
             if detail.get(field):

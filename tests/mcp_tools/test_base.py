@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import io
 import json
@@ -13,11 +14,17 @@ from unittest import mock
 
 import pytest
 
+from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_diff import read_source_dirs_from_toml
 from booley.flows.source_fingerprint import as_str_list
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpTool, McpToolResult
 from booley.runtime import job_slots
-from booley.runtime.endpoint_execution import HOST_OOM_KILL_NOTE, OOM_KILL_NOTE, EndpointOutcome
+from booley.runtime.endpoint_execution import (
+    HOST_OOM_KILL_NOTE,
+    OOM_KILL_NOTE,
+    EndpointOutcome,
+    normalize_completion_error,
+)
 from tests.adapter_call_support import adapter_call
 from tests.flows.report_headline import assert_paired_headline
 
@@ -527,6 +534,136 @@ def test_printed_verdict_is_not_echoed_on_stderr(
     captured = capsys.readouterr()
     assert captured.out == "".join(chunks)
     assert captured.err == (f"{report_text}\n" if echoed else "")
+
+
+def _warning_admission(warning: str) -> contextlib.AbstractContextManager[object]:
+    return contextlib.nullcontext(
+        AdmissionContext(
+            mode="unmanaged",
+            slot_store=None,
+            outer_token=None,
+            role="test",
+            execution_id=None,
+            timeout_seconds=None,
+            cancellation=lambda: False,
+            memory_warning=warning,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "report_text", "warning", "fail_write"),
+    [
+        pytest.param(
+            EXIT_SUCCESS, _TABLE, "Memory warning: running alone", False, id="pass-memory-warning"
+        ),
+        pytest.param(
+            EXIT_FAILURE,
+            _TABLE,
+            "Memory warning: line 1\nMemory warning: line 2",
+            False,
+            id="fail-multiline-memory-warning",
+        ),
+        pytest.param(
+            EXIT_SUCCESS,
+            _TABLE,
+            "Memory warning: running alone",
+            True,
+            id="memory-warning-and-completion-failure",
+        ),
+        pytest.param(
+            EXIT_FAILURE,
+            f"{_KILL}\n{_TABLE}",
+            "Memory warning: running alone",
+            False,
+            id="oom-kill-and-memory-warning",
+        ),
+    ],
+)
+def test_self_printed_verdict_deduplicates_memory_warning_and_completion_suffixes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    exit_code: int,
+    report_text: str,
+    warning: str,
+    fail_write: bool,
+) -> None:
+    """Self-printed Flow verdicts print once even when post-run suffixes are appended."""
+
+    class SelfPrintingFlow(ConcreteMcpTool):
+        endpoint_kind = "flow"
+
+        def admission(self, prepared: object) -> contextlib.AbstractContextManager[object]:
+            return _warning_admission(warning)
+
+        def _run(self) -> McpToolResult:
+            print(_TABLE)
+            return McpToolResult(exit_code=exit_code, report_text=report_text)
+
+        def write_report(self, result: EndpointOutcome) -> Path | None:
+            if fail_write:
+                raise OSError(errno.EIO, "persistence failed")
+            return super().write_report(result)
+
+    report_dir = tmp_path / "reports"
+    result = SelfPrintingFlow().execute_cli(["--report-dir", str(report_dir)])
+    captured = capsys.readouterr()
+
+    assert result.outcome.detail["memory_admission_warning"] == warning
+    if fail_write:
+        assert result.exit_code == EXIT_ERROR
+        assert captured.out == f"{_TABLE}\n"
+        assert _TABLE not in captured.err
+        assert captured.err.startswith(f"{warning}\nCompletion failure (publish report.json)")
+        assert result.outcome.report_text.startswith(
+            f"{_TABLE}\n{warning}\nCompletion failure (publish report.json)"
+        )
+        return
+    assert result.exit_code == exit_code
+    persisted = json.loads((report_dir / "test_endpoint.json").read_text(encoding="utf-8"))
+    assert persisted["report_text"] == f"{report_text}\n{warning}"
+    assert persisted["detail"]["memory_admission_warning"] == warning
+    if exit_code == EXIT_SUCCESS:
+        assert captured.out == f"{_TABLE}\n{warning}\n" and captured.err == ""
+    else:
+        expected_err = f"{_KILL}\n{warning}\n" if report_text.startswith(_KILL) else f"{warning}\n"
+        assert captured.out == f"{_TABLE}\n" and captured.err == expected_err
+
+
+def test_completion_failure_before_memory_warning_keeps_deduplication(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A completion failure recorded before a memory warning still avoids reprinting the verdict."""
+    warning = "Memory warning: running alone"
+
+    class ReversedSuffixFlow(ConcreteMcpTool):
+        endpoint_kind = "flow"
+
+        def admission(self, prepared: object) -> contextlib.AbstractContextManager[object]:
+            return _warning_admission(warning)
+
+        def _run(self) -> McpToolResult:
+            print(_TABLE)
+            outcome = McpToolResult(exit_code=EXIT_SUCCESS, report_text=_TABLE)
+            return normalize_completion_error(
+                outcome, OSError(errno.EIO, "progress failed"), "publish progress"
+            )
+
+    result = ReversedSuffixFlow().execute_cli(["--report-dir", str(tmp_path / "reports")])
+    captured = capsys.readouterr()
+
+    assert (
+        result.exit_code == EXIT_ERROR
+        and captured.out == f"{_TABLE}\n"
+        and _TABLE not in captured.err
+    )
+    assert captured.err.startswith(
+        "Completion failure (publish progress): "
+    ) and captured.err.endswith(f"\n{warning}\n")
+    assert result.outcome.report_text.startswith(
+        f"{_TABLE}\nCompletion failure (publish progress): "
+    )
+    assert result.outcome.report_text.endswith(f"\n{warning}")
 
 
 def test_witness_reports_no_buffer_when_stdout_has_none(

@@ -513,7 +513,9 @@ class Specialist(McpTool):
         if self._model_run is not None:
             self._stamp_model_note(result.detail)
             if self._model_run.fell_back:
-                result.report_text = f"{result.report_text}\n{self._model_run.summary()}".strip()
+                result.report_text = "\n".join(
+                    filter(None, (result.report_text, self._model_run.summary()))
+                )
         result.input_tokens = self._total_input_tokens
         result.output_tokens = self._total_output_tokens
         result.cached_tokens = self._total_cached_tokens
