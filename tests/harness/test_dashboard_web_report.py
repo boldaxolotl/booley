@@ -109,7 +109,12 @@ def test_report_page_navigation_topbar_and_assets(world, monkeypatch):
     assert page.status_code == 200
     assert page.headers["content-type"].startswith("text/html")
     assert page.headers["content-security-policy"] == "default-src 'self'"
-    assert set(asset_urls) == {"/assets/dashboard.css", "/assets/report.css", "/assets/report.js"}
+    assert set(asset_urls) == {
+        "/assets/dashboard.css",
+        "/assets/report.css",
+        "/assets/theme.js",
+        "/assets/report.js",
+    }
     for url, resp in assets.items():
         assert resp.status_code == 200, url
         assert "http://" not in resp.text and "https://" not in resp.text
@@ -559,7 +564,9 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         audit = _HtmlAudit()
         audit.feed(page.text)
         assert audit.styles == 0 and audit.unsafe_attrs == []
-        assert all(s.get("src") == "/assets/report.js" for s in audit.scripts)
+        assert all(
+            s.get("src") in {"/assets/theme.js", "/assets/report.js"} for s in audit.scripts
+        )
         assert "<script>alert(1)</script>" not in page.text
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page.text
         if name in headings:

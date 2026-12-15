@@ -459,7 +459,10 @@ def _topbar_html(
         f'<div class="report-identity"><div class="card-hd"><span class="pill {pill_cls}">{_esc(word)}</span>'
         f'<span class="flow-name">{_esc(job.record.endpoint)}</span>'
         f'<span class="mono handle">{_esc(handle)}</span></div>{meta_html}</div>'
-        f'<div class="topbar-actions"><a class="btn" href="{_esc(raw_report_url)}">Raw JSON</a></div>'
+        '<div class="topbar-actions">'
+        '<button id="theme-toggle" type="button" data-theme-toggle'
+        ' aria-label="Switch to light theme" title="Switch to light theme">Light</button>'
+        f'<a class="btn" href="{_esc(raw_report_url)}">Raw JSON</a></div>'
         "</div></div></header>"
     )
 
@@ -471,6 +474,7 @@ def _page_shell(title: str, topbar: str, body: str) -> bytes:
         f"<title>{_esc(title)}</title>\n"
         '<link rel="stylesheet" href="/assets/dashboard.css">\n'
         '<link rel="stylesheet" href="/assets/report.css">\n'
+        '<script src="/assets/theme.js"></script>\n'
         '<script src="/assets/report.js" defer></script>\n'
         f"</head>\n<body>\n{topbar}\n<main>\n{body}\n</main>\n</body>\n</html>\n"
     )

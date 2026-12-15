@@ -16,10 +16,10 @@ function parseCssVars(block) {
 }
 
 function parseCssPalettes(css) {
-  const darkRe = /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{([\s\S]*?)\n\}/;
-  const darkMatch = darkRe.exec(css || '');
-  const light = parseCssVars(darkMatch ? css.replace(darkMatch[0], '') : (css || ''));
-  return { light, dark: { ...light, ...parseCssVars(darkMatch ? darkMatch[1] : '') } };
+  const lightRe = /:root\[data-theme=["']light["']\]\s*\{([\s\S]*?)\n\}/;
+  const lightMatch = lightRe.exec(css || '');
+  const dark = parseCssVars(lightMatch ? css.replace(lightMatch[0], '') : (css || ''));
+  return { dark, light: { ...dark, ...parseCssVars(lightMatch ? lightMatch[1] : '') } };
 }
 
 const PALETTES = parseCssPalettes(scenario.css);
@@ -64,7 +64,7 @@ if (scenario.mode === 'parse') {
 }
 
 if (scenario.mode === 'drawing') {
-  let activeTheme = 'light';
+  let activeTheme = 'dark';
   const { parseWindowJson, buildDrawing, renderWaveform, readPalette } = loadExports(
     () => ({ getPropertyValue: (k) => PALETTES[activeTheme][k] || '' }),
   );
@@ -183,7 +183,7 @@ canvas.getBoundingClientRect = () => ({
   left: 0, top: 0, width: plot.clientWidth, height: canvas.height / (scenario.dpr || 2),
 });
 
-let theme = scenario.theme || 'light';
+let theme = scenario.theme || 'dark';
 const winListeners = [];
 const mediaListeners = [];
 const fetches = [];
@@ -350,7 +350,7 @@ const snap = () => ({
       emitWin('resize', {});
     } else if (s.theme !== undefined) {
       theme = s.theme;
-      mediaListeners.forEach((fn) => fn({ matches: theme === 'dark' }));
+      emitWin('booley-theme-change', { detail: { theme } });
     } else if (s.release !== undefined) {
       const fn = (held[s.release] || []).shift();
       if (fn) fn();

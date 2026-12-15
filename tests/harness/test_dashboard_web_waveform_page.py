@@ -363,7 +363,7 @@ def test_resize_refetches_at_new_width_and_ignores_superseded_responses(world, t
                 {"resize": 600},
                 {"resize": 700},
                 {"release": "/api/waveform/window"},
-                {"theme": "dark"},
+                {"theme": "light"},
             ],
         },
         tmp_path,
@@ -380,12 +380,12 @@ def test_resize_refetches_at_new_width_and_ignores_superseded_responses(world, t
     )
     assert out["canvas"]["width"] == 1400  # 700 * dpr(2)
     assert out["views"][-2]["opCount"] == out["views"][-3]["opCount"]
-    assert out["views"][-2]["lastBg"] == "oklch(99.2% 0 0)"
-    assert out["views"][-1]["lastBg"] == "#000"
+    assert out["views"][-2]["lastBg"] == "#000"
+    assert out["views"][-1]["lastBg"] == "oklch(99.2% 0 0)"
     final_bit_lines = [
         o
         for o in out["ops"][out["views"][-2]["opCount"] :]
-        if o["op"] == "lineTo" and o["stroke"] == "oklch(76.5% 0.177 163.223)"
+        if o["op"] == "lineTo" and o["stroke"] == "oklch(50.8% 0.118 165.612)"
     ]
     assert final_bit_lines and final_bit_lines[-1]["args"][1] == 34  # level "1" at yTop, not "0"
 
@@ -1122,7 +1122,7 @@ def test_click_places_cursor_and_displays_exact_point_values(world, tmp_path, mo
     assert [v["text"] for v in out["values"]] == ["0A", "10"]
     assert [lbl["parts"] for lbl in out["labels"]] == expected_labels
     assert out["canvas"]["styleWidth"] == "320px"
-    assert any(o["op"] == "lineTo" and o["stroke"] == "oklch(58% 0.20 55)" for o in out["ops"])
+    assert any(o["op"] == "lineTo" and o["stroke"] == "oklch(80% 0.18 75)" for o in out["ops"])
 
 
 def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when_trace_changed(

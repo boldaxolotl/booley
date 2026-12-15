@@ -1,4 +1,27 @@
 :root {
+  --wave-bg: #000;
+  --wave-grid: #ffffff14;
+  --wave-axis: oklch(70.8% 0 0);
+  --wave-text: oklch(97% 0 0);
+  --wave-known: oklch(76.5% 0.177 163.223);
+  --wave-known-fill: oklch(76.5% 0.177 163.223 / 0.14);
+  --wave-x: #fb414a;
+  --wave-x-fill: oklch(63.7% 0.237 25.331 / 0.24);
+  --wave-x-text: oklch(70.4% 0.191 22.216);
+  --wave-z: oklch(78% 0.16 80);
+  --wave-z-fill: oklch(78% 0.16 80 / 0.18);
+  --wave-transition: oklch(57.1% 0.21 264);
+  --wave-transition-fill: oklch(57.1% 0.21 264 / 0.45);
+  --wave-color-red: oklch(72% 0.19 25); --wave-color-red-fill: oklch(72% 0.19 25 / 0.18);
+  --wave-color-blue: oklch(73% 0.17 250); --wave-color-blue-fill: oklch(73% 0.17 250 / 0.18);
+  --wave-color-green: oklch(75% 0.18 148); --wave-color-green-fill: oklch(75% 0.18 148 / 0.18);
+  --wave-group-bg: oklch(18% 0.005 286); --wave-cursor: oklch(80% 0.18 75);
+  --wave-bracket-fill: oklch(70% 0.16 250 / 0.16); --wave-bracket-edge: oklch(72% 0.16 250 / 0.70);
+  --wave-marker: oklch(78% 0.18 305); --wave-marker-bg: oklch(26% 0.07 305);
+  --wave-notice-border: oklch(72% 0.15 75 / 0.7); --wave-notice-bg: oklch(24% 0.05 70); --wave-notice-text: oklch(90% 0.08 80);
+}
+
+:root[data-theme="light"] {
   --wave-bg: oklch(99.2% 0 0);
   --wave-grid: oklch(92% 0.004 286.32);
   --wave-axis: oklch(55.2% 0.016 285.938);
@@ -19,31 +42,6 @@
   --wave-bracket-fill: oklch(55% 0.16 255 / 0.11); --wave-bracket-edge: oklch(52% 0.18 255 / 0.65);
   --wave-marker: oklch(53% 0.19 305); --wave-marker-bg: oklch(95% 0.04 305);
   --wave-notice-border: oklch(68% 0.15 75); --wave-notice-bg: oklch(97% 0.03 80); --wave-notice-text: oklch(38% 0.10 65);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --wave-bg: #000;
-    --wave-grid: #ffffff14;
-    --wave-axis: oklch(70.8% 0 0);
-    --wave-text: oklch(97% 0 0);
-    --wave-known: oklch(76.5% 0.177 163.223);
-    --wave-known-fill: oklch(76.5% 0.177 163.223 / 0.14);
-    --wave-x: #fb414a;
-    --wave-x-fill: oklch(63.7% 0.237 25.331 / 0.24);
-    --wave-x-text: oklch(70.4% 0.191 22.216);
-    --wave-z: oklch(78% 0.16 80);
-    --wave-z-fill: oklch(78% 0.16 80 / 0.18);
-    --wave-transition: oklch(57.1% 0.21 264);
-    --wave-transition-fill: oklch(57.1% 0.21 264 / 0.45);
-    --wave-color-red: oklch(72% 0.19 25); --wave-color-red-fill: oklch(72% 0.19 25 / 0.18);
-    --wave-color-blue: oklch(73% 0.17 250); --wave-color-blue-fill: oklch(73% 0.17 250 / 0.18);
-    --wave-color-green: oklch(75% 0.18 148); --wave-color-green-fill: oklch(75% 0.18 148 / 0.18);
-    --wave-group-bg: oklch(18% 0.005 286); --wave-cursor: oklch(80% 0.18 75);
-    --wave-bracket-fill: oklch(70% 0.16 250 / 0.16); --wave-bracket-edge: oklch(72% 0.16 250 / 0.70);
-    --wave-marker: oklch(78% 0.18 305); --wave-marker-bg: oklch(26% 0.07 305);
-    --wave-notice-border: oklch(72% 0.15 75 / 0.7); --wave-notice-bg: oklch(24% 0.05 70); --wave-notice-text: oklch(90% 0.08 80);
-  }
 }
 
 .wave-main { max-width: none; padding: 0.75rem 1rem; }
