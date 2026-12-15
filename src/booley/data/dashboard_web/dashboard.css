@@ -198,7 +198,7 @@ details#results-section[open] > summary.results-summary .chev { transform: rotat
 .markdown-body p { margin: 0.5rem 0; }
 .markdown-body ul, .markdown-body ol { margin: 0.45rem 0; padding-left: 1.35rem; }
 .markdown-body li { margin: 0.2rem 0; }
-.markdown-body code { font-family: var(--font-mono); font-size: 0.85em; padding: 0.1rem 0.3rem; border-radius: calc(var(--radius) - 0.3rem); background: var(--code-background); overflow-wrap: anywhere; }
+.markdown-body code { font-family: var(--font-mono); font-size: 0.85em; padding: 0.1rem 0.3rem; border-radius: calc(var(--radius) - 0.3rem); background: var(--code-background); }
 .markdown-body pre { margin: 0.6rem 0; padding: 0.65rem 0.8rem; border: 1px solid var(--border); border-radius: calc(var(--radius) - 0.15rem); background: var(--code-background); overflow-x: auto; overflow-wrap: normal; }
 .markdown-body pre code { padding: 0; background: transparent; font-size: 0.8rem; overflow-wrap: normal; }
 .markdown-body img { max-width: 100%; height: auto; }

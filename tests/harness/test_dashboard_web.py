@@ -2162,7 +2162,7 @@ def test_file_viewer_renders_logs_text_markdown_json_and_binary(world, monkeypat
             (
                 "md",
                 (
-                    '<article class="card markdown-body viewer-md">',
+                    '<article class="card markdown-body">',
                     '<div class="table-wrap" tabindex="0"><table>',
                     "</table></div>",
                 ),
@@ -2633,7 +2633,7 @@ def test_transcript_directory_and_entry_viewer_render_safely(world, tmp_path, mo
             (
                 "02_notes.md",
                 (
-                    '<article class="card markdown-body viewer-md">',
+                    '<article class="card markdown-body">',
                     '<div class="table-wrap" tabindex="0"><table>',
                     "</table></div>",
                 ),

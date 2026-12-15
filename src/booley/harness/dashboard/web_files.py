@@ -554,7 +554,7 @@ def _render_body(
     suffix = Path(pinned.display_path).suffix.lower()
     if pinned.kind in {"artifact", "transcript"} and suffix in {".md", ".markdown"}:
         return (
-            f'<article class="card markdown-body viewer-md">'
+            f'<article class="card markdown-body">'
             f"{render_markdown(text, allow_images=False)}</article>"
         )
     if pinned.kind in {"artifact", "transcript"} and suffix == ".json" and not truncated:

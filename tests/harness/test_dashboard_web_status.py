@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import shutil
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -331,6 +332,35 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         assert review_no_md["report_url"] is None
 
 
+def _css_block(css: str, selector: str) -> str:
+    match = re.search(rf"(?m)^\s*{re.escape(selector)}\s*\{{([^}}]*)\}}", css)
+    assert match is not None, f"missing CSS block for {selector}"
+    return match.group(1)
+
+
+def _assert_markdown_report_css(css: str) -> None:
+    assert ".report-page .markdown-body {" not in css
+    assert ".viewer-md {" not in css
+    top_css, narrow_css = css.split("@media (max-width: 560px) {", 1)
+    mb_rule = _css_block(top_css, ".markdown-body")
+    assert "overflow-wrap: anywhere" in mb_rule and "min-width: 0" in mb_rule
+    assert "overflow-x: auto" not in mb_rule
+    assert "overflow-wrap: anywhere" not in _css_block(top_css, ".markdown-body code")
+    pre_rule = _css_block(top_css, ".markdown-body pre")
+    assert "overflow-x: auto" in pre_rule and "overflow-wrap: normal" in pre_rule
+    tw_rule = _css_block(top_css, ".table-wrap")
+    assert "overflow-x: auto" in tw_rule
+    assert "background-attachment: local, local, scroll, scroll" in tw_rule
+    assert ".table-wrap::-webkit-scrollbar" in top_css
+    assert "@supports not selector(::-webkit-scrollbar)" in top_css
+    table_rule = _css_block(top_css, ".markdown-body table")
+    assert "overflow-wrap: normal" in table_rule and "display: block" not in table_rule
+    assert "white-space: nowrap" in _css_block(top_css, ".markdown-body th")
+    assert "padding:" in _css_block(narrow_css, ".viewer-pre, .markdown-body")
+    assert "font-size:" in _css_block(narrow_css, ".markdown-body table")
+    assert "padding:" in _css_block(narrow_css, ".markdown-body th, .markdown-body td")
+
+
 def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeypatch):
     wt_head = _commit_metrics(world.wt, REVIEW_FLAG_TOML)
     other_head = _commit_metrics(world.other)
@@ -383,7 +413,9 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
             "<th>Verdict</th>",
             "<td>42</td>",
             "<ul>",
+            f"<code>ghcr.io/example/toolchain@sha256:{digest}</code>",
             "<li>item <code>inline_code</code></li>",
+            "<code>/workspace/very/long/nested/measurement/report/summary.md</code>",
             '<pre><code class="language-verilog">',
             "&lt;table&gt;",
             "&lt;script&gt;alert(1)&lt;/script&gt;",
@@ -393,23 +425,7 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
         assert body.count('<div class="table-wrap" tabindex="0"><table>') == 1
         assert "<script>" not in body
         assert 'href="javascript:' not in body
-        css = client.get("/assets/dashboard.css").text
-        assert ".report-page .markdown-body {" not in css
-        assert ".viewer-md {" not in css
-        for rule in (
-            ".markdown-body { padding: 1rem 1.2rem; min-width: 0; overflow-wrap: anywhere; }",
-            "background-attachment: local, local, scroll, scroll;",
-            ".table-wrap::-webkit-scrollbar",
-            "@supports not selector(::-webkit-scrollbar)",
-            ".markdown-body table { width: 100%; border-collapse: collapse; margin: 0; font-size: 0.82rem; overflow-wrap: normal; }",
-            ".markdown-body th { background: var(--table-head-bg); font-weight: 600; white-space: nowrap; }",
-            ".viewer-pre, .markdown-body { padding: 0.65rem 0.75rem; }",
-            ".markdown-body table { font-size: 0.78rem; }",
-            ".markdown-body th, .markdown-body td { padding: 0.28rem 0.42rem; }",
-        ):
-            assert rule in css, rule
-        assert "overflow-x: auto; overflow-wrap: normal;" in css
-        assert "display: block; overflow-x: auto;" not in css
+        _assert_markdown_report_css(client.get("/assets/dashboard.css").text)
         # Review report viewer works with flag on, 404 with flag off
         rev_url = snap["review"]["report_url"]
         rev_resp = client.get(rev_url)
