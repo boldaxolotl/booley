@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
 
-from markdown_it import MarkdownIt
 from starlette.responses import HTMLResponse, Response, StreamingResponse
 
 from booley.core import booley_dir_parts
@@ -30,6 +29,7 @@ from booley.harness.dashboard.jobs import (
     safe_segment,
     verify_no_symlink_components,
 )
+from booley.harness.dashboard.web_report import render_markdown
 from booley.runtime.regular_file import (
     open_dir_from_pinned_root,
     open_from_pinned_root,
@@ -51,7 +51,6 @@ _VIEW_PAGE_HEADERS = {
     "Content-Security-Policy": "default-src 'self'",
     "X-Content-Type-Options": "nosniff",
 }
-_MD = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
 _SHARED_REPORT_DIRS = frozenset({"flow-reports", "mcp-tool-reports"})
 
 
@@ -554,7 +553,10 @@ def _render_body(
         )
     suffix = Path(pinned.display_path).suffix.lower()
     if pinned.kind in {"artifact", "transcript"} and suffix in {".md", ".markdown"}:
-        return f'<article class="card viewer-md">{_MD.render(text)}</article>'
+        return (
+            f'<article class="card markdown-body">'
+            f"{render_markdown(text, allow_images=False)}</article>"
+        )
     if pinned.kind in {"artifact", "transcript"} and suffix == ".json" and not truncated:
         text = _pretty_json(text)
     return f'<pre class="card viewer-pre"><code>{html.escape(text, quote=True)}</code></pre>'

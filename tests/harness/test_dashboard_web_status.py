@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import shutil
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -331,14 +332,48 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         assert review_no_md["report_url"] is None
 
 
+def _css_block(css: str, selector: str) -> str:
+    match = re.search(rf"(?m)^\s*{re.escape(selector)}\s*\{{([^}}]*)\}}", css)
+    assert match is not None, f"missing CSS block for {selector}"
+    return match.group(1)
+
+
+def _assert_markdown_report_css(css: str) -> None:
+    assert ".report-page .markdown-body {" not in css
+    assert ".viewer-md {" not in css
+    top_css, narrow_css = css.split("@media (max-width: 560px) {", 1)
+    mb_rule = _css_block(top_css, ".markdown-body")
+    assert "overflow-wrap: anywhere" in mb_rule and "min-width: 0" in mb_rule
+    assert "overflow-x: auto" not in mb_rule
+    assert "overflow-wrap: anywhere" not in _css_block(top_css, ".markdown-body code")
+    pre_rule = _css_block(top_css, ".markdown-body pre")
+    assert "overflow-x: auto" in pre_rule and "overflow-wrap: normal" in pre_rule
+    tw_rule = _css_block(top_css, ".table-wrap")
+    assert "overflow-x: auto" in tw_rule
+    assert "background-attachment: local, local, scroll, scroll" in tw_rule
+    assert ".table-wrap::-webkit-scrollbar" in top_css
+    assert "@supports not selector(::-webkit-scrollbar)" in top_css
+    table_rule = _css_block(top_css, ".markdown-body table")
+    assert "overflow-wrap: normal" in table_rule and "display: block" not in table_rule
+    assert "white-space: nowrap" in _css_block(top_css, ".markdown-body th")
+    assert "padding:" in _css_block(narrow_css, ".viewer-pre, .markdown-body")
+    assert "font-size:" in _css_block(narrow_css, ".markdown-body table")
+    assert "padding:" in _css_block(narrow_css, ".markdown-body th, .markdown-body td")
+
+
 def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeypatch):
     wt_head = _commit_metrics(world.wt, REVIEW_FLAG_TOML)
     other_head = _commit_metrics(world.other)
+    digest = "a" * 64
     md_body = (
         "# Heading One\n\n## Subheading\n\n"
-        "| Metric | Value |\n|---|---|\n| cycles | 42 |\n\n"
+        "| Target | Flow | Clock/Test | Metric | Value | Bound | Δ | Verdict |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| core | sim | smoke | cycles | 42 | <= 50 | -8 | PASS |\n\n"
+        f"- **Toolchain:** `ghcr.io/example/toolchain@sha256:{digest}`\n"
         "- item `inline_code`\n\n"
-        "```verilog\nmodule m; endmodule\n```\n\n"
+        "Report path: `/workspace/very/long/nested/measurement/report/summary.md`\n\n"
+        "```verilog\nmodule m; // <table>\nendmodule\n```\n\n"
         "<script>alert(1)</script>\n<img src=x onerror=alert(1)>\n"
         "[bad](javascript:alert(1))\n"
     )
@@ -348,7 +383,13 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
     other_md = _write_measurement(
         world.booley, world.other, other_head, "m2", [("met", 100)], markdown="# OTHER SECRET\n"
     )
-    rev_md = _write_review(world.booley, wt_head, "rv1", PASS, markdown="# Review OK\n")
+    rev_md = _write_review(
+        world.booley,
+        wt_head,
+        "rv1",
+        PASS,
+        markdown="# Review OK\n\n| Check | Status |\n|---|---|\n| lint | pass |\n",
+    )
     secret = world.wt / "secret.md"
     secret.write_bytes(b"# TOP SECRET\n")
 
@@ -362,24 +403,35 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
         for fragment in (
             "/assets/dashboard.css",
             "Back to Dashboard",
+            '<article class="card markdown-body">',
             "<h1>Heading One</h1>",
             "<h2>Subheading</h2>",
-            "<table>",
+            '<div class="table-wrap" tabindex="0"><table>',
+            "</table></div>",
             "<thead>",
             "<th>Metric</th>",
+            "<th>Verdict</th>",
             "<td>42</td>",
             "<ul>",
+            f"<code>ghcr.io/example/toolchain@sha256:{digest}</code>",
             "<li>item <code>inline_code</code></li>",
+            "<code>/workspace/very/long/nested/measurement/report/summary.md</code>",
             '<pre><code class="language-verilog">',
+            "&lt;table&gt;",
             "&lt;script&gt;alert(1)&lt;/script&gt;",
             "&lt;img src=x onerror=alert(1)&gt;",
         ):
             assert fragment in body, fragment
+        assert body.count('<div class="table-wrap" tabindex="0"><table>') == 1
         assert "<script>" not in body
         assert 'href="javascript:' not in body
+        _assert_markdown_report_css(client.get("/assets/dashboard.css").text)
         # Review report viewer works with flag on, 404 with flag off
         rev_url = snap["review"]["report_url"]
-        assert client.get(rev_url).status_code == 200
+        rev_resp = client.get(rev_url)
+        assert rev_resp.status_code == 200
+        assert '<article class="card markdown-body">' in rev_resp.text
+        assert '<div class="table-wrap" tabindex="0"><table>' in rev_resp.text
         (world.wt / ".booley" / "config" / "booley.toml").unlink()
         assert client.get(rev_url).status_code == 404
         # 400 validation
