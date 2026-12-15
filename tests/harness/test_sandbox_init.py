@@ -199,7 +199,7 @@ def test_sandbox_init_keeps_agent_settings_or_replaces_visitor(
 ) -> None:
     # A container with no spec hand-off reads `visitor` as the host does, so init
     # replaces it with the detected policy, as Doctor expects (a846dc6a3).
-    original = _set_booley_toml(project, f'[agent]\ndefault = "codex"\nauth = "{auth}"\n')
+    original = _set_booley_toml(project, f'[agent]\ndefault = "claude"\nauth = "{auth}"\n')
     if agent_app is not None:
         monkeypatch.setenv("BOOLEY_AGENT_APP", agent_app)
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
@@ -251,7 +251,7 @@ def test_sandbox_init_records_detected_auth(
     monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     for token, expected in ((None, "subscription"), ("sk-test-key", "api_key")):
-        _set_booley_toml(project, '[agent]\ndefault = "codex"\n')
+        _set_booley_toml(project, '[agent]\ndefault = "claude"\n')
         seed.parent.mkdir(parents=True, exist_ok=True)
         seed.unlink(missing_ok=True)
         if token is not None:
@@ -259,7 +259,9 @@ def test_sandbox_init_records_detected_auth(
 
         assert _booley_init(project, monkeypatch) == 0, expected
 
-        assert config.read_bytes() == f'[agent]\ndefault = "codex"\nauth = "{expected}"\n'.encode()
+        assert (
+            config.read_bytes() == f'[agent]\ndefault = "claude"\nauth = "{expected}"\n'.encode()
+        )
 
 
 def test_sandbox_init_worktree_policy_follows_local_git(
@@ -304,14 +306,31 @@ def test_sandbox_init_check_only_writes_nothing(
     assert not (project / ".vscode").exists()
 
 
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param("[agent\n", ("cannot select an agent",), id="malformed-toml"),
+        pytest.param(
+            '[agent]\nclis = ["codex"]\n',
+            ("cannot select an agent", "booley.toml uses retired [agent] clis", "[models]"),
+            id="retired-agent-cli-keys",
+        ),
+    ],
+)
 def test_sandbox_init_reports_unreadable_agent_settings(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    content: str,
+    expected: tuple[str, ...],
 ) -> None:
-    _set_booley_toml(project, "[agent\n")
+    _set_booley_toml(project, content)
 
     assert _booley_init(project, monkeypatch) == 2
 
-    assert "cannot select an agent" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    for snippet in expected:
+        assert snippet in output
     assert not (project / ".vscode").exists()
 
 

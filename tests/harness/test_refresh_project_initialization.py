@@ -111,8 +111,21 @@ def test_refresh_reports_crlf_without_rewriting_tracked_file(
     assert unpinned.returncode == 1
 
 
-def test_refresh_fails_with_container_outcome_when_a_step_errs(initialized: Path) -> None:
-    (initialized / ".booley" / "config" / "booley.toml").write_text("[agent\n", encoding="utf-8")
+@pytest.mark.parametrize(
+    ("content", "stdout_snippet"),
+    [
+        pytest.param("[agent\n", None, id="malformed-toml"),
+        pytest.param(
+            '[agent]\ndefault = "codex"\n',
+            "booley.toml uses retired [agent] default",
+            id="retired-agent-cli-keys",
+        ),
+    ],
+)
+def test_refresh_fails_with_container_outcome_when_a_step_errs(
+    initialized: Path, capsys: pytest.CaptureFixture[str], content: str, stdout_snippet: str | None
+) -> None:
+    (initialized / ".booley" / "config" / "booley.toml").write_text(content, encoding="utf-8")
 
     with pytest.raises(SessionError) as excinfo:
         _refresh(initialized)
@@ -121,6 +134,8 @@ def test_refresh_fails_with_container_outcome_when_a_step_errs(initialized: Path
     assert message.startswith("Sandbox refreshed (kept: already current), but Project Init")
     assert "agent_config: invalid booley.toml" in message
     assert "run `booley init` on the host" in message
+    if stdout_snippet is not None:
+        assert stdout_snippet in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
