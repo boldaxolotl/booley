@@ -49,11 +49,16 @@ the scale, not an oracle: a large difference is worth a note, not a finding.
 | `synth_caliptra` | `yosys` / `openroad` | 17.5 GB / 12.0 GB | 1285 s / 1533 s |
 | `fpga_ecc_top` | `fpga_impl` | 15.0 GB | 465 s |
 
-An estimate is the largest recorded peak × 1.25. With `"28g"` the budget is
-about 26 GB minus the measured agent and server memory: `sim_caliptra`'s build
-(about 9.5 GB) and `synth_ecc_fau` (about 7.4 GB) fit together, and
-`synth_caliptra` (about 22 GB) fits only alone. `fpga_ecc_top` (about 19 GB)
-leaves room only for small Jobs.
+An estimate is the largest recorded peak × 1.10 when `[sandbox].swap` is
+non-zero (default) and × 1.25 when `[sandbox].swap = "0"`. With `"28g"` and
+non-zero swap, the budget is about 28 GB minus the measured agent and server
+memory (around 26 GB): `sim_caliptra`'s build (about 8.4 GB) and
+`synth_ecc_fau` (about 6.5 GB) fit together, `synth_caliptra` (about 19.3 GB)
+fits beside only small Jobs, and `fpga_ecc_top` (about 16.5 GB) leaves room
+for small or medium Jobs. With `[sandbox].swap = "0"`, the budget drops by a
+quarter of `memory` (about 7 GB at `"28g"`) and the × 1.25 margin raises those
+estimates to about 9.5 GB (`sim_caliptra` build), 7.4 GB (`synth_ecc_fau`),
+21.9 GB (`synth_caliptra`, fits only alone), and 18.8 GB (`fpga_ecc_top`).
 
 ## Record tests
 
@@ -80,7 +85,7 @@ when its step ends.
 | Name | Fragment | Use |
 |---|---|---|
 | `small-budget` | `[sandbox]` `memory = "<size>"`: the wanted budget plus the reserve (the measured memory of the agents and Booley's services, and without swap a quarter of the limit); restart the Session as `docs/user/SANDBOX.md` says, read the resulting `budget_mb` in a claim file, and set it back afterwards | Fit one Job and not two, or a set number of Record items |
-| `parallel-items` | `[flows.sim]` `run_cwd = ".booley/runs/sim/{attempt}"`, so each Record item runs in its own directory | Let Record items run in parallel |
+| `serial-items` | `[flows.sim]` `run_cwd = ".booley/runs/sim/{target}"` (a template without `{attempt}` or `{test}`, so attempts share one directory; the staged relative literal `run_cwd` already isolates attempts in per-attempt Run Views per `docs/user/FLOW-SIM.md`) | Force Record items to run one at a time |
 | `retired` | `[jobs]` `max_heavy = 2`, `heavy_memory = "22g"`, `max_light = 4`, `queue_max = 8` and `memory_budget = "20g"`; for the one-key-at-a-time step, one of them | Retired keys, refused with a fix hint |
 | `seats` | Remove `[jobs.seats]`; then `vivado = 0`, `vivado = "x"`, `unknown_tool = 1` under `[jobs.seats]`, and `[jobs] seats = 1` | Seat Cap values, good and bad |
 | `sandbox-oom` | `[sandbox]` `memory = "12g"`; restart the Session as `docs/user/SANDBOX.md` says, and set it back to `"28g"` after area 6 | Real OOM kills without squeezing the host |

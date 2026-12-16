@@ -32,6 +32,7 @@ from booley.runtime.endpoint_execution import (
     oom_kill_reason,
     work_item_oom_kill_reason,
 )
+from booley.runtime.resource_history import DOCTOR_RUN_ENV
 
 
 @dataclass
@@ -227,6 +228,31 @@ def test_limit_oom_kill_leads_with_its_diagnostic() -> None:
         + "\nverdict"
     )
     assert result.outcome.oom_killed is True
+
+
+def test_doctor_run_limit_oom_notice_omits_future_sizing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(DOCTOR_RUN_ENV, "1")
+    result = execute_endpoint(_ScriptedEndpoint(_oom_failure()), "prepared")
+    assert result.outcome.report_text == (
+        "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit and the OOM "
+        "killer took verilator (sim_build, Target sim_soc); raise [sandbox].memory, or run with "
+        "less in parallel.\nverdict"
+    )
+    with job_attempt(), job_attempt(work_item=True):
+        note_job_oom_kill(_COMMAND)
+        assert work_item_oom_kill_reason() == (
+            "OOM-killed at the Sandbox's [sandbox].memory limit; "
+            "raise [sandbox].memory, or run with less in parallel."
+        )
+
+    monkeypatch.delenv(DOCTOR_RUN_ENV, raising=False)
+    assert execute_endpoint(_ScriptedEndpoint(_oom_failure()), "prepared").outcome.report_text == (
+        f"{_LIMIT_LINE}\nverdict"
+    )
+    assert oom_kill_reason(host=False) == (
+        "OOM-killed at the Sandbox's [sandbox].memory limit; the next run reserves the raised "
+        "memory estimate. Raise [sandbox].memory, or run with less in parallel."
+    )
 
 
 def test_oom_kill_lines_lead_the_result_host_first() -> None:

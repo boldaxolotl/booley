@@ -31,7 +31,12 @@ from booley.flows.job_estimates import (
 )
 from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore, SlotToken
 from booley.runtime.memory_budget import compute_memory_budget
-from booley.runtime.resource_history import HistoryKey, history_revision, load_records
+from booley.runtime.resource_history import (
+    HistoryKey,
+    history_revision,
+    is_doctor_run,
+    load_records,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +83,8 @@ def plan_memory_claim(
     budget_mb: float | None,
     budget_error: str | None,
     margin: float = ESTIMATE_MARGIN,
+    *,
+    records_history: bool = True,
 ) -> MemoryAdmissionPlan:
     """Size one Job's claim (pure policy), its memory estimates at *margin*.
 
@@ -95,7 +102,7 @@ def plan_memory_claim(
     if not requests:
         return MemoryAdmissionPlan(MemoryClaim(budget_mb=budget_mb, run_alone=True))
     estimate = ResourceEstimator(records, memory_margin=margin).estimate(requests)
-    plan = _claim_for_estimate(estimate, budget_mb)
+    plan = _claim_for_estimate(estimate, budget_mb, records_history=records_history)
     if plan.claim.run_alone:
         return plan
     claim = plan.claim
@@ -103,7 +110,9 @@ def plan_memory_claim(
     return MemoryAdmissionPlan(claim, phases=phases)
 
 
-def _claim_for_estimate(estimate: JobEstimate, budget_mb: float) -> MemoryAdmissionPlan:
+def _claim_for_estimate(
+    estimate: JobEstimate, budget_mb: float, *, records_history: bool = True
+) -> MemoryAdmissionPlan:
     """The plan of a Job sized by *estimate* under *budget_mb*: its claim and warning.
 
     The warning names an over-budget estimate and any size-dependent phase with
@@ -113,12 +122,15 @@ def _claim_for_estimate(estimate: JobEstimate, budget_mb: float) -> MemoryAdmiss
         dict.fromkeys(f"{key.phase} on Target {key.target}" for key in estimate.unmeasured)
     )
     alone = MemoryClaim(budget_mb=budget_mb, run_alone=True, unmeasured=unmeasured or None)
-    note = (
-        f"No memory measurement yet for {unmeasured}; this Job ran alone, "
-        "and later runs are sized from its measurement."
-        if unmeasured
-        else None
-    )
+    if not unmeasured:
+        note: str | None = None
+    elif records_history:
+        note = (
+            f"No memory measurement yet for {unmeasured}; this Job ran alone, "
+            "and later runs are sized from its measurement."
+        )
+    else:
+        note = f"No memory measurement yet for {unmeasured}; this Job ran alone."
     reservation = estimate.reservation_mb
     if reservation is None:
         return MemoryAdmissionPlan(alone, note, unsized=True)
@@ -145,6 +157,7 @@ def plan_work_item_claim(
     budget_mb: float | None,
     budget_error: str | None,
     margin: float = ESTIMATE_MARGIN,
+    records_history: bool = True,
 ) -> MemoryAdmissionPlan:
     """Size one Simulation Record work item's plan like a Job's.
 
@@ -158,7 +171,7 @@ def plan_work_item_claim(
         key for key in phase_occurrences(request) if build or key.phase != "sim_build"
     )
     estimate = ResourceEstimator(records, memory_margin=margin).estimate_keys(keys)
-    return _claim_for_estimate(estimate, budget_mb)
+    return _claim_for_estimate(estimate, budget_mb, records_history=records_history)
 
 
 def plan_specialist_claim(
@@ -262,7 +275,9 @@ def measure_memory_claim(
     booley_dir: Path | None, requests: Sequence[JobRequest] | None
 ) -> MemoryAdmissionPlan:
     """Read the Resource History and the Memory Budget, then size the claim."""
-    return plan_memory_claim(requests, *_read_history_and_budget(booley_dir))
+    return plan_memory_claim(
+        requests, *_read_history_and_budget(booley_dir), records_history=not is_doctor_run()
+    )
 
 
 def measure_specialist_claim(concurrent_calls: int = 1) -> MemoryAdmissionPlan:
@@ -353,6 +368,7 @@ class MemorySizing:
                 budget_mb=budget_mb,
                 budget_error=budget_error,
                 margin=margin,
+                records_history=not is_doctor_run(),
             )
 
         keys = (

@@ -21,6 +21,7 @@ from typing import Any, Protocol, TypeVar
 
 # Re-exported: callers import the verdict codes from here.
 from booley.core.exit_codes import EXIT_CANCELLED, EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
+from booley.runtime.resource_history import is_doctor_run
 
 logger = logging.getLogger(__name__)
 _MAX_COMPLETION_MESSAGE_CHARS = 500
@@ -300,10 +301,9 @@ def _limit_killed(attempt: _JobAttempt) -> bool:
 
 
 def limit_oom_kill_explanation(context: LimitOomContext | None = None) -> str:
-    """What follows a kill at the Sandbox's limit: the raised estimate and the remedy."""
-    remedy = "Raise [sandbox].memory, or run with less in parallel."
-    if context is not None and not context.record_history:
-        return remedy
+    """What follows a kill at the Sandbox's limit: raised estimate (if recorded) and remedy."""
+    if (context is not None and not context.record_history) or is_doctor_run():
+        return "raise [sandbox].memory, or run with less in parallel."
     reservation = (
         _format_mib(context.next_reservation_mb)
         if context is not None
@@ -311,7 +311,10 @@ def limit_oom_kill_explanation(context: LimitOomContext | None = None) -> str:
         and context.next_reservation_mb > 0
         else "the raised memory estimate"
     )
-    return f"the next run reserves {reservation}. {remedy}"
+    return (
+        f"the next run reserves {reservation}. "
+        "Raise [sandbox].memory, or run with less in parallel."
+    )
 
 
 def host_oom_kill_explanation(subjects: str, verb: str = "is") -> str:
@@ -327,10 +330,9 @@ def oom_kill_reason(*, host: bool, context: LimitOomContext | None = None) -> st
     """Why one run the OOM killer took is inconclusive, and the remedy."""
     if host:
         return f"OOM-killed: {host_oom_kill_explanation('it')}"
-    sep = ". " if context is not None and not context.record_history else "; "
     return (
-        f"OOM-killed at the Sandbox's {_limit_phrase(context)}"
-        f"{sep}{limit_oom_kill_explanation(context)}"
+        f"OOM-killed at the Sandbox's {_limit_phrase(context)}; "
+        f"{limit_oom_kill_explanation(context)}"
     )
 
 
@@ -375,10 +377,9 @@ def _limit_killed_subjects(attempt: _JobAttempt) -> list[str]:
 
 
 def _limit_oom_line(subjects: list[str], context: LimitOomContext | None = None) -> str:
-    sep = ". " if context is not None and not context.record_history else "; "
     return (
         f"{OOM_KILL_NOTE}: the Sandbox reached its {_limit_phrase(context)} and the OOM killer "
-        f"took {', '.join(subjects)}{sep}{limit_oom_kill_explanation(context)}"
+        f"took {', '.join(subjects)}; {limit_oom_kill_explanation(context)}"
     )
 
 

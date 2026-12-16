@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import statistics
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -40,6 +41,12 @@ MAX_JOBS_PER_KEY = 20
 MAX_KEY_AGE = timedelta(days=90)
 # Set by Doctor on every Flow run it starts; such runs write no records.
 DOCTOR_RUN_ENV = "BOOLEY_INTERNAL_DOCTOR_RUN"
+
+
+def is_doctor_run() -> bool:
+    """Whether this process runs a Flow started by ``booley doctor``."""
+    return bool(os.environ.get(DOCTOR_RUN_ENV))
+
 
 _GroupKey = tuple[str, str, str, str]
 

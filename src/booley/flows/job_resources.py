@@ -44,9 +44,9 @@ from booley.runtime.endpoint_execution import LimitOomContext, current_job
 from booley.runtime.oom_launcher import oom_launch_command
 from booley.runtime.pid import is_pid_alive
 from booley.runtime.resource_history import (
-    DOCTOR_RUN_ENV,
     append_records,
     history_key,
+    is_doctor_run,
     load_records,
     memory_peak_mb,
     project_retained_records,
@@ -1052,7 +1052,7 @@ def limit_oom_context(
 ) -> LimitOomContext:
     """Capture the Sandbox limit and next-run reservation for a Sandbox-limit OOM kill."""
     limit_bytes, swap_bytes, margin = read_sandbox_limit_and_margin()
-    if os.environ.get(DOCTOR_RUN_ENV):
+    if is_doctor_run():
         return LimitOomContext(
             limit_bytes=limit_bytes,
             swap_bytes=swap_bytes,
@@ -1097,7 +1097,7 @@ def _resolve_history_dir() -> Path | None:
 
 def _append_to_history(make_records: Callable[[], list[dict[str, Any]]]) -> None:
     """Append what *make_records* builds; Doctor runs, an unresolved Project and write errors skip it."""
-    if os.environ.get(DOCTOR_RUN_ENV):
+    if is_doctor_run():
         return
     booley_dir = _resolve_history_dir()
     if booley_dir is None:
