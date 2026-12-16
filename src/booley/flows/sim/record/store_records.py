@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
-from booley.core.boundary import BoundaryError
+from booley.core.boundary import BoundaryError, as_str
 from booley.core.directories import make_directories
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim import faults
@@ -119,6 +119,7 @@ class SharedBuildFailure:
     failure_class: FailureClass
     detail: str
     raw_output_tail: str | None = None
+    warning_hint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +279,7 @@ class BuildFailureInfo:
     missing_executable: str = ""
     build_stage: BuildOutcome | None = None
     raw_output_tail: str | None = None
+    warning_hint: str | None = None
 
 
 def build_failure_from_outcome(outcome: SimulationTargetOutcome) -> BuildFailureInfo:
@@ -600,12 +602,14 @@ def recovered_shared_failure(directory: Path, result: BundleBuildResult) -> Shar
     raw_output_tail = detail.get("raw_output_tail")
     if raw_output_tail is not None and not isinstance(raw_output_tail, str):
         raise SimulationRecordIntegrityError("shared build raw_output_tail must be a string")
+    warning_hint = as_str(detail.get("warning_hint"))
     return SharedBuildFailure(
         directory,
         result,
         FailureClass(cast(str, observation["class"])),
         text,
         raw_output_tail=raw_output_tail,
+        warning_hint=warning_hint,
     )
 
 
@@ -877,6 +881,7 @@ def publish_shared_build_failure(
             else failure.observation_detail[-1536:]
         ),
         raw_output_tail=failure.raw_output_tail,
+        warning_hint=failure.warning_hint,
     )
 
 
@@ -886,6 +891,8 @@ def _failed_build_observation(failure: BuildFailureInfo) -> dict[str, object]:
         payload: dict[str, object] = _build_failure_detail(failure)
     elif failure.raw_output_tail is not None:
         payload = {"text": detail[-1536:], "raw_output_tail": failure.raw_output_tail}
+        if failure.warning_hint is not None:
+            payload["warning_hint"] = failure.warning_hint
     else:
         payload = {"text": detail[:1536]}
     return {
@@ -969,6 +976,7 @@ def blocked_shared_result(
     elapsed: float,
     *,
     evidence: list[dict[str, object]] | None = None,
+    grade: str | None = None,
 ) -> SimulationResult:
     """Build the terminal result for a work item blocked by a failed shared variant build."""
     selection = cast(Mapping[str, object], request.work_item["selection"])
@@ -999,6 +1007,7 @@ def blocked_shared_result(
         observations=observations,
         elapsed=elapsed,
         evidence=evidence or [],
+        grade=grade,
     )
 
 
@@ -1111,7 +1120,8 @@ def simulation_result(
 ) -> SimulationResult:
     """Build the terminal simulation result for a completed run.
 
-    *grade* is given only for a result without observations (a coverage merge).
+    *grade* overrides observation grading when given (for example a coverage
+    merge or coverage-build failure).
     """
     observations = _named_observations(request.work_item, observations)
     document = {

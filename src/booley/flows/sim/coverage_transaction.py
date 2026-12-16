@@ -371,7 +371,8 @@ def _transaction_error(
 
 def _has_completed_run(result: CoverageCollectionResult) -> bool:
     return any(
-        run.attributes.get("execution") not in {"not_completed", "not_run"} for run in result.runs
+        run.attributes.get("execution") not in {"not_completed", "not_run", "blocked_by_build"}
+        for run in result.runs
     )
 
 

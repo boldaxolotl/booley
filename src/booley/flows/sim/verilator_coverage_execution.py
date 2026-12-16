@@ -88,6 +88,7 @@ from .verilator_coverage import (
     SimulationRunResult,
     VerilatorCollectorIdentity,
     collect,
+    coverage_build_warning_hint,
 )
 
 _PROVENANCE_PATH = Path("/usr/local/share/verilator/BOOLEY-SOURCE.txt")
@@ -684,7 +685,14 @@ def _failed_build_result(
     """A failed build's result, with the ordinary wording and classification."""
     failure = outcome.infrastructure_failure
     if failure is None:
-        return SimulationBuildResult(False, outcome.tests[0].error_tail, collector)
+        test = outcome.tests[0]
+        full_output = test.build.output if test.build is not None else test.error_tail
+        return SimulationBuildResult(
+            False,
+            test.error_tail,
+            collector,
+            warning_hint=coverage_build_warning_hint(full_output),
+        )
     return SimulationBuildResult(
         False, failure.detail, collector, infrastructure_error=True, reason=failure.message
     )
