@@ -3,7 +3,9 @@
 This spec review checks the frozen register definitions and the scenario MMIO
 contract below. Apply the MMIO addendum first where they differ. The implementing
 child also follows the complete frozen corpus and timing addendum supplied by
-the mission; the independent evaluator checks full conformance.
+the mission; the independent evaluator checks full conformance. Candidate RTL
+must elaborate cleanly under Icarus Verilog `-g2012` (including explicit enum
+casts where Icarus requires them).
 
 ## MMIO addendum
 
