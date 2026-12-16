@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from booley.flows.mutation.snippet import SNIPPET_MAX_CHARS, detection_snippet, tail, tail_snippet
 
 
@@ -9,7 +11,7 @@ def test_failure_words_ignore_paths_flags_and_identifiers() -> None:
     output = "\n".join(
         [
             "CMD: iverilog -Werror /ip/error-correction/dut.sv",
-            "[SIM_SUMMARY] sva_errors=0",
+            "[SIM] sva_errors=0",
             "reading /ip/assertion-lib/x/error.sv",
             "%Error: tb.sv:3: bad thing",
             "after one",
@@ -100,3 +102,41 @@ def test_timeout_line_outranks_an_earlier_failure_line() -> None:
     snippet = detection_snippet("full", output, timed_out=True)
 
     assert snippet.startswith("ERROR: iverilog simulation timed out (25s)")
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        pytest.param(
+            "10.00ns INFO test_a passed\nBOOLEY_SIM_CPU_SECONDS: 0.42\n"
+            "[COCOTB_RESULTS] " + '{"tests":[{"name":"test_a","status":"pass"}]}' * 6,
+            "10.00ns INFO test_a passed",
+            id="ends_with_cocotb_results",
+        ),
+        pytest.param(
+            "*** summary ***\nBOOLEY_SIM_CPU_SECONDS: 0.42\n"
+            '[COCOTB_RESULTS] {"tests":[{"name":"test_a","status":"pass"}]}\n'
+            '[SIM_SUMMARY] {"status":"PASS","tests":9}\n\ncocotb sim PASSED (9 tests)',
+            "*** summary ***\ncocotb sim PASSED (9 tests)",
+            id="verdict_after_sentinels",
+        ),
+        pytest.param(
+            'BOOLEY_SIM_CPU_SECONDS: 0.1\n[COCOTB_RESULTS] {"state":"ok"}\n[SIM_SUMMARY] {}\n',
+            "",
+            id="sentinels_only",
+        ),
+    ],
+)
+def test_tail_snippet_excludes_protocol_sentinels(output: str, expected: str) -> None:
+    assert tail_snippet(output) == expected
+
+
+def test_detection_snippet_excludes_protocol_sentinels() -> None:
+    sentinels = "BOOLEY_SIM_CPU_SECONDS: 0.1\n[COCOTB_RESULTS] {}\n[SIM_SUMMARY] {}\n"
+    output = f"AssertionError: bad output\n{sentinels}cocotb sim FAILED (1/1 tests)\n"
+    assert detection_snippet("t", output, timed_out=False) == (
+        "AssertionError: bad output\ncocotb sim FAILED (1/1 tests)"
+    )
+    assert detection_snippet("t", f"last log line\n{sentinels}", timed_out=True) == (
+        "t: ran past its time limit and was stopped\nlast log line"
+    )
