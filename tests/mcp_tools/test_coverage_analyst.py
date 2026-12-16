@@ -16,7 +16,7 @@ except ModuleNotFoundError:
 
 from booley.core.models import AgentResult
 from booley.flows.cli_selection import CliInvocation
-from booley.flows.sim.coverage_record import DurableTargetIdentity
+from booley.flows.sim.coverage_record import DurableTargetIdentity, encode_coverage_point_id
 from booley.flows.sim.coverage_sqlite import publish_coverage_record
 from booley.runtime.agents import (
     AgentProviderError,
@@ -47,8 +47,8 @@ class AdapterAnalyst(CoverageAnalystSpecialist):
     _cli_invocation = CliInvocation(transport=True)
 
 
-def persist_coverage_record(root: Path):
-    document = _valid_document()
+def persist_coverage_record(root: Path, document: dict | None = None):
+    document = _valid_document() if document is None else document
     coverage_record = decode_document(
         document, DurableTargetIdentity(document["target"]["identity"])
     )
@@ -344,6 +344,7 @@ def test_cli_resolves_short_references_and_prints_the_analysis(
         "  - Exercise the gap",
         "Limitations:",
         "  - Sources unavailable, unsafe, or stale; analysis uses normalized report evidence only.",
+        "Waiver candidates: none",
         f"Report: {report_path}",
     ]
     persisted = json.loads(report_path.read_text(encoding="utf-8"))
@@ -601,7 +602,7 @@ LINE_10_SHA256 = "sha256:1839c8e0c78b4cb262b995d9076d6086f63510ab1bdf5a887af9a15
 
 
 def test_candidate_is_advice_with_its_source_line_digest(
-    tmp_path, monkeypatch, fresh_evidence_session
+    tmp_path, monkeypatch, fresh_evidence_session, capsys
 ):
     from booley.mcp import coverage_evidence
 
@@ -652,6 +653,62 @@ def test_candidate_is_advice_with_its_source_line_digest(
             "A person or the Developer Agent may write this waiver entry"
         )
         assert "approval" not in candidate and "proof_reference" not in candidate
+    stdout_lines = capsys.readouterr().out.splitlines()
+    assert "Waiver candidates:" in stdout_lines
+    assert stdout_lines[stdout_lines.index("Waiver candidates:") + 1] == (
+        f"  - point_id={_valid_document()['points'][0]['id']} "
+        f"· source_lines_sha256={LINE_10_SHA256} "
+        "· screening=ready_for_human_review · reason=excluded"
+    )
+
+
+def test_cli_sanitizes_waiver_candidate_output_and_handles_unavailable_digest(
+    tmp_path, monkeypatch, fresh_evidence_session, capsys
+):
+    from booley.mcp import coverage_evidence
+
+    document = _valid_document()
+    point = document["points"][0]
+    point["identity"]["hierarchy"] = "TOP." + "u" * 2000
+    canonical_id = encode_coverage_point_id(point["identity"])
+    point["id"] = canonical_id
+    assert len(canonical_id) > 2048
+    path = persist_coverage_record(tmp_path, document)
+
+    def model(params):
+        for key, value in params.nested_mcp_env.items():
+            monkeypatch.setenv(key, value)
+        point_ref = coverage_evidence.query_active_coverage_evidence({"view": "points"})["points"][
+            0
+        ]["point_ref"]
+        hypothesis = {"point_refs": [point_ref], "explanation": "\x1b[31mgap\n\tdetail\x1b[0m"}
+        candidate = {
+            "point_ref": point_ref,
+            "reason": "\x1b[31mcustom\n\treason\x1b[0m",
+            "evidence": "Model-proposed custom reason",
+        }
+        return AgentResult(
+            structured={
+                "hypotheses": [hypothesis],
+                "recommendations": [],
+                "waiver_candidates": [candidate],
+            }
+        )
+
+    args = ["--work-dir", str(tmp_path), "--record", str(path)]
+    result = AdapterAnalyst(model=model).execute_cli(
+        [*args, "--report-dir", str(tmp_path / "analysis-reports")]
+    )
+    assert result.exit_code == 0, result.outcome.report_text
+    stdout = capsys.readouterr().out
+    assert "\x1b" not in stdout and "\t" not in stdout
+    stdout_lines = stdout.splitlines()
+    assert stdout_lines[stdout_lines.index("Hypotheses:") + 1] == "  - gap detail"
+    assert "Waiver candidates:" in stdout_lines
+    assert stdout_lines[stdout_lines.index("Waiver candidates:") + 1] == (
+        f"  - point_id={canonical_id} "
+        "· source_lines_sha256=unavailable · screening=forbidden · reason=custom reason"
+    )
 
 
 def test_cli_analysis_never_loads_or_saves_harness_criteria(tmp_path, monkeypatch):
