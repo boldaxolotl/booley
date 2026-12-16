@@ -8,7 +8,6 @@ coverage is the union over all of them.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shlex
 from collections.abc import Callable
@@ -1578,48 +1577,50 @@ def test_coverage_merge_preserves_raw_file_failure_classification(
         assert list((cov_json.parent / "native/raw").glob("*")) == []
 
 
-def test_coverage_replay_preserves_unreadable_raw_and_rejects_outside_hook_symlink(
+def test_coverage_replay_preserves_unreadable_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if not running_as_root() and os.name != "nt":
-        u_root = tmp_path / "unreadable"
-        u_root.mkdir()
-        _project(u_root, monkeypatch)
-        u_exec = _RawFailureExecution("unreadable")
-        try:
-            u_res = _coverage(u_root, u_exec, test=("reset",))
-        finally:
-            if u_exec.runs and u_exec.runs[0].raw_path.exists():
-                u_exec.runs[0].raw_path.chmod(0o600)
-        target = u_res.outcome.detail["targets"]["sim_0"]
-        assert u_res.exit_code == 2 and target["collection"] == "infrastructure_error"
-        assert (
-            "Permission denied" in target["error"]
-            and "COV_RAW_FILE_MISSING" not in target["error"]
-        )
+    if running_as_root():
+        pytest.skip("chmod 0o000 does not prevent root from reading the raw coverage file")
+    root = tmp_path / "unreadable"
+    root.mkdir()
+    _project(root, monkeypatch)
+    execution = _RawFailureExecution("unreadable")
+    try:
+        result = _coverage(root, execution, test=("reset",))
+    finally:
+        if execution.runs and execution.runs[0].raw_path.exists():
+            execution.runs[0].raw_path.chmod(0o600)
+    target = result.outcome.detail["targets"]["sim_0"]
+    assert result.exit_code == 2 and target["collection"] == "infrastructure_error"
+    assert "Permission denied" in target["error"] and "COV_RAW_FILE_MISSING" not in target["error"]
 
-    h_root = tmp_path / "hook"
-    h_root.mkdir()
-    _project(h_root, monkeypatch)
-    _configure_custom_main_coverage(h_root)
-    h_res = _coverage(
-        h_root,
+
+def test_coverage_replay_rejects_outside_hook_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "hook"
+    root.mkdir()
+    _project(root, monkeypatch)
+    _configure_custom_main_coverage(root)
+    result = _coverage(
+        root,
         _RawFailureExecution("outside-hook-symlink", tmp_path / "outside/hook.json"),
         test=("reset",),
     )
-    assert h_res.exit_code == 2 and "COV_WINDOW_HOOK_MISSING" in h_res.outcome.report_text
-    sim_json = next((h_root / "reports").rglob("sim_0/simulation.json"))
+    assert result.exit_code == 2 and "COV_WINDOW_HOOK_MISSING" in result.outcome.report_text
+    sim_json = next((root / "reports").rglob("sim_0/simulation.json"))
     merge_diags = json.loads(sim_json.read_text("utf-8"))["checkpoint"]["work_item_states"][-1][
         "result"
     ]["diagnostics"]
     assert any(d["code"] == "COV_WINDOW_HOOK_MISSING" for d in merge_diags)
-    cov_json = next((h_root / "reports").rglob("coverage-record/coverage.json"))
+    cov_json = next((root / "reports").rglob("coverage-record/coverage.json"))
     assert any(
         f.code == "COV_WINDOW_HOOK_MISSING"
         for f in load_coverage_record(cov_json).coverage_record.findings
     )
     kept_doc = json.loads(
-        next((h_root / "reports").rglob("coverage-test-run/kept-run.json")).read_text("utf-8")
+        next((root / "reports").rglob("coverage-test-run/kept-run.json")).read_text("utf-8")
     )
     assert all("hook" not in path for path in kept_doc["files"])
 
