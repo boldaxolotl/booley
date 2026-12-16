@@ -1437,3 +1437,44 @@ def test_skill_gui_example_executes_cleanly(tmp_path, monkeypatch, fake_rust, ca
         ("Control", ("tb.dut.valid", "tb.dut.ready")),
         ("Data", ("tb.dut.data",)),
     ]
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"time": "missing:200c"}, {"cursor": "missing"}], ids=["time-range", "cursor"]
+)
+def test_gui_unknown_marker_exits_usage(tmp_path, monkeypatch, fake_rust, capsys, kwargs):
+    proj = _setup_gui_project(tmp_path, monkeypatch)
+    _register_in_project(proj, _make_trace(proj), "dut", markers={"start": 10})
+    with pytest.raises(SystemExit) as exc:
+        _gui("@dut", signals=["tb.dut.fifo.full"], **kwargs)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "unknown marker 'missing' on @dut" in err
+    assert "Available markers: start" in err
+    assert not any(
+        c[1] == "value" and c[c.index("--at") + 1] == "missing" for c in fake_rust["calls"]
+    )
+
+
+def test_gui_explicit_trace_skips_session_markers(tmp_path, monkeypatch, fake_rust):
+    proj = _setup_gui_project(tmp_path, monkeypatch)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "_last", markers={"start": 10})
+
+    with pytest.raises(ValueError):
+        _gui(str(trace), signals=["tb.dut.fifo.full"], time="start:200c")
+
+    value_tokens = [c[c.index("--at") + 1] for c in fake_rust["calls"] if c[1] == "value"]
+    assert "start" in value_tokens
+
+
+def test_gui_explicit_trace_preserves_unknown_token(tmp_path, monkeypatch, fake_rust):
+    proj = _setup_gui_project(tmp_path, monkeypatch)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "_last", markers={"start": 10})
+
+    with pytest.raises(ValueError, match="missing"):
+        _gui(str(trace), signals=["tb.dut.fifo.full"], time="missing:200c")
+
+    value_tokens = [c[c.index("--at") + 1] for c in fake_rust["calls"] if c[1] == "value"]
+    assert "missing" in value_tokens
