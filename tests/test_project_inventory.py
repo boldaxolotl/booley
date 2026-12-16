@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.host_shell import quote_arg
 from booley.projects import inventory as project_inventory
 from tests import eda_grant_support
 
@@ -29,27 +30,58 @@ def _grant(root: Path) -> None:
 _REGISTERED = project_inventory.ProjectGrantSummary("vivado", None, "registered")
 
 
-@pytest.mark.parametrize("case", ["present", "deleted", "grant-only"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "present",
+        "deleted",
+        "grant-only",
+        "old-layout",
+        "old-layout-with-grant",
+        "project-dir-layout",
+    ],
+)
 def test_inventory_joins_status_memory_and_grants(tmp_path: Path, case: str) -> None:
     project = _project(tmp_path / "project", booley=case != "grant-only")
     if case != "grant-only":
         assert project_inventory.remember_project(project) == project.resolve()
-    if case != "present":
+    has_grant = case in {"deleted", "grant-only", "old-layout-with-grant"}
+    if has_grant:
         _grant(project)
     if case == "deleted":
         shutil.rmtree(project)
+    elif case in {"old-layout", "old-layout-with-grant"}:
+        (project / ".booley" / "booley.toml").write_bytes(b"[project]\n")
+    elif case == "project-dir-layout":
+        (project / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
+
+    entries = project_inventory.project_inventory()
+    root = str(project.resolve())
+    quoted = quote_arg(root)
+    remedy: str | None = None
+    if case in {"old-layout", "project-dir-layout"}:
+        remedy = (
+            f"run `booley -C {quoted} host doctor` for migration steps, "
+            f"or `booley projects forget {quoted}`"
+        )
+    elif case == "old-layout-with-grant":
+        remedy = f"run `booley -C {quoted} host doctor` for migration steps"
     status = {
         "present": project_inventory.ProjectStatus.PRESENT,
         "deleted": project_inventory.ProjectStatus.MISSING,
         "grant-only": project_inventory.ProjectStatus.UNINITIALIZED,
+        "old-layout": project_inventory.ProjectStatus.MIGRATION_NEEDED,
+        "old-layout-with-grant": project_inventory.ProjectStatus.MIGRATION_NEEDED,
+        "project-dir-layout": project_inventory.ProjectStatus.MIGRATION_NEEDED,
     }[case]
 
-    assert project_inventory.project_inventory() == (
+    assert entries == (
         project_inventory.ProjectInventoryEntry(
-            project_root=str(project.resolve()),
+            project_root=root,
             status=status,
             remembered=case != "grant-only",
-            grants=() if case == "present" else (_REGISTERED,),
+            grants=(_REGISTERED,) if has_grant else (),
+            remedy=remedy,
         ),
     )
 
