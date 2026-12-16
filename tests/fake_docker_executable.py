@@ -480,12 +480,19 @@ def _remove(state: _State, args: list[str]) -> _Result:
     key = _find(images, reference)
     if key is None:
         return 1, "", f"Error: No such image: {reference}\n"
+    used = [c if isinstance(c, str) else c["Image"] for c in state["containers"].values()]
     if key == reference and reference != _id(images[key]):  # a tag: untag only
-        image_id = _id(images.pop(reference))
-        if not any(_id(value) == image_id and name != image_id for name, value in images.items()):
+        image_id = _id(images[reference])
+        has_other_tag = any(
+            _id(value) == image_id and name not in (reference, image_id) and "<none>" not in name
+            for name, value in images.items()
+        )
+        if not has_other_tag and image_id in used and not ({"-f", "--force"} & set(args)):
+            return 1, "", f"conflict: unable to delete {reference} (used by a container)\n"
+        images.pop(reference)
+        if not has_other_tag:
             images.pop(image_id, None)  # the last tag of an image deletes it
         return 0, "", ""
-    used = [c if isinstance(c, str) else c["Image"] for c in state["containers"].values()]
     if reference in used:
         return 1, "", f"conflict: unable to delete {reference} (used by a container)\n"
     if sum(_id(value) == reference for name, value in images.items() if name != reference) > 1:

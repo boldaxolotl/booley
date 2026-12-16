@@ -56,6 +56,8 @@ def test_leftovers_lists_only_this_projects_resources(
     family = project_image_name_for_identity(root)
     docker.images = {
         f"{family}:latest": _image("1", "5.1GB"),
+        "booley-sandbox:latest": _image("1", "5.1GB"),
+        f"{project_image_name_for_identity(other)}-shared:latest": _image("1", "5.1GB"),
         f"{family}-wheel:latest": _image("2", "1.2GB"),
         "mirror/wheel:copy": _image("2", "1.2GB"),
         f"{project_image_name_for_identity(other)}:latest": _image("3", "5GB"),
@@ -72,6 +74,7 @@ def test_leftovers_lists_only_this_projects_resources(
     docker.containers = {
         "c" * 64: _container("1", project_label_id(root), used),
         "d" * 64: _container("3", project_label_id(other)),
+        "e" * 64: _container("2", project_label_id(other)),
     }
     docker.networks = {
         "chip-flexnet": {_PROJECT_LABEL: project_name_id(root)},
@@ -86,9 +89,7 @@ def test_leftovers_lists_only_this_projects_resources(
 
     assert found == (
         Leftover("image", _id("1"), "in-use", "5.1GB", (f"{family}:latest",)),
-        Leftover(
-            "image", _id("2"), "shared", "1.2GB", (f"{family}-wheel:latest", "mirror/wheel:copy")
-        ),
+        Leftover("image", _id("2"), "shared", "1.2GB", (f"{family}-wheel:latest",)),
         Leftover("volume", idle, "unused"),
         Leftover("volume", used, "in-use", None if df_fails else "300MB"),
         Leftover("container", "c" * 64, "labelled"),
@@ -178,20 +179,35 @@ def test_purge_keeps_shared_image_bytes_tagged_by_another_project(
     docker.images = {
         f"{family}:latest": _image("8"),
         f"{other_family}:latest": _image("8"),
+        "booley-sandbox:latest": _image("8"),
         f"{family}-wheel:latest": _image("9"),
+        "booley-sandbox:wheel": _image("9"),
+        f"{family}-sole:latest": _image("a"),
     }
-    docker.containers = {"c" * 64: _container("9", project_label_id(root))}
+    docker.containers = {
+        "c" * 64: _container("9", project_label_id(root)),
+        "d" * 64: _container("8", project_label_id(other)),
+        "e" * 64: _container("a", project_label_id(other)),
+    }
 
-    project_resources.purge(root)
+    result = project_resources.purge(root)
 
-    assert _id("8") not in [item.name for item in project_resources.leftovers(root)]
-    assert f"{other_family}:latest" in docker.images
+    assert result.removed == (f"{family}:latest",)
+    assert result.kept == (f"{_id('8')}: bytes kept (another image or tag still needs them)",)
+    assert f"{family}:latest" not in docker.images
+    assert {"booley-sandbox:latest", f"{other_family}:latest"} <= set(docker.images)
+    assert "d" * 64 in docker.containers
+    assert project_resources.leftovers(root) == (
+        Leftover("image", _id("9"), "in-use", "1GB", (f"{family}-wheel:latest",)),
+        Leftover("image", _id("a"), "in-use", "1GB", (f"{family}-sole:latest",)),
+        Leftover("container", "c" * 64, "labelled"),
+    )
 
     docker.containers = {}
     project_resources.purge(root)
     project_resources.purge(other)
 
-    assert dict(docker.images) == {}
+    assert set(docker.images) == {"booley-sandbox:latest", "booley-sandbox:wheel"}
 
 
 def test_purge_failure_names_progress_and_a_rerun_finishes(

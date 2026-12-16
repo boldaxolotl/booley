@@ -18,9 +18,6 @@ from booley.projects.image_keepers import Leftover, LeftoverKind, LeftoverReason
 from booley.runtime import host_docker, sandbox_spec
 from booley.runtime.images import ImageInventoryEntry, is_project_managed_tag, plan_project_purge
 
-# Docker prints a missing repository or tag as this placeholder.
-_UNTAGGED = "<none>"
-
 
 class _ImageRow(NamedTuple):
     image: str
@@ -33,11 +30,6 @@ def _lines(args: list[str], *, timeout: int = 30) -> list[str]:
         args, context=f"docker {' '.join(args[:2])}", timeout=timeout
     )
     return [line for line in output.splitlines() if line]
-
-
-def _is_tag(reference: str) -> bool:
-    repository, _, tag = reference.rpartition(":")
-    return _UNTAGGED not in (repository, tag)
 
 
 def _image_rows() -> list[_ImageRow]:
@@ -57,32 +49,45 @@ def _image_rows() -> list[_ImageRow]:
     return rows
 
 
-def _image_reason(
-    identity: str, image: str, refs: tuple[str, ...], in_use: frozenset[str]
-) -> LeftoverReason:
-    if image in in_use:
-        return "in-use"
-    if any(not is_project_managed_tag(identity, ref) for ref in refs):
-        return "shared"
-    return "unused"
+def _project_in_use_images(identity: str) -> frozenset[str]:
+    images: set[str] = set()
+    for label in accepted_project_labels(identity):
+        images.update(
+            host_docker.container_image_ids_strict(
+                filters=(f"label={docker_cli.PROJECT_ID_LABEL}={label}",)
+            )
+        )
+    return frozenset(images)
 
 
 def _images(identity: str) -> tuple[Leftover, ...]:
     """Images currently named by the Project's live managed tags."""
-    tags: dict[str, list[str]] = {}
+    rows = _image_rows()
+    own_tags: dict[str, set[str]] = {}
     sizes: dict[str, str] = {}
-    mine: set[str] = set()
-    for row in _image_rows():
+    for row in rows:
         sizes[row.image] = row.size
-        if _is_tag(row.reference):
-            tags.setdefault(row.image, []).append(row.reference)
         if is_project_managed_tag(identity, row.reference):
-            mine.add(row.image)
-    in_use = host_docker.container_image_ids_strict() if mine else frozenset()
-    result = []
-    for image in sorted(mine & sizes.keys()):
-        refs = tuple(sorted(tags.get(image, ())))
-        reason = _image_reason(identity, image, refs, in_use)
+            own_tags.setdefault(row.image, set()).add(row.reference)
+    if not own_tags:
+        return ()
+    plan = plan_project_purge(
+        identity,
+        tuple(ImageInventoryEntry(row.image, row.reference, 0) for row in rows),
+        in_use_image_ids=host_docker.container_image_ids_strict(),
+        project_in_use_image_ids=_project_in_use_images(identity),
+    )
+    retained = set(plan.retained_in_use_tags)
+    shared = set(plan.shared_image_ids)
+    result: list[Leftover] = []
+    for image in sorted(own_tags):
+        refs = tuple(sorted(own_tags[image]))
+        if any(ref in retained for ref in refs):
+            reason: LeftoverReason = "in-use"
+        elif image in shared:
+            reason = "shared"
+        else:
+            reason = "unused"
         result.append(Leftover("image", image, reason, sizes[image], refs))
     return tuple(result)
 
@@ -155,37 +160,55 @@ def _layer_count(image: str) -> int:
     )
 
 
+def _purge_targets(
+    identity: str, rows: list[_ImageRow]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    in_use = host_docker.container_image_ids_strict()
+    project_in_use = _project_in_use_images(identity)
+    volumes = _present_volumes(identity)
+    volume_usage = {volume: _volume_in_use(volume) for volume in volumes}
+    owned_volumes = frozenset(volumes)
+    preliminary = plan_project_purge(
+        identity,
+        tuple(ImageInventoryEntry(row.image, row.reference, 0) for row in rows),
+        in_use_image_ids=in_use,
+        project_in_use_image_ids=project_in_use,
+        owned_state_volumes=owned_volumes,
+        state_volumes=volume_usage,
+    )
+    if not preliminary.removable_tags:
+        return (), preliminary.removable_volumes
+    tag_to_image = {row.reference: row.image for row in rows}
+    inspect_ids = sorted({tag_to_image[ref] for ref in preliminary.removable_tags})
+    layer_counts = {image: _layer_count(image) for image in inspect_ids}
+    plan = plan_project_purge(
+        identity,
+        tuple(
+            ImageInventoryEntry(row.image, row.reference, layer_counts.get(row.image, 0))
+            for row in rows
+        ),
+        in_use_image_ids=in_use,
+        project_in_use_image_ids=project_in_use,
+        owned_state_volumes=owned_volumes,
+        state_volumes=volume_usage,
+    )
+    return plan.removable_tags, plan.removable_volumes
+
+
 def purge(identity: str) -> PurgeResult:
     """Remove the root's unused managed image tags and unused state volumes.
 
     Every removal is non-force. Untagged dangling images, labelled containers
-    and networks, and anything a container uses stay untouched.
+    and networks, this Project's in-use images, sole live tags of in-use
+    images, and in-use state volumes stay untouched.
     """
     removed: list[str] = []
     try:
         rows = _image_rows()
-        in_use = host_docker.container_image_ids_strict()
-        volumes = _present_volumes(identity)
-        volume_usage = {volume: _volume_in_use(volume) for volume in volumes}
-        layer_counts = {
-            row.image: _layer_count(row.image)
-            for row in rows
-            if is_project_managed_tag(identity, row.reference) and row.image not in in_use
-        }
-        inventory = tuple(
-            ImageInventoryEntry(row.image, row.reference, layer_counts.get(row.image, 0))
-            for row in rows
-        )
-        plan = plan_project_purge(
-            identity,
-            inventory,
-            in_use_image_ids=in_use,
-            owned_state_volumes=frozenset(volumes),
-            state_volumes=volume_usage,
-        )
+        removable_tags, removable_volumes = _purge_targets(identity, rows)
         tag_to_image = {row.reference: row.image for row in rows}
         untagged: set[str] = set()
-        for ref in plan.removable_tags:
+        for ref in removable_tags:
             # Non-force, no-prune: other tags keep the bytes, untagged parents stay.
             _lines(["image", "rm", "--no-prune", ref])
             removed.append(ref)
@@ -197,7 +220,7 @@ def purge(identity: str) -> PurgeResult:
                 f"{image}: bytes kept (another image or tag still needs them)"
                 for image in sorted(untagged & present)
             )
-        for volume in plan.removable_volumes:
+        for volume in removable_volumes:
             _lines(["volume", "rm", volume])
             removed.append(volume)
     except (RuntimeError, ValueError) as exc:  # ValueError: malformed Docker output
