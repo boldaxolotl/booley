@@ -1513,6 +1513,17 @@ def _set_shell_memory_swap(docker_cfg: DockerSandboxConfig, swap: str) -> str | 
     return None
 
 
+def _verify_shell_docker(
+    docker_cfg: DockerSandboxConfig, swap: str, project_root: Path
+) -> str | None:
+    """Validate ``[sandbox]`` limits, verify Docker, and compute ``--memory-swap``."""
+    return (
+        _shell_sandbox_limit_error(project_root)
+        or docker_cfg.verify()
+        or _set_shell_memory_swap(docker_cfg, swap)
+    )
+
+
 def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
     """Open an interactive shell (or run a one-off command) in a fresh sandbox.
 
@@ -1566,11 +1577,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
         # Sandbox the same Flows and Specialists normally run in.
         memory_limit=cfg.sandbox.memory or "4g",
     )
-    err = (
-        _shell_sandbox_limit_error(project_root)
-        or docker_cfg.verify()
-        or _set_shell_memory_swap(docker_cfg, cfg.sandbox.swap)
-    )
+    err = _verify_shell_docker(docker_cfg, cfg.sandbox.swap, project_root)
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 2
