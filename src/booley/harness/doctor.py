@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import functools
 import hashlib
+import itertools
 import json
 import mmap
 import os
@@ -2952,10 +2953,62 @@ def _grade_sim_bad_selftest(project, report_dir, case, result, label, _pass, _wa
     return True
 
 
+def _clean_excerpt_lines(text: str, max_lines: int) -> list[str]:
+    cleaned: list[str] = []
+    for raw in output_excerpt_lines(text, max_lines=max_lines):
+        line = " ".join(raw.split())
+        if line and not line.startswith("… ("):
+            cleaned.append(line)
+    return cleaned
+
+
+def _join_excerpt_lines(lines: list[str]) -> str:
+    parts = [lines[0]] if lines else []
+    for prev, curr in itertools.pairwise(lines):
+        parts.extend((" " if prev.endswith(":") else "; ", curr))
+    return "".join(parts)
+
+
+def _selftest_error_cause(result: subprocess.CompletedProcess[str]) -> str:
+    """Extract a concise actionable failure cause from self-test subprocess output."""
+    raw = result.stderr if (result.stderr or "").strip() else (result.stdout or "")
+    non_blank = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not non_blank:
+        return ""
+    if len(non_blank) > 1 and non_blank[0].endswith(":"):
+        wrapper = " ".join(non_blank[0].split())
+        body = _join_excerpt_lines(_clean_excerpt_lines("\n".join(non_blank[1:]), max_lines=3))
+        combined = (f"{wrapper} {body}" if len(wrapper) <= 120 else body) if body else wrapper
+    else:
+        combined = _join_excerpt_lines(_clean_excerpt_lines(raw, max_lines=8))
+    return f"{combined[:237]}..." if len(combined) > 240 else combined
+
+
+def _selftest_infra_error_hint(flow_name: str, result: subprocess.CompletedProcess[str]) -> str:
+    """Return a Flow-appropriate Doctor FAIL fix hint for a self-test infra error."""
+    if flow_name == "lint":
+        return (
+            "the fail-path response likely violates the finding contract (e.g. a "
+            "finding with an empty 'file'); sanitize lint findings so a real "
+            "failure grades as 'fail', not contract_error"
+        )
+    cause = _selftest_error_cause(result)
+    if cause:
+        return (
+            f"simulation failed before grading ({cause}); fix the Target, runtime "
+            "setup, or bad-overlay so the bad fixture runs to a graded design failure"
+        )
+    return (
+        "simulation failed before grading; fix the Target, runtime setup, or "
+        "bad-overlay so the bad fixture runs to a graded design failure"
+    )
+
+
 def _grade_selftest_result(
-    result: subprocess.CompletedProcess,
+    result: subprocess.CompletedProcess[str],
     label: str,
     *,
+    flow_name: str,
     expect_pass: bool,
     _pass: Check,
     _fail: Fail,
@@ -2985,9 +3038,7 @@ def _grade_selftest_result(
     else:
         _fail(
             f"{label} returned an infra error (exit {rc}) instead of a graded failure",
-            "the fail-path response likely violates the finding contract (e.g. a "
-            "finding with an empty 'file'); sanitize lint findings so a real "
-            "failure grades as 'fail', not contract_error (QA-5)",
+            _selftest_infra_error_hint(flow_name, result),
         )
         _print_output_excerpt(result)
 
@@ -3028,7 +3079,9 @@ def _run_one_selftest(
     elif flow_name == "sim" and not expect_pass and result.returncode == _TOOL_EXIT_DESIGN_FAIL:
         completed = _grade_sim_bad_selftest(project, check.root, case, result, label, _pass, _warn)
     else:
-        _grade_selftest_result(result, label, expect_pass=expect_pass, _pass=_pass, _fail=fail)
+        _grade_selftest_result(
+            result, label, flow_name=flow_name, expect_pass=expect_pass, _pass=_pass, _fail=fail
+        )
         completed = True
     # Graded: the Simulation Record was read above, so the reports may go now.
     check.finish(failed=bool(failures))

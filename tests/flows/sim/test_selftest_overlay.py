@@ -11,6 +11,8 @@ import pytest
 
 from booley.core import doctor_selftest
 from booley.flows.sim import selftest_overlay
+from booley.flows.sim.record.own_run_directory import OwnRunDirectory
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.time_budget import hang_guard_s
 
 _SYMLINKS = pytest.mark.skipif(
@@ -476,3 +478,93 @@ def test_prepared_group_runtime_view_reads_the_checkouts_selftest(
     monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     with group.runtime_view(run_cwd, "e" * 32) as view:
         assert (view / "bad.hex").read_text(encoding="utf-8") == "bad\n"
+
+
+def _run_view_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlay_rel: str
+) -> tuple[Path, Path, Path, Path]:
+    isolate_git(tmp_path, monkeypatch)
+    project = tmp_path / "project"
+    init_repo(project)
+    booley_dir = project / ".booley"
+    _write_overlay(booley_dir, overlay_rel)
+    gen_parent = booley_dir / "build" / "edalize" / "sim" / "slot" / "g"
+    gen_parent.mkdir(parents=True)
+    run_dir = booley_dir / "build" / "sim-runs" / "rec" / "item" / "att"
+    run_dir.mkdir(parents=True)
+    return project, booley_dir, run_dir, gen_parent
+
+
+@_SYMLINKS
+@pytest.mark.parametrize(
+    ("project_files", "overlay_rel", "view_dir", "untouched_rel"),
+    [
+        pytest.param(
+            {"src/my_ip.sv": "good\n"},
+            "src/acme_lib_demo_1/src/my_ip.sv",
+            "src",
+            "src/my_ip.sv",
+            id="build-tree-src",
+        ),
+        pytest.param(
+            {"firmware/firmware.hex": "good\n", "firmware/other.hex": "keep\n"},
+            "firmware/firmware.hex",
+            "firmware",
+            "firmware/other.hex",
+            id="runtime-dir",
+        ),
+    ],
+)
+def test_managed_runtime_view_stages_overlay_through_run_view(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    project_files: dict[str, str],
+    overlay_rel: str,
+    view_dir: str,
+    untouched_rel: str,
+) -> None:
+    project, booley_dir, run_dir, gen_parent = _run_view_fixture(
+        tmp_path, monkeypatch, overlay_rel
+    )
+    for rel, content in project_files.items():
+        (project / rel).parent.mkdir(parents=True, exist_ok=True)
+        (project / rel).write_text(content, encoding="utf-8")
+    commit_all(project)
+    OwnRunDirectory(directory=run_dir, project_root=project, booley_dir=booley_dir).build()
+
+    with selftest_overlay.managed_runtime_view(
+        project, booley_dir, "sim", run_dir, gen_parent, "a" * 32
+    ) as view:
+        assert (view / overlay_rel).read_text(encoding="utf-8") == "bad\n"
+        assert (view / untouched_rel).read_text(encoding="utf-8") == project_files[untouched_rel]
+        assert (view / view_dir).is_dir() and not (view / view_dir).is_symlink()
+    for rel, content in project_files.items():
+        assert (project / rel).read_text(encoding="utf-8") == content
+
+
+@_SYMLINKS
+@pytest.mark.parametrize(
+    ("kind", "match"),
+    [("project-symlink", "symlinked runtime path"), ("project-file-ancestor", "not a directory")],
+)
+def test_managed_runtime_view_rejects_unsafe_run_view_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, match: str
+) -> None:
+    project, booley_dir, run_dir, gen_parent = _run_view_fixture(
+        tmp_path, monkeypatch, "src/core_1/foo.sv"
+    )
+    if kind == "project-symlink":
+        (outside := tmp_path / "outside").mkdir()
+        (project / "src").symlink_to(outside, target_is_directory=True)
+    else:
+        (project / "src").write_text("not a dir\n", encoding="utf-8")
+    commit_all(project)
+    OwnRunDirectory(directory=run_dir, project_root=project, booley_dir=booley_dir).build()
+
+    with (
+        pytest.raises(selftest_overlay.SelftestOverlayError, match=match),
+        selftest_overlay.managed_runtime_view(
+            project, booley_dir, "sim", run_dir, gen_parent, "b" * 32
+        ),
+    ):
+        raise AssertionError("unsafe Run View target should fail")
