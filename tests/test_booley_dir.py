@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -1005,8 +1006,10 @@ class TestBooleyPaths:
         assert BooleyPaths.for_init(seed_proj).checkout_dir == (seed_proj / ".booley").resolve()
         with init_booley_dir_scope(seed_proj) as scoped:
             assert scoped == (seed_proj / ".booley").resolve()
-            with pytest.warns(UserWarning, match="does not exist"):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
                 assert BooleyPaths.from_ambient().checkout_dir == (seed_proj / ".booley").resolve()
+            assert [str(w.message) for w in caught] == []
 
 
 @pytest.mark.parametrize("folder", ["build", "common"])
