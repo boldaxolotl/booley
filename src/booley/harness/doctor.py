@@ -44,7 +44,6 @@ from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.boundary import (
     BoundaryError,
-    as_dict,
     require_dict,
     require_int,
     require_list,
@@ -847,13 +846,7 @@ def _check_sandbox_memory(
         )
         return
     limit = resource_policy.parse_memory_limit(mem_str)
-    if limit is None:
-        unset_warn(
-            f"[sandbox] memory = {mem_str!r} is unparseable: the Memory Budget "
-            "falls back to installed memory",
-            'set [sandbox] memory to a size such as "16g"',
-        )
-        return
+    assert limit is not None
     _check_live_sandbox_memory(
         mem_str, limit, _pass, warning_sink(_warn, "sandbox.memory-drift"), _note
     )
@@ -916,24 +909,6 @@ def _read_host_memory() -> tuple[resource_policy.HostMemory | None, str]:
         return None, f"cannot read /proc/meminfo: {exc}"
 
 
-def _swap_setting_problem(booley_toml: Mapping[str, object]) -> tuple[str, str] | None:
-    """The warning and fix for a ``[sandbox].swap`` that is not a parseable size string."""
-    raw = (as_dict(booley_toml.get("sandbox"), default={}) or {}).get("swap")
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        return (
-            f"[sandbox] swap = {raw!r} is not a string: the default swap limit applies",
-            'set [sandbox] swap to a quoted size such as "4g", or "0" for no swap',
-        )
-    if raw.strip() and resource_policy.parse_memory_limit(raw.strip()) is None:
-        return (
-            f"[sandbox] swap = {raw.strip()!r} is unparseable: the default swap limit applies",
-            'set [sandbox] swap to a size such as "4g", or "0" for no swap',
-        )
-    return None
-
-
 def _check_sandbox_swap(
     project: ProjectAudit | None, _pass: Check, _warn: Warn, _skip: Check
 ) -> None:
@@ -947,14 +922,11 @@ def _check_sandbox_swap(
         _skip("sandbox swap skipped - no valid project config")
         return
     mem_str = resource_policy.configured_sandbox_memory(project.booley_toml)
-    memory = resource_policy.parse_memory_limit(mem_str)
-    if memory is None:
+    if not mem_str:
         _skip("sandbox swap skipped - no swap limit without a parseable [sandbox].memory")
         return
-    problem = _swap_setting_problem(project.booley_toml)
-    if problem is not None:
-        _warn(*problem)
-        return
+    memory = resource_policy.parse_memory_limit(mem_str)
+    assert memory is not None
     if runtime_context.in_hand_written_sandbox():
         _skip(
             "sandbox swap skipped - Booley did not create this Sandbox, so [sandbox].swap is not applied here"
@@ -965,7 +937,8 @@ def _check_sandbox_swap(
     if host is None:
         _skip(f"sandbox swap skipped - the Docker host's swap is unknown: {why}")
         return
-    swap = resource_policy.sandbox_swap_bytes(mem_str, swap_str, host.swap_bytes) or 0
+    swap = resource_policy.sandbox_swap_bytes(mem_str, swap_str, host.swap_bytes)
+    assert swap is not None
     fmt = resource_policy.format_memory
     if swap > host.swap_bytes:
         _warn(

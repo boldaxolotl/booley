@@ -733,8 +733,18 @@ _MEMINFO = "MemTotal: 16777216 kB\nSwapTotal: 2097152 kB"
         # Regression: an invalid [agent] provider crashed `booley shell` with a traceback.
         ('[agent]\nprovider = "nope"\n', (0, _MEMINFO), 0, "could not load project config", None),
         ("", (1, "probe failed"), 2, "probe failed", None),
+        ('[sandbox]\nmemory = "8 gigs"\n', (0, _MEMINFO), 2, "unparseable", None),
+        ("[sandbox]\nmemory = 8\n", (0, _MEMINFO), 2, "is not a string", None),
+        ('[sandbox]\nmemory = "8g"\nswap = 0\n', (0, _MEMINFO), 2, "is not a string", None),
     ],
-    ids=["memory-knob", "broken-config", "swap-unreadable"],
+    ids=[
+        "memory-knob",
+        "broken-config",
+        "swap-unreadable",
+        "bad-memory",
+        "non-string-memory",
+        "non-string-swap",
+    ],
 )
 def test_shell_runs_one_sandbox_container(
     host_main, isolated_home, tmp_path, monkeypatch, capsys, config, meminfo, rc, message, memory

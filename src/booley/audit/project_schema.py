@@ -6,6 +6,7 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
+from booley.audit import resource_policy
 from booley.audit.config_common import (
     ConfigFinding,
     ConfigFindingSeverity,
@@ -260,6 +261,11 @@ def audit_sandbox_table(data: Mapping[str, Any]) -> ConfigTableAudit:
     migration = retired_project_policy_message({"sandbox": sandbox})
     if migration:
         return failure(migration, migration)
+    limit_problems = resource_policy.sandbox_limit_problems({"sandbox": sandbox})
+    if limit_problems:
+        return ConfigTableAudit(
+            tuple(fail_finding(message, fix) for message, fix in limit_problems)
+        )
     return ConfigTableAudit()
 
 

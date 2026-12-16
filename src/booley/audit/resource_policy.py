@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +24,12 @@ CGROUP_SWAP_LIMIT_PATHS = (
     Path("/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes"),
 )
 _CGROUP_UNLIMITED_FLOOR = 1 << 60
+_MEMORY_LIMIT_RE = re.compile(r"(0|[1-9][0-9]*)([bBkKmMgG]?)")
 _MEMORY_SUFFIXES = {"b": 1, "k": 1024, "m": 1024**2, "g": GIB_BYTES}
+_MEMORY_FIX = 'set [sandbox] memory to a size such as "16g"'
+_MEMORY_QUOTE_FIX = 'set [sandbox] memory to a quoted size such as "16g"'
+_SWAP_FIX = 'set [sandbox] swap to a size such as "4g", or "0" for no swap'
+_SWAP_QUOTE_FIX = 'set [sandbox] swap to a quoted size such as "4g", or "0" for no swap'
 
 
 def format_memory(byte_count: int | float) -> str:
@@ -34,12 +40,72 @@ def format_memory(byte_count: int | float) -> str:
     return f"{gib:.1f}g"
 
 
-def parse_memory_limit(text: str) -> int | None:
+def parse_memory_limit(text: str, *, allow_zero: bool = False) -> int | None:
     """Parse a Docker-style memory string such as ``6g`` or ``512m``."""
-    match = re.fullmatch(r"(\d+)\s*([bkmg]?)", text.strip().lower())
+    match = _MEMORY_LIMIT_RE.fullmatch(text)
     if not match:
         return None
-    return int(match.group(1)) * _MEMORY_SUFFIXES[match.group(2) or "b"]
+    amount = int(match.group(1))
+    if amount == 0 and not allow_zero:
+        return None
+    return amount * _MEMORY_SUFFIXES[match.group(2).lower() or "b"]
+
+
+def _sandbox_memory_problem(section: Mapping[str, object]) -> tuple[str, str] | None:
+    if "memory" not in section:
+        return None
+    key = "[sandbox].memory"
+    raw: object = section["memory"]
+    memory_table = as_dict(raw)
+    if memory_table is not None:
+        if "default" not in memory_table:
+            return None
+        key = "[sandbox].memory.default"
+        raw = memory_table["default"]
+    if not isinstance(raw, str):
+        return (f"booley.toml {key} = {raw!r} is not a string", _MEMORY_QUOTE_FIX)
+    text = raw.strip()
+    if text and parse_memory_limit(text) is None:
+        return (f"booley.toml {key} = {text!r} is unparseable", _MEMORY_FIX)
+    return None
+
+
+def _sandbox_swap_problem(section: Mapping[str, object]) -> tuple[str, str] | None:
+    if "swap" not in section:
+        return None
+    raw = section["swap"]
+    if not isinstance(raw, str):
+        return (f"booley.toml [sandbox].swap = {raw!r} is not a string", _SWAP_QUOTE_FIX)
+    text = raw.strip()
+    if text and parse_memory_limit(text, allow_zero=True) is None:
+        return (f"booley.toml [sandbox].swap = {text!r} is unparseable", _SWAP_FIX)
+    return None
+
+
+def sandbox_limit_problems(config: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    """Return ``(message, fix)`` pairs for unparseable ``[sandbox].memory`` or ``swap``."""
+    section = as_dict(config.get("sandbox"))
+    if section is None:
+        return ()
+    problems = (_sandbox_memory_problem(section), _sandbox_swap_problem(section))
+    return tuple(problem for problem in problems if problem is not None)
+
+
+def sandbox_limit_problems_in_file(toml_path: Path) -> tuple[tuple[str, str], ...]:
+    """Validate raw ``[sandbox]`` limits in *toml_path* before defaults discard bad values.
+
+    Returns ``()`` when *toml_path* does not exist, cannot be read, or fails to
+    parse as TOML; callers are expected to handle missing or malformed files
+    separately.
+    """
+    if not toml_path.is_file():
+        return ()
+    try:
+        with toml_path.open("rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return ()
+    return sandbox_limit_problems(data)
 
 
 def cgroup_memory_limit_bytes() -> int | None:
@@ -134,19 +200,18 @@ def _format_exact_size(byte_count: int) -> str:
 
 
 def sandbox_swap_bytes(memory: str, swap: str, host_swap_bytes: int) -> int | None:
-    """Return the swap a Sandbox may use beyond *memory*, or ``None`` with no memory limit.
+    """Return the swap a Sandbox may use beyond *memory*, or ``None`` when limits are invalid.
 
-    A parseable *swap* is used as written (``"0"`` means no swap). An empty or
-    unparseable *swap* defaults to a quarter of *memory*, capped at the swap the
-    Docker host has, so a typo never escapes the cap.
+    A parseable *swap* is used as written (``"0"`` means no swap). An empty
+    *swap* defaults to a quarter of *memory*, capped at the swap the Docker
+    host has. A non-empty unparseable *swap* returns ``None``.
     """
     memory_bytes = parse_memory_limit(memory)
     if memory_bytes is None:
         return None
-    swap_limit = parse_memory_limit(swap)
-    if swap_limit is not None:
-        return swap_limit
-    return min(memory_bytes // SWAP_SHARE_DIVISOR, host_swap_bytes)
+    if not swap:
+        return min(memory_bytes // SWAP_SHARE_DIVISOR, host_swap_bytes)
+    return parse_memory_limit(swap, allow_zero=True)
 
 
 def memory_swap_limit(memory: str, swap: str, host_swap_bytes: int) -> str:

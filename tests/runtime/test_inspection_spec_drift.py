@@ -23,6 +23,7 @@ from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import rewrite_stamp, sandbox_image
 from tests.subprocess_budget import run_bounded_child
 
+from booley.audit import resource_policy
 from booley.audit.diagnostic_results import DiagnosticFinding
 from booley.config.agent import RetiredAuthError
 from booley.config.host_config import host_config_path
@@ -338,7 +339,7 @@ def test_spec_issued_without_swap_limit_is_drift(
     """A spec written by a Booley that set no swap limit still validates, and is drift."""
     fake_docker_host(monkeypatch)
     with monkeypatch.context() as old_booley:
-        old_booley.setattr(runtime_spec, "memory_swap_limit", lambda *_args: "")
+        old_booley.setattr(resource_policy, "memory_swap_limit", lambda *_args: "")
         issued = _seed(project, sandbox_spec.APP_NONE, memory="12g")
     assert not issued.memory_swap
     assert runtime_spec.validate_issued(project)
