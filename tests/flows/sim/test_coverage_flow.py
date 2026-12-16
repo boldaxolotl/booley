@@ -1096,7 +1096,12 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
     record = read_coverage_record(invocation / "coverage.json").coverage_record
     assert record.target.selector == "sim_0"
     assert "COV_COVERAGE_BUILD_FAILED" in result.outcome.report_text
-    assert result.outcome.detail["records"]["sim_0"]["grade"] == "fail"
+    assert result.outcome.detail["records"]["sim_0"]["grade"] == "error"
+    assert "simulation ERROR" in result.outcome.report_text
+    assert (
+        "Test Runs: 1 (not run — coverage-instrumented build failed)" in result.outcome.report_text
+    )
+    assert "Rerun a failed Test Run" not in result.outcome.report_text
     assert record.evaluation["status"] == "not_requested"
     diagnostics = record.collection["diagnostics"]
     assert diagnostics and all(item["message"].endswith(old) for item in diagnostics)
@@ -1107,6 +1112,109 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
     )
     waivers = WaiverSet(MappingProxyType({"status": "disabled"}), "sha256:empty")
     assert evaluate_coverage_record(record, criterion, waivers).evaluation["status"] == "blocked"
+
+
+@pytest.mark.parametrize(
+    ("output", "expect_hint", "expect_rule"),
+    [
+        (
+            "%Warning-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+            "%Error: Exiting due to 2 warning(s)\n"
+            "%Error: Command Failed /usr/local/bin/verilator_bin",
+            True,
+            "UNOPTFLAT",
+        ),
+        (
+            "%Warning-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+            "%Error: Exiting due to 2 warning(s)\n"
+            "%Error: Command Failed " + ("x" * 1200),
+            True,
+            "UNOPTFLAT",
+        ),
+        ("%Error: Exiting due to 2 warning(s)", True, None),
+        (
+            "%Error: rtl/counter.sv:1:8: syntax error\n%Error: Exiting due to 1 error(s)",
+            False,
+            None,
+        ),
+    ],
+    ids=[
+        "unoptflat-warning",
+        "long-command-failed-wrapper",
+        "warning-epilogue-only",
+        "hard-syntax-error",
+    ],
+)
+def test_coverage_build_failure_reports_error_no_reruns_and_warning_hint(
+    tmp_path, monkeypatch, output: str, expect_hint: bool, expect_rule: str | None
+):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+
+    data = _coverage_project(tmp_path, monkeypatch, '[sim_0]\ntests = ["reset", "wrap"]\n')
+    result = _coverage(tmp_path, _pre_change_execution(output, False, "build"))
+    invocation = data.parent / "reports/sim/1/targets/sim_0"
+
+    assert result.exit_code == 2
+    assert "simulation ERROR" in result.outcome.report_text
+    assert "simulation FAIL" not in result.outcome.report_text
+    assert (
+        "Test Runs: 2 (not run — coverage-instrumented build failed)" in result.outcome.report_text
+    )
+    assert "Rerun a failed Test Run" not in result.outcome.report_text
+    assert "booley flow sim --target sim_0 --test=" not in result.outcome.report_text
+    assert result.outcome.detail["records"]["sim_0"]["grade"] == "error"
+    assert [row["grade"] for row in result.outcome.detail["records"]["sim_0"]["test_runs"]] == [
+        "error",
+        "error",
+    ]
+    sim_json = json.loads((invocation / "simulation.json").read_text(encoding="utf-8"))
+    assert [row["grade"] for row in sim_json["test_runs"]] == ["error", "error"]
+
+    record = read_coverage_record(invocation / "coverage.json").coverage_record
+    message = record.collection["diagnostics"][0]["message"]
+    if expect_hint:
+        assert "Hint:" in result.outcome.report_text
+        assert "Hint:" in message
+        assert "flow_options.verilator_options" in message
+        assert "-Wno-fatal" in message
+        if expect_rule is not None:
+            assert f"-Wno-{expect_rule}" in message
+    else:
+        assert "Hint:" not in result.outcome.report_text
+        assert "Hint:" not in message
+
+
+def test_resumed_coverage_build_failure_recovers_persisted_warning_hint(tmp_path, monkeypatch):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+
+    reports = _prepare_coverage_origin(tmp_path, monkeypatch)
+    output = (
+        "%Warning-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+        "%Error: Exiting due to 2 warning(s)\n"
+        "%Error: Command Failed " + ("x" * 1200)
+    )
+
+    def checkpoint(actual):
+        if actual == "after:build_result":
+            raise KeyboardInterrupt("stop after persisted build failure")
+
+    with inject_faults(checkpoint), pytest.raises(KeyboardInterrupt):
+        _coverage(tmp_path, _pre_change_execution(output, False, "build"))
+
+    class _NoRebuildExecution(NativeExecution):
+        def build(self, request):
+            raise AssertionError("resume must recover persisted build failure without rebuilding")
+
+    resumed = _coverage(
+        tmp_path,
+        _NoRebuildExecution(),
+        resume_from=reports / "sim/1/targets/sim_0/simulation.json",
+    )
+    assert resumed.exit_code == 2
+    assert "simulation ERROR" in resumed.outcome.report_text
+    assert "-Wno-UNOPTFLAT" in resumed.outcome.report_text
+    record = read_coverage_record(reports / "sim/1/targets/sim_0/coverage.json").coverage_record
+    assert "-Wno-UNOPTFLAT" in record.collection["diagnostics"][0]["message"]
 
 
 def _prepare_coverage_origin(tmp_path, monkeypatch, *, skipped=()):
