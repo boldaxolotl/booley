@@ -885,6 +885,14 @@ class _Duplicate:
 
 
 @dataclass(frozen=True)
+class _ScopeEntry:
+    """One ``--scope`` entry: the user-typed text paired with its canonical path."""
+
+    raw: str
+    canonical: str
+
+
+@dataclass(frozen=True)
 class VariantSweep:
     """The Mutants a sweep kept and scored, numbered 1..n, and the ones it dropped."""
 
@@ -979,17 +987,16 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     # Scope / DUT helpers
     # ------------------------------------------------------------------
 
-    def _scope_files(self) -> list[str]:
-        """The scope's canonical paths, each once, at its first position."""
+    def _scope_entries(self) -> list[_ScopeEntry]:
+        """The scope's entries, deduplicated by canonical path at first position."""
         scope = self.args.scope
         assert scope is not None, "_apply_campaign_defaults sets the scope first"
-        return list(
-            dict.fromkeys(
-                target_sources.canonical_project_path(self.args.work_dir, raw)
-                for value in scope.split(",")
-                if (raw := value.strip())
-            )
-        )
+        entries: dict[str, _ScopeEntry] = {}
+        for value in scope.split(","):
+            if raw := value.strip():
+                canonical = target_sources.canonical_project_path(self.args.work_dir, raw)
+                entries.setdefault(canonical, _ScopeEntry(raw=raw, canonical=canonical))
+        return list(entries.values())
 
     def _resolve_campaign(self, scope: str) -> TargetCampaign | str:
         """Resolve this Target's campaign for *scope*, or say why it cannot."""
@@ -1062,7 +1069,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 scope[path] = None
         return list(scope)
 
-    def _validate_scope_against_target(self, scope_files: list[str]) -> str | None:
+    def _validate_scope_against_target(self, scope_entries: Sequence[_ScopeEntry]) -> str | None:
         """Fail fast when a ``--scope`` entry isn't a source file of ``--target``.
 
         A plausible-but-wrong scope (``rtl/foo.sv`` instead of the repo-relative
@@ -1075,10 +1082,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         was generated and no test ran.  Inspection failures and empty source sets
         refuse before build work.
         """
-        for entry in scope_files:
-            if problem := self._scope_entry_problem(entry):
-                return f"--scope entry '{entry}' {problem}"
+        for entry in scope_entries:
+            if problem := self._scope_entry_problem(entry.canonical):
+                return f"--scope entry '{entry.raw}' {problem}"
         target = self.args.target
+        raw_scope = [entry.raw for entry in scope_entries]
         try:
             catalog = TargetCatalog.build(self.args.work_dir)
             inspection = catalog.inspect(catalog.select(target))
@@ -1093,16 +1101,16 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 if "tb" in item.tags
             }
         except Exception as exc:  # noqa: BLE001 — boundary diagnostic refuses before model/build
-            return f"cannot inspect Target '{target}' for scope {scope_files}: {exc}"
+            return f"cannot inspect Target '{target}' for scope {raw_scope}: {exc}"
         if not resolved:
-            return f"Target '{target}' has no RTL sources for scope {scope_files}"
+            return f"Target '{target}' has no RTL sources for scope {raw_scope}"
         by_base = {Path(r).name: r for r in resolved}
-        for entry in scope_files:
+        for entry in scope_entries:
             problem = self._target_entry_problem(
-                entry, target, resolved, resolved_set, testbench_set, by_base
+                entry.canonical, target, resolved, resolved_set, testbench_set, by_base
             )
             if problem:
-                return f"--scope entry '{entry}' {problem}"
+                return f"--scope entry '{entry.raw}' {problem}"
         return None
 
     def _target_entry_problem(
@@ -1114,10 +1122,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         testbench_set: set[str],
         by_base: dict[str, str],
     ) -> str | None:
-        """Why *entry* is not a mutable source of *target*, or ``None``.
+        """Why canonical *entry* is not a mutable source of *target*, or ``None``.
 
-        A file the Target lists but that is gone from disk is refused here too, so a
-        dry run fails exactly where the real run's generator would.
+        The text completes ``--scope entry '<raw>' ...``. A file the Target lists
+        but that is gone from disk is refused here too, so a dry run fails exactly
+        where the real run's generator would.
         """
         suggestion = by_base.get(Path(entry).name)
         hint = f" Did you mean '{suggestion}'?" if suggestion and suggestion != entry else ""
@@ -1133,9 +1142,9 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         )
 
     def _scope_entry_problem(self, entry: str) -> str | None:
-        """Why *entry* cannot be mutated whatever the Target is, or ``None``.
+        """Why canonical *entry* cannot be mutated whatever the Target is, or ``None``.
 
-        The text completes ``--scope entry '<entry>' ...``.
+        The text completes ``--scope entry '<raw>' ...``.
         """
         if Path(entry).is_absolute():  # canonicalization leaves only outside paths absolute
             return "is outside the Project"
@@ -1323,9 +1332,10 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             return problem
         work_dir = self.args.work_dir
         target = self.args.target
-        scope_files = self._scope_files()
-        if problem := self._validate_run_inputs(target, work_dir, scope_files):
+        scope_entries = self._scope_entries()
+        if problem := self._validate_run_inputs(target, work_dir, scope_entries):
             return problem
+        scope_files = [entry.canonical for entry in scope_entries]
         try:
             tb_top = tb_top_for_target(target, work_dir)
         except (OSError, FuseSocError) as exc:
@@ -1359,9 +1369,9 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         )
 
     def _validate_run_inputs(
-        self, target: str, work_dir: Path, scope_files: list[str]
+        self, target: str, work_dir: Path, scope_entries: Sequence[_ScopeEntry]
     ) -> str | None:
-        if problem := self._validate_scope_against_target(scope_files):
+        if problem := self._validate_scope_against_target(scope_entries):
             return problem
         try:
             self._validate_target_runner(target, work_dir)
