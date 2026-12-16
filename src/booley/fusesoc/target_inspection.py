@@ -11,12 +11,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from fusesoc.coremanager import CoreManager, DependencyError
+from fusesoc.coremanager import DependencyError
 from fusesoc.librarymanager import Library, LibraryManager
 from fusesoc.utils import merge_dict
 from fusesoc.vlnv import Vlnv
 
 from booley.fusesoc import core_discovery, core_schema, target_sources
+from booley.fusesoc.launcher import IgnoringCoreManager as CoreManager
 from booley.targets.domain import (
     FuseSocError,
     MissingTargetToplevelError,
