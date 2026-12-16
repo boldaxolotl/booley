@@ -202,6 +202,7 @@ class SimulationBuildResult:
     infrastructure_error: bool = False
     reason: str = ""
     output_is_tail: bool = False
+    warning_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1375,24 +1376,87 @@ def _preflight_error_result(
     )
 
 
+_WARNING_EXIT_RE = re.compile(r"^%Error:\s*Exiting due to \d+ warning\(s\)(?=\s|$)", re.MULTILINE)
+_WARNING_RULE_RE = re.compile(r"^%Warning-(?P<rule>[A-Z0-9_]+):", re.MULTILINE)
+_WARNING_URL_RULE_RE = re.compile(r"verilator\.org/warn/(?P<rule>[A-Z0-9_]+)\b")
+_WARNING_PRAGMA_RULE_RE = re.compile(r"verilator lint_off (?P<rule>[A-Z0-9_]+)\b")
+_WERROR_UNOPTFLAT_RE = re.compile(r"^%Error-UNOPTFLAT:", re.MULTILINE)
+
+
+def _extract_warning_rules(output: str) -> tuple[str, ...]:
+    for pattern in (_WARNING_RULE_RE, _WARNING_URL_RULE_RE, _WARNING_PRAGMA_RULE_RE):
+        rules = list(dict.fromkeys(match.group("rule") for match in pattern.finditer(output)))
+        if rules:
+            return tuple(rules[:3])
+    return ()
+
+
+def _is_werror_unoptflat_only(output: str) -> bool:
+    if not _WERROR_UNOPTFLAT_RE.search(output):
+        return False
+    return all(
+        line.startswith(("%Error-UNOPTFLAT:", "%Error: Command Failed"))
+        or _WARNING_EXIT_RE.match(line) is not None
+        for raw in output.splitlines()
+        if (line := raw.lstrip()).startswith("%Error")
+    )
+
+
+def coverage_build_warning_hint(output: str) -> str | None:
+    """Return an actionable hint when Verilator failed due to instrumentation warnings."""
+    if not output:
+        return None
+    warning_exit = bool(_WARNING_EXIT_RE.search(output))
+    werror_unoptflat = not warning_exit and _is_werror_unoptflat_only(output)
+    if not warning_exit and not werror_unoptflat:
+        return None
+    rules = _extract_warning_rules(output) or (("UNOPTFLAT",) if werror_unoptflat else ())
+    if rules:
+        names = ", ".join(rules)
+        flags = " ".join(f"-Wno-{rule}" for rule in rules)
+        return (
+            f"Hint: coverage instrumentation can trigger Verilator warnings ({names}) "
+            "that do not appear in uninstrumented builds, and Verilator treats warnings "
+            f"as errors by default. Add {flags} (or -Wno-fatal) to "
+            "flow_options.verilator_options in the Target's .core file, or resolve the "
+            "warning in RTL."
+        )
+    return (
+        "Hint: coverage instrumentation can trigger Verilator warnings that do not appear "
+        "in uninstrumented builds, and Verilator treats warnings as errors by default. "
+        "Inspect the warning rule and add -Wno-<RULE> (or -Wno-fatal) to "
+        "flow_options.verilator_options in the Target's .core file, or resolve the "
+        "warning in RTL."
+    )
+
+
 def _build_error_result(
     request: CoverageCollectionRequest,
     build: CoverageBuildEvidence,
     output: str,
     *,
     output_is_tail: bool = False,
+    warning_hint: str | None = None,
 ) -> CoverageCollectionResult:
     runs = tuple(
-        _coverage_run(index, selected, "elab_error", "collector_error", None, MappingProxyType({}))
+        _coverage_run(
+            index,
+            selected,
+            "elab_error",
+            "collector_error",
+            None,
+            MappingProxyType({"execution": "blocked_by_build"}),
+        )
         for index, selected in enumerate(request.selected_tests, start=1)
     )
+    hint = warning_hint or coverage_build_warning_hint(output)
     tail = output if output_is_tail else output.strip()[-1000:]
-    finding = CoverageFinding(
-        "error",
-        "COV_COVERAGE_BUILD_FAILED",
-        "/build",
-        "Verilator rejected or could not build the coverage-instrumented model. " + tail,
-    )
+    prefix = "Verilator rejected or could not build the coverage-instrumented model."
+    if hint is None:
+        message = f"{prefix} {tail}"
+    else:
+        message = f"{prefix}\n{hint}\n{tail}" if tail else f"{prefix}\n{hint}"
+    finding = CoverageFinding("error", "COV_COVERAGE_BUILD_FAILED", "/build", message)
     return CoverageCollectionResult(
         status="collector_error",
         build=build,
@@ -1502,7 +1566,11 @@ def build_collection(
         return build, _infrastructure_failure(request, build, (), build_result.output)
     if not build_result.success:
         return build, _build_error_result(
-            request, build, build_result.output, output_is_tail=build_result.output_is_tail
+            request,
+            build,
+            build_result.output,
+            output_is_tail=build_result.output_is_tail,
+            warning_hint=build_result.warning_hint,
         )
     if build_result.collector != PINNED_VERILATOR:
         finding = CoverageFinding(
