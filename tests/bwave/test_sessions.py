@@ -1090,18 +1090,15 @@ def test_query_deleted_marker_exits_usage(tmp_path, capsys, fake_native):
 
 
 @pytest.mark.parametrize(
-    ("make_argv", "make_expected"),
+    ("argv", "expected"),
     [
-        (lambda t: [t, "value", "--at", "start"], lambda t: ["value", t, "--at", "start"]),
-        (lambda t: ["value", t, "--at", "start"], lambda t: ["value", t, "--at", "start"]),
+        (["{t}", "value", "--at", "start"], ["value", "{t}", "--at", "start"]),
+        (["value", "{t}", "--at", "start"], ["value", "{t}", "--at", "start"]),
         (
-            lambda t: [t, "wave", "-s", "*", "-t", "start:20c"],
-            lambda t: ["wave", t, "-s", "*", "-t", "start:20c"],
+            ["{t}", "wave", "-s", "*", "-t", "start:20c"],
+            ["wave", "{t}", "-s", "*", "-t", "start:20c"],
         ),
-        (
-            lambda _t: ["value", "missing.fst", "--at", "start"],
-            lambda _t: ["value", "missing.fst", "--at", "start"],
-        ),
+        (["value", "missing.fst", "--at", "start"], ["value", "missing.fst", "--at", "start"]),
     ],
     ids=[
         "leading-trace-value",
@@ -1110,23 +1107,17 @@ def test_query_deleted_marker_exits_usage(tmp_path, capsys, fake_native):
         "subcommand-missing-fst",
     ],
 )
-def test_explicit_trace_path_skips_session_markers(
-    tmp_path, fake_native, make_argv, make_expected
-):
+def test_explicit_trace_path_skips_session_markers(tmp_path, fake_native, argv, expected):
     trace = str(_registered(tmp_path, {"start": 10}, alias="_last"))
-
-    forwarded = _forwarded(fake_native, *make_argv(trace))
-
-    expected = make_expected(trace)
-    assert forwarded[: len(expected)] == expected
+    forwarded = _forwarded(fake_native, *(part.format(t=trace) for part in argv))
+    want = [part.format(t=trace) for part in expected]
+    assert forwarded[: len(want)] == want
     assert "--marker" not in forwarded
 
 
 def test_explicit_trace_path_preserves_unknown_token(tmp_path, fake_native):
     trace = str(_registered(tmp_path, {"start": 10}, alias="_last"))
-
     forwarded = _forwarded(fake_native, trace, "value", "--at", "unknown")
-
     assert forwarded[:4] == ["value", trace, "--at", "unknown"]
 
 

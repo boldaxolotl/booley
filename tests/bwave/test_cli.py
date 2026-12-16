@@ -1444,12 +1444,9 @@ def test_skill_gui_example_executes_cleanly(tmp_path, monkeypatch, fake_rust, ca
 )
 def test_gui_unknown_marker_exits_usage(tmp_path, monkeypatch, fake_rust, capsys, kwargs):
     proj = _setup_gui_project(tmp_path, monkeypatch)
-    trace = _make_trace(proj)
-    _register_in_project(proj, trace, "dut", markers={"start": 10})
-
+    _register_in_project(proj, _make_trace(proj), "dut", markers={"start": 10})
     with pytest.raises(SystemExit) as exc:
         _gui("@dut", signals=["tb.dut.fifo.full"], **kwargs)
-
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert "unknown marker 'missing' on @dut" in err
