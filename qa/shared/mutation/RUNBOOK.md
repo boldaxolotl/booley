@@ -67,7 +67,7 @@ doc does not state, so this table follows the code:
 
 | Operator | `site` |
 |---|---|
-| `relational`, `arithmetic-logical` | the operator token |
+| `relational`, `arithmetic-logical` | the operator token, or the dropped operand for an operand-drop mutation |
 | `condition` | the predicate without its parentheses |
 | `constant` | the value digits only (`2` of `4'd2`) |
 | `bit-select` | the index or `msb:lsb` inside the brackets |
@@ -94,9 +94,14 @@ fails the build on both Targets (Icarus reports `ERROR`, Verilator under
 Mutant dropped and replaced on both Targets.
 
 On `sim_cocotb`, a Verilator Target, the Flow also compares each Mutant's
-generated C++ with the baseline's and replaces an identical one with the next
+generated C++ with the baseline's (`equivalent_dropped`) and with previously
+kept Mutants' (`duplicate_dropped`), replacing an identical one with the next
 candidate (see the user doc's section on equivalent Mutants). The fixture's
-equivalent Mutant (`rtl/counter.sv:11`) is not one of them on Verilator 5.052,
-the version this was checked with: it writes different C++ for it, so it still
-runs and survives, and `equivalent_dropped` stays empty. Another Verilator
-version may drop it; that is expected, not a finding. On `sim_icarus` nothing is compared.
+equivalent Mutant (`rtl/counter.sv:11`) is not dropped on Verilator 5.052 or
+5.054: it writes different C++ for it, so it still runs and survives, and
+`equivalent_dropped` stays empty. On Verilator 5.054, `rtl/counter.sv:12:
+q <= q + 4'd1; -> begin end` compiles to the same C++ as `rtl/counter.sv:12:
+en -> 1'b0` and is recorded in `duplicate_dropped`, so an exhaustive
+`sim_cocotb` run scores 39 instead of 40. Another Verilator version may drop
+different Mutants; that is expected, not a finding. On `sim_icarus` nothing
+is compared.
