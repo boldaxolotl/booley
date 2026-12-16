@@ -207,6 +207,11 @@ class ResolvedTarget:
         return tuple(f for f in self.rtl_files if f.file_type.lower() == "xdc")
 
     @property
+    def user_files(self) -> tuple[ResolvedFile, ...]:
+        """Files with ``file_type: user`` (e.g. Cocotb scripts and runtime data)."""
+        return tuple(f for f in self.files if f.file_type.lower() == "user")
+
+    @property
     def rtl_include_dirs(self) -> tuple[Path, ...]:
         """Directories holding non-TB ``include`` headers, de-duplicated.
 

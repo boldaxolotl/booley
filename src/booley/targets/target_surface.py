@@ -131,6 +131,10 @@ class ResolvedDetail(TypedDict):
     rtl_hdl_sources: int
     rtl_include_dirs: int
     tb_files: int
+    rtl_hdl_source_paths: list[str]
+    rtl_include_dir_paths: list[str]
+    tb_file_paths: list[str]
+    user_files: list[str]
     sdc_files: list[str]
     xdc_files: list[str]
     build_root: str
@@ -221,7 +225,7 @@ def _vlnv_identity(vlnv: str) -> str:
 
 
 def _rel_to(path: Path, root: Path) -> str:
-    """Project-relative POSIX display path (absolute when outside *root*)."""
+    """POSIX path relative to *root* (absolute when outside *root*)."""
     try:
         return path.relative_to(root).as_posix()
     except ValueError:
@@ -307,14 +311,23 @@ def _resolved_error(catalog: TargetCatalog, handle: TargetHandle, exc: FuseSocEr
 
 
 def _resolved_detail(resolved: target_setup.ResolvedTarget, root: Path) -> ResolvedDetail:
+    build_root = resolved.build_root.resolve()
+    rtl_hdl_source_paths = [f.name for f in resolved.rtl_hdl_source_files]
+    rtl_include_dir_paths = [_rel_to(d, build_root) for d in resolved.rtl_include_dirs]
+    tb_file_paths = [f.name for f in resolved.tb_files]
+    user_files = [f.name for f in resolved.user_files]
     return {
         "toplevel": resolved.toplevel,
         "eda_tool": resolved.configured_eda_tool,
         "cocotb_module": resolved.cocotb_module,
         "parameters": dict(resolved.parameters),
-        "rtl_hdl_sources": len(resolved.rtl_hdl_source_files),
-        "rtl_include_dirs": len(resolved.rtl_include_dirs),
-        "tb_files": len(resolved.tb_files),
+        "rtl_hdl_sources": len(rtl_hdl_source_paths),
+        "rtl_include_dirs": len(rtl_include_dir_paths),
+        "tb_files": len(tb_file_paths),
+        "rtl_hdl_source_paths": rtl_hdl_source_paths,
+        "rtl_include_dir_paths": rtl_include_dir_paths,
+        "tb_file_paths": tb_file_paths,
+        "user_files": user_files,
         "sdc_files": [f.name for f in resolved.sdc_files],
         "xdc_files": [f.name for f in resolved.xdc_files],
         "build_root": _rel_to(resolved.build_root, root),

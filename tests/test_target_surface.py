@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import re
 import subprocess
 import sys
@@ -808,6 +809,10 @@ class TestDetail:
             "rtl_hdl_sources": 1,
             "rtl_include_dirs": 0,
             "tb_files": 1,
+            "rtl_hdl_source_paths": ["rtl/alpha.sv"],
+            "rtl_include_dir_paths": [],
+            "tb_file_paths": ["tb/tb_alpha.sv"],
+            "user_files": [],
             "sdc_files": [],
             "xdc_files": [],
             "build_root": "build",
@@ -838,11 +843,16 @@ class TestDetail:
             parameters:
               WIDTH: {datatype: int, default: 8, paramtype: vlogparam}
             files:
+            - {name: rtl/pkg.sv, file_type: systemVerilogSource}
             - {name: rtl/alpha.sv, file_type: systemVerilogSource}
+            - {name: rtl/inc/defs.svh, file_type: systemVerilogSource, is_include_file: true}
+            - {name: rtl/inc/macros.svh, file_type: systemVerilogSource, is_include_file: true}
             - {name: constraints/alpha.sdc, file_type: SDC}
             - name: tb/tb_alpha.sv
               file_type: systemVerilogSource
               tags: [tb]
+            - {name: tb_alpha_tests.py, file_type: user}
+            - {name: helpers/util.py}
             """
         )
         edam = ("acme_ip_alpha_1.0/sim/acme_ip_alpha_1.0.eda.yml", edam_text)
@@ -866,8 +876,13 @@ class TestDetail:
         resolved = payload["resolved"]
         assert resolved["toplevel"] == "tb_alpha"
         assert resolved["eda_tool"] == "verilator"
-        assert resolved["rtl_hdl_sources"] == 1
+        assert resolved["rtl_hdl_sources"] == 2
+        assert resolved["rtl_include_dirs"] == 1
         assert resolved["tb_files"] == 1
+        assert resolved["rtl_hdl_source_paths"] == ["rtl/pkg.sv", "rtl/alpha.sv"]
+        assert resolved["rtl_include_dir_paths"] == ["rtl/inc"]
+        assert resolved["tb_file_paths"] == ["tb/tb_alpha.sv"]
+        assert resolved["user_files"] == ["tb_alpha_tests.py", "helpers/util.py"]
         assert resolved["sdc_files"] == ["constraints/alpha.sdc"]
         assert resolved["xdc_files"] == []
         assert resolved["build_root"] == (
@@ -880,7 +895,46 @@ class TestDetail:
 
         text = targets_view.render_detail(payload)
         assert "WIDTH (int) = 8" in text
+        assert "rtl/pkg.sv" in text and "rtl/alpha.sv" in text
+        assert "rtl/inc" in text
+        assert "tb/tb_alpha.sv" in text
+        assert "tb_alpha_tests.py" in text and "helpers/util.py" in text
         assert "constraints/alpha.sdc" in text
+
+    def test_detail_view_bounds_file_lists_until_show_files(self, project: Path) -> None:
+        _touch(project, "alpha/rtl/alpha.sv", "alpha/tb/tb_alpha.sv")
+        ext_inc = (project / "rtl" / "inc").resolve()
+        ext_header = json.dumps(str(ext_inc / "ext.svh"))
+        file_lines = [
+            f"- {{name: rtl/src_{i:02d}.sv, file_type: systemVerilogSource}}" for i in range(12)
+        ]
+        file_lines.extend(
+            [
+                "- {name: rtl/inc/defs.svh, file_type: systemVerilogSource, is_include_file: true}",
+                f"- {{name: {ext_header}, file_type: systemVerilogSource, is_include_file: true}}",
+            ]
+        )
+        edam_text = (
+            "name: acme_ip_alpha_1.0\ntoplevel: tb_alpha\nflow_options: {tool: verilator}\nfiles:\n"
+            + "\n".join(file_lines)
+            + "\n"
+        )
+        edam = ("acme_ip_alpha_1.0/sim/acme_ip_alpha_1.0.eda.yml", edam_text)
+
+        payload = detail_payload(
+            project, "sim", runner=fusesoc_setup_runner(edams={"acme:ip:alpha:1.0": edam})
+        )
+
+        text = targets_view.render_detail(payload)
+        assert "rtl/src_00.sv" in text and "rtl/src_09.sv" in text
+        assert "rtl/src_10.sv" not in text and "rtl/src_11.sv" not in text
+        assert "... (2 more; pass --files to show all)" in text
+
+        full = targets_view.render_detail(payload, show_files=True)
+        assert "rtl/src_10.sv" in full and "rtl/src_11.sv" in full
+        assert "pass --files" not in full
+
+        assert payload["resolved"]["rtl_include_dir_paths"] == ["rtl/inc", str(ext_inc)]
 
     @pytest.mark.parametrize(
         ("token", "vlnv", "backend", "configured_tool"),

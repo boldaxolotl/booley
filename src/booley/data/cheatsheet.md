@@ -193,7 +193,8 @@ variants, and the first public test that killed each detected mutant.
 | `booley targets` | List every `.core` Target: drivable Booley Flows, the EDA tools it runs (e.g. `sv2v+yosys+openroad` for a physical synth Target, `yosys` for a logical one with the `slang` frontend), toplevel, and `✓` Doctor selection |
 | `booley targets --for sim` | Only Targets that Booley Flow could drive (any target-aware Booley Flow) |
 | `booley targets 'sim_*'` | Glob filter over bare name or `vendor:lib:name#target` |
-| `booley targets <name>` | Detail: synth mode and frontend (synth Targets), parameters, file counts, SDC/XDC (the last three run `fusesoc`, container-side) |
+| `booley targets <name>` | Detail: synth mode and frontend (synth Targets), parameters, resolved file lists (RTL sources, include dirs, TB files, `file_type: user` inputs; capped at 10 per group), SDC/XDC (the last three run `fusesoc`, container-side) |
+| `booley targets <name> --files` | Same detail view with untruncated resolved file lists |
 
 `--json` composes with all of the above and reports each Target's `synth_mode`,
 `frontend`, and `eda_tools`. Developer Agents get the same listing via the
