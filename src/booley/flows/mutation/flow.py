@@ -33,6 +33,7 @@ import shutil
 import signal
 import subprocess
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
@@ -365,6 +366,8 @@ class MutationResult:
     #: The Mutant was detected because a test ran past its time limit, not
     #: because a test failed.
     timed_out: bool = False
+    #: Whether the Mutant finished building; ``False`` when an OOM kill aborted the build.
+    built: bool = True
 
 
 @dataclass
@@ -562,14 +565,47 @@ def _status_label(row: dict[str, Any]) -> str:
     return str(row["status"]).replace("_", " ")
 
 
-def _replaced_builds_line(count: int) -> str | None:
-    """The report line naming the candidates that did not build and were replaced, if any."""
-    if not count:
+_AttemptOutcome = Literal["kept", "unbuilt", "build_failure", "other"]
+
+
+def _replaced_build_failures(outcomes: Sequence[_AttemptOutcome], requested: int) -> int:
+    """How many build failures were replaced by a later built Mutant."""
+    initial = outcomes[:requested]
+    bf_pending: deque[int] = deque(1 for outcome in initial if outcome == "build_failure")
+    other_pending = sum(outcome == "other" for outcome in initial)
+    replaced = 0
+    for outcome in outcomes[requested:]:
+        if outcome == "kept":
+            if other_pending:
+                other_pending -= 1
+            else:
+                replaced += bf_pending.popleft()
+        elif outcome == "unbuilt":
+            if bf_pending:
+                bf_pending.popleft()
+            else:
+                other_pending -= 1
+        elif outcome == "build_failure":
+            if bf_pending:
+                bf_pending[0] += 1
+            else:
+                other_pending -= 1
+                bf_pending.append(1)
+    return replaced
+
+
+def _build_failures_line(failed: int, replaced: int) -> str | None:
+    """The report line summarizing candidates that did not build and how many were replaced."""
+    if not failed:
         return None
     noun, verb = (
-        ("candidate Mutant did", "was") if count == 1 else ("candidate Mutants did", "were")
+        ("candidate Mutant did", "was") if failed == 1 else ("candidate Mutants did", "were")
     )
-    return f"[mutation_test] {count} {noun} not build and {verb} replaced"
+    if replaced == failed:
+        return f"[mutation_test] {failed} {noun} not build and {verb} replaced"
+    if replaced:
+        return f"[mutation_test] {failed} {noun} not build ({replaced} replaced)"
+    return f"[mutation_test] {failed} {noun} not build and {verb} dropped"
 
 
 def _time_limit_lines(time_limits: Mapping[str, MutantTimeLimit]) -> list[str]:
@@ -783,8 +819,10 @@ class RunResultInputs:
     #: IDs of the Mutants dropped for building the baseline's C++, in drop order.
     #: The Record's detail lists them; the report never does.
     equivalent_dropped: list[str] = field(default_factory=list)
-    #: IDs of the candidates whose build failed and were replaced, in drop order.
+    #: IDs of the candidates whose build failed, in drop order.
     invalid_dropped: list[str] = field(default_factory=list)
+    #: How many failed candidate builds were replaced by a later built Mutant.
+    invalid_replaced: int = 0
     #: ``{"id", "duplicates"}`` of each candidate dropped for building the C++ of the kept
     #: Mutant ``duplicates``, in drop order.
     duplicate_dropped: list[dict[str, str]] = field(default_factory=list)
@@ -857,6 +895,7 @@ class VariantSweep:
     duplicate_dropped: list[dict[str, str]]  # each Mutant whose build equals a kept Mutant's
     elapsed: float
     inconclusive: str  # why a Mutant's outcome cannot be trusted; empty when all can
+    invalid_replaced: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -1372,6 +1411,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             evidence=self._variant_evidence(variants),
             equivalent_dropped=sweep.equivalent_dropped,
             invalid_dropped=sweep.invalid_dropped,
+            invalid_replaced=sweep.invalid_replaced,
             duplicate_dropped=sweep.duplicate_dropped,
             time_limits=baseline.time_limits,
         )
@@ -1640,8 +1680,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         detail.update(plan.auto_count_fields(inputs.count))
         self._attach_campaign_artifacts(plan, inputs, detail)
         report_text = f"mutation campaign produced no trustworthy verdict: {reason}"
-        if replaced_line := _replaced_builds_line(len(inputs.invalid_dropped)):
-            report_text = f"{replaced_line}\n{report_text}"
+        if line := _build_failures_line(len(inputs.invalid_dropped), inputs.invalid_replaced):
+            report_text = f"{line}\n{report_text}"
         report_text = "\n".join([report_text, *_elaboration_fallback_lines(inputs.identity)])
         artifact_lines = self._artifact_display_lines(detail)
         if artifact_lines:
@@ -1666,8 +1706,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         if plan.scope_defaulted:
             hint += f"; {_PASS_SCOPE_HINT}"
         lines = [f"mutation: {reason}", hint]
-        if replaced_line := _replaced_builds_line(len(sweep.invalid_dropped)):
-            lines.append(replaced_line)
+        if line := _build_failures_line(len(sweep.invalid_dropped), sweep.invalid_replaced):
+            lines.append(line)
         return _error_outcome("selection", reason, report_text="\n".join(lines), detail=detail)
 
     @staticmethod
@@ -2361,6 +2401,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         equivalent_dropped: list[str] = []
         invalid_dropped: list[str] = []
         duplicate_dropped: list[dict[str, str]] = []
+        outcomes: list[_AttemptOutcome] = []
         kept_cpp: list[tuple[Mapping[str, str], str]] = []
         inconclusive: list[str] = []
         # Progress counts to the Mutants that can run: a generator shortfall has
@@ -2375,13 +2416,16 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             result = self._run_one_variant(plan, spec, variants, baseline, kept_cpp)
             if isinstance(result, _Duplicate):
                 duplicate_dropped.append({"id": spec.mutant_id, "duplicates": result.of})
+                outcomes.append("other")
                 continue
             if isinstance(result, str):
                 dropped = equivalent_dropped if result == "equivalent" else invalid_dropped
                 dropped.append(spec.mutant_id)
+                outcomes.append("other" if result == "equivalent" else "build_failure")
                 continue
             specs.append(spec)
             results.append(result)
+            outcomes.append("kept" if result.built else "unbuilt")
             if result.inconclusive_reason:
                 inconclusive.append(f"mutation #{spec.index}: {result.inconclusive_reason}")
         elapsed = time.monotonic() - start
@@ -2393,6 +2437,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             duplicate_dropped,
             elapsed,
             "; ".join(inconclusive),
+            _replaced_build_failures(outcomes, plan.count),
         )
 
     def _run_one_variant(
@@ -2422,6 +2467,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 inconclusive_reason=f"build: {oom_kill}",
                 sim_output_snippet=f"sim outcome inconclusive: build: {oom_kill}",
                 log_path=self._persist_mutant_log(spec.index, elab.output),
+                built=False,
             )
         if not elab.passed:
             shutil.rmtree(build_path, ignore_errors=True)
@@ -2810,8 +2856,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         lines += _elaboration_fallback_lines(inputs.identity)
         if inputs.shortfall:
             lines.append(f"[mutation_test] {inputs.shortfall}")
-        if replaced_line := _replaced_builds_line(len(inputs.invalid_dropped)):
-            lines.append(replaced_line)
+        if line := _build_failures_line(len(inputs.invalid_dropped), inputs.invalid_replaced):
+            lines.append(line)
         lines.append(
             f"[mutation_test] sim sweep: {len(summary.results)}/{len(summary.specs)} "
             f"tested              {inputs.tester_elapsed / 60:.0f}m"

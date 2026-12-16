@@ -40,6 +40,7 @@ from booley.flows.mutation.memory_claims import CampaignClaims
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
 from booley.flows.target_test_suite import NoRunnableTestsError
+from booley.flows.tool_runs import ToolRun
 from booley.fusesoc import core_discovery, target_sources
 from booley.runtime import resource_history
 from booley.runtime.endpoint_execution import (
@@ -1381,6 +1382,39 @@ def test_replaced_build_failures_leave_a_full_count_that_passes(
     assert fake.builds == [None, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9, 10]
 
 
+@pytest.mark.parametrize(
+    ("count", "failing", "expected_line", "forbidden"),
+    [
+        (58, (2, 5, 8), "3 candidate Mutants did not build (2 replaced)", "were replaced"),
+        (60, (2, 5, 8), "3 candidate Mutants did not build and were dropped", "replaced"),
+        (58, (58, 59, 60), "3 candidate Mutants did not build and were dropped", "replaced"),
+    ],
+    ids=["partial", "exhausted", "trailing"],
+)
+def test_build_failure_header_reports_partial_and_zero_replacement(
+    tmp_path: Path,
+    monkeypatch,
+    count: int,
+    failing: tuple[int, ...],
+    expected_line: str,
+    forbidden: str,
+) -> None:
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    ranked = _candidates(tmp_path)
+    _, result, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=count,
+        run=_detects_every_mutant,
+        build=_failing_builds(*failing),
+    )
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert result.detail["total_scored"] == 57
+    assert result.detail["invalid_dropped"] == [ranked[i - 1].id for i in failing]
+    assert f"[mutation_test] {expected_line}" in result.report_text
+    assert forbidden not in result.report_text
+
+
 @pytest.mark.parametrize("eda_tool", ["verilator", "icarus"])
 def test_build_failure_is_replaced_by_the_next_candidate(
     tmp_path: Path, monkeypatch, eda_tool: str
@@ -1475,6 +1509,8 @@ def test_build_failure_cap_scores_the_kept_mutants(
     shortfall = "only 1 Mutants could be scored (3 requested)"
     assert result.detail["shortfall"] == shortfall
     assert f"[mutation_test] {shortfall}" in result.report_text
+    assert "3 candidate Mutants did not build and were dropped" in result.report_text
+    assert "replaced" not in result.report_text
     if min_detected is None:
         assert result.exit_code == EXIT_SUCCESS, result.report_text
         assert result.detail["min_detected"] == 1
@@ -1555,7 +1591,8 @@ def test_run_with_no_buildable_candidate_has_nothing_to_score(tmp_path: Path, mo
         "RESULT: ERROR (selection: no candidate Mutant changes what the Target builds)"
     )
     assert result.detail["invalid_dropped"] == [ranked[i].id for i in range(3)]
-    assert "3 candidate Mutants did not build and were replaced" in result.report_text
+    assert "3 candidate Mutants did not build and were dropped" in result.report_text
+    assert "replaced" not in result.report_text
     assert fake.runs == [None]
     assert _reported_values(result) == {"lite": MetricsUnavailable("no valid Mutant was scored")}
 
@@ -1584,6 +1621,35 @@ def test_inconclusive_mutant_after_a_replaced_build_failure_is_an_infrastructure
     ]
     assert "invalid" not in result.detail
     assert "1 candidate Mutant did not build and was replaced" in result.report_text
+
+
+def test_oom_killed_replacement_build_does_not_claim_replacement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    ranked = _candidates(tmp_path)
+    seen = 0
+
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        nonlocal seen
+        if index is None:
+            return _fake_proc(rc=0)
+        seen += 1
+        if seen == 1:
+            return _fake_proc(rc=2, stderr="error: does not elaborate")
+        if seen == 3:
+            return ToolRun([], -9, "", "killed", "sandbox_limit")
+        return _fake_proc(rc=0)
+
+    _, result, _ = _campaign(
+        tmp_path, monkeypatch, count=2, min_detected=0, run=_detects_every_mutant, build=build
+    )
+
+    assert result.exit_code == EXIT_ERROR, result.report_text
+    assert result.detail["phase"] == "variant_infrastructure"
+    assert result.detail["invalid_dropped"] == [ranked[0].id]
+    assert "[mutation_test] 1 candidate Mutant did not build and was dropped" in result.report_text
+    assert "was replaced" not in result.report_text
 
 
 def test_generator_shortfall_lowers_the_default_threshold(tmp_path: Path, monkeypatch) -> None:
@@ -2803,15 +2869,16 @@ def test_icarus_target_simulates_every_mutant_without_comparing(
     assert "  4 detected (0 timeout), 0 not detected" in result.report_text
 
 
+@pytest.mark.parametrize("failing_attempt", [None, 5], ids=["initial", "reserve"])
 def test_equivalent_and_build_failure_drops_share_one_replacement_order(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, failing_attempt: int | None
 ) -> None:
     _write_scope(tmp_path)
     ranked = _candidates(tmp_path)
     first_dead = next(i for i, mutant in enumerate(ranked) if mutant.line == _DEAD_LINE)
-    # The candidate after the first equivalent drop is the one that does not build:
+    # The candidate after the first equivalent drop (or in the reserve window) does not build:
     # attempts are 1-based and every candidate is built once.
-    failing = first_dead + 2
+    failing = first_dead + 2 if failing_attempt is None else failing_attempt
     kept: list[str] = []
     equivalent: list[str] = []
     invalid: list[str] = []
@@ -2841,6 +2908,7 @@ def test_equivalent_and_build_failure_drops_share_one_replacement_order(
     )
     assert result.detail["equivalent_dropped"] == equivalent
     assert result.detail["invalid_dropped"] == invalid
+    assert "1 candidate Mutant did not build and was replaced" in result.report_text
     assert fake.runs == [None, 1, 2, 3, 4]
 
 
@@ -2912,8 +2980,52 @@ def _assert_duplicate_is_replaced(tmp_path: Path, monkeypatch, *, inconclusive: 
     assert fake.runs == [None, 1, 2, 3]
     assert [row["index"] for row in detail["variant_files"]] == [1, 2, 3]
     assert _DUPLICATE_RISK_LINE not in result.report_text  # the scope elaborated whole
+    assert "2 candidate Mutants did not build and were replaced" in result.report_text
     for i in (2, 5, 6):
         assert ranked[i].id not in result.report_text
+
+
+@pytest.mark.parametrize(
+    ("count", "failing", "expected", "kind", "drop_idx"),
+    [
+        (14, (1, 3), "2 candidate Mutants did not build (1 replaced)", "equivalent", (1, 14)),
+        (15, (17,), "1 candidate Mutant did not build and was dropped", "equivalent", (1, 14)),
+        (5, (1,), "1 candidate Mutant did not build and was dropped", "duplicate", (2, 5, 6)),
+    ],
+    ids=["equivalent", "reserve_after_equiv", "duplicate"],
+)
+def test_exhausted_verilator_pool_keeps_equivalent_and_duplicate_drops_out_of_header(
+    tmp_path: Path,
+    monkeypatch,
+    count: int,
+    failing: tuple[int, ...],
+    expected: str,
+    kind: str,
+    drop_idx: tuple[int, ...],
+) -> None:
+    _write_scope(tmp_path) if kind == "equivalent" else _write_scope(tmp_path, _FOLDING_RTL)
+    ranked = _candidates(tmp_path)
+    _, result, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=count,
+        seed=0,
+        run=_detects_every_mutant,
+        build=_failing_builds(*failing),
+        simulation=_VERILATED,
+    )
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert result.detail["invalid_dropped"] == [ranked[i - 1].id for i in failing]
+    assert f"[mutation_test] {expected}" in result.report_text
+    assert kind not in result.report_text.lower()
+    expected_drops = [ranked[i].id for i in drop_idx]
+    drops = (
+        result.detail["equivalent_dropped"]
+        if kind == "equivalent"
+        else [row["id"] for row in result.detail["duplicate_dropped"]]
+    )
+    assert drops == expected_drops
+    assert all(dropped_id not in result.report_text for dropped_id in expected_drops)
 
 
 def test_verilator_version_separates_run_identities(tmp_path: Path, monkeypatch) -> None:
