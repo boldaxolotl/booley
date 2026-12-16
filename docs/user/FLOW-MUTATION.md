@@ -68,9 +68,9 @@ The shared options (`-C/--project`, `--timeout`, `--report-dir`,
 <details markdown>
 <summary>With a cocotb testbench</summary>
 
-Tests sharing one cocotb batch run inside the same simulator process, so early
-stopping applies between batches rather than between tests inside a running
-batch.
+On a [Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches), tests
+sharing one batch run inside the same simulator process, so early stopping
+applies between batches rather than between tests inside a running batch.
 
 </details>
 
