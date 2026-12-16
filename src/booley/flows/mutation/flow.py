@@ -2190,10 +2190,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     @staticmethod
     def _suite_output(runs: list[MutationTestRun]) -> str:
         """Render per-test output without losing which test produced it."""
-        return "\n".join(
-            f"===== {run.test_name} =====\n{run.output or ('not_run' if run.not_run else run.error)}"
-            for run in runs
-        )
+        return "\n".join(f"===== {run.test_name} =====\n{run.output or run.error}" for run in runs)
 
     @staticmethod
     def _suite_inconclusive_reason(runs: list[MutationTestRun]) -> str:
@@ -2244,12 +2241,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         run: MutationTestRun, *, timeout_is_inconclusive: bool
     ) -> VariantSuiteVerdict | None:
         prefix = f"{run.test_name}: "
-        if run.not_run:
-            return (
-                VariantSuiteVerdict(inconclusive_reason=prefix + "test was not run")
-                if timeout_is_inconclusive
-                else VariantSuiteVerdict()
-            )
+        if run.not_run and not timeout_is_inconclusive:
+            return VariantSuiteVerdict()
         if run.error:
             return VariantSuiteVerdict(inconclusive_reason=prefix + run.error)
         if run.timed_out or has_simulation_timeout(run.output):

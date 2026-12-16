@@ -11,8 +11,8 @@ and comparable across runs. For what all
 Flows share (choosing Targets, common options, logs, exit codes), see
 [Running Flows](FLOW_REFERENCE.md).
 
-Mutation drives a [Simulation](FLOW-SIM.md) Target and runs the whole suite of
-that Target's Tests, so the Tests must already pass.
+Mutation drives a [Simulation](FLOW-SIM.md) Target and runs the Target's full
+suite of Tests on the baseline, so the Tests must already pass.
 
 ## Running mutation testing
 
@@ -60,11 +60,19 @@ The shared options (`-C/--project`, `--timeout`, `--report-dir`,
    `not_run` in its log. Your RTL is never modified.
 4. A Mutant is **detected** when a test fails on it, or when a test runs past
    its time limit (reported as `detected (timeout)`): ten times the test's
-   baseline duration, at least 30 seconds and at most 300 seconds. Among the
-   tests that ran for a Mutant, a test failure outranks a timeout. A Mutant
+   baseline duration, at least 30 seconds and at most 300 seconds. A Mutant
    that no test fails on **survives**. A Mutant that does not build is dropped
    and the next candidate takes its place, so it never counts toward the
    threshold, which is 80 % of the Mutants scored.
+
+<details markdown>
+<summary>With a cocotb testbench</summary>
+
+Tests sharing one cocotb batch run inside the same simulator process, so early
+stopping applies between batches rather than between tests inside a running
+batch.
+
+</details>
 
 Every run rebuilds the baseline and every Mutant, so a result never depends on
 stale builds. Some survivors may be equivalent Mutants that change no
