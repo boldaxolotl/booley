@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.host_shell import quote_arg
 from booley.projects import inventory as project_inventory
 from tests import eda_grant_support
 
@@ -42,7 +41,7 @@ _REGISTERED = project_inventory.ProjectGrantSummary("vivado", None, "registered"
     ],
 )
 def test_inventory_joins_status_memory_and_grants(tmp_path: Path, case: str) -> None:
-    project = _project(tmp_path / "project", booley=case != "grant-only")
+    project = _project(tmp_path / "my project", booley=case != "grant-only")
     if case != "grant-only":
         assert project_inventory.remember_project(project) == project.resolve()
     has_grant = case in {"deleted", "grant-only", "old-layout-with-grant"}
@@ -57,15 +56,14 @@ def test_inventory_joins_status_memory_and_grants(tmp_path: Path, case: str) -> 
 
     entries = project_inventory.project_inventory()
     root = str(project.resolve())
-    quoted = quote_arg(root)
     remedy: str | None = None
     if case in {"old-layout", "project-dir-layout"}:
         remedy = (
-            f"run `booley -C {quoted} host doctor` for migration steps, "
-            f"or `booley projects forget {quoted}`"
+            f"run `booley -C '{root}' host doctor` for migration steps, "
+            f"or `booley projects forget '{root}'`"
         )
     elif case == "old-layout-with-grant":
-        remedy = f"run `booley -C {quoted} host doctor` for migration steps"
+        remedy = f"run `booley -C '{root}' host doctor` for migration steps"
     status = {
         "present": project_inventory.ProjectStatus.PRESENT,
         "deleted": project_inventory.ProjectStatus.MISSING,

@@ -575,10 +575,9 @@ def test_projects_lists_old_layout_alongside_current_project(
     shutil.rmtree(old / ".booley" / "config")
     (old / ".booley" / "booley.toml").write_bytes(b"[project]\n")
     current_root, old_root = str(current.resolve()), str(old.resolve())
-    quoted_old = quote_arg(old_root)
     remedy = (
-        f"run `booley -C {quoted_old} host doctor` for migration steps, "
-        f"or `booley projects forget {quoted_old}`"
+        f"run `booley -C '{old_root}' host doctor` for migration steps, "
+        f"or `booley projects forget '{old_root}'`"
     )
 
     argv = ("projects", "--json") if output == "json" else ("projects",)
