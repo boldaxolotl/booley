@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from dataclasses import fields, replace
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 from booley.flows import job_resources
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.execution.contract import PreSimEvidence
+from booley.flows.sim.execution.freshness import ArtifactFailure
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     CoverageCollectionRequest,
@@ -22,6 +24,7 @@ from booley.flows.sim.verilator_coverage import (
     SimulationRunResult,
     VerilatorCollectorIdentity,
     collect,
+    collect_test_run,
 )
 from booley.flows.test_runs import build_test_run
 from booley.runtime import resource_history
@@ -586,6 +589,23 @@ def test_stale_raw_database_is_retained_but_excluded_from_collection(
     assert [artifact.state for artifact in result.artifacts] == ["stale"]
     assert result.points == ()
     assert [finding.code for finding in result.findings] == [expected_code]
+
+    collected = collect_test_run(request, _StaleRawExecution(), 1)
+    assert collected.raw_failure is ArtifactFailure.STALE
+    replay_request = _request(
+        tmp_path, "wrap", reset_included=reset_included, artifact_root=tmp_path / "replay"
+    )
+
+    class _ReplayStale(_StaleRawExecution):
+        def run(self, run_request) -> SimulationRunResult:
+            run_request.raw_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(raw, run_request.raw_path)
+            return SimulationRunResult("fail", raw_failure=collected.raw_failure)
+
+    replayed = collect(replay_request, _ReplayStale())
+    assert [finding.code for finding in replayed.findings] == [expected_code]
+    assert [artifact.state for artifact in replayed.artifacts] == ["stale"]
+    assert replayed.points == ()
 
 
 @pytest.mark.parametrize(

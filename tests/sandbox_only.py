@@ -42,6 +42,7 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     "tests/flows/sim/backends/test_verilator_run.py",
     "tests/flows/sim/test_build_failure_reporting.py",
     "tests/flows/sim/test_cocotb.py",
+    "tests/flows/sim/test_coverage_test_runs.py",
     "tests/flows/sim/test_defensive_contracts.py",
     "tests/flows/sim/test_direct_test_run_rows.py",
     "tests/flows/sim/test_elab_only.py",
