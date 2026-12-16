@@ -703,3 +703,20 @@ def test_an_unsized_item_over_the_budget_warns_once_the_history_says_so(
     assert item.replan(item.claim).run_alone
     assert len(sizing.warnings) == 1
     assert "No memory measurement yet" not in sizing.warnings[0]
+
+
+def test_read_sandbox_limit_and_next_reservation_cover_fallback_and_held_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from booley.runtime.resource_history import HistoryKey
+    from tests.memory_budget_support import fail_budget
+
+    fail_budget(monkeypatch)
+    assert admission.read_sandbox_limit_and_margin() == (None, 0, admission.ESTIMATE_MARGIN)
+
+    big_key = HistoryKey("top", "sim_build", (), "")
+    small_key = HistoryKey("top", "sim_run", (), "smoke")
+    records = [_record("top", "sim_build", 800), _record("top", "sim_run", 100, test_run="smoke")]
+    with admission.held_claim(None, keys=(big_key, small_key)):
+        assert admission.next_reservation_mb(records, 1.25, (small_key,)) == 1000.0
+    assert admission.next_reservation_mb([], 1.25, ()) is None

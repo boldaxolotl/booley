@@ -381,6 +381,7 @@ class VerilatorCoverageExecution:
             result.stderr,
             oom_killed=result.oom_killed,
             host_oom_kill=result.host_oom_kill,
+            oom_context=result.oom_context,
         )
 
     def authenticated_image(self) -> tuple[Path, tuple[Path, ...]]:

@@ -1164,10 +1164,13 @@ def test_oom_killed_job_runs_once_and_fails_with_its_diagnostic(
     assert result.exit_code == EXIT_FAILURE
     assert result.outcome.oom_killed
     assert result.outcome.report_text.startswith(
-        "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
+        "Killed for out-of-memory: the Sandbox reached its 1.3 GiB limit ([sandbox].memory) "
         "and the OOM killer took "
     )
-    assert "Raise [sandbox].memory, or run with less in parallel" in result.outcome.report_text
+    assert (
+        "; the next run reserves 750 MiB. Raise [sandbox].memory, or run with less in parallel."
+        in result.outcome.report_text
+    )
     assert result.outcome.report_text.endswith("design verdict")
     assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
 

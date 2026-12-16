@@ -369,10 +369,19 @@ def _kill_runs(
     pending = list(kills)  # a copy: the parametrized list is shared by repeated runs
 
     def run(cmd: list[str], **_kwargs: object) -> ToolRun:
+        from booley.runtime.endpoint_execution import LimitOomContext
+
         holders, waiters = managed.store.snapshot(job_slots.CLASS_MEMORY)
         seen.append(_Observed([(h.pid, h.memory) for h in holders], len(waiters)))
         kill = pending.pop(0) if len(seen) >= first_killed and pending else None
-        return _answered(cmd, ToolRun([], -9 if kill else 0, "ok", "", kill))
+        context = (
+            LimitOomContext(
+                limit_bytes=8 * 1024**3, swap_bytes=2 * 1024**3, next_reservation_mb=750.0
+            )
+            if kill == "sandbox_limit"
+            else None
+        )
+        return _answered(cmd, ToolRun([], -9 if kill else 0, "ok", "", kill, context))
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", run)
     return seen
@@ -383,9 +392,21 @@ def _kill_runs(
     [
         # Runs: baseline build, baseline simulation, Mutant build, Mutant simulation.
         pytest.param(
-            4, "sandbox_limit", 4, "OOM-killed at the Sandbox's [sandbox].memory limit", id="limit"
+            4,
+            "sandbox_limit",
+            4,
+            "OOM-killed at the Sandbox's 8 GiB + 2 GiB swap limit ([sandbox].memory); "
+            "the next run reserves 750 MiB.",
+            id="limit",
         ),
-        pytest.param(3, "sandbox_limit", 3, "build: OOM-killed at the Sandbox's", id="build"),
+        pytest.param(
+            3,
+            "sandbox_limit",
+            3,
+            "build: OOM-killed at the Sandbox's 8 GiB + 2 GiB swap limit ([sandbox].memory); "
+            "the next run reserves 750 MiB.",
+            id="build",
+        ),
         pytest.param(4, "host", 4, "the host ran out of memory", id="host"),
     ],
 )
@@ -429,7 +450,8 @@ def test_a_run_killed_at_the_sandbox_limit_is_not_rerun(
         pytest.param(
             1,
             "sandbox_limit",
-            "RESULT: ERROR (elaboration: pristine source build was OOM-killed at the Sandbox's",
+            "RESULT: ERROR (elaboration: pristine source build was OOM-killed at the Sandbox's "
+            "8 GiB + 2 GiB swap limit ([sandbox].memory); the next run reserves 750 MiB.",
             id="limit-build",
         ),
     ],

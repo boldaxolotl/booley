@@ -601,7 +601,17 @@ class _CocotbGroup:
         else:
             path.write_bytes(self._harness.raw)
         if self._harness.oom_kill is not None:
-            note_job_oom_kill("vvp", host=self._harness.oom_kill == "host")
+            from booley.runtime.endpoint_execution import LimitOomContext
+
+            host = self._harness.oom_kill == "host"
+            context = (
+                None
+                if host
+                else LimitOomContext(
+                    limit_bytes=8 * 1024**3, swap_bytes=2 * 1024**3, next_reservation_mb=750.0
+                )
+            )
+            note_job_oom_kill("vvp", host=host, context=context)
         return SimulationTargetOutcome(
             target="sim",
             target_identity=self._harness.handle.identity,
@@ -1002,10 +1012,14 @@ def test_cocotb_batch_oom_killed_with_passing_rows_names_kill_on_job_and_item(
     assert job.exit_code == 2, job.outcome.report_text
     if kill == "sandbox_limit":
         expected_lead = (
-            "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
-            "and the OOM killer took work item count,reset; "
+            "Killed for out-of-memory: the Sandbox reached its 8 GiB + 2 GiB swap limit "
+            "([sandbox].memory) and the OOM killer took work item count,reset; "
+            "the next run reserves 750 MiB. "
         )
-        expected_diag = "OOM-killed at the Sandbox's [sandbox].memory limit; "
+        expected_diag = (
+            "OOM-killed at the Sandbox's 8 GiB + 2 GiB swap limit ([sandbox].memory); "
+            "the next run reserves 750 MiB. "
+        )
     else:
         expected_lead = (
             "Killed for host out-of-memory: the host ran out of memory while the Sandbox "
@@ -1035,13 +1049,15 @@ def test_cocotb_batch_passing_grade_limit_oom_fallback_and_host_survival(
 
     assert job.exit_code == 2, job.outcome.report_text
     assert job.outcome.report_text.startswith(
-        "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
-        "and the OOM killer took work item count,reset; "
+        "Killed for out-of-memory: the Sandbox reached its 8 GiB + 2 GiB swap limit "
+        "([sandbox].memory) and the OOM killer took work item count,reset; "
+        "the next run reserves 750 MiB. "
     )
     err_diags = [d for d in result.document["diagnostics"] if d["severity"] == "error"]
     assert len(err_diags) == 1 and err_diags[0]["code"] == "oom_kill"
     assert err_diags[0]["message"].startswith(
-        "OOM-killed at the Sandbox's [sandbox].memory limit; "
+        "OOM-killed at the Sandbox's 8 GiB + 2 GiB swap limit ([sandbox].memory); "
+        "the next run reserves 750 MiB. "
     )
 
 
@@ -1062,11 +1078,13 @@ def test_cocotb_batch_mixed_observations_only_prefixes_failing_observation(tmp_p
     )
     assert job.exit_code == 1, job.outcome.report_text
     assert job.outcome.report_text.startswith(
-        "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
-        "and the OOM killer took work item count,reset; "
+        "Killed for out-of-memory: the Sandbox reached its 8 GiB + 2 GiB swap limit "
+        "([sandbox].memory) and the OOM killer took work item count,reset; "
+        "the next run reserves 750 MiB. "
     )
     by_test = {obs["test"]: obs for obs in result.document["observations"]}
     assert by_test["count"]["detail"]["reason"] == ""
     assert by_test["reset"]["detail"]["reason"].startswith(
-        "OOM-killed at the Sandbox's [sandbox].memory limit; "
+        "OOM-killed at the Sandbox's 8 GiB + 2 GiB swap limit ([sandbox].memory); "
+        "the next run reserves 750 MiB. "
     )

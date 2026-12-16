@@ -121,6 +121,85 @@ def test_a_tool_the_oom_killer_took_names_which_kill_it_was(
     assert record["outcome"] == outcome
 
 
+@pytest.mark.skipif(os.name == "nt", reason="SIGKILL is POSIX")
+def test_oom_killed_tool_run_records_limit_context_and_doctor_omission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.job_estimates import ResourceEstimator, memory_margin
+    from booley.flows.job_resources import judged_commands
+    from booley.flows.memory_admission import held_claim
+    from booley.runtime.job_slots import MemoryClaim, SlotToken
+    from tests.memory_budget_support import MIB, pin_budget
+
+    pin_budget(monkeypatch, 8192, swap_mib=2048)
+    rising_oom_events(monkeypatch, limit_reached=True)
+    killed = [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]
+    held_token = SlotToken(
+        job_class="memory",
+        role="interactive",
+        priority=0,
+        seq=1,
+        pid=os.getpid(),
+        n=1,
+        argv=[],
+        created_at="2026-01-01T00:00:00Z",
+        timeout_s=None,
+        path=tmp_path / "lease-1",
+        lease_id="lease-1",
+        memory=MemoryClaim(budget_mb=8192.0, reservation_mb=600.0),
+    )
+
+    with judged_commands():
+        with held_claim(held_token):
+            first = run_tool(
+                killed,
+                flow="mutation",
+                label=_LABEL,
+                cwd=tmp_path,
+                env=os.environ,
+                timeout=hang_guard_s(),
+            )
+        second = run_tool(
+            killed,
+            flow="mutation",
+            label=_LABEL,
+            cwd=tmp_path,
+            env=os.environ,
+            timeout=hang_guard_s(),
+        )
+        assert resource_history.load_records(tmp_path) == []
+
+    first_ctx = getattr(first, "oom_context", None)
+    second_ctx = getattr(second, "oom_context", None)
+    assert first_ctx is not None
+    assert (first_ctx.limit_bytes, first_ctx.swap_bytes, first_ctx.record_history) == (
+        8192 * MIB,
+        2048 * MIB,
+        True,
+    )
+    assert first_ctx.next_reservation_mb == 900.0
+    assert second_ctx is not None
+    assert second_ctx.next_reservation_mb == 900.0
+    flushed = resource_history.load_records(tmp_path)
+    estimated = ResourceEstimator(flushed, memory_margin=memory_margin(2048 * MIB)).estimate_keys(
+        [resource_history.history_key(flushed[0])]
+    )
+    assert second_ctx.next_reservation_mb == estimated.reservation_mb
+
+    monkeypatch.setenv(resource_history.DOCTOR_RUN_ENV, "1")
+    doctor_run = run_tool(
+        killed, flow="mutation", label=_LABEL, cwd=tmp_path, env=os.environ, timeout=hang_guard_s()
+    )
+    doctor_ctx = getattr(doctor_run, "oom_context", None)
+    assert doctor_ctx is not None
+    assert (doctor_ctx.limit_bytes, doctor_ctx.swap_bytes, doctor_ctx.record_history) == (
+        8192 * MIB,
+        2048 * MIB,
+        False,
+    )
+    assert doctor_ctx.next_reservation_mb is None
+
+
 def _start_monitor_after_tree_start(
     monkeypatch: pytest.MonkeyPatch, paths: dict[str, Path]
 ) -> None:

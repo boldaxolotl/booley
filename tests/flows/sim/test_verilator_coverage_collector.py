@@ -25,7 +25,7 @@ from booley.flows.sim.verilator_coverage import (
 )
 from booley.flows.test_runs import build_test_run
 from booley.runtime import resource_history
-from booley.runtime.endpoint_execution import job_attempt, note_job_oom_kill
+from booley.runtime.endpoint_execution import LimitOomContext, job_attempt, note_job_oom_kill
 from tests.canned_process_support import canned_command, measured_flow
 from tests.conftest import symlink_or_skip
 
@@ -288,15 +288,25 @@ class _CocotbExecution(_GeneratedMainExecution):
 
 
 class _MergeFailureExecution(_GeneratedMainExecution):
-    def __init__(self, *, oom_killed: bool = False, host_oom_kill: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        oom_killed: bool = False,
+        host_oom_kill: bool = False,
+        oom_context: LimitOomContext | None = None,
+    ) -> None:
         self._oom_killed = oom_killed
         self._host_oom_kill = host_oom_kill
+        self._oom_context = oom_context
 
     def command(self, request) -> SimulationCommandResult:
         if not self._oom_killed:
             return SimulationCommandResult(returncode=2, stderr="merge rejected an input")
         return SimulationCommandResult(
-            returncode=-9, oom_killed=True, host_oom_kill=self._host_oom_kill
+            returncode=-9,
+            oom_killed=True,
+            host_oom_kill=self._host_oom_kill,
+            oom_context=self._oom_context,
         )
 
 
@@ -990,20 +1000,32 @@ def test_cocotb_trace_coverage_runs_one_process_per_test_and_keeps_failed_run_da
 
 
 @pytest.mark.parametrize(
-    ("oom_killed", "host_oom_kill", "prior_item_oom", "expected_prefix"),
+    ("oom_killed", "host_oom_kill", "prior_item_oom", "numeric", "expected_prefix"),
     [
-        pytest.param(False, False, False, "Verilator native merge failed.", id="plain"),
+        pytest.param(False, False, False, False, "Verilator native merge failed.", id="plain"),
         pytest.param(
-            False, False, True, "Verilator native merge failed.", id="plain_after_prior_oom"
+            False, False, True, False, "Verilator native merge failed.", id="plain_after_prior_oom"
         ),
         pytest.param(
             True,
             False,
             False,
+            False,
             "OOM-killed at the Sandbox's [sandbox].memory limit; ",
             id="sandbox_limit",
         ),
-        pytest.param(True, True, False, "OOM-killed: the host ran out of memory", id="host"),
+        pytest.param(
+            True,
+            False,
+            False,
+            True,
+            "OOM-killed at the Sandbox's 8 GiB limit ([sandbox].memory); "
+            "the next run reserves 750 MiB. ",
+            id="sandbox_limit_numeric",
+        ),
+        pytest.param(
+            True, True, False, False, "OOM-killed: the host ran out of memory", id="host"
+        ),
     ],
 )
 def test_native_merge_tool_failure_retains_normalized_per_run_evidence(
@@ -1011,15 +1033,24 @@ def test_native_merge_tool_failure_retains_normalized_per_run_evidence(
     oom_killed: bool,
     host_oom_kill: bool,
     prior_item_oom: bool,
+    numeric: bool,
     expected_prefix: str,
 ) -> None:
+    from booley.runtime.endpoint_execution import LimitOomContext
+
     request = _request(tmp_path, "reset")
+    oom_context = (
+        LimitOomContext(limit_bytes=8 * 1024**3, next_reservation_mb=750.0) if numeric else None
+    )
 
     with job_attempt(work_item=True):
         if prior_item_oom:
             note_job_oom_kill("simv")
         result = collect(
-            request, _MergeFailureExecution(oom_killed=oom_killed, host_oom_kill=host_oom_kill)
+            request,
+            _MergeFailureExecution(
+                oom_killed=oom_killed, host_oom_kill=host_oom_kill, oom_context=oom_context
+            ),
         )
 
     assert result.status == "collector_error"

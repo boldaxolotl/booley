@@ -355,7 +355,10 @@ def _await_pre_sim(process, command, timeout, monitor, owners):
                 duration_s=time.monotonic() - started,
             )
             # The kill is the attempt's: a work item's fails only that item (ADR 0087).
-            blame_own_oom_kill(measurement, result, scope, label.name_command("Pre-Sim Command"))
+            cmd_name = label.name_command("Pre-Sim Command")
+            blame_own_oom_kill(
+                measurement, result, scope, cmd_name, flow="sim", label=label, flags=flags
+            )
             record_command("sim", label, flags, measurement, result)
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 

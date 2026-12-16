@@ -46,6 +46,12 @@ SPECIALIST_CALL_MEMORY_MB = 512.0
 
 _job_threads: ContextVar[int | None] = ContextVar("booley_job_threads", default=None)
 _held_claim: ContextVar[SlotToken | None] = ContextVar("booley_held_claim", default=None)
+_held_requests: ContextVar[tuple[JobRequest, ...] | None] = ContextVar(
+    "booley_held_requests", default=None
+)
+_held_keys: ContextVar[tuple[HistoryKey, ...] | None] = ContextVar(
+    "booley_held_keys", default=None
+)
 
 #: Flows whose Jobs report phase ends, so their reservation can shrink.
 _SHRINKING_FLOWS = frozenset({"sim", "synth", "fpga"})
@@ -207,6 +213,15 @@ def _shrinkable_phases(
     return tuple((key, by_key[key]) for request in requests for key in phase_occurrences(request))
 
 
+def read_sandbox_limit_and_margin() -> tuple[int | None, int, float]:
+    """Read the Sandbox's effective memory limit, swap allowance, and active estimate margin."""
+    try:
+        budget = compute_memory_budget()
+    except (OSError, ValueError):
+        return None, 0, ESTIMATE_MARGIN
+    return budget.limit_bytes, budget.swap_bytes, memory_margin(budget.swap_bytes)
+
+
 def _read_budget() -> tuple[float | None, str | None, float]:
     """Read the Memory Budget in MiB, why it is unavailable, and the estimate margin."""
     budget_mb: float | None = None
@@ -282,10 +297,15 @@ class PlannedClaim:
     """
 
     def __init__(
-        self, planner: Callable[[], MemoryAdmissionPlan], booley_dir: Path | None
+        self,
+        planner: Callable[[], MemoryAdmissionPlan],
+        booley_dir: Path | None,
+        *,
+        keys: tuple[HistoryKey, ...] | None = None,
     ) -> None:
         self._planner = planner
         self._booley_dir = booley_dir
+        self.keys = keys
         # The revision is read first: a commit between the two reads shows at the next poll.
         self._revision = _history_revision(booley_dir)
         self.plan = planner()
@@ -335,7 +355,16 @@ class MemorySizing:
                 margin=margin,
             )
 
-        planned = PlannedClaim(plan, self.booley_dir)
+        keys = (
+            None
+            if request is None
+            else tuple(
+                dict.fromkeys(
+                    key for key in phase_occurrences(request) if build or key.phase != "sim_build"
+                )
+            )
+        )
+        planned = PlannedClaim(plan, self.booley_dir, keys=keys)
         if planned.plan.unsized:
             self._unsized.append(planned)
         elif planned.plan.warning is not None:
@@ -395,13 +424,45 @@ def job_thread_count() -> int | None:
 
 
 @contextmanager
-def held_claim(token: SlotToken | None) -> Iterator[None]:
+def held_claim(
+    token: SlotToken | None,
+    *,
+    requests: Sequence[JobRequest] | None = None,
+    keys: Sequence[HistoryKey] | None = None,
+) -> Iterator[None]:
     """Make *token* the claim the running Job or work item holds (``None`` for none) in the block."""
-    reset = _held_claim.set(token)
+    reset_claim = _held_claim.set(token)
+    reset_requests = _held_requests.set(None if requests is None else tuple(requests))
+    reset_keys = _held_keys.set(None if keys is None else tuple(keys))
     try:
         yield
     finally:
-        _held_claim.reset(reset)
+        _held_keys.reset(reset_keys)
+        _held_requests.reset(reset_requests)
+        _held_claim.reset(reset_claim)
+
+
+def next_reservation_mb(
+    records: Sequence[dict[str, Any]], margin: float, killed_keys: Sequence[HistoryKey]
+) -> float | None:
+    """The Memory Reservation the next run of the current Job or work item will reserve."""
+    estimator = ResourceEstimator(records, memory_margin=margin)
+    candidates: list[float] = []
+    held_keys = _held_keys.get()
+    held_requests = _held_requests.get()
+    if held_keys:
+        scope_mb = estimator.estimate_keys(held_keys).reservation_mb
+        if scope_mb is not None and scope_mb > 0:
+            candidates.append(scope_mb)
+    elif held_requests:
+        scope_mb = estimator.estimate(held_requests).reservation_mb
+        if scope_mb is not None and scope_mb > 0:
+            candidates.append(scope_mb)
+    if killed_keys:
+        killed_mb = estimator.estimate_keys(killed_keys).reservation_mb
+        if killed_mb is not None and killed_mb > 0:
+            candidates.append(killed_mb)
+    return max(candidates) if candidates else None
 
 
 def held_reservation_mb() -> float | None:

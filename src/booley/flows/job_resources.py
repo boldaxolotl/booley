@@ -33,12 +33,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from booley.core.timefmt import utc_now_rfc3339
-from booley.flows.memory_admission import held_reservation_mb, job_thread_count
+from booley.flows.memory_admission import (
+    held_reservation_mb,
+    job_thread_count,
+    next_reservation_mb,
+    read_sandbox_limit_and_margin,
+)
 from booley.runtime import job_slots
-from booley.runtime.endpoint_execution import current_job
+from booley.runtime.endpoint_execution import LimitOomContext, current_job
 from booley.runtime.oom_launcher import oom_launch_command
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records, memory_peak_mb
+from booley.runtime.resource_history import (
+    DOCTOR_RUN_ENV,
+    append_records,
+    history_key,
+    load_records,
+    memory_peak_mb,
+)
 
 if TYPE_CHECKING:
     import resource
@@ -1026,18 +1037,64 @@ def record_command(
         held._builders.append(build)
 
 
+def limit_oom_context(
+    flow: str,
+    label: ResourceLabel,
+    flags: tuple[str, ...],
+    measurement: JobMeasurement,
+    result: Any,
+) -> LimitOomContext:
+    """Capture the Sandbox limit and next-run reservation for a Sandbox-limit OOM kill."""
+    limit_bytes, swap_bytes, margin = read_sandbox_limit_and_margin()
+    if os.environ.get(DOCTOR_RUN_ENV):
+        return LimitOomContext(
+            limit_bytes=limit_bytes,
+            swap_bytes=swap_bytes,
+            next_reservation_mb=None,
+            record_history=False,
+        )
+    new_records = history_records(flow, label, flags, measurement, result)
+    existing: list[dict[str, Any]] = []
+    booley_dir = _resolve_history_dir()
+    if booley_dir is not None:
+        try:
+            existing = load_records(booley_dir)
+        except (OSError, ValueError):
+            existing = []
+    held = _judged.get()
+    pending = held.records() if held is not None else []
+    reservation = next_reservation_mb(
+        [*existing, *pending, *new_records],
+        margin,
+        [history_key(record) for record in new_records],
+    )
+    return LimitOomContext(
+        limit_bytes=limit_bytes,
+        swap_bytes=swap_bytes,
+        next_reservation_mb=reservation,
+        record_history=True,
+    )
+
+
+def _resolve_history_dir() -> Path | None:
+    booley_dir = _common_booley_dir.get()
+    if booley_dir is not None:
+        return booley_dir
+    from booley.core.booley_dir import BooleyPaths
+
+    try:
+        return BooleyPaths.from_ambient().common_dir
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _append_to_history(make_records: Callable[[], list[dict[str, Any]]]) -> None:
     """Append what *make_records* builds; Doctor runs, an unresolved Project and write errors skip it."""
     if os.environ.get(DOCTOR_RUN_ENV):
         return
-    booley_dir = _common_booley_dir.get()
+    booley_dir = _resolve_history_dir()
     if booley_dir is None:
-        from booley.core.booley_dir import BooleyPaths
-
-        try:
-            booley_dir = BooleyPaths.from_ambient().common_dir
-        except (OSError, RuntimeError, ValueError):
-            return
+        return
     try:
         append_records(booley_dir, make_records())
     except (OSError, ValueError) as exc:
