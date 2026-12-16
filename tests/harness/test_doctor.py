@@ -1732,7 +1732,7 @@ def test_sandbox_memory(row, tmp_path, monkeypatch):
     if row == "unset":
         _edit_booley_toml(booley_dir, 'memory = "16g"\n', "")
     elif row == "unparseable":
-        _edit_booley_toml(booley_dir, '"16g"', '"lots"')
+        _edit_booley_toml(booley_dir, '"16g"', '"8 gigs"')
     elif row == "no-project":
         (booley_dir / "config" / "booley.toml").write_text("[project\n", encoding="utf-8")
     elif row == "inside-unaligned":
@@ -1753,10 +1753,16 @@ def test_sandbox_memory(row, tmp_path, monkeypatch):
         assert "sandbox memory skipped - no valid project config" in finding_messages(
             result, Severity.SKIP
         )
+    elif row == "unparseable":
+        assert warns == []
+        fails = finding_messages(result, Severity.FAIL)
+        assert any("[sandbox].memory" in m and "unparseable" in m for m in fails), fails
+        assert not any("falls back to installed memory" in f.message for f in result.findings)
+        assert result.exit_code == 1
     else:
         (warning,) = warns
         assert "the Memory Budget falls back to installed memory" in warning
-        assert ("unparseable" in warning) is (row == "unparseable")
+        assert "unparseable" not in warning
         assert "memory_budget" not in warning
 
 
@@ -1849,13 +1855,18 @@ def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
             "the Docker host's swap is unknown: cannot read /proc/meminfo" in m
             for m in finding_messages(result, Severity.SKIP)
         )
+    elif row == "unparseable":
+        assert warns == []
+        fails = finding_messages(result, Severity.FAIL)
+        assert any("'lots' is unparseable" in m for m in fails), fails
+        assert not any("default swap limit applies" in f.message for f in result.findings)
+        assert result.exit_code == 1
     else:
         assert len(warns) == 1
         warning = warns[0]
         expected = {
             "over-host-swap": "20g is more than the 16g of swap the Docker host has",
             "over-host-total": "18g is more than the 12g of memory plus swap",
-            "unparseable": "'lots' is unparseable",
         }[row]
         assert expected in warning
 
@@ -1883,13 +1894,15 @@ def test_hand_written_sandbox_doctor_names_no_host_steps(tmp_path, monkeypatch):
             assert host_step not in text, finding
 
 
-def test_sandbox_swap_warns_on_a_non_string_setting(tmp_path, monkeypatch):
+def test_sandbox_swap_fails_on_a_non_string_setting(tmp_path, monkeypatch):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "16g"\nswap = 0\n')
     result = run_doctor(tmp_path)
-    (warning,) = finding_messages(result, Severity.WARN, check_id="sandbox.swap-unbacked")
-    assert "swap = 0 is not a string" in warning
+    assert finding_messages(result, Severity.WARN, check_id="sandbox.swap-unbacked") == []
+    fails = finding_messages(result, Severity.FAIL)
+    assert any("swap = 0 is not a string" in m for m in fails), fails
+    assert result.exit_code == 1
 
 
 def test_sandbox_swap_skips_without_memory_or_project(tmp_path, monkeypatch):

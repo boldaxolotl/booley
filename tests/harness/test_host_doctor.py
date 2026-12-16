@@ -911,3 +911,29 @@ def test_host_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktr
     # The drift remedy recreates the main checkout's Sandbox via `booley session refresh`.
     assert HEADLESS_REFRESH in " ".join(out.split())
     assert "VS Code" not in out
+
+
+def test_host_doctor_fails_on_unparseable_sandbox_memory_and_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cases = [
+        ("bad-text", 'memory = "8 gigs"\n'),
+        ("space", 'memory = "8 g"\n'),
+        ("zero", 'memory = "0"\n'),
+        ("bad-swap", 'memory = "16g"\nswap = "lots"\n'),
+    ]
+    for name, snippet in cases:
+        root = tmp_path / name
+        root.mkdir()
+        booley_dir = write_project(root)
+        toml = booley_dir / "config" / "booley.toml"
+        toml.write_text(
+            toml.read_text(encoding="utf-8").replace('memory = "16g"\n', snippet),
+            encoding="utf-8",
+            newline="\n",
+        )
+        _patch_host_environment(monkeypatch, root, booley_dir)
+        result = run_host_doctor(monkeypatch, root)
+        assert result.exit_code == 1, (name, result.findings)
+        fails = finding_messages(result, Severity.FAIL)
+        assert any("unparseable" in m for m in fails), (name, fails)

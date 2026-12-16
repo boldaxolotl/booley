@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import NoReturn
 
-from booley.audit.resource_policy import memory_swap_limit
+from booley.audit import resource_policy
 from booley.config.agent import AGENT_CLIS, SandboxConfig
 from booley.config.eda import toml_error_line
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
@@ -1329,6 +1329,9 @@ def _project_sandbox_config(
             data = tomllib.load(f)
     except (OSError, tomllib.TOMLDecodeError):
         return SandboxConfig()
+    problems = resource_policy.sandbox_limit_problems(data)
+    if problems:
+        raise ProjectConfigError("; ".join(msg for msg, _fix in problems), toml_path)
     return parse_sandbox_config(data)
 
 
@@ -1619,7 +1622,9 @@ def current_sandbox_spec_sources(
             host = probe_docker_host_memory(image_id or project_sandbox_image(project_root))
         except DockerImageError as exc:
             raise RuntimeSpecError(str(exc)) from exc
-        memory_swap = memory_swap_limit(sandbox.memory, sandbox.swap, host.swap_bytes)
+        memory_swap = resource_policy.memory_swap_limit(
+            sandbox.memory, sandbox.swap, host.swap_bytes
+        )
     return SandboxSpecSources(
         credential_plans=_credential_plans(app, project_root, source),
         project_root=project_root,
