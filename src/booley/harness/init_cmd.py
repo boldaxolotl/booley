@@ -1942,8 +1942,9 @@ class ProjectFacts:
 
     #: Git version inside the Sandbox Image; ``None`` when unknown.
     sandbox_git_version: tuple[int, int, int] | None
-    #: Check-only found the Sandbox Image stale, so ``sandbox_git_version`` is not
-    #: yet known: init would rebuild the image before probing it.
+    #: The Sandbox Image is unreconciled (stale, failed, or without a verified
+    #: image ID, outside user-managed external images), so ``sandbox_git_version``
+    #: is not yet known until the image is reconciled.
     sandbox_image_pending: bool = False
 
 
@@ -2022,10 +2023,9 @@ class _HostPreparation:
         self.pdk_root = nangate_pdk.cache_root()
         self.image_result = _reconcile_initialized_image(self.ctx)
         self.runtime_image_id = _selected_runtime_image_id(self.image_result)
-        pending = (
-            self.ctx.check_only
-            and self.image_result is not None
-            and self.image_result.status is ImageLifecycleStatus.STALE
+        pending = self.image_result is None or (
+            self.image_result.status is not ImageLifecycleStatus.EXTERNAL
+            and self.runtime_image_id is None
         )
         return ProjectFacts(
             sandbox_git_version(self.runtime_image_id), sandbox_image_pending=pending

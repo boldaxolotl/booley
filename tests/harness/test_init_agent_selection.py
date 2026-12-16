@@ -168,12 +168,13 @@ def test_full_init_without_a_verified_image_probes_no_git_version(tmp_path, monk
 
 
 @pytest.mark.parametrize(
-    ("status", "host_git", "sandbox_answer", "verdict"),
+    ("status", "host_git", "sandbox_answer", "flags", "verdict"),
     [
         pytest.param(
             init_cmd.ImageLifecycleStatus.STALE,
             (2, 53, 0),
             "git version 2.53.0",
+            {"check_only": True},
             "worktree_link_policy: unknown until the Sandbox Image is reconciled",
             id="stale-image",
         ),
@@ -181,6 +182,7 @@ def test_full_init_without_a_verified_image_probes_no_git_version(tmp_path, monk
             init_cmd.ImageLifecycleStatus.CURRENT,
             (2, 53, 0),
             "git version 2.47.9",
+            {"check_only": True},
             "worktree_link_policy: would set false",
             id="known-old-sandbox-git",
         ),
@@ -188,30 +190,52 @@ def test_full_init_without_a_verified_image_probes_no_git_version(tmp_path, monk
             init_cmd.ImageLifecycleStatus.STALE,
             (2, 47, 9),
             "git version 2.53.0",
+            {"check_only": True},
             "worktree_link_policy: would set false",
             id="known-old-host-git",
         ),
+        pytest.param(
+            None,
+            (2, 53, 0),
+            "git version 2.53.0",
+            {},
+            "worktree_link_policy — unknown until the Sandbox Image is reconciled",
+            id="failed-image-init",
+        ),
+        pytest.param(
+            None,
+            (2, 53, 0),
+            "git version 2.53.0",
+            {"force": True},
+            "worktree_link_policy — unknown until the Sandbox Image is reconciled",
+            id="failed-image-init-force",
+        ),
     ],
 )
-def test_check_only_predicts_the_link_policy_only_from_a_known_git(
-    tmp_path, monkeypatch, capsys, status, host_git, sandbox_answer, verdict
+def test_init_link_policy_requires_a_known_git(
+    tmp_path, monkeypatch, capsys, status, host_git, sandbox_answer, flags, verdict
 ):
-    """A stale image's Git is unknown, so check-only must not predict a downgrade from it."""
+    """An unreconciled image's Git is unknown, so init must not downgrade worktree links from it."""
     for command in (("init", "-q"), ("config", "worktree.useRelativePaths", "true")):
         run_bounded_child(["git", *command], cwd=tmp_path, check=True)
-    image = init_cmd.LifecycleResult("booley-sandbox-riscv", _SANDBOX_IMAGE, status)
+    image = (
+        None
+        if status is None
+        else init_cmd.LifecycleResult("booley-sandbox-riscv", _SANDBOX_IMAGE, status)
+    )
     _stub_nested_init_services(tmp_path, monkeypatch, image)
     docker_cli_answers(monkeypatch, sandbox_answer)
     # Private seam: the host Git version is the real `git --version`; no run_init input sets it.
     monkeypatch.setattr(git_repo_policy, "_host_git_version", lambda: host_git)
-    args = argparse.Namespace(
-        seed=False, check_only=True, auth="subscription", skip_credentials=True
-    )
+    args = argparse.Namespace(seed=False, auth="subscription", skip_credentials=True, **flags)
 
-    assert init_cmd.run_init(args, tmp_path) == 1
+    assert init_cmd.run_init(args, tmp_path) == (1 if flags.get("check_only") else 2)
 
     output = capsys.readouterr().out
     assert verdict in output
+    assert ("docker_image — no Sandbox Image in tests" in output) is (status is None)
+    assert "absolute-link fallback" not in output
+    assert ("cannot verify" in output) is (not flags.get("check_only"))
     assert ("would set worktree.useRelativePaths=false" in output) is verdict.endswith(
         "would set false"
     )
