@@ -1819,7 +1819,8 @@ def test_mutation_run_records_its_setups_builds_and_simulations(
 ) -> None:
     """Every setup, build and simulation of the baseline and a Mutant is in the history.
 
-    Each build handle serves its build's Test Runs: one build per build root, two runs each.
+    Each build handle serves its build's Test Runs: two baseline runs, and one Mutant run
+    because the Mutant stops after ``reset`` times out.
     """
     _write_tests_toml(tmp_path, _MUTATION_VARIANTS)
 
@@ -1851,7 +1852,6 @@ def test_mutation_run_records_its_setups_builds_and_simulations(
         ("sim_run", "reset", "exit_zero"),
         ("sim_run", "reset", "timeout"),
         ("sim_run", "stress", "exit_zero"),
-        ("sim_run", "stress", "timeout"),
     ]
     shown = [
         (s["key"]["phase"], s["key"]["test_run"]) for s in resource_history.summarize(records)
