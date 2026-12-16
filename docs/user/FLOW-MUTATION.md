@@ -77,11 +77,11 @@ behavior twice. Booley skips either and takes the next candidate instead. The
 run still scores `--count` Mutants unless the candidates run out or fail to
 build; the report then states how many it scored. A Mutant that does not build
 is replaced the same way on every Target, and the report states how many
-candidates did not build. The run stops replacing after `--count` candidates
-failed to build and scores the Mutants it kept; with none kept it ends with
-`ERROR`. The report does not list the skipped Mutants; the run's
-machine-readable result holds their IDs. On other Targets, such as Icarus, no
-Mutant is skipped as equivalent or duplicate.
+candidates did not build and how many were replaced. The run stops replacing
+after `--count` candidates failed to build and scores the Mutants it kept; with
+none kept it ends with `ERROR`. The report does not list the skipped Mutants;
+the run's machine-readable result holds their IDs. On other Targets, such as
+Icarus, no Mutant is skipped as equivalent or duplicate.
 
 ## Which Mutants it plants
 
@@ -188,9 +188,13 @@ RESULT: PASS (8/10 detected)
 ```
 
 Survivors are listed with file, line, and the original and mutated code: each
-is a spot your tests do not check. When candidates did not build, a line such
-as `[mutation_test] 3 candidate Mutants did not build and were replaced`
-appears in the report header, after the shortfall line if there is one; it is absent when every candidate built.
+is a spot your tests do not check. When candidates did not build, a line
+appears in the report header, after the shortfall line if there is one; it is
+absent when every candidate built:
+
+- All replaced: `[mutation_test] 3 candidate Mutants did not build and were replaced`
+- Partially replaced: `[mutation_test] 3 candidate Mutants did not build (2 replaced)`
+- None replaced: `[mutation_test] 3 candidate Mutants did not build and were dropped`
 
 On a `--count auto` run the header reads
 `count auto -> N (formula F, budget cap C)`, and `mutation-results.md` shows the

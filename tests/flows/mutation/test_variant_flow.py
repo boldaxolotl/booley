@@ -351,7 +351,7 @@ def test_generated_direct_source_rejected_before_fusesoc_setup(
     result = endpoint.run_with_claims(CampaignClaims())
 
     assert result.exit_code == EXIT_ERROR
-    assert "candidate Mutant did not build and was replaced" in result.report_text
+    assert "[mutation_test] 1 candidate Mutant did not build and was dropped" in result.report_text
     assert fake.builds == [None]  # no Mutant build reached `make`
     # Only the pristine baseline was prepared: FuseSoC never ran generators for a Mutant.
     assert [kwargs["build_root"].name.startswith("mutant_") for _, kwargs in prepares] == [False]
