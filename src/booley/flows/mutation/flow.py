@@ -1300,11 +1300,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
         if auto_mode:
             self.emit_progress(
-                f"auto-scaled: {count} Mutants "
+                f"auto-scaled: {_plural(count, 'Mutant')} "
                 f"(source-size formula {formula_count}, budget cap {budget_cap})"
             )
         else:
-            self.emit_progress(f"target: {count} Mutants")
+            self.emit_progress(f"target: {_plural(count, 'Mutant')}")
         return count, source_size_budget, formula_count, auto_mode
 
     def prepare_endpoint_invocation(self) -> PreparedInvocation | EndpointOutcome:
@@ -1642,11 +1642,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             variants = MutationVariantPlan.resolve(specs, plan.work_dir, plan.scope_files)
         except SourceParseError as exc:
             files = ", ".join(name for name, _ in exc.failures)
-            hint = (
-                f"check that {files} parse with the defines "
-                f"({_names_or_none([f'{k}={v}' if v else k for k, v in defines.items()])}) and "
-                f"include directories ({_names_or_none(include_dirs)}) the Target gives them"
-            )
+            hint = _parse_failure_hint(len(exc.failures), files, defines, include_dirs)
             return self._generation_failure(
                 plan, "parse", str(exc), hint, verdict=f"cannot parse {files}"
             )
@@ -3022,7 +3018,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         identity = inputs.identity
         verilator = f", {identity['verilator_version']}" if "verilator_version" in identity else ""
         return (
-            f"[mutation_test] {len(inputs.summary.specs)} Mutants "
+            f"[mutation_test] {_plural(len(inputs.summary.specs), 'Mutant')} "
             f"(seed {identity['seed']}, count {plan.count_label()}, "
             f"generator {identity['generator_version']}, pyslang {identity['pyslang_version']}"
             f"{verilator})"
@@ -3092,13 +3088,30 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 # ---------------------------------------------------------------------------
 
 
+def _plural(count: int, noun: str) -> str:
+    """Return ``"<count> <noun>"`` for 1 and ``"<count> <noun>s"`` otherwise."""
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _parse_failure_hint(
+    file_count: int, files: str, defines: Mapping[str, str], include_dirs: Sequence[str]
+) -> str:
+    """Suggest checking the Target's defines and include directories for failing files."""
+    verb, pronoun = ("parses", "it") if file_count == 1 else ("parse", "them")
+    define_list = _names_or_none([f"{k}={v}" if v else k for k, v in defines.items()])
+    return (
+        f"check that {files} {verb} with the defines ({define_list}) and "
+        f"include directories ({_names_or_none(include_dirs)}) the Target gives {pronoun}"
+    )
+
+
 def _describe_evidence(evidence: dict[str, Any]) -> str:
     """One-line summary of exact-replacement evidence."""
     if not evidence:
         return "no variant evidence collected"
     resolved = evidence.get("resolved") or []
     fingerprint = evidence.get("source_fingerprint", "unknown source")
-    return f"{len(resolved)} isolated exact replacement(s) from {fingerprint}"
+    return f"{_plural(len(resolved), 'isolated exact replacement')} from {fingerprint}"
 
 
 def _no_site_hint(plan: MutationRunPlan) -> str:
@@ -3269,7 +3282,7 @@ def _shortfall_message(scored: int, requested: int) -> str | None:
     """
     if scored >= requested:
         return None
-    return f"only {scored} Mutants could be scored ({requested} requested)"
+    return f"only {_plural(scored, 'Mutant')} could be scored ({requested} requested)"
 
 
 def _mutant_timeout(baseline_s: float) -> int:
