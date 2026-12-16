@@ -63,10 +63,9 @@ signal_ref := name
             | name '[' msb ':' lsb ']'
 ```
 
-`*signame` references an existing signal. The leading
-`*` distinguishes signal names from literals: `valid`
-would be a bare name (which the parser may treat as a
-literal or reject), `*valid` is unambiguous.
+`*signame` references a stored signal (matching by suffix
+or glob) or an earlier Virtual Signal definition (matching
+its exact name; bare `earlier_name` also works).
 
 ## Bit slicing
 
@@ -211,6 +210,15 @@ bwave find sim.fst \
     hsk 'h1 --first
 ```
 
+Composing an earlier Virtual Signal into a later definition:
+
+```bash
+bwave find sim.fst \
+    --virtual "hsk = *valid & *ready" \
+    --virtual "gated_hsk = *hsk & *rstn" \
+    gated_hsk "'h1" --first
+```
+
 ## Errors
 
 Every Virtual Signal definition is parsed and resolved when
@@ -226,10 +234,15 @@ Common failure modes:
   reuse a stored signal's full name.
 - **`virtual signal name 'helper' is defined more than
   once`**: give each definition a unique name.
-- **`unknown signal '*foo'`**: typo, or scope mismatch.
-  Verify with `bwave list -s "*foo*"`.
-- **`width mismatch: *a is 8 bits, *b is 16 bits`**:
-  slice one side: `*a == *b[7:0]`.
-- **`expected operand after '&'`**: missing parens
-  around a sub-expression.
-- **`bare hex literal 'FF' rejected`**: use `'hFF`.
+- **`virtual 'v': no signal matches '*foo'`**: typo, scope
+  mismatch, forward reference to a later Virtual Signal, or
+  an unprefixed literal such as `FF` (write `'hFF`). Verify
+  stored signals with `bwave list -s "*foo*"`.
+- **`virtual 'v': width mismatch: LHS 'tb.a' is 8-bit,
+  RHS 'tb.b' is 16-bit`**: slice one side:
+  `*a == *b[7:0]`.
+- **`expected signal, got end of expression`**: incomplete
+  expression (such as a trailing `&` or `|`).
+- **`cannot mix operators without parentheses (e.g. use
+  (*a & *b) | *c)`**: add parentheses when mixing different
+  binary operators.
