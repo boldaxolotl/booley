@@ -23,6 +23,7 @@ from tests.flows.mutation.test_flow import (
     _VERILATED,
     _campaign,
     _detects_every_mutant,
+    _fake_proc,
     _flow_env,
     _make_endpoint,
     _mutant_keys,
@@ -353,15 +354,42 @@ def test_mutation_errors_carry_hints_that_fit_their_cause(
             "all-equivalent explicit",
             {"simulation": _VERILATED, "count": 2},
             dead,
-            ["none of the Mutants of", _SCOPE, "design_top_tb"],
-            [pass_scope],
+            [
+                "none of the Mutants of",
+                _SCOPE,
+                "choose files whose modules 'design_top_tb' elaborates",
+            ],
+            [pass_scope, "; scope files whose modules"],
         ),
         (
             "all-equivalent default",
             {"simulation": _VERILATED, "count": 2, "scope": None},
             dead,
-            ["none of the Mutants of", pass_scope],
-            [],
+            [
+                "none of the Mutants of",
+                "choose files whose modules 'design_top_tb' elaborates",
+                pass_scope,
+            ],
+            ["; scope files whose modules"],
+        ),
+        (
+            "all-invalid explicit",
+            {"build": lambda index: _fake_proc(rc=0 if index is None else 2, stderr="error: bad")},
+            dead,
+            ["failed to build for Target 'lite'", "failed candidate specs and build logs"],
+            [pass_scope, "; scope files whose modules", "changes what the Target builds"],
+        ),
+        (
+            "all-invalid default",
+            {
+                "build": lambda index: _fake_proc(
+                    rc=0 if index is None else 2, stderr="error: bad"
+                ),
+                "scope": None,
+            },
+            dead,
+            ["failed to build for Target 'lite'", pass_scope],
+            ["; scope files whose modules", "changes what the Target builds"],
         ),
     ]
 

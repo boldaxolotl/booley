@@ -54,6 +54,7 @@ class TestDirectoryResolution:
         assert ws.variant_build_dir(3, tmp_path) == root / "builds" / "mutant_3"
         assert ws.variants_dir(tmp_path) == root / "variants"
         assert ws.mutant_logs_dir(tmp_path) == root / "mutant_logs"
+        assert ws.failed_builds_dir(tmp_path) == root / "failed-builds"
         assert ws.baseline_log_path(tmp_path) == root / "baseline.log"
 
     def test_variant_build_dir_rejects_zero_index(self, tmp_path: Path):
