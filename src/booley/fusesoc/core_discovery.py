@@ -166,9 +166,10 @@ class CoreLibraryPlan:
 
 
 def _core_library_ignored_dirs(root: Path) -> frozenset[str]:
-    """Return real paths CoreManager must prune from the Project-root library."""
+    """Return paths CoreManager must prune from the Project-root library."""
     booley_dir = root / BOOLEY_DIR_NAME
     excluded_roots: set[Path] = set()
+    recursive_aliases: set[Path] = set()
     symlink_targets: set[Path] = set()
     for current, dirnames, _filenames in os.walk(root, followlinks=False):
         directory = Path(current)
@@ -177,17 +178,31 @@ def _core_library_ignored_dirs(root: Path) -> frozenset[str]:
             candidate = directory / name
             resolved = Path(os.path.realpath(candidate))
             if name == _STATE_DIR_NAME or candidate == booley_dir or name in _BUILD_DIR_NAMES:
-                excluded_roots.add(resolved)
+                if candidate.is_symlink() and (
+                    directory == resolved or directory.is_relative_to(resolved)
+                ):
+                    recursive_aliases.add(candidate)
+                else:
+                    excluded_roots.add(resolved)
                 continue
             retained.append(name)
             if candidate.is_symlink():
                 symlink_targets.add(resolved)
         dirnames[:] = retained
-    ignored = excluded_roots | {
-        target
-        for target in symlink_targets
-        if any(target.is_relative_to(excluded) for excluded in excluded_roots)
-    }
+    recursive_aliases.update(
+        hazard.path
+        for hazard in _recursive_symlink_hazards(root, booley_dir)
+        if hazard.target is not None
+    )
+    ignored = (
+        excluded_roots
+        | recursive_aliases
+        | {
+            target
+            for target in symlink_targets
+            if any(target.is_relative_to(excluded) for excluded in excluded_roots)
+        }
+    )
     return frozenset(str(path) for path in ignored)
 
 

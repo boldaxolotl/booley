@@ -18,6 +18,7 @@ from fusesoc import coremanager
 from fusesoc.config import Config
 from fusesoc.library import Library
 
+from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
 
 _CORE = """\
@@ -158,6 +159,50 @@ def test_launcher_prunes_booley_and_configured_ignored_dirs(
     assert result.returncode == 0, result.stderr
     edam = yaml.safe_load(next((tmp_path / "build").rglob("*.eda.yml")).read_bytes())
     assert [Path(f["name"]).name for f in edam["files"]] == ["top.v"]
+
+
+def test_launcher_prunes_recursive_symlink_alias_without_pruning_root(tmp_path: Path) -> None:
+    """An ignored recursive-symlink alias is skipped without pruning its ancestor root."""
+    launcher = import_module("booley.fusesoc.launcher")
+    proj = tmp_path / "proj"
+    (proj / "rtl").mkdir(parents=True)
+    (proj / "lib").mkdir()
+    (proj / "rtl" / "top.v").write_bytes(b"module top;\nendmodule\n")
+    (proj / "toy.core").write_bytes(_TOY.format(file="rtl/top.v").encode())
+    alias = proj / "lib" / "self"
+    symlink_or_skip(alias, proj, target_is_directory=True)
+    config = (
+        f"[main]\ncache_root = {tmp_path / 'c'}\n"
+        f"[library.alias]\nlocation = {alias}\nsync-type = local\n"
+    )
+    (tmp_path / "fusesoc.conf").write_bytes(config.encode())
+    ignored = tmp_path / "ignored.json"
+    doc = launcher.ignored_dirs_document({proj: [str(alias)]})
+    assert doc is not None
+    ignored.write_text(doc, encoding="utf-8")
+    command = launcher.launcher_command(ignored_dirs_file=ignored)
+    command += ["--config", str(tmp_path / "fusesoc.conf"), "--cores-root", str(proj)]
+    command += [
+        "run",
+        "--build-root",
+        "build",
+        "--setup",
+        "--no-export",
+        "--target",
+        "plain",
+        "::toy:0",
+    ]
+
+    result = run_bounded_child(command, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Replacing" not in result.stderr
+    edam_path = next((tmp_path / "build").rglob("*.eda.yml"))
+    edam = yaml.safe_load(edam_path.read_bytes())
+    assert [(edam_path.parent / f["name"]).resolve() for f in edam["files"]] == [
+        (proj / "rtl" / "top.v").resolve()
+    ]
+    assert all("lib/self" not in f["name"].replace("\\", "/") for f in edam["files"])
 
 
 def test_ignored_dirs_option_is_scoped_per_library_root() -> None:
