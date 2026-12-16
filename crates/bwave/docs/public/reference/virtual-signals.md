@@ -65,7 +65,7 @@ signal_ref := name
 
 `*signame` references a stored signal (matching by suffix
 or glob) or an earlier Virtual Signal definition (matching
-its exact name; bare `earlier_name` also works).
+its exact name).
 
 ## Bit slicing
 
@@ -237,12 +237,9 @@ Common failure modes:
 - **`virtual 'v': no signal matches '*foo'`**: typo, scope
   mismatch, forward reference to a later Virtual Signal, or
   an unprefixed literal such as `FF` (write `'hFF`). Verify
-  stored signals with `bwave list -s "*foo*"`.
+  stored signals with `bwave list sim.fst -s "*foo*"`.
 - **`virtual 'v': width mismatch: LHS 'tb.a' is 8-bit,
   RHS 'tb.b' is 16-bit`**: slice one side:
   `*a == *b[7:0]`.
 - **`expected signal, got end of expression`**: incomplete
   expression (such as a trailing `&` or `|`).
-- **`cannot mix operators without parentheses (e.g. use
-  (*a & *b) | *c)`**: add parentheses when mixing different
-  binary operators.

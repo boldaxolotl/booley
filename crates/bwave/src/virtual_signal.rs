@@ -1892,28 +1892,36 @@ mod virtual_tests {
             star_trans.push(st);
             bare_trans.push(bt);
         }
+    }
 
-        // Stored-suffix shadowing: `rstn = *rstn` resolves to stored, then `v2 = *rstn` composes.
+    #[test]
+    fn test_star_prefixed_virtual_shadows_stored_suffix() {
+        let names = vec!["tb.data".to_string(), "tb.rstn".to_string()];
+        let widths = vec![8u32, 1u32];
         let shadow_star = resolve_virtual_definitions(
-            &["rstn = *rstn".to_string(), "v2 = *rstn".to_string()],
+            &["rstn = ~*rstn".to_string(), "v2 = *rstn".to_string()],
             &names,
             &widths,
         )
         .unwrap();
         let shadow_bare = resolve_virtual_definitions(
-            &["rstn = *rstn".to_string(), "v2 = rstn".to_string()],
+            &["rstn = ~*rstn".to_string(), "v2 = rstn".to_string()],
             &names,
             &widths,
         )
         .unwrap();
         let binding = [(0, "0A"), (1, "1")];
         let get_val = make_val_fn(&binding);
-        assert_eq!(
-            evaluate_virtual_values(&shadow_star, &get_val),
-            evaluate_virtual_values(&shadow_bare, &get_val)
-        );
+        let star_vals = evaluate_virtual_values(&shadow_star, &get_val);
+        let bare_vals = evaluate_virtual_values(&shadow_bare, &get_val);
+        assert_eq!(star_vals, bare_vals);
+        assert_eq!(star_vals[1].value, "0");
+    }
 
-        // Name collision (`v1` and `*v1`): canonical prefix strip makes `*v1` and `v1` identical.
+    #[test]
+    fn test_star_and_bare_virtual_refs_match_on_star_named_collision() {
+        let names = vec!["tb.data".to_string(), "tb.rstn".to_string()];
+        let widths = vec![8u32, 1u32];
         let col_star = resolve_virtual_definitions(
             &[
                 "v1 = *rstn".to_string(),
@@ -1934,12 +1942,18 @@ mod virtual_tests {
             &widths,
         )
         .unwrap();
+        let binding = [(0, "0A"), (1, "1")];
+        let get_val = make_val_fn(&binding);
         assert_eq!(
             evaluate_virtual_values(&col_star, &get_val),
             evaluate_virtual_values(&col_bare, &get_val)
         );
+    }
 
-        // Globbing, double-star without literal `*v1`, and forward refs still fail.
+    #[test]
+    fn test_invalid_star_virtual_patterns_rejected() {
+        let names = vec!["tb.data".to_string(), "tb.rstn".to_string()];
+        let widths = vec![8u32, 1u32];
         for bad in [
             vec!["v1 = *rstn".to_string(), "v2 = *v*".to_string()],
             vec!["v1 = *rstn".to_string(), "v2 = **v1".to_string()],
