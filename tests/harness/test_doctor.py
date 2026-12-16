@@ -398,7 +398,7 @@ def _serving_mcp(
 
 
 def _mcp_server_rows(
-    root: Path, monkeypatch, capsys, *, verbose: bool, serving: bool
+    root: Path, monkeypatch, capsys, *, verbose: bool, serving: bool, oom_kills: int = 0
 ) -> tuple[int, list[str]]:
     """Run full Doctor in a fresh Sandbox whose start hook served MCP, or failed to.
 
@@ -407,6 +407,10 @@ def _mcp_server_rows(
     root.mkdir()
     booley_dir = write_project(root)
     patch_doctor_environment(monkeypatch, root, booley_dir)
+    if oom_kills:
+        (root.parent / f"{root.name}-cgroup" / "memory.events").write_bytes(
+            f"oom {oom_kills}\noom_kill {oom_kills}\n".encode()
+        )
     with _serving_mcp(monkeypatch, booley_dir, _MCP_SERVER_TOOLS if serving else None) as server:
         port = server.port.getsockname()[1]
         rc = doctor.run_doctor(argparse.Namespace(verbose=verbose, deep=False), root)
@@ -449,6 +453,13 @@ def test_doctor_mcp_server_rows_and_exit_are_pinned(tmp_path, monkeypatch, capsy
         ],
     )
     assert rows[2].startswith("  server log ")
+    # Not serving after cgroup OOM kills: remedy names the OOM kills and [sandbox].memory.
+    rc, rows = _mcp_server_rows(
+        tmp_path / "oom", monkeypatch, capsys, verbose=False, serving=False, oom_kills=2
+    )
+    assert rc == 1
+    assert "2 OOM kills" in rows[1]
+    assert "[sandbox].memory" in rows[1]
 
 
 def _history_git(repo: Path, *args: str) -> None:
@@ -1813,7 +1824,14 @@ def _assert_inside_sandbox_memory(row, result):
 
 def test_sandbox_swap(tmp_path, monkeypatch):
     """ADR 0087: Doctor warns on a ``[sandbox].swap`` the Docker host cannot back."""
-    for row in ("fits", "over-host-swap", "over-host-total", "unparseable", "host-unknown"):
+    for row in (
+        "fits",
+        "sub-gib",
+        "over-host-swap",
+        "over-host-total",
+        "unparseable",
+        "host-unknown",
+    ):
         root = tmp_path / row
         root.mkdir()
         _assert_sandbox_swap_row(row, root, monkeypatch)
@@ -1821,6 +1839,8 @@ def test_sandbox_swap(tmp_path, monkeypatch):
 
 def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
     booley_dir = write_project(tmp_path)
+    if row == "sub-gib":
+        _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "180m"\n')
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     # memory 16g on a Docker host with 32g of memory and 16g of swap.
     fake_sandbox_meminfo(monkeypatch, tmp_path)
@@ -1843,6 +1863,14 @@ def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
             "[sandbox].swap: the Sandbox may swap up to 4g beyond its memory"
             in finding_messages(result, Severity.PASS)
         )
+    elif row == "sub-gib":
+        assert warns == []
+        passes = finding_messages(result, Severity.PASS)
+        assert (
+            "[sandbox].memory = 180m: the Sandbox's memory limit, which sizes the Memory Budget"
+            in passes
+        )
+        assert "[sandbox].swap: the Sandbox may swap up to 45m beyond its memory" in passes
     elif row == "host-unknown":
         assert warns == []
         assert any(

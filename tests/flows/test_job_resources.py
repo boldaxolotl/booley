@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 import pytest
 
+from booley.audit import resource_policy
 from booley.core.timefmt import rfc3339_from_datetime, utc_now_rfc3339
 from booley.flows import job_resources, memory_admission
 from booley.flows.base import SubprocessResult
@@ -346,7 +347,9 @@ def test_unmeasurable_values_are_absent_not_zero(run, tmp_path, monkeypatch):
     # Private seam: host readings; the test fixes what the kernel would report.
     monkeypatch.setattr(job_resources, "_children_rusage", lambda: None)
     monkeypatch.setattr(
-        job_resources, "cgroup_memory_events", lambda: job_resources.MemoryEvents(None, None)
+        resource_policy,
+        "cgroup_memory_events",
+        lambda _path=None: resource_policy.MemoryEvents(None, None),
     )
     monkeypatch.setattr(job_resources, "_container_memory_bytes", lambda: None)
 
@@ -536,11 +539,11 @@ def _oom_counter(monkeypatch, counts, limit=None) -> None:
     Without *limit* the Sandbox reached its limit as often as it saw a kill.
     """
 
-    def events() -> job_resources.MemoryEvents:
+    def events(_path: Path | None = None) -> resource_policy.MemoryEvents:
         kills = next(counts)
-        return job_resources.MemoryEvents(kills, kills if limit is None else next(limit))
+        return resource_policy.MemoryEvents(kills, kills if limit is None else next(limit))
 
-    monkeypatch.setattr(job_resources, "cgroup_memory_events", events)
+    monkeypatch.setattr(resource_policy, "cgroup_memory_events", events)
 
 
 _MAKE_KILLED = (
@@ -1571,21 +1574,6 @@ def test_report_shows_peak_swap_only_when_nonzero(tmp_path, capsys):
     assert resources_cli.run(type("Args", (), {"json": True})(), tmp_path) == 0
     by_key = {s["key"]["target"]: s["peak_swap_mb"] for s in json.loads(capsys.readouterr().out)}
     assert by_key["b"]["max"] == 256.0 and by_key["c"] is None
-
-
-def test_memory_events_reads_both_counters_from_one_snapshot(tmp_path, monkeypatch):
-    events = tmp_path / "memory.events"
-    # Private seam: host readings; the test fixes what the kernel would report.
-    monkeypatch.setattr(job_resources, "_CGROUP_MEMORY_EVENTS", events)
-    events.write_bytes(b"low 0\nhigh 0\noom 3\noom_kill 2\n")
-    assert job_resources.cgroup_memory_events() == job_resources.MemoryEvents(2, 3)
-    # A counter that is absent or garbled is unknown, the other stays known.
-    events.write_bytes(b"oom_kill x\noom 1\n")
-    assert job_resources.cgroup_memory_events() == job_resources.MemoryEvents(None, 1)
-    events.write_bytes(b"low 0\n")
-    assert job_resources.cgroup_memory_events() == job_resources.MemoryEvents(None, None)
-    events.unlink()
-    assert job_resources.cgroup_memory_events() == job_resources.MemoryEvents(None, None)
 
 
 def test_report_handles_empty_unreadable_and_unmeasured_history(tmp_path, capsys):
