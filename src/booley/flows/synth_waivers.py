@@ -71,11 +71,14 @@ def match_synth_waivers(
     return SynthWaiverMatch(tuple(waived), tuple(unwaived), unused)
 
 
-def report_rows(match: SynthWaiverMatch) -> tuple[tuple[str, str], ...]:
+def report_rows(
+    match: SynthWaiverMatch, *, top_comb_loop_note: str | None = None
+) -> tuple[tuple[str, str], ...]:
     """``(label, text)`` report rows: each waived finding, each failing one, each unused waiver.
 
     A failing finding a waiver could accept is followed, once per module and kind,
-    by its ready-to-paste entry as indented lines.
+    by its ready-to-paste entry as indented lines (or *top_comb_loop_note* for a
+    top-attributed combinational loop when supplied).
     """
     rows = [
         ("WAIVED", f"{describe_finding(finding)}: {waiver.reason}")
@@ -84,10 +87,10 @@ def report_rows(match: SynthWaiverMatch) -> tuple[tuple[str, str], ...]:
     offered: set[tuple[str | None, StructuralFindingKind]] = set()
     for finding in match.unwaived:
         text = _failing(finding)
-        entry = waiver_entry(finding)
-        if entry is not None and (finding.module, finding.kind) not in offered:
+        detail = _failing_detail(finding, top_comb_loop_note=top_comb_loop_note)
+        if detail is not None and (finding.module, finding.kind) not in offered:
             offered.add((finding.module, finding.kind))
-            text += "".join(f"\n    {line}" for line in entry.splitlines())
+            text += "".join(f"\n    {line}" for line in detail.splitlines())
         rows.append(("CRITICAL", text))
     rows.extend(
         (
@@ -98,6 +101,18 @@ def report_rows(match: SynthWaiverMatch) -> tuple[tuple[str, str], ...]:
         for waiver in match.unused
     )
     return tuple(rows)
+
+
+def _failing_detail(finding: StructuralFinding, *, top_comb_loop_note: str | None) -> str | None:
+    """Indented guidance under a failing finding: a flattening note or ready-to-paste waiver."""
+    if (
+        top_comb_loop_note is not None
+        and finding.kind is StructuralFindingKind.COMB_LOOP
+        and finding.module is not None
+        and finding.instance == ""
+    ):
+        return top_comb_loop_note
+    return waiver_entry(finding)
 
 
 def waiver_entry(finding: StructuralFinding) -> str | None:

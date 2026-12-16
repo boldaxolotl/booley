@@ -24,6 +24,12 @@ TRACE_HOOK = "booley_structural_trace.tcl"
 WAIVER_XDC = "booley_synth_waivers.xdc"
 FINDINGS_FILE = "booley_structural_findings.txt"
 
+TOP_COMB_LOOP_NOTE = (
+    "Vivado may have flattened an unwaived leaf module into the top module.\n"
+    "Put an intentional loop in a dedicated leaf wrapper module and name it in "
+    "[[synth_waivers]] (or check booley flow synth for unflattened attribution)."
+)
+
 _MARKER = "# Booley: Synth Waiver structural trace."
 _LINE_TAG = "BOOLEY_STRUCTURAL"
 _MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
