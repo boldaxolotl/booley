@@ -13,9 +13,10 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 # Surrogates that ``surrogateescape`` decoding makes of invalid UTF-8 bytes.
@@ -706,6 +707,17 @@ class DesignSites:
     fallback: str | None
 
 
+@dataclass(frozen=True)
+class ElaborationOptions:
+    """Build-context options forwarded to pyslang Target elaboration."""
+
+    defines: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    include_dirs: Sequence[Path] = ()
+    default_timescale: str | None = None
+    timescale_override: str | None = None
+    timescale_error: str | None = None
+
+
 def find_design_sites(
     files: Sequence[DesignFile],
     top: Sequence[str],
@@ -713,18 +725,15 @@ def find_design_sites(
     defines: Mapping[str, str],
     include_dirs: Sequence[Path],
     *,
-    design_defines: Mapping[str, str],
-    design_include_dirs: Sequence[Path],
-    default_timescale: str | None = None,
-    timescale_override: str | None = None,
+    design_options: ElaborationOptions | None = None,
 ) -> DesignSites:
     """Return the sites of every scope file, from one elaboration of all ``files``.
 
     ``files`` are the Target's HDL sources in Target order, parsed as one compilation
     unit (a macro one file defines reaches the next, as in the build); ``top`` names the
     top modules and ``parameters`` the ``NAME=VALUE`` overrides.  The whole design is
-    preprocessed with ``design_defines`` and ``design_include_dirs`` (the build's, in its
-    order); a scope file elaborated alone, in the fallback, with ``defines`` and
+    preprocessed with ``design_options`` (the build's defines, include dirs, and
+    timescale); a scope file elaborated alone, in the fallback, with ``defines`` and
     ``include_dirs``.  When the design cannot
     be elaborated as a whole (a context file that cannot be read, a parser error, or any
     error diagnostic) every scope file goes through :func:`find_sites`, and ``fallback``
@@ -732,14 +741,7 @@ def find_design_sites(
     """
     pyslang = _import_pyslang()
     elaboration = _elaborate_design(
-        pyslang,
-        files,
-        top,
-        parameters,
-        design_defines,
-        design_include_dirs,
-        default_timescale=default_timescale,
-        timescale_override=timescale_override,
+        pyslang, files, top, parameters, design_options or ElaborationOptions()
     )
     if not isinstance(elaboration, str):
         return DesignSites(_design_file_sites(pyslang, elaboration), None)
@@ -807,21 +809,31 @@ def _parse_timescale_override(pyslang: Any, override: str) -> tuple[Any, Any] | 
 
 
 def _resolve_timescales(
-    pyslang: Any, default_timescale: str | None, timescale_override: str | None
+    pyslang: Any, options: ElaborationOptions
 ) -> tuple[Any, tuple[Any, Any] | None] | str:
-    """Parse ``default_timescale`` and ``timescale_override``; return a reason if override fails."""
-    parsed_default = _parse_timescale(pyslang, default_timescale)
-    if not timescale_override:
-        return parsed_default, None
-    parsed_override = _parse_timescale_override(pyslang, timescale_override)
-    if parsed_override is None:
-        return f"unparseable timescale override {timescale_override!r}"
-    if default_timescale and parsed_default is None:
+    """Parse ``options`` timescales; return a single-line fallback reason when invalid."""
+    if options.timescale_error is not None:
+        return options.timescale_error
+    parsed_override: tuple[Any, Any] | None = None
+    if options.timescale_override is not None:
+        parsed_override = _parse_timescale_override(pyslang, options.timescale_override)
+        if parsed_override is None:
+            return f"unparseable timescale override {options.timescale_override!r}"
+    if options.default_timescale is None:
+        return None, parsed_override
+    parsed_default = _parse_timescale(pyslang, options.default_timescale)
+    if parsed_default is not None:
+        return parsed_default, parsed_override
+    if options.timescale_override is not None:
         return (
-            f"unparseable timescale {default_timescale!r} "
-            f"from timescale override {timescale_override!r}"
+            f"unparseable time scale {options.default_timescale!r} "
+            f"from timescale override {options.timescale_override!r}"
         )
-    return parsed_default, parsed_override
+    return (
+        f"unparseable time scale {options.default_timescale!r}; "
+        "fix the Target's timescale option (expected e.g. '1ns/1ps') "
+        "or declare `timescale in every design element"
+    )
 
 
 def _timescale_override_conflict(
@@ -868,14 +880,10 @@ def _elaborate_design(
     files: Sequence[DesignFile],
     top: Sequence[str],
     parameters: Sequence[str],
-    defines: Mapping[str, str],
-    include_dirs: Sequence[Path],
-    *,
-    default_timescale: str | None = None,
-    timescale_override: str | None = None,
+    design_options: ElaborationOptions,
 ) -> _Elaboration | str:
     """Elaborate ``files`` as one compilation unit; the reason it cannot be, as a string."""
-    resolved_ts = _resolve_timescales(pyslang, default_timescale, timescale_override)
+    resolved_ts = _resolve_timescales(pyslang, design_options)
     if isinstance(resolved_ts, str):
         return resolved_ts
     parsed_timescale, parsed_override = resolved_ts
@@ -884,15 +892,17 @@ def _elaborate_design(
     if isinstance(loaded, str):
         return loaded
     buffers, names, scope = loaded
-    options = _preprocessor_options(pyslang, defines, include_dirs)
+    options = _preprocessor_options(pyslang, design_options.defines, design_options.include_dirs)
     tree = pyslang.syntax.SyntaxTree.fromBuffers(buffers, manager, pyslang.Bag([options]))
     compilation = _compile(pyslang, tree, options, top, parameters, parsed_timescale)
     errors = [d for d in compilation.getAllDiagnostics() if d.isError()]
     errors = errors or [d for d in tree.diagnostics if d.isError()]
     if errors:
-        return _first_error(pyslang, manager, names, errors, default_timescale=default_timescale)
-    if parsed_override is not None and timescale_override is not None:
-        conflict = _timescale_override_conflict(compilation, timescale_override, parsed_override)
+        return _first_error(pyslang, manager, names, errors)
+    if parsed_override is not None and design_options.timescale_override is not None:
+        conflict = _timescale_override_conflict(
+            compilation, design_options.timescale_override, parsed_override
+        )
         if conflict is not None:
             return conflict
     scope_buffers = frozenset(buffer.id for buffer, _ in scope.values())
@@ -929,31 +939,21 @@ def _compile(
     return compilation
 
 
-def _timescale_remedy(pyslang: Any, code: Any, default_timescale: str | None) -> str:
+def _timescale_remedy(pyslang: Any, code: Any) -> str:
     """Return a single-line remedy suffix for pyslang timescale diagnostics, else ``""``."""
     diags = pyslang.Diags
     if code == diags.MissingTimeScale:
-        if default_timescale:
-            return (
-                f"; fix the Target's timescale option (unparseable: {default_timescale!r}, "
-                "expected e.g. '1ns/1ps') or declare `timescale in every design element"
-            )
         return (
             "; set the Target's timescale option (e.g. '1ns/1ps') "
             "or declare `timescale in every design element"
         )
-    if any(code == getattr(diags, name, None) for name in _OTHER_TIMESCALE_DIAGS):
+    if any(code == getattr(diags, name) for name in _OTHER_TIMESCALE_DIAGS):
         return "; fix the `timescale or timeunit/timeprecision declaration"
     return ""
 
 
 def _first_error(
-    pyslang: Any,
-    manager: Any,
-    names: Mapping[Any, str],
-    errors: Sequence[Any],
-    *,
-    default_timescale: str | None = None,
+    pyslang: Any, manager: Any, names: Mapping[Any, str], errors: Sequence[Any]
 ) -> str:
     """The first of ``errors`` on one line, with its file's display name, plus how many more."""
     first = errors[0]
@@ -961,7 +961,7 @@ def _first_error(
     name = names.get(location.buffer) or str(manager.getFileName(location))
     message = pyslang.DiagnosticEngine(manager).formatMessage(first)
     more = f" and {len(errors) - 1} more" if len(errors) > 1 else ""
-    remedy = _timescale_remedy(pyslang, first.code, default_timescale)
+    remedy = _timescale_remedy(pyslang, first.code)
     return f"{name}:{manager.getLineNumber(location)}: {message}{more}{remedy}"
 
 

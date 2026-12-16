@@ -2038,6 +2038,15 @@ def test_target_elaboration_applies_default_timescale_to_mixed_design(tmp_path: 
     bad = run("bogus")
     assert bad.fallback is not None and "time scale" in bad.fallback and "bogus" in bad.fallback
 
+    _write(tmp_path, "leaf.sv", "`timescale 1ns/1ps\n" + _LEAF.format(default=1))
+    bad_annotated = run("bogus")
+    assert bad_annotated.fallback is not None and "bogus" in bad_annotated.fallback
+
+    _write(tmp_path, "leaf.sv", _LEAF.format(default=1))
+    _write(tmp_path, "top.sv", top_sv.replace("`timescale 1ns/1ps", "`timescale 1ps/1ns"))
+    bad_hdl = run("1ns/1ps")
+    assert bad_hdl.fallback is not None and "fix the `timescale" in bad_hdl.fallback
+
     _write(tmp_path, "top.sv", top_sv.replace("endmodule", "  vendor_pll pll();\nendmodule"))
     broken = run("1ns/1ps")
     assert broken.fallback is not None and "vendor_pll" in broken.fallback
@@ -2054,7 +2063,7 @@ def test_target_elaboration_timescale_override_and_time_literal_parameter(tmp_pa
     top_tpl = "`timescale {ts}\nmodule top (); logic [7:0] out; leaf u (out); endmodule\n"
     _write(tmp_path, "top.sv", top_tpl.format(ts="10ns/1ns"))
 
-    def run(default_timescale: str, override: str | None = None) -> MutantSelection:
+    def run(default_timescale: str | None, override: str | None = None) -> MutantSelection:
         design = _design(
             "leaf.sv", "top.sv", default_timescale=default_timescale, timescale_override=override
         )
@@ -2066,6 +2075,15 @@ def test_target_elaboration_timescale_override_and_time_literal_parameter(tmp_pa
     coarse = run("1ns/1ps")
     assert coarse.fallback is None and not _leaf_facts(coarse)[1]
 
+    bad_override = run("1ns/1ps", "bad")
+    assert (
+        bad_override.fallback is not None
+        and "unparseable timescale override" in bad_override.fallback
+    )
+
+    bad_combined = run("1ps/1ns", "/1ns")
+    assert bad_combined.fallback is not None and "from timescale override" in bad_combined.fallback
+
     conflict = run("10ns/1ps", "/1ps")
     assert conflict.fallback is not None
     assert "timescale override" in conflict.fallback and "top" in conflict.fallback
@@ -2073,3 +2091,14 @@ def test_target_elaboration_timescale_override_and_time_literal_parameter(tmp_pa
     _write(tmp_path, "top.sv", top_tpl.format(ts="10ns/1ps"))
     matching = run("10ns/1ps", "/1ps")
     assert matching.fallback is None and not _leaf_facts(matching)[1]
+
+    _write(
+        tmp_path,
+        "leaf.sv",
+        "`timescale 10ns/1ns\nmodule leaf (output logic [7:0] out);\n"
+        "  localparam int W = int'(1ns) > 1 ? 8 : 1;\n  logic [W-1:0] c;\n"
+        "  assign c = 1;\n  assign out = 8'(c);\nendmodule\n",
+    )
+    _write(tmp_path, "top.sv", top_tpl.format(ts="10ns/1ns"))
+    prec_only = run(None, "/1ns")
+    assert prec_only.fallback is None and not _leaf_facts(prec_only)[1]

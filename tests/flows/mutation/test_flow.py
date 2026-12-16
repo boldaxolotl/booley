@@ -3406,7 +3406,7 @@ def _write_mixed_timescale_project(
             "1ps/1ps",
             None,
             True,
-            id="verilator-flow-timescale-uses-backend-default",
+            id="verilator-flow-timescale-uses-simulator-default",
         ),
         pytest.param(
             "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: [--timing, --timescale, 1ns/1ps]}\n",
@@ -3416,11 +3416,39 @@ def _write_mixed_timescale_project(
             id="verilator-cli-timescale",
         ),
         pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: ['--timescale/*c*/1ns/']}\n",
+            "1ns/1ps",
+            None,
+            False,
+            id="verilator-cli-partial-and-block-comment",
+        ),
+        pytest.param(
             "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: [--timescale, 10ns/1ns, --timescale-override, /1ps]}\n",
             "10ns/1ps",
             "/1ps",
             False,
             id="verilator-cli-partial-override",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: ['--timescale-override=/1ps', '--timescale-override=1ns/']}\n",
+            "1ns/1ps",
+            "1ns/1ps",
+            False,
+            id="verilator-cli-merged-overrides",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: [--timescale=1ns/1ps]}\n    tools: {verilator: {verilator_options: [--timescale=1ps/1ps]}}\n",
+            "1ns/1ps",
+            None,
+            False,
+            id="verilator-flow-options-precedence",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    tools: {verilator: {verilator_options: ['--timescale=1ns/1ps // comment']}}\n",
+            "1ns/1ps",
+            None,
+            False,
+            id="verilator-legacy-tool-options",
         ),
         pytest.param(
             "    default_tool: icarus\n    flow: sim\n    flow_options: {tool: icarus, timescale: 1ns/1ps}\n",
@@ -3453,7 +3481,7 @@ def test_generation_elaborates_mixed_timescale_target_from_core_options(
     expected_override: str | None,
     expect_wide_time: bool,
 ) -> None:
-    """Backend-accurate timescale propagation elaborates mixed-timescale Targets with Parameters."""
+    """Simulator-accurate timescale propagation elaborates mixed-timescale Targets with Parameters."""
     _write_mixed_timescale_project(tmp_path, target_lines)
     endpoint = _make_endpoint(tmp_path, monkeypatch, target="sim", scope="rtl/leaf.sv")
     generated = endpoint._generate(_run_plan(tmp_path, ("rtl/leaf.sv",)))
@@ -3489,6 +3517,18 @@ def test_generation_elaborates_mixed_timescale_target_from_core_options(
             id="verilator-override-conflict",
         ),
         pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: ['--timescale=']}\n",
+            "",
+            ("unparseable time scale",),
+            id="verilator-empty-timescale-flag",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: [-f, missing.vc]}\n",
+            "",
+            ("cannot read Verilator option file", "missing.vc"),
+            id="verilator-missing-option-file",
+        ),
+        pytest.param(
             "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, timescale: 1ns/1ps}\n",
             "  vendor_pll pll();\n",
             ("vendor_pll",),
@@ -3512,6 +3552,44 @@ def test_generation_mixed_timescale_falls_back_on_invalid_option_or_genuine_erro
     fallback = generated.identity["elaboration_fallback"]
     for fragment in expected_fragments:
         assert fragment in fallback
+
+
+def test_generation_reads_verilator_option_file_and_coarse_precision_override(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verilator ``-f`` option files and coarse precision-only overrides match simulator rules."""
+    (tmp_path / "sim.vc").write_text("--timescale 1ns/1ps\n", encoding="utf-8")
+    _write_mixed_timescale_project(
+        tmp_path,
+        "    default_tool: verilator\n    flow: sim\n"
+        "    flow_options: {tool: verilator, verilator_options: [-f, sim.vc]}\n",
+    )
+    endpoint = _make_endpoint(tmp_path, monkeypatch, target="sim", scope="rtl/leaf.sv")
+    generated = endpoint._generate(_run_plan(tmp_path, ("rtl/leaf.sv",)))
+    assert generated.identity["elaboration"] == "target"
+    _, _, design = endpoint._generator_inputs()
+    assert design is not None and design.default_timescale == "1ns/1ps"
+
+    # Precision-only override coarser than 1ps succeeds when all HDL units declare 10ns/1ns.
+    (tmp_path / "rtl/leaf.sv").write_text(
+        "`timescale 10ns/1ns\nmodule leaf #(parameter int W = 1) (output logic [W-1:0] c, output logic [7:0] out);\n"
+        "  assign c = 1;\n  assign out = 8'(c);\nendmodule\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tb/tb_top.sv").write_text(
+        "`timescale 10ns/1ns\nmodule tb_top #(parameter int W = 1) ();\n"
+        "  logic [W-1:0] c;\n  logic [7:0] out;\n  leaf #(.W(W)) u (c, out);\nendmodule\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "design.core").write_text(
+        (tmp_path / "design.core")
+        .read_text(encoding="utf-8")
+        .replace("[-f, sim.vc]", "[--timescale-override, /1ns]"),
+        encoding="utf-8",
+    )
+    endpoint2 = _make_endpoint(tmp_path, monkeypatch, target="sim", scope="rtl/leaf.sv")
+    generated2 = endpoint2._generate(_run_plan(tmp_path, ("rtl/leaf.sv",)))
+    assert generated2.identity["elaboration"] == "target"
 
 
 def test_widened_operand_drop_renders_minimal_site_across_report_surfaces(

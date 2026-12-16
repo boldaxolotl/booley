@@ -19,6 +19,7 @@ from booley.flows.mutation.operators import (
     OPERATOR_NAMES,
     PYSLANG_MISSING_MESSAGE,
     DesignFile,
+    ElaborationOptions,
     MissingPyslangError,
     MutantGeneratorError,
     Site,
@@ -97,6 +98,7 @@ class TargetDesign:
     builtin_defines: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     default_timescale: str | None = None
     timescale_override: str | None = None
+    timescale_error: str | None = None
 
 
 def generate_mutants(
@@ -134,12 +136,16 @@ def generate_mutants(
             [f"{name}={value}" for name, value in design.parameters.items()],
             defines,
             include_paths,
-            design_defines={**design.builtin_defines, **defines},
-            design_include_dirs=[
-                root / rel for rel in _relative_paths(root, design.include_dirs, "include_dirs")
-            ],
-            default_timescale=design.default_timescale,
-            timescale_override=design.timescale_override,
+            design_options=ElaborationOptions(
+                defines={**design.builtin_defines, **defines},
+                include_dirs=[
+                    root / rel
+                    for rel in _relative_paths(root, design.include_dirs, "include_dirs")
+                ],
+                default_timescale=design.default_timescale,
+                timescale_override=design.timescale_override,
+                timescale_error=design.timescale_error,
+            ),
         )
         sites, fallback = found.sites, found.fallback
     candidates: dict[str, Mutant] = {}  # by ID: identical sites collapse to one Mutant
