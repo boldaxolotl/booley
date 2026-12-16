@@ -800,8 +800,10 @@ Try:
   stamp. Then run `booley projects prune-stamps <root>`: it exits 0, removes
   the stamp (confirmed absent on rerun), and keeps its managed image tags;
   `booley projects forget --purge <root>` (passing the absolute `<root>` path)
-  then removes its unused managed image tags (or keeps them as `in-use` if the
-  UART Sandbox or a borrowed container shares that published image ID; never
+  then removes its managed image tags (even when the UART Sandbox or a borrowed
+  container runs on that shared image ID, because `booley-sandbox:latest` or
+  another live tag preserves the image; a tag stays `in-use` only if `<root>`'s
+  own container uses it or it is the sole live tag of an in-use image; never
   stop borrowed containers).
 - `booley projects forget --purge` on a disposable Project: initialize a
   disposable Git Project with an initial commit, create
@@ -825,17 +827,17 @@ Try:
   `booley projects forget <root>` first to confirm it forgets the root and
   lists leftover managed image tags and state volumes without deleting them;
   then run `booley projects forget --purge <root>` (passing the absolute
-  `<root>` path) to confirm it exits 0, removes the disposable Project's unused
-  overlay image tag and state volumes (printing
-  `No Docker resources left behind` when no other container shares
-  `booley-sandbox`'s image ID; if the UART Sandbox or a borrowed container
-  still uses that image ID, the Project's managed parent tag such as `-wheel`
-  or `-release` stays `in-use` while the overlay tag and state volumes are
-  removed), keeps `.booley/t3-worktrees/` intact on disk as a plain Git
-  worktree, and leaves borrowed images and resources (shipped Booley
-  base/substrate images, the supplied external image, the UART Project's image
-  and volumes, and untagged dangling images) untouched. Remove the disposable
-  worktree and directory afterward.
+  `<root>` path) to confirm it exits 0, removes the disposable Project's
+  managed image tags (including shared parent tags such as `-wheel` or
+  `-release`, even while the UART Sandbox or a borrowed container runs on
+  `booley-sandbox`'s image ID) and unused state volumes and prints
+  `No Docker resources left behind` (a tag stays `in-use` only if `<root>`'s
+  own container uses it or it is the sole live tag of an in-use image), keeps
+  `.booley/t3-worktrees/` intact on disk as a plain Git worktree, and leaves
+  borrowed images and resources (shipped Booley base/substrate images, the
+  supplied external image, the UART Project's image, tag, and volumes, and
+  untagged dangling images) untouched. Remove the disposable worktree and
+  directory afterward.
 - UART Project and run cleanup: exercise Booley's own cleanup:
   `booley session down`, worktree removal per the child rules, and
   `booley projects forget`. Record any owned process or container left behind

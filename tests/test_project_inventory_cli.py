@@ -35,7 +35,7 @@ from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import sandbox_image
 
-_A, _B, _C = ("sha256:" + digit * 64 for digit in "abc")
+_A, _B, _C, _D = ("sha256:" + digit * 64 for digit in "abcd")
 _CONTAINER = "c" * 64
 
 
@@ -257,6 +257,7 @@ def test_forget_lists_leftovers_with_sizes_and_tags(
     volume = min(sandbox_spec.state_volume_names(project_name_id(root)))
     docker.volumes[volume] = {}
     docker.containers[_CONTAINER] = {"Image": _B, "Volumes": [volume]}
+    docker.containers["d" * 64] = {"Image": _A}
     docker.networks["licensed"] = {"booley.project-id": min(accepted_project_labels(root))}
 
     assert _cli("projects", "forget", str(project)) == 0
@@ -264,7 +265,7 @@ def test_forget_lists_leftovers_with_sizes_and_tags(
     table = render_table(
         ["Kind", "Name", "Size", "Reason", "Tags"],
         [
-            ["image", _A, "1GB", "shared", f"mirror:x, {project_image_name(project)}:latest"],
+            ["image", _A, "1GB", "shared", f"{project_image_name(project)}:latest"],
             ["volume", volume, "1GB", "in-use", ""],
             ["network", "licensed", "", "labelled", ""],
         ],
@@ -287,8 +288,10 @@ def test_forget_purge_removes_unused_own_tags_and_names_the_rest(
         }
     )
     legacy = _plant_legacy_ownership(project)
-    volume = min(sandbox_spec.state_volume_names(project_name_id(str(project.resolve()))))
+    root = str(project.resolve())
+    volume = min(sandbox_spec.state_volume_names(project_name_id(root)))
     docker.volumes[volume] = {}
+    docker.containers["d" * 64] = {"Image": _B}
     assert _cli("projects", "forget", str(project)) == 0
     first = capsys.readouterr().out
     assert f"booley projects forget --purge {quote_arg(str(project))}" in first
@@ -299,17 +302,27 @@ def test_forget_purge_removes_unused_own_tags_and_names_the_rest(
     output = capsys.readouterr().out
     assert f"Removed: {family}-wheel:latest\nRemoved: {family}:latest\n" in output
     assert "No Docker resources left behind" in output and "mirror:x" in docker.images
+    assert "d" * 64 in docker.containers
     assert dangling in docker.images
     assert legacy.read_text(encoding="utf-8") == "{corrupt-pre-0.6.0-ownership"
     assert "in-use:" not in output
     assert f"Removed: {volume}\n" in output and volume not in docker.volumes
-    docker.images[f"{family}-busy:latest"] = _C
+    docker.images.update(
+        {f"{family}-busy:latest": _C, f"{family}-own:latest": _D, "booley-sandbox:latest": _D}
+    )
     docker.containers[_CONTAINER] = _C
+    docker.containers["e" * 64] = {
+        "Image": _D,
+        "Labels": {"booley.project-id": min(accepted_project_labels(root))},
+    }
     assert _cli("projects", "forget", "--purge", str(project)) == 0
+    second = capsys.readouterr().out
     assert (
         f"in-use: kept because a container still uses it; rerun `booley projects forget --purge {quote_arg(str(project))}`"
-        in capsys.readouterr().out
+        in second
     )
+    assert f"{family}-busy:latest" in second and f"{family}-own:latest" in second
+    assert "booley-sandbox:latest" not in second
     # Every removal is the exact release of one of the Project's own tags.
     assert {tuple(call) for call in docker.removals()} == {
         ("image", "rm", "--no-prune", f"{family}:latest"),

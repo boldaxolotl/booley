@@ -13,7 +13,10 @@ import logging
 import re
 import subprocess
 from functools import partial
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 from booley.core import docker_cli
 from booley.core.boundary import require_bool_value, require_str_value
@@ -238,13 +241,16 @@ def validated_image_id(value: str) -> str:
     return value
 
 
-def container_image_ids_strict() -> frozenset[str]:
-    """Observe immutable images of ALL containers, including stopped and foreign ones."""
-    output = strict_docker(["container", "ls", "--all", "--quiet", "--no-trunc"])
+def container_image_ids_strict(*, filters: Sequence[str] = ()) -> frozenset[str]:
+    """Observe immutable images of matching containers, including stopped and foreign ones."""
+    args = ["container", "ls", "--all", "--quiet", "--no-trunc"]
+    for flt in filters:
+        args.extend(["--filter", flt])
+    output = strict_docker(args)
     ids = output.splitlines()
     if any(re.fullmatch(r"[0-9a-f]{64}", value) is None for value in ids):
         raise RuntimeError("malformed Docker container listing")
-    images = set()
+    images: set[str] = set()
     for container in ids:
         image = strict_inspect(
             "container", container, "{{json .Image}}", partial(require_str_value, allow_empty=True)

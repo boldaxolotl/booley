@@ -385,6 +385,7 @@ def test_managed_tag_ownership_and_project_purge_plan() -> None:
         E(_img("2"), f"{fam}:latest", 14),
         E(_img("3"), f"{fam}-active:latest", 12),
         E(_img("4"), f"{fam}-shared:latest", 11),
+        E(_img("4"), f"{other}:latest", 11),
         E(_img("4"), "booley-sandbox:latest", 11),
         E(_img("5"), "ghcr.io/boldaxolotl/booley-sandbox:<none>", 8),
         E(_img("5"), "ghcr.io/boldaxolotl/booley-sandbox:0.6.0", 8),
@@ -395,20 +396,30 @@ def test_managed_tag_ownership_and_project_purge_plan() -> None:
         E(_img("a"), f"{fam}-substrate@{_img('a')}", 5),
         E(_img("b"), f"{fam}@{_img('b')}", 5),
         E(_img("c"), "localhost:5000/repo", 5),
+        E(_img("d"), f"{fam}-own-live:latest", 13),
+        E(_img("d"), "booley-sandbox:latest", 13),
+        E(_img("e"), f"{fam}-dup-a:latest", 10),
+        E(_img("e"), f"{fam}-dup-b:latest", 10),
     )
     plan = c.plan_project_purge(
         proj_id,
         inventory,
-        in_use_image_ids={_img("3")},
+        in_use_image_ids={_img("3"), _img("4"), _img("d"), _img("e")},
+        project_in_use_image_ids={_img("d")},
         owned_state_volumes={"demo-state-old", "demo-state-live"},
         state_volumes={"demo-state-old": False, "demo-state-live": True, "other-state-old": False},
     )
     assert plan.removable_tags == (
         f"{fam}:latest",
         f"{fam}-shared:latest",
+        f"{fam}-dup-a:latest",
         f"{fam}-substrate:latest",
     )
-    assert plan.retained_in_use_tags == (f"{fam}-active:latest",)
+    assert plan.retained_in_use_tags == (
+        f"{fam}-active:latest",
+        f"{fam}-dup-b:latest",
+        f"{fam}-own-live:latest",
+    )
     assert plan.shared_image_ids == (_img("4"),)
     assert plan.ignored_dangling_ids == (_img("8"), _img("9"), _img("a"), _img("b"), _img("c"))
     assert plan.removable_volumes == ("demo-state-old",)

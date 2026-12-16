@@ -502,11 +502,42 @@ def classify_configured_image(configured: str | None, *, project_identity: str) 
     return OwnershipKind.MANAGED if managed else OwnershipKind.EXTERNAL
 
 
+def _partition_managed_tags(
+    project_identity: str,
+    inventory: Sequence[ImageInventoryEntry],
+    *,
+    in_use_image_ids: AbstractSet[str],
+    project_in_use_image_ids: AbstractSet[str],
+) -> tuple[list[ImageInventoryEntry], list[str]]:
+    live_tags: dict[str, set[str]] = {}
+    managed: dict[str, ImageInventoryEntry] = {}
+    for e in inventory:
+        if not _is_live_tag(e.reference):
+            continue
+        live_tags.setdefault(e.image_id, set()).add(e.reference)
+        if is_project_managed_tag(project_identity, e.reference):
+            prev = managed.get(e.reference)
+            if prev is None or e.layer_count > prev.layer_count:
+                managed[e.reference] = e
+    removable: list[ImageInventoryEntry] = []
+    retained: list[str] = []
+    for e in sorted(managed.values(), key=lambda item: (-item.layer_count, item.reference)):
+        if e.image_id in project_in_use_image_ids or (
+            e.image_id in in_use_image_ids and len(live_tags[e.image_id]) <= 1
+        ):
+            retained.append(e.reference)
+        else:
+            removable.append(e)
+            live_tags[e.image_id].discard(e.reference)
+    return removable, retained
+
+
 def plan_project_purge(
     project_identity: str,
     inventory: Sequence[ImageInventoryEntry],
     *,
     in_use_image_ids: AbstractSet[str],
+    project_in_use_image_ids: AbstractSet[str] = frozenset(),
     owned_state_volumes: AbstractSet[str] = frozenset(),
     state_volumes: Mapping[str, bool] | None = None,
 ) -> ProjectPurgePlan:
@@ -517,19 +548,17 @@ def plan_project_purge(
         for e in inventory
         if _is_live_tag(e.reference) and not is_project_managed_tag(project_identity, e.reference)
     }
-    removable: list[ImageInventoryEntry] = []
-    retained: list[str] = []
-    dangling: set[str] = set()
-    for e in inventory:
-        if not _is_live_tag(e.reference):
-            if e.image_id not in tagged_ids:
-                dangling.add(e.image_id)
-        elif is_project_managed_tag(project_identity, e.reference):
-            if e.image_id in in_use_image_ids:
-                retained.append(e.reference)
-            else:
-                removable.append(e)
-    removable.sort(key=lambda item: (-item.layer_count, item.reference))
+    dangling = {
+        e.image_id
+        for e in inventory
+        if not _is_live_tag(e.reference) and e.image_id not in tagged_ids
+    }
+    removable, retained = _partition_managed_tags(
+        project_identity,
+        inventory,
+        in_use_image_ids=in_use_image_ids,
+        project_in_use_image_ids=project_in_use_image_ids,
+    )
     vols = state_volumes or {}
     rem_vols = sorted(v for v, used in vols.items() if v in owned_state_volumes and not used)
     keep_vols = sorted(v for v, used in vols.items() if v in owned_state_volumes and used)
