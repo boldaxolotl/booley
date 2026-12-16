@@ -2952,10 +2952,59 @@ def _grade_sim_bad_selftest(project, report_dir, case, result, label, _pass, _wa
     return True
 
 
+def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str]) -> str:
+    """Return an actionable fix hint for a failed simulation bad self-test."""
+    if result.returncode == _TOOL_EXIT_PASS:
+        return (
+            "check that the bad overlay under .booley/config/selftest/sim/bad-overlay/ "
+            "injects a defect the selected smoke Test catches; if the bad design did fail "
+            "in the log, fix the Simulation Flow's verdict or sentinel configuration"
+        )
+    output = f"{result.stderr or ''}\n{result.stdout or ''}"
+    error_kind = selftest_overlay.classify_overlay_error_output(output)
+    if error_kind == "unmatched":
+        return (
+            "fix the bad overlay under .booley/config/selftest/sim/bad-overlay/ so each "
+            "relative path matches a staged file in the Target's FuseSoC build tree "
+            "(the copyto path, or src/<sanitized_core>/<path> without copyto)"
+        )
+    if error_kind == "config":
+        return (
+            "fix the bad overlay under .booley/config/selftest/sim/bad-overlay/ "
+            "(non-empty regular files only, no symlinks, staying inside the build tree)"
+        )
+    if error_kind == "runtime":
+        return (
+            "fix the Doctor runtime view or [flows.sim].run_cwd permissions, symlinks, "
+            "or directory layout shown above so the bad run can stage"
+        )
+    return (
+        "inspect the Simulation Flow error above (not an overlay configuration error); "
+        "fix the Flow, Target, or toolchain so the bad run produces a graded design failure"
+    )
+
+
+def _bad_selftest_hint(flow_name: str, result: subprocess.CompletedProcess[str]) -> str:
+    """Return a flow-appropriate fix hint for a bad self-test failure."""
+    if flow_name == "sim":
+        return _sim_bad_selftest_hint(result)
+    if result.returncode == _TOOL_EXIT_PASS:
+        return (
+            "the Flow reports pass on a failing build - it is trusting a "
+            "stale artifact or ignoring the build exit code (QA-4)"
+        )
+    return (
+        "the fail-path response likely violates the finding contract (e.g. a "
+        "finding with an empty 'file'); sanitize lint findings so a real "
+        "failure grades as 'fail', not contract_error (QA-5)"
+    )
+
+
 def _grade_selftest_result(
-    result: subprocess.CompletedProcess,
+    result: subprocess.CompletedProcess[str],
     label: str,
     *,
+    flow_name: str,
     expect_pass: bool,
     _pass: Check,
     _fail: Fail,
@@ -2978,16 +3027,13 @@ def _grade_selftest_result(
     elif rc == _TOOL_EXIT_PASS:
         _fail(
             f"{label} FALSE-PASSED (exit 0) on a known-bad design",
-            "the Flow reports pass on a failing build - it is trusting a "
-            "stale artifact or ignoring the build exit code (QA-4)",
+            _bad_selftest_hint(flow_name, result),
         )
         _print_output_excerpt(result)
     else:
         _fail(
             f"{label} returned an infra error (exit {rc}) instead of a graded failure",
-            "the fail-path response likely violates the finding contract (e.g. a "
-            "finding with an empty 'file'); sanitize lint findings so a real "
-            "failure grades as 'fail', not contract_error (QA-5)",
+            _bad_selftest_hint(flow_name, result),
         )
         _print_output_excerpt(result)
 
@@ -3028,7 +3074,9 @@ def _run_one_selftest(
     elif flow_name == "sim" and not expect_pass and result.returncode == _TOOL_EXIT_DESIGN_FAIL:
         completed = _grade_sim_bad_selftest(project, check.root, case, result, label, _pass, _warn)
     else:
-        _grade_selftest_result(result, label, expect_pass=expect_pass, _pass=_pass, _fail=fail)
+        _grade_selftest_result(
+            result, label, flow_name=flow_name, expect_pass=expect_pass, _pass=_pass, _fail=fail
+        )
         completed = True
     # Graded: the Simulation Record was read above, so the reports may go now.
     check.finish(failed=bool(failures))

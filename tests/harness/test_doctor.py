@@ -2155,7 +2155,7 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
 
 
 @pytest.mark.parametrize(
-    ("exit_by_kind", "stderr", "expected", "shown"),
+    ("exit_by_kind", "stderr", "expected", "shown", "bad_fix_includes", "bad_fix_excludes"),
     [
         (
             {"good": 1, "bad": 0},
@@ -2165,6 +2165,8 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
                 (Severity.FAIL, f"{_BAD_CASE} FALSE-PASSED (exit 0) on a known-bad design"),
             ],
             (),
+            (".booley/config/selftest/sim/bad-overlay/", "verdict"),
+            ("QA-4", "QA-5", "stale artifact"),
         ),
         (
             {"good": 0, "bad": 2},
@@ -2178,6 +2180,8 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
             ],
             # The tool's own output reaches the user, its reason line after the first included.
             tuple(_INFRA_STDERR.splitlines()),
+            ("Simulation Flow error", "not an overlay configuration error"),
+            ("QA-4", "QA-5", "lint"),
         ),
         (
             {"good": "timeout", "bad": 1},
@@ -2188,14 +2192,58 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
             ],
             # The remedy names the stage-specific knobs (084f0000b).
             ("[flows.sim].build_timeout_ms", "[flows.sim].timeout_ms"),
+            (),
+            (),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "Simulation Record execution failed: self-test overlay file matches no staged file in the resolved build tree: top.sv\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("matches no staged file in the resolved build tree: top.sv",),
+            (".booley/config/selftest/sim/bad-overlay/", "copyto", "src/"),
+            ("QA-4", "QA-5", "lint"),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "Simulation Record execution failed: could not stage Doctor runtime view: Permission denied\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("could not stage Doctor runtime view: Permission denied",),
+            ("Doctor runtime view", "[flows.sim].run_cwd"),
+            ("copyto", "src/", "QA-4", "QA-5", "lint"),
         ),
     ],
-    ids=["good-fails-bad-false-passes", "bad-infra-error", "good-timeout"],
+    ids=[
+        "good-fails-bad-false-passes",
+        "bad-infra-error",
+        "good-timeout",
+        "bad-overlay-unmatched",
+        "bad-overlay-runtime-error",
+    ],
 )
 def test_deep_selftest_grades_each_fail_path(
-    tmp_path, monkeypatch, capsys, exit_by_kind, stderr, expected, shown
+    tmp_path,
+    monkeypatch,
+    capsys,
+    exit_by_kind,
+    stderr,
+    expected,
+    shown,
+    bad_fix_includes,
+    bad_fix_excludes,
 ):
-    """QA-4/QA-5: --deep proves a verification Flow can DETECT a bad design."""
+    """--deep proves a verification Flow can DETECT a bad design."""
     result, launches = _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, stderr=stderr)
 
     # Each launch drained the text printed before it.
@@ -2215,6 +2263,11 @@ def test_deep_selftest_grades_each_fail_path(
             assert folders[kind].parent.parent.name == f"sim.sim_fast+selftest-{kind}"
             assert f.fix.endswith(f"; see {folders[kind]}")
             assert (f.check_id, f.subject) == ("flow.selftest", f"sim:{kind}")
+            if kind == "bad":
+                for text in bad_fix_includes:
+                    assert text in f.fix
+                for text in bad_fix_excludes:
+                    assert text not in f.fix
     record = doctor_deep.load_deep_record(tmp_path / ".booley")
     assert record is not None
     assert "flow.selftest" in record.reasons

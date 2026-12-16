@@ -317,7 +317,11 @@ Then replace the counter in `rtl/my_ip.sv` with your design and grow the
 testbench, keeping the generated wiring as the pattern. Refresh
 `config/selftest/sim/bad-overlay/<top>.sv` under your selected Booley Directory
 to match the current interface, keeping it buildable and behaviorally failing
-the selected smoke Test. Re-run the Doctor check
+the selected smoke Test. The top-level `<top>.sv` overlay path matches the
+scaffold `.core`'s `copyto: <top>.sv` entry; if you remove `copyto` or overlay
+a non-scaffold `.core` entry without `copyto`, mirror its staged FuseSoC path
+`src/<sanitized_core>/<path>` instead (see
+[Self-test fixtures](DOCTOR.md#self-test-fixtures)). Re-run the Doctor check
 whenever the shape of the project changes (new Target, new flow, new
 constraints). From there, start [your first task](#your-first-task).
 
