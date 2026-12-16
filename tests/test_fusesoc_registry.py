@@ -607,6 +607,66 @@ class TestResolveTargetHandleReal:
         assert len(result.rtl_files) == 2
         assert (result.build_root / "Makefile").exists()
 
+    @pytest.mark.parametrize(
+        ("link_rel", "rel_target", "expect_hazard"),
+        [
+            ("src/a/lib/taxi", "../../..", True),
+            ("self_alias", ".", True),
+            ("src/a/lib/up", "../../../..", True),
+            ("lib/build", "..", False),
+        ],
+        ids=["nested", "root-self", "above-root", "excluded-name"],
+    )
+    def test_real_setup_excludes_recursive_symlink_aliases(
+        self, tmp_path: Path, link_rel: str, rel_target: str, expect_hazard: bool
+    ) -> None:
+        pytest.importorskip("fusesoc")
+        project = tmp_path / "proj"
+        core_text = _CORE_TEXT.replace(
+            "filesets:\n  rtl:\n", "filesets:\n  rtl:\n    depend: ['::dep:0']\n"
+        )
+        _write_core(project, core_text)
+        touch_declared_sources(project)
+        link = project / link_rel
+        dep_dir = link.parent / "dep"
+        dep_dir.mkdir(parents=True, exist_ok=True)
+        (dep_dir / "dep.v").write_bytes(b"module dep; endmodule\n")
+        (dep_dir / "dep.core").write_bytes(
+            b"CAPI=2:\nname: ::dep:0\nfilesets:\n  rtl: {files: [dep.v], file_type: verilogSource}\n"
+            b"targets:\n  default: {filesets: [rtl]}\n"
+        )
+        symlink_or_skip(link, Path(rel_target), target_is_directory=True)
+        stderrs: list[str] = []
+
+        def runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            done = subprocess.run(cmd, check=False, timeout=hang_guard_s(), **kwargs)
+            stderrs.append(done.stderr or "")
+            return done
+
+        catalog = TargetCatalog.build(project)
+        handle = catalog.select("sim")
+        inspection = catalog.inspect(handle)
+        result = resolve_target_handle(
+            handle,
+            build_root=tmp_path / "build",
+            fusesoc_cmd=_fusesoc_cmd(),
+            export=False,
+            runner=runner,
+        )
+        assert not any("Replacing" in err for err in stderrs), stderrs
+        assert all(link_rel not in item.path for item in inspection.inputs)
+        assert "rtl/counter.sv" in inspection.rtl_files
+        assert all(link_rel not in f.name.replace("\\", "/") for f in result.files)
+        assert any(Path(f.name).name == "dep.v" for f in result.files)
+        plan = core_discovery.prepare_core_library_plan(project)
+        assert str(link.parent.resolve() / link.name) in plan.ignored_dirs[0]
+        assert str(project.resolve()) not in plan.ignored_dirs[0]
+        if expect_hazard:
+            assert any(
+                h.kind == "recursive-symlink" and h.path == link
+                for h in core_discovery.core_setup_hazards(project)
+            )
+
 
 def test_declared_string_inspection_remains_read_only(tmp_path: Path):
     (tmp_path / "top.sv").write_text('module top #(parameter string NAME="X")(); endmodule\n')
