@@ -2151,11 +2151,16 @@ def _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, *, inside=False, 
 
 _GOOD_CASE = "sim self-test good case 'sim_fast'"
 _BAD_CASE = "sim self-test bad case 'sim_fast + bad overlay'"
-_INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report has no verdict\n"
+_INFRA_STDERR = (
+    "Simulation Record execution failed: fusesoc run --setup --target sim_fast "
+    "acme:lib:uart:1 failed (exit 1):\n"
+    "INFO: Preparing acme:lib:uart:1\n"
+    "ERROR: Unknown core 'missing:dep:core:0'\n"
+)
 
 
 @pytest.mark.parametrize(
-    ("exit_by_kind", "stderr", "expected", "shown"),
+    ("exit_by_kind", "stderr", "expected", "shown", "fix_includes"),
     [
         (
             {"good": 1, "bad": 0},
@@ -2164,6 +2169,7 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
                 (Severity.FAIL, f"{_GOOD_CASE} did not pass (exit 1)"),
                 (Severity.FAIL, f"{_BAD_CASE} FALSE-PASSED (exit 0) on a known-bad design"),
             ],
+            (),
             (),
         ),
         (
@@ -2178,6 +2184,33 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
             ],
             # The tool's own output reaches the user, its reason line after the first included.
             tuple(_INFRA_STDERR.splitlines()),
+            ("ERROR: Unknown core 'missing:dep:core:0'",),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            (),
+            ("simulation failed before grading",),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "overlay staging failed\nfirst detail\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("overlay staging failed", "first detail"),
+            ("overlay staging failed; first detail",),
         ),
         (
             {"good": "timeout", "bad": 1},
@@ -2188,12 +2221,19 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
             ],
             # The remedy names the stage-specific knobs (084f0000b).
             ("[flows.sim].build_timeout_ms", "[flows.sim].timeout_ms"),
+            (),
         ),
     ],
-    ids=["good-fails-bad-false-passes", "bad-infra-error", "good-timeout"],
+    ids=[
+        "good-fails-bad-false-passes",
+        "bad-infra-error",
+        "bad-infra-error-empty-output",
+        "bad-infra-error-non-colon",
+        "good-timeout",
+    ],
 )
 def test_deep_selftest_grades_each_fail_path(
-    tmp_path, monkeypatch, capsys, exit_by_kind, stderr, expected, shown
+    tmp_path, monkeypatch, capsys, exit_by_kind, stderr, expected, shown, fix_includes
 ):
     """QA-4/QA-5: --deep proves a verification Flow can DETECT a bad design."""
     result, launches = _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, stderr=stderr)
@@ -2215,6 +2255,11 @@ def test_deep_selftest_grades_each_fail_path(
             assert folders[kind].parent.parent.name == f"sim.sim_fast+selftest-{kind}"
             assert f.fix.endswith(f"; see {folders[kind]}")
             assert (f.check_id, f.subject) == ("flow.selftest", f"sim:{kind}")
+            if kind == "bad" and fix_includes:
+                assert all(text in f.fix for text in fix_includes), f.fix
+                lowered = f.fix.lower()
+                for forbidden in ("lint", "finding", "contract_error", "qa-5"):
+                    assert forbidden not in lowered, f.fix
     record = doctor_deep.load_deep_record(tmp_path / ".booley")
     assert record is not None
     assert "flow.selftest" in record.reasons
@@ -2223,6 +2268,32 @@ def test_deep_selftest_grades_each_fail_path(
     for (argv, env, _text), kind in zip(launches, ("good", "bad"), strict=True):
         assert argv[:3] == [sys.executable, "-m", "booley.flows.sim"]
         assert env[doctor_selftest.INTERNAL_KIND_ENV] == kind
+
+
+@pytest.mark.parametrize(
+    ("flow_name", "stdout", "stderr", "expected_in", "forbidden"),
+    [
+        ("lint", "", "contract_error", "finding contract", ("qa-5", "simulation")),
+        (
+            "sim",
+            "stdout failure\nextra line\n",
+            "",
+            "stdout failure; extra line",
+            ("lint", "qa-5"),
+        ),
+        ("sim", "", f"{'w' * 125}:\nERROR: real cause\n", "(ERROR: real cause)", ("w" * 125,)),
+        ("sim", "", f"ERROR: {'x' * 260}\n", "...)", ("x" * 260,)),
+    ],
+    ids=["lint-no-qa5", "sim-stdout-fallback", "sim-long-wrapper", "sim-truncated-cause"],
+)
+def test_selftest_infra_error_hint_formats_lint_and_sim_causes(
+    flow_name, stdout, stderr, expected_in, forbidden
+):
+    proc = subprocess.CompletedProcess(["booley"], 2, stdout=stdout, stderr=stderr)
+    hint = doctor._selftest_infra_error_hint(flow_name, proc)
+    assert expected_in in hint
+    for text in forbidden:
+        assert text not in hint.lower()
 
 
 def test_deep_selftest_runs_in_place_inside_the_sandbox(tmp_path, monkeypatch, capsys):
