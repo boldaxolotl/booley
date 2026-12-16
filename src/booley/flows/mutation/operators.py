@@ -42,7 +42,8 @@ class SourceParseError(MutantGeneratorError):
     def __init__(self, failures: Sequence[tuple[str, str]]) -> None:
         self.failures = tuple(failures)
         detail = "\n".join(f"{name}:\n{diagnostic}" for name, diagnostic in self.failures)
-        super().__init__(f"cannot parse {len(self.failures)} source file(s):\n{detail}")
+        noun = "source file" if len(self.failures) == 1 else "source files"
+        super().__init__(f"cannot parse {len(self.failures)} {noun}:\n{detail}")
 
 
 @dataclass(frozen=True)

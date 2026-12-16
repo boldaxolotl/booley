@@ -1472,9 +1472,10 @@ def test_build_failure_cap_scores_the_kept_mutants(
     assert result.detail["invalid_dropped"] == [ranked[i].id for i in (0, 2, 3)]
     assert [row["id"] for row in result.detail["classified"]] == [ranked[1].id]
     assert (result.detail["total_scored"], result.detail["total_valid"]) == (1, 1)
-    shortfall = "only 1 Mutants could be scored (3 requested)"
+    shortfall = "only 1 Mutant could be scored (3 requested)"
     assert result.detail["shortfall"] == shortfall
     assert f"[mutation_test] {shortfall}" in result.report_text
+    assert result.report_text.splitlines()[0].startswith("[mutation_test] 1 Mutant (")
     if min_detected is None:
         assert result.exit_code == EXIT_SUCCESS, result.report_text
         assert result.detail["min_detected"] == 1
@@ -1908,13 +1909,18 @@ def test_baseline_that_times_out_is_inconclusive(tmp_path: Path, monkeypatch) ->
     assert fake.runs == [None]  # no Mutant ran
 
 
-def test_identity_is_in_results_and_manifest(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("count", "mutants_label"), [(1, "1 Mutant"), (2, "2 Mutants")], ids=["singular", "plural"]
+)
+def test_identity_is_in_results_and_manifest(
+    tmp_path: Path, monkeypatch, count: int, mutants_label: str
+) -> None:
     from booley.flows.mutation.generator import GENERATOR_VERSION
 
     progress: list[str] = []
     monkeypatch.setattr(MutationFlow, "emit_progress", lambda _self, line: progress.append(line))
 
-    _, result, _ = _campaign(tmp_path, monkeypatch, count=2, min_detected=0, seed=5)
+    _, result, _ = _campaign(tmp_path, monkeypatch, count=count, min_detected=0, seed=5)
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     digest = "sha256:" + hashlib.sha256((tmp_path / _SCOPE).read_bytes()).hexdigest()
@@ -1923,7 +1929,7 @@ def test_identity_is_in_results_and_manifest(tmp_path: Path, monkeypatch) -> Non
         "generator_version": GENERATOR_VERSION,
         "pyslang_version": importlib.metadata.version("pyslang"),
         "seed": 5,
-        "count": 2,
+        "count": count,
         "verilator_version": _VERILATOR_VERSION,  # a Verilator Target records its version
         "elaboration": "per-file",  # the scope file alone does not elaborate: undeclared names
     }
@@ -1931,6 +1937,7 @@ def test_identity_is_in_results_and_manifest(tmp_path: Path, monkeypatch) -> Non
     identity = dict(result.detail["identity"])
     reason = identity.pop("elaboration_fallback")
     assert reason.startswith(f"{_SCOPE}:")
+    assert f"target: {mutants_label}" in progress
     assert f"Mutant generation: per-file elaboration ({reason})" in progress
     assert identity == expected
     assert result.report_text.splitlines()[2] == _DUPLICATE_RISK_LINE
@@ -1946,12 +1953,13 @@ def test_identity_is_in_results_and_manifest(tmp_path: Path, monkeypatch) -> Non
     ):
         assert line in markdown
     # An explicit count is shown as the bare number and adds no auto fields.
-    assert "- Count: 2\n" in markdown
+    assert f"- Count: {count}\n" in markdown
     assert not {"auto", "formula_count", "budget_capped"} & manifest.keys()
-    assert (
-        f"seed 5, count 2, generator {GENERATOR_VERSION}, "
-        f"pyslang {expected['pyslang_version']}, {_VERILATOR_VERSION})"
-    ) in result.report_text
+    assert result.report_text.splitlines()[0] == (
+        f"[mutation_test] {mutants_label} (seed 5, count {count}, "
+        f"generator {GENERATOR_VERSION}, pyslang {expected['pyslang_version']}, "
+        f"{_VERILATOR_VERSION})"
+    )
     assert (
         f"[mutation_test] Target elaboration failed, Mutants generated per file: {reason}"
     ) in result.report_text.splitlines()[1]
@@ -3079,3 +3087,53 @@ def test_generation_elaborates_the_target_with_its_parameters(tmp_path: Path, mo
     assert generated.identity["elaboration"] == "target"
     assert "elaboration_fallback" not in generated.identity
     assert ("1", "2") in {(m.original_code, m.mutated_code) for m in generated.ranked}
+
+
+@pytest.mark.parametrize(
+    ("files", "header", "hint"),
+    [
+        (
+            ("rtl/mod_a.sv",),
+            "cannot parse 1 source file:\n",
+            "check that rtl/mod_a.sv parses with the defines (none) and "
+            "include directories (none) the Target gives it",
+        ),
+        (
+            ("rtl/mod_a.sv", "rtl/mod_b.sv"),
+            "cannot parse 2 source files:\n",
+            "check that rtl/mod_a.sv, rtl/mod_b.sv parse with the defines (none) and "
+            "include directories (none) the Target gives them",
+        ),
+    ],
+    ids=["singular", "plural"],
+)
+def test_parse_failure_hint_agrees_with_file_count(
+    tmp_path: Path, monkeypatch, files: tuple[str, ...], header: str, hint: str
+) -> None:
+    for rel in files:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"module m(;\n  assign = ;\nendmodule\n")
+
+    _, result, _ = _campaign(tmp_path, monkeypatch, scope=",".join(files), count=1)
+
+    assert result.exit_code == EXIT_ERROR, result.report_text
+    assert header in result.report_text
+    assert hint in result.report_text
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        (1, "Evidence: 1 isolated exact replacement from sha256:"),
+        (2, "Evidence: 2 isolated exact replacements from sha256:"),
+    ],
+    ids=["singular", "plural"],
+)
+def test_coverage_gap_evidence_agrees_with_mutant_count(
+    tmp_path: Path, monkeypatch, count: int, expected: str
+) -> None:
+    _, result, _ = _campaign(tmp_path, monkeypatch, count=count)
+
+    assert result.exit_code == EXIT_FAILURE, result.report_text
+    assert expected in result.report_text
