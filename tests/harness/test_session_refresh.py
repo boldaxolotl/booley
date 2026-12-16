@@ -44,6 +44,7 @@ from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.flexnet_relay_topology import relay_inspect
 from tests.git_support import repository
+from tests.harness.session_support import attach_commands
 from tests.runtime import test_session_issuance as issuance_fixtures
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
@@ -272,7 +273,9 @@ def _images(
 
     images.inspect.side_effect = record("inspect")
     images.converge.side_effect = record("converge", image)
-    images.prepare_spec.side_effect = record("prepare_spec")
+    images.prepare_spec.side_effect = record(
+        "prepare_spec", sandbox_spec.SandboxSpec(image=image.selected_id)
+    )
     images.spec_is_current.side_effect = record("spec_is_current", spec_current)
     images.reissue.side_effect = record("reissue")
     images.finalize.side_effect = record("finalize")
@@ -729,6 +732,7 @@ def test_refresh_refuses_ambiguous_project_inventory(
     docker.containers["other"] = other
     images = Mock(spec=session_refresh.RuntimeImageOperations)
     images.converge.return_value = _image()
+    images.prepare_spec.return_value = sandbox_spec.SandboxSpec(image=NEW_IMAGE)
     cause = "multiple running Sandboxes" if problem == "duplicate" else "identity disagrees"
     with pytest.raises(sr.SessionError, match=cause):
         session_refresh.refresh(workspace, images)
@@ -906,3 +910,49 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
     assert (
         isinstance(raw_ext.get("sandbox_spec"), dict) and not sr.ensure(project, ui=False).started
     )
+
+
+@pytest.mark.parametrize(
+    "initial_auth",
+    ["api_key", "subscription"],
+    ids=["api-key-running", "switch-from-subscription"],
+)
+def test_preflight_validation_rejects_missing_api_key_without_reissuing(
+    project_local_booley_dir: None,
+    issuable_project: Path,
+    docker: FakeDocker,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_auth: str,
+) -> None:
+    project = issuable_project
+    config = project / ".booley" / "config" / "booley.toml"
+    docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    if initial_auth == "api_key":
+        config.write_bytes(b'[agent]\nauth = "api_key"\n')
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_ANTHROPIC_KEY")
+    _spec, stamp = issue_project(project)
+    sr.up(project)
+    running_before = sr.refresh_container_id(project)
+    stamp_before = runtime_spec.stamp_path(project).read_bytes()
+
+    if initial_auth == "api_key":
+        monkeypatch.delenv("ANTHROPIC_API_KEY")
+    else:
+        config.write_bytes(b'[agent]\nauth = "api_key"\n')
+
+    with pytest.raises(sr.SessionError) as caught:
+        session_refresh.refresh(project, issuance_fixtures._HeldImages(stamp.image_id))
+
+    assert str(caught.value) == (
+        "session refresh failed while validating Sandbox startup: "
+        "API-key policy requires ANTHROPIC_API_KEY, which is not set in this "
+        f"environment; export ANTHROPIC_API_KEY and retry. {UNCHANGED} {RERUN}"
+    )
+    assert runtime_spec.stamp_path(project).read_bytes() == stamp_before
+    assert sr.refresh_container_id(project) == running_before
+    if initial_auth == "subscription":
+        config.unlink()
+    attached = attach_commands(monkeypatch)
+    assert sr.enter(project, ["true"], tty=False) == 0
+    assert attached[-1][1] == running_before

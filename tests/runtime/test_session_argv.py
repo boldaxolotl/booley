@@ -186,7 +186,22 @@ def test_launch_ignores_leftover_claude_token_and_forwards_export(
 
 
 _POLICY = "credential environment violates Sandbox policy"
-_REFRESH = "requires the launching process credential"
+_MISSING_ANTHROPIC = (
+    r"^API-key policy requires ANTHROPIC_API_KEY, which is not set in this "
+    r"environment; export ANTHROPIC_API_KEY and retry$"
+)
+_MISSING_OPENAI = (
+    r"^API-key policy requires OPENAI_API_KEY, which is not set in this "
+    r"environment; export OPENAI_API_KEY and retry$"
+)
+_UNFORWARDED_ANTHROPIC = (
+    r"^API-key policy requires ANTHROPIC_API_KEY, which this Sandbox spec does not "
+    r"forward; refresh the Sandbox$"
+)
+_UNFORWARDED_OPENAI = (
+    r"^API-key policy requires OPENAI_API_KEY, which this Sandbox spec does not "
+    r"forward; refresh the Sandbox$"
+)
 _GATEWAY_KEYS = (gateway.GATEWAY_URL_ENV, gateway.GATEWAY_TOKEN_ENV)
 
 
@@ -405,21 +420,21 @@ class TestDockerRunArgvFromSpec:
                 {"cli_policies": {"claude": "api_key"}},
                 {},
                 None,
-                _REFRESH,
+                _MISSING_ANTHROPIC,
                 id="api-key-not-forwarded",
             ),
             pytest.param(
                 {"cli_policies": {"claude": "api_key"}},
                 {"ANTHROPIC_API_KEY": "SYNTHETIC_LATE_KEY"},
                 None,
-                _REFRESH,
+                _UNFORWARDED_ANTHROPIC,
                 id="late-claude-export",
             ),
             pytest.param(
                 {"agent_app": "codex", "cli_policies": {"codex": "api_key"}},
                 {"OPENAI_API_KEY": "SYNTHETIC_LATE_KEY"},
                 None,
-                _REFRESH,
+                _UNFORWARDED_OPENAI,
                 id="late-codex-export",
             ),
             pytest.param(
@@ -429,8 +444,15 @@ class TestDockerRunArgvFromSpec:
                 },
                 {"ANTHROPIC_API_KEY": "  "},
                 None,
-                _REFRESH,
+                _MISSING_ANTHROPIC,
                 id="blank-api-key",
+            ),
+            pytest.param(
+                {"agent_app": "codex", "cli_policies": {"codex": "api_key"}},
+                {},
+                None,
+                _MISSING_OPENAI,
+                id="codex-api-key-missing",
             ),
         ],
     )
