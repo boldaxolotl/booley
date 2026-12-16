@@ -244,7 +244,6 @@ class IgnoringCoreManager(CoreManager):
             return
         raw = Path(library.location).expanduser().absolute()
         location = os.path.realpath(raw)
-        entry = _canonical_ignored_path(raw)
         root = max(
             (r for r in self._ignored_by_root if _is_within(location, r)), key=len, default=None
         )
@@ -255,7 +254,7 @@ class IgnoringCoreManager(CoreManager):
         )
         if (
             location not in self._ignored_by_root and any(_is_within(location, p) for p in pruned)
-        ) or any(_is_within(entry, p) for p in pruned):
+        ) or _traverses_ignored_path(raw, pruned):
             return  # a library rooted in a pruned directory would load the copy first
         super().add_library(library, [*ignored_dirs, *pruned])
 
@@ -339,6 +338,16 @@ def _canonical_ignored_path(path: Path | str) -> str:
     if normalized.is_symlink():
         return str(Path(os.path.realpath(normalized.parent)) / normalized.name)
     return os.path.realpath(normalized)
+
+
+def _traverses_ignored_path(path: Path, pruned: Collection[str]) -> bool:
+    """Whether *path* or any of its symlink/directory ancestors is within *pruned*."""
+    normalized = Path(os.path.normpath(path))
+    return any(
+        _is_within(_canonical_ignored_path(ancestor), ignored)
+        for ancestor in (normalized, *normalized.parents)
+        for ignored in pruned
+    )
 
 
 def _is_within(path: str, root: str) -> bool:
