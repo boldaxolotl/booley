@@ -44,6 +44,7 @@ from booley.flows.sim.build import (
     PreparedSimulationBuild,
     SimulationBuildPreparationError,
     prepare_simulation_build,
+    simulation_setup_command,
 )
 from booley.flows.sim.build_session import (
     SimulationBuildLeaseTimeoutError,
@@ -62,6 +63,7 @@ from booley.flows.sim.execution import (
 from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, target_test_plan
 from booley.flows.sim.execution.freshness import ArtifactValidationError
 from booley.flows.sim.live_progress import LiveProgressSink, install_progress
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.trace_session import TraceSession
 from booley.flows.terminal_progress import TerminalProgress, current_progress
@@ -1036,14 +1038,28 @@ def test_prepared_source_entries_accept_absolute_project_source(tmp_path: Path) 
     )
 
 
-def test_prepared_source_entries_reject_absolute_source_outside_project(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("source_spec", "expected_error"),
+    [
+        pytest.param("outside", "unsafe prepared Simulation source", id="absolute"),
+        pytest.param(
+            Path("../../../outside.sv"), "unsafe prepared Simulation source", id="parent"
+        ),
+        pytest.param(Path("../../shared.sv"), "escapes generation build root", id="generation"),
+    ],
+)
+def test_prepared_source_entries_reject_escaping_sources(
+    tmp_path: Path, source_spec: str | Path, expected_error: str
+) -> None:
     project = tmp_path / "project"
-    handle = _handle(project)
-    source = tmp_path / "outside.sv"
-    source.write_bytes(b"module outside; endmodule\n")
-    group = _prepared_group_with_sources(handle, source)
+    project.mkdir()
+    outside = tmp_path / "outside.sv"
+    outside.write_bytes(b"module outside; endmodule\n")
+    (project / "shared.sv").write_bytes(b"module shared; endmodule\n")
+    source = outside if isinstance(source_spec, str) else source_spec
+    group = _prepared_group_with_sources(_handle(project), source)
 
-    with pytest.raises(SimulationBuildSlotError, match="unsafe prepared Simulation source"):
+    with pytest.raises(SimulationBuildSlotError, match=expected_error):
         group.prepared_source_entries()
 
 
@@ -3049,6 +3065,158 @@ def test_prepared_source_entries_real_dependency_core_export_root(tmp_path, monk
         assert data["sha256"] == (
             "sha256:ae41cf82309521b9e587f2a73f60d94b4afa3125c4c690dc22546befc52b1059"
         )
+
+
+@pytest.mark.parametrize(
+    ("core_dir", "up", "expected_path"),
+    [
+        pytest.param("sub/wrap", "../..", "src/shared.sv", id="depth2"),
+        pytest.param(
+            "a/b/c", "../../..", "<generation>/acme_lib_runtime_input_1/src/shared.sv", id="depth3"
+        ),
+    ],
+)
+def test_subdirectory_core_parent_relative_paths_simulate_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, core_dir: str, up: str, expected_path: str
+) -> None:
+    importlib.import_module("fusesoc")
+    importlib.import_module("edalize")
+    project = tmp_path / "project"
+    state = _write_runtime_input_project(project)
+    (project / "runtime_input.core").unlink()
+    (project / "src").mkdir()
+    (project / "src" / "shared.sv").write_bytes(b"module shared; endmodule\n")
+    (project / core_dir).mkdir(parents=True)
+    (project / core_dir / "runtime_input.core").write_text(
+        f"CAPI=2:\nname: acme:lib:runtime_input:1\nfilesets:\n  tb:\n    files:\n"
+        f"      - {up}/src/shared.sv: {{file_type: systemVerilogSource}}\n"
+        f"      - {up}/tb.sv: {{file_type: systemVerilogSource, tags: [tb]}}\n"
+        f"      - {up}/data/firmware.hex: {{file_type: user, copyto: firmware.hex}}\n"
+        "targets:\n  sim:\n    flow: sim\n    flow_options: {tool: icarus}\n"
+        "    filesets: [tb]\n    toplevel: tb\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["dhry"]\n', encoding="utf-8")
+    monkeypatch.setenv(
+        "PATH", f"{_write_fake_icarus_tools(tmp_path)}{os.pathsep}{os.environ['PATH']}"
+    )
+    result = _run_sim_cli(project)
+    output_tail = "\n".join(reversed((result.stdout + "\n" + result.stderr).splitlines()))
+    assert result.returncode == 0, output_tail
+    (record,) = (state / "build" / "flow-reports").glob("sim/*/targets/sim/record")
+    disclosures = cast(
+        list[dict[str, Any]],
+        recorded_manifest(SimulatorBundleStore(record)).document["planning_disclosures"],
+    )
+    generated = cast(list[dict[str, Any]], disclosures[0]["generated_files"])
+    shared = next(item for item in generated if str(item["path"]).endswith("shared.sv"))
+    assert (shared["path"], shared["source_path"]) == (expected_path, "src/shared.sv")
+
+
+def test_deep_parent_relative_exports_stay_isolated_per_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    importlib.import_module("fusesoc")
+    importlib.import_module("edalize")
+    project = tmp_path / "project"
+    state = project / ".booley"
+    (state / "config").mkdir(parents=True)
+    run_bounded_child(["git", "-C", str(project), "init", "-q"], check=True)
+    (state / "config" / "booley.toml").write_text("", encoding="utf-8")
+    for side in ("a", "b"):
+        (project / side / "rtl").mkdir(parents=True)
+        (project / side / "rtl" / "shared.sv").write_bytes(
+            f"module s_{side}; endmodule\n".encode()
+        )
+        nested = project / side / "d1/d2/d3/d4/d5/d6/d7"
+        nested.mkdir(parents=True)
+        (nested / f"{side}.core").write_text(
+            f"CAPI=2:\nname: acme:deep:{side}:1\nfilesets:\n  rtl:\n    files:\n"
+            "      - ../../../../../../../rtl/shared.sv: {file_type: systemVerilogSource}\n"
+            f"targets:\n  sim_{side}:\n    flow: sim\n    flow_options: {{tool: icarus}}\n"
+            f"    filesets: [rtl]\n    toplevel: s_{side}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    monkeypatch.setenv(
+        "PATH", f"{_write_fake_icarus_tools(tmp_path)}{os.pathsep}{os.environ['PATH']}"
+    )
+    catalog = TargetCatalog.build(project)
+    opts = SimulationOptions(timeout_ms=hang_guard_s() * 1000)
+    exec_a = SimulationExecution(invoke=_subprocess_invoker(project), options=opts)
+    exec_b = SimulationExecution(invoke=_subprocess_invoker(project), options=opts)
+    handle_a = catalog.select("sim_a", for_flow="sim")
+    with (
+        exec_a.ordinary_group(handle_a, ()) as group_a,
+        exec_b.ordinary_group(catalog.select("sim_b", for_flow="sim"), ()) as group_b,
+    ):
+        assert not (state / "build" / "sim" / "rtl" / "shared.sv").exists()
+        ea, eb = group_a.prepared_source_entries()[0], group_b.prepared_source_entries()[0]
+        assert (ea["path"], ea["source_path"]) == ("<generation>/rtl/shared.sv", "a/rtl/shared.sv")
+        assert (eb["path"], eb["source_path"]) == ("<generation>/rtl/shared.sv", "b/rtl/shared.sv")
+        assert ea["sha256"] != eb["sha256"]
+        assert (group_a.prepared.work_root / "rtl/shared.sv").read_bytes() == (
+            b"module s_a; endmodule\n"
+        )
+        assert (group_b.prepared.work_root / "rtl/shared.sv").read_bytes() == (
+            b"module s_b; endmodule\n"
+        )
+    preview_root = tmp_path / "preview"
+    cmd = simulation_setup_command(handle_a, build_root=preview_root)
+    assert cmd[cmd.index("--build-root") + 1] == str(preview_root / ".e" / ".e" / ".e")
+
+
+@pytest.mark.parametrize("escape_mode", [None, "flag", "symlink"])
+def test_flag_gated_and_symlink_parent_relative_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escape_mode: str | None
+) -> None:
+    from tests.conftest import symlink_or_skip
+
+    importlib.import_module("fusesoc")
+    importlib.import_module("edalize")
+    project = tmp_path / "project"
+    _write_runtime_input_project(project)
+    (project / "runtime_input.core").unlink()
+    outside = tmp_path / "outside.sv"
+    outside.write_bytes(b"module outside; endmodule\n")
+    if escape_mode == "symlink":
+        symlink_or_skip(project / "link.sv", outside)
+    ref = {
+        None: "../../../../../tb.sv",
+        "flag": "../../../../../../outside.sv",
+        "symlink": "../../../../../link.sv",
+    }[escape_mode]
+    nested = project / "d1/d2/d3/d4/d5"
+    nested.mkdir(parents=True)
+    (nested / "flag.core").write_text(
+        "CAPI=2:\nname: acme:deep:flag:1\nfilesets:\n  rtl:\n    files:\n"
+        f"      - {ref}: {{file_type: systemVerilogSource}}\n"
+        "targets:\n  sim:\n    flow: sim\n    flow_options: {tool: icarus}\n"
+        "    flags: {f: true}\n    filesets: ['f? (rtl)']\n    toplevel: tb\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    monkeypatch.setenv(
+        "PATH", f"{_write_fake_icarus_tools(tmp_path)}{os.pathsep}{os.environ['PATH']}"
+    )
+    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
+    execution = SimulationExecution(
+        invoke=_subprocess_invoker(project),
+        options=SimulationOptions(timeout_ms=hang_guard_s() * 1000),
+    )
+    if escape_mode is not None:
+        with (
+            pytest.raises(
+                SimulationBuildSlotError, match="declared Simulation source escapes Project"
+            ),
+            execution.ordinary_group(handle, ()),
+        ):
+            pass
+        return
+    with execution.ordinary_group(handle, ()) as group:
+        entry = group.prepared_source_entries()[0]
+        assert (entry["path"], entry["source_path"]) == ("<generation>/tb.sv", "tb.sv")
 
 
 def test_real_copyto_same_basename_uses_full_declared_paths(tmp_path, monkeypatch):
