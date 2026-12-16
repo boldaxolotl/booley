@@ -98,7 +98,7 @@ it never skips a check silently. Each rule has a named test in
   by an allowlisted author. An incomplete scan still fails.
 - **Merged outside PRs** are attributed from the merge commit
   `Merge pull request #N from <owner>/<branch>` (audit) or Mergify's
-  `Merge of #N` (queue candidate), so the commits they brought in are
+  `Merge of PR N` (queue candidate), so the commits they brought in are
   advisory. If either message format or Mergify's bot user ID changes,
   everything is enforced.
 - **Advisories** post one PR comment per distinct finding set and apply the
@@ -109,7 +109,7 @@ Residuals that fail a queued PR with a confusing message:
 
 - An outside PR whose branch name matches a term fails once queued: Mergify's
   update merge into its branch is enforced, and its message names the branch.
-- A `Merge of #N` commit is always enforced, so an outside PR whose
+- A `Merge of PR N` commit is always enforced, so an outside PR whose
   term-matching file also changed on the base side fails in the candidate
   until the contributor merges or rebases `main` themselves.
 
