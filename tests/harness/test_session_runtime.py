@@ -1582,6 +1582,15 @@ def _relay_module(monkeypatch: pytest.MonkeyPatch, ports: range):
     return t3_relay
 
 
+@pytest.fixture
+def isolated_relay(monkeypatch: pytest.MonkeyPatch, relay_ports: range):
+    roots: list[Path] = []
+    relay = _relay_module(monkeypatch, relay_ports)
+    yield lambda project: roots.append(project) or relay
+    for project in roots:
+        relay.stop(project)
+
+
 class TestT3CodeRelay:
     @pytest.fixture
     def relay_cli(
@@ -2140,6 +2149,53 @@ class TestT3CodeRelay:
         assert sr.ui_status(workspace) == status
         with pytest.raises(t3_relay.T3RelayError, match="cannot tell whether"):
             sr.pairing_link(workspace)
+
+    @pytest.mark.parametrize("mode", ["no-ui", "ui", "probe-failed"])
+    def test_session_refresh_preserves_ui_mode_and_relay(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_relay, mode: str
+    ) -> None:
+        p, d = _real_issued_project(tmp_path, monkeypatch)
+        _spec, stamp = issue_project(p)
+        relay, name = isolated_relay(p), sr.session_container_name(p)
+        probe, imgs = "booley.harness.incontainer_t3 state", _keep_guard_images
+
+        def refresh():
+            d.forget_calls()
+            res = session_refresh.refresh(p, imgs(stamp.image_id, allow_reissue=True))
+            return res, [c for c in d.calls if c[0] == "exec" and "incontainer_register" in c[-1]]
+
+        if mode == "no-ui":
+            sr.ensure(p, ui=False)
+            d.answer(probe, stdout="off off\n")
+            res, hooks = refresh()
+            assert res.outcome == "replaced" and hooks
+            assert all(c[1:3] == ["-e", "BOOLEY_NO_UI=1"] for c in hooks)
+            assert relay.observe(p, name) is None and sr.ui_status(p) == "UI: off\nDashboard: off"
+            with pytest.raises(sr.SessionError, match="the UI is off"):
+                sr.pairing_link(p)
+            assert _ui_findings(p) == _UI_OFF
+        elif mode == "probe-failed":
+            sr.ensure(p, ui=False)
+            d.answer(probe, code=1, stderr="probe failed")
+            before = sr.refresh_container_id(p)
+            with pytest.raises(sr.SessionError, match=r"cannot determine.*--no-ui"):
+                refresh()
+            assert sr.refresh_container_id(p) == before and relay.observe(p, name) is None
+        else:
+            started_relay = sr.ensure(p, ui=True).relay
+            assert started_relay is not None
+            port = started_relay.port
+            d.answer(probe, stdout="running running\n")
+            self.answer_pairing(d, port, (0, self.pairing_reply(port, f"{TOKEN}-1"), ""))
+            relay.stop(p)
+            res, hooks = refresh()
+            assert res.outcome == "replaced" and hooks and all("-e" not in c for c in hooks)
+            ok = [_SERVER_OK, ("pass", f"T3 Code relay runs on 127.0.0.1:{port}", ""), _DASH_OK]
+            status = f"T3 Code: running\nT3 Code relay: 127.0.0.1:{port}\nDashboard: running"
+            assert relay.running_port(p, name) == port and sr.ui_status(p) == status
+            assert sr.pairing_link(p).url == f"http://127.0.0.1:{port}/pair#token={TOKEN}-1"
+            assert _ui_findings(p) == ok and refresh()[0].outcome == "replaced"
+            assert relay.running_port(p, name) == port and _ui_findings(p) == ok
 
 
 @pytest.mark.parametrize(
@@ -3795,10 +3851,12 @@ def _keep_guard_images(image_id: str, *, allow_reissue: bool = False):
 
 
 def test_runtime_and_refresh_execute_from_private_store_sandbox_spec(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_relay
 ) -> None:
     """Session runtime, sandbox_up, and session_refresh execute from PrivateStore SandboxSpec."""
     project, docker = _real_issued_project(tmp_path, monkeypatch)
+    isolated_relay(project)
+    docker.answer("booley.harness.incontainer_t3 state", stdout="running running\n")
     _spec, stamp = issue_project(project)
     assert sr.validate(project) == stamp.spec_sha256
     name = sr.up(project)
@@ -3867,7 +3925,7 @@ def _change_config(case: str, project: Path, tmp_path: Path, mp: pytest.MonkeyPa
     "case", ["mask-path", "host-skills", "skill-relink", "memory", "exported-credential"]
 )
 def test_config_change_since_issuance_refuses_start_until_reissued(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_relay, case: str
 ) -> None:
     """A start refuses a spec the configuration no longer builds; a running Sandbox is left alone."""
     fake_docker_host(monkeypatch)
@@ -3876,6 +3934,7 @@ def test_config_change_since_issuance_refuses_start_until_reissued(
         _linked_skill(tmp_path, monkeypatch, "skill-a")
         toml = _SKILLS_TOML
     project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
+    isolated_relay(project)
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     _spec, stamp = issue_project(project)
     name = sr.up(project)
