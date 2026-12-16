@@ -919,7 +919,14 @@ _MARKER_ROWS: list[tuple[list[str], list[str], list[str], str | None]] = [
     (["diff"], ["-s", "start", "start", "done"], ["-s", "start", "10c", "20c"], None),
     (["diff"], ["--async", "start", "done"], ["--async", "10c", "20c"], None),
     (["value"], ["--at", "start"], ["--at", "10c"], None),
-    (["find", "sig", "1"], ["-t", "unknown:done"], ["-t", "unknown:20c"], None),
+    (["value"], ["--at", "100"], ["--at", "100"], None),
+    (["value"], ["--at", "100t"], ["--at", "100t"], None),
+    (["value"], ["--at", "-5c"], ["--at", "-5c"], None),
+    (["value"], ["--at", " 10c "], ["--at", " 10c "], None),
+    (["value"], ["--format=json", "--at", "start"], ["--format=json", "--at", "10c"], None),
+    (["signal"], ["-t", ":200us"], ["-t", ":200us"], None),
+    (["diff"], ["100", "200t"], ["100", "200t"], None),
+    (["value"], ["--at", "--async"], ["--at", "--async"], None),
     (["find", "sig", "1"], ["-t", "start:10ns"], ["-t", "10c:10ns"], "10ns"),
     (["diff"], ["5c", "done"], ["5c", "20c"], "5c"),
     (["find", "sig", "1"], ["--before", "5c"], ["--before", "5c"], "5c"),
@@ -1005,6 +1012,104 @@ def test_query_keeps_typed_time_over_a_conflicting_marker(
     assert len(warnings) == 1
     assert f"marker '{name}' on @{alias} does not apply" in warnings[0]
     assert f"bwave markers {quote_arg(target)} delete {quote_arg(name)}" in warnings[0]
+
+
+_UNKNOWN_MARKER_CASES: list[tuple[list[str], str, str]] = [
+    (["@dut", "value", "--at", "typo"], "typo", "dut"),
+    (["@dut", "value", "--at=typo"], "typo", "dut"),
+    (["@dut", "value", "-t", "typo"], "typo", "dut"),
+    (["@dut", "value", "--at", "typo "], "typo ", "dut"),
+    (["@dut", "value", "--format=json", "--at", "typo"], "typo", "dut"),
+    (["@dut", "wave", "-s", "*", "-t", "start:typo"], "typo", "dut"),
+    (["@dut", "wave", "-s", "*", "-t", "typo"], "typo", "dut"),
+    (["@dut", "signal", "-t", ":typo"], "typo", "dut"),
+    (["@dut", "find", "sig", "1", "--time=typo:done"], "typo", "dut"),
+    (["@dut", "find", "sig", "1", "-ttypo:done"], "typo", "dut"),
+    (["@dut", "find", "sig", "1", "--before", "typo"], "typo", "dut"),
+    (["@dut", "find", "sig", "1", "--before", "typo", "--async"], "typo", "dut"),
+    (["@dut", "sample", "sig", "1", "-s", "*", "--after=typo"], "typo", "dut"),
+    (["@dut", "diff", "typo", "done"], "typo", "dut"),
+    (["@dut", "diff", "-s", "typo", "start", "typo"], "typo", "dut"),
+    (["@dut", "distance", "a", "1", "-t", "typo:"], "typo", "dut"),
+    (["@dut", "stats", "-t", "typo:20c"], "typo", "dut"),
+    (["value", "--at", "typo"], "typo", "_last"),
+]
+
+
+@pytest.mark.parametrize(("argv", "token", "alias"), _UNKNOWN_MARKER_CASES)
+def test_query_unknown_or_deleted_marker_exits_usage(
+    tmp_path, capsys, fake_native, argv, token, alias
+):
+    _registered(tmp_path, {"start": 10, "done": 20, "5c": 30}, alias)
+    fake_native.answer()
+
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_query(argparse.Namespace(extra=list(argv)))
+
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert f"unknown marker '{token}' on @{alias}" in err
+    assert "Available markers: done, start" in err
+    assert "5c" not in err
+    assert fake_native.calls() == []
+
+
+def test_query_deleted_marker_exits_usage(tmp_path, capsys, fake_native):
+    _registered(tmp_path)
+    cli.cmd_markers(argparse.Namespace(extra=["@dut", "set", "start", "10"]))
+    cli.cmd_markers(argparse.Namespace(extra=["@dut", "set", "done", "20"]))
+    cli.cmd_markers(argparse.Namespace(extra=["@dut", "delete", "done"]))
+    capsys.readouterr()
+    fake_native.answer()
+
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_query(argparse.Namespace(extra=["@dut", "value", "--at", "done"]))
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "unknown marker 'done' on @dut" in err
+    assert "Available markers: start" in err
+
+    cli.cmd_markers(argparse.Namespace(extra=["@dut", "delete", "start"]))
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_query(argparse.Namespace(extra=["@dut", "value", "--at", "start"]))
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "unknown marker 'start' on @dut" in err
+    assert "No markers are set on @dut." in err
+    assert fake_native.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("make_argv", "make_expected"),
+    [
+        (lambda t: [t, "value", "--at", "start"], lambda t: ["value", t, "--at", "start"]),
+        (lambda t: ["value", t, "--at", "start"], lambda t: ["value", t, "--at", "start"]),
+        (
+            lambda t: [t, "wave", "-s", "*", "-t", "start:20c"],
+            lambda t: ["wave", t, "-s", "*", "-t", "start:20c"],
+        ),
+    ],
+    ids=["leading-trace-value", "subcommand-trace-value", "leading-trace-wave"],
+)
+def test_explicit_trace_path_skips_session_markers(
+    tmp_path, fake_native, make_argv, make_expected
+):
+    trace = str(_registered(tmp_path, {"start": 10}, alias="_last"))
+
+    forwarded = _forwarded(fake_native, *make_argv(trace))
+
+    expected = make_expected(trace)
+    assert forwarded[: len(expected)] == expected
+    assert "--marker" not in forwarded
+
+
+def test_explicit_trace_path_preserves_unknown_token(tmp_path, fake_native):
+    trace = str(_registered(tmp_path, {"start": 10}, alias="_last"))
+
+    forwarded = _forwarded(fake_native, trace, "value", "--at", "unknown")
+
+    assert forwarded[:4] == ["value", trace, "--at", "unknown"]
 
 
 def _help_section_lines(text: str, headings: tuple[str, ...]) -> list[str]:
