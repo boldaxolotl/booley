@@ -48,6 +48,11 @@ from booley.flows.sim.execution.contract import (
     SimulationTestOutcome,
     SimulationVerdict,
 )
+from booley.flows.sim.execution.freshness import (
+    ArtifactFailure,
+    ArtifactValidationError,
+    validate_fresh_artifact,
+)
 from booley.flows.sim.record_files import record_reference
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY
 from booley.flows.sim.runtime_inputs import RuntimeInputBinding
@@ -937,7 +942,6 @@ class _RecordingExecution:
 
     def __init__(self, delegate: SimulationExecutionPort) -> None:
         self._delegate = delegate
-        self.request: SimulationRunRequest | None = None
         self.result: SimulationRunResult | None = None
 
     def build(self, request: SimulationBuildRequest) -> SimulationBuildResult:
@@ -945,12 +949,23 @@ class _RecordingExecution:
         raise AssertionError("a Test Run item runs on the record's shared build")
 
     def run(self, request: SimulationRunRequest) -> SimulationRunResult:
-        self.request = request
         self.result = self._delegate.run(request)
         return self.result
 
     def command(self, request: SimulationCommandRequest) -> SimulationCommandResult:
         return self._delegate.command(request)
+
+
+def _replay_run_result(
+    result: SimulationRunResult, collected: CollectedTestRun
+) -> SimulationRunResult:
+    """Carry collector-phase failures into the replay result committed for merge or abort."""
+    if collected.infrastructure_error and not result.infrastructure_error:
+        detail = str(collected.run.attributes.get("error_tail") or result.output)
+        return replace(result, infrastructure_error=True, output=detail)
+    if collected.raw_failure is not None:
+        return replace(result, raw_failure=collected.raw_failure)
+    return result
 
 
 def _run_test(
@@ -965,16 +980,13 @@ def _run_test(
         # The aggregate's collection aborts at this run; the merge replays the same error.
         return not_run_test_run(collection, index), {"error": str(exc)}, None
     assert recording.result is not None, "a collected Test Run ran"
-    files = (
-        {
-            path.relative_to(collection.artifact_root).as_posix(): f"sha256:{file_sha256(path)}"
-            for path in (recording.request.raw_path, recording.request.hook_evidence_path)
-            if path is not None and path.is_file()
-        }
-        if recording.request is not None
-        else {}
-    )
-    kept = {"result": _run_result_document(recording.result), "files": files}
+    replay_result = _replay_run_result(recording.result, collected)
+    files = {
+        artifact.path: artifact.sha256
+        for artifact in (collected.artifact, collected.hook_artifact)
+        if artifact is not None
+    }
+    kept = {"result": _run_result_document(replay_result), "files": files}
     return collected.run, kept, collected
 
 
@@ -1114,6 +1126,20 @@ def _kept_test_runs(
     return kept, grades, provenance
 
 
+def _verified_kept_file(root: Path, relative: str, digest: str) -> Path:
+    """Verify a retained file stays inside *root*, is a regular file, and matches *digest*."""
+    source = root / relative
+    error = SimulationRecordIntegrityError(f"kept coverage data changed: {source}")
+    try:
+        evidence = validate_fresh_artifact(source, roots=(root,), before=None)
+    except ArtifactValidationError as exc:
+        error.__cause__ = exc
+        raise _LaunchCarrierError(str(error)) from error
+    if f"sha256:{file_sha256(evidence.path)}" != digest:
+        raise _LaunchCarrierError(str(error)) from error
+    return evidence.path
+
+
 class _ReplayExecution:
     """Hand the collector each kept Test Run instead of running it again."""
 
@@ -1138,12 +1164,9 @@ class _ReplayExecution:
         if "result" not in kept.document:
             raise OSError(kept.document["error"])
         for relative, digest in cast(Mapping[str, str], kept.document["files"]).items():
-            source = kept.root / relative
-            if f"sha256:{file_sha256(source)}" != digest:
-                error = SimulationRecordIntegrityError(f"kept coverage data changed: {source}")
-                raise _LaunchCarrierError(str(error)) from error
+            verified = _verified_kept_file(kept.root, relative, digest)
             make_directories((self._root / relative).parent)
-            shutil.copyfile(source, self._root / relative)
+            shutil.copyfile(verified, self._root / relative)
         return _run_result(kept.document["result"])
 
     def command(self, request: SimulationCommandRequest) -> SimulationCommandResult:
@@ -1158,12 +1181,14 @@ def _run_result_document(result: SimulationRunResult) -> dict[str, object]:
         pre_sim=None if result.pre_sim is None else asdict(result.pre_sim),
         diagnostics=[asdict(finding) for finding in result.diagnostics],
         custom_metrics=serialize_custom_metrics(result.custom_metrics),
+        raw_failure=None if result.raw_failure is None else result.raw_failure.value,
     )
     return document
 
 
 def _run_result(document: Mapping[str, Any]) -> SimulationRunResult:
     pre_sim = document["pre_sim"]
+    raw_failure = document["raw_failure"]
     return SimulationRunResult(
         **{
             **document,
@@ -1178,6 +1203,7 @@ def _run_result(document: Mapping[str, Any]) -> SimulationRunResult:
             ),
             "diagnostics": tuple(CoverageFinding(**item) for item in document["diagnostics"]),
             "custom_metrics": deserialize_custom_metrics(document["custom_metrics"]),
+            "raw_failure": None if raw_failure is None else ArtifactFailure(raw_failure),
         }
     )
 

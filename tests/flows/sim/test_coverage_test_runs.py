@@ -34,7 +34,9 @@ from booley.flows.target_test_plan_loading import load_target_test_plan
 from booley.flows.test_runs import TestRun, build_test_run, test_run_document
 from booley.runtime.endpoint_execution import note_job_oom_kill
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.conftest import running_as_root, symlink_or_skip
 from tests.flows.sim.test_coverage_flow import (
+    _configure_custom_main_coverage,
     _coverage,
     _pin_revision,
     _prepare_sim_custom_project,
@@ -1495,3 +1497,172 @@ def test_flagged_coverage_merge_resume_freezes_waiver_advisories_and_criterion(
     assert coverage_evaluation_digest(
         replace(base_plan, criterion=c1)
     ) != coverage_evaluation_digest(replace(base_plan, criterion=c3))
+
+
+class _RawFailureExecution(NativeExecution):
+    """Leave a crafted raw or hook artifact path on each Test Run."""
+
+    def __init__(self, mode: str, outside_file: Path | None = None) -> None:
+        super().__init__(missing=True)
+        self._mode, self._outside = mode, outside_file
+
+    def run(self, request):
+        result = super().run(request)
+        request.raw_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_bytes = self.payload(self.hits).encode("utf-8")
+        if self._mode == "directory":
+            request.raw_path.mkdir()
+        elif self._mode == "outside-symlink":
+            assert self._outside is not None
+            self._outside.parent.mkdir(parents=True, exist_ok=True)
+            self._outside.write_bytes(raw_bytes)
+            symlink_or_skip(request.raw_path, self._outside)
+        elif self._mode == "unreadable":
+            request.raw_path.write_bytes(raw_bytes)
+            request.raw_path.chmod(0o000)
+        elif self._mode == "outside-hook-symlink":
+            assert self._outside is not None and request.hook_evidence_path is not None
+            request.raw_path.write_bytes(raw_bytes)
+            request.hook_evidence_path.parent.mkdir(parents=True, exist_ok=True)
+            self._outside.parent.mkdir(parents=True, exist_ok=True)
+            events = [
+                {"hook": "start", "sequence": 1, "success": True},
+                {"hook": "write", "sequence": 2, "success": True},
+            ]
+            hook = {
+                "$schema": "booley.coverage-hook/v1",
+                "run_id": request.run_id,
+                "events": events,
+            }
+            self._outside.write_bytes(json.dumps(hook).encode("utf-8"))
+            symlink_or_skip(request.hook_evidence_path, self._outside)
+        return result
+
+
+@pytest.mark.parametrize(
+    ("mode", "code", "fragment"),
+    [
+        pytest.param("directory", "COV_RAW_FILE_UNSAFE", "is not a regular file", id="directory"),
+        pytest.param(
+            "outside-symlink",
+            "COV_RAW_FILE_UNSAFE",
+            "escapes the coverage artifact root",
+            id="outside-symlink",
+        ),
+        pytest.param(
+            "missing", "COV_RAW_FILE_MISSING", "produced no native coverage database", id="missing"
+        ),
+    ],
+)
+def test_coverage_merge_preserves_raw_file_failure_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, code: str, fragment: str
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    _project(root, monkeypatch)
+    result = _coverage(
+        root, _RawFailureExecution(mode, tmp_path / "outside/raw.dat"), test=("reset",)
+    )
+
+    assert result.exit_code == 2 and code in result.outcome.report_text
+    assert fragment in result.outcome.report_text
+    sim_json = next((root / "reports").rglob("sim_0/simulation.json"))
+    test_state, merge_state = json.loads(sim_json.read_text("utf-8"))["checkpoint"][
+        "work_item_states"
+    ]
+    merge_diags = merge_state["result"]["diagnostics"]
+    assert any(d["code"] == code and fragment in d["message"] for d in merge_diags)
+    cov_json = next((root / "reports").rglob("coverage-record/coverage.json"))
+    record = load_coverage_record(cov_json).coverage_record
+    assert record.points == () and record.artifacts == ()
+    assert any(f.code == code and fragment in f.message for f in record.findings)
+    if code != "COV_RAW_FILE_MISSING":
+        assert "COV_RAW_FILE_MISSING" not in result.outcome.report_text
+        assert all(d["code"] != "COV_RAW_FILE_MISSING" for d in merge_diags)
+        assert all(f.code != "COV_RAW_FILE_MISSING" for f in record.findings)
+    kept_ref = next(
+        e for e in test_state["result"]["evidence"] if e["kind"] == "coverage_test_run"
+    )
+    assert kept_ref["missing_reason"].startswith(f"{code}: ")
+    kept_doc = json.loads(
+        next((root / "reports").rglob("coverage-test-run/kept-run.json")).read_text("utf-8")
+    )
+    assert kept_doc["files"] == {}
+    if mode == "outside-symlink":
+        assert list((cov_json.parent / "native/raw").glob("*")) == []
+
+
+def test_coverage_replay_preserves_unreadable_raw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if running_as_root():
+        pytest.skip("chmod 0o000 does not prevent root from reading the raw coverage file")
+    root = tmp_path / "unreadable"
+    root.mkdir()
+    _project(root, monkeypatch)
+    execution = _RawFailureExecution("unreadable")
+    try:
+        result = _coverage(root, execution, test=("reset",))
+    finally:
+        if execution.runs and execution.runs[0].raw_path.exists():
+            execution.runs[0].raw_path.chmod(0o600)
+    target = result.outcome.detail["targets"]["sim_0"]
+    assert result.exit_code == 2 and target["collection"] == "infrastructure_error"
+    assert "Permission denied" in target["error"] and "COV_RAW_FILE_MISSING" not in target["error"]
+
+
+def test_coverage_replay_rejects_outside_hook_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "hook"
+    root.mkdir()
+    _project(root, monkeypatch)
+    _configure_custom_main_coverage(root)
+    result = _coverage(
+        root,
+        _RawFailureExecution("outside-hook-symlink", tmp_path / "outside/hook.json"),
+        test=("reset",),
+    )
+    assert result.exit_code == 2 and "COV_WINDOW_HOOK_MISSING" in result.outcome.report_text
+    sim_json = next((root / "reports").rglob("sim_0/simulation.json"))
+    merge_diags = json.loads(sim_json.read_text("utf-8"))["checkpoint"]["work_item_states"][-1][
+        "result"
+    ]["diagnostics"]
+    assert any(d["code"] == "COV_WINDOW_HOOK_MISSING" for d in merge_diags)
+    cov_json = next((root / "reports").rglob("coverage-record/coverage.json"))
+    assert any(
+        f.code == "COV_WINDOW_HOOK_MISSING"
+        for f in load_coverage_record(cov_json).coverage_record.findings
+    )
+    kept_doc = json.loads(
+        next((root / "reports").rglob("coverage-test-run/kept-run.json")).read_text("utf-8")
+    )
+    assert all("hook" not in path for path in kept_doc["files"])
+
+
+def test_coverage_merge_resume_rejects_kept_file_replaced_with_outside_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "resume-tamper"
+    _setup_flagged_project(root, monkeypatch)
+
+    def stop_before_merge(boundary: str) -> None:
+        if boundary == "before:simulation_attempt" and _checkpoint_states(_sim_json(root)) == [
+            "complete",
+            "pending",
+        ]:
+            raise KeyboardInterrupt("stop before merge")
+
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(root, NativeExecution(cycles=7), checkpoint=stop_before_merge, test=("reset",))
+    kept_raw = next((root / "reports").rglob("coverage-test-run/native/raw/*.dat"))
+    outside = tmp_path / "outside/identical.dat"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_bytes(kept_raw.read_bytes())
+    kept_raw.unlink()
+    symlink_or_skip(kept_raw, outside)
+
+    resumed = _coverage(root, NativeExecution(cycles=7), resume_from=_sim_json(root))
+    assert resumed.exit_code == 2 and "kept coverage data changed" in resumed.outcome.report_text
+    assert list((root / "reports").rglob("coverage-record/coverage.json")) == []
+    assert list((root / "reports").rglob("coverage-record/native/raw/*")) == []
