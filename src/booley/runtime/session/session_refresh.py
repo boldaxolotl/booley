@@ -1,9 +1,10 @@
 """Roll-forward Sandbox Image reconciliation and Sandbox replacement.
 
-Refresh converges the Project's Sandbox Images, reissues the Sandbox spec, then replaces
-the headless Sandbox. It keeps no journal and never restores the previous Sandbox: a
-failed step names itself and what is left running, and running `booley session refresh`
-again finishes the work from whatever state the failure left behind.
+Refresh converges the Project's Sandbox Images, validates Sandbox startup, reissues the
+Sandbox spec, then replaces the headless Sandbox. It keeps no journal and never restores
+the previous Sandbox: a failed step names itself and what is left running, and running
+`booley session refresh` again finishes the work from whatever state the failure left
+behind.
 """
 
 from __future__ import annotations
@@ -67,7 +68,9 @@ class RuntimeImageOperations(Protocol):
 
     def converge(self, project_root: Path, *, verbose: bool) -> RefreshImage: ...
 
-    def prepare_spec(self, project_root: Path, image: RefreshImage) -> None: ...
+    def prepare_spec(
+        self, project_root: Path, image: RefreshImage
+    ) -> sandbox_spec.SandboxSpec: ...
 
     # Valid only after ``prepare_spec``: it answers for the spec that call previewed.
     def spec_is_current(self, project_root: Path) -> bool: ...
@@ -282,7 +285,7 @@ def refresh(
             _UNCHANGED,
             lambda: images.converge(project, verbose=verbose),
         )
-        _step(
+        preview_spec = _step(
             "preparing the Sandbox spec", _UNCHANGED, lambda: images.prepare_spec(project, image)
         )
         current = _step(
@@ -293,6 +296,13 @@ def refresh(
         if current is not None:
             _step("reconciling Project files", _UNCHANGED, lambda: images.finalize(project))
             return RefreshResult(image, "kept", current, current)
+        _step(
+            "validating Sandbox startup",
+            _UNCHANGED,
+            lambda: session_argv.docker_run_argv_from_spec(
+                preview_spec, sandbox_spec.session_container_name(project)
+            ),
+        )
         _step("reissuing the Sandbox spec", _UNCHANGED, lambda: images.reissue(project))
         return _replace_and_start(project, image, images, before_stop)
 
