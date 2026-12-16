@@ -447,22 +447,21 @@ def next_reservation_mb(
 ) -> float | None:
     """The Memory Reservation the next run of the current Job or work item will reserve."""
     estimator = ResourceEstimator(records, memory_margin=margin)
-    candidates: list[float] = []
     held_keys = _held_keys.get()
     held_requests = _held_requests.get()
     if held_keys:
         scope_mb = estimator.estimate_keys(held_keys).reservation_mb
         if scope_mb is not None and scope_mb > 0:
-            candidates.append(scope_mb)
+            return scope_mb
     elif held_requests:
         scope_mb = estimator.estimate(held_requests).reservation_mb
         if scope_mb is not None and scope_mb > 0:
-            candidates.append(scope_mb)
+            return scope_mb
     if killed_keys:
         killed_mb = estimator.estimate_keys(killed_keys).reservation_mb
         if killed_mb is not None and killed_mb > 0:
-            candidates.append(killed_mb)
-    return max(candidates) if candidates else None
+            return killed_mb
+    return None
 
 
 def held_reservation_mb() -> float | None:

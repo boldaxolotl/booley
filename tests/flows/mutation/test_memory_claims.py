@@ -496,3 +496,32 @@ def test_a_queued_run_is_planned_again(tmp_path: Path, managed: _Managed) -> Non
         ]
         assert not holder.memory.run_alone
         assert holder.memory.reservation_mb == 125.0
+
+
+def test_campaign_claims_hold_exposes_planned_keys_to_next_reservation(managed: _Managed) -> None:
+    """CampaignClaims.hold forwards planned work-item keys into held_claim."""
+    from booley.flows import memory_admission
+    from booley.runtime.resource_history import HistoryKey
+
+    claims = CampaignClaims(managed.context())
+    records = [
+        {
+            "key": {"target": _TARGET, "phase": "sim_build", "flags": [], "test_run": ""},
+            "peak_memory_mb": 800.0,
+            "wall_s": 1.0,
+        },
+        {
+            "key": {"target": _TARGET, "phase": "sim_run", "flags": [], "test_run": ""},
+            "peak_memory_mb": 100.0,
+            "wall_s": 1.0,
+        },
+    ]
+    run_key = HistoryKey(_TARGET, "sim_run", (), "")
+
+    def request() -> JobRequest:
+        return JobRequest("sim", _TARGET, test_runs=())
+
+    with claims.hold(request, build=True, target=_TARGET):
+        assert memory_admission.next_reservation_mb(records, 1.25, (run_key,)) == 1000.0
+    with claims.hold(request, build=False, target=_TARGET):
+        assert memory_admission.next_reservation_mb(records, 1.25, (run_key,)) == 125.0

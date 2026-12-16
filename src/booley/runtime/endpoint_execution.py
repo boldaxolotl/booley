@@ -198,7 +198,7 @@ def job_attempt(*, work_item: bool = False) -> Iterator[_JobAttempt]:
 
 
 def _format_mib(mib: float) -> str:
-    """Format a MiB value using IEC binary units matching ``booley resources``."""
+    """Format a MiB value using IEC binary units (MiB below 1024, GiB at or above 1024)."""
     rounded_mib = round(mib)
     if rounded_mib < 1024:
         return f"{max(1, rounded_mib)} MiB"

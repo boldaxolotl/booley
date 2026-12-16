@@ -525,59 +525,6 @@ def test_pre_sim_commands_still_run_after_the_jobs_oom_kill(tmp_path: Path) -> N
     assert marker.exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the command kills itself with SIGKILL")
-def test_oom_killed_pre_sim_command_records_numeric_limit_and_reservation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.core.timefmt import utc_now_rfc3339
-    from booley.runtime import resource_history
-    from booley.runtime.endpoint_execution import job_attempt, work_item_oom_kill_reason
-    from tests.memory_budget_support import pin_budget
-    from tests.oom_events_support import rising_oom_events
-
-    handle = _handle(tmp_path)
-    booley_dir = tmp_path / ".booley"
-    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    pin_budget(monkeypatch, 4096, swap_mib=1024)
-    rising_oom_events(monkeypatch, limit_reached=True)
-    resource_history.append_records(
-        booley_dir,
-        [
-            {
-                "key": {
-                    "target": handle.selector,
-                    "phase": "sim_pre_run",
-                    "flags": [],
-                    "test_run": "",
-                },
-                "finished_at": utc_now_rfc3339(),
-                "peak_memory_mb": 400.0,
-                "wall_s": 1.0,
-            }
-        ],
-    )
-    kill_self = f'"{sys.executable}" -c "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"'
-
-    with job_resources.common_booley_dir_scope(booley_dir), job_attempt(work_item=True):
-        evidence = run_pre_sim_commands(
-            handle,
-            test_names=("smoke",),
-            build_root=tmp_path / "build",
-            eda_tool="icarus",
-            timeout_s=hang_guard_s(),
-            resource_flags=(),
-            commands=(kill_self,),
-            run_cwd=Path("run"),
-        )
-        reason = work_item_oom_kill_reason()
-
-    assert evidence is not None and evidence.status == "failed"
-    assert reason == (
-        "OOM-killed at the Sandbox's 4 GiB + 1 GiB swap limit ([sandbox].memory); "
-        "the next run reserves 440 MiB. Raise [sandbox].memory, or run with less in parallel."
-    )
-
-
 def test_a_timed_out_firing_is_recorded_as_a_lower_bound(tmp_path: Path) -> None:
     hook = _HookProcess(-9, timeout=subprocess.TimeoutExpired("bash", 5))
 

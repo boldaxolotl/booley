@@ -49,6 +49,7 @@ from booley.runtime.resource_history import (
     history_key,
     load_records,
     memory_peak_mb,
+    project_retained_records,
 )
 
 if TYPE_CHECKING:
@@ -132,6 +133,9 @@ _label: ContextVar[ResourceLabel | None] = ContextVar("booley_resource_label", d
 
 
 _judged: ContextVar[JudgedCommands | None] = ContextVar("booley_judged_commands", default=None)
+_active_judged: ContextVar[tuple[JudgedCommands, ...]] = ContextVar(
+    "booley_active_judged_commands", default=()
+)
 
 
 class JudgedCommands:
@@ -187,9 +191,11 @@ def judged_commands(*, joinable: bool = False) -> Iterator[JudgedCommands]:
     held = JudgedCommands()
     held.joinable = joinable
     token = _judged.set(held)
+    active_token = _active_judged.set((*_active_judged.get(), held))
     try:
         yield held
     finally:
+        _active_judged.reset(active_token)
         _judged.reset(token)
         if held._builders:
             _append_to_history(held.records)
@@ -1059,14 +1065,15 @@ def limit_oom_context(
     if booley_dir is not None:
         try:
             existing = load_records(booley_dir)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Could not read Job resource history in %s for OOM context: %s", booley_dir, exc
+            )
             existing = []
-    held = _judged.get()
-    pending = held.records() if held is not None else []
+    pending = [record for block in _active_judged.get() for record in block.records()]
+    projected = project_retained_records(existing, [*pending, *new_records])
     reservation = next_reservation_mb(
-        [*existing, *pending, *new_records],
-        margin,
-        [history_key(record) for record in new_records],
+        projected, margin, [history_key(record) for record in new_records]
     )
     return LimitOomContext(
         limit_bytes=limit_bytes,
