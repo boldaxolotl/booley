@@ -1386,7 +1386,7 @@ def test_admission_and_history_resolve_linked_worktree_common_state(
         "BOOLEY_DIR",
         "BOOLEY_SLOTS_DIR",
         job_slots.INHERITED_SLOT_ENV,
-        job_resources.DOCTOR_RUN_ENV,
+        resource_history.DOCTOR_RUN_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(wt)

@@ -21,6 +21,7 @@ from typing import Any, Protocol, TypeVar
 
 # Re-exported: callers import the verdict codes from here.
 from booley.core.exit_codes import EXIT_CANCELLED, EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
+from booley.runtime.resource_history import is_doctor_run
 
 logger = logging.getLogger(__name__)
 _MAX_COMPLETION_MESSAGE_CHARS = 500
@@ -229,7 +230,9 @@ def _limit_killed(attempt: _JobAttempt) -> bool:
 
 
 def limit_oom_kill_explanation() -> str:
-    """What follows a kill at the Sandbox's limit: the raised estimate and the remedy."""
+    """What follows a kill at the Sandbox's limit: raised estimate (if recorded) and remedy."""
+    if is_doctor_run():
+        return "raise [sandbox].memory, or run with less in parallel."
     return (
         "the next run reserves the raised memory estimate. "
         "Raise [sandbox].memory, or run with less in parallel."
