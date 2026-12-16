@@ -210,12 +210,11 @@ LOAD_ERRORS = {
         "clk_i",
         "nested",
     ),
-    "nested-table-unwritable-values": (
-        "[synth_core.synth]\nclk_i.fmax_mhz_min = 1979-05-27\nclk_i.a = inf\nclk_i.b = true\n"
-        'clk_i.c = "x"\n',
+    "nested-table-non-finite-value": (
+        "[synth_core.synth]\nclk_i.fmax_mhz_min = 1979-05-27\n",
         "[synth_core.synth]",
-        "clk_i",
-        "nested",
+        "clk_i.fmax_mhz_min",
+        "finite number",
     ),
     "unquoted-selector": (
         "[sim_core.sim]\nsmoke+fast.cycle_count_max = 10\n",
@@ -352,15 +351,144 @@ def test_mutation_table_takes_count_and_seed_over_the_defaults(tmp_path: Path) -
 def test_unquoted_prefix_shows_quoted_line(tmp_path: Path) -> None:
     """A selector with ``+``/``@`` is not a TOML bare key; a dotted one nests."""
     cases = [
-        ("clk_i.fmax_mhz_min = 400", '"clk_i.fmax_mhz_min" = 400'),
-        ("smoke+fast.cycle_count_max = 10", '"smoke+fast.cycle_count_max" = 10'),
-        ("smoke@7.cycle_count_max = 10", '"smoke@7.cycle_count_max" = 10'),
+        (
+            "[synth_core.synth]",
+            "area_kge_max = 5\nclk_i.fmax_mhz_min = 400",
+            '"clk_i.fmax_mhz_min" = 400',
+        ),
+        (
+            "[synth_core.synth]",
+            "area_kge_max = 5\nsmoke+fast.cycle_count_max = 10",
+            '"smoke+fast.cycle_count_max" = 10',
+        ),
+        (
+            "[synth_core.synth]",
+            "area_kge_max = 5\nsmoke@7.cycle_count_max = 10",
+            '"smoke@7.cycle_count_max" = 10',
+        ),
+        ("[synth_core.fpga]", "clk_i.fmax_mhz_min = 200", '"clk_i.fmax_mhz_min" = 200'),
+        ("[defaults.synth]", "clk_i.fmax_mhz_min = 400", '"clk_i.fmax_mhz_min" = 400'),
+        ("[sim_core.sim]", "smoke.cycle_count_max = 10", '"smoke.cycle_count_max" = 10'),
+        (
+            "[sim_core.sim]",
+            'smoke.ipc_min = 1.2\n[sim_metrics.ipc]\nbetter = "higher"',
+            '"smoke.ipc_min" = 1.2',
+        ),
     ]
-    for line, corrected in cases:
-        (error,) = _errors(tmp_path, f"[synth_core.synth]\narea_kge_max = 5\n{line}\n")
-        assert error.table == "[synth_core.synth]", line
-        assert error.corrected_line == corrected, line
-        assert f"write instead: {corrected}" in error.render(), line
+    for table, body, corrected in cases:
+        (error,) = _errors(tmp_path, f"{table}\n{body}\n")
+        assert error.table == table, body
+        assert error.corrected_line == corrected, body
+        assert f"write instead: {corrected}" in error.render(), body
+
+
+def test_unquoted_dotted_key_omits_invalid_write_instead(tmp_path: Path) -> None:
+    """Unquoted dotted keys omit ``write instead:`` when the quoted key would fail validation."""
+    no_suggestion = [
+        ("[sim_core.coverage]\ngap.toggle_coverage_min = 50", "toggle_coverage takes no prefix"),
+        ("[defaults.coverage]\ngap.line_coverage_min = 80", "line_coverage takes no prefix"),
+        ('[sim_core.coverage]\n"".tests_failed_max = 0', "coverage metrics only"),
+        ("[synth_core.synth]\nfoo.area_kge_max = 50", "area_kge takes no prefix"),
+        ("[synth_core.fpga]\nfoo.lut_count_max = 5000", "lut_count takes no prefix"),
+        ("[sim_core.lint]\nfoo.warnings_max = 0", "warnings takes no prefix"),
+        ("[sim_core.mutation]\nfoo.mutation_score_min = 50", "mutation_score takes no prefix"),
+        ("[sim_core.sim]\nfoo.tests_failed_max = 0", "tests_failed takes no prefix"),
+        ("[sim_core.coverage]\nfoo.bogus_max = 1", "unknown metric 'bogus'"),
+        ("[sim_core.sim]\nsmoke.bogus_max = 1", "unknown metric 'bogus'"),
+        ("[sim_core.sim]\nnope.cycle_count_max = 10", "unknown test prefix"),
+        ("[defaults.sim]\nsmoke.cycle_count_max = 10", "per test"),
+        ("[sim_core.coverage]\ngap.toggle_coverage_increase_at_most = 5", "only absolute bounds"),
+        (
+            '[sim_core.sim]\n"smoke@1.cycle_count_max" = 20\nsmoke.cycle_count_max = 10',
+            "same address",
+        ),
+        (
+            '[sim_core.sim]\nsmoke.cycle_count_max = 10\n"smoke@1.cycle_count_max" = 20',
+            "same address",
+        ),
+        (
+            '[synth_core.synth]\n"clk_i.fmax_mhz_min" = 300\nclk_i.fmax_mhz_min = 400',
+            "same address",
+        ),
+        (
+            '[sim_core.sim]\ntrack = ["smoke.cycle_count"]\nsmoke.cycle_count_max = 10',
+            "also tracked",
+        ),
+        ("[synth_core.synth.clk_i]", "nested"),
+    ]
+    for text, fragment in no_suggestion:
+        (error,) = _errors(tmp_path, text + "\n")
+        assert fragment in error.message, (text, error.render())
+        assert error.corrected_line is None, (text, error.render())
+        assert "write instead:" not in error.render(), (text, error.render())
+
+    area_err, nested_err = _errors(
+        tmp_path, "[synth_core.synth]\nclk_i.fmax_mhz_min = 400\nclk_i.area_kge_max = 50\n"
+    )
+    assert "area_kge takes no prefix" in area_err.message
+    assert area_err.corrected_line is None
+    assert nested_err.corrected_line == '"clk_i.fmax_mhz_min" = 400'
+    assert _bounds(
+        _table(
+            _load(tmp_path, f"[synth_core.synth]\n{nested_err.corrected_line}\n"),
+            "synth_core",
+            "synth",
+        )
+    ) == {"clk_i.fmax_mhz_min": 400}
+
+    for line, expected in (
+        ('"😀".fmax_mhz_min = 400', '"😀.fmax_mhz_min" = 400'),
+        ('"😀".fmax_mhz_min = -5', '"😀.fmax_mhz_min" = 0'),
+        ('"\\u007f".fmax_mhz_min = 400', '"\\u007f.fmax_mhz_min" = 400'),
+        ('"\\u2028".fmax_mhz_min = 400', '"\\u2028.fmax_mhz_min" = 400'),
+    ):
+        (err,) = _errors(tmp_path, f"[synth_core.synth]\n{line}\n")
+        assert err.corrected_line == expected, line
+        (suggestion,) = [
+            ln.removeprefix("  write instead: ")
+            for ln in err.render().splitlines()
+            if ln.startswith("  write instead: ")
+        ]
+        assert suggestion == expected, line
+        _load(tmp_path, f"[synth_core.synth]\n{suggestion}\n")
+
+    # Nested-vs-nested, invalid-existing, and range-clamped alias collisions omit write instead:.
+    for text, first_frag, second_frag in (
+        (
+            '[synth_core.synth]\n"clk_i.fmax_mhz_min" = -5\nclk_i.fmax_mhz_min = 400\n',
+            "must be at least",
+            "same address",
+        ),
+        (
+            '[sim_core.sim]\nsmoke.cycle_count_max = -5\n"smoke@1".cycle_count_max = 10\n',
+            "must be at least",
+            "same address",
+        ),
+        (
+            '[sim_core.sim]\nsmoke.cycle_count_max = 10\n"smoke@1".cycle_count_max = 20\n',
+            "nested",
+            "same address",
+        ),
+    ):
+        first, second = _errors(tmp_path, text)
+        assert first_frag in first.message and second_frag in second.message, (text, first, second)
+        assert first.corrected_line is not None and second.corrected_line is None, text
+
+    for raw, frag in (
+        (
+            b"[sim_core.coverage]\ngap.toggle_coverage_min = 50\n",
+            "toggle_coverage takes no prefix",
+        ),
+        (
+            b'[synth_core.synth]\n"clk_i.fmax_mhz_min" = 300\nclk_i.fmax_mhz_min = 400\n',
+            "same address",
+        ),
+    ):
+        with pytest.raises(MetricsFileError) as raised:
+            parse_metrics_as_written(raw)
+        (written_err,) = raised.value.errors
+        assert frag in written_err.message
+        assert written_err.corrected_line is None
 
 
 def test_relative_bound_shows_absolute_line(tmp_path: Path) -> None:
