@@ -934,13 +934,7 @@ class TestDetail:
         assert "rtl/src_10.sv" in full and "rtl/src_11.sv" in full
         assert "pass --files" not in full
 
-        resolved = payload["resolved"]
-        build_root = (project / resolved["build_root"]).resolve()
-        assert resolved["rtl_include_dir_paths"] == ["rtl/inc", str(ext_inc)]
-        assert [(build_root / entry).resolve() for entry in resolved["rtl_include_dir_paths"]] == [
-            (build_root / "rtl" / "inc").resolve(),
-            ext_inc,
-        ]
+        assert payload["resolved"]["rtl_include_dir_paths"] == ["rtl/inc", str(ext_inc)]
 
     @pytest.mark.parametrize(
         ("token", "vlnv", "backend", "configured_tool"),

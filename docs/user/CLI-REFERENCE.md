@@ -145,7 +145,7 @@ booley coverage convert-waivers   # convert v1 approval-record waiver files to v
 booley targets                    # list Targets
 booley targets --for sim          # only Targets a Flow can use
 booley targets <name>             # one Target in detail (Sandbox)
-booley targets <name> --files     # one Target in detail with all resolved file paths (Sandbox)
+booley targets <name> --files     # one Target in detail with untruncated resolved file lists (Sandbox)
 booley resources                  # peak memory and run time per Target and Job phase
 booley resources --json           # the same, machine-readable
 ```
