@@ -12,6 +12,7 @@ Layout under ``$BOOLEY_RUNTIME_DIR/mutation/campaign/``::
     ├── builds/
     │   ├── baseline/
     │   └── mutant_<N>/
+    ├── failed-builds/
     ├── mutant_logs/
     └── variants/
 """
@@ -87,6 +88,11 @@ def mutant_logs_dir(logs_dir: Path | str | None = None) -> Path:
     here as ``mutant_<index>.log``.
     """
     return workspace_dir(logs_dir) / "mutant_logs"
+
+
+def failed_builds_dir(logs_dir: Path | str | None = None) -> Path:
+    """Return the fallback directory for failed candidate specs and build logs."""
+    return workspace_dir(logs_dir) / "failed-builds"
 
 
 def baseline_log_path(logs_dir: Path | str | None = None) -> Path:

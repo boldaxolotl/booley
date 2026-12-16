@@ -15,7 +15,7 @@ from typing import Literal, Protocol
 from booley.core.boundary import as_positive_int
 from booley.flows.job_resources import judged_commands_failing_on_error
 from booley.flows.test_runs import TestRun
-from booley.runtime.endpoint_execution import oom_kill_reason
+from booley.runtime.endpoint_execution import LimitOomContext, oom_kill_reason
 
 from .backends.shared import RunTerminationKind, SimulationFailureKind
 from .coverage_json import FrozenJson, content_digest, freeze_coverage_mapping
@@ -232,6 +232,7 @@ class SimulationRunResult:
     diagnostics: tuple[CoverageFinding, ...] = ()
     cycles: int | None = None
     custom_metrics: Mapping[str, CustomMetricObservation] = field(default_factory=dict)
+    raw_failure: ArtifactFailure | None = None
 
 
 @dataclass(frozen=True)
@@ -252,6 +253,7 @@ class SimulationCommandResult:
     stderr: str = ""
     oom_killed: bool = False
     host_oom_kill: bool = False
+    oom_context: LimitOomContext | None = None
 
 
 class SimulationExecutionPort(Protocol):
@@ -380,6 +382,7 @@ class _CollectedRun:
     hook_artifact: CoverageArtifact | None = None
     infrastructure_error: bool = False
     infrastructure_detail: str = ""
+    raw_failure: ArtifactFailure | None = None
 
 
 @dataclass(frozen=True)
@@ -542,7 +545,9 @@ def _collect_run_evidence(
     request: CoverageCollectionRequest, context: _RunContext, result: SimulationRunResult
 ) -> _CollectedRun:
     hook_artifact, hook_error = _load_hook_evidence(request, context)
-    raw_result = _read_raw_artifact(request, context, result.verdict)
+    raw_result = _read_raw_artifact(
+        request, context, result.verdict, raw_failure=result.raw_failure
+    )
     if isinstance(raw_result, _CollectedRun):
         if hook_error is not None and _hook_error_precedes(hook_error, raw_result):
             raw_artifact = raw_result.artifact
@@ -556,6 +561,7 @@ def _collect_run_evidence(
                 raw_result.records,
                 hook_artifact,
                 hook_error,
+                raw_failure=raw_result.raw_failure,
             )
         return replace(raw_result, hook_artifact=hook_artifact)
     raw_artifact, records = raw_result
@@ -576,6 +582,8 @@ def _hook_failure_run(
     records: tuple[_NativeEntry, ...],
     hook_artifact: CoverageArtifact | None,
     error: _HookEvidenceError,
+    *,
+    raw_failure: ArtifactFailure | None = None,
 ) -> _CollectedRun:
     return _run_failure(
         request,
@@ -587,6 +595,7 @@ def _hook_failure_run(
         records=records,
         hook_artifact=hook_artifact,
         pointer="hook_evidence",
+        raw_failure=raw_failure,
     )
 
 
@@ -725,16 +734,31 @@ def _run_request(request: CoverageCollectionRequest, context: _RunContext) -> Si
     )
 
 
-def _read_raw_artifact(
-    request: CoverageCollectionRequest, context: _RunContext, verdict: SimulationVerdict
-) -> tuple[CoverageArtifact, tuple[_NativeEntry, ...]] | _CollectedRun:
+def _check_raw_freshness(
+    request: CoverageCollectionRequest, context: _RunContext
+) -> ArtifactFailure | None:
     try:
         validate_fresh_artifact(
             context.raw_path, roots=(request.artifact_root,), before=context.raw_before
         )
     except ArtifactFreshnessError as exc:
-        code, message, state = _raw_failure(context.test.run_name, exc.cause)
-        return _run_failure(request, context, verdict, code=code, message=message, state=state)
+        return exc.cause
+    return None
+
+
+def _read_raw_artifact(
+    request: CoverageCollectionRequest,
+    context: _RunContext,
+    verdict: SimulationVerdict,
+    *,
+    raw_failure: ArtifactFailure | None = None,
+) -> tuple[CoverageArtifact, tuple[_NativeEntry, ...]] | _CollectedRun:
+    failure = _check_raw_freshness(request, context) if raw_failure is None else raw_failure
+    if failure is not None:
+        code, message, state = _raw_failure(context.test.run_name, failure)
+        return _run_failure(
+            request, context, verdict, code=code, message=message, state=state, raw_failure=failure
+        )
     try:
         records = _parse_native(context.raw_path)
     except _NativeFormatError:
@@ -825,6 +849,7 @@ def _run_failure(
     hook_artifact: CoverageArtifact | None = None,
     pointer: str = "raw_artifact",
     attributes: Mapping[str, FrozenJson] | None = None,
+    raw_failure: ArtifactFailure | None = None,
 ) -> _CollectedRun:
     artifact_id = f"artifact:raw:{context.index:03d}" if state else None
     if state is not None:
@@ -845,7 +870,9 @@ def _run_failure(
         attributes or MappingProxyType({}),
     )
     finding = CoverageFinding("error", code, f"/tests/runs/{context.index - 1}/{pointer}", message)
-    return _CollectedRun(run, artifact, records, (finding,), hook_artifact)
+    return _CollectedRun(
+        run, artifact, records, (finding,), hook_artifact, raw_failure=raw_failure
+    )
 
 
 def _hook_error_precedes(hook_error: _HookEvidenceError, raw_failure: _CollectedRun) -> bool:
@@ -1185,7 +1212,11 @@ def _merge(
     )
     result = execution.command(command)
     if result.returncode != 0:
-        kill = oom_kill_reason(host=result.host_oom_kill) if result.oom_killed else ""
+        kill = (
+            oom_kill_reason(host=result.host_oom_kill, context=result.oom_context)
+            if result.oom_killed
+            else ""
+        )
         message = (
             f"{kill}\nVerilator native merge failed." if kill else "Verilator native merge failed."
         )
@@ -1622,6 +1653,8 @@ class CollectedTestRun:
     artifact: CoverageArtifact | None
     findings: tuple[CoverageFinding, ...]
     infrastructure_error: bool
+    hook_artifact: CoverageArtifact | None = None
+    raw_failure: ArtifactFailure | None = None
 
 
 def collect_test_run(
@@ -1630,7 +1663,12 @@ def collect_test_run(
     """Run the *index*-th selected Test Run (1-based) as :func:`collect` runs it."""
     collected = _collect_one_run(request, execution, index, request.selected_tests[index - 1])
     return CollectedTestRun(
-        collected.run, collected.artifact, collected.findings, collected.infrastructure_error
+        collected.run,
+        collected.artifact,
+        collected.findings,
+        collected.infrastructure_error,
+        collected.hook_artifact,
+        collected.raw_failure,
     )
 
 

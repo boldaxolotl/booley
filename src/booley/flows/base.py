@@ -45,6 +45,7 @@ from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EndpointOutcome,
     ExecutionResult,
+    LimitOomContext,
     note_job_oom_kill,
 )
 from booley.runtime.process_group import own_process_group, release_process_group
@@ -111,6 +112,8 @@ class SubprocessResult:
     oom_killed: bool = False
     # The own kill was the host's: the Sandbox stayed below its own memory limit.
     host_oom_kill: bool = False
+    # Sandbox limit and next-run reservation facts captured for a Sandbox-limit OOM kill.
+    oom_context: LimitOomContext | None = None
 
     @property
     def oom_blamed(self) -> bool:
@@ -142,7 +145,9 @@ def blame_own_oom_kill(
     scope: Any,
     command: str,
     *,
-    kill_logs: tuple[Path, ...] = (),
+    flow: str,
+    label: job_resources.ResourceLabel,
+    flags: tuple[str, ...] = (),
     since: float = 0.0,
 ) -> None:
     """Mark a command whose own process the OOM killer took, and which kind it was.
@@ -153,11 +158,15 @@ def blame_own_oom_kill(
     """
     cancelled = scope is not None and scope.cancelled()
     result.oom_killed = job_resources.own_oom_kill(
-        measurement, result, cancelled=cancelled, kill_logs=kill_logs, since=since
+        measurement, result, cancelled=cancelled, kill_logs=label.kill_logs, since=since
     )
     result.host_oom_kill = result.oom_killed and job_resources.host_oom_kill(measurement)
     if result.oom_killed:
-        note_job_oom_kill(command, host=result.host_oom_kill)
+        if not result.host_oom_kill:
+            result.oom_context = job_resources.limit_oom_context(
+                flow, label, flags, measurement, result
+            )
+        note_job_oom_kill(command, host=result.host_oom_kill, context=result.oom_context)
 
 
 def _prepare_supervised_command(cmd: list[str], env: dict[str, str]):
@@ -396,7 +405,7 @@ class FlowMechanics:
         )
         monitor = JobResourceMonitor(label.split)
         env.update(monitor.temp_env())
-        dispatched = time.time()
+        since = time.time()
         try:
             result = self._run_measured(cmd, cwd, env, scope, observer, monitor, timeout, child)
         finally:
@@ -408,10 +417,11 @@ class FlowMechanics:
         result.peak_rss_mb = measurement.peak_rss_mb
         result.oom_kill_delta = measurement.oom_kill_delta or 0
         killed = label.name_command(Path(cmd[0]).name if cmd else "command")
+        flags = self._resource_flags()
         blame_own_oom_kill(
-            measurement, result, scope, killed, kill_logs=label.kill_logs, since=dispatched
+            measurement, result, scope, killed, flow=flow, label=label, flags=flags, since=since
         )
-        job_resources.record_command(flow, label, self._resource_flags(), measurement, result)
+        job_resources.record_command(flow, label, flags, measurement, result)
         return result
 
     def _run_measured(self, cmd, cwd, env, scope, observer, monitor, timeout, child=None):

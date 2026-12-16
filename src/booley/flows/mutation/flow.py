@@ -33,6 +33,7 @@ import shutil
 import signal
 import subprocess
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
@@ -40,6 +41,7 @@ from typing import Any, ClassVar, Literal
 from urllib.parse import quote
 
 from booley.config.project_config import load_test_configuration_field
+from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
@@ -114,7 +116,7 @@ from booley.flows.target_test_suite import (
     TargetTestSuite,
     require_runnable_target_test_suite,
 )
-from booley.flows.tool_runs import oom_kill_of
+from booley.flows.tool_runs import oom_context_of, oom_kill_of
 from booley.fusesoc import target_setup, target_sources
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import (
@@ -292,6 +294,31 @@ def _unit_run(test_name: str, launch: SimulationLaunch, batched: bool) -> Mutati
     )
 
 
+def _not_run_unit(unit: CampaignUnit, *, batched: bool) -> MutationTestRun:
+    """Record a remaining campaign unit skipped after an earlier unit detected the Mutant."""
+    detail = f"not_run: {', '.join(unit.selected_tests)}" if unit.selected_tests else "not_run"
+    return MutationTestRun(
+        test_name=unit.display_name, output=detail, requires_cocotb_results=batched, not_run=True
+    )
+
+
+def _run_until_detected(
+    units: Sequence[CampaignUnit],
+    run_unit: Callable[[CampaignUnit], MutationTestRun],
+    *,
+    batched: bool,
+) -> list[MutationTestRun]:
+    """Run campaign units in order, stopping once a unit conclusively detects the Mutant."""
+    runs: list[MutationTestRun] = []
+    for index, unit in enumerate(units):
+        run = run_unit(unit)
+        runs.append(run)
+        if MutationFlow._classify_mutation_run(run, timeout_is_inconclusive=False).detected:
+            runs.extend(_not_run_unit(rem, batched=batched) for rem in units[index + 1 :])
+            break
+    return runs
+
+
 # ---------------------------------------------------------------------------
 # Data classes
 # ---------------------------------------------------------------------------
@@ -365,6 +392,8 @@ class MutationResult:
     #: The Mutant was detected because a test ran past its time limit, not
     #: because a test failed.
     timed_out: bool = False
+    #: Whether the Mutant finished building; ``False`` when an OOM kill aborted the build.
+    built: bool = True
 
 
 @dataclass
@@ -384,6 +413,8 @@ class MutationTestRun:
     killed_by: str = ""
     #: Why the out-of-memory kill that ended the run says nothing about the Mutant; ``""`` for none.
     oom_kill: str = ""
+    #: Unit was not launched because an earlier unit already conclusively detected the Mutant.
+    not_run: bool = False
 
 
 @dataclass(frozen=True)
@@ -545,6 +576,64 @@ def generate_specs_markdown(specs: list[MutationSpec]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _generate_failed_specs_markdown(failures: Sequence[_FailedBuild]) -> str:
+    """Markdown table mapping failed candidate Mutant IDs to their changes and build logs."""
+    lines = [
+        "# Failed Candidate Build Specifications",
+        "",
+        "| ID | Operator | File:Line | Original | Mutated | Build Log |",
+        "|----|----------|-----------|----------|---------|-----------|",
+    ]
+    for failure in failures:
+        spec = failure.spec
+        log_cell = (
+            f"[{failure.log_name}]({quote(failure.log_name, safe='/:._-')})"
+            if failure.log_name
+            else ""
+        )
+        lines.append(
+            f"| {spec.mutant_id} | {spec.category} | "
+            f"{spec.file}:{spec.line} | "
+            f"`{_markdown_table_cell(spec.site_original)}` | "
+            f"`{_markdown_table_cell(spec.site_mutated)}` | "
+            f"{log_cell} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _empty_sweep_diagnosis(plan: MutationRunPlan, sweep: VariantSweep) -> tuple[str, str]:
+    """Choose the empty-sweep ERROR reason and hint from the actual drop collections."""
+    scope = ", ".join(plan.scope_files)
+    failed = len(sweep.invalid_dropped)
+    equivalent = len(sweep.equivalent_dropped)
+    if failed and equivalent:
+        reason = (
+            f"no scorable Mutant remained ({failed} failed to build, "
+            f"{equivalent} equivalent to baseline)"
+        )
+        hint = (
+            f"candidates of {scope} for Target '{plan.target}' either failed to build "
+            f"({failed}) or matched the baseline build ({equivalent}); inspect the failed "
+            f"candidate specs and build logs or choose files whose modules "
+            f"'{plan.tb_top}' elaborates"
+        )
+    elif failed:
+        reason = f"no candidate Mutant built ({failed} failed to build)"
+        hint = (
+            f"candidate Mutants of {scope} failed to build for Target '{plan.target}'; "
+            f"inspect the failed candidate specs and build logs"
+        )
+    else:
+        reason = "no candidate Mutant changes what the Target builds"
+        hint = (
+            f"none of the Mutants of {scope} changes what Target '{plan.target}' builds; "
+            f"choose files whose modules '{plan.tb_top}' elaborates"
+        )
+    if plan.scope_defaulted:
+        hint += f"; {_PASS_SCOPE_HINT}"
+    return reason, hint
+
+
 def _mutation_source_link(spec: MutationSpec, variant_paths: dict[int, str]) -> str:
     label = f"{spec.file}:{spec.line}"
     path = variant_paths.get(spec.index)
@@ -562,14 +651,47 @@ def _status_label(row: dict[str, Any]) -> str:
     return str(row["status"]).replace("_", " ")
 
 
-def _replaced_builds_line(count: int) -> str | None:
-    """The report line naming the candidates that did not build and were replaced, if any."""
-    if not count:
+_AttemptOutcome = Literal["kept", "unbuilt", "build_failure", "other"]
+
+
+def _replaced_build_failures(outcomes: Sequence[_AttemptOutcome], requested: int) -> int:
+    """How many build failures were replaced by a later built Mutant."""
+    initial = outcomes[:requested]
+    bf_pending: deque[int] = deque(1 for outcome in initial if outcome == "build_failure")
+    other_pending = sum(outcome == "other" for outcome in initial)
+    replaced = 0
+    for outcome in outcomes[requested:]:
+        if outcome == "kept":
+            if other_pending:
+                other_pending -= 1
+            else:
+                replaced += bf_pending.popleft()
+        elif outcome == "unbuilt":
+            if bf_pending:
+                bf_pending.popleft()
+            else:
+                other_pending -= 1
+        elif outcome == "build_failure":
+            if bf_pending:
+                bf_pending[0] += 1
+            else:
+                other_pending -= 1
+                bf_pending.append(1)
+    return replaced
+
+
+def _build_failures_line(failed: int, replaced: int) -> str | None:
+    """The report line summarizing candidates that did not build and how many were replaced."""
+    if not failed:
         return None
     noun, verb = (
-        ("candidate Mutant did", "was") if count == 1 else ("candidate Mutants did", "were")
+        ("candidate Mutant did", "was") if failed == 1 else ("candidate Mutants did", "were")
     )
-    return f"[mutation_test] {count} {noun} not build and {verb} replaced"
+    if replaced == failed:
+        return f"[mutation_test] {failed} {noun} not build and {verb} replaced"
+    if replaced:
+        return f"[mutation_test] {failed} {noun} not build ({replaced} replaced)"
+    return f"[mutation_test] {failed} {noun} not build and {verb} dropped"
 
 
 def _time_limit_lines(time_limits: Mapping[str, MutantTimeLimit]) -> list[str]:
@@ -783,13 +905,17 @@ class RunResultInputs:
     #: IDs of the Mutants dropped for building the baseline's C++, in drop order.
     #: The Record's detail lists them; the report never does.
     equivalent_dropped: list[str] = field(default_factory=list)
-    #: IDs of the candidates whose build failed and were replaced, in drop order.
+    #: IDs of the candidates whose build failed, in drop order.
     invalid_dropped: list[str] = field(default_factory=list)
+    #: How many failed candidate builds were replaced by a later built Mutant.
+    invalid_replaced: int = 0
     #: ``{"id", "duplicates"}`` of each candidate dropped for building the C++ of the kept
     #: Mutant ``duplicates``, in drop order.
     duplicate_dropped: list[dict[str, str]] = field(default_factory=list)
     #: Each test run's baseline duration and Mutant time limit, for the run artifacts.
     time_limits: Mapping[str, MutantTimeLimit] = field(default_factory=dict)
+    #: Directory holding failed candidate specs and build logs, when any candidate failed to build.
+    failed_builds_dir: Path | None = None
 
     def dropped_detail(self) -> dict[str, Any]:
         """The result detail's lists of dropped candidates."""
@@ -836,7 +962,15 @@ class Baseline:
 
 
 #: Why ``_run_one_variant`` dropped a candidate instead of scoring it.
-_Dropped = Literal["equivalent", "build_failure"]
+_Dropped = Literal["equivalent"]
+
+
+@dataclass(frozen=True)
+class _FailedBuild:
+    """A candidate dropped because its build failed, with its persisted build log filename."""
+
+    spec: MutationSpec
+    log_name: str
 
 
 @dataclass(frozen=True)
@@ -844,6 +978,14 @@ class _Duplicate:
     """A candidate dropped because its generated C++ equals a kept Mutant's."""
 
     of: str  # the kept Mutant's ID
+
+
+@dataclass(frozen=True)
+class _ScopeEntry:
+    """One ``--scope`` entry: the user-typed text paired with its canonical path."""
+
+    raw: str
+    canonical: str
 
 
 @dataclass(frozen=True)
@@ -857,6 +999,8 @@ class VariantSweep:
     duplicate_dropped: list[dict[str, str]]  # each Mutant whose build equals a kept Mutant's
     elapsed: float
     inconclusive: str  # why a Mutant's outcome cannot be trusted; empty when all can
+    invalid_replaced: int = 0
+    failed_builds_dir: Path | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -940,17 +1084,16 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     # Scope / DUT helpers
     # ------------------------------------------------------------------
 
-    def _scope_files(self) -> list[str]:
-        """The scope's canonical paths, each once, at its first position."""
+    def _scope_entries(self) -> list[_ScopeEntry]:
+        """The scope's entries, deduplicated by canonical path at first position."""
         scope = self.args.scope
         assert scope is not None, "_apply_campaign_defaults sets the scope first"
-        return list(
-            dict.fromkeys(
-                target_sources.canonical_project_path(self.args.work_dir, raw)
-                for value in scope.split(",")
-                if (raw := value.strip())
-            )
-        )
+        entries: dict[str, _ScopeEntry] = {}
+        for value in scope.split(","):
+            if raw := value.strip():
+                canonical = target_sources.canonical_project_path(self.args.work_dir, raw)
+                entries.setdefault(canonical, _ScopeEntry(raw=raw, canonical=canonical))
+        return list(entries.values())
 
     def _resolve_campaign(self, scope: str) -> TargetCampaign | str:
         """Resolve this Target's campaign for *scope*, or say why it cannot."""
@@ -1023,7 +1166,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 scope[path] = None
         return list(scope)
 
-    def _validate_scope_against_target(self, scope_files: list[str]) -> str | None:
+    def _validate_scope_against_target(self, scope_entries: Sequence[_ScopeEntry]) -> str | None:
         """Fail fast when a ``--scope`` entry isn't a source file of ``--target``.
 
         A plausible-but-wrong scope (``rtl/foo.sv`` instead of the repo-relative
@@ -1036,10 +1179,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         was generated and no test ran.  Inspection failures and empty source sets
         refuse before build work.
         """
-        for entry in scope_files:
-            if problem := self._scope_entry_problem(entry):
-                return f"--scope entry '{entry}' {problem}"
+        for entry in scope_entries:
+            if problem := self._scope_entry_problem(entry.canonical):
+                return f"--scope entry '{entry.raw}' {problem}"
         target = self.args.target
+        raw_scope = [entry.raw for entry in scope_entries]
         try:
             catalog = TargetCatalog.build(self.args.work_dir)
             inspection = catalog.inspect(catalog.select(target))
@@ -1054,16 +1198,16 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 if "tb" in item.tags
             }
         except Exception as exc:  # noqa: BLE001 — boundary diagnostic refuses before model/build
-            return f"cannot inspect Target '{target}' for scope {scope_files}: {exc}"
+            return f"cannot inspect Target '{target}' for scope {raw_scope}: {exc}"
         if not resolved:
-            return f"Target '{target}' has no RTL sources for scope {scope_files}"
+            return f"Target '{target}' has no RTL sources for scope {raw_scope}"
         by_base = {Path(r).name: r for r in resolved}
-        for entry in scope_files:
+        for entry in scope_entries:
             problem = self._target_entry_problem(
-                entry, target, resolved, resolved_set, testbench_set, by_base
+                entry.canonical, target, resolved, resolved_set, testbench_set, by_base
             )
             if problem:
-                return f"--scope entry '{entry}' {problem}"
+                return f"--scope entry '{entry.raw}' {problem}"
         return None
 
     def _target_entry_problem(
@@ -1075,10 +1219,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         testbench_set: set[str],
         by_base: dict[str, str],
     ) -> str | None:
-        """Why *entry* is not a mutable source of *target*, or ``None``.
+        """Why canonical *entry* is not a mutable source of *target*, or ``None``.
 
-        A file the Target lists but that is gone from disk is refused here too, so a
-        dry run fails exactly where the real run's generator would.
+        The text completes ``--scope entry '<raw>' ...``. A file the Target lists
+        but that is gone from disk is refused here too, so a dry run fails exactly
+        where the real run's generator would.
         """
         suggestion = by_base.get(Path(entry).name)
         hint = f" Did you mean '{suggestion}'?" if suggestion and suggestion != entry else ""
@@ -1094,9 +1239,9 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         )
 
     def _scope_entry_problem(self, entry: str) -> str | None:
-        """Why *entry* cannot be mutated whatever the Target is, or ``None``.
+        """Why canonical *entry* cannot be mutated whatever the Target is, or ``None``.
 
-        The text completes ``--scope entry '<entry>' ...``.
+        The text completes ``--scope entry '<raw>' ...``.
         """
         if Path(entry).is_absolute():  # canonicalization leaves only outside paths absolute
             return "is outside the Project"
@@ -1284,9 +1429,10 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             return problem
         work_dir = self.args.work_dir
         target = self.args.target
-        scope_files = self._scope_files()
-        if problem := self._validate_run_inputs(target, work_dir, scope_files):
+        scope_entries = self._scope_entries()
+        if problem := self._validate_run_inputs(target, work_dir, scope_entries):
             return problem
+        scope_files = [entry.canonical for entry in scope_entries]
         try:
             tb_top = tb_top_for_target(target, work_dir)
         except (OSError, FuseSocError) as exc:
@@ -1320,9 +1466,9 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         )
 
     def _validate_run_inputs(
-        self, target: str, work_dir: Path, scope_files: list[str]
+        self, target: str, work_dir: Path, scope_entries: Sequence[_ScopeEntry]
     ) -> str | None:
-        if problem := self._validate_scope_against_target(scope_files):
+        if problem := self._validate_scope_against_target(scope_entries):
             return problem
         try:
             self._validate_target_runner(target, work_dir)
@@ -1342,6 +1488,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         shutil.rmtree(workspace.builds_dir(), ignore_errors=True)
         self._builds = {}
         shutil.rmtree(workspace.variants_dir(), ignore_errors=True)
+        shutil.rmtree(workspace.failed_builds_dir(), ignore_errors=True)
         generated = self._generate(plan)
         if isinstance(generated, EndpointOutcome):
             return generated
@@ -1372,8 +1519,10 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             evidence=self._variant_evidence(variants),
             equivalent_dropped=sweep.equivalent_dropped,
             invalid_dropped=sweep.invalid_dropped,
+            invalid_replaced=sweep.invalid_replaced,
             duplicate_dropped=sweep.duplicate_dropped,
             time_limits=baseline.time_limits,
+            failed_builds_dir=sweep.failed_builds_dir,
         )
         if sweep.inconclusive:
             return self._variant_infra_error(plan, inputs, sweep.inconclusive)
@@ -1636,8 +1785,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         detail.update(plan.auto_count_fields(inputs.count))
         self._attach_campaign_artifacts(plan, inputs, detail)
         report_text = f"mutation campaign produced no trustworthy verdict: {reason}"
-        if replaced_line := _replaced_builds_line(len(inputs.invalid_dropped)):
-            report_text = f"{replaced_line}\n{report_text}"
+        if line := _build_failures_line(len(inputs.invalid_dropped), inputs.invalid_replaced):
+            report_text = f"{line}\n{report_text}"
         report_text = "\n".join([report_text, *_elaboration_fallback_lines(inputs.identity)])
         artifact_lines = self._artifact_display_lines(detail)
         if artifact_lines:
@@ -1648,23 +1797,28 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
     def _no_scorable_mutants(self, plan: MutationRunPlan, sweep: VariantSweep) -> EndpointOutcome:
         """Every candidate built the baseline's C++ or did not build: nothing to report."""
-        reason = "no candidate Mutant changes what the Target builds"
+        reason, hint = _empty_sweep_diagnosis(plan, sweep)
         detail = _failure_detail(
             phase="mutant_selection", reason=reason, specs=[], work_dir=plan.work_dir
         )
         detail["equivalent_dropped"] = sweep.equivalent_dropped
         detail["invalid_dropped"] = sweep.invalid_dropped
         detail["metrics"] = mutation_metrics_detail(plan.target, 0, ())
-        hint = (
-            f"none of the Mutants of {', '.join(plan.scope_files)} changes what Target "
-            f"'{plan.target}' builds; scope files whose modules '{plan.tb_top}' elaborates"
-        )
-        if plan.scope_defaulted:
-            hint += f"; {_PASS_SCOPE_HINT}"
+        self._attach_failed_build_artifacts(plan, sweep.failed_builds_dir, detail)
         lines = [f"mutation: {reason}", hint]
-        if replaced_line := _replaced_builds_line(len(sweep.invalid_dropped)):
-            lines.append(replaced_line)
-        return _error_outcome("selection", reason, report_text="\n".join(lines), detail=detail)
+        if line := _build_failures_line(len(sweep.invalid_dropped), sweep.invalid_replaced):
+            lines.append(line)
+        report_text = "\n".join(lines)
+        artifact_lines = self._artifact_display_lines(detail)
+        if artifact_lines:
+            report_text += "\n\nArtifacts:\n" + "\n".join(f"  {line}" for line in artifact_lines)
+        return _error_outcome(
+            "selection",
+            reason,
+            report_text=report_text,
+            detail=detail,
+            display_lines=artifact_lines,
+        )
 
     @staticmethod
     def _variant_evidence(variants: MutationVariantPlan) -> dict[str, Any]:
@@ -1709,7 +1863,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             ):
                 return self._build_elab(target, work_dir, build_path, mutation)
 
-        return self._claims.run_once(build, lambda elab: oom_kill_of(elab.process))
+        return self._claims.run_once(build, lambda elab: elab.process)
 
     @staticmethod
     def _build_job_request(target: str, work_dir: Path) -> JobRequest | None:
@@ -2078,6 +2232,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 stderr=run.stderr or "",
                 oom_killed=oom_kill is not None,
                 host_oom_kill=oom_kill == "host",
+                oom_context=oom_context_of(run),
             )
             if runs is not None:
                 runs.append(result)
@@ -2092,11 +2247,14 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         build_path: Path,
         *,
         timeouts: Mapping[str, int] | None = None,
+        stop_on_detection: bool = False,
     ) -> list[MutationTestRun]:
         """Run one built source variant against the Target's complete test suite.
 
         ``timeouts`` maps a test's display name to its wall-clock limit in
         seconds; the baseline passes none and gets the cap for every test.
+        When ``stop_on_detection`` is true, remaining units are recorded as
+        ``not_run`` once an earlier unit conclusively detects the Mutant.
         """
         campaign = self._target_campaign
         batched = self.cocotb_target(target, work_dir) is not None
@@ -2122,6 +2280,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             request = self._unit_job_request(target, work_dir, build_path, unit, batched)
             return self._run_claimed_unit(target, unit, request, _launch)
 
+        if stop_on_detection:
+            return _run_until_detected(
+                campaign.execution_units(batched=batched, batches=batches),
+                _run_unit,
+                batched=batched,
+            )
         return list(campaign.execute(_run_unit, batched=batched, batches=batches).values)
 
     def _run_claimed_unit(
@@ -2141,7 +2305,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 run.duration_s = _monotonic() - started
                 return run
 
-        run, oom_kill = self._claims.run_once(attempt, lambda run: oom_kill_of(run.process))
+        run, oom_kill = self._claims.run_once(attempt, lambda run: run.process)
         return replace(run, oom_kill=oom_kill)
 
     def _unit_job_request(
@@ -2209,15 +2373,19 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         run: MutationTestRun, *, timeout_is_inconclusive: bool
     ) -> VariantSuiteVerdict | None:
         prefix = f"{run.test_name}: "
+        if run.not_run and not timeout_is_inconclusive:
+            return VariantSuiteVerdict()
         if run.error:
             return VariantSuiteVerdict(inconclusive_reason=prefix + run.error)
         if run.timed_out or has_simulation_timeout(run.output):
-            if timeout_is_inconclusive:
-                return VariantSuiteVerdict(inconclusive_reason=prefix + "simulation timed out")
-            return VariantSuiteVerdict(
-                detected=True,
-                first_killing_test=MutationFlow._timed_out_test_name(run),
-                timed_out=True,
+            return (
+                VariantSuiteVerdict(inconclusive_reason=prefix + "simulation timed out")
+                if timeout_is_inconclusive
+                else VariantSuiteVerdict(
+                    detected=True,
+                    first_killing_test=MutationFlow._timed_out_test_name(run),
+                    timed_out=True,
+                )
             )
         if run.process is None:
             return VariantSuiteVerdict(
@@ -2269,7 +2437,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         ]
         if not detected:
             return VariantSuiteVerdict()
-        # A test that failed outright outranks one that merely timed out.
+        # Among the units that ran, a test that failed outright outranks one that merely timed out.
         verdict, run = min(detected, key=lambda pair: pair[0].timed_out)
         return replace(verdict, detecting_run=run)
 
@@ -2337,6 +2505,52 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         with contextlib.suppress(OSError):
             shutil.rmtree(workspace.mutant_logs_dir(), ignore_errors=True)
 
+    def _failed_builds_dir(self, plan: MutationRunPlan) -> Path:
+        """Directory holding failed candidate specs and compiler error logs."""
+        invocation_dir = self.reserve_invocation_dir() if plan.report_dir else None
+        return (
+            invocation_dir / "failed-builds"
+            if invocation_dir is not None
+            else workspace.failed_builds_dir()
+        )
+
+    def _persist_failed_build_log(self, plan: MutationRunPlan, mutant_id: str, output: str) -> str:
+        """Persist one failed candidate's compiler output and return its log filename."""
+        log_name = f"{_artifacts.path_component(mutant_id)}.log"
+        log_path = self._failed_builds_dir(plan) / log_name
+        persist_run_log(log_path, output, root=plan.work_dir, max_bytes=_MUTANT_LOG_MAX_BYTES)
+        return log_name if log_path.is_file() else ""
+
+    def _write_failed_build_specs(
+        self, plan: MutationRunPlan, failed_builds: Sequence[_FailedBuild]
+    ) -> None:
+        """Atomically publish the failed-candidate spec table alongside their build logs."""
+        specs_path = self._failed_builds_dir(plan) / "failed-specs.md"
+        try:
+            atomic_write_text(
+                specs_path,
+                _generate_failed_specs_markdown(failed_builds),
+                mode=None,
+                durability=Durability.NONE,
+            )
+        except OSError:
+            logger.debug("failed to write failed candidate specs to %s", specs_path, exc_info=True)
+
+    def _attach_failed_build_artifacts(
+        self, plan: MutationRunPlan, failed_dir: Path | None, detail: dict[str, Any]
+    ) -> None:
+        """Attach failed-build specs and log directory pointers when any candidate failed to build."""
+        if failed_dir is None:
+            return
+        _artifacts.merge_artifacts(
+            detail,
+            _artifacts.artifacts_block(
+                plan.work_dir,
+                dirs={"failed_builds": failed_dir},
+                failed_build_specs=failed_dir / "failed-specs.md",
+            ),
+        )
+
     def _run_variant_sweep(
         self, plan: MutationRunPlan, generated: GeneratedMutants, baseline: Baseline
     ) -> VariantSweep:
@@ -2354,40 +2568,46 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         specs: list[MutationSpec] = []
         results: list[MutationResult] = []
         equivalent_dropped: list[str] = []
-        invalid_dropped: list[str] = []
+        failed_builds: list[_FailedBuild] = []
         duplicate_dropped: list[dict[str, str]] = []
+        outcomes: list[_AttemptOutcome] = []
         kept_cpp: list[tuple[Mapping[str, str], str]] = []
         inconclusive: list[str] = []
-        # Progress counts to the Mutants that can run: a generator shortfall has
-        # fewer candidates than the requested count.
         planned = min(plan.count, len(generated.ranked))
         for mutant in generated.ranked:
-            if len(specs) == plan.count or len(invalid_dropped) == plan.count:
+            if len(specs) == plan.count or len(failed_builds) == plan.count:
                 break
             spec = _spec_of(len(specs) + 1, mutant)
             self.emit_progress(f"build and test Mutant {spec.index}/{planned}")
-            variants = generated.variants.with_proposals([spec])
-            result = self._run_one_variant(plan, spec, variants, baseline, kept_cpp)
+            result = self._run_one_variant(
+                plan, spec, generated.variants.with_proposals([spec]), baseline, kept_cpp
+            )
             if isinstance(result, _Duplicate):
                 duplicate_dropped.append({"id": spec.mutant_id, "duplicates": result.of})
-                continue
-            if isinstance(result, str):
-                dropped = equivalent_dropped if result == "equivalent" else invalid_dropped
-                dropped.append(spec.mutant_id)
-                continue
-            specs.append(spec)
-            results.append(result)
-            if result.inconclusive_reason:
-                inconclusive.append(f"mutation #{spec.index}: {result.inconclusive_reason}")
-        elapsed = time.monotonic() - start
+                outcomes.append("other")
+            elif isinstance(result, _FailedBuild):
+                failed_builds.append(result)
+                self._write_failed_build_specs(plan, failed_builds)
+                outcomes.append("build_failure")
+            elif isinstance(result, str):
+                equivalent_dropped.append(spec.mutant_id)
+                outcomes.append("other")
+            else:
+                specs.append(spec)
+                results.append(result)
+                outcomes.append("kept" if result.built else "unbuilt")
+                if result.inconclusive_reason:
+                    inconclusive.append(f"mutation #{spec.index}: {result.inconclusive_reason}")
         return VariantSweep(
             specs,
             results,
             equivalent_dropped,
-            invalid_dropped,
+            [failure.spec.mutant_id for failure in failed_builds],
             duplicate_dropped,
-            elapsed,
+            time.monotonic() - start,
             "; ".join(inconclusive),
+            _replaced_build_failures(outcomes, plan.count),
+            self._failed_builds_dir(plan) if failed_builds else None,
         )
 
     def _run_one_variant(
@@ -2397,13 +2617,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         variants: MutationVariantPlan,
         baseline: Baseline,
         kept_cpp: list[tuple[Mapping[str, str], str]],
-    ) -> MutationResult | _Dropped | _Duplicate:
+    ) -> MutationResult | _Dropped | _Duplicate | _FailedBuild:
         """Build and test one Mutant, or say why the candidate is dropped.
 
         ``"equivalent"``: the Mutant builds the baseline's C++.  A ``_Duplicate``: it builds
-        the C++ of a Mutant already kept.  ``"build_failure"``: it does not build.  Each
-        drop removes the build directory and leaves no log, since the next candidate reuses
-        the number.
+        the C++ of a Mutant already kept.  A ``_FailedBuild``: it does not build (its build
+        error output is persisted before the reusable build directory is deleted).
         """
         build_path = workspace.variant_build_dir(spec.index)
         elab, oom_kill = self._run_elab(
@@ -2417,10 +2636,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 inconclusive_reason=f"build: {oom_kill}",
                 sim_output_snippet=f"sim outcome inconclusive: build: {oom_kill}",
                 log_path=self._persist_mutant_log(spec.index, elab.output),
+                built=False,
             )
         if not elab.passed:
+            log_name = self._persist_failed_build_log(plan, spec.mutant_id, elab.output)
             shutil.rmtree(build_path, ignore_errors=True)
-            return "build_failure"
+            return _FailedBuild(spec, log_name)
         mutant_id = spec.mutant_id
         if drop := self._compare_build(plan.work_dir, build_path, baseline, mutant_id, kept_cpp):
             shutil.rmtree(build_path, ignore_errors=True)
@@ -2430,6 +2651,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             plan.work_dir,
             build_path,
             timeouts={name: limit.limit_s for name, limit in baseline.time_limits.items()},
+            stop_on_detection=True,
         )
         combined = self._suite_output(runs)
         verdict = self._classify_variant_suite(runs)
@@ -2592,6 +2814,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             variants = inputs.variants.write_variants(variant_root)
             detail["variant_files"] = self._variant_detail(variants, variant_root, variant_root)
             self._attach_campaign_directories(detail, None)
+            self._attach_failed_build_artifacts(plan, inputs.failed_builds_dir, detail)
             return
 
         staging_dir = invocation_dir / ".campaign.tmp"
@@ -2615,6 +2838,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 results=campaign_dir / "mutation-results.md",
             ),
         )
+        self._attach_failed_build_artifacts(plan, inputs.failed_builds_dir, detail)
 
     def _stage_campaign_files(
         self,
@@ -2766,8 +2990,14 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             if isinstance(row, dict) and isinstance(row.get("path"), str)
         ]
         artifacts = detail.get("artifacts")
-        if isinstance(artifacts, dict) and isinstance(artifacts.get("results"), str):
-            lines.append(f"mutation report: {artifacts['results']}")
+        if isinstance(artifacts, dict):
+            if isinstance(artifacts.get("results"), str):
+                lines.append(f"mutation report: {artifacts['results']}")
+            if isinstance(artifacts.get("failed_build_specs"), str):
+                lines.append(f"failed candidate specs: {artifacts['failed_build_specs']}")
+            dirs = artifacts.get("dirs")
+            if isinstance(dirs, dict) and isinstance(dirs.get("failed_builds"), str):
+                lines.append(f"failed build logs: {dirs['failed_builds']}")
         return lines
 
     @staticmethod
@@ -2805,8 +3035,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         lines += _elaboration_fallback_lines(inputs.identity)
         if inputs.shortfall:
             lines.append(f"[mutation_test] {inputs.shortfall}")
-        if replaced_line := _replaced_builds_line(len(inputs.invalid_dropped)):
-            lines.append(replaced_line)
+        if line := _build_failures_line(len(inputs.invalid_dropped), inputs.invalid_replaced):
+            lines.append(line)
         lines.append(
             f"[mutation_test] sim sweep: {len(summary.results)}/{len(summary.specs)} "
             f"tested              {inputs.tester_elapsed / 60:.0f}m"

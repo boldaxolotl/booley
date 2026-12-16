@@ -22,6 +22,7 @@ from typing import Literal
 from booley.flows import job_resources
 from booley.flows.base import SubprocessResult
 from booley.flows.job_resources import JobResourceMonitor, MeasuredPopen, ResourceLabel
+from booley.runtime.endpoint_execution import LimitOomContext
 from booley.runtime.platform_paths import (
     communicate_sliced,
     drain_killed_tree,
@@ -39,10 +40,17 @@ class ToolRun(subprocess.CompletedProcess[str]):
     """A settled tool run, and the out-of-memory kill that ended it (``None``: none)."""
 
     def __init__(
-        self, args: list[str], returncode: int, stdout: str, stderr: str, oom_kill: OomKill | None
+        self,
+        args: list[str],
+        returncode: int,
+        stdout: str,
+        stderr: str,
+        oom_kill: OomKill | None,
+        oom_context: LimitOomContext | None = None,
     ) -> None:
         super().__init__(args, returncode, stdout, stderr)
         self.oom_kill: OomKill | None = oom_kill
+        self.oom_context: LimitOomContext | None = oom_context
 
 
 def oom_kill_of(
@@ -52,6 +60,15 @@ def oom_kill_of(
     if isinstance(process, SubprocessResult):
         return _oom_kill(process)
     return process.oom_kill if isinstance(process, ToolRun) else None
+
+
+def oom_context_of(
+    process: subprocess.CompletedProcess[str] | SubprocessResult | None,
+) -> LimitOomContext | None:
+    """The Sandbox-limit OOM context of *process*; ``None`` for none or a non-limit kill."""
+    if isinstance(process, (SubprocessResult, ToolRun)):
+        return process.oom_context
+    return None
 
 
 def _communicate(
@@ -156,13 +173,21 @@ def run_tool(
                 timed_out=hard_timeout or reported,
                 duration_s=time.monotonic() - started,
             )
-            _blame_oom_kill(measurement, result)
+            _blame_oom_kill(measurement, result, flow=flow, label=label)
             job_resources.record_command(flow, label, (), measurement, result)
     assert result is not None  # a spawn failure raised above; a hard timeout re-raised
-    return ToolRun(list(cmd), result.returncode, stdout, stderr, _oom_kill(result))
+    return ToolRun(
+        list(cmd), result.returncode, stdout, stderr, _oom_kill(result), result.oom_context
+    )
 
 
-def _blame_oom_kill(measurement: job_resources.JobMeasurement, result: SubprocessResult) -> None:
+def _blame_oom_kill(
+    measurement: job_resources.JobMeasurement,
+    result: SubprocessResult,
+    *,
+    flow: str,
+    label: ResourceLabel,
+) -> None:
     """Mark *result* when the OOM killer took a process of its own tree, and which kind it was.
 
     Booley cancels a campaign's tool only by raising, so a settled run was never
@@ -170,6 +195,8 @@ def _blame_oom_kill(measurement: job_resources.JobMeasurement, result: Subproces
     """
     result.oom_killed = job_resources.own_oom_kill(measurement, result, cancelled=False)
     result.host_oom_kill = result.oom_killed and job_resources.host_oom_kill(measurement)
+    if result.oom_killed and not result.host_oom_kill:
+        result.oom_context = job_resources.limit_oom_context(flow, label, (), measurement, result)
 
 
 def _oom_kill(result: SubprocessResult) -> OomKill | None:

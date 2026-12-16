@@ -34,12 +34,14 @@ from booley.flows.mutation.flow import (
     MutationSpec,
     MutationSummary,
     UnsupportedSimTargetError,
+    _ScopeEntry,
     generate_results_markdown,
 )
 from booley.flows.mutation.memory_claims import CampaignClaims
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
 from booley.flows.target_test_suite import NoRunnableTestsError
+from booley.flows.tool_runs import ToolRun
 from booley.fusesoc import core_discovery, target_sources
 from booley.runtime import resource_history
 from booley.runtime.endpoint_execution import (
@@ -101,6 +103,7 @@ def _make_endpoint(
     seed: int | None = None,
     extra_args: list[str] | None = None,
     state_file: bool = True,
+    report_dir: bool = True,
 ) -> MutationFlow:
     """Build a endpoint with parsed args.
 
@@ -115,16 +118,16 @@ def _make_endpoint(
         state_path.write_bytes(b'{"opaque": true}\n')
     logs_dir = tmp_path / "common" / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    report_dir = tmp_path / "reports"
-    argv = ["--work-dir", str(tmp_path), "--report-dir", str(report_dir), "--target", target]
-    if scope is not None:
-        argv.extend(["--scope", scope])
-    if count is not None:
-        argv.extend(["--count", str(count)])
-    if min_detected is not None:
-        argv.extend(["--min-detected", str(min_detected)])
-    if seed is not None:
-        argv.extend(["--seed", str(seed)])
+    argv = ["--work-dir", str(tmp_path), "--target", target]
+    for flag, value in (
+        ("--report-dir", tmp_path / "reports" if report_dir else None),
+        ("--scope", scope),
+        ("--count", count),
+        ("--min-detected", min_detected),
+        ("--seed", seed),
+    ):
+        if value is not None:
+            argv.extend([flag, str(value)])
     if extra_args:
         argv.extend(extra_args)
     env = _flow_env(logs_dir)
@@ -1379,6 +1382,44 @@ def test_replaced_build_failures_leave_a_full_count_that_passes(
     assert "invalid" not in result.report_text.lower()
     assert "invalid" not in _results_markdown(tmp_path, result).lower()
     assert fake.builds == [None, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9, 10]
+    failed_dir, specs_md = _assert_run_dir_failed_builds(tmp_path, result)
+    for mutant_id in result.detail["invalid_dropped"]:
+        assert mutant_id in specs_md
+        assert f"[{mutant_id}.log]({mutant_id}.log)" in specs_md
+        assert (failed_dir / f"{mutant_id}.log").is_file()
+
+
+@pytest.mark.parametrize(
+    ("count", "failing", "expected_line", "forbidden"),
+    [
+        (58, (2, 5, 8), "3 candidate Mutants did not build (2 replaced)", "were replaced"),
+        (60, (2, 5, 8), "3 candidate Mutants did not build and were dropped", "replaced"),
+        (58, (58, 59, 60), "3 candidate Mutants did not build and were dropped", "replaced"),
+    ],
+    ids=["partial", "exhausted", "trailing"],
+)
+def test_build_failure_header_reports_partial_and_zero_replacement(
+    tmp_path: Path,
+    monkeypatch,
+    count: int,
+    failing: tuple[int, ...],
+    expected_line: str,
+    forbidden: str,
+) -> None:
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    ranked = _candidates(tmp_path)
+    _, result, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=count,
+        run=_detects_every_mutant,
+        build=_failing_builds(*failing),
+    )
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert result.detail["total_scored"] == 57
+    assert result.detail["invalid_dropped"] == [ranked[i - 1].id for i in failing]
+    assert f"[mutation_test] {expected_line}" in result.report_text
+    assert forbidden not in result.report_text
 
 
 @pytest.mark.parametrize("eda_tool", ["verilator", "icarus"])
@@ -1476,6 +1517,8 @@ def test_build_failure_cap_scores_the_kept_mutants(
     assert result.detail["shortfall"] == shortfall
     assert f"[mutation_test] {shortfall}" in result.report_text
     assert result.report_text.splitlines()[0].startswith("[mutation_test] 1 Mutant (")
+    assert "3 candidate Mutants did not build and were dropped" in result.report_text
+    assert "replaced" not in result.report_text
     if min_detected is None:
         assert result.exit_code == EXIT_SUCCESS, result.report_text
         assert result.detail["min_detected"] == 1
@@ -1538,27 +1581,121 @@ def test_survivor_line_keeps_both_sides_of_a_long_source_line() -> None:
     assert line.endswith("...'")
 
 
-def test_run_with_no_buildable_candidate_has_nothing_to_score(tmp_path: Path, monkeypatch) -> None:
+def _assert_run_dir_failed_builds(tmp_path: Path, result: EndpointOutcome) -> tuple[Path, str]:
+    artifacts = result.detail["artifacts"]
+    failed_rel = artifacts["dirs"]["failed_builds"]
+    assert failed_rel.startswith("reports/mutation/") and failed_rel.endswith("/failed-builds")
+    specs_file = tmp_path / artifacts["failed_build_specs"]
+    failed_dir = tmp_path / failed_rel
+    assert specs_file.is_file() and failed_dir.is_dir()
+    return failed_dir, specs_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("eda_tool", ["verilator", "icarus"])
+def test_run_with_no_buildable_candidate_has_nothing_to_score(
+    tmp_path: Path, monkeypatch, eda_tool: str
+) -> None:
+    from booley.flows.mutation import workspace
+
     _prepare_scope_files(tmp_path, [_SCOPE])
     ranked = _candidates(tmp_path)
+    seen = 0
 
+    def failing_build(index: int | None) -> subprocess.CompletedProcess:
+        nonlocal seen
+        if index is None:
+            return _fake_proc(rc=0)
+        seen += 1
+        return _fake_proc(rc=2, stderr=f"error: build failure #{seen}")
+
+    simulation: dict[str, Any] = {"eda_tool": eda_tool}
+    if eda_tool == "verilator":
+        simulation["verilate"] = _write_fake_verilation
     _, result, fake = _campaign(
         tmp_path,
         monkeypatch,
         count=3,
         run=_detects_every_mutant,
-        build=lambda index: _fake_proc(rc=0 if index is None else 2, stderr="error: no"),
+        build=failing_build,
+        simulation=simulation,
     )
 
     assert result.exit_code == EXIT_ERROR, result.report_text
     assert result.detail["phase"] == "mutant_selection"
     assert result.report_text.splitlines()[-1] == (
-        "RESULT: ERROR (selection: no candidate Mutant changes what the Target builds)"
+        "RESULT: ERROR (selection: no candidate Mutant built (3 failed to build))"
     )
+    assert "changes what the Target builds" not in result.report_text
+    assert "; scope files whose modules" not in result.report_text
     assert result.detail["invalid_dropped"] == [ranked[i].id for i in range(3)]
-    assert "3 candidate Mutants did not build and were replaced" in result.report_text
+    assert "3 candidate Mutants did not build and were dropped" in result.report_text
+    assert "replaced" not in result.report_text
     assert fake.runs == [None]
     assert _reported_values(result) == {"lite": MetricsUnavailable("no valid Mutant was scored")}
+
+    artifacts = result.detail["artifacts"]
+    failed_dir, specs_md = _assert_run_dir_failed_builds(tmp_path, result)
+    assert f"failed candidate specs: {artifacts['failed_build_specs']}" in result.report_text
+    assert f"failed build logs: {artifacts['dirs']['failed_builds']}" in result.report_text
+    for attempt, mutant in enumerate(ranked[:3], start=1):
+        for token in (
+            mutant.id,
+            f"[{mutant.id}.log]({mutant.id}.log)",
+            mutant.operator,
+            f"{mutant.file}:{mutant.line}",
+            mutant.site_original,
+            mutant.site_mutated,
+        ):
+            assert token in specs_md
+        log_file = failed_dir / f"{mutant.id}.log"
+        assert f"error: build failure #{attempt}" in log_file.read_text(encoding="utf-8")
+    assert not workspace.variant_build_dir(1).exists()
+
+
+def test_failed_builds_fall_back_to_workspace_without_report_dir_and_clear_stale_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from booley.flows.mutation import workspace
+
+    seen = 0
+
+    def fail_first_candidate(index: int | None) -> subprocess.CompletedProcess:
+        nonlocal seen
+        if index is None:
+            return _fake_proc(rc=0)
+        seen += 1
+        if seen == 1:
+            return _fake_proc(rc=2, stderr="error: fallback failure")
+        return _fake_proc(rc=0)
+
+    _, first, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=2,
+        report_dir=False,
+        run=_detects_every_mutant,
+        build=fail_first_candidate,
+    )
+    assert first.exit_code == EXIT_SUCCESS, first.report_text
+    failed_dir = workspace.failed_builds_dir()
+    failed_id = first.detail["invalid_dropped"][0]
+    assert (
+        tmp_path / first.detail["artifacts"]["dirs"]["failed_builds"]
+    ).resolve() == failed_dir.resolve()
+    assert (tmp_path / first.detail["artifacts"]["failed_build_specs"]).resolve() == (
+        failed_dir / "failed-specs.md"
+    ).resolve()
+    assert (failed_dir / "failed-specs.md").is_file()
+    assert "error: fallback failure" in (failed_dir / f"{failed_id}.log").read_text(
+        encoding="utf-8"
+    )
+
+    _, second, _ = _campaign(
+        tmp_path, monkeypatch, count=1, report_dir=False, run=_detects_every_mutant
+    )
+    assert second.exit_code == EXIT_SUCCESS, second.report_text
+    assert not failed_dir.exists()
+    assert "failed_build_specs" not in second.detail.get("artifacts", {})
 
 
 def test_inconclusive_mutant_after_a_replaced_build_failure_is_an_infrastructure_error(
@@ -1585,6 +1722,35 @@ def test_inconclusive_mutant_after_a_replaced_build_failure_is_an_infrastructure
     ]
     assert "invalid" not in result.detail
     assert "1 candidate Mutant did not build and was replaced" in result.report_text
+
+
+def test_oom_killed_replacement_build_does_not_claim_replacement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    ranked = _candidates(tmp_path)
+    seen = 0
+
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        nonlocal seen
+        if index is None:
+            return _fake_proc(rc=0)
+        seen += 1
+        if seen == 1:
+            return _fake_proc(rc=2, stderr="error: does not elaborate")
+        if seen == 3:
+            return ToolRun([], -9, "", "killed", "sandbox_limit")
+        return _fake_proc(rc=0)
+
+    _, result, _ = _campaign(
+        tmp_path, monkeypatch, count=2, min_detected=0, run=_detects_every_mutant, build=build
+    )
+
+    assert result.exit_code == EXIT_ERROR, result.report_text
+    assert result.detail["phase"] == "variant_infrastructure"
+    assert result.detail["invalid_dropped"] == [ranked[0].id]
+    assert "[mutation_test] 1 candidate Mutant did not build and was dropped" in result.report_text
+    assert "was replaced" not in result.report_text
 
 
 def test_generator_shortfall_lowers_the_default_threshold(tmp_path: Path, monkeypatch) -> None:
@@ -1753,7 +1919,8 @@ def test_mutation_run_records_its_setups_builds_and_simulations(
 ) -> None:
     """Every setup, build and simulation of the baseline and a Mutant is in the history.
 
-    Each build handle serves its build's Test Runs: one build per build root, two runs each.
+    Each build handle serves its build's Test Runs: two baseline runs, and one Mutant run
+    because the Mutant stops after ``reset`` times out.
     """
     _write_tests_toml(tmp_path, _MUTATION_VARIANTS)
 
@@ -1785,7 +1952,6 @@ def test_mutation_run_records_its_setups_builds_and_simulations(
         ("sim_run", "reset", "exit_zero"),
         ("sim_run", "reset", "timeout"),
         ("sim_run", "stress", "exit_zero"),
-        ("sim_run", "stress", "timeout"),
     ]
     shown = [
         (s["key"]["phase"], s["key"]["test_run"]) for s in resource_history.summarize(records)
@@ -2210,9 +2376,11 @@ def test_refuses_when_target_unresolvable(tmp_path: Path):
     # Private seam: campaign resolution refuses an unknown Target ("Unknown target 'sim'")
     # before any scope check, so only a direct call reaches the inspection-failure refusal.
     endpoint = _make_endpoint(tmp_path, target="sim")
-    problem = endpoint._validate_scope_against_target(["anything.sv"])
+    problem = endpoint._validate_scope_against_target(
+        [_ScopeEntry("./anything.sv", "anything.sv")]
+    )
     assert problem is not None
-    assert "cannot inspect Target" in problem
+    assert "cannot inspect Target 'sim' for scope ['./anything.sv']:" in problem
 
 
 # ---------------------------------------------------------------------------
@@ -2438,10 +2606,15 @@ def test_scope_rejects_rtl_symlink_outside_project(tmp_path: Path, monkeypatch) 
     assert rejected.exit_code == EXIT_ERROR
     assert "outside the Project" in rejected.report_text
 
+    via_link = _dry_run_scope(root, monkeypatch, "rtl/counter.sv")
+    assert via_link.exit_code == EXIT_ERROR
+    assert "--scope entry 'rtl/counter.sv' is outside the Project" in via_link.report_text
+    assert external.resolve().as_posix() not in via_link.report_text
+
 
 def test_scope_refuses_when_identity_resolution_fails(tmp_path: Path) -> None:
     # Private seam: the failure is injected after the scope was canonicalized by the code that
-    # runs before the check (``_scope_files`` does not catch ``OSError``), so only a direct
+    # runs before the check (``_scope_entries`` does not catch ``OSError``), so only a direct
     # call reaches the refusal.
     _author_scope_core(tmp_path)
     endpoint = _make_endpoint(tmp_path, target="sim")
@@ -2451,7 +2624,9 @@ def test_scope_refuses_when_identity_resolution_fails(tmp_path: Path) -> None:
         patch.object(TargetCatalog, "inspect", return_value=inspection),
         patch.object(target_sources, "canonical_project_path", side_effect=OSError("unreadable")),
     ):
-        problem = endpoint._validate_scope_against_target(["rtl/counter.sv"])
+        problem = endpoint._validate_scope_against_target(
+            [_ScopeEntry("rtl/counter.sv", "rtl/counter.sv")]
+        )
         assert problem is not None
         assert "unreadable" in problem
 
@@ -2811,15 +2986,16 @@ def test_icarus_target_simulates_every_mutant_without_comparing(
     assert "  4 detected (0 timeout), 0 not detected" in result.report_text
 
 
+@pytest.mark.parametrize("failing_attempt", [None, 5], ids=["initial", "reserve"])
 def test_equivalent_and_build_failure_drops_share_one_replacement_order(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, failing_attempt: int | None
 ) -> None:
     _write_scope(tmp_path)
     ranked = _candidates(tmp_path)
     first_dead = next(i for i, mutant in enumerate(ranked) if mutant.line == _DEAD_LINE)
-    # The candidate after the first equivalent drop is the one that does not build:
+    # The candidate after the first equivalent drop (or in the reserve window) does not build:
     # attempts are 1-based and every candidate is built once.
-    failing = first_dead + 2
+    failing = first_dead + 2 if failing_attempt is None else failing_attempt
     kept: list[str] = []
     equivalent: list[str] = []
     invalid: list[str] = []
@@ -2849,6 +3025,7 @@ def test_equivalent_and_build_failure_drops_share_one_replacement_order(
     )
     assert result.detail["equivalent_dropped"] == equivalent
     assert result.detail["invalid_dropped"] == invalid
+    assert "1 candidate Mutant did not build and was replaced" in result.report_text
     assert fake.runs == [None, 1, 2, 3, 4]
 
 
@@ -2920,8 +3097,52 @@ def _assert_duplicate_is_replaced(tmp_path: Path, monkeypatch, *, inconclusive: 
     assert fake.runs == [None, 1, 2, 3]
     assert [row["index"] for row in detail["variant_files"]] == [1, 2, 3]
     assert _DUPLICATE_RISK_LINE not in result.report_text  # the scope elaborated whole
+    assert "2 candidate Mutants did not build and were replaced" in result.report_text
     for i in (2, 5, 6):
         assert ranked[i].id not in result.report_text
+
+
+@pytest.mark.parametrize(
+    ("count", "failing", "expected", "kind", "drop_idx"),
+    [
+        (14, (1, 3), "2 candidate Mutants did not build (1 replaced)", "equivalent", (1, 14)),
+        (15, (17,), "1 candidate Mutant did not build and was dropped", "equivalent", (1, 14)),
+        (5, (1,), "1 candidate Mutant did not build and was dropped", "duplicate", (2, 5, 6)),
+    ],
+    ids=["equivalent", "reserve_after_equiv", "duplicate"],
+)
+def test_exhausted_verilator_pool_keeps_equivalent_and_duplicate_drops_out_of_header(
+    tmp_path: Path,
+    monkeypatch,
+    count: int,
+    failing: tuple[int, ...],
+    expected: str,
+    kind: str,
+    drop_idx: tuple[int, ...],
+) -> None:
+    _write_scope(tmp_path) if kind == "equivalent" else _write_scope(tmp_path, _FOLDING_RTL)
+    ranked = _candidates(tmp_path)
+    _, result, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=count,
+        seed=0,
+        run=_detects_every_mutant,
+        build=_failing_builds(*failing),
+        simulation=_VERILATED,
+    )
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert result.detail["invalid_dropped"] == [ranked[i - 1].id for i in failing]
+    assert f"[mutation_test] {expected}" in result.report_text
+    assert kind not in result.report_text.lower()
+    expected_drops = [ranked[i].id for i in drop_idx]
+    drops = (
+        result.detail["equivalent_dropped"]
+        if kind == "equivalent"
+        else [row["id"] for row in result.detail["duplicate_dropped"]]
+    )
+    assert drops == expected_drops
+    assert all(dropped_id not in result.report_text for dropped_id in expected_drops)
 
 
 def test_verilator_version_separates_run_identities(tmp_path: Path, monkeypatch) -> None:
@@ -2991,8 +3212,65 @@ def test_run_whose_every_candidate_builds_the_baseline_has_nothing_to_score(
     assert result.report_text.splitlines()[-1] == (
         "RESULT: ERROR (selection: no candidate Mutant changes what the Target builds)"
     )
+    assert "; scope files whose modules" not in result.report_text
+    assert "choose files whose modules 'design_top_tb' elaborates" in result.report_text
+    assert "replaced" not in result.report_text
+    assert "failed_build_specs" not in result.detail.get("artifacts", {})
     assert result.detail["equivalent_dropped"] == [m.id for m in ranked]
     assert fake.runs == [None]  # no Mutant was simulated
+
+
+def test_run_with_mixed_build_failures_and_equivalents_reports_both(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _write_scope(
+        tmp_path, "module m;\n  assign y = a + b; // dead\n  assign z = c + d;\nendmodule\n"
+    )
+    ranked = _candidates(tmp_path)
+    failing_attempts = {i for i, m in enumerate(ranked, start=1) if m.line == 3}
+    equiv_ids = [m.id for m in ranked if m.line == 2]
+    invalid_ids = [m.id for m in ranked if m.line == 3]
+    assert len(invalid_ids) == 2
+    assert len(equiv_ids) == 2
+    seen = 0
+
+    def mixed_build(index: int | None) -> subprocess.CompletedProcess:
+        nonlocal seen
+        if index is None:
+            return _fake_proc(rc=0)
+        seen += 1
+        if seen in failing_attempts:
+            return _fake_proc(rc=2, stderr=f"error: mixed build failure #{seen}")
+        return _fake_proc(rc=0)
+
+    _, result, fake = _campaign(
+        tmp_path, monkeypatch, count=4, seed=0, build=mixed_build, simulation=_VERILATED
+    )
+
+    assert result.exit_code == EXIT_ERROR, result.report_text
+    assert result.detail["phase"] == "mutant_selection"
+    assert result.report_text.splitlines()[-1] == (
+        "RESULT: ERROR (selection: no scorable Mutant remained "
+        "(2 failed to build, 2 equivalent to baseline))"
+    )
+    assert "; scope files whose modules" not in result.report_text
+    assert "replaced" not in result.report_text
+    assert "2 candidate Mutants did not build and were dropped" in result.report_text
+    assert result.detail["invalid_dropped"] == invalid_ids
+    assert result.detail["equivalent_dropped"] == equiv_ids
+    assert fake.runs == [None]
+
+    failed_dir, specs_md = _assert_run_dir_failed_builds(tmp_path, result)
+    for attempt, mutant in enumerate(ranked, start=1):
+        if attempt in failing_attempts:
+            assert mutant.id in specs_md
+            assert f"[{mutant.id}.log]({mutant.id}.log)" in specs_md
+            assert f"error: mixed build failure #{attempt}" in (
+                failed_dir / f"{mutant.id}.log"
+            ).read_text(encoding="utf-8")
+        else:
+            assert mutant.id not in specs_md
+            assert not (failed_dir / f"{mutant.id}.log").exists()
 
 
 def test_mutant_whose_build_lacks_the_verilator_layout_is_still_simulated(

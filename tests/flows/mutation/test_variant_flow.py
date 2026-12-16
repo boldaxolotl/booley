@@ -65,12 +65,21 @@ def _test_name(work: PreparedSimulationWork) -> str:
     return next(arg.removeprefix("test=") for arg in work.plusargs if arg.startswith("test="))
 
 
+def _launched_tests(fake: Any, index: int | None) -> list[tuple[str, ...]]:
+    return [
+        work.tests or (_test_name(work),)
+        for run_index, (work, _env) in zip(fake.runs, fake.launches, strict=True)
+        if run_index == index
+    ]
+
+
 def _mutant_rows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mutants: list[Callable[[PreparedSimulationWork], subprocess.CompletedProcess[str]]],
     *,
     cocotb: bool = False,
+    eda_tool: str = "verilator",
     tests_toml: str = _TESTS_TOML,
 ) -> tuple[EndpointOutcome, list[dict[str, Any]], Any]:
     """Run one campaign of ``len(mutants)`` Mutants; Mutant ``i`` answers each launch by
@@ -87,7 +96,11 @@ def _mutant_rows(
         monkeypatch,
         count=len(mutants),
         min_detected=0,
-        simulation={"run_work": answer, "cocotb_module": "tb.test_x" if cocotb else None},
+        simulation={
+            "run_work": answer,
+            "cocotb_module": "tb.test_x" if cocotb else None,
+            "eda_tool": eda_tool,
+        },
     )
     return result, result.detail["classified"], fake
 
@@ -351,7 +364,7 @@ def test_generated_direct_source_rejected_before_fusesoc_setup(
     result = endpoint.run_with_claims(CampaignClaims())
 
     assert result.exit_code == EXIT_ERROR
-    assert "candidate Mutant did not build and was replaced" in result.report_text
+    assert "[mutation_test] 1 candidate Mutant did not build and was dropped" in result.report_text
     assert fake.builds == [None]  # no Mutant build reached `make`
     # Only the pristine baseline was prepared: FuseSoC never ran generators for a Mutant.
     assert [kwargs["build_root"].name.startswith("mutant_") for _, kwargs in prepares] == [False]
@@ -451,16 +464,20 @@ def test_cocotb_detected_snippet_comes_from_the_detecting_batch(
             return _fake_proc(1, header + failed_line + traceback + first_results)
         return _fake_proc(0, "batch two ran\n    30.00ns INFO test_done passed\n" + second_results)
 
-    result, (row), _ = _mutant_rows(
+    result, (row,), fake = _mutant_rows(
         tmp_path, monkeypatch, [batches], cocotb=True, tests_toml=toml
-    )  # fmt: skip
-    (row,) = row
+    )
 
+    assert _launched_tests(fake, None) == [("test_bad",), ("test_done",)]
+    assert _launched_tests(fake, 1) == [("test_bad",)]
     assert row["first_killing_test"] == "test_bad"
     expected = "60.00ns WARNING cocotb.regression mixed_cases.test_bad failed"
     assert row["sim_output_snippet"].startswith(expected)
     assert "batch two" not in row["sim_output_snippet"]
     assert f"| test_bad | {expected[:60]} |" in _results_markdown(tmp_path, result)
+    assert "===== <cocotb-suite 2/2> =====\nnot_run: test_done" in (
+        tmp_path / row["log"]
+    ).read_text(encoding="utf-8")
 
 
 def test_timeout_detection_snippet_shows_the_timeout_message(
@@ -488,19 +505,49 @@ def test_timeout_detection_snippet_shows_the_timeout_message(
     assert "[sim] running full" in by_kill["sim_output_snippet"]
 
 
-def test_failing_run_outranks_a_timed_out_run_in_the_snippet(
+@pytest.mark.parametrize(
+    ("mutant", "timed_out"),
+    [
+        pytest.param(_by_test(full=_fake_proc(1, "FATAL: mismatch\n")), False, id="fail"),
+        pytest.param(_timed_out("[sim] running full\n"), True, id="timeout"),
+    ],
+)
+def test_mutant_stops_after_first_detecting_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutant: Any, timed_out: bool
+) -> None:
+    _, (row,), fake = _mutant_rows(tmp_path, monkeypatch, [mutant], eda_tool="icarus")
+
+    assert _launched_tests(fake, None) == [("full",), ("smoke",)]
+    assert _launched_tests(fake, 1) == [("full",)]
+    assert (row["status"], row["timed_out"]) == ("detected", timed_out)
+    assert row["first_killing_test"] == "full"
+    assert "===== smoke =====\nnot_run" in (tmp_path / row["log"]).read_text(encoding="utf-8")
+
+
+def test_mutant_infra_failure_surfaces_with_early_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def mutant(work: PreparedSimulationWork) -> subprocess.CompletedProcess:
-        if _test_name(work) == "full":
-            raise subprocess.TimeoutExpired(["sim"], 1, output="[sim] running full\n")
-        return _fake_proc(1, "FATAL: tb/smoke_tb.sv:7: mismatch\n")
+    toml = '[lite]\ntests = ["first", "second", "third"]\nselect = "+test={name}"\n'
+    infra_then_fail = _by_test(
+        first=_fake_proc(1, "[SIM_INFRA_ERROR] missing binary\n"),
+        second=_fake_proc(1, "FATAL: mismatch\n"),
+    )
 
-    _, (row,), _ = _mutant_rows(tmp_path, monkeypatch, [mutant])
+    def spawn_error(work: PreparedSimulationWork) -> subprocess.CompletedProcess[str]:
+        if _test_name(work) == "first":
+            raise OSError("spawn failed")
+        return _fake_proc(0, "[sim] ok\n")
 
-    assert row["status"] == "detected" and not row["timed_out"]
-    assert row["sim_output_snippet"].startswith("FATAL: tb/smoke_tb.sv:7: mismatch")
-    assert "ran past its time limit" not in row["sim_output_snippet"]
+    _, (row1, row2), fake = _mutant_rows(
+        tmp_path, monkeypatch, [infra_then_fail, spawn_error], tests_toml=toml, eda_tool="icarus"
+    )
+
+    assert _launched_tests(fake, None) == [("first",), ("second",), ("third",)]
+    assert _launched_tests(fake, 1) == [("first",), ("second",)]
+    assert _launched_tests(fake, 2) == [("first",), ("second",), ("third",)]
+    assert row1["status"] == "inconclusive" and "missing binary" in row1["sim_output_snippet"]
+    assert row2["status"] == "inconclusive" and "spawn failed" in row2["sim_output_snippet"]
+    assert "===== third =====\nnot_run" in (tmp_path / row1["log"]).read_text(encoding="utf-8")
 
 
 def test_cocotb_snippet_anchors_on_the_killing_test_not_an_earlier_test(

@@ -15,13 +15,15 @@ import pytest
 
 from booley.flows.base import TargetSelectionInvocation
 from booley.flows.job_estimates import JobRequest
+from booley.flows.reservation_phases import report_phase_end
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import EXIT_FAILURE, EXIT_SUCCESS, EndpointOutcome
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV
-from booley.runtime.resource_history import SCHEMA
+from booley.runtime.resource_history import DOCTOR_RUN_ENV, SCHEMA
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.flows.invocation_doubles import prepare_as
+from tests.memory_budget_support import pin_budget
 from tests.oom_events_support import rising_oom_events
 from tests.sandbox_venue_fake import place
 
@@ -91,12 +93,88 @@ def test_a_job_killed_at_the_sandbox_limit_runs_once_and_fails(
     assert result.exit_code == EXIT_FAILURE
     assert result.outcome.oom_killed
     assert result.outcome.report_text.startswith(
-        "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
+        "Killed for out-of-memory: the Sandbox reached its 1.3 GiB limit ([sandbox].memory) "
         "and the OOM killer took "
     )
-    assert "Raise [sandbox].memory, or run with less in parallel" in result.outcome.report_text
+    assert (
+        "; the next run reserves 750 MiB. Raise [sandbox].memory, or run with less in parallel."
+        in result.outcome.report_text
+    )
     assert result.outcome.report_text.endswith("design verdict")
     assert (
         job_slots.SlotStore(job_slots.slots_dir(booley_dir)).observe(job_slots.CLASS_MEMORY)[0]
         == []
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the command kills itself with SIGKILL")
+def test_oom_killed_job_includes_swap_limit_active_margin_and_omits_reservation_under_doctor(
+    booley_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-Target Job keeps whole-Job sizing with swap margin; Doctor omits reservation."""
+    rising_oom_events(monkeypatch, limit_reached=True)
+    pin_budget(monkeypatch, 8192, swap_mib=2048)
+    history = booley_dir / "common" / "runtime" / "resources" / "history.json"
+    history.write_text(
+        json.dumps(
+            {
+                "$schema": SCHEMA,
+                "records": [
+                    {
+                        "key": {"target": "big", "phase": "synth", "flags": [], "test_run": ""},
+                        "peak_memory_mb": 1000,
+                        "wall_s": 1.0,
+                    },
+                    {
+                        "key": {"target": "small", "phase": "synth", "flags": [], "test_run": ""},
+                        "peak_memory_mb": 200,
+                        "wall_s": 1.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _MultiTargetInvocation(TargetSelectionInvocation):
+        def job_requests(self) -> tuple[JobRequest, ...]:
+            return (
+                JobRequest(flow="synth", target="big"),
+                JobRequest(flow="synth", target="small"),
+            )
+
+    def _run_killed() -> str:
+        flow = AsicSynthesizeFlow()
+        request = flow.request_type(
+            target="small", work_dir=tmp_path, report_dir=tmp_path / "reports"
+        )
+
+        def run() -> EndpointOutcome:
+            from booley.flows.job_resources import resource_phase
+
+            report_phase_end("big", "synth")
+            with resource_phase("small", "synth"):
+                flow._execute_local([sys.executable, "-c", _KILL_ITSELF])
+            return EndpointOutcome(exit_code=EXIT_FAILURE, report_text="design verdict")
+
+        prepare_as(monkeypatch, flow, _MultiTargetInvocation(flow, None, run))
+        return flow.execute(request).outcome.report_text
+
+    normal_text = _run_killed()
+    assert normal_text.startswith(
+        "Killed for out-of-memory: the Sandbox reached its 8 GiB + 2 GiB swap limit "
+        "([sandbox].memory) and the OOM killer took "
+    )
+    assert (
+        "; the next run reserves 1.1 GiB. Raise [sandbox].memory, or run with less in parallel."
+        in normal_text
+    )
+
+    monkeypatch.setenv(DOCTOR_RUN_ENV, "1")
+    doctor_text = _run_killed()
+    assert doctor_text.startswith(
+        "Killed for out-of-memory: the Sandbox reached its 8 GiB + 2 GiB swap limit "
+        "([sandbox].memory) and the OOM killer took "
+    )
+    assert "; raise [sandbox].memory, or run with less in parallel." in doctor_text
+    assert "the next run reserves" not in doctor_text

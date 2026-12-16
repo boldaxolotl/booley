@@ -1457,3 +1457,28 @@ def test_failed_item_thread_count_releases_the_item_claim(
     # Only the Flow's own claim remains: the item's claim was released with its lane.
     assert [token.lease_id for token in holders] == [scenario.flow_token.lease_id]
     assert waiters == []
+
+
+def test_admitted_lane_exposes_planned_keys_to_next_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SimulationRecordCapacity.admitted_lane forwards PlannedMemory.keys into held_claim."""
+    from booley.runtime.resource_history import HistoryKey
+
+    records = [
+        _record("sim", "sim_build", 800.0),
+        _record("sim", "sim_prepare", 600.0),
+        _record("sim", "sim_run", 100.0, test_run="alpha"),
+    ]
+    run_key = HistoryKey("sim", "sim_run", (), "alpha")
+    observed: list[float | None] = []
+
+    with _scenario(tmp_path, monkeypatch, **_sized(("alpha",), 100.0, CORES)) as scenario:
+        scenario.hooks["alpha"] = lambda: observed.append(
+            memory_admission.next_reservation_mb(records, 1.25, (run_key,))
+        )
+        outcome = scenario.simulation_record().run(scenario.request(_manifest_for(("alpha",))))
+
+    assert outcome.complete
+    # Item runs with build=False: sim_build (1000 MiB) is excluded, sim_prepare (750 MiB) is included.
+    assert observed == [750.0]

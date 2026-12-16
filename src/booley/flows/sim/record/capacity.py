@@ -22,6 +22,7 @@ from booley.runtime.job_slots import (
     SlotStore,
     SlotToken,
 )
+from booley.runtime.resource_history import HistoryKey
 from booley.runtime.supervised_execution import SupervisedExecutionScope
 
 from .child_protocol import ChildExecutionRegistry, PreparedChild
@@ -35,6 +36,9 @@ class PlannedMemory(Protocol):
 
     @property
     def claim(self) -> MemoryClaim: ...
+
+    @property
+    def keys(self) -> tuple[HistoryKey, ...] | None: ...
 
     def replan(self, current: MemoryClaim, /) -> MemoryClaim: ...
 
@@ -253,7 +257,7 @@ class SimulationRecordCapacity:
         with (
             self._held_lane(store, work_item_id, prepared, token) as permit,
             fixed_job_threads(threads),
-            self._admission.holding(token),
+            self._admission.holding(token, keys=memory.keys),
         ):
             yield permit
         if not store.token_absent(token):
