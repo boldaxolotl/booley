@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -310,12 +310,36 @@ class CoverageAnalystSpecialist(Specialist):
         raise NotImplementedError("Coverage analysis validates output in its deep module")
 
 
+def _console_text(value: object, *, limit: int | None = 2048) -> str:
+    collapsed = " ".join(str(value).split())
+    byte_limit = len(collapsed.encode("utf-8")) if limit is None else limit
+    return sanitize(collapsed, limit=byte_limit).strip()
+
+
+def _waiver_candidate_line(item: Mapping[str, Any]) -> str:
+    digest = item["source_lines_sha256"]
+    digest_text = _console_text(digest) if digest is not None else "unavailable"
+    return (
+        f"point_id={_console_text(item['point_id'], limit=None)} "
+        f"· source_lines_sha256={digest_text} "
+        f"· screening={_console_text(item['screening'])} "
+        f"· reason={_console_text(item['reason'])}"
+    )
+
+
 def _analysis_lines(document: dict[str, Any], report: Path | None) -> list[str]:
-    """Console summary of one analysis: hypotheses, recommendations, limitations, report path."""
+    """Console summary: hypotheses, recommendations, limitations, waiver candidates, report path."""
     sections = (
-        ("Hypotheses", [item["explanation"] for item in document["hypotheses"]]),
-        ("Recommendations", [item["action"] for item in document["recommendations"]]),
-        ("Limitations", list(document["limitations"])),
+        ("Hypotheses", [_console_text(item["explanation"]) for item in document["hypotheses"]]),
+        (
+            "Recommendations",
+            [_console_text(item["action"]) for item in document["recommendations"]],
+        ),
+        ("Limitations", [_console_text(item) for item in document["limitations"]]),
+        (
+            "Waiver candidates",
+            [_waiver_candidate_line(item) for item in document["waiver_candidates"]],
+        ),
     )
     lines: list[str] = []
     for title, items in sections:
@@ -323,7 +347,7 @@ def _analysis_lines(document: dict[str, Any], report: Path | None) -> list[str]:
             lines.append(f"{title}: none")
             continue
         lines.append(f"{title}:")
-        lines.extend(f"  - {sanitize(' '.join(str(item).split()))}" for item in items)
+        lines.extend(f"  - {item}" for item in items)
     if report is not None:
         lines.append(f"Report: {report}")
     return lines

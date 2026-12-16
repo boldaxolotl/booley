@@ -341,8 +341,8 @@ To run it yourself inside the Sandbox, pass the Target's
 booley specialist coverage_analyst --record <path to coverage.json>
 ```
 
-It prints its hypotheses, recommendations and limitations, then the path of
-the report it saved.
+It prints its hypotheses, recommendations, limitations, and Waiver Candidates,
+then the path of the report it saved.
 
 ## Disk space
 
