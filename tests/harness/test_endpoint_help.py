@@ -13,6 +13,8 @@ from booley.harness import booley as cli
 from booley.mcp.base import McpTool
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
+from tests.harness.booley_cli_support import run_booley
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 
@@ -29,12 +31,20 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-@pytest.mark.parametrize("command,name", [("flow", "lint"), ("specialist", "reviewer")])
-@pytest.mark.parametrize("tail", [[], ["--target", "demo"]])
+@pytest.mark.parametrize(
+    "route",
+    [
+        ["flow"],
+        ["flow", "lint", "--target", "demo"],
+        ["specialist"],
+        ["specialist", "reviewer"],
+        ["specialist", "reviewer", "--target", "demo"],
+        ["specialist", "coverage_analyst"],
+    ],
+)
 def test_host_refuses_flow_and_specialist_without_help(
-    project: Path, command: str, name: str, tail: list[str], cli_exit
+    project: Path, route: list[str], cli_exit
 ) -> None:
-    route = [command] if not tail else [command, name, *tail]
     captured = cli_exit(["booley", *route], code=2)
     assert "runs inside the Booley Sandbox" in captured.err
 
@@ -363,3 +373,22 @@ def test_unknown_endpoint_help_cannot_list_from_host(
     assert captured.out == ""
     assert "Available" not in captured.err
     assert "runs inside the Booley Sandbox" in captured.err
+
+
+@pytest.mark.parametrize("tail", [[], ["--help"]], ids=["plain", "help"])
+def test_host_refuses_retired_specialist_before_venue_gate(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tail: list[str],
+) -> None:
+    for name, flow in sorted(
+        {**RETIRED_SPECIALIST_TO_FLOW, "mutation_tester": "mutation"}.items()
+    ):
+        assert run_booley(monkeypatch, "specialist", name, *tail) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert (
+            captured.err
+            == f"ERROR: {name!r} is not a specialist for booley specialist. Use booley flow {flow}.\n"
+        )

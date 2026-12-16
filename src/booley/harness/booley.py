@@ -1640,10 +1640,28 @@ def _flow_listing(flows: list[McpToolInfo]) -> str:
     return "\n".join(render_table(["Name", "Description"], rows, width=width_budget()))
 
 
+def _retired_specialist_hint(raw_name: object) -> str | None:
+    """Return the replacement Flow hint for a statically retired Specialist name."""
+    from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
+
+    if isinstance(raw_name, str) and (flow := RETIRED_SPECIALIST_TO_FLOW.get(raw_name)):
+        return f"Use booley flow {flow}."
+    return None
+
+
+def _host_retired_specialist_error(command: str, args: argparse.Namespace) -> str | None:
+    """Refuse statically retired Specialist names on the host before the Sandbox venue gate."""
+    if command != "specialist" or runtime_context.inside_session_runtime():
+        return None
+    raw_name = getattr(args, "endpoint_name", None)
+    if hint := _retired_specialist_hint(raw_name):
+        return f"ERROR: {raw_name!r} is not a specialist for booley specialist. {hint}"
+    return None
+
+
 def _select_endpoint(args, endpoints: list[McpToolInfo], kind: str) -> McpToolInfo | int:
     """List or select a registered endpoint, with wrong-command guidance."""
     from booley.presentation import colors
-    from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
     choices = [item for item in endpoints if item.kind == kind]
     heading = "Flows" if kind == "flow" else "Specialists"
@@ -1658,8 +1676,8 @@ def _select_endpoint(args, endpoints: list[McpToolInfo], kind: str) -> McpToolIn
         _enforce_runtime_location(args.command)
     other = next((item for item in endpoints if item.name == raw_name), None)
     suggestion = f" Use booley {other.kind} {other.name}." if other is not None else ""
-    if other is None and raw_name in RETIRED_SPECIALIST_TO_FLOW:
-        suggestion = f" Use booley flow {RETIRED_SPECIALIST_TO_FLOW[raw_name]}."
+    if other is None and (hint := _retired_specialist_hint(raw_name)):
+        suggestion = f" {hint}"
     # Colour follows stdout, so the stderr listing is printed plain.
     listing = colors.strip_ansi(f"Available {heading}\n{_flow_listing(choices)}")
     print(
@@ -2405,6 +2423,9 @@ def _refuse_gated_command(command: str, project_root: Path) -> None:
 
 def _dispatch_selected(args: argparse.Namespace, command: str, project_root: Path | None) -> int:
     """Dispatch an already validated selection."""
+    if retired_error := _host_retired_specialist_error(command, args):
+        print(retired_error, file=sys.stderr)
+        return 2
     if _endpoint_help_candidate(args):
         return _dispatch_help_candidate(args, project_root)
     # Read-only `booley auth --status` works inside a Sandbox to report in-Sandbox sign-in;
