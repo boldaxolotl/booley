@@ -77,6 +77,14 @@ def has_bad_overlay(booley_dir: Path, flow_name: str) -> bool:
     )
 
 
+def _ensure_within_build_root(destination: Path, resolved_build_root: Path) -> None:
+    """Reject destinations whose resolved path escapes *resolved_build_root*."""
+    if not destination.resolve().is_relative_to(resolved_build_root):
+        raise SelftestOverlayError(
+            f"self-test overlay destination escapes the build root: {destination}"
+        )
+
+
 def stage_bad_overlay(booley_dir: Path, flow_name: str, build_root: Path) -> int:
     """Copy *flow_name*'s bad-fixture overlay over *build_root*.
 
@@ -95,15 +103,13 @@ def stage_bad_overlay(booley_dir: Path, flow_name: str, build_root: Path) -> int
         relative = source.relative_to(source_root)
         destination = build_root / relative
         if source.is_dir():
+            _ensure_within_build_root(destination, resolved_build_root)
             destination.mkdir(parents=True, exist_ok=True)
             continue
         if not source.is_file():
             raise SelftestOverlayError(f"self-test overlay contains a non-file: {source}")
+        _ensure_within_build_root(destination, resolved_build_root)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if not destination.resolve().is_relative_to(resolved_build_root):
-            raise SelftestOverlayError(
-                f"self-test overlay destination escapes the build root: {destination}"
-            )
         shutil.copy(source, destination)
         copied += 1
     return copied
@@ -313,14 +319,18 @@ def stage_bad_run_overlay(
     """
     booley_dir = booley_dir.resolve()
     source_root = bad_overlay_dir(booley_dir, flow_name)
-    files = [
-        path for path in sorted(source_root.rglob("*")) if path.is_file() and not path.is_symlink()
-    ]
-    if not files:
+    entries = [path for path in sorted(source_root.rglob("*")) if not path.is_symlink()]
+    if not any(path.is_file() for path in entries):
         return 0
     if not run_cwd.is_dir():
         raise SelftestOverlayError(f"simulation run_cwd is not a directory: {run_cwd}")
-    overlay_parts = {path.relative_to(source_root).parts for path in files}
+    overlay_parts = {
+        (*path.relative_to(source_root).parts, "")
+        if path.is_dir()
+        else path.relative_to(source_root).parts
+        for path in entries
+        if path.is_file() or path.is_dir()
+    }
     runs_root = booley_dir_parts.SIMULATION_RUNS.under(booley_dir)
     run_view_project_root = (
         project_root.resolve()

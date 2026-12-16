@@ -2200,6 +2200,19 @@ _INFRA_STDERR = (
             ("simulation failed before grading",),
         ),
         (
+            {"good": 0, "bad": 2},
+            "overlay staging failed\nfirst detail\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("overlay staging failed", "first detail"),
+            ("overlay staging failed; first detail",),
+        ),
+        (
             {"good": "timeout", "bad": 1},
             "",
             [
@@ -2215,6 +2228,7 @@ _INFRA_STDERR = (
         "good-fails-bad-false-passes",
         "bad-infra-error",
         "bad-infra-error-empty-output",
+        "bad-infra-error-non-colon",
         "good-timeout",
     ],
 )
@@ -2254,6 +2268,32 @@ def test_deep_selftest_grades_each_fail_path(
     for (argv, env, _text), kind in zip(launches, ("good", "bad"), strict=True):
         assert argv[:3] == [sys.executable, "-m", "booley.flows.sim"]
         assert env[doctor_selftest.INTERNAL_KIND_ENV] == kind
+
+
+@pytest.mark.parametrize(
+    ("flow_name", "stdout", "stderr", "expected_in", "forbidden"),
+    [
+        ("lint", "", "contract_error", "finding contract", ("qa-5", "simulation")),
+        (
+            "sim",
+            "stdout failure\nextra line\n",
+            "",
+            "stdout failure; extra line",
+            ("lint", "qa-5"),
+        ),
+        ("sim", "", f"{'w' * 125}:\nERROR: real cause\n", "(ERROR: real cause)", ("w" * 125,)),
+        ("sim", "", f"ERROR: {'x' * 260}\n", "...)", ("x" * 260,)),
+    ],
+    ids=["lint-no-qa5", "sim-stdout-fallback", "sim-long-wrapper", "sim-truncated-cause"],
+)
+def test_selftest_infra_error_hint_formats_lint_and_sim_causes(
+    flow_name, stdout, stderr, expected_in, forbidden
+):
+    proc = subprocess.CompletedProcess(["booley"], 2, stdout=stdout, stderr=stderr)
+    hint = doctor._selftest_infra_error_hint(flow_name, proc)
+    assert expected_in in hint
+    for text in forbidden:
+        assert text not in hint.lower()
 
 
 def test_deep_selftest_runs_in_place_inside_the_sandbox(tmp_path, monkeypatch, capsys):

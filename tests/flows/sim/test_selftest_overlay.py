@@ -545,7 +545,12 @@ def test_managed_runtime_view_stages_overlay_through_run_view(
 @_SYMLINKS
 @pytest.mark.parametrize(
     ("kind", "match"),
-    [("project-symlink", "symlinked runtime path"), ("project-file-ancestor", "not a directory")],
+    [
+        ("project-symlink", "symlinked runtime path"),
+        ("project-file-ancestor", "not a directory"),
+        ("non-run-view-symlink", "symlinked runtime path"),
+        ("nested-project-symlink", "symlinked runtime path"),
+    ],
 )
 def test_managed_runtime_view_rejects_unsafe_run_view_targets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, match: str
@@ -553,18 +558,60 @@ def test_managed_runtime_view_rejects_unsafe_run_view_targets(
     project, booley_dir, run_dir, gen_parent = _run_view_fixture(
         tmp_path, monkeypatch, "src/core_1/foo.sv"
     )
+    target_cwd = run_dir
     if kind == "project-symlink":
         (outside := tmp_path / "outside").mkdir()
         (project / "src").symlink_to(outside, target_is_directory=True)
-    else:
+    elif kind == "project-file-ancestor":
         (project / "src").write_text("not a dir\n", encoding="utf-8")
+    elif kind == "non-run-view-symlink":
+        (project / "src").mkdir()
+        (target_cwd := project / "work").mkdir()
+        (target_cwd / "src").symlink_to(project / "src", target_is_directory=True)
+    else:
+        (project / "src").mkdir()
+        (project / "other").mkdir()
+        (project / "src" / "core_1").symlink_to(project / "other", target_is_directory=True)
     commit_all(project)
-    OwnRunDirectory(directory=run_dir, project_root=project, booley_dir=booley_dir).build()
+    if target_cwd == run_dir:
+        OwnRunDirectory(directory=run_dir, project_root=project, booley_dir=booley_dir).build()
 
     with (
         pytest.raises(selftest_overlay.SelftestOverlayError, match=match),
         selftest_overlay.managed_runtime_view(
-            project, booley_dir, "sim", run_dir, gen_parent, "b" * 32
+            project, booley_dir, "sim", target_cwd, gen_parent, "b" * 32
         ),
     ):
         raise AssertionError("unsafe Run View target should fail")
+
+
+@_SYMLINKS
+def test_empty_overlay_dir_cannot_write_through_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, booley_dir, run_dir, gen_parent = _run_view_fixture(
+        tmp_path, monkeypatch, "src/core_1/foo.sv"
+    )
+    (project / "src" / "cache").mkdir(parents=True)
+    (project / "src" / "cache" / "keep.txt").write_text("keep\n", encoding="utf-8")
+    (selftest_overlay.bad_overlay_dir(booley_dir, "sim") / "src" / "cache" / "new").mkdir(
+        parents=True
+    )
+    commit_all(project)
+    OwnRunDirectory(directory=run_dir, project_root=project, booley_dir=booley_dir).build()
+
+    with selftest_overlay.managed_runtime_view(
+        project, booley_dir, "sim", run_dir, gen_parent, "c" * 32
+    ) as view:
+        assert (view / "src" / "cache" / "new").is_dir()
+        assert (view / "src" / "cache" / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+    assert not (project / "src" / "cache" / "new").exists()
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    build_root = tmp_path / "build"
+    (build_root / "src").mkdir(parents=True)
+    (build_root / "src" / "cache").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(selftest_overlay.SelftestOverlayError, match="escapes the build root"):
+        selftest_overlay.stage_bad_overlay(booley_dir, "sim", build_root)
+    assert not (outside / "new").exists()
