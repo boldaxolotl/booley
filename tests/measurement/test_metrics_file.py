@@ -210,9 +210,8 @@ LOAD_ERRORS = {
         "clk_i",
         "nested",
     ),
-    "nested-table-unwritable-values": (
-        "[synth_core.synth]\nclk_i.fmax_mhz_min = 1979-05-27\nclk_i.a = inf\nclk_i.b = true\n"
-        'clk_i.c = "x"\n',
+    "nested-table-non-finite-value": (
+        "[synth_core.synth]\nclk_i.fmax_mhz_min = 1979-05-27\n",
         "[synth_core.synth]",
         "clk_i.fmax_mhz_min",
         "finite number",
@@ -440,16 +439,56 @@ def test_unquoted_dotted_key_omits_invalid_write_instead(tmp_path: Path) -> None
     for line, expected in (
         ('"😀".fmax_mhz_min = 400', '"😀.fmax_mhz_min" = 400'),
         ('"😀".fmax_mhz_min = -5', '"😀.fmax_mhz_min" = 0'),
+        ('"\\u007f".fmax_mhz_min = 400', '"\\u007f.fmax_mhz_min" = 400'),
+        ('"\\u2028".fmax_mhz_min = 400', '"\\u2028.fmax_mhz_min" = 400'),
     ):
         (err,) = _errors(tmp_path, f"[synth_core.synth]\n{line}\n")
         assert err.corrected_line == expected, line
-        _load(tmp_path, f"[synth_core.synth]\n{err.corrected_line}\n")
+        (suggestion,) = [
+            ln.removeprefix("  write instead: ")
+            for ln in err.render().splitlines()
+            if ln.startswith("  write instead: ")
+        ]
+        assert suggestion == expected, line
+        _load(tmp_path, f"[synth_core.synth]\n{suggestion}\n")
 
-    with pytest.raises(MetricsFileError) as raised:
-        parse_metrics_as_written(b"[sim_core.coverage]\ngap.toggle_coverage_min = 50\n")
-    (written_err,) = raised.value.errors
-    assert "toggle_coverage takes no prefix" in written_err.message
-    assert written_err.corrected_line is None
+    # Nested-vs-nested, invalid-existing, and range-clamped alias collisions omit write instead:.
+    for text, first_frag, second_frag in (
+        (
+            '[synth_core.synth]\n"clk_i.fmax_mhz_min" = -5\nclk_i.fmax_mhz_min = 400\n',
+            "must be at least",
+            "same address",
+        ),
+        (
+            '[sim_core.sim]\nsmoke.cycle_count_max = -5\n"smoke@1".cycle_count_max = 10\n',
+            "must be at least",
+            "same address",
+        ),
+        (
+            '[sim_core.sim]\nsmoke.cycle_count_max = 10\n"smoke@1".cycle_count_max = 20\n',
+            "nested",
+            "same address",
+        ),
+    ):
+        first, second = _errors(tmp_path, text)
+        assert first_frag in first.message and second_frag in second.message, (text, first, second)
+        assert first.corrected_line is not None and second.corrected_line is None, text
+
+    for raw, frag in (
+        (
+            b"[sim_core.coverage]\ngap.toggle_coverage_min = 50\n",
+            "toggle_coverage takes no prefix",
+        ),
+        (
+            b'[synth_core.synth]\n"clk_i.fmax_mhz_min" = 300\nclk_i.fmax_mhz_min = 400\n',
+            "same address",
+        ),
+    ):
+        with pytest.raises(MetricsFileError) as raised:
+            parse_metrics_as_written(raw)
+        (written_err,) = raised.value.errors
+        assert frag in written_err.message
+        assert written_err.corrected_line is None
 
 
 def test_relative_bound_shows_absolute_line(tmp_path: Path) -> None:

@@ -75,6 +75,11 @@ _NESTED_TABLE_MSG = (
     "a table holds bounds at its top level, and an unquoted dotted key is a nested "
     "table; quote the key"
 )
+# TOML forbids raw DEL (0x7f) in basic strings, and MetricsLoadError.render uses
+# splitlines(), which splits on Unicode line separators (NEL, LS, PS).
+_TOML_KEY_ESCAPES = str.maketrans(
+    {"\x7f": "\\u007f", "\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
+)
 
 
 @dataclass(frozen=True)
@@ -193,13 +198,21 @@ class _Body:
     settings: dict[str, int] = field(default_factory=dict[str, int])
 
 
+@dataclass
+class _TableKeys:
+    """Keys and resolved addresses already occupied in one table."""
+
+    bounds: dict[_Address, str]
+    keys: set[str]
+    tracked: dict[tuple[str, str | None], str]
+
+
 def toml_key(part: str) -> str:
     """*part* as a TOML key: bare when it can be, else quoted."""
     if _BARE_KEY.fullmatch(part):
         return part
-    # Unescaped: TOML rejects the surrogate pairs of an ASCII-only JSON string, and
-    # forbids raw DEL (0x7f) inside basic strings.
-    return json.dumps(part, ensure_ascii=False).replace("\x7f", "\\u007f")
+    # Unescaped: TOML rejects the surrogate pairs of an ASCII-only JSON string.
+    return json.dumps(part, ensure_ascii=False).translate(_TOML_KEY_ESCAPES)
 
 
 def table_header(*parts: str) -> str:
@@ -413,6 +426,7 @@ class _Loader:
         """Parse the keys of one table (*identity* ``None``: a defaults table)."""
         parsed = _Body([], [], [], [])
         nested: list[tuple[str, object]] = []
+        seen_bounds: dict[_Address, str] = {}
         for key, value in body.items():
             if key in _RESERVED_KEYS:
                 if identity is None:
@@ -427,38 +441,30 @@ class _Loader:
                 nested.append((key, value))
             elif setting := next((item for item in flow_settings(flow) if item.name == key), None):
                 self._parse_setting(header, setting, value, parsed)
-            else:
-                self._parse_bound(header, flow, identity, key, value, parsed)
+            elif (
+                ref := self._parse_bound(header, flow, identity, key, value, parsed)
+            ) is not None:
+                seen_bounds.setdefault(ref.address, ref.key)
         if nested:
-            seen_bounds: dict[_Address, str] = {_address_of(b): b.key for b in parsed.bounds}
-            seen_keys: set[str] = {b.key for b in parsed.bounds}
-            seen_tracked: dict[tuple[str, str | None], str] = {
-                (t.metric, _where(t)): t.key for t in parsed.tracked
-            }
+            seen = _TableKeys(
+                bounds=seen_bounds,
+                keys={k for k, v in body.items() if not isinstance(v, dict)},
+                tracked={(t.metric, _where(t)): t.key for t in parsed.tracked},
+            )
             for key, value in nested:
-                self._nested_error(
-                    header, flow, identity, key, value, seen_bounds, seen_keys, seen_tracked
-                )
+                self._nested_error(header, flow, identity, key, value, seen)
         return parsed
 
-    def _nested_conflict(
-        self,
-        header: str,
-        path: str,
-        ref: _Ref,
-        seen_bounds: dict[_Address, str],
-        seen_keys: set[str],
-        seen_tracked: dict[tuple[str, str | None], str],
-    ) -> bool:
+    def _nested_conflict(self, header: str, path: str, ref: _Ref, seen: _TableKeys) -> bool:
         """Record an error when a nested leaf collides with an existing table entry."""
-        if path in seen_keys:
+        if path in seen.keys:
             self.error(header, path, f"same address as `{path}`")
             return True
-        if self.checkout is not None and ref.address in seen_bounds:
-            self.error(header, path, f"same address as `{seen_bounds[ref.address]}`")
+        if self.checkout is not None and ref.address in seen.bounds:
+            self.error(header, path, f"same address as `{seen.bounds[ref.address]}`")
             return True
-        if self.checkout is not None and (slot := (ref.metric, ref.address[2])) in seen_tracked:
-            self.error(header, path, f"also tracked as `{seen_tracked[slot]}`")
+        if self.checkout is not None and (slot := (ref.metric, ref.address[2])) in seen.tracked:
+            self.error(header, path, f"also tracked as `{seen.tracked[slot]}`")
             return True
         return False
 
@@ -469,9 +475,7 @@ class _Loader:
         identity: str | None,
         key: str,
         value: object,
-        seen_bounds: dict[_Address, str],
-        seen_keys: set[str],
-        seen_tracked: dict[tuple[str, str | None], str],
+        seen: _TableKeys,
     ) -> None:
         """A table nested under the Flow table: an unquoted dotted key parses to one."""
         leaves = _flatten(key, value)
@@ -490,13 +494,16 @@ class _Loader:
             if not self._nameable(flow, ref.metric):
                 self.error(header, path, "a `coverage` table declares coverage metrics only")
                 continue
-            if self._nested_conflict(header, path, ref, seen_bounds, seen_keys, seen_tracked):
+            if self._nested_conflict(header, path, ref, seen):
                 continue
             self._parse_bound_value(header, flow, ref, leaf, _Body([], [], [], []))
             if len(self.errors) == before:
-                seen_bounds[ref.address] = path
-                seen_keys.add(path)
+                seen.bounds[ref.address] = path
+                seen.keys.add(path)
                 corrected.append(f"{toml_key(path)} = {_toml_value(leaf)}")
+            elif any(err.corrected_line is not None for err in self.errors[before:]):
+                seen.bounds[ref.address] = path
+                seen.keys.add(path)
         if corrected:
             self.error(header, key, _NESTED_TABLE_MSG, "\n".join(corrected))
 
@@ -518,17 +525,18 @@ class _Loader:
 
     def _parse_bound(
         self, header: str, flow: str, identity: str | None, key: str, value: object, out: _Body
-    ) -> None:
+    ) -> _Ref | None:
         ref = self._parse_ref(header, flow, identity, key, bound=True)
         if ref is None:
-            return
+            return None
         assert ref.limit is not None  # a bound key always ends in _max or _min
         if not self._nameable(flow, ref.metric):
             # Kept unchecked for `_coverage_only`, whose error stops the load.
             written = cast(float, value)
             out.bounds.append(Bound(key, ref.metric, ref.limit, written, None, None, None))
-            return
+            return ref
         self._parse_bound_value(header, flow, ref, value, out)
+        return ref
 
     def _parse_bound_value(
         self, header: str, flow: str, ref: _Ref, value: object, out: _Body
