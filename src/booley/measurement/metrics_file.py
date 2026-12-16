@@ -71,6 +71,10 @@ _RELATIVE_LIMIT: dict[tuple[str, str], Limit] = {
 }
 _FAILING_LINE = re.compile(r"at line (\d+)")
 _UNQUOTED_ASSIGNMENT = re.compile(r"\s*(?P<key>[^\"'=\s\[]+)\s*=\s*(?P<value>.+?)\s*")
+_NESTED_TABLE_MSG = (
+    "a table holds bounds at its top level, and an unquoted dotted key is a nested "
+    "table; quote the key"
+)
 
 
 @dataclass(frozen=True)
@@ -191,7 +195,11 @@ class _Body:
 
 def toml_key(part: str) -> str:
     """*part* as a TOML key: bare when it can be, else quoted."""
-    return part if _BARE_KEY.fullmatch(part) else json.dumps(part)
+    if _BARE_KEY.fullmatch(part):
+        return part
+    # Unescaped: TOML rejects the surrogate pairs of an ASCII-only JSON string, and
+    # forbids raw DEL (0x7f) inside basic strings.
+    return json.dumps(part, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def table_header(*parts: str) -> str:
@@ -404,6 +412,7 @@ class _Loader:
     ) -> _Body:
         """Parse the keys of one table (*identity* ``None``: a defaults table)."""
         parsed = _Body([], [], [], [])
+        nested: list[tuple[str, object]] = []
         for key, value in body.items():
             if key in _RESERVED_KEYS:
                 if identity is None:
@@ -415,25 +424,81 @@ class _Loader:
                 else:
                     self._parse_reserved(header, flow, identity, key, value, parsed)
             elif isinstance(value, dict):
-                self._nested_error(header, key, value)
+                nested.append((key, value))
             elif setting := next((item for item in flow_settings(flow) if item.name == key), None):
                 self._parse_setting(header, setting, value, parsed)
             else:
                 self._parse_bound(header, flow, identity, key, value, parsed)
+        if nested:
+            seen_bounds: dict[_Address, str] = {_address_of(b): b.key for b in parsed.bounds}
+            seen_keys: set[str] = {b.key for b in parsed.bounds}
+            seen_tracked: dict[tuple[str, str | None], str] = {
+                (t.metric, _where(t)): t.key for t in parsed.tracked
+            }
+            for key, value in nested:
+                self._nested_error(
+                    header, flow, identity, key, value, seen_bounds, seen_keys, seen_tracked
+                )
         return parsed
 
-    def _nested_error(self, header: str, key: str, value: object) -> None:
+    def _nested_conflict(
+        self,
+        header: str,
+        path: str,
+        ref: _Ref,
+        seen_bounds: dict[_Address, str],
+        seen_keys: set[str],
+        seen_tracked: dict[tuple[str, str | None], str],
+    ) -> bool:
+        """Record an error when a nested leaf collides with an existing table entry."""
+        if path in seen_keys:
+            self.error(header, path, f"same address as `{path}`")
+            return True
+        if self.checkout is not None and ref.address in seen_bounds:
+            self.error(header, path, f"same address as `{seen_bounds[ref.address]}`")
+            return True
+        if self.checkout is not None and (slot := (ref.metric, ref.address[2])) in seen_tracked:
+            self.error(header, path, f"also tracked as `{seen_tracked[slot]}`")
+            return True
+        return False
+
+    def _nested_error(
+        self,
+        header: str,
+        flow: str,
+        identity: str | None,
+        key: str,
+        value: object,
+        seen_bounds: dict[_Address, str],
+        seen_keys: set[str],
+        seen_tracked: dict[tuple[str, str | None], str],
+    ) -> None:
         """A table nested under the Flow table: an unquoted dotted key parses to one."""
-        corrected = [
-            f"{json.dumps(path)} = {_toml_value(leaf)}" for path, leaf in _flatten(key, value)
-        ]
-        self.error(
-            header,
-            key,
-            "a table holds bounds at its top level, and an unquoted dotted key is a nested "
-            "table; quote the key",
-            "\n".join(corrected) or None,
-        )
+        leaves = _flatten(key, value)
+        if not leaves:
+            self.error(header, key, _NESTED_TABLE_MSG)
+            return
+        corrected: list[str] = []
+        for path, leaf in leaves:
+            before = len(self.errors)
+            ref = self._parse_ref(header, flow, identity, path, bound=True)
+            if ref is None:
+                self.errors[before:] = [
+                    replace(err, corrected_line=None) for err in self.errors[before:]
+                ]
+                continue
+            if not self._nameable(flow, ref.metric):
+                self.error(header, path, "a `coverage` table declares coverage metrics only")
+                continue
+            if self._nested_conflict(header, path, ref, seen_bounds, seen_keys, seen_tracked):
+                continue
+            self._parse_bound_value(header, flow, ref, leaf, _Body([], [], [], []))
+            if len(self.errors) == before:
+                seen_bounds[ref.address] = path
+                seen_keys.add(path)
+                corrected.append(f"{toml_key(path)} = {_toml_value(leaf)}")
+        if corrected:
+            self.error(header, key, _NESTED_TABLE_MSG, "\n".join(corrected))
 
     def _parse_setting(self, header: str, setting: FlowSetting, value: object, out: _Body) -> None:
         """Parse a Flow setting: an integer of at least the setting's minimum."""
@@ -463,8 +528,15 @@ class _Loader:
             written = cast(float, value)
             out.bounds.append(Bound(key, ref.metric, ref.limit, written, None, None, None))
             return
+        self._parse_bound_value(header, flow, ref, value, out)
+
+    def _parse_bound_value(
+        self, header: str, flow: str, ref: _Ref, value: object, out: _Body
+    ) -> None:
+        """Validate *value* for *ref* and append the resulting bound to *out*."""
+        assert ref.limit is not None  # a bound key always ends in _max or _min
         try:
-            number = require_finite_number_value(value, field=key)
+            number = require_finite_number_value(value, field=ref.key)
         except ValueError as exc:
             message = str(exc)
             if isinstance(value, str) and _PERCENTAGE.fullmatch(value):
@@ -472,14 +544,14 @@ class _Loader:
                     "; a bound is an absolute number, not a percentage, and a relative"
                     " bound key such as `<metric>_increase_at_most` is rejected too"
                 )
-            self.error(header, key, message)
+            self.error(header, ref.key, message)
             return
         declared = metric_declarations(flow, self.custom)
         declaration = next(d for d in declared if d.name == ref.metric)
-        if self._range_error(header, key, declaration, number):
+        if self._range_error(header, ref.key, declaration, number):
             return
         out.bounds.append(
-            Bound(key, ref.metric, ref.limit, number, ref.prefix, ref.test_run, None)
+            Bound(ref.key, ref.metric, ref.limit, number, ref.prefix, ref.test_run, None)
         )
 
     def _range_error(
