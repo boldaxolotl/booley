@@ -235,13 +235,22 @@ def _append_spec_mounts_and_env(argv: DockerRunArgv, spec: sandbox_spec.SandboxS
         argv.environment[key] = _resolve_spec_forwarded_value(key)
         argv += ["-e", key]
     required_key = _primary_api_key_required(spec)
-    if required_key and (
-        required_key not in spec.forwarded_env_keys
-        or not argv.environment.get(required_key, "").strip()
-    ):
-        raise SessionError(
-            "API-key policy requires the launching process credential; refresh the Sandbox"
+    if required_key:
+        present = (
+            argv.environment.get(required_key, "")
+            if required_key in spec.forwarded_env_keys
+            else _resolve_spec_forwarded_value(required_key)
         )
+        if not present.strip():
+            raise SessionError(
+                f"API-key policy requires {required_key}, which is not set in this "
+                f"environment; export {required_key} and retry"
+            )
+        if required_key not in spec.forwarded_env_keys:
+            raise SessionError(
+                f"API-key policy requires {required_key}, which this Sandbox spec does not "
+                "forward; refresh the Sandbox"
+            )
 
 
 def docker_run_argv_from_spec(spec: sandbox_spec.SandboxSpec, name: str) -> DockerRunArgv:
