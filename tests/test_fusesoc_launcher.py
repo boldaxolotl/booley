@@ -212,6 +212,32 @@ def test_launcher_prunes_recursive_symlink_alias_without_pruning_root(tmp_path: 
     )
 
 
+def test_ignoring_core_manager_find_cores_handles_errors_and_skips(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """find_cores skips .git/FUSESOC_IGNORE/visited links and ignores CAPI1/bad cores."""
+    launcher = import_module("booley.fusesoc.launcher")
+    manager = launcher.IgnoringCoreManager(Config())
+    with pytest.raises(OSError, match="is not a directory"):
+        manager.find_cores(Library("missing", str(tmp_path / "missing")), [])
+    proj = tmp_path / "proj"
+    (proj / ".git").mkdir(parents=True)
+    (proj / ".git" / "git.core").write_bytes(_TOY.format(file="top.v").encode())
+    (proj / "ignored_dir").mkdir()
+    (proj / "ignored_dir" / "FUSESOC_IGNORE").write_bytes(b"")
+    (proj / "ignored_dir" / "ign.core").write_bytes(_TOY.format(file="top.v").encode())
+    (proj / "good.core").write_bytes(_TOY.format(file="top.v").encode())
+    (proj / "legacy.core").write_bytes(b"CAPI=1\n[main]\nname = ::legacy:0\n")
+    (proj / "syntax.core").write_bytes(b"CAPI=2:\nname: [unterminated\n")
+    (proj / "invalid.core").write_bytes(b"CAPI=2:\nname: \xff\n")
+    symlink_or_skip(proj / "loop", proj, target_is_directory=True)
+    with caplog.at_level("WARNING", logger="fusesoc.coremanager"):
+        cores = manager.find_cores(Library("proj", str(proj)), [])
+    assert [str(c.name) for c in cores] == ["::toy:0"]
+    assert any("CAPI1 format" in rec.message for rec in caplog.records)
+    assert any("Parse error" in rec.message for rec in caplog.records)
+
+
 def test_ignored_dirs_option_is_scoped_per_library_root() -> None:
     launcher = import_module("booley.fusesoc.launcher")
     root, other = Path(os.path.realpath(Path.cwd())), Path(os.path.realpath(Path.cwd())) / "other"

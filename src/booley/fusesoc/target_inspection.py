@@ -11,13 +11,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from fusesoc.coremanager import CoreManager, DependencyError
+from fusesoc.coremanager import DependencyError
 from fusesoc.librarymanager import Library, LibraryManager
 from fusesoc.utils import merge_dict
 from fusesoc.vlnv import Vlnv
 
 from booley.fusesoc import core_discovery, core_schema, target_sources
-from booley.fusesoc.launcher import IgnoringCoreManager
+from booley.fusesoc.launcher import IgnoringCoreManager as CoreManager
 from booley.targets.domain import (
     FuseSocError,
     MissingTargetToplevelError,
@@ -182,7 +182,7 @@ class _TargetSourceInspector:
             return self._prepared_state
         try:
             plan = core_discovery.prepare_core_library_plan(self.root)
-            manager = IgnoringCoreManager(_InspectionConfig(), library_manager=LibraryManager())
+            manager = CoreManager(_InspectionConfig(), library_manager=LibraryManager())
             manager.core2parser = core_schema.fusesoc_core_parser()
             for index, (library_root, ignored_dirs) in enumerate(
                 zip(plan.roots, plan.ignored_dirs, strict=True)
