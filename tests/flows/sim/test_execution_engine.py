@@ -1462,6 +1462,61 @@ def test_projected_core_bad_overlay_reaches_design_failure(
             monkeypatch.setenv("BOOLEY_DIR", previous_booley_dir)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Doctor runtime shadow requires symlinks")
+def test_build_tree_rtl_bad_overlay_reaches_design_failure_with_top_level_src(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("fusesoc")
+    pytest.importorskip("edalize")
+    project = tmp_path / "project"
+    state = _write_runtime_input_project(project)
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["dhry"]\n', encoding="utf-8")
+    rtl = project / "src" / "my_ip.sv"
+    rtl.parent.mkdir()
+    rtl.write_text("good RTL\n", encoding="utf-8")
+    (project / "runtime_input.core").write_text(
+        "CAPI=2:\nname: acme:lib:runtime_input:1\nfilesets:\n  tb:\n    files:\n"
+        "      - tb.sv: {file_type: systemVerilogSource, tags: [tb]}\n"
+        "      - src/my_ip.sv: {file_type: systemVerilogSource}\n"
+        "targets:\n  sim:\n    flow: sim\n    flow_options: {tool: icarus}\n"
+        "    filesets: [tb]\n    toplevel: tb\n",
+        encoding="utf-8",
+    )
+    overlay = (
+        selftest_overlay.bad_overlay_dir(state, "sim")
+        / "src/acme_lib_runtime_input_1/src/my_ip.sv"
+    )
+    overlay.parent.mkdir(parents=True)
+    overlay.write_text("BAD RTL\n", encoding="utf-8")
+    fake_bin = _write_fake_icarus_tools(tmp_path)
+    (fake_bin / "iverilog").write_text(
+        "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n"
+        '  if [ "$1" = -o ]; then out=$2; shift 2; else shift; fi\n'
+        'done\n[ -n "$out" ] || exit 2\n'
+        'cat src/acme_lib_runtime_input_1/src/my_ip.sv > "$out"\n',
+        encoding="utf-8",
+    )
+    (fake_bin / "vvp").write_text(
+        '#!/bin/sh\nfor a in "$@"; do case "$a" in -*|+*|"") continue;; esac\n'
+        '  if grep -q BAD "$a"; then echo "[SIM_RESULT] FAILED"; exit 1; fi\n'
+        'done\necho "[SIM_RESULT] PASSED"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
+    monkeypatch.setenv("BOOLEY_DIR", str(state))
+
+    result = _run_sim_cli(project)
+
+    summary = next(
+        (ln for ln in result.stderr.splitlines() if "failed" in ln.lower()),
+        result.stderr + result.stdout,
+    )
+    assert result.returncode == 1, summary
+    assert rtl.read_text(encoding="utf-8") == "good RTL\n"
+    assert not _doctor_view_paths(state)
+
+
 @dataclass
 class _StaleIcarus:
     """The stale-compiler Project with every command and Icarus launch recorded."""
