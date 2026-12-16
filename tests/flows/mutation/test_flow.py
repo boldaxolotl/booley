@@ -3079,3 +3079,46 @@ def test_generation_elaborates_the_target_with_its_parameters(tmp_path: Path, mo
     assert generated.identity["elaboration"] == "target"
     assert "elaboration_fallback" not in generated.identity
     assert ("1", "2") in {(m.original_code, m.mutated_code) for m in generated.ranked}
+
+
+def test_widened_operand_drop_renders_minimal_site_across_report_surfaces(
+    tmp_path: Path, monkeypatch
+) -> None:
+    rtl = (
+        "module alu(input logic [1:0] op, input logic a, b, sum, output logic y);\n"
+        "  assign y = op[0] ? (a & b) : sum;\nendmodule\n"
+    )
+    run_a, run_b = tmp_path / "survivors", tmp_path / "inconclusive"
+    run_a.mkdir()
+    _write_scope(run_a, rtl)
+    _, result, _ = _campaign(run_a, monkeypatch, count=20, seed=0)
+
+    cdir = (run_a / result.detail["artifacts"]["results"]).parent
+    specs_md = (cdir / "mutation-specs.md").read_text(encoding="utf-8")
+    results_md = (cdir / "mutation-results.md").read_text(encoding="utf-8")
+    a_id = "1c9fa6edb725ac3ae6cf"
+    row_head = f"| 1 | {a_id} | arithmetic-logical | rtl/mod_a.sv:2 |"
+    assert f"{row_head} `a` | `((a) \\| ~(a))` |" in specs_md
+    assert "| `b` | `((b) \\| ~(b))` |" in specs_md
+    assert "`a` -> `((a) | ~(a))`" in results_md and "`b` -> `((b) | ~(b))`" in results_md
+    assert "`a` → `((a) \\| ~(a))`" in results_md and "`b` → `((b) \\| ~(b))`" in results_md
+    prefix = "NOT DETECTED [arithmetic-logical] rtl/mod_a.sv:2:"
+    assert f"{prefix} 'a' -> '((a) | ~(a))'" in result.report_text
+    assert f"{prefix} 'b' -> '((b) | ~(b))'" in result.report_text
+    survived = _reported_values(result)["lite"].counted_items["mutants_survived"]
+    assert f"{a_id} arithmetic-logical rtl/mod_a.sv:2: 'a' -> '((a) | ~(a))'" in survived
+    variant = (cdir / "variants" / "mutant_1" / "rtl" / "mod_a.sv").read_text(encoding="utf-8")
+    assert variant.splitlines()[1] == "  assign y = op[0] ? (((a) | ~(a)) & b) : sum;"
+
+    run_b.mkdir()
+    _write_scope(run_b, rtl)
+    _, err, _ = _campaign(
+        run_b,
+        monkeypatch,
+        count=1,
+        seed=0,
+        run=lambda i: _fake_proc(rc=0 if i is None else 1, stdout="" if i is None else _INFRA_OUT),
+    )
+    assert err.exit_code == EXIT_ERROR
+    m0 = err.detail["mutations"][0]
+    assert (m0["id"], m0["original_code"], m0["mutated_code"]) == (a_id, "a", "((a) | ~(a))")
