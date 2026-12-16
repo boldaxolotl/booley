@@ -11,7 +11,7 @@ def test_failure_words_ignore_paths_flags_and_identifiers() -> None:
     output = "\n".join(
         [
             "CMD: iverilog -Werror /ip/error-correction/dut.sv",
-            "[SIM_SUMMARY] sva_errors=0",
+            "[SIM] sva_errors=0",
             "reading /ip/assertion-lib/x/error.sv",
             "%Error: tb.sv:3: bad thing",
             "after one",
