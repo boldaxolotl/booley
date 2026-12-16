@@ -651,6 +651,15 @@ def _status_label(row: dict[str, Any]) -> str:
     return str(row["status"]).replace("_", " ")
 
 
+def _table_snippet(row: Mapping[str, Any]) -> str:
+    """Format a classified Mutant's snippet for the 60-char ``Snippet`` table cell."""
+    snippet = str(row["sim_output_snippet"])
+    if row["status"] == "not_detected":
+        non_empty = [" ".join(line.split()) for line in snippet.splitlines() if line.strip()]
+        snippet = non_empty[-1] if non_empty else ""
+    return _markdown_table_cell(snippet[:60])
+
+
 _AttemptOutcome = Literal["kept", "unbuilt", "build_failure", "other"]
 
 
@@ -791,7 +800,7 @@ def generate_results_markdown(
             f"{_mutation_source_link(spec, variant_paths)} | "
             f"{_status_label(c)} | "
             f"{_markdown_table_cell(c['first_killing_test'] or '')} | "
-            f"{_markdown_table_cell(c['sim_output_snippet'][:60])} |"
+            f"{_table_snippet(c)} |"
         )
     lines.append("")
     lines += _time_limit_lines(time_limits or {})
