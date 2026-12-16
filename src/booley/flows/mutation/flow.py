@@ -322,6 +322,14 @@ class MutationSpec:
     original_code: str
     mutated_code: str
     mutant_id: str = ""  # the generator's stable ID of this Mutant
+    site_original: str = ""
+    site_mutated: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.site_original:
+            self.site_original = self.original_code
+        if not self.site_mutated:
+            self.site_mutated = self.mutated_code
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -330,8 +338,8 @@ class MutationSpec:
             "category": self.category,
             "file": self.file,
             "line": self.line,
-            "original_code": self.original_code,
-            "mutated_code": self.mutated_code,
+            "original_code": self.site_original,
+            "mutated_code": self.site_mutated,
         }
 
 
@@ -531,8 +539,8 @@ def generate_specs_markdown(specs: list[MutationSpec]) -> str:
         lines.append(
             f"| {s.index} | {s.mutant_id} | {s.category} | "
             f"{s.file}:{s.line} | "
-            f"`{_markdown_table_cell(s.original_code)}` | "
-            f"`{_markdown_table_cell(s.mutated_code)}` |"
+            f"`{_markdown_table_cell(s.site_original)}` | "
+            f"`{_markdown_table_cell(s.site_mutated)}` |"
         )
     return "\n".join(lines) + "\n"
 
@@ -645,7 +653,7 @@ def generate_results_markdown(
             where = f" — sim log: {log}" if log else ""
             lines.append(
                 f"- **{_mutation_source_link(s, variant_paths)}** ({s.category}): "
-                f"`{s.original_code}` -> `{s.mutated_code}`{where}"
+                f"`{s.site_original}` -> `{s.site_mutated}`{where}"
             )
         lines += ["", EQUIVALENT_MUTANT_NOTE, ""]
     lines += [
@@ -656,8 +664,8 @@ def generate_results_markdown(
         spec = specs_by_index[c["index"]]
         lines.append(
             f"| {c['index']} | {_markdown_table_cell(c['category'])}: "
-            f"`{_markdown_table_cell(spec.original_code)}` → "
-            f"`{_markdown_table_cell(spec.mutated_code)}` | "
+            f"`{_markdown_table_cell(spec.site_original)}` → "
+            f"`{_markdown_table_cell(spec.site_mutated)}` | "
             f"{_mutation_source_link(spec, variant_paths)} | "
             f"{_status_label(c)} | "
             f"{_markdown_table_cell(c['first_killing_test'] or '')} | "
@@ -2829,8 +2837,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         # Name every survivor (file:line + the code change): the one datum the
         # run exists to produce (QA_REPORT C2.4).
         for spec in summary.surviving_specs():
-            orig = " ".join(spec.original_code.split())
-            mut = " ".join(spec.mutated_code.split())
+            orig = " ".join(spec.site_original.split())
+            mut = " ".join(spec.site_mutated.split())
             lines.append(
                 f"  NOT DETECTED [{spec.category}] {spec.file}:{spec.line}: {orig!r} -> {mut!r}"
             )
@@ -2987,6 +2995,8 @@ def _spec_of(index: int, mutant: Mutant) -> MutationSpec:
         mutant.original_code,
         mutant.mutated_code,
         mutant.id,
+        mutant.site_original,
+        mutant.site_mutated,
     )
 
 
@@ -3005,8 +3015,8 @@ def _survivor_line(spec: MutationSpec) -> str:
     prefix = f"{spec.mutant_id} " if spec.mutant_id else ""
     head = f"{prefix}{spec.category} {spec.file}:{spec.line}: "
     room = max((COUNTED_ITEM_CHARS - len(head) - len("'' -> ''")) // 2, _MIN_SNIPPET_CHARS)
-    orig = _snippet(spec.original_code, room)
-    mut = _snippet(spec.mutated_code, room)
+    orig = _snippet(spec.site_original, room)
+    mut = _snippet(spec.site_mutated, room)
     return f"{head}{orig!r} -> {mut!r}"
 
 

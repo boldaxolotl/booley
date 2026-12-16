@@ -44,8 +44,10 @@ closest manual state replaces the skipped area.
 Intent: the RTL, scope, `--count` and `--seed` alone decide the Mutants.
 Try:
 - Repeat `booley flow mutation --target sim_icarus --count 10 --seed 1 --dry-run`
-  and a real run; compare Mutants, `mutation-specs.md` and the manifest identity
-  (scope hashes, generator and pyslang versions, seed, count).
+  twice and compare the repeated dry-run recipes with each other. Then repeat
+  the real run twice (without `--dry-run`) and compare Mutants,
+  `mutation-specs.md`, and the manifest identity (scope hashes, generator and
+  pyslang versions, seed, count) between the repeated real runs.
 - Same seed on `sim_cocotb`: the Mutants equal the `sim_icarus` ones (same
   scope). Another `--seed` changes the pick; `--seed` rejects a negative or
   non-integer value.
@@ -58,12 +60,15 @@ identity fields missing from the manifest.
 ### 2. mut-sites — Every site, no decoy (~70 min)
 Intent: an exhaustive run plants exactly the oracle's candidates.
 Try:
-- `--target sim_icarus --count 41`; compare `mutation-specs.md` with
+- `--target sim_icarus --count 43`; compare `mutation-specs.md` with
   `operators` in `expected.json`: per operator, the same file, line, site and
   replacement, nothing missing, nothing extra. The `self_check.sv` candidates do
-  not build and are replaced, so `mutation-specs.md` lists the 41 candidates
-  minus `outcomes.does_not_build` (38; none is left to replace them). Run
-  `--target sim_cocotb --count 41` once and compare the same way.
+  not build and are replaced, so `mutation-specs.md` lists the 43 candidates
+  minus `outcomes.does_not_build` (40; none is left to replace them). Run
+  `--target sim_cocotb --count 43` once and compare the same way, accounting
+  for Verilator's `duplicate_dropped` deduplication (on Verilator 5.054,
+  `rtl/counter.sv:12:q <= q + 4'd1;->begin end` duplicates
+  `rtl/counter.sv:12:en->1'b0`, so `sim_cocotb` scores 39 instead of 40).
 - No `decoys` entry is mutated, including the `ifdef` branch, the string, the
   attribute, widths, parameter defaults, and the boundary selects.
 - Every Mutant applies: `campaign/variants/` holds each one; lint each deletion
@@ -82,7 +87,9 @@ Try:
 - `--count auto --dry-run` at the default timeout and with `--timeout 10m`,
   `1m`, `1h`: compare with the `auto` cases, and check that the dry run
   explains the count it chose.
-- `--count 50`: 38 are scored (the 3 that do not build are replaced, and no candidate is left), the shortfall line is `only 38 Mutants could be scored (50 requested)`, and the default threshold is 31.
+- `--count 50`: 40 are scored on `sim_icarus` (the 3 that do not build are
+  replaced, and no candidate is left), the shortfall line is `only 40 Mutants
+  could be scored (50 requested)`, and the default threshold is 32.
 Look for: a wrong operator order, an `auto` count off the oracle, a silent
 shortfall.
 
@@ -93,12 +100,12 @@ Try:
   survivors are listed as "not detected" with file, line and code, and equal
   `outcomes.survivors`. The default threshold is `ceil(0.8 x Mutants scored)`,
   which is `ceil(0.8 x count)` while the run keeps `--count` Mutants; compare
-  `default_threshold_by_count` for other counts. The exhaustive run scores 38,
-  so its threshold is 31.
-- `--min-detected 33` passes and `--min-detected 34` fails (`totals.boundary`);
+  `default_threshold_by_count` for other counts. The exhaustive run scores 40,
+  so its threshold is 32.
+- `--min-detected 35` passes and `--min-detected 36` fails (`totals.boundary`);
   exit codes 0, 1, 2.
 - The equivalent-Mutant note appears only when survivors exist: `--scope
-  rtl/counter.sv` shows it, `--scope rtl/alu.sv --count 14` shows none.
+  rtl/counter.sv` shows it, `--scope rtl/alu.sv --count 16` shows none.
 - The result detail matches the report.
 Look for: a threshold on the wrong base, an `invalid` count or status in the
 report or the result detail, a Mutant that does not build scored,

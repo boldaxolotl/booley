@@ -261,6 +261,32 @@ def test_measure_reads_the_history_and_the_pinned_budget(
     assert (plan.claim.reservation_mb, plan.claim.budget_mb) == (500.0, 1200.0)
 
 
+def test_doctor_run_unmeasured_notice_omits_future_sizing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin_memory_budget: Callable[[int], None]
+) -> None:
+    pin_memory_budget(1000)
+    booley_dir = _booley_dir(tmp_path)
+    _write_history(booley_dir, {"$schema": SCHEMA, "records": _history(("big", 2000))})
+
+    monkeypatch.setenv(resource_history.DOCTOR_RUN_ENV, "1")
+    unmeasured = _measure(booley_dir, _synth("chip"))
+    assert unmeasured.claim.run_alone
+    assert unmeasured.claim.unmeasured == "synth on Target chip"
+    doctor_note = "No memory measurement yet for synth on Target chip; this Job ran alone."
+    assert unmeasured.warning == doctor_note
+    assert _measure(booley_dir, _synth("big", "chip")).warning == f"{_OVER}\n{doctor_note}"
+    sizing = admission.MemorySizing(booley_dir)
+    sizing.plan_work_item(JobRequest("synth", "chip"), build=True)
+    assert sizing.warnings == [doctor_note]
+
+    for value in (None, ""):
+        if value is None:
+            monkeypatch.delenv(resource_history.DOCTOR_RUN_ENV, raising=False)
+        else:
+            monkeypatch.setenv(resource_history.DOCTOR_RUN_ENV, value)
+        assert _measure(booley_dir, _synth("chip")).warning == _NOTE.format("synth on Target chip")
+
+
 @pytest.mark.parametrize(
     ("case", "expected_error"),
     [

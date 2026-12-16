@@ -44,7 +44,12 @@ def parser_version() -> str:
 
 @dataclass(frozen=True)
 class Mutant:
-    """One Mutant; ``file``, ``line``, ``original_code`` and ``mutated_code`` are applier input."""
+    """One Mutant.
+
+    ``file``, ``line``, ``original_code``, and ``mutated_code`` are applier input (possibly
+    widened to the full line for unique matching); ``site_original`` and ``site_mutated``
+    are the minimal site text and replacement before any line-widened anchoring.
+    """
 
     id: str
     operator: str
@@ -54,6 +59,8 @@ class Mutant:
     mutated_code: str
     start: int  # byte offsets of original_code in the file
     end: int
+    site_original: str
+    site_mutated: str
 
 
 @dataclass(frozen=True)
@@ -220,7 +227,18 @@ def _to_mutant(source: bytes, rel: str, site: Site) -> Mutant | None:
     fields = (site.operator, rel, site.unit_key, *map(str, relative), site_text, site.replacement)
     digest = hashlib.sha256("\0".join(fields).encode()).hexdigest()
     line = source.count(b"\n", 0, start) + 1
-    return Mutant(digest[:_ID_LENGTH], site.operator, rel, line, original, mutated, start, end)
+    return Mutant(
+        digest[:_ID_LENGTH],
+        site.operator,
+        rel,
+        line,
+        original,
+        mutated,
+        start,
+        end,
+        site_text,
+        site.replacement,
+    )
 
 
 def _anchor(source: bytes, start: int, end: int) -> tuple[int, int]:

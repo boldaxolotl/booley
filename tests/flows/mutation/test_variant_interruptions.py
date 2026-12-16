@@ -170,6 +170,8 @@ def _child_sweep(worktree: str, fifo: str, stage: str, barrier_s: int) -> None:
             spec.mutated_code,
             0,
             0,
+            spec.site_original,
+            spec.site_mutated,
         )
         for spec in specs
     )
