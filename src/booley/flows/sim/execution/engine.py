@@ -167,16 +167,19 @@ _NO_WAVEFORM_REMEDY = (
 _MAX_TRACE_CANDIDATES = 5
 
 
-def _prepared_source_identity(name: str, source: Path, project_root: Path) -> Path:
-    """Name one prepared source by its path in the Project, or as FuseSoC exported it."""
-    declared = Path(name)
-    if declared.is_absolute():
-        relative = source.relative_to(project_root)
-    else:
-        relative = declared
-    if relative.is_absolute() or ".." in relative.parts:
-        raise SimulationBuildSlotError(f"prepared Simulation source has unsafe name: {name}")
-    return relative
+def _prepared_source_identity(
+    name: str, source: Path, project_root: Path, *, build_root: Path, work_root: Path
+) -> Path:
+    """Name one prepared source deterministically within its containment boundary."""
+    if Path(name).is_absolute():
+        return source.relative_to(project_root)
+    if not source.is_relative_to(work_root):
+        raise SimulationBuildSlotError(
+            f"prepared Simulation source escapes generation build root: {name}"
+        )
+    if source.is_relative_to(build_root):
+        return source.relative_to(build_root)
+    return Path("<generation>") / source.relative_to(work_root)
 
 
 @dataclass(frozen=True)
@@ -211,8 +214,10 @@ def _source_declarations(handle: TargetHandle) -> tuple[_SourceDeclaration, ...]
             names = [destination, str(root / destination)]
         elif core in core_roots:
             relative = Path(os.path.relpath(root / source, core_roots[core]))
-            if ".." not in relative.parts:
-                names.append((Path("src") / Vlnv(core).sanitized_name / relative).as_posix())
+            exported = os.path.normpath(
+                (Path("src") / Vlnv(core).sanitized_name / relative).as_posix()
+            )
+            names.append(exported)
         result.append(
             _SourceDeclaration(
                 source, core, item.file_type, tuple(name.replace("\\", "/") for name in names)
@@ -483,6 +488,7 @@ class PreparedOrdinaryGroup:
         entries: list[dict[str, object]] = []
         identities: set[Path] = set()
         root = self._attempt.prepared.build_root.resolve()
+        work_root = self._attempt.prepared.work_root.resolve()
         project_root = self._handle.project_root.resolve()
         for item in self._attempt.prepared.resolved.files:
             source = item.absolute(root)
@@ -496,7 +502,9 @@ class PreparedOrdinaryGroup:
                 raise SimulationBuildSlotError(
                     f"cannot authenticate prepared Simulation source: {item.name}: {exc}"
                 ) from exc
-            relative = _prepared_source_identity(item.name, source, project_root)
+            relative = _prepared_source_identity(
+                item.name, source, project_root, build_root=root, work_root=work_root
+            )
             if relative in identities:
                 raise SimulationBuildSlotError(
                     f"duplicate prepared Simulation source identity: {relative.as_posix()}"

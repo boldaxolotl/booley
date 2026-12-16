@@ -19,13 +19,15 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from fusesoc.vlnv import Vlnv
+
 from booley.core.booley_dir import BooleyPaths
 from booley.core.build_paths import work_root_for
 from booley.core.doctor_selftest import bad_selftest_requested
 from booley.flows import job_resources
 from booley.flows.eda_failures import classify_eda_failure
 from booley.flows.sim import selftest_overlay
-from booley.flows.source_paths import ProjectSourcePaths
+from booley.flows.source_paths import ProjectSourcePaths, core_files_roots
 from booley.fusesoc import target_setup
 from booley.fusesoc.launcher import OptionPatch
 from booley.targets.catalog import TargetCatalog
@@ -210,6 +212,31 @@ def _resolve_judged_setup(
     return resolved
 
 
+# Directory levels FuseSoC creates between ``--build-root`` and a core's
+# export directory: ``<sanitized_vlnv>/<target>/src/<sanitized_vlnv>``.
+_FUSESOC_EXPORT_DEPTH = 4
+
+
+def _fusesoc_setup_root(
+    work_root: Path, handle: TargetHandle, inspection: TargetInspection
+) -> Path:
+    """Place FuseSoC's ``--build-root`` deep enough inside *work_root* to contain exports."""
+    if not inspection.inputs:
+        return work_root
+    root = handle.project_root.resolve()
+    core_roots = core_files_roots(TargetCatalog.build(root), handle)
+    max_up = 0
+    for item in inspection.inputs:
+        core_root = core_roots.get(str(Vlnv(item.core)))
+        candidate = Path(os.path.normpath(root / item.path))
+        if core_root is None or not candidate.is_relative_to(root):
+            continue
+        rel = Path(os.path.relpath(candidate, core_root.resolve()))
+        max_up = max(max_up, sum(1 for part in rel.parts if part == ".."))
+    extra = max(0, max_up - _FUSESOC_EXPORT_DEPTH)
+    return work_root.joinpath(*(".e",) * extra) if extra else work_root
+
+
 def _prepare_simulation_build(
     handle: TargetHandle,
     *,
@@ -226,7 +253,7 @@ def _prepare_simulation_build(
     work_root = build_root or work_root_for(root, "sim", target, variant=variant)
     resolved = _resolve_judged_setup(
         handle,
-        work_root=work_root,
+        work_root=_fusesoc_setup_root(work_root, handle, inspection),
         backend_arguments=backend_arguments,
         setup_runner=setup_runner,
         option_patch=option_patch,
@@ -313,12 +340,13 @@ def simulation_setup_command(
     """Preview the FuseSoC setup command Simulation preparation runs, less the temporary
     ignored-directories file setup adds."""
     try:
-        _, _, backend_arguments = _simulation_recipe_inputs(
+        _, selected, backend_arguments = _simulation_recipe_inputs(
             handle, lane_kind=lane_kind, inspection=inspection
         )
+        setup_root = _fusesoc_setup_root(build_root, handle, selected)
     except (FuseSocError, OSError) as exc:
         raise SimulationBuildPreparationError(str(exc)) from exc
-    kwargs: dict[str, Any] = {"build_root": build_root}
+    kwargs: dict[str, Any] = {"build_root": setup_root}
     if backend_arguments:
         kwargs["backend_arguments"] = backend_arguments
     return target_setup.setup_command_for_handle(handle, **kwargs)
