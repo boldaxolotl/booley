@@ -44,6 +44,7 @@ from booley.flows.sim.build import (
     PreparedSimulationBuild,
     SimulationBuildPreparationError,
     prepare_simulation_build,
+    simulation_setup_command,
 )
 from booley.flows.sim.build_session import (
     SimulationBuildLeaseTimeoutError,
@@ -1044,15 +1045,10 @@ def test_prepared_source_entries_accept_absolute_project_source(tmp_path: Path) 
         pytest.param(
             Path("../../../outside.sv"), "unsafe prepared Simulation source", id="parent"
         ),
-        pytest.param(
-            Path("src/acme_lib_demo_1/../../../../../outside.sv"),
-            "unsafe prepared Simulation source",
-            id="fusesoc",
-        ),
         pytest.param(Path("../../shared.sv"), "escapes generation build root", id="generation"),
     ],
 )
-def test_prepared_source_entries_reject_absolute_source_outside_project(
+def test_prepared_source_entries_reject_escaping_sources(
     tmp_path: Path, source_spec: str | Path, expected_error: str
 ) -> None:
     project = tmp_path / "project"
@@ -3150,8 +3146,9 @@ def test_deep_parent_relative_exports_stay_isolated_per_target(
     opts = SimulationOptions(timeout_ms=hang_guard_s() * 1000)
     exec_a = SimulationExecution(invoke=_subprocess_invoker(project), options=opts)
     exec_b = SimulationExecution(invoke=_subprocess_invoker(project), options=opts)
+    handle_a = catalog.select("sim_a", for_flow="sim")
     with (
-        exec_a.ordinary_group(catalog.select("sim_a", for_flow="sim"), ()) as group_a,
+        exec_a.ordinary_group(handle_a, ()) as group_a,
         exec_b.ordinary_group(catalog.select("sim_b", for_flow="sim"), ()) as group_b,
     ):
         assert not (state / "build" / "sim" / "rtl" / "shared.sv").exists()
@@ -3165,6 +3162,61 @@ def test_deep_parent_relative_exports_stay_isolated_per_target(
         assert (group_b.prepared.work_root / "rtl/shared.sv").read_bytes() == (
             b"module s_b; endmodule\n"
         )
+    preview_root = tmp_path / "preview"
+    cmd = simulation_setup_command(handle_a, build_root=preview_root)
+    assert cmd[cmd.index("--build-root") + 1] == str(preview_root / ".e" / ".e" / ".e")
+
+
+@pytest.mark.parametrize("escape_mode", [None, "flag", "symlink"])
+def test_flag_gated_and_symlink_parent_relative_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escape_mode: str | None
+) -> None:
+    from tests.conftest import symlink_or_skip
+
+    importlib.import_module("fusesoc")
+    importlib.import_module("edalize")
+    project = tmp_path / "project"
+    _write_runtime_input_project(project)
+    (project / "runtime_input.core").unlink()
+    outside = tmp_path / "outside.sv"
+    outside.write_bytes(b"module outside; endmodule\n")
+    if escape_mode == "symlink":
+        symlink_or_skip(project / "link.sv", outside)
+    ref = {
+        None: "../../../../../tb.sv",
+        "flag": "../../../../../../outside.sv",
+        "symlink": "../../../../../link.sv",
+    }[escape_mode]
+    nested = project / "d1/d2/d3/d4/d5"
+    nested.mkdir(parents=True)
+    (nested / "flag.core").write_text(
+        "CAPI=2:\nname: acme:deep:flag:1\nfilesets:\n  rtl:\n    files:\n"
+        f"      - {ref}: {{file_type: systemVerilogSource}}\n"
+        "targets:\n  sim:\n    flow: sim\n    flow_options: {tool: icarus}\n"
+        "    flags: {f: true}\n    filesets: ['f? (rtl)']\n    toplevel: tb\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    monkeypatch.setenv(
+        "PATH", f"{_write_fake_icarus_tools(tmp_path)}{os.pathsep}{os.environ['PATH']}"
+    )
+    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
+    execution = SimulationExecution(
+        invoke=_subprocess_invoker(project),
+        options=SimulationOptions(timeout_ms=hang_guard_s() * 1000),
+    )
+    if escape_mode is not None:
+        with (
+            pytest.raises(
+                SimulationBuildSlotError, match="declared Simulation source escapes Project"
+            ),
+            execution.ordinary_group(handle, ()),
+        ):
+            pass
+        return
+    with execution.ordinary_group(handle, ()) as group:
+        entry = group.prepared_source_entries()[0]
+        assert (entry["path"], entry["source_path"]) == ("<generation>/tb.sv", "tb.sv")
 
 
 def test_real_copyto_same_basename_uses_full_declared_paths(tmp_path, monkeypatch):

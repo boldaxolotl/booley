@@ -221,18 +221,29 @@ def _fusesoc_setup_root(
     work_root: Path, handle: TargetHandle, inspection: TargetInspection
 ) -> Path:
     """Place FuseSoC's ``--build-root`` deep enough inside *work_root* to contain exports."""
-    if not inspection.inputs:
+    setup_inputs = inspection.setup_inputs if hasattr(inspection, "setup_inputs") else None
+    selected = setup_inputs if setup_inputs is not None else inspection.inputs
+    if not selected:
         return work_root
     root = handle.project_root.resolve()
     core_roots = core_files_roots(TargetCatalog.build(root), handle)
     max_up = 0
-    for item in inspection.inputs:
+    for item in selected:
         core_root = core_roots.get(str(Vlnv(item.core)))
         candidate = Path(os.path.normpath(root / item.path))
         if core_root is None or not candidate.is_relative_to(root):
             continue
         rel = Path(os.path.relpath(candidate, core_root.resolve()))
         max_up = max(max_up, sum(1 for part in rel.parts if part == ".."))
+    if hasattr(inspection, "setup_inputs") and setup_inputs is None:
+        max_up = max(
+            max_up,
+            *(
+                len(core_root.resolve().relative_to(root).parts)
+                for core_root in core_roots.values()
+                if core_root.resolve().is_relative_to(root)
+            ),
+        )
     extra = max(0, max_up - _FUSESOC_EXPORT_DEPTH)
     return work_root.joinpath(*(".e",) * extra) if extra else work_root
 

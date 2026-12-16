@@ -203,9 +203,15 @@ def _source_declarations(handle: TargetHandle) -> tuple[_SourceDeclaration, ...]
     inspection = catalog.inspect(handle)
     root = handle.project_root.resolve()
     core_roots = source_paths.core_files_roots(catalog, handle)
+    setup_inputs = inspection.setup_inputs if hasattr(inspection, "setup_inputs") else None
+    selected = setup_inputs if setup_inputs is not None else inspection.inputs
     result = []
-    for item in inspection.inputs:
+    for item in selected:
         source = _safe_declared_path(root, item.path)
+        if not (root / item.path).resolve().is_relative_to(root):
+            raise SimulationBuildSlotError(
+                f"declared Simulation source escapes Project: {item.path}"
+            )
         core = str(Vlnv(item.core))
         names = [source, str(root / source)]
         copyto = item.attributes.get("copyto")
