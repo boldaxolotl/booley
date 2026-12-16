@@ -1266,6 +1266,55 @@ def test_repeated_text_on_one_line_is_anchored_uniquely(tmp_path: Path) -> None:
     }
 
     assert variants == {"  assign y = (a <= b) | (a < b);", "  assign y = (a < b) | (a <= b);"}
+    widened = [
+        m for m in selection.mutants if m.original_code == "  assign y = (a < b) | (a < b);"
+    ]
+    assert sorted((m.operator, m.site_original, m.site_mutated) for m in widened) == [
+        ("arithmetic-logical", "(a < b)", "(((a < b)) & ~((a < b)))"),
+        ("arithmetic-logical", "(a < b)", "(((a < b)) & ~((a < b)))"),
+        ("relational", "<", "<="),
+        ("relational", "<", "<="),
+    ]
+
+
+def test_widened_anchor_keeps_minimal_site_text_and_stable_id(tmp_path: Path) -> None:
+    src = (
+        "module wide(\n  input logic [3:0] d,\n  input logic [1:0] op,\n"
+        "  input logic a, b, en, sum,\n  output logic y0, y1, y2, y3, y4, y5\n);\n"
+        "  assign y0 = (a < b) | (a < b);\n  assign y1 = op[0] ? (a & b) : sum;\n"
+        "  assign y2 = en ? a : b; // en\n  assign y3 = d[1] + 1;\n"
+        "  assign y4 = d[0] ^ d[0];\n  assign y5 = b; // assign y5 = b;\nendmodule\n"
+    )
+    lines = src.splitlines()
+    name = _write(tmp_path, "wide.sv", src)
+    selection = generate_mutants(tmp_path, [name], _ALL, 0)
+    written = _apply_all(tmp_path, [name], selection.mutants)
+    by_id = {m.id: (i, m) for i, m in enumerate(selection.mutants, start=1)}
+    # Pinned ADR 0088 Mutant IDs from pre-change base across all 6 operators + sibling `b`.
+    cases = [
+        ("bf670843bd8d77a8b059", "relational", 7, "<", "<=", True),
+        ("4feb61e6ec56f256a725", "arithmetic-logical", 8, "a", "((a) | ~(a))", True),
+        ("1eb6ccd9d0090162f80d", "arithmetic-logical", 8, "b", "((b) | ~(b))", False),
+        ("4ee8201e8e47f46aefed", "condition", 9, "en", "!(en)", True),
+        ("278bb85110dd065c9d6a", "constant", 10, "1", "0", True),
+        ("536453a8b30f0ec6aec5", "bit-select", 11, "0", "1", True),
+        ("70fd47c158999c873641", "deletion", 12, "assign y5 = b;", "/* deleted */", True),
+    ]
+    applied = {
+        "bf670843bd8d77a8b059": "  assign y0 = (a <= b) | (a < b);",
+        "4feb61e6ec56f256a725": "  assign y1 = op[0] ? (((a) | ~(a)) & b) : sum;",
+        "1eb6ccd9d0090162f80d": "  assign y1 = op[0] ? (a & ((b) | ~(b))) : sum;",
+        "4ee8201e8e47f46aefed": "  assign y2 = !(en) ? a : b; // en",
+        "278bb85110dd065c9d6a": "  assign y3 = d[1] + 0;",
+        "536453a8b30f0ec6aec5": "  assign y4 = d[1] ^ d[0];",
+        "70fd47c158999c873641": "  /* deleted */ // assign y5 = b;",
+    }
+    for mid, op, line, s_orig, s_mut, is_widened in cases:
+        idx, m = by_id[mid]
+        assert (m.operator, m.line) == (op, line)
+        assert m.original_code == (lines[line - 1] if is_widened else s_orig)
+        assert (m.site_original, m.site_mutated) == (s_orig, s_mut)
+        assert written[idx].read_text(encoding="utf-8").splitlines()[line - 1] == applied[mid]
 
 
 def test_latin1_comment_keeps_offsets(tmp_path: Path) -> None:
