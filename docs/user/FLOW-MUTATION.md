@@ -55,10 +55,13 @@ The shared options (`-C/--project`, `--timeout`, `--report-dir`,
    pass; otherwise the run ends with `ERROR`, because a failing test could not
    tell a Mutant apart from the original.
 3. Each Mutant is applied to a private copy of the sources, built, and the
-   Target's tests run on it. Your RTL is never modified.
+   Target's tests run on it. Once a test fails or times out on a Mutant,
+   Booley stops launching remaining tests for that Mutant and records them as
+   `not_run` in its log. Your RTL is never modified.
 4. A Mutant is **detected** when a test fails on it, or when a test runs past
    its time limit (reported as `detected (timeout)`): ten times the test's
-   baseline duration, at least 30 seconds and at most 300 seconds. A Mutant
+   baseline duration, at least 30 seconds and at most 300 seconds. Among the
+   tests that ran for a Mutant, a test failure outranks a timeout. A Mutant
    that no test fails on **survives**. A Mutant that does not build is dropped
    and the next candidate takes its place, so it never counts toward the
    threshold, which is 80 % of the Mutants scored.

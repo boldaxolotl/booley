@@ -292,6 +292,31 @@ def _unit_run(test_name: str, launch: SimulationLaunch, batched: bool) -> Mutati
     )
 
 
+def _not_run_unit(unit: CampaignUnit, *, batched: bool) -> MutationTestRun:
+    """Record a remaining campaign unit skipped after an earlier unit detected the Mutant."""
+    detail = f"not_run: {', '.join(unit.selected_tests)}" if unit.selected_tests else "not_run"
+    return MutationTestRun(
+        test_name=unit.display_name, output=detail, requires_cocotb_results=batched, not_run=True
+    )
+
+
+def _run_until_detected(
+    units: Sequence[CampaignUnit],
+    run_unit: Callable[[CampaignUnit], MutationTestRun],
+    *,
+    batched: bool,
+) -> list[MutationTestRun]:
+    """Run campaign units in order, stopping once a unit conclusively detects the Mutant."""
+    runs: list[MutationTestRun] = []
+    for index, unit in enumerate(units):
+        run = run_unit(unit)
+        runs.append(run)
+        if MutationFlow._classify_mutation_run(run, timeout_is_inconclusive=False).detected:
+            runs.extend(_not_run_unit(rem, batched=batched) for rem in units[index + 1 :])
+            break
+    return runs
+
+
 # ---------------------------------------------------------------------------
 # Data classes
 # ---------------------------------------------------------------------------
@@ -376,6 +401,8 @@ class MutationTestRun:
     killed_by: str = ""
     #: Why the out-of-memory kill that ended the run says nothing about the Mutant; ``""`` for none.
     oom_kill: str = ""
+    #: Unit was not launched because an earlier unit already conclusively detected the Mutant.
+    not_run: bool = False
 
 
 @dataclass(frozen=True)
@@ -2088,11 +2115,14 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         build_path: Path,
         *,
         timeouts: Mapping[str, int] | None = None,
+        stop_on_detection: bool = False,
     ) -> list[MutationTestRun]:
         """Run one built source variant against the Target's complete test suite.
 
         ``timeouts`` maps a test's display name to its wall-clock limit in
         seconds; the baseline passes none and gets the cap for every test.
+        When ``stop_on_detection`` is true, remaining units are recorded as
+        ``not_run`` once an earlier unit conclusively detects the Mutant.
         """
         campaign = self._target_campaign
         batched = self.cocotb_target(target, work_dir) is not None
@@ -2118,6 +2148,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             request = self._unit_job_request(target, work_dir, build_path, unit, batched)
             return self._run_claimed_unit(target, unit, request, _launch)
 
+        if stop_on_detection:
+            return _run_until_detected(
+                campaign.execution_units(batched=batched, batches=batches),
+                _run_unit,
+                batched=batched,
+            )
         return list(campaign.execute(_run_unit, batched=batched, batches=batches).values)
 
     def _run_claimed_unit(
@@ -2154,7 +2190,10 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     @staticmethod
     def _suite_output(runs: list[MutationTestRun]) -> str:
         """Render per-test output without losing which test produced it."""
-        return "\n".join(f"===== {run.test_name} =====\n{run.output or run.error}" for run in runs)
+        return "\n".join(
+            f"===== {run.test_name} =====\n{run.output or ('not_run' if run.not_run else run.error)}"
+            for run in runs
+        )
 
     @staticmethod
     def _suite_inconclusive_reason(runs: list[MutationTestRun]) -> str:
@@ -2205,15 +2244,23 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         run: MutationTestRun, *, timeout_is_inconclusive: bool
     ) -> VariantSuiteVerdict | None:
         prefix = f"{run.test_name}: "
+        if run.not_run:
+            return (
+                VariantSuiteVerdict(inconclusive_reason=prefix + "test was not run")
+                if timeout_is_inconclusive
+                else VariantSuiteVerdict()
+            )
         if run.error:
             return VariantSuiteVerdict(inconclusive_reason=prefix + run.error)
         if run.timed_out or has_simulation_timeout(run.output):
-            if timeout_is_inconclusive:
-                return VariantSuiteVerdict(inconclusive_reason=prefix + "simulation timed out")
-            return VariantSuiteVerdict(
-                detected=True,
-                first_killing_test=MutationFlow._timed_out_test_name(run),
-                timed_out=True,
+            return (
+                VariantSuiteVerdict(inconclusive_reason=prefix + "simulation timed out")
+                if timeout_is_inconclusive
+                else VariantSuiteVerdict(
+                    detected=True,
+                    first_killing_test=MutationFlow._timed_out_test_name(run),
+                    timed_out=True,
+                )
             )
         if run.process is None:
             return VariantSuiteVerdict(
@@ -2265,7 +2312,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         ]
         if not detected:
             return VariantSuiteVerdict()
-        # A test that failed outright outranks one that merely timed out.
+        # Among the units that ran, a test that failed outright outranks one that merely timed out.
         verdict, run = min(detected, key=lambda pair: pair[0].timed_out)
         return replace(verdict, detecting_run=run)
 
@@ -2426,6 +2473,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             plan.work_dir,
             build_path,
             timeouts={name: limit.limit_s for name, limit in baseline.time_limits.items()},
+            stop_on_detection=True,
         )
         combined = self._suite_output(runs)
         verdict = self._classify_variant_suite(runs)
