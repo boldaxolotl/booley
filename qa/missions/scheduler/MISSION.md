@@ -16,7 +16,7 @@ area 1.
 - Upstream RTL (outer repo): https://github.com/chipsalliance/caliptra-rtl @
   `e379800c5467379386f96a9a51a539bd662b608a`, with submodules.
 - Demo project: https://github.com/boldaxolotl/booley-prj-caliptra @
-  `2ecf180925419acd082d8441687049beb5aafc12`. Its README's Quick start
+  `c78589362750cc02811905b855eb885fd612e750`. Its README's Quick start
   commits its `overlay/` (`.booley/` and the `.core` files) on top of the
   upstream checkout and applies its `patches/`.
 - Mission fixtures: the Custom Flow `fixtures/mem_hog.py` and the helper
@@ -109,8 +109,11 @@ Try:
   records for sim (`sim_prepare`, `sim_build`, `sim_run`), synth (`yosys`,
   `openroad`), the Test Run naming (`tests=...`; seeds of one Variant share an
   entry).
-- Reservation = largest recorded peak × 1.25: read `reservation_mb` in the
-  claim file of a running `sim_caliptra` and check it against its history.
+- Reservation = largest recorded peak × 1.10 when `[sandbox].swap` is non-zero
+  (default) and × 1.25 when `[sandbox].swap = "0"`: read `reservation_mb` in
+  the claim of a running `sim_caliptra` under default swap and under
+  `swap-zero` (or check a `mem_hog` claim during area 1's `swap-zero` step),
+  and verify both against history.
 - Fallback: a `sim_ecc` Variant never run before borrows the Target's
   estimate; a `mem_hog` run with `--target sim_caliptra` borrows the
   Project's. Only a phase
@@ -215,15 +218,18 @@ in history.
 Intent: a Simulation Record runs its items in parallel only while their
 reservations fit.
 Try:
-- `sim_caliptra` with eight tests from RUNBOOK.md "Record tests": the
-  Project's shared `run_cwd` makes items run one at a time, as FLOW-SIM.md
-  says. In `memory/`, the Flow's own claim drops to zero once the build is
-  settled, then each item holds its own.
-- `sim_caliptra` again under `parallel-items`: after the shared build, items
-  overlap up to the core count while their reservations fit.
-- `sim_ecc` with all six Variants under `parallel-items` and `small-budget`
-  fitting two runs: never more than two at once; results come back in
-  manifest order.
+- `sim_caliptra` with eight tests from RUNBOOK.md "Record tests" using the
+  staged relative literal `run_cwd`: per `FLOW-SIM.md`, each attempt runs in
+  its own Run View, so after the shared build items overlap up to the core
+  count while their reservations fit. In `admission.db` (`claims`), the Flow's
+  own claim drops to zero once the build is settled, then each item holds its
+  own.
+- `sim_caliptra` again under `serial-items` (a shared-directory template
+  without `{attempt}` or `{test}`): as `FLOW-SIM.md` says, items run one at a
+  time.
+- `sim_ecc` with all six Variants (with `serial-items` removed so the staged
+  relative literal `run_cwd` is active again) and `small-budget` fitting two
+  runs: never more than two at once; results come back in manifest order.
 - `synth_ecc_top` started during the `sim_caliptra` Record waits for budget
   between items, not for the whole Record.
 Look for: items running under the Flow's claim after the build, more items in
@@ -232,13 +238,15 @@ parallel than fit, a Record that stalls with free budget.
 ### 8. sched-specialists — Specialists admitted by fixed memory (~20 min)
 Intent: a Specialist reserves a fixed per-call amount as an ordinary claim,
 participates in ordinary queue ordering, and stays out of Resource History,
-as ADR 0087 says.
+as ADR 0087 says. Skip this area when no Agent CLI credentials are available.
 Try:
 - With the budget free: `booley specialist reviewer --category rtl --focus
-  bugs --scope src/ecc/rtl/ecc_adder.sv` with a short `--timeout`. Its claim
-  reserves `512 MiB` per concurrent guide call (`1024 MiB` for a two-guide
-  review) as an ordinary claim; `booley resources` lists only Target rows and
-  no Target's figures change.
+  bugs --scope src/ecc/rtl/ecc_adder.sv` (do not pass a `--timeout` below 10
+  minutes; `docs/user/SPECIALISTS.md` enforces a 10-minute minimum per model
+  call, raising smaller values to `10m`). Its claim reserves `512 MiB` per
+  concurrent guide call (`1024 MiB` for a two-guide review) as an ordinary
+  claim; `booley resources` lists only Target rows and no Target's figures
+  change.
 - `small-budget` that fits `sim_caliptra`'s build and little else: start
   `sim_caliptra` with a forced rebuild, then the Specialist. It waits with a
   queue reason and starts when the build's reservation shrinks or ends.
@@ -265,8 +273,9 @@ Intent: Vivado needs a Seat Cap, and a capped Job waits for a seat.
 Try:
 - Two `fpga_ecc_top` runs with `vivado = 1`: the second waits for the seat
   and its queue text says so, even when memory is free. Its real estimate
-  (about 19 GB) also blocks on memory, so first lower the `fpga_impl` history
-  to 4000 MiB with `history_edit.py`. It starts when the first ends.
+  (about 16.5 GB with swap, or 19 GB without) also blocks on memory, so first
+  lower the `fpga_impl` history to 4000 MiB with `history_edit.py`. It starts
+  when the first ends.
 - Remove `[jobs.seats]`: the Flow is refused before it queues and Doctor
   FAILs, both naming the fix. Each bad value in RUNBOOK.md "seats" fails
   with the key named. Restore `vivado = 1`: Doctor passes with the cap shown.
