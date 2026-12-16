@@ -14,8 +14,15 @@ simulation, synthesis, linting, and measurement workflows.
   paths you created in this session; report any other untracked path to the
   user and leave it in place (it may hold another workflow's evidence).
 - Before creating that worktree, run the Agent Readiness Check's `prepare`
-  phase with the intended `codex/` branch. After creating it and before
-  modifying files, run `develop` from the intended worktree:
+  phase with the intended `codex/` branch:
+
+  ```console
+  python3 .github/scripts/agent_readiness.py --phase prepare --branch codex/<slug>
+  py -3 .github/scripts/agent_readiness.py --phase prepare --branch codex/<slug>
+  ```
+
+  The first spelling is POSIX, the second Windows. After creating it and
+  before modifying files, run `develop` from the intended worktree:
   `python3 .github/scripts/agent_readiness.py` on POSIX or
   `py -3 .github/scripts/agent_readiness.py` on Windows. Treat its reported
   paths, statuses, escalation requirements, and blockers as authoritative.
@@ -40,6 +47,14 @@ simulation, synthesis, linting, and measurement workflows.
   `python3 .github/scripts/confidential_content_guard.py --repo . pr-text --file <draft>`
   before submitting that same text with `gh`. Review PR and issue links and
   attachments for confidential facts the vocabulary cannot match.
+- Scan every commit message file together with the staged diff before
+  committing it:
+
+  ```console
+  python3 .github/scripts/confidential_content_guard.py --repo . commit-msg <message-file>
+  ```
+
+  `<message-file>` is the file a `git commit --file` or a hook hands over.
 - `main` is protected. Queue or merge a PR only when the user asks to merge it.
   Use the Mergify queue and read `docs/internals/agents/merge-queue.md` before
   queueing, dequeueing, retrying, monitoring, or cleaning up that PR. After
