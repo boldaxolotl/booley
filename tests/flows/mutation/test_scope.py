@@ -104,45 +104,84 @@ def _assert_real_report(code: int, report: dict[str, Any], label: str) -> None:
     assert report.get("passed") is False, label
 
 
+_UNUSABLE_SCOPE_CASES: tuple[tuple[str, str | None, str], ...] = (
+    ("../outside/foo.sv", "../outside/foo.sv", "is outside the Project"),
+    ("../outside.sv", "../outside.sv", "is outside the Project"),
+    ("./rtl/missing.sv", "./rtl/missing.sv", "does not exist"),
+    ("./a.sv", "./a.sv", "does not exist. Did you mean 'rtl/a.sv'?"),
+    ("./rtl/", "./rtl/", "is a directory"),
+    ("./rtl/table.mem", "./rtl/table.mem", "not an HDL RTL mutation source"),
+    ("./rtl/other.sv", "./rtl/other.sv", "does not match any source file"),
+    (
+        "./tb/tb_top.sv",
+        "./tb/tb_top.sv",
+        "is a testbench file of Target 'sim'; testbench files are never mutated",
+    ),
+    ("rtl/a.sv,../outside/foo.sv", "../outside/foo.sv", "is outside the Project"),
+    ("rtl/a.sv,./rtl/missing.sv", "./rtl/missing.sv", "does not exist"),
+    ("", None, "--scope is empty"),
+    (",", None, "--scope is empty"),
+)
+
+
+def _assert_scope_error_output(
+    dry_out: str, report: dict[str, Any], echoed: str | None, reason: str, label: str
+) -> None:
+    last_line = dry_out.rstrip().splitlines()[-1]
+    first_line = report["report_text"].splitlines()[0]
+    if echoed is None:  # an option refusal, before planning
+        assert last_line.startswith(f"RESULT: ERROR (scope: {reason}"), label
+        return
+    assert last_line.startswith(f"Dry-run planning failed: --scope entry '{echoed}' "), label
+    assert first_line.startswith(f"mutation planning failed: --scope entry '{echoed}' "), label
+    agg = report["detail"]["plan"]["aggregate_errors"][0]
+    assert agg.startswith(f"--scope entry '{echoed}' ") and reason in agg, label
+
+
 def test_unusable_scope_entries_end_as_error_in_dry_and_real_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """AC1, AC4, AC6: each rejected ``--scope`` is ``ERROR`` (exit 2), dry and real."""
     root = tmp_path / "project"
     root.mkdir()
-    _author_project(root)
+    core = (
+        _DEFAULT_SCOPE_CORE + "  tb_only:\n    default_tool: verilator\n    flow: sim\n"
+        "    flow_options: {tool: verilator}\n    filesets: [tb]\n    toplevel: tb_top\n"
+    )
+    _author_project(root, core)
+    _write_tests_toml(root, '[sim]\ntests = ["smoke"]\n[tb_only]\ntests = ["smoke"]\n')
     (tmp_path / "outside.sv").write_text("// stub\n", encoding="utf-8")
-    cases = [
-        ("rtl/missing.sv", "does not exist"),
-        ("../outside.sv", "outside the Project"),
-        ("rtl", "is a directory"),
-        ("rtl/table.mem", "not an HDL RTL mutation source"),
-        ("rtl/other.sv", "does not match any source file"),
-        ("tb/tb_top.sv", "is a testbench file"),
-        ("tb/tb_top.sv", "never mutated"),
-        ("", "--scope is empty"),
-        (",", "--scope is empty"),
-        ("rtl/a.sv,rtl/missing.sv", "does not exist"),
-    ]
+    canonical_outside = (tmp_path / "outside/foo.sv").resolve().as_posix()
 
-    for scope, reason in cases:
+    for scope, echoed, reason in _UNUSABLE_SCOPE_CASES:
         label = f"--scope {scope!r}: {reason}"
         dry_code, dry_out, _ = _main(
             tmp_path, monkeypatch, capsys, "--scope", scope, "--count", "3", "--dry-run"
         )
         code, out, report = _main(tmp_path, monkeypatch, capsys, "--scope", scope, "--count", "3")
-        assert dry_code == EXIT_ERROR, label
-        assert reason in dry_out, label
+        assert dry_code == EXIT_ERROR and reason in dry_out and reason in out, label
         _assert_real_report(code, report, label)
-        assert reason in out, label
-        last_line = dry_out.rstrip().splitlines()[-1]
-        first_line = report["report_text"].splitlines()[0]
-        if reason == "--scope is empty":  # an option refusal, before planning
-            assert last_line.startswith(f"RESULT: ERROR (scope: {reason}"), label
-        else:
-            assert last_line.startswith("Dry-run planning failed: --scope entry"), label
-            assert first_line.startswith("mutation planning failed: --scope entry"), label
-            assert reason in report["detail"]["plan"]["aggregate_errors"][0], label
+        _assert_scope_error_output(dry_out, report, echoed, reason, label)
+        if echoed == "../outside/foo.sv":
+            assert canonical_outside not in dry_out and canonical_outside not in out, label
+
+    for extra in (("--dry-run",), ()):
+        code, out, report = _main(
+            tmp_path,
+            monkeypatch,
+            capsys,
+            "--scope",
+            "./rtl/a.sv",
+            "--count",
+            "3",
+            *extra,
+            target="tb_only",
+        )
+        expected = "Target 'tb_only' has no RTL sources for scope ['./rtl/a.sv']"
+        assert code == EXIT_ERROR and expected in out, extra
+        if not extra:
+            _assert_real_report(code, report, "tb_only")
+            assert expected in report["detail"]["plan"]["aggregate_errors"][0]
 
     # Vendored and generated files may be named explicitly: both runs get past validation.
     for extra in (("--dry-run",), ()):
@@ -168,7 +207,8 @@ def test_unusable_scope_entries_end_as_error_in_dry_and_real_runs(
             tmp_path, monkeypatch, capsys, "--scope", "rtl/a.sv", "--count", "3", *extra
         )
         assert code == EXIT_ERROR, extra
-        assert "does not exist" in out, extra
+        assert "--scope entry 'rtl/a.sv' does not exist." in out, extra
+        assert "Did you mean" not in out, extra
         if not extra:
             _assert_real_report(code, report, "deleted Target file")
 

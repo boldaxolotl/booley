@@ -34,6 +34,7 @@ from booley.flows.mutation.flow import (
     MutationSpec,
     MutationSummary,
     UnsupportedSimTargetError,
+    _ScopeEntry,
     generate_results_markdown,
 )
 from booley.flows.mutation.memory_claims import CampaignClaims
@@ -2202,9 +2203,11 @@ def test_refuses_when_target_unresolvable(tmp_path: Path):
     # Private seam: campaign resolution refuses an unknown Target ("Unknown target 'sim'")
     # before any scope check, so only a direct call reaches the inspection-failure refusal.
     endpoint = _make_endpoint(tmp_path, target="sim")
-    problem = endpoint._validate_scope_against_target(["anything.sv"])
+    problem = endpoint._validate_scope_against_target(
+        [_ScopeEntry("./anything.sv", "anything.sv")]
+    )
     assert problem is not None
-    assert "cannot inspect Target" in problem
+    assert "cannot inspect Target 'sim' for scope ['./anything.sv']:" in problem
 
 
 # ---------------------------------------------------------------------------
@@ -2430,10 +2433,15 @@ def test_scope_rejects_rtl_symlink_outside_project(tmp_path: Path, monkeypatch) 
     assert rejected.exit_code == EXIT_ERROR
     assert "outside the Project" in rejected.report_text
 
+    via_link = _dry_run_scope(root, monkeypatch, "rtl/counter.sv")
+    assert via_link.exit_code == EXIT_ERROR
+    assert "--scope entry 'rtl/counter.sv' is outside the Project" in via_link.report_text
+    assert external.resolve().as_posix() not in via_link.report_text
+
 
 def test_scope_refuses_when_identity_resolution_fails(tmp_path: Path) -> None:
     # Private seam: the failure is injected after the scope was canonicalized by the code that
-    # runs before the check (``_scope_files`` does not catch ``OSError``), so only a direct
+    # runs before the check (``_scope_entries`` does not catch ``OSError``), so only a direct
     # call reaches the refusal.
     _author_scope_core(tmp_path)
     endpoint = _make_endpoint(tmp_path, target="sim")
@@ -2443,7 +2451,9 @@ def test_scope_refuses_when_identity_resolution_fails(tmp_path: Path) -> None:
         patch.object(TargetCatalog, "inspect", return_value=inspection),
         patch.object(target_sources, "canonical_project_path", side_effect=OSError("unreadable")),
     ):
-        problem = endpoint._validate_scope_against_target(["rtl/counter.sv"])
+        problem = endpoint._validate_scope_against_target(
+            [_ScopeEntry("rtl/counter.sv", "rtl/counter.sv")]
+        )
         assert problem is not None
         assert "unreadable" in problem
 
