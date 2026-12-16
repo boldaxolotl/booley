@@ -1487,16 +1487,27 @@ def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
         return 2
 
 
-def _set_shell_memory_swap(docker_cfg: DockerSandboxConfig, swap: str) -> str | None:
+def _set_shell_memory_swap(
+    docker_cfg: DockerSandboxConfig, swap: str, project_root: Path
+) -> str | None:
     """Set the shell container's ``--memory-swap``; return an error message when it cannot."""
-    from booley.audit.resource_policy import memory_swap_limit
+    from booley.audit import resource_policy
+    from booley.core.booley_dir import BOOLEY_DIR_NAME
+    from booley.core.config_paths import resolve_toml
     from booley.runtime.images import DockerImageError, probe_docker_host_memory
 
+    problems = resource_policy.sandbox_limit_problems_in_file(
+        resolve_toml(project_root / BOOLEY_DIR_NAME)
+    )
+    if problems:
+        return "; ".join(msg for msg, _fix in problems)
     try:
         host = probe_docker_host_memory(docker_cfg.image)
     except DockerImageError as exc:
         return str(exc)
-    docker_cfg.memory_swap = memory_swap_limit(docker_cfg.memory_limit, swap, host.swap_bytes)
+    docker_cfg.memory_swap = resource_policy.memory_swap_limit(
+        docker_cfg.memory_limit, swap, host.swap_bytes
+    )
     return None
 
 
@@ -1553,9 +1564,9 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
         # Sandbox the same Flows and Specialists normally run in.
         memory_limit=cfg.sandbox.memory or "4g",
     )
-    error = docker_cfg.verify() or _set_shell_memory_swap(docker_cfg, cfg.sandbox.swap)
-    if error:
-        print(f"ERROR: {error}", file=sys.stderr)
+    err = docker_cfg.verify() or _set_shell_memory_swap(docker_cfg, cfg.sandbox.swap, project_root)
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
         return 2
 
     # Strip an optional leading `--` separator: `booley shell -- cmd` and
