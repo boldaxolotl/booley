@@ -443,4 +443,21 @@ for csv_name, text_name, marker in (
     for row in rows:
         endpoint = row.split(",")[1]
         require(endpoint in text, f"{text_name} misses CSV endpoint {endpoint}")
+
+hold_path = reports / "hold.rpt"
+require(hold_path.is_file(), "hold.rpt was not written")
+hold_text = hold_path.read_text(encoding="utf-8")
+require("Path Type: min" in hold_text, "hold.rpt lacks 'Path Type: min'")
+require("Path Type: max" not in hold_text, "hold.rpt contains 'Path Type: max'")
+hold_listed = hold_text.count("slack (")
+require(2 <= hold_listed <= 12, f"hold.rpt lists {hold_listed} paths")
+hold_slacks = [
+    float(m)
+    for m in re.findall(r"^\s*([-+]?\d+(?:\.\d+)?)\s+slack \(", hold_text, re.MULTILINE)
+]
+require(
+    len(hold_slacks) == hold_listed,
+    f"hold.rpt parsed {len(hold_slacks)} slacks for {hold_listed} entries",
+)
+require(hold_slacks == sorted(hold_slacks), f"hold.rpt is not worst first: {hold_slacks}")
 PY

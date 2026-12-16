@@ -15,8 +15,8 @@ from typing import Any, NamedTuple
 
 from booley.flows.synth.mode import SynthMode
 
-# Worst setup paths listed by each OpenROAD diagnostic timing report. Override
-# project-wide with ``[flows.synth].timing_report_paths`` in ``booley.toml``.
+# Worst paths (setup and hold) listed by each OpenROAD diagnostic timing report.
+# Override project-wide with ``[flows.synth].timing_report_paths`` in ``booley.toml``.
 DEFAULT_TIMING_REPORT_PATHS = 10
 
 
