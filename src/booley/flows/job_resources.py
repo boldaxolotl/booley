@@ -38,7 +38,7 @@ from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import current_job
 from booley.runtime.oom_launcher import oom_launch_command
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records, memory_peak_mb
+from booley.runtime.resource_history import append_records, is_doctor_run, memory_peak_mb
 
 if TYPE_CHECKING:
     import resource
@@ -1028,7 +1028,7 @@ def record_command(
 
 def _append_to_history(make_records: Callable[[], list[dict[str, Any]]]) -> None:
     """Append what *make_records* builds; Doctor runs, an unresolved Project and write errors skip it."""
-    if os.environ.get(DOCTOR_RUN_ENV):
+    if is_doctor_run():
         return
     booley_dir = _common_booley_dir.get()
     if booley_dir is None:
