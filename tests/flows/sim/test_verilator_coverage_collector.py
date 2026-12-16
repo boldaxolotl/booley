@@ -1138,6 +1138,9 @@ def test_build_failure_reports_elaboration_truth_for_every_selected_test(tmp_pat
         "blocked_by_build",
         "blocked_by_build",
     ]
+    from booley.flows.sim.coverage_acceptance import coverage_run_grade
+
+    assert [coverage_run_grade(run) for run in result.runs] == ["error", "error"]
     assert "Hint:" not in result.findings[0].message
 
 
@@ -1155,7 +1158,13 @@ def test_build_failure_reports_elaboration_truth_for_every_selected_test(tmp_pat
             "%Error: Exiting due to 1 warning(s)",
             "-Wno-UNOPTFLAT",
         ),
-        ("%Error-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable", "-Wno-UNOPTFLAT"),
+        (
+            "%Warning-WIDTH: rtl/counter.sv:2:1: Operator expects 32 bits\n"
+            "%Error-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+            "%Error: Exiting due to 1 error(s)\n"
+            "%Error: Command Failed /usr/local/bin/verilator_bin",
+            "-Wno-UNOPTFLAT",
+        ),
     ],
     ids=["warning-epilogue", "warn-url-tail", "werror-unoptflat"],
 )

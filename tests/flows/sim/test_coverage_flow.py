@@ -1184,6 +1184,39 @@ def test_coverage_build_failure_reports_error_no_reruns_and_warning_hint(
         assert "Hint:" not in message
 
 
+def test_resumed_coverage_build_failure_recovers_persisted_warning_hint(tmp_path, monkeypatch):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+
+    reports = _prepare_coverage_origin(tmp_path, monkeypatch)
+    output = (
+        "%Warning-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+        "%Error: Exiting due to 2 warning(s)\n"
+        "%Error: Command Failed " + ("x" * 1200)
+    )
+
+    def checkpoint(actual):
+        if actual == "after:build_result":
+            raise KeyboardInterrupt("stop after persisted build failure")
+
+    with inject_faults(checkpoint), pytest.raises(KeyboardInterrupt):
+        _coverage(tmp_path, _pre_change_execution(output, False, "build"))
+
+    class _NoRebuildExecution(NativeExecution):
+        def build(self, request):
+            raise AssertionError("resume must recover persisted build failure without rebuilding")
+
+    resumed = _coverage(
+        tmp_path,
+        _NoRebuildExecution(),
+        resume_from=reports / "sim/1/targets/sim_0/simulation.json",
+    )
+    assert resumed.exit_code == 2
+    assert "simulation ERROR" in resumed.outcome.report_text
+    assert "-Wno-UNOPTFLAT" in resumed.outcome.report_text
+    record = read_coverage_record(reports / "sim/1/targets/sim_0/coverage.json").coverage_record
+    assert "-Wno-UNOPTFLAT" in record.collection["diagnostics"][0]["message"]
+
+
 def _prepare_coverage_origin(tmp_path, monkeypatch, *, skipped=()):
     """Create the two-test coverage Project shared by the interruption fixtures."""
     _pin_revision(monkeypatch, "a" * 40)

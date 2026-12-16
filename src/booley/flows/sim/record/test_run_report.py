@@ -235,7 +235,7 @@ def simulation_record_test_run_lines(
             batches[run.name] = batch
     if coverage and rows and all(execution == "blocked_by_build" for execution in executions):
         return [f"  Test Runs: {len(rows)} (not run — coverage-instrumented build failed)"]
-    return informative_test_run_lines(
+    return _informative_test_run_lines(
         selector,
         rows,
         default_seed=default_seed,
@@ -345,7 +345,6 @@ def informative_test_run_lines(
     batches: Mapping[str, TestRun] | None = None,
     files: Sequence[TestRunFiles] = (),
     coverage: bool = False,
-    omit_rerun_indices: Collection[int] = (),
 ) -> list[str]:
     """Report rows only where they say more than the Target's own line.
 
@@ -358,6 +357,21 @@ def informative_test_run_lines(
     discovered Tests to the batch that reruns them (see
     :func:`test_run_report_lines`).
     """
+    return _informative_test_run_lines(
+        selector, rows, default_seed=default_seed, batches=batches, files=files, coverage=coverage
+    )
+
+
+def _informative_test_run_lines(
+    selector: str,
+    rows: Sequence[Mapping[str, object]],
+    *,
+    default_seed: int | None,
+    batches: Mapping[str, TestRun] | None = None,
+    files: Sequence[TestRunFiles] = (),
+    coverage: bool = False,
+    omit_rerun_indices: Collection[int] = (),
+) -> list[str]:
     tests = [row["test"] for row in rows]
     informative = (
         any(row["grade"] != "pass" for row in rows)
@@ -368,7 +382,7 @@ def informative_test_run_lines(
         or any(found.trace is not None for found in files)
     )
     return (
-        test_run_report_lines(
+        _test_run_report_lines(
             selector,
             rows,
             files=files,
@@ -389,7 +403,6 @@ def test_run_report_lines(
     batches: Mapping[str, TestRun] | None = None,
     files: Sequence[TestRunFiles] = (),
     coverage: bool = False,
-    omit_rerun_indices: Collection[int] = (),
 ) -> list[str]:
     """The Test Run rows of *selector*'s report, and a rerun command per failure.
 
@@ -401,6 +414,21 @@ def test_run_report_lines(
     *batches*: a discovered Test cannot be selected alone, so every discovered
     failure of one batch shares one command, printed once.
     """
+    return _test_run_report_lines(
+        selector, rows, limit=limit, batches=batches, files=files, coverage=coverage
+    )
+
+
+def _test_run_report_lines(
+    selector: str,
+    rows: Sequence[Mapping[str, object]],
+    *,
+    limit: int = ROW_LIMIT,
+    batches: Mapping[str, TestRun] | None = None,
+    files: Sequence[TestRunFiles] = (),
+    coverage: bool = False,
+    omit_rerun_indices: Collection[int] = (),
+) -> list[str]:
     if not rows:
         return []
     counts = {grade: sum(1 for row in rows if row["grade"] == grade) for grade in TEST_RUN_GRADES}

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
-from booley.core.boundary import BoundaryError
+from booley.core.boundary import BoundaryError, as_str
 from booley.core.directories import make_directories
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim import faults
@@ -602,9 +602,7 @@ def recovered_shared_failure(directory: Path, result: BundleBuildResult) -> Shar
     raw_output_tail = detail.get("raw_output_tail")
     if raw_output_tail is not None and not isinstance(raw_output_tail, str):
         raise SimulationRecordIntegrityError("shared build raw_output_tail must be a string")
-    warning_hint = detail.get("warning_hint")
-    if warning_hint is not None and not isinstance(warning_hint, str):
-        raise SimulationRecordIntegrityError("shared build warning_hint must be a string")
+    warning_hint = as_str(detail.get("warning_hint"))
     return SharedBuildFailure(
         directory,
         result,

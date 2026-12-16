@@ -1377,6 +1377,9 @@ def _preflight_error_result(
 
 
 _WARNING_EXIT_RE = re.compile(r"^%Error:\s*Exiting due to \d+ warning\(s\)(?=\s|$)", re.MULTILINE)
+_ERROR_EXIT_RE = re.compile(
+    r"^%Error:\s*Exiting due to \d+ error\(s\)(?:,\s*\d+ warning\(s\))?(?=\s|$)"
+)
 _WARNING_RULE_RE = re.compile(r"^%Warning-(?P<rule>[A-Z0-9_]+):", re.MULTILINE)
 _WARNING_URL_RULE_RE = re.compile(r"verilator\.org/warn/(?P<rule>[A-Z0-9_]+)\b")
 _WARNING_PRAGMA_RULE_RE = re.compile(r"verilator lint_off (?P<rule>[A-Z0-9_]+)\b")
@@ -1397,6 +1400,7 @@ def _is_werror_unoptflat_only(output: str) -> bool:
     return all(
         line.startswith(("%Error-UNOPTFLAT:", "%Error: Command Failed"))
         or _WARNING_EXIT_RE.match(line) is not None
+        or _ERROR_EXIT_RE.match(line) is not None
         for raw in output.splitlines()
         if (line := raw.lstrip()).startswith("%Error")
     )
@@ -1410,7 +1414,10 @@ def coverage_build_warning_hint(output: str) -> str | None:
     werror_unoptflat = not warning_exit and _is_werror_unoptflat_only(output)
     if not warning_exit and not werror_unoptflat:
         return None
-    rules = _extract_warning_rules(output) or (("UNOPTFLAT",) if werror_unoptflat else ())
+    if werror_unoptflat:
+        rules = tuple(dict.fromkeys(("UNOPTFLAT", *_extract_warning_rules(output))))[:3]
+    else:
+        rules = _extract_warning_rules(output)
     if rules:
         names = ", ".join(rules)
         flags = " ".join(f"-Wno-{rule}" for rule in rules)
