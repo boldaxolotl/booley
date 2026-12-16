@@ -153,16 +153,18 @@ def test_report_rows_replaces_top_comb_loop_waiver_with_note() -> None:
         sw.StructuralFinding(loop, "top", ""),
         sw.StructuralFinding(loop, "al", "u_al"),
         sw.StructuralFinding(latch, "top", ""),
+        sw.StructuralFinding(loop, None, ""),
     ]
     match = sw.match_synth_waivers([], findings)
 
     rows = sw.report_rows(match, top_comb_loop_note="Line one.\nLine two.")
 
-    assert [label for label, _ in rows] == ["CRITICAL"] * 4
+    assert [label for label, _ in rows] == ["CRITICAL"] * 5
     assert rows[0][1] == "comb_loop in top (top)\n    Line one.\n    Line two."
     assert rows[1][1] == "comb_loop in top (top)"
     assert '    [[synth_waivers]]\n    module = "al"\n    kind = "comb_loop"' in rows[2][1]
     assert '    [[synth_waivers]]\n    module = "top"\n    kind = "latch"' in rows[3][1]
+    assert rows[4][1] == "comb_loop in unattributed (top)"
     assert '    [[synth_waivers]]\n    module = "top"' in sw.report_rows(match)[0][1]
 
 

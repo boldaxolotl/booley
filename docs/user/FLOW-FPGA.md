@@ -127,12 +127,12 @@ An FPGA build judges the netlist Vivado synthesizes, not the RTL as written:
 
 - Booley keeps each waived module as its own block through synthesis, so
   Vivado does not optimize across its boundary.
-- Unwaived modules can be flattened into the top module during synthesis, so
-  a combinational loop inside an unwaived leaf module may be reported against
-  the top module. Booley suppresses the ready-to-paste `[[synth_waivers]]`
-  entry for a top-attributed loop so you do not waive the whole design; name
-  the dedicated leaf wrapper module in `[[synth_waivers]]` (or run
-  `booley flow synth` to see the unflattened module).
+- Vivado can flatten unwaived modules into the top module, so a combinational
+  loop in a leaf module may be reported against the top module. For a loop
+  reported against the top module, Booley omits the ready-to-paste
+  `[[synth_waivers]]` entry so you do not waive loops across the top module;
+  waive the wrapper module instead (or ask the agent to run synthesis to see
+  which module holds it).
 - A loop that an `ALLOW_COMBINATORIAL_LOOPS` constraint allows still needs a
   waiver.
 - A latch or loop that Vivado removes is not seen, so it cannot fail the
