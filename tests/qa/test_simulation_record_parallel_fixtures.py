@@ -350,7 +350,8 @@ def test_phase4_fixture_policy_is_explicit() -> None:
         in (TAXI / "parallel.toml").read_text()
     )
     assert (
-        'run_cwd = ".booley-qa/campaign/literal-shared"' in (UART / "literal-cwd.toml").read_text()
+        'run_cwd = "/work/.booley-qa/campaign/literal-shared"'
+        in (UART / "literal-cwd.toml").read_text()
     )
     taxi_source = (TAXI / "campaign_main.cpp").read_text()
     assert "milliseconds(2000)" in taxi_source

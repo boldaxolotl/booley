@@ -119,7 +119,8 @@ def hardware(root: Path) -> None:
     put(
         root,
         "rtl/transport.sv",
-        "module qa_transport(input wire [7:0] data_i, output wire [7:0] data_o);\nassign data_o = data_i;\nendmodule\n",
+        "module qa_transport(input wire [7:0] data_i, output wire [7:0] data_o);\n"
+        "assign data_o = (data_i ^ 8'h5a) + 8'h01;\nendmodule\n",
     )
     put(
         root,
