@@ -103,6 +103,7 @@ def _make_endpoint(
     seed: int | None = None,
     extra_args: list[str] | None = None,
     state_file: bool = True,
+    report_dir: bool = True,
 ) -> MutationFlow:
     """Build a endpoint with parsed args.
 
@@ -117,16 +118,16 @@ def _make_endpoint(
         state_path.write_bytes(b'{"opaque": true}\n')
     logs_dir = tmp_path / "common" / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    report_dir = tmp_path / "reports"
-    argv = ["--work-dir", str(tmp_path), "--report-dir", str(report_dir), "--target", target]
-    if scope is not None:
-        argv.extend(["--scope", scope])
-    if count is not None:
-        argv.extend(["--count", str(count)])
-    if min_detected is not None:
-        argv.extend(["--min-detected", str(min_detected)])
-    if seed is not None:
-        argv.extend(["--seed", str(seed)])
+    argv = ["--work-dir", str(tmp_path), "--target", target]
+    for flag, value in (
+        ("--report-dir", tmp_path / "reports" if report_dir else None),
+        ("--scope", scope),
+        ("--count", count),
+        ("--min-detected", min_detected),
+        ("--seed", seed),
+    ):
+        if value is not None:
+            argv.extend([flag, str(value)])
     if extra_args:
         argv.extend(extra_args)
     env = _flow_env(logs_dir)
@@ -1381,13 +1382,10 @@ def test_replaced_build_failures_leave_a_full_count_that_passes(
     assert "invalid" not in result.report_text.lower()
     assert "invalid" not in _results_markdown(tmp_path, result).lower()
     assert fake.builds == [None, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9, 10]
-    artifacts = result.detail["artifacts"]
-    specs_file = tmp_path / artifacts["failed_build_specs"]
-    failed_dir = tmp_path / artifacts["dirs"]["failed_builds"]
-    assert specs_file.is_file()
-    specs_md = specs_file.read_text(encoding="utf-8")
+    failed_dir, specs_md = _assert_run_dir_failed_builds(tmp_path, result)
     for mutant_id in result.detail["invalid_dropped"]:
         assert mutant_id in specs_md
+        assert f"[{mutant_id}.log]({mutant_id}.log)" in specs_md
         assert (failed_dir / f"{mutant_id}.log").is_file()
 
 
@@ -1582,6 +1580,16 @@ def test_survivor_line_keeps_both_sides_of_a_long_source_line() -> None:
     assert line.endswith("...'")
 
 
+def _assert_run_dir_failed_builds(tmp_path: Path, result: EndpointOutcome) -> tuple[Path, str]:
+    artifacts = result.detail["artifacts"]
+    failed_rel = artifacts["dirs"]["failed_builds"]
+    assert failed_rel.startswith("reports/mutation/") and failed_rel.endswith("/failed-builds")
+    specs_file = tmp_path / artifacts["failed_build_specs"]
+    failed_dir = tmp_path / failed_rel
+    assert specs_file.is_file() and failed_dir.is_dir()
+    return failed_dir, specs_file.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("eda_tool", ["verilator", "icarus"])
 def test_run_with_no_buildable_candidate_has_nothing_to_score(
     tmp_path: Path, monkeypatch, eda_tool: str
@@ -1625,23 +1633,68 @@ def test_run_with_no_buildable_candidate_has_nothing_to_score(
     assert _reported_values(result) == {"lite": MetricsUnavailable("no valid Mutant was scored")}
 
     artifacts = result.detail["artifacts"]
-    specs_file = tmp_path / artifacts["failed_build_specs"]
-    failed_dir = tmp_path / artifacts["dirs"]["failed_builds"]
-    assert specs_file.is_file()
-    assert failed_dir.is_dir()
+    failed_dir, specs_md = _assert_run_dir_failed_builds(tmp_path, result)
     assert f"failed candidate specs: {artifacts['failed_build_specs']}" in result.report_text
     assert f"failed build logs: {artifacts['dirs']['failed_builds']}" in result.report_text
-    specs_md = specs_file.read_text(encoding="utf-8")
     for attempt, mutant in enumerate(ranked[:3], start=1):
-        assert mutant.id in specs_md
-        assert mutant.operator in specs_md
-        assert f"{mutant.file}:{mutant.line}" in specs_md
-        assert mutant.site_original in specs_md
-        assert mutant.site_mutated in specs_md
+        for token in (
+            mutant.id,
+            f"[{mutant.id}.log]({mutant.id}.log)",
+            mutant.operator,
+            f"{mutant.file}:{mutant.line}",
+            mutant.site_original,
+            mutant.site_mutated,
+        ):
+            assert token in specs_md
         log_file = failed_dir / f"{mutant.id}.log"
-        assert log_file.is_file()
         assert f"error: build failure #{attempt}" in log_file.read_text(encoding="utf-8")
     assert not workspace.variant_build_dir(1).exists()
+
+
+def test_failed_builds_fall_back_to_workspace_without_report_dir_and_clear_stale_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from booley.flows.mutation import workspace
+
+    seen = 0
+
+    def fail_first_candidate(index: int | None) -> subprocess.CompletedProcess:
+        nonlocal seen
+        if index is None:
+            return _fake_proc(rc=0)
+        seen += 1
+        if seen == 1:
+            return _fake_proc(rc=2, stderr="error: fallback failure")
+        return _fake_proc(rc=0)
+
+    _, first, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=2,
+        report_dir=False,
+        run=_detects_every_mutant,
+        build=fail_first_candidate,
+    )
+    assert first.exit_code == EXIT_SUCCESS, first.report_text
+    failed_dir = workspace.failed_builds_dir()
+    failed_id = first.detail["invalid_dropped"][0]
+    assert (
+        tmp_path / first.detail["artifacts"]["dirs"]["failed_builds"]
+    ).resolve() == failed_dir.resolve()
+    assert (tmp_path / first.detail["artifacts"]["failed_build_specs"]).resolve() == (
+        failed_dir / "failed-specs.md"
+    ).resolve()
+    assert (failed_dir / "failed-specs.md").is_file()
+    assert "error: fallback failure" in (failed_dir / f"{failed_id}.log").read_text(
+        encoding="utf-8"
+    )
+
+    _, second, _ = _campaign(
+        tmp_path, monkeypatch, count=1, report_dir=False, run=_detects_every_mutant
+    )
+    assert second.exit_code == EXIT_SUCCESS, second.report_text
+    assert not failed_dir.exists()
+    assert "failed_build_specs" not in second.detail.get("artifacts", {})
 
 
 def test_inconclusive_mutant_after_a_replaced_build_failure_is_an_infrastructure_error(
@@ -3199,12 +3252,11 @@ def test_run_with_mixed_build_failures_and_equivalents_reports_both(
     assert result.detail["equivalent_dropped"] == equiv_ids
     assert fake.runs == [None]
 
-    artifacts = result.detail["artifacts"]
-    specs_md = (tmp_path / artifacts["failed_build_specs"]).read_text(encoding="utf-8")
-    failed_dir = tmp_path / artifacts["dirs"]["failed_builds"]
+    failed_dir, specs_md = _assert_run_dir_failed_builds(tmp_path, result)
     for attempt, mutant in enumerate(ranked, start=1):
         if attempt in failing_attempts:
             assert mutant.id in specs_md
+            assert f"[{mutant.id}.log]({mutant.id}.log)" in specs_md
             assert f"error: mixed build failure #{attempt}" in (
                 failed_dir / f"{mutant.id}.log"
             ).read_text(encoding="utf-8")

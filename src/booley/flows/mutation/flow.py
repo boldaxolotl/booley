@@ -576,7 +576,7 @@ def generate_specs_markdown(specs: list[MutationSpec]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def generate_failed_specs_markdown(failures: Sequence[_FailedBuild]) -> str:
+def _generate_failed_specs_markdown(failures: Sequence[_FailedBuild]) -> str:
     """Markdown table mapping failed candidate Mutant IDs to their changes and build logs."""
     lines = [
         "# Failed Candidate Build Specifications",
@@ -2530,14 +2530,15 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     ) -> None:
         """Atomically publish the failed-candidate spec table alongside their build logs."""
         specs_path = self._failed_builds_dir(plan) / "failed-specs.md"
-        with contextlib.suppress(OSError):
-            make_directories(specs_path.parent)
+        try:
             atomic_write_text(
                 specs_path,
-                generate_failed_specs_markdown(failed_builds),
+                _generate_failed_specs_markdown(failed_builds),
                 mode=None,
                 durability=Durability.NONE,
             )
+        except OSError:
+            logger.debug("failed to write failed candidate specs to %s", specs_path, exc_info=True)
 
     def _attach_failed_build_artifacts(
         self, plan: MutationRunPlan, failed_dir: Path | None, detail: dict[str, Any]
