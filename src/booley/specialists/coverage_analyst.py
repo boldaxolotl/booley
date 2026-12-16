@@ -321,7 +321,7 @@ def _waiver_candidate_line(item: Mapping[str, Any]) -> str:
     digest_text = _console_text(digest) if digest is not None else "unavailable"
     return (
         f"point_id={_console_text(item['point_id'], limit=None)} "
-        f"· source_lines_sha256={digest_text or 'unavailable'} "
+        f"· source_lines_sha256={digest_text} "
         f"· screening={_console_text(item['screening'])} "
         f"· reason={_console_text(item['reason'])}"
     )
