@@ -93,13 +93,11 @@ over that severity bug with a project waiver.
   keeps the bad Target out of public listings and ordinary Flow selection while
   Doctor retains access. For simulation, mirror deliberately faulty staged RTL,
   firmware, or vectors under `.booley/config/selftest/sim/bad-overlay/` using
-  each file's staged path in the Target's FuseSoC build tree (the `copyto`
-  destination for scaffold/`copyto` entries, or `src/<sanitized_core>/<path>`
-  for non-scaffold `.core` entries without `copyto`, inspecting the resolved
-  build root named in any staging error when unsure); Doctor runs the same
-  smoke Test normally and with that overlay. An unmatched overlay path fails
-  staging with a diagnostic naming the unmatched path rather than running
-  pristine RTL. The overlay must
+  each file's staged FuseSoC build-tree path (see
+  [Step 2](2-project-config.md) for the `copyto` vs non-`copyto` path mapping);
+  Doctor runs the same smoke Test normally and with that overlay. An unmatched
+  overlay path fails staging with a diagnostic naming the unmatched path. The
+  overlay must
   compile and then fail behaviorally; a timeout or crash is insufficient. A
   stale overlay that fails to build WARNs: refresh it to match the current
   design. Do not add a Project self-test mapping. A `bad` that FALSE-PASSES or

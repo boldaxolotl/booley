@@ -111,10 +111,10 @@ When replacing the scaffold RTL/interface or testbench, refresh the simulation
 bad overlay under the resolved Booley Directory's
 `config/selftest/sim/bad-overlay/` to match the current interface while
 retaining one deliberate behavioral defect that builds and fails the selected
-smoke Test. The scaffold's `bad-overlay/<top>.sv` relies on `copyto: <top>.sv`
+smoke Test. The scaffold's `bad-overlay/<name>.sv` relies on `copyto: <name>.sv`
 in the generated `.core`; if you remove `copyto` or overlay a non-`copyto`
-file, match its staged FuseSoC path `src/<sanitized_core>/<path>` in the
-resolved build tree.
+file, follow the FuseSoC build-tree path mapping in
+[Step 2](2-project-config.md).
 
 ## Additional recipe requests
 

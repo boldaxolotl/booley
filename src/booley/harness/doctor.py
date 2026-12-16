@@ -2952,11 +2952,11 @@ def _grade_sim_bad_selftest(project, report_dir, case, result, label, _pass, _wa
     return True
 
 
-def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str]) -> str:
+def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str], overlay_display: str) -> str:
     """Return an actionable fix hint for a failed simulation bad self-test."""
     if result.returncode == _TOOL_EXIT_PASS:
         return (
-            "check that the bad overlay under .booley/config/selftest/sim/bad-overlay/ "
+            f"check that the bad overlay under {overlay_display} "
             "injects a defect the selected smoke Test catches; if the bad design did fail "
             "in the log, fix the Simulation Flow's verdict or sentinel configuration"
         )
@@ -2964,19 +2964,19 @@ def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str]) -> str:
     error_kind = selftest_overlay.classify_overlay_error_output(output)
     if error_kind == "unmatched":
         return (
-            "fix the bad overlay under .booley/config/selftest/sim/bad-overlay/ so each "
+            f"fix the bad overlay under {overlay_display} so each "
             "relative path matches a staged file in the Target's FuseSoC build tree "
             "(the copyto path, or src/<sanitized_core>/<path> without copyto)"
         )
     if error_kind == "config":
         return (
-            "fix the bad overlay under .booley/config/selftest/sim/bad-overlay/ "
+            f"fix the bad overlay under {overlay_display} "
             "(non-empty regular files only, no symlinks, staying inside the build tree)"
         )
     if error_kind == "runtime":
         return (
             "fix the Doctor runtime view or [flows.sim].run_cwd permissions, symlinks, "
-            "or directory layout shown above so the bad run can stage"
+            "or directory layout shown above so the bad run can stage and clean up"
         )
     return (
         "inspect the Simulation Flow error above (not an overlay configuration error); "
@@ -2984,10 +2984,12 @@ def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str]) -> str:
     )
 
 
-def _bad_selftest_hint(flow_name: str, result: subprocess.CompletedProcess[str]) -> str:
+def _bad_selftest_hint(
+    flow_name: str, result: subprocess.CompletedProcess[str], overlay_display: str
+) -> str:
     """Return a flow-appropriate fix hint for a bad self-test failure."""
     if flow_name == "sim":
-        return _sim_bad_selftest_hint(result)
+        return _sim_bad_selftest_hint(result, overlay_display)
     if result.returncode == _TOOL_EXIT_PASS:
         return (
             "the Flow reports pass on a failing build - it is trusting a "
@@ -3005,6 +3007,7 @@ def _grade_selftest_result(
     label: str,
     *,
     flow_name: str,
+    overlay_display: str,
     expect_pass: bool,
     _pass: Check,
     _fail: Fail,
@@ -3027,13 +3030,13 @@ def _grade_selftest_result(
     elif rc == _TOOL_EXIT_PASS:
         _fail(
             f"{label} FALSE-PASSED (exit 0) on a known-bad design",
-            _bad_selftest_hint(flow_name, result),
+            _bad_selftest_hint(flow_name, result, overlay_display),
         )
         _print_output_excerpt(result)
     else:
         _fail(
             f"{label} returned an infra error (exit {rc}) instead of a graded failure",
-            _bad_selftest_hint(flow_name, result),
+            _bad_selftest_hint(flow_name, result, overlay_display),
         )
         _print_output_excerpt(result)
 
@@ -3074,8 +3077,17 @@ def _run_one_selftest(
     elif flow_name == "sim" and not expect_pass and result.returncode == _TOOL_EXIT_DESIGN_FAIL:
         completed = _grade_sim_bad_selftest(project, check.root, case, result, label, _pass, _warn)
     else:
+        overlay_display = _display_report_dir(
+            project, selftest_overlay.bad_overlay_dir(project.booley_dir, flow_name)
+        )
         _grade_selftest_result(
-            result, label, flow_name=flow_name, expect_pass=expect_pass, _pass=_pass, _fail=fail
+            result,
+            label,
+            flow_name=flow_name,
+            overlay_display=overlay_display,
+            expect_pass=expect_pass,
+            _pass=_pass,
+            _fail=fail,
         )
         completed = True
     # Graded: the Simulation Record was read above, so the reports may go now.

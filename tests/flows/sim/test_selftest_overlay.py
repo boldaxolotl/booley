@@ -556,3 +556,20 @@ def test_prepare_simulation_build_rejects_unmatched_and_applies_matched_non_scaf
 
     staged = prepared.build_root / "src" / "acme_ip_demo_1.0" / "rtl" / "top.sv"
     assert staged.read_text(encoding="utf-8") == "module top; /* bad */ endmodule\n"
+
+
+@_SYMLINKS
+def test_stage_bad_overlay_rejects_destination_symlink(tmp_path: Path) -> None:
+    booley_dir = tmp_path / ".booley"
+    _write_overlay(booley_dir, "rtl/top.sv")
+    build_root = tmp_path / "build"
+    real_rtl = build_root / "real_rtl"
+    real_rtl.mkdir(parents=True)
+    real_top = real_rtl / "top.sv"
+    real_top.write_text("good\n", encoding="utf-8")
+    (build_root / "rtl").symlink_to(real_rtl, target_is_directory=True)
+
+    with pytest.raises(selftest_overlay.SelftestOverlayError, match="crosses a symlink"):
+        selftest_overlay.stage_bad_overlay(booley_dir, "sim", build_root)
+
+    assert real_top.read_text(encoding="utf-8") == "good\n"

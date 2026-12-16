@@ -2165,7 +2165,7 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
                 (Severity.FAIL, f"{_BAD_CASE} FALSE-PASSED (exit 0) on a known-bad design"),
             ],
             (),
-            (".booley/config/selftest/sim/bad-overlay/", "verdict"),
+            ("{overlay_dir}", "verdict"),
             ("QA-4", "QA-5", "stale artifact"),
         ),
         (
@@ -2206,8 +2206,22 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
                 ),
             ],
             ("matches no staged file in the resolved build tree: top.sv",),
-            (".booley/config/selftest/sim/bad-overlay/", "copyto", "src/"),
+            ("{overlay_dir}", "copyto", "src/"),
             ("QA-4", "QA-5", "lint"),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "Simulation Record execution failed: self-test overlay contains a symlink: bad.sv\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("self-test overlay contains a symlink: bad.sv",),
+            ("{overlay_dir}", "non-empty regular files only", "no symlinks"),
+            ("copyto", "src/", "QA-4", "QA-5", "lint"),
         ),
         (
             {"good": 0, "bad": 2},
@@ -2223,13 +2237,29 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
             ("Doctor runtime view", "[flows.sim].run_cwd"),
             ("copyto", "src/", "QA-4", "QA-5", "lint"),
         ),
+        (
+            {"good": 0, "bad": 2},
+            "Simulation Record execution failed: could not remove Doctor runtime view /work/view: Permission denied\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("could not remove Doctor runtime view /work/view: Permission denied",),
+            ("Doctor runtime view", "[flows.sim].run_cwd"),
+            ("copyto", "src/", "QA-4", "QA-5", "lint"),
+        ),
     ],
     ids=[
         "good-fails-bad-false-passes",
         "bad-infra-error",
         "good-timeout",
         "bad-overlay-unmatched",
+        "bad-overlay-config",
         "bad-overlay-runtime-error",
+        "bad-overlay-runtime-cleanup-error",
     ],
 )
 def test_deep_selftest_grades_each_fail_path(
@@ -2257,6 +2287,7 @@ def test_deep_selftest_grades_each_fail_path(
         kind: doctor_report_dir(tmp_path / ".booley", argv)
         for (argv, _env, _text), kind in zip(launches, ("good", "bad"), strict=True)
     }
+    overlay_dir = str(tmp_path / ".booley" / "config" / "selftest" / "sim" / "bad-overlay")
     for f in result.findings:
         if "sim self-test" in f.message and f.severity is Severity.FAIL:
             kind = "good" if f.message.startswith(_GOOD_CASE) else "bad"
@@ -2265,7 +2296,7 @@ def test_deep_selftest_grades_each_fail_path(
             assert (f.check_id, f.subject) == ("flow.selftest", f"sim:{kind}")
             if kind == "bad":
                 for text in bad_fix_includes:
-                    assert text in f.fix
+                    assert text.format(overlay_dir=overlay_dir) in f.fix
                 for text in bad_fix_excludes:
                     assert text not in f.fix
     record = doctor_deep.load_deep_record(tmp_path / ".booley")

@@ -33,6 +33,8 @@ _CONFIG_OVERLAY_MARKERS = (
 )
 _RUNTIME_OVERLAY_MARKERS = (
     "could not stage Doctor runtime view",
+    "could not remove Doctor runtime view",
+    "Doctor generation parent is ",
     "self-test overlay crosses a symlinked runtime path",
     "self-test overlay runtime ancestor is not a directory",
     "simulation run_cwd is not a directory",
