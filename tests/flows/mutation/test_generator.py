@@ -1696,16 +1696,23 @@ def _design(
     parameters: dict[str, str] | None = None,
     include_dirs: tuple[str, ...] = (),
     builtin_defines: dict[str, str] | None = None,
+    default_timescale: str | None = None,
+    timescale_override: str | None = None,
 ) -> Any:
     """A ``TargetDesign`` of ``files`` in Target order."""
     design = importlib.import_module(_GENERATOR).TargetDesign
-    return design(
-        top=top,
-        files=files,
-        parameters=parameters or {},
-        include_dirs=include_dirs,
-        builtin_defines=builtin_defines or {},
-    )
+    kwargs: dict[str, Any] = {
+        "top": top,
+        "files": files,
+        "parameters": parameters or {},
+        "include_dirs": include_dirs,
+        "builtin_defines": builtin_defines or {},
+    }
+    if default_timescale is not None:
+        kwargs["default_timescale"] = default_timescale
+    if timescale_override is not None:
+        kwargs["timescale_override"] = timescale_override
+    return design(**kwargs)
 
 
 def _leaf_selection(
@@ -2002,3 +2009,67 @@ def test_target_elaboration_matches_a_unit_that_a_macro_starts(tmp_path: Path) -
 
     assert selection.fallback is None
     assert not any(m.original_code == "+" for m in selection.mutants)  # equal at 4 bits
+
+
+def test_target_elaboration_applies_default_timescale_to_mixed_design(tmp_path: Path) -> None:
+    """Mixed-timescale Targets elaborate when ``default_timescale`` is valid and fall back cleanly."""
+    _write(tmp_path, "leaf.sv", _LEAF.format(default=1))
+    top_sv = (
+        "`timescale 1ns/1ps\nmodule top #(parameter int N = 1) ();\n"
+        "  logic [N-1:0] a, b, s, c;\n  leaf #(.W(N)) u (a, b, s, c);\nendmodule\n"
+    )
+    _write(tmp_path, "top.sv", top_sv)
+
+    def run(default_timescale: str | None = None) -> MutantSelection:
+        design = _design(
+            "leaf.sv", "top.sv", parameters={"N": "8"}, default_timescale=default_timescale
+        )
+        return generate_mutants(tmp_path, ["leaf.sv"], _ALL, 1, design=design)
+
+    plain = run()
+    assert plain.fallback is not None and "\n" not in plain.fallback
+    assert "time scale" in plain.fallback and "timescale option" in plain.fallback
+    assert _leaf_facts(plain) == (True, False)
+
+    configured = run("1ns/1ps")
+    assert configured.fallback is None
+    assert _leaf_facts(configured) == (True, True)
+
+    bad = run("bogus")
+    assert bad.fallback is not None and "time scale" in bad.fallback and "bogus" in bad.fallback
+
+    _write(tmp_path, "top.sv", top_sv.replace("endmodule", "  vendor_pll pll();\nendmodule"))
+    broken = run("1ns/1ps")
+    assert broken.fallback is not None and "vendor_pll" in broken.fallback
+
+
+def test_target_elaboration_timescale_override_and_time_literal_parameter(tmp_path: Path) -> None:
+    """Default timescale governs time-literal Parameters; conflicting overrides fall back."""
+    _write(
+        tmp_path,
+        "leaf.sv",
+        "module leaf (output logic [7:0] out);\n  localparam int W = int'(1ns) > 1 ? 8 : 1;\n"
+        "  logic [W-1:0] c;\n  assign c = 1;\n  assign out = 8'(c);\nendmodule\n",
+    )
+    top_tpl = "`timescale {ts}\nmodule top (); logic [7:0] out; leaf u (out); endmodule\n"
+    _write(tmp_path, "top.sv", top_tpl.format(ts="10ns/1ns"))
+
+    def run(default_timescale: str, override: str | None = None) -> MutantSelection:
+        design = _design(
+            "leaf.sv", "top.sv", default_timescale=default_timescale, timescale_override=override
+        )
+        return generate_mutants(tmp_path, ["leaf.sv"], _ALL, 1, design=design)
+
+    fine = run("1ps/1ps")
+    assert fine.fallback is None and _leaf_facts(fine)[1]
+
+    coarse = run("1ns/1ps")
+    assert coarse.fallback is None and not _leaf_facts(coarse)[1]
+
+    conflict = run("10ns/1ps", "/1ps")
+    assert conflict.fallback is not None
+    assert "timescale override" in conflict.fallback and "top" in conflict.fallback
+
+    _write(tmp_path, "top.sv", top_tpl.format(ts="10ns/1ps"))
+    matching = run("10ns/1ps", "/1ps")
+    assert matching.fallback is None and not _leaf_facts(matching)[1]
