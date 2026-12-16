@@ -446,8 +446,8 @@ def test_limit_oom_messages_format_numeric_limit_reservation_and_doctor() -> Non
         "the next run reserves 750 MiB. Raise [sandbox].memory, or run with less in parallel."
     )
     assert oom_kill_reason(host=False, context=mem_only_doctor) == (
-        "OOM-killed at the Sandbox's 8 GiB limit ([sandbox].memory). "
-        "Raise [sandbox].memory, or run with less in parallel."
+        "OOM-killed at the Sandbox's 8 GiB limit ([sandbox].memory); "
+        "raise [sandbox].memory, or run with less in parallel."
     )
     assert oom_kill_reason(host=False, context=fallback_ctx) == (
         "OOM-killed at the Sandbox's [sandbox].memory limit; "
@@ -480,6 +480,6 @@ def test_limit_oom_messages_format_numeric_limit_reservation_and_doctor() -> Non
     doc_res = execute_endpoint(_ScriptedEndpoint(doctor_job), "prepared")
     assert doc_res.outcome.report_text == (
         "Killed for out-of-memory: the Sandbox reached its 8 GiB limit ([sandbox].memory) "
-        "and the OOM killer took verilator (sim_build, Target sim_soc). "
-        "Raise [sandbox].memory, or run with less in parallel.\nverdict"
+        "and the OOM killer took verilator (sim_build, Target sim_soc); "
+        "raise [sandbox].memory, or run with less in parallel.\nverdict"
     )

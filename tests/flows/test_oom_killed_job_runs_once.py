@@ -176,5 +176,5 @@ def test_oom_killed_job_includes_swap_limit_active_margin_and_omits_reservation_
         "Killed for out-of-memory: the Sandbox reached its 8 GiB + 2 GiB swap limit "
         "([sandbox].memory) and the OOM killer took "
     )
-    assert ". Raise [sandbox].memory, or run with less in parallel." in doctor_text
+    assert "; raise [sandbox].memory, or run with less in parallel." in doctor_text
     assert "the next run reserves" not in doctor_text
