@@ -1104,6 +1104,11 @@ def _add_targets_subparser(sub) -> None:
         action="store_true",
         help="Machine-readable output (same data as the listing/detail view)",
     )
+    targets_p.add_argument(
+        "--files",
+        action="store_true",
+        help="List all resolved file paths in the single-Target detail view (no truncation)",
+    )
 
 
 def _normalize_project_options(parser, args) -> None:
@@ -1802,7 +1807,7 @@ def _cmd_specialist(args: argparse.Namespace, project_root: Path) -> int:
 
 
 def _target_detail_payload(
-    project_root: Path, selector: str, *, as_json: bool
+    project_root: Path, selector: str, *, as_json: bool, show_files: bool = False
 ) -> TargetDetailPayload:
     """Resolve Target detail in-Sandbox, or return actionable host metadata."""
     from booley.flows.synth.recipe import synth_target_tools
@@ -1815,11 +1820,42 @@ def _target_detail_payload(
     if inside_runtime:
         return payload
     command = ["booley", "session", "enter", "--", "booley", "targets", selector]
+    if show_files:
+        command.append("--files")
     if as_json:
         command.append("--json")
     payload["resolved_error"] = "detailed Target resolution requires the Sandbox"
     payload["resolution_command"] = shlex.join(command)
     return payload
+
+
+def _cmd_targets_detail(
+    project_root: Path, selector: str, *, for_flow: str | None, as_json: bool, show_files: bool
+) -> int:
+    import json as _json
+
+    from booley.harness import targets_view
+    from booley.targets.domain import FuseSocError
+
+    if for_flow:
+        print(
+            "ERROR: --for filters the listing; it cannot combine with a single-Target detail view.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        payload = _target_detail_payload(
+            project_root, selector, as_json=as_json, show_files=show_files
+        )
+    except FuseSocError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(
+        _json.dumps(payload, indent=2)
+        if as_json
+        else targets_view.render_detail(payload, show_files=show_files)
+    )
+    return 0
 
 
 def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
@@ -1839,24 +1875,16 @@ def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
     selector: str | None = getattr(args, "selector", None)
     for_flow: str | None = getattr(args, "for_flow", None)
     as_json: bool = getattr(args, "json", False)
+    show_files: bool = getattr(args, "files", False)
 
     if selector and not target_surface.is_glob(selector):
-        # Detail view. --for is a listing filter — combining it with a single
-        # Target would silently answer a different question, so refuse.
-        if for_flow:
-            print(
-                "ERROR: --for filters the listing; it cannot combine with a "
-                "single-Target detail view.",
-                file=sys.stderr,
-            )
-            return 2
-        try:
-            payload = _target_detail_payload(project_root, selector, as_json=as_json)
-        except FuseSocError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
-        print(_json.dumps(payload, indent=2) if as_json else targets_view.render_detail(payload))
-        return 0
+        return _cmd_targets_detail(
+            project_root, selector, for_flow=for_flow, as_json=as_json, show_files=show_files
+        )
+
+    if show_files:
+        print("ERROR: --files requires a single-Target detail view.", file=sys.stderr)
+        return 2
 
     try:
         surface = target_surface.collect_surface(project_root)
