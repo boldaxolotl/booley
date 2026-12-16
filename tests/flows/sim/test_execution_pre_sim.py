@@ -118,3 +118,54 @@ def test_an_oom_killed_pre_sim_command_is_its_work_items_kill(
     )
     [record] = resource_history.load_records(booley_dir)
     assert record["outcome"] == outcome
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGKILL is POSIX")
+def test_oom_killed_pre_sim_command_records_numeric_limit_and_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.core.timefmt import utc_now_rfc3339
+    from booley.flows import job_resources
+    from booley.runtime.endpoint_execution import work_item_oom_kill_reason
+    from tests.memory_budget_support import pin_budget
+
+    handle = _project(tmp_path, "", command="kill -9 $$")
+    booley_dir = tmp_path / ".booley"
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
+    monkeypatch.delenv("BOOLEY_INTERNAL_DOCTOR_RUN", raising=False)
+    pin_budget(monkeypatch, 4096, swap_mib=1024)
+    rising_oom_events(monkeypatch, limit_reached=True)
+    resource_history.append_records(
+        booley_dir,
+        [
+            {
+                "key": {
+                    "target": handle.selector,
+                    "phase": "sim_pre_run",
+                    "flags": [],
+                    "test_run": "",
+                },
+                "finished_at": utc_now_rfc3339(),
+                "peak_memory_mb": 400.0,
+                "wall_s": 1.0,
+            }
+        ],
+    )
+
+    with job_resources.common_booley_dir_scope(booley_dir), job_attempt(work_item=True):
+        evidence = run_pre_sim_commands(
+            handle,
+            test_names=("smoke",),
+            build_root=tmp_path / "build",
+            eda_tool="icarus",
+            timeout_s=hang_guard_s(),
+            resource_flags=(),
+            run_cwd=Path("run"),
+        )
+        reason = work_item_oom_kill_reason()
+
+    assert evidence is not None and evidence.status == "failed"
+    assert reason == (
+        "OOM-killed at the Sandbox's 4 GiB + 1 GiB swap limit ([sandbox].memory); "
+        "the next run reserves 440 MiB. Raise [sandbox].memory, or run with less in parallel."
+    )

@@ -729,3 +729,49 @@ def test_an_unsized_item_over_the_budget_warns_once_the_history_says_so(
     assert item.replan(item.claim).run_alone
     assert len(sizing.warnings) == 1
     assert "No memory measurement yet" not in sizing.warnings[0]
+
+
+def test_read_sandbox_limit_and_next_reservation_cover_fallback_and_held_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime.resource_history import HistoryKey
+    from tests.memory_budget_support import fail_budget
+
+    fail_budget(monkeypatch)
+    assert admission.read_sandbox_limit_and_margin() == (None, 0, admission.ESTIMATE_MARGIN)
+
+    big_key = HistoryKey("top", "sim_build", (), "")
+    small_key = HistoryKey("top", "sim_run", (), "smoke")
+    records = [_record("top", "sim_build", 800), _record("top", "sim_run", 100, test_run="smoke")]
+    with admission.held_claim(None, keys=(big_key, small_key)):
+        assert admission.next_reservation_mb(records, 1.25, (small_key,)) == 1000.0
+    assert admission.next_reservation_mb([], 1.25, ()) is None
+
+    # Split-phase synthesis uses held JobRequest split phases, not the larger overall "synth" bound.
+    split_records = [
+        {**_record("soc", "yosys", 600), "oom_lower_bound_mb": 900.0},
+        {**_record("soc", "synth", 1000), "oom_lower_bound_mb": 1500.0},
+    ]
+    split_request = JobRequest("synth", "soc", split_phases=("yosys",))
+    with admission.held_claim(None, requests=(split_request,)):
+        assert (
+            admission.next_reservation_mb(
+                split_records,
+                1.25,
+                (HistoryKey("soc", "synth", (), ""), HistoryKey("soc", "yosys", (), "")),
+            )
+            == 900.0
+        )
+
+    # plan_work_item populates keys respecting build=True vs build=False.
+    pin_budget(monkeypatch, 4096)
+    sizing = admission.MemorySizing(_booley_dir(tmp_path))
+    sim_request = JobRequest("sim", "top", test_runs=("smoke",))
+    with_build = sizing.plan_work_item(sim_request, build=True)
+    without_build = sizing.plan_work_item(sim_request, build=False)
+    assert with_build.keys is not None and big_key in with_build.keys
+    assert without_build.keys is not None and big_key not in without_build.keys
+    with admission.held_claim(None, keys=with_build.keys):
+        assert admission.next_reservation_mb(records, 1.25, (small_key,)) == 1000.0
+    with admission.held_claim(None, keys=without_build.keys):
+        assert admission.next_reservation_mb(records, 1.25, (small_key,)) == 125.0

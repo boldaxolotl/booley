@@ -32,6 +32,16 @@ OOM_KILL_NOTE = "Killed for out-of-memory"
 HOST_OOM_KILL_NOTE = "Killed for host out-of-memory"
 
 
+@dataclass(frozen=True, slots=True)
+class LimitOomContext:
+    """Numeric limit and next-run reservation facts for a Sandbox-limit OOM kill."""
+
+    limit_bytes: int | None = None
+    swap_bytes: int = 0
+    next_reservation_mb: float | None = None
+    record_history: bool = True
+
+
 @dataclass
 class EndpointOutcome:
     """Verdict and evidence returned by an endpoint implementation."""
@@ -160,6 +170,7 @@ class _JobAttempt:
     # Work items whose last attempt inside this one died of its own OOM kill (lanes append).
     final_item_kills: list[str] = field(default_factory=list[str])
     final_item_host_kills: list[str] = field(default_factory=list[str])
+    limit_oom_context: LimitOomContext | None = None
     _kills_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -187,7 +198,60 @@ def job_attempt(*, work_item: bool = False) -> Iterator[_JobAttempt]:
         _JOB_ATTEMPT.reset(token)
 
 
-def note_job_oom_kill(command: str, *, host: bool = False) -> None:
+def _format_mib(mib: float) -> str:
+    """Format a MiB value using IEC binary units (MiB below 1024, GiB at or above 1024)."""
+    rounded_mib = round(mib)
+    if rounded_mib < 1024:
+        return f"{max(1, rounded_mib)} MiB"
+    gib = round(mib / 1024, 1)
+    return f"{int(gib)} GiB" if gib.is_integer() else f"{gib:.1f} GiB"
+
+
+def _format_bytes(byte_count: int) -> str:
+    return _format_mib(byte_count / (1024 * 1024))
+
+
+def _limit_phrase(context: LimitOomContext | None) -> str:
+    if context is None or context.limit_bytes is None or context.limit_bytes <= 0:
+        return "[sandbox].memory limit"
+    memory = _format_bytes(context.limit_bytes)
+    if context.swap_bytes > 0:
+        return f"{memory} + {_format_bytes(context.swap_bytes)} swap limit ([sandbox].memory)"
+    return f"{memory} limit ([sandbox].memory)"
+
+
+def _merge_limit_oom_context(
+    current: LimitOomContext | None, incoming: LimitOomContext | None
+) -> LimitOomContext | None:
+    if incoming is None:
+        return current
+    if current is None:
+        return incoming
+    limit_bytes, swap_bytes = (
+        (current.limit_bytes, current.swap_bytes)
+        if current.limit_bytes is not None and current.limit_bytes > 0
+        else (incoming.limit_bytes, incoming.swap_bytes)
+    )
+    record_history = current.record_history and incoming.record_history
+    next_reservation_mb: float | None = None
+    if record_history:
+        candidates = [
+            value
+            for value in (current.next_reservation_mb, incoming.next_reservation_mb)
+            if value is not None and value > 0
+        ]
+        next_reservation_mb = max(candidates) if candidates else None
+    return LimitOomContext(
+        limit_bytes=limit_bytes,
+        swap_bytes=swap_bytes,
+        next_reservation_mb=next_reservation_mb,
+        record_history=record_history,
+    )
+
+
+def note_job_oom_kill(
+    command: str, *, host: bool = False, context: LimitOomContext | None = None
+) -> None:
     """Record that *command* of the current attempt was OOM-killed; nothing outside a Job.
 
     A *host* kill (the Sandbox stayed below its limit) is recorded apart:
@@ -201,6 +265,7 @@ def note_job_oom_kill(command: str, *, host: bool = False) -> None:
         return
     with attempt._kills_lock:
         attempt.killed_commands.append(command)
+        attempt.limit_oom_context = _merge_limit_oom_context(attempt.limit_oom_context, context)
     attempt.oom_killed.set()
 
 
@@ -216,12 +281,18 @@ def note_final_work_item_oom_kill(name: str, *, passed: bool) -> None:
     # A host kill vetoes: the item's limit kills say nothing more.
     if attempt.host_oom_killed.is_set():
         kills = attempt.parent.final_item_host_kills
+        limit_context: LimitOomContext | None = None
     elif attempt.oom_killed.is_set():
         kills = attempt.parent.final_item_kills
+        limit_context = attempt.limit_oom_context
     else:
         return
     with attempt.parent._kills_lock:
         kills.append(name)
+        if limit_context is not None:
+            attempt.parent.limit_oom_context = _merge_limit_oom_context(
+                attempt.parent.limit_oom_context, limit_context
+            )
 
 
 def _limit_killed(attempt: _JobAttempt) -> bool:
@@ -229,12 +300,19 @@ def _limit_killed(attempt: _JobAttempt) -> bool:
     return attempt.oom_killed.is_set() and not attempt.host_oom_killed.is_set()
 
 
-def limit_oom_kill_explanation() -> str:
+def limit_oom_kill_explanation(context: LimitOomContext | None = None) -> str:
     """What follows a kill at the Sandbox's limit: raised estimate (if recorded) and remedy."""
-    if is_doctor_run():
+    if (context is not None and not context.record_history) or is_doctor_run():
         return "raise [sandbox].memory, or run with less in parallel."
+    reservation = (
+        _format_mib(context.next_reservation_mb)
+        if context is not None
+        and context.next_reservation_mb is not None
+        and context.next_reservation_mb > 0
+        else "the raised memory estimate"
+    )
     return (
-        "the next run reserves the raised memory estimate. "
+        f"the next run reserves {reservation}. "
         "Raise [sandbox].memory, or run with less in parallel."
     )
 
@@ -248,11 +326,14 @@ def host_oom_kill_explanation(subjects: str, verb: str = "is") -> str:
     )
 
 
-def oom_kill_reason(*, host: bool) -> str:
+def oom_kill_reason(*, host: bool, context: LimitOomContext | None = None) -> str:
     """Why one run the OOM killer took is inconclusive, and the remedy."""
     if host:
         return f"OOM-killed: {host_oom_kill_explanation('it')}"
-    return f"OOM-killed at the Sandbox's [sandbox].memory limit; {limit_oom_kill_explanation()}"
+    return (
+        f"OOM-killed at the Sandbox's {_limit_phrase(context)}; "
+        f"{limit_oom_kill_explanation(context)}"
+    )
 
 
 def work_item_oom_kill_reason() -> str:
@@ -262,7 +343,9 @@ def work_item_oom_kill_reason() -> str:
         return ""
     if attempt.host_oom_killed.is_set():
         return oom_kill_reason(host=True)
-    return oom_kill_reason(host=False) if attempt.oom_killed.is_set() else ""
+    if not attempt.oom_killed.is_set():
+        return ""
+    return oom_kill_reason(host=False, context=attempt.limit_oom_context)
 
 
 def work_item_limit_oom_killed() -> bool:
@@ -281,7 +364,7 @@ def _name_oom_kills(outcome: EndpointOutcome, attempt: _JobAttempt) -> None:
         lines.append(_host_oom_line(host))
     subjects = _limit_killed_subjects(attempt)
     if subjects:
-        lines.append(_limit_oom_line(subjects))
+        lines.append(_limit_oom_line(subjects, attempt.limit_oom_context))
     if _limit_killed(attempt) and outcome.exit_code == EXIT_SUCCESS:
         outcome.exit_code = EXIT_FAILURE
     outcome.report_text = "\n".join(filter(None, (*lines, outcome.report_text)))
@@ -293,10 +376,10 @@ def _limit_killed_subjects(attempt: _JobAttempt) -> list[str]:
     return [*commands, *(f"work item {name}" for name in attempt.final_item_kills)]
 
 
-def _limit_oom_line(subjects: list[str]) -> str:
+def _limit_oom_line(subjects: list[str], context: LimitOomContext | None = None) -> str:
     return (
-        f"{OOM_KILL_NOTE}: the Sandbox reached its [sandbox].memory limit and the OOM killer "
-        f"took {', '.join(subjects)}; {limit_oom_kill_explanation()}"
+        f"{OOM_KILL_NOTE}: the Sandbox reached its {_limit_phrase(context)} and the OOM killer "
+        f"took {', '.join(subjects)}; {limit_oom_kill_explanation(context)}"
     )
 
 

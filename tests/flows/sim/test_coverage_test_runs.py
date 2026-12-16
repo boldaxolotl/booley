@@ -503,11 +503,22 @@ class _OomMergeExecution(NativeExecution):
         self._kill = kill
 
     def command(self, request):
+        from booley.runtime.endpoint_execution import LimitOomContext
+
         if self._kill == "none":
             return super().command(request)
         host = self._kill == "host"
-        note_job_oom_kill("verilator_coverage", host=host)
-        return SimulationCommandResult(returncode=-9, oom_killed=True, host_oom_kill=host)
+        context = (
+            None
+            if host
+            else LimitOomContext(
+                limit_bytes=8 * 1024**3, swap_bytes=2 * 1024**3, next_reservation_mb=750.0
+            )
+        )
+        note_job_oom_kill("verilator_coverage", host=host, context=context)
+        return SimulationCommandResult(
+            returncode=-9, oom_killed=True, host_oom_kill=host, oom_context=context
+        )
 
 
 @pytest.mark.parametrize(
@@ -558,10 +569,14 @@ def test_oom_killed_coverage_merge_names_kill_on_job_and_item_result(
     item_name = "coverage merge"
     if kill == "sandbox_limit":
         expected_lead = (
-            "Killed for out-of-memory: the Sandbox reached its [sandbox].memory limit "
-            f"and the OOM killer took work item {item_name}; "
+            "Killed for out-of-memory: the Sandbox reached its 8 GiB + 2 GiB swap limit "
+            f"([sandbox].memory) and the OOM killer took work item {item_name}; "
+            "the next run reserves 750 MiB. "
         )
-        expected_diag = "OOM-killed at the Sandbox's [sandbox].memory limit; "
+        expected_diag = (
+            "OOM-killed at the Sandbox's 8 GiB + 2 GiB swap limit ([sandbox].memory); "
+            "the next run reserves 750 MiB. "
+        )
     else:
         expected_lead = (
             "Killed for host out-of-memory: the host ran out of memory while the Sandbox "

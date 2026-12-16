@@ -33,12 +33,24 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from booley.core.timefmt import utc_now_rfc3339
-from booley.flows.memory_admission import held_reservation_mb, job_thread_count
+from booley.flows.memory_admission import (
+    held_reservation_mb,
+    job_thread_count,
+    next_reservation_mb,
+    read_sandbox_limit_and_margin,
+)
 from booley.runtime import job_slots
-from booley.runtime.endpoint_execution import current_job
+from booley.runtime.endpoint_execution import LimitOomContext, current_job
 from booley.runtime.oom_launcher import oom_launch_command
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.resource_history import append_records, is_doctor_run, memory_peak_mb
+from booley.runtime.resource_history import (
+    append_records,
+    history_key,
+    is_doctor_run,
+    load_records,
+    memory_peak_mb,
+    project_retained_records,
+)
 
 if TYPE_CHECKING:
     import resource
@@ -121,6 +133,9 @@ _label: ContextVar[ResourceLabel | None] = ContextVar("booley_resource_label", d
 
 
 _judged: ContextVar[JudgedCommands | None] = ContextVar("booley_judged_commands", default=None)
+_active_judged: ContextVar[tuple[JudgedCommands, ...]] = ContextVar(
+    "booley_active_judged_commands", default=()
+)
 
 
 class JudgedCommands:
@@ -176,9 +191,11 @@ def judged_commands(*, joinable: bool = False) -> Iterator[JudgedCommands]:
     held = JudgedCommands()
     held.joinable = joinable
     token = _judged.set(held)
+    active_token = _active_judged.set((*_active_judged.get(), held))
     try:
         yield held
     finally:
+        _active_judged.reset(active_token)
         _judged.reset(token)
         if held._builders:
             _append_to_history(held.records)
@@ -1026,18 +1043,65 @@ def record_command(
         held._builders.append(build)
 
 
+def limit_oom_context(
+    flow: str,
+    label: ResourceLabel,
+    flags: tuple[str, ...],
+    measurement: JobMeasurement,
+    result: Any,
+) -> LimitOomContext:
+    """Capture the Sandbox limit and next-run reservation for a Sandbox-limit OOM kill."""
+    limit_bytes, swap_bytes, margin = read_sandbox_limit_and_margin()
+    if is_doctor_run():
+        return LimitOomContext(
+            limit_bytes=limit_bytes,
+            swap_bytes=swap_bytes,
+            next_reservation_mb=None,
+            record_history=False,
+        )
+    new_records = history_records(flow, label, flags, measurement, result)
+    existing: list[dict[str, Any]] = []
+    booley_dir = _resolve_history_dir()
+    if booley_dir is not None:
+        try:
+            existing = load_records(booley_dir)
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Could not read Job resource history in %s for OOM context: %s", booley_dir, exc
+            )
+            existing = []
+    pending = [record for block in _active_judged.get() for record in block.records()]
+    projected = project_retained_records(existing, [*pending, *new_records])
+    reservation = next_reservation_mb(
+        projected, margin, [history_key(record) for record in new_records]
+    )
+    return LimitOomContext(
+        limit_bytes=limit_bytes,
+        swap_bytes=swap_bytes,
+        next_reservation_mb=reservation,
+        record_history=True,
+    )
+
+
+def _resolve_history_dir() -> Path | None:
+    booley_dir = _common_booley_dir.get()
+    if booley_dir is not None:
+        return booley_dir
+    from booley.core.booley_dir import BooleyPaths
+
+    try:
+        return BooleyPaths.from_ambient().common_dir
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _append_to_history(make_records: Callable[[], list[dict[str, Any]]]) -> None:
     """Append what *make_records* builds; Doctor runs, an unresolved Project and write errors skip it."""
     if is_doctor_run():
         return
-    booley_dir = _common_booley_dir.get()
+    booley_dir = _resolve_history_dir()
     if booley_dir is None:
-        from booley.core.booley_dir import BooleyPaths
-
-        try:
-            booley_dir = BooleyPaths.from_ambient().common_dir
-        except (OSError, RuntimeError, ValueError):
-            return
+        return
     try:
         append_records(booley_dir, make_records())
     except (OSError, ValueError) as exc:

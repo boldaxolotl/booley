@@ -11,6 +11,7 @@ run again: its Mutant is inconclusive and names the kill (ADR 0087).
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,14 +19,15 @@ from typing import TYPE_CHECKING, ClassVar, TypeVar
 
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.prepared_invocation import PreparedInvocation
+from booley.flows.tool_runs import oom_context_of, oom_kill_of
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import oom_kill_reason
 from booley.runtime.job_records import proc_cmdline
 
 if TYPE_CHECKING:
+    from booley.flows.base import SubprocessResult
     from booley.flows.job_estimates import JobRequest
     from booley.flows.mutation.flow import MutationFlow
-    from booley.flows.tool_runs import OomKill
     from booley.runtime.endpoint_execution import EndpointOutcome
 
 _Run = TypeVar("_Run")
@@ -73,14 +75,15 @@ class CampaignClaims:
             job=admission.work_item_label(target, tests),
         )
         try:
-            with admission.holding(token):
+            with admission.holding(token, keys=planned.keys):
                 yield
         finally:
             store.release(token)
 
     @staticmethod
     def run_once(
-        run: Callable[[], _Run], oom_kill: Callable[[_Run], OomKill | None]
+        run: Callable[[], _Run],
+        process: Callable[[_Run], subprocess.CompletedProcess[str] | SubprocessResult | None],
     ) -> tuple[_Run, str]:
         """Run *run* once; the run and its kill.
 
@@ -88,12 +91,15 @@ class CampaignClaims:
         OOM-killed). *run* holds its own claim.
         """
         result = run()
-        return result, _oom_kill_reason(oom_kill(result))
+        return result, _oom_kill_reason(process(result))
 
 
-def _oom_kill_reason(killed: OomKill | None) -> str:
+def _oom_kill_reason(process: subprocess.CompletedProcess[str] | SubprocessResult | None) -> str:
     """Why a run the OOM killer took says nothing about the Mutant; ``""`` when it was not taken."""
-    return "" if killed is None else oom_kill_reason(host=killed == "host")
+    killed = oom_kill_of(process)
+    if killed is None:
+        return ""
+    return oom_kill_reason(host=killed == "host", context=oom_context_of(process))
 
 
 @dataclass(frozen=True)
