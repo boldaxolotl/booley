@@ -92,7 +92,12 @@ def sandbox_limit_problems(config: Mapping[str, object]) -> tuple[tuple[str, str
 
 
 def sandbox_limit_problems_in_file(toml_path: Path) -> tuple[tuple[str, str], ...]:
-    """Validate raw ``[sandbox]`` limits in *toml_path* before defaults discard bad values."""
+    """Validate raw ``[sandbox]`` limits in *toml_path* before defaults discard bad values.
+
+    Returns ``()`` when *toml_path* does not exist, cannot be read, or fails to
+    parse as TOML; callers are expected to handle missing or malformed files
+    separately.
+    """
     if not toml_path.is_file():
         return ()
     try:
