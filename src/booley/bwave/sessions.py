@@ -533,7 +533,9 @@ _MARKER_CYCLE_SOFT_MAX = 10**10
 
 def _get_markers(sessions: dict, alias: str) -> dict:
     """Get markers dict for an alias (empty if none)."""
-    return sessions.get(alias, {}).get("markers", {})
+    entry = sessions.get(alias)
+    markers = entry.get("markers") if isinstance(entry, dict) else None
+    return markers if isinstance(markers, dict) else {}
 
 
 class MarkerLookup:
@@ -559,7 +561,7 @@ class MarkerLookup:
         return f"{header}\nNo markers are set on @{self._alias}."
 
     def cycle(self, token: str) -> int | None:
-        """The stored cycle for *token*, or None when it names no usable Marker."""
+        """The stored cycle for *token*, or None for non-marker syntax; exits 2 on unknown markers."""
         if token not in self._markers:
             if _is_unresolved_marker_candidate(token):
                 _exit_usage(self._unknown_marker_message(token))

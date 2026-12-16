@@ -927,6 +927,15 @@ _MARKER_ROWS: list[tuple[list[str], list[str], list[str], str | None]] = [
     (["signal"], ["-t", ":200us"], ["-t", ":200us"], None),
     (["diff"], ["100", "200t"], ["100", "200t"], None),
     (["value"], ["--at", "--async"], ["--at", "--async"], None),
+    (["signal"], ["-t", "15c:20c:30c"], ["-t", "15c:20c:30c"], None),
+    (["find", "sig", "1"], ["-s", "-t", "-t", "start:done"], ["-s", "-t", "-t", "10c:20c"], None),
+    (
+        ["distance", "a", "1"],
+        ["--to", "-t", "1", "-t", "start:done"],
+        ["--to", "-t", "1", "-t", "10c:20c"],
+        None,
+    ),
+    (["find", "sig", "1"], ["--", "-t", "typo"], ["--", "-t", "typo"], None),
     (["find", "sig", "1"], ["-t", "start:10ns"], ["-t", "10c:10ns"], "10ns"),
     (["diff"], ["5c", "done"], ["5c", "20c"], "5c"),
     (["find", "sig", "1"], ["--before", "5c"], ["--before", "5c"], "5c"),
@@ -1089,8 +1098,17 @@ def test_query_deleted_marker_exits_usage(tmp_path, capsys, fake_native):
             lambda t: [t, "wave", "-s", "*", "-t", "start:20c"],
             lambda t: ["wave", t, "-s", "*", "-t", "start:20c"],
         ),
+        (
+            lambda _t: ["value", "missing.fst", "--at", "start"],
+            lambda _t: ["value", "missing.fst", "--at", "start"],
+        ),
     ],
-    ids=["leading-trace-value", "subcommand-trace-value", "leading-trace-wave"],
+    ids=[
+        "leading-trace-value",
+        "subcommand-trace-value",
+        "leading-trace-wave",
+        "subcommand-missing-fst",
+    ],
 )
 def test_explicit_trace_path_skips_session_markers(
     tmp_path, fake_native, make_argv, make_expected
@@ -1110,6 +1128,22 @@ def test_explicit_trace_path_preserves_unknown_token(tmp_path, fake_native):
     forwarded = _forwarded(fake_native, trace, "value", "--at", "unknown")
 
     assert forwarded[:4] == ["value", trace, "--at", "unknown"]
+
+
+def test_query_null_markers_in_session(tmp_path, capsys, fake_native):
+    trace = tmp_path / "trace.fst"
+    trace.write_bytes(MINIMAL_FST_BYTES)
+    write_sessions({"dut": _make_entry(str(trace), markers=None)})
+
+    forwarded = _forwarded(fake_native, "@dut", "value", "--at", "10c")
+    assert forwarded[:4] == ["value", str(trace), "--at", "10c"]
+
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_query(argparse.Namespace(extra=["@dut", "value", "--at", "typo"]))
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "unknown marker 'typo' on @dut" in err
+    assert "No markers are set on @dut." in err
 
 
 def _help_section_lines(text: str, headings: tuple[str, ...]) -> list[str]:
