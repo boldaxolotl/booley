@@ -1902,12 +1902,26 @@ def test_exported_header_collisions_and_provider_cores(tmp_path: Path) -> None:
 def test_command_forwards_oom_kill_flags_to_command_result(
     tmp_path: Path, host_oom_kill: bool
 ) -> None:
+    from booley.runtime.endpoint_execution import LimitOomContext
+
     _write_target(tmp_path)
     handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
+    oom_context = (
+        None
+        if host_oom_kill
+        else LimitOomContext(
+            limit_bytes=8 * 1024**3, swap_bytes=2 * 1024**3, next_reservation_mb=750.0
+        )
+    )
     execution = VerilatorCoverageExecution(
         handle,
         invoke=lambda _cmd, **_kw: SubprocessResult(
-            returncode=-9, stdout="", stderr="", oom_killed=True, host_oom_kill=host_oom_kill
+            returncode=-9,
+            stdout="",
+            stderr="",
+            oom_killed=True,
+            host_oom_kill=host_oom_kill,
+            oom_context=oom_context,
         ),
         options=SimulationOptions(),
     )
@@ -1920,6 +1934,7 @@ def test_command_forwards_oom_kill_flags_to_command_result(
     assert result.returncode == -9
     assert result.oom_killed is True
     assert result.host_oom_kill is host_oom_kill
+    assert result.oom_context == oom_context
 
 
 @pytest.mark.parametrize("cocotb", [False, True], ids=["hdl", "cocotb"])

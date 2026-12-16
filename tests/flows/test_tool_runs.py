@@ -121,6 +121,85 @@ def test_a_tool_the_oom_killer_took_names_which_kill_it_was(
     assert record["outcome"] == outcome
 
 
+@pytest.mark.skipif(os.name == "nt", reason="SIGKILL is POSIX")
+def test_oom_killed_tool_run_records_limit_context_and_doctor_omission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.job_estimates import ResourceEstimator, memory_margin
+    from booley.flows.job_resources import judged_commands
+    from booley.flows.memory_admission import held_claim
+    from booley.runtime.job_slots import MemoryClaim, SlotToken
+    from tests.memory_budget_support import MIB, pin_budget
+
+    pin_budget(monkeypatch, 8192, swap_mib=2048)
+    rising_oom_events(monkeypatch, limit_reached=True)
+    killed = [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]
+    held_token = SlotToken(
+        job_class="memory",
+        role="interactive",
+        priority=0,
+        seq=1,
+        pid=os.getpid(),
+        n=1,
+        argv=[],
+        created_at="2026-01-01T00:00:00Z",
+        timeout_s=None,
+        path=tmp_path / "lease-1",
+        lease_id="lease-1",
+        memory=MemoryClaim(budget_mb=8192.0, reservation_mb=600.0),
+    )
+
+    with judged_commands():
+        with held_claim(held_token):
+            first = run_tool(
+                killed,
+                flow="mutation",
+                label=_LABEL,
+                cwd=tmp_path,
+                env=os.environ,
+                timeout=hang_guard_s(),
+            )
+        second = run_tool(
+            killed,
+            flow="mutation",
+            label=_LABEL,
+            cwd=tmp_path,
+            env=os.environ,
+            timeout=hang_guard_s(),
+        )
+        assert resource_history.load_records(tmp_path) == []
+
+    first_ctx = getattr(first, "oom_context", None)
+    second_ctx = getattr(second, "oom_context", None)
+    assert first_ctx is not None
+    assert (first_ctx.limit_bytes, first_ctx.swap_bytes, first_ctx.record_history) == (
+        8192 * MIB,
+        2048 * MIB,
+        True,
+    )
+    assert first_ctx.next_reservation_mb == 900.0
+    assert second_ctx is not None
+    assert second_ctx.next_reservation_mb == 900.0
+    flushed = resource_history.load_records(tmp_path)
+    estimated = ResourceEstimator(flushed, memory_margin=memory_margin(2048 * MIB)).estimate_keys(
+        [resource_history.history_key(flushed[0])]
+    )
+    assert second_ctx.next_reservation_mb == estimated.reservation_mb
+
+    monkeypatch.setenv(resource_history.DOCTOR_RUN_ENV, "1")
+    doctor_run = run_tool(
+        killed, flow="mutation", label=_LABEL, cwd=tmp_path, env=os.environ, timeout=hang_guard_s()
+    )
+    doctor_ctx = getattr(doctor_run, "oom_context", None)
+    assert doctor_ctx is not None
+    assert (doctor_ctx.limit_bytes, doctor_ctx.swap_bytes, doctor_ctx.record_history) == (
+        8192 * MIB,
+        2048 * MIB,
+        False,
+    )
+    assert doctor_ctx.next_reservation_mb is None
+
+
 def _start_monitor_after_tree_start(
     monkeypatch: pytest.MonkeyPatch, paths: dict[str, Path]
 ) -> None:
@@ -213,3 +292,76 @@ def test_a_tool_killed_mid_character_still_times_out_and_is_recorded(tmp_path: P
 
     [record] = resource_history.load_records(tmp_path)
     assert record["outcome"] == "timeout"
+
+
+def test_limit_oom_context_sees_enclosing_pending_and_applies_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.core.timefmt import utc_now_rfc3339
+    from booley.flows import job_resources, memory_admission
+    from booley.flows.base import SubprocessResult
+    from booley.flows.job_estimates import JobRequest, ResourceEstimator
+    from booley.flows.job_resources import JobMeasurement, ResourceLabel, Usage
+    from tests.memory_budget_support import pin_budget
+
+    def _meas(mib: int) -> JobMeasurement:
+        peak = mib * 1024 * 1024
+        return JobMeasurement(
+            interval_s=0.25,
+            overall=Usage(peak_rss=peak, peak_memory=peak, first_seen=0.0, last_seen=1.0),
+            phases={},
+            cpu_s=None,
+            oom_kill_delta=0,
+            solo=True,
+        )
+
+    pin_budget(monkeypatch, 4096)
+    monkeypatch.delenv(resource_history.DOCTOR_RUN_ENV, raising=False)
+
+    # 1. Enclosing pending records remain visible inside unjudged_commands().
+    big_label = ResourceLabel(target="soc", phase="yosys")
+    small_label = ResourceLabel(target="soc", phase="check")
+    req = JobRequest("synth", "soc", split_phases=("yosys", "check"))
+    ok_res = SubprocessResult(returncode=0, stdout="", stderr="", duration_s=1.0)
+    oom_res = SubprocessResult(
+        returncode=-9, stdout="", stderr="", duration_s=1.0, oom_killed=True
+    )
+    with (
+        job_resources.common_booley_dir_scope(tmp_path),
+        memory_admission.held_claim(None, requests=(req,)),
+        job_resources.judged_commands(),
+    ):
+        job_resources.record_command("synth", big_label, (), _meas(1000), ok_res)
+        with job_resources.unjudged_commands():
+            ctx = job_resources.limit_oom_context("synth", small_label, (), _meas(100), oom_res)
+            assert ctx.next_reservation_mb == 1250.0
+
+    # 2. Retention/eviction boundary: appending the 21st Job evicts the oldest high-peak Job.
+    evict_dir = tmp_path / "evict"
+    evict_dir.mkdir()
+    now = utc_now_rfc3339()
+    seed = [
+        {
+            "key": {"target": "evict", "phase": "sim_run", "flags": [], "test_run": ""},
+            "finished_at": now,
+            "peak_memory_mb": 1000.0 if i == 0 else 100.0,
+            "wall_s": 1.0,
+        }
+        for i in range(resource_history.MAX_JOBS_PER_KEY)
+    ]
+    resource_history.append_records(evict_dir, seed)
+    evict_label = ResourceLabel(target="evict", phase="sim_run")
+    oom_meas = _meas(100)
+    with job_resources.common_booley_dir_scope(evict_dir):
+        ctx = job_resources.limit_oom_context("sim", evict_label, (), oom_meas, oom_res)
+        job_resources.record_command("sim", evict_label, (), oom_meas, oom_res)
+    post = ResourceEstimator(
+        resource_history.load_records(evict_dir), memory_margin=memory_admission.ESTIMATE_MARGIN
+    )
+    assert ctx.next_reservation_mb == 150.0
+    assert (
+        ctx.next_reservation_mb
+        == post.estimate_keys(
+            [resource_history.HistoryKey("evict", "sim_run", (), "")]
+        ).reservation_mb
+    )

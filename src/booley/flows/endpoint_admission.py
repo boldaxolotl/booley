@@ -32,6 +32,7 @@ from booley.runtime.cpu_budget import available_cpu_count
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome, EndpointRejectedError
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV, ExecutionId
 from booley.runtime.job_records import proc_cmdline
+from booley.runtime.resource_history import HistoryKey
 from booley.runtime.shared_infra import load_job_budget_config
 from booley.runtime.supervised_execution import no_cancellation_cause
 
@@ -114,9 +115,11 @@ class AdmissionContext:
         return None if label is None else label.for_work_item(target, tests)
 
     @contextmanager
-    def holding(self, token: job_slots.SlotToken) -> Iterator[None]:
+    def holding(
+        self, token: job_slots.SlotToken, *, keys: Sequence[HistoryKey] | None = None
+    ) -> Iterator[None]:
         """Make *token* the claim the running work item holds, for its OOM lower bound."""
-        with held_claim(token):
+        with held_claim(token, keys=keys):
             yield
 
 
@@ -135,6 +138,7 @@ class _Claim:
     plan: MemoryAdmissionPlan | None = None
     threads: int | None = None
     sizing: MemorySizing | None = None
+    requests: tuple[JobRequest, ...] | None = None
 
 
 class AdmissionGate:
@@ -191,7 +195,7 @@ class AdmissionGate:
                     phase_plan = PhasePlan(memory_plan.phases, memory_plan.claim.reservation_mb)
                     scope.enter_context(shrinking(ReservationShrinker(phase_plan, store, token)))
                 scope.enter_context(fixed_job_threads(claim.threads))
-                scope.enter_context(held_claim(token))
+                scope.enter_context(held_claim(token, requests=claim.requests))
                 yield AdmissionContext(
                     mode="managed" if store is not None else "unmanaged",
                     slot_store=store,
@@ -411,17 +415,18 @@ def _acquire_memory_reservation(
         replan=planned.replan,
     )
     plan = planned.plan  # planned again while it waited, unless it was sized at once
+    held_requests = None if requests is None else tuple(requests)
     if endpoint.endpoint_kind == "specialist" or not claim.reserves:
         # Specialists and 0 MiB coordinators run no EDA tools under their own claim,
         # so they need no fixed_job_threads value and skip the extra store.snapshot() call.
-        return _Claim(store, token, plan, None, MemorySizing(project))
+        return _Claim(store, token, plan, None, MemorySizing(project), held_requests)
     try:
         threads = job_threads_at_start(store, available_cpu_count())
     except BaseException:
         # The caller never sees the token, so it cannot release it.
         store.release(token)
         raise
-    return _Claim(store, token, plan, threads, MemorySizing(project))
+    return _Claim(store, token, plan, threads, MemorySizing(project), held_requests)
 
 
 def _job_label(

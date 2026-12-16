@@ -114,7 +114,7 @@ from booley.flows.target_test_suite import (
     TargetTestSuite,
     require_runnable_target_test_suite,
 )
-from booley.flows.tool_runs import oom_kill_of
+from booley.flows.tool_runs import oom_context_of, oom_kill_of
 from booley.fusesoc import target_setup, target_sources
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import (
@@ -1713,7 +1713,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             ):
                 return self._build_elab(target, work_dir, build_path, mutation)
 
-        return self._claims.run_once(build, lambda elab: oom_kill_of(elab.process))
+        return self._claims.run_once(build, lambda elab: elab.process)
 
     @staticmethod
     def _build_job_request(target: str, work_dir: Path) -> JobRequest | None:
@@ -2082,6 +2082,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 stderr=run.stderr or "",
                 oom_killed=oom_kill is not None,
                 host_oom_kill=oom_kill == "host",
+                oom_context=oom_context_of(run),
             )
             if runs is not None:
                 runs.append(result)
@@ -2145,7 +2146,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 run.duration_s = _monotonic() - started
                 return run
 
-        run, oom_kill = self._claims.run_once(attempt, lambda run: oom_kill_of(run.process))
+        run, oom_kill = self._claims.run_once(attempt, lambda run: run.process)
         return replace(run, oom_kill=oom_kill)
 
     def _unit_job_request(

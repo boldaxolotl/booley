@@ -22,8 +22,10 @@ from booley.runtime.endpoint_execution import (
     EndpointOutcome,
     EndpointRejectedError,
     ExecutionResult,
+    LimitOomContext,
     execute_endpoint,
     job_attempt,
+    limit_oom_kill_explanation,
     normalize_completion_error,
     note_final_work_item_oom_kill,
     note_job_oom_kill,
@@ -428,3 +430,56 @@ def test_item_attempt_kill_stays_in_the_item() -> None:
         assert flow_only.oom_killed.is_set()
         assert work_item_oom_kill_reason() == ""
     assert work_item_oom_kill_reason() == ""  # outside any attempt
+
+
+def test_limit_oom_messages_format_numeric_limit_reservation_and_doctor() -> None:
+    mib = 1024 * 1024
+    gib = 1024 * mib
+    swap_ctx = LimitOomContext(limit_bytes=8 * gib, swap_bytes=2 * gib, next_reservation_mb=750.0)
+    mem_only_doctor = LimitOomContext(
+        limit_bytes=8 * gib, swap_bytes=0, next_reservation_mb=None, record_history=False
+    )
+    fallback_ctx = LimitOomContext(limit_bytes=None, swap_bytes=0, next_reservation_mb=None)
+
+    assert oom_kill_reason(host=False, context=swap_ctx) == (
+        "OOM-killed at the Sandbox's 8 GiB + 2 GiB swap limit ([sandbox].memory); "
+        "the next run reserves 750 MiB. Raise [sandbox].memory, or run with less in parallel."
+    )
+    assert oom_kill_reason(host=False, context=mem_only_doctor) == (
+        "OOM-killed at the Sandbox's 8 GiB limit ([sandbox].memory); "
+        "raise [sandbox].memory, or run with less in parallel."
+    )
+    assert oom_kill_reason(host=False, context=fallback_ctx) == (
+        "OOM-killed at the Sandbox's [sandbox].memory limit; "
+        "the next run reserves the raised memory estimate. "
+        "Raise [sandbox].memory, or run with less in parallel."
+    )
+    assert limit_oom_kill_explanation(LimitOomContext(next_reservation_mb=1331.2)) == (
+        "the next run reserves 1.3 GiB. Raise [sandbox].memory, or run with less in parallel."
+    )
+
+    def merged_job() -> EndpointOutcome:
+        note_job_oom_kill(
+            _COMMAND, context=LimitOomContext(limit_bytes=None, next_reservation_mb=512.0)
+        )
+        note_job_oom_kill(_COMMAND, context=swap_ctx)
+        return EndpointOutcome(exit_code=EXIT_ERROR, report_text="verdict")
+
+    res = execute_endpoint(_ScriptedEndpoint(merged_job), "prepared")
+    assert res.outcome.report_text == (
+        "Killed for out-of-memory: the Sandbox reached its 8 GiB + 2 GiB swap limit "
+        "([sandbox].memory) and the OOM killer took verilator (sim_build, Target sim_soc); "
+        "the next run reserves 750 MiB. Raise [sandbox].memory, or run with less in parallel."
+        "\nverdict"
+    )
+
+    def doctor_job() -> EndpointOutcome:
+        note_job_oom_kill(_COMMAND, context=mem_only_doctor)
+        return EndpointOutcome(exit_code=EXIT_ERROR, report_text="verdict")
+
+    doc_res = execute_endpoint(_ScriptedEndpoint(doctor_job), "prepared")
+    assert doc_res.outcome.report_text == (
+        "Killed for out-of-memory: the Sandbox reached its 8 GiB limit ([sandbox].memory) "
+        "and the OOM killer took verilator (sim_build, Target sim_soc); "
+        "raise [sandbox].memory, or run with less in parallel.\nverdict"
+    )

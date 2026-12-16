@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import statistics
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -276,6 +277,47 @@ def _prune_group(conn: Any, group: _GroupKey) -> None:
         if (row_id if job_id is None else str(job_id)) not in keep
     ]
     conn.executemany("DELETE FROM resource_history WHERE id = ?", evict_ids)
+
+
+def project_retained_records(
+    existing: Sequence[dict[str, Any]],
+    incoming: Sequence[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Project what ``append_records`` retains after appending *incoming* to *existing*, read-only."""
+    combined = [*existing, *incoming]
+    if not combined:
+        return []
+    cutoff = ((now or datetime.now(UTC)) - MAX_KEY_AGE).timestamp()
+    by_key: dict[HistoryKey, list[tuple[int, dict[str, Any]]]] = {}
+    for pos, record in enumerate(combined):
+        by_key.setdefault(history_key(record), []).append((pos, record))
+    touched = {history_key(record) for record in incoming}
+    kept_positions: set[int] = set()
+    for key, entries in by_key.items():
+        epochs = [
+            parse_timestamp(rec["finished_at"]).timestamp()
+            for _, rec in entries
+            if isinstance(rec.get("finished_at"), str)
+        ]
+        if epochs and max(epochs) < cutoff:
+            continue
+        retained = entries
+        if key in touched:
+            job_keys = [
+                (pos, pos if rec.get("job") is None else str(rec["job"])) for pos, rec in entries
+            ]
+            distinct_jobs = sorted({job_key for _, job_key in job_keys}, key=_age_rank)
+            if len(distinct_jobs) > MAX_JOBS_PER_KEY:
+                keep_jobs = set(distinct_jobs[-MAX_JOBS_PER_KEY:])
+                retained = [
+                    (pos, rec)
+                    for (pos, rec), (_, job_key) in zip(entries, job_keys, strict=True)
+                    if job_key in keep_jobs
+                ]
+        kept_positions.update(pos for pos, _ in retained)
+    return [record for pos, record in enumerate(combined) if pos in kept_positions]
 
 
 def append_records(booley_dir: Path, records: list[dict[str, Any]]) -> None:
