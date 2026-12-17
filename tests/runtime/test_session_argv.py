@@ -14,6 +14,7 @@ from tests.host_platform_fake import use_windows_paths
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
+from booley.audit import resource_policy
 from booley.config import gateway
 from booley.core import docker_cli
 from booley.runtime import auth_token, sandbox_spec
@@ -186,7 +187,22 @@ def test_launch_ignores_leftover_claude_token_and_forwards_export(
 
 
 _POLICY = "credential environment violates Sandbox policy"
-_REFRESH = "requires the launching process credential"
+_MISSING_ANTHROPIC = (
+    r"^API-key policy requires ANTHROPIC_API_KEY, which is not set in this "
+    r"environment; export ANTHROPIC_API_KEY and retry$"
+)
+_MISSING_OPENAI = (
+    r"^API-key policy requires OPENAI_API_KEY, which is not set in this "
+    r"environment; export OPENAI_API_KEY and retry$"
+)
+_UNFORWARDED_ANTHROPIC = (
+    r"^API-key policy requires ANTHROPIC_API_KEY, which this Sandbox spec does not "
+    r"forward; refresh the Sandbox$"
+)
+_UNFORWARDED_OPENAI = (
+    r"^API-key policy requires OPENAI_API_KEY, which this Sandbox spec does not "
+    r"forward; refresh the Sandbox$"
+)
 _GATEWAY_KEYS = (gateway.GATEWAY_URL_ENV, gateway.GATEWAY_TOKEN_ENV)
 
 
@@ -263,6 +279,22 @@ class TestDockerRunArgvFromSpec:
     ) -> None:
         with pytest.raises(session_argv.SessionError):
             session_argv.docker_run_argv_from_spec(_typed_spec(workspace, **overrides), name)
+
+    def test_memory_parser_agrees_with_resource_policy(
+        self, workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _isolate_env(monkeypatch, tmp_path)
+        for valid in ("8g", "512M", "2048"):
+            assert resource_policy.parse_memory_limit(valid) is not None, valid
+            session_argv.docker_run_argv_from_spec(
+                _typed_spec(workspace, memory=valid, memory_swap=valid), "c1"
+            )
+        for invalid in ("8 gigs", "8 g", " 8g ", "0", "0g", "08g"):
+            assert resource_policy.parse_memory_limit(invalid) is None, invalid
+            with pytest.raises(session_argv.SessionError):
+                session_argv.docker_run_argv_from_spec(
+                    _typed_spec(workspace, memory=invalid, memory_swap=""), "c1"
+                )
 
     def test_forwards_permitted_secrets_via_child_env_only(
         self, workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -405,21 +437,21 @@ class TestDockerRunArgvFromSpec:
                 {"cli_policies": {"claude": "api_key"}},
                 {},
                 None,
-                _REFRESH,
+                _MISSING_ANTHROPIC,
                 id="api-key-not-forwarded",
             ),
             pytest.param(
                 {"cli_policies": {"claude": "api_key"}},
                 {"ANTHROPIC_API_KEY": "SYNTHETIC_LATE_KEY"},
                 None,
-                _REFRESH,
+                _UNFORWARDED_ANTHROPIC,
                 id="late-claude-export",
             ),
             pytest.param(
                 {"agent_app": "codex", "cli_policies": {"codex": "api_key"}},
                 {"OPENAI_API_KEY": "SYNTHETIC_LATE_KEY"},
                 None,
-                _REFRESH,
+                _UNFORWARDED_OPENAI,
                 id="late-codex-export",
             ),
             pytest.param(
@@ -429,8 +461,15 @@ class TestDockerRunArgvFromSpec:
                 },
                 {"ANTHROPIC_API_KEY": "  "},
                 None,
-                _REFRESH,
+                _MISSING_ANTHROPIC,
                 id="blank-api-key",
+            ),
+            pytest.param(
+                {"agent_app": "codex", "cli_policies": {"codex": "api_key"}},
+                {},
+                None,
+                _MISSING_OPENAI,
+                id="codex-api-key-missing",
             ),
         ],
     )

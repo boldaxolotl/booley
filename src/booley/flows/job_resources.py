@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from booley.audit import resource_policy
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.memory_admission import (
     held_reservation_mb,
@@ -88,7 +89,6 @@ _LAUNCHER_KILL_RE = re.compile(
     r"|%Error: Verilator threw signal 9\b[^\n]*?)[ \t\r]*$",
     re.MULTILINE,
 )
-_CGROUP_MEMORY_EVENTS = Path("/sys/fs/cgroup/memory.events")
 _CGROUP_MEMORY_CURRENT = Path("/sys/fs/cgroup/memory.current")
 # Bounds one sample's walk of a temporary directory.
 _SAMPLE_ENTRY_LIMIT = 100_000
@@ -280,33 +280,6 @@ def resource_phase(
 def current_label() -> ResourceLabel | None:
     """Return the label set by the enclosing lifecycle stage, if any."""
     return _label.get()
-
-
-@dataclass(frozen=True)
-class MemoryEvents:
-    """Cumulative counters from one read of the cgroup's ``memory.events``.
-
-    ``oom_kill`` counts every process of the cgroup an OOM killer took, the
-    host's too; ``oom`` counts only the times the cgroup reached its own limit.
-    A counter that is absent or unreadable is ``None``.
-    """
-
-    oom_kill: int | None
-    oom: int | None
-
-
-def cgroup_memory_events() -> MemoryEvents:
-    """Read both OOM counters from a single snapshot of this cgroup's events."""
-    try:
-        text = _CGROUP_MEMORY_EVENTS.read_text(encoding="utf-8")
-    except OSError:
-        return MemoryEvents(None, None)
-    counters: dict[str, int | None] = {"oom_kill": None, "oom": None}
-    for line in text.splitlines():
-        key, _, raw = line.partition(" ")
-        if key in counters:
-            counters[key] = int(raw) if raw.strip().isdigit() else None
-    return MemoryEvents(counters["oom_kill"], counters["oom"])
 
 
 def _container_memory_bytes() -> int | None:
@@ -725,7 +698,7 @@ class JobResourceMonitor:
         self._pid = pid
         self._ticket = _IN_PROCESS.enter()
         try:
-            self._events_before = cgroup_memory_events()
+            self._events_before = resource_policy.cgroup_memory_events()
             self._children_before = _children_rusage()
             self._container_start = _container_memory_bytes()
             self._others_before = _other_jobs_hold_slots()
@@ -755,7 +728,7 @@ class JobResourceMonitor:
     def _measure(self, reaped_peak_bytes: int | None) -> JobMeasurement:
         # Read the children's usage before leaving: a command that starts after the
         # read makes this window not alone, and none can start and reap in between.
-        events_after, after = cgroup_memory_events(), _children_rusage()
+        events_after, after = resource_policy.cgroup_memory_events(), _children_rusage()
         alone = _IN_PROCESS.leave(self._ticket)
         others = (self._others_before, _other_jobs_hold_slots())
         before = self._children_before

@@ -464,6 +464,7 @@ def required_outputs(design_name: str, tool: str) -> tuple[tuple[str, bool], ...
     return (
         ("reports/timing/overall.rpt", True),
         ("reports/timing/overall.csv.rpt", False),
+        ("reports/timing/hold.rpt", True),
         (f"openroad_{design_name}.v", True),
     )
 

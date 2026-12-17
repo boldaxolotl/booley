@@ -25,6 +25,7 @@ import stat
 import subprocess
 import sys
 import tomllib
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -286,6 +287,23 @@ class TestFullInitRerun:
         assert "project_git_hooks — current" in output
         assert "interactive — current" in output
         assert _filesystem_snapshot(repo) == before
+
+    def test_check_only_on_fresh_repo_emits_no_warnings_or_git_128(
+        self, repo: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = _init_args()
+        args.check_only = True
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            rc = init_cmd.run_init(args, repo)
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert rc == 1
+        assert [str(w.message) for w in caught] == []
+        assert "UserWarning" not in combined
+        assert "git exited 128" not in combined
+        assert "could not inspect published Project state" not in combined
+        assert not (repo / ".booley").exists()
 
     @pytest.mark.timeout(120)
     def test_check_only_exits_pending_when_managed_tag_is_missing(

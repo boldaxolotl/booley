@@ -985,14 +985,20 @@ def test_report_size_reaches_the_backend_but_not_the_recipe(
     synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     synth_cli.configure_for_real(monkeypatch, tmp_path / "pdk")
+    synth_cli.resolution.resolve = _resolving(
+        lambda root: _with_synth_mode(_fake_synth_resolved(root), "physical")
+    )
     default_recipe = synth_cli.plan()["work_units"][0]["recipe"]
     synth_cli.config("timing_report_paths = 3\n")
-    synth_cli.resolution.resolve = _resolving(_fake_synth_resolved)
 
     assert synth_cli.plan()["work_units"][0]["recipe"] == default_recipe
     # The rendered build dir has no tool output here, so the verdict is not the claim.
     synth_cli.run()
-    assert synth_cli.configure.plans["lite"].spec.timing.report_paths == 3
+    plan = synth_cli.configure.plans["lite"]
+    assert plan.spec.timing.report_paths == 3
+    script = (plan.build_dir / "run_openroad.tcl").read_text(encoding="utf-8")
+    assert "report_checks -path_delay min -sort_by_slack -group_path_count 3 " in script
+    assert "reports/timing/hold.rpt" in script
 
 
 def _physical_target_without_usable_sdc(case: str, project: Path):
@@ -2194,6 +2200,7 @@ _PHYSICAL_FILES = {
     "openroad_dut.v": "module dut; endmodule\n",
     "reports/timing/overall.rpt": "timing report\n",
     "reports/timing/overall.csv.rpt": "",
+    "reports/timing/hold.rpt": "hold timing report\n",
 }
 
 
@@ -2496,6 +2503,7 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
             "openroad_dut.v": "module dut; endmodule\n",
             "reports/timing/overall.rpt": "timing report\n",
             "reports/timing/overall.csv.rpt": "",
+            "reports/timing/hold.rpt": "hold timing report\n",
         },
         "mode": "physical",
         "exit_code": EXIT_FAILURE,
@@ -2585,10 +2593,14 @@ def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) 
     live_log.write_text("rewritten later\n", encoding="utf-8")
     assert published_log.read_text(encoding="utf-8") == log_text
     if case == "physical":
-        live_report = synth_cli.project / published["live_dirs"]["timing"] / "overall.rpt"
-        live_report.write_text("rewritten later\n", encoding="utf-8")
-        copied = synth_cli.project / published["timing"] / "overall.rpt"
-        assert copied.read_text(encoding="utf-8") == "timing report\n"
+        for name, content in (
+            ("overall.rpt", "timing report\n"),
+            ("hold.rpt", "hold timing report\n"),
+        ):
+            live_report = synth_cli.project / published["live_dirs"]["timing"] / name
+            live_report.write_text("rewritten later\n", encoding="utf-8")
+            copied = synth_cli.project / published["timing"] / name
+            assert copied.read_text(encoding="utf-8") == content
 
 
 def test_numbered_log_publication_failure_is_best_effort(synth_cli: SynthCli) -> None:
@@ -3365,10 +3377,18 @@ def test_baseline_timing_reports_are_published_beside_candidate(
         )
     )
     timing = _sta(0.5, ("clk", 4.0, 0.5, 0.1))
-    baseline = {**_physical_files(timing), "reports/timing/overall.rpt": "baseline timing"}
+    baseline = {
+        **_physical_files(timing),
+        "reports/timing/overall.rpt": "baseline timing",
+        "reports/timing/hold.rpt": "baseline hold",
+    }
     if case == "absent":
         baseline = {k: v for k, v in baseline.items() if not k.startswith("reports/")}
-    candidate = {**_physical_files(timing), "reports/timing/overall.rpt": "candidate timing"}
+    candidate = {
+        **_physical_files(timing),
+        "reports/timing/overall.rpt": "candidate timing",
+        "reports/timing/hold.rpt": "candidate hold",
+    }
     _baseline_then_candidate(synth_cli, (_ok(), baseline), (_ok(), candidate))
     real_publish = artifacts.publish_file
 
@@ -3394,10 +3414,15 @@ def test_baseline_timing_reports_are_published_beside_candidate(
     assert report["implementation"]["status"]["grade"] == "pass"
     assert report["artifacts"]["timing"] == "reports/synth/1/artifacts/synth_lite/timing"
     assert (published / "timing" / "overall.rpt").read_text("utf-8") == "candidate timing"
+    assert (published / "timing" / "hold.rpt").read_text("utf-8") == "candidate hold"
     if case == "published":
         assert pointer == "reports/synth/1/artifacts/synth_lite/baseline_timing"
-        copied = published / "baseline_timing" / "overall.rpt"
-        assert copied.read_text(encoding="utf-8") == "baseline timing"
+        assert (published / "baseline_timing" / "overall.rpt").read_text(encoding="utf-8") == (
+            "baseline timing"
+        )
+        assert (published / "baseline_timing" / "hold.rpt").read_text(encoding="utf-8") == (
+            "baseline hold"
+        )
         assert "timing_unavailable" not in report["baseline"]
         return
     assert pointer is None
@@ -3768,6 +3793,7 @@ def test_captured_mapped_latch_physical_report(synth_cli: SynthCli, waived: bool
                 "openroad_dut.v": "module dut; endmodule\n",
                 "reports/timing/overall.rpt": "timing report\n",
                 "reports/timing/overall.csv.rpt": "",
+                "reports/timing/hold.rpt": "hold timing report\n",
             },
         },
     )
@@ -3803,6 +3829,7 @@ def _no_path_physical_case(*, waived: bool, **extra) -> dict:
             "openroad_dut.v": "module dut; endmodule\n",
             "reports/timing/overall.rpt": "No paths found.\n",
             "reports/timing/overall.csv.rpt": "",
+            "reports/timing/hold.rpt": "No paths found.\n",
         },
         **extra,
     }
@@ -4284,6 +4311,7 @@ def test_earlier_loop_physical_native_boundary(synth_cli: SynthCli, degraded, fi
         "openroad_dut.v": "module dut; endmodule\n",
         "reports/timing/overall.rpt": "timing report\n",
         "reports/timing/overall.csv.rpt": "",
+        "reports/timing/hold.rpt": "hold timing report\n",
     }
     artifact_name = "check_dut.txt" if degraded == "final_check" else "premap_check_dut.txt"
     if final is not None:

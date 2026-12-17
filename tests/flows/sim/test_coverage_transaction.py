@@ -859,3 +859,16 @@ def test_direct_coverage_outcome_includes_metrics(tmp_path):
         assert coverage_metrics(edge) == {
             "line": {"percent": percent, "threshold": 66.67, "met": met}
         }
+
+
+def test_direct_coverage_build_failure_reports_not_run(tmp_path):
+    class _BuildFailExecution(NativeExecution):
+        def build(self, request):
+            self.builds += 1
+            return SimulationBuildResult(False, "%Error: syntax error")
+
+    plan = target_plan(project(tmp_path), tmp_path, tests=("reset",))
+    outcome = run_target(plan, _BuildFailExecution())
+    assert outcome.exit_code == 2
+    assert outcome.detail["passed"] is None
+    assert outcome.detail["simulation"] == "not_run"

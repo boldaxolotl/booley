@@ -72,6 +72,7 @@ from booley.flows.sim.verilator_coverage import (
     build_collection,
     collect_aborted_snapshot,
     collect_test_run,
+    coverage_build_warning_hint,
     not_run_test_run,
 )
 
@@ -483,7 +484,9 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
         started = time.monotonic()
         settled = self._shared_build(request)
         if settled.failure is not None:
-            return blocked_shared_result(request, settled.failure, time.monotonic() - started)
+            return blocked_shared_result(
+                request, settled.failure, time.monotonic() - started, grade="error"
+            )
         ready = settled.ready
         assert ready is not None, "a build that did not fail is ready"
         index = cast(int, request.work_item["ordinal"]) + 1
@@ -705,7 +708,9 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
         if settled.failure is not None:
             raw_tail = settled.failure.raw_output_tail
             assert raw_tail is not None
-            replay_build = SimulationBuildResult(False, raw_tail, output_is_tail=True)
+            replay_build = SimulationBuildResult(
+                False, raw_tail, output_is_tail=True, warning_hint=settled.failure.warning_hint
+            )
             replay_exec = self._execution(request)
             directory, build_result, bundle_id = (
                 settled.failure.directory,
@@ -737,8 +742,10 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
             elapsed=time.monotonic() - started,
             evidence=evidence,
             error_diagnostics=errors,
-            # The Test Runs carry the verdicts; the merge's grade is the aggregate of theirs.
-            grade=aggregate_grade(grades, complete=True),
+            # Coverage build failures grade as error regardless of earlier item grades.
+            grade=(
+                "error" if settled.failure is not None else aggregate_grade(grades, complete=True)
+            ),
         )
 
     def _collect(
@@ -839,11 +846,13 @@ def _verify_or_carry(checked: VerifiedBundle) -> None:
 
 def _coverage_build_failure(build: SimulationBuildResult) -> BuildFailureInfo:
     detail = build.output.rstrip()[-1536:] or BUILD_FAILED_REASON
+    warning_hint = build.warning_hint or coverage_build_warning_hint(build.output)
     return BuildFailureInfo(
         infrastructure=False,
         build_detail=detail,
         observation_detail=detail,
         raw_output_tail=build.output.strip()[-1000:],
+        warning_hint=warning_hint,
     )
 
 

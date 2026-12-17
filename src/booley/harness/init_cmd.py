@@ -1355,6 +1355,8 @@ def _is_published_project(project_root: Path) -> bool:
         booley_dir = BooleyPaths.from_ambient(project_root).checkout_dir
     except FileNotFoundError:
         return False
+    if not booley_dir.is_dir():
+        return False
     if not _has_published_project_origin(booley_dir):
         return False
     local_commits = _query_project_git(

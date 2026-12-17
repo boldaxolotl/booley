@@ -115,7 +115,12 @@ def test_not_serving_fails_with_log_tail_and_remedy(
     log.write_text("\n\n".join(lines) + "\n\n", encoding="utf-8", newline="\n")
 
     report = reg.inspect_http_server(
-        reg.HttpServerInspectionRequest(("claude",), log, grade_catalog=_must_not_grade)
+        reg.HttpServerInspectionRequest(
+            ("claude",),
+            log,
+            grade_catalog=_must_not_grade,
+            memory_events_path=tmp_path / "absent.events",
+        )
     )
 
     assert [finding.severity for finding in report.findings] == [Severity.FAIL]
@@ -140,7 +145,11 @@ def test_not_serving_reports_unusable_log(closed_port: int, tmp_path: Path, kind
     elif kind == "empty":
         log.write_bytes(b"\n  \n")
 
-    report = reg.inspect_http_server(reg.HttpServerInspectionRequest(("codex",), log))
+    report = reg.inspect_http_server(
+        reg.HttpServerInspectionRequest(
+            ("codex",), log, memory_events_path=tmp_path / "absent.events"
+        )
+    )
 
     assert [finding.severity for finding in report.findings] == [Severity.FAIL]
     assert "booley init --seed" in report.findings[0].fix
@@ -148,6 +157,54 @@ def test_not_serving_reports_unusable_log(closed_port: int, tmp_path: Path, kind
     (detail,) = report.details
     assert f"server log {log} is {kind}" in detail.message
     assert detail.verbose_only is False
+
+
+def test_not_serving_with_cgroup_oom_kills_mentions_oom_and_memory(
+    closed_port: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    log = tmp_path / "server.log"
+    events = tmp_path / "memory.events"
+
+    events.write_bytes(b"oom 1\noom_kill 1\n")
+    report = reg.inspect_http_server(
+        reg.HttpServerInspectionRequest(
+            ("claude",), log, grade_catalog=_must_not_grade, memory_events_path=events
+        )
+    )
+    assert [f.severity for f in report.findings] == [Severity.FAIL]
+    assert f"127.0.0.1:{closed_port}" in report.findings[0].message
+    assert "1 OOM kill" in report.findings[0].fix
+    assert "1 OOM kills" not in report.findings[0].fix
+    assert "raise [sandbox].memory" in report.findings[0].fix
+    assert "recreate the Sandbox" in report.findings[0].fix
+
+    events.write_bytes(b"oom 2\noom_kill 3\n")
+    report = reg.inspect_http_server(
+        reg.HttpServerInspectionRequest(("claude",), log, memory_events_path=events)
+    )
+    assert "3 OOM kills" in report.findings[0].fix
+    assert "raise [sandbox].memory" in report.findings[0].fix
+
+    events.write_bytes(b"oom 1\noom_kill 0\n")
+    report = reg.inspect_http_server(
+        reg.HttpServerInspectionRequest(("claude",), log, memory_events_path=events)
+    )
+    assert report.findings[0].fix == (
+        "run `booley init --seed` on the host, then rebuild or reopen the Sandbox"
+    )
+
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    events.write_bytes(b"oom 2\noom_kill 2\n")
+    report = reg.inspect_http_server(
+        reg.HttpServerInspectionRequest(("claude",), log, memory_events_path=events)
+    )
+    fix = report.findings[0].fix
+    assert "2 OOM kills" in fix
+    assert "devcontainer spec" in fix
+    assert "[sandbox].memory is not applied" in fix
+    assert "raise [sandbox].memory" not in fix
+    assert "on the host" not in fix
+    assert "session refresh" not in fix
 
 
 def test_no_agent_cli_skips(tmp_path: Path) -> None:

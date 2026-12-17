@@ -1991,3 +1991,22 @@ def test_verilator_coverage_execution_binds_recovered_bundle_without_rebuilding(
     assert Path(captured["work"].work_dir) == evidence_root
     if cocotb:
         assert captured["work"].adapter == "cocotb"
+
+
+def test_failed_build_result_extracts_warning_hint_before_50_line_truncation() -> None:
+    filler = "\n".join(f"note line {i}" for i in range(60))
+    full_output = (
+        "%Warning-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+        f"{filler}\n"
+        "%Error: Exiting due to 1 warning(s)\n"
+    )
+    tail = "\n".join(full_output.splitlines()[-50:])
+    assert "UNOPTFLAT" not in tail
+    outcome = SimpleNamespace(
+        infrastructure_failure=None,
+        tests=[SimpleNamespace(build=SimpleNamespace(output=full_output), error_tail=tail)],
+    )
+    result = verilator_coverage_execution._failed_build_result(outcome, PINNED_VERILATOR)  # type: ignore[arg-type]
+    assert result.warning_hint is not None
+    assert "-Wno-UNOPTFLAT" in result.warning_hint
+    assert "flow_options.verilator_options" in result.warning_hint

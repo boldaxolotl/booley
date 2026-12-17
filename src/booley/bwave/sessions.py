@@ -491,6 +491,14 @@ def is_time_token(name: str) -> bool:
     return _TIME_TOKEN.fullmatch(name) is not None
 
 
+def _is_unresolved_marker_candidate(token: str) -> bool:
+    """True when *token* looks like an unresolved marker name rather than time/flag syntax."""
+    stripped = token.strip()
+    if not stripped or stripped.startswith("-") or ":" in stripped:
+        return False
+    return not is_time_token(stripped)
+
+
 def _validate_marker_name(name: str) -> bool:
     """Marker names must contain at least one non-digit character, no
     whitespace or ':' (it separates the ends of a -t range), no leading dash
@@ -525,7 +533,9 @@ _MARKER_CYCLE_SOFT_MAX = 10**10
 
 def _get_markers(sessions: dict, alias: str) -> dict:
     """Get markers dict for an alias (empty if none)."""
-    return sessions.get(alias, {}).get("markers", {})
+    entry = sessions.get(alias)
+    markers = entry.get("markers") if isinstance(entry, dict) else None
+    return markers if isinstance(markers, dict) else {}
 
 
 class MarkerLookup:
@@ -540,9 +550,21 @@ class MarkerLookup:
         self._markers = markers
         self._warned: set[str] = set()
 
+    def _unknown_marker_message(self, token: str) -> str:
+        available = sorted(name for name in self._markers if not is_time_token(name))
+        header = (
+            f"ERROR: unknown marker '{token}' on @{self._alias} "
+            "(not a stored marker or valid time token)."
+        )
+        if available:
+            return f"{header}\nAvailable markers: {', '.join(available)}"
+        return f"{header}\nNo markers are set on @{self._alias}."
+
     def cycle(self, token: str) -> int | None:
-        """The stored cycle for *token*, or None when it names no usable Marker."""
+        """The stored cycle for *token*, or None for non-marker syntax; exits 2 on unknown markers."""
         if token not in self._markers:
+            if _is_unresolved_marker_candidate(token):
+                _exit_usage(self._unknown_marker_message(token))
             return None
         if is_time_token(token):
             if token not in self._warned:

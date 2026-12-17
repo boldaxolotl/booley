@@ -1,12 +1,13 @@
-"""The one fake of the container's OOM event counters (``job_resources.cgroup_memory_events``)."""
+"""The one fake of the container's OOM event counters (``resource_policy.cgroup_memory_events``)."""
 
 from __future__ import annotations
 
 import itertools
+from pathlib import Path
 
 import pytest
 
-from booley.flows import job_resources
+from booley.audit import resource_policy
 
 
 def rising_oom_events(monkeypatch: pytest.MonkeyPatch, *, limit_reached: bool) -> None:
@@ -15,9 +16,9 @@ def rising_oom_events(monkeypatch: pytest.MonkeyPatch, *, limit_reached: bool) -
     """
     counter = itertools.count()
 
-    def events() -> job_resources.MemoryEvents:
+    def events(_path: Path | None = None) -> resource_policy.MemoryEvents:
         kills = next(counter)
-        return job_resources.MemoryEvents(kills, kills if limit_reached else 0)
+        return resource_policy.MemoryEvents(kills, kills if limit_reached else 0)
 
     # The boundary: the one function that reads the cgroup's memory.events file.
-    monkeypatch.setattr(job_resources, "cgroup_memory_events", events)
+    monkeypatch.setattr(resource_policy, "cgroup_memory_events", events)
