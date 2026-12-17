@@ -336,16 +336,22 @@ def test_real_public_and_module_execution_preserve_reports(
     assert all(payload["detail"] == {"duration": 9} for payload in payloads)
 
 
-def test_endpoint_help_is_allowed_on_host(tmp_path, capsys):
+@pytest.mark.parametrize("name", ["reviewer", "coverage_analyst"])
+def test_endpoint_help_is_allowed_on_host(tmp_path, capsys, name):
+    from booley.flows.endpoint_cli import human_endpoint_parser
+
     with pytest.raises(SystemExit) as error:
-        specialist_command(["reviewer", "--help"], tmp_path)
+        specialist_command([name, "--help"], tmp_path)
     assert error.value.code == 0
-    output = capsys.readouterr().out
+    output = " ".join(capsys.readouterr().out.split())
     for flag in ["--project", "--report-dir", "--max-turns", "--timeout"]:
         assert flag in output
+    assert "minimum 10m (600s)" in output
+    assert "not supported on Codex" in output
     assert "--diagnostic" not in output
     assert "--work-dir" not in output
     assert "--timeout-ms" not in output
+    assert "minimum " not in human_endpoint_parser(ProjectSpecialist()).format_help()
 
 
 def test_specialists_have_no_model_flag_or_schema_field():
