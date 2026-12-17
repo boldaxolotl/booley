@@ -38,6 +38,7 @@ class JobArtifactCache:
         self._overflow: dict[tuple[Path, str], Iterator[tuple[int, int, Path]]] = {}
         self._directories: set[Path] = set()
         self._job_reports: dict[Path, dict[str, Artifact]] = {}
+        self._job_results: dict[Path, dict[str, Artifact]] = {}
         self.diagnostics: list[str] = []
 
     def complete(self) -> None:
@@ -77,8 +78,15 @@ class JobArtifactCache:
         """
         root = _absolute(root)
         if root not in self._job_reports:
-            self._job_reports[root] = self._index_job_reports(root)
+            self._job_reports[root] = self._index_job_files(root, "report.json")
         return self._job_reports[root].get(run_id)
+
+    def find_job_result(self, root: Path, run_id: str) -> Artifact | None:
+        """The result a Job keeps in its own directory under the records *root*."""
+        root = _absolute(root)
+        if root not in self._job_results:
+            self._job_results[root] = self._index_job_files(root, "result.json")
+        return self._job_results[root].get(run_id)
 
     def _base_of(self, path: Path) -> Path | None:
         """The Project or allowed extra root holding *path*, if any."""
@@ -147,11 +155,16 @@ class JobArtifactCache:
             self._load(entry, endpoint, result)
         return result
 
-    def _index_job_reports(self, root: Path) -> dict[str, Artifact]:
+    def _index_job_files(self, root: Path, filename: str) -> dict[str, Artifact]:
         candidates: list[tuple[int, int, Path]] = []
         try:
             for directory in root.iterdir():
-                self._candidate(job_records.job_report_path(directory.name, root), candidates)
+                path = (
+                    job_records.job_report_path(directory.name, root)
+                    if filename == "report.json"
+                    else root / directory.name / filename
+                )
+                self._candidate(path, candidates)
         except OSError:
             return {}
         candidates.sort(key=lambda item: item[0], reverse=True)

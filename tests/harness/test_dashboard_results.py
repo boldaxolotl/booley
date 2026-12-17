@@ -1350,3 +1350,178 @@ def test_report_presentation_metrics_highlights():
     assert present_job_report(
         {"detail": {"mode": "clean", "issues": 2}}, endpoint="reviewer", exit_code=0, argv=[]
     ).metrics == (ResultLine("Pending", "2", "warn"),)
+
+
+def test_measure_report_and_result_summary_presentation():
+    def _counts(**overrides: object) -> dict[str, object]:
+        keys = (
+            "enforced",
+            "unmet",
+            "error",
+            "enforced_error",
+            "enforced_not_evaluated",
+            "tracked_error",
+            "tracked_not_evaluated",
+        )
+        return {**dict.fromkeys(keys, 0), "enforced": 5, **overrides}
+
+    green_view = {
+        "run_id": "m-green",
+        "status": "completed",
+        "rules": [{"identity": "core#synth", "flow": "synth", "target": "core"}],
+        "tables": [
+            {
+                "identity": "core#synth",
+                "flow": "synth",
+                "results": [{"key": "area_um2_max", "bound": {"limit": "max"}, "verdict": "met"}],
+            }
+        ],
+        "view": {"counts": _counts(), "amber": [], "target": None, "excerpts": []},
+    }
+    green = present_job_report(green_view, endpoint="measure", exit_code=0, argv=[])
+    assert green.flow_word == ResultLine("Flow result", "PASSED", "pass")
+    assert green.headline == "5 of 5 enforced met · measured"
+    assert green.result_rows == (
+        ResultLine("Verdict", "5 of 5 enforced met", "pass"),
+        ResultLine("State", "measured", "pass"),
+    )
+    assert green.metrics == green.result_rows
+
+    amber = present_job_report(
+        {
+            **green_view,
+            "view": {
+                "counts": _counts(enforced=2),
+                "amber": ["metrics.toml changed"],
+                "target": "core",
+                "excerpts": [],
+            },
+        },
+        endpoint="measure",
+        exit_code=0,
+        argv=["--target", "core"],
+    )
+    assert amber.headline == "2 of 2 enforced met · metrics.toml changed"
+    assert amber.result_rows == (
+        ResultLine("Verdict", "2 of 2 enforced met", "warn"),
+        ResultLine("State", "metrics.toml changed", "warn"),
+    )
+    target_only = present_job_report(
+        {
+            **green_view,
+            "view": {"counts": _counts(enforced=2), "amber": [], "target": "core", "excerpts": []},
+        },
+        endpoint="measure",
+        exit_code=0,
+        argv=["--target", "core"],
+    )
+    assert target_only.headline == "2 of 2 enforced met · not stored"
+    assert target_only.result_rows[1] == ResultLine("State", "not stored", "warn")
+
+    fail_view = {
+        **green_view,
+        "view": {
+            "counts": _counts(
+                enforced=2,
+                unmet=1,
+                error=1,
+                enforced_error=1,
+                tracked_error=1,
+                tracked_not_evaluated=1,
+            ),
+            "amber": [],
+            "target": None,
+            "excerpts": [
+                {"identity": "core#synth", "flow": "synth", "key": f"m{i}", "verdict": "unmet"}
+                for i in range(6)
+            ],
+        },
+    }
+    failed = present_job_report(fail_view, endpoint="measure", exit_code=1, argv=[])
+    expected_verdict = "1 unmet, 1 error of 2 enforced; 1 tracked error; 1 tracked not evaluated"
+    assert failed.flow_word == ResultLine("Flow result", "FAILED", "fail")
+    assert failed.headline == f"{expected_verdict} · failing"
+    assert failed.result_rows[2:] == (
+        *(ResultLine("  Failed", f"core synth m{i} · unmet", "fail") for i in range(5)),
+        ResultLine("  Failures", "1 more failing metrics in report", ""),
+    )
+    assert failed.metrics == (
+        ResultLine("Verdict", expected_verdict, "fail"),
+        ResultLine("State", "failing", "fail"),
+        ResultLine("Failed", "core synth m0 · unmet", "fail"),
+        ResultLine("Failed", "core synth m1 · unmet", "fail"),
+    )
+    assert present_job_report(
+        {**green_view, "view": {"counts": _counts(unmet=True), "amber": [], "target": None}},
+        endpoint="measure",
+        exit_code=0,
+        argv=[],
+    ).result_rows == (ResultLine("Result", "Summary unavailable", "unknown"),)
+
+    result_doc = {
+        "run_id": "m-1",
+        "endpoint": "measure",
+        "exit_code": 0,
+        "summary": "5 of 5 enforced met\nRun m-1: measured\nMarkdown: .booley/r.md\nJSON: .booley/r.json",
+    }
+    for res in (
+        present_job_report(result_doc, endpoint="measure", exit_code=0, argv=[]),
+        present_report(result_doc),
+    ):
+        assert res.headline == "5 of 5 enforced met · measured"
+        assert res.result_rows == green.result_rows and res.metrics == green.metrics
+
+    assert present_report(
+        {
+            "endpoint": "measure",
+            "exit_code": 0,
+            "summary": "2 of 2 enforced met\nRun m-2: not stored",
+        }
+    ).result_rows == (
+        ResultLine("Verdict", "2 of 2 enforced met", "warn"),
+        ResultLine("State", "not stored", "warn"),
+    )
+    fail_res = present_report(
+        {
+            "endpoint": "measure",
+            "exit_code": 1,
+            "summary": "\n".join(
+                [
+                    "6 unmet of 6 enforced",
+                    "Run m-3: failing",
+                    *(f"core synth m{i}: 9 vs <= 5, unmet" for i in range(6)),
+                    "... and 2 more failing rows in the Markdown report",
+                    "Markdown: .booley/r.md",
+                    "JSON: .booley/r.json",
+                ]
+            ),
+        }
+    )
+    assert fail_res.headline == "6 unmet of 6 enforced · failing"
+    assert fail_res.result_rows[2:] == (
+        *(ResultLine("  Failed", f"core synth m{i}: 9 vs <= 5, unmet", "fail") for i in range(5)),
+        ResultLine("  Failures", "3 more failing metrics in report", ""),
+    )
+    freeform = present_report(
+        {
+            "endpoint": "measure",
+            "exit_code": 0,
+            "summary": "\n".join(["5 of 5 enforced met", *(f"note {i}" for i in range(6))]),
+        }
+    )
+    assert freeform.headline == "5 of 5 enforced met"
+    assert freeform.result_rows == (
+        ResultLine("Verdict", "5 of 5 enforced met", "pass"),
+        *(ResultLine("Summary", f"note {i}", "") for i in range(5)),
+        ResultLine("Summary", "1 more lines in report", ""),
+    )
+    for bad_summary in ("", '{"a": 1}', "\x1b[31mred\x1b[0m"):
+        bad = present_job_report(
+            {"endpoint": "measure", "summary": bad_summary},
+            endpoint="measure",
+            exit_code=0,
+            argv=[],
+        )
+        assert bad.headline == "" and bad.result_rows == (
+            ResultLine("Result", "Summary unavailable", "unknown"),
+        )
