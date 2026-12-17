@@ -443,6 +443,7 @@ def test_sim_doctor_overlay_reads_the_checkouts_selftest(
     other.mkdir()
     build_root = tmp_path / "build"
     build_root.mkdir()
+    (build_root / "bad.hex").write_text("good\n", encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(other))
     monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     # private: the sim build stages the overlay inside a larger build; no lighter public entry.
@@ -478,6 +479,102 @@ def test_prepared_group_runtime_view_reads_the_checkouts_selftest(
     monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     with group.runtime_view(run_cwd, "e" * 32) as view:
         assert (view / "bad.hex").read_text(encoding="utf-8") == "bad\n"
+
+
+def test_stage_bad_overlay_replaces_matched_non_copyto_path(tmp_path: Path) -> None:
+    booley_dir = tmp_path / ".booley"
+    _write_overlay(booley_dir, "src/acme_ip_demo_1.0/rtl/top.sv")
+    build_root = tmp_path / "build"
+    staged = build_root / "src" / "acme_ip_demo_1.0" / "rtl" / "top.sv"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("good\n", encoding="utf-8")
+
+    assert selftest_overlay.stage_bad_overlay(booley_dir, "sim", build_root) == 1
+    assert staged.read_text(encoding="utf-8") == "bad\n"
+
+
+@pytest.mark.parametrize(
+    ("overlay_paths", "expected_unmatched"),
+    [
+        pytest.param(("top.sv",), "top.sv", id="unmatched"),
+        pytest.param(("src/acme_ip_demo_1.0/rtl/top.sv", "typo.sv"), "typo.sv", id="mixed-atomic"),
+        pytest.param(("src",), "src", id="directory-collision"),
+    ],
+)
+def test_stage_bad_overlay_rejects_unmatched_paths(
+    tmp_path: Path, overlay_paths: tuple[str, ...], expected_unmatched: str
+) -> None:
+    booley_dir = tmp_path / ".booley"
+    for rel in overlay_paths:
+        _write_overlay(booley_dir, rel)
+    build_root = tmp_path / "build"
+    staged = build_root / "src" / "acme_ip_demo_1.0" / "rtl" / "top.sv"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("good\n", encoding="utf-8")
+
+    with pytest.raises(selftest_overlay.SelftestOverlayError) as exc_info:
+        selftest_overlay.stage_bad_overlay(booley_dir, "sim", build_root)
+
+    message = str(exc_info.value)
+    assert "matches no staged file in the resolved build tree" in message
+    assert expected_unmatched in message
+    assert staged.read_text(encoding="utf-8") == "good\n"
+    assert not (build_root / "top.sv").exists()
+    assert not (build_root / "typo.sv").exists()
+    assert not (build_root / "src" / "src").exists()
+
+
+def test_prepare_simulation_build_rejects_unmatched_and_applies_matched_non_scaffold_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim import build
+    from booley.targets.catalog import TargetCatalog
+
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl" / "top.sv").write_text("module top; endmodule\n", encoding="utf-8")
+    (tmp_path / "demo.core").write_text(
+        "CAPI=2:\nname: acme:ip:demo:1.0\nfilesets:\n  rtl:\n"
+        "    files: [rtl/top.sv]\n    file_type: systemVerilogSource\n"
+        "targets:\n  sim_0:\n    flow: sim\n    default_tool: verilator\n"
+        "    flow_options: {tool: verilator}\n    filesets: [rtl]\n    toplevel: top\n",
+        encoding="utf-8",
+    )
+    booley_dir = tmp_path / ".booley"
+    unmatched = _write_overlay(booley_dir, "top.sv")
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
+    handle = TargetCatalog.build(tmp_path).select("sim_0", for_flow="sim")
+
+    with pytest.raises(build.SimulationBuildPreparationError, match=r"top\.sv"):
+        build.prepare_simulation_build(handle, build_root=tmp_path / "build-unmatched")
+
+    unmatched.unlink()
+    matched = (
+        selftest_overlay.bad_overlay_dir(booley_dir, "sim") / "src/acme_ip_demo_1.0/rtl/top.sv"
+    )
+    matched.parent.mkdir(parents=True, exist_ok=True)
+    matched.write_text("module top; /* bad */ endmodule\n", encoding="utf-8")
+
+    prepared = build.prepare_simulation_build(handle, build_root=tmp_path / "build-matched")
+
+    staged = prepared.build_root / "src" / "acme_ip_demo_1.0" / "rtl" / "top.sv"
+    assert staged.read_text(encoding="utf-8") == "module top; /* bad */ endmodule\n"
+
+
+@_SYMLINKS
+def test_stage_bad_overlay_rejects_destination_symlink(tmp_path: Path) -> None:
+    booley_dir = tmp_path / ".booley"
+    _write_overlay(booley_dir, "rtl/top.sv")
+    build_root = tmp_path / "build"
+    real_rtl = build_root / "real_rtl"
+    real_rtl.mkdir(parents=True)
+    real_top = real_rtl / "top.sv"
+    real_top.write_text("good\n", encoding="utf-8")
+    (build_root / "rtl").symlink_to(real_rtl, target_is_directory=True)
+
+    with pytest.raises(selftest_overlay.SelftestOverlayError, match="crosses a symlink"):
+        selftest_overlay.stage_bad_overlay(booley_dir, "sim", build_root)
+
+    assert real_top.read_text(encoding="utf-8") == "good\n"
 
 
 def _run_view_fixture(
