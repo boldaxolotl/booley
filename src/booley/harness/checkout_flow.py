@@ -88,6 +88,7 @@ from booley.harness.standalone_job import (
 from booley.measurement.environment import PDK_ROOT_ENV, measurement_environment, write_git_refusal
 from booley.measurement.flow_metrics import report_metric_values
 from booley.runtime import job_records, runtime_context
+from booley.runtime.commit_export import read_measurement_git_refusal
 from booley.runtime.handles import register_job
 from booley.runtime.process_group import (
     capture_process_group,
@@ -497,6 +498,14 @@ def _implementation_baselines(
     return baselines
 
 
+def _git_refusal_reason(status: CheckoutFlowStatus, git_refusal: str | None) -> str | None:
+    if git_refusal is None or status is CheckoutFlowStatus.CANCELLED:
+        return None
+    return (
+        f"Pre-Sim Command failed because Booley's measurement checkout refused git: {git_refusal}"
+    )
+
+
 def _result_from(
     request: CheckoutFlowRequest,
     run_id: str,
@@ -505,6 +514,7 @@ def _result_from(
     report_dir: Path,
     *,
     timed_out: bool,
+    git_refusal: str | None = None,
 ) -> CheckoutFlowResult:
     """The caller's view of a settled run: outcome, this run's reports and their typed metrics."""
     reports = _read_reports(report_dir, request.flow, run_id)
@@ -517,6 +527,10 @@ def _result_from(
         coverage_run_sim_metric_values(detail) if request.coverage and detail is not None else {}
     )
     sim_metrics, sim_unavailable = _split_unavailable(sim_read)
+    if (reason := _git_refusal_reason(status, git_refusal)) is not None:
+        metrics, unavailable = {}, {request.target: reason}
+        if request.coverage:
+            sim_metrics, sim_unavailable = {}, {request.target: reason}
     excerpt = None
     if status is not CheckoutFlowStatus.PASSED or unavailable or not metrics:
         report_text = last.get("report_text")
@@ -652,6 +666,7 @@ class CheckoutFlowChild:
             final = _settle_record(
                 self.record, self.jobs_root, self.process.returncode, timed_out=self.timed_out
             )
+            git_refusal = read_measurement_git_refusal(self.scratch / "runtime")
             shutil.rmtree(self.scratch, ignore_errors=True)
             self._result = _result_from(
                 self.request,
@@ -660,6 +675,7 @@ class CheckoutFlowChild:
                 self.log_path,
                 self.report_dir,
                 timed_out=self.timed_out,
+                git_refusal=git_refusal,
             )
         return self._result
 

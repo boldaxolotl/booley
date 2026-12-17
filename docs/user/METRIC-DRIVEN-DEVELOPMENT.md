@@ -312,7 +312,8 @@ has no Base; name an earlier commit with `--base`.
 
 - Git LFS files and files with filter attributes cannot be measured.
 - The measurement checkout has no `.git`, so a generator, Pre-Sim Command or
-  post-setup hook that calls `git` fails there.
+  post-setup hook that calls `git` fails there. A Pre-Sim Command that fails
+  from calling `git` grades its table as `error` (exit status 2).
 - The checkout holds only the commit's tracked files. An input your Project
   builds and Git ignores reaches it through the post-setup hook (see
   [Worktree setup hooks](CONFIG.md#worktree-setup-hooks-booleyconfighooks)),
