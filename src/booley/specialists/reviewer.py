@@ -83,7 +83,7 @@ from .review_recheck import (
     validate_waivers,
 )
 from .review_simulators import render_simulation_context, resolve_scope_simulators
-from .specialist import Specialist
+from .specialist import Specialist, UnsupportedAgentOptionError
 from .specialist_workspace import MERGE_BASE_DIR_NAME, MergeBaseSnapshot
 
 logger = logging.getLogger(__name__)
@@ -2215,6 +2215,9 @@ object, even after calling the capability.
             self._non_corrective_issues = []
             run.kept = self._filter_review_issues(issues, run.lines)
             run.observations = self._non_corrective_issues
+        except UnsupportedAgentOptionError as exc:
+            run.kept = None
+            run.lines.append(str(exc))
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             run.kept = None
             run.lines.append(
@@ -2237,7 +2240,7 @@ object, even after calling the capability.
         """
         retries: list[_GuideCallRun] = []
         for index, run in enumerate(runs):
-            if run.kept is not None:
+            if run.kept is not None or isinstance(run.error, UnsupportedAgentOptionError):
                 continue
             retry = _GuideCallRun(
                 guides=run.guides,
@@ -2644,6 +2647,8 @@ object, even after calling the capability.
         self.emit_progress(f"re-checking {recheck.category}/{recheck.focus}")
         try:
             output = self._invoke_agent(self._recheck_params(recheck, proposals)).output
+        except UnsupportedAgentOptionError as exc:
+            return McpToolResult(exit_code=EXIT_ERROR, report_text=str(exc))
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             return McpToolResult(
                 exit_code=EXIT_ERROR,

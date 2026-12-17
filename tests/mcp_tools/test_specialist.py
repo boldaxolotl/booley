@@ -233,14 +233,14 @@ def test_model_call_timeout_is_raised_to_the_minimum(
 
 
 def test_reviewer_dry_run_prints_timeout_clamp_notice_once(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch, per_cli_backends
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch
 ) -> None:
-    from booley.config.agent import AgentSettings
     from booley.specialists.reviewer import ReviewerSpecialist
 
-    per_cli_backends(AgentSettings(default_cli="claude"))
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     (tmp_path / ".booley").mkdir()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
     rtl = tmp_path / "rtl" / "dut.sv"
     rtl.parent.mkdir()
     rtl.write_text("module dut; endmodule\n", encoding="utf-8")
@@ -315,6 +315,54 @@ def test_max_turns_refused_when_model_list_falls_back_to_codex(
     assert result.exit_code == 2
     assert not any(cli == "codex" for cli, _params in calls)
     assert "--max-turns" in result.report_text and "codex" in result.report_text
+    assert "Diagnostic:" not in result.report_text
+    assert "ValueError" not in result.report_text
+
+
+def test_reviewer_multi_guide_max_turns_fallback_refuses_without_retry_or_diagnostic(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins
+) -> None:
+    import subprocess
+
+    from booley.specialists.reviewer import ReviewerSpecialist
+
+    logins.update({"claude", "codex"})
+    _built, calls = per_cli_backends(_list_settings(), respond=_refuse_model("claude-opus-5-5"))
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".booley").mkdir()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
+    rtl = tmp_path / "rtl" / "dut.sv"
+    rtl.parent.mkdir()
+    rtl.write_text("module dut; endmodule\n", encoding="utf-8")
+    (tmp_path / "dut.core").write_text(
+        "CAPI=2:\nname: ::dut\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\n"
+        "targets:\n  default: {filesets: [rtl], toplevel: dut}\n",
+        encoding="utf-8",
+    )
+
+    result = ReviewerSpecialist().execute_cli(
+        [
+            "--project",
+            str(tmp_path),
+            "--category",
+            "rtl",
+            "--focus",
+            "bugs",
+            "--scope",
+            "rtl/dut.sv",
+            "--max-turns",
+            "3",
+        ]
+    )
+
+    assert result.exit_code == 2
+    assert not any(cli == "codex" for cli, _params in calls)
+    report = result.outcome.report_text
+    assert "--max-turns is not supported on the codex Agent CLI" in report
+    assert "Diagnostic:" not in report
+    assert "retrying it once" not in report
+    assert not list((tmp_path / ".booley").rglob("*.log"))
 
 
 def _picked_at_launch(monkeypatch, venue=RuntimeLocation.HOST, **fields: Any):

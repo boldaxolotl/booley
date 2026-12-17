@@ -71,6 +71,10 @@ def _format_timeout_ms(milliseconds: int) -> str:
     return f"{seconds}s"
 
 
+class UnsupportedAgentOptionError(ValueError):
+    """Raised when an explicitly passed Specialist option is unsupported on the active Agent CLI."""
+
+
 class _MaxTurnsAction(argparse.Action):
     """Store ``--max-turns`` and record that the caller passed it explicitly."""
 
@@ -149,12 +153,10 @@ class Specialist(McpTool):
         self._usage_lock = threading.Lock()
         self._thread_model_run = threading.local()
         self._admitted_concurrency: int | None = None
-        self._timeout_clamp_notice_emitted = False
 
     def reset_report_metadata(self) -> None:
         super().reset_report_metadata()
         self._admitted_concurrency = None
-        self._timeout_clamp_notice_emitted = False
 
     def _timeout_help_text(self) -> str:
         base = "Specialist model-call timeout in positive milliseconds"
@@ -233,14 +235,12 @@ class Specialist(McpTool):
         if effective_ms == asked_ms:
             return
         self.args.timeout_ms = effective_ms
-        if not self._timeout_clamp_notice_emitted:
-            self._timeout_clamp_notice_emitted = True
-            print(
-                f"WARN: {self.name}: requested --timeout {_format_timeout_ms(asked_ms)} "
-                f"is below the Specialist minimum; using {_format_timeout_ms(effective_ms)}.",
-                file=sys.stderr,
-                flush=True,
-            )
+        print(
+            f"WARN: {self.name}: requested --timeout {_format_timeout_ms(asked_ms)} "
+            f"is below the Specialist minimum; using {_format_timeout_ms(effective_ms)}.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def prepare_endpoint_invocation(self) -> PreparedInvocation | McpToolResult:
         refusal = self._max_turns_unsupported_result()
@@ -453,7 +453,7 @@ class Specialist(McpTool):
         if params.agent_cli is None:
             params = dataclasses.replace(params, agent_cli=self._resolve_cli())
         if self._max_turns_explicit() and params.agent_cli == "codex":
-            raise ValueError(self._codex_max_turns_refusal())
+            raise UnsupportedAgentOptionError(self._codex_max_turns_refusal())
         if params.nested_mcp_tools is None:
             params = dataclasses.replace(params, nested_mcp_tools=nested_mcp_tools_for(self.name))
         # Reclaim scratch left by runs that were killed before they could clean up.
@@ -563,8 +563,6 @@ class Specialist(McpTool):
         if validation_err is not None:
             return validation_err
 
-        self._clamp_timeout_with_notice()
-
         params = self._agent_call_params()
         logger.info(
             "Invoking Specialist %s (cli=%s, model=%s, effort=%s, max_turns=%s, timeout=%dms)",
@@ -582,6 +580,8 @@ class Specialist(McpTool):
 
         try:
             result = self._invoke_agent(params)
+        except UnsupportedAgentOptionError as exc:
+            return McpToolResult(exit_code=EXIT_ERROR, report_text=str(exc))
         except Exception as exc:  # noqa: BLE001 — normalize the agent-provider boundary
             return self._agent_failure_result(exc, params.transcript_path)
         finally:
