@@ -281,20 +281,27 @@ class TestStandaloneSweep:
         with pytest.raises(ValueError, match="could not resolve RTL source scope"):
             flow._plan_standalone_check(["sim_dut"])
 
+    @pytest.mark.parametrize("case", ["nonzero_exit", "icarus_undef_macro_rc0"])
     def test_design_failure_names_module_and_records_fail(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
     ) -> None:
+        monkeypatch.delenv("BOOLEY_MCP_MAX_STDOUT_BYTES", raising=False)
         _write_sources(tmp_path, {"rtl/top.sv": "module top; endmodule\n"})
         _stub_sources(monkeypatch, ["rtl/top.sv"])
         flow = _make_flow(tmp_path)
+        rc, gist = (
+            (2, "Unknown module type: missing_sub")
+            if case == "nonzero_exit"
+            else (0, "warning: macro QA_W undefined (and assumed null) at this point.")
+        )
+        stderr = f"rtl/top.sv:2: {'error: ' if rc else ''}{gist}\n" + (
+            "" if rc else "rtl/top.sv:5: warning: Port 1 (a) of top expects 1 bits, got 2.\n" * 40
+        )
+        stdout = "" if rc else "ivlpp note"
         _stub_probes(
             monkeypatch,
             flow,
-            {
-                "top": SubprocessResult(
-                    returncode=2, stderr="rtl/top.sv:2: error: Unknown module type: missing_sub\n"
-                )
-            },
+            {"top": SubprocessResult(returncode=rc, stdout=stdout, stderr=stderr)},
         )
 
         outcome = _run_sweep(flow, ["sim_dut"])
@@ -302,11 +309,25 @@ class TestStandaloneSweep:
         assert not outcome.passed
         assert not outcome.eda_tool_failed
         assert outcome.detail["failures"][0]["module"] == "top"
-        assert "top (rtl/top.sv) via iverilog" in "\n".join(outcome.lines)
+        assert gist in outcome.detail["failures"][0]["error_gist"]
+        console = "\n".join(outcome.lines)
+        assert "top (rtl/top.sv) via iverilog" in console and gist in console
+        assert (rc == 0) == ("truncated to last 2000 chars" in console)
         assert outcome.detail["failures"][0]["frontend"] == "iverilog"
         assert outcome.detail["failures"][0]["fallback"] is False
-        log = tmp_path / outcome.detail["log"]
-        assert "$ iverilog" in log.read_text(encoding="utf-8")
+        log_text = (tmp_path / outcome.detail["log"]).read_text(encoding="utf-8")
+        expected_log = f"{stdout}\n{stderr.strip()}" if stdout else stderr.strip()
+        assert "$ iverilog" in log_text and expected_log in log_text
+
+    def test_verilator_rc0_ignores_icarus_macro_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_sources(tmp_path, {"rtl/top.sv": "module top; endmodule\n"})
+        _stub_sources(monkeypatch, ["rtl/top.sv"], eda_tool="verilator")
+        flow = _make_flow(tmp_path)
+        err = "rtl/top.sv:2: warning: macro QA_W undefined (and assumed null) at this point.\n"
+        _stub_probes(monkeypatch, flow, {"top": SubprocessResult(returncode=0, stderr=err)})
+        assert _run_sweep(flow, ["sim_dut"]).passed
 
     def test_shared_files_precede_declaring_file_and_tb_is_excluded(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -963,7 +984,10 @@ class TestProbeDialectFlags:
         assert "# standalone probe: kw (rtl/kw.v) via verilator (default dialect)\n" in log
 
 
-@pytest.mark.parametrize(("kind", "expected_exit"), [("pass", 0), ("design", 1), ("tool", 2)])
+@pytest.mark.parametrize(
+    ("kind", "expected_exit"),
+    [("pass", 0), ("benign_warning", 0), ("undef_macro", 1), ("design", 1), ("tool", 2)],
+)
 def test_optional_standalone_exit_codes_for_single_simulator_project(
     tmp_path, monkeypatch, kind, expected_exit
 ) -> None:
@@ -975,6 +999,14 @@ def test_optional_standalone_exit_codes_for_single_simulator_project(
     flow = _make_flow(tmp_path)
     results = {
         "pass": SubprocessResult(returncode=0),
+        "benign_warning": SubprocessResult(
+            returncode=0,
+            stderr="rtl/alu.sv:2: warning: Port 1 (a) of alu expects 8 bits, got 4.\n",
+        ),
+        "undef_macro": SubprocessResult(
+            returncode=0,
+            stderr="rtl/alu.sv:2: warning: macro QA_W undefined (and assumed null) at this point.\n",
+        ),
         "design": _SYNTAX,
         "tool": SubprocessResult(returncode=-1, stderr="spawn failed"),
     }
