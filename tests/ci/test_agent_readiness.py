@@ -458,14 +458,15 @@ _PREPARE = ["--phase", "prepare", "--branch"]
 # case: (argv, argparse message, what Git answers to `check-ref-format`; None: not asked)
 _PARSE_ERRORS = {
     "no-branch": (["--phase", "prepare"], "--branch is required", None),
-    "develop-branch": (["--phase", "develop", "--branch", "codex/x"], "only valid", None),
-    "prepare-require": ([*_PREPARE, "codex/x", "--require", "docker"], "only valid", None),
-    "prepare-test-profile": ([*_PREPARE, "codex/x", "--test-profile", "full"], "only valid", None),
+    "develop-branch": (["--phase", "develop", "--branch", "feat/x"], "only valid", None),
+    "prepare-require": ([*_PREPARE, "feat/x", "--require", "docker"], "only valid", None),
+    "prepare-test-profile": ([*_PREPARE, "feat/x", "--test-profile", "full"], "only valid", None),
     "publish-removed": (["--phase", "publish"], "invalid choice", None),
     "git-refuses": ([*_PREPARE, "bad..name"], "new local", "real"),
     "git-refuses-lock": ([*_PREPARE, "x.lock"], "new local", "real"),
-    "git-refused": ([*_PREPARE, "codex/ok"], "new local", "refused"),
-    "git-missing": ([*_PREPARE, "codex/ok"], "new local", "missing"),
+    "git-refuses-dash": (["--phase", "prepare", "--branch=-x"], "new local", "real"),
+    "git-refused": ([*_PREPARE, "feat/ok"], "new local", "refused"),
+    "git-missing": ([*_PREPARE, "feat/ok"], "new local", "missing"),
 }
 
 
@@ -483,7 +484,8 @@ def test_parse_errors_name_the_rule(case, monkeypatch, capsys):
     error = capsys.readouterr().err
     assert message in error
     assert "codex/" not in error
-    checked = [["git", "check-ref-format", "--branch", argv[-1]]] if git_answer else []
+    branch = argv[-1].removeprefix("--branch=")
+    checked = [["git", "check-ref-format", "--branch", branch]] if git_answer else []
     assert fake.commands == checked
 
 
@@ -587,7 +589,7 @@ def test_prepare_reports_each_check(checkout, monkeypatch, capsys, case):
     ],
 )
 def test_prepare_accepts_any_git_branch_name(checkout, monkeypatch, capsys, branch, folder):
-    """No prefix is required, and the default worktree folder keeps the whole name."""
+    """No prefix is required or stripped: the worktree folder keeps the whole name."""
     root = checkout.resolve()
     monkeypatch.chdir(root)
     document = _report(capsys, *_PREPARE, branch)
