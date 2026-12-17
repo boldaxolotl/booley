@@ -859,3 +859,64 @@ def test_a_large_batch_holds_a_bounded_number_of_turn_locks(tmp_path: Path) -> N
     assert len(keys) <= 65
     # One Test maps to the same lock whatever else is in its batch.
     assert set(_lock_keys(handle, ("test_7",), "per-test")) <= set(keys)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="measurement git-refusal shim is a POSIX shell script"
+)
+@pytest.mark.parametrize(
+    ("commands", "expected"),
+    [
+        pytest.param(("git rev-parse HEAD",), "git rev-parse HEAD", id="git-refused"),
+        pytest.param(("git rev-parse HEAD || true", "exit 1"), None, id="git-tolerated-then-fail"),
+        pytest.param(("exit 1",), None, id="non-git-failure"),
+        pytest.param(("git rev-parse HEAD || true",), None, id="git-tolerated-pass"),
+    ],
+)
+def test_pre_sim_records_measurement_git_refusal_only_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    commands: tuple[str, ...],
+    expected: str | None,
+) -> None:
+    from booley.runtime.commit_export import (
+        measurement_git_refusal_marker,
+        read_measurement_git_refusal,
+    )
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    assert measurement_git_refusal_marker({"BOOLEY_RUNTIME_DIR": str(runtime)}) is None
+    (runtime / "commit-export").write_bytes(b"")
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(runtime))
+    handle = _handle(tmp_path / "proj")
+    (handle.project_root / "util" / "sim").mkdir(parents=True, exist_ok=True)
+
+    run_pre_sim_commands(
+        handle,
+        test_names=("smoke",),
+        build_root=tmp_path / "build",
+        eda_tool="icarus",
+        timeout_s=hang_guard_s(),
+        resource_flags=(),
+        commands=commands,
+        run_cwd=Path("util/sim"),
+    )
+
+    recorded = read_measurement_git_refusal(runtime)
+    if expected is None:
+        assert recorded is None
+    else:
+        assert recorded is not None and expected in recorded
+        # A second distinct refusal summarizes with (+1 more).
+        run_pre_sim_commands(
+            handle,
+            test_names=("smoke",),
+            build_root=tmp_path / "build",
+            eda_tool="icarus",
+            timeout_s=hang_guard_s(),
+            resource_flags=(),
+            commands=("git status",),
+            run_cwd=Path("util/sim"),
+        )
+        assert read_measurement_git_refusal(runtime) == f"{recorded} (+1 more)"

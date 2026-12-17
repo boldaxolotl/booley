@@ -140,7 +140,9 @@ class CheckoutStub(BooleyFlow):
                 ),
                 encoding="utf-8",
             )
-            return EndpointOutcome()
+            return EndpointOutcome(
+                detail={{"records": {{"presim": {{"sim_metrics": {{"plain": {{"tests_failed": 1}}}}}}}}}}
+            )
         if target == "linger":
             def stop(*_):  # a stop takes 7 s, longer than the MCP default cancel grace of 5 s
                 (CTL / "stopping").write_text("1", encoding="utf-8")
@@ -1111,7 +1113,7 @@ def test_pre_sim_git_call_fails_with_the_checkout_message(
         config='[flows.sim]\npre_run_commands = ["git rev-parse HEAD"]\n',
     )
 
-    run_checkout_flow(world.request("presim"))
+    result = run_checkout_flow(world.request("presim", coverage=True))
 
     presim = json.loads((world.ctl / "presim.json").read_text(encoding="utf-8"))
     assert (presim["status"], presim["returncode"]) == ("failed", 128)
@@ -1120,6 +1122,11 @@ def test_pre_sim_git_call_fails_with_the_checkout_message(
     )
     # Run evidence reads "unversioned", as for any non-git Project.
     assert presim["revision"] is None
+    assert "presim" in result.unavailable, "git-refusal grading: expected presim unavailable"
+    assert result.metrics == {}
+    assert result.sim_metrics == {}
+    assert "git rev-parse HEAD" in result.unavailable["presim"]
+    assert "git rev-parse HEAD" in result.sim_unavailable["presim"]
 
 
 @linux_only
