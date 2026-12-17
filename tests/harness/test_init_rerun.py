@@ -38,12 +38,13 @@ from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
 from booley.runtime.git import add_git_excludes
 from booley.runtime.images import project_image as pi
-from booley.runtime.images.image_lifecycle import LifecycleResult
+from booley.runtime.images.image_lifecycle import Diagnostic, LifecycleResult
 from booley.runtime.images.image_lifecycle import Status as ImageLifecycleStatus
 from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session import session_runtime as sr
 from tests.conftest import symlink_or_skip, use_terminal_stdin
 from tests.docker_host_support import fake_docker_host
+from tests.harness.init_agent_support import stub_host_images
 from tests.harness.test_project_initialization import _initialize
 from tests.session_issuance_support import SHIPPED_T3_POLICY
 from tests.subprocess_budget import run_bounded_child
@@ -303,6 +304,49 @@ class TestFullInitRerun:
         assert "git exited 128" not in combined
         assert "could not inspect published Project state" not in combined
         assert not (repo / ".booley").exists()
+
+    @pytest.mark.timeout(120)
+    def test_check_only_exits_pending_when_managed_tag_is_missing(
+        self, repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        adoption = "proj-booley-sandbox: would adopt the compatible image booley-sandbox"
+        stale = LifecycleResult(
+            "proj-booley-sandbox",
+            "sha256:test-image",
+            ImageLifecycleStatus.STALE,
+            diagnostics=(Diagnostic("image.missing", adoption),),
+        )
+        current = LifecycleResult(
+            "proj-booley-sandbox", "sha256:test-image", ImageLifecycleStatus.CURRENT
+        )
+        tag_present = False
+        monkeypatch.setattr(  # boundary: Docker image inspection
+            "booley.runtime.host_docker.image_id",
+            lambda _image: "sha256:test-image" if tag_present else None,
+        )
+        check_args = argparse.Namespace(
+            seed=False, check_only=True, force=False, verbose=False, auth=None
+        )
+        stub_host_images(monkeypatch, stale)
+        assert init_cmd.run_init(check_args, repo) == 1
+        assert adoption in capsys.readouterr().out and not (repo / ".booley").exists()
+
+        tag_present = True
+        stub_host_images(monkeypatch, current)
+        assert _run_full_init(repo) == 0
+        capsys.readouterr()
+
+        tag_present = False
+        before = _filesystem_snapshot(repo)
+        stub_host_images(monkeypatch, stale)
+        assert init_cmd.run_init(check_args, repo) == 1
+        output = capsys.readouterr().out
+        assert adoption in output and "Sandbox Image would be reconciled first" in output
+        assert _filesystem_snapshot(repo) == before
+
+        tag_present = True
+        stub_host_images(monkeypatch, current)
+        assert init_cmd.run_init(check_args, repo) == 0
 
     @pytest.mark.parametrize(
         ("row", "code", "message"),
