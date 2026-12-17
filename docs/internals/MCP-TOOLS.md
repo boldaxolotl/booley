@@ -180,9 +180,9 @@ that needs more than one subprocess overrides `_run()` instead.
 
 | Class attribute | Default | Meaning |
 |---|---|---|
-| `target_required` | `True` | Requires `--target` on the CLI and `target` in the MCP schema when `accepts_target` is `True`; set `False` to make `--target` optional (`self.args.target` becomes `""` when omitted) |
-| `accepts_target` | `True` | Registers `--target` on the CLI and `target` in the MCP schema; set `False` to omit `--target` from both and reject it during argument parsing (`self.args` has no `target` attribute; `target_required` has no effect) |
-| `non_persisting_dry_run` | `False` | When `True` and `self.args.dry_run` is truthy, skips Job admission, `build/` setup, flow-start cleanup, and `report.json` persistence |
+| `target_required` | `True` | Requires `--target` on the CLI and `target` in the MCP schema when `accepts_target` is `True` (defaults to `False` on `Specialist` and direct `McpTool` subclasses); set `False` to make `--target` optional (`self.args.target` becomes `""` when omitted) |
+| `accepts_target` | `True` | Registers `--target` on the CLI and `target` in the MCP schema (shared across all endpoints); set `False` to omit `--target` from both and reject it during argument parsing (`self.args` has no `target` attribute; `target_required` has no effect) |
+| `non_persisting_dry_run` | `False` | When `True` and `self.args.dry_run` is truthy, skips Job admission, `build/` directory creation, Flow-start state cleanup, and `report.json` persistence |
 
 For a targetless Custom Flow that never operates on a Target, set
 `accepts_target = False` so callers cannot pass a stray `--target`. Use
