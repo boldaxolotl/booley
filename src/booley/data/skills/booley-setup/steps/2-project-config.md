@@ -768,7 +768,19 @@ What goes here:
   design failure; Doctor infers each known-good case from the Flow's configured
   first Doctor Target. For simulation, mirror replacement build-tree files
   beneath `.booley/config/selftest/sim/bad-overlay/` (Project input: commit it
-  with the rest of the Booley Directory); the overlay must build and then fail
+  with the rest of the Booley Directory); every overlay file must match an
+  existing staged file in the Target's resolved FuseSoC build tree (an
+  unmatched path fails staging). Use the `copyto` destination for scaffold or
+  `copyto` entries (for example, `<name>.sv`), or `src/<sanitized_core>/<path>`
+  for non-scaffold `.core` entries without `copyto`, where `<path>` is relative
+  to the `.core` file's directory and FuseSoC normalizes `name:` to 4-part
+  `vendor:library:name:version` (defaulting an omitted version to `0`) before
+  stripping leading `:` and replacing remaining `:` with `_`, preserving
+  interior empty components (`acme:ip:demo:1.0` → `acme_ip_demo_1.0`,
+  `acme:ip:demo` → `acme_ip_demo_0`, `acme::demo:1.0` → `acme__demo_1.0`,
+  `::my_ip:0` → `my_ip_0`; when unsure, derive from the `.core` file or check a
+  scratch `fusesoc run --setup --build-root <scratch-dir>` tree). The overlay
+  must build and then fail
   the selected smoke Test behaviorally — a compile-only failure is insufficient.
   Doctor applies the overlay only
   to its bad run, so do not leak this internal fixture through a

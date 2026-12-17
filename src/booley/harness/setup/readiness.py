@@ -18,7 +18,14 @@ from pathlib import Path
 from typing import Any
 
 import booley
-from booley.audit import agent_schema, config_common, flow_schema, host_environment, project_schema
+from booley.audit import (
+    agent_schema,
+    config_common,
+    core_tree_inspection,
+    flow_schema,
+    host_environment,
+    project_schema,
+)
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.eda import EdaConfig, parse_eda_config
 from booley.core import booley_dir_parts
@@ -644,9 +651,9 @@ def _check_project_setup(
 def _first_target(project_root: Path) -> str:
     try:
         targets = TargetCatalog.build(project_root).list()
+        return core_tree_inspection.first_resolvable_target(project_root, targets)
     except Exception:  # noqa: BLE001 — registry may be unavailable; Doctor then has no first target
         return ""
-    return targets[0].selector if targets else ""
 
 
 def _load_toml(path: Path, report: Findings, init_checkout: Path | None) -> dict[str, Any] | None:

@@ -216,6 +216,19 @@ async def test_notice_line_facts():
     _write(
         "killed-job", status=jobrec.STATUS_FAILED, exit_code=-9, ended_at="2026-01-01T00:04:00Z"
     )
+    _write("measure-job", endpoint="measure", argv=[], ended_at="2026-01-01T00:05:00Z")
+    measure_result = session_jobs_dir() / "measure-job" / "result.json"
+    measure_result.parent.mkdir(parents=True, exist_ok=True)
+    measure_result.write_bytes(
+        json.dumps(
+            {
+                "run_id": "measure-job",
+                "endpoint": "measure",
+                "exit_code": 0,
+                "summary": "5 of 5 enforced met\nRun measure-job: measured\nMarkdown: .booley/r.md\nJSON: .booley/r.json",
+            }
+        ).encode()
+    )
 
     lines = _notice_lines(await _call(_application(), "booley_targets"))
 
@@ -230,6 +243,8 @@ async def test_notice_line_facts():
         " · call 'booley_poll' with run_id=stale-job for the full result.",
         f"{NOTICE} killed-job · sim · Target default · FAILED"
         " · call 'booley_poll' with run_id=killed-job for the full result.",
+        f"{NOTICE} measure-job · measure · Target default · PASSED · 5 of 5 enforced met · measured"
+        " · call 'booley_poll' with run_id=measure-job for the full result.",
     ]
 
 

@@ -317,9 +317,10 @@ Then replace the counter in `rtl/my_ip.sv` with your design and grow the
 testbench, keeping the generated wiring as the pattern. Refresh
 `config/selftest/sim/bad-overlay/<top>.sv` under your selected Booley Directory
 to match the current interface, keeping it buildable and behaviorally failing
-the selected smoke Test. Re-run the Doctor check
-whenever the shape of the project changes (new Target, new flow, new
-constraints). From there, start [your first task](#your-first-task).
+the selected smoke Test; if your `.core` does not use `copyto`, match its staged
+path instead (see [Self-test fixtures](DOCTOR.md#self-test-fixtures)). Re-run
+the Doctor check whenever the shape of the project changes (new Target, new
+flow, new constraints). From there, start [your first task](#your-first-task).
 
 ## Open the Project in Booley UI · host
 
@@ -374,7 +375,8 @@ booley projects forget --purge <project> # also remove its unused managed image 
 ```
 
 Each successful host `booley init` remembers its Project Root. `booley projects`
-marks each one `present`, `missing`, or `uninitialized`.
+marks each one `present`, `missing`, `uninitialized`, or `migration-needed`
+(with a per-Project remedy).
 
 `discover` scans only the directories you name and doesn't follow symlinks.
 It stops at each Project it finds, so it doesn't crawl that Project's RTL and

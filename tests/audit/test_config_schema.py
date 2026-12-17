@@ -352,6 +352,7 @@ def test_project_sandbox_accepts_project_fields() -> None:
             "swap": "2g",
             "image": "project-image",
             "pip_requirements": ["req.txt"],
+            "mask_paths": ["private/notes", ".booley/lanes/b"],
             "dashboard": "invalid",
         },
         {"memory": " 8g ", "swap": "0"},
@@ -380,6 +381,24 @@ def test_project_sandbox_rejects_unparseable_memory_and_swap() -> None:
         assert any(needle in f.message for f in audit.findings), (sandbox, audit.findings)
 
     both = project_schema.audit_sandbox_table({"sandbox": {"memory": "bad", "swap": "worse"}})
+    assert not both.is_valid and len(both.findings) == 2
+
+
+def test_project_sandbox_rejects_invalid_mask_paths() -> None:
+    cases = [
+        ({"mask_paths": ["/etc"]}, "workspace-relative"),
+        ({"mask_paths": ["ok/path", "../outside"]}, "workspace-relative"),
+        ({"mask_paths": [".booley"]}, "subtrees"),
+        ({"mask_paths": "not-a-list"}, "list of strings"),
+    ]
+    for sandbox, needle in cases:
+        audit = project_schema.audit_sandbox_table({"sandbox": sandbox})
+        assert not audit.is_valid, sandbox
+        assert any(needle in f.message for f in audit.findings), (sandbox, audit.findings)
+
+    both = project_schema.audit_sandbox_table(
+        {"sandbox": {"memory": "bad", "mask_paths": ["/etc"]}}
+    )
     assert not both.is_valid and len(both.findings) == 2
 
 

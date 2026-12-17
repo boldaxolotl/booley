@@ -40,6 +40,15 @@ _Targets = list[tuple[str, Mapping[str, object]]]
 _OLDER_SIMULATION_REPORT = "written by an older Booley; no longer supported"
 # Endpoints whose reports are Flow reports; any other endpoint is an MCP tool.
 _FLOW_ENDPOINTS = frozenset({"sim", "lint", "synth", "fpga", "mutation"})
+_MEASURE_COUNT_KEYS = (
+    "enforced",
+    "unmet",
+    "error",
+    "enforced_error",
+    "enforced_not_evaluated",
+    "tracked_error",
+    "tracked_not_evaluated",
+)
 _NO_LINT_MESSAGE = "error message not in report"
 _METRICS: dict[str, str] = {
     "area_kge": "Area",
@@ -745,21 +754,206 @@ def _fallback(report: Mapping[str, object]) -> list[ResultLine]:
     return [_row("Result", "Summary unavailable", "unknown")]
 
 
+def _endpoint(report: Mapping[str, object]) -> str:
+    return (
+        literal(report.get("flow"))
+        or literal(report.get("mcp_tool"))
+        or literal(report.get("endpoint"))
+    )
+
+
+def _measure_count(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _measure_verdict(counts: Mapping[str, int]) -> str:
+    parts = [
+        f"{counts['unmet']} unmet" if counts["unmet"] else "",
+        _measure_count(counts["enforced_error"], "error") if counts["enforced_error"] else "",
+        (
+            f"{counts['enforced_not_evaluated']} not evaluated"
+            if counts["enforced_not_evaluated"]
+            else ""
+        ),
+    ]
+    enforced = counts["enforced"]
+    failing = ", ".join(part for part in parts if part)
+    text = (
+        f"{failing} of {enforced} enforced"
+        if failing
+        else f"{enforced} of {enforced} enforced met"
+    )
+    if counts["tracked_error"]:
+        text += f"; {_measure_count(counts['tracked_error'], 'tracked error')}"
+    if counts["tracked_not_evaluated"]:
+        text += f"; {counts['tracked_not_evaluated']} tracked not evaluated"
+    return text
+
+
+def _measure_is_measured(report: Mapping[str, object], status: str) -> bool:
+    raw_tables = report.get("tables")
+    if status != "completed" or not isinstance(raw_tables, list):
+        return False
+    tables: Sequence[object] = raw_tables
+    results: list[Mapping[str, object]] = []
+    for raw_table in tables:
+        raw_results = (
+            _mapping(raw_table).get("results") if isinstance(raw_table, Mapping) else None
+        )
+        if not isinstance(raw_results, list):
+            return False
+        items: Sequence[object] = raw_results
+        if not all(isinstance(item, Mapping) for item in items):
+            return False
+        results.extend(_mapping(item) for item in items)
+    return bool(results) and all(
+        item.get("verdict") == ("met" if item.get("bound") is not None else "tracked")
+        for item in results
+    )
+
+
+def _measure_excerpts(
+    report: Mapping[str, object], view: Mapping[str, object]
+) -> list[ResultLine]:
+    targets: dict[tuple[str, str], str] = {}
+    for raw_rule in _sequence(report.get("rules")):
+        rule = _mapping(raw_rule)
+        identity, flow = literal(rule.get("identity")), literal(rule.get("flow"))
+        if identity and flow:
+            targets[(identity, flow)] = literal(rule.get("target")) or identity
+    excerpts = [
+        _mapping(item) for item in _sequence(view.get("excerpts")) if isinstance(item, Mapping)
+    ]
+    rows: list[ResultLine] = []
+    for item in excerpts[:_ITEM_LIMIT]:
+        identity, flow = literal(item.get("identity")), literal(item.get("flow"))
+        label = targets.get((identity, flow), identity)
+        head = " ".join(part for part in (label, flow, literal(item.get("key"))) if part)
+        verdict = literal(item.get("verdict"))
+        text = f"{head} · {verdict}" if head and verdict else (head or verdict)
+        if text:
+            rows.append(_row("  Failed", text, "fail"))
+    if len(excerpts) > _ITEM_LIMIT:
+        rows.append(
+            _row("  Failures", f"{len(excerpts) - _ITEM_LIMIT} more failing metrics in report")
+        )
+    return rows
+
+
+def _measure_view(report: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
+    view = _mapping(report.get("view"))
+    raw_counts = _mapping(view.get("counts"))
+    if not raw_counts:
+        return "", []
+    counts: dict[str, int] = {}
+    for key in _MEASURE_COUNT_KEYS:
+        value = _non_negative_int(raw_counts.get(key))
+        if value is None:
+            return "", []
+        counts[key] = value
+    status = literal(report.get("status"))
+    failing = bool(counts["unmet"] or counts["error"])
+    amber = [text for item in _sequence(view.get("amber")) if (text := literal(item).strip())]
+    target = view.get("target")
+    measured = _measure_is_measured(report, status)
+    states = [] if status in {"", "completed"} else [status]
+    if failing:
+        states.append("failing")
+    states.extend(amber)
+    if not states:
+        states.append(
+            "not stored" if target is not None else "measured" if measured else "not measured"
+        )
+    verdict = _measure_verdict(counts)
+    state_text = ", ".join(states)
+    semantic = (
+        "fail" if failing else "warn" if amber or target is not None or not measured else "pass"
+    )
+    rows = [_row("Verdict", verdict, semantic), _row("State", state_text, semantic)]
+    rows.extend(_measure_excerpts(report, view))
+    return f"{verdict} · {state_text}", rows
+
+
+def _measure_summary_semantic(code: int | None, state: str) -> str:
+    parts = [part.strip() for part in state.split(",") if part.strip()]
+    if code in (EXIT_FAILURE, EXIT_ERROR) or "failing" in parts:
+        return "fail"
+    if code == EXIT_SUCCESS:
+        return "pass" if state in {"", "measured"} else "warn"
+    return ""
+
+
+def _measure_summary_overflow(extra_lines: int, truncated_line: str) -> list[ResultLine]:
+    more = extra_lines
+    if truncated_line:
+        parts = truncated_line.removeprefix("... and ").split(None, 1)
+        if parts and parts[0].isascii() and parts[0].isdigit():
+            more += int(parts[0])
+        elif more == 0:
+            return [_row("  Failures", truncated_line)]
+    if more > 0:
+        return [_row("  Failures", f"{more} more failing metrics in report")]
+    return []
+
+
+def _measure_summary(report: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
+    raw = report.get("summary")
+    if not isinstance(raw, str) or _is_json_container(raw.strip()):
+        return "", []
+    lines: list[str] = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = line.strip()
+        clean = literal(line).strip()
+        if not clean or _looks_like_json(stripped) or _looks_like_json(clean):
+            continue
+        if clean.startswith(("Markdown: ", "JSON: ")):
+            continue
+        lines.append(clean)
+    if not lines:
+        return "", []
+    verdict, code = lines[0], as_int(report.get("exit_code"))
+    if len(lines) >= 2 and lines[1].startswith("Run ") and ": " in lines[1]:
+        state = lines[1].partition(": ")[2].strip()
+        semantic = _measure_summary_semantic(code, state)
+        rows = [_row("Verdict", verdict, semantic)]
+        if state:
+            rows.append(_row("State", state, semantic))
+        failed = [line for line in lines[2:] if not line.startswith("... and ")]
+        truncated = next((line for line in lines[2:] if line.startswith("... and ")), "")
+        rows.extend(_row("  Failed", line, "fail") for line in failed[:_ITEM_LIMIT])
+        rows.extend(_measure_summary_overflow(max(len(failed) - _ITEM_LIMIT, 0), truncated))
+        return (f"{verdict} · {state}" if state else verdict), rows
+    semantic = _measure_summary_semantic(code, "")
+    rows = [_row("Verdict", verdict, semantic)]
+    extra = lines[1:]
+    rows.extend(_row("Summary", line) for line in extra[:_ITEM_LIMIT])
+    if len(extra) > _ITEM_LIMIT:
+        rows.append(_row("Summary", f"{len(extra) - _ITEM_LIMIT} more lines in report"))
+    return verdict, rows
+
+
+def _measure(report: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
+    headline, rows = _measure_view(report)
+    return (headline, rows) if headline or rows else _measure_summary(report)
+
+
 def _report_rows(report: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    endpoint = literal(report.get("flow")) or literal(report.get("mcp_tool"))
+    endpoint = _endpoint(report)
+    if endpoint == "measure":
+        return _measure(report)
     detail = _mapping(report.get("detail"))
     if not detail:
         return "", []
-    mode = _mode(report)
-    if endpoint == "sim":
-        return _simulation(detail)
     if endpoint in {"synth", "fpga"}:
-        return _implementation(str(endpoint), detail)
-    if endpoint == "lint":
-        return _lint(detail)
+        return _implementation(endpoint, detail)
     if endpoint == "reviewer":
-        return _review(detail, mode)
-    renderer = {"mutation": _mutation, "coverage_analyst": _analysis}.get(str(endpoint))
+        return _review(detail, _mode(report))
+    renderer = {
+        "sim": _simulation,
+        "lint": _lint,
+        "mutation": _mutation,
+        "coverage_analyst": _analysis,
+    }.get(endpoint)
     return renderer(detail) if renderer is not None else ("", [])
 
 
@@ -1062,12 +1256,14 @@ def _other_highlights(
 def _highlights(
     report: Mapping[str, object], rows: Sequence[ResultLine], flow_word: ResultLine
 ) -> tuple[ResultLine, ...]:
-    endpoint = literal(report.get("flow")) or literal(report.get("mcp_tool"))
+    endpoint = _endpoint(report)
     detail = _mapping(report.get("detail"))
     if endpoint == "sim" and detail:
         candidates = _sim_highlights(detail, rows, flow_word)
     elif endpoint in {"synth", "fpga"}:
         candidates = _impl_highlights(endpoint, rows, flow_word)
+    elif endpoint == "measure":
+        candidates = [row for row in rows if row.label in {"Verdict", "State"}]
     else:
         candidates = _other_highlights(endpoint, report, flow_word)
     failures = _primary_failures(rows)
@@ -1102,7 +1298,7 @@ def present_report(report: Mapping[str, object]) -> ReportPresentation:
         word, semantic = _success_result(report)
     flow_word = _row("Flow result", word, semantic)
     flow_result = _row("Flow result", word + (f" · {headline}" if headline else ""), semantic)
-    endpoint = literal(report.get("flow")) or literal(report.get("mcp_tool"))
+    endpoint = _endpoint(report)
     if endpoint in {"synth", "fpga"}:
         rows.extend(_fields(report, _METRICS))
     if literal(report.get("failure_reason")).strip():

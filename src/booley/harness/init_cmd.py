@@ -886,10 +886,14 @@ def _report_seeded_mounts(mounts: session.SandboxMounts) -> None:
         )
 
 
-def report_mask_paths_warning(mounts: session.SandboxMounts) -> None:
+def report_mask_paths_warning(
+    mounts: session.SandboxMounts, ctx: InitContext | None = None
+) -> None:
     """Report an ignored ``mask_paths`` knob."""
     if mounts.mask_paths_warning:
         err(mounts.mask_paths_warning)
+        if ctx is not None:
+            ctx.record("mask_paths", "err", mounts.mask_paths_warning)
 
 
 def current_interactive_spec(project_root: Path, image_id: str | None) -> sandbox_spec.SandboxSpec:
@@ -900,7 +904,7 @@ def current_interactive_spec(project_root: Path, image_id: str | None) -> sandbo
     is reported as ``RuntimeSpecError``.
     """
     try:
-        spec, mounts = session.rebuild_sandbox_spec(
+        spec, _ = session.rebuild_sandbox_spec(
             session.IssuanceRequest(
                 project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
             )
@@ -909,7 +913,6 @@ def current_interactive_spec(project_root: Path, image_id: str | None) -> sandbo
         raise
     except (RuntimeError, OSError, ValueError) as exc:
         raise RuntimeSpecError(str(exc)) from exc
-    report_mask_paths_warning(mounts)
     return spec
 
 
@@ -952,6 +955,7 @@ def _sandbox_precondition_failed(
     *,
     init_will_create_booley_dir: bool = False,
     sandbox_image_available: bool = True,
+    sandbox_image_pending: bool = False,
 ) -> bool:
     if _init_owned_booley_dir_missing(
         ctx, init_will_create_booley_dir=init_will_create_booley_dir
@@ -966,6 +970,10 @@ def _sandbox_precondition_failed(
     if not sandbox_image_available:
         err("Sandbox not seeded because the Sandbox Image is unavailable")
         ctx.record("interactive", "err", "Sandbox Image unavailable")
+        return True
+    if sandbox_image_pending:
+        warn("would seed the Sandbox after reconciling the Sandbox Image")
+        ctx.record("interactive", "warn", "Sandbox Image would be reconciled first")
         return True
     return False
 
@@ -1030,6 +1038,7 @@ def _step_sandbox(
     runtime_image_id: str | None = None,
     init_will_create_booley_dir: bool = False,
     sandbox_image_available: bool = True,
+    sandbox_image_pending: bool = False,
 ) -> None:
     """Issue the Sandbox spec and ensure the long-lived Docker objects (ADR 0018)."""
     ctx.step_banner("Sandbox")
@@ -1038,6 +1047,7 @@ def _step_sandbox(
         nangate_pdk_root,
         init_will_create_booley_dir=init_will_create_booley_dir,
         sandbox_image_available=sandbox_image_available,
+        sandbox_image_pending=sandbox_image_pending,
     ):
         return
 
@@ -1049,7 +1059,7 @@ def _step_sandbox(
     plan = _inspect_sandbox_plan(ctx, request)
     if plan is None:
         return
-    report_mask_paths_warning(plan.preview.mounts)
+    report_mask_paths_warning(plan.preview.mounts, ctx)
     if ctx.check_only or (not plan.pending_details and not ctx.force):
         _report_sandbox_state(ctx, plan)
         return
@@ -1947,8 +1957,9 @@ class ProjectFacts:
 
     #: Git version inside the Sandbox Image; ``None`` when unknown.
     sandbox_git_version: tuple[int, int, int] | None
-    #: Check-only found the Sandbox Image stale, so ``sandbox_git_version`` is not
-    #: yet known: init would rebuild the image before probing it.
+    #: The Sandbox Image is unreconciled (stale, failed, or without a verified
+    #: image ID, outside user-managed external images), so ``sandbox_git_version``
+    #: is not yet known until the image is reconciled.
     sandbox_image_pending: bool = False
 
 
@@ -2021,16 +2032,23 @@ class _HostPreparation:
     image_result: LifecycleResult | None = None
     runtime_image_id: str | None = None
 
+    @property
+    def sandbox_image_pending(self) -> bool:
+        return (
+            self.ctx.check_only
+            and self.image_result is not None
+            and self.image_result.status is ImageLifecycleStatus.STALE
+        )
+
     def facts(self) -> ProjectFacts:
         """Authenticate, fetch the PDK and reconcile the image; return what Git needs."""
         _step_auth(self.ctx, self.selection, skip_credentials=self.skip_credentials)
         self.pdk_root = nangate_pdk.cache_root()
         self.image_result = _reconcile_initialized_image(self.ctx)
         self.runtime_image_id = _selected_runtime_image_id(self.image_result)
-        pending = (
-            self.ctx.check_only
-            and self.image_result is not None
-            and self.image_result.status is ImageLifecycleStatus.STALE
+        pending = self.image_result is None or (
+            self.image_result.status is not ImageLifecycleStatus.EXTERNAL
+            and self.runtime_image_id is None
         )
         return ProjectFacts(
             sandbox_git_version(self.runtime_image_id), sandbox_image_pending=pending
@@ -2073,6 +2091,7 @@ def _run_project_init_steps(
         runtime_image_id=host.runtime_image_id,
         init_will_create_booley_dir=True,
         sandbox_image_available=host.image_result is not None,
+        sandbox_image_pending=host.sandbox_image_pending,
     )
     _step_project_inventory(ctx)
     _step_project_trackability(ctx)

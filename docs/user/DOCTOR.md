@@ -166,6 +166,12 @@ Ask the agent to add them; Project Setup normally does. They put deliberately
 broken files under `.booley/config/selftest/` and in a lint Target that
 `booley targets` hides. Only deep Doctor uses them.
 
+For simulation, each file under `.booley/config/selftest/sim/bad-overlay/` must
+match a staged file in the Target's FuseSoC build tree: the `copyto` path for
+scaffold or `copyto` entries (such as `<top>.sv`), or
+`src/<sanitized_core>/<path>` for non-scaffold `.core` entries without `copyto`.
+An unmatched path fails staging and names the path to fix.
+
 Without them, deep checks can't become current, even if you waive the warning.
 
 ## Upgrade review

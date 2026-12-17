@@ -133,14 +133,15 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
             "runtime_image_id": _SANDBOX_IMAGE,
             "init_will_create_booley_dir": True,
             "sandbox_image_available": True,
+            "sandbox_image_pending": False,
         }
     ]
     assert str(child.resolve()) in inventory.known_roots()
 
 
-def _stub_nested_init_services(tmp_path, monkeypatch, image=_CURRENT):
+def _stub_nested_init_services(tmp_path, monkeypatch, image=_CURRENT, *, intents=None):
     """Stand in for the Docker-backed services; return the Sandbox and Docker calls made."""
-    stub_host_images(monkeypatch, image)
+    stub_host_images(monkeypatch, image, intents=intents)
     sandbox_calls = []
     # private: Sandbox Issuance needs Docker.
     monkeypatch.setattr(
@@ -176,13 +177,20 @@ def test_full_init_without_a_verified_image_probes_no_git_version(tmp_path, monk
     assert "trackability inspection incomplete" in capsys.readouterr().out
 
 
+_S, _I = init_cmd.ImageLifecycleStatus, init_cmd.ImageLifecycleIntent
+_UNK = "worktree_link_policy — unknown until the Sandbox Image is reconciled"
+_FALSE = "worktree_link_policy: would set false"
+_G253 = "git version 2.53.0"
+
+
 @pytest.mark.parametrize(
-    ("status", "host_git", "sandbox_answer", "verdict"),
+    ("status", "host_git", "sandbox_answer", "intent", "verdict"),
     [
         pytest.param(
             init_cmd.ImageLifecycleStatus.STALE,
             (2, 53, 0),
             "git version 2.53.0",
+            _I.CHECK,
             "worktree_link_policy: unknown until the Sandbox Image is reconciled",
             id="stale-image",
         ),
@@ -190,6 +198,7 @@ def test_full_init_without_a_verified_image_probes_no_git_version(tmp_path, monk
             init_cmd.ImageLifecycleStatus.CURRENT,
             (2, 53, 0),
             "git version 2.47.9",
+            _I.CHECK,
             "worktree_link_policy: would set false",
             id="known-old-sandbox-git",
         ),
@@ -197,30 +206,38 @@ def test_full_init_without_a_verified_image_probes_no_git_version(tmp_path, monk
             init_cmd.ImageLifecycleStatus.STALE,
             (2, 47, 9),
             "git version 2.53.0",
+            _I.CHECK,
             "worktree_link_policy: would set false",
             id="known-old-host-git",
         ),
+        pytest.param(_S.EXTERNAL, (2, 53, 0), _G253, _I.CHECK, _FALSE, id="external-image"),
+        pytest.param(None, (2, 53, 0), _G253, _I.ENSURE, _UNK, id="failed-image-init"),
+        pytest.param(None, (2, 53, 0), _G253, _I.REFRESH, _UNK, id="failed-image-init-force"),
     ],
 )
-def test_check_only_predicts_the_link_policy_only_from_a_known_git(
-    tmp_path, monkeypatch, capsys, status, host_git, sandbox_answer, verdict
+def test_init_link_policy_requires_a_known_git(
+    tmp_path, monkeypatch, capsys, status, host_git, sandbox_answer, intent, verdict
 ):
-    """A stale image's Git is unknown, so check-only must not predict a downgrade from it."""
+    """An unreconciled image's Git is unknown, so init must not downgrade worktree links from it."""
     for command in (("init", "-q"), ("config", "worktree.useRelativePaths", "true")):
         run_bounded_child(["git", *command], cwd=tmp_path, check=True)
-    image = init_cmd.LifecycleResult("booley-sandbox-riscv", _SANDBOX_IMAGE, status)
-    _stub_nested_init_services(tmp_path, monkeypatch, image)
+    image = status and init_cmd.LifecycleResult("booley-sandbox-riscv", _SANDBOX_IMAGE, status)
+    intents: list[object] = []
+    _stub_nested_init_services(tmp_path, monkeypatch, image, intents=intents)
     docker_cli_answers(monkeypatch, sandbox_answer)
     # Private seam: the host Git version is the real `git --version`; no run_init input sets it.
     monkeypatch.setattr(git_repo_policy, "_host_git_version", lambda: host_git)
-    args = argparse.Namespace(
-        seed=False, check_only=True, auth="subscription", skip_credentials=True
-    )
+    flags = {"check_only": intent is _I.CHECK, "force": intent is _I.REFRESH}
+    args = argparse.Namespace(seed=False, auth="subscription", skip_credentials=True, **flags)
 
-    assert init_cmd.run_init(args, tmp_path) == 1
+    assert init_cmd.run_init(args, tmp_path) == (1 if intent is _I.CHECK else 2)
 
+    assert intents == [intent]
     output = capsys.readouterr().out
     assert verdict in output
+    assert ("docker_image — no Sandbox Image in tests" in output) is (status is None)
+    assert "absolute-link fallback" not in output
+    assert ("cannot verify" in output) is (intent is not _I.CHECK)
     assert ("would set worktree.useRelativePaths=false" in output) is verdict.endswith(
         "would set false"
     )

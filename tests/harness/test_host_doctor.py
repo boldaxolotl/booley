@@ -948,3 +948,40 @@ def test_host_doctor_fails_on_unparseable_sandbox_memory_and_swap(
         assert result.exit_code == 1, (name, result.findings)
         fails = finding_messages(result, Severity.FAIL)
         assert any("unparseable" in m for m in fails), (name, fails)
+
+
+@pytest.mark.parametrize(
+    "mask_paths",
+    [
+        pytest.param('["/etc"]', id="absolute"),
+        pytest.param('["ok/path", "../outside"]', id="parent"),
+        pytest.param('[".booley", "qa-masked"]', id="booley-dir"),
+    ],
+)
+def test_host_doctor_fails_on_invalid_mask_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mask_paths: str,
+) -> None:
+    booley_dir, _ = _host_project(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    toml = booley_dir / "config" / "booley.toml"
+    toml.write_text(
+        toml.read_text(encoding="utf-8").replace(
+            'memory = "16g"\n', f'memory = "16g"\nmask_paths = {mask_paths}\n'
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    before = _tree(tmp_path, config_dir())
+
+    code = run_booley(monkeypatch, "host", "doctor", "--concise")
+    out = capsys.readouterr().out
+    checks, summary = out.split("Summary", 1)
+
+    assert code == 1, out
+    assert "mask_paths" in checks and "mask_paths" in summary
+    assert re.search(r"failed\s+1\b", summary), summary
+    assert "All clear" not in out
+    assert _tree(tmp_path, config_dir()) == before
