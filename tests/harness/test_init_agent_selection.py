@@ -124,6 +124,7 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
             "runtime_image_id": _SANDBOX_IMAGE,
             "init_will_create_booley_dir": True,
             "sandbox_image_available": True,
+            "sandbox_image_pending": False,
         }
     ]
     assert str(child.resolve()) in inventory.known_roots()

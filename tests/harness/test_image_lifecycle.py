@@ -652,7 +652,15 @@ def test_project_after_host_bootstrap_reuses_host_images_and_never_retags_them(
     before = {reference: docker.image_id(reference) for reference in shared}
     docker.mutations.clear()
     builder = TransactionBuilder(docker)
-    planned = lifecycle.plan(lifecycle.ProjectImageScope(_project(tmp_path)), docker=docker)
+    root = _project(tmp_path)
+    planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
+    checked = _check_project(root, docker)
+    assert checked.status is lifecycle.Status.STALE and docker.mutations == []
+    if host_substrate == "present":
+        assert [d.message for d in checked.diagnostics] == [
+            f"{planned.selected_reference}-standard-substrate: would adopt the compatible image {lifecycle.STANDARD_SUBSTRATE_IMAGE}",
+            f"{planned.selected_reference}: would adopt the compatible image {lifecycle.BASE_IMAGE}",
+        ]
 
     lifecycle.commit(lifecycle.prepare(planned, docker=docker, builder=builder), docker=docker)
 
@@ -664,6 +672,17 @@ def test_project_after_host_bootstrap_reuses_host_images_and_never_retags_them(
     )
     assert not [m for m in docker.mutations if m[0] in {"tag", "remove_tag"} and m[-1] in shared]
     assert {reference: docker.image_id(reference) for reference in shared} == before
+    after_commit = _check_project(root, docker)
+    assert after_commit.status is lifecycle.Status.CURRENT and after_commit.diagnostics == ()
+    if host_substrate == "present":
+        del docker.images[planned.selected_reference]
+        mutations_before = list(docker.mutations)
+        after_delete = _check_project(root, docker)
+        assert after_delete.status is lifecycle.Status.STALE
+        assert [d.message for d in after_delete.diagnostics] == [
+            f"{planned.selected_reference}: would adopt the compatible image {lifecycle.BASE_IMAGE}"
+        ]
+        assert docker.mutations == mutations_before
 
 
 def test_host_bootstrap_adopts_a_compatible_image_a_project_built(
@@ -2576,7 +2595,13 @@ def test_official_project_check_accepts_only_the_configured_release_flavor(
     )
 
     matches = found == configured
-    assert check.status is (lifecycle.Status.CURRENT if matches else lifecycle.Status.STALE)
+    current = matches and held_by == "project-tag"
+    assert check.status is (lifecycle.Status.CURRENT if current else lifecycle.Status.STALE)
+    if matches and held_by == "published-name":
+        assert any(
+            "would adopt the compatible image" in item.message and source in item.message
+            for item in check.diagnostics
+        )
     assert [step.action for step in ensured.steps] == [
         lifecycle.PlanAction.REUSE if matches else lifecycle.PlanAction.PULL
     ]
