@@ -65,9 +65,6 @@ INTERACTIVE_ROLE_LABEL = f"{docker_cli.ROLE_LABEL}=interactive"
 # Fork-bomb ceiling (ADR 0028), not a tuning knob; hosts editor, agent, and EDA tools.
 SESSION_PIDS_LIMIT = 4096
 AGENT_HOME = "/home/agent"  # non-root ``agent`` user (see data/docker/Dockerfile.base)
-# Workspace-relative basename of the Booley Directory; the mask_paths validator refuses
-# masking it whole.
-BOOLEY_DIR_BASENAME = ".booley"
 
 # Per-app home-state dir persisted across container rebuilds via named Docker volume
 # so plans, session transcripts, and todos survive writable-layer discard.
@@ -227,46 +224,6 @@ def spec_cli_policies(spec: dict) -> dict[str, str]:
         hand_off = env_auth_mode(str(remote.get("BOOLEY_PRIMARY_AUTH") or ""))
         return {app: hand_off or VISITOR_AUTH}
     return {}
-
-
-def mask_paths_error(value: object) -> str | None:
-    """Validation error for a ``[sandbox].mask_paths`` value, or ``None``.
-
-    Only workspace-relative POSIX subpaths are accepted: an absolute path or ``..``
-    segment would turn a privacy knob into a container-layout editor. Masking
-    ``.booley`` itself is rejected because the session reads its config and worktrees
-    through that mount — mask subtrees of it instead.
-    """
-    if value is None:
-        return None
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        return "[sandbox].mask_paths must be a list of strings"
-    bad: list[str] = []
-    whole_booley_dir: list[str] = []
-    for v in value:
-        # PurePosixPath normalizes "." and duplicate/trailing slashes ("." -> ()).
-        parts = PurePosixPath(v).parts
-        if (
-            not parts
-            or PurePosixPath(v).is_absolute()
-            or "\\" in v  # POSIX-only; a Windows path is a mistake
-            or ".." in parts
-        ):
-            bad.append(v)
-        elif parts == (BOOLEY_DIR_BASENAME,):
-            whole_booley_dir.append(v)
-    if bad:
-        return (
-            "[sandbox].mask_paths entries must be workspace-relative POSIX "
-            "paths with no '..' segments: " + ", ".join(repr(v) for v in bad)
-        )
-    if whole_booley_dir:
-        return (
-            f"[sandbox].mask_paths must not mask {BOOLEY_DIR_BASENAME!r} "
-            "itself — the session reads its config through that mount; mask "
-            f"subtrees (e.g. {BOOLEY_DIR_BASENAME}/private) instead"
-        )
-    return None
 
 
 def spec_name(clis: Sequence[str], app: str) -> str:
