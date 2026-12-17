@@ -377,17 +377,30 @@ class JobManager(JobLifecycle):
     async def _run_process(cmd: list[str], **kwargs: Any) -> tuple[int, str, str, bool]:
         return await _subprocess_runner.run_subprocess(cmd, **kwargs)
 
+    def _record_for(self, run_id: str) -> jobrec.JobRecord | None:
+        return self._submitted.get(run_id) or self._read_run(run_id)
+
     def result_text(self, run_id: str) -> str:
         """Render a finished job's result exactly like the synchronous path."""
         result = self.terminal_result(run_id)
-        return self._result_card(result)
+        return self._result_card(result, record=self._record_for(run_id))
 
     @staticmethod
-    def _result_card(result: JobResult) -> str:
+    def _result_card(result: JobResult, *, record: jobrec.JobRecord | None = None) -> str:
         """The result text: a ``measure`` Job's own summary layout, else the generic card."""
         report = result.report if result.report_fresh else None
-        if report is not None and report.get("endpoint") == measure_tool.MEASURE_ENDPOINT:
-            return measure_tool.result_text(result.exit_code, result.stdout, result.stderr, report)
+        is_measure = (
+            report is not None and report.get("endpoint") == measure_tool.MEASURE_ENDPOINT
+        ) or (record is not None and record.endpoint == measure_tool.MEASURE_ENDPOINT)
+        if is_measure:
+            return measure_tool.result_text(
+                result.exit_code,
+                result.stdout,
+                result.stderr,
+                report,
+                run_id=None if record is None else record.run_id,
+                work_dir=None if record is None else record.work_dir,
+            )
         return _subprocess_runner.format_mcp_tool_result(
             result.exit_code, result.stdout, result.stderr, result.report
         )
@@ -402,7 +415,11 @@ class JobManager(JobLifecycle):
         """
         result = result or self.terminal_result(run_id)
         exit_code, report, report_fresh = result.exit_code, result.report, result.report_fresh
-        content = [TextContent(type="text", text=self._result_card(result))]
+        content = [
+            TextContent(
+                type="text", text=self._result_card(result, record=self._record_for(run_id))
+            )
+        ]
         rendered = _subprocess_runner.with_structured_report(
             content, report if report_fresh else None
         )
@@ -498,6 +515,27 @@ async def _dispatch_poll_impl(
     return _render_job_poll(state, jobs, caller)
 
 
+def _cancel_ack_text(run_id: str, phase: str, grace_endpoint: str, jobs: JobManager) -> str:
+    if phase == "queued":
+        return f"CANCELLED: {phase} job {run_id} was withdrawn before it started."
+    grace = endpoint_process.cancel_grace_seconds(grace_endpoint)
+    text = (
+        f"CANCELLED: running job {run_id} received SIGTERM "
+        f"(up to {grace:.0f}s grace before force-kill)."
+    )
+    if grace_endpoint == measure_tool.MEASURE_ENDPOINT:
+        final = jobs._record_for(run_id)
+        report, fresh = jobs._report(final)
+        summary = measure_tool.cancelled_summary(
+            report if fresh else None,
+            run_id=run_id,
+            work_dir=None if final is None else final.work_dir,
+        )
+        if summary is not None:
+            text = f"{text}\n{summary}"
+    return text
+
+
 async def _dispatch_cancel_impl(arguments: dict[str, Any], jobs: JobManager) -> list[TextContent]:
     """Handle the synthetic cancel MCP tool for queued and running jobs."""
     raw = arguments.get("run_id")
@@ -525,18 +563,7 @@ async def _dispatch_cancel_impl(arguments: dict[str, Any], jobs: JobManager) -> 
             )
         ]
     grace_endpoint = "" if record is None else record.endpoint
-    return [
-        TextContent(
-            type="text",
-            text=(
-                f"CANCELLED: {phase} job {run_id} was withdrawn before it started."
-                if phase == "queued"
-                else f"CANCELLED: running job {run_id} received SIGTERM; any process "
-                f"still alive after {endpoint_process.cancel_grace_seconds(grace_endpoint):.0f}s "
-                "was force-killed."
-            ),
-        )
-    ]
+    return [TextContent(type="text", text=_cancel_ack_text(run_id, phase, grace_endpoint, jobs))]
 
 
 async def dispatch_poll(

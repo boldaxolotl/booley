@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -35,6 +37,8 @@ from tests.harness.test_measure_cli import (  # noqa: F401  (the autouse fixture
     dashboard_results,
     dashboard_session,
     outcome_of,
+    script_children,
+    stored_runs,
 )
 from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 from tests.mcp_tools.test_owned_job_poll import (  # noqa: F401  (the autouse fixture)
@@ -354,10 +358,195 @@ def test_a_refusal_or_a_validation_renders_as_any_tool_result(
     stale = tool.result_text(
         1, "out", "", {"endpoint": "measure", "exit_code": 0, "summary": "SUMMARY"}
     )
+    unverifiable = tool.result_text(130, "", "CANCELLED: job r was stopped by request.", None)
+    raced = tool.result_text(
+        130,
+        "",
+        "CANCELLED: job r was stopped by request.",
+        {"endpoint": "measure", "exit_code": 0, "summary": "done"},
+    )
 
     assert refused.startswith("EXIT_CODE: 2\n") and "ERROR: no" in refused
     # A summary of another exit status is not laid out as this result's own.
     assert stale.splitlines()[1] != "SUMMARY" and "out" in stale
+    assert "storage outcome unknown" in unverifiable and "nothing stored" not in unverifiable
+    assert "nothing stored" not in raced
+
+
+def _cancelled_measure_child(
+    monkeypatch: pytest.MonkeyPatch, project: Path, started: asyncio.Event, case: str
+) -> Callable[..., Any]:
+    async def run(cmd: list[str], *, env: dict[str, str], **_kwargs: object):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if case != "before-process-starts":
+                for name in ("BOOLEY_RUN_ID", "_BOOLEY_CLI_INVOCATION_ORIGIN"):
+                    monkeypatch.setenv(name, env[name])
+                if case == "after-one-flow-unwritable-result":
+                    (session_jobs_dir() / env["BOOLEY_RUN_ID"] / "result.json").mkdir(
+                        parents=True, exist_ok=True
+                    )
+                with pytest.raises(KeyboardInterrupt):
+                    _measure(monkeypatch, project, *cmd[cmd.index("measure") + 1 :])
+            raise
+        return 0, "", "", False
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "before-process-starts",
+        "before-children",
+        "before-any-flow",
+        "after-one-flow",
+        "after-one-flow-unwritable-result",
+    ],
+)
+def test_cancelled_measure_job_reports_storage_outcome_and_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from booley.measurement.run_document import RunStatus
+
+    project = committed_project(tmp_path, TWO_LINT_TABLES)
+    app = _app(monkeypatch, tmp_path)
+    monkeypatch.chdir(project)
+    dashboard_session(monkeypatch, project)
+    started = asyncio.Event()
+
+    if case == "before-children":
+        script_children(
+            monkeypatch,
+            lambda *_: pytest.fail("no child may run"),
+            prepare=lambda: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+    elif case != "before-process-starts":
+        finished = [False, False] if case == "before-any-flow" else [True, False]
+        script_children(
+            monkeypatch,
+            lambda tables, _c: outcome_of(
+                tables, [0, 0], status=RunStatus.CANCELLED, finished=finished
+            ),
+        )
+    mcp_runner_fake.install(
+        monkeypatch, _cancelled_measure_child(monkeypatch, project, started, case)
+    )
+
+    async def scenario() -> tuple[str, str, str]:
+        call = app.call_tool(measure_tool().MEASURE_TOOL_NAME, {}, request_context=_context())
+        run_id = _run_id_from(_text(await call))
+        await asyncio.wait_for(started.wait(), timeout=hang_guard_s())
+        cancel_text = _text(
+            await app.call_tool(
+                catalog.CANCEL_MCP_TOOL_NAME, {"run_id": run_id}, request_context=_context()
+            )
+        )
+        return run_id, cancel_text, _text(await _booley_poll(app, _context(), run_id=run_id))
+
+    run_id, cancel_text, poll_text = asyncio.run(scenario())
+
+    assert f"CANCELLED: running job {run_id} received SIGTERM" in cancel_text
+    assert (
+        "was force-killed" not in cancel_text
+        and "up to 45s grace before force-kill" in cancel_text
+    )
+    assert poll_text.splitlines()[0] == "EXIT_CODE: 130"
+    assert dashboard_results(project, "measure") == [("CANCELLED", None)]
+    if case in {"after-one-flow", "after-one-flow-unwritable-result"}:
+        assert "nothing stored" not in cancel_text and "nothing stored" not in poll_text
+        for text in (cancel_text, poll_text):
+            assert f"Run {run_id}: cancelled" in text
+            lines = text.splitlines()
+            md = next(line for line in lines if line.startswith("Markdown: "))
+            js = next(line for line in lines if line.startswith("JSON: "))
+            assert Path(md.removeprefix("Markdown: ")).is_file()
+            assert Path(js.removeprefix("JSON: ")).is_file()
+        assert len(stored_runs(project)) == 1
+    else:
+        expected = (
+            "nothing stored"
+            if case == "before-process-starts"
+            else "cancelled before any Flow finished; nothing stored"
+        )
+        assert expected in cancel_text and expected in poll_text
+        assert stored_runs(project) == []
+
+
+def test_cancelled_summary_on_disk_recovery_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.core import booley_dir_parts
+    from booley.core.booley_dir import BooleyPaths
+
+    tool = measure_tool()
+    project = committed_project(tmp_path, TWO_LINT_TABLES)
+    common = BooleyPaths.for_checkout(project).common_dir
+
+    # Completed run stored before late cancel keeps its stored status rather than "cancelled".
+    done_dir = booley_dir_parts.MEASUREMENTS.under(common) / "tree1"
+    done_dir.mkdir(parents=True)
+    done_json = done_dir / "run-done.json"
+    done_json.write_bytes(b'{"status": "completed"}')
+    done_text = tool.cancelled_summary(None, run_id="run-done", work_dir=str(project))
+    assert done_text == f"Run run-done: completed\nJSON: {done_json}"
+
+    # Standalone --target store root is also searched when result.json is absent.
+    tgt_dir = (
+        booley_dir_parts.MEASUREMENTS.under(
+            booley_dir_parts.JOB_LOGS.under(common) / "standalone" / "run-tgt"
+        )
+        / "tree1"
+    )
+    tgt_dir.mkdir(parents=True)
+    tgt_json = tgt_dir / "run-tgt.json"
+    tgt_md = tgt_dir / "run-tgt.md"
+    tgt_json.write_bytes(b'{"status": "cancelled"}')
+    tgt_md.write_bytes(b"# report\n")
+    tgt_text = tool.cancelled_summary(None, run_id="run-tgt", work_dir=str(project))
+    assert tgt_text == f"Run run-tgt: cancelled\nMarkdown: {tgt_md}\nJSON: {tgt_json}"
+
+    # Unresolvable work_dir, unreadable tree entry, and non-dir store root report unknown outcome.
+    unknown = "cancelled; storage outcome unknown (measurement result unavailable)"
+    assert tool.cancelled_summary(None, run_id="r", work_dir=str(tmp_path / "missing")) == unknown
+    real_stat = Path.stat
+
+    def _deny_entry(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == done_dir / "missing.json":
+            raise PermissionError(self)
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "stat", _deny_entry)
+        assert tool.cancelled_summary(None, run_id="missing", work_dir=str(project)) == unknown
+    meas_root = booley_dir_parts.MEASUREMENTS.under(common)
+    shutil.rmtree(meas_root)
+    meas_root.write_bytes(b"not-a-dir")
+    assert tool.cancelled_summary(None, run_id="r", work_dir=str(project)) == unknown
+
+
+def test_report_cancelled_publishes_json_path_when_build_view_fails(tmp_path: Path) -> None:
+    from booley.harness import measure_command
+
+    stored_json = tmp_path / "r-view.json"
+    published: list[tuple[int, str]] = []
+    hooks = measure_command._JobHooks(
+        "r-view",
+        lambda *_: None,
+        lambda _: None,
+        publish=lambda code, text: published.append((code, text)),
+    )
+    request = measure_command.MeasureRequest("HEAD", None, False, False, False, ())
+    with pytest.raises(KeyboardInterrupt):
+        measure_command._report_cancelled(
+            cast(Any, SimpleNamespace(run_id="r-view", path=stored_json)),
+            lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+            request,
+            hooks,
+        )
+    assert published == [(130, f"Run r-view: cancelled\nJSON: {stored_json}")]
 
 
 def test_a_progress_file_that_is_missing_or_torn_reads_as_no_progress(tmp_path: Path) -> None:
