@@ -6,7 +6,7 @@ import contextlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from booley.core.boundary import as_float
 from booley.evidence.timing import derive_critical_path_and_fmax
@@ -38,26 +38,41 @@ def slack_cap_tcl(slacks_var: str) -> str:
     return f"-slack_max [expr {{[lindex ${slacks_var} end] + 1e-6}}]"
 
 
-def top_paths_report_tcl(slacks_var: str, count: int, report_path: str) -> str:
+def top_paths_report_tcl(
+    slacks_var: str, count: int, report_path: str, *, path_delay: Literal["max", "min"] = "max"
+) -> str:
     """Tcl writing a text ``report_checks`` that holds the global worst *count* paths.
 
     ``report_checks -group_path_count N`` applies N per path group (each clock,
     SDC ``group_path``, async and gating group), so on its own it can list
     N x G paths. Capping it with ``-slack_max`` at the slack of the last kept
-    path makes the text report hold the same worst *count* paths as the CSV
-    (plus near ties). With no paths the report runs uncapped and says "No paths".
+    path makes the text report hold the global worst *count* setup (``max``) or
+    hold (``min``) paths (plus near ties). With no paths the report runs
+    uncapped and says "No paths".
 
     ``$slacks_var`` must hold the kept paths' slacks as plain numbers, worst
     first: ``report_checks`` frees the path objects ``find_timing_paths``
     returned, so touching them afterwards crashes OpenROAD.
     """
-    base = f"report_checks -path_delay max -sort_by_slack -group_path_count {count}"
+    base = f"report_checks -path_delay {path_delay} -sort_by_slack -group_path_count {count}"
     return (
         f"if {{[llength ${slacks_var}] > 0}} {{\n"
         f"  {base} {slack_cap_tcl(slacks_var)} > {{{report_path}}}\n"
         "} else {\n"
         f"  {base} > {{{report_path}}}\n"
         "}\n"
+    )
+
+
+def hold_timing_tcl(report_path: str, *, report_paths: int = DEFAULT_TIMING_REPORT_PATHS) -> str:
+    """Tcl writing the worst *report_paths* min-delay (hold) paths to *report_path*."""
+    return (
+        "set _hold_paths [find_timing_paths -path_delay min -sort_by_slack "
+        f"-group_path_count {report_paths}]\n"
+        "set _hold_slacks {}\n"
+        f"foreach _hold_p [lrange $_hold_paths 0 {report_paths - 1}] "
+        "{ lappend _hold_slacks [get_property $_hold_p slack] }\n"
+        + top_paths_report_tcl("_hold_slacks", report_paths, report_path, path_delay="min")
     )
 
 

@@ -353,13 +353,28 @@ class TestTargetsDetail:
         assert colors.green("✓ sim") in capsys.readouterr().out
 
     def test_detail_resolved_section_is_styled(self, project: Path, capsys, monkeypatch):
+        resolved_files = (
+            *(
+                target_setup.ResolvedFile(
+                    name=f"rtl/src_{i:02d}.sv", file_type="systemVerilogSource"
+                )
+                for i in range(12)
+            ),
+            target_setup.ResolvedFile(
+                name="rtl/inc/defs.svh", file_type="systemVerilogSource", is_include=True
+            ),
+            target_setup.ResolvedFile(
+                name="tb/tb_alpha.sv", file_type="systemVerilogSource", tags=("tb",)
+            ),
+            target_setup.ResolvedFile(name="test_alpha.py", file_type="user"),
+        )
         resolved = target_setup.ResolvedTarget(
             name="sim",
             vlnv="acme:ip:alpha:1.0",
             toplevel="tb_alpha",
             eda_tool=None,
             configured_eda_tool="verilator",
-            files=(),
+            files=resolved_files,
             parameters={"WIDTH": {"datatype": "int", "default": 8}, "RAW": 3},
             build_root=project / "build",
             edam_path=project / "build/demo.eda.yml",
@@ -371,7 +386,42 @@ class TestTargetsDetail:
         assert _run(project, "sim") == 0
         out = capsys.readouterr().out
         assert colors.accent("Resolved via `fusesoc run --setup`:") in out
-        assert colors.strip_ansi(out).count("WIDTH (int) = 8, RAW = 3") == 1
+        plain = colors.strip_ansi(out)
+        assert plain.count("WIDTH (int) = 8, RAW = 3") == 1
+        assert "rtl/src_00.sv" in plain and "rtl/src_09.sv" in plain
+        assert "rtl/src_10.sv" not in plain and "2 more; pass --files to show all" in plain
+        assert "rtl/inc" in plain and "tb/tb_alpha.sv" in plain and "test_alpha.py" in plain
+
+        assert _run(project, "sim", "--files") == 0
+        full = colors.strip_ansi(capsys.readouterr().out)
+        assert "rtl/src_10.sv" in full and "rtl/src_11.sv" in full
+        assert "pass --files" not in full
+
+        for extra in ((), ("--files",)):
+            assert _run(project, "sim", *extra, "--json") == 0
+            data = json.loads(capsys.readouterr().out)["resolved"]
+            assert data["rtl_hdl_sources"] == 12
+            assert data["rtl_include_dirs"] == 1
+            assert data["tb_files"] == 1
+            assert data["rtl_hdl_source_paths"] == [f"rtl/src_{i:02d}.sv" for i in range(12)]
+            assert data["rtl_include_dir_paths"] == ["rtl/inc"]
+            assert data["tb_file_paths"] == ["tb/tb_alpha.sv"]
+            assert data["user_files"] == ["test_alpha.py"]
+
+    def test_files_flag_validation_and_host_command(self, project: Path, capsys, monkeypatch):
+        assert _run(project, "--files") == 2
+        assert "--files" in capsys.readouterr().err
+        assert _run(project, "s*m", "--files") == 2
+        assert "--files" in capsys.readouterr().err
+
+        place(monkeypatch, RuntimeLocation.HOST)
+        assert _run(project, "sim", "--files", "--json") == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["resolution_command"] == (
+            "booley session enter -- booley targets sim --files --json"
+        )
+        assert _run(project, "sim", "--files") == 0
+        assert "booley session enter -- booley targets sim --files" in capsys.readouterr().out
 
     def test_host_detail_json_points_to_runtime_without_resolving(
         self, project: Path, capsys, monkeypatch

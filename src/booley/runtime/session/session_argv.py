@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import os
 import posixpath
-import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from booley.audit import resource_policy
 from booley.config import gateway
 from booley.core import boundary
 from booley.runtime import auth_token, platform_paths, sandbox_spec
@@ -81,8 +81,6 @@ def exec_argv(
 _SECRET_ENV_KEYS_UPPER = frozenset(
     key.upper() for key in (*auth_token.CREDENTIAL_ENV_KEYS, *gateway.GATEWAY_ENV_KEYS)
 )
-_MEMORY_RE = re.compile(r"([1-9][0-9]*)([bBkKmMgG]?)")
-_MEMORY_MULTIPLIERS = {"": 1, "b": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
 
 
 def _is_secret_env_key(key: str) -> bool:
@@ -187,11 +185,6 @@ def _validate_spec_mounts(spec: sandbox_spec.SandboxSpec) -> None:
         raise SessionError("bind mount source must be an absolute host path")
 
 
-def _memory_bytes(value: str) -> int | None:
-    match = _MEMORY_RE.fullmatch(value)
-    return None if match is None else int(match[1]) * _MEMORY_MULTIPLIERS[match[2].lower()]
-
-
 def _exact_int(value: object) -> int | None:
     try:
         return boundary.require_int(value)
@@ -235,13 +228,22 @@ def _append_spec_mounts_and_env(argv: DockerRunArgv, spec: sandbox_spec.SandboxS
         argv.environment[key] = _resolve_spec_forwarded_value(key)
         argv += ["-e", key]
     required_key = _primary_api_key_required(spec)
-    if required_key and (
-        required_key not in spec.forwarded_env_keys
-        or not argv.environment.get(required_key, "").strip()
-    ):
-        raise SessionError(
-            "API-key policy requires the launching process credential; refresh the Sandbox"
+    if required_key:
+        present = (
+            argv.environment.get(required_key, "")
+            if required_key in spec.forwarded_env_keys
+            else _resolve_spec_forwarded_value(required_key)
         )
+        if not present.strip():
+            raise SessionError(
+                f"API-key policy requires {required_key}, which is not set in this "
+                f"environment; export {required_key} and retry"
+            )
+        if required_key not in spec.forwarded_env_keys:
+            raise SessionError(
+                f"API-key policy requires {required_key}, which this Sandbox spec does not "
+                "forward; refresh the Sandbox"
+            )
 
 
 def docker_run_argv_from_spec(spec: sandbox_spec.SandboxSpec, name: str) -> DockerRunArgv:
@@ -252,7 +254,7 @@ def docker_run_argv_from_spec(spec: sandbox_spec.SandboxSpec, name: str) -> Dock
         raise SessionError("SandboxSpec weakens mandatory container hardening")
     _validate_spec_mounts(spec)
     for label, limit in (("memory", spec.memory), ("memory_swap", spec.memory_swap)):
-        if limit and _memory_bytes(limit) is None:
+        if limit and resource_policy.parse_memory_limit(limit) is None:
             raise SessionError(f"invalid {label} limit: {limit!r}")
     if any(_is_secret_env_key(key) for key in spec.env):
         raise SessionError("credential environment violates Sandbox policy")
@@ -340,12 +342,12 @@ def _spec_memory_limits_match(
     *,
     swap_limit_supported: Callable[[], bool] | None,
 ) -> bool:
-    expected_memory = 0 if not spec.memory else _memory_bytes(spec.memory)
+    expected_memory = 0 if not spec.memory else resource_policy.parse_memory_limit(spec.memory)
     if expected_memory is None or _exact_int(host.get("Memory")) != expected_memory:
         return False
     if not spec.memory_swap:
         return True
-    expected_swap = _memory_bytes(spec.memory_swap)
+    expected_swap = resource_policy.parse_memory_limit(spec.memory_swap)
     actual_swap = _exact_int(host.get("MemorySwap"))
     if expected_swap is None or actual_swap is None:
         return False

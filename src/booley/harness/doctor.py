@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import functools
 import hashlib
+import itertools
 import json
 import mmap
 import os
@@ -43,7 +44,6 @@ from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.boundary import (
     BoundaryError,
-    as_dict,
     require_dict,
     require_int,
     require_list,
@@ -846,13 +846,7 @@ def _check_sandbox_memory(
         )
         return
     limit = resource_policy.parse_memory_limit(mem_str)
-    if limit is None:
-        unset_warn(
-            f"[sandbox] memory = {mem_str!r} is unparseable: the Memory Budget "
-            "falls back to installed memory",
-            'set [sandbox] memory to a size such as "16g"',
-        )
-        return
+    assert limit is not None
     _check_live_sandbox_memory(
         mem_str, limit, _pass, warning_sink(_warn, "sandbox.memory-drift"), _note
     )
@@ -915,24 +909,6 @@ def _read_host_memory() -> tuple[resource_policy.HostMemory | None, str]:
         return None, f"cannot read /proc/meminfo: {exc}"
 
 
-def _swap_setting_problem(booley_toml: Mapping[str, object]) -> tuple[str, str] | None:
-    """The warning and fix for a ``[sandbox].swap`` that is not a parseable size string."""
-    raw = (as_dict(booley_toml.get("sandbox"), default={}) or {}).get("swap")
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        return (
-            f"[sandbox] swap = {raw!r} is not a string: the default swap limit applies",
-            'set [sandbox] swap to a quoted size such as "4g", or "0" for no swap',
-        )
-    if raw.strip() and resource_policy.parse_memory_limit(raw.strip()) is None:
-        return (
-            f"[sandbox] swap = {raw.strip()!r} is unparseable: the default swap limit applies",
-            'set [sandbox] swap to a size such as "4g", or "0" for no swap',
-        )
-    return None
-
-
 def _check_sandbox_swap(
     project: ProjectAudit | None, _pass: Check, _warn: Warn, _skip: Check
 ) -> None:
@@ -946,14 +922,11 @@ def _check_sandbox_swap(
         _skip("sandbox swap skipped - no valid project config")
         return
     mem_str = resource_policy.configured_sandbox_memory(project.booley_toml)
-    memory = resource_policy.parse_memory_limit(mem_str)
-    if memory is None:
+    if not mem_str:
         _skip("sandbox swap skipped - no swap limit without a parseable [sandbox].memory")
         return
-    problem = _swap_setting_problem(project.booley_toml)
-    if problem is not None:
-        _warn(*problem)
-        return
+    memory = resource_policy.parse_memory_limit(mem_str)
+    assert memory is not None
     if runtime_context.in_hand_written_sandbox():
         _skip(
             "sandbox swap skipped - Booley did not create this Sandbox, so [sandbox].swap is not applied here"
@@ -964,7 +937,8 @@ def _check_sandbox_swap(
     if host is None:
         _skip(f"sandbox swap skipped - the Docker host's swap is unknown: {why}")
         return
-    swap = resource_policy.sandbox_swap_bytes(mem_str, swap_str, host.swap_bytes) or 0
+    swap = resource_policy.sandbox_swap_bytes(mem_str, swap_str, host.swap_bytes)
+    assert swap is not None
     fmt = resource_policy.format_memory
     if swap > host.swap_bytes:
         _warn(
@@ -2952,6 +2926,37 @@ def _grade_sim_bad_selftest(project, report_dir, case, result, label, _pass, _wa
     return True
 
 
+def _clean_excerpt_lines(text: str, max_lines: int) -> list[str]:
+    cleaned: list[str] = []
+    for raw in output_excerpt_lines(text, max_lines=max_lines):
+        line = " ".join(raw.split())
+        if line and not line.startswith("… ("):
+            cleaned.append(line)
+    return cleaned
+
+
+def _join_excerpt_lines(lines: list[str]) -> str:
+    parts = [lines[0]] if lines else []
+    for prev, curr in itertools.pairwise(lines):
+        parts.extend((" " if prev.endswith(":") else "; ", curr))
+    return "".join(parts)
+
+
+def _selftest_error_cause(result: subprocess.CompletedProcess[str]) -> str:
+    """Extract a concise actionable failure cause from self-test subprocess output."""
+    raw = result.stderr if (result.stderr or "").strip() else (result.stdout or "")
+    non_blank = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not non_blank:
+        return ""
+    if len(non_blank) > 1 and non_blank[0].endswith(":"):
+        wrapper = " ".join(non_blank[0].split())
+        body = _join_excerpt_lines(_clean_excerpt_lines("\n".join(non_blank[1:]), max_lines=3))
+        combined = (f"{wrapper} {body}" if len(wrapper) <= 120 else body) if body else wrapper
+    else:
+        combined = _join_excerpt_lines(_clean_excerpt_lines(raw, max_lines=8))
+    return f"{combined[:237]}..." if len(combined) > 240 else combined
+
+
 def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str], overlay_display: str) -> str:
     """Return an actionable fix hint for a failed simulation bad self-test."""
     if result.returncode == _TOOL_EXIT_PASS:
@@ -2978,9 +2983,30 @@ def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str], overlay_dis
             "fix the Doctor runtime view or [flows.sim].run_cwd permissions, symlinks, "
             "or directory layout shown above so the bad run can stage and clean up"
         )
+    cause = _selftest_error_cause(result)
+    if cause:
+        return (
+            f"simulation failed before grading ({cause}); inspect this Simulation Flow error "
+            "(not an overlay configuration error) and fix the Flow, Target, or toolchain so the "
+            "bad run produces a graded design failure"
+        )
     return (
-        "inspect the Simulation Flow error above (not an overlay configuration error); "
-        "fix the Flow, Target, or toolchain so the bad run produces a graded design failure"
+        "simulation failed before grading; inspect the Simulation Flow error above "
+        "(not an overlay configuration error) and fix the Flow, Target, or toolchain so the "
+        "bad run produces a graded design failure"
+    )
+
+
+def _selftest_infra_error_hint(
+    flow_name: str, result: subprocess.CompletedProcess[str], overlay_display: str = ""
+) -> str:
+    """Return a Flow-appropriate Doctor FAIL fix hint for a self-test infra error."""
+    if flow_name == "sim":
+        return _sim_bad_selftest_hint(result, overlay_display)
+    return (
+        "the fail-path response likely violates the finding contract (e.g. a "
+        "finding with an empty 'file'); sanitize lint findings so a real "
+        "failure grades as 'fail', not contract_error"
     )
 
 
@@ -2995,11 +3021,7 @@ def _bad_selftest_hint(
             "the Flow reports pass on a failing build - it is trusting a "
             "stale artifact or ignoring the build exit code (QA-4)"
         )
-    return (
-        "the fail-path response likely violates the finding contract (e.g. a "
-        "finding with an empty 'file'); sanitize lint findings so a real "
-        "failure grades as 'fail', not contract_error (QA-5)"
-    )
+    return _selftest_infra_error_hint(flow_name, result, overlay_display)
 
 
 def _grade_selftest_result(

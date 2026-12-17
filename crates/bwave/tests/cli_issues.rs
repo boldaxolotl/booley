@@ -6186,3 +6186,50 @@ fn tick_times_keep_fractional_nanoseconds() {
     let (_, err, _) = run(&["signal", &fst, "-s", "tb.d"]);
     assert!(err.lines().any(|l| l == "# sync: period=10ns"), "{err}");
 }
+
+#[test]
+fn every_virtual_capable_command_evaluates_star_and_bare_composition_identically() {
+    let bwave = build_bwave("test_basic.vcd", "star_bare_virtual_all_cmds");
+    let bp = bwave.to_string_lossy().to_string();
+    let commands: &[(&str, &[&str])] = &[
+        ("wave", &["-s", "hi"]),
+        ("find", &["hi", "'h1", "--with-reset"]),
+        ("sample", &["hi", "rising", "--with-reset", "-s", "hi"]),
+        ("distance", &["hi", "'h1", "--with-reset"]),
+        ("value", &["--at", "9", "--with-reset", "-s", "hi"]),
+    ];
+    for (cmd, extra) in commands {
+        let mut star_args = vec![
+            *cmd,
+            &bp,
+            "--virtual",
+            "helper = *data > 'd5",
+            "--virtual",
+            "hi = *helper & *rstn",
+        ];
+        star_args.extend_from_slice(extra);
+        let mut bare_args = vec![
+            *cmd,
+            &bp,
+            "--virtual",
+            "helper = *data > 'd5",
+            "--virtual",
+            "hi = helper & *rstn",
+        ];
+        bare_args.extend_from_slice(extra);
+        let (s_out, s_err, s_code) = run(&star_args);
+        let (b_out, b_err, b_code) = run(&bare_args);
+        assert_eq!(b_code, 0, "{cmd} bare failed: {b_err}");
+        assert_eq!(s_code, 0, "{cmd} star failed: {s_err}");
+        assert!(!s_out.is_empty(), "{cmd} emitted empty stdout");
+        assert_eq!(
+            s_out, b_out,
+            "{cmd} stdout differed between *helper and helper"
+        );
+        assert_eq!(
+            s_err, b_err,
+            "{cmd} stderr differed between *helper and helper"
+        );
+    }
+    let _ = std::fs::remove_file(&bwave);
+}

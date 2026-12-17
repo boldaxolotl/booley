@@ -16,6 +16,9 @@ directory, findings format, and cleanup bookkeeping; this file says where to loo
 
 ## Pins and prerequisites
 - Booley: the candidate under test (set by the run skill; not pinned here).
+- Unpublished candidate wheel: when `[sandbox].pip_requirements` is set, run
+  `booley init` and `booley session refresh` with
+  `BOOLEY_SOURCE_CHECKOUT=<clean checkout at candidate commit>`.
 - Taxi: https://github.com/fpganinja/taxi @ `cc70b270b910d369ab1ad7b3855e76399fd461f1`, fresh direct
   clone on a run-owned branch (no wrapper; no submodules).
 - Needs: Docker with free storage matching `docs/user/INSTALL.md` for local
@@ -414,15 +417,20 @@ Try:
   Target's `simulation.json`). The validators are Python functions with no
   command line: import them from the Booley checkout, not from the copy in
   Taxi, because they import `qa/shared/`.
-- Run each slow item once first: an item with no Resource History runs alone. Apply
-  `parallel.toml`, and set a `[sandbox].memory` whose Memory Budget fits several of the items but
-  not all three at once (restart the Session as `docs/user/SANDBOX.md` says; read `budget_mb` and
-  each item's `reservation_mb` in the claim files to confirm, and adjust if every item fits;
-  restore the setting after the area). Run `slow-first`, `slow-fail`, `slow-last` and measure the
-  simulator processes: more than one item runs at once, at least one item waits in the queue (copy
-  its `w-*.json` claim or queue line) and starts when memory is freed, with no exact admitted
-  count; each `qa-shared-name.txt` is in its own attempt, pass/fail/pass in
-  work-item order with strict `fail`. Cross-check
+- Run each slow item once first: an item with no Resource History runs alone.
+  Each `slow-*` item allocates ~384 MiB during its sleep so queueing works
+  without starving the Sandbox. Apply `parallel.toml`, and set a
+  `[sandbox].memory` (at least `"1536m"`, such as `"1536m"` or `"2g"`, so the
+  Sandbox's own MCP/T3 services are never OOM-killed) whose Memory Budget fits
+  two of the items but not all three at once (restart the Session as
+  `docs/user/SANDBOX.md` says; read `budget_mb` and each item's
+  `reservation_mb` in the claim files to confirm, and adjust if every item
+  fits; restore the setting after the area). Run `slow-first`, `slow-fail`,
+  `slow-last` and measure the simulator processes: more than one item runs at
+  once, at least one item waits in the queue (copy its `w-*.json` claim or
+  queue line) and starts when memory is freed, with no exact admitted count;
+  each `qa-shared-name.txt` is in its own attempt, pass/fail/pass in work-item
+  order with strict `fail`. Cross-check
   `validate_parallel.validate_attempt_isolation` on the timeline and the
   Target's `simulation.json`, and `validate_continue_after_failure` on that
   `simulation.json`; record the timeline in the format its module docstring

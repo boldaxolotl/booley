@@ -225,6 +225,8 @@ _DIFF_VALUE_OPTIONS = frozenset(
         "--wrapper-warning",
     }
 )
+_NON_TIME_VALUE_OPTIONS = _DIFF_VALUE_OPTIONS | frozenset({"--virtual", "--scope", "--grep"})
+_TWO_VALUE_OPTIONS = frozenset({"--marker", "--to"})
 
 
 def _split_option(token: str) -> tuple[str, str | None, str]:
@@ -289,14 +291,9 @@ def _resolve_markers_in_args(extra: list[str], alias: str, trace: str) -> None:
     (`--before/--after`) it gets the number (the tick of that cycle under
     `--async`), where it takes typed time it gets `Nc`.
     """
-    stored = _get_markers(_load_sessions(), alias)
-    if not stored:
-        return
-    markers = MarkerLookup(alias, stored)
-
+    markers = MarkerLookup(alias, _get_markers(_load_sessions(), alias))
     if extra and extra[0] == "diff":
         _resolve_diff_points(extra, markers)
-
     async_options = _cycle_grid_options(extra) if "--async" in extra else None
 
     def bound(value: str, known: MarkerLookup) -> str:
@@ -316,7 +313,16 @@ def _resolve_markers_in_args(extra: list[str], alias: str, trace: str) -> None:
     }
     i = 0
     while i < len(extra):
-        name, attached, joiner = _split_option(extra[i])
+        token = extra[i]
+        if token == "--":
+            break
+        if token in _TWO_VALUE_OPTIONS:
+            i += 3
+            continue
+        if token in _NON_TIME_VALUE_OPTIONS:
+            i += 2
+            continue
+        name, attached, joiner = _split_option(token)
         if name not in resolvers:
             i += 1
         elif attached is not None:
@@ -412,6 +418,23 @@ def _warn_if_trace_stale(trace: str | Path, registered_at: object = None) -> Non
         )
 
 
+def _query_alias(extra: list[str]) -> str | None:
+    """Return the session alias for a query, or None for an explicit trace path."""
+    if extra and extra[0].startswith("@"):
+        return extra[0][1:]
+    if (
+        extra
+        and extra[0] in _V02_CONSUMER_SUBCOMMANDS
+        and len(extra) > 1
+        and not extra[1].startswith("-")
+        and (Path(extra[1]).exists() or extra[1].endswith((".fst", ".vcd")))
+    ):
+        return None
+    if extra and not extra[0].startswith("-") and Path(extra[0]).exists():
+        return None
+    return _DEFAULT_ALIAS
+
+
 def _resolve_trace(extra: list[str]) -> str:
     """Pop trace specifier from extra args and return resolved path."""
     trace_path = None
@@ -458,13 +481,12 @@ def cmd_query(args: argparse.Namespace) -> None:
     _reject_non_subcommand_query(extra)
 
     # Determine alias for marker lookup (before _resolve_trace consumes it)
-    alias = _DEFAULT_ALIAS
-    if extra and extra[0].startswith("@"):
-        alias = extra[0][1:]  # peek, don't pop yet
+    alias = _query_alias(extra)
 
     trace_path = _resolve_trace(extra)
-    _resolve_markers_in_args(extra, alias, trace_path)
-    _inject_marker_flags(extra, alias)
+    if alias is not None:
+        _resolve_markers_in_args(extra, alias, trace_path)
+        _inject_marker_flags(extra, alias)
 
     extract = _bwave_cmd()
 
@@ -1105,9 +1127,13 @@ class TickResolver:
     stays single-sourced in Rust).
     """
 
-    def __init__(self, trace: str, alias: str, *, total_ticks: int | None = None):
+    def __init__(self, trace: str, alias: str | None, *, total_ticks: int | None = None):
         self.trace = trace
-        self.markers = MarkerLookup(alias, _get_markers(_load_sessions(), alias))
+        self.markers = (
+            MarkerLookup(alias, _get_markers(_load_sessions(), alias))
+            if alias is not None
+            else None
+        )
         self._total_ticks: int | None = total_ticks
         self._resolved_ticks: dict[str, int | None] = {}
 
@@ -1123,9 +1149,10 @@ class TickResolver:
         # Markers are stored as cycle numbers; make the unit explicit so the
         # token survives async traces' bare-integer rejection with a clear
         # error pointing at the cycle grammar rather than a mystery number.
-        cycle = self.markers.cycle(token)
-        if cycle is not None:
-            token = f"{cycle}c"
+        if self.markers is not None:
+            cycle = self.markers.cycle(token)
+            if cycle is not None:
+                token = f"{cycle}c"
         if token in self._resolved_ticks:
             return self._resolved_ticks[token]
         command = ["value", self.trace]

@@ -490,12 +490,13 @@ def draw_seeds(
     return tuple(drawn)
 
 
-def rerun_command(target: str, run: TestRun) -> str:
+def rerun_command(target: str, run: TestRun, *, coverage: bool = False) -> str:
     """The shell command that runs *run* again on *target* with the same seed.
 
     A named run is selected by its resolved name. The unnamed invocation
     cannot be named by ``--test``, so its seed goes through ``--seed``; an
-    unseeded run carries neither ``@seed`` nor ``--seed``.
+    unseeded run carries neither ``@seed`` nor ``--seed``. When *coverage* is
+    true, ``--coverage`` is preserved.
     """
     argv = ["booley", "flow", "sim", "--target", target]
     if run.test is not None:
@@ -503,4 +504,6 @@ def rerun_command(target: str, run: TestRun) -> str:
         argv.append(f"--test={run.name}")
     elif run.seed is not None:
         argv += ["--seed", str(run.seed)]
+    if coverage:
+        argv.append("--coverage")
     return shlex.join(argv)

@@ -47,6 +47,9 @@ def coverage_run_grade(run: CoverageRun) -> str:
     """Grade a coverage run."""
     return test_run_grade(
         passed=run.simulation_verdict == "pass",
-        infrastructure=run.attributes.get("failure_kind") == "infrastructure",
+        infrastructure=(
+            run.attributes.get("failure_kind") == "infrastructure"
+            or run.attributes.get("execution") == "blocked_by_build"
+        ),
         inconclusive=run.simulation_verdict == "inconclusive",
     )

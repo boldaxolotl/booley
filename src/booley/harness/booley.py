@@ -1104,6 +1104,11 @@ def _add_targets_subparser(sub) -> None:
         action="store_true",
         help="Machine-readable output (same data as the listing/detail view)",
     )
+    targets_p.add_argument(
+        "--files",
+        action="store_true",
+        help="List all resolved file paths in the single-Target detail view (no truncation)",
+    )
 
 
 def _normalize_project_options(parser, args) -> None:
@@ -1482,17 +1487,41 @@ def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
         return 2
 
 
+def _shell_sandbox_limit_error(project_root: Path) -> str | None:
+    """Validate raw ``[sandbox]`` memory/swap limits before shell defaults apply."""
+    from booley.audit import resource_policy
+    from booley.core.config_paths import resolve_toml
+
+    problems = resource_policy.sandbox_limit_problems_in_file(
+        resolve_toml(project_root / BOOLEY_DIR_NAME)
+    )
+    return "; ".join(msg for msg, _fix in problems) if problems else None
+
+
 def _set_shell_memory_swap(docker_cfg: DockerSandboxConfig, swap: str) -> str | None:
     """Set the shell container's ``--memory-swap``; return an error message when it cannot."""
-    from booley.audit.resource_policy import memory_swap_limit
+    from booley.audit import resource_policy
     from booley.runtime.images import DockerImageError, probe_docker_host_memory
 
     try:
         host = probe_docker_host_memory(docker_cfg.image)
     except DockerImageError as exc:
         return str(exc)
-    docker_cfg.memory_swap = memory_swap_limit(docker_cfg.memory_limit, swap, host.swap_bytes)
+    docker_cfg.memory_swap = resource_policy.memory_swap_limit(
+        docker_cfg.memory_limit, swap, host.swap_bytes
+    )
     return None
+
+
+def _verify_shell_docker(
+    docker_cfg: DockerSandboxConfig, swap: str, project_root: Path
+) -> str | None:
+    """Validate ``[sandbox]`` limits, verify Docker, and compute ``--memory-swap``."""
+    return (
+        _shell_sandbox_limit_error(project_root)
+        or docker_cfg.verify()
+        or _set_shell_memory_swap(docker_cfg, swap)
+    )
 
 
 def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
@@ -1548,9 +1577,9 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
         # Sandbox the same Flows and Specialists normally run in.
         memory_limit=cfg.sandbox.memory or "4g",
     )
-    error = docker_cfg.verify() or _set_shell_memory_swap(docker_cfg, cfg.sandbox.swap)
-    if error:
-        print(f"ERROR: {error}", file=sys.stderr)
+    err = _verify_shell_docker(docker_cfg, cfg.sandbox.swap, project_root)
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
         return 2
 
     # Strip an optional leading `--` separator: `booley shell -- cmd` and
@@ -1802,7 +1831,7 @@ def _cmd_specialist(args: argparse.Namespace, project_root: Path) -> int:
 
 
 def _target_detail_payload(
-    project_root: Path, selector: str, *, as_json: bool
+    project_root: Path, selector: str, *, as_json: bool, show_files: bool = False
 ) -> TargetDetailPayload:
     """Resolve Target detail in-Sandbox, or return actionable host metadata."""
     from booley.flows.synth.recipe import synth_target_tools
@@ -1815,11 +1844,42 @@ def _target_detail_payload(
     if inside_runtime:
         return payload
     command = ["booley", "session", "enter", "--", "booley", "targets", selector]
+    if show_files:
+        command.append("--files")
     if as_json:
         command.append("--json")
     payload["resolved_error"] = "detailed Target resolution requires the Sandbox"
     payload["resolution_command"] = shlex.join(command)
     return payload
+
+
+def _cmd_targets_detail(
+    project_root: Path, selector: str, *, for_flow: str | None, as_json: bool, show_files: bool
+) -> int:
+    import json as _json
+
+    from booley.harness import targets_view
+    from booley.targets.domain import FuseSocError
+
+    if for_flow:
+        print(
+            "ERROR: --for filters the listing; it cannot combine with a single-Target detail view.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        payload = _target_detail_payload(
+            project_root, selector, as_json=as_json, show_files=show_files
+        )
+    except FuseSocError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(
+        _json.dumps(payload, indent=2)
+        if as_json
+        else targets_view.render_detail(payload, show_files=show_files)
+    )
+    return 0
 
 
 def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
@@ -1839,24 +1899,16 @@ def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
     selector: str | None = getattr(args, "selector", None)
     for_flow: str | None = getattr(args, "for_flow", None)
     as_json: bool = getattr(args, "json", False)
+    show_files: bool = getattr(args, "files", False)
 
     if selector and not target_surface.is_glob(selector):
-        # Detail view. --for is a listing filter — combining it with a single
-        # Target would silently answer a different question, so refuse.
-        if for_flow:
-            print(
-                "ERROR: --for filters the listing; it cannot combine with a "
-                "single-Target detail view.",
-                file=sys.stderr,
-            )
-            return 2
-        try:
-            payload = _target_detail_payload(project_root, selector, as_json=as_json)
-        except FuseSocError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
-        print(_json.dumps(payload, indent=2) if as_json else targets_view.render_detail(payload))
-        return 0
+        return _cmd_targets_detail(
+            project_root, selector, for_flow=for_flow, as_json=as_json, show_files=show_files
+        )
+
+    if show_files:
+        print("ERROR: --files requires a single-Target detail view.", file=sys.stderr)
+        return 2
 
     try:
         surface = target_surface.collect_surface(project_root)

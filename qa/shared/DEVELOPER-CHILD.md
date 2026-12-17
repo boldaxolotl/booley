@@ -63,7 +63,11 @@ rm <run-dir>/scratch/<area>/session-up.txt
 
 Never use the link `session up` printed. Read `pair.txt` with the Read tool:
 the link is the text after `: ` on its one line. Open it at once with
-`preview_open` (`reuseExistingTab: false`), then delete the file. The rest of
+`preview_open` (`reuseExistingTab: false`), then delete the file. Apply the
+same rule to any host-run child transcript that may invoke `booley session up`
+(such as `/booley-setup new`): capture it to a `umask 077` scratch file, filter
+out pairing lines (`grep -v 'pair a browser'`), and redact any `pair#token=`
+URLs before saving it to `evidence/` or leaving it in `scratch/`. The rest of
 runbook step 4 applies: resize, check the token left the URL, pair once per
 run, and after a restart navigate the tab back instead of pairing again.
 

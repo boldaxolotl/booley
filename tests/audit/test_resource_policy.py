@@ -11,12 +11,55 @@ _ROOT = Path(__file__).resolve().parents[2]
 _GIB = resource_policy.GIB_BYTES
 
 
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [("6g", 6 * _GIB), ("512M", 512 * 1024**2), ("2048", 2048), ("lots", None)],
-)
-def test_parse_memory_limit(text: str, expected: int | None) -> None:
-    assert resource_policy.parse_memory_limit(text) == expected
+_PARSE_ROWS = [
+    ("6g", False, 6 * _GIB),
+    ("512M", False, 512 * 1024**2),
+    ("2048", False, 2048),
+    ("lots", False, None),
+    ("8 gigs", False, None),
+    ("8 g", False, None),
+    (" 8g ", False, None),
+    ("0", False, None),
+    ("0g", False, None),
+    ("08g", False, None),
+    ("00", False, None),
+    ("0", True, 0),
+    ("0g", True, 0),
+    ("0 g", True, None),
+    (" 0 ", True, None),
+    ("00", True, None),
+    ("08g", True, None),
+]
+
+
+def test_parse_memory_limit() -> None:
+    for text, allow_zero, expected in _PARSE_ROWS:
+        got = (
+            resource_policy.parse_memory_limit(text, allow_zero=True)
+            if allow_zero
+            else resource_policy.parse_memory_limit(text)
+        )
+        assert got == expected, (text, allow_zero)
+
+
+_FORMAT_ROWS: list[tuple[int | float, str]] = [
+    (0, "0g"),
+    (16 * _GIB, "16g"),
+    (int(1.5 * _GIB), "1.5g"),
+    (180 * 1024**2, "180m"),
+    (45 * 1024**2, "45m"),
+    (1280 * 1024, "1280k"),
+    (512 * 1024, "512k"),
+    (_GIB - 1, "1073741823b"),
+    (1024**2 - 1, "1048575b"),
+    (512, "512b"),
+    (0.5, "0.5b"),
+]
+
+
+def test_format_memory() -> None:
+    for byte_count, expected in _FORMAT_ROWS:
+        assert resource_policy.format_memory(byte_count) == expected, byte_count
 
 
 def test_configured_sandbox_memory_accepts_current_and_legacy_shapes() -> None:
@@ -50,9 +93,11 @@ _SWAP_ROWS = [
     ("12g", "", 16 * _GIB, "15g"),
     ("12g", "", 1 * _GIB, "13g"),
     ("12g", "", 0, "12g"),
-    ("12g", "lots", 16 * _GIB, "15g"),
+    ("12g", "lots", 16 * _GIB, ""),
+    ("12g", "2 g", 16 * _GIB, ""),
     ("12g", "0", 16 * _GIB, "12g"),
     ("12g", "2g", 0, "14g"),
+    ("0", "", 16 * _GIB, ""),
     ("1000m", "", 16 * _GIB, "1250m"),
     ("1000k", "", 16 * _GIB, "1250k"),
     ("1001", "", 16 * _GIB, "1251"),
@@ -69,6 +114,16 @@ def test_memory_swap_limit() -> None:
             swap,
             host_swap,
         )
+
+
+def test_sandbox_limit_problems_in_file(tmp_path: Path) -> None:
+    toml = tmp_path / "booley.toml"
+    assert resource_policy.sandbox_limit_problems_in_file(toml) == ()
+    toml.write_bytes(b"[sandbox\n")
+    assert resource_policy.sandbox_limit_problems_in_file(toml) == ()
+    toml.write_bytes(b'[sandbox]\nmemory = "8 gigs"\n')
+    problems = resource_policy.sandbox_limit_problems_in_file(toml)
+    assert len(problems) == 1 and "unparseable" in problems[0][0]
 
 
 def test_cgroup_limit_handles_v2_and_v1_unlimited_values(tmp_path: Path, monkeypatch) -> None:
@@ -108,6 +163,19 @@ def test_cgroup_swap_limit_reads_v2_then_v1(tmp_path: Path, monkeypatch) -> None
     assert resource_policy.cgroup_swap_limit_bytes(8 * _GIB) == 1 << 60
     v2.write_text(str(1 << 61), encoding="utf-8")
     assert resource_policy.cgroup_swap_limit_bytes(8 * _GIB) == 1 << 60
+
+
+def test_memory_events_reads_both_counters_from_one_snapshot(tmp_path: Path) -> None:
+    events = tmp_path / "memory.events"
+    events.write_bytes(b"low 0\nhigh 0\noom 3\noom_kill 2\n")
+    assert resource_policy.cgroup_memory_events(events) == resource_policy.MemoryEvents(2, 3)
+    # A counter that is absent or garbled is unknown, the other stays known.
+    events.write_bytes(b"oom_kill x\noom 1\n")
+    assert resource_policy.cgroup_memory_events(events) == resource_policy.MemoryEvents(None, 1)
+    events.write_bytes(b"low 0\n")
+    assert resource_policy.cgroup_memory_events(events) == resource_policy.MemoryEvents(None, None)
+    events.unlink()
+    assert resource_policy.cgroup_memory_events(events) == resource_policy.MemoryEvents(None, None)
 
 
 def test_doctor_does_not_reimplement_extracted_resource_mechanisms() -> None:

@@ -18,6 +18,7 @@ from fusesoc import coremanager
 from fusesoc.config import Config
 from fusesoc.library import Library
 
+from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
 
 _CORE = """\
@@ -158,6 +159,83 @@ def test_launcher_prunes_booley_and_configured_ignored_dirs(
     assert result.returncode == 0, result.stderr
     edam = yaml.safe_load(next((tmp_path / "build").rglob("*.eda.yml")).read_bytes())
     assert [Path(f["name"]).name for f in edam["files"]] == ["top.v"]
+
+
+def test_launcher_prunes_recursive_symlink_alias_without_pruning_root(tmp_path: Path) -> None:
+    """An ignored recursive-symlink alias is skipped without pruning its ancestor root."""
+    launcher = import_module("booley.fusesoc.launcher")
+    proj = tmp_path / "proj"
+    (proj / "rtl").mkdir(parents=True)
+    (proj / "lib").mkdir()
+    (proj / "rtl" / "top.v").write_bytes(b"module top;\nendmodule\n")
+    (proj / "toy.core").write_bytes(_TOY.format(file="rtl/top.v").encode())
+    alias = proj / "lib" / "self"
+    symlink_or_skip(alias, proj, target_is_directory=True)
+    up_alias = proj / "lib" / "up"
+    symlink_or_skip(up_alias, tmp_path, target_is_directory=True)
+    config = (
+        f"[main]\ncache_root = {tmp_path / 'c'}\n"
+        f"[library.alias]\nlocation = {alias}\nsync-type = local\n"
+        f"[library.nested_alias]\nlocation = {up_alias / 'proj'}\nsync-type = local\n"
+    )
+    (tmp_path / "fusesoc.conf").write_bytes(config.encode())
+    ignored = tmp_path / "ignored.json"
+    doc = launcher.ignored_dirs_document({proj: [str(alias), str(up_alias)]})
+    assert doc is not None
+    ignored.write_text(doc, encoding="utf-8")
+    command = launcher.launcher_command(ignored_dirs_file=ignored)
+    command += ["--config", str(tmp_path / "fusesoc.conf"), "--cores-root", str(proj)]
+    command += [
+        "run",
+        "--build-root",
+        "build",
+        "--setup",
+        "--no-export",
+        "--target",
+        "plain",
+        "::toy:0",
+    ]
+
+    result = run_bounded_child(command, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Replacing" not in result.stderr
+    edam_path = next((tmp_path / "build").rglob("*.eda.yml"))
+    edam = yaml.safe_load(edam_path.read_bytes())
+    assert [(edam_path.parent / f["name"]).resolve() for f in edam["files"]] == [
+        (proj / "rtl" / "top.v").resolve()
+    ]
+    assert all(
+        "lib/self" not in f["name"].replace("\\", "/")
+        and "lib/up" not in f["name"].replace("\\", "/")
+        for f in edam["files"]
+    )
+
+
+def test_ignoring_core_manager_find_cores_handles_errors_and_skips(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """find_cores skips .git/FUSESOC_IGNORE/visited links and ignores CAPI1/bad cores."""
+    launcher = import_module("booley.fusesoc.launcher")
+    manager = launcher.IgnoringCoreManager(Config())
+    with pytest.raises(OSError, match="is not a directory"):
+        manager.find_cores(Library("missing", str(tmp_path / "missing")), [])
+    proj = tmp_path / "proj"
+    (proj / ".git").mkdir(parents=True)
+    (proj / ".git" / "git.core").write_bytes(_TOY.format(file="top.v").encode())
+    (proj / "ignored_dir").mkdir()
+    (proj / "ignored_dir" / "FUSESOC_IGNORE").write_bytes(b"")
+    (proj / "ignored_dir" / "ign.core").write_bytes(_TOY.format(file="top.v").encode())
+    (proj / "good.core").write_bytes(_TOY.format(file="top.v").encode())
+    (proj / "legacy.core").write_bytes(b"CAPI=1\n[main]\nname = ::legacy:0\n")
+    (proj / "syntax.core").write_bytes(b"CAPI=2:\nname: [unterminated\n")
+    (proj / "invalid.core").write_bytes(b"CAPI=2:\nname: \xff\n")
+    symlink_or_skip(proj / "loop", proj, target_is_directory=True)
+    with caplog.at_level("WARNING", logger="fusesoc.coremanager"):
+        cores = manager.find_cores(Library("proj", str(proj)), [])
+    assert [str(c.name) for c in cores] == ["::toy:0"]
+    assert any("CAPI1 format" in rec.message for rec in caplog.records)
+    assert any("Parse error" in rec.message for rec in caplog.records)
 
 
 def test_ignored_dirs_option_is_scoped_per_library_root() -> None:

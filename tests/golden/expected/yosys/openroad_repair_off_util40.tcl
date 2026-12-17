@@ -65,6 +65,14 @@ if {[llength $slacks] > 0} {
 } else {
   report_checks -path_delay max -sort_by_slack -group_path_count 10 > {<WORK>/reports/timing/overall.rpt}
 }
+set _hold_paths [find_timing_paths -path_delay min -sort_by_slack -group_path_count 10]
+set _hold_slacks {}
+foreach _hold_p [lrange $_hold_paths 0 9] { lappend _hold_slacks [get_property $_hold_p slack] }
+if {[llength $_hold_slacks] > 0} {
+  report_checks -path_delay min -sort_by_slack -group_path_count 10 -slack_max [expr {[lindex $_hold_slacks end] + 1e-6}] > {<WORK>/reports/timing/hold.rpt}
+} else {
+  report_checks -path_delay min -sort_by_slack -group_path_count 10 > {<WORK>/reports/timing/hold.rpt}
+}
 if {[llength [info commands foreach_in_collection]] == 0} {
   proc foreach_in_collection {_var _coll _body} {
     upvar 1 $_var _v

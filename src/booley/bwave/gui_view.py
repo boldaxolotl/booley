@@ -138,7 +138,7 @@ def _session_markers(
     )
 
 
-def _resolver(trace_abs: str, alias: str, listing: Mapping[str, Any] | None) -> Any:
+def _resolver(trace_abs: str, alias: str | None, listing: Mapping[str, Any] | None) -> Any:
     from booley.bwave import cli
 
     listing_dict = as_dict(listing)
@@ -154,7 +154,7 @@ def build_view_selection(
     wt_str = str(worktree.resolve())
     if args.signals or args.groups:
         flat, groups, listing = cli.resolve_gui_selection_parts(trace_abs, args)
-        resolver = _resolver(trace_abs, alias, listing)
+        resolver = _resolver(trace_abs, alias if from_session else None, listing)
         if args.time:
             start, end = resolver.range_to_ticks(args.time)
             bracket: view_url.ViewBracket | None = view_url.ViewBracket(start, end)

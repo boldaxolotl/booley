@@ -398,7 +398,7 @@ def _serving_mcp(
 
 
 def _mcp_server_rows(
-    root: Path, monkeypatch, capsys, *, verbose: bool, serving: bool
+    root: Path, monkeypatch, capsys, *, verbose: bool, serving: bool, oom_kills: int = 0
 ) -> tuple[int, list[str]]:
     """Run full Doctor in a fresh Sandbox whose start hook served MCP, or failed to.
 
@@ -407,6 +407,10 @@ def _mcp_server_rows(
     root.mkdir()
     booley_dir = write_project(root)
     patch_doctor_environment(monkeypatch, root, booley_dir)
+    if oom_kills:
+        (root.parent / f"{root.name}-cgroup" / "memory.events").write_bytes(
+            f"oom {oom_kills}\noom_kill {oom_kills}\n".encode()
+        )
     with _serving_mcp(monkeypatch, booley_dir, _MCP_SERVER_TOOLS if serving else None) as server:
         port = server.port.getsockname()[1]
         rc = doctor.run_doctor(argparse.Namespace(verbose=verbose, deep=False), root)
@@ -449,6 +453,13 @@ def test_doctor_mcp_server_rows_and_exit_are_pinned(tmp_path, monkeypatch, capsy
         ],
     )
     assert rows[2].startswith("  server log ")
+    # Not serving after cgroup OOM kills: remedy names the OOM kills and [sandbox].memory.
+    rc, rows = _mcp_server_rows(
+        tmp_path / "oom", monkeypatch, capsys, verbose=False, serving=False, oom_kills=2
+    )
+    assert rc == 1
+    assert "2 OOM kills" in rows[1]
+    assert "[sandbox].memory" in rows[1]
 
 
 def _history_git(repo: Path, *args: str) -> None:
@@ -1732,7 +1743,7 @@ def test_sandbox_memory(row, tmp_path, monkeypatch):
     if row == "unset":
         _edit_booley_toml(booley_dir, 'memory = "16g"\n', "")
     elif row == "unparseable":
-        _edit_booley_toml(booley_dir, '"16g"', '"lots"')
+        _edit_booley_toml(booley_dir, '"16g"', '"8 gigs"')
     elif row == "no-project":
         (booley_dir / "config" / "booley.toml").write_text("[project\n", encoding="utf-8")
     elif row == "inside-unaligned":
@@ -1753,10 +1764,16 @@ def test_sandbox_memory(row, tmp_path, monkeypatch):
         assert "sandbox memory skipped - no valid project config" in finding_messages(
             result, Severity.SKIP
         )
+    elif row == "unparseable":
+        assert warns == []
+        fails = finding_messages(result, Severity.FAIL)
+        assert any("[sandbox].memory" in m and "unparseable" in m for m in fails), fails
+        assert not any("falls back to installed memory" in f.message for f in result.findings)
+        assert result.exit_code == 1
     else:
         (warning,) = warns
         assert "the Memory Budget falls back to installed memory" in warning
-        assert ("unparseable" in warning) is (row == "unparseable")
+        assert "unparseable" not in warning
         assert "memory_budget" not in warning
 
 
@@ -1813,7 +1830,14 @@ def _assert_inside_sandbox_memory(row, result):
 
 def test_sandbox_swap(tmp_path, monkeypatch):
     """ADR 0087: Doctor warns on a ``[sandbox].swap`` the Docker host cannot back."""
-    for row in ("fits", "over-host-swap", "over-host-total", "unparseable", "host-unknown"):
+    for row in (
+        "fits",
+        "sub-gib",
+        "over-host-swap",
+        "over-host-total",
+        "unparseable",
+        "host-unknown",
+    ):
         root = tmp_path / row
         root.mkdir()
         _assert_sandbox_swap_row(row, root, monkeypatch)
@@ -1821,6 +1845,8 @@ def test_sandbox_swap(tmp_path, monkeypatch):
 
 def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
     booley_dir = write_project(tmp_path)
+    if row == "sub-gib":
+        _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "180m"\n')
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     # memory 16g on a Docker host with 32g of memory and 16g of swap.
     fake_sandbox_meminfo(monkeypatch, tmp_path)
@@ -1843,19 +1869,32 @@ def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
             "[sandbox].swap: the Sandbox may swap up to 4g beyond its memory"
             in finding_messages(result, Severity.PASS)
         )
+    elif row == "sub-gib":
+        assert warns == []
+        passes = finding_messages(result, Severity.PASS)
+        assert (
+            "[sandbox].memory = 180m: the Sandbox's memory limit, which sizes the Memory Budget"
+            in passes
+        )
+        assert "[sandbox].swap: the Sandbox may swap up to 45m beyond its memory" in passes
     elif row == "host-unknown":
         assert warns == []
         assert any(
             "the Docker host's swap is unknown: cannot read /proc/meminfo" in m
             for m in finding_messages(result, Severity.SKIP)
         )
+    elif row == "unparseable":
+        assert warns == []
+        fails = finding_messages(result, Severity.FAIL)
+        assert any("'lots' is unparseable" in m for m in fails), fails
+        assert not any("default swap limit applies" in f.message for f in result.findings)
+        assert result.exit_code == 1
     else:
         assert len(warns) == 1
         warning = warns[0]
         expected = {
             "over-host-swap": "20g is more than the 16g of swap the Docker host has",
             "over-host-total": "18g is more than the 12g of memory plus swap",
-            "unparseable": "'lots' is unparseable",
         }[row]
         assert expected in warning
 
@@ -1883,13 +1922,15 @@ def test_hand_written_sandbox_doctor_names_no_host_steps(tmp_path, monkeypatch):
             assert host_step not in text, finding
 
 
-def test_sandbox_swap_warns_on_a_non_string_setting(tmp_path, monkeypatch):
+def test_sandbox_swap_fails_on_a_non_string_setting(tmp_path, monkeypatch):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "16g"\nswap = 0\n')
     result = run_doctor(tmp_path)
-    (warning,) = finding_messages(result, Severity.WARN, check_id="sandbox.swap-unbacked")
-    assert "swap = 0 is not a string" in warning
+    assert finding_messages(result, Severity.WARN, check_id="sandbox.swap-unbacked") == []
+    fails = finding_messages(result, Severity.FAIL)
+    assert any("swap = 0 is not a string" in m for m in fails), fails
+    assert result.exit_code == 1
 
 
 def test_sandbox_swap_skips_without_memory_or_project(tmp_path, monkeypatch):
@@ -2151,7 +2192,12 @@ def _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, *, inside=False, 
 
 _GOOD_CASE = "sim self-test good case 'sim_fast'"
 _BAD_CASE = "sim self-test bad case 'sim_fast + bad overlay'"
-_INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report has no verdict\n"
+_INFRA_STDERR = (
+    "Simulation Record execution failed: fusesoc run --setup --target sim_fast "
+    "acme:lib:uart:1 failed (exit 1):\n"
+    "INFO: Preparing acme:lib:uart:1\n"
+    "ERROR: Unknown core 'missing:dep:core:0'\n"
+)
 
 
 @pytest.mark.parametrize(
@@ -2180,8 +2226,40 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
             ],
             # The tool's own output reaches the user, its reason line after the first included.
             tuple(_INFRA_STDERR.splitlines()),
-            ("Simulation Flow error", "not an overlay configuration error"),
-            ("QA-4", "QA-5", "lint"),
+            (
+                "ERROR: Unknown core 'missing:dep:core:0'",
+                "Simulation Flow error",
+                "not an overlay configuration error",
+            ),
+            ("QA-4", "QA-5", "lint", "finding", "contract_error"),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            (),
+            ("simulation failed before grading", "not an overlay configuration error"),
+            ("QA-4", "QA-5", "lint", "finding", "contract_error"),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "overlay staging failed\nfirst detail\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("overlay staging failed", "first detail"),
+            ("overlay staging failed; first detail", "not an overlay configuration error"),
+            ("QA-4", "QA-5", "lint", "finding", "contract_error"),
         ),
         (
             {"good": "timeout", "bad": 1},
@@ -2255,6 +2333,8 @@ _INFRA_STDERR = "contract_error: finding with an empty file\nreason: the report 
     ids=[
         "good-fails-bad-false-passes",
         "bad-infra-error",
+        "bad-infra-error-empty-output",
+        "bad-infra-error-non-colon",
         "good-timeout",
         "bad-overlay-unmatched",
         "bad-overlay-config",
@@ -2296,9 +2376,9 @@ def test_deep_selftest_grades_each_fail_path(
             assert (f.check_id, f.subject) == ("flow.selftest", f"sim:{kind}")
             if kind == "bad":
                 for text in bad_fix_includes:
-                    assert text.format(overlay_dir=overlay_dir) in f.fix
+                    assert text.format(overlay_dir=overlay_dir) in f.fix, f.fix
                 for text in bad_fix_excludes:
-                    assert text not in f.fix
+                    assert text.lower() not in f.fix.lower(), f.fix
     record = doctor_deep.load_deep_record(tmp_path / ".booley")
     assert record is not None
     assert "flow.selftest" in record.reasons
@@ -2307,6 +2387,32 @@ def test_deep_selftest_grades_each_fail_path(
     for (argv, env, _text), kind in zip(launches, ("good", "bad"), strict=True):
         assert argv[:3] == [sys.executable, "-m", "booley.flows.sim"]
         assert env[doctor_selftest.INTERNAL_KIND_ENV] == kind
+
+
+@pytest.mark.parametrize(
+    ("flow_name", "stdout", "stderr", "expected_in", "forbidden"),
+    [
+        ("lint", "", "contract_error", "finding contract", ("qa-5", "simulation")),
+        (
+            "sim",
+            "stdout failure\nextra line\n",
+            "",
+            "stdout failure; extra line",
+            ("lint", "qa-5"),
+        ),
+        ("sim", "", f"{'w' * 125}:\nERROR: real cause\n", "(ERROR: real cause)", ("w" * 125,)),
+        ("sim", "", f"ERROR: {'x' * 260}\n", "...)", ("x" * 260,)),
+    ],
+    ids=["lint-no-qa5", "sim-stdout-fallback", "sim-long-wrapper", "sim-truncated-cause"],
+)
+def test_selftest_infra_error_hint_formats_lint_and_sim_causes(
+    flow_name, stdout, stderr, expected_in, forbidden
+):
+    proc = subprocess.CompletedProcess(["booley"], 2, stdout=stdout, stderr=stderr)
+    hint = doctor._selftest_infra_error_hint(flow_name, proc)
+    assert expected_in in hint
+    for text in forbidden:
+        assert text not in hint.lower()
 
 
 def test_deep_selftest_runs_in_place_inside_the_sandbox(tmp_path, monkeypatch, capsys):

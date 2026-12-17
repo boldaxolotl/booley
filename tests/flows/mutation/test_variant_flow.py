@@ -480,6 +480,37 @@ def test_cocotb_detected_snippet_comes_from_the_detecting_batch(
     ).read_text(encoding="utf-8")
 
 
+def test_cocotb_survivor_snippet_excludes_protocol_sentinels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fail_json = COCOTB_RESULTS_PREFIX + (
+        '{"state":"ok","detail":"","tests":['
+        '{"name":"reset","module":"tb","status":"fail","failure":"boom","elapsed_s":0.1}]}'
+    )
+    surviving_out = (
+        f"{'*' * 120}\nBOOLEY_SIM_CPU_SECONDS: 0.42\n{_COCOTB_PASS}\n"
+        '[SIM_SUMMARY] {"status":"PASS","tests":1}\n\ncocotb sim PASSED (1 tests)\n'
+    )
+    failing_out = (
+        f"60.00ns WARNING cocotb.regression tb.reset failed\nAssertionError: boom\n"
+        f'{fail_json}\n[SIM_SUMMARY] {{"status":"FAIL"}}\ncocotb sim FAILED (1/1 tests)\n'
+    )
+    result, (survived, killed), _ = _mutant_rows(
+        tmp_path,
+        monkeypatch,
+        [lambda _w: _fake_proc(0, surviving_out), lambda _w: _fake_proc(1, failing_out)],
+        cocotb=True,
+        tests_toml='[lite]\ntests = ["reset"]\n',
+    )
+    markdown = _results_markdown(tmp_path, result)
+    assert survived["status"] == "not_detected"
+    assert survived["sim_output_snippet"].endswith("cocotb sim PASSED (1 tests)")
+    assert "[COCOTB_RESULTS]" not in survived["sim_output_snippet"]
+    assert killed["sim_output_snippet"].startswith("60.00ns WARNING cocotb.regression tb.reset")
+    assert "| cocotb sim PASSED (1 tests) |" in markdown
+    assert "[COCOTB_RESULTS]" not in markdown and "[SIM_SUMMARY]" not in markdown
+
+
 def test_timeout_detection_snippet_shows_the_timeout_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

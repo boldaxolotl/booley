@@ -16,6 +16,7 @@ from booley.fusesoc.core_discovery import (
     core_target_is_doctor_selftest,
     core_target_names,
     discover_cores,
+    prepare_core_library_plan,
     read_core,
 )
 from booley.fusesoc.core_schema import core_schema_errors, core_target_coverage_errors
@@ -177,6 +178,9 @@ class TestCoreSetupHazards:
         assert [(h.kind, h.path) for h in hazards] == [("recursive-symlink", link)]
         assert "ancestor" in hazards[0].detail
         assert hazards[0].target == tmp_path.resolve()
+        plan = prepare_core_library_plan(tmp_path)
+        assert str(link.parent.resolve() / link.name) in plan.ignored_dirs[0]
+        assert str(tmp_path.resolve()) not in plan.ignored_dirs[0]
 
     @pytest.mark.parametrize(
         ("marker", "link", "target"),

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from booley.harness import image_lifecycle, init_cmd, nangate_pdk
-from booley.runtime import session
+from booley.runtime import sandbox_spec, session
 from booley.runtime.images import Intent, ProjectImageScope
 from booley.runtime.lifecycle_lock import LifecycleLockError, host_lifecycle_lock
 from booley.runtime.session import Sandbox, SessionError
@@ -36,12 +36,15 @@ class _RuntimeImages:
             bool(result.changed_images),
         )
 
-    def prepare_spec(self, project_root: Path, image: session.RefreshImage) -> None:
+    def prepare_spec(
+        self, project_root: Path, image: session.RefreshImage
+    ) -> sandbox_spec.SandboxSpec:
         self._request = session.IssuanceRequest(
             project_root, image.selected_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
         )
         self._preview = session.preview_issuance(self._request)
         init_cmd.report_mask_paths_warning(self._preview.mounts)
+        return self._preview.spec
 
     def spec_is_current(self, project_root: Path) -> bool:
         del project_root  # the preview already judged this Project

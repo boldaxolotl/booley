@@ -171,12 +171,7 @@ def test_auth_status_states_the_policy_in_words_with_one_glyph_per_line(
     assert code == 0
     assert _TOKEN not in captured.out + captured.err
     lines = captured.out.splitlines()
-    assert lines[:3] == [
-        "",
-        "Agent auth status",
-        "  \u00b7  codex: auth policy 'gateway'; credentials come from the environment this "
-        "command inherited",
-    ]
+    assert lines[:3] == ["", "Agent auth status", "  \u00b7  codex: auth policy 'gateway'"]
     assert lines[3].startswith(f"  \u2713  codex: agents run on the gateway at {_URL}")
 
 

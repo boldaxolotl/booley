@@ -346,16 +346,41 @@ def test_project_sandbox_rejects_host_policy_with_migration(key: str, value: obj
 
 
 def test_project_sandbox_accepts_project_fields() -> None:
-    assert project_schema.audit_sandbox_table(
+    for sandbox in (
         {
-            "sandbox": {
-                "memory": "8g",
-                "image": "project-image",
-                "pip_requirements": ["req.txt"],
-                "dashboard": "invalid",
-            }
-        }
-    ).is_valid
+            "memory": "8g",
+            "swap": "2g",
+            "image": "project-image",
+            "pip_requirements": ["req.txt"],
+            "dashboard": "invalid",
+        },
+        {"memory": " 8g ", "swap": "0"},
+        {"memory": {"default": "6g"}},
+        {},
+    ):
+        assert project_schema.audit_sandbox_table({"sandbox": sandbox}).is_valid, sandbox
+
+
+def test_project_sandbox_rejects_unparseable_memory_and_swap() -> None:
+    cases = [
+        ({"memory": "8 gigs"}, "unparseable"),
+        ({"memory": "8 g"}, "unparseable"),
+        ({"memory": "0"}, "unparseable"),
+        ({"memory": "08g"}, "unparseable"),
+        ({"memory": 8}, "is not a string"),
+        ({"memory": {"default": "0g"}}, "[sandbox].memory.default"),
+        ({"swap": "lots"}, "unparseable"),
+        ({"swap": "2 g"}, "unparseable"),
+        ({"swap": "00"}, "unparseable"),
+        ({"swap": 0}, "is not a string"),
+    ]
+    for sandbox, needle in cases:
+        audit = project_schema.audit_sandbox_table({"sandbox": sandbox})
+        assert not audit.is_valid, sandbox
+        assert any(needle in f.message for f in audit.findings), (sandbox, audit.findings)
+
+    both = project_schema.audit_sandbox_table({"sandbox": {"memory": "bad", "swap": "worse"}})
+    assert not both.is_valid and len(both.findings) == 2
 
 
 @pytest.mark.parametrize(
