@@ -349,8 +349,12 @@ def inspect_sandbox_image_freshness(
         findings.skip("container checks skipped - no Docker/Podman runtime found on this host")
         return SandboxImageFreshnessResult(findings.report(), image_present=False)
     if not docker_image_exists(image, docker_exe=docker_exe):
-        init = runtime_context.booley_init_command(checkout)
-        findings.fail(f"{image} image missing", f"{init} or build the configured sandbox image")
+        if project is not None and readiness.is_external_sandbox_image(project.project_root):
+            fix = f"build or pull {image} explicitly"
+        else:
+            init = runtime_context.booley_init_command(checkout)
+            fix = f"{init} or build the configured sandbox image"
+        findings.fail(f"{image} image missing", fix)
         return SandboxImageFreshnessResult(findings.report(), image_present=False)
     findings.pass_(f"{image} image present")
     _check_sandbox_image_provenance(project, image, findings, checkout=checkout)

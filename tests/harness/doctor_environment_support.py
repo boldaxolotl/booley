@@ -173,7 +173,7 @@ def _other_command(cmd, runtime_booley_version: str):  # noqa: PLR0911 - command
     if cmd[1] == "ps":
         # Live Sandbox inventory must see an empty container list.
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-    if cmd[1:3] == ["run", "--rm"] and cmd[-2:] == ["git", "--version"]:
+    if cmd[1:3] == ["run", "--rm"] and "--entrypoint=git" in cmd and cmd[-1:] == ["--version"]:
         return subprocess.CompletedProcess(cmd, 0, stdout="git version 2.53.0\n", stderr="")
     if cmd[-2:] == ["t3", "--version"]:
         # The Sandbox Image the fake stands for is built from the packaged manifest.
