@@ -239,6 +239,9 @@ class _TargetSourceInspector:
                     f"FuseSoC selected {actual_core} for {vlnv}; Booley authored {core_file}"
                 )
             flags.update({**top.get_flags(str(flags["target"])), **flags})
+            # Fail fast with FuseSoC's SyntaxError before CoreManager.get_depends
+            # logs "Ignoring <vlnv>" and raises an opaque DependencyError.
+            top.get_depends(dict(flags))
             return manager.get_depends(top.name, dict(flags))
         except FuseSocError:
             raise
