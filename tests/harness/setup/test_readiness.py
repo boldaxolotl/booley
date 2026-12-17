@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,8 @@ from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.runtime.paths import skills_dir
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
+from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
+from tests.git_command_fake import REAL_RUN, GitCommandFake
 from tests.harness.doctor_run_support import write_project
 from tests.project_runtime_git_support import git
 from tests.sandbox_venue_fake import place
@@ -283,3 +286,72 @@ def test_installation_check_preserves_environment_failures_and_warning_identity(
     (actual,) = [f for f in findings if f.message == observation.message]
     assert actual.severity == severity.value
     assert (actual.fix, actual.check_id) == (observation.fix, observation.check_id)
+
+
+@pytest.mark.parametrize(
+    ("inside_runtime", "sandbox_git", "expected_snippets"),
+    [
+        pytest.param(
+            False, None, ("[sandbox].image", "booley host doctor"), id="host-external-probe-failed"
+        ),
+        pytest.param(False, "git version 2.47.9\n", ("Git 2.48",), id="host-external-old-git"),
+        pytest.param(
+            True, "git version 2.53.0\n", ("booley host doctor",), id="sandbox-false-policy"
+        ),
+        pytest.param(
+            True,
+            "git version 2.47.9\n",
+            ("[sandbox].image", "Git 2.48"),
+            id="sandbox-external-old-git",
+        ),
+    ],
+)
+def test_worktree_portability_hint_avoids_booley_init_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inside_runtime: bool,
+    sandbox_git: str | None,
+    expected_snippets: tuple[str, ...],
+):
+    """Doctor must not point back to `booley init` when relative worktrees cannot succeed."""
+    isolate_git(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside_runtime else RuntimeLocation.HOST)
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q")
+    git(root, "config", "--local", "worktree.useRelativePaths", "false")
+    booley_dir = write_project(root, sandbox_image="custom-sandbox")
+    audit = readiness.ProjectAudit(root, booley_dir, {}, "")
+    route_bounded_capture_through_subprocess_run(monkeypatch, readiness)
+    fake = GitCommandFake.install(monkeypatch)
+    git_answer = (
+        (sandbox_git or "git version 2.53.0\n") if inside_runtime else "git version 2.53.0\n"
+    )
+    fake.answer("--version", returncode=0, stdout=git_answer.encode())
+    docker_reply = [sandbox_git]
+
+    def _docker(cmd, *args, **kwargs):
+        if cmd[:1] == ["git"]:
+            return REAL_RUN(cmd, *args, **kwargs)
+        reply = docker_reply[0]
+        if reply is not None and "--entrypoint=git" in cmd and "--pull=never" in cmd:
+            return SimpleNamespace(returncode=0, stdout=reply, stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="entrypoint failed")
+
+    fake.others = _docker
+    request = readiness.WorktreePortabilityRequest(
+        audit, None if inside_runtime else "docker", "custom-sandbox", inside_runtime
+    )
+    findings = readiness.inspect_worktree_portability(request).findings
+    policy = [f for f in findings if "worktree.useRelativePaths is false" in f.message]
+    assert policy
+    for finding in policy:
+        assert "booley init" not in finding.fix
+        for snippet in expected_snippets:
+            assert snippet in finding.fix
+
+    if not inside_runtime and sandbox_git is None:
+        docker_reply[0] = "git version 2.53.0\n"
+        converged = readiness.inspect_worktree_portability(request).findings
+        policy_after = [f for f in converged if "worktree.useRelativePaths is false" in f.message]
+        assert policy_after and all("booley init" in f.fix for f in policy_after)

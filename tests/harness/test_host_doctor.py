@@ -70,13 +70,17 @@ def _patch_host_environment(
 def _freshness_case_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> tuple[readiness.ProjectAudit, str | None, str, list[images.Intent]]:
-    image = "custom-img" if case == "custom-dockerfile-stale" else "booley-sandbox"
+    image = (
+        "custom-img"
+        if case in {"custom-dockerfile-stale", "missing-external-image"}
+        else "booley-sandbox"
+    )
     booley_dir = write_project(tmp_path, sandbox_image=image if image == "custom-img" else None)
     _patch_host_environment(
         monkeypatch,
         tmp_path,
         booley_dir,
-        image_exists=case != "missing-image",
+        image_exists=case not in {"missing-image", "missing-external-image"},
         bakes_mismatch_detail="revision old -> new" if case == "baked-booley-mismatch" else None,
     )
     intents = answer_image_check(monkeypatch, images.Status.CURRENT)
@@ -115,6 +119,7 @@ def _freshness_case_setup(
         "lifecycle-error",
         "unreadable-input",
         "missing-image",
+        "missing-external-image",
         "no-docker",
         "custom-dockerfile-stale",
         "baked-booley-mismatch",
@@ -137,11 +142,17 @@ def test_host_doctor_image_freshness_uses_readonly_lifecycle_check(
             f.severity is Severity.SKIP and "no Docker/Podman" in f.message for f in findings
         )
         return
-    if case == "missing-image":
+    if case in {"missing-image", "missing-external-image"}:
         assert not result.image_present
-        assert any(
-            f.severity is Severity.FAIL and f"{image} image missing" in f.message for f in findings
-        )
+        missing = [
+            f
+            for f in findings
+            if f.severity is Severity.FAIL and f"{image} image missing" in f.message
+        ]
+        assert missing
+        if case == "missing-external-image":
+            assert "booley init" not in missing[0].fix
+            assert "build or pull" in missing[0].fix
         return
     assert result.image_present
     assert intents == [images.Intent.CHECK]

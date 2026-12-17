@@ -713,7 +713,9 @@ def test_harness_refresh_reinitializes_project_after_replacement(
 
     assert refresh.call_args.kwargs == {"verbose": True, "before_stop": hook}
     # The Git version comes from the new Sandbox Image, probed after the replacement.
-    assert docker.calls == [["run", "--rm", NEW_IMAGE, "git", "--version"]]
+    assert docker.calls == [
+        ["run", "--rm", "--pull=never", "--entrypoint=git", NEW_IMAGE, "--version"]
+    ]
     reinitialize.assert_called_once_with(tmp_path, init_cmd.ProjectFacts((2, 50, 0)))
 
 

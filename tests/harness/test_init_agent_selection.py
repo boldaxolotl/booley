@@ -11,15 +11,21 @@ from types import SimpleNamespace
 
 import pytest
 
+from booley.audit.diagnostic_results import Severity
 from booley.core.booley_dir import BooleyPaths
 from booley.harness import init_cmd
-from booley.harness.setup import git_repo_policy
+from booley.harness.setup import git_repo_policy, readiness
 from booley.harness.setup.common import InitContext
 from booley.projects import inventory
 from booley.runtime.images.image_lifecycle import Diagnostic, ImageCleanup
 from booley.runtime.session import session_runtime as sr
 from tests.conftest import use_terminal_stdin
-from tests.docker_cli_guard import docker_cli_absent, docker_cli_answers
+from tests.docker_cli_guard import (
+    docker_cli_absent,
+    docker_cli_answers,
+    route_bounded_capture_through_subprocess_run,
+)
+from tests.git_command_fake import REAL_RUN, GitCommandFake
 from tests.harness.init_agent_support import (
     api_key,
     empty_host,
@@ -117,7 +123,9 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
     else:
         assert not (child / "AGENTS.md").exists()
     assert BooleyPaths.from_ambient().checkout_dir == parent_booley_dir.resolve()
-    assert docker_calls == [["run", "--rm", _SANDBOX_IMAGE, "git", "--version"]]
+    assert docker_calls == [
+        ["run", "--rm", "--pull=never", "--entrypoint=git", _SANDBOX_IMAGE, "--version"]
+    ]
     assert sandbox_calls == [
         {
             "nangate_pdk_root": tmp_path / "pdk",
@@ -742,3 +750,85 @@ def test_init_allows_harmless_retired_agent_keys_and_repairs_auth(tmp_path, monk
     assert 'clis = ["claude", "codex"]' in updated
     assert 'default = "claude"' in updated
     assert 'auth = "subscription"' in updated
+
+
+@pytest.mark.parametrize(
+    ("status", "probe_stdout", "expected_rc", "expected_policy"),
+    [
+        pytest.param(
+            init_cmd.ImageLifecycleStatus.EXTERNAL,
+            "git version 2.53.0\n",
+            0,
+            "true",
+            id="external-capable",
+        ),
+        pytest.param(
+            init_cmd.ImageLifecycleStatus.EXTERNAL, None, 0, "false", id="external-probe-fails"
+        ),
+        pytest.param(
+            init_cmd.ImageLifecycleStatus.EXTERNAL,
+            "git version 2.47.9\n",
+            0,
+            "false",
+            id="external-old-git",
+        ),
+        pytest.param(None, None, 2, "false", id="external-missing"),
+    ],
+)
+def test_external_image_git_probe_reconciles_worktree_policy(
+    tmp_path, monkeypatch, status, probe_stdout, expected_rc, expected_policy
+):
+    """Status.EXTERNAL images are probed without pulling so relative worktrees converge."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    run_bounded_child(["git", "-C", str(project), "init", "-q"], check=True)
+    project_config(
+        project,
+        b'[agent]\nprovider = "claude"\nauth = "api_key"\n\n'
+        b'[sandbox]\nimage = "custom/sandbox:v1"\n',
+    )
+    image = (
+        None
+        if status is None
+        else init_cmd.LifecycleResult("custom/sandbox:v1", _SANDBOX_IMAGE, status)
+    )
+    sandbox_calls, docker_calls = _stub_nested_init_services(tmp_path, monkeypatch, image)
+    if probe_stdout is not None:
+        docker_calls = docker_cli_answers(monkeypatch, probe_stdout)
+    fake_git = GitCommandFake.install(monkeypatch)
+    fake_git.answer("--version", returncode=0, stdout=b"git version 2.53.0\n")
+    route_bounded_capture_through_subprocess_run(monkeypatch, readiness)
+
+    args = argparse.Namespace(seed=False, auth="api_key", skip_credentials=True)
+    assert init_cmd.run_init(args, project) == expected_rc
+
+    expected_probe = (
+        []
+        if status is None
+        else [["run", "--rm", "--pull=never", "--entrypoint=git", _SANDBOX_IMAGE, "--version"]]
+    )
+    assert docker_calls == expected_probe
+    assert [call["runtime_image_id"] for call in sandbox_calls] == [
+        None if status is None else _SANDBOX_IMAGE
+    ]
+    assert (
+        git_repo_policy.read_local_config(project, "worktree.useRelativePaths") == expected_policy
+    )
+
+    audit = readiness.ProjectAudit(project, project / ".booley", {}, "")
+    if expected_policy == "true":
+        report = readiness.inspect_worktree_portability(
+            readiness.WorktreePortabilityRequest(audit, None, "custom/sandbox:v1", True)
+        )
+        assert [f for f in report.findings if f.severity in (Severity.WARN, Severity.FAIL)] == []
+    elif status is None:
+        fake_git.others = lambda cmd, *a, **kw: (
+            REAL_RUN(cmd, *a, **kw)
+            if cmd[:1] == ["git"]
+            else SimpleNamespace(returncode=1, stdout="", stderr="")
+        )
+        report = readiness.inspect_worktree_portability(
+            readiness.WorktreePortabilityRequest(audit, "docker", "custom/sandbox:v1", False)
+        )
+        warns = [f for f in report.findings if f.check_id == "git.worktree-portability"]
+        assert warns and all("booley init" not in f.fix for f in warns)

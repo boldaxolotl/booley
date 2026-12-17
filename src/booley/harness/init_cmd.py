@@ -1896,10 +1896,11 @@ def _reconcile_initialized_image(ctx: InitContext) -> LifecycleResult | None:
 
 
 def _selected_runtime_image_id(result: LifecycleResult | None) -> str | None:
-    """Return the verified image identity suitable for Session issuance."""
+    """Return the resolved local image ID suitable for probing and Sandbox Issuance."""
     if result is None or result.status not in {
         ImageLifecycleStatus.CURRENT,
         ImageLifecycleStatus.CHANGED,
+        ImageLifecycleStatus.EXTERNAL,
     }:
         return None
     return result.selected_id
@@ -1910,7 +1911,9 @@ def sandbox_git_version(image_id: str | None) -> tuple[int, int, int] | None:
     if image_id is None:
         return None
     try:
-        result = idk.run_docker(["run", "--rm", image_id, "git", "--version"], timeout=15)
+        result = idk.run_docker(
+            ["run", "--rm", "--pull=never", "--entrypoint=git", image_id, "--version"], timeout=15
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     return parse_git_version(result.stdout) if result.returncode == 0 else None
