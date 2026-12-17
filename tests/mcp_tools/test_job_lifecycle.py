@@ -372,6 +372,7 @@ async def test_adopted_cancel_keeps_a_terminal_record_written_by_its_owner(conte
         ("record-done", "finished", "done", 0),
         # A SIGTERMed owner's failure is still the user's cancellation.
         ("record-failed", "running", "cancelled", 130),
+        ("report-cancelled", "running", "cancelled", 130),
     ],
 )
 async def test_adopted_cancel_when_the_owner_writes_during_termination(
@@ -384,6 +385,8 @@ async def test_adopted_cancel_when_the_owner_writes_during_termination(
         assert job_records.read_record(run_id, context.jobs_root).status == "running"
         if owner_writes == "report":
             write_report(context, run_id, {"exit_code": 0, "passed": True})
+        elif owner_writes == "report-cancelled":
+            write_report(context, run_id, {"exit_code": 130, "passed": False})
         elif owner_writes == "record-done":
             _finish_record(context, run_id)
         else:
