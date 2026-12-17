@@ -22,7 +22,7 @@ from booley.core.build_paths import (
 )
 from booley.core.hdl import declared_module_names, strip_comments
 from booley.core.timefmt import format_duration
-from booley.flows.eda_parsers import extract_error_gist
+from booley.flows.eda_parsers import ICARUS_UNDEFINED_MACRO_RE, extract_error_gist
 from booley.flows.sim.live_progress import attempt_scope, observe_stage
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetInspection
@@ -534,9 +534,15 @@ class StandaloneMixin:
             )
             observe_stage(module, "building")
             proc = self._execute(command, timeout=timeout_s)
-        combined = (proc.stdout + proc.stderr).strip()
+        combined = "\n".join(
+            chunk for chunk in (proc.stdout.strip(), proc.stderr.strip()) if chunk
+        )
         log_chunk = f"$ {shlex.join(command)}\n{combined}\n"
         if proc.returncode == 0:
+            # Icarus warns and expands undefined macros to null; when that still
+            # parses, ``iverilog`` exits 0 despite the Target-only macro dependency.
+            if frontend == _FRONTEND_IVERILOG and ICARUS_UNDEFINED_MACRO_RE.search(combined):
+                return {"module": module, "file": rel, "error": combined}, log_chunk, ""
             return None, log_chunk, ""
         if proc.returncode >= 0:
             return {"module": module, "file": rel, "error": combined}, log_chunk, ""
@@ -762,9 +768,13 @@ class StandaloneMixin:
             lines.append(f"[sim:elab-only]   {f['module']} ({f['file']}) via {via}:")
             err = f["error"] or "(no compiler output)"
             if len(err) > tail_chars:
+                gist = _extract_error_gist(err)
+                tail = err[-tail_chars:]
+                if gist and gist not in tail:
+                    lines.append(gist)
                 where = f", full log: {log_pointer}" if log_pointer else ""
                 lines.append(f"... (truncated to last {tail_chars} chars{where})")
-                err = err[-tail_chars:]
+                err = tail
             lines.append(err)
         if len(failures) > _MAX_ECHOED_STANDALONE_FAILURES:
             more = len(failures) - _MAX_ECHOED_STANDALONE_FAILURES

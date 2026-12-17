@@ -63,9 +63,16 @@ class TestVeribleParsers:
     [
         (VERILATOR_OUTPUT, "Blocked and non-blocking"),
         ("rtl/top.v:12: syntax error near endmodule\nI give up.\n", "syntax error"),
+        (
+            "rtl/subsystems/uart_controller/tx_fifo_datapath_block.sv:142: "
+            "warning: macro QA_W undefined (and assumed null) at this point.\n"
+            "rtl/subsystems/uart_controller/tx_fifo_datapath_block.sv:150: "
+            "warning: Port 1 (a) of dut expects 1 bits, got 2.\n",
+            "warning: macro QA_W undefined (and assumed null)",
+        ),
         ("", ""),
     ],
-    ids=["verilator", "icarus-style", "empty"],
+    ids=["verilator", "icarus-style", "icarus-undef-macro-with-trailing-warning", "empty"],
 )
 def test_error_gist(output: str, expected: str) -> None:
     gist = extract_error_gist(output)
