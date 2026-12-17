@@ -2150,7 +2150,7 @@ class TestT3CodeRelay:
         with pytest.raises(t3_relay.T3RelayError, match="cannot tell whether"):
             sr.pairing_link(workspace)
 
-    @pytest.mark.parametrize("mode", ["no-ui", "ui", "probe-failed"])
+    @pytest.mark.parametrize("mode", ["no-ui", "ui"])
     def test_session_refresh_preserves_ui_mode_and_relay(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_relay, mode: str
     ) -> None:
@@ -2159,9 +2159,9 @@ class TestT3CodeRelay:
         relay, name = isolated_relay(p), sr.session_container_name(p)
         probe, imgs = "booley.harness.incontainer_t3 state", _keep_guard_images
 
-        def refresh():
+        def refresh(allow_reissue: bool = True):
             d.forget_calls()
-            res = session_refresh.refresh(p, imgs(stamp.image_id, allow_reissue=True))
+            res = session_refresh.refresh(p, imgs(stamp.image_id, allow_reissue=allow_reissue))
             return res, [c for c in d.calls if c[0] == "exec" and "incontainer_register" in c[-1]]
 
         if mode == "no-ui":
@@ -2174,13 +2174,7 @@ class TestT3CodeRelay:
             with pytest.raises(sr.SessionError, match="the UI is off"):
                 sr.pairing_link(p)
             assert _ui_findings(p) == _UI_OFF
-        elif mode == "probe-failed":
-            sr.ensure(p, ui=False)
-            d.answer(probe, code=1, stderr="probe failed")
-            before = sr.refresh_container_id(p)
-            with pytest.raises(sr.SessionError, match=r"cannot determine.*--no-ui"):
-                refresh()
-            assert sr.refresh_container_id(p) == before and relay.observe(p, name) is None
+            assert refresh(False)[0].outcome == "kept" and relay.observe(p, name) is None
         else:
             started_relay = sr.ensure(p, ui=True).relay
             assert started_relay is not None
@@ -2196,6 +2190,25 @@ class TestT3CodeRelay:
             assert sr.pairing_link(p).url == f"http://127.0.0.1:{port}/pair#token={TOKEN}-1"
             assert _ui_findings(p) == ok and refresh()[0].outcome == "replaced"
             assert relay.running_port(p, name) == port and _ui_findings(p) == ok
+
+    @pytest.mark.parametrize("case", ["probe-failed", "relay-error"])
+    def test_session_refresh_fails_closed_on_indeterminate_ui(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        p, d = _real_issued_project(tmp_path, monkeypatch)
+        _spec, stamp = issue_project(p)
+        sr.ensure(p, ui=False)
+        if case == "probe-failed":
+            d.answer("booley.harness.incontainer_t3 state", code=1, stderr="probe failed")
+            match, checks = r"cannot determine.*--no-ui", (True, False)
+        else:
+            _record_relay(p, monkeypatch, "UNKNOWN")
+            match, checks = "cannot tell whether", (True,)
+        before, imgs = sr.refresh_container_id(p), _keep_guard_images
+        for reissue in checks:
+            with pytest.raises(sr.SessionError, match=match):
+                session_refresh.refresh(p, imgs(stamp.image_id, allow_reissue=reissue))
+        assert sr.refresh_container_id(p) == before
 
 
 @pytest.mark.parametrize(
@@ -3611,6 +3624,7 @@ def test_refresh_keeps_sandbox_ignoring_calling_shell_env(
 ):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     fixture = project_sandbox_resolution
+    fixture.fake.answer("booley.harness.incontainer_t3 state", stdout="off off\n")
     container_id = fixture.state["Id"]
 
     # A key the calling shell does not export is skipped: the container holds its own.
@@ -3639,6 +3653,7 @@ def test_refresh_keeps_licensed_sandbox_only_with_running_relay(
 ):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     fixture = project_sandbox_resolution
+    fixture.fake.answer("booley.harness.incontainer_t3 state", stdout="off off\n")
     fixture.issuance.license_profile = "site"
     # The running Sandbox carries the licensed issuance's labels.
     fixture.state["Config"]["Labels"].update(

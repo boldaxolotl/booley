@@ -44,7 +44,7 @@ from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.flexnet_relay_topology import relay_inspect
 from tests.git_support import repository
-from tests.harness import test_session_runtime as session_runtime_tests
+from tests.harness import test_session_runtime as _sr_tests
 from tests.harness.session_support import attach_commands
 from tests.runtime import test_session_issuance as issuance_fixtures
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED
@@ -60,8 +60,7 @@ issued = issuance_fixtures.issued
 docker = issuance_fixtures.docker
 installed_host = issuance_fixtures.installed_host
 issuable_project = issuance_fixtures.issuable_project
-relay_ports = session_runtime_tests.relay_ports
-isolated_relay = session_runtime_tests.isolated_relay
+relay_ports, isolated_relay = _sr_tests.relay_ports, _sr_tests.isolated_relay
 
 OLD_IMAGE = "sha256:old"
 NEW_IMAGE = "sha256:new"
@@ -202,12 +201,9 @@ class _Host:
         self.events.append("check")
         if self.check_error is not None:
             raise self.check_error
-        issuance = SimpleNamespace(license_profile=None, relay_image_id=None)
-        spec, relay = (
-            sandbox_spec.SandboxSpec(image=NEW_IMAGE),
-            license_relay.resources(self.project),
-        )
-        return sandbox_up.UpRequest(spec, issuance, None, self.canonical, (), relay)  # type: ignore[arg-type]
+        spec = sandbox_spec.SandboxSpec(image=NEW_IMAGE)
+        relay = license_relay.resources(self.project)
+        return sandbox_up.UpRequest(spec, None, None, self.canonical, (), relay)  # type: ignore[arg-type]
 
     def require_current_spec(self, *args: object) -> None:
         # The spec above is fabricated, so there is no configuration to rebuild it from.
@@ -895,8 +891,7 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
     isolated_relay(project)
     docker.answer("booley.harness.incontainer_t3 state", stdout="running running\n")
     stamp, v5_digest, canonical, relay = _setup_licensed_v5_project(project, docker)
-    mutating = {"run", "stop", "rm", "start"}
-    before = len(docker.calls)
+    mutating, before = {"run", "stop", "rm", "start"}, len(docker.calls)
     for call in (lambda: sr.validate(project), lambda: sr.up(project)):
         with pytest.raises(sr.SessionError, match=r"run `booley session refresh` on the host"):
             call()
@@ -911,9 +906,8 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
     assert replaced.outcome == "replaced" and raw_v6["version"] == runtime_spec.STAMP_VERSION
     assert v6.spec_sha256 != v5_digest and isinstance(raw_v6.get("sandbox_spec"), dict)
     assert "keeper_image" not in raw_v6 and "project_data_layout" not in raw_v6
-    assert f"BOOLEY_SPEC_DIGEST={v6.spec_sha256}" in docker.containers[canonical]["Env"] and (
-        docker.containers[canonical]["Labels"]["booley.spec-digest"] == v6.spec_sha256
-    )
+    assert f"BOOLEY_SPEC_DIGEST={v6.spec_sha256}" in docker.containers[canonical]["Env"]
+    assert docker.containers[canonical]["Labels"]["booley.spec-digest"] == v6.spec_sha256
     _assert_live_relay(docker, relay, v6)
     assert sr.validate(project) == v6.spec_sha256
 

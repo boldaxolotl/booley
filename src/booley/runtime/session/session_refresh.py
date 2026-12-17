@@ -237,6 +237,12 @@ def _start_refreshed_sandbox(
     return sr.refresh_container_id(workspace)
 
 
+_UI_PROBE_FAILED = (
+    "cannot determine whether the running Sandbox uses --no-ui; "
+    "the in-Sandbox UI probe failed — retry, or stop it with `booley session down` first"
+)
+
+
 def _predecessor_ui_enabled(project: Path, running: sr.Sandbox | None) -> bool:
     """Whether the replacement Sandbox should run with UI enabled."""
     if running is None:
@@ -249,10 +255,7 @@ def _predecessor_ui_enabled(project: Path, running: sr.Sandbox | None) -> bool:
     if state.ui_off:
         return False
     if state.relay is None and state.t3 == "unknown":
-        raise sr.SessionError(
-            "cannot determine whether the running Sandbox uses --no-ui; "
-            "the in-Sandbox UI probe failed — retry, or stop it with `booley session down` first"
-        )
+        raise sr.SessionError(_UI_PROBE_FAILED)
     return True
 
 
@@ -264,10 +267,11 @@ def _start_t3_relay(project: Path, container: str) -> None:
 
 def _ensure_kept_t3_relay(project: Path) -> None:
     state = sr.ui_state(project)
-    if state is None or (state.relay is not None and state.relay.running):
+    if state is None or state.ui_off or (state.relay is not None and state.relay.running):
         return
-    if state.t3 == "running" or state.relay is not None or state.relay_error is not None:
-        _start_t3_relay(project, sandbox_spec.session_container_name(project))
+    if state.relay_error is None and state.relay is None and state.t3 == "unknown":
+        raise sr.SessionError(_UI_PROBE_FAILED)
+    _start_t3_relay(project, sandbox_spec.session_container_name(project))
 
 
 def _replace_sandbox(

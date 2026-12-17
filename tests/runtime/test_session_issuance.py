@@ -26,7 +26,7 @@ from tests.conftest import symlink_or_skip
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import git
-from tests.harness import test_session_runtime as session_runtime_tests
+from tests.harness import test_session_runtime as _sr_tests
 from tests.path_tool_fake import PathToolFake
 from tests.session_issuance_support import (
     PREVIOUS_EDITOR_KEYS,
@@ -1446,8 +1446,7 @@ class _HeldImages(_RuntimeImages):
         return self.image
 
 
-relay_ports = session_runtime_tests.relay_ports
-isolated_relay = session_runtime_tests.isolated_relay
+relay_ports, isolated_relay = _sr_tests.relay_ports, _sr_tests.isolated_relay
 
 
 def test_refresh_keeps_a_current_sandbox_and_replaces_a_drifted_one(
