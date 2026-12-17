@@ -12,6 +12,9 @@ from pathlib import Path, PurePosixPath
 from booley.core.booley_dir_parts import T3_WORKTREES
 
 WORK_DIR = "/work"
+# Workspace-relative basename of the Booley Directory; the mask_paths validator refuses
+# masking it whole.
+BOOLEY_DIR_BASENAME = ".booley"
 # The one in-Sandbox spelling of the Booley Directory (ADR 0073): ``.booley`` mounts
 # here, and BOOLEY_DIR (containerEnv) points at it so in-container tooling — including
 # the Ticket-Mode Runner and its developer agent (ADR 0028) — resolves project config
@@ -49,3 +52,43 @@ def t3_project_base_dir(project_id: str) -> str:
     browser does not scope cookies by port, so each Project needs its own spelling.
     """
     return f"{T3_BASE_DIR}-{project_id}"
+
+
+def mask_paths_error(value: object) -> str | None:
+    """Validation error for a ``[sandbox].mask_paths`` value, or ``None``.
+
+    Only workspace-relative POSIX subpaths are accepted: an absolute path or ``..``
+    segment would turn a privacy knob into a container-layout editor. Masking
+    ``.booley`` itself is rejected because the session reads its config and worktrees
+    through that mount — mask subtrees of it instead.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        return "[sandbox].mask_paths must be a list of strings"
+    bad: list[str] = []
+    whole_booley_dir: list[str] = []
+    for v in value:
+        # PurePosixPath normalizes "." and duplicate/trailing slashes ("." -> ()).
+        parts = PurePosixPath(v).parts
+        if (
+            not parts
+            or PurePosixPath(v).is_absolute()
+            or "\\" in v  # POSIX-only; a Windows path is a mistake
+            or ".." in parts
+        ):
+            bad.append(v)
+        elif parts == (BOOLEY_DIR_BASENAME,):
+            whole_booley_dir.append(v)
+    if bad:
+        return (
+            "[sandbox].mask_paths entries must be workspace-relative POSIX "
+            "paths with no '..' segments: " + ", ".join(repr(v) for v in bad)
+        )
+    if whole_booley_dir:
+        return (
+            f"[sandbox].mask_paths must not mask {BOOLEY_DIR_BASENAME!r} "
+            "itself — the session reads its config through that mount; mask "
+            f"subtrees (e.g. {BOOLEY_DIR_BASENAME}/private) instead"
+        )
+    return None

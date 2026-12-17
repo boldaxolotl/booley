@@ -28,7 +28,7 @@ from booley.config.gateway import (
 )
 from booley.config.host_config import HostConfigError, load_host_policy
 from booley.config.sandbox import project_sandbox_image
-from booley.core import atomic_files, booley_dir_parts, docker_cli
+from booley.core import atomic_files, booley_dir_parts, docker_cli, sandbox_layout
 from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
 from booley.core.boundary import (
     BoundaryError,
@@ -1351,7 +1351,7 @@ def _project_mask_paths(
     """
     toml_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
     raw = _load_sandbox_config(toml_path).get("mask_paths")
-    error = sandbox_spec.mask_paths_error(raw)
+    error = sandbox_layout.mask_paths_error(raw)
     if error:
         return [], f"{error} — no paths will be masked from the container"
     return list(raw or []), ""

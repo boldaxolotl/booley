@@ -886,10 +886,14 @@ def _report_seeded_mounts(mounts: session.SandboxMounts) -> None:
         )
 
 
-def report_mask_paths_warning(mounts: session.SandboxMounts) -> None:
+def report_mask_paths_warning(
+    mounts: session.SandboxMounts, ctx: InitContext | None = None
+) -> None:
     """Report an ignored ``mask_paths`` knob."""
     if mounts.mask_paths_warning:
         err(mounts.mask_paths_warning)
+        if ctx is not None:
+            ctx.record("mask_paths", "err", mounts.mask_paths_warning)
 
 
 def current_interactive_spec(project_root: Path, image_id: str | None) -> sandbox_spec.SandboxSpec:
@@ -900,7 +904,7 @@ def current_interactive_spec(project_root: Path, image_id: str | None) -> sandbo
     is reported as ``RuntimeSpecError``.
     """
     try:
-        spec, mounts = session.rebuild_sandbox_spec(
+        spec, _ = session.rebuild_sandbox_spec(
             session.IssuanceRequest(
                 project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
             )
@@ -909,7 +913,6 @@ def current_interactive_spec(project_root: Path, image_id: str | None) -> sandbo
         raise
     except (RuntimeError, OSError, ValueError) as exc:
         raise RuntimeSpecError(str(exc)) from exc
-    report_mask_paths_warning(mounts)
     return spec
 
 
@@ -1056,7 +1059,7 @@ def _step_sandbox(
     plan = _inspect_sandbox_plan(ctx, request)
     if plan is None:
         return
-    report_mask_paths_warning(plan.preview.mounts)
+    report_mask_paths_warning(plan.preview.mounts, ctx)
     if ctx.check_only or (not plan.pending_details and not ctx.force):
         _report_sandbox_state(ctx, plan)
         return

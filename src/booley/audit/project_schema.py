@@ -17,6 +17,7 @@ from booley.audit.config_common import (
 )
 from booley.config import synth_waivers
 from booley.config.feature_flags import FEATURES_TABLE, FeatureConfigError, parse_enabled_features
+from booley.core import sandbox_layout
 from booley.core.boundary import BoundaryError, as_dict, as_str, require_bool
 from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW, config_section
 
@@ -261,12 +262,19 @@ def audit_sandbox_table(data: Mapping[str, Any]) -> ConfigTableAudit:
     migration = retired_project_policy_message({"sandbox": sandbox})
     if migration:
         return failure(migration, migration)
-    limit_problems = resource_policy.sandbox_limit_problems({"sandbox": sandbox})
-    if limit_problems:
-        return ConfigTableAudit(
-            tuple(fail_finding(message, fix) for message, fix in limit_problems)
+    findings = [
+        fail_finding(message, fix)
+        for message, fix in resource_policy.sandbox_limit_problems({"sandbox": sandbox})
+    ]
+    mask_error = sandbox_layout.mask_paths_error(sandbox.get("mask_paths"))
+    if mask_error is not None:
+        findings.append(
+            fail_finding(
+                f"{mask_error} — no paths will be masked from the container",
+                "fix or remove [sandbox].mask_paths in booley.toml",
+            )
         )
-    return ConfigTableAudit()
+    return ConfigTableAudit(tuple(findings))
 
 
 def audit_interactive_table(data: Mapping[str, Any]) -> ConfigTableAudit:
