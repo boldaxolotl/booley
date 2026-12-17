@@ -15,7 +15,9 @@ point for the measurement environment.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
+import stat
 import tempfile
 import tomllib
 import unicodedata
@@ -56,6 +58,58 @@ _LEGACY_CONFIG_TOML_NAMES: tuple[str, ...] = tuple(
 )
 
 _MoveRule = tuple[PurePosixPath, PurePosixPath, bool]
+
+_COMMIT_EXPORT_MARKER = PurePosixPath(booley_dir_parts.COMMIT_EXPORT_MARKER.pattern).name
+_PRE_SIM_GIT_REFUSAL_MARKER = "pre-sim-git-refusal"
+_GIT_REFUSAL_DETAIL_CHARS = 500
+_GIT_REFUSAL_MESSAGE = "booley: git %s: the measurement checkout is not a git repository\\n"
+
+
+def write_git_refusal(directory: Path, *, log_file: Path | None = None) -> None:
+    """Create the executable ``git`` that refuses every call in *directory*.
+
+    When *log_file* is given, each refused call also appends its refusal line to
+    that path (baked into the script so it survives ``env -i PATH="$PATH"`` and
+    stderr redirection) without suppressing stderr or exit 128.
+    """
+    lines = ["#!/bin/sh", f"printf '{_GIT_REFUSAL_MESSAGE}' \"$*\" >&2"]
+    if log_file is not None:
+        quoted = shlex.quote(str(log_file))
+        lines.append(
+            f"{{ printf '{_GIT_REFUSAL_MESSAGE}' \"$*\" >> {quoted}; }} 2>/dev/null || true"
+        )
+    lines.append("exit 128")
+    script = directory / "git"
+    script.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def measurement_git_refusal_marker(env: Mapping[str, str] | None = None) -> Path | None:
+    """Return the child runtime marker path when running in a measurement checkout."""
+    source = os.environ if env is None else env
+    runtime_dir = source.get("BOOLEY_RUNTIME_DIR", "").strip()
+    if not runtime_dir:
+        return None
+    runtime = Path(runtime_dir)
+    if not (runtime / _COMMIT_EXPORT_MARKER).is_file():
+        return None
+    return runtime / _PRE_SIM_GIT_REFUSAL_MARKER
+
+
+def read_measurement_git_refusal(runtime_dir: Path) -> str | None:
+    """Return the recorded measurement ``git``-shim Pre-Sim refusal summary, or None."""
+    marker = runtime_dir / _PRE_SIM_GIT_REFUSAL_MARKER
+    try:
+        raw = marker.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+    lines = list(dict.fromkeys(line.strip() for line in raw.splitlines() if line.strip()))
+    if not lines:
+        return None
+    summary = lines[0]
+    if len(lines) > 1:
+        summary = f"{summary} (+{len(lines) - 1} more)"
+    return summary[:_GIT_REFUSAL_DETAIL_CHARS]
 
 
 class CommitExportError(ValueError):

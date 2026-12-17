@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import time
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import make_directories
 from booley.core.file_lock import active_child_lease_fd
 from booley.flows.eda_failures import find_missing_executable
 from booley.flows.job_resources import (
@@ -22,6 +24,7 @@ from booley.flows.job_resources import (
 from booley.flows.sim.config import resolve_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
 from booley.flows.test_runs import TestRun
+from booley.runtime.commit_export import measurement_git_refusal_marker, write_git_refusal
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV
 from booley.runtime.platform_paths import bash_bin, kill_process_tree, popen_new_group_kwargs
 from booley.runtime.process_group import own_process_group, release_process_group
@@ -34,6 +37,8 @@ from .pre_sim_turn import pre_sim_turn
 
 TAIL_MAX_BYTES = 8192
 _KILL_DRAIN_TIMEOUT_S = 5  # how long a killed hook's pipes may stay open
+_GIT_REFUSAL_LOG_MAX_BYTES = 4096
+_GIT_REFUSAL_LINE_MAX_CHARS = 500
 
 
 def bounded_pre_sim_text(value: str | bytes | None) -> str:
@@ -217,13 +222,14 @@ def _invoke_pre_sim(
         # The hook inherits its turn, so a killed Booley process keeps it while the hook runs.
         inherited = turn_fds if lease_fd is None else (lease_fd, *turn_fds)
         child_kwargs = {"pass_fds": inherited} if os.name != "nt" and inherited else {}
-        command = [bash_bin(), "-c", "\n".join(("set -e", *commands))]
+        command = [bash_bin(), "-c", _pre_sim_script(commands, None)]
         result = _run_pre_sim_process(
             command,
             cwd=root,
             env=environment,
             timeout=timeout_s,
             resource=resource,
+            pre_sim_commands=commands,
             **child_kwargs,
         )
     except subprocess.TimeoutExpired as exc:
@@ -273,7 +279,49 @@ def _completed_pre_sim_evidence(
     )
 
 
-def _run_pre_sim_process(command, *, cwd, env, timeout, resource, **child_kwargs):
+def _prepare_measurement_git_probe(tmp_dir: Path, env: dict[str, str]) -> Path:
+    """Prepend a firing-private measurement ``git`` shim whose log survives env scrubbing."""
+    firing_bin = tmp_dir / "git-bin"
+    make_directories(firing_bin)
+    firing_log = tmp_dir / "git-refusal.log"
+    write_git_refusal(firing_bin, log_file=firing_log)
+    existing_path = env.get("PATH") or os.defpath
+    env["PATH"] = os.pathsep.join([str(firing_bin), existing_path])
+    return firing_log
+
+
+def _pre_sim_script(commands: tuple[str, ...], firing_log: Path | None) -> str:
+    """Build the ``bash -c`` script, resetting *firing_log* before each command entry."""
+    if firing_log is None:
+        return "\n".join(("set -e", *commands))
+    reset = f": >| {shlex.quote(str(firing_log))}"
+    lines = ["set -e"]
+    for command in commands:
+        lines.append(reset)
+        lines.append(command)
+    return "\n".join(lines)
+
+
+def _record_pre_sim_git_refusal(marker: Path, firing_log: Path) -> None:
+    """Append the first refused ``git`` call from *firing_log* to the child runtime *marker*."""
+    try:
+        with firing_log.open("rb") as handle:
+            raw = handle.read(_GIT_REFUSAL_LOG_MAX_BYTES)
+    except FileNotFoundError:
+        return
+    if not raw:
+        return
+    text = raw.decode("utf-8", errors="replace")
+    line = next((entry.strip() for entry in text.splitlines() if entry.strip()), "")
+    if not line:
+        return
+    with marker.open("a", encoding="utf-8") as handle:
+        handle.write(f"{line[:_GIT_REFUSAL_LINE_MAX_CHARS]}\n")
+
+
+def _run_pre_sim_process(
+    command, *, cwd, env, timeout, resource, pre_sim_commands=None, **child_kwargs
+):
     from booley.flows.terminal_progress import current_progress
 
     scope = current_supervised_execution()
@@ -285,6 +333,14 @@ def _run_pre_sim_process(command, *, cwd, env, timeout, resource, **child_kwargs
     supervised_env = {**env, **monitor.temp_env()}
     if scope is not None and scope.execution_id is not None:
         supervised_env[RUNTIME_EXECUTION_ENV] = str(scope.execution_id)
+    marker = measurement_git_refusal_marker(env) if pre_sim_commands is not None else None
+    firing_log = (
+        _prepare_measurement_git_probe(monitor.tmp_dir, supervised_env)
+        if marker is not None and monitor.tmp_dir is not None
+        else None
+    )
+    if pre_sim_commands is not None and firing_log is not None:
+        command = [bash_bin(), "-c", _pre_sim_script(pre_sim_commands, firing_log)]
     process = None
     try:
         process = MeasuredPopen(
@@ -300,9 +356,12 @@ def _run_pre_sim_process(command, *, cwd, env, timeout, resource, **child_kwargs
             **child_kwargs,
         )
         own_process_group(process)
-        return _await_pre_sim(
+        completed = _await_pre_sim(
             process, command, timeout, monitor, (scope, current_progress(), resource)
         )
+        if marker is not None and firing_log is not None and completed.returncode != 0:
+            _record_pre_sim_git_refusal(marker, firing_log)
+        return completed
     finally:
         if process is not None:
             release_process_group(process)

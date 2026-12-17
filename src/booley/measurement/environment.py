@@ -18,12 +18,12 @@ other, which Booley's own non-Git handling treats as "not versioned".
 from __future__ import annotations
 
 import os
-import stat
 from collections.abc import Mapping
 from pathlib import Path
 
 from booley.core.timefmt import LOCAL_TIMEZONE_ENV
 from booley.evidence.measurement_runs import SANDBOX_IMAGE_ID_ENV
+from booley.runtime.commit_export import write_git_refusal as _write_git_refusal
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV
 
 # Read by the ASIC Synthesis Flow's Liberty and OpenROAD physical-file lookups.
@@ -66,18 +66,10 @@ _ALLOWED_NAMES = frozenset(
 )
 _ALLOWED_PREFIXES = ("LC_", "BOOLEY_FLEXNET_")
 
-# One line naming the refused command; ``"$*"`` joins the arguments, reads no stdin.
-_GIT_REFUSAL_SCRIPT = """#!/bin/sh
-printf 'booley: git %s: the measurement checkout is not a git repository\\n' "$*" >&2
-exit 128
-"""
-
 
 def write_git_refusal(directory: Path) -> None:
     """Create the executable ``git`` that refuses every call in *directory*."""
-    script = directory / "git"
-    script.write_bytes(_GIT_REFUSAL_SCRIPT.encode())
-    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    _write_git_refusal(directory)
 
 
 def measurement_environment(

@@ -23,6 +23,7 @@ import pytest
 from booley.harness import booley as cli
 from booley.harness.standalone_job import standalone_jobs_dir, standalone_log_root
 from booley.measurement import metrics_file
+from booley.measurement.measuring_rules import ERROR_RULE, UNMET_RULE
 from booley.measurement.run_key import resolve_measurement_key
 from booley.measurement.run_store import MeasurementStore
 from booley.runtime import job_records
@@ -35,6 +36,8 @@ from tests.harness.test_checkout_flow import (
     make_world,
     use_fusesoc,
 )
+from tests.harness.test_checkout_flow_inputs import CORE as SIM_CORE
+from tests.harness.test_checkout_flow_inputs import write_fake_tools
 from tests.harness.test_measure_children_flows import declare_stub_metrics, started_targets
 from tests.time_budget import hang_guard_s
 
@@ -407,3 +410,103 @@ def test_an_mcp_cancel_stops_the_measurement_and_its_children(
         for pid in processes_under(scratch):
             with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
+
+
+@linux_only
+@pytest.mark.parametrize(
+    ("commands", "fail_vvp", "expected_exit", "expected_verdict", "expected_rule", "detail_part"),
+    [
+        pytest.param(
+            ["git rev-parse HEAD"],
+            False,
+            2,
+            "error",
+            ERROR_RULE,
+            "git rev-parse HEAD",
+            id="git-shim",
+        ),
+        pytest.param(
+            ["git rev-parse HEAD 2>/dev/null || exit 1"],
+            False,
+            2,
+            "error",
+            ERROR_RULE,
+            "git rev-parse HEAD",
+            id="git-shim-redirected",
+        ),
+        pytest.param(
+            ['env -i PATH="$PATH" git rev-parse HEAD 2>/dev/null'],
+            False,
+            2,
+            "error",
+            ERROR_RULE,
+            "git rev-parse HEAD",
+            id="git-shim-scrubbed-env",
+        ),
+        pytest.param(["exit 1"], False, 1, "unmet", UNMET_RULE, None, id="non-git-failure"),
+        pytest.param(
+            ["git rev-parse HEAD || true", "exit 1"],
+            False,
+            1,
+            "unmet",
+            UNMET_RULE,
+            None,
+            id="git-tolerated-then-non-git-failure",
+        ),
+        pytest.param(
+            ["git rev-parse HEAD || true"],
+            True,
+            1,
+            "unmet",
+            UNMET_RULE,
+            None,
+            id="git-tolerated-test-fail",
+        ),
+    ],
+)
+def test_pre_sim_failure_grading(
+    make_world: WorldBuilder,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    commands: list[str],
+    fail_vvp: bool,
+    expected_exit: int,
+    expected_verdict: str,
+    expected_rule: str,
+    detail_part: str | None,
+) -> None:
+    tools, tool_ctl = tmp_path / "fake-bin", tmp_path / "tool-ctl"
+    tool_ctl.mkdir()
+    write_fake_tools(tools, tool_ctl)
+    if fail_vvp:
+        vvp = tools / "vvp"
+        vvp.write_bytes(
+            vvp.read_bytes().replace(
+                b"echo '[SIM_RESULT] PASSED'", b"echo '[SIM_RESULT] FAILED'\nexit 1"
+            )
+        )
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    world = make_world(
+        files={
+            "rtl/dut.sv": "module dut(input clk); endmodule\n",
+            "tb/tb.sv": "module tb; endmodule\n",
+            "dut.core": SIM_CORE,
+            ".booley/config/tests.toml": '[sim_dut]\ntests = ["good"]\n',
+            ".booley/config/metrics.toml": "[sim_dut.sim]\ntests_failed_max = 0\n",
+        },
+        config=f"[flows.sim]\npre_run_commands = {json.dumps(commands)}\n",
+    )
+
+    exit_code = measure(monkeypatch, world)
+
+    assert exit_code == expected_exit, (
+        f"git-refusal grading: expected exit {expected_exit}, got {exit_code}"
+    )
+    assert expected_rule in capsys.readouterr().err
+    (stored,) = store_of(world).history(head_key(world))
+    assert not stored.measured
+    (table,) = stored.document["tables"]
+    assert [row["verdict"] for row in table["results"]] == [expected_verdict]
+    if detail_part is not None:
+        assert detail_part in table["results"][0]["detail"]
