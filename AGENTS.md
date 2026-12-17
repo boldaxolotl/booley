@@ -14,15 +14,17 @@ simulation, synthesis, linting, and measurement workflows.
   paths you created in this session; report any other untracked path to the
   user and leave it in place (it may hold another workflow's evidence).
 - Before creating that worktree, run the Agent Readiness Check's `prepare`
-  phase with the intended `codex/` branch:
+  phase with the intended new branch name:
 
   ```console
-  python3 .github/scripts/agent_readiness.py --phase prepare --branch codex/<slug>
-  py -3 .github/scripts/agent_readiness.py --phase prepare --branch codex/<slug>
+  python3 .github/scripts/agent_readiness.py --phase prepare --branch <branch>
+  py -3 .github/scripts/agent_readiness.py --phase prepare --branch <branch>
   ```
 
-  The first spelling is POSIX, the second Windows. After creating it and
-  before modifying files, run `develop` from the intended worktree:
+  The first spelling is POSIX, the second Windows. Any name Git accepts
+  works; a short one such as `feat/<slug>` or `fix/<slug>` is the convention.
+  After creating it and before modifying files, run `develop` from the
+  intended worktree:
   `python3 .github/scripts/agent_readiness.py` on POSIX or
   `py -3 .github/scripts/agent_readiness.py` on Windows. Treat its reported
   paths, statuses, escalation requirements, and blockers as authoritative.
