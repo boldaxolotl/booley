@@ -511,8 +511,10 @@ work, first read the advice on the
 
 ## Applying Sandbox changes
 
-A Sandbox keeps the settings and Booley version it was created with until you
-recreate it.
+A Sandbox keeps the settings, Booley version, and MCP tool catalog it started
+with until you recreate or restart it. Sandbox settings and upgrades use
+`booley session refresh`; Flow, Specialist, and custom MCP tool changes use
+`booley session down` followed by `booley session up`.
 
 ### After changing Sandbox settings
 
@@ -562,6 +564,31 @@ host.
 
 `--seed` rewrites the Sandbox's container settings without building any image.
 See [Custom sandbox image](#custom-sandbox-image).
+
+</details>
+
+### After changing Flows, Specialists, or custom MCP tools
+
+The Sandbox's MCP server loads its MCP tool catalog once when the Sandbox
+starts. Toggling `[flows.<name>].enabled` or `[specialists.<name>].enabled` in
+[`booley.toml`](CONFIG.md#flow-and-specialist-availability-enabled), or adding,
+editing, or switching off [custom MCP tools](CONFIG.md#custom-mcp-tools) under
+`.booley/config/mcp_tools/`, does not update a running Sandbox's MCP tool list.
+
+Run `booley session down` then `booley session up` on the host to restart the
+Sandbox and refresh the Developer Agent's MCP tool list. When Sandbox settings
+and the image have not changed, `booley session refresh` prints
+`kept: already current` and leaves the running Sandbox's MCP tool list
+unchanged.
+
+<details markdown>
+<summary>With host-installed licensed tools</summary>
+
+When `[eda.vivado]` is configured for a Project with a Vivado Grant, toggling
+`[flows.fpga].enabled` changes the Sandbox's EDA Provisioning: apply it as a
+[Sandbox settings change](#after-changing-sandbox-settings) instead of
+`booley session down` and `booley session up`. See
+[Commercial EDA provisioning](#commercial-eda-provisioning).
 
 </details>
 
