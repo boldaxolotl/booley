@@ -254,13 +254,13 @@ def _render_reviewer_reference() -> list[str]:
             "`dry_run=true` previews the call. Each new review replaces the previous findings.",
             "",
             '**Changes only:** add `base="<commit>"` (CLI: `--base <commit>`) to review only '
-            "the `scope` files changed since the merge-base of that commit and HEAD, "
-            "uncommitted changes included. Unchanged `scope` files that "
-            "use them are context, the diff and commit messages are given to the Reviewer, and "
-            "no change in scope exits 0 without a review. Pass every file of the category as "
-            "the `scope` to give the Reviewer the files that use the changed ones. Findings "
-            "already present before the change are listed separately as pre-existing and are "
-            "never open.",
+            "the change to `scope` files since the merge-base of that commit and HEAD "
+            "(uncommitted changes included), rather than whole files or untouched lines. "
+            "Unchanged `scope` files that use the changed files are context, the diff and commit "
+            "messages are given to the Reviewer, and no change in scope exits 0 without a review. "
+            "Pass every file of the category as the `scope` to give the Reviewer the unchanged "
+            "files that use the changed ones. Any pre-existing issues encountered in the changed "
+            "code are listed separately as non-blocking observations and are never open.",
             "",
             _REVIEWER_RECHECK,
         ]
