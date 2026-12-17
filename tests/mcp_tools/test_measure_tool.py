@@ -475,7 +475,9 @@ def test_cancelled_measure_job_reports_storage_outcome_and_paths(
         assert stored_runs(project) == []
 
 
-def test_cancelled_summary_on_disk_recovery_edges(tmp_path: Path) -> None:
+def test_cancelled_summary_on_disk_recovery_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from booley.core import booley_dir_parts
     from booley.core.booley_dir import BooleyPaths
 
@@ -506,15 +508,19 @@ def test_cancelled_summary_on_disk_recovery_edges(tmp_path: Path) -> None:
     tgt_text = tool.cancelled_summary(None, run_id="run-tgt", work_dir=str(project))
     assert tgt_text == f"Run run-tgt: cancelled\nMarkdown: {tgt_md}\nJSON: {tgt_json}"
 
-    # Unresolvable work_dir, unreadable tree dir, and non-dir store root report unknown outcome.
+    # Unresolvable work_dir, unreadable tree entry, and non-dir store root report unknown outcome.
     unknown = "cancelled; storage outcome unknown (measurement result unavailable)"
     assert tool.cancelled_summary(None, run_id="r", work_dir=str(tmp_path / "missing")) == unknown
-    if sys.platform != "win32" and os.geteuid() != 0:
-        done_dir.chmod(0o000)
-        try:
-            assert tool.cancelled_summary(None, run_id="missing", work_dir=str(project)) == unknown
-        finally:
-            done_dir.chmod(0o700)
+    real_stat = Path.stat
+
+    def _deny_entry(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == done_dir / "missing.json":
+            raise PermissionError(self)
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "stat", _deny_entry)
+        assert tool.cancelled_summary(None, run_id="missing", work_dir=str(project)) == unknown
     meas_root = booley_dir_parts.MEASUREMENTS.under(common)
     shutil.rmtree(meas_root)
     meas_root.write_bytes(b"not-a-dir")
