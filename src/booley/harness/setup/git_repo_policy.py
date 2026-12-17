@@ -423,11 +423,12 @@ def _worktree_policy_capable(
 def _report_unknown_sandbox_git(
     ctx: InitContext, host_version: tuple[int, int, int] | None
 ) -> bool:
-    """Report the link policy as unknown when only the pending Sandbox Git decides it."""
+    """Report the link policy as unknown when only the unreconciled Sandbox Git decides it."""
     if host_version is None or host_version < RELATIVE_WORKTREE_MIN_GIT_VERSION:
         return False  # the host Git alone makes init choose the absolute-link fallback
+    action = "predict" if ctx.check_only else "verify"
     warn(
-        f"cannot predict {WORKTREE_RELATIVE_KEY} until the Sandbox Image is "
+        f"cannot {action} {WORKTREE_RELATIVE_KEY} until the Sandbox Image is "
         "reconciled: its Git version is unknown"
     )
     ctx.record("worktree_link_policy", "warn", "unknown until the Sandbox Image is reconciled")

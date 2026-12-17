@@ -72,7 +72,9 @@ def project_config(root: Path, body: bytes | None = None) -> Path:
 
 
 def stub_host_images(
-    monkeypatch: pytest.MonkeyPatch, image: LifecycleResult | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    image: LifecycleResult | None = None,
+    intents: list[object] | None = None,
 ) -> list[Path]:
     """Stand in for Host Bootstrap and the Sandbox Image chain, which run Docker.
 
@@ -82,8 +84,10 @@ def stub_host_images(
     """
     reached: list[Path] = []
 
-    def reconcile(scope: Any, *_args: object, **_kwargs: object) -> LifecycleResult:
+    def reconcile(scope: Any, *args: object, **_kwargs: object) -> LifecycleResult:
         reached.append(scope.project_root)
+        if intents is not None and args:
+            intents.append(args[0])
         if image is None:
             raise ImageLifecycleError("no Sandbox Image in tests")
         return image
