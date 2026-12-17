@@ -210,7 +210,11 @@ def _launch(endpoint: Specialist, tmp_path: Path, *extra: str) -> McpToolResult:
 
 @pytest.mark.parametrize(("asked_ms", "expected_s"), [(300_000, 600), (3_600_000, 3600)])
 def test_model_call_timeout_is_raised_to_the_minimum(
-    tmp_path: Path, per_cli_backends, asked_ms: int, expected_s: int
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    per_cli_backends,
+    asked_ms: int,
+    expected_s: int,
 ) -> None:
     """A below-minimum ``--timeout-ms`` is raised to the Specialist's minimum; above it is kept."""
     from booley.config.agent import AgentSettings
@@ -220,6 +224,97 @@ def test_model_call_timeout_is_raised_to_the_minimum(
     _launch(_named("reviewer"), tmp_path, "--timeout-ms", str(asked_ms))
 
     assert [params.timeout_seconds for _cli, params in calls] == [expected_s]
+    err = capsys.readouterr().err
+    if asked_ms < 600_000:
+        assert err.count("WARN: reviewer:") == 1
+        assert "5m (300s)" in err and "10m (600s)" in err
+    else:
+        assert err == ""
+
+
+def test_reviewer_dry_run_prints_timeout_clamp_notice_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch, per_cli_backends
+) -> None:
+    from booley.config.agent import AgentSettings
+    from booley.specialists.reviewer import ReviewerSpecialist
+
+    per_cli_backends(AgentSettings(default_cli="claude"))
+    (tmp_path / ".booley").mkdir()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    rtl = tmp_path / "rtl" / "dut.sv"
+    rtl.parent.mkdir()
+    rtl.write_text("module dut; endmodule\n", encoding="utf-8")
+
+    argv = ["--project", str(tmp_path), "--category", "rtl", "--focus", "bugs"]
+    result = ReviewerSpecialist().execute_cli(
+        [*argv, "--scope", "rtl/dut.sv", "--dry-run", "--timeout", "5"]
+    )
+
+    assert result.exit_code == EXIT_SUCCESS
+    assert result.outcome.detail["mode"] == "dry_run"
+    expected = (
+        "WARN: reviewer: requested --timeout 5s is below the Specialist minimum; using 10m (600s)."
+    )
+    assert capsys.readouterr().err.count(expected) == 1
+
+
+@pytest.mark.parametrize(
+    ("cli", "extra", "expected_exit", "expected_max_turns"),
+    [
+        pytest.param("codex", ("--max-turns", "1"), 2, None, id="codex-explicit"),
+        pytest.param(
+            "codex", ("--max-turns", "30"), 2, None, id="codex-explicit-matching-default"
+        ),
+        pytest.param("codex", (), EXIT_SUCCESS, 30, id="codex-omitted-default"),
+        pytest.param("claude", ("--max-turns", "5"), EXIT_SUCCESS, 5, id="claude-explicit"),
+    ],
+)
+def test_max_turns_handling_across_backends(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    per_cli_backends,
+    cli: str,
+    extra: tuple[str, ...],
+    expected_exit: int,
+    expected_max_turns: int | None,
+) -> None:
+    from booley.config.agent import AgentSettings
+
+    class DefaultTurnsSpecialist(ReviewSpecialist):
+        name = "reviewer"
+        default_max_turns = 30
+
+    _built, calls = per_cli_backends(AgentSettings(default_cli=cli))
+    result = _launch(DefaultTurnsSpecialist(), tmp_path, *extra)
+    err = capsys.readouterr().err
+
+    assert result.exit_code == expected_exit
+    if expected_exit == 2:
+        assert calls == []
+        assert "--max-turns is not supported on the codex Agent CLI" in result.report_text
+        assert "--max-turns is not supported on the codex Agent CLI" in err
+    else:
+        assert len(calls) == 1 and calls[0][1].max_turns == expected_max_turns
+
+
+@pytest.mark.parametrize("case", ["claude-not-logged-in", "claude-refused"])
+def test_max_turns_refused_when_model_list_falls_back_to_codex(
+    tmp_path: Path, per_cli_backends, logins, case: str
+) -> None:
+    if case == "claude-not-logged-in":
+        logins.update({"codex"})
+        _built, calls = per_cli_backends(_list_settings())
+    else:
+        logins.update({"claude", "codex"})
+        _built, calls = per_cli_backends(
+            _list_settings(), respond=_refuse_model("claude-opus-5-5")
+        )
+
+    result = _launch(_named("reviewer"), tmp_path, "--max-turns", "3")
+
+    assert result.exit_code == 2
+    assert not any(cli == "codex" for cli, _params in calls)
+    assert "--max-turns" in result.report_text and "codex" in result.report_text
 
 
 def _picked_at_launch(monkeypatch, venue=RuntimeLocation.HOST, **fields: Any):

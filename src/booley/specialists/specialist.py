@@ -12,6 +12,7 @@ import contextlib
 import dataclasses
 import logging
 import os
+import sys
 import threading
 from abc import abstractmethod
 from collections.abc import Sequence
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.agent_workspace.isolation import remove_shadow_package
-from booley.config.agent import AgentSettings
+from booley.config.agent import AgentSettings, BackendConfigError
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_dir_parts import SPECIALIST_SESSIONS
 from booley.core.boundary import parse_positive_int_arg
@@ -29,12 +30,14 @@ from booley.flows.cli_arguments import HumanParser, add_timeout_args
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.job_estimates import JobRequest
 from booley.flows.memory_admission import MemoryAdmissionPlan, measure_specialist_claim
+from booley.flows.prepared_invocation import PreparedInvocation
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS, McpTool, McpToolResult
 from booley.runtime import job_slots
 from booley.runtime.agents import (
     ModelRun,
     call_with_fallback,
     configure_agent_call,
+    entry_skip_reason,
     get_backend_config,
 )
 from booley.runtime.exception_diagnostics import (
@@ -54,6 +57,33 @@ from .specialist_workspace import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _format_timeout_ms(milliseconds: int) -> str:
+    """Format a timeout in milliseconds for CLI help and clamp notices."""
+    if milliseconds % 1000 != 0:
+        return f"{milliseconds}ms"
+    seconds = milliseconds // 1000
+    if seconds >= 3600 and seconds % 3600 == 0:
+        return f"{seconds // 3600}h ({seconds}s)"
+    if seconds >= 60 and seconds % 60 == 0:
+        return f"{seconds // 60}m ({seconds}s)"
+    return f"{seconds}s"
+
+
+class _MaxTurnsAction(argparse.Action):
+    """Store ``--max-turns`` and record that the caller passed it explicitly."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        del parser, option_string
+        setattr(namespace, self.dest, values)
+        namespace._max_turns_explicit = True
 
 
 class Specialist(McpTool):
@@ -119,10 +149,19 @@ class Specialist(McpTool):
         self._usage_lock = threading.Lock()
         self._thread_model_run = threading.local()
         self._admitted_concurrency: int | None = None
+        self._timeout_clamp_notice_emitted = False
 
     def reset_report_metadata(self) -> None:
         super().reset_report_metadata()
         self._admitted_concurrency = None
+        self._timeout_clamp_notice_emitted = False
+
+    def _timeout_help_text(self) -> str:
+        base = "Specialist model-call timeout in positive milliseconds"
+        if self.min_timeout <= 0:
+            return base
+        floor = _format_timeout_ms(self.min_timeout * 1000)
+        return f"{base}; minimum {floor}, shorter values are raised to the minimum"
 
     def _add_args(self, parser: argparse.ArgumentParser) -> None:
         """Add agent-specific arguments."""
@@ -139,17 +178,76 @@ class Specialist(McpTool):
         )
         parser.add_argument(
             "--max-turns",
+            action=_MaxTurnsAction,
             type=parse_positive_int_arg,
             default=self.default_max_turns,
-            help="Maximum Specialist conversation turns",
+            help="Maximum Specialist conversation turns (Claude Code only; not supported on Codex)",
         )
         add_timeout_args(
             parser,
             human=isinstance(parser, HumanParser),
             default=self.default_timeout * 1000,
-            help_text="Specialist model-call timeout in positive milliseconds",
+            help_text=self._timeout_help_text(),
         )
         self._add_agent_args(parser)
+
+    def _max_turns_explicit(self) -> bool:
+        return bool(getattr(self._args, "_max_turns_explicit", False))
+
+    def _codex_max_turns_refusal(self) -> str:
+        return (
+            f"{self.name}: --max-turns is not supported on the codex Agent CLI; "
+            "omit --max-turns or use --timeout to bound each model call."
+        )
+
+    def _max_turns_unsupported_result(self) -> McpToolResult | None:
+        if not self._max_turns_explicit():
+            return None
+        try:
+            settings = self._settings()
+        except BackendConfigError as exc:
+            return McpToolResult(exit_code=EXIT_ERROR, report_text=f"{self.name} failed: {exc}")
+        candidates = settings.model_candidates(self.name)
+        if candidates is None:
+            is_codex = self._resolve_cli() == "codex"
+        else:
+            first_usable = next(
+                (
+                    settings.cli_for_model_id(m)
+                    for m in candidates
+                    if entry_skip_reason(settings, m) is None
+                ),
+                None,
+            )
+            is_codex = first_usable == "codex" or (
+                bool(candidates)
+                and all(settings.cli_for_model_id(m) == "codex" for m in candidates)
+            )
+        if is_codex:
+            return McpToolResult(exit_code=EXIT_ERROR, report_text=self._codex_max_turns_refusal())
+        return None
+
+    def _clamp_timeout_with_notice(self) -> None:
+        asked_ms = self.args.timeout_ms
+        effective_ms = self.model_call_timeout_ms(asked_ms)
+        if effective_ms == asked_ms:
+            return
+        self.args.timeout_ms = effective_ms
+        if not self._timeout_clamp_notice_emitted:
+            self._timeout_clamp_notice_emitted = True
+            print(
+                f"WARN: {self.name}: requested --timeout {_format_timeout_ms(asked_ms)} "
+                f"is below the Specialist minimum; using {_format_timeout_ms(effective_ms)}.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def prepare_endpoint_invocation(self) -> PreparedInvocation | McpToolResult:
+        refusal = self._max_turns_unsupported_result()
+        if refusal is not None:
+            return refusal
+        self._clamp_timeout_with_notice()
+        return super().prepare_endpoint_invocation()
 
     def _pre_state_gate(self) -> McpToolResult | None:
         """Refuse host or disabled execution before loading state or admission."""
@@ -354,6 +452,8 @@ class Specialist(McpTool):
         """
         if params.agent_cli is None:
             params = dataclasses.replace(params, agent_cli=self._resolve_cli())
+        if self._max_turns_explicit() and params.agent_cli == "codex":
+            raise ValueError(self._codex_max_turns_refusal())
         if params.nested_mcp_tools is None:
             params = dataclasses.replace(params, nested_mcp_tools=nested_mcp_tools_for(self.name))
         # Reclaim scratch left by runs that were killed before they could clean up.
@@ -463,14 +563,7 @@ class Specialist(McpTool):
         if validation_err is not None:
             return validation_err
 
-        if self.args.timeout_ms < self.min_timeout * 1000:
-            logger.warning(
-                "%s: --timeout-ms %dms below minimum %ds, clamping",
-                self.name,
-                self.args.timeout_ms,
-                self.min_timeout,
-            )
-            self.args.timeout_ms = self.min_timeout * 1000
+        self._clamp_timeout_with_notice()
 
         params = self._agent_call_params()
         logger.info(
