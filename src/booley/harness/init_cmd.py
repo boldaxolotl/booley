@@ -952,6 +952,7 @@ def _sandbox_precondition_failed(
     *,
     init_will_create_booley_dir: bool = False,
     sandbox_image_available: bool = True,
+    sandbox_image_pending: bool = False,
 ) -> bool:
     if _init_owned_booley_dir_missing(
         ctx, init_will_create_booley_dir=init_will_create_booley_dir
@@ -966,6 +967,10 @@ def _sandbox_precondition_failed(
     if not sandbox_image_available:
         err("Sandbox not seeded because the Sandbox Image is unavailable")
         ctx.record("interactive", "err", "Sandbox Image unavailable")
+        return True
+    if sandbox_image_pending:
+        warn("would seed the Sandbox after reconciling the Sandbox Image")
+        ctx.record("interactive", "warn", "Sandbox Image would be reconciled first")
         return True
     return False
 
@@ -1030,6 +1035,7 @@ def _step_sandbox(
     runtime_image_id: str | None = None,
     init_will_create_booley_dir: bool = False,
     sandbox_image_available: bool = True,
+    sandbox_image_pending: bool = False,
 ) -> None:
     """Issue the Sandbox spec and ensure the long-lived Docker objects (ADR 0018)."""
     ctx.step_banner("Sandbox")
@@ -1038,6 +1044,7 @@ def _step_sandbox(
         nangate_pdk_root,
         init_will_create_booley_dir=init_will_create_booley_dir,
         sandbox_image_available=sandbox_image_available,
+        sandbox_image_pending=sandbox_image_pending,
     ):
         return
 
@@ -1347,6 +1354,8 @@ def _is_published_project(project_root: Path) -> bool:
     try:
         booley_dir = BooleyPaths.from_ambient(project_root).checkout_dir
     except FileNotFoundError:
+        return False
+    if not booley_dir.is_dir():
         return False
     if not _has_published_project_origin(booley_dir):
         return False
@@ -2017,6 +2026,14 @@ class _HostPreparation:
     image_result: LifecycleResult | None = None
     runtime_image_id: str | None = None
 
+    @property
+    def sandbox_image_pending(self) -> bool:
+        return (
+            self.ctx.check_only
+            and self.image_result is not None
+            and self.image_result.status is ImageLifecycleStatus.STALE
+        )
+
     def facts(self) -> ProjectFacts:
         """Authenticate, fetch the PDK and reconcile the image; return what Git needs."""
         _step_auth(self.ctx, self.selection, skip_credentials=self.skip_credentials)
@@ -2068,6 +2085,7 @@ def _run_project_init_steps(
         runtime_image_id=host.runtime_image_id,
         init_will_create_booley_dir=True,
         sandbox_image_available=host.image_result is not None,
+        sandbox_image_pending=host.sandbox_image_pending,
     )
     _step_project_inventory(ctx)
     _step_project_trackability(ctx)

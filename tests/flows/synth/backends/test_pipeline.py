@@ -625,6 +625,7 @@ _STAGE_FAKES = {
     "echo done",
     "openroad": "echo report > reports/timing/overall.rpt\n"
     ": > reports/timing/overall.csv.rpt\n"
+    "echo hold > reports/timing/hold.rpt\n"
     "echo 'module dut; endmodule' > openroad_dut.v",
 }
 _PDK_FILES = ("Nangate45_tech.lef", "Nangate45_stdcell.lef", "Nangate45.rc")
@@ -676,6 +677,7 @@ _STAGE_CHECKS = {
     "missing_pdk": "openroad required dependency is unavailable: Nangate45.rc",
     "missing_read_slang": "yosys required dependency is unavailable: read_slang",
     "missing_output": "sv2v did not produce required output: sv2v_converted.v",
+    "missing_hold_report": "openroad did not produce required output: reports/timing/hold.rpt",
     "abnormal_termination": "EDA execution terminated abnormally",
     "empty_output": "sv2v did not produce required output: sv2v_converted.v",
 }
@@ -693,6 +695,13 @@ def test_stage_checks_are_classified_from_python(tmp_path, monkeypatch, case):
         scripts["yosys"] = f"echo probe >> '{ran}'\necho 'No such command: read_slang'"
     elif case == "missing_output":
         scripts["sv2v"] = f"echo sv2v >> '{ran}'"
+    elif case == "missing_hold_report":
+        scripts["openroad"] = (
+            f"echo openroad >> '{ran}'\n"
+            "echo report > reports/timing/overall.rpt\n"
+            ": > reports/timing/overall.csv.rpt\n"
+            "echo 'module dut; endmodule' > openroad_dut.v"
+        )
     elif case == "empty_output":
         scripts["sv2v"] = f"echo sv2v >> '{ran}'\n: > sv2v_converted.v"
     elif case == "abnormal_termination":
@@ -712,6 +721,7 @@ def test_stage_checks_are_classified_from_python(tmp_path, monkeypatch, case):
         "missing_pdk": ["sv2v", "yosys", "yosys"],  # synthesis, then the structure check
         "missing_read_slang": ["probe"],
         "missing_output": ["sv2v"],
+        "missing_hold_report": ["sv2v", "yosys", "yosys", "openroad"],
         "abnormal_termination": ["sv2v", "yosys"],
         "empty_output": ["sv2v"],
     }[case]
@@ -914,6 +924,7 @@ def test_1095_false_pass_uses_offending_frontend_log(tmp_path, mode):
         syn_core.SV2V_OUTPUT_NAME,
         "reports/timing/overall.rpt",
         "reports/timing/overall.csv.rpt",
+        "reports/timing/hold.rpt",
         "openroad_dut.v",
     ):
         path = plan.build_dir / name

@@ -302,23 +302,25 @@ def test_lifecycle_timeout_reaches_main_once_without_traceback(
 # ===========================================================================
 
 
-_JOB_WARNING = (
-    "warning: Standalone Job flow sim (Target sim_fifo, worktree /workspace/wt) "
-    "has run for 1h 02m and stops with the Sandbox\n"
+_JOB_WARNINGS = (
+    "warning: Standalone Job flow sim (run_id r1, Target sim_fifo, Test tx_basic, "
+    "worktree /workspace/wt) has run for 1h 02m and stops with the Sandbox\n",
+    "warning: Standalone Job flow sim (run_id r2, Target sim_fifo, worktree /workspace/wt) "
+    "has run for 1h 02m and stops with the Sandbox\n",
 )
 
 
-def _serve_one_standalone_job(fake, monkeypatch):
-    """The Sandbox probe reports one Job that started 1h 02m ago."""
-    record = job_records.JobRecord(
-        run_id="r1",
-        endpoint="sim",
-        started_at="2027-01-15T06:58:00Z",
-        timeout_s=60,
-        argv=["booley", "flow", "sim", "--target", "sim_fifo"],
-        work_dir="/workspace/wt",
-    )
-    stdout = json.dumps({"running": [record.to_dict()], "unreadable": []})
+def _serve_concurrent_standalone_jobs(fake, monkeypatch):
+    """The Sandbox probe reports two concurrent Jobs that started 1h 02m ago."""
+    base = ["booley", "flow", "sim", "--target", "sim_fifo"]
+    specs = [("r1", [*base, "--test", "tx_basic"]), ("r2", base)]
+    running = [
+        job_records.JobRecord(
+            rid, "sim", "2027-01-15T06:58:00Z", 60, argv, work_dir="/workspace/wt"
+        ).to_dict()
+        for rid, argv in specs
+    ]
+    stdout = json.dumps({"running": running, "unreadable": []})
     fake.answer("exec", "TERM=dumb", "python3", stdout=stdout)
     monkeypatch.setattr(
         sandbox_stop_warning, "wall_clock", lambda: 1_800_000_000.0
@@ -365,11 +367,11 @@ def test_session_up_observes_upgrade_before_runtime_start(
     monkeypatch.setattr(health, "due_reason", lambda _root: None)
     monkeypatch.setattr(health, "consume_changed_snapshot", lambda *_a, **_kw: None)
     fake = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {})
-    _serve_one_standalone_job(fake, monkeypatch)
+    _serve_concurrent_standalone_jobs(fake, monkeypatch)
 
     assert stub_session.up(rebuild) == 0
     assert stub_session.events == ["observe", "up"]
-    assert capsys.readouterr().err == (_JOB_WARNING if rebuild else "")
+    assert capsys.readouterr().err == ("".join(_JOB_WARNINGS) if rebuild else "")
 
 
 @pytest.mark.parametrize(
@@ -733,8 +735,18 @@ _MEMINFO = "MemTotal: 16777216 kB\nSwapTotal: 2097152 kB"
         # Regression: an invalid [agent] provider crashed `booley shell` with a traceback.
         ('[agent]\nprovider = "nope"\n', (0, _MEMINFO), 0, "could not load project config", None),
         ("", (1, "probe failed"), 2, "probe failed", None),
+        ('[sandbox]\nmemory = "8 gigs"\n', (0, _MEMINFO), 2, "unparseable", None),
+        ("[sandbox]\nmemory = 8\n", (0, _MEMINFO), 2, "is not a string", None),
+        ('[sandbox]\nmemory = "8g"\nswap = 0\n', (0, _MEMINFO), 2, "is not a string", None),
     ],
-    ids=["memory-knob", "broken-config", "swap-unreadable"],
+    ids=[
+        "memory-knob",
+        "broken-config",
+        "swap-unreadable",
+        "bad-memory",
+        "non-string-memory",
+        "non-string-swap",
+    ],
 )
 def test_shell_runs_one_sandbox_container(
     host_main, isolated_home, tmp_path, monkeypatch, capsys, config, meminfo, rc, message, memory
@@ -977,6 +989,7 @@ def test_session_refresh_capacity_refusal_precedes_spec_and_sandbox_change(
         ("replaced", "replaced old → new"),
         ("created", "created new"),
     ],
+    ids=["kept", "replaced", "created"],
 )
 def test_refresh_reports_the_verified_container_outcome(
     session_main, monkeypatch, capsys, outcome, expected
@@ -999,12 +1012,12 @@ def test_refresh_reports_the_verified_container_outcome(
 
     # The replacement itself runs Docker; test_session_refresh.py covers its outcome messages.
     monkeypatch.setattr(session_refresh, "refresh", refresh)
-    _serve_one_standalone_job(session_main.docker, monkeypatch)
+    _serve_concurrent_standalone_jobs(session_main.docker, monkeypatch)
     assert session_main.run("refresh") == 0
     captured = capsys.readouterr()
     assert captured.out.splitlines()[-1] == expected
     warnings = [line for line in captured.err.splitlines() if "Standalone Job" in line]
-    assert warnings == ([_JOB_WARNING.rstrip("\n")] if outcome == "replaced" else [])
+    assert warnings == ([w.rstrip("\n") for w in _JOB_WARNINGS] if outcome == "replaced" else [])
 
 
 # ===========================================================================

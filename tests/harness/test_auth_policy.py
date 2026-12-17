@@ -406,7 +406,7 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
         for name in ("pass", "warn", "skip", "fail")
     }
     assert code == (0 if expected else 1)
-    assert f"auth policy '{policy}'" in output
+    assert f"{app}: auth policy '{policy}'" in {x.split("  ", 2)[-1] for x in output.splitlines()}
     assert "SYNTHETIC" not in output + str(sink)
     assert bool(sink["fail"]) == (expected is None)
     assert any(" auth:" in message for message in sink["pass"]) == (expected is not None)
@@ -418,7 +418,6 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
         assert "signed in inside the Sandbox" in output
 
 
-_PROJECT_NOTE = "credentials come from the environment this command inherited"
 _DEFERRED_NOTE = (
     "sign-in is checked inside the Sandbox — run `booley auth --status` in a T3 Code "
     "thread's terminal to check it (from a host shell: `booley session enter -- booley auth --status`)"
@@ -433,7 +432,7 @@ _DEFERRED_NOTE = (
             True,
             False,
             [
-                f"claude: auth policy 'api_key'; {_PROJECT_NOTE}",
+                "claude: auth policy 'api_key'",
                 f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
             ],
             0,
@@ -448,19 +447,14 @@ _DEFERRED_NOTE = (
             id="filter-codex",
         ),
         pytest.param(
-            "claude",
-            True,
-            False,
-            [f"claude: auth policy 'api_key'; {_PROJECT_NOTE}"],
-            0,
-            id="filter-claude",
+            "claude", True, False, ["claude: auth policy 'api_key'"], 0, id="filter-claude"
         ),
         pytest.param(
             None,
             True,
             True,
             [
-                f"claude: auth policy 'api_key'; {_PROJECT_NOTE}",
+                "claude: auth policy 'api_key'",
                 f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
             ],
             0,
@@ -516,30 +510,35 @@ def test_auth_status_reports_each_project_cli_under_its_policy(
         )
 
 
+@pytest.mark.parametrize("stored", [False, True], ids=["env-key", "stored-key"])
 @pytest.mark.parametrize(
     "toml",
     ['[agent]\nauth = "api_key"\n', '[agent.auth]\ncodex = "api_key"\n'],
     ids=["string-auth", "per-cli-auth"],
 )
 def test_auth_status_requested_cli_is_allowed_when_project_declares_none(
-    clean_env, monkeypatch, capsys, toml
+    clean_env, monkeypatch, capsys, toml, stored
 ):
     """With no ``[agent]`` CLI declared, ``--cli codex`` is the allowed set, as at issuance."""
     import argparse
 
     from booley.harness import auth_cmd
 
+    pin_venue(monkeypatch, inside=False)
     root = clean_env / "project"
     data = root / ".booley"
     (data / "config").mkdir(parents=True, exist_ok=True)
     (data / "config" / "booley.toml").write_text(toml)
-    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_API_KEY")
+    _give_credentials("codex", not stored, stored, False, monkeypatch)
 
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app="codex"), root)
 
-    output = capsys.readouterr().out
+    rows = [ln.split("  ", 2)[-1] for ln in capsys.readouterr().out.splitlines() if "  " in ln]
+    src = f"the stored API key at {clean_env / 'config' / 'booley' / 'openai-api-key'}"
+    src = src if stored else "OPENAI_API_KEY (exported)"
     assert code == 0
-    assert "auth policy 'api_key'" in output
+    assert rows[0] == "codex: auth policy 'api_key'"
+    assert rows[1:] == [f"codex: agents run on {src} (API key — bills per token)"]
 
 
 def _row_clis(output: str) -> list[str]:

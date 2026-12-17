@@ -14,6 +14,7 @@ from tests.host_platform_fake import use_windows_paths
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
+from booley.audit import resource_policy
 from booley.config import gateway
 from booley.core import docker_cli
 from booley.runtime import auth_token, sandbox_spec
@@ -278,6 +279,22 @@ class TestDockerRunArgvFromSpec:
     ) -> None:
         with pytest.raises(session_argv.SessionError):
             session_argv.docker_run_argv_from_spec(_typed_spec(workspace, **overrides), name)
+
+    def test_memory_parser_agrees_with_resource_policy(
+        self, workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _isolate_env(monkeypatch, tmp_path)
+        for valid in ("8g", "512M", "2048"):
+            assert resource_policy.parse_memory_limit(valid) is not None, valid
+            session_argv.docker_run_argv_from_spec(
+                _typed_spec(workspace, memory=valid, memory_swap=valid), "c1"
+            )
+        for invalid in ("8 gigs", "8 g", " 8g ", "0", "0g", "08g"):
+            assert resource_policy.parse_memory_limit(invalid) is None, invalid
+            with pytest.raises(session_argv.SessionError):
+                session_argv.docker_run_argv_from_spec(
+                    _typed_spec(workspace, memory=invalid, memory_swap=""), "c1"
+                )
 
     def test_forwards_permitted_secrets_via_child_env_only(
         self, workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -1487,17 +1487,41 @@ def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
         return 2
 
 
+def _shell_sandbox_limit_error(project_root: Path) -> str | None:
+    """Validate raw ``[sandbox]`` memory/swap limits before shell defaults apply."""
+    from booley.audit import resource_policy
+    from booley.core.config_paths import resolve_toml
+
+    problems = resource_policy.sandbox_limit_problems_in_file(
+        resolve_toml(project_root / BOOLEY_DIR_NAME)
+    )
+    return "; ".join(msg for msg, _fix in problems) if problems else None
+
+
 def _set_shell_memory_swap(docker_cfg: DockerSandboxConfig, swap: str) -> str | None:
     """Set the shell container's ``--memory-swap``; return an error message when it cannot."""
-    from booley.audit.resource_policy import memory_swap_limit
+    from booley.audit import resource_policy
     from booley.runtime.images import DockerImageError, probe_docker_host_memory
 
     try:
         host = probe_docker_host_memory(docker_cfg.image)
     except DockerImageError as exc:
         return str(exc)
-    docker_cfg.memory_swap = memory_swap_limit(docker_cfg.memory_limit, swap, host.swap_bytes)
+    docker_cfg.memory_swap = resource_policy.memory_swap_limit(
+        docker_cfg.memory_limit, swap, host.swap_bytes
+    )
     return None
+
+
+def _verify_shell_docker(
+    docker_cfg: DockerSandboxConfig, swap: str, project_root: Path
+) -> str | None:
+    """Validate ``[sandbox]`` limits, verify Docker, and compute ``--memory-swap``."""
+    return (
+        _shell_sandbox_limit_error(project_root)
+        or docker_cfg.verify()
+        or _set_shell_memory_swap(docker_cfg, swap)
+    )
 
 
 def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
@@ -1553,9 +1577,9 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
         # Sandbox the same Flows and Specialists normally run in.
         memory_limit=cfg.sandbox.memory or "4g",
     )
-    error = docker_cfg.verify() or _set_shell_memory_swap(docker_cfg, cfg.sandbox.swap)
-    if error:
-        print(f"ERROR: {error}", file=sys.stderr)
+    err = _verify_shell_docker(docker_cfg, cfg.sandbox.swap, project_root)
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
         return 2
 
     # Strip an optional leading `--` separator: `booley shell -- cmd` and

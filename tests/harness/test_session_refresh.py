@@ -44,6 +44,7 @@ from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.flexnet_relay_topology import relay_inspect
 from tests.git_support import repository
+from tests.harness import test_session_runtime as _sr_tests
 from tests.harness.session_support import attach_commands
 from tests.runtime import test_session_issuance as issuance_fixtures
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED
@@ -59,6 +60,7 @@ issued = issuance_fixtures.issued
 docker = issuance_fixtures.docker
 installed_host = issuance_fixtures.installed_host
 issuable_project = issuance_fixtures.issuable_project
+relay_ports, isolated_relay = _sr_tests.relay_ports, _sr_tests.isolated_relay
 
 OLD_IMAGE = "sha256:old"
 NEW_IMAGE = "sha256:new"
@@ -112,6 +114,7 @@ class _Host:
     # Failure injections.
     check_error: BaseException | None = None
     start_error: Exception | None = None
+    t3_relay_error: Exception | None = None
     leave_candidate_on_start_failure: bool = False
     break_lookup_after_start: bool = False
     lookup_broken: bool = False
@@ -198,9 +201,9 @@ class _Host:
         self.events.append("check")
         if self.check_error is not None:
             raise self.check_error
-        return SimpleNamespace(
-            name=self.canonical, spec=sandbox_spec.SandboxSpec(image=NEW_IMAGE), issuance=None
-        )
+        spec = sandbox_spec.SandboxSpec(image=NEW_IMAGE)
+        relay = license_relay.resources(self.project)
+        return sandbox_up.UpRequest(spec, None, None, self.canonical, (), relay)  # type: ignore[arg-type]
 
     def require_current_spec(self, *args: object) -> None:
         # The spec above is fabricated, so there is no configuration to rebuild it from.
@@ -232,14 +235,22 @@ class _Host:
             raise self.start_error
         self.place_canonical("new-id", expected_image_id or NEW_IMAGE)
 
+    def start_t3_relay(self, _project: Path, _container: str) -> None:
+        self.events.append("start_t3_relay")
+        if self.t3_relay_error is not None:
+            raise self.t3_relay_error
+
 
 @pytest.fixture
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> _Host:
     """A stateful fake host over the shared Docker fake; real lifecycle lock and guards."""
+    from booley.runtime.session import t3_relay
+
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     project = tmp_path / "project"
     project.mkdir(exist_ok=True)
+    docker.answer("booley.harness.incontainer_t3 state", stdout="running running\n")
     fake = _Host(project, docker)
     # The tests prove refresh orchestration (step order, messages, rerun convergence) above these
     # names; the Session runtime, Session Issuance and up-transaction tests cover their Docker
@@ -255,6 +266,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) ->
     )
     monkeypatch.setattr(sandbox_up, "run_up_transaction", fake.run_up_transaction)
     monkeypatch.setattr(license_relay, "remove", fake.remove_relay)
+    monkeypatch.setattr(t3_relay, "start", fake.start_t3_relay)  # boundary: host TCP relay process
     return fake
 
 
@@ -306,6 +318,7 @@ def test_changed_image_replaces_running_sandbox(host: _Host) -> None:
         "warn old-id",
         "remove_relay",
         "start",
+        "start_t3_relay",
         "finalize",
     ]
     images.converge.assert_called_once_with(host.project.resolve(), verbose=True)
@@ -854,14 +867,31 @@ def _setup_licensed_v5_project(project: Path, docker: FakeDocker):
     return stamp, v5_digest, canonical, relay
 
 
+def test_t3_relay_start_failure_reports_running_sandbox_and_rerun_converges(host: _Host) -> None:
+    from booley.runtime.session import t3_relay
+
+    host.run_old_sandbox()
+    host.t3_relay_error = t3_relay.T3RelayError("no free port")
+    with pytest.raises(sr.SessionError) as caught:
+        session_refresh.refresh(host.project, _images(host, _image()))
+    msg = str(caught.value)
+    assert "starting the T3 Code relay" in msg and "The new Sandbox new-id is running." in msg
+    assert RERUN in msg and "finalize" not in host.events
+    host.t3_relay_error, host.events[:] = None, []
+    imgs = _images(host, _image(graph_changed=False), spec_current=True)
+    assert session_refresh.refresh(host.project, imgs).outcome == "kept"
+    assert {"start_t3_relay", "finalize"} <= set(host.events)
+
+
 def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
-    project_local_booley_dir: None, issuable_project: Path, docker: FakeDocker
+    project_local_booley_dir: None, issuable_project: Path, docker: FakeDocker, isolated_relay
 ) -> None:
     """Real v5-to-v6 stamp upgrade emits documented recovery, preserves relay, and is idempotent."""
     project = issuable_project
+    isolated_relay(project)
+    docker.answer("booley.harness.incontainer_t3 state", stdout="running running\n")
     stamp, v5_digest, canonical, relay = _setup_licensed_v5_project(project, docker)
-    mutating = {"run", "stop", "rm", "start"}
-    before = len(docker.calls)
+    mutating, before = {"run", "stop", "rm", "start"}, len(docker.calls)
     for call in (lambda: sr.validate(project), lambda: sr.up(project)):
         with pytest.raises(sr.SessionError, match=r"run `booley session refresh` on the host"):
             call()
@@ -875,8 +905,7 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
     v6 = runtime_spec.validate_issued(project).issuance
     assert replaced.outcome == "replaced" and raw_v6["version"] == runtime_spec.STAMP_VERSION
     assert v6.spec_sha256 != v5_digest and isinstance(raw_v6.get("sandbox_spec"), dict)
-    assert "keeper_image" not in raw_v6
-    assert "project_data_layout" not in raw_v6
+    assert "keeper_image" not in raw_v6 and "project_data_layout" not in raw_v6
     assert f"BOOLEY_SPEC_DIGEST={v6.spec_sha256}" in docker.containers[canonical]["Env"]
     assert docker.containers[canonical]["Labels"]["booley.spec-digest"] == v6.spec_sha256
     _assert_live_relay(docker, relay, v6)

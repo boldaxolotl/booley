@@ -6,7 +6,6 @@ of the build-reuse tests and reads the history file the Flow wrote.
 
 from __future__ import annotations
 
-import itertools
 import os
 import sys
 from collections import Counter
@@ -38,6 +37,7 @@ from tests.flows.sim.test_verilator_coverage_execution import (
     _execution_fixture,
     _run_request,
 )
+from tests.oom_events_support import rising_oom_events
 from tests.time_budget import hang_guard_s
 
 # The imported fake-Verilator Project is POSIX-only, like its home module.
@@ -202,12 +202,7 @@ def test_oom_killed_fusesoc_setup_is_blamed(
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     _fusesoc_killed_by_sigkill(tmp_path, monkeypatch)
     # The container's OOM counter rises over every command, so each kill is blamed.
-    counter = itertools.count()
-    monkeypatch.setattr(
-        job_resources,
-        "cgroup_memory_events",
-        lambda: job_resources.MemoryEvents(*[next(counter)] * 2),
-    )
+    rising_oom_events(monkeypatch, limit_reached=True)
     flow = measured_flow(flow_project)
     execution = SimulationExecution(
         invoke=flow._execute_boundary, options=SimulationOptions(timeout_ms=hang_guard_s() * 1000)

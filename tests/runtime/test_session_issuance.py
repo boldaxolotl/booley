@@ -26,6 +26,7 @@ from tests.conftest import symlink_or_skip
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import git
+from tests.harness import test_session_runtime as _sr_tests
 from tests.path_tool_fake import PathToolFake
 from tests.session_issuance_support import (
     PREVIOUS_EDITOR_KEYS,
@@ -1445,11 +1446,16 @@ class _HeldImages(_RuntimeImages):
         return self.image
 
 
+relay_ports, isolated_relay = _sr_tests.relay_ports, _sr_tests.isolated_relay
+
+
 def test_refresh_keeps_a_current_sandbox_and_replaces_a_drifted_one(
-    issued, init_host: Path, docker: FakeDocker
+    issued, init_host: Path, docker: FakeDocker, isolated_relay
 ) -> None:
     project, _spec, stamp = issued
+    isolated_relay(project)
     docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
+    docker.answer("booley.harness.incontainer_t3 state", stdout="running running\n")
 
     first = session_refresh.refresh(project, _HeldImages(stamp.image_id))
     kept = session_refresh.refresh(project, _HeldImages(stamp.image_id))
@@ -1464,11 +1470,33 @@ def test_refresh_keeps_a_current_sandbox_and_replaces_a_drifted_one(
     assert any(mount.target == "/work/private" for mount in reissued.bind_mounts)
 
 
-def test_refresh_refuses_a_reissued_spec_the_configuration_no_longer_builds(
+def test_refresh_rejects_unparseable_sandbox_memory_and_swap_before_reissuing(
     issued, init_host: Path, docker: FakeDocker
+) -> None:
+    project, _spec, stamp = issued
+    before = runtime_spec.stamp_path(project).read_bytes()
+    cases = [
+        '[project]\nname = "demo"\n[sandbox]\nmemory = "8 gigs"\n',
+        '[project]\nname = "demo"\n[sandbox]\nmemory = "8 g"\n',
+        '[project]\nname = "demo"\n[sandbox]\nmemory = "0"\n',
+        '[project]\nname = "demo"\n[sandbox]\nmemory = "8g"\nswap = "lots"\n',
+        '[project]\nname = "demo"\n[sandbox]\nmemory = "8g"\nswap = "2 g"\n',
+    ]
+    for toml_text in cases:
+        _set_toml(project, toml_text)
+        with pytest.raises(
+            session_runtime.SessionError, match=r"(?s)preparing the Sandbox spec.*unparseable"
+        ):
+            session_refresh.refresh(project, _HeldImages(stamp.image_id))
+        assert runtime_spec.stamp_path(project).read_bytes() == before, toml_text
+
+
+def test_refresh_refuses_a_reissued_spec_the_configuration_no_longer_builds(
+    issued, init_host: Path, docker: FakeDocker, isolated_relay
 ) -> None:
     """Refresh compares the reissued spec before it removes the running Sandbox."""
     project, _spec, stamp = issued
+    isolated_relay(project)
     docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     first = session_refresh.refresh(project, _HeldImages(stamp.image_id))
     _set_toml(project, _SOURCE_TOMLS["masks"])

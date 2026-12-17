@@ -58,6 +58,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, cast
 
+from booley.audit import resource_policy
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.project_config import configured_project_name
 from booley.core import atomic_files, booley_dir_parts
@@ -183,11 +184,30 @@ class HttpServerInspectionRequest:
     agent_clis: tuple[str, ...]
     log_path: Path = Path(_SERVER_LOG_PATH)
     grade_catalog: Callable[[object], DiagnosticReport] | None = None
+    memory_events_path: Path | None = None
 
 
-def _not_serving_fix() -> str:
+def _not_serving_fix(oom_kills: int | None = None) -> str:
     """Name how to get the server started: a hand-written spec must run the registration itself."""
-    if runtime_context.in_hand_written_sandbox():
+    hand_written = runtime_context.in_hand_written_sandbox()
+    if oom_kills is not None and oom_kills > 0:
+        noun = "OOM kill" if oom_kills == 1 else "OOM kills"
+        prefix = (
+            f"the Sandbox cgroup recorded {oom_kills} {noun} "
+            "(the MCP server may have been OOM-killed); "
+        )
+        if hand_written:
+            return (
+                f"{prefix}raise this Sandbox's memory limit in its devcontainer spec "
+                "([sandbox].memory is not applied in a Sandbox Booley did not create) and "
+                "rebuild or reopen the Sandbox, or ensure postStartCommand runs "
+                "`python -m booley.harness.incontainer_register`"
+            )
+        return (
+            f"{prefix}raise [sandbox].memory and recreate the Sandbox, or run "
+            "`booley init --seed` on the host if the start hook is missing"
+        )
+    if hand_written:
         return (
             "make this Sandbox's devcontainer spec run `python -m booley.harness.incontainer_register` "
             "in postStartCommand, then rebuild or reopen the Sandbox"
@@ -229,7 +249,10 @@ def inspect_http_server(request: HttpServerInspectionRequest) -> DiagnosticRepor
             f"Sandbox MCP server cannot serve: {_mcp_port_taken(port)}", _MCP_PORT_TAKEN_FIX
         )
         return findings.report()
-    findings.fail(f"Sandbox MCP server not serving on 127.0.0.1:{port}", _not_serving_fix())
+    events = resource_policy.cgroup_memory_events(request.memory_events_path)
+    findings.fail(
+        f"Sandbox MCP server not serving on 127.0.0.1:{port}", _not_serving_fix(events.oom_kill)
+    )
     for line in _server_log_tail(request.log_path):
         findings.detail(line, verbose_only=False)
     return findings.report()

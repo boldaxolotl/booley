@@ -2104,7 +2104,7 @@ def _candidate_repository(
     maintainer: tuple[str, str] = SAFE,
     stacked: bool = False,
 ) -> tuple:
-    """A Mergify-style candidate merging queued PR branches in `order`, one `Merge of #N` each.
+    """A Mergify-style candidate merging queued PR branches in `order`, one `Merge of PR N` each.
 
     `maintainer` authors PR 12; `stacked` builds PR 11 on top of PR 12's branch.
     Returns (repo, base, candidate head, branch tips by PR number).
@@ -2126,7 +2126,7 @@ def _candidate_repository(
             "merge",
             "--no-ff",
             "-m",
-            f"Merge of #{number}",
+            f"Merge of PR {number}",
             f"pr-{number}",
             env=_identity_env(),
         )
@@ -2178,7 +2178,7 @@ def _candidate_case(tmp_path: Path, case: str) -> tuple[Path, str, dict, _FakeGh
         (repo / "pushed.txt").write_bytes(TERM_TEXT.encode())
         head = _commit(repo, "pushed after the queue", name=OUTSIDER[0], email=OUTSIDER[1])
     if case == "unlisted-merge-commit":
-        # A hand-made `Merge of #11` that also adds a term file under an unlisted identity.
+        # A hand-made `Merge of PR 11` that also adds a term file under an unlisted identity.
         (repo / "evil.txt").write_bytes(TERM_TEXT.encode())
         _git(repo, "add", "evil.txt")
         _git(
@@ -2272,7 +2272,7 @@ def test_candidate_without_merge_commits_exempts_nothing(tmp_path: Path) -> None
     )
 
     _expect_exit(result, 1)
-    assert "no 'Merge of #N' commit" in result.stderr
+    assert "no 'Merge of PR N' commit" in result.stderr
     assert "plain.txt" in result.stderr
 
 

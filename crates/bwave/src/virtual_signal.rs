@@ -858,8 +858,9 @@ fn resolve_atom(
     let sig_pattern = atom.signal_pattern();
     let lhs_slice = atom.lhs_slice();
 
-    // Check prior virtuals first (composition)
-    if let Some(vi) = prior_virtuals.iter().position(|n| n == sig_pattern) {
+    // Check prior virtuals first (composition; accept documented `*name` prefix)
+    let virtual_lookup = sig_pattern.strip_prefix('*').unwrap_or(sig_pattern);
+    if let Some(vi) = prior_virtuals.iter().position(|n| n == virtual_lookup) {
         if lhs_slice.is_some() {
             return Err(format!(
                 "virtual '{}': bit slice not supported on virtual signal references",
@@ -1833,15 +1834,138 @@ mod virtual_tests {
 
     #[test]
     fn test_resolve_slice_on_virtual_ref_rejected() {
-        let def = parse_virtual_def("v2 = v1[0]").unwrap();
         let names = vec!["tb.sig".to_string()];
         let widths = vec![8u32];
         let priors = vec!["v1".to_string()];
-        let res = resolve_virtual(&def, &names, &widths, &priors);
-        assert!(res.is_err());
-        assert!(res
-            .unwrap_err()
-            .contains("bit slice not supported on virtual"));
+        for (expr, expected) in [
+            ("v2 = v1[0]", "bit slice not supported on virtual"),
+            ("v2 = *v1[0]", "bit slice not supported on virtual"),
+            ("v2 = v1 == 'h1", "comparisons not supported on virtual"),
+            ("v2 = *v1 == 'h1", "comparisons not supported on virtual"),
+        ] {
+            let def = parse_virtual_def(expr).unwrap();
+            let err = resolve_virtual(&def, &names, &widths, &priors).unwrap_err();
+            assert!(err.contains(expected), "{expr}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_resolve_and_eval_star_prefixed_virtual_composition() {
+        let names = vec!["tb.data".to_string(), "tb.rstn".to_string()];
+        let widths = vec![8u32, 1u32];
+        let star_defs = vec![
+            "v1 = *data > 'd5".to_string(),
+            "v2 = *v1 & *rstn".to_string(),
+            "v3 = ~*v2".to_string(),
+        ];
+        let bare_defs = vec![
+            "v1 = *data > 'd5".to_string(),
+            "v2 = v1 & *rstn".to_string(),
+            "v3 = ~v2".to_string(),
+        ];
+        let star = resolve_virtual_definitions(&star_defs, &names, &widths).unwrap();
+        let bare = resolve_virtual_definitions(&bare_defs, &names, &widths).unwrap();
+
+        for (data, rstn) in [("04", "1"), ("0A", "0"), ("0A", "1")] {
+            let binding = [(0, data), (1, rstn)];
+            let get_val = make_val_fn(&binding);
+            assert_eq!(
+                evaluate_virtual_values(&star, &get_val),
+                evaluate_virtual_values(&bare, &get_val)
+            );
+        }
+
+        let real_trans = vec![
+            vec![
+                (0, "00".to_string()),
+                (10, "0A".to_string()),
+                (20, "02".to_string()),
+            ],
+            vec![(0, "0".to_string()), (15, "1".to_string())],
+        ];
+        let mut star_trans: Vec<Vec<(u64, String)>> = Vec::new();
+        let mut bare_trans: Vec<Vec<(u64, String)>> = Vec::new();
+        for (s, b) in star.iter().zip(bare.iter()) {
+            let st = build_virtual_transitions(s, &star_trans, &real_trans, 0, 30);
+            let bt = build_virtual_transitions(b, &bare_trans, &real_trans, 0, 30);
+            assert_eq!(st, bt, "transitions differed for {}", s.name);
+            star_trans.push(st);
+            bare_trans.push(bt);
+        }
+    }
+
+    #[test]
+    fn test_star_prefixed_virtual_shadows_stored_suffix() {
+        let names = vec!["tb.data".to_string(), "tb.rstn".to_string()];
+        let widths = vec![8u32, 1u32];
+        let shadow_star = resolve_virtual_definitions(
+            &["rstn = ~*rstn".to_string(), "v2 = *rstn".to_string()],
+            &names,
+            &widths,
+        )
+        .unwrap();
+        let shadow_bare = resolve_virtual_definitions(
+            &["rstn = ~*rstn".to_string(), "v2 = rstn".to_string()],
+            &names,
+            &widths,
+        )
+        .unwrap();
+        let binding = [(0, "0A"), (1, "1")];
+        let get_val = make_val_fn(&binding);
+        let star_vals = evaluate_virtual_values(&shadow_star, &get_val);
+        let bare_vals = evaluate_virtual_values(&shadow_bare, &get_val);
+        assert_eq!(star_vals, bare_vals);
+        assert_eq!(star_vals[1].value, "0");
+    }
+
+    #[test]
+    fn test_star_and_bare_virtual_refs_match_on_star_named_collision() {
+        let names = vec!["tb.data".to_string(), "tb.rstn".to_string()];
+        let widths = vec![8u32, 1u32];
+        let col_star = resolve_virtual_definitions(
+            &[
+                "v1 = *rstn".to_string(),
+                "*v1 = ~v1".to_string(),
+                "out = *v1".to_string(),
+            ],
+            &names,
+            &widths,
+        )
+        .unwrap();
+        let col_bare = resolve_virtual_definitions(
+            &[
+                "v1 = *rstn".to_string(),
+                "*v1 = ~v1".to_string(),
+                "out = v1".to_string(),
+            ],
+            &names,
+            &widths,
+        )
+        .unwrap();
+        let binding = [(0, "0A"), (1, "1")];
+        let get_val = make_val_fn(&binding);
+        assert_eq!(
+            evaluate_virtual_values(&col_star, &get_val),
+            evaluate_virtual_values(&col_bare, &get_val)
+        );
+    }
+
+    #[test]
+    fn test_invalid_star_virtual_patterns_rejected() {
+        let names = vec!["tb.data".to_string(), "tb.rstn".to_string()];
+        let widths = vec![8u32, 1u32];
+        for bad in [
+            vec!["v1 = *rstn".to_string(), "v2 = *v*".to_string()],
+            vec!["v1 = *rstn".to_string(), "v2 = **v1".to_string()],
+            vec!["v1 = *later".to_string(), "later = *rstn".to_string()],
+        ] {
+            let err = resolve_virtual_definitions(&bad, &names, &widths).unwrap_err();
+            assert!(
+                err.message.contains("no signal matches"),
+                "{bad:?}: {}",
+                err.message
+            );
+        }
     }
 
     #[test]

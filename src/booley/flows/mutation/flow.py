@@ -29,6 +29,8 @@ import json
 import logging
 import math
 import os
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -157,6 +159,14 @@ _SIMULATOR_DEFINES = {
     "icarus": {"__ICARUS__": "1"},
     "iverilog": {"__ICARUS__": "1"},
 }
+#: Built-in default timescales when a simulator compiles unannotated design elements.
+_SIMULATOR_DEFAULT_TIMESCALES = {"verilator": "1ps/1ps", "icarus": "1s/1s", "iverilog": "1s/1s"}
+_VERILATOR_TIMESCALE_FLAGS = frozenset({"timescale", "timescale-override"})
+_VERILATOR_OPTION_FILE_FLAGS = frozenset({"-f", "-F", "--file"})
+_VC_COMMENT = re.compile(r"(?:^|\s)//.*|^\s*#.*|/\*.*?\*/")
+_TIMESCALE_VALUE = re.compile(r"^(1|10|100)(s|ms|us|ns|ps|fs)$")
+_TIMESCALE_MAGNITUDE = {"1": 0, "10": 1, "100": 2}
+_TIMESCALE_UNIT_EXP = {"s": 0, "ms": -3, "us": -6, "ns": -9, "ps": -12, "fs": -15}
 #: Tags (besides the testbench role) that take a Target input out of the default scope.
 _UNMUTATED_FILE_TAGS = frozenset({"vendored", "generated"})
 
@@ -651,6 +661,15 @@ def _status_label(row: dict[str, Any]) -> str:
     return str(row["status"]).replace("_", " ")
 
 
+def _table_snippet(row: Mapping[str, Any]) -> str:
+    """Format a classified Mutant's snippet for the 60-char ``Snippet`` table cell."""
+    snippet = str(row["sim_output_snippet"])
+    if row["status"] == "not_detected":
+        non_empty = [" ".join(line.split()) for line in snippet.splitlines() if line.strip()]
+        snippet = non_empty[-1] if non_empty else ""
+    return _markdown_table_cell(snippet[:60])
+
+
 _AttemptOutcome = Literal["kept", "unbuilt", "build_failure", "other"]
 
 
@@ -791,7 +810,7 @@ def generate_results_markdown(
             f"{_mutation_source_link(spec, variant_paths)} | "
             f"{_status_label(c)} | "
             f"{_markdown_table_cell(c['first_killing_test'] or '')} | "
-            f"{_markdown_table_cell(c['sim_output_snippet'][:60])} |"
+            f"{_table_snippet(c)} |"
         )
     lines.append("")
     lines += _time_limit_lines(time_limits or {})
@@ -1598,12 +1617,18 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             name: sv_byte_string_literal(value.value) if value.is_string else value.value
             for name, value in vlogparam_specs(inspection.parameters).items()
         }
+        default_timescale, timescale_override, timescale_error = _target_timescales(
+            inspection, self.args.work_dir
+        )
         return TargetDesign(
             tuple(inspection.toplevel.split()),
             tuple(files),
             parameters,
             tuple(dict.fromkeys(include_dirs)),
             _SIMULATOR_DEFINES.get(str(inspection.eda_tool).lower(), {}),
+            default_timescale=default_timescale,
+            timescale_override=timescale_override,
+            timescale_error=timescale_error,
         )
 
     def _generate(self, plan: MutationRunPlan) -> GeneratedMutants | EndpointOutcome:
@@ -3316,6 +3341,190 @@ def _timeout_output(exc: subprocess.TimeoutExpired) -> str:
             continue
         parts.append(stream.decode("utf-8", "replace") if isinstance(stream, bytes) else stream)
     return "".join(parts)
+
+
+def _active_options(inspection: TargetInspection) -> Mapping[str, object]:
+    """Return the option mapping the Target's Edalize API actually reads."""
+    flow = getattr(inspection, "flow", None)
+    flow_options: Mapping[str, object] = getattr(inspection, "flow_options", None) or {}
+    tool_options: Mapping[str, object] = getattr(inspection, "tool_options", None) or {}
+    if flow:
+        return flow_options
+    return tool_options or flow_options
+
+
+def _tokenize_vc_entries(entries: Sequence[object]) -> list[str]:
+    """Strip Verilator ``.vc`` comments and shell-split each entry."""
+    words: list[str] = []
+    for entry in entries:
+        text = _VC_COMMENT.sub(" ", str(entry)).strip()
+        if not text:
+            continue
+        try:
+            words.extend(shlex.split(text))
+        except ValueError:
+            words.append(text)
+    return words
+
+
+def _expand_verilator_option_files(
+    words: Sequence[str], base_dir: Path, work_dir: Path, seen: set[Path]
+) -> tuple[list[str], str | None]:
+    """Expand Verilator ``-f`` / ``-F`` option files in simulator order."""
+    expanded: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        flag, has_eq, arg = word.partition("=")
+        if flag not in _VERILATOR_OPTION_FILE_FLAGS:
+            expanded.append(word)
+            continue
+        if not has_eq:
+            if index >= len(words):
+                return [], f"missing path for Verilator option file flag {flag!r}"
+            arg = words[index]
+            index += 1
+        anchor = base_dir if flag == "-F" else work_dir
+        candidate = Path(arg) if Path(arg).is_absolute() else anchor / arg
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            return [], f"cannot read Verilator option file {arg!r}: {exc.strerror or exc}"
+        nested, error = _expand_verilator_option_files(
+            _tokenize_vc_entries(lines), resolved.parent, work_dir, seen
+        )
+        if error is not None:
+            return [], error
+        expanded.extend(nested)
+    return expanded, None
+
+
+def _verilator_option_words(
+    inspection: TargetInspection, work_dir: Path
+) -> tuple[list[str], str | None]:
+    """Tokenize and expand ``verilator_options`` from the Target's active option mapping."""
+    raw = _active_options(inspection).get("verilator_options")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return [], None
+    return _expand_verilator_option_files(_tokenize_vc_entries(raw), work_dir, work_dir, set())
+
+
+def _timescale_exp(value: str) -> int | None:
+    """Return the log10-seconds exponent of a SystemVerilog timescale value, or ``None``."""
+    match = _TIMESCALE_VALUE.match(value)
+    if match is None:
+        return None
+    return _TIMESCALE_MAGNITUDE[match.group(1)] + _TIMESCALE_UNIT_EXP[match.group(2)]
+
+
+def _split_timescale_parts(value: str) -> tuple[str | None, str | None]:
+    """Split ``<unit>/<prec>``, ``/<prec>``, ``<unit>/``, or ``<unit>`` into stripped halves."""
+    unit, _, prec = value.strip().partition("/")
+    return (unit.strip() or None, prec.strip() or None)
+
+
+def _complete_verilator_default(raw: str) -> tuple[str, str] | None:
+    """Complete a valid full or partial Verilator ``--timescale`` with ``1ps`` defaults."""
+    unit_text, _, prec_text = raw.strip().partition("/")
+    unit_str, prec_str = unit_text.strip(), prec_text.strip()
+    if "/" in prec_text or (not unit_str and not prec_str):
+        return None
+    if (unit_str and _timescale_exp(unit_str) is None) or (
+        prec_str and _timescale_exp(prec_str) is None
+    ):
+        return None
+    return unit_str or "1ps", prec_str or "1ps"
+
+
+def _scan_verilator_timescale_flags(
+    words: Sequence[str],
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Extract the last ``--timescale`` and accumulated ``--timescale-override`` values."""
+    default_raw: str | None = None
+    override_raw: str | None = None
+    override_unit: str | None = None
+    override_prec: str | None = None
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        flag, has_eq, value = word.lstrip("-").partition("=")
+        if not word.startswith("-") or flag not in _VERILATOR_TIMESCALE_FLAGS:
+            continue
+        if not has_eq:
+            value = words[index] if index < len(words) else ""
+            index += 1
+        cleaned = value.strip()
+        if flag == "timescale":
+            default_raw = cleaned
+        else:
+            override_raw = cleaned
+            unit, prec = _split_timescale_parts(cleaned)
+            override_unit = unit or override_unit
+            override_prec = prec or override_prec
+    return default_raw, override_raw, override_unit, override_prec
+
+
+def _verilator_timescales(
+    inspection: TargetInspection, work_dir: Path
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve Verilator's ``(default_timescale, timescale_override, error)``."""
+    words, error = _verilator_option_words(inspection, work_dir)
+    if error is not None:
+        return None, None, error
+    default_raw, override_raw, override_unit, override_prec = _scan_verilator_timescale_flags(
+        words
+    )
+    completed_default = (
+        ("1ps", "1ps") if default_raw is None else _complete_verilator_default(default_raw)
+    )
+    if override_raw is None:
+        if completed_default is None:
+            return default_raw, None, None
+        return f"{completed_default[0]}/{completed_default[1]}", None, None
+    override_str = (
+        f"{override_unit}/{override_prec}"
+        if override_unit and override_prec
+        else f"{override_unit}/"
+        if override_unit
+        else f"/{override_prec}"
+        if override_prec
+        else override_raw
+    )
+    if completed_default is None:
+        return default_raw, override_str, None
+    unit = override_unit or completed_default[0]
+    prec = override_prec or completed_default[1]
+    unit_exp, prec_exp = _timescale_exp(unit), _timescale_exp(prec)
+    if (
+        default_raw is None
+        and override_unit is None
+        and unit_exp is not None
+        and prec_exp is not None
+        and unit_exp < prec_exp
+    ):
+        # Synthesized 1ps/<coarser> is invalid for unannotated units, but annotated units remain valid.
+        return None, override_str, None
+    return f"{unit}/{prec}", override_str, None
+
+
+def _target_timescales(
+    inspection: TargetInspection, work_dir: Path
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve ``(default_timescale, timescale_override, error)`` matching the Target's simulator."""
+    eda_tool = str(inspection.eda_tool).lower() if inspection.eda_tool else ""
+    if eda_tool == "verilator":
+        # Edalize omits flow_options.timescale for Verilator; only verilator_options reach it.
+        return _verilator_timescales(inspection, work_dir)
+    raw = _active_options(inspection).get("timescale")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip(), None, None
+    return _SIMULATOR_DEFAULT_TIMESCALES.get(eda_tool), None, None
 
 
 if __name__ == "__main__":
