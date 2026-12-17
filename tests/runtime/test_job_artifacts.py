@@ -48,7 +48,7 @@ def artifact_reads(monkeypatch) -> list[Path]:
 
     def opened(path, *args, **kwargs):
         mode = args[0] if args else kwargs.get("mode", "r")
-        if mode == "rb" and path.name in ("report.json", "progress.json"):
+        if mode == "rb" and path.name in ("report.json", "progress.json", "result.json"):
             reads.append(path)
         return original(path, *args, **kwargs)
 
@@ -387,3 +387,35 @@ def test_malformed_symlinked_job_report_is_rejected(tmp_path):
     assert cache.find_job_report(root, "bad-json") == (None, real)
     assert cache.find_job_report(root, "symlinked") is None
     cache.complete()
+
+
+def test_job_result_fallback_reuses_cache_and_enforces_bounds(tmp_path, monkeypatch):
+    root = tmp_path / "jobs"
+    paths = [root / f"job-{n}" / "result.json" for n in range(3)]
+    for n, path in enumerate(paths):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(json.dumps({"run_id": f"job-{n}", "summary": f"ok {n}"}).encode())
+        os.utime(path, (100 + n, 100 + n))
+    linked = root / "linked" / "result.json"
+    linked.parent.mkdir(parents=True)
+    symlink_or_skip(linked, paths[0])
+
+    reads, cache = artifact_reads(monkeypatch), JobArtifactCache(tmp_path)
+    for refresh in range(2):
+        cache.begin()
+        assert [cache.find_job_result(root, f"job-{n}") for n in range(3)] == [
+            ({"run_id": f"job-{n}", "summary": f"ok {n}"}, paths[n]) for n in range(3)
+        ]
+        assert cache.find_job_result(root, "linked") is None
+        cache.complete()
+        assert sorted(reads) == (paths if refresh == 0 else [])
+        reads.clear()
+
+    bound(monkeypatch, 2, 100000)
+    cache.begin()
+    assert [cache.find_job_result(root, f"job-{n}") for n in range(3)] == [
+        None,
+        ({"run_id": "job-1", "summary": "ok 1"}, paths[1]),
+        ({"run_id": "job-2", "summary": "ok 2"}, paths[2]),
+    ]
+    assert cache.diagnostics == [f"Job artifact history exceeds scan bound: {root}"]

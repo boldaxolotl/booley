@@ -301,6 +301,19 @@ def _parse_job(path: Path) -> job_records.JobRecord | None:
     return rec
 
 
+def _measure_result_fallback(
+    cache: JobArtifactCache, root: Path, rec: job_records.JobRecord
+) -> dict[str, Any] | None:
+    if rec.endpoint != "measure" or rec.status == job_records.STATUS_CANCELLED:
+        return None
+    artifact = cache.find_job_result(root, rec.run_id)
+    data = None if artifact is None else artifact[0]
+    if data is None or data.get("run_id") != rec.run_id:
+        return None
+    summary = data.get("summary")
+    return data if isinstance(summary, str) and summary.strip() else None
+
+
 def _project_job(
     root: Path,
     rec: job_records.JobRecord,
@@ -324,6 +337,8 @@ def _project_job(
     if artifact is None and rec.status != job_records.STATUS_CANCELLED:
         artifact = cache.find_job_report(root, rec.run_id)
     report, report_path = (None, None) if artifact is None else artifact
+    if report is None:
+        report = _measure_result_fallback(cache, root, rec)
     progress = cache.find(
         root, rec.endpoint, rec.run_id, "progress", reports_parent=reports_parent
     )
