@@ -374,7 +374,8 @@ booley projects forget --purge <project> # also remove its unused managed image 
 ```
 
 Each successful host `booley init` remembers its Project Root. `booley projects`
-marks each one `present`, `missing`, or `uninitialized`.
+marks each one `present`, `missing`, `uninitialized`, or `migration-needed`
+(with a per-Project remedy).
 
 `discover` scans only the directories you name and doesn't follow symlinks.
 It stops at each Project it finds, so it doesn't crawl that Project's RTL and
