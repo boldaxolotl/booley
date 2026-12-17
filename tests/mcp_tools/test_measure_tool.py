@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -471,6 +473,74 @@ def test_cancelled_measure_job_reports_storage_outcome_and_paths(
         )
         assert expected in cancel_text and expected in poll_text
         assert stored_runs(project) == []
+
+
+def test_cancelled_summary_on_disk_recovery_edges(tmp_path: Path) -> None:
+    from booley.core import booley_dir_parts
+    from booley.core.booley_dir import BooleyPaths
+
+    tool = measure_tool()
+    project = committed_project(tmp_path, TWO_LINT_TABLES)
+    common = BooleyPaths.for_checkout(project).common_dir
+
+    # Completed run stored before late cancel keeps its stored status rather than "cancelled".
+    done_dir = booley_dir_parts.MEASUREMENTS.under(common) / "tree1"
+    done_dir.mkdir(parents=True)
+    done_json = done_dir / "run-done.json"
+    done_json.write_bytes(b'{"status": "completed"}')
+    done_text = tool.cancelled_summary(None, run_id="run-done", work_dir=str(project))
+    assert done_text == f"Run run-done: completed\nJSON: {done_json}"
+
+    # Standalone --target store root is also searched when result.json is absent.
+    tgt_dir = (
+        booley_dir_parts.MEASUREMENTS.under(
+            booley_dir_parts.JOB_LOGS.under(common) / "standalone" / "run-tgt"
+        )
+        / "tree1"
+    )
+    tgt_dir.mkdir(parents=True)
+    tgt_json = tgt_dir / "run-tgt.json"
+    tgt_md = tgt_dir / "run-tgt.md"
+    tgt_json.write_bytes(b'{"status": "cancelled"}')
+    tgt_md.write_bytes(b"# report\n")
+    tgt_text = tool.cancelled_summary(None, run_id="run-tgt", work_dir=str(project))
+    assert tgt_text == f"Run run-tgt: cancelled\nMarkdown: {tgt_md}\nJSON: {tgt_json}"
+
+    # Unresolvable work_dir, unreadable tree dir, and non-dir store root report unknown outcome.
+    unknown = "cancelled; storage outcome unknown (measurement result unavailable)"
+    assert tool.cancelled_summary(None, run_id="r", work_dir=str(tmp_path / "missing")) == unknown
+    if sys.platform != "win32" and os.geteuid() != 0:
+        done_dir.chmod(0o000)
+        try:
+            assert tool.cancelled_summary(None, run_id="missing", work_dir=str(project)) == unknown
+        finally:
+            done_dir.chmod(0o700)
+    meas_root = booley_dir_parts.MEASUREMENTS.under(common)
+    shutil.rmtree(meas_root)
+    meas_root.write_bytes(b"not-a-dir")
+    assert tool.cancelled_summary(None, run_id="r", work_dir=str(project)) == unknown
+
+
+def test_report_cancelled_publishes_json_path_when_build_view_fails(tmp_path: Path) -> None:
+    from booley.harness import measure_command
+
+    stored_json = tmp_path / "r-view.json"
+    published: list[tuple[int, str]] = []
+    hooks = measure_command._JobHooks(
+        "r-view",
+        lambda *_: None,
+        lambda _: None,
+        publish=lambda code, text: published.append((code, text)),
+    )
+    request = measure_command.MeasureRequest("HEAD", None, False, False, False, ())
+    with pytest.raises(KeyboardInterrupt):
+        measure_command._report_cancelled(
+            cast(Any, SimpleNamespace(run_id="r-view", path=stored_json)),
+            lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+            request,
+            hooks,
+        )
+    assert published == [(130, f"Run r-view: cancelled\nJSON: {stored_json}")]
 
 
 def test_a_progress_file_that_is_missing_or_torn_reads_as_no_progress(tmp_path: Path) -> None:

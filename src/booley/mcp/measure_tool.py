@@ -8,6 +8,8 @@ rules in its description are :data:`booley.measurement.measuring_rules.MEASURING
 
 from __future__ import annotations
 
+import json
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -94,6 +96,27 @@ def measure_argv(arguments: dict[str, Any]) -> list[str]:
     return argv
 
 
+def _scan_store_root(root: Path, run_id: str) -> tuple[bool, Path | None]:
+    try:
+        try:
+            root_st = root.stat()
+        except FileNotFoundError:
+            return True, None
+        if not stat.S_ISDIR(root_st.st_mode):
+            return False, None
+        for tree in list(root.iterdir()):
+            candidate = tree / f"{run_id}.json"
+            try:
+                cand_st = candidate.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if stat.S_ISREG(cand_st.st_mode):
+                return True, candidate
+        return True, None
+    except OSError:
+        return False, None
+
+
 def _find_stored_run(run_id: str | None, work_dir: str | None) -> tuple[bool, Path | None]:
     """Read-only lookup of a cancelled run document in the Project and ``--target`` stores.
 
@@ -114,19 +137,19 @@ def _find_stored_run(run_id: str | None, work_dir: str | None) -> tuple[bool, Pa
         ),
     )
     for root in roots:
-        if not root.exists():
-            continue
-        if not root.is_dir():
-            return False, None
-        try:
-            entries = list(root.iterdir())
-        except OSError:
-            return False, None
-        for tree in entries:
-            candidate = tree / f"{run_id}.json"
-            if candidate.is_file():
-                return True, candidate
+        checked, found = _scan_store_root(root, run_id)
+        if not checked or found is not None:
+            return checked, found
     return True, None
+
+
+def _stored_run_status(stored_path: Path) -> str:
+    try:
+        raw: Any = json.loads(stored_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "stored"
+    status = raw.get("status") if isinstance(raw, dict) else None
+    return status if isinstance(status, str) and status else "stored"
 
 
 def cancelled_summary(
@@ -144,9 +167,13 @@ def cancelled_summary(
         return None
     checked, stored_path = _find_stored_run(run_id, work_dir)
     if stored_path is not None:
-        lines = [f"Run {run_id}: cancelled"]
+        lines = [f"Run {run_id}: {_stored_run_status(stored_path)}"]
         markdown = stored_path.with_suffix(".md")
-        if markdown.is_file():
+        try:
+            has_markdown = markdown.is_file()
+        except OSError:
+            has_markdown = False
+        if has_markdown:
             lines.append(f"Markdown: {markdown}")
         lines.append(f"JSON: {stored_path}")
         return "\n".join(lines)
