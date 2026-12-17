@@ -285,7 +285,7 @@ def test_spec_differences_reports_structured_field_drift() -> None:
 
 
 def test_shared_constants_and_helpers() -> None:
-    """The Sandbox helpers live in sandbox_spec and name volumes and masks as the CLI expects."""
+    """The Sandbox helpers live in sandbox_spec and name volumes as the CLI expects."""
     import booley.runtime.sandbox_spec
 
     sandbox_spec = booley.runtime.sandbox_spec

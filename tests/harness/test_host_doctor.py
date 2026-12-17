@@ -963,7 +963,6 @@ def test_host_doctor_fails_on_invalid_mask_paths(
         encoding="utf-8",
         newline="\n",
     )
-    Path.home()
     before = _tree(tmp_path, config_dir())
 
     code = run_booley(monkeypatch, "host", "doctor", "--concise")

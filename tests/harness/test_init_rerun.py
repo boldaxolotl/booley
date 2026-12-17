@@ -1076,3 +1076,21 @@ def test_init_fails_on_invalid_mask_paths(
         spec = runtime_spec.load_issued_record(repo).spec
         assert not any("empty-mask" in str(m.source) for m in spec.bind_mounts)
         assert secret.read_bytes() == b"host-secret\n"
+
+
+def test_current_interactive_spec_stays_silent_on_invalid_mask_paths(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Rebuilding the expected spec for Doctor must not print a raw mask warning."""
+    cfg = repo / ".booley" / "config"
+    cfg.mkdir(parents=True)
+    (cfg / "booley.toml").write_bytes(
+        b'[project]\nname = "demo"\n[sandbox]\nmask_paths = ["/etc"]\n'
+    )
+
+    spec = init_cmd.current_interactive_spec(repo, None)
+    captured = capsys.readouterr()
+
+    assert captured.out == ""
+    assert captured.err == ""
+    assert not any("empty-mask" in str(m.source) for m in spec.bind_mounts)
