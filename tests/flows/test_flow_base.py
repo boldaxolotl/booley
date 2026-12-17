@@ -23,6 +23,7 @@ from booley.flows import base as flow_base
 from booley.flows.base import BooleyFlow, SubprocessResult
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
 from booley.runtime.endpoint_execution import ExecutionResult
+from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.adapter_call_support import adapter_call
 from tests.memory_budget_support import fail_budget
@@ -184,6 +185,36 @@ class TestBooleyFlowExecution:
 
         report = json.loads((session_runtime / "reports" / "command_tool.json").read_text())
         assert report["elapsed_s"] == 0.0
+
+    def test_disabled_custom_flow_refuses_before_admission_and_runs_when_reenabled(
+        self, session_runtime: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        config = session_runtime / ".booley" / "config" / "booley.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(
+            "[flows.command_tool]\nenabled = false\n", encoding="utf-8", newline="\n"
+        )
+        # Invalid execution identity raises inside admission(), proving refusal precedes admission.
+        monkeypatch.setenv(RUNTIME_EXECUTION_ENV, "invalid")
+
+        result, seen = _run_command(
+            session_runtime, [sys.executable, "-c", "print('ran')"], monkeypatch, booley_dir=False
+        )
+        expected = "command_tool is disabled ([flows.command_tool].enabled = false)."
+        assert result.exit_code == EXIT_ERROR
+        assert result.outcome.refused is True
+        assert result.outcome.report_text == expected
+        assert seen == []
+        assert capsys.readouterr().err.strip() == expected
+
+        config.write_text("[flows.command_tool]\nenabled = true\n", encoding="utf-8", newline="\n")
+        monkeypatch.delenv(RUNTIME_EXECUTION_ENV)
+        result, seen = _run_command(
+            session_runtime, [sys.executable, "-c", "print('ran')"], monkeypatch, booley_dir=False
+        )
+        assert result.exit_code == EXIT_SUCCESS, result.outcome.report_text
+        assert result.outcome.report_text == "ran"
+        assert len(seen) == 1
 
 
 class TestResourceEvidence:

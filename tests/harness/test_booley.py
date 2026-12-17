@@ -869,6 +869,65 @@ def test_unloadable_flow_errors_without_running(flow_main, capsys):
     assert "could not load endpoint 'unloadable'" in capsys.readouterr().err
 
 
+def test_cli_refuses_disabled_custom_flow_and_runs_when_reenabled(
+    host_main, tmp_path, monkeypatch, capsys
+):
+    tools = tmp_path / ".booley" / "config" / "mcp_tools"
+    tools.mkdir(parents=True, exist_ok=True)
+    marker = tools / "ran.txt"
+    (tools / "custom_check.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "from booley.flows.base import BooleyFlow\n"
+        "from booley.runtime.endpoint_execution import EndpointOutcome\n\n"
+        "class CustomCheck(BooleyFlow):\n"
+        '    name = "custom_check"\n    description = "Custom check"\n    target_required = False\n'
+        "    def _add_args(self, parser): pass\n"
+        "    def _build_command(self):\n"
+        '        return [sys.executable, "-c", f"from pathlib import Path; '
+        "Path({str(Path(__file__).with_name('ran.txt'))!r}).write_text('ran', encoding='utf-8')\"]\n"
+        "    def _interpret_result(self, result): return EndpointOutcome(exit_code=result.returncode)\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    config = tmp_path / ".booley" / "config" / "booley.toml"
+    config.write_text("[flows.custom_check]\nenabled = false\n", encoding="utf-8", newline="\n")
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+
+    assert host_main("flow", "custom_check") == 2
+    assert (
+        capsys.readouterr().err.strip()
+        == "custom_check is disabled ([flows.custom_check].enabled = false)."
+    )
+    assert not marker.exists()
+
+    config.write_text("[flows.custom_check]\nenabled = true\n", encoding="utf-8", newline="\n")
+    assert host_main("flow", "custom_check") == 0
+    assert marker.read_text(encoding="utf-8") == "ran"
+
+
+def test_cli_refuses_disabled_override_custom_flow_and_runs_when_reenabled(
+    flow_main, tmp_path, capsys
+):
+    config = tmp_path / ".booley" / "config" / "booley.toml"
+    config.write_text("[flows.fakeflow]\nenabled = false\n", encoding="utf-8", newline="\n")
+
+    for extra in ((), ("--host", "prod"), ("-vh",), ("--", "--help")):
+        assert flow_main.run("flow", "fakeflow", *extra) == 2
+        assert (
+            capsys.readouterr().err.strip()
+            == "fakeflow is disabled ([flows.fakeflow].enabled = false)."
+        )
+    assert not (tmp_path / ".booley" / "config" / "mcp_tools" / "argv.json").exists()
+
+    config.write_text('[flows.fakeflow]\nenabled = "false"\n', encoding="utf-8", newline="\n")
+    assert flow_main.run("flow", "fakeflow") == 2
+    assert "enabled" in capsys.readouterr().err
+
+    config.write_text("[flows.fakeflow]\nenabled = true\n", encoding="utf-8", newline="\n")
+    assert flow_main.run("flow", "fakeflow") == 0
+    assert flow_main.argv() == []
+
+
 # ===========================================================================
 # find_project_root()
 # ===========================================================================
