@@ -25,7 +25,8 @@ from tests.docker_cli_guard import (
     docker_cli_answers,
     route_bounded_capture_through_subprocess_run,
 )
-from tests.git_command_fake import REAL_RUN, GitCommandFake
+from tests.fake_docker_executable import install_fake_docker
+from tests.git_command_fake import GitCommandFake
 from tests.harness.init_agent_support import (
     api_key,
     empty_host,
@@ -796,7 +797,7 @@ def test_external_image_git_probe_reconciles_worktree_policy(
     if probe_stdout is not None:
         docker_calls = docker_cli_answers(monkeypatch, probe_stdout)
     fake_git = GitCommandFake.install(monkeypatch)
-    fake_git.answer("--version", returncode=0, stdout=b"git version 2.53.0\n")
+    fake_git.answer("git", "--version", returncode=0, stdout=b"git version 2.53.0\n")
     route_bounded_capture_through_subprocess_run(monkeypatch, readiness)
 
     args = argparse.Namespace(seed=False, auth="api_key", skip_credentials=True)
@@ -822,11 +823,7 @@ def test_external_image_git_probe_reconciles_worktree_policy(
         )
         assert [f for f in report.findings if f.severity in (Severity.WARN, Severity.FAIL)] == []
     elif status is None:
-        fake_git.others = lambda cmd, *a, **kw: (
-            REAL_RUN(cmd, *a, **kw)
-            if cmd[:1] == ["git"]
-            else SimpleNamespace(returncode=1, stdout="", stderr="")
-        )
+        install_fake_docker(tmp_path / "docker-bin", monkeypatch, {"": (1, "")})
         report = readiness.inspect_worktree_portability(
             readiness.WorktreePortabilityRequest(audit, "docker", "custom/sandbox:v1", False)
         )
