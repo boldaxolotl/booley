@@ -554,3 +554,78 @@ def test_missing_keeper_adapter_refuses_before_observation(
     )
     assert docker.calls == []
     assert (project_inventory.state_path().read_bytes(), journal.read_bytes()) == before
+
+
+@pytest.mark.parametrize("output", ["human", "json"])
+def test_projects_lists_old_layout_alongside_current_project(
+    tmp_path: Path,
+    docker: FakeDocker,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    output: str,
+) -> None:
+    current = _remember(tmp_path, "current")
+    (current / ".git").mkdir()
+    (current / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+    eda_grant_support.register_license()
+    eda_grant_support.add_grant(current, license_profile="registered")
+    old = _remember(tmp_path, "old project")
+    (old / ".git").mkdir()
+    (old / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+    shutil.rmtree(old / ".booley" / "config")
+    (old / ".booley" / "booley.toml").write_bytes(b"[project]\n")
+    current_root, old_root = str(current.resolve()), str(old.resolve())
+    remedy = (
+        f"run `booley -C '{old_root}' host doctor` for migration steps, "
+        f"or `booley projects forget '{old_root}'`"
+    )
+
+    argv = ("projects", "--json") if output == "json" else ("projects",)
+    assert _run_without_keepers(*argv) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    if output == "json":
+        assert json.loads(captured.out) == {
+            "schema": 1,
+            "projects": [
+                {
+                    "project_root": current_root,
+                    "status": "present",
+                    "remembered": True,
+                    "grants": [
+                        {"kind": "vivado", "installation": None, "license_profile": "registered"}
+                    ],
+                },
+                {
+                    "project_root": old_root,
+                    "status": "migration-needed",
+                    "remembered": True,
+                    "grants": [],
+                    "remedy": remedy,
+                },
+            ],
+        }
+        return
+
+    assert captured.out.splitlines() == [
+        "Project Inventory",
+        f"  {current_root} [present]",
+        "    vivado",
+        "      Installation: none",
+        "      License Profile: registered",
+        f"  {old_root} [migration-needed]",
+        f"    Remedy: {remedy}",
+        "    Grants: none",
+    ]
+    monkeypatch.chdir(current)
+    place(monkeypatch, RuntimeLocation.HOST)
+    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+    monkeypatch.setattr(sys, "argv", ["booley", "-C", old_root, "host", "doctor"])
+    assert booley.main() == 1
+    doctor_out = capsys.readouterr().out
+    assert old_root in doctor_out and "booley.toml" in doctor_out
+    assert _cli("projects", "forget", old_root) == 0
+    assert [entry.project_root for entry in project_inventory.project_inventory()] == [
+        current_root
+    ]
+    assert docker.removals() == []

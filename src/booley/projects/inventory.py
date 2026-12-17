@@ -31,6 +31,7 @@ class ProjectStatus(StrEnum):
     PRESENT = "present"
     MISSING = "missing"
     UNINITIALIZED = "uninitialized"
+    MIGRATION_NEEDED = "migration-needed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +51,7 @@ class ProjectInventoryEntry:
     status: ProjectStatus
     remembered: bool
     grants: tuple[ProjectGrantSummary, ...]
+    remedy: str | None = None
 
 
 def remember_project(project_root: Path) -> Path:
@@ -123,11 +125,10 @@ def project_inventory() -> tuple[ProjectInventoryEntry, ...]:
         )
     roots = remembered | set(grants_by_root)
     return tuple(
-        ProjectInventoryEntry(
+        _inventory_entry(
             root,
-            _status(Path(root)),
-            root in remembered,
-            tuple(sorted(grants_by_root.get(root, ()), key=lambda grant: grant.kind)),
+            remembered=root in remembered,
+            grants=tuple(sorted(grants_by_root.get(root, ()), key=lambda grant: grant.kind)),
         )
         for root in sorted(roots)
     )
@@ -231,13 +232,36 @@ def _child_directories(path: Path) -> list[Path]:
     return children
 
 
+def _inventory_entry(
+    root: str, *, remembered: bool, grants: tuple[ProjectGrantSummary, ...]
+) -> ProjectInventoryEntry:
+    status = _status(Path(root))
+    remedy = (
+        _migration_remedy(root, remembered=remembered, has_grants=bool(grants))
+        if status is ProjectStatus.MIGRATION_NEEDED
+        else None
+    )
+    return ProjectInventoryEntry(root, status, remembered, grants, remedy=remedy)
+
+
+def _migration_remedy(root: str, *, remembered: bool, has_grants: bool) -> str:
+    quoted = quote_arg(root)
+    doctor = f"run `booley -C {quoted} host doctor` for migration steps"
+    if remembered and not has_grants:
+        return f"{doctor}, or `booley projects forget {quoted}`"
+    return doctor
+
+
 def _status(project_root: Path) -> ProjectStatus:
     if not project_root.exists():
         return ProjectStatus.MISSING
-    from booley.core.booley_layout import classify_layout
+    from booley.core.booley_layout import BooleyLayoutError, Layout, classify_layout
 
-    classify_layout(project_root)
-    if _has_booley_dir(project_root):
+    try:
+        layout = classify_layout(project_root)
+    except BooleyLayoutError:
+        return ProjectStatus.MIGRATION_NEEDED
+    if layout is Layout.CURRENT:
         return ProjectStatus.PRESENT
     return ProjectStatus.UNINITIALIZED
 

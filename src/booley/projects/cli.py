@@ -206,16 +206,17 @@ def _render_pruned_stamps(
 
 
 def _json_document(entries: tuple[inventory.ProjectInventoryEntry, ...]) -> dict[str, object]:
-    projects = []
+    projects: list[dict[str, object]] = []
     for entry in entries:
-        projects.append(
-            {
-                "project_root": entry.project_root,
-                "status": entry.status.value,
-                "remembered": entry.remembered,
-                "grants": [asdict(grant) for grant in entry.grants],
-            }
-        )
+        row: dict[str, object] = {
+            "project_root": entry.project_root,
+            "status": entry.status.value,
+            "remembered": entry.remembered,
+            "grants": [asdict(grant) for grant in entry.grants],
+        }
+        if entry.remedy is not None:
+            row["remedy"] = entry.remedy
+        projects.append(row)
     return {"schema": 1, "projects": projects}
 
 
@@ -227,6 +228,8 @@ def _print_human(entries: tuple[inventory.ProjectInventoryEntry, ...]) -> None:
     for entry in entries:
         source = "" if entry.remembered else "; grant only"
         print(f"  {entry.project_root} [{entry.status.value}{source}]")
+        if entry.remedy is not None:
+            print(f"    Remedy: {entry.remedy}")
         if not entry.grants:
             print("    Grants: none")
         for grant in entry.grants:
