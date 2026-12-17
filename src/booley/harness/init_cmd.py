@@ -968,7 +968,7 @@ def _sandbox_precondition_failed(
         err("Sandbox not seeded because the Sandbox Image is unavailable")
         ctx.record("interactive", "err", "Sandbox Image unavailable")
         return True
-    if ctx.check_only and sandbox_image_pending:
+    if sandbox_image_pending:
         warn("would seed the Sandbox after reconciling the Sandbox Image")
         ctx.record("interactive", "warn", "Sandbox Image would be reconciled first")
         return True
