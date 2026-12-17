@@ -42,6 +42,26 @@ def test_parse_memory_limit() -> None:
         assert got == expected, (text, allow_zero)
 
 
+_FORMAT_ROWS: list[tuple[int | float, str]] = [
+    (0, "0g"),
+    (16 * _GIB, "16g"),
+    (int(1.5 * _GIB), "1.5g"),
+    (180 * 1024**2, "180m"),
+    (45 * 1024**2, "45m"),
+    (1280 * 1024, "1280k"),
+    (512 * 1024, "512k"),
+    (_GIB - 1, "1073741823b"),
+    (1024**2 - 1, "1048575b"),
+    (512, "512b"),
+    (0.5, "0.5b"),
+]
+
+
+def test_format_memory() -> None:
+    for byte_count, expected in _FORMAT_ROWS:
+        assert resource_policy.format_memory(byte_count) == expected, byte_count
+
+
 def test_configured_sandbox_memory_accepts_current_and_legacy_shapes() -> None:
     assert resource_policy.configured_sandbox_memory({"sandbox": {"memory": " 8g "}}) == "8g"
     assert (
@@ -143,6 +163,19 @@ def test_cgroup_swap_limit_reads_v2_then_v1(tmp_path: Path, monkeypatch) -> None
     assert resource_policy.cgroup_swap_limit_bytes(8 * _GIB) == 1 << 60
     v2.write_text(str(1 << 61), encoding="utf-8")
     assert resource_policy.cgroup_swap_limit_bytes(8 * _GIB) == 1 << 60
+
+
+def test_memory_events_reads_both_counters_from_one_snapshot(tmp_path: Path) -> None:
+    events = tmp_path / "memory.events"
+    events.write_bytes(b"low 0\nhigh 0\noom 3\noom_kill 2\n")
+    assert resource_policy.cgroup_memory_events(events) == resource_policy.MemoryEvents(2, 3)
+    # A counter that is absent or garbled is unknown, the other stays known.
+    events.write_bytes(b"oom_kill x\noom 1\n")
+    assert resource_policy.cgroup_memory_events(events) == resource_policy.MemoryEvents(None, 1)
+    events.write_bytes(b"low 0\n")
+    assert resource_policy.cgroup_memory_events(events) == resource_policy.MemoryEvents(None, None)
+    events.unlink()
+    assert resource_policy.cgroup_memory_events(events) == resource_policy.MemoryEvents(None, None)
 
 
 def test_doctor_does_not_reimplement_extracted_resource_mechanisms() -> None:
