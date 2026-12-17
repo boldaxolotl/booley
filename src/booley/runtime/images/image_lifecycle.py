@@ -1424,11 +1424,28 @@ def _with_cleanup(result: LifecycleResult, cleanup: ImageCleanup) -> LifecycleRe
     return replace(result, status=status, cleanup=combined)
 
 
+def _step_adopts_tag(step: PlanStep) -> bool:
+    return bool(step.source_reference) and step.source_reference != step.reference
+
+
+def _project_step_diagnostic(step: PlanStep) -> Diagnostic:
+    if _step_adopts_tag(step):
+        return Diagnostic(
+            step.reason.code,
+            f"{step.reference}: would adopt the compatible image {step.source_reference}",
+        )
+    return step.reason
+
+
 def planned_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> LifecycleResult:
     """Project an observed plan without builds, pulls, or file writes."""
     if lifecycle_plan.project_root is None:
         return _planned_host_result(lifecycle_plan, docker)
-    stale = tuple(step for step in lifecycle_plan.steps if step.action is not PlanAction.REUSE)
+    stale = tuple(
+        step
+        for step in lifecycle_plan.steps
+        if step.action is not PlanAction.REUSE or _step_adopts_tag(step)
+    )
     external = lifecycle_plan.nodes[0].role is ImageRole.EXTERNAL
     metadata = docker.inspect(
         lifecycle_plan.steps[-1].source_reference or lifecycle_plan.selected_reference
@@ -1437,7 +1454,7 @@ def planned_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> Lifecyc
         lifecycle_plan.selected_reference,
         metadata.image_id if metadata else None,
         Status.STALE if stale else Status.EXTERNAL if external else Status.CURRENT,
-        diagnostics=tuple(step.reason for step in stale),
+        diagnostics=tuple(_project_step_diagnostic(step) for step in stale),
         wheel_source_fingerprint=lifecycle_plan.nodes[-1].wheel_source_fingerprint,
         wheel_sha256=metadata.label(LABEL_WHEEL_SHA256) if metadata else None,
     )
@@ -1449,13 +1466,13 @@ def _planned_host_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> L
         Diagnostic(
             step.reason.code,
             f"{step.reference}: would adopt the compatible image {step.source_reference}"
-            if step.source_reference
+            if _step_adopts_tag(step)
             else f"{step.reference}: {step.reason.message}; would pull verified release"
             if step.action is PlanAction.PULL
             else f"{step.reference}: {step.reason.message}; would build locally",
         )
         for step in lifecycle_plan.steps
-        if step.action is not PlanAction.REUSE or step.source_reference
+        if step.action is not PlanAction.REUSE or _step_adopts_tag(step)
     )
     metadata = docker.inspect(lifecycle_plan.steps[-1].source_reference or BASE_IMAGE)
     result = LifecycleResult(
