@@ -60,7 +60,6 @@ _EXTRAS_REQUIREMENT_RE = re.compile(
 # Names the cache root, so checkouts speaking another receipt schema build under
 # another directory and lock and never overwrite or race this one.
 RECEIPT_SCHEMA_VERSION = 2
-_BRANCH_RE = re.compile(r"^codex/[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _STATUS_ORDER = {"ready": 0, "degraded": 1, "escalation-required": 2, "blocked": 3}
 
 
@@ -223,7 +222,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     if args.require and args.phase != "develop":
         parser.error("--require docker is only valid for --phase develop")
     if args.branch and not _valid_branch(args.branch):
-        parser.error("--branch must be a new local codex/<task-slug> branch")
+        parser.error("--branch must be a new local branch name that Git accepts")
     return args
 
 
@@ -393,9 +392,7 @@ def _presence_check(identifier: str, present: bool, success: str) -> Check:
 
 
 def _valid_branch(branch: str) -> bool:
-    """Gate on the codex/ prefix pattern; Git itself owns every other ref rule."""
-    if not _BRANCH_RE.fullmatch(branch):
-        return False
+    """Git owns every branch-name rule; no prefix is required."""
     return _successful(_run_process(("git", "check-ref-format", "--branch", branch), Path.cwd()))
 
 
@@ -452,7 +449,7 @@ def _tracking_advisory(root: Path) -> Check:
 
 
 def _worktree_path(root: Path, branch: str, requested: Path | None) -> Path | None:
-    slug = branch.removeprefix("codex/").replace("/", "-")
+    slug = branch.replace("/", "-")
     candidate = (requested or root / ".worktrees" / slug).expanduser().resolve()
     worktrees = (root / ".worktrees").resolve()
     if requested is None and not _within(candidate, worktrees):

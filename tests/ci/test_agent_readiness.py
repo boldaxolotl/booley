@@ -462,8 +462,8 @@ _PARSE_ERRORS = {
     "prepare-require": ([*_PREPARE, "codex/x", "--require", "docker"], "only valid", None),
     "prepare-test-profile": ([*_PREPARE, "codex/x", "--test-profile", "full"], "only valid", None),
     "publish-removed": (["--phase", "publish"], "invalid choice", None),
-    "no-prefix": ([*_PREPARE, "feature/x"], "new local", None),
-    "git-refuses": ([*_PREPARE, "codex/x..y"], "new local", "real"),
+    "git-refuses-lock": ([*_PREPARE, "x.lock"], "new local", "real"),
+    "git-refuses": ([*_PREPARE, "bad..name"], "new local", "real"),
     "git-refused": ([*_PREPARE, "codex/ok"], "new local", "refused"),
     "git-missing": ([*_PREPARE, "codex/ok"], "new local", "missing"),
 }
@@ -471,7 +471,7 @@ _PARSE_ERRORS = {
 
 @pytest.mark.parametrize("case", _PARSE_ERRORS)
 def test_parse_errors_name_the_rule(case, monkeypatch, capsys):
-    """The codex/ prefix is gated locally; every other ref rule is Git's."""
+    """Every branch-name rule is Git's; the error names no prefix."""
     argv, message, git_answer = _PARSE_ERRORS[case]
     fake = GitCommandFake.install(monkeypatch)
     if git_answer == "refused":
@@ -480,7 +480,8 @@ def test_parse_errors_name_the_rule(case, monkeypatch, capsys):
         fake.crash("check-ref-format", error=OSError())
     with pytest.raises(SystemExit):
         readiness.main(argv)
-    assert message in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert message in error and "codex/" not in error
     checked = [["git", "check-ref-format", "--branch", argv[-1]]] if git_answer else []
     assert fake.commands == checked
 
@@ -516,7 +517,7 @@ def _dirty(root, fake, monkeypatch):
 
 def _symlink_escape(root, fake, monkeypatch):
     (root / ".worktrees").mkdir()
-    (root / ".worktrees" / "x").symlink_to(root.parent / "missing", target_is_directory=True)
+    (root / ".worktrees" / "codex-x").symlink_to(root.parent / "missing", target_is_directory=True)
 
 
 def _tracking(root, fake, monkeypatch, *, drifted=False):
@@ -539,7 +540,7 @@ def _bad_policy(root, fake, monkeypatch):
 
 
 _FRESH = dict.fromkeys(PREPARE_IDS, "ready")
-_WORKTREE = ".worktrees/x"
+_WORKTREE = ".worktrees/codex-x"
 # case: (setup, --worktree-path under the checkout, expected statuses, planned worktree path)
 _PREPARE_CASES = {
     "fresh": (None, None, _FRESH, _WORKTREE),
@@ -573,6 +574,15 @@ def test_prepare_reports_each_check(checkout, monkeypatch, capsys, case):
     assert argv == (
         [["git", "worktree", "add", "-b", "codex/x", *worktree, "main"]] if planned else []
     )
+
+
+@pytest.mark.parametrize(("branch", "folder"), [("plain", "plain"), ("feat/a/b", "feat-a-b")])
+def test_prepare_takes_any_branch_name(checkout, monkeypatch, capsys, branch, folder):
+    """No prefix is required or stripped: the worktree folder keeps the whole name."""
+    monkeypatch.chdir(checkout)
+    command = _report(capsys, *_PREPARE, branch)["commands"][0]["argv"]
+    worktree = str((checkout / ".worktrees" / folder).resolve())
+    assert command == ["git", "worktree", "add", "-b", branch, worktree, "main"]
 
 
 def test_prepare_escalation_is_visible_in_human_output(checkout, monkeypatch, capsys):
