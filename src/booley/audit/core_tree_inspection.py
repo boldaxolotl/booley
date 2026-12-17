@@ -343,4 +343,8 @@ def _fusesoc_core_validation(core_file: Path) -> core_schema.FuseSocCoreValidati
 
 def _fusesoc_core_rejection(core_file: Path) -> core_schema.FuseSocCoreRejection | None:
     """FuseSoC's whole-core verdict on a readable ``.core``."""
-    return _fusesoc_core_validation(core_file).core_rejection
+    try:
+        core_discovery.read_core(core_file)
+    except FuseSocError:
+        return None
+    return core_schema.fusesoc_core_rejection(core_file)

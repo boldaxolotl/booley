@@ -8,6 +8,7 @@ rejection in Booley's words.
 from __future__ import annotations
 
 import functools
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -297,7 +298,6 @@ class FuseSocTargetRejection:
 class FuseSocCoreValidation:
     """FuseSoC's whole-core and per-Target verdict for one ``.core`` file."""
 
-    capi2: bool = True
     core_rejection: FuseSocCoreRejection | None = None
     target_rejections: tuple[FuseSocTargetRejection, ...] = ()
 
@@ -399,14 +399,37 @@ def _target_dependency_flags(core: Any, target_name: str) -> dict[str, Any]:
     return flags
 
 
+_CONDITIONAL_FLAG_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*\?\s*\(")
+
+
+def _default_resolvable_with_conditional_flags(core: Any, flags: Mapping[str, Any]) -> bool:
+    """Return whether a ``default`` target resolves once conditional fileset flags are enabled."""
+    raw = getattr(getattr(core, "handle", None), "_raw", None)
+    raw_filesets: Mapping[str, Any] = raw.filesets if raw is not None else {}
+    extra = {
+        match.group(1): True for key in raw_filesets if (match := _CONDITIONAL_FLAG_RE.match(key))
+    }
+    if not extra:
+        return False
+    try:
+        core.get_depends({**flags, **extra})
+    except (SyntaxError, ValueError):
+        return False
+    return True
+
+
 def _target_rejections(core: Any) -> tuple[FuseSocTargetRejection, ...]:
     """Return FuseSoC dependency/fileset rejections across every Target in *core*."""
     rejections: list[FuseSocTargetRejection] = []
     for target_name in sorted(core.get_data({}).targets):
+        flags = _target_dependency_flags(core, target_name)
         try:
-            flags = _target_dependency_flags(core, target_name)
             core.get_depends(flags)
         except (SyntaxError, ValueError) as exc:
+            if target_name == "default" and _default_resolvable_with_conditional_flags(
+                core, flags
+            ):
+                continue
             message = _fusesoc_rejection_message(str(getattr(exc, "msg", None) or exc))
             rejections.append(FuseSocTargetRejection(target=target_name, message=message))
     return tuple(rejections)
@@ -437,9 +460,7 @@ def _dependency_graph_resolvable(
 def validate_fusesoc_core(core_file: Path | str) -> FuseSocCoreValidation:
     """Return FuseSoC's whole-core and per-Target verdict for one ``.core`` file."""
     capi2, core, rejection = _load_fusesoc_core(core_file)
-    if not capi2:
-        return FuseSocCoreValidation(capi2=False)
-    if rejection is not None or core is None:
+    if not capi2 or core is None:
         return FuseSocCoreValidation(core_rejection=rejection)
     return FuseSocCoreValidation(target_rejections=_target_rejections(core))
 
@@ -465,7 +486,7 @@ def first_resolvable_fusesoc_target(
         try:
             flags = _target_dependency_flags(core, target_name)
             deps = core.get_depends(flags)
-        except (SyntaxError, ValueError):
+        except (RuntimeError, SyntaxError, ValueError):
             continue
         if not deps:
             return selector

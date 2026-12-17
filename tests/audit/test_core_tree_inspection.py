@@ -410,6 +410,10 @@ def test_missing_fileset_in_target_fails_core_tree_audit(tmp_path: Path) -> None
             " filesets: [rtl, missing_fileset], toplevel: dut}\n"
             "  sim_append: {flow: sim, flow_options: {tool: verilator},"
             " filesets: [rtl], filesets_append: [missing_append], toplevel: dut}\n"
+            "  sim_tool_flag: {flow: sim, flow_options: {tool: verilator},"
+            ' filesets: [rtl, "tool_verilator ? (missing_tool_fs)"], toplevel: dut}\n'
+            "  sim_flow_flag: {flow: sim, flow_options: {tool: verilator},"
+            ' filesets: [rtl, "flow_sim ? (missing_flow_fs)"], toplevel: dut}\n'
         ),
         name="qa_broken.core",
     )
@@ -420,6 +424,8 @@ def test_missing_fileset_in_target_fails_core_tree_audit(tmp_path: Path) -> None
         ("default", "missing_default"),
         ("sim_qa_broken", "missing_fileset"),
         ("sim_append", "missing_append"),
+        ("sim_tool_flag", "missing_tool_fs"),
+        ("sim_flow_flag", "missing_flow_fs"),
     ):
         assert any("qa_broken.core" in m and target in m and fs_name in m for m in failures)
 
@@ -430,9 +436,17 @@ def test_missing_fileset_in_target_fails_core_tree_audit(tmp_path: Path) -> None
         (
             "CAPI=2:\nname: ::cond_clean:0\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\ntargets:\n"
             "  sim_verilator: {flow: sim, flow_options: {tool: verilator},"
-            ' filesets: [rtl, "tool_icarus ? (icarus_only)"], toplevel: dut}\n'
+            ' filesets: [rtl, "!tool_verilator ? (icarus_only)"], toplevel: dut}\n'
         ),
         name="cond_clean.core",
+    )
+    _write_core(
+        clean_root,
+        (
+            'CAPI=2:\nname: ::cond_dep:0\nfilesets:\n  "tool_verilator ? (rtl)":'
+            " {files: [rtl/dut.sv]}\ntargets:\n  default: {filesets: [rtl]}\n"
+        ),
+        name="cond_dep.core",
     )
     clean_report = _tree_report(clean_root)
     assert not clean_report.active_findings

@@ -574,9 +574,9 @@ def _check_project_setup(
 def _first_target(project_root: Path) -> str:
     try:
         targets = TargetCatalog.build(project_root).list()
+        return core_tree_inspection.first_resolvable_target(project_root, targets)
     except Exception:  # noqa: BLE001 — registry may be unavailable; Doctor then has no first target
         return ""
-    return core_tree_inspection.first_resolvable_target(project_root, targets)
 
 
 def _load_toml(path: Path, report: Findings, init_checkout: Path | None) -> dict[str, Any] | None:

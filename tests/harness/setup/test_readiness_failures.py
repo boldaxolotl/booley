@@ -106,6 +106,11 @@ def test_legacy_notifications_do_not_block_project_readiness(tmp_path, settings)
 def test_project_load_skips_ignored_and_missing_fileset_targets(tmp_path: Path) -> None:
     write_project(tmp_path)
     cores = {
+        "cond_target.core": (
+            "CAPI=2:\nname: ::aa_cond:0\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\ntargets:\n"
+            '  "flag_x ? (sim_cond)": {flow: sim, flow_options: {tool: verilator},'
+            " filesets: [rtl], toplevel: dut}\n"
+        ),
         "qa_broken.core": (
             "CAPI=2:\nname: ::qa_broken:0\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\n"
             "targets:\n  sim_qa_broken: {flow: sim, flow_options: {tool: verilator},"
