@@ -118,7 +118,7 @@ def test_session_down_names_running_standalone_job_and_completes(
     err = session_down()
 
     assert err == (
-        "warning: Standalone Job flow sim (Target sim_fifo, worktree /workspace/wt) "
+        "warning: Standalone Job flow sim (run_id r1, Target sim_fifo, worktree /workspace/wt) "
         "has run for 1h 02m and stops with the Sandbox\n"
     )
     (argv,) = session_down.probes()
@@ -146,7 +146,8 @@ def test_probe_keeps_only_live_running_records(session_down: _SessionDown) -> No
 
     err = session_down()
 
-    assert sorted(re.findall(r"\(Target (\S+),", err)) == ["live", "no-identity", "scopeless"]
+    found = sorted(re.findall(r"\(run_id (\S+), Target \1,", err))
+    assert found == ["live", "no-identity", "scopeless"]
     assert err.count("\n") == 3
 
 
@@ -189,7 +190,7 @@ def test_unreadable_record_is_named_and_live_jobs_still_warned(session_down: _Se
     err = session_down()
 
     assert err.splitlines() == [
-        "warning: Standalone Job specialist sim (worktree /workspace/wt) "
+        "warning: Standalone Job specialist sim (run_id live, worktree /workspace/wt) "
         "has run for 1h 02m and stops with the Sandbox",
         "warning: skipped the running Standalone Job check: "
         "unreadable Job records: bad-schema.json, broken.json",
@@ -213,7 +214,47 @@ def test_wrong_typed_running_record_is_unreadable_not_a_crash(
     err = session_down()
 
     assert err.splitlines() == [
-        "warning: Standalone Job flow sim (worktree unknown) has run for 1h 02m "
+        "warning: Standalone Job flow sim (run_id good, worktree unknown) has run for 1h 02m "
         "and stops with the Sandbox",
         "warning: skipped the running Standalone Job check: unreadable Job records: bad.json",
     ]
+
+
+def _sim_record(run_id: str, flags: str) -> dict[str, Any]:
+    argv = ["booley", "flow", "sim", *flags.split()]
+    rec = job_records.JobRecord(run_id, "sim", STARTED_AT, 60, argv, work_dir="/workspace/wt")
+    return rec.to_dict()
+
+
+def test_session_down_distinguishes_concurrent_jobs_by_run_id_and_test(
+    session_down: _SessionDown,
+) -> None:
+    r1 = _sim_record("sim-1", "--target sim_fifo --test tx_basic")
+    r2 = _sim_record("sim-2", "--target sim_fifo --test=rx_error --test crc_check")
+    _answer(session_down, [r2, r1])
+    assert session_down().splitlines() == [
+        "warning: Standalone Job flow sim (run_id sim-1, Target sim_fifo, Test tx_basic, "
+        "worktree /workspace/wt) has run for 1h 02m and stops with the Sandbox",
+        "warning: Standalone Job flow sim (run_id sim-2, Target sim_fifo, Test rx_error,crc_check, "
+        "worktree /workspace/wt) has run for 1h 02m and stops with the Sandbox",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("flags", "details"),
+    [
+        ("--test tx_basic", "Test tx_basic"),
+        ("--target sim_fifo --test=tx_basic+fast@7", "Target sim_fifo, Test tx_basic+fast@7"),
+        ("--target sim_fifo --test= --test --coverage --test", "Target sim_fifo"),
+        ("--target sim_fifo -- --test ignored", "Target sim_fifo"),
+    ],
+    ids=["test-only", "equals-spelling", "ignored-empty-and-dangling", "after-double-dash"],
+)
+def test_warning_line_formats_optional_test_selectors(
+    session_down: _SessionDown, flags: str, details: str
+) -> None:
+    _answer(session_down, [_sim_record("r1", flags)])
+    assert session_down() == (
+        f"warning: Standalone Job flow sim (run_id r1, {details}, worktree /workspace/wt) "
+        "has run for 1h 02m and stops with the Sandbox\n"
+    )

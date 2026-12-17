@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from time import time as wall_clock
 
@@ -115,16 +116,43 @@ def _parse_probe(stdout: str) -> tuple[list[JobRecord], list[str]]:
     return records, unreadable
 
 
+def _test_args(argv: Sequence[str]) -> tuple[str, ...]:
+    """Return every ``--test`` selector in ``argv`` before ``--``, in order."""
+    tests: list[str] = []
+    index = 0
+    while index < len(argv):
+        word = argv[index]
+        if word == "--":
+            break
+        if word == "--test":
+            if index + 1 < len(argv) and not argv[index + 1].startswith("-"):
+                value = argv[index + 1].strip()
+                if value:
+                    tests.append(value)
+                index += 2
+                continue
+        elif word.startswith("--test="):
+            value = word.removeprefix("--test=").strip()
+            if value:
+                tests.append(value)
+        index += 1
+    return tuple(tests)
+
+
 def _warning_line(record: JobRecord, now: float) -> str:
     """One stderr line naming a Job that stops with the Sandbox."""
     kind = record.argv[1] if len(record.argv) > 1 else "job"
-    target = target_arg(record.argv)
-    target_clause = f"Target {target}, " if target else ""
+    details = [f"run_id {record.run_id}"]
+    if target := target_arg(record.argv):
+        details.append(f"Target {target}")
+    if tests := _test_args(record.argv):
+        details.append(f"Test {','.join(tests)}")
+    details.append(f"worktree {record.work_dir or 'unknown'}")
     started = job_records.parse_stamp(record.started_at)
     elapsed = "unknown" if started is None else format_duration(now - started)
     return (
         f"warning: Standalone Job {kind} {record.endpoint} "
-        f"({target_clause}worktree {record.work_dir or 'unknown'}) "
+        f"({', '.join(details)}) "
         f"has run for {elapsed} and stops with the Sandbox"
     )
 
