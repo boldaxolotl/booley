@@ -297,7 +297,12 @@ class TestStandaloneSweep:
         stderr = f"rtl/top.sv:2: {'error: ' if rc else ''}{gist}\n" + (
             "" if rc else "rtl/top.sv:5: warning: Port 1 (a) of top expects 1 bits, got 2.\n" * 40
         )
-        _stub_probes(monkeypatch, flow, {"top": SubprocessResult(returncode=rc, stderr=stderr)})
+        stdout = "" if rc else "ivlpp note"
+        _stub_probes(
+            monkeypatch,
+            flow,
+            {"top": SubprocessResult(returncode=rc, stdout=stdout, stderr=stderr)},
+        )
 
         outcome = _run_sweep(flow, ["sim_dut"])
 
@@ -311,7 +316,8 @@ class TestStandaloneSweep:
         assert outcome.detail["failures"][0]["frontend"] == "iverilog"
         assert outcome.detail["failures"][0]["fallback"] is False
         log_text = (tmp_path / outcome.detail["log"]).read_text(encoding="utf-8")
-        assert "$ iverilog" in log_text and stderr.strip() in log_text
+        expected_log = f"{stdout}\n{stderr.strip()}" if stdout else stderr.strip()
+        assert "$ iverilog" in log_text and expected_log in log_text
 
     def test_verilator_rc0_ignores_icarus_macro_warning(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

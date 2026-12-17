@@ -535,7 +535,7 @@ class StandaloneMixin:
             observe_stage(module, "building")
             proc = self._execute(command, timeout=timeout_s)
         combined = "\n".join(
-            chunk for chunk in (proc.stdout.strip(), proc.stderr.strip()) if chunk
+            chunk.strip("\r\n") for chunk in (proc.stdout, proc.stderr) if chunk.strip()
         )
         log_chunk = f"$ {shlex.join(command)}\n{combined}\n"
         if proc.returncode == 0:
