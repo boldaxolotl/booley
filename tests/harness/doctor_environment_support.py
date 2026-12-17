@@ -288,6 +288,11 @@ def _answer_sandbox_limits(monkeypatch, root: Path, config: dict[str, object]) -
     cgroup.parent.mkdir(parents=True, exist_ok=True)
     cgroup.write_bytes(f"{limit or 'max'}\n".encode())
     monkeypatch.setattr(resource_policy, "CGROUP_MEMORY_LIMIT_PATHS", (cgroup,))
+    events = cgroup.parent / "memory.events"
+    events.write_bytes(b"oom 0\noom_kill 0\n")
+    monkeypatch.setattr(
+        resource_policy, "CGROUP_MEMORY_EVENTS_PATH", events
+    )  # boundary: host cgroup memory.events file
     meminfo = cgroup.parent / "meminfo"
     meminfo.write_bytes(b"MemTotal:       67108864 kB\nSwapTotal:      16777216 kB\n")
     monkeypatch.setattr(doctor, "_PROC_MEMINFO", meminfo)
