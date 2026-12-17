@@ -25,6 +25,7 @@ import os
 import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
@@ -53,6 +54,10 @@ from booley.core.booley_layout import (
 from booley.core.checkout_role import require_project_checkout
 from booley.core.directories import missing_directories, safe_rmtree
 
+_SCOPED_INIT_BOOLEY_DIR: ContextVar[Path | None] = ContextVar(
+    "_SCOPED_INIT_BOOLEY_DIR", default=None
+)
+
 
 @contextmanager
 def init_booley_dir_scope(project_root: Path) -> Generator[Path]:
@@ -61,17 +66,20 @@ def init_booley_dir_scope(project_root: Path) -> Generator[Path]:
     Init still reaches :meth:`BooleyPaths.from_ambient` lookups, which rank
     ``$BOOLEY_DIR`` above the starting directory. Publish the checkout-local
     directory there so an inherited value or the working directory cannot select
-    another Project, then restore the caller's value. ``booley init --seed``
-    deliberately does not use this scope.
+    another Project, and suppress the ambient missing-directory ``UserWarning``
+    for that prospective path, then restore the caller's value.
+    ``booley init --seed`` deliberately does not use this scope.
     """
     target = BooleyPaths.for_init(project_root).checkout_dir
     env_name = "BOOLEY_DIR"
     had_original = env_name in os.environ
     original = os.environ.get(env_name, "")
     os.environ[env_name] = str(target)
+    token = _SCOPED_INIT_BOOLEY_DIR.set(target)
     try:
         yield target
     finally:
+        _SCOPED_INIT_BOOLEY_DIR.reset(token)
         if had_original:
             os.environ[env_name] = original
         else:
@@ -100,7 +108,7 @@ def _environment_selection() -> Path | None:
         p = require_project_checkout(Path(env))
         if (owner := owning_checkout(p)) is not None:
             reject_project_dir_config(owner)
-        if not p.is_dir():
+        if not p.is_dir() and p != _SCOPED_INIT_BOOLEY_DIR.get():
             import warnings
 
             warnings.warn(f"BOOLEY_DIR={env!r} does not exist; using anyway", stacklevel=2)
