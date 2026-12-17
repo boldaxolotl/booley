@@ -210,7 +210,7 @@ _G253 = "git version 2.53.0"
             "worktree_link_policy: would set false",
             id="known-old-host-git",
         ),
-        pytest.param(_S.EXTERNAL, (2, 53, 0), _G253, _I.CHECK, _FALSE, id="external-image"),
+        pytest.param(_S.EXTERNAL, (2, 53, 0), "", _I.CHECK, _FALSE, id="external-image"),
         pytest.param(None, (2, 53, 0), _G253, _I.ENSURE, _UNK, id="failed-image-init"),
         pytest.param(None, (2, 53, 0), _G253, _I.REFRESH, _UNK, id="failed-image-init-force"),
     ],
@@ -790,7 +790,7 @@ def test_init_allows_harmless_retired_agent_keys_and_repairs_auth(tmp_path, monk
             "false",
             id="external-old-git",
         ),
-        pytest.param(None, None, 2, "false", id="external-missing"),
+        pytest.param(None, None, 2, None, id="external-missing"),
     ],
 )
 def test_external_image_git_probe_reconciles_worktree_policy(
