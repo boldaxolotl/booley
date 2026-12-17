@@ -56,6 +56,22 @@ Specialist also disappears from `booley specialist` and from agent sessions. The
 value must be `true` or `false`, and Doctor rejects Specialist names it doesn't
 know. Custom Flows and Specialists your Project adds use the same switch.
 
+After changing `[flows.<name>].enabled` or `[specialists.<name>].enabled`, run
+`booley session down` then `booley session up` on the host so the Developer
+Agent sees the updated list of Flows and Specialists. See
+[Applying Sandbox changes](SANDBOX.md#after-changing-flows-specialists-or-custom-mcp-tools).
+
+<details markdown>
+<summary>With host-installed licensed tools</summary>
+
+When a Project is configured to use a Vivado Grant, toggling the FPGA Flow's
+`enabled` setting changes the Sandbox's Vivado mount or license setup: apply
+it with [the Sandbox settings steps](SANDBOX.md#after-changing-sandbox-settings)
+instead. See
+[Commercial EDA provisioning](SANDBOX.md#commercial-eda-provisioning).
+
+</details>
+
 To choose a Specialist's model, see [`[models]`](#model-selection-models).
 
 ## Jobs & concurrency (`[jobs]`)
@@ -353,10 +369,16 @@ The EDA tools Booley supports are listed in
 
 ### Custom MCP tools
 
-A Project can add its own tools for the Developer Agent as Python files in
-`.booley/config/mcp_tools/`. The agent discovers them and calls them like the
-built-in ones; ask it to write one. To switch one off, prefix its filename with
-`_`, for example `_project_check.py`.
+A Project can add its own MCP (Model Context Protocol) tools for the Developer
+Agent as Python files in `.booley/config/mcp_tools/`. The Sandbox discovers them
+when it starts, and the agent calls them like the built-in ones; ask it to write
+one. To switch one off, prefix its filename with `_`, for example
+`_project_check.py`.
+
+After adding, editing, or switching off a custom MCP tool, run
+`booley session down` then `booley session up` on the host so the Developer
+Agent sees the updated list of custom MCP tools. See
+[Applying Sandbox changes](SANDBOX.md#after-changing-flows-specialists-or-custom-mcp-tools).
 
 ## Something wrong here?
 
