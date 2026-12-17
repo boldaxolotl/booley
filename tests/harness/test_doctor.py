@@ -2201,7 +2201,7 @@ _INFRA_STDERR = (
 
 
 @pytest.mark.parametrize(
-    ("exit_by_kind", "stderr", "expected", "shown", "fix_includes"),
+    ("exit_by_kind", "stderr", "expected", "shown", "bad_fix_includes", "bad_fix_excludes"),
     [
         (
             {"good": 1, "bad": 0},
@@ -2211,7 +2211,8 @@ _INFRA_STDERR = (
                 (Severity.FAIL, f"{_BAD_CASE} FALSE-PASSED (exit 0) on a known-bad design"),
             ],
             (),
-            (),
+            ("{overlay_dir}", "verdict"),
+            ("QA-4", "QA-5", "stale artifact"),
         ),
         (
             {"good": 0, "bad": 2},
@@ -2225,7 +2226,12 @@ _INFRA_STDERR = (
             ],
             # The tool's own output reaches the user, its reason line after the first included.
             tuple(_INFRA_STDERR.splitlines()),
-            ("ERROR: Unknown core 'missing:dep:core:0'",),
+            (
+                "ERROR: Unknown core 'missing:dep:core:0'",
+                "Simulation Flow error",
+                "not an overlay configuration error",
+            ),
+            ("QA-4", "QA-5", "lint", "finding", "contract_error"),
         ),
         (
             {"good": 0, "bad": 2},
@@ -2238,7 +2244,8 @@ _INFRA_STDERR = (
                 ),
             ],
             (),
-            ("simulation failed before grading",),
+            ("simulation failed before grading", "not an overlay configuration error"),
+            ("QA-4", "QA-5", "lint", "finding", "contract_error"),
         ),
         (
             {"good": 0, "bad": 2},
@@ -2251,7 +2258,8 @@ _INFRA_STDERR = (
                 ),
             ],
             ("overlay staging failed", "first detail"),
-            ("overlay staging failed; first detail",),
+            ("overlay staging failed; first detail", "not an overlay configuration error"),
+            ("QA-4", "QA-5", "lint", "finding", "contract_error"),
         ),
         (
             {"good": "timeout", "bad": 1},
@@ -2263,6 +2271,63 @@ _INFRA_STDERR = (
             # The remedy names the stage-specific knobs (084f0000b).
             ("[flows.sim].build_timeout_ms", "[flows.sim].timeout_ms"),
             (),
+            (),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "Simulation Record execution failed: self-test overlay file matches no staged file in the resolved build tree: top.sv\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("matches no staged file in the resolved build tree: top.sv",),
+            ("{overlay_dir}", "copyto", "src/"),
+            ("QA-4", "QA-5", "lint"),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "Simulation Record execution failed: self-test overlay contains a symlink: bad.sv\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("self-test overlay contains a symlink: bad.sv",),
+            ("{overlay_dir}", "non-empty regular files only", "no symlinks"),
+            ("copyto", "src/", "QA-4", "QA-5", "lint"),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "Simulation Record execution failed: could not stage Doctor runtime view: Permission denied\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("could not stage Doctor runtime view: Permission denied",),
+            ("Doctor runtime view", "[flows.sim].run_cwd"),
+            ("copyto", "src/", "QA-4", "QA-5", "lint"),
+        ),
+        (
+            {"good": 0, "bad": 2},
+            "Simulation Record execution failed: could not remove Doctor runtime view /work/view: Permission denied\n",
+            [
+                (Severity.PASS, f"{_GOOD_CASE} passes"),
+                (
+                    Severity.FAIL,
+                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
+                ),
+            ],
+            ("could not remove Doctor runtime view /work/view: Permission denied",),
+            ("Doctor runtime view", "[flows.sim].run_cwd"),
+            ("copyto", "src/", "QA-4", "QA-5", "lint"),
         ),
     ],
     ids=[
@@ -2271,12 +2336,24 @@ _INFRA_STDERR = (
         "bad-infra-error-empty-output",
         "bad-infra-error-non-colon",
         "good-timeout",
+        "bad-overlay-unmatched",
+        "bad-overlay-config",
+        "bad-overlay-runtime-error",
+        "bad-overlay-runtime-cleanup-error",
     ],
 )
 def test_deep_selftest_grades_each_fail_path(
-    tmp_path, monkeypatch, capsys, exit_by_kind, stderr, expected, shown, fix_includes
+    tmp_path,
+    monkeypatch,
+    capsys,
+    exit_by_kind,
+    stderr,
+    expected,
+    shown,
+    bad_fix_includes,
+    bad_fix_excludes,
 ):
-    """QA-4/QA-5: --deep proves a verification Flow can DETECT a bad design."""
+    """--deep proves a verification Flow can DETECT a bad design."""
     result, launches = _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, stderr=stderr)
 
     # Each launch drained the text printed before it.
@@ -2290,17 +2367,18 @@ def test_deep_selftest_grades_each_fail_path(
         kind: doctor_report_dir(tmp_path / ".booley", argv)
         for (argv, _env, _text), kind in zip(launches, ("good", "bad"), strict=True)
     }
+    overlay_dir = str(tmp_path / ".booley" / "config" / "selftest" / "sim" / "bad-overlay")
     for f in result.findings:
         if "sim self-test" in f.message and f.severity is Severity.FAIL:
             kind = "good" if f.message.startswith(_GOOD_CASE) else "bad"
             assert folders[kind].parent.parent.name == f"sim.sim_fast+selftest-{kind}"
             assert f.fix.endswith(f"; see {folders[kind]}")
             assert (f.check_id, f.subject) == ("flow.selftest", f"sim:{kind}")
-            if kind == "bad" and fix_includes:
-                assert all(text in f.fix for text in fix_includes), f.fix
-                lowered = f.fix.lower()
-                for forbidden in ("lint", "finding", "contract_error", "qa-5"):
-                    assert forbidden not in lowered, f.fix
+            if kind == "bad":
+                for text in bad_fix_includes:
+                    assert text.format(overlay_dir=overlay_dir) in f.fix, f.fix
+                for text in bad_fix_excludes:
+                    assert text.lower() not in f.fix.lower(), f.fix
     record = doctor_deep.load_deep_record(tmp_path / ".booley")
     assert record is not None
     assert "flow.selftest" in record.reasons
