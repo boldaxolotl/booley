@@ -897,23 +897,15 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
                 "run_id": "r-meas",
                 "endpoint": "measure",
                 "exit_code": 0,
-                "summary": "2 of 2 enforced met\nRun r-meas: measured\nMarkdown: .booley/r.md\nJSON: .booley/r.json",
+                "summary": "99 of 99 enforced met\nRun r-meas: not stored\nMarkdown: .booley/r.md\nJSON: .booley/r.json",
             }
         ).encode()
     )
-    _job(
-        world,
-        "r-meas-res",
-        world.wt,
-        endpoint="measure",
-        target=None,
-        status="failed",
-        exit_code=1,
-        ended="2026-10-08T10:00:11Z",
-    )
-    (meas_root / "r-meas-res").mkdir(parents=True, exist_ok=True)
-    (meas_root / "r-meas-res" / "result.json").write_bytes(
-        json.dumps(
+    for run_id, status, code, payload, sec in (
+        (
+            "r-meas-res",
+            "failed",
+            1,
             {
                 "run_id": "r-meas-res",
                 "endpoint": "measure",
@@ -922,30 +914,42 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
                     "1 unmet of 2 enforced\nRun r-meas-res: failing\n"
                     "core synth area_um2_max: 9 vs <= 5, unmet\nMarkdown: .booley/r.md\nJSON: .booley/r.json"
                 ),
-            }
-        ).encode()
-    )
-    _job(
-        world,
-        "r-meas-cancel",
-        world.wt,
-        endpoint="measure",
-        target=None,
-        status="cancelled",
-        exit_code=130,
-        ended="2026-10-08T10:00:12Z",
-    )
-    (meas_root / "r-meas-cancel").mkdir(parents=True, exist_ok=True)
-    (meas_root / "r-meas-cancel" / "result.json").write_bytes(
-        json.dumps(
+            },
+            11,
+        ),
+        (
+            "r-meas-cancel",
+            "cancelled",
+            130,
             {
                 "run_id": "r-meas-cancel",
                 "endpoint": "measure",
                 "exit_code": 130,
                 "summary": "0 of 2 enforced met\nRun r-meas-cancel: cancelled",
-            }
-        ).encode()
-    )
+            },
+            12,
+        ),
+        (
+            "r-meas-mismatch",
+            "done",
+            0,
+            {"run_id": "other-run", "summary": "1 of 1 enforced met"},
+            13,
+        ),
+        ("r-meas-blank", "done", 0, {"run_id": "r-meas-blank", "summary": "   \n"}, 14),
+    ):
+        _job(
+            world,
+            run_id,
+            world.wt,
+            endpoint="measure",
+            target=None,
+            status=status,
+            exit_code=code,
+            ended=f"2026-10-08T10:00:{sec:02d}Z",
+        )
+        (meas_root / run_id).mkdir(parents=True, exist_ok=True)
+        (meas_root / run_id / "result.json").write_bytes(json.dumps(payload).encode())
     with _client(world, monkeypatch) as client:
         jobs = {row["run_id"]: row for row in _snapshot(client, world.wt)["results"]["jobs"]}
         meas_page = client.get(jobs["r-meas"]["report_url"])
@@ -1006,6 +1010,10 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
     assert jobs["r-meas-cancel"]["headline"] is None
     assert jobs["r-meas-cancel"]["facts"] == []
     assert jobs["r-meas-cancel"]["report_url"] is None
+    for bad_id in ("r-meas-mismatch", "r-meas-blank"):
+        assert jobs[bad_id]["headline"] is None
+        assert jobs[bad_id]["facts"] == []
+        assert jobs[bad_id]["report_url"] is None
 
 
 @pytest.mark.parametrize("t3", ["available", "stalled", "unavailable"])

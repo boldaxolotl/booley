@@ -1457,6 +1457,41 @@ def test_measure_report_and_result_summary_presentation():
         exit_code=0,
         argv=[],
     ).result_rows == (ResultLine("Result", "Summary unavailable", "unknown"),)
+    stopped = present_job_report(
+        {
+            **green_view,
+            "status": "stopped",
+            "view": {
+                "counts": _counts(enforced=2, enforced_not_evaluated=1),
+                "amber": [],
+                "target": None,
+                "excerpts": [],
+            },
+        },
+        endpoint="measure",
+        exit_code=0,
+        argv=[],
+    )
+    assert stopped.headline == "1 not evaluated of 2 enforced · stopped"
+    assert stopped.result_rows == (
+        ResultLine("Verdict", "1 not evaluated of 2 enforced", "warn"),
+        ResultLine("State", "stopped", "warn"),
+    )
+    unmeasured = present_job_report(
+        {
+            **green_view,
+            "tables": [],
+            "view": {"counts": _counts(enforced=2), "amber": [], "target": None, "excerpts": []},
+        },
+        endpoint="measure",
+        exit_code=0,
+        argv=[],
+    )
+    assert unmeasured.headline == "2 of 2 enforced met · not measured"
+    assert unmeasured.result_rows == (
+        ResultLine("Verdict", "2 of 2 enforced met", "warn"),
+        ResultLine("State", "not measured", "warn"),
+    )
 
     result_doc = {
         "run_id": "m-1",
