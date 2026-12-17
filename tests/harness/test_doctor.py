@@ -9,6 +9,7 @@ import contextlib
 import importlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import shlex
@@ -64,6 +65,7 @@ from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import incontainer_setup, session_issuance
 from booley.targets.catalog import TargetCatalog
+from booley.targets.domain import FuseSocError
 from tests.adapter_call_support import adapter_call
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, linked_worktree
@@ -1512,6 +1514,35 @@ class TestCoreAudit:
         assert "sim" in audit_reads
         assert set(audit_reads.values()) == {1}
         assert calls[-1] == "sim"
+
+    def test_missing_fileset_target_fails_plain_doctor_and_is_not_first_target(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        broken = _core(
+            "qa_broken",
+            _target("sim_qa_broken", filesets="rtl, missing_fileset", top="dut"),
+            "  rtl: {files: [rtl/dut.sv]}\n",
+        )
+        _core_project(tmp_path, monkeypatch, {"qa_broken.core": broken})
+
+        with caplog.at_level(logging.WARNING, logger="fusesoc.coremanager"):
+            result = run_doctor(tmp_path)
+
+        assert result.exit_code == 1
+        assert result.counts["fail"] >= 1
+        assert any(
+            f.severity is Severity.FAIL
+            and "qa_broken.core" in f.message
+            and "sim_qa_broken" in f.message
+            and "missing_fileset" in f.message
+            for f in result.findings
+        )
+        assert _rows(result, Severity.PASS, "first deep-check config: lint_fast")
+        assert not _rows(result, Severity.PASS, "first deep-check config: sim_qa_broken")
+        assert not any("Ignoring ::qa_broken:0" in record.message for record in caplog.records)
+        catalog = TargetCatalog.build(tmp_path)
+        with pytest.raises(FuseSocError, match="missing_fileset"):
+            catalog.inspect(catalog.select("sim_qa_broken"))
 
 
 # ---------------------------------------------------------------------------

@@ -2,8 +2,9 @@
 
 Takes typed requests and returns a :class:`DiagnosticReport`; the caller (Doctor)
 only renders it. The owner knows nothing of Doctor, CLI orchestration or
-rendering. It decides which ``.core`` files the project owns, so a defect in an
-owned core FAILs and the same defect in a vendored upstream core is a NOTE.
+rendering. Whole-core schema violations follow ownership (an owned core FAILs and
+a vendored upstream core is a NOTE), while Target dependency/fileset errors
+always FAIL because FuseSoC ignores the core at resolution.
 
 Permitted effects: reads ``.core`` files and lists the Project tree for
 directory links; no subprocess, writes nothing.
@@ -24,6 +25,7 @@ from booley.targets.domain import FuseSocError, TargetHandle
 __all__ = [
     "CoreSecurityInspectionRequest",
     "CoreTreeInspectionRequest",
+    "first_resolvable_target",
     "fusesoc_rejected_cores",
     "inspect_core_security",
     "inspect_core_tree",
@@ -107,6 +109,13 @@ def _discovered_spelling(project_root: Path, core_file: Path) -> Path:
     if core_file in cores:
         return core_file
     return next((core for core in cores if core.resolve() == core_file), core_file)
+
+
+def first_resolvable_target(project_root: Path, handles: Iterable[TargetHandle]) -> str:
+    """Return the selector of the first Target FuseSoC accepts and resolves."""
+    return core_schema.first_resolvable_fusesoc_target(
+        project_root, ((handle.core_file, handle.name, handle.selector) for handle in handles)
+    )
 
 
 def fusesoc_rejected_cores(project_root: Path) -> dict[Path, core_schema.FuseSocCoreRejection]:
@@ -244,30 +253,45 @@ def _check_schema(
     Reproduce FuseSoC's verdict host-side (no subprocess): Booley's array-field
     subset plus FuseSoC's own parser.
 
-    Severity follows ownership. A violation FAILs when the core is one the
-    project actually drives — it hosts a Doctor-selected Target. A vendored upstream core the project never selects (the pristine
-    YosysHQ ``picorv32.core`` ships a bare ``depend:``) is a NOTE instead:
-    FuseSoC drops such a core at resolve time, so only *its own* targets are
-    unusable — the configured flows are unaffected, and "fix the .core" is
-    unfollowable advice for a repo that must stay byte-identical to upstream.
+    Whole-core schema severity follows ownership. A violation FAILs when the
+    core is one the project actually drives — it hosts a Doctor-selected Target.
+    A vendored upstream core the project never selects (the pristine YosysHQ
+    ``picorv32.core`` ships a bare ``depend:``) is a NOTE instead: FuseSoC drops
+    such a core at resolve time, so only *its own* targets are unusable — the
+    configured flows are unaffected, and "fix the .core" is unfollowable advice
+    for a repo that must stay byte-identical to upstream. Target
+    dependency/fileset errors always FAIL because every discovered Target is
+    selectable and FuseSoC ignores the core at resolution.
     """
     schema_clean = True
     for core_file in core_discovery.discover_cores(request.project_root):
-        core_findings, rejection = _core_schema_findings(core_file)
-        if not core_findings:
-            continue
-        schema_clean = False
-        # A misplaced ``booley:`` marker is the project's own Doctor intent that
-        # FuseSoC's rejection hides from Booley's reader, so the core is driven.
-        owned = core_file in owned_cores or (rejection is not None and rejection.misplaced_booley)
-        for msg, fix in core_findings:
-            if owned:
-                findings.fail(f".core schema {core_file.name}: {msg}", fix)
-            else:
-                findings.note(
-                    f".core schema {core_file.name}: {msg} — vendored core, no "
-                    "Doctor Target selects it; FuseSoC skips it at resolve, "
-                    "so only that core's own Targets are unusable"
+        core_findings, validation = _core_schema_findings(core_file)
+        rejection = validation.core_rejection
+        if core_findings:
+            schema_clean = False
+            # A misplaced ``booley:`` marker is the project's own Doctor intent that
+            # FuseSoC's rejection hides from Booley's reader, so the core is driven.
+            owned = core_file in owned_cores or (
+                rejection is not None and rejection.misplaced_booley
+            )
+            for msg, fix in core_findings:
+                if owned:
+                    findings.fail(f".core schema {core_file.name}: {msg}", fix)
+                else:
+                    findings.note(
+                        f".core schema {core_file.name}: {msg} — vendored core, no "
+                        "Doctor Target selects it; FuseSoC skips it at resolve, "
+                        "so only that core's own Targets are unusable"
+                    )
+        if validation.target_rejections:
+            schema_clean = False
+            for target_rejection in validation.target_rejections:
+                findings.fail(
+                    f".core target {core_file.name} ({target_rejection.target}): "
+                    f"{target_rejection.message} — FuseSoC ignores this core",
+                    f"fix the missing fileset or dependency in {core_file.name} "
+                    "(or add a FUSESOC_IGNORE marker in its directory if it is an "
+                    "unused vendored core)",
                 )
     if schema_clean:
         findings.pass_(".core CAPI2 schema valid")
@@ -275,8 +299,8 @@ def _check_schema(
 
 def _core_schema_findings(
     core_file: Path,
-) -> tuple[list[tuple[str, str]], core_schema.FuseSocCoreRejection | None]:
-    """Return ``([(message, fix), ...], FuseSoC's rejection)`` for one ``.core``.
+) -> tuple[list[tuple[str, str]], core_schema.FuseSocCoreValidation]:
+    """Return ``([(message, fix), ...], FuseSoC's validation)`` for one ``.core``.
 
     Booley's host-side subset runs first; FuseSoC's own verdict follows as one
     more row unless a FuseSoC-class subset row (array fields, per-file keys)
@@ -284,16 +308,17 @@ def _core_schema_findings(
     suppress it: they do not say why FuseSoC ignores the file.
     """
     findings = [(msg, _CORE_SCHEMA_FIX) for msg in core_schema.core_schema_errors(core_file)]
-    rejection = _fusesoc_core_rejection(core_file)
+    validation = _fusesoc_core_validation(core_file)
+    rejection = validation.core_rejection
     if rejection is None:
-        return findings, None
+        return findings, validation
     entry = rejection.entry
     if entry is not None and any(
         msg == entry or msg.startswith((f"{entry}.", f"{entry} "))
         for msg, _ in findings
         if ".flow_options.booley" not in msg
     ):
-        return findings, rejection
+        return findings, validation
     fix = _CORE_SCHEMA_FIX
     if rejection.misplaced_booley:
         fix = f"move the booley: mapping under targets.{rejection.target}.flow_options"
@@ -304,13 +329,18 @@ def _core_schema_findings(
             fix,
         )
     )
-    return findings, rejection
+    return findings, validation
 
 
-def _fusesoc_core_rejection(core_file: Path) -> core_schema.FuseSocCoreRejection | None:
+def _fusesoc_core_validation(core_file: Path) -> core_schema.FuseSocCoreValidation:
     """FuseSoC's verdict on a readable ``.core``; unreadable files have their own row."""
     try:
         core_discovery.read_core(core_file)
     except FuseSocError:
-        return None
-    return core_schema.fusesoc_core_rejection(core_file)
+        return core_schema.FuseSocCoreValidation()
+    return core_schema.validate_fusesoc_core(core_file)
+
+
+def _fusesoc_core_rejection(core_file: Path) -> core_schema.FuseSocCoreRejection | None:
+    """FuseSoC's whole-core verdict on a readable ``.core``."""
+    return _fusesoc_core_validation(core_file).core_rejection

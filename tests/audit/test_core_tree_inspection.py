@@ -396,3 +396,44 @@ def test_rejected_target_core_names_the_core_fusesoc_ignores(tmp_path):
     assert core_tree_inspection.rejected_target_core(tmp_path, "sim", rejected) == core
     assert core_tree_inspection.rejected_target_core(tmp_path, "no_such_target", rejected) is None
     assert core_tree_inspection.rejected_target_core(tmp_path, "sim", {}) is None
+
+
+def test_missing_fileset_in_target_fails_core_tree_audit(tmp_path: Path) -> None:
+    broken_root = tmp_path / "broken"
+    broken_root.mkdir()
+    _write_core(
+        broken_root,
+        (
+            "CAPI=2:\nname: ::qa_broken:0\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\ntargets:\n"
+            "  default: {filesets: [missing_default]}\n"
+            "  sim_qa_broken: {flow: sim, flow_options: {tool: verilator},"
+            " filesets: [rtl, missing_fileset], toplevel: dut}\n"
+            "  sim_append: {flow: sim, flow_options: {tool: verilator},"
+            " filesets: [rtl], filesets_append: [missing_append], toplevel: dut}\n"
+        ),
+        name="qa_broken.core",
+    )
+    report = _tree_report(broken_root)
+    failures = _rows(report, Severity.FAIL)
+    assert ".core CAPI2 schema valid" not in _rows(report, Severity.PASS)
+    for target, fs_name in (
+        ("default", "missing_default"),
+        ("sim_qa_broken", "missing_fileset"),
+        ("sim_append", "missing_append"),
+    ):
+        assert any("qa_broken.core" in m and target in m and fs_name in m for m in failures)
+
+    clean_root = tmp_path / "clean"
+    clean_root.mkdir()
+    _write_core(
+        clean_root,
+        (
+            "CAPI=2:\nname: ::cond_clean:0\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\ntargets:\n"
+            "  sim_verilator: {flow: sim, flow_options: {tool: verilator},"
+            ' filesets: [rtl, "tool_icarus ? (icarus_only)"], toplevel: dut}\n'
+        ),
+        name="cond_clean.core",
+    )
+    clean_report = _tree_report(clean_root)
+    assert not clean_report.active_findings
+    assert ".core CAPI2 schema valid" in _rows(clean_report, Severity.PASS)

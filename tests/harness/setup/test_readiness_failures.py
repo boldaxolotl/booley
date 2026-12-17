@@ -101,3 +101,49 @@ def test_legacy_notifications_do_not_block_project_readiness(tmp_path, settings)
     warning = next(f for f in result.report.findings if f.subject == "notifications")
     assert warning.severity is Severity.WARN
     assert "ignored" in warning.message
+
+
+def test_project_load_skips_ignored_and_missing_fileset_targets(tmp_path: Path) -> None:
+    write_project(tmp_path)
+    cores = {
+        "qa_broken.core": (
+            "CAPI=2:\nname: ::qa_broken:0\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\n"
+            "targets:\n  sim_qa_broken: {flow: sim, flow_options: {tool: verilator},"
+            " filesets: [rtl, missing_fileset], toplevel: dut}\n"
+        ),
+        "bad_schema.core": (
+            "CAPI=2:\nname: ::aaa_bad:0\nfilesets:\n"
+            "  rtl: {files: [rtl/dut.sv], depend: not_a_list}\n"
+            "targets:\n  sim_bad: {flow: sim, flow_options: {tool: verilator},"
+            " filesets: [rtl], toplevel: dut}\n"
+        ),
+        "a_top.core": (
+            'CAPI=2:\nname: ::a_top:0\nfilesets:\n  rtl: {files: [rtl/dut.sv], depend: ["::dep:0"]}\n'
+            "targets:\n  sim_bad_dep: {flow: sim, flow_options: {tool: verilator},"
+            " filesets: [rtl], toplevel: dut}\n"
+        ),
+        "dep.core": (
+            "CAPI=2:\nname: ::dep:0\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\n"
+            "targets:\n  default: {filesets: [missing_dep_fs]}\n"
+        ),
+    }
+    for name, body in cores.items():
+        (tmp_path / name).write_text(body, encoding="utf-8", newline="\n")
+
+    result = readiness.load_project(tmp_path)
+    assert result.project is not None and result.project.first_target == "lint_fast"
+    assert any(
+        f.severity is Severity.PASS and f.message == "first deep-check config: lint_fast"
+        for f in result.report.findings
+    )
+
+    (tmp_path / "unit.core").unlink()
+    only_broken = readiness.load_project(tmp_path)
+    assert only_broken.project is not None and only_broken.project.first_target == ""
+    assert not any("first deep-check config" in f.message for f in only_broken.report.findings)
+
+    (tmp_path / "dep.core").write_text(
+        cores["dep.core"].replace("missing_dep_fs", "rtl"), encoding="utf-8", newline="\n"
+    )
+    fixed_dep = readiness.load_project(tmp_path)
+    assert fixed_dep.project is not None and fixed_dep.project.first_target == "sim_bad_dep"
