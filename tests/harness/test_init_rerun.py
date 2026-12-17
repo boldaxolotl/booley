@@ -1038,3 +1038,41 @@ def test_booley_dir_check_inaccessible_reports_incomplete(repo, capsys):
         target.chmod(0o700)
     before[Path(".booley")] = (None, 0o700)
     assert _complete_snapshot(repo) == before
+
+
+@pytest.mark.parametrize(
+    "mask_paths",
+    [
+        pytest.param('["/etc"]', id="absolute"),
+        pytest.param('["ok/path", "../escape"]', id="parent"),
+        pytest.param('[".booley", "qa-masked"]', id="booley-dir"),
+    ],
+)
+def test_init_fails_on_invalid_mask_paths(
+    repo: Path, capsys: pytest.CaptureFixture[str], mask_paths: str
+) -> None:
+    cfg = repo / ".booley" / "config"
+    cfg.mkdir(parents=True)
+    (cfg / "AGENTS.md").write_bytes(b"# Project guidance\n")
+    (cfg / "booley.toml").write_bytes(
+        (
+            '[project]\nname = "demo"\n'
+            "[flows.sim]\nenabled = false\n[flows.lint]\nenabled = false\n"
+            "[flows.synth]\nenabled = false\n[flows.fpga]\nenabled = false\n"
+            f"[sandbox]\nmask_paths = {mask_paths}\n"
+        ).encode()
+    )
+    secret = repo / "qa-masked" / "secret.txt"
+    secret.parent.mkdir(parents=True)
+    secret.write_bytes(b"host-secret\n")
+
+    for _ in range(2):
+        rc = _run_full_init(repo)
+        out = capsys.readouterr().out
+        summary = out.split("Summary")[-1]
+        assert rc == 2, out
+        assert "mask_paths" in summary and "no paths will be masked" in summary
+        assert "this project is ready" not in out
+        spec = runtime_spec.load_issued_record(repo).spec
+        assert not any("empty-mask" in str(m.source) for m in spec.bind_mounts)
+        assert secret.read_bytes() == b"host-secret\n"

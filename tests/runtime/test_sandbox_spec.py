@@ -295,7 +295,6 @@ def test_shared_constants_and_helpers() -> None:
         "t3_state_volume_name",
         "t3_state_volume_mount",
         "state_volume_names",
-        "mask_paths_error",
         "spec_name",
     ):
         assert getattr(sandbox_spec, name).__module__ == "booley.runtime.sandbox_spec"
@@ -308,7 +307,6 @@ def test_shared_constants_and_helpers() -> None:
         "source=booley-t3-state-proj,target=/home/agent/.t3,type=volume"
     )
     assert "booley-t3-state-proj" in sandbox_spec.state_volume_names("proj")
-    assert sandbox_spec.mask_paths_error(["../escape"]) is not None
     assert sandbox_spec.spec_name(["claude", "codex"], "claude") == (
         "Booley Interactive (claude, codex)"
     )
@@ -459,9 +457,9 @@ def test_build_sandbox_spec_rejects_unusable_inputs(options, message) -> None:
 )
 def test_mask_paths_error(paths, message) -> None:
     """The ``[sandbox].mask_paths`` shape: workspace-relative subtrees, never the whole ``.booley``."""
-    from booley.runtime import sandbox_spec
+    from booley.core import sandbox_layout
 
-    error = sandbox_spec.mask_paths_error(paths)
+    error = sandbox_layout.mask_paths_error(paths)
     if message is None:
         assert error is None
     else:
