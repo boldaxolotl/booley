@@ -3538,7 +3538,9 @@ def _refresh_image() -> RefreshImage:
 def _kept_container(workspace: Path, image: RefreshImage | None = None) -> str | None:
     """The ID refresh keeps for the running Sandbox, or None when it went on to reissue."""
     images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.converge.return_value = image or _refresh_image()
+    selected = image or _refresh_image()
+    images.converge.return_value = selected
+    images.prepare_spec.return_value = sandbox_spec.SandboxSpec(image=selected.selected_id)
     images.spec_is_current.return_value = True
     images.reissue.side_effect = RuntimeError("reissue reached")
     try:

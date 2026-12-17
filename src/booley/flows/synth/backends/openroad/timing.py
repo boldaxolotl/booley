@@ -17,6 +17,7 @@ from booley.flows.synth.timing import StaTimingConfig
 
 from .reporting import (
     constraint_check_tcl,
+    hold_timing_tcl,
     path_clocks_tcl,
     perclock_timing_tcl,
     reg2reg_timing_tcl,
@@ -148,6 +149,36 @@ def _pre_repair_snapshot_tcl(config: StaTimingConfig, pre_rpt: str, pre_csv: str
     )
 
 
+def _sta_report_tcl(report_dir: Path, count: int) -> str:
+    """Tcl emitting final setup, hold, per-clock, reg->reg, and constraint reports."""
+    rpt = (report_dir / "overall.rpt").as_posix()
+    csv = (report_dir / "overall.csv.rpt").as_posix()
+    hold_rpt = (report_dir / "hold.rpt").as_posix()
+    reg2reg_rpt = (report_dir / "reg2reg.rpt").as_posix()
+    worst_clocks_block = path_clocks_tcl("STA_WORST_CLOCKS", "[lindex $paths 0]")
+    return (
+        f"set paths [find_timing_paths -path_delay max -sort_by_slack -group_path_count {count}]\n"
+        f"set csv_out [open {{{csv}}} w]\n"
+        "set slacks {}\n"
+        f"foreach path [lrange $paths 0 {count - 1}] {{\n"
+        "  set startpoint_name [get_property [get_property $path startpoint] full_name]\n"
+        "  set endpoint_name [get_property [get_property $path endpoint] full_name]\n"
+        "  set slack [get_property $path slack]\n"
+        '  puts $csv_out [format "%s,%s,%.6f" $startpoint_name $endpoint_name $slack]\n'
+        "  lappend slacks $slack\n"
+        "}\n"
+        "close $csv_out\n"
+        "if {[llength $slacks] > 0} {\n"
+        '  puts [format "STA_WORST_SLACK_NS: %.6f" [lindex $slacks 0]]\n'
+        f"{worst_clocks_block}}}\n"
+        + top_paths_report_tcl("slacks", count, rpt)
+        + hold_timing_tcl(hold_rpt, report_paths=count)
+        + perclock_timing_tcl()
+        + reg2reg_timing_tcl(reg2reg_rpt, report_paths=count)
+        + constraint_check_tcl(report_dir)
+    )
+
+
 def write_openroad_script(
     design_name: str,
     liberty: Path,
@@ -169,9 +200,10 @@ def write_openroad_script(
     controlled by ``config.repair_timing`` and ``config.repair_hold``. No
     trailing ``exit`` — the
     ``-exit`` flag preserves the nonzero-on-error semantics required by
-    physical mode. Reports land at stable ``overall{,.csv}.rpt`` paths and list
-    the worst ``config.report_paths`` setup paths, worst first; the
-    ``STA_*_SLACK_NS`` markers stay the single worst path's slack.
+    physical mode. Reports land at stable ``overall{,.csv}.rpt`` and
+    ``hold.rpt`` paths and list the worst ``config.report_paths`` setup and
+    hold paths, worst first; the ``STA_*_SLACK_NS`` markers stay the single
+    worst path's slack.
     """
     script_path = work_dir / "run_openroad.tcl"
     util = config.utilization_pct
@@ -183,14 +215,7 @@ def write_openroad_script(
     # cwd-relative, NOT work_dir-absolute: the Flow runs OpenROAD in work_dir. Keeping this relative also makes the generated
     # plan relocatable within the Sandbox workspace.
     out_verilog = f"openroad_{design_name}.v"
-    rpt = (report_dir / "overall.rpt").as_posix()
-    csv = (report_dir / "overall.csv.rpt").as_posix()
-    count = config.report_paths
-    reg2reg_block = reg2reg_timing_tcl((report_dir / "reg2reg.rpt").as_posix(), report_paths=count)
-    final_report_block = top_paths_report_tcl("slacks", count, rpt)
-    perclock_block = perclock_timing_tcl()
-    worst_clocks_block = path_clocks_tcl("STA_WORST_CLOCKS", "[lindex $paths 0]")
-
+    sta_report_block = _sta_report_tcl(report_dir, config.report_paths)
     repair_timing_line = _repair_timing_tcl(config)
     pre_rpt = (report_dir / "pre_repair.rpt").as_posix()
     pre_csv = (report_dir / "pre_repair.csv.rpt").as_posix()
@@ -237,21 +262,7 @@ estimate_parasitics -placement
 {pre_repair_block}{repair_timing_line}puts "BOOLEY_STAGE: sta_report"
 report_design_area
 {_INSTANCE_COUNT_LINE}write_verilog {{{out_verilog}}}
-set paths [find_timing_paths -path_delay max -sort_by_slack -group_path_count {count}]
-set csv_out [open {{{csv}}} w]
-set slacks {{}}
-foreach path [lrange $paths 0 {count - 1}] {{
-  set startpoint_name [get_property [get_property $path startpoint] full_name]
-  set endpoint_name [get_property [get_property $path endpoint] full_name]
-  set slack [get_property $path slack]
-  puts $csv_out [format "%s,%s,%.6f" $startpoint_name $endpoint_name $slack]
-  lappend slacks $slack
-}}
-close $csv_out
-if {{[llength $slacks] > 0}} {{
-  puts [format "STA_WORST_SLACK_NS: %.6f" [lindex $slacks 0]]
-{worst_clocks_block}}}
-{final_report_block}{perclock_block}{reg2reg_block}{constraint_check_tcl(report_dir)}""".lstrip()
+{sta_report_block}""".lstrip()
     script_path.write_text(script, encoding="utf-8")
     return script_path
 

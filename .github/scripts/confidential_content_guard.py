@@ -81,9 +81,9 @@ _MAINTAINER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 # A Mergify candidate is a same-repository PR opened by this bot on its queue branch.
 _MERGIFY_BOT_ID = 37929162
 _CANDIDATE_REF_PREFIX = "mergify/merge-queue/"
-# Mergify's first-parent merge commits carry exactly this message; the second
-# parent is the head of queued PR N.
-_CANDIDATE_MERGE_RE = re.compile(r"Merge of #(?P<number>[1-9][0-9]*)")
+# Mergify's first-parent merge commits carry exactly this message (as Mergify
+# writes it, with no `#`); the second parent is the head of queued PR N.
+_CANDIDATE_MERGE_RE = re.compile(r"Merge of PR (?P<number>[1-9][0-9]*)")
 _REPOSITORY_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _REVIEW_LABEL = "confidential-review"
 _ADVISORY_MARKER = "confidential-content-advisory"
@@ -1014,7 +1014,7 @@ def _first_parent_chain(repo: Path, head: str, base: str) -> list[list[str]]:
 def _candidate_merge_exemption(
     repo: Path, full_name: str, oids: list[str]
 ) -> tuple[list[str], str | None] | None:
-    """Return a ``Merge of #N`` commit's exempt commits and, if none, why; else ``None``.
+    """Return a ``Merge of PR N`` commit's exempt commits and, if none, why; else ``None``.
 
     Commits reachable from the second parent and not the first belong to queued
     PR N, and are exempt only when GitHub reports PR N as outside work whose head
@@ -1065,7 +1065,7 @@ def _candidate_exempt_commits(repo: Path, pull_request: dict[str, object]) -> fr
         if exemption[1] is not None:
             print(exemption[1], file=sys.stderr)
     if merges == 0:
-        print("NOTE: candidate has no 'Merge of #N' commit; nothing is exempt", file=sys.stderr)
+        print("NOTE: candidate has no 'Merge of PR N' commit; nothing is exempt", file=sys.stderr)
     return frozenset(exempt)
 
 

@@ -271,7 +271,10 @@ def _synth_tool_fakes(tmp_path: Path, monkeypatch, argv_log: Path) -> SimpleName
     outputs = {
         "sv2v": "sv2v_converted.v",
         "yosys": "stat_core.txt premap_check_core.txt check_core.txt synth_core.v yosys.log",
-        "openroad": "reports/timing/overall.rpt reports/timing/overall.csv.rpt openroad_core.v",
+        "openroad": (
+            "reports/timing/overall.rpt reports/timing/overall.csv.rpt "
+            "reports/timing/hold.rpt openroad_core.v"
+        ),
     }
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

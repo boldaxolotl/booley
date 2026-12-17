@@ -260,7 +260,9 @@ def test_flow_fails_when_one_of_several_runs_of_a_test_fails(tmp_path, monkeypat
         ("reset+short@1", "pass"),
         ("reset+soak@1", "fail"),
     ]
-    assert "booley flow sim --target sim_0 --test=reset+soak@1" in result.outcome.report_text
+    assert "booley flow sim --target sim_0 --test=reset+soak@1 --coverage" in (
+        result.outcome.report_text
+    )
 
 
 def test_coverage_refuses_more_test_runs_than_one_request_allows(tmp_path, monkeypatch):

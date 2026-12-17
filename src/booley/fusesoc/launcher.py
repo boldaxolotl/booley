@@ -12,7 +12,7 @@ Commit's environment, a checkout-run preflight). Booley runs every FuseSoC comma
 even without options: only the launcher loads simplesat on Python 3.15 (#7146).
 
 A second leading option, ``--ignored-dirs-file=PATH``, names a JSON file mapping a library root
-to the real paths its walk must prune (the directories Booley's core library plan ignores);
+to the paths its walk must prune (the directories Booley's core library plan ignores);
 ``IgnoringCoreManager`` adds them to the user's FuseSoC configuration ``ignored_dirs``. It is a
 file because the list can outgrow one command-line argument.
 """
@@ -23,6 +23,7 @@ import argparse
 import functools
 import importlib.util
 import json
+import logging
 import os
 import sys
 from collections.abc import Collection, Mapping, Sequence
@@ -51,7 +52,10 @@ if __name__ == "__main__":  # pragma: no cover - subprocess entry-point
 # Below the install: fusesoc.coremanager imports simplesat (#7146).
 import fusesoc.edalizer
 import fusesoc.fusesoc
+from fusesoc.core import Core
 from fusesoc.coremanager import CoreManager
+
+logger = logging.getLogger("fusesoc.coremanager")
 
 LAUNCHER = Path(__file__).resolve()
 
@@ -229,13 +233,17 @@ class IgnoringCoreManager(CoreManager):
     """
 
     def __init__(
-        self, *args: Any, ignored_dirs: Mapping[str, frozenset[str]], **kwargs: Any
+        self, *args: Any, ignored_dirs: Mapping[str, frozenset[str]] | None = None, **kwargs: Any
     ) -> None:
         super().__init__(*args, **kwargs)
-        self._ignored_by_root = ignored_dirs
+        self._ignored_by_root: Mapping[str, frozenset[str]] = ignored_dirs or {}
 
     def add_library(self, library: Any, ignored_dirs: Collection[str]) -> None:
-        location = os.path.realpath(Path(library.location).expanduser())
+        if not self._ignored_by_root:
+            super().add_library(library, ignored_dirs)
+            return
+        raw = Path(library.location).expanduser().absolute()
+        location = os.path.realpath(raw)
         root = max(
             (r for r in self._ignored_by_root if _is_within(location, r)), key=len, default=None
         )
@@ -244,13 +252,106 @@ class IgnoringCoreManager(CoreManager):
             if root is not None
             else frozenset().union(*self._ignored_by_root.values())
         )
-        if location not in self._ignored_by_root and any(_is_within(location, p) for p in pruned):
+        if (
+            location not in self._ignored_by_root and any(_is_within(location, p) for p in pruned)
+        ) or _traverses_ignored_path(raw, pruned):
             return  # a library rooted in a pruned directory would load the copy first
         super().add_library(library, [*ignored_dirs, *pruned])
 
+    def find_cores(self, library: Any, ignored_dirs: Collection[str]) -> list[Any]:
+        path = Path(library.location).expanduser()
+        if not path.is_dir():
+            raise OSError(f"{path} is not a directory")
+        ignored = frozenset(os.path.normcase(_canonical_ignored_path(d)) for d in ignored_dirs)
+        root_stat = path.stat()
+        visited: set[tuple[int, int]] = {(root_stat.st_dev, root_stat.st_ino)}
+        found_cores: list[Any] = []
+        for walk_root, dirs, files in os.walk(path, followlinks=True):
+            walk_path = Path(walk_root)
+            root_real = Path(os.path.realpath(walk_path))
+            if (
+                "FUSESOC_IGNORE" in files
+                or os.path.normcase(root_real) in ignored
+                or os.path.normcase(_canonical_ignored_path(walk_path)) in ignored
+            ):
+                dirs.clear()
+                continue
+            dirs[:] = self._retained_dirs(walk_path, root_real, dirs, ignored, visited)
+            for name in files:
+                if name.endswith(".core"):
+                    core = self._load_core_file(str(walk_path / name))
+                    if core is not None:
+                        found_cores.append(core)
+        return found_cores
+
+    @staticmethod
+    def _retained_dirs(
+        walk_path: Path,
+        root_real: Path,
+        dirs: list[str],
+        ignored: frozenset[str],
+        visited: set[tuple[int, int]],
+    ) -> list[str]:
+        kept: list[str] = []
+        for name in dirs:
+            if name == ".git":
+                continue
+            child = walk_path / name
+            if (
+                os.path.normcase(root_real / name) in ignored
+                or os.path.normcase(os.path.realpath(child)) in ignored
+            ):
+                continue
+            st = child.stat()
+            dirkey = (st.st_dev, st.st_ino)
+            if dirkey in visited:
+                continue
+            visited.add(dirkey)
+            kept.append(name)
+        return kept
+
+    def _load_core_file(self, core_file: str) -> Any | None:
+        try:
+            capi_version = self._detect_capi_version(core_file)
+            if capi_version != 2:
+                if capi_version == 1:
+                    logger.error(
+                        "Core file %s is in CAPI1 format, which is not supported "
+                        "any more since FuseSoC 2.0. The core file is ignored.",
+                        core_file,
+                    )
+                return None
+            return Core(
+                parser=self.core2parser, core_file=core_file, cache_root=self.config.cache_root
+            )
+        except SyntaxError as exc:
+            logger.warning("Parse error. Ignoring file %s: %s", core_file, exc.msg)
+            self.parse_errors.append((core_file, exc.msg))
+        except (ImportError, ValueError) as exc:
+            logger.warning("Failed to register %s: %s", core_file, exc)
+        return None
+
+
+def _canonical_ignored_path(path: Path | str) -> str:
+    """Canonicalize *path* without resolving a final symlink component."""
+    normalized = Path(os.path.normpath(path))
+    if normalized.is_symlink():
+        return str(Path(os.path.realpath(normalized.parent)) / normalized.name)
+    return os.path.realpath(normalized)
+
+
+def _traverses_ignored_path(path: Path, pruned: Collection[str]) -> bool:
+    """Whether *path* or any of its symlink/directory ancestors is within *pruned*."""
+    normalized = Path(os.path.normpath(path))
+    return any(
+        _is_within(_canonical_ignored_path(ancestor), ignored)
+        for ancestor in (normalized, *normalized.parents)
+        for ignored in pruned
+    )
+
 
 def _is_within(path: str, root: str) -> bool:
-    """Whether the real *path* is *root* or below it."""
+    """Whether *path* is *root* or below it."""
     path, root = os.path.normcase(path), os.path.normcase(root)
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
@@ -268,7 +369,7 @@ def _ignored_dirs_file_option(
             paths = _strings(dirs)
             if not all(Path(p).is_absolute() for p in (root, *paths)):
                 raise ValueError("paths must be absolute")
-            mapping[os.path.realpath(root)] = frozenset(os.path.realpath(p) for p in paths)
+            mapping[os.path.realpath(root)] = frozenset(_canonical_ignored_path(p) for p in paths)
     except OSError as exc:
         parser.error(f"cannot read --ignored-dirs-file {path}: {exc.strerror or exc}")
     # JSONDecodeError and UnicodeDecodeError are ValueErrors; deep nesting is a RecursionError.

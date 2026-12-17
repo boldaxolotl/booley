@@ -200,6 +200,7 @@ class Bench:
         (build / "openroad_dut.v").write_text(self.netlist)
         (timing / "overall.rpt").write_text(f"slack {slack}\n")
         (timing / "overall.csv.rpt").write_text(f"a,b,{slack}\n")
+        (timing / "hold.rpt").write_text(f"hold slack {slack}\n")
         return None
 
     def run(self, *argv: str, target: str = TARGET) -> tuple[object, dict]:
@@ -331,6 +332,9 @@ def test_unchanged_rerun_reuses_openroad_with_producer_label(bench: Bench) -> No
     assert f"REUSED -- OpenROAD results reused from run {producer}" in outcome.report_text
     run_log = work_root_for(bench.root, "synth", TARGET) / "run.log"
     assert f"BOOLEY_OPENROAD_REUSED: run_id={producer}" in run_log.read_text()
+    assert (bench.root / second["artifacts"]["timing"] / "hold.rpt").read_text() == (
+        bench.root / first["artifacts"]["timing"] / "hold.rpt"
+    ).read_text()
 
 
 _IMAGE_VALUES = {

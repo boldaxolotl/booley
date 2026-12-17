@@ -1134,6 +1134,56 @@ def test_build_failure_reports_elaboration_truth_for_every_selected_test(tmp_pat
     ]
     assert result.artifacts == ()
     assert [finding.code for finding in result.findings] == ["COV_COVERAGE_BUILD_FAILED"]
+    assert [run.attributes.get("execution") for run in result.runs] == [
+        "blocked_by_build",
+        "blocked_by_build",
+    ]
+    from booley.flows.sim.coverage_acceptance import coverage_run_grade
+
+    assert [coverage_run_grade(run) for run in result.runs] == ["error", "error"]
+    assert "Hint:" not in result.findings[0].message
+
+
+@pytest.mark.parametrize(
+    ("output", "expected_flag"),
+    [
+        (
+            "%Warning-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+            "%Error: Exiting due to 2 warning(s)\n"
+            "%Error: Command Failed /usr/local/bin/verilator_bin",
+            "-Wno-UNOPTFLAT",
+        ),
+        (
+            "... See https://verilator.org/warn/UNOPTFLAT?v=5.046\n"
+            "%Error: Exiting due to 1 warning(s)",
+            "-Wno-UNOPTFLAT",
+        ),
+        (
+            "%Warning-WIDTH: rtl/counter.sv:2:1: Operator expects 32 bits\n"
+            "%Error-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+            "%Error: Exiting due to 1 error(s)\n"
+            "%Error: Command Failed /usr/local/bin/verilator_bin",
+            "-Wno-UNOPTFLAT",
+        ),
+    ],
+    ids=["warning-epilogue", "warn-url-tail", "werror-unoptflat"],
+)
+def test_build_failure_warning_hint_covers_instrumentation_warnings(
+    tmp_path: Path, output: str, expected_flag: str
+) -> None:
+    class _WarningBuildExecution(_NoExecution):
+        def build(self, request) -> SimulationBuildResult:
+            return SimulationBuildResult(success=False, output=output)
+
+    result = collect(_request(tmp_path, "a", sources=()), _WarningBuildExecution())
+
+    assert result.status == "collector_error"
+    assert [finding.code for finding in result.findings] == ["COV_COVERAGE_BUILD_FAILED"]
+    message = result.findings[0].message
+    assert "Hint:" in message
+    assert expected_flag in message
+    assert "-Wno-fatal" in message
+    assert "flow_options.verilator_options" in message
 
 
 def test_collector_rejects_any_verilator_other_than_the_exact_safe_pin(tmp_path: Path) -> None:
