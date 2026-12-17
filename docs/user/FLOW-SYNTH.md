@@ -452,7 +452,7 @@ per Target), synthesis has two settings:
 [flows.synth]
 timeout_ms = 5400000
 fail_on_timing_violation = false   # true: timing violations are FAIL (exit 1)
-timing_report_paths = 10           # worst setup paths listed per timing report
+timing_report_paths = 10           # worst paths listed per timing report
 ```
 
 List intentional latches and loops as [Synth Waivers](#synth-waivers).
@@ -462,12 +462,14 @@ placeholders. Turn it on once they are real, so a CI step that reads only the
 exit code doesn't treat a design missing timing as success.
 
 `timing_report_paths` (integer, at least 1; a smaller value stops the run
-with a configuration error) sets how many setup paths the timing reports in
-`artifacts/synth_<target>/timing/` list: `overall.rpt`, `overall.csv.rpt`, the `pre_repair`
-pair (written only when timing repair runs), and `reg2reg.rpt` (only when the
-design has registers). Each lists the worst path to each of the N worst
-endpoints, worst first; a design with fewer paths lists those it has. Worst slack, critical path, Fmax, and the verdict
-still come from the single worst path.
+with a configuration error) sets how many paths the timing reports in
+`artifacts/synth_<target>/timing/` list: `overall.rpt` and `overall.csv.rpt`
+(setup), `hold.rpt` (hold / min-delay), the `pre_repair` setup pair (written
+only when timing repair runs), and `reg2reg.rpt` (setup between registers,
+only when the design has registers). Each lists the worst path to each of
+the N worst endpoints, worst first; a design with fewer paths lists those it
+has. Worst setup and hold slack, critical path, Fmax, and the verdict still
+come from the single worst path.
 
 Everything about how the design is built lives on the Target in the `.core`
 file, not in `booley.toml`: see the [Target settings](#running-synthesis) and

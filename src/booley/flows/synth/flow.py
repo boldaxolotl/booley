@@ -306,7 +306,7 @@ def _fail_on_timing_violation(work_dir: Path) -> bool:
 
 
 def _timing_report_paths(work_dir: Path) -> int | None:
-    """``[flows.synth].timing_report_paths`` — worst setup paths per timing report.
+    """``[flows.synth].timing_report_paths`` — worst setup and hold paths per timing report.
 
     ``None`` when unset, so the backend default applies. The count is a
     report-size policy, not a recipe input: it must not enter the recipe

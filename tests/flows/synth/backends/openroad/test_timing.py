@@ -205,25 +205,45 @@ class TestWriteScript:
         assert "break" not in csv_loop
         assert "lappend slacks $slack" in csv_loop
         assert "report_design_area" in text
+        hold_query = (
+            "set _hold_paths [find_timing_paths -path_delay min "
+            "-sort_by_slack -group_path_count 10]"
+        )
+        hold_loop = (
+            "foreach _hold_p [lrange $_hold_paths 0 9] "
+            "{ lappend _hold_slacks [get_property $_hold_p slack] }"
+        )
+        hold_capped = (
+            "report_checks -path_delay min -sort_by_slack -group_path_count 10 "
+            "-slack_max [expr {[lindex $_hold_slacks end] + 1e-6}] > "
+        )
+        assert hold_query in text
+        assert hold_loop in text
+        assert hold_capped in text
+        assert "reports/hold.rpt}" in text.replace(str(tmp_path) + "/", "")
+        assert text.index("overall.rpt}") < text.index(hold_query) < text.index(hold_loop)
+        assert text.index(hold_loop) < text.index(hold_capped) < text.index("STA_PERCLOCK")
 
     def test_custom_report_paths_apply_to_every_diagnostic_report(self, tmp_path):
         text = self._write(tmp_path, report_paths=3)
         reports = self._lines(text, "report_checks")
-        # overall and pre-repair: capped plus the "No paths" fallback; reg2reg: capped.
-        assert len(reports) == 5
+        # overall, hold and pre-repair: capped plus the "No paths" fallback; reg2reg: capped.
+        assert len(reports) == 7
         assert all("-group_path_count 3 " in line for line in reports)
         # The cap carries the rounding margin (get_property slack is rounded).
         cap = "-slack_max [expr {[lindex"
-        assert sum(cap in line and "+ 1e-6}]" in line for line in reports) == 3
+        assert sum(cap in line and "+ 1e-6}]" in line for line in reports) == 4
         assert sum("reg2reg.rpt" in line for line in reports) == 1
         assert sum("pre_repair.rpt" in line for line in reports) == 2
         assert sum("overall.rpt" in line for line in reports) == 2
+        assert sum("hold.rpt" in line and "-path_delay min" in line for line in reports) == 2
         queries = self._lines(text, "find_timing_paths")
-        # overall, pre-repair and reg2reg take N; the per-clock marker queries stay at 1.
-        assert sum("-group_path_count 3" in line for line in queries) == 3
+        # overall, hold, pre-repair and reg2reg take N; the per-clock marker queries stay at 1.
+        assert sum("-group_path_count 3" in line for line in queries) == 4
         assert sum("-group_path_count 1" in line for line in queries) == 2
-        assert len(queries) == 5
+        assert len(queries) == 6
         assert "foreach path [lrange $paths 0 2] {" in text
+        assert "foreach _hold_p [lrange $_hold_paths 0 2] {" in text
         assert "foreach _pp [lrange $_pre_paths 0 2] {" in text
         assert "foreach _p [lrange $_r2r 0 2] {" in text
         assert "-group_path_count 10" not in text
