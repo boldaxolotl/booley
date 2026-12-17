@@ -56,6 +56,7 @@ from booley.harness.setup.line_endings import (
     reconcile_project_line_endings,
 )
 from booley.runtime import runtime_context
+from booley.runtime.images import ImageLifecycleError, is_externally_managed
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.worktrees import list_worktrees
 from booley.targets.catalog import TargetCatalog
@@ -280,28 +281,45 @@ def _report_repository_line_endings(
     report.pass_(f"{identity}: working tree is container-safe (no CRLF checkouts, autocrlf off)")
 
 
+@dataclass(frozen=True, slots=True)
+class _WorktreePolicyContext:
+    project_root: Path
+    inferred_host: bool
+    capable: bool
+    inside_runtime: bool
+    host_version: tuple[int, int, int] | None
+    sandbox_version: tuple[int, int, int] | None
+    external_image: bool
+
+
+def is_external_sandbox_image(project_root: Path) -> bool:
+    """Return whether *project_root* configures an externally managed Sandbox Image."""
+    try:
+        return is_externally_managed(resolve_main_checkout_root(project_root))
+    except (ImageLifecycleError, OSError):
+        return False
+
+
 def inspect_worktree_portability(request: WorktreePortabilityRequest) -> DiagnosticReport:
     """Inspect repository policy and every live worktree without repair."""
     report = Findings()
-    repositories = worktree_policy_repositories(
-        request.project.project_root, booley_dir=request.project.booley_dir
-    )
-    policies = {
-        repository: read_local_config(repository, WORKTREE_RELATIVE_KEY)
-        for repository in repositories
-    }
-    inferred_host = request.inside_runtime and policies[request.project.project_root] == "true"
-    host_version, sandbox_version = _inspect_git_versions(request, report, inferred_host)
-    extensions = _inspect_repository_policies(
-        repositories, report, policies, inferred_host, request.project.project_root
+    root = request.project.project_root
+    repositories = worktree_policy_repositories(root, booley_dir=request.project.booley_dir)
+    policies = {repo: read_local_config(repo, WORKTREE_RELATIVE_KEY) for repo in repositories}
+    inferred_host = request.inside_runtime and policies[root] == "true"
+    external_image = is_external_sandbox_image(root)
+    host_ver, sandbox_ver = _inspect_git_versions(
+        request, report, inferred_host, external_image=external_image
     )
     minimum = RELATIVE_WORKTREE_MIN_GIT_VERSION
-    known_old = any(
-        version is not None and version < minimum for version in (host_version, sandbox_version)
+    known_old = any(ver is not None and ver < minimum for ver in (host_ver, sandbox_ver))
+    capable = (inferred_host or (host_ver is not None and host_ver >= minimum)) and (
+        sandbox_ver is not None and sandbox_ver >= minimum
     )
-    capable = (inferred_host or (host_version is not None and host_version >= minimum)) and (
-        sandbox_version is not None and sandbox_version >= minimum
+    ctx = _WorktreePolicyContext(
+        root, inferred_host, capable, request.inside_runtime, host_ver, sandbox_ver, external_image
     )
+    extensions = _inspect_repository_policies(repositories, report, policies, ctx)
     if any(extensions) and known_old:
         report.fail(
             "relative-worktree repository format is enabled but one Git side is older than 2.48",
@@ -312,14 +330,14 @@ def inspect_worktree_portability(request: WorktreePortabilityRequest) -> Diagnos
             "relative-worktree repository format is enabled but one Git side could not be verified",
             "restore access to both Git clients and rerun Doctor before changing worktrees",
             check_id="git.worktree-portability",
-            subject=str(request.project.project_root),
+            subject=str(root),
         )
     elif not capable:
         report.warn(
             "new worktrees use the container-only absolute-link fallback; "
             "run Git in the Sandbox and do not run host `git worktree prune`",
             check_id="git.worktree-portability",
-            subject=str(request.project.project_root),
+            subject=str(root),
         )
     _inspect_live_worktrees(request.project, report)
     return report.report()
@@ -334,11 +352,15 @@ def _git_version_at(*command: str) -> tuple[int, int, int] | None:
 
 
 def _inspect_git_versions(
-    request: WorktreePortabilityRequest, report: Findings, inferred_host: bool = False
+    request: WorktreePortabilityRequest,
+    report: Findings,
+    inferred_host: bool = False,
+    *,
+    external_image: bool = False,
 ) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]:
     current = _git_version_at("git", "--version")
     if request.inside_runtime:
-        _report_git_version("Sandbox Git", current, report)
+        _report_git_version("Sandbox Git", current, report, external_image=external_image)
         if inferred_host:
             report.note(
                 "host Git capability inferred from checkout worktree.useRelativePaths=true "
@@ -365,30 +387,86 @@ def _inspect_git_versions(
             "--rm",
             # Inspection never pulls: a missing image leaves its Git unverified.
             "--pull=never",
+            "--entrypoint=git",
             request.sandbox_image,
-            "git",
             "--version",
         )
         if request.docker_exe
         else None
     )
-    _report_git_version("Sandbox Image Git", sandbox, report)
+    _report_git_version("Sandbox Image Git", sandbox, report, external_image=external_image)
     return current, sandbox
 
 
 def _report_git_version(
-    label: str, version: tuple[int, int, int] | None, report: Findings
+    label: str,
+    version: tuple[int, int, int] | None,
+    report: Findings,
+    *,
+    external_image: bool = False,
 ) -> None:
     minimum = RELATIVE_WORKTREE_MIN_GIT_VERSION
     if version is not None and version >= minimum:
         report.pass_(f"{label} {'.'.join(map(str, version))} supports relative worktrees")
         return
     detail = "is older than 2.48" if version is not None else "could not be verified"
+    fix = "install or restore Git 2.48 or newer"
+    if external_image and label in {"Sandbox Image Git", "Sandbox Git"}:
+        fix = (
+            "ensure the configured [sandbox].image is present locally and can run "
+            "`git --version` (Git 2.48 or newer)"
+            if version is None and label == "Sandbox Image Git"
+            else "update the configured [sandbox].image to ship Git 2.48 or newer"
+        )
     report.warn(
         f"{label} {detail}",
-        "install or restore Git 2.48 or newer",
+        fix,
         check_id="git.worktree-portability",
         subject=label.lower().replace(" ", "-"),
+    )
+
+
+def _external_image_policy_fix(ctx: _WorktreePolicyContext) -> str:
+    if ctx.inside_runtime:
+        return (
+            "update the configured [sandbox].image to ship Git 2.48 or newer, "
+            "then verify with `booley host doctor` on the host"
+        )
+    if ctx.sandbox_version is not None:
+        return (
+            "update the configured [sandbox].image to ship Git 2.48 or newer, "
+            "then rerun `booley host doctor`"
+        )
+    return (
+        "ensure the configured [sandbox].image is present locally and supports "
+        "`git --version` (>= 2.48), then rerun `booley host doctor`"
+    )
+
+
+def _worktree_policy_fix(policy: str | None, ctx: _WorktreePolicyContext) -> str:
+    minimum = RELATIVE_WORKTREE_MIN_GIT_VERSION
+    init_hint = f"run {runtime_context.booley_init_hint(code=True, checkout=ctx.project_root)}"
+    if ctx.capable:
+        return init_hint
+    sandbox_ok = ctx.sandbox_version is not None and ctx.sandbox_version >= minimum
+    if ctx.external_image and not sandbox_ok:
+        return _external_image_policy_fix(ctx)
+    if policy != "false":
+        return init_hint
+    if ctx.inside_runtime:
+        return (
+            "run `booley host doctor` on the host to verify host and Sandbox Image Git (>= 2.48)"
+            if sandbox_ok
+            else "ensure the Sandbox Image provides Git 2.48 or newer, "
+            "then verify with `booley host doctor` on the host"
+        )
+    if ctx.host_version is None or ctx.host_version < minimum:
+        return "install or upgrade host Git to 2.48 or newer, then rerun `booley host doctor`"
+    return (
+        "update the Sandbox Image to Git 2.48 or newer, then rerun `booley host doctor`"
+        if ctx.sandbox_version is not None
+        else "ensure Docker and the Sandbox Image can run `git --version` (>= 2.48), "
+        "then rerun `booley host doctor`"
     )
 
 
@@ -396,8 +474,7 @@ def _inspect_repository_policies(
     repositories: tuple[Path, ...],
     report: Findings,
     policies: Mapping[Path, str | None],
-    inferred_host: bool,
-    project_root: Path,
+    ctx: _WorktreePolicyContext,
 ) -> tuple[bool, ...]:
     extensions: list[bool] = []
     for repository in repositories:
@@ -413,10 +490,10 @@ def _inspect_repository_policies(
                 + (
                     "; worktrees use the container-only absolute-link fallback; "
                     "run Git in the Sandbox and do not run host `git worktree prune`"
-                    if inferred_host
+                    if ctx.inferred_host
                     else ""
                 ),
-                f"run {runtime_context.booley_init_hint(code=True, checkout=project_root)}",
+                _worktree_policy_fix(policy, ctx),
                 check_id="git.worktree-portability",
                 subject=str(repository),
             )
