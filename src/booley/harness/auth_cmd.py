@@ -46,15 +46,12 @@ _MODE_DESC = {
 
 
 def _policy_note(policy: str, cli: str | None = None) -> None:
-    """State the auth policy and where its credentials come from, in words.
+    """State the auth policy in words.
 
     A Project report names the CLI each policy belongs to.
     """
     prefix = f"{cli}: " if cli else ""
-    note(
-        f"{prefix}auth policy '{policy}'; "
-        "credentials come from the environment this command inherited"
-    )
+    note(f"{prefix}auth policy '{policy}'")
 
 
 def _report_gateway_status(app: str | None, label: str | None = None) -> int:
