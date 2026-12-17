@@ -9,8 +9,12 @@ rules in its description are :data:`booley.measurement.measuring_rules.MEASURING
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
+from booley.core.exit_codes import EXIT_CANCELLED
 from booley.mcp.report_encoding import ReportEncoder
 from booley.measurement.mcp_job import MEASURE_ENDPOINT
 from booley.measurement.measuring_rules import MEASURING_RULES
@@ -90,7 +94,76 @@ def measure_argv(arguments: dict[str, Any]) -> list[str]:
     return argv
 
 
-def result_text(exit_code: int, stdout: str, stderr: str, report: dict[str, Any] | None) -> str:
+def _find_stored_run(run_id: str | None, work_dir: str | None) -> tuple[bool, Path | None]:
+    """Read-only lookup of a cancelled run document in the Project and ``--target`` stores.
+
+    Returns ``(checked, path)``: ``checked`` is ``True`` only when every store root was
+    cleanly absent or scanned without error, so callers never claim nothing was stored on an
+    unreadable or unresolvable store.
+    """
+    if not run_id or not work_dir:
+        return False, None
+    try:
+        main = BooleyPaths.for_checkout(Path(work_dir)).common_dir
+    except (OSError, ValueError, RuntimeError):
+        return False, None
+    roots = (
+        booley_dir_parts.MEASUREMENTS.under(main),
+        booley_dir_parts.MEASUREMENTS.under(
+            booley_dir_parts.JOB_LOGS.under(main) / "standalone" / run_id
+        ),
+    )
+    for root in roots:
+        if not root.exists():
+            continue
+        if not root.is_dir():
+            return False, None
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            return False, None
+        for tree in entries:
+            candidate = tree / f"{run_id}.json"
+            if candidate.is_file():
+                return True, candidate
+    return True, None
+
+
+def cancelled_summary(
+    report: dict[str, Any] | None, *, run_id: str | None = None, work_dir: str | None = None
+) -> str | None:
+    """Bounded storage-outcome summary for a cancelled ``measure`` Job, or ``None``."""
+    if report is not None:
+        summary = report.get("summary")
+        if (
+            report.get("endpoint") == MEASURE_ENDPOINT
+            and report.get("exit_code") == EXIT_CANCELLED
+            and isinstance(summary, str)
+        ):
+            return summary
+        return None
+    checked, stored_path = _find_stored_run(run_id, work_dir)
+    if stored_path is not None:
+        lines = [f"Run {run_id}: cancelled"]
+        markdown = stored_path.with_suffix(".md")
+        if markdown.is_file():
+            lines.append(f"Markdown: {markdown}")
+        lines.append(f"JSON: {stored_path}")
+        return "\n".join(lines)
+    if checked:
+        return "cancelled; nothing stored"
+    return "cancelled; storage outcome unknown (measurement result unavailable)"
+
+
+def result_text(
+    exit_code: int,
+    stdout: str,
+    stderr: str,
+    report: dict[str, Any] | None,
+    *,
+    run_id: str | None = None,
+    work_dir: str | None = None,
+) -> str:
     """The final result: the exit status, the whole summary, then the notes and exit rule.
 
     The summary is the bounded text the process published; it sits outside the truncated
@@ -99,19 +172,26 @@ def result_text(exit_code: int, stdout: str, stderr: str, report: dict[str, Any]
     """
     summary = None if report is None else report.get("summary")
     if (
-        report is None
-        or report.get("endpoint") != MEASURE_ENDPOINT
-        or not isinstance(summary, str)
-        or report.get("exit_code") != exit_code
+        report is not None
+        and report.get("endpoint") == MEASURE_ENDPOINT
+        and isinstance(summary, str)
+        and report.get("exit_code") == exit_code
     ):
+        rendered: str | None = summary
+    elif report is None and exit_code == EXIT_CANCELLED:
+        rendered = cancelled_summary(None, run_id=run_id, work_dir=work_dir)
+    else:
+        rendered = None
+    if rendered is None:
         return ReportEncoder.text_result(exit_code, stdout, stderr, report)
     head, _, notes = ReportEncoder.text_result(exit_code, "", stderr, None).partition("\n")
-    return "\n".join([head, summary, *([notes] if notes else [])])
+    return "\n".join([head, rendered, *([notes] if notes else [])])
 
 
 __all__ = [
     "MEASURE_ENDPOINT",
     "MEASURE_TOOL_NAME",
+    "cancelled_summary",
     "measure_argv",
     "measure_tool_def",
     "result_text",

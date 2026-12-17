@@ -41,6 +41,8 @@ def _after(stamp: str, seconds: float) -> float:
         (1, False, jobrec.STATUS_FAILED),
         # A timeout-killed run must never read as success.
         (0, True, jobrec.STATUS_FAILED),
+        (130, False, jobrec.STATUS_CANCELLED),
+        (130, True, jobrec.STATUS_FAILED),
     ],
 )
 def test_terminal_status(exit_code: int, timed_out: bool, expected: str) -> None:
