@@ -153,7 +153,7 @@ Every endpoint inherits these arguments and adds only its own:
 |---|---|
 | `-C`/`--project PATH` | Project Root, on the human CLI; MCP and the internal parser use `work_dir` |
 | `--report-dir` | Where `report.json` lands |
-| `--target` | The Target or Targets to operate on; repeat it or pass a comma-separated list. `self.args.target` always holds one comma-separated string |
+| `--target` | The Target or Targets to operate on; repeat it or pass a comma-separated list (`self.args.target` holds one comma-separated string, or `""` when optional and omitted). Omitted from the CLI and MCP schema when `accepts_target = False` |
 
 The MCP schema is generated from the same argparse parser, so a new argument
 reaches both the CLI and MCP without extra code. An endpoint may supply its
@@ -177,6 +177,36 @@ base handles the timeout, process-tree cleanup, and output capture. A Flow
 that needs more than one subprocess overrides `_run()` instead.
 `_load_flow_config(name, work_dir)` from `booley.flows.flow_config` returns its
 `[flows.<name>]` table.
+
+| Class attribute | Default | Meaning |
+|---|---|---|
+| `target_required` | `True` | Requires `--target` on the CLI and `target` in the MCP schema when `accepts_target` is `True`; set `False` to make `--target` optional (`self.args.target` becomes `""` when omitted) |
+| `accepts_target` | `True` | Registers `--target` on the CLI and `target` in the MCP schema; set `False` to omit `--target` from both and reject it during argument parsing (`self.args` has no `target` attribute; `target_required` has no effect) |
+| `non_persisting_dry_run` | `False` | When `True` and `self.args.dry_run` is truthy, skips Job admission, `build/` setup, flow-start cleanup, and `report.json` persistence |
+
+For a targetless Custom Flow that never operates on a Target, set
+`accepts_target = False` so callers cannot pass a stray `--target`. Use
+`target_required = False` instead when `--target` is optional and the Flow
+supports both targeted and targetless runs.
+
+Unlike built-in Flows, `BooleyFlow` does not inherit `--dry-run`. To support
+dry runs in a Custom Flow, register `--dry-run` in `_add_args`:
+
+```python
+def _add_args(self, parser):
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Validate inputs without running the check"
+    )
+```
+
+Because MCP schemas are extracted from the argparse parser, this also exposes a
+boolean `dry_run` parameter (default `False`) over MCP. Handle
+`self.args.dry_run` either by passing a dry-run flag to the subprocess in
+`_build_command()` or by overriding `_run()` to return an `McpToolResult`
+directly without starting a subprocess (returning `[]` from `_build_command()`
+fails with `EXIT_ERROR`, `"No command to execute"`). Set
+`non_persisting_dry_run = True` on the class if dry runs should skip Job
+admission and report persistence like built-in Flows.
 
 Booley points Python bytecode and pytest caches for Project endpoints and their
 subprocesses at runtime storage, so a Custom Flow must not depend on cache
