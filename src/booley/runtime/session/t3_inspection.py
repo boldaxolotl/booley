@@ -94,11 +94,7 @@ def inspect_ui(project_root: Path) -> DiagnosticReport:
         return findings.report()
     if state is None:
         _ui_not_applicable(findings, "the Sandbox is not running")
-    elif (
-        state.t3 in ("off", incontainer_setup.T3_PORT_TAKEN)
-        and state.relay is None
-        and state.relay_error is None
-    ):
+    elif state.ui_off:
         # No relay is recorded: `session up` started no UI that is still meant to run.
         reason = "the UI is off (booley session up --no-ui)"
         if state.dashboard == "running":  # someone started it by hand
