@@ -723,6 +723,9 @@ def test_cancel_stops_a_live_child_of_an_earlier_server(app, monkeypatch, slot, 
             child.kill()
             child.wait(timeout=hang_guard_s())
     assert text.startswith(answer)
+    if slot != "waiter":
+        assert "was force-killed" not in text
+        assert "up to 0s grace before force-kill" in text
     # POSIX exposes the terminating signal; Windows taskkill uses its own nonzero status.
     assert returncode == -signal.SIGTERM if sys.platform != "win32" else returncode != 0
     record = jobrec.read_record("sim-live", root=session_jobs_dir())

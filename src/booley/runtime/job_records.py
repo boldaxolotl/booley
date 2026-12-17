@@ -43,6 +43,7 @@ from booley.core.boundary import (
     require_list,
     require_str,
 )
+from booley.core.exit_codes import EXIT_CANCELLED
 from booley.core.sharing_retry import read_file_bytes, replace_file
 from booley.core.timefmt import parse_timestamp
 from booley.runtime.display_identity import DisplayScope
@@ -161,7 +162,13 @@ def target_arg(argv: list[str]) -> str | None:
 
 def terminal_status(exit_code: int, timed_out: bool) -> str:
     """Map a finished subprocess outcome to a terminal job status."""
-    return STATUS_DONE if (exit_code == 0 and not timed_out) else STATUS_FAILED
+    if timed_out:
+        return STATUS_FAILED
+    if exit_code == 0:
+        return STATUS_DONE
+    if exit_code == EXIT_CANCELLED:
+        return STATUS_CANCELLED
+    return STATUS_FAILED
 
 
 def make_run_id(endpoint: str, started_compact: str, counter: int) -> str:

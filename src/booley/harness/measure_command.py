@@ -50,6 +50,7 @@ from types import FrameType
 from typing import Any, NoReturn, TypeVar
 
 from booley.core.booley_dir import BooleyPaths
+from booley.core.exit_codes import EXIT_CANCELLED
 from booley.harness.checkout_flow import CheckoutFlowError, run_post_setup_hook
 from booley.harness.measure_children import (
     ChildPlan,
@@ -88,6 +89,7 @@ from booley.targets.domain import FuseSocError
 NOTHING_IN_SCOPE = "nothing to measure, add a `[target.flow]` table"
 _EXIT_REFUSED = 2
 _CANCEL_NOTICE = "cancelling: stopping the running Flows (up to 30 s)"
+_CANCELLED_NOTHING_STORED = "cancelled before any Flow finished; nothing stored"
 _SHORT = 12  # hex digits of a commit shown in a notice
 _CANCEL_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
 
@@ -215,7 +217,12 @@ def _guarded(project_root: Path, request: MeasureRequest, hooks: _JobHooks) -> i
     code = _EXIT_REFUSED
     try:
         with _cancel_signals() as signals:
-            code = _measure(project_root, request, hooks, signals)
+            try:
+                code = _measure(project_root, request, hooks, signals)
+            except KeyboardInterrupt:
+                if signals.interruptible and hooks.publish is not None:
+                    hooks.publish(EXIT_CANCELLED, _CANCELLED_NOTHING_STORED)
+                raise
     except MeasureRefusedError as refusal:
         print(f"ERROR: {refusal}", file=sys.stderr)
     except Exception as failure:  # noqa: BLE001 — the command boundary: infrastructure failures
@@ -490,8 +497,7 @@ def _measure_commit(
         flow_reports = _flow_reports(outcome)  # read before the status: a late signal counts
         status = RunStatus.CANCELLED if signals.is_set() else outcome.status
         if status is RunStatus.CANCELLED and not any(t.finished for t in outcome.tables):
-            print("cancelled before any Flow finished; nothing stored", file=sys.stderr)
-            raise KeyboardInterrupt
+            _abort_unstored(hooks)
         run = MeasurementRun(
             run_id,
             keyed,
@@ -513,7 +519,7 @@ def _measure_commit(
     build_view = _view_builder(project_root, main, stored, commit, request, preflight.scope)
     # A signal while storing leaves a complete run: the exit must agree with what is stored.
     if status is RunStatus.CANCELLED:
-        _report_cancelled(stored.run_id, build_view, request)
+        _report_cancelled(stored, build_view, request, hooks)
     view = _reported(hooks, build_view())
     write_markdown_report(view)
     code = measure_exit_code(
@@ -547,24 +553,44 @@ def _view_builder(
     )
 
 
+def _abort_unstored(hooks: _JobHooks) -> NoReturn:
+    """Publish and print the unstored-cancellation outcome, then end as a Ctrl-C."""
+    if hooks.publish is not None:
+        hooks.publish(EXIT_CANCELLED, _CANCELLED_NOTHING_STORED)
+    print(_CANCELLED_NOTHING_STORED, file=sys.stderr)
+    raise KeyboardInterrupt
+
+
 def _report_cancelled(
-    run_id: str, build_view: Callable[[], dict[str, Any]], request: MeasureRequest
+    stored: StoredRun,
+    build_view: Callable[[], dict[str, Any]],
+    request: MeasureRequest,
+    hooks: _JobHooks,
 ) -> NoReturn:
     """Report a cancelled run that is already stored, then end as a Ctrl-C.
 
     No failure to report may change the exit: the run is stored as cancelled.
     """
+    run_id = stored.run_id
     view = _best_effort(f"the report of cancelled run {run_id} cannot be built", build_view)
     if view is not None:
-        _report_view(run_id, view, request)
+        _report_view(run_id, view, request, hooks)
+    elif hooks.publish is not None:
+        hooks.publish(EXIT_CANCELLED, f"Run {run_id}: cancelled\nJSON: {stored.path}")
     raise KeyboardInterrupt
 
 
-def _report_view(run_id: str, view: dict[str, Any], request: MeasureRequest) -> None:
-    """Write the Markdown report of a cancelled run, then print it; each failure is a note."""
+def _report_view(
+    run_id: str, view: dict[str, Any], request: MeasureRequest, hooks: _JobHooks
+) -> None:
+    """Write the Markdown report of a cancelled run, publish its MCP summary, then print it."""
     _best_effort(
         f"the Markdown report of cancelled run {run_id} cannot be written",
         lambda: write_markdown_report(view),
+    )
+    _best_effort(
+        f"the MCP summary of cancelled run {run_id} cannot be published",
+        lambda: _publish(hooks, EXIT_CANCELLED, view),
     )
     _best_effort(
         f"the report of cancelled run {run_id} cannot be printed",
