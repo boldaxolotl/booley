@@ -462,8 +462,8 @@ _PARSE_ERRORS = {
     "prepare-require": ([*_PREPARE, "codex/x", "--require", "docker"], "only valid", None),
     "prepare-test-profile": ([*_PREPARE, "codex/x", "--test-profile", "full"], "only valid", None),
     "publish-removed": (["--phase", "publish"], "invalid choice", None),
-    "no-prefix": ([*_PREPARE, "feature/x"], "new local", None),
-    "git-refuses": ([*_PREPARE, "codex/x..y"], "new local", "real"),
+    "git-refuses": ([*_PREPARE, "bad..name"], "new local", "real"),
+    "git-refuses-lock": ([*_PREPARE, "x.lock"], "new local", "real"),
     "git-refused": ([*_PREPARE, "codex/ok"], "new local", "refused"),
     "git-missing": ([*_PREPARE, "codex/ok"], "new local", "missing"),
 }
@@ -471,7 +471,7 @@ _PARSE_ERRORS = {
 
 @pytest.mark.parametrize("case", _PARSE_ERRORS)
 def test_parse_errors_name_the_rule(case, monkeypatch, capsys):
-    """The codex/ prefix is gated locally; every other ref rule is Git's."""
+    """Every branch-name rule is Git's; the error names no prefix."""
     argv, message, git_answer = _PARSE_ERRORS[case]
     fake = GitCommandFake.install(monkeypatch)
     if git_answer == "refused":
@@ -480,7 +480,9 @@ def test_parse_errors_name_the_rule(case, monkeypatch, capsys):
         fake.crash("check-ref-format", error=OSError())
     with pytest.raises(SystemExit):
         readiness.main(argv)
-    assert message in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert message in error
+    assert "codex/" not in error
     checked = [["git", "check-ref-format", "--branch", argv[-1]]] if git_answer else []
     assert fake.commands == checked
 
@@ -507,7 +509,7 @@ def test_usage_errors_render_as_blocked_json(tmp_path, monkeypatch, capsys, pypr
 
 
 def _branch_exists(root, fake, monkeypatch):
-    git(root, "branch", "codex/x")
+    git(root, "branch", "feat/x")
 
 
 def _dirty(root, fake, monkeypatch):
@@ -516,7 +518,7 @@ def _dirty(root, fake, monkeypatch):
 
 def _symlink_escape(root, fake, monkeypatch):
     (root / ".worktrees").mkdir()
-    (root / ".worktrees" / "x").symlink_to(root.parent / "missing", target_is_directory=True)
+    (root / ".worktrees" / "feat-x").symlink_to(root.parent / "missing", target_is_directory=True)
 
 
 def _tracking(root, fake, monkeypatch, *, drifted=False):
@@ -539,7 +541,7 @@ def _bad_policy(root, fake, monkeypatch):
 
 
 _FRESH = dict.fromkeys(PREPARE_IDS, "ready")
-_WORKTREE = ".worktrees/x"
+_WORKTREE = ".worktrees/feat-x"
 # case: (setup, --worktree-path under the checkout, expected statuses, planned worktree path)
 _PREPARE_CASES = {
     "fresh": (None, None, _FRESH, _WORKTREE),
@@ -565,14 +567,34 @@ def test_prepare_reports_each_check(checkout, monkeypatch, capsys, case):
     (root / "nested").mkdir()
     monkeypatch.chdir(root / "nested")  # the checkout is found from a subfolder
     path = ["--worktree-path", str(root / requested)] if requested else []
-    document = _report(capsys, *_PREPARE, "codex/x", *path)
+    document = _report(capsys, *_PREPARE, "feat/x", *path)
     assert {key: document["by_id"][key]["status"] for key in statuses} == statuses
     assert document["exit"] == int("blocked" in statuses.values())
     argv = [command["argv"] for command in document["commands"]]
     worktree = [str((root / planned).resolve())] if planned else []
     assert argv == (
-        [["git", "worktree", "add", "-b", "codex/x", *worktree, "main"]] if planned else []
+        [["git", "worktree", "add", "-b", "feat/x", *worktree, "main"]] if planned else []
     )
+
+
+@pytest.mark.parametrize(
+    ("branch", "folder"),
+    [
+        ("plain-name", "plain-name"),
+        ("fix/issue-1-y", "fix-issue-1-y"),
+        ("feat/a/b", "feat-a-b"),
+        ("codex/x", "codex-x"),
+    ],
+)
+def test_prepare_accepts_any_git_branch_name(checkout, monkeypatch, capsys, branch, folder):
+    """No prefix is required, and the default worktree folder keeps the whole name."""
+    root = checkout.resolve()
+    monkeypatch.chdir(root)
+    document = _report(capsys, *_PREPARE, branch)
+    assert document["exit"] == 0
+    worktree = str((root / ".worktrees" / folder).resolve())
+    argv = [command["argv"] for command in document["commands"]]
+    assert argv == [["git", "worktree", "add", "-b", branch, worktree, "main"]]
 
 
 def test_prepare_escalation_is_visible_in_human_output(checkout, monkeypatch, capsys):
