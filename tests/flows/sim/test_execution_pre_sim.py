@@ -169,3 +169,66 @@ def test_oom_killed_pre_sim_command_records_numeric_limit_and_reservation(
         "OOM-killed at the Sandbox's 4 GiB + 1 GiB swap limit ([sandbox].memory); "
         "the next run reserves 440 MiB. Raise [sandbox].memory, or run with less in parallel."
     )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="measurement git-refusal shim is a POSIX shell script")
+@pytest.mark.parametrize(
+    ("commands", "expected_status", "expected"),
+    [
+        pytest.param(("git rev-parse HEAD",), "failed", "git rev-parse HEAD", id="git-refused"),
+        pytest.param(
+            ("git rev-parse HEAD || true", "exit 1"), "failed", None, id="git-tolerated-then-fail"
+        ),
+        pytest.param(("exit 1",), "failed", None, id="non-git-failure"),
+        pytest.param(("git rev-parse HEAD || true",), "passed", None, id="git-tolerated-pass"),
+        pytest.param(("set -C", "true"), "passed", None, id="noclobber-pass"),
+    ],
+)
+def test_pre_sim_records_measurement_git_refusal_only_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    commands: tuple[str, ...],
+    expected_status: str,
+    expected: str | None,
+) -> None:
+    from booley.runtime.commit_export import (
+        measurement_git_refusal_marker,
+        read_measurement_git_refusal,
+    )
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    assert measurement_git_refusal_marker({"BOOLEY_RUNTIME_DIR": str(runtime)}) is None
+    (runtime / "commit-export").write_bytes(b"")
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(runtime))
+    handle = _project(tmp_path / "proj", "")
+
+    outcome = run_pre_sim_commands(
+        handle,
+        test_names=("smoke",),
+        build_root=tmp_path / "build",
+        eda_tool="icarus",
+        timeout_s=hang_guard_s(),
+        resource_flags=(),
+        commands=commands,
+        run_cwd=Path(),
+    )
+
+    assert outcome is not None and outcome.status == expected_status
+    recorded = read_measurement_git_refusal(runtime)
+    if expected is None:
+        assert recorded is None
+    else:
+        assert recorded is not None and expected in recorded
+        # A second distinct refusal summarizes with (+1 more).
+        run_pre_sim_commands(
+            handle,
+            test_names=("smoke",),
+            build_root=tmp_path / "build",
+            eda_tool="icarus",
+            timeout_s=hang_guard_s(),
+            resource_flags=(),
+            commands=("git status",),
+            run_cwd=Path(),
+        )
+        assert read_measurement_git_refusal(runtime) == f"{recorded} (+1 more)"

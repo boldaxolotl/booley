@@ -498,26 +498,12 @@ def _implementation_baselines(
     return baselines
 
 
-def _apply_git_refusal(
-    request: CheckoutFlowRequest,
-    status: CheckoutFlowStatus,
-    git_refusal: str | None,
-    metrics: dict[str, FlowMetricValues],
-    unavailable: dict[str, str],
-    sim_metrics: dict[str, FlowMetricValues],
-    sim_unavailable: dict[str, str],
-) -> tuple[
-    dict[str, FlowMetricValues], dict[str, str], dict[str, FlowMetricValues], dict[str, str]
-]:
+def _git_refusal_reason(status: CheckoutFlowStatus, git_refusal: str | None) -> str | None:
     if git_refusal is None or status is CheckoutFlowStatus.CANCELLED:
-        return metrics, unavailable, sim_metrics, sim_unavailable
-    reason = (
+        return None
+    return (
         f"Pre-Sim Command failed because Booley's measurement checkout refused git: {git_refusal}"
     )
-    refused = {request.target: reason}
-    if request.coverage:
-        return {}, refused, {}, dict(refused)
-    return {}, refused, sim_metrics, sim_unavailable
 
 
 def _result_from(
@@ -541,9 +527,10 @@ def _result_from(
         coverage_run_sim_metric_values(detail) if request.coverage and detail is not None else {}
     )
     sim_metrics, sim_unavailable = _split_unavailable(sim_read)
-    metrics, unavailable, sim_metrics, sim_unavailable = _apply_git_refusal(
-        request, status, git_refusal, metrics, unavailable, sim_metrics, sim_unavailable
-    )
+    if (reason := _git_refusal_reason(status, git_refusal)) is not None:
+        metrics, unavailable = {}, {request.target: reason}
+        if request.coverage:
+            sim_metrics, sim_unavailable = {}, {request.target: reason}
     excerpt = None
     if status is not CheckoutFlowStatus.PASSED or unavailable or not metrics:
         report_text = last.get("report_text")

@@ -1129,6 +1129,42 @@ def test_pre_sim_git_call_fails_with_the_checkout_message(
     assert "git rev-parse HEAD" in result.sim_unavailable["presim"]
 
 
+def test_git_refusal_does_not_override_cancelled_result(tmp_path: Path) -> None:
+    from booley.harness.checkout_flow import CheckoutFlowRequest, CheckoutFlowStatus, _result_from
+    from booley.runtime import job_records
+
+    request = CheckoutFlowRequest(
+        checkout=tmp_path,
+        main_booley_dir=tmp_path,
+        report_dir=tmp_path,
+        flow="sim",
+        target="presim",
+        coverage=True,
+    )
+    record = job_records.JobRecord(
+        run_id="run-1",
+        endpoint="sim",
+        started_at="2026-01-01T00:00:00Z",
+        timeout_s=60,
+        status=job_records.STATUS_CANCELLED,
+        exit_code=130,
+    )
+
+    result = _result_from(
+        request,
+        "run-1",
+        record,
+        tmp_path / "run.log",
+        tmp_path,
+        timed_out=False,
+        git_refusal="booley: git rev-parse HEAD: the measurement checkout is not a git repository",
+    )
+
+    assert result.status is CheckoutFlowStatus.CANCELLED
+    assert result.unavailable == {}
+    assert result.sim_unavailable == {}
+
+
 @linux_only
 def test_prepare_scratch_removes_its_directory_when_it_fails(
     world: World, monkeypatch: pytest.MonkeyPatch

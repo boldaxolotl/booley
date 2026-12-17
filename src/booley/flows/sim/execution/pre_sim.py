@@ -293,7 +293,7 @@ def _pre_sim_script(commands: tuple[str, ...], firing_log: Path | None) -> str:
     """Build the ``bash -c`` script, resetting *firing_log* before each command entry."""
     if firing_log is None:
         return "\n".join(("set -e", *commands))
-    reset = f": > {shlex.quote(str(firing_log))}"
+    reset = f": >| {shlex.quote(str(firing_log))}"
     lines = ["set -e"]
     for command in commands:
         lines.append(reset)
@@ -306,7 +306,7 @@ def _record_pre_sim_git_refusal(marker: Path, firing_log: Path) -> None:
     try:
         with firing_log.open("rb") as handle:
             raw = handle.read(_GIT_REFUSAL_LOG_MAX_BYTES)
-    except OSError:
+    except FileNotFoundError:
         return
     if not raw:
         return
@@ -314,11 +314,8 @@ def _record_pre_sim_git_refusal(marker: Path, firing_log: Path) -> None:
     line = next((entry.strip() for entry in text.splitlines() if entry.strip()), "")
     if not line:
         return
-    try:
-        with marker.open("a", encoding="utf-8") as handle:
-            handle.write(f"{line[:_GIT_REFUSAL_LINE_MAX_CHARS]}\n")
-    except OSError:
-        return
+    with marker.open("a", encoding="utf-8") as handle:
+        handle.write(f"{line[:_GIT_REFUSAL_LINE_MAX_CHARS]}\n")
 
 
 def _run_pre_sim_process(

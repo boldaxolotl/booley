@@ -101,7 +101,7 @@ def read_measurement_git_refusal(runtime_dir: Path) -> str | None:
     marker = runtime_dir / _PRE_SIM_GIT_REFUSAL_MARKER
     try:
         raw = marker.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except FileNotFoundError:
         return None
     lines = list(dict.fromkeys(line.strip() for line in raw.splitlines() if line.strip()))
     if not lines:
