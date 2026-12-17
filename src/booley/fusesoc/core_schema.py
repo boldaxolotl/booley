@@ -8,7 +8,8 @@ rejection in Booley's words.
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from typing import Any
 import yaml
 from fusesoc.capi2.coreparser import Core2Parser
 from fusesoc.core import Core as FuseSocCore
+from fusesoc.coremanager import CoreDB, DependencyError
 
 from booley.core.boundary import is_str_list
 from booley.fusesoc import core_discovery
@@ -284,6 +286,22 @@ class FuseSocCoreRejection:
     misplaced_flows: frozenset[str] = frozenset()  # Flows its ``doctor:`` list names
 
 
+@dataclass(frozen=True)
+class FuseSocTargetRejection:
+    """FuseSoC's reason for ignoring one Target's dependency or fileset resolution."""
+
+    target: str
+    message: str
+
+
+@dataclass(frozen=True)
+class FuseSocCoreValidation:
+    """FuseSoC's whole-core and per-Target verdict for one ``.core`` file."""
+
+    core_rejection: FuseSocCoreRejection | None = None
+    target_rejections: tuple[FuseSocTargetRejection, ...] = ()
+
+
 @functools.cache
 def fusesoc_core_parser() -> PortableCoreParser:
     """FuseSoC's CAPI2 parser, built on first use (schema compilation is slow).
@@ -348,6 +366,140 @@ def _has_capi2_header(core_file: Path | str) -> bool:
     return tokens[:1] == ["CAPI=2:"]
 
 
+def _load_fusesoc_core(
+    core_file: Path | str,
+) -> tuple[bool, Any | None, FuseSocCoreRejection | None]:
+    """Load one CAPI2 ``.core`` through FuseSoC's parser, returning any whole-core rejection."""
+    if not _has_capi2_header(core_file):
+        return False, None, None
+    try:
+        core = FuseSocCore(parser=fusesoc_core_parser(), core_file=str(core_file))
+    except (SyntaxError, ImportError, ValueError, yaml.YAMLError) as exc:
+        return True, None, _rejection_from(exc)
+    return True, core, None
+
+
+def _target_dependency_flags(core: Any, target_name: str) -> dict[str, Any]:
+    """Build FuseSoC's dependency-evaluation flags for one Target in *core*."""
+    targets = core.get_data({}).targets
+    if target_name == "default":
+        base = dict(core.get_flags("default")) if "default" in targets else {}
+        return {**base, "is_toplevel": False}
+    base = dict(core.get_flags(target_name))
+    flags: dict[str, Any] = {**base, "is_toplevel": True, "target": target_name}
+    flow = core.get_flow(flags)
+    if flow:
+        flags["flow"] = flow
+    flow_options = core.get_flow_options(flags)
+    raw_tool = flow_options.get("tool") if isinstance(flow_options, Mapping) else None
+    tool = raw_tool if isinstance(raw_tool, str) and raw_tool else base.get("tool")
+    if isinstance(tool, str) and tool:
+        flags["tool"] = tool
+        flags[f"tool_{tool}"] = True
+    return flags
+
+
+_CONDITIONAL_FLAG_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*\?\s*\(")
+
+
+def _default_resolvable_with_conditional_flags(core: Any, flags: Mapping[str, Any]) -> bool:
+    """Return whether a ``default`` target resolves once conditional fileset flags are enabled."""
+    raw = getattr(getattr(core, "handle", None), "_raw", None)
+    raw_filesets: Mapping[str, Any] = raw.filesets if raw is not None else {}
+    extra = {
+        match.group(1): True for key in raw_filesets if (match := _CONDITIONAL_FLAG_RE.match(key))
+    }
+    if not extra:
+        return False
+    try:
+        core.get_depends({**flags, **extra})
+    except (SyntaxError, ValueError):
+        return False
+    return True
+
+
+def _target_rejections(core: Any) -> tuple[FuseSocTargetRejection, ...]:
+    """Return FuseSoC dependency/fileset rejections across every Target in *core*."""
+    rejections: list[FuseSocTargetRejection] = []
+    for target_name in sorted(core.get_data({}).targets):
+        flags = _target_dependency_flags(core, target_name)
+        try:
+            core.get_depends(flags)
+        except (SyntaxError, ValueError) as exc:
+            if target_name == "default" and _default_resolvable_with_conditional_flags(
+                core, flags
+            ):
+                continue
+            message = _fusesoc_rejection_message(str(getattr(exc, "msg", None) or exc))
+            rejections.append(FuseSocTargetRejection(target=target_name, message=message))
+    return tuple(rejections)
+
+
+def _dependency_graph_resolvable(
+    top_core: Any, flags: Mapping[str, Any], project_cores: Mapping[Path, Any]
+) -> bool:
+    """Return whether FuseSoC's CoreDB solves *top_core*'s transitive dependency graph."""
+    db = CoreDB()
+    db.add(top_core, None)
+    dep_flags = {**flags, "is_toplevel": False}
+    for core in project_cores.values():
+        if core is top_core or core.name == top_core.name:
+            continue
+        try:
+            core.get_depends(dep_flags)
+        except (SyntaxError, ValueError):
+            continue
+        db.add(core, None)
+    try:
+        db.solve(top_core.name, dict(flags))
+    except (DependencyError, SyntaxError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+def validate_fusesoc_core(core_file: Path | str) -> FuseSocCoreValidation:
+    """Return FuseSoC's whole-core and per-Target verdict for one ``.core`` file."""
+    capi2, core, rejection = _load_fusesoc_core(core_file)
+    if not capi2 or core is None:
+        return FuseSocCoreValidation(core_rejection=rejection)
+    return FuseSocCoreValidation(target_rejections=_target_rejections(core))
+
+
+def first_resolvable_fusesoc_target(
+    project_root: Path, candidates: Iterable[tuple[Path, str, str]]
+) -> str:
+    """Return the selector of the first candidate Target FuseSoC accepts and resolves."""
+    loaded: dict[Path, Any | None] = {}
+    all_loaded = False
+
+    def _core_for(path: Path) -> Any | None:
+        resolved = path.resolve()
+        if resolved not in loaded:
+            capi2, core, _ = _load_fusesoc_core(resolved)
+            loaded[resolved] = core if capi2 else None
+        return loaded[resolved]
+
+    for core_file, target_name, selector in candidates:
+        core = _core_for(core_file)
+        if core is None:
+            continue
+        try:
+            flags = _target_dependency_flags(core, target_name)
+            deps = core.get_depends(flags)
+        except (RuntimeError, SyntaxError, ValueError):
+            continue
+        if not deps:
+            return selector
+        if not all_loaded:
+            for discovered in core_discovery.discover_cores(project_root):
+                _core_for(discovered)
+            all_loaded = True
+        project_cores = {path: item for path, item in loaded.items() if item is not None}
+        if _dependency_graph_resolvable(core, flags, project_cores):
+            return selector
+    return ""
+
+
 def fusesoc_core_rejection(core_file: Path | str) -> FuseSocCoreRejection | None:
     """Return FuseSoC's CAPI2 verdict for one core, or ``None`` when it accepts it.
 
@@ -360,10 +512,5 @@ def fusesoc_core_rejection(core_file: Path | str) -> FuseSocCoreRejection | None
     whose first line is not ``CAPI=2:`` is one ``find_cores`` skips silently (CAPI1
     or not a FuseSoC core), so it has no rejection to report.
     """
-    if not _has_capi2_header(core_file):
-        return None
-    try:
-        FuseSocCore(parser=fusesoc_core_parser(), core_file=str(core_file))
-    except (SyntaxError, ImportError, ValueError, yaml.YAMLError) as exc:
-        return _rejection_from(exc)
-    return None
+    _, _, rejection = _load_fusesoc_core(core_file)
+    return rejection
