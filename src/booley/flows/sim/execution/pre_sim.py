@@ -12,6 +12,7 @@ from pathlib import Path
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import make_directories
 from booley.core.file_lock import active_child_lease_fd
 from booley.flows.eda_failures import find_missing_executable
 from booley.flows.job_resources import (
@@ -281,7 +282,7 @@ def _completed_pre_sim_evidence(
 def _prepare_measurement_git_probe(tmp_dir: Path, env: dict[str, str]) -> Path:
     """Prepend a firing-private measurement ``git`` shim whose log survives env scrubbing."""
     firing_bin = tmp_dir / "git-bin"
-    firing_bin.mkdir(parents=True, exist_ok=True)
+    make_directories(firing_bin)
     firing_log = tmp_dir / "git-refusal.log"
     write_git_refusal(firing_bin, log_file=firing_log)
     existing_path = env.get("PATH") or os.defpath
