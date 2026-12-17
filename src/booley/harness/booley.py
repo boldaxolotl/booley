@@ -441,7 +441,26 @@ def _outer_endpoint_selection(args: argparse.Namespace) -> bool:
     return hasattr(args, "_cli_selection") and not getattr(args, "_cli_tail_selection", False)
 
 
-def _invoke_endpoint(endpoint, argv, args, **kwargs) -> int:
+def _refuse_disabled_override_flow(endpoint: object, project_root: Path) -> int | None:
+    """Refuse a disabled Custom Flow whose entrypoint bypasses the shared lifecycle."""
+    from booley.config.flow_enablement import FlowConfigError, flow_enabled
+    from booley.core.booley_layout import BooleyLayoutError
+    from booley.flows.base import BooleyFlow
+
+    if not isinstance(endpoint, BooleyFlow):
+        return None
+    try:
+        enabled = flow_enabled(endpoint.name, project_root)
+    except (FlowConfigError, BooleyLayoutError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if not enabled:
+        print(endpoint._disabled_outcome().report_text, file=sys.stderr)
+        return 2
+    return None
+
+
+def _invoke_endpoint(endpoint, argv, args, project_root: Path, **kwargs) -> int:
     from booley.flows.cli_selection import CliInvocation
     from booley.harness.endpoint_help import supports_shared_cli
 
@@ -455,6 +474,10 @@ def _invoke_endpoint(endpoint, argv, args, **kwargs) -> int:
             file=sys.stderr,
         )
         return 2
+    if not supported and not _endpoint_help_candidate(args):
+        refusal = _refuse_disabled_override_flow(endpoint, project_root)
+        if refusal is not None:
+            return refusal
     endpoint._cli_invocation = CliInvocation(project=selected)
     return endpoint.main(argv, **kwargs)
 
@@ -1795,9 +1818,9 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path) -> int:
             _enforce_runtime_location(args.command)
             runtime_context.ensure_proxy_env()
         if job is None:
-            return _invoke_endpoint(endpoint, argv, args)
+            return _invoke_endpoint(endpoint, argv, args, project_root)
         try:
-            return job.run(lambda: _invoke_endpoint(endpoint, argv, args))
+            return job.run(lambda: _invoke_endpoint(endpoint, argv, args, project_root))
         except KeyboardInterrupt:
             # The Job runner records a started run as cancelled with exit 130 (when it can).
             print("interrupted; run cancelled", file=sys.stderr)

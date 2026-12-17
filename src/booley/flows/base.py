@@ -322,6 +322,8 @@ class FlowMechanics:
     endpoint_kind = "flow"
     report_schema = "booley.flow-report/v1"
     target_required = True
+    # Built-in Flows select Targets before refusing a disabled Flow; Custom Flows refuse here.
+    _refuse_disabled_in_pre_state_gate: ClassVar[bool] = True
 
     if TYPE_CHECKING:
         # The EndpointState every concrete Flow also inherits defines these; they are
@@ -331,6 +333,14 @@ class FlowMechanics:
         @property
         def args(self) -> Any: ...  # Any: mirrors EndpointState.args, whose type varies
 
+    def _disabled_outcome(self) -> EndpointOutcome:
+        """Refusal for a Flow turned off with ``[flows.<name>].enabled = false``."""
+        return EndpointOutcome(
+            exit_code=EXIT_ERROR,
+            report_text=f"{self.name} is disabled ([flows.{self.name}].enabled = false).",
+            refused=True,
+        )
+
     def _pre_state_gate(self) -> EndpointOutcome | None:
         """Reject a changed Target/control-plane surface before any Flow runs."""
         location_error = runtime_context.container_only_error(f"booley flow {self.name}")
@@ -339,9 +349,11 @@ class FlowMechanics:
         from booley.core.booley_layout import BooleyLayoutError
 
         try:
-            flow_enabled(self.name, Path(self.args.work_dir))
+            enabled = flow_enabled(self.name, Path(self.args.work_dir))
         except (FlowConfigError, BooleyLayoutError) as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=str(exc))
+        if not enabled and self._refuse_disabled_in_pre_state_gate:
+            return self._disabled_outcome()
         return None
 
     def _get_timeout(self) -> int:
@@ -637,6 +649,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
     request_type: ClassVar[type[FlowRequest]] = FlowRequest
     argument_adapter: ClassVar[type[BuiltinArguments]] = BuiltinArguments
     owns_cli_logging: ClassVar[bool] = True
+    _refuse_disabled_in_pre_state_gate: ClassVar[bool] = False
     # The in-process caller's explicit CLI origin and outer Project; None reads the env marker.
     _cli_invocation: CliInvocation | None = None
 
@@ -762,11 +775,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         if not handles:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=self._no_target_text())
         if not self._flow_enabled():
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=f"{self.name} is disabled ([flows.{self.name}].enabled = false).",
-                refused=True,
-            )
+            return self._disabled_outcome()
         return self._refuse_request(handles) or handles
 
     def _no_target_text(self) -> str:
