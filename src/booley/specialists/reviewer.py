@@ -1052,9 +1052,10 @@ class ReviewerSpecialist(Specialist):
             default=None,
             metavar="COMMIT",
             help=(
-                "Review only the --scope files changed since the merge-base of COMMIT and HEAD, "
-                "uncommitted changes included; problems already present before the change are "
-                "reported as non-blocking pre-existing observations"
+                "Review only the change to --scope files since the merge-base of COMMIT and HEAD "
+                "(uncommitted changes included), rather than whole files; any pre-existing issues "
+                "encountered in the changed code are listed separately as non-blocking "
+                "observations"
             ),
         )
         parser.add_argument(
