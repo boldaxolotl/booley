@@ -1202,7 +1202,10 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         match = cur.synth_waiver_match
         if match is None:
             return [cls._format_critical_line(cfg, cur)] if cur.has_critical else []
-        lines = [note_line(cfg, label, text) for label, text in synth_waivers.report_rows(match)]
+        rows = synth_waivers.report_rows(
+            match, top_comb_loop_note=fpga_structural.TOP_COMB_LOOP_NOTE
+        )
+        lines = [note_line(cfg, label, text) for label, text in rows]
         if cur.multi_driven and not match.unwaived:
             lines.append(note_line(cfg, "CRITICAL", f"{cur.multi_driven} multi-driven"))
         return lines

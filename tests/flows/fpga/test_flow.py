@@ -15,7 +15,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -836,13 +836,14 @@ _RO_LOOP = ("ro_wrap", "comb_loop", "ring oscillator")
 
 
 @pytest.mark.parametrize(
-    ("trace", "waivers", "passed", "rows"),
+    ("trace", "waivers", "passed", "rows", "absent"),
     [
         pytest.param(
             _recorded_trace(("latch", "u_icg/en_l_reg")),
             [_ICG_LATCH],
             True,
             ["WAIVED -- latch in icg (u_icg): clock gate"],
+            (),
             id="waived-icg-latch",
         ),
         pytest.param(
@@ -853,6 +854,7 @@ _RO_LOOP = ("ro_wrap", "comb_loop", "ring oscillator")
                 "WAIVED -- comb_loop in ro_wrap (u_mid/u_ro): ring oscillator",
                 "WAIVED -- comb_loop in ro_wrap (u_ro0): ring oscillator",
             ],
+            (),
             id="waived-ring-oscillator",
         ),
         pytest.param(
@@ -860,20 +862,32 @@ _RO_LOOP = ("ro_wrap", "comb_loop", "ring oscillator")
             [("inc_a", "latch", "incrementer hold")],
             False,
             ["CRITICAL -- latch in inc_b (u_ib)", 'module = "inc_b"'],
+            (),
             id="unwaived-latch",
         ),
         pytest.param(
             _recorded_trace(("loop", "3")),
             [],
             False,
-            ["CRITICAL -- comb_loop in top (top)"],
+            [
+                "CRITICAL -- comb_loop in top (top)",
+                "Vivado may have flattened",
+                "leaf wrapper module",
+                "[[synth_waivers]]",
+                "booley flow synth",
+            ],
+            ('module = "top"', "    [[synth_waivers]]"),
             id="unwaived-loop",
         ),
         pytest.param(
             _recorded_trace(("loop", "4")),
             [("al", "latch", "latch body")],
             False,
-            ["CRITICAL -- comb_loop in al (u_al)"],
+            [
+                "CRITICAL -- comb_loop in al (u_al)",
+                '    [[synth_waivers]]\n    module = "al"\n    kind = "comb_loop"',
+            ],
+            ("Vivado may have flattened",),
             id="constraint-allowed-loop",
         ),
         pytest.param(
@@ -881,6 +895,7 @@ _RO_LOOP = ("ro_wrap", "comb_loop", "ring oscillator")
             [_RO_LOOP],
             False,
             ["CRITICAL -- comb_loop in unattributed"],
+            (),
             id="loop-across-instances",
         ),
         pytest.param(
@@ -888,6 +903,7 @@ _RO_LOOP = ("ro_wrap", "comb_loop", "ring oscillator")
             [],
             False,
             ["CRITICAL -- latch in unattributed (u_x)"],
+            (),
             id="unattributed-latch",
         ),
         pytest.param(
@@ -895,6 +911,8 @@ _RO_LOOP = ("ro_wrap", "comb_loop", "ring oscillator")
             [("top", "latch", "top latch"), ("top", "comb_loop", "top loop")],
             False,
             ["CRITICAL -- multi_driven in top (top)"],
+            # No Synth Waiver can accept a multi-driven net, so none is offered.
+            ("[[synth_waivers]]",),
             id="multi-driven-net",
         ),
         pytest.param(
@@ -905,6 +923,7 @@ _RO_LOOP = ("ro_wrap", "comb_loop", "ring oscillator")
                 "WAIVED -- latch in icg (u_icg): clock gate",
                 "NOTE -- Synth Waiver absent (latch) is unused",
             ],
+            (),
             id="unused-waiver",
         ),
     ],
@@ -916,6 +935,7 @@ def test_synth_waivers_judge_each_fpga_finding(
     waivers: list[tuple[str, str, str]],
     passed: bool,
     rows: list[str],
+    absent: Sequence[str],
 ) -> None:
     """Only the trace can fail a case: the fake's latch and loop counts stay 0."""
     _write_project_config(tmp_path)
@@ -928,9 +948,8 @@ def test_synth_waivers_judge_each_fpga_finding(
     assert report["passed"] is passed
     for row in rows:
         assert row in outcome.report_text
-    if "multi_driven" in trace:
-        # No Synth Waiver can accept a multi-driven net, so none is offered.
-        assert "[[synth_waivers]]" not in outcome.report_text
+    for forbidden in absent:
+        assert forbidden not in outcome.report_text
 
 
 @_EDALIZE_LEAKS_HANDLE
