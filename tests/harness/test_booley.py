@@ -911,11 +911,12 @@ def test_cli_refuses_disabled_override_custom_flow_and_runs_when_reenabled(
     config = tmp_path / ".booley" / "config" / "booley.toml"
     config.write_text("[flows.fakeflow]\nenabled = false\n", encoding="utf-8", newline="\n")
 
-    assert flow_main.run("flow", "fakeflow") == 2
-    assert (
-        capsys.readouterr().err.strip()
-        == "fakeflow is disabled ([flows.fakeflow].enabled = false)."
-    )
+    for extra in ((), ("--host", "prod"), ("-vh",), ("--", "--help")):
+        assert flow_main.run("flow", "fakeflow", *extra) == 2
+        assert (
+            capsys.readouterr().err.strip()
+            == "fakeflow is disabled ([flows.fakeflow].enabled = false)."
+        )
     assert not (tmp_path / ".booley" / "config" / "mcp_tools" / "argv.json").exists()
 
     config.write_text('[flows.fakeflow]\nenabled = "false"\n', encoding="utf-8", newline="\n")

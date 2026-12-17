@@ -474,7 +474,7 @@ def _invoke_endpoint(endpoint, argv, args, project_root: Path, **kwargs) -> int:
             file=sys.stderr,
         )
         return 2
-    if not supported and not _endpoint_help_candidate(args):
+    if not supported:
         refusal = _refuse_disabled_override_flow(endpoint, project_root)
         if refusal is not None:
             return refusal
