@@ -10,6 +10,8 @@ from pathlib import Path
 
 from booley.core.boundary import as_dict, as_str
 
+KIB_BYTES = 1024
+MIB_BYTES = 1024**2
 GIB_BYTES = 1024**3
 # The default swap beyond memory, and the headroom a Sandbox without swap holds
 # back: a quarter of memory.
@@ -23,17 +25,32 @@ CGROUP_SWAP_LIMIT_PATHS = (
     Path("/sys/fs/cgroup/memory.swap.max"),
     Path("/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes"),
 )
+CGROUP_MEMORY_EVENTS_PATH = Path("/sys/fs/cgroup/memory.events")
 _CGROUP_UNLIMITED_FLOOR = 1 << 60
 _MEMORY_LIMIT_RE = re.compile(r"(0|[1-9][0-9]*)([bBkKmMgG]?)")
-_MEMORY_SUFFIXES = {"b": 1, "k": 1024, "m": 1024**2, "g": GIB_BYTES}
+_MEMORY_SUFFIXES = {"b": 1, "k": KIB_BYTES, "m": MIB_BYTES, "g": GIB_BYTES}
 _MEMORY_FIX = 'set [sandbox] memory to a size such as "16g"'
 _MEMORY_QUOTE_FIX = 'set [sandbox] memory to a quoted size such as "16g"'
 _SWAP_FIX = 'set [sandbox] swap to a size such as "4g", or "0" for no swap'
 _SWAP_QUOTE_FIX = 'set [sandbox] swap to a quoted size such as "4g", or "0" for no swap'
 
 
+def _format_sub_gib(byte_count: int | float) -> str:
+    if isinstance(byte_count, int) or float(byte_count).is_integer():
+        whole = int(byte_count)
+        for suffix, factor in (("m", MIB_BYTES), ("k", KIB_BYTES)):
+            if whole % factor == 0:
+                return f"{whole // factor}{suffix}"
+        return f"{whole}b"
+    return f"{byte_count:g}b"
+
+
 def format_memory(byte_count: int | float) -> str:
-    """Format a byte count in GiB the way Booley configuration spells it."""
+    """Format a byte count the way Booley configuration spells it."""
+    if byte_count == 0:
+        return "0g"
+    if abs(byte_count) < GIB_BYTES:
+        return _format_sub_gib(byte_count)
     gib = byte_count / GIB_BYTES
     if gib == int(gib):
         return f"{int(gib)}g"
@@ -151,6 +168,35 @@ def cgroup_swap_limit_bytes(memory_limit_bytes: int) -> int | None:
     return None
 
 
+@dataclass(frozen=True)
+class MemoryEvents:
+    """Cumulative counters from one read of the cgroup's ``memory.events``.
+
+    ``oom_kill`` counts every process of the cgroup an OOM killer took, the
+    host's too; ``oom`` counts only the times the cgroup reached its own limit.
+    A counter that is absent or unreadable is ``None``.
+    """
+
+    oom_kill: int | None
+    oom: int | None
+
+
+def cgroup_memory_events(path: Path | None = None) -> MemoryEvents:
+    """Read both OOM counters from a single snapshot of this cgroup's events."""
+    target = CGROUP_MEMORY_EVENTS_PATH if path is None else path
+    try:
+        text = target.read_text(encoding="utf-8")
+    except OSError:
+        return MemoryEvents(None, None)
+    counters: dict[str, int | None] = {"oom_kill": None, "oom": None}
+    for line in text.splitlines():
+        key, _, raw = line.partition(" ")
+        if key in counters:
+            stripped = raw.strip()
+            counters[key] = int(stripped) if stripped.isascii() and stripped.isdigit() else None
+    return MemoryEvents(counters["oom_kill"], counters["oom"])
+
+
 def configured_sandbox_memory(config: Mapping[str, object]) -> str:
     """Return the configured sandbox limit, or an empty string when absent."""
     section = as_dict(config.get("sandbox"), default={}) or {}
@@ -193,7 +239,7 @@ def parse_meminfo(text: str) -> HostMemory:
 
 def _format_exact_size(byte_count: int) -> str:
     """Render a byte count in the largest unit that holds it exactly."""
-    for suffix, factor in (("g", GIB_BYTES), ("m", 1024**2), ("k", 1024)):
+    for suffix, factor in (("g", GIB_BYTES), ("m", MIB_BYTES), ("k", KIB_BYTES)):
         if byte_count % factor == 0:
             return f"{byte_count // factor}{suffix}"
     return str(byte_count)
