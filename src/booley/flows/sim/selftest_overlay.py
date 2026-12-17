@@ -174,16 +174,12 @@ def _copy_overlay_files(source_root: Path, target_root: Path, *, require_existin
     if not dirs and not entries:
         return 0
     resolved_target = target_root.resolve()
-    validated_dirs = [_validated_destination(target_root, resolved_target, rel) for rel in dirs]
+    for rel in dirs:
+        _validated_destination(target_root, resolved_target, rel)
     staged = _plan_overlay_copies(
         entries, target_root, resolved_target, require_existing=require_existing
     )
-    if not require_existing:
-        for directory in validated_dirs:
-            directory.mkdir(parents=True, exist_ok=True)
     for source, destination in staged:
-        if not require_existing:
-            destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(source, destination)
     return len(staged)
 
