@@ -728,6 +728,15 @@ class UiState:
     relay: RelayObservation | None
     relay_error: str | None = None
 
+    @property
+    def ui_off(self) -> bool:
+        """True when no relay is recorded and T3 Code is not running (``--no-ui``)."""
+        return (
+            self.t3 in ("off", incontainer_setup.T3_PORT_TAKEN)
+            and self.relay is None
+            and self.relay_error is None
+        )
+
 
 def ui_state(workspace: Path) -> UiState | None:
     """Observe T3 Code, its relay and the Dashboard; ``None`` when no Sandbox runs."""

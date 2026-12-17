@@ -10,7 +10,7 @@ behind.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar
 
@@ -237,12 +237,51 @@ def _start_refreshed_sandbox(
     return sr.refresh_container_id(workspace)
 
 
+_UI_PROBE_FAILED = (
+    "cannot determine whether the running Sandbox uses --no-ui; "
+    "the in-Sandbox UI probe failed — retry, or stop it with `booley session down` first"
+)
+
+
+def _predecessor_ui_enabled(project: Path, running: sr.Sandbox | None) -> bool:
+    """Whether the replacement Sandbox should run with UI enabled."""
+    if running is None:
+        return True
+    state = sr.ui_state(project)
+    if state is None:
+        return True
+    if state.relay_error is not None:
+        raise sr.SessionError(state.relay_error)
+    if state.ui_off:
+        return False
+    if state.relay is None and state.t3 == "unknown":
+        raise sr.SessionError(_UI_PROBE_FAILED)
+    return True
+
+
+def _start_t3_relay(project: Path, container: str) -> None:
+    from booley.runtime.session import t3_relay
+
+    t3_relay.start(project, container)
+
+
+def _ensure_kept_t3_relay(project: Path) -> None:
+    state = sr.ui_state(project)
+    if state is None or state.ui_off or (state.relay is not None and state.relay.running):
+        return
+    if state.relay_error is None and state.relay is None and state.t3 == "unknown":
+        raise sr.SessionError(_UI_PROBE_FAILED)
+    _start_t3_relay(project, sandbox_spec.session_container_name(project))
+
+
 def _replace_sandbox(
     project: Path, before_stop: Callable[[sr.Sandbox], None] | None
 ) -> tuple[sandbox_up.UpRequest, str | None]:
     """Remove the old headless Sandbox once the reissued spec is proven startable."""
     running = _require_only_canonical_sandbox(project)
     request = _check_refresh_start(project)
+    if not _predecessor_ui_enabled(project, running):
+        request = replace(request, ui=False)
     if running is not None and before_stop is not None:
         before_stop(running)
     return request, _remove_refresh_predecessor(project)
@@ -292,6 +331,7 @@ def refresh(
             lambda: _current_container(project, image, images),
         )
         if current is not None:
+            _step("starting the T3 Code relay", _UNCHANGED, lambda: _ensure_kept_t3_relay(project))
             _step("reconciling Project files", _UNCHANGED, lambda: images.finalize(project))
             return RefreshResult(image, "kept", current, current)
         _step(
@@ -328,6 +368,10 @@ def _replace_and_start(
         lambda: _start_refreshed_sandbox(project, request, image),
     )
     running = f"The new Sandbox {container_id} is running."
+    if request.ui:
+        _step(
+            "starting the T3 Code relay", running, lambda: _start_t3_relay(project, request.name)
+        )
     _step("reconciling Project files", running, lambda: images.finalize(project))
     return RefreshResult(image, "replaced" if previous else "created", previous, container_id)
 
