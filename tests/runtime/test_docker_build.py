@@ -191,36 +191,26 @@ def test_fake_build_inherits_the_layers_of_a_base_given_by_id(tmp_path: Path, mo
 
 
 @pytest.mark.parametrize(
-    ("platform", "env", "info", "extra_replies", "expected_root"),
+    ("platform", "env", "root", "os_name", "context", "extra_replies"),
     [
+        ("linux", {}, "/var/lib/docker", "Ubuntu 26.04.1 LTS", "default", {}),
+        ("linux", {}, "/mnt/docker\tdata", "Ubuntu 26.04.1 LTS", "", {}),
+        ("win32", {}, "C:\\ProgramData\\Docker", "Windows 11", "", {}),
         (
             "linux",
-            {},
-            _info("/var/lib/docker", "Ubuntu 26.04.1 LTS", "default"),
             {},
             "/var/lib/docker",
-        ),
-        ("linux", {}, _info("/mnt/docker\tdata", "Ubuntu 26.04.1 LTS"), {}, "/mnt/docker\tdata"),
-        (
-            "win32",
-            {},
-            _info("C:\\ProgramData\\Docker", "Windows 11"),
-            {},
-            "C:\\ProgramData\\Docker",
-        ),
-        (
-            "linux",
-            {},
-            _info("/var/lib/docker", "Ubuntu 26.04.1 LTS", "rootless"),
+            "Ubuntu 26.04.1 LTS",
+            "rootless",
             {"context inspect rootless": (0, '"unix:///run/user/1000/docker.sock"')},
-            "/var/lib/docker",
         ),
         (
             "linux",
             {"DOCKER_HOST": "unix:///var/run/docker.sock", "DOCKER_CONTEXT": "remote-ssh"},
-            _info("/var/lib/docker", "Ubuntu 26.04.1 LTS", "remote-ssh"),
-            {},
             "/var/lib/docker",
+            "Ubuntu 26.04.1 LTS",
+            "remote-ssh",
+            {},
         ),
     ],
     ids=[
@@ -236,11 +226,14 @@ def test_docker_build_refuses_low_capacity_before_starting(
     monkeypatch,
     platform: str,
     env: dict[str, str],
-    info: str,
+    root: str,
+    os_name: str,
+    context: str,
     extra_replies: dict[str, tuple[int, str]],
-    expected_root: str,
 ) -> None:
-    docker = _docker(tmp_path, monkeypatch, info=(0, info), **extra_replies)
+    docker = _docker(
+        tmp_path, monkeypatch, info=(0, _info(root, os_name, context)), **extra_replies
+    )
     _set_capacity_platform(monkeypatch, platform)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -250,7 +243,7 @@ def test_docker_build_refuses_low_capacity_before_starting(
         _build(docker)
 
     message = str(raised.value)
-    assert f"at {expected_root}," in message
+    assert f"at {root}," in message
     assert "12.0 GiB available" in message
     assert "35.0 GiB required" in message
     assert "docker builder prune" in message
@@ -258,80 +251,62 @@ def test_docker_build_refuses_low_capacity_before_starting(
     assert not docker.built
 
 
+_SSH_CTX = {"context inspect remote-ssh": (0, '"ssh://builder@remote"')}
+
+
+def _skip(
+    case: str, platform: str | None, root: str, expected: str, os_name: str = "", **kw: object
+) -> object:
+    info = _info(root, os_name) if root else ""
+    return pytest.param(
+        case, platform, kw.get("env", {}), info, kw.get("replies", {}), expected, id=case
+    )
+
+
 @pytest.mark.parametrize(
-    ("case", "platform", "env", "info", "extra_replies", "expected"),
+    ("case", "platform", "env", "info", "replies", "expected"),
     [
-        ("windows-posix-root", "win32", {}, _info("/var/lib/docker"), {}, "/var/lib/docker"),
-        (
+        _skip("windows-posix-root", "win32", "/var/lib/docker", "/var/lib/docker"),
+        _skip(
             "windows-docker-desktop",
             "win32",
-            {},
-            _info("C:\\ProgramData\\Docker", "Docker Desktop"),
-            {},
+            "C:\\ProgramData\\Docker",
+            "Docker Desktop",
             "Docker Desktop",
         ),
-        (
-            "linux-docker-desktop",
-            "linux",
-            {},
-            _info("/var/lib/docker", "Docker Desktop"),
-            {},
-            "Docker Desktop",
+        _skip(
+            "linux-docker-desktop", "linux", "/var/lib/docker", "Docker Desktop", "Docker Desktop"
         ),
-        (
+        _skip(
             "linux-remote-docker-host",
             "linux",
-            {"DOCKER_HOST": "ssh://u:secret@h"},
-            _info("/var/lib/docker"),
-            {},
+            "/var/lib/docker",
             "remote Docker daemon",
+            env={"DOCKER_HOST": "ssh://u:secret@h"},
         ),
-        (
-            "linux-remote-context",
-            "linux",
-            {},
-            "",
-            {"context inspect remote-ssh": (0, '"ssh://builder@remote"')},
-            "remote Docker daemon",
-        ),
-        (
+        _skip("linux-remote-context", "linux", "", "remote Docker daemon", replies=_SSH_CTX),
+        _skip(
             "linux-remote-docker-context-env",
             "linux",
-            {"DOCKER_CONTEXT": "remote-ssh"},
-            _info("/var/lib/docker", "Ubuntu 26.04.1 LTS"),
-            {"context inspect remote-ssh": (0, '"ssh://builder@remote"')},
+            "/var/lib/docker",
             "remote Docker daemon",
+            "Ubuntu 26.04.1 LTS",
+            env={"DOCKER_CONTEXT": "remote-ssh"},
+            replies=_SSH_CTX,
         ),
-        (
-            "linux-windows-root",
-            "linux",
-            {},
-            _info("C:\\ProgramData\\Docker"),
-            {},
-            "C:\\ProgramData\\Docker",
-        ),
-        ("missing-local-root", None, {}, "", {}, "missing-docker-root"),
-    ],
-    ids=[
-        "windows-posix-root",
-        "windows-docker-desktop",
-        "linux-docker-desktop",
-        "linux-remote-docker-host",
-        "linux-remote-context",
-        "linux-remote-docker-context-env",
-        "linux-windows-root",
-        "missing-local-root",
+        _skip("linux-windows-root", "linux", "C:\\ProgramData\\Docker", "C:\\ProgramData\\Docker"),
+        _skip("missing-local-root", None, "", "missing-docker-root"),
     ],
 )
 def test_non_local_docker_storage_skips_preflight_with_one_line_notice(
-    tmp_path: Path, monkeypatch, capsys, case, platform, env, info, extra_replies, expected
+    tmp_path: Path, monkeypatch, capsys, case, platform, env, info, replies, expected
 ) -> None:
     if case == "linux-remote-context":
         root = str(tmp_path) if tmp_path.as_posix().startswith("/") else "/var/lib/docker"
         info = _info(root, "Ubuntu 26.04.1 LTS", "remote-ssh")
     elif case == "missing-local-root":
         info = _info(str(tmp_path / "missing-docker-root"))
-    docker = _docker(tmp_path, monkeypatch, info=(0, info), **extra_replies)
+    docker = _docker(tmp_path, monkeypatch, info=(0, info), **replies)
     if platform is not None:
         _set_capacity_platform(monkeypatch, platform)
     for key, value in env.items():
