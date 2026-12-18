@@ -456,7 +456,7 @@ def test_only_its_own_t3_code_on_the_port_counts_as_running(
 ):
     volume = tmp_path / "t3-volume"
     monkeypatch.setattr(reg, "T3_BASE_DIR", str(volume))
-    monkeypatch.setattr(reg, "ensure_t3_server", _REAL_ENSURE_T3_SERVER)
+    t3 = _t3_code(monkeypatch, running=True, real_probes=True, volume=volume)
     with t3_listener(listener) as port:
         monkeypatch.setattr(reg, "T3_PORT", port)  # a test cannot bind T3 Code's fixed port
         write_t3_runtime(
@@ -468,7 +468,41 @@ def test_only_its_own_t3_code_on_the_port_counts_as_running(
 
         assert reg.ensure_t3_server(first_run.project) == status
 
+    assert bool(t3.added) == (status == "running")
     assert ("held by another process" in capsys.readouterr().err) == (status == "port-taken")
+
+
+@pytest.mark.parametrize("case", ["added", "retitled", "unregistered"])
+def test_ensure_t3_server_reconciles_registration_when_already_running(
+    first_run, tmp_path, monkeypatch, capsys, case
+):
+    project = first_run.project
+    (first_run.booley_dir / "config" / "booley.toml").write_bytes(
+        b'[project]\nname = "picorv32"\n'
+    )
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    projects = {str(project): "work"} if case == "retitled" else None
+    replies = [(1, "cannot add")] * 2 if case == "unregistered" else None
+    t3 = _t3_code(
+        monkeypatch,
+        running=True,
+        volume=tmp_path / "t3-volume",
+        projects=projects,
+        add_replies=replies,
+    )
+
+    expected = "unregistered" if case == "unregistered" else "running"
+    assert reg.ensure_t3_server(project) == expected
+    assert t3.served == []
+    if case == "added":
+        assert t3.projects == {str(project): "picorv32"}
+        assert len(t3.added) == 1
+    elif case == "retitled":
+        assert t3.projects == {str(project): "picorv32"}
+        assert len(t3.renamed) == 1
+    else:
+        assert incontainer_t3.main(["start"]) == 0
+        assert "t3:unregistered" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
