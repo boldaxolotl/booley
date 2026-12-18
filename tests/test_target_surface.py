@@ -773,6 +773,34 @@ class TestDetail:
         with pytest.raises(AmbiguousTargetError):
             detail_payload(project, "lint", resolve=False)
 
+    def test_detail_on_fusesoc_rejected_core_reports_rejection_without_setup(self, tmp_path: Path):
+        (tmp_path / "broken.core").write_bytes(
+            b"CAPI=2:\nname: acme:ip:broken:1.0\nfilesets:\n  tb:\n    depend:\n"
+            b"targets:\n  bad_sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+            b"    filesets: [tb]\n"
+        )
+        warning = (
+            "broken.core: FuseSoC rejects this .core (Targets unusable): "
+            "filesets.tb.depend must be array"
+        )
+
+        cheap = detail_payload(tmp_path, "bad_sim", resolve=False)
+        assert cheap["drivable_by"] == []
+        assert cheap["warnings"] == [warning]
+        assert "resolved" not in cheap and "resolved_error" not in cheap
+
+        def fail_if_called(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            raise AssertionError("fusesoc setup must not be invoked for a rejected core")
+
+        resolved = detail_payload(tmp_path, "bad_sim", resolve=True, runner=fail_if_called)
+        assert resolved["drivable_by"] == []
+        assert resolved["warnings"] == [warning]
+        assert resolved["resolved_error"] == (
+            "FuseSoC rejected broken.core: filesets.tb.depend must be array"
+        )
+        assert "resolved" not in resolved
+        assert not (tmp_path / ".booley" / "build" / "edalize").exists()
+
     @pytest.mark.parametrize(
         ("error", "expected"),
         [

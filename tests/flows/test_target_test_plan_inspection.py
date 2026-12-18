@@ -106,7 +106,7 @@ def _use_catalog(monkeypatch, handles, targets=None) -> None:
     def inspect(handle):
         return targets.get(handle.selector, _target())
 
-    def list_handles(for_flow=None):
+    def list_handles(for_flow=None, *, include_rejected=False):
         return tuple(h for h in handles if h.sim or for_flow != "sim")
 
     catalog = SimpleNamespace(list=list_handles, inspect=inspect)

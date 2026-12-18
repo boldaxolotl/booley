@@ -26,7 +26,7 @@ def doctor_targets(project_root: Path, flow_name: str) -> tuple[str, ...]:
     try:
         return tuple(
             handle.selector
-            for handle in TargetCatalog.build(project_root).list()
+            for handle in TargetCatalog.build(project_root).list(include_rejected=True)
             if flow_name in handle.doctor_flows
         )
     except FuseSocError:
@@ -36,7 +36,7 @@ def doctor_targets(project_root: Path, flow_name: str) -> tuple[str, ...]:
 def build_doctor_target_matrix(project_root: Path) -> DoctorTargetMatrix:
     """Resolve the complete Doctor matrix once for matching checks."""
     try:
-        handles = TargetCatalog.build(project_root).list()
+        handles = TargetCatalog.build(project_root).list(include_rejected=True)
     except FuseSocError:
         handles = ()
 

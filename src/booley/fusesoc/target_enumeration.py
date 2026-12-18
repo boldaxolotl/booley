@@ -42,26 +42,12 @@ def enumerated_ref(doc: Mapping[str, Any], name: str, vlnv: str, core_file: Path
     )
 
 
-def _enumerate_all(project_root: Path | str) -> dict[str, list[TargetRef]]:
-    """Map selectable Target names to all declaring cores (ADR 0030).
-
-    Read core YAML directly without CLI/trust boundaries (decision 6). Keep
-    distinct cores in deterministic discover_cores order; versions of the same
-    vendor:library:name collapse to the first discovered for runtime resolution.
-    Exclude the implicit default. Name clashes are legal: selection resolves
-    them, replacing retired global uniqueness (ADR 0022 decision 10).
-    """
-    root = Path(project_root)
+def _declarations_from_documents(
+    documents: Mapping[Path, Mapping[str, Any]],
+) -> dict[str, list[TargetRef]]:
+    """Map selectable Target names to declaring cores from pre-read documents."""
     refs: dict[str, list[TargetRef]] = {}
-    for core_file in core_discovery.discover_cores(root):
-        try:
-            doc = core_discovery.read_core(core_file)
-        except FuseSocError as exc:
-            # Enumeration powers selection menus and qualified lookups. One
-            # unrelated malformed core must not make every valid Target
-            # undiscoverable; Doctor's structural audit still reports it.
-            logger.warning("skipping unreadable core during Target enumeration: %s", exc)
-            continue
+    for core_file, doc in documents.items():
         vlnv = doc.get("name")
         if not isinstance(vlnv, str) or not vlnv:
             logger.debug("skipping core without a name: %s", core_file)
@@ -74,7 +60,31 @@ def _enumerate_all(project_root: Path | str) -> dict[str, list[TargetRef]]:
     return refs
 
 
-def _target_declarations(project_root: Path | str) -> dict[str, list[TargetRef]]:
+def _enumerate_all(project_root: Path | str) -> dict[str, list[TargetRef]]:
+    """Map selectable Target names to all declaring cores (ADR 0030).
+
+    Read core YAML directly without CLI/trust boundaries (decision 6). Keep
+    distinct cores in deterministic discover_cores order; versions of the same
+    vendor:library:name collapse to the first discovered for runtime resolution.
+    Exclude the implicit default. Name clashes are legal: selection resolves
+    them, replacing retired global uniqueness (ADR 0022 decision 10).
+    """
+    root = Path(project_root)
+    documents: dict[Path, Mapping[str, Any]] = {}
+    for core_file in core_discovery.discover_cores(root):
+        try:
+            documents[core_file] = core_discovery.read_core(core_file)
+        except FuseSocError as exc:
+            # Enumeration powers selection menus and qualified lookups. One
+            # unrelated malformed core must not make every valid Target
+            # undiscoverable; Doctor's structural audit still reports it.
+            logger.warning("skipping unreadable core during Target enumeration: %s", exc)
+    return _declarations_from_documents(documents)
+
+
+def _target_declarations(
+    project_root: Path | str, *, documents: Mapping[Path, Mapping[str, Any]] | None = None
+) -> dict[str, list[TargetRef]]:
     """Map every selectable Target name to ALL cores that declare it (ADR 0030).
 
     The multi-core companion of :func:`enumerate_targets`: instead of the
@@ -82,4 +92,9 @@ def _target_declarations(project_root: Path | str) -> dict[str, list[TargetRef]]
     :func:`discover_cores` order — the view a per-core listing (``booley
     targets``) needs to show *why* a bare name is ambiguous.
     """
-    return {name: list(bucket) for name, bucket in _enumerate_all(project_root).items()}
+    source = (
+        _declarations_from_documents(documents)
+        if documents is not None
+        else _enumerate_all(project_root)
+    )
+    return {name: list(bucket) for name, bucket in source.items()}

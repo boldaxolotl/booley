@@ -160,8 +160,15 @@ class TargetDetailPayload(_SynthFields):
 
 
 def collect_surface(project_root: Path | str) -> TargetSurface:
-    """Build the public Target surface for *project_root* — YAML reads only."""
+    """Build the public Target surface for *project_root* — YAML reads only.
+
+    FuseSoC-rejected ``.core`` files are excluded from ``groups`` and reported in ``warnings``.
+    """
     return _surface_from_catalog(TargetCatalog.build(project_root))
+
+
+def _rejected_core_warning(core_file: Path, root: Path, reason: str) -> str:
+    return f"{_rel_to(core_file, root)}: FuseSoC rejects this .core (Targets unusable): {reason}"
 
 
 def _surface_from_catalog(catalog: TargetCatalog) -> TargetSurface:
@@ -180,7 +187,11 @@ def _surface_from_catalog(catalog: TargetCatalog) -> TargetSurface:
     flow_options = {
         entry.identity: catalog.declared_flow_options(entry) for entry in catalog.list()
     }
-    return TargetSurface(groups=groups, warnings=(), flow_options=flow_options)
+    warnings = tuple(
+        _rejected_core_warning(core_file, catalog.project_root, reason)
+        for core_file, reason in catalog.rejected_cores().items()
+    )
+    return TargetSurface(groups=groups, warnings=warnings, flow_options=flow_options)
 
 
 def filter_surface(
@@ -334,6 +345,38 @@ def _resolved_detail(resolved: target_setup.ResolvedTarget, root: Path) -> Resol
     }
 
 
+def _base_detail_payload(
+    catalog: TargetCatalog,
+    handle: TargetHandle,
+    rejection: str | None,
+    synth_tools: SynthToolsResolver,
+) -> TargetDetailPayload:
+    warnings: list[str] = []
+    if rejection is not None:
+        warnings.append(_rejected_core_warning(handle.core_file, catalog.project_root, rejection))
+        drivable_by: list[str] = []
+        synth_fields: _SynthFields = {"synth_mode": None, "frontend": None, "eda_tools": None}
+    else:
+        drivable_by = list(handle.drivable_by)
+        synth_fields = _synth_fields(
+            handle, catalog.declared_flow_options(handle), synth_tools, warnings
+        )
+    return {
+        "name": handle.name,
+        "selector": handle.selector,
+        "vlnv": handle.vlnv,
+        "core_file": _rel_to(handle.core_file, catalog.project_root),
+        "flow": handle.flow,
+        "eda_tool": handle.eda_tool,
+        "cocotb_module": handle.cocotb_module,
+        "toplevel": handle.declared_toplevel or None,
+        "doctor_flows": list(handle.doctor_flows),
+        "drivable_by": drivable_by,
+        "warnings": warnings,
+        **synth_fields,
+    }
+
+
 def detail_payload(
     project_root: Path | str,
     token: str,
@@ -357,29 +400,13 @@ def detail_payload(
     root = Path(project_root)
     catalog = TargetCatalog.build(root)
     handle = catalog.select(token)
-    surface = _surface_from_catalog(catalog)
-    entry = next(e for e in surface.entries() if e.selector == handle.selector)
-    selected = entry
-    warnings = list(surface.warnings)
-    synth_fields = _synth_fields(
-        entry, surface.flow_options.get(entry.identity, {}), synth_tools, warnings
-    )
-
-    payload: TargetDetailPayload = {
-        "name": selected.name,
-        "selector": entry.selector,
-        "vlnv": selected.vlnv,
-        "core_file": _rel_to(selected.core_file, root),
-        "flow": selected.flow,
-        "eda_tool": selected.eda_tool,
-        "cocotb_module": selected.cocotb_module,
-        "toplevel": entry.declared_toplevel or None,
-        "doctor_flows": list(entry.doctor_flows),
-        "drivable_by": list(entry.drivable_by),
-        "warnings": warnings,
-        **synth_fields,
-    }
+    rejection = catalog.rejected_cores().get(handle.core_file)
+    payload = _base_detail_payload(catalog, handle, rejection, synth_tools)
     if not resolve:
+        return payload
+    if rejection is not None:
+        rel = _rel_to(handle.core_file, catalog.project_root)
+        payload["resolved_error"] = f"FuseSoC rejected {rel}: {rejection}"
         return payload
 
     build_root = work_root_for(root, "targets", handle.selector)
