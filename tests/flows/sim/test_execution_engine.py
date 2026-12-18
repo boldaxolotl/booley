@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -39,7 +40,8 @@ from booley.flows.sim.adapter_transport import (
     publish_native_adapter_result,
     write_adapter_result,
 )
-from booley.flows.sim.backends.shared import RunTermination
+from booley.flows.sim.backends.shared import CurrentRunTraces, RunTermination
+from booley.flows.sim.backends.trace_finalization import finalize_trace
 from booley.flows.sim.build import (
     PreparedSimulationBuild,
     SimulationBuildPreparationError,
@@ -74,7 +76,8 @@ from booley.runtime import cpu_budget, resource_history
 from booley.runtime import paths as runtime_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
-from tests.bwave.native_binary import fake_native_binary
+from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
+from tests.bwave.session_store_support import isolate_temporary_store
 from tests.canned_process_support import canned_command, measured_flow
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session, split_invoker
@@ -2218,10 +2221,24 @@ def test_preview_is_a_runnable_chain(tmp_path: Path) -> None:
     [
         pytest.param("", "run/wave.fst", b"old", {}, "pass", True, None, id="fresh-replaces-old"),
         pytest.param(
-            "", "run/wave.fst", b"old", {"fresh": False}, "inconclusive", False, None, id="stale"
+            "",
+            "run/wave.fst",
+            b"old",
+            {"fresh": False},
+            "inconclusive",
+            False,
+            "Simulation artifact is stale",
+            id="stale",
         ),
         pytest.param(
-            "", "undeclared/wave.fst", None, {}, "inconclusive", None, None, id="undeclared-path"
+            "",
+            "undeclared/wave.fst",
+            None,
+            {},
+            "inconclusive",
+            False,
+            "escapes its allowed roots",
+            id="undeclared-path",
         ),
         pytest.param(
             'trace_files = ["../declared/*.fst"]\n',
@@ -2263,7 +2280,7 @@ def test_preview_is_a_runnable_chain(tmp_path: Path) -> None:
             {"report_trace": False},
             "inconclusive",
             False,
-            None,
+            "[flows.sim].trace_files",
             id="stdout-cannot-forge-trace",
         ),
         pytest.param(
@@ -2272,9 +2289,9 @@ def test_preview_is_a_runnable_chain(tmp_path: Path) -> None:
             None,
             {"fresh": False},
             "inconclusive",
-            None,
-            "[flows.sim].trace_files",
-            id="refused-route-names-trace-files",  # #884
+            False,
+            "Simulation artifact is missing",
+            id="missing-reported-trace",
         ),
     ],
 )
@@ -2315,6 +2332,124 @@ def test_trace_evidence_is_authenticated_fresh_and_in_authority(
         assert any(artifact.kind == "trace" for artifact in outcome.artifacts) is captured
     if reason is not None:
         assert reason in outcome.tests[0].reason
+        if reason != "[flows.sim].trace_files":
+            assert "produced no queryable waveform" not in outcome.tests[0].reason
+
+
+def test_traced_simulation_passes_with_published_trace_when_mount_truncates_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_temporary_store(monkeypatch, tmp_path)
+    answer_vcd_build(fake_native_binary(tmp_path / "bwave-bin", monkeypatch))
+    real_copy2 = shutil.copy2
+
+    def truncating_copy2(src, dst, *args, **kwargs):
+        out = real_copy2(src, dst, *args, **kwargs)
+        mtime = Path(src).stat().st_mtime - 0.5
+        os.utime(dst, (mtime, mtime))
+        return out
+
+    monkeypatch.setattr(shutil, "copy2", truncating_copy2)
+    handle = _handle(tmp_path)
+    prepared = _prepared(handle, cocotb=False)
+    (tmp_path / "run").mkdir()
+    work_dir = prepared.build_root
+
+    def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        session = TraceSession(work_dir, trace_scope="tb")
+        current = CurrentRunTraces.begin(session, roots=(tmp_path / "run", work_dir))
+        vcd = tmp_path / "run" / "dump.vcd"
+        vcd.write_text(
+            "$date t $end\n$scope module tb $end\n$upscope $end\n$enddefinitions $end\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _, trace_res = finalize_trace(
+            current,
+            cast(subprocess.Popen[str], SimpleNamespace(returncode=0)),
+            convert_timeout_s=30,
+            raw_vcd=vcd,
+        )
+        res = AdapterResult(
+            True,
+            False,
+            0,
+            ("smoke",),
+            test_results=(AdapterTestResult("smoke", "pass"),),
+            trace=trace_res,
+        )
+        _write_transport(handle, prepared, ("smoke",), res, adapter=prepared.eda_tool)
+        return SubprocessResult(returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n")
+
+    outcome = _run_execution(
+        handle,
+        prepared,
+        invoke,
+        ("smoke",),
+        cocotb=False,
+        options=SimulationOptions(trace=True),
+        trace_mode=TraceMode.VCD_FIFO,
+    )
+    assert outcome.verdict == "pass"
+    assert [Path(a.path).resolve() for a in outcome.artifacts if a.kind == "trace"] == [
+        (work_dir / "trace.fst").resolve()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("inconclusive", "rc", "detail", "verdict", "test_detail"),
+    [
+        pytest.param(False, 1, "assertion failed", "fail", "assertion failed", id="fail"),
+        pytest.param(
+            True, 0, "adapter detail", "inconclusive", "", id="inconclusive-empty-test-detail"
+        ),
+    ],
+)
+def test_non_passing_sim_surfaces_rejected_trace(
+    tmp_path: Path, inconclusive: bool, rc: int, detail: str, verdict: str, test_detail: str
+) -> None:
+    handle = _handle(tmp_path)
+    prepared = _prepared(handle, cocotb=False)
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(
+        '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
+    )
+    (tmp_path / "run").mkdir()
+    outside = tmp_path / "outside" / "trace.fst"
+
+    def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        outside.parent.mkdir(exist_ok=True)
+        outside.write_bytes(b"outside")
+        res = AdapterResult(
+            False,
+            inconclusive,
+            0,
+            ("smoke",),
+            simulator_returncode=rc,
+            detail=detail,
+            test_results=(AdapterTestResult("smoke", verdict, detail=test_detail),),
+            trace=AdapterTraceResult("ok", path=str(outside)),
+        )
+        _write_transport(handle, prepared, ("smoke",), res, adapter=prepared.eda_tool)
+        return SubprocessResult(returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n")
+
+    outcome = _run_execution(
+        handle,
+        prepared,
+        invoke,
+        ("smoke",),
+        cocotb=False,
+        options=SimulationOptions(trace=True),
+        trace_mode=TraceMode.VCD_FIFO,
+    )
+    assert outcome.verdict == verdict
+    assert not any(a.kind == "trace" for a in outcome.artifacts)
+    assert any("escapes its allowed roots" in d for d in outcome.diagnostics)
+    if inconclusive:
+        assert "escapes its allowed roots" in outcome.tests[0].reason
+        assert "produced no queryable waveform" not in outcome.tests[0].reason
 
 
 _BACKEND_TRACE_HINT = (

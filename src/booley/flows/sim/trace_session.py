@@ -720,8 +720,6 @@ class TraceSession:
                 with contextlib.suppress(OSError):  # the store is already published
                     self.record_event("bwave_published", str(dest))
                 return self._published(trace_path, dest)
-            if dest.exists() and dest.stat().st_mtime >= trace_path.stat().st_mtime:
-                return dest
             shutil.copy2(trace_path, dest)
             self.record_event("bwave_published", str(dest))
             return self._published(trace_path, dest)

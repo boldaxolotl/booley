@@ -8,13 +8,16 @@ store-queryability probe that needs the native binary.
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
 from tests.conftest import MINIMAL_FST_BYTES
 
 from booley.bwave import waveform_store
@@ -400,3 +403,41 @@ def test_cocotb_pending_partial_keeps_pass_logged_before_abort(
     final = read_adapter_result(identity)
     assert seen[0].failure_kind == final.failure_kind == termination.failure_kind
     assert [t.verdict for t in (*seen[0].test_results, *final.test_results)] == ["pass", "pass"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_trace_finalization_reports_published_path_when_mount_truncates_mtime(
+    adapter: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, fake_launch, run
+) -> None:
+    """#7775: mount mtime truncation on copy2 must not cause finalization to report /tmp cache."""
+    real_copy2 = shutil.copy2
+
+    def truncating_copy2(src, dst, *args, **kwargs):
+        result = real_copy2(src, dst, *args, **kwargs)
+        mtime = Path(src).stat().st_mtime - 0.5
+        os.utime(dst, (mtime, mtime))
+        return result
+
+    monkeypatch.setattr(shutil, "copy2", truncating_copy2)
+    if adapter == "verilator":
+        answer_vcd_build(fake_native_binary(tmp_path / "bwave-bin", monkeypatch))
+        dirs = Dirs(tmp_path / "build", tmp_path / "run", tmp_path / "work")
+        for d in dirs:
+            d.mkdir()
+        (dirs.build / "Vtb_top").touch()
+        fake_launch.during = lambda _: (
+            dirs.work / ("trace.fifo" if (dirs.work / "trace.fifo").exists() else "trace.vcd")
+        ).write_text(_VCD_TEXT, encoding="utf-8", newline="\n")
+        ver = run_verilated_binary(
+            run_cwd=dirs.run,
+            work_dir=dirs.work,
+            top_module="tb_top",
+            bin_dir=dirs.build,
+            vcd=True,
+            trace_scope="tb",
+            trace_mode=TraceMode.VCD_FIFO,
+        )
+        out = ver.output + "\n" + capsys.readouterr().out
+    else:
+        out = run(adapter, produce=_own_trace(adapter))
+    assert Path(_ok_path(out)) == tmp_path / "work" / "trace.fst"

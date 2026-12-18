@@ -797,13 +797,9 @@ def _stores_in(
 
 
 def _select_store(cached: list[Path], published: list[Path]) -> Path | None:
-    if cached and published:
-        return (
-            published[0]
-            if published[0].stat().st_mtime >= cached[0].stat().st_mtime
-            else cached[0]
-        )
-    return (cached or published or [None])[0]
+    # Prefer the published attempt-owned store over the /tmp cache copy so mount
+    # timestamp truncation on copy2 cannot select the cache path.
+    return (published or cached or [None])[0]
 
 
 def _looks_like_vcd(path: Path) -> bool:
