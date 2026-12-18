@@ -297,8 +297,9 @@ def _wait_until_stop(
         except PermissionError:
             current = None
         if current is not None and current != generation:
+            if generation is not None:
+                last_change = time.monotonic()
             generation = current
-            last_change = time.monotonic()
         if time.monotonic() - last_change >= attachment_timeout_s:
             return "attachment_expired", False, signal.SIGINT
         _reap_adopted(child)

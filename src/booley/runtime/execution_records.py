@@ -301,10 +301,14 @@ def write_attachment_heartbeat(paths: ExecutionPaths, *, generation: int) -> Non
 def read_attachment_heartbeat(paths: ExecutionPaths) -> int | None:
     """Read the current attachment generation without comparing host clocks.
 
-    A sharing error that outlasts the retry budget raises ``PermissionError``.
+    A sharing error (including Linux host-remapped bind-mount ``EACCES``) that
+    outlasts the retry budget raises ``PermissionError``.
     """
-    raw = _read_protocol_bytes(paths.heartbeat)
-    if raw is None:
+    try:
+        raw = read_file_bytes(paths.heartbeat)
+    except OSError as exc:
+        if is_transient_read_error(exc, paths.heartbeat):
+            raise
         return None
     try:
         generation = int(raw.decode("ascii").strip())

@@ -377,24 +377,26 @@ def test_attached_command_survives_over_two_second_file_hold(
         f"done, end = pathlib.Path({str(done)!r}), time.monotonic() + {hang_guard_s()}\n"
         "while not done.exists() and time.monotonic() < end: time.sleep(0.02)\n"
     )
-    real_replace, real_open, hold_until = Path.replace, Path.open, [0.0]
+    real_replace, real_open, hold_until, fails = Path.replace, Path.open, [0.0], [0, 0]
 
     def still_held() -> bool:
         if not ready.exists():
             return False
         now = time.monotonic()
         hold_until[0] = hold_until[0] or now + 2.6
-        return now < hold_until[0]
+        return now < hold_until[0] or fails[0] < 9 or (hold_record and fails[1] < 9)
 
     def replace_with_hold(self: Path, target: object) -> Path:
         if "attachment-heartbeat" in str(target) and ready.exists():
             if still_held():
+                fails[0] += 1
                 raise sharing_error()
             done.touch()
         return real_replace(self, target)  # type: ignore[arg-type]
 
     def open_with_hold(self: Path, *args: object, **kwargs: object):
         if self.name == "record.json" and still_held():
+            fails[1] += 1
             raise sharing_error()
         return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
 
