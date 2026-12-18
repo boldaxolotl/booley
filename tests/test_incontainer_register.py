@@ -472,14 +472,17 @@ def test_only_its_own_t3_code_on_the_port_counts_as_running(
     assert ("held by another process" in capsys.readouterr().err) == (status == "port-taken")
 
 
-@pytest.mark.parametrize("case", ["added", "retitled", "unregistered"])
+@pytest.mark.parametrize("case", ["added", "retitled", "unregistered", "title-error"])
 def test_ensure_t3_server_reconciles_registration_when_already_running(
     first_run, tmp_path, monkeypatch, capsys, case
 ):
     project = first_run.project
-    (first_run.booley_dir / "config" / "booley.toml").write_bytes(
-        b'[project]\nname = "picorv32"\n'
+    toml_bytes = (
+        b'project = "not-a-table"\n'
+        if case == "title-error"
+        else b'[project]\nname = "picorv32"\n'
     )
+    (first_run.booley_dir / "config" / "booley.toml").write_bytes(toml_bytes)
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     projects = {str(project): "work"} if case == "retitled" else None
     replies = [(1, "cannot add")] * 2 if case == "unregistered" else None
@@ -500,6 +503,10 @@ def test_ensure_t3_server_reconciles_registration_when_already_running(
     elif case == "retitled":
         assert t3.projects == {str(project): "picorv32"}
         assert len(t3.renamed) == 1
+    elif case == "title-error":
+        assert t3.projects == {str(project): project.name}
+        assert len(t3.added) == 1
+        assert "T3 Code project title not read:" in capsys.readouterr().err
     else:
         assert incontainer_t3.main(["start"]) == 0
         assert "t3:unregistered" in capsys.readouterr().out

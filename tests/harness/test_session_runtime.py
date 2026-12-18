@@ -2203,12 +2203,14 @@ class TestT3CodeRelay:
             match, checks = r"cannot determine.*--no-ui", (True, False)
         else:
             _record_relay(p, monkeypatch, "UNKNOWN")
-            match, checks = "cannot tell whether", (True,)
+            match, checks = "cannot tell whether", (True, False)
         before, imgs = sr.refresh_container_id(p), _keep_guard_images
+        d.forget_calls()
         for reissue in checks:
             with pytest.raises(sr.SessionError, match=match):
                 session_refresh.refresh(p, imgs(stamp.image_id, allow_reissue=reissue))
         assert sr.refresh_container_id(p) == before
+        assert not [c for c in d.calls if c[0] == "exec" and "incontainer_t3 start" in c[-1]]
 
     def test_up_after_no_ui_reconciles_ui_and_warns_when_unregistered(
         self, workspace: Path, attached: SimpleNamespace, relay_cli: SimpleNamespace
