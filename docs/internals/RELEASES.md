@@ -103,11 +103,13 @@ first with its changed doc paths and matched rules from
 rates from settled records (closed digest issues and merged release PRs; closed
 unmerged release PRs are excluded).
 
-During review, tick `reviewed` and (when needed) `needed edits` in the PR body,
-file follow-up tickets for needed edits, and amend documentation principles on
-repeats. Leave the hidden HTML comment markers intact. Editing the PR body does
-not trigger `foreign-commits`, and the GitHub Release body uses only the
-changelog entry extracted by `release_changelog.py extract`.
+During review, tick `reviewed` and (when needed) `needed edits` in the PR body
+(and in any `booley-release[bot]` continuation comments posted when the
+combined body would exceed GitHub's 65,536-character limit), file follow-up
+tickets for needed edits, and amend documentation principles on repeats. Leave
+the hidden HTML comment markers intact. Editing the PR body or continuation
+comments does not trigger `foreign-commits`, and the GitHub Release body uses
+only the changelog entry extracted by `release_changelog.py extract`.
 
 ## Notifications and stage recovery
 
