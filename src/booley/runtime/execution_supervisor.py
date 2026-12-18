@@ -25,6 +25,7 @@ from booley.core.atomic_files import atomic_write_json
 from booley.core.boundary import BoundaryError, as_float, as_str, require_int
 from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime.execution_records import (
+    ATTACHMENT_TIMEOUT_SECONDS,
     PROTOCOL_VERSION,
     RELEASE_TOKEN_ENV,
     ExecutionId,
@@ -267,15 +268,23 @@ def _cancellation_request(paths: ExecutionPaths) -> tuple[str, bool, int] | None
     return (reason, cancel.get("force") is True or force, signum if signum > 0 else signal.SIGINT)
 
 
+def _read_initial_heartbeat(paths: ExecutionPaths) -> tuple[bool, int | None]:
+    """Read the initial heartbeat; distinguish absent (False, None) from contended (True, None)."""
+    try:
+        generation = read_attachment_heartbeat(paths)
+    except PermissionError:
+        return True, None
+    return generation is not None, generation
+
+
 def _wait_until_stop(
     child: subprocess.Popen[Any],
     paths: ExecutionPaths,
     attachment_timeout_s: float,
     pending: _RuntimeSignals,
+    initial_generation: int | None,
 ) -> tuple[str, bool, int]:
-    generation = read_attachment_heartbeat(paths)
-    if generation is None:
-        return "attachment_missing", False, signal.SIGTERM
+    generation = initial_generation
     last_change = time.monotonic()
     while child.poll() is None:
         if pending.signum is not None:
@@ -283,8 +292,11 @@ def _wait_until_stop(
         cancellation = _cancellation_request(paths)
         if cancellation is not None:
             return cancellation
-        current = read_attachment_heartbeat(paths)
-        if current != generation:
+        try:
+            current = read_attachment_heartbeat(paths)
+        except PermissionError:
+            current = None
+        if current is not None and current != generation:
             generation = current
             last_change = time.monotonic()
         if time.monotonic() - last_change >= attachment_timeout_s:
@@ -396,7 +408,8 @@ def supervise(
     starting = _execution_record(state="starting", supervisor=supervisor, leader=None)
     atomic_write_json(paths.record, starting)
     with reaper_heartbeat(_EXECUTION_HEARTBEAT_SECONDS):
-        if read_attachment_heartbeat(paths) is None:
+        attachment_present, initial_generation = _read_initial_heartbeat(paths)
+        if not attachment_present:
             failed = _execution_record(
                 state="unrecoverable",
                 supervisor=supervisor,
@@ -419,7 +432,9 @@ def supervise(
             leader = capture_process_identity(child.pid)
             running = _execution_record(state="running", supervisor=supervisor, leader=leader)
             atomic_write_json(paths.record, running)
-            stop = _wait_until_stop(child, paths, attachment_timeout_s, pending)
+            stop = _wait_until_stop(
+                child, paths, attachment_timeout_s, pending, initial_generation
+            )
         return _finish_owned_tree(child, paths, supervisor, leader, stop, grace_seconds)
 
 
@@ -454,7 +469,9 @@ def _parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run")
     run.add_argument("--execution-id", required=True)
     run.add_argument("--grace-seconds", type=_positive_seconds, default=2.0)
-    run.add_argument("--attachment-timeout-seconds", type=_positive_seconds, default=5.0)
+    run.add_argument(
+        "--attachment-timeout-seconds", type=_positive_seconds, default=ATTACHMENT_TIMEOUT_SECONDS
+    )
     run.add_argument("--tty", action="store_true")
     run.add_argument("command", nargs=argparse.REMAINDER)
     cancel = commands.add_parser("cancel")

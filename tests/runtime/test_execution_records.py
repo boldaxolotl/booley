@@ -341,32 +341,42 @@ def test_protocol_read_retries_a_sharing_error_within_its_budget(
     assert attempts[held] > 1
 
 
+_DENIED = PermissionError("[WinError 5] Access is denied")
+
+
 @pytest.mark.parametrize(
-    ("error", "failures", "published"),
+    ("op", "error", "failures", "published"),
     [
-        pytest.param(sharing_error(), 1, 8, id="sharing-error-retried"),
-        pytest.param(sharing_error(), 99, 7, id="lasting-sharing-error"),
-        pytest.param(PermissionError("[WinError 5] Access is denied"), 99, 7, id="access-denied"),
+        pytest.param("replace", sharing_error(), 1, 8, id="sharing-error-retried"),
+        pytest.param("replace", sharing_error(), 99, 7, id="lasting-sharing-error"),
+        pytest.param("replace", _DENIED, 99, 7, id="access-denied"),
+        pytest.param("write_text", _DENIED, 1, 7, id="staging-write-denied"),
     ],
 )
 def test_heartbeat_write_survives_a_refused_rename(
-    tmp_path: Path, monkeypatch, error: PermissionError, failures: int, published: int
+    tmp_path: Path, monkeypatch, caplog, op: str, error, failures: int, published: int
 ) -> None:
     paths = _heartbeat(tmp_path)
     no_retry_delay(monkeypatch)
-    real_replace = Path.replace
-    remaining = [failures]
+    real_op, remaining = getattr(Path, op), [failures]
 
-    def replace_with_holds(self, target):
+    def failing_op(self, *args, **kwargs):
+        target = args[0] if op == "replace" else self
         if "attachment-heartbeat" in str(target) and remaining[0] > 0:
             remaining[0] -= 1
             raise error
-        return real_replace(self, target)
+        return real_op(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "replace", replace_with_holds)
-    write_attachment_heartbeat(paths, generation=8)  # a refused rename does not fail the run
+    monkeypatch.setattr(Path, op, failing_op)
+    write_attachment_heartbeat(paths, generation=8)  # a refused write or rename does not fail
     assert read_attachment_heartbeat(paths) == published
     assert [p.name for p in paths.root.iterdir()] == ["attachment-heartbeat"]
+    assert ("Cannot publish attachment heartbeat" in caplog.text) is (published == 7)
+    if published == 7:
+        assert str(paths.heartbeat) in caplog.text and "generation 8" in caplog.text
+    if op == "write_text":
+        write_attachment_heartbeat(paths, generation=9)
+        assert read_attachment_heartbeat(paths) == 9
 
 
 @pytest.mark.parametrize("corrupt", [False, True], ids=["missing", "corrupt"])

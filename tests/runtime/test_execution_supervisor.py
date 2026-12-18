@@ -341,7 +341,35 @@ def test_supervisor_refreshes_reaper_heartbeat_during_cancellation(
         supervisor.wait(timeout=hang_guard_s())
 
 
-def test_attachment_heartbeat_expiry_cancels_execution(execution: _Execution) -> None:
+def test_default_attachment_timeout_matches_budget_invariant() -> None:
+    from booley.core import sharing_retry
+    from booley.runtime import execution_records, execution_supervisor
+
+    argv = ["run", "--execution-id", "a" * 32, "--", "true"]
+    timeout = execution_supervisor._parser().parse_args(argv).attachment_timeout_seconds
+    assert timeout == execution_records.ATTACHMENT_TIMEOUT_SECONDS
+    assert timeout > 2 * sharing_retry.SHARING_RETRY_BUDGET_SECONDS
+
+
+@pytest.mark.parametrize("unreadable_heartbeat", [False, True], ids=["quiet", "sharing-error"])
+def test_attachment_heartbeat_expiry_cancels_execution(
+    execution: _Execution, unreadable_heartbeat: bool
+) -> None:
+    bootstrap = (
+        "from pathlib import Path\n"
+        "import booley.core.sharing_retry as sr, booley.runtime.execution_supervisor as sup\n"
+        "sr._SHARING_RETRY_DELAYS_SECONDS, real_open, calls = (0.0,), Path.open, [0]\n"
+        "def open_with_holds(self, *a, **kw):\n"
+        "    if self.name == 'attachment-heartbeat':\n"
+        "        calls[0] += 1\n"
+        "        if calls[0] % 3 in (1, 2):\n"
+        "            err = PermissionError(13, 'busy'); err.winerror = 32; raise err\n"
+        "    return real_open(self, *a, **kw)\n"
+        "Path.open = open_with_holds; raise SystemExit(sup.main())\n"
+    )
+    timeout = scaled(0.2) if unreadable_heartbeat else scaled(0.1)
+    extra = {"entry": ("-c", bootstrap)} if unreadable_heartbeat else {}
+    wait_timeout = scaled(4.0) if unreadable_heartbeat else hang_guard_s()
     # Kept on Popen: the test waits on the supervisor itself.
     supervisor = subprocess.Popen(
         _supervisor_argv(
@@ -350,12 +378,13 @@ def test_attachment_heartbeat_expiry_cancels_execution(execution: _Execution) ->
             "--grace-seconds",
             "0.1",
             "--attachment-timeout-seconds",
-            str(scaled(0.1)),
+            str(timeout),
+            **extra,
         ),
         env=runtime_env(execution.booley_dir),
     )
     try:
-        assert supervisor.wait(timeout=hang_guard_s()) == 130
+        assert supervisor.wait(timeout=wait_timeout) == 130
         payload = json.loads(execution.paths.record.read_text(encoding="utf-8"))
         assert payload["state"] == "terminal"
         assert payload["terminal_cause"] == "attachment_expired"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -32,6 +33,11 @@ PROTOCOL_VERSION = 1
 RUNTIME_EXECUTION_ENV = "BOOLEY_RUNTIME_EXECUTION_ID"
 RELEASE_TOKEN_ENV = "BOOLEY_RELEASE_TOKEN"
 EXECUTION_RETENTION_SECONDS = 7 * 24 * 60 * 60
+# Well above the sequential host loop's combined heartbeat-write and record-read
+# sharing-retry budgets (~2.26 s) plus concurrent supervisor reads, while staying
+# strictly below the host attachment recovery ceiling (12.0 s).
+ATTACHMENT_TIMEOUT_SECONDS = 10.0
+logger = logging.getLogger(__name__)
 _EXECUTION_ID_RE = re.compile(r"[0-9a-f]{32}")
 _PROTOCOL_FILENAMES = {
     "record.json",
@@ -278,10 +284,16 @@ def write_attachment_heartbeat(paths: ExecutionPaths, *, generation: int) -> Non
     """Publish a monotonically changing attachment generation."""
     make_directories(paths.root)
     tmp = paths.heartbeat.with_name(f".{paths.heartbeat.name}.{os.getpid()}.tmp")
-    tmp.write_text(f"{generation}\n", encoding="ascii")
     try:
+        tmp.write_text(f"{generation}\n", encoding="ascii")
         replace_file(tmp, paths.heartbeat)
-    except PermissionError:
+    except PermissionError as exc:
+        logger.warning(
+            "Cannot publish attachment heartbeat %s (generation %d): %s",
+            paths.heartbeat,
+            generation,
+            exc,
+        )
         with suppress(OSError):
             tmp.unlink()
 

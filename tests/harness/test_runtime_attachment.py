@@ -13,11 +13,12 @@ from pathlib import Path
 
 import pytest
 
+from booley.core import sharing_retry
 from booley.runtime import execution_records, job_slots
 from booley.runtime.pid import RUNNING, UNKNOWN, ProcessIdentity, observe_process
 from booley.runtime.session import runtime_attachment
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
-from tests.sharing_error_support import hold_opens
+from tests.sharing_error_support import hold_opens, sharing_error
 from tests.time_budget import hang_guard_s
 
 pytestmark = pytest.mark.skipif(
@@ -364,6 +365,52 @@ def test_record_poll_survives_sharing_error(
     result = _drive_with_held_record(tmp_path, monkeypatch, held)
     assert (result.exit_code, result.terminal_cause) == (7, "exited")
     assert ("Cannot read execution record" in caplog.text) is logged
+
+
+@pytest.mark.parametrize("hold_record", [False, True], ids=["heartbeat", "heartbeat-and-record"])
+def test_attached_command_survives_over_two_second_file_hold(
+    project: Path, docker: FakeDocker, tmp_path: Path, monkeypatch, caplog, hold_record: bool
+) -> None:
+    ready, done = tmp_path / "ready", tmp_path / "done"
+    script = (
+        f"import pathlib, time\npathlib.Path({str(ready)!r}).touch()\n"
+        f"done, end = pathlib.Path({str(done)!r}), time.monotonic() + {hang_guard_s()}\n"
+        "while not done.exists() and time.monotonic() < end: time.sleep(0.02)\n"
+    )
+    real_replace, real_open, hold_until = Path.replace, Path.open, [0.0]
+
+    def still_held() -> bool:
+        if not ready.exists():
+            return False
+        now = time.monotonic()
+        hold_until[0] = hold_until[0] or now + 2.6
+        return now < hold_until[0]
+
+    def replace_with_hold(self: Path, target: object) -> Path:
+        if "attachment-heartbeat" in str(target) and ready.exists():
+            if still_held():
+                raise sharing_error()
+            done.touch()
+        return real_replace(self, target)  # type: ignore[arg-type]
+
+    def open_with_hold(self: Path, *args: object, **kwargs: object):
+        if self.name == "record.json" and still_held():
+            raise sharing_error()
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "replace", replace_with_hold)
+    if hold_record:
+        monkeypatch.setattr(Path, "open", open_with_hold)
+    result = _attach(project, script)
+
+    assert (result.exit_code, result.terminal_cause, result.tree_terminal) == (0, "exited", True)
+    assert "Cannot publish attachment heartbeat" in caplog.text
+    assert ("Cannot read execution record" in caplog.text) is hold_record
+    argv = next(call for call in docker.calls if call[0] == "exec")
+    timeout = float(argv[argv.index("--attachment-timeout-seconds") + 1])
+    assert timeout == execution_records.ATTACHMENT_TIMEOUT_SECONDS
+    assert timeout > 2 * sharing_retry.SHARING_RETRY_BUDGET_SECONDS
+    assert timeout < runtime_attachment._RECOVERY_LIMIT_SECONDS
 
 
 # In-Sandbox script tails that lose the command; killing the supervisor also ends the
