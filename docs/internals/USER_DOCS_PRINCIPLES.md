@@ -1,21 +1,18 @@
 # Booley User Docs Principles
 
-Rules for writing, editing, and reviewing Booley's user docs: the docs written
-for the engineer who uses Booley to get RTL work done. They add to
-[DOCS_PRINCIPLES.md](DOCS_PRINCIPLES.md), which still applies to every doc and
-holds principles 1 to 19. The numbering continues here, so a principle number
-names one rule in either file. Read both before you write, edit, or review a
-user doc or the cheatsheet; any other doc follows DOCS_PRINCIPLES.md alone.
-
-**Audience:** this document is written mainly for agents. Human contributors
-follow the same rules, and review cites the principle number.
+Rules for Booley's user docs (for the engineer using Booley on RTL work),
+written mainly for agents (human contributors follow the same rules; review
+cites the principle number). They add to
+[DOCS_PRINCIPLES.md](DOCS_PRINCIPLES.md) (principles 1 to 19); numbering
+continues here so each number names one rule across both files. Read both
+before writing, editing, or reviewing a user doc or the cheatsheet.
 
 **Scope:**
 
 - **User docs:** `README.md`, `docs/user/`, `website/`, and the bwave docs
   under `crates/bwave/docs/public/`.
 - **The cheatsheet:** `src/booley/data/cheatsheet.md`, printed by
-  `booley cheat`, follows principle 33 of this file and every principle of
+  `booley cheat`, follows principle 33 here and every principle in
   DOCS_PRINCIPLES.md.
 
 Every line in a user doc is written for the user.
@@ -78,13 +75,22 @@ shorter it gets.
 When several routes reach the same result, document the recommended one and
 drop the rest.
 
-### 26. Variants go in collapsed callouts
+### 26. Keep variant differences concise or collapsed
 
-The main text describes one baseline setup: an HDL
-testbench, Linux, the EDA tools in the Sandbox Image, and the open 45 nm cell
-library. A user on that setup never has to skip a sentence. When a variant
-changes what the user sees or does, put the difference in a collapsed callout
-right after the baseline text it modifies:
+The main text describes one baseline setup: an HDL testbench, Linux, the EDA
+tools in the Sandbox Image, and the open 45 nm cell library. Write Flow docs
+(`FLOW-*.md`, `TESTS.md`, `COVERAGE.md`) and Flow summaries in tool-neutral
+words where every supported tool behaves the same.
+
+- **Short differences stay inline.** Put a one-to-two-sentence platform, tool,
+  or variant difference directly in prose with an explicit condition (for
+  example, "On Windows, `booley init` converts CRLF line endings to LF.").
+- **Longer variant blocks may collapse.** When a variant difference needs a
+  longer block, you may place an optional `<details markdown>` callout right
+  after the baseline text it modifies, at block level (column 0, not inside a
+  list item), with blank lines around `<details markdown>`, after
+  `<summary>...</summary>`, and around `</details>`, a closing `</details>`,
+  and resolving links (checked by `tests/docs/test_variant_callouts.py`):
 
 ```markdown
 <details markdown>
@@ -96,40 +102,14 @@ Init converts CRLF line endings to LF. See
 </details>
 ```
 
-- Use one fixed label per variant: `With a cocotb testbench`, `On Windows`,
-  `With host-installed licensed tools`, `With your own image`, and `With the
-  RISC-V image`.
-- Say only what differs, and link the variant's own page or section
-  (`FEATURES.md#windows-support`, ...) for the full story. Keep
-  the callout at block level, not inside a list item, and leave blank lines
-  around its Markdown body.
-- Leave in the main text: choices every user makes (port or scaffold, FPGA or
-  ASIC), hard limits (no coverage on Icarus), and reference tables that must
-  list every value.
-
-**EDA tools are variants too.** A Flow doc (a `FLOW-*.md` page, or a guide
-for one Flow such as `TESTS.md` and `COVERAGE.md`) describes what the Flow
-does in words that hold for every EDA tool it supports, and so does any
-summary of a Flow in another user doc. A Flow promises the same call and
-result whichever tool runs it, and tool-neutral text stays true when a tool
-is added.
-
-- Collapse only where tools differ. A fact every supported tool shares is
-  written neutrally and stays in the main text; a Flow with one tool keeps
-  its content visible.
-- When a tool changes what the user sees or does, put the difference in a
-  `With <Tool>` callout (`With Verilator`, `With Xcelium`).
-- Tool setup, such as waiver files and rule configs, goes in that tool's
-  Target recipe in the Flow doc. `TARGETS.md` covers only what every Flow's
-  Targets share.
-- Hard limits stay in the main text. So does example output, labeled with
-  the tool that produced it: "Example (Verilator):".
-
-**Cell libraries are variants too.** ASIC synthesis maps to one cell library
-today, but the same rule keeps its docs true when a PDK is added. Say "the
-cell library" and name the 45 nm library only where the reader needs its
-value, such as a reference table. When a library changes what the user sees
-or does, put the difference in a `With the <name> library` callout.
+- **Keep shared and essential facts visible.** Choices every user makes (port
+  or scaffold, FPGA or ASIC), hard limits (no coverage on Icarus), reference
+  tables, and labeled example output ("Example (Verilator):") stay in the main
+  text.
+- **Keep tool and cell-library details in their home.** Tool setup (waiver
+  files, rule configs) belongs in that tool's Target recipe in the Flow doc;
+  `TARGETS.md` covers only what all Flows' Targets share. Say "the cell
+  library" and name the 45 nm library only where a specific value is needed.
 
 ### 27. Mirror parallel variants
 
@@ -193,13 +173,15 @@ make sense to both readers:
 Bad: "Measure only when the user asks for a Measured Commit." Good: "The
 Developer Agent measures only when you ask for a Measured Commit."
 
-## Troubleshooting
+## Self-Explaining Output and Troubleshooting
 
-### 34. A troubleshooting entry is the last resort
+### 34. Do not restate what Booley already explains
 
-[TROUBLESHOOTING.md](../user/TROUBLESHOOTING.md) holds only the problems
-Booley can't explain to the user by itself. Before you add an entry, or accept
-one in review, go down this list and stop at the first line that fits:
+Across all user documentation, do not restate in prose what Doctor checks,
+refusal or error messages, or CLI `--help` (and generated reference tables)
+already explain. [TROUBLESHOOTING.md](../user/TROUBLESHOOTING.md) holds only
+the problems Booley cannot explain on its own. Before adding prose or a
+troubleshooting entry, stop at the first line that fits:
 
 1. **Booley can detect it:** add a Doctor check whose hint is the fix. No
    entry titled "Doctor reports X".
@@ -209,17 +191,18 @@ one in review, go down this list and stop at the first line that fits:
 4. **A release caused it** (a retired key, an upgrade step, leftovers of an
    older version): the changelog and the refusal message cover it
    (principle 14).
-5. **The average user meets it** in normal use of a feature: it belongs in
-   that feature's doc, as how the feature behaves.
+5. **The average user meets it** in normal use of a feature: document it in
+   that feature's doc as how the feature behaves, or leave exact flag and key
+   lists to `--help` and generated reference tables.
 6. **Another tool's own error** (Verilator, GCC, Git, Docker, pip), which that
-   tool's message and docs resolve: no entry. The exception is a tool whose
-   usual fix fails in the Sandbox, or whose error names the wrong thing.
+   tool's message and docs resolve: no entry, unless its usual fix fails in the
+   Sandbox or its error names the wrong thing.
 
-For lines 1 to 3, file an issue instead of writing the entry (principle 3),
+For lines 1 to 3, file an issue instead of writing the doc text (principle 3),
 and put the workaround in the issue.
 
-What is left gets an entry: a rare situation whose symptom doesn't name its
-cause and that Booley can't detect.
+What is left gets a troubleshooting entry: a rare situation whose symptom does
+not name its cause and that Booley cannot detect.
 
 - **The heading is the symptom** as the user meets it, in the words of the
   error or of what they see: "RTL opens as plain text", not "Coverage Campaign

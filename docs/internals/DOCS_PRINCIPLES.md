@@ -1,16 +1,9 @@
 # Booley Docs Principles
 
-Rules for writing, editing, and reviewing Booley's documentation. They apply
-to every doc. User docs, the docs written for the engineer who uses Booley
-to get RTL work done, add the rules in
-[USER_DOCS_PRINCIPLES.md](USER_DOCS_PRINCIPLES.md). That user talks to a
-Developer Agent; the agent reads its skills, and contributors read
-`docs/internals/`.
-
-**Audience:** this document is written mainly for agents. Apply it when
-writing, editing, or reviewing a doc. Human contributors follow the same
-rules. It is to docs what [CODING_PRINCIPLES.md](CODING_PRINCIPLES.md) is to
-Python code, and review checks it the same way: cite the principle number.
+Rules for writing, editing, and reviewing Booley's documentation, written
+mainly for agents (human contributors follow the same rules). It is to docs
+what [CODING_PRINCIPLES.md](CODING_PRINCIPLES.md) is to Python code; review
+cites the principle number.
 
 **Scope:**
 
@@ -19,14 +12,14 @@ Python code, and review checks it the same way: cite the principle number.
   (`changelog.d/README.md` stays in scope). ADRs also follow
   [docs/adr/README.md](../adr/README.md). Agent skills also follow
   `writing-for-agents` conventions where those are stricter.
-- **User docs and the cheatsheet** also follow
-  [USER_DOCS_PRINCIPLES.md](USER_DOCS_PRINCIPLES.md); its Scope lists
-  their files. The cheatsheet follows
+- **User docs and the cheatsheet** (for the engineer using Booley) also follow
+  [USER_DOCS_PRINCIPLES.md](USER_DOCS_PRINCIPLES.md); its Scope lists their
+  files. The cheatsheet follows
   [principle 33](USER_DOCS_PRINCIPLES.md#33-write-the-cheatsheet-for-the-user-and-the-agent)
-  in that file.
+  there.
 
 In these principles, "the reader" is whoever the doc is for: the user in a
-user doc, a contributor or agent in an internal doc.
+user doc, or a contributor or agent in an internal doc.
 
 ---
 
@@ -88,14 +81,13 @@ Explain what a thing is and its main kinds before its naming rules.
 
 ### 8. One job per doc, one topic per section
 
-Move off-topic material to the doc it belongs in and leave a link. A feature
-doc has no troubleshooting section:
-[principle 34](USER_DOCS_PRINCIPLES.md#34-a-troubleshooting-entry-is-the-last-resort)
-says where a problem goes.
-Merge sections that cover overlapping ground and fold a minor behavior into
-its parent. A feature doc leaves shared UI to that UI's doc. Split a giant doc:
-one page per Flow, one per topic. Headings match their scope: a rule for all
-Flows doesn't sit under a heading about one Flow.
+Move off-topic material to its owning doc and leave a link. A feature doc has
+no troubleshooting section:
+[principle 34](USER_DOCS_PRINCIPLES.md#34-do-not-restate-what-booley-already-explains)
+says what stays out of prose and where a problem goes. Merge overlapping
+sections, fold minor behavior into its parent, and leave shared UI to that UI's
+doc. Split giant docs (one page per Flow, one per topic) and match headings to
+their scope.
 
 ### 9. Each fact has one home
 
@@ -145,7 +137,7 @@ which says what to do ("delete the key"), and the changelog. A reference doc
 such as `CONFIG.md` lists only the current keys, and
 [TROUBLESHOOTING.md](../user/TROUBLESHOOTING.md) gets no entry for it
 ([principle
-34](USER_DOCS_PRINCIPLES.md#34-a-troubleshooting-entry-is-the-last-resort)).
+34](USER_DOCS_PRINCIPLES.md#34-do-not-restate-what-booley-already-explains)).
 
 ### 15. Credit sources and mark temporary designs
 
