@@ -15,7 +15,7 @@ the findings format and cleanup bookkeeping.
 - Upstream RTL (outer repo): https://github.com/YosysHQ/picorv32 @
   `ef203c2b0a3fb793280f5114941416c425c5b461`.
 - Demo project: https://github.com/boldaxolotl/booley-prj-picorv32 @
-  `0b716595a9e02033cc97c972f9eb6e17ade33fb9`. The demo README's Quick start
+  `33d2ac42749ce01a469bc1db44338d1b322f88c4`. The demo README's Quick start
   commits its `overlay/` (`.booley/config/` and the root `.core` files) on top
   of the upstream checkout.
 - Host: Docker with free storage matching `docs/user/INSTALL.md` (up to 47 GiB
@@ -209,9 +209,7 @@ Grants, installations, images and Sessions untouched. Record the final pin state
   no coverage data. Disable `[specialists.coverage_analyst]` rather than report that.
 - The demo ships `doctor-waivers.toml`. Waived Doctor rows are expected.
 - Every issued Sandbox offers both Claude Code and Codex; choose Claude or
-  Codex per T3 Code thread. Until #7238 updates the pinned demo's agent
-  configuration, a config-load or Doctor refusal on the unchanged demo is
-  known, not a finding; migrate a disposable copy to proceed.
+  Codex per T3 Code thread.
 - Integrate every worktree branch before cutting the next worktree.
 - Flow `--baseline` reuses a stored Measurement Run only once #3845 has
   landed. If it is still open on the candidate, a re-synthesized baseline is
