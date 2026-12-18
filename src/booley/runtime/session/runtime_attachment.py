@@ -17,6 +17,7 @@ from types import FrameType
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError, as_str, require_int
 from booley.runtime.execution_records import (
+    ATTACHMENT_TIMEOUT_SECONDS,
     PROTOCOL_VERSION,
     RUNTIME_EXECUTION_ENV,
     ExecutionId,
@@ -32,7 +33,7 @@ from booley.runtime.session.session_argv import exec_argv
 from booley.runtime.session_errors import SessionError
 
 _HEARTBEAT_INTERVAL_SECONDS = 0.25
-_ATTACHMENT_TIMEOUT_SECONDS = 2.0
+_ATTACHMENT_TIMEOUT_SECONDS = ATTACHMENT_TIMEOUT_SECONDS
 _RECOVERY_FORCE_SECONDS = 4.0
 _RECOVERY_LIMIT_SECONDS = 12.0
 _STARTUP_LIMIT_SECONDS = 2.0
