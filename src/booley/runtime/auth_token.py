@@ -34,6 +34,7 @@ from booley.config.gateway import (
     gateway_settings_from_env,
 )
 from booley.core.private_store import PrivateStore
+from booley.core.sharing_retry import replace_file, unlink_file
 from booley.core.user_paths import config_dir
 
 APP_CLAUDE = "claude"
@@ -633,7 +634,7 @@ def link_codex_auth(source: Path, destination: Path, policy: str = "subscription
         policy == "subscription" and subscription_available(APP_CODEX, policy, source)
     )
     if not (source.is_file() and allowed):
-        destination.unlink(missing_ok=True)
+        unlink_file(destination, missing_ok=True)
         return
     # Resolve so a link never points at another (removable) link.
     target = source.resolve()
@@ -643,9 +644,9 @@ def link_codex_auth(source: Path, destination: Path, policy: str = "subscription
     try:
         pending.symlink_to(target)
         # Atomic: an interrupted relink keeps the previous entry.
-        pending.replace(destination)
+        replace_file(pending, destination)
     finally:
-        pending.unlink(missing_ok=True)
+        unlink_file(pending, missing_ok=True)
 
 
 def missing_credential_fix(cli: str, policy: str) -> str:

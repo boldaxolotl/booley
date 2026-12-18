@@ -28,6 +28,7 @@ from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
+from booley.core.sharing_retry import replace_file
 from booley.flows import builtin_cli, endpoint_cli, endpoint_reporting, job_resources
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import SurfaceHelp
@@ -920,7 +921,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
             ) as temporary:
                 temporary_path = Path(temporary.name)
                 temporary.write(serialized)
-            temporary_path.replace(report_path)
+            replace_file(temporary_path, report_path)
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)

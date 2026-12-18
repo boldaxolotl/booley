@@ -33,6 +33,7 @@ from booley.core.file_lock import (
     set_child_lease_fd,
     wait_for_file_lock,
 )
+from booley.core.sharing_retry import replace_file
 from booley.flows import edam as edam_layer
 from booley.flows import state_retention
 from booley.flows.run_log import RUN_LOG_NAME
@@ -693,7 +694,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         root = prepared.build_root
         temporary = root / f".booley-build-manifest-{secrets.token_hex(8)}.tmp"
         temporary.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
-        temporary.replace(root / ".booley-build-manifest.json")
+        replace_file(temporary, root / ".booley-build-manifest.json")
 
     def _promote_pointer(self, prepared: PreparedSimulationBuild) -> None:
         pointer = {
@@ -702,7 +703,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         }
         temporary = self.slot / f".current-{secrets.token_hex(8)}.tmp"
         temporary.write_text(json.dumps(pointer, sort_keys=True), encoding="utf-8")
-        temporary.replace(self.slot / "current.json")
+        replace_file(temporary, self.slot / "current.json")
 
     def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
         if self._leased:

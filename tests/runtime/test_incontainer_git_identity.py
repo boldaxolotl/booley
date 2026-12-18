@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from tests.git_command_fake import GitCommandFake
+from tests.sharing_error_support import hold_replaces
 from tests.subprocess_budget import run_bounded_child
 
 from booley.runtime import incontainer_git_identity as identity_setup
@@ -402,3 +403,18 @@ def test_sandbox_identity_preserves_host_and_waiver_guard(workspace):
         (sandbox, "Dev <dev@localhost>"),
     ):
         assert _commit_identities(workspace, commit_env) == f"{expected}|{expected}"
+
+
+def test_git_identity_publish_and_cleanup_retry_transient_sharing_error(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = workspace / ".git" / "config.worktree"
+    apply_attempts = hold_replaces(monkeypatch, {target: 1})
+    apply_git_identity(workspace, _DEV)
+    assert apply_attempts[target] == 2
+    assert _git(workspace, "config", "--worktree", "user.name") == _DEV.name
+
+    cleanup_attempts = hold_replaces(monkeypatch, {target: 1})
+    cleanup_git_identity(workspace, _DEV)
+    assert cleanup_attempts[target] == 2
+    assert _DEV.email not in target.read_text(encoding="utf-8")

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from tests.sharing_error_support import hold_opens, no_retry_delay, sharing_error
+from tests.sharing_error_support import hold_opens, hold_unlinks, no_retry_delay, sharing_error
 
 from booley.core.atomic_files import atomic_write_json
 from booley.runtime.execution_records import (
@@ -278,6 +278,19 @@ def test_terminal_gc_ignores_a_leftover_unretired_child_entry(tmp_path: Path) ->
     _leftover_child_entry(tmp_path, stale)
 
     assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == [stale]
+
+
+def test_terminal_gc_retries_transient_unlink_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale = "b" * 32
+    _old_terminal(tmp_path, stale)
+    record = execution_paths(stale, booley_dir=tmp_path).record
+    attempts = hold_unlinks(monkeypatch, {record: 1})
+
+    assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == [stale]
+    assert attempts[record] == 2
+    assert not record.exists()
 
 
 def _heartbeat(tmp_path: Path):

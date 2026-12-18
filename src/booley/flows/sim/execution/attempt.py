@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from booley.core.sharing_retry import replace_file
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
@@ -111,7 +112,7 @@ def _authenticate_attempt(
         return AdapterAttemptOutcome(process, None, None, "runtime")
     if fallback:
         try:
-            partial.result_path.replace(request.identity.result_path)
+            replace_file(partial.result_path, request.identity.result_path)
         except OSError as exc:
             return AdapterAttemptOutcome(
                 process, result, f"could not promote adapter partial evidence: {exc}", "cleanup"

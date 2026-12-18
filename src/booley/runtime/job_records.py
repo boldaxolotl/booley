@@ -44,7 +44,7 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.exit_codes import EXIT_CANCELLED
-from booley.core.sharing_retry import read_file_bytes, replace_file
+from booley.core.sharing_retry import read_file_bytes, replace_file, unlink_file
 from booley.core.timefmt import parse_timestamp
 from booley.runtime.display_identity import DisplayScope
 
@@ -282,7 +282,7 @@ def delete_record(run_id: str, root: Path | None) -> None:
     if path is None:
         return
     try:
-        path.unlink(missing_ok=True)
+        unlink_file(path, missing_ok=True)
     except OSError:
         logger.debug("Failed to remove job record %s", run_id, exc_info=True)
 

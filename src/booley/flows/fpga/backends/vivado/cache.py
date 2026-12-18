@@ -15,6 +15,7 @@ from typing import Any
 from booley.core.boundary import as_dict, as_positive_int, as_str
 from booley.core.directories import make_directories
 from booley.core.file_hash import file_sha256_and_size
+from booley.core.sharing_retry import replace_file
 from booley.eda.provisioning.policies.vivado import POLICY_REVISION, SUPPORTED_VERSION
 from booley.flows.fpga.backends.vivado.structural import FINDINGS_FILE
 from booley.flows.fpga.recipe import normalized_fpga_flow_options
@@ -259,7 +260,7 @@ def store(
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        temp_path.replace(work_root / CACHE_FILE)
+        replace_file(temp_path, work_root / CACHE_FILE)
     except OSError:
         temp_path.unlink(missing_ok=True)
         return False

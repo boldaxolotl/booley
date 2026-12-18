@@ -16,11 +16,21 @@ _SOURCE_ROOT = Path(__file__).parents[2] / "src" / "booley"
 # The shared publisher and the retrying rename it is built on.
 _OWNERS = frozenset({"core/atomic_files.py", "core/sharing_retry.py"})
 _WRITES = frozenset(
-    {"write_text", "write_bytes", "write", "mkstemp", "NamedTemporaryFile", "fdopen", "dump"}
+    {
+        "write_text",
+        "write_bytes",
+        "write_file_text",
+        "write",
+        "mkstemp",
+        "NamedTemporaryFile",
+        "fdopen",
+        "dump",
+    }
 )
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 STAGED_WRITE_CEILING = 23
+RAW_STAGED_RENAME_CEILING = 6
 
 
 def _call_name(call: ast.Call) -> str:
@@ -56,7 +66,7 @@ def _scope_calls(scope: ast.AST) -> Iterator[ast.Call]:
         pending.extend(ast.iter_child_nodes(node))
 
 
-def _staged_rename_lines(source: str) -> list[int]:
+def _staged_rename_lines(source: str, *, raw_only: bool = False) -> list[int]:
     tree = ast.parse(source)
     nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
     scopes: list[ast.AST] = [tree, *(n for n in ast.walk(tree) if isinstance(n, nested))]
@@ -64,23 +74,44 @@ def _staged_rename_lines(source: str) -> list[int]:
     for scope in scopes:
         calls = list(_scope_calls(scope))
         if any(_call_name(call) in _WRITES for call in calls):
-            lines.extend(call.lineno for call in calls if _is_rename(call))
+            lines.extend(
+                call.lineno
+                for call in calls
+                if _is_rename(call) and (not raw_only or _call_name(call) != "replace_file")
+            )
     return sorted(lines)
 
 
-def test_staged_write_then_rename_sites_stay_at_the_ceiling() -> None:
+def _scan_sites(*, raw_only: bool = False) -> list[str]:
     sites: list[str] = []
     for path in sorted(_SOURCE_ROOT.rglob("*.py")):
         relative = path.relative_to(_SOURCE_ROOT).as_posix()
         if relative not in _OWNERS:
-            lines = _staged_rename_lines(path.read_text(encoding="utf-8"))
+            lines = _staged_rename_lines(path.read_text(encoding="utf-8"), raw_only=raw_only)
             sites.extend(f"{relative}:{line}" for line in lines)
+    return sites
+
+
+def test_staged_write_then_rename_sites_stay_at_the_ceiling() -> None:
+    sites = _scan_sites()
 
     assert len(sites) <= STAGED_WRITE_CEILING, (
         f"{len(sites)} staged-write-then-rename sites, ceiling {STAGED_WRITE_CEILING}. "
         "Publish through booley.core.atomic_files instead:\n" + "\n".join(sites)
     )
     assert len(sites) == STAGED_WRITE_CEILING, f"lower STAGED_WRITE_CEILING to {len(sites)}"
+
+
+def test_raw_staged_renames_stay_at_the_ceiling() -> None:
+    sites = _scan_sites(raw_only=True)
+
+    assert len(sites) <= RAW_STAGED_RENAME_CEILING, (
+        f"{len(sites)} raw staged-write renames bypass sharing_retry.replace_file, "
+        f"ceiling {RAW_STAGED_RENAME_CEILING}:\n" + "\n".join(sites)
+    )
+    assert len(sites) == RAW_STAGED_RENAME_CEILING, (
+        f"lower RAW_STAGED_RENAME_CEILING to {len(sites)}"
+    )
 
 
 @pytest.mark.parametrize(
