@@ -169,10 +169,12 @@ def populate(root: Path) -> dict:
     histories["data"] = data_sources(sources / "data", sources / "leaf", histories["leaf"])
     histories["unselected"] = text_sources(sources / "unselected", "harmless.txt", "unselected")
     histories.update(outer_sources(root / "companion", sources, histories))
+    files = sorted(
+        (p for p in root.rglob("*") if p.is_file() and ".git" not in p.parts),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
     hashes = {
-        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in sorted(root.rglob("*"))
-        if p.is_file() and ".git" not in p.parts
+        p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files
     }
     manifest = {"object_format": "sha1", **histories, "files": hashes}
     put(root, "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")

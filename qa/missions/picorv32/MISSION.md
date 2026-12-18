@@ -68,12 +68,15 @@ Try:
   unquoted dotted key, a relative bound and an unknown metric each get one
   listed error, all at once, with a `write instead:` line where the doc
   promises one.
-- Measure: in a new worktree commit a harmless change and run
-  `booley measure`: exit 0, green header, the commit Measured. Run it again:
-  the stored run prints and no Flow starts.
+- Measure: in a new worktree cut from the commit that added `metrics.toml`,
+  commit a harmless change and run `booley measure --base <that commit>`
+  (naming `--base` explicitly because `origin/HEAD` on the pinned upstream
+  clone predates `metrics.toml` and `tests.toml`, so a bare `booley measure`
+  is amber): exit 0, green header, the commit Measured. Run it again: the
+  stored run prints and no Flow starts.
 - Amend: `git commit --amend` with only a new message keeps the commit
-  Measured (no Flow on the next `booley measure`); an amend that changes a file
-  is measured again.
+  Measured (no Flow on the next `booley measure --base <that commit>`); an
+  amend that changes a file is measured again.
 - Base run: `booley measure --all <base>`, then measure the change with
   `--base <base>`: the report gains the Δ column. Before the base run exists,
   the report prints the command to create it. Then run
