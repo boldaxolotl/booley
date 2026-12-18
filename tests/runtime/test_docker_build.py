@@ -130,7 +130,9 @@ def _set_capacity_platform(monkeypatch: pytest.MonkeyPatch, platform: str) -> No
         def __getattr__(self, name: str) -> object:
             return platform if name == "platform" else getattr(sys, name)
 
-    monkeypatch.setattr(_capacity, "sys", _PlatformSys(), raising=False)
+    monkeypatch.setattr(  # boundary: host OS platform for _capacity; subprocess helpers stay native
+        _capacity, "sys", _PlatformSys(), raising=False
+    )
 
 
 @pytest.mark.parametrize(
