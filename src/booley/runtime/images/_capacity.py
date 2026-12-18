@@ -82,7 +82,7 @@ def _has_remote_daemon_endpoint(docker: str, context: str) -> bool:
     docker_host = os.environ.get("DOCKER_HOST", "").strip()
     if docker_host:
         return _is_remote_docker_endpoint(docker_host)
-    active_context = context.strip() or os.environ.get("DOCKER_CONTEXT", "").strip()
+    active_context = context or os.environ.get("DOCKER_CONTEXT", "").strip()
     if not active_context or active_context == "default":
         return False
     return _is_remote_docker_endpoint(_docker_context_endpoint(docker, active_context))
@@ -111,11 +111,7 @@ def _resolve_local_storage(
     docker: str, root_dir: str, operating_system: str, context: str
 ) -> tuple[Path | None, str | None]:
     if not root_dir or not root_dir.strip() or "\n" in root_dir or "\r" in root_dir:
-        shown = (
-            repr(root_dir)
-            if ("\n" in root_dir or "\r" in root_dir)
-            else (root_dir.strip() or "<empty>")
-        )
+        shown = repr(root_dir) if ("\n" in root_dir or "\r" in root_dir) else "<empty>"
         raise DockerCapacityError(
             f"Docker reported an invalid storage root: {shown}. {_OVERRIDE_HINT}"
         )

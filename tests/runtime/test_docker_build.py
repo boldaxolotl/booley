@@ -178,20 +178,35 @@ def test_fake_build_inherits_the_layers_of_a_base_given_by_id(tmp_path: Path, mo
 
 
 @pytest.mark.parametrize(
-    ("platform", "env", "info", "expected_root"),
+    ("platform", "env", "info", "extra_replies", "expected_root"),
     [
         (
             "linux",
             {},
             _info("/var/lib/docker", "Ubuntu 26.04.1 LTS", "default"),
+            {},
             "/var/lib/docker",
         ),
-        ("linux", {}, _info("/mnt/docker\tdata", "Ubuntu 26.04.1 LTS"), "/mnt/docker\tdata"),
-        ("win32", {}, _info("C:\\ProgramData\\Docker", "Windows 11"), "C:\\ProgramData\\Docker"),
+        ("linux", {}, _info("/mnt/docker\tdata", "Ubuntu 26.04.1 LTS"), {}, "/mnt/docker\tdata"),
+        (
+            "win32",
+            {},
+            _info("C:\\ProgramData\\Docker", "Windows 11"),
+            {},
+            "C:\\ProgramData\\Docker",
+        ),
+        (
+            "linux",
+            {},
+            _info("/var/lib/docker", "Ubuntu 26.04.1 LTS", "rootless"),
+            {"context inspect rootless": (0, '"unix:///run/user/1000/docker.sock"')},
+            "/var/lib/docker",
+        ),
         (
             "linux",
             {"DOCKER_HOST": "unix:///var/run/docker.sock", "DOCKER_CONTEXT": "remote-ssh"},
             _info("/var/lib/docker", "Ubuntu 26.04.1 LTS", "remote-ssh"),
+            {},
             "/var/lib/docker",
         ),
     ],
@@ -199,13 +214,20 @@ def test_fake_build_inherits_the_layers_of_a_base_given_by_id(tmp_path: Path, mo
         "local-linux",
         "local-linux-tab",
         "local-windows",
+        "local-rootless-context",
         "docker-host-overrides-remote-context",
     ],
 )
 def test_docker_build_refuses_low_capacity_before_starting(
-    tmp_path: Path, monkeypatch, platform: str, env: dict[str, str], info: str, expected_root: str
+    tmp_path: Path,
+    monkeypatch,
+    platform: str,
+    env: dict[str, str],
+    info: str,
+    extra_replies: dict[str, tuple[int, str]],
+    expected_root: str,
 ) -> None:
-    docker = _docker(tmp_path, monkeypatch, info=(0, info))
+    docker = _docker(tmp_path, monkeypatch, info=(0, info), **extra_replies)
     monkeypatch.setattr(sys, "platform", platform)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -231,9 +253,9 @@ def test_docker_build_refuses_low_capacity_before_starting(
             "windows-docker-desktop",
             "win32",
             {},
-            _info("/var/lib/docker", "Docker Desktop"),
+            _info("C:\\ProgramData\\Docker", "Docker Desktop"),
             {},
-            "/var/lib/docker",
+            "Docker Desktop",
         ),
         (
             "linux-docker-desktop",
@@ -260,6 +282,14 @@ def test_docker_build_refuses_low_capacity_before_starting(
             "remote Docker daemon",
         ),
         (
+            "linux-remote-docker-context-env",
+            "linux",
+            {"DOCKER_CONTEXT": "remote-ssh"},
+            _info("/var/lib/docker", "Ubuntu 26.04.1 LTS"),
+            {"context inspect remote-ssh": (0, '"ssh://builder@remote"')},
+            "remote Docker daemon",
+        ),
+        (
             "linux-windows-root",
             "linux",
             {},
@@ -275,6 +305,7 @@ def test_docker_build_refuses_low_capacity_before_starting(
         "linux-docker-desktop",
         "linux-remote-docker-host",
         "linux-remote-context",
+        "linux-remote-docker-context-env",
         "linux-windows-root",
         "missing-local-root",
     ],
