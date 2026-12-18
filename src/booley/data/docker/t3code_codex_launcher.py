@@ -5,8 +5,9 @@ Rewrites per-turn ``sandboxPolicy`` on ``turn/start`` and ``command/exec`` JSON-
 from Codex's nested Linux ``bwrap`` policies (``workspaceWrite``, ``readOnly``) to
 ``externalSandbox`` so ordinary shell commands run directly under Booley's hardened outer
 Docker Sandbox without nested user-namespace creation failures. Preserves ``approvalPolicy``,
-``approvalsReviewer``, and all non-sandbox fields verbatim, and passes non-app-server Codex
-invocations through via ``os.execv``.
+``approvalsReviewer``, and all non-sandbox fields verbatim. For non-app-server Codex
+invocations, rewrites nested ``exec`` sandbox flags and bare ``codex login`` (to
+``codex login --device-auth`` for port-free in-Sandbox sign-in) before ``os.execv``.
 
 Standard library only: runs inside the Sandbox image without Booley installed.
 """
@@ -67,6 +68,8 @@ _APP_SERVER_VALUE_FLAGS = _GLOBAL_VALUE_FLAGS | frozenset(
 )
 _GLOBAL_EXIT_FLAGS = frozenset({"-h", "--help", "-V", "--version"})
 _EXEC_REWRITE_SANDBOX_VALUES = frozenset({"read-only", "workspace-write"})
+_LOGIN_VALUE_FLAGS = frozenset({"-c", "--config", "--enable", "--disable"})
+_LOGIN_VALUE_PREFIXES = ("-c", "--config=", "--enable=", "--disable=")
 _NON_SERVING_FLAGS = frozenset({"-h", "--help", "--print-startup-config"})
 _NON_SERVING_SUBCOMMANDS = frozenset(
     {"daemon", "proxy", "generate-ts", "generate-json-schema", "help"}
@@ -103,45 +106,57 @@ def _is_serving_app_server_args(args: Sequence[str]) -> bool:
     return True
 
 
-def is_app_server_invocation(argv: Sequence[str]) -> bool:
-    """Return True when *argv* launches ``codex app-server`` over stdio."""
+def _find_subcommand_index(argv: Sequence[str]) -> int | None:
     idx = 0
     total = len(argv)
     while idx < total:
         token = argv[idx]
         if token == "--" or token in _GLOBAL_EXIT_FLAGS:
-            return False
+            return None
         if token in _GLOBAL_VALUE_FLAGS:
             if idx + 1 >= total:
-                return False
+                return None
             idx += 2
             continue
         if token.startswith("-"):
             idx += 1
             continue
-        if token != "app-server":
-            return False
-        return _is_serving_app_server_args(argv[idx + 1 :])
-    return False
+        return idx
+    return None
+
+
+def is_app_server_invocation(argv: Sequence[str]) -> bool:
+    """Return True when *argv* launches ``codex app-server`` over stdio."""
+    idx = _find_subcommand_index(argv)
+    if idx is None or argv[idx] != "app-server":
+        return False
+    return _is_serving_app_server_args(argv[idx + 1 :])
 
 
 def _is_exec_invocation(argv: Sequence[str]) -> bool:
-    idx = 0
-    total = len(argv)
-    while idx < total:
-        token = argv[idx]
-        if token == "--" or token in _GLOBAL_EXIT_FLAGS:
-            return False
-        if token in _GLOBAL_VALUE_FLAGS:
-            if idx + 1 >= total:
-                return False
-            idx += 2
-            continue
-        if token.startswith("-"):
-            idx += 1
-            continue
-        return token == "exec"
-    return False
+    idx = _find_subcommand_index(argv)
+    return idx is not None and argv[idx] == "exec"
+
+
+def rewrite_login_argv(argv: Sequence[str]) -> list[str]:
+    """Append ``--device-auth`` to bare ``codex login`` invocations."""
+    idx = _find_subcommand_index(argv)
+    if idx is None or argv[idx] != "login":
+        return list(argv)
+    tail = argv[idx + 1 :]
+    pos = 0
+    total = len(tail)
+    while pos < total:
+        token = tail[pos]
+        if token in _LOGIN_VALUE_FLAGS:
+            if pos + 1 >= total:
+                return list(argv)
+            pos += 2
+        elif token.startswith(_LOGIN_VALUE_PREFIXES):
+            pos += 1
+        else:
+            return list(argv)
+    return [*argv, "--device-auth"]
 
 
 def rewrite_exec_argv(argv: Sequence[str]) -> list[str]:
@@ -283,7 +298,7 @@ def _flush_pending_signals(child: subprocess.Popen[bytes], pending: list[int]) -
 def run(argv: Sequence[str], *, real_codex: str = REAL_CODEX, stdin_fd: int | None = None) -> int:
     """Proxy ``codex app-server`` over stdio or ``execv`` other Codex invocations."""
     if not is_app_server_invocation(argv):
-        exec_argv = rewrite_exec_argv(argv)
+        exec_argv = rewrite_login_argv(rewrite_exec_argv(argv))
         sigpipe = getattr(signal, "SIGPIPE", None)
         sig_dfl = getattr(signal, "SIG_DFL", None)
         if isinstance(sigpipe, int) and sig_dfl is not None:
