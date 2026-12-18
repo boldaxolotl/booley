@@ -21,6 +21,7 @@ from booley.core.sharing_retry import (
     write_file_text,
 )
 from tests.host_platform_fake import use_sys_platform
+from tests.sandbox_venue_fake import mount_booley_dir
 from tests.sharing_error_support import flaky
 from tests.time_budget import hang_guard_s
 
@@ -359,3 +360,112 @@ def test_unlink_file_missing_ok_ignores_absent_path(tmp_path: Path):
     unlink_file(absent, missing_ok=True)
     with pytest.raises(FileNotFoundError):
         unlink_file(absent)
+
+
+_REMAPPED_FILESYSTEMS = (
+    "9p",
+    "virtiofs",
+    "grpcfuse",
+    "fuse.grpcfuse",
+    "osxfs",
+    "fuse.osxfs",
+    "fakeowner",
+    "drvfs",
+)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX mount table names POSIX paths")
+@pytest.mark.parametrize("op", ["replace", "unlink"])
+@pytest.mark.parametrize("filesystem", _REMAPPED_FILESYSTEMS)
+def test_retries_bare_eacces_on_remapped_mounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, filesystem: str
+):
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    mount_booley_dir(monkeypatch, work_dir, filesystem)
+    use_sys_platform(monkeypatch, platform="linux")
+    delays: list[float] = []
+    method, path, run, effect = _operation(op, work_dir, delays)
+    bare = PermissionError(errno.EACCES, "Permission denied")
+    calls = _fail_first(monkeypatch, method, path, [bare, bare])
+
+    assert effect(run())
+    assert len(calls) == 3
+    assert len(delays) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX mount table names POSIX paths")
+@pytest.mark.parametrize("op", ["replace", "unlink"])
+def test_retries_bare_eacces_for_symlink_on_remapped_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+):
+    native_dir = tmp_path / "native"
+    remapped_dir = tmp_path / "remapped"
+    native_dir.mkdir()
+    remapped_dir.mkdir()
+    target = native_dir / "real.json"
+    target.write_bytes(b"real")
+    link = remapped_dir / "link.json"
+    link.symlink_to(target)
+
+    mount_booley_dir(monkeypatch, remapped_dir, "9p")
+    use_sys_platform(monkeypatch, platform="linux")
+    delays: list[float] = []
+    bare = PermissionError(errno.EACCES, "Permission denied")
+    if op == "replace":
+        source = remapped_dir / "staged.json"
+        source.write_bytes(b"updated")
+        calls = _fail_first(monkeypatch, "replace", source, [bare, bare])
+        replace_file(source, link, sleep=delays.append)
+        assert not link.is_symlink()
+        assert link.read_bytes() == b"updated"
+    else:
+        calls = _fail_first(monkeypatch, "unlink", link, [bare, bare])
+        unlink_file(link, sleep=delays.append)
+        assert not link.exists() and not link.is_symlink()
+    assert len(calls) == 3
+    assert len(delays) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX mount table names POSIX paths")
+@pytest.mark.parametrize("op", ["replace", "unlink"])
+def test_exhausted_bare_eacces_raises_on_remapped_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+):
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    mount_booley_dir(monkeypatch, work_dir, "9p")
+    use_sys_platform(monkeypatch, platform="linux")
+    delays: list[float] = []
+    method, path, run, _ = _operation(op, work_dir, delays)
+    bare = PermissionError(errno.EACCES, "Permission denied")
+    calls = _fail_first(monkeypatch, method, path, [bare] * 100)
+
+    with pytest.raises(PermissionError):
+        run()
+    assert len(calls) == len(delays) + 1 > 1
+    assert sum(delays) < 2.0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX mount table names POSIX paths")
+@pytest.mark.parametrize("op", ["replace", "unlink"])
+@pytest.mark.parametrize(
+    ("filesystem", "err_no"),
+    [("ext4", errno.EACCES), ("tmpfs", errno.EACCES), (None, errno.EACCES), ("9p", errno.EPERM)],
+    ids=["ext4-eacces", "tmpfs-eacces", "unreadable-eacces", "9p-eperm"],
+)
+def test_does_not_retry_bare_eacces_on_native_or_unknown_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, filesystem: str | None, err_no: int
+):
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    mount_booley_dir(monkeypatch, work_dir, filesystem)
+    use_sys_platform(monkeypatch, platform="linux")
+    delays: list[float] = []
+    method, path, run, _ = _operation(op, work_dir, delays)
+    calls = _fail_first(monkeypatch, method, path, [PermissionError(err_no, "denied")])
+
+    with pytest.raises(PermissionError):
+        run()
+    assert len(calls) == 1
+    assert delays == []

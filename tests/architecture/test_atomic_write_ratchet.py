@@ -16,7 +16,16 @@ _SOURCE_ROOT = Path(__file__).parents[2] / "src" / "booley"
 # The shared publisher and the retrying rename it is built on.
 _OWNERS = frozenset({"core/atomic_files.py", "core/sharing_retry.py"})
 _WRITES = frozenset(
-    {"write_text", "write_bytes", "write", "mkstemp", "NamedTemporaryFile", "fdopen", "dump"}
+    {
+        "write_text",
+        "write_bytes",
+        "write_file_text",
+        "write",
+        "mkstemp",
+        "NamedTemporaryFile",
+        "fdopen",
+        "dump",
+    }
 )
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 

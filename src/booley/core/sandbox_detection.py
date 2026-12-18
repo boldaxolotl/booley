@@ -106,3 +106,19 @@ def mount_filesystem_type(path: Path) -> str | None:
         if target.is_relative_to(mount_point) and (best is None or depth >= best[0]):
             best = (depth, rest[0])
     return None if best is None else best[1]
+
+
+#: Bind-mount filesystems of VM-backed hosts (Docker Desktop, Podman machine, WSL)
+#: that remap ownership and can surface Windows host sharing collisions as bare EACCES.
+_REMAPPING_FILESYSTEMS = frozenset(
+    {"9p", "drvfs", "fakeowner", "fuse.grpcfuse", "fuse.osxfs", "grpcfuse", "osxfs", "virtiofs"}
+)
+
+
+def remaps_ownership(path: Path) -> bool | None:
+    """Return whether the mount holding *path* remaps host ownership.
+
+    ``None`` when the mount table is unreadable or names no mount for *path*.
+    """
+    filesystem = mount_filesystem_type(path)
+    return None if filesystem is None else filesystem in _REMAPPING_FILESYSTEMS

@@ -1,4 +1,4 @@
-"""Retrying file primitives for Windows sharing violations.
+"""Retrying file primitives for Windows and host-remapped bind-mount sharing violations.
 
 Shared host storage lives in ``booley.core`` so that ``PrivateStore`` can retry
 without importing ``booley.runtime``.
@@ -14,6 +14,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
 
+from booley.core.sandbox_detection import remaps_ownership
+
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
@@ -27,13 +29,26 @@ _WINDOWS_TRANSIENT_SHARING_ERRORS = frozenset({5, 32})  # ACCESS_DENIED, SHARING
 _SHARING_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.25, 0.25)
 
 
-def is_transient_sharing_error(exc: OSError) -> bool:
-    """Report whether ``exc`` is a transient Windows sharing violation.
+def is_transient_sharing_error(exc: OSError, path: Path | None = None) -> bool:
+    """Report whether ``exc`` is a transient file-sharing violation.
 
+    Matches Windows ``ACCESS_DENIED`` / ``SHARING_VIOLATION`` errors directly,
+    and on Linux matches bare ``EACCES`` when ``path`` sits on a host-remapped
+    bind mount (where a Windows host reader surfaces as plain ``EACCES``).
     Callers that map "unreadable" to "absent" use this to tell a sharing error
     that outlasted the retry budget apart from every other ``OSError``.
     """
-    return getattr(exc, "winerror", None) in _WINDOWS_TRANSIENT_SHARING_ERRORS
+    if getattr(exc, "winerror", None) in _WINDOWS_TRANSIENT_SHARING_ERRORS:
+        return True
+    if (
+        path is not None
+        and sys.platform == "linux"
+        and getattr(exc, "winerror", None) is None
+        and exc.errno == errno.EACCES
+    ):
+        probe = path.parent if path.is_symlink() else path
+        return remaps_ownership(probe) is True
+    return False
 
 
 def is_transient_read_error(exc: OSError) -> bool:
@@ -59,15 +74,16 @@ def replace_file(
 ) -> None:
     """Atomically replace ``destination`` with ``source``, tolerating Windows readers.
 
-    Retries only the transient Windows sharing errors, with a bounded backoff
-    of about 1.1 s in total; every other error, and the last transient one,
-    propagates unchanged. POSIX renames never hit this path.
+    Retries transient Windows sharing errors and, on Linux, bare ``EACCES`` on
+    host-remapped bind mounts, with a bounded backoff of about 1.1 s in total;
+    every other error, native POSIX ``EACCES``, and the last transient error
+    propagate unchanged.
     """
     for delay in _SHARING_RETRY_DELAYS_SECONDS:
         try:
             source.replace(destination)
         except PermissionError as exc:
-            if not is_transient_sharing_error(exc):
+            if not is_transient_sharing_error(exc, destination):
                 raise
             logger.debug("Retrying replace of %s after %s", destination, exc)
             sleep(delay)
@@ -79,21 +95,21 @@ def replace_file(
 def unlink_file(
     path: Path, *, missing_ok: bool = False, sleep: Callable[[float], None] = time.sleep
 ) -> None:
-    """Remove ``path``, tolerating a concurrent reader on Windows.
+    """Remove ``path``, tolerating a concurrent reader on Windows or a remapped mount.
 
     Counterpart of :func:`replace_file`: a reader holding the file open without
-    FILE_SHARE_DELETE makes the unlink fail transiently. Retries only those
-    transient Windows sharing errors with the same bounded backoff (about 1.1 s
-    in total); the last transient error and every other ``OSError`` propagate
-    unchanged. ``missing_ok`` has the meaning it has for ``Path.unlink``: when
-    false, ``FileNotFoundError`` propagates. POSIX unlinks never hit the retry
-    path.
+    FILE_SHARE_DELETE makes the unlink fail transiently. Retries transient
+    Windows sharing errors and, on Linux, bare ``EACCES`` on host-remapped bind
+    mounts with the same bounded backoff (about 1.1 s in total); the last
+    transient error, native POSIX ``EACCES``, and every other ``OSError``
+    propagate unchanged. ``missing_ok`` has the meaning it has for
+    ``Path.unlink``: when false, ``FileNotFoundError`` propagates.
     """
     for delay in _SHARING_RETRY_DELAYS_SECONDS:
         try:
             path.unlink(missing_ok=missing_ok)
         except PermissionError as exc:
-            if not is_transient_sharing_error(exc):
+            if not is_transient_sharing_error(exc, path):
                 raise
             logger.debug("Retrying unlink of %s after %s", path, exc)
             sleep(delay)

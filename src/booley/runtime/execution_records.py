@@ -17,7 +17,12 @@ from booley.core.atomic_files import STAGED_SUFFIX, atomic_write_json
 from booley.core.booley_dir import BooleyPaths, common_path
 from booley.core.directories import make_directories
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
-from booley.core.sharing_retry import is_transient_read_error, read_file_bytes, replace_file
+from booley.core.sharing_retry import (
+    is_transient_read_error,
+    read_file_bytes,
+    replace_file,
+    unlink_file,
+)
 from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime import admission_db
 from booley.runtime.pid import RUNNING, ProcessIdentity, ProcessObservation, observe_process
@@ -380,7 +385,7 @@ def _remove_terminal_record(root: Path, *, cutoff: float) -> bool:
         return False
     try:
         for entry in entries:
-            entry.unlink()
+            unlink_file(entry)
         root.rmdir()
     except OSError:
         return False

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from booley.core.boundary import require_dict, require_str
+from booley.core.sharing_retry import replace_file
 from booley.flows.sim.coverage_analysis_input import (
     CoverageSourceClosure,
     coverage_sources,
@@ -98,4 +99,4 @@ def _write_audit(path: Path, value: Mapping[str, object]) -> None:
     """Publish the disposable evidence audit atomically for the parent Analyst."""
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
-    temporary.replace(path)
+    replace_file(temporary, path)

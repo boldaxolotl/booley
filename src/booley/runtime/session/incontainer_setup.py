@@ -74,6 +74,7 @@ from booley.core.sandbox_layout import (
     T3_BROWSER_VERSION_RECORD,
     T3_POLICY_TARGET,
 )
+from booley.core.sharing_retry import replace_file
 from booley.runtime import auth_token, runtime_context
 from booley.runtime.mcp_config import (
     CLAUDE_CALLER_HEADERS,
@@ -993,7 +994,7 @@ def _publish_codex_config(path: Path, content: str, *, validated: bool = False) 
             stream.flush()
             os.fsync(stream.fileno())
         temporary.chmod(mode)
-        temporary.replace(path)
+        replace_file(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
