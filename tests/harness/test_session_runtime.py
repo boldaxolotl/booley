@@ -2203,12 +2203,99 @@ class TestT3CodeRelay:
             match, checks = r"cannot determine.*--no-ui", (True, False)
         else:
             _record_relay(p, monkeypatch, "UNKNOWN")
-            match, checks = "cannot tell whether", (True,)
+            match, checks = "cannot tell whether", (True, False)
         before, imgs = sr.refresh_container_id(p), _keep_guard_images
+        d.forget_calls()
         for reissue in checks:
             with pytest.raises(sr.SessionError, match=match):
                 session_refresh.refresh(p, imgs(stamp.image_id, allow_reissue=reissue))
         assert sr.refresh_container_id(p) == before
+        assert not [c for c in d.calls if c[0] == "exec" and "incontainer_t3 start" in c[-1]]
+
+    def test_up_after_no_ui_reconciles_ui_and_warns_when_unregistered(
+        self, workspace: Path, attached: SimpleNamespace, relay_cli: SimpleNamespace
+    ) -> None:
+        docker: FakeDocker = attached.docker
+        docker.after_run = _record(_sandbox_state(workspace))
+        docker.answer_in_turn(
+            "booley.harness.incontainer_t3 start",
+            answers=[
+                (0, "t3:unregistered dashboard:started\n", ""),
+                (0, "t3:running dashboard:running\n", ""),
+            ],
+        )
+
+        no_ui_out, no_ui_err = relay_cli.run(["up", "--no-ui"], workspace)
+        assert "T3 Code relay:" not in no_ui_out and no_ui_err == ""
+        assert not [c for c in docker.calls if c[0] == "exec" and "incontainer_t3 start" in c[-1]]
+
+        _port, up_err = relay_cli.up(workspace)
+        assert "automatic Project registration did not complete" in up_err
+        assert "booley session up" in up_err and "/work" in up_err
+
+        _port2, rerun_err = relay_cli.up(workspace)
+        assert rerun_err == ""
+        starts = [c for c in docker.calls if c[0] == "exec" and "incontainer_t3 start" in c[-1]]
+        assert len(starts) == 2
+
+    def test_session_up_warns_once_when_lifecycle_hooks_leave_t3_unregistered(
+        self, workspace: Path, attached: SimpleNamespace, relay_cli: SimpleNamespace
+    ) -> None:
+        docker: FakeDocker = attached.docker
+        docker.after_run = _record(_sandbox_state(workspace))
+        unreg = "booley incontainer-register: server:started t3:unregistered dashboard:started\n"
+        ok = "booley incontainer-register: server:running t3:running dashboard:running\n"
+        docker.answer_in_turn(
+            "exec",
+            "-lc",
+            "booley.harness.incontainer_register",
+            answers=[(0, "", unreg), (0, "", unreg), (0, "", unreg), (0, "", ok)],
+        )
+
+        _port, first_err = relay_cli.up(workspace)
+        assert first_err.count("automatic Project registration did not complete") == 1
+
+        _out, rebuild_err = relay_cli.run(["up", "--rebuild"], workspace)
+        assert rebuild_err == ""
+
+    def test_session_refresh_and_enter_reconcile_and_warn_on_t3_unregistered(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        isolated_relay,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        p, d = _real_issued_project(tmp_path, monkeypatch)
+        _spec, stamp = issue_project(p)
+        isolated_relay(p)
+        imgs = _keep_guard_images
+        unreg = "booley incontainer-register: server:started t3:unregistered dashboard:started\n"
+        d.answer("exec", "-lc", "booley.harness.incontainer_register", stderr=unreg)
+        d.answer("booley.harness.incontainer_t3 state", stdout="running running\n")
+        d.answer(
+            "booley.harness.incontainer_t3 start", stdout="t3:unregistered dashboard:running\n"
+        )
+
+        created = session_refresh.refresh(p, imgs(stamp.image_id, allow_reissue=True))
+        assert created.outcome == "created"
+        assert (
+            capsys.readouterr().err.count("automatic Project registration did not complete") == 1
+        )
+
+        d.forget_calls()
+        kept = session_refresh.refresh(p, imgs(stamp.image_id, allow_reissue=False))
+        assert kept.outcome == "kept"
+        assert any(c[0] == "exec" and "incontainer_t3 start" in c[-1] for c in d.calls)
+        assert (
+            capsys.readouterr().err.count("automatic Project registration did not complete") == 1
+        )
+
+        _stop(d, sr.session_container_name(p))
+        attach_commands(monkeypatch)
+        assert sr.enter(p, ["true"], tty=False) == 0
+        assert (
+            capsys.readouterr().err.count("automatic Project registration did not complete") == 1
+        )
 
 
 @pytest.mark.parametrize(

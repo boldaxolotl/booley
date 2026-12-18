@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -16,6 +18,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from booley.core import docker_cli
 from booley.core.boundary import require_str_value
 from booley.core.differences import format_differences
+from booley.core.sandbox_layout import WORK_DIR
 from booley.runtime import host_docker as idk
 from booley.runtime import runtime_context, sandbox_apply, sandbox_spec
 from booley.runtime.platform_paths import run_captured_bounded
@@ -31,6 +34,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+# The in-Sandbox entry of the UI controls, followed by a verb.
+T3_ENTRY = "python -m booley.harness.incontainer_t3 "
+T3_START_HOOK = f"{T3_ENTRY}start"
+T3_UNREGISTERED_TOKEN = "t3:unregistered"
+T3_UNREGISTERED_WARNING = (
+    "warning: Booley UI is running, but automatic Project registration did not complete; "
+    f"rerun `booley session up` to retry, or add `{WORK_DIR}` manually in Booley UI."
+)
+_T3_STATUS_TOKEN = re.compile(r"t3:[a-z-]+")
 
 
 def requested_issued_license(workspace: Path, issuance: Issuance) -> LicenseProfile | None:
@@ -215,7 +228,9 @@ def flag_values(raw: object, flag: str) -> list[str]:
     return [raw[index + 1] for index, value in enumerate(raw[:-1]) if value == flag]
 
 
-def run_hook(name: str, hook: str, label: str, env: Mapping[str, str] | None = None) -> None:
+def run_hook(
+    name: str, hook: str, label: str, env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """Run a lifecycle hook, warning (not failing) when it errors.
 
     The hooks are best-effort by construction — the seed steps already end in
@@ -229,6 +244,33 @@ def run_hook(name: str, hook: str, label: str, env: Mapping[str, str] | None = N
         logger.warning(
             "%s failed (exit %d): %s", label, result.returncode, docker_cli.failure_detail(result)
         )
+    return result
+
+
+def _t3_hook_status(result: subprocess.CompletedProcess[str]) -> str | None:
+    """Return the last ``t3:<status>`` token emitted by a UI start hook, or ``None``."""
+    status: str | None = None
+    for stream in (result.stderr, result.stdout):
+        for token in (stream or "").split():
+            if _T3_STATUS_TOKEN.fullmatch(token):
+                status = token
+    return status
+
+
+def warn_if_t3_unregistered(*results: subprocess.CompletedProcess[str]) -> None:
+    """Warn on stderr once if the final T3 status across *results* is ``t3:unregistered``."""
+    final_status: str | None = None
+    for result in results:
+        status = _t3_hook_status(result)
+        if status is not None:
+            final_status = status
+    if final_status == T3_UNREGISTERED_TOKEN:
+        print(T3_UNREGISTERED_WARNING, file=sys.stderr)
+
+
+def start_t3_ui_hook(name: str) -> None:
+    """Start or reconcile the in-Sandbox T3 Code UI and warn if Project registration failed."""
+    warn_if_t3_unregistered(run_hook(name, T3_START_HOOK, "T3 Code start"))
 
 
 def resolve_running_sandbox(workspace: Path) -> Sandbox | None:

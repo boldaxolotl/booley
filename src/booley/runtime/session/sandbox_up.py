@@ -388,10 +388,17 @@ def _create_or_resume_session(workspace: Path, request: UpRequest, *, exists: bo
     env = None if request.ui else {incontainer_setup.NO_UI_ENV: "1"}
     # Both lifecycle commands run the registrar, which launches the Automatic Doctor.
     _run_main_checkout_setup(workspace, request, env, created=created, relay_created=relay_created)
+    hook_results: list[subprocess.CompletedProcess[str]] = []
     if created and request.spec.post_create_command:
-        ops.run_hook(request.name, request.spec.post_create_command, "postCreateCommand", env)
+        hook_results.append(
+            ops.run_hook(request.name, request.spec.post_create_command, "postCreateCommand", env)
+        )
     if request.spec.post_start_command:
-        ops.run_hook(request.name, request.spec.post_start_command, "postStartCommand", env)
+        hook_results.append(
+            ops.run_hook(request.name, request.spec.post_start_command, "postStartCommand", env)
+        )
+    if request.ui:
+        ops.warn_if_t3_unregistered(*hook_results)
     return relay_created
 
 
