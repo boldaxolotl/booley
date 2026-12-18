@@ -27,6 +27,7 @@ _T = TypeVar("_T")
 # and the replace in flight makes a concurrent read fail the same way.
 _WINDOWS_TRANSIENT_SHARING_ERRORS = frozenset({5, 32})  # ACCESS_DENIED, SHARING_VIOLATION
 _SHARING_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.25, 0.25)
+SHARING_RETRY_BUDGET_SECONDS = sum(_SHARING_RETRY_DELAYS_SECONDS)
 
 
 def is_transient_sharing_error(exc: OSError, path: Path | None = None) -> bool:
