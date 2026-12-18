@@ -316,7 +316,10 @@ nothing prunable in `git -C /work worktree list`.
   `visible: false`) it renders no frames, and `preview_resize` fails with
   "desktop did not draw the page", as it does right after `preview_open`.
   Take a `preview_snapshot` (`save: true`, `includeImage: false`) first: it
-  forces a repaint.
+  forces a repaint. A Booley Dashboard preview panel that stays white while
+  the rest of T3 Code draws is the same paint artifact: take a
+  `preview_snapshot` and `preview_resize` your tab to another size and back
+  before logging a finding; log one only if the panel stays white after that.
 - **Snapshot timeouts:** `preview_snapshot` can fail or time out several
   times in a row while `preview_evaluate` still works. When it fails with
   "not producing screenshot frames", call `preview_open` with your tab's
