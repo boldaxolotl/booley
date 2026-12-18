@@ -257,6 +257,18 @@ def test_gather_allows_read_only_token_for_dry_run_only(
     assert record["collisions"] == _collisions()
 
 
+def test_gather_proves_ghs_contents_write_via_generate_notes_probe(world: _World) -> None:
+    probe_url = f"{_G}/releases/generate-notes"
+    world.fake.answers[_G] = Answer({"permissions": {"push": False}})
+    world.fake.answers[probe_url] = Answer({"message": "Resource not accessible"}, status=403)
+    with pytest.raises(_script().EvidenceError, match="draft releases"):
+        world.gather()
+
+    world.fake.answers[probe_url] = Answer({"name": "booley-permission-probe", "body": ""})
+    assert world.gather()["collisions"] == _collisions()
+    assert any(r.method == "POST" and r.url == probe_url for r in world.fake.requests)
+
+
 def _pull(number: int, ref: str, *labels: str) -> dict[str, Any]:
     return {"number": number, "head": {"ref": ref}, "labels": [{"name": name} for name in labels]}
 

@@ -126,6 +126,16 @@ class Http:
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         return self.get_json(url, headers, self._token)
 
+    def github_post(self, url: str, payload: dict[str, Any]) -> tuple[Any, Message]:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        data = json.dumps(payload).encode("utf-8")
+        _, body, answer_headers = self._fetch(url, headers, self._token, data=data, method="POST")
+        return self._decode(url, body), answer_headers
+
     def github_optional(self, url: str) -> tuple[Any, Message] | None:
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         status, body, answer_headers = self._fetch(url, headers, self._token, accepted=404)
@@ -165,9 +175,14 @@ class Http:
         token: str | None,
         accepted: int = 200,
         follow: bool = False,
+        *,
+        data: bytes | None = None,
+        method: str = "GET",
     ) -> tuple[int, bytes, Message]:
         agent = {"User-Agent": "booley-release-evidence"}
-        request = urllib.request.Request(url, headers={**agent, **headers})
+        request = urllib.request.Request(
+            url, data=data, headers={**agent, **headers}, method=method
+        )
         if token is not None:
             # Unredirected, so a redirect never carries the token to another host.
             request.add_unredirected_header("Authorization", f"Bearer {token}")
@@ -181,12 +196,12 @@ class Http:
                     status, final = error.code, error.geturl()
                     answer_headers, body = error.headers, error.read()
         except (OSError, http.client.HTTPException) as exc:
-            raise EvidenceError(f"GET {url}: {exc}") from exc
+            raise EvidenceError(f"{method} {url}: {exc}") from exc
         # A followed redirect drops the token, and an anonymous answer may omit drafts.
         if final != url and not follow:
-            raise EvidenceError(f"GET {url}: redirected to {final}")
+            raise EvidenceError(f"{method} {url}: redirected to {final}")
         if status not in (200, accepted):
-            raise EvidenceError(f"GET {url}: HTTP {status}")
+            raise EvidenceError(f"{method} {url}: HTTP {status}")
         return status, body, answer_headers
 
     @staticmethod
@@ -228,9 +243,27 @@ def _draft_refusal(token: str, repository: object, headers: Message) -> str | No
     return "X-OAuth-Scopes holds neither repo nor public_repo"
 
 
+def _probe_installation_contents_write(http_: Http) -> str | None:
+    """Prove a ``ghs_`` token holds ``contents: write`` via the read-only generate-notes API.
+
+    GitHub's ``GET /repos/{owner}/{repo}`` reports ``permissions.push: false`` for GitHub App
+    installation tokens even when ``contents: write`` is granted, whereas
+    ``POST /releases/generate-notes`` requires ``contents: write`` and mutates nothing.
+    """
+    try:
+        http_.github_post(
+            f"{GITHUB}/releases/generate-notes", {"tag_name": "booley-permission-probe"}
+        )
+    except EvidenceError as exc:
+        return f"contents:write probe failed ({exc})"
+    return None
+
+
 def _drafts_visible(http_: Http, token: str) -> None:
     repository, headers = http_.github(GITHUB)
     cause = _draft_refusal(token, repository, headers)
+    if cause == "permissions.push is false" and token.startswith("ghs_"):
+        cause = _probe_installation_contents_write(http_)
     if cause:
         raise EvidenceError(
             f"GET {GITHUB}: the token cannot be shown to list draft releases ({cause})"
