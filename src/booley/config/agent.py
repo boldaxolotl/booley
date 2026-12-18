@@ -136,7 +136,7 @@ def unknown_models_key_message(name: str) -> str:
 # model serves Booley's own calls (Doctor memory probe), never a Specialist.
 _DEFAULT_SPECIALIST_MODEL = {"claude": "claude-opus-5-5", "codex": "gpt-6.1-sol"}
 _INTERNAL_MODEL = {"claude": "claude-sonnet-5-5", "codex": "gpt-6-luna"}
-# Codex Specialist calls keep reasoning effort high (Claude has no per-call effort knob).
+# Default Codex Specialist reasoning effort when [models] codex_effort is unset.
 _CODEX_EFFORT = "high"
 
 # The retired tier table, kept only to show what a retired tier key used to resolve to.

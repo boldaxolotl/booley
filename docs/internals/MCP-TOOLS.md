@@ -234,7 +234,8 @@ Specialist's MCP schema, even one from `mcp_schema()`.
 
 A built-in Specialist's model comes from its `[models]` key. For model pins,
 `[models]` accepts only built-in Specialist names, so a Project Specialist
-always runs on the built-in Specialist model of the Project's default Agent CLI.
+always runs on the built-in Specialist model of the first usable Agent CLI
+(Claude Code before Codex).
 
 ### Direct `McpTool` subclasses
 

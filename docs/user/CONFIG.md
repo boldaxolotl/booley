@@ -256,16 +256,17 @@ codex_effort = "medium"    # reasoning effort for Codex Specialists (default: "h
 ```
 
 The `[models]` keys are `reviewer`, `coverage_analyst`, and `codex_effort`. Any
-other key, or a model that is neither `claude-*` nor `gpt-*`, stops Booley from
-loading the config, and `booley doctor` names the entry. A Specialist whose
-`[models]` CLI isn't signed in fails, naming the entry. `[models]` chooses
-Specialist models only: you choose a thread's model in Booley UI, and a
-Developer Agent outside it uses your Agent CLI's own model setting.
+other key, a model that is neither `claude-*` nor `gpt-*`, or an invalid
+`codex_effort` value stops Booley from loading the config, and `booley doctor`
+names the entry. A Specialist whose `[models]` CLI isn't signed in fails, naming
+the entry. `[models]` configures Specialists only: you choose a thread's model
+and reasoning effort in Booley UI, and a Developer Agent outside it uses your
+Agent CLI's own settings.
 
 Codex Specialists default to `high` reasoning effort. Set `codex_effort` to one
 of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or
 `persistent` to change it. `codex_effort` applies to Codex Specialists only;
-Claude Code Specialists and interactive threads ignore it.
+Claude Code Specialists ignore it.
 
 A Specialist without an entry runs on the
 [first usable Agent CLI](#agent-clis-agent) with that CLI's built-in model, so
@@ -278,10 +279,6 @@ most Projects need no `[models]` at all:
 Booley passes the model to the Agent CLI as written and never swaps it: if your
 account can't run it, the Specialist fails and the error names the `[models]`
 entry to change. `booley doctor --deep` checks every model ahead of time.
-
-`[models]` has no model tiers. A config with `heavy`, `standard`, or `light`
-keys or a `[models.roles]` table doesn't load; the error shows the `[models]`
-entries to use instead.
 
 ## Worktrees
 

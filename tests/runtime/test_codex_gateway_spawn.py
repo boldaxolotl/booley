@@ -278,8 +278,11 @@ async def test_codex_subscription_specialist_passes_configured_effort_flag(
         b'[models]\nreviewer = "gpt-6.1-sol"\ncodex_effort = "medium"\n'
     )
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    monkeypatch.delenv("BOOLEY_AGENT_APP", raising=False)
     monkeypatch.delenv("BOOLEY_GATEWAY_EFFORT", raising=False)
     settings = agent_config.get_agent_settings()
+    assert settings.auth_for("codex") == "subscription"
     report = await codex_report(
         tmp_path,
         auth_mode=settings.auth_for("codex"),

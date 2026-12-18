@@ -50,9 +50,11 @@ def test_config_reference_documents_codex_effort_default_and_levels() -> None:
     from booley.config.gateway import CODEX_EFFORT_LEVELS
 
     text = CONFIG_REFERENCE.read_text(encoding="utf-8")
+    normalized = " ".join(text.split())
     default = AgentSettings(default_cli="codex").effort_for("codex")
     assert default is not None
-    assert "`codex_effort`" in text and f"`{default}`" in text
+    assert "`codex_effort`" in text
+    assert f"default to `{default}` reasoning effort" in normalized
     for level in CODEX_EFFORT_LEVELS:
         assert f"`{level}`" in text, level
 

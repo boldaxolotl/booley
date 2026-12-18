@@ -138,8 +138,8 @@ def test_codex_effort_setting_loads_defaults_and_audits(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
     bc.set_agent_settings(None)
     for loaded in (
-        load_agent_settings(tmp_path),
         bc.get_agent_settings(),
+        load_agent_settings(tmp_path),
         bc.worktree_agent_settings(tmp_path),
     ):
         assert (loaded.codex_effort, loaded.effort_for("codex")) == ("medium", "medium")
