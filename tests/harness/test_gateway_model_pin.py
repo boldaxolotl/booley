@@ -112,6 +112,12 @@ def test_developer_probe_uses_gateway_model(project, monkeypatch):
 
 
 def test_gateway_effort_overrides_codex_effort(project, monkeypatch):
+    (project / ".booley" / "config" / "booley.toml").write_text(
+        _TOML + 'codex_effort = "medium"\n', encoding="utf-8"
+    )
+    assert _lazy().effort_for("codex") == "medium"
+    assert CoverageAnalystSpecialist()._resolve_effort() == "medium"
+
     monkeypatch.setenv("BOOLEY_GATEWAY_EFFORT", " Low ")
     settings = _lazy()
 

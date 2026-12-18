@@ -362,13 +362,15 @@ def test_codex_on_the_gateway_never_gateways_claude(tmp_path, monkeypatch):
 
 
 def test_padded_models_entry_audits_its_cli(tmp_path):
-    """A padded ``[models]`` string loads stripped, so Doctor grades the CLI it pins."""
+    """A padded ``[models]`` string loads stripped; non-Specialist keys pin no CLI."""
+    from booley.config.agent import required_agent_clis
     from booley.harness import doctor, doctor_agent_credentials
 
-    models = {"reviewer": " gpt-6.1-sol "}
+    models = {"reviewer": " gpt-6.1-sol ", "codex_effort": "gpt-6-luna"}
     project = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", {"models": models}, "")
 
     assert doctor_agent_credentials._agent_audit(project).pins == {"codex": ("reviewer",)}
+    assert required_agent_clis({"codex_effort": "gpt-6-luna"}) == frozenset()
 
 
 def test_auto_choice_does_not_undo_a_refused_agent_table(tmp_path, monkeypatch):
