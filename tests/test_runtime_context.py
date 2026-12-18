@@ -261,10 +261,21 @@ def _mount_line(mount_point: str, filesystem: str) -> str:
         ([("/w/.booley", "fakeowner"), ("/", "overlay")], "/w/.booley/slots", True),
         ([("/", "overlay"), ("/w", "virtiofs"), ("/w", "ext4")], "/w/.booley", False),
         ([("/", "overlay"), ("/w/a\\134b\\040c", "9p")], "/w/a\\b c/.booley", True),
+        ([("/", "overlay"), ("/w", "drvfs")], "/w/.booley", True),
+        ([("/", "overlay"), ("/w", "grpcfuse")], "/w/.booley", True),
         ([("/w", "fakeowner")], "/other/.booley", None),
         (None, "/w/.booley", None),
     ],
-    ids=["deepest", "deepest-first", "overmounted", "escaped", "no-mount", "unreadable"],
+    ids=[
+        "deepest",
+        "deepest-first",
+        "overmounted",
+        "escaped",
+        "drvfs",
+        "grpcfuse",
+        "no-mount",
+        "unreadable",
+    ],
 )
 def test_remaps_ownership_reads_the_mount_holding_the_path(
     monkeypatch: pytest.MonkeyPatch,

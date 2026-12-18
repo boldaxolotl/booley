@@ -26,7 +26,7 @@ from tests.bwave.session_store_support import (
 )
 from tests.conftest import FST_HEADER_BYTES, MINIMAL_FST_BYTES
 from tests.path_tool_fake import PathToolFake
-from tests.sharing_error_support import hold_replaces
+from tests.sharing_error_support import hold_replaces, hold_writes
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
@@ -800,6 +800,23 @@ def test_register_trace_raises_when_the_store_cannot_be_written(
     assert f"@dut -> {trace}" in captured.out
     assert "could not write session file" in captured.err
     assert not session_file.exists()
+
+
+def test_save_sessions_retries_transient_staging_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_file: Path
+) -> None:
+    trace = tmp_path / "trace.fst"
+    trace.write_bytes(MINIMAL_FST_BYTES)
+    attempts = hold_writes(
+        monkeypatch,
+        lambda path: path.parent == session_file.parent and path != session_file,
+        failures=3,
+    )
+
+    sessions.register_trace(trace, alias="dut")
+
+    assert len(attempts) == 4
+    assert stored_sessions()["dut"]["trace"] == str(trace.resolve())
 
 
 def test_register_trace_updates_last_and_keeps_markers(tmp_path):

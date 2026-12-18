@@ -26,6 +26,7 @@ from booley.core.boundary import (
     require_list,
 )
 from booley.core.directories import make_directories
+from booley.core.sharing_retry import replace_file
 from booley.flows.run_log import write_run_log
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.backends.shared import (
@@ -187,7 +188,7 @@ def write_adapter_result(identity: AdapterTransportIdentity, result: AdapterResu
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         temporary.write_text(json.dumps(_payload(identity, result)), encoding="utf-8")
-        temporary.replace(path)
+        replace_file(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise

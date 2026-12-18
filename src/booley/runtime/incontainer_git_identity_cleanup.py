@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
+from booley.core.sharing_retry import replace_file
 from booley.runtime.incontainer_git_identity import (
     GitIdentity,
     GitIdentityError,
@@ -87,7 +88,7 @@ def cleanup_git_identity(checkout: Path, identity: GitIdentity) -> None:
                 shutil.copyfileobj(source, stream)
             os.fchmod(stream.fileno(), stat.S_IMODE(mode))
         _remove_pair(checkout, lock)
-        lock.replace(target)
+        replace_file(lock, target)
         published = True
     except OSError as exc:
         raise GitIdentityError(f"cannot clean legacy worktree identity: {exc}") from exc

@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from tests.sharing_error_support import hold_replaces
 
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.adapter_transport import (
@@ -597,3 +598,22 @@ def test_native_verdict_captures_the_first_error(tmp_path, line: str, sentinels:
 
     result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
     assert result["first_error"] == line
+
+
+def test_write_adapter_result_retries_transient_sharing_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity = _identity(tmp_path)
+    result = AdapterResult(
+        passed=True,
+        inconclusive=False,
+        sva_errors=0,
+        tests=("reset",),
+        test_results=(AdapterTestResult("reset", "pass"),),
+    )
+    attempts = hold_replaces(monkeypatch, {identity.result_path: 1})
+
+    write_adapter_result(identity, result)
+
+    assert read_adapter_result(identity) == result
+    assert attempts[identity.result_path] == 2

@@ -16,6 +16,7 @@ from typing import Any
 from booley.core import booley_dir_parts
 from booley.core.boundary import BoundaryError, as_str, require_dict
 from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
+from booley.core.sharing_retry import replace_file
 
 _DEFAULT_NAME = "Dev"
 _DEFAULT_EMAIL = "dev@localhost"
@@ -173,7 +174,7 @@ def apply_git_identity(checkout: Path, identity: GitIdentity) -> None:
     staged = _stage_worktree_config(checkout, target, normalized)
     try:
         enabled = _worktree_config_enabled(checkout)
-        staged.replace(target)
+        replace_file(staged, target)
     except OSError as exc:
         raise GitIdentityError(f"cannot publish worktree Git identity: {exc}") from exc
     finally:

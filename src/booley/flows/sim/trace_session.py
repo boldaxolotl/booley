@@ -26,6 +26,7 @@ from booley.bwave.waveform_store import (
     waveform_cache_dir,
 )
 from booley.core.directories import make_directories
+from booley.core.sharing_retry import replace_file
 from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime.process_group import owned_tree_running
 
@@ -190,7 +191,7 @@ class TraceSession:
         tmp.write_text(
             json.dumps(self._status, indent=2, sort_keys=False) + "\n", encoding="utf-8"
         )
-        tmp.replace(self.manifest_path)
+        replace_file(tmp, self.manifest_path)
 
     def record_attempt(
         self, kind: str, status: str, *, detail: str = "", return_code: int | None = None
@@ -715,7 +716,7 @@ class TraceSession:
         try:
             make_directories(self._work_dir)
             if move:
-                trace_path.replace(dest)
+                replace_file(trace_path, dest)
                 with contextlib.suppress(OSError):  # the store is already published
                     self.record_event("bwave_published", str(dest))
                 return self._published(trace_path, dest)

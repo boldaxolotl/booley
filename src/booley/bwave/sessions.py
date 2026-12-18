@@ -56,6 +56,7 @@ from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.directories import make_directories
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.core.host_shell import quote_arg
+from booley.core.sharing_retry import replace_file, unlink_file, write_file_text
 from booley.core.timefmt import format_age, utc_now_rfc3339
 from booley.runtime.project_discovery import session_store_checkout
 
@@ -187,12 +188,11 @@ def _save_sessions(data: dict, store: SessionStore | None = None) -> bool:
     so a concurrent reader sees the old or the new sessions, never a torn file
     that ``_load_sessions`` would read as empty.
 
-    Retries on PermissionError — Windows can transiently lock files when
-    another process or sandbox holds a handle. Returns False (after a warning
-    on stderr) when every attempt was refused; other OSErrors propagate.
+    Retries on transient sharing errors — Windows or host-remapped bind mounts
+    can transiently lock files when another process holds a handle. Returns
+    False (after a warning on stderr) when every attempt was refused; other
+    OSErrors propagate.
     """
-    import time as _time
-
     store = store or current_session_store()
     session_file = store.path
     if store.checkout is not None:
@@ -200,16 +200,14 @@ def _save_sessions(data: dict, store: SessionStore | None = None) -> bool:
     make_directories(session_file.parent)
     pending = session_file.with_name(f"{session_file.name}.{os.getpid()}.tmp")
     try:
-        for attempt in range(3):
-            try:
-                pending.write_text(json.dumps(data, indent=2) + "\n")
-                pending.replace(session_file)
-                return True
-            except PermissionError:
-                if attempt < 2:
-                    _time.sleep(0.1 * (attempt + 1))
+        try:
+            write_file_text(pending, json.dumps(data, indent=2) + "\n")
+            replace_file(pending, session_file)
+            return True
+        except PermissionError:
+            pass
     finally:
-        pending.unlink(missing_ok=True)
+        unlink_file(pending, missing_ok=True)
     # Non-critical for markers — warn and continue
     print(
         f"[bwave] WARNING: could not write session file {session_file} (PermissionError)",

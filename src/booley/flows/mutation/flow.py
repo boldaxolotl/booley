@@ -47,6 +47,7 @@ from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
+from booley.core.sharing_retry import replace_file
 from booley.flows import artifacts as _artifacts
 from booley.flows import tool_runs
 from booley.flows.base import BuiltinFlow, SubprocessResult
@@ -2850,7 +2851,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         specs_path.write_text(generate_specs_markdown(inputs.summary.specs), encoding="utf-8")
         files = self._stage_campaign_files(plan, inputs, staging_dir, campaign_dir, variants)
         self._write_campaign_manifest(plan, inputs, staging_dir, **files)
-        staging_dir.replace(campaign_dir)
+        replace_file(staging_dir, campaign_dir)
         detail["variant_files"] = self._variant_detail(variants, staging_dir, campaign_dir)
         detail["classified"] = inputs.summary.classify()
         self._attach_campaign_directories(detail, campaign_dir)
@@ -2921,7 +2922,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         manifest = self._campaign_manifest(plan, inputs, **files)
         temporary = staging_dir / ".manifest.json.tmp"
         temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        temporary.replace(staging_dir / "manifest.json")
+        replace_file(temporary, staging_dir / "manifest.json")
 
     @staticmethod
     def _copy_campaign_file(source: Path, destination: Path) -> Path | None:
