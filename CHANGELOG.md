@@ -9,6 +9,353 @@ Packaged release history starts at 0.2.7. For older changes, see
 
 ## Unreleased
 
+## 0.6.0 - 18 DEC 2026
+
+### Major features
+
+- **T3 Code (Booley UI) for agent orchestration, worktrees, and GUI.** Booley
+  now splits responsibilities cleanly: T3 Code handles Developer Agent
+  orchestration, per-thread Git worktrees, and the browser GUI, while Booley
+  focuses on chip-design flows, verification, measurements, and the Sandbox.
+  Run `booley session up` and open the pairing link in a browser (no VS Code
+  Dev Containers or `booley chat` needed; use `booley session pair` for a new
+  link or `--no-ui` to skip the UI). T3 Code manages Claude Code and Codex
+  threads, creates thread worktrees under `.booley/t3-worktrees/` via
+  `booley worktree prepare`, and hosts Booley Dashboard and the Waveform Viewer
+  in its preview panel. Run `booley worktree prepare [PATH]` for worktrees
+  created directly with Git
+  ([#4564](https://github.com/boldaxolotl/Booley/issues/4564),
+  [#5393](https://github.com/boldaxolotl/Booley/issues/5393)).
+- **Built-in Waveform Viewer in Booley Dashboard.** Open a scoped waveform view
+  in Booley UI's preview panel via `bwave gui`, a traced simulation Job card's
+  **Waveform** button, or a Developer Agent request. Backed by B-Wave data, it
+  renders multi-gigabyte traces without loading the whole file into the browser,
+  supports zoom, pan, fit, and cursor inspection, and browses trace hierarchy in
+  the **Signals** panel
+  ([Viewing waveforms](https://github.com/boldaxolotl/Booley/blob/main/docs/user/USAGE.md#viewing-waveforms),
+  [#6346](https://github.com/boldaxolotl/Booley/issues/6346),
+  [#7379](https://github.com/boldaxolotl/Booley/issues/7379)). **Breaking:**
+  VaporView and `bwave gui --append` are removed; each `bwave gui` call builds
+  one URL-addressed view.
+- **Synth Waivers.** Declare intentional latches and combinational loops once
+  per module in `[[synth_waivers]]` with a reason. `synth` and `fpga` trace
+  every latch, loop, and multi-driven net to its module, fail unwaived findings,
+  print ready-to-paste entries for waivable latches and loops, and always fail
+  multi-driven nets. A loop passes only inside one instance of a waived module
+  ([Synth Waivers](https://github.com/boldaxolotl/Booley/blob/main/docs/user/FLOW-SYNTH.md#synth-waivers),
+  [#7188](https://github.com/boldaxolotl/Booley/issues/7188)).
+
+### Regular features
+
+- **Dashboard Run button.** Launch enabled built-in Flows and Specialists as
+  Standalone Jobs from the Dashboard's top bar
+  ([The dashboard](https://booley.dev/docs/usage/#the-dashboard)).
+- **Claude Code and Codex in every Sandbox.** Every Booley-issued Sandbox ships
+  both Agent CLIs; existing Sandboxes recreate on next start while keeping each
+  CLI's login ([#7234](https://github.com/boldaxolotl/booley/issues/7234)).
+  Specialists without a `[models]` entry use the first signed-in CLI (Claude
+  Code before Codex), and `[models]` entries for either signed-in CLI load
+  directly ([#7285](https://github.com/boldaxolotl/booley/issues/7285)).
+- **`booley host doctor`.** Read-only host check of Docker, the Sandbox Image,
+  and Sandbox setup; runs before Host Bootstrap in a Project
+  ([#7129](https://github.com/boldaxolotl/booley/issues/7129)).
+- **Resumable coverage runs.** `booley flow sim --coverage` plans one work item
+  per Test Run plus a merge step, so `booley flow sim --resume-from
+  <simulation.json>` continues interrupted coverage runs without repeating
+  `--coverage`, reusing finished Test Runs and the verified instrumented build
+  ([Resuming a coverage run](https://github.com/boldaxolotl/Booley/blob/main/docs/user/COVERAGE.md#resuming-a-coverage-run),
+  [#7043](https://github.com/boldaxolotl/Booley/issues/7043)).
+- **Verilator `xinit` variant.** New Verilator HDL and Cocotb scaffolds
+  (`booley init --scaffold`), Project Setup, and `booley doctor` now support an
+  `xinit` Test Variant that randomizes unreset state
+  ([Reset and X checking](https://booley.dev/docs/flow-sim/#reset-and-x-checking)).
+- **Automatic state retention.** Flow starts prune `common/job_logs/` sessions
+  and Flow reports/transcripts older than 30 days (`[retention]`
+  `job_logs_days`, `flow_reports_days`) and unused build trees older than 14
+  days (`build_trees_days`; Lint and `booley targets` trees stay on Windows).
+  Set any key to `0` to disable; active, resumable, latest, and `measure
+  --target` artifacts stay
+  ([#7248](https://github.com/boldaxolotl/booley/issues/7248),
+  [#7254](https://github.com/boldaxolotl/booley/issues/7254),
+  [#7255](https://github.com/boldaxolotl/booley/issues/7255)).
+
+### Quality of life
+
+- **Sandbox and image builds.** `booley session refresh` and `booley session up
+  --rebuild` warn about active Standalone Jobs before stopping the Sandbox.
+  Sandbox images add `chrome-headless-shell` (+0.3 GB) for T3 Code's preview
+  panel, retry transient download failures, reuse a BuildKit pip cache for
+  `[sandbox].pip_requirements` (rebuilding once,
+  [#6765](https://github.com/boldaxolotl/booley/issues/6765)), keep runtime-base
+  image IDs on `booley bootstrap --force`, and let default Projects reuse local
+  host images. Host Bootstrap no longer checks for VS Code, Dashboard Jobs show
+  their T3 Code thread title, `booley_status` names the branch and checkout
+  kind, and in-Sandbox T3 Code threads cannot invoke T3 Code's scheduling,
+  linking, handoff, project, device, or secret-request tools.
+- **Doctor and Snapshots.** Doctor fails only when no Agent CLI is usable or a
+  `[models]` entry needs an unsigned-in CLI
+  ([#7236](https://github.com/boldaxolotl/booley/issues/7236)), reports
+  `server:port-taken` on MCP port conflicts, scopes
+  `sandbox.git-credential-helper` waivers per helper, flags unclassified
+  untracked paths in `.booley/` (`project-data.unclassified-path`), points host
+  checks to `booley host doctor`
+  ([#7130](https://github.com/boldaxolotl/booley/issues/7130)), names the main
+  checkout from linked worktrees, and drops unused legacy FuseSoC target
+  warnings. Snapshots copy `reviews.toml` and stop listing runtime logs and
+  Review Runs as skipped.
+- **Simulation, coverage, and measurement.** Traced and coverage runs no longer
+  write temporary `*.booleytrace*.core` or dump files beside Target cores
+  (retained Verilator builds rebuild once). Coverage runs launch and format
+  failures like plain runs, report `COV_INFRASTRUCTURE_ERROR` on unauthenticated
+  or contradictory outcomes, and normalize exported Project header Coverage
+  Point IDs to Project-relative paths. `booley measure` shares one coverage run
+  for Targets with both `sim` and `coverage` tables
+  ([#5973](https://github.com/boldaxolotl/Booley/issues/5973)).
+  `booley flow sim --resume-from` lists changed areas with a rerun command on
+  mismatch (`mismatch_summary` and `derived_fingerprint_count` removed) and
+  supports `--dry-run`
+  ([#5739](https://github.com/boldaxolotl/Booley/issues/5739)). Verilator skips
+  build reuse when a listed source matches Booley output names (`.a-*`,
+  `.booley-adapter-*`, `run.log`, `.booley-runtime-inputs/`).
+- **Flows, synthesis, and FPGA.** All five Flows share one refusal order,
+  respect `[flows.<name>].enabled = false`, and format planning errors as
+  `<flow> planning failed: ...` (`mutation --dry-run` writes `flow_plan.json`).
+  ASIC synthesis runs `sv2v`, `yosys`, and `openroad` directly instead of via a
+  generated `Makefile` (first physical run reruns OpenROAD once). FPGA cache
+  keys cover all readable files in the FuseSoC build folder (misses once).
+- **Job scheduling and OOM handling.** Queued Jobs run FIFO within each priority
+  tier so smaller later Jobs do not starve an earlier large Job. OOM-killed Jobs
+  fail on the first kill with limit and remedy details instead of retrying
+  immediately, and reserve at least 1.5x the killed peak next run. Jobs whose
+  checkout or Booley Directory disappears stop within seconds, Ctrl-C stops
+  running simulation tools before exiting, and Dashboard handles use
+  `J-MEAS<n>` (`measure`) and `J-MUT<n>` (`mutation`).
+- **Demo repositories.** The PicoRV32 and Caliptra demos now apply `overlay/`
+  into the upstream checkout as one Git repository (use tag `booley-0.5` on
+  Booley 0.5.x).
+
+### Bug fixes
+
+- **Sandbox and host lifecycle.** Fixed Dashboard Jobs stopping when
+  `booley session enter` exits or triggering idle shutdown, silent exit on
+  Sandbox loss in `session enter`, and false issuance-mismatch refusals when an
+  already-injected API key is not exported on the host. Fixed
+  `BOOLEY_CONTAINER=0/1` handling, rootless Docker socket mounting in the idle
+  reaper (refusing TCP/SSH endpoints), Sandbox IANA timezone detection,
+  `ANTHROPIC_WORKSPACE_ID` support
+  ([#5965](https://github.com/boldaxolotl/booley/issues/5965)), root
+  `AGENTS.md`/`CLAUDE.md` linking in `booley worktree prepare`
+  ([#5915](https://github.com/boldaxolotl/Booley/issues/5915)), T3 Code
+  remote-base refusal hints, early `pythonX.Y-venv` checks in `booley
+  bootstrap`, and Docker free-space thresholds (10 GiB rebuild, 35 GiB initial
+  bootstrap). Replaced remaining VS Code hints with `booley session up` and T3
+  Code.
+- **Doctor, Dashboard, and projects.** Fixed non-boolean
+  `[flows.<name>].enabled` values leaving Flows enabled, linked-worktree
+  `booley doctor` overwriting main-checkout health records
+  ([#5959](https://github.com/boldaxolotl/booley/issues/5959)), leftover
+  `configs.toml` interfering with Doctor, false "predates its base
+  `booley-sandbox`" warnings, credential masking in
+  `sandbox.git-credential-helper` and `interactive.devcontainer-drift`, missing
+  Dashboard Report links for `measure` and MCP `review` Jobs, and `booley
+  projects` aborting instead of marking old-layout Projects `migration-needed`
+  per row ([#7647](https://github.com/boldaxolotl/booley/issues/7647)).
+- **Simulation, coverage, and mutation.** Fixed coverage runs omitting Cycle
+  Counts ([#3574](https://github.com/boldaxolotl/booley/issues/3574)), lingering
+  child processes holding stdout open past timeouts/limits, macOS stall monitor
+  leaving idle trace converters alive, early-stopped Cocotb traced runs losing
+  passed Tests, parallel Simulation Record runs dropping briefly busy memory
+  leases, Verilator rebuilding when make-job counts changed, `elapsed_s`
+  excluding admission wait or reporting host uptime
+  ([#6348](https://github.com/boldaxolotl/booley/issues/6348)), templated
+  `run_cwd` isolation in `mutation`
+  ([#6403](https://github.com/boldaxolotl/booley/issues/6403)), and stale
+  templated run-directory cleanup
+  ([#6404](https://github.com/boldaxolotl/booley/issues/6404)).
+- **Synthesis and Agent retries.** Fixed `--no-flatten` losing hierarchy on
+  `slang` ([#7035](https://github.com/boldaxolotl/booley/issues/7035)), added
+  tristate bus and tristate-buffer port handling in ASIC synthesis (failing
+  constant-plus-driver nets as multi-driven instead of `WARN`), and stopped
+  Agent/Specialist calls from retrying non-transient errors that merely contain
+  "500" or "connection".
+
+### Internal work
+
+- **Release automation and cold builds.** Added `changelog.d/` fragments
+  (`next-minor/` for minor releases), build-time `CHANGELOG.md` packaging, and
+  `.github/scripts/release.py` readiness, preparation, tagging, publication
+  verification, and demo-repin tooling
+  ([#3828](https://github.com/boldaxolotl/Booley/issues/3828),
+  [#4356](https://github.com/boldaxolotl/Booley/issues/4356),
+  [#5994](https://github.com/boldaxolotl/Booley/issues/5994)). Release builds
+  for PyPI, B-Wave, and Sandbox Images no longer restore CI caches.
+- **Runtime and CI hardening.** Switched Claude MCP routing to
+  `X-Booley-Checkout`/`X-Booley-T3-Thread` headers
+  ([#6290](https://github.com/boldaxolotl/Booley/issues/6290)), unified
+  official-release `bootstrap` image planning and untagged staging
+  ([#6360](https://github.com/boldaxolotl/Booley/issues/6360),
+  [#7373](https://github.com/boldaxolotl/Booley/issues/7373)), removed Icarus
+  build reuse ([#4362](https://github.com/boldaxolotl/Booley/issues/4362)),
+  aligned Doctor credential checks with the runtime resolver, queued Simulation
+  Record items in submission order after shared builds, removed `booley_sleep`,
+  `BOOLEY_MCP_DEBUG_TOOLS`, and unreleased-key refusals, and added single serial
+  pytest reruns in CI
+  ([#4412](https://github.com/boldaxolotl/Booley/issues/4412)).
+
+### Upgrade notes
+
+- **Booley Directory layout (`.booley/{config,common,build}/`) and `/work/.booley`.**
+  `.booley/` is now split into `config/` (tracked config, hooks, `mcp_tools/`,
+  `selftest/`, `generators/`, style guides, and `project_data_repository`
+  coverage waivers), `common/` (Project-wide `job_logs/`, `measurements/`,
+  `reviews/`, `worktrees/`, result cache), and `build/` (per-checkout reports,
+  `edalize/`, `pre-sim`). Inside the Sandbox, `/booley` is removed in favor of
+  `/work/.booley` (update scripts and start fresh T3 Code threads for old
+  `/booley/t3-worktrees/` worktrees). `[project].dir`, external host
+  `BOOLEY_DIR` during Sandbox issuance, symlinked `.booley`
+  (`--repin-booley-dir`), `.booley/.gitignore` management (`project.gitignore`),
+  and pre-0.5 layout shims (upgrade 0.3.x via 0.4.x first) are removed.
+  `.booley/docker/` and `.booley/SETUP-PLAN.md` stay untracked in the main
+  checkout (`git rm -r --cached .booley/docker .booley/SETUP-PLAN.md` if
+  committed).
+  - **Action:** Stop the Sandbox, run `booley host doctor`, and follow its
+    `project.layout` commands to delete old Build state, move Common state into
+    `common/`, stage `git mv` into `.booley/config/`, update relative `.core`
+    fileset paths and `$BOOLEY_DIR/{.runtime/pre-sim,job_logs,measurements}`
+    paths in scripts/hooks, and rerun `booley init`
+    ([#6373](https://github.com/boldaxolotl/booley/issues/6373),
+    [#7329](https://github.com/boldaxolotl/booley/issues/7329),
+    [#7354](https://github.com/boldaxolotl/booley/issues/7354),
+    [#7454](https://github.com/boldaxolotl/booley/issues/7454),
+    [#7455](https://github.com/boldaxolotl/booley/issues/7455)).
+- **VS Code Dev Containers, VaporView, `booley chat`, and `booley worktree`
+  subcommands removed.** VS Code Reopen in Container (`booley session prepare`),
+  bundled VS Code extensions, VaporView/Viewer Bridge,
+  `.devcontainer/devcontainer.json` generation, `booley chat` (bare `booley`
+  prints help), `booley worktree new/list/rm/gc`, and `S<n>` session handles are
+  removed. Repos may track their own `.devcontainer/`; `booley init` and
+  `booley session refresh` remove unchanged 0.5.x-generated
+  `.devcontainer/devcontainer.json`.
+  - **Action:** Remove any Dev Containers container (`docker stop` / `docker rm`
+    per `booley host doctor`), run `booley session refresh` then `booley session
+    up`, use Booley UI (T3 Code) and the built-in Waveform Viewer (`bwave gui`
+    without `--append`), and delete `[worktree]` `chat` and `gc_older_than` from
+    `booley.toml`
+    ([#4757](https://github.com/boldaxolotl/booley/issues/4757),
+    [#6097](https://github.com/boldaxolotl/Booley/issues/6097),
+    [#6098](https://github.com/boldaxolotl/Booley/issues/6098),
+    [#6099](https://github.com/boldaxolotl/Booley/issues/6099),
+    [#7059](https://github.com/boldaxolotl/booley/issues/7059)).
+- **Stealth Mode removed.** `[stealth]` (including `enabled = false`,
+  `ignore_native_cores`, and vocabulary filters), `booley init --scaffold
+  --stealth`, `.booley/cores/` discovery, and `.booley/.git` pairing are
+  removed; Booley refuses Project commands while `[stealth]` exists and stops
+  `measure`/`review`/`--baseline` with `.booley/.git`. Leftover
+  `.booley-projected-*.core` files are deleted on the next Flow run or `booley
+  init`.
+  - **Action:** Move authored `.core` files from `.booley/cores/` into the RTL
+    repo (use empty `FUSESOC_IGNORE` files in vendored directories to hide
+    them), copy custom push-filter terms into your own hook, archive and remove
+    `.booley/.git`, delete `[stealth]` from `booley.toml`, and run `booley init`
+    to remove Booley hook shims
+    ([#6967](https://github.com/boldaxolotl/Booley/issues/6967),
+    [#6968](https://github.com/boldaxolotl/Booley/issues/6968),
+    [#7106](https://github.com/boldaxolotl/booley/issues/7106)).
+- **In-Sandbox Agent sign-in and retired `[agent]` keys.** `subscription`
+  Sandboxes now sign in inside the Sandbox instead of copying host logins, and
+  stored Claude `setup-token` (`booley auth --cli claude`) is removed.
+  `booley init --provider`, `BOOLEY_PRIMARY_PROVIDER`, and `[agent]` `clis`,
+  `default`, and `provider` are retired (`booley.toml` files routing Specialists
+  to Codex fail and print the `[models]` lines to add).
+  - **Action:** Add any needed `[models]` entries, delete retired `[agent]` keys
+    and `BOOLEY_PRIMARY_PROVIDER`, run `booley session refresh` and
+    `booley session up`, and sign in to Claude or Codex once inside Booley UI
+    (enable Codex device-code sign-in in ChatGPT settings if needed). Stored
+    OpenAI API keys (`booley auth --cli codex`) and `CLAUDE_CODE_OAUTH_TOKEN`
+    still work
+    ([#7237](https://github.com/boldaxolotl/booley/issues/7237),
+    [#7286](https://github.com/boldaxolotl/booley/issues/7286)).
+- **Synth Waivers, egress probes, and baseline exports.**
+  - Replace refused `expected_latches` and `expected_comb_loops` under
+    `[flows.synth]`/`[flows.fpga]` with `[[synth_waivers]]` (`module`, `kind`,
+    `reason`), and remove `"synth-waivers"` from `[features].enable`. Unwaived
+    latches/loops fail (including ones optimization removed), report
+    `conditions` use `unexpected_*`, `--baseline` reruns fresh, and the first
+    FPGA build misses cache once
+    ([Synth Waivers](https://github.com/boldaxolotl/Booley/blob/main/docs/user/FLOW-SYNTH.md#synth-waivers),
+    [#7188](https://github.com/boldaxolotl/Booley/issues/7188)).
+  - In `proxy` Sandboxes, `booley doctor` fails unwaivably on unreachable proxy
+    (`sandbox.egress-proxy`) or open direct egress (`sandbox.direct-egress`):
+    fix egress or set `BOOLEY_EGRESS=unproxied`, and remove `"egress-probes"`
+    from `[features].enable`
+    ([Sandbox egress](https://github.com/boldaxolotl/Booley/blob/main/docs/user/DOCTOR.md#sandbox-egress),
+    [#5939](https://github.com/boldaxolotl/Booley/issues/5939)).
+  - `synth --baseline` and `fpga --baseline` export to `TMPDIR` without `.git`;
+    repos using Git LFS, filters, `working-tree-encoding`, or hooks invoking
+    `git` in baselines are refused.
+- **Simulation, Coverage, and `metrics.toml` breaking changes.**
+  - **Parallel Run Views:** Remove `"sim-run-view"` from `[features].enable`.
+    Unset `run_cwd` writes to per-attempt paths listed in the report. Delete any
+    leftover `*.booleytrace*.core` or `booley_vcd_dump.booleytrace.sv` from
+    older cancelled runs.
+  - **Pre-Sim Commands:** Delete refused `[flows.sim].pre_sim_build_access =
+    "legacy-per-test"`, move compile-input steps to FuseSoC `generators:`, and
+    write Pre-Sim output under `$BOOLEY_DIR/build/pre-sim`
+    ([#7393](https://github.com/boldaxolotl/Booley/issues/7393)).
+  - **Coverage formats and `metrics.toml`:** Run `booley coverage
+    convert-waivers` for refused `v1` waivers; delete or recollect older
+    gzip-only Coverage Records (now `coverage.sqlite`,
+    `booley.coverage-sqlite/v1`); move `tests_failed`/`tests_total` out of
+    coverage tables into `[<target>.sim]`/`[defaults.sim]` (deleting
+    `[defaults.coverage] tests_failed_max`) and remove
+    `"coverage-test-metrics-removal"` from `[features].enable`
+    ([Write `metrics.toml`](https://github.com/boldaxolotl/Booley/blob/main/docs/user/METRIC-DRIVEN-DEVELOPMENT.md#write-metricstoml),
+    [#7377](https://github.com/boldaxolotl/Booley/issues/7377)).
+  - **Simulation schema and `--verbose`:** `simulation.json` is now
+    `booley.simulation-projection/v5` (old `record/manifest.json`,
+    `record/summary.json`, `work-items/*/result.json`, and
+    `attempts/*/attempt.json` are removed; 0.5 runs cannot resume,
+    [#6973](https://github.com/boldaxolotl/booley/issues/6973)). `booley flow
+    sim --verbose` and MCP `sim` `verbose` are removed (remove
+    `"sim-verbose-removal"` from `[features].enable`,
+    [#7376](https://github.com/boldaxolotl/Booley/issues/7376)).
+- **Removed CLI flags, legacy names, Doctor checks, and MCP changes.**
+  - **Host vs. Sandbox Doctor:** `booley doctor` runs only in the Sandbox; use
+    `booley host doctor` on the host or `booley session enter -- booley doctor`.
+  - **CLI flags:** Use `-C`/`--project` (not `--project-root`/`-p`/`--work-dir`),
+    `--timeout <duration>` in seconds (not `--timeout-ms`), `booley cheat
+    --project-files` (not bare `--project`), `booley flow sim --mode
+    elab-only`/`elab-only-standalone` (not `--elab-only`/`--build-only`/
+    `--standalone`), and `booley projects [--json]` (not `booley eda grant
+    list`).
+  - **Legacy names:** `asic_synthesize`, `fpga_impl`, and `simulate` fail
+    everywhere (use `synth`, `fpga`, `sim`,
+    [#7381](https://github.com/boldaxolotl/Booley/issues/7381)). `bwave` v0.1
+    mode flags (`--list`, `--wave`, `--at`, etc.) are removed (use subcommands
+    `list`, `wave`, `value --at`, `signal`, `list --tree`,
+    [#7382](https://github.com/boldaxolotl/Booley/issues/7382)).
+  - **Config and images:** `booley feedback` CLI / Findings Log removed (use
+    `/booley-feedback` in chat; delete `[feedback]`,
+    [#6852](https://github.com/boldaxolotl/Booley/issues/6852));
+    `[project].protected_inputs` is refused (delete it,
+    [#7486](https://github.com/boldaxolotl/booley/issues/7486)); `booley
+    projects prune-keepers` and `booley-issued-*:session` keeper tags removed
+    (prune with `docker image rm`); symlinks inside `.booley/docker/` are
+    refused ([#6765](https://github.com/boldaxolotl/booley/issues/6765)); images
+    without schema-1 labels rebuild once
+    ([#7372](https://github.com/boldaxolotl/booley/issues/7372)).
+  - **Doctor and MCP:** Retired static-source Doctor checks
+    (`sim.pass-sentinel-missing`, `sim.trace-unavailable`,
+    `sim.trace-dump-undeclared`, `core.icarus-sv-mode-missing`,
+    `core.interface-toplevel`, `core.security-scope-advisory`; remove stale
+    waivers, [#6762](https://github.com/boldaxolotl/booley/issues/6762),
+    [#6981](https://github.com/boldaxolotl/booley/issues/6981)). `booley cheat`
+    no longer splices project-local MCP tools, MCP no longer hot-reloads custom
+    tool schemas (restart server/Sandbox after schema/config edits), and
+    oversized (>64 KB) `synth`/`fpga` MCP responses return `reports: [],
+    truncated: true` with `artifacts` file paths
+    ([#6866](https://github.com/boldaxolotl/Booley/issues/6866)).
+
 ## 0.5.1 - 23 NOV 2026
 
 ### Bug fixes
