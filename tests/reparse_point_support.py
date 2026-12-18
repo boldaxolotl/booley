@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from pathlib import Path
 from types import SimpleNamespace, TracebackType
 from typing import Any, cast
@@ -70,14 +70,19 @@ class _ScandirProxy:
     ) -> bool | None:
         return cast(bool | None, self._scan.__exit__(exc_type, exc, tb))
 
-    def __iter__(self) -> Iterator[Any]:
-        for entry in self._scan:
-            if _norm_key(entry.path) in self._keys:
-                yield _ReparseDirEntry(
-                    entry, reparse_tag=self._reparse_tag, file_attributes=self._file_attributes
-                )
-            else:
-                yield entry
+    def close(self) -> None:
+        self._scan.close()
+
+    def __iter__(self) -> _ScandirProxy:
+        return self
+
+    def __next__(self) -> Any:
+        entry = next(self._scan)
+        if _norm_key(entry.path) in self._keys:
+            return _ReparseDirEntry(
+                entry, reparse_tag=self._reparse_tag, file_attributes=self._file_attributes
+            )
+        return entry
 
 
 def mark_reparse_points(

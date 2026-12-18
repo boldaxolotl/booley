@@ -73,3 +73,28 @@ def test_is_link_or_junction_respects_fail_closed_on_oserror(
     monkeypatch.setattr(Path, "lstat", deny_lstat)
     assert is_link_or_junction(denied) is True
     assert is_link_or_junction(denied, fail_closed=False) is False
+
+
+def test_mark_reparse_points_scandir_proxy_implements_iterator_protocol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python 3.11's ``os.walk`` calls ``next()`` directly on the ``os.scandir`` result."""
+    from tests.reparse_point_support import mark_reparse_points
+
+    junction = tmp_path / "junction_dir"
+    junction.mkdir()
+    regular = tmp_path / "regular_dir"
+    regular.mkdir()
+    mark_reparse_points(monkeypatch, [junction], reparse_tag=0xA0000003)
+
+    seen: dict[str, bool] = {}
+    with os.scandir(tmp_path) as scan:
+        assert iter(scan) is scan
+        while True:
+            try:
+                entry = next(scan)
+            except StopIteration:
+                break
+            seen[entry.name] = is_link_or_junction(entry)
+
+    assert seen == {"junction_dir": True, "regular_dir": False}
