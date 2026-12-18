@@ -380,7 +380,8 @@ Every Sandbox offers both [Agent CLIs](CONFIG.md#agent-clis-agent), Claude
 Code and Codex. Each one bills under its own
 [`auth`](CONFIG.md#pinning-what-bills-agent-auth). Under `subscription`,
 the Sandbox never reads or copies host logins; sign each CLI in once per
-Sandbox inside Booley UI (**Sign in to Claude** / **Sign in to Codex**), and
+Sandbox inside Booley UI with **Sign in to Claude** or **Sign in to Codex**
+(rather than Booley UI's Welcome setup, so Codex uses a device code), and
 the login and session history stay across restarts and rebuilds. Under
 `api_key`, keys come from your shell environment or, for Codex, from
 `booley auth --cli codex`. After you export a different set of credential

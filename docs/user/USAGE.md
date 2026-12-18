@@ -105,7 +105,8 @@ Don't continue until `booley host doctor` shows no failures or warnings.
    commands are in [SANDBOX.md](SANDBOX.md).
 
 3. For `subscription` CLIs, sign in once per Project inside Booley UI with the
-   **Sign in to Claude** or **Sign in to Codex** action (see
+   **Sign in to Claude** or **Sign in to Codex** action rather than the
+   Welcome screen setup (see
    [Sign-in and billing](SETUP.md#sign-in-and-billing)). Then start a thread on
    the main checkout (your Project folder) and choose Claude or Codex.
 

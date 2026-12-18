@@ -1789,6 +1789,7 @@ def test_subscription_refusal_on_shared_volume_names_the_file(first_run, monkeyp
 
     assert code == 1
     assert "auth.json" in err
+    assert "codex login --device-auth" in err
     assert "recreate the Sandbox" not in err
 
     auth_path.unlink()
