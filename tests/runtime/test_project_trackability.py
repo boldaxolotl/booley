@@ -211,6 +211,22 @@ def test_symlink_leaves_are_not_followed(project):
     }
 
 
+def test_simulated_windows_junction_is_not_followed(project, monkeypatch) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    root, selected = project
+    junction_dir = selected / "config" / "cores" / "junction_dir"
+    junction_dir.mkdir(parents=True)
+    (junction_dir / "nested.core").write_text("private", encoding="utf-8")
+    mark_reparse_points(monkeypatch, [junction_dir])
+    (root / ".gitignore").write_text(".booley/config/cores/*\n", encoding="utf-8")
+
+    result = pt.inspect_project_trackability(root, selected)
+
+    assert not result.errors
+    assert {p for g in result.ignored for p in g.paths} == {".booley/config/cores/junction_dir"}
+
+
 def test_inspection_failures_are_location_specific(project, monkeypatch):
     root, selected = project
     (selected / "config" / "cores").mkdir()
@@ -228,6 +244,47 @@ def test_inspection_failures_are_location_specific(project, monkeypatch):
     )
     (root / ".git" / "index").write_bytes(b"corrupt")
     assert any("index file" in e for e in pt.inspect_project_trackability(root, selected).errors)
+
+
+def test_denied_entry_stat_after_scandir_is_reported_as_incomplete_inspection(
+    project, monkeypatch
+) -> None:
+    root, selected = project
+    cores = selected / "config" / "cores"
+    cores.mkdir()
+    (cores / "a.core").write_text("input", encoding="utf-8")
+    real_scandir = os.scandir
+
+    class _DeniedEntry:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self.name = entry.name
+            self.path = entry.path
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            raise PermissionError("stat denied")
+
+    class _DeniedScan:
+        def __init__(self, scan) -> None:
+            self._scan = scan
+
+        def __enter__(self):
+            self._scan.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._scan.__exit__(*args)
+
+        def __iter__(self):
+            for entry in self._scan:
+                yield _DeniedEntry(entry)
+
+    def wrapped_scandir(path):
+        scan = real_scandir(path)
+        return _DeniedScan(scan) if Path(path) == cores else scan
+
+    monkeypatch.setattr(os, "scandir", wrapped_scandir)
+    result = pt.inspect_project_trackability(root, selected)
+    assert any(str(cores) in e and "stat denied" in e for e in result.errors)
 
 
 @pytest.mark.parametrize("failure", ["malformed", "returncode", "timeout", "exception"])

@@ -20,6 +20,7 @@ from booley.config.sandbox import project_image_name_for_identity
 from booley.core.boundary import BoundaryError, require_dict, require_str
 from booley.core.differences import format_differences
 from booley.core.file_hash import file_sha256
+from booley.core.path_links import is_link_or_junction
 from booley.runtime.images.image_identity import (
     Comparison,
     ImageMetadata,
@@ -56,7 +57,6 @@ _HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a
 _PORT = re.compile(r"[1-9][0-9]*")
 _SEGMENT = re.compile(r"[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*")
 _ARG_KEY = re.compile(r"[^\s=]+")
-_WIN_REPARSE_LINK_TAGS = frozenset({0xA000000C, 0xA0000003})
 
 
 class ImageContractError(RuntimeError):
@@ -239,10 +239,6 @@ def _context_key(key: str) -> str:
     return key
 
 
-def _is_link_or_junction(st: os.stat_result) -> bool:
-    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in _WIN_REPARSE_LINK_TAGS
-
-
 def _walk_context_dir(
     directory: Path, root: Path, resolved_root: Path, digests: dict[str, str]
 ) -> None:
@@ -250,7 +246,7 @@ def _walk_context_dir(
         for entry in entries:
             path = Path(entry.path)
             st = entry.stat(follow_symlinks=False)
-            _check(not _is_link_or_junction(st), f"symlink or junction not allowed: {path}")
+            _check(not is_link_or_junction(st), f"symlink or junction not allowed: {path}")
             if stat.S_ISDIR(st.st_mode):
                 _walk_context_dir(path, root, resolved_root, digests)
                 continue
@@ -272,7 +268,7 @@ def collect_context_digests(
     except OSError as exc:
         raise ImageContractError(f"build context I/O error: {exc}") from exc
     else:
-        _check(not _is_link_or_junction(root_st), f"symlink or junction root not allowed: {root}")
+        _check(not is_link_or_junction(root_st), f"symlink or junction root not allowed: {root}")
         _check(stat.S_ISDIR(root_st.st_mode), f"build context is not a directory: {root}")
         try:
             resolved_root = root.resolve(strict=True)
@@ -633,7 +629,7 @@ def _checked_repo_path(
         for part in PurePosixPath(key).parts:
             current = current / part
             st = current.lstat()
-            _check(not _is_link_or_junction(st), f"symlink or junction not allowed: {current}")
+            _check(not is_link_or_junction(st), f"symlink or junction not allowed: {current}")
         _check(
             current.resolve(strict=True).is_relative_to(resolved_root), f"escapes root: {current}"
         )
@@ -712,7 +708,7 @@ def _validate_shipped_tooling_pins(
 def _resolved_repo(repo: Path) -> Path:
     try:
         st = repo.lstat()
-        _check(not _is_link_or_junction(st) and stat.S_ISDIR(st.st_mode), f"invalid repo: {repo}")
+        _check(not is_link_or_junction(st) and stat.S_ISDIR(st.st_mode), f"invalid repo: {repo}")
         return repo.resolve(strict=True)
     except OSError as exc:
         raise ImageContractError(f"invalid repo path {repo}: {exc}") from exc

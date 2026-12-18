@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from tests import mklink_fake
@@ -454,23 +452,46 @@ def test_manifest_temporary_cleanup_failure_is_diagnostic(
     assert "temporary manifest remains" in report.diagnostics[1]
 
 
-@pytest.mark.parametrize("inspection", ["mount point", "denied"])
-def test_windows_junction_is_told_by_its_mount_point_reparse_tag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows_host: None, inspection: str
+def test_reconcile_recognizes_simulated_windows_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    mount_point = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    from tests.reparse_point_support import mark_reparse_points
 
-    def lstat(_path: Path):
-        if inspection == "denied":
-            raise PermissionError("inspection denied")
-        return SimpleNamespace(st_reparse_tag=mount_point)
+    packaged = tmp_path / "packaged"
+    skill_dir = _skill(packaged)
+    target = tmp_path / "skills"
+    junction = target / "booley-setup"
+    junction.mkdir(parents=True)
+    mark_reparse_points(monkeypatch, [junction], reparse_tag=0xA0000003)
+    real_readlink = os.readlink
+    monkeypatch.setattr(
+        os, "readlink", lambda p: str(skill_dir) if Path(p) == junction else real_readlink(p)
+    )
 
-    monkeypatch.setattr(Path, "is_symlink", lambda _path: False)
-    monkeypatch.setattr(Path, "lstat", lstat)
+    report = reconcile_skill_links(target, packaged)
 
-    # A private call: POSIX hosts cannot create the NTFS junction that would reach this
-    # check through reconcile_skill_links; Windows CI reaches it with real junctions.
-    assert skill_links._is_junction(tmp_path / "junction") is (inspection == "mount point")
+    assert report.count("adopted") == 1
+    assert report.count("conflict") == 0
+
+
+def test_reconcile_treats_unreadable_name_surrogate_reparse_point_as_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    require_symlinks(tmp_path)
+    packaged = tmp_path / "packaged"
+    _skill(packaged)
+    target = tmp_path / "skills"
+    wsl_entry = target / "other-wsl-entry"
+    wsl_entry.mkdir(parents=True)
+    mark_reparse_points(monkeypatch, [wsl_entry], reparse_tag=0xA000001D)
+
+    report = reconcile_skill_links(target, packaged)
+
+    assert report.diagnostics == ()
+    assert report.count("created") == 1
+    assert wsl_entry.is_dir()
 
 
 def test_independent_manifest_and_allowlist_do_not_prune_product_links(tmp_path: Path) -> None:

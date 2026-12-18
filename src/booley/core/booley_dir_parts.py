@@ -34,6 +34,8 @@ from pathlib import Path, PurePath
 from types import MappingProxyType
 from typing import TypeVar
 
+from booley.core.path_links import is_link_or_junction
+
 
 class BooleyDirPart(StrEnum):
     """Which part of Booley state a Booley Directory path belongs to."""
@@ -523,7 +525,11 @@ def _walk(directory: Path, prefix: tuple[str, ...]) -> Iterator[tuple[str, Boole
     for child in children:
         segments = (*prefix, child.name)
         own = _class_of(segments)
-        if child.is_dir(follow_symlinks=False) and _splits_below(segments, own):
+        if (
+            child.is_dir(follow_symlinks=False)
+            and not is_link_or_junction(child)
+            and _splits_below(segments, own)
+        ):
             yield from _walk(Path(child.path), segments)
         else:
             yield "/".join(segments), own

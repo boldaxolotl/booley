@@ -56,6 +56,7 @@ from booley.core.booley_dir import BooleyPaths
 from booley.core.build_paths import WORK_ROOT_STAMP_SUFFIX
 from booley.core.directories import make_directories
 from booley.core.file_lock import acquire_file_lock, release_file_lock, try_file_lock
+from booley.core.path_links import is_link_or_junction
 from booley.core.process_identity import ProcessIdentity
 from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
 from booley.runtime.job_records import STATUS_RUNNING, JobRecord, derive_status, parse_record
@@ -107,7 +108,7 @@ def hold_report_run(run: Path) -> IO[bytes] | None:
     folder until a ``report.json`` shows the run finished.
     """
     lock = invocation_lock_path(run)
-    if _is_link(lock):
+    if is_link_or_junction(lock, any_reparse_point=True):
         return None
     created = not os.path.lexists(lock)
     try:
@@ -220,7 +221,7 @@ class _Directory:
             raise
         try:
             info = os.fstat(fd)
-            if not stat.S_ISDIR(info.st_mode) or _link_info(info):
+            if not stat.S_ISDIR(info.st_mode) or is_link_or_junction(info, any_reparse_point=True):
                 raise NotADirectoryError(errno.ENOTDIR, "not a plain directory", name)
         except BaseException:
             os.close(fd)
@@ -256,7 +257,7 @@ class _Directory:
     def is_link(self, name: str) -> bool:
         """Whether *name* is a link or reparse point; an unreadable entry counts as one."""
         try:
-            return _link_info(self.lstat(name))
+            return is_link_or_junction(self.lstat(name), any_reparse_point=True)
         except FileNotFoundError:
             return False
         except OSError:
@@ -319,7 +320,7 @@ class _Directory:
             path.unlink()
         except PermissionError as refused:
             info = path.lstat()
-            if _link_info(info) or info.st_mode & stat.S_IWRITE:
+            if is_link_or_junction(info, any_reparse_point=True) or info.st_mode & stat.S_IWRITE:
                 raise
             try:
                 path.chmod(stat.S_IMODE(info.st_mode) | stat.S_IWRITE, follow_symlinks=False)
@@ -1023,19 +1024,3 @@ def _numbers(names: list[str], *, prefix: str) -> list[int]:
         and name.removeprefix(prefix).isdigit()
         and name.removeprefix(prefix).isascii()
     ]
-
-
-def _is_link(path: Path) -> bool:
-    """Whether *path* is a link or reparse point; an unreadable entry counts as one."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return _link_info(info)
-
-
-def _link_info(info: os.stat_result) -> bool:
-    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse)

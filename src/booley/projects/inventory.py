@@ -12,6 +12,7 @@ from pathlib import Path
 
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_list
 from booley.core.host_shell import quote_arg
+from booley.core.path_links import is_link_or_junction
 from booley.core.private_store import PrivateStore
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
@@ -195,15 +196,29 @@ def _existing_search_root(search_root: Path) -> Path:
     return root
 
 
+def _resolved_within(path: Path, search_root: Path) -> Path | None:
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(search_root):
+        return None
+    return resolved
+
+
 def _discover_under(search_root: Path) -> set[Path]:
     discovered: set[Path] = set()
+    seen: set[Path] = set()
     pending = [search_root]
     while pending:
-        current = pending.pop()
-        if _is_initialized_checkout(current):
-            discovered.add(current)
+        resolved = _resolved_within(pending.pop(), search_root)
+        if resolved is None or resolved in seen:
             continue
-        pending.extend(_child_directories(current))
+        seen.add(resolved)
+        if _is_initialized_checkout(resolved):
+            discovered.add(resolved)
+            continue
+        pending.extend(_child_directories(resolved))
     return discovered
 
 
@@ -225,7 +240,7 @@ def _child_directories(path: Path) -> list[Path]:
             for entry in entries:
                 if entry.name in {".git", ".booley"}:
                     continue
-                if entry.is_dir(follow_symlinks=False):
+                if entry.is_dir(follow_symlinks=False) and not is_link_or_junction(entry):
                     children.append(Path(entry.path))
     except OSError as exc:
         raise ProjectInventoryError(f"cannot scan discovery root {path}: {exc}") from exc

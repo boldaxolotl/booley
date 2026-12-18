@@ -19,12 +19,12 @@ from urllib.parse import urlencode
 from starlette.responses import HTMLResponse, Response, StreamingResponse
 
 from booley.core import booley_dir_parts
+from booley.core.path_links import is_link_or_junction
 from booley.harness import standalone_job
 from booley.harness.dashboard.git_worktrees import Registration
 from booley.harness.dashboard.jobs import (
     JobView,
     checkout_booley_dir,
-    is_link_stat,
     match_root_relative,
     safe_segment,
     verify_no_symlink_components,
@@ -389,7 +389,11 @@ def _transcript_dir_anchor(
         st = parent.lstat()
     except OSError:
         st = None
-    if st is not None and not is_link_stat(st) and (pair := _root_pair(parent)):
+    if (
+        st is not None
+        and not is_link_or_junction(st, any_reparse_point=True)
+        and (pair := _root_pair(parent))
+    ):
         anchors.append(pair)
     candidate = Path(job.transcript_dir)
     for logical, resolved in anchors:
@@ -415,7 +419,9 @@ def _scan_dir_regular_files(target: int | Path) -> tuple[list[tuple[str, int]], 
                     if isinstance(target, int)
                     else de.stat(follow_symlinks=False)
                 )
-                if not is_link_stat(st) and stat.S_ISREG(st.st_mode):
+                if not is_link_or_junction(st, any_reparse_point=True) and stat.S_ISREG(
+                    st.st_mode
+                ):
                     entries.append((de.name, st.st_size))
     entries.sort(key=lambda item: item[0])
     return entries[:MAX_DIRECTORY_ENTRIES], len(entries) > MAX_DIRECTORY_ENTRIES, scan_truncated

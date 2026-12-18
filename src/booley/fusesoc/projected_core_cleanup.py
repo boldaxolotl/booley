@@ -16,6 +16,7 @@ from typing import Any
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import as_dict
+from booley.core.path_links import is_link_or_junction
 
 PROJECTED_CORE_PREFIX = ".booley-projected-"
 PROJECTED_CORE_GLOB = f"{PROJECTED_CORE_PREFIX}*.core"
@@ -67,23 +68,12 @@ def _has_entry(path: Path) -> bool:
     return True
 
 
-def _is_link(path: Path) -> bool:
-    """Whether *path* is a symlink or Windows NTFS junction (Python 3.11+ safe)."""
-    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-        return True
-    try:
-        tag = getattr(path.lstat(), "st_reparse_tag", None)
-    except OSError:
-        return False
-    return tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-
-
 def _unlinked_below(path: Path, booley_dir: Path) -> bool:
     """Whether *path* is a directory and neither it, *booley_dir*, nor any link between is a link."""
     if not path.is_dir():
         return False
     for part in (path, *path.parents):
-        if _is_link(part):
+        if is_link_or_junction(part):
             return False
         if part == booley_dir:
             break

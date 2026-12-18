@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.core.booley_layout import BOOLEY_DIR_NAME
+from booley.core.path_links import is_link_or_junction
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +89,7 @@ def _strip_windows_reparse_points(root: Path) -> None:
             for dirname in list(dirnames):
                 path = Path(dirpath) / dirname
                 try:
-                    attrs = getattr(path.lstat(), "st_file_attributes", 0)
-                    if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    if is_link_or_junction(path.lstat(), any_reparse_point=True):
                         path.rmdir()
                         dirnames.remove(dirname)
                 except OSError as e:
@@ -116,8 +116,8 @@ def safe_rmtree(path: str | Path, *, protect_git_root: bool = True) -> None:
         _strip_windows_reparse_points(root)
 
     def _on_error(func: Callable[[str], Any], failed_path: str, _exc_info: Any) -> None:
-        # chmod follows links: never alter the target of a symlink we remove.
-        if not Path(failed_path).is_symlink():
+        # chmod follows links: never alter the target of a symlink or junction we remove.
+        if not is_link_or_junction(Path(failed_path)):
             Path(failed_path).chmod(stat.S_IWRITE)
         func(failed_path)
 

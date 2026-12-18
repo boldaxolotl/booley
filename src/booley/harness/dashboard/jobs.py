@@ -14,6 +14,7 @@ from typing import NamedTuple
 from booley.core import booley_dir_parts
 from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import as_dict, as_float
+from booley.core.path_links import is_link_or_junction
 from booley.core.timefmt import parse_timestamp
 from booley.harness import standalone_job
 from booley.runtime import job_records
@@ -40,7 +41,6 @@ _FORBIDDEN_TRANSCRIPT_SUBDIRS = frozenset(
         "t3-worktrees",
     }
 )
-_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 
 
 def bounded_text(value: str, *, limit: int = _TEXT_LIMIT) -> str:
@@ -207,11 +207,6 @@ def _configured_eda_tool(
     return ", ".join(dict.fromkeys(h.eda_tool for h in handles if h.eda_tool))
 
 
-def is_link_stat(st: os.stat_result) -> bool:
-    """Return True when *st* describes a POSIX symlink or Windows reparse point."""
-    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR)
-
-
 def verify_no_symlink_components(
     root: Path, relative: Path, *, directory: bool
 ) -> os.stat_result | None:
@@ -227,7 +222,7 @@ def verify_no_symlink_components(
         except OSError:
             return None
         want_dir = directory if i == len(parts) - 1 else True
-        if is_link_stat(st) or not (
+        if is_link_or_junction(st, any_reparse_point=True) or not (
             stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)
         ):
             return None
@@ -239,7 +234,7 @@ def _is_non_symlink_dir(path: Path) -> bool:
         st = path.lstat()
     except OSError:
         return False
-    return not is_link_stat(st) and stat.S_ISDIR(st.st_mode)
+    return not is_link_or_junction(st, any_reparse_point=True) and stat.S_ISDIR(st.st_mode)
 
 
 def safe_segment(value: str) -> bool:

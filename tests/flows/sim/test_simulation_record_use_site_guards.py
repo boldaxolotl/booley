@@ -58,6 +58,44 @@ def test_a_bundle_artifact_path_outside_its_root_is_refused_before_use(tmp_path:
         verify_bundle_in_place(bundle, BundleBuildResult({}), bundle_root)
 
 
+def test_bundle_verification_rejects_simulated_windows_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    bundle_root = tmp_path / "bundle"
+    sub = bundle_root / "sub"
+    sub.mkdir(parents=True)
+    payload = b"simv-binary"
+    (sub / "simv").write_bytes(payload)
+    document = bundle_document()
+    document["artifacts"] = [
+        {
+            "bytes": len(payload),
+            "kind": "simulator_executable",
+            "path": "sub/simv",
+            "sha256": "sha256:" + hashlib.sha256(payload).hexdigest(),
+        }
+    ]
+    bundle_raw = canonical_json_bytes(document)
+    (bundle_root / "bundle.json").write_bytes(bundle_raw)
+    bundle = decode_simulator_bundle(bundle_raw)
+    build_result = BundleBuildResult(
+        {
+            "bundle": {
+                "manifest_path": "bundle.json",
+                "manifest_bytes": len(bundle_raw),
+                "manifest_sha256": "sha256:" + hashlib.sha256(bundle_raw).hexdigest(),
+            },
+            "evidence": (),
+        }
+    )
+    mark_reparse_points(monkeypatch, [sub])
+
+    with pytest.raises(SimulationRecordIntegrityError):
+        verify_bundle_in_place(bundle, build_result, bundle_root)
+
+
 @pytest.mark.parametrize(
     "case",
     [

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.path_links import is_link_or_junction
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.project_repositories import is_git_worktree_root, run_git
@@ -157,7 +159,9 @@ def _query_paths(
     for path in paths:
         boundary = next((link for link in links if (owner / path).is_relative_to(link)), None)
         if boundary is None:
-            if any(parent.is_symlink() for parent in (owner / path).parents if parent != owner):
+            if any(
+                is_link_or_junction(parent) for parent in (owner / path).parents if parent != owner
+            ):
                 errors.append(
                     f"trackability inspection incomplete at {owner / path}: symlink ancestor"
                 )
@@ -210,7 +214,8 @@ def _walk_inputs(directory: Path, owners: set[Path], errors: list[str]) -> list[
             if entry.name in {".git", "__pycache__"}:
                 continue
             path = Path(entry.path)
-            if entry.is_dir(follow_symlinks=False):
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode) and not is_link_or_junction(info):
                 if not _discover_owner(path, owners, errors):
                     continue
                 paths.extend(_walk_inputs(path, owners, errors))
@@ -237,13 +242,20 @@ def _candidates(selected: Path, owners: set[Path], errors: list[str]) -> list[Pa
     paths.extend(
         path
         for path in (entry.under(selected) for entry in _OPTIONAL)
-        if path.is_file() or path.is_symlink()
+        if path.is_file() or is_link_or_junction(path, fail_closed=False)
     )
     for entry in _INPUT_TREES:
         directory = entry.under(selected)
-        if directory.is_symlink():
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(f"trackability inspection incomplete at {directory}: {exc}")
+            continue
+        if is_link_or_junction(info):
             paths.append(directory)
-        elif directory.is_dir() and _discover_owner(directory, owners, errors):
+        elif stat.S_ISDIR(info.st_mode) and _discover_owner(directory, owners, errors):
             paths.extend(_walk_inputs(directory, owners, errors))
     return paths
 
