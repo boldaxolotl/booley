@@ -20,6 +20,7 @@ from booley.runtime import sandbox_spec
 from booley.runtime.images import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 from booley.runtime.session import (
+    _session_ops,
     issuance_invalidation,
     license_relay,
     sandbox_up,
@@ -267,11 +268,16 @@ def _start_t3_relay(project: Path, container: str) -> None:
 
 def _ensure_kept_t3_relay(project: Path) -> None:
     state = sr.ui_state(project)
-    if state is None or state.ui_off or (state.relay is not None and state.relay.running):
+    if state is None or state.ui_off:
         return
-    if state.relay_error is None and state.relay is None and state.t3 == "unknown":
+    if state.relay_error is not None:
+        raise sr.SessionError(state.relay_error)
+    if state.relay is None and state.t3 == "unknown":
         raise sr.SessionError(_UI_PROBE_FAILED)
-    _start_t3_relay(project, sandbox_spec.session_container_name(project))
+    name = sandbox_spec.session_container_name(project)
+    _session_ops.start_t3_ui_hook(name)
+    if state.relay is None or not state.relay.running:
+        _start_t3_relay(project, name)
 
 
 def _replace_sandbox(

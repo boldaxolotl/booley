@@ -519,20 +519,31 @@ def create_t3_pairing(base_url: str) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(cmd, 1, "", "")
 
 
+def _t3_project_title(project_root: Path) -> str | None:
+    """Read ``[project].name`` for *project_root*; never raises."""
+    try:
+        return configured_project_name(BooleyPaths.from_ambient(project_root).checkout_dir)
+    except Exception as exc:  # noqa: BLE001 - Booley Directory resolution raises several error types
+        print(f"T3 Code project title not read: {exc}", file=sys.stderr)
+        return None
+
+
 def ensure_t3_server(project_root: Path) -> str:
     """Start T3 Code on loopback unless its port is held, then register the Project with it.
 
-    Returns ``"running"`` (already up: nothing is started or registered),
+    Returns ``"running"`` (already up and Project registration reconciled),
     ``"port-taken"`` (another process holds the port: nothing is started),
-    ``"started"``, ``"unregistered"`` (serving, but the Project is not
-    registered), ``"policy-rejected"`` (``t3 policy check`` did not accept the
-    policy, so nothing is started), or ``"failed"``. Never raises, so MCP
-    registration still runs. Just before T3 Code starts, its logs are pruned and the
-    image's headless Chrome is linked where it looks for its preview browser.
+    ``"started"``, ``"unregistered"`` (serving, whether newly started or already
+    running, but Project registration did not complete), ``"policy-rejected"``
+    (``t3 policy check`` did not accept the policy, so nothing is started), or
+    ``"failed"``. Never raises, so MCP registration still runs. Just before T3
+    Code starts, its logs are pruned and the image's headless Chrome is linked
+    where it looks for its preview browser.
     """
     state = t3_state()
     if state == "running":
-        return state
+        title = _t3_project_title(project_root)
+        return "running" if _register_t3_project(project_root, title) else "unregistered"
     if state == T3_PORT_TAKEN:
         print(f"T3 Code not started: {T3_PORT_TAKEN_MESSAGE}", file=sys.stderr)
         return state

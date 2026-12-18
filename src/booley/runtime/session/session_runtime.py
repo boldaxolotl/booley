@@ -64,7 +64,7 @@ logger = logging.getLogger(__name__)
 session_container_name = sandbox_spec.session_container_name
 
 # The in-Sandbox entry of the UI controls, followed by a verb.
-_T3_ENTRY = "python -m booley.harness.incontainer_t3 "
+_T3_ENTRY = _session_ops.T3_ENTRY
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +158,7 @@ def ensure(
         if not ui:
             return result
         if not result.started:  # a Sandbox left running by `up --no-ui` has no UI yet
-            _session_ops.run_hook(result.name, _T3_ENTRY + "start", "T3 Code start")
+            _session_ops.start_t3_ui_hook(result.name)
         return replace(result, relay=t3_relay.start(workspace, result.name))
 
 
