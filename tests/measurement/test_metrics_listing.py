@@ -296,3 +296,25 @@ def test_linked_worktree_lists_clock_names_of_the_main_checkouts_store(
     assert '"clk_i.fmax_mhz_min" =  # MHz, per-clock' in block(
         listing_of(no_local), "[synth_core.synth]"
     )
+
+
+def test_fusesoc_rejected_core_omits_blocks_and_notes_core_once(tmp_path: Path) -> None:
+    project = write_listing_project(tmp_path / "mixed")
+    broken = (
+        b"CAPI=2:\nname: acme:ip:broken:1.0\nfilesets:\n  tb:\n    depend:\n"
+        b"targets:\n"
+        b"  bad_sim_a:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+        b"  bad_sim_b:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+    )
+    (project / "bad.core").write_bytes(broken)
+    note = "# bad.core: FuseSoC rejects this .core (Targets unusable): filesets.tb.depend must be array"
+
+    listing = listing_of(project)
+    assert "[sim_core.sim]" in listing
+    assert "[bad_sim_a." not in listing and "[bad_sim_b." not in listing
+    assert listing.count(note) == 1
+
+    only_bad = tmp_path / "only_bad"
+    (only_bad / ".booley" / "config").mkdir(parents=True)
+    (only_bad / "bad.core").write_bytes(broken)
+    assert listing_of(only_bad) == note

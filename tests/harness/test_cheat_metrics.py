@@ -158,3 +158,28 @@ def test_catalog_failure_with_metrics_exits_two(
     assert run_cli(monkeypatch, project, "cheat", "--metrics") == 2
 
     assert "ERROR: cannot list metrics: core files changed" in capsys.readouterr().err
+
+
+def test_cheat_metrics_skips_fusesoc_rejected_core_and_passes_validate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = write_listing_project(tmp_path)
+    (project / "bad.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:broken:1.0\nfilesets:\n  tb:\n    depend:\n"
+        b"targets:\n"
+        b"  bad_sim_a:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+        b"  bad_sim_b:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+    )
+    note = "# bad.core: FuseSoC rejects this .core (Targets unusable): filesets.tb.depend must be array"
+
+    assert run_cli(monkeypatch, project, "cheat", "--metrics") == 0
+    out = capsys.readouterr().out
+    assert "[sim_core.sim]" in out
+    assert "[bad_sim_a." not in out and "[bad_sim_b." not in out
+    assert out.count(note) == 1
+
+    printed = listing_lines(out)
+    (project / ".booley" / "config" / "metrics.toml").write_bytes(
+        fill_listing("\n".join(printed)).encode()
+    )
+    assert run_cli(monkeypatch, project, "measure", "--validate") == 0

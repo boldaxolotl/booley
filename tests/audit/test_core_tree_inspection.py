@@ -451,3 +451,22 @@ def test_missing_fileset_in_target_fails_core_tree_audit(tmp_path: Path) -> None
     clean_report = _tree_report(clean_root)
     assert not clean_report.active_findings
     assert ".core CAPI2 schema valid" in _rows(clean_report, Severity.PASS)
+
+
+def test_owned_and_rejected_target_core_use_raw_selection_on_vlnv_collision(tmp_path):
+    bad = _write_core(
+        tmp_path,
+        "CAPI=2:\nname: acme:ip:demo:1.0\nfilesets:\n  tb:\n    depend:\ntargets:\n"
+        "  sim:\n    flow: sim\n    flow_options: {tool: verilator, booley: {doctor: [sim]}}\n"
+        "    filesets: [tb]\n",
+        name="01_bad.core",
+    )
+    _write_core(
+        tmp_path,
+        "CAPI=2:\nname: acme:ip:demo:2.0\ntargets:\n"
+        "  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n",
+        name="02_good.core",
+    )
+    rejected = core_tree_inspection.fusesoc_rejected_cores(tmp_path)
+    assert core_tree_inspection.owned_core_files(tmp_path, ("sim",)) == {bad}
+    assert core_tree_inspection.rejected_target_core(tmp_path, "sim", rejected) == bad

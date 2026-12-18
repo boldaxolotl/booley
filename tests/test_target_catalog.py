@@ -777,3 +777,60 @@ def test_first_inspection_refuses_a_core_edited_while_fusesoc_scans(
 
     with pytest.raises(StaleTargetCatalogError, match="is stale"):
         catalog.inspect(handle)
+
+
+def test_catalog_excludes_fusesoc_rejected_cores_from_runnable_listings(tmp_path: Path) -> None:
+    (tmp_path / "01_bad.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:demo:1.0\nfilesets:\n  tb:\n    depend:\n"
+        b"targets:\n"
+        b"  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+        b"  bad_only:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+    )
+    (tmp_path / "02_good.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:demo:2.0\n"
+        b"targets:\n  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+    )
+
+    catalog = TargetCatalog.build(tmp_path)
+    assert [handle.identity for handle in catalog.list()] == ["acme:ip:demo:2.0#sim"]
+    assert catalog.list()[0].selector == "sim"
+    assert catalog.select("sim").identity == "acme:ip:demo:2.0#sim"
+    assert catalog.rejected_cores() == {
+        (tmp_path / "01_bad.core").resolve(): "filesets.tb.depend must be array"
+    }
+    assert catalog.select("bad_only").core_file == (tmp_path / "01_bad.core").resolve()
+    assert any(handle.name == "bad_only" for handle in catalog.list(include_rejected=True))
+    selected = PreparedTargetSelection.resolve(tmp_path, "", for_flow="sim", select_omitted=True)
+    assert [handle.identity for handle in selected.handles] == ["acme:ip:demo:2.0#sim"]
+
+
+def test_catalog_select_unknown_omits_rejected_and_malformed_yaml_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "01_bad.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:demo:1.0\nfilesets:\n  tb:\n    depend:\n"
+        b"targets:\n"
+        b"  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+        b"  bad_only:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+    )
+    (tmp_path / "02_good.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:demo:2.0\n"
+        b"targets:\n  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+    )
+    (tmp_path / "03_yaml.core").write_bytes(b"CAPI=2:\nname: acme:ip:yaml:1.0\ntargets: [bad\n")
+
+    with caplog.at_level("WARNING"):
+        catalog = TargetCatalog.build(tmp_path)
+
+    assert (tmp_path / "03_yaml.core").resolve() in catalog.rejected_cores()
+    assert any("skipping unreadable core" in rec.message for rec in caplog.records)
+    assert catalog.select("sim", include_rejected=True).identity == "acme:ip:demo:1.0#sim"
+
+    with pytest.raises(UnknownTargetError) as bare_exc:
+        catalog.select("nonexistent")
+    assert "sim" in str(bare_exc.value)
+    assert "bad_only" not in str(bare_exc.value)
+
+    with pytest.raises(UnknownTargetError) as qual_exc:
+        catalog.select("nonexistent#sim")
+    assert "acme:ip:demo:1.0" not in str(qual_exc.value)

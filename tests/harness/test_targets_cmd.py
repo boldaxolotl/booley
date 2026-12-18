@@ -192,6 +192,51 @@ class TestTargetsListing:
         assert _run(tmp_path / "empty") == 0
         assert "no .core Targets authored yet" in capsys.readouterr().out
 
+    def test_targets_excludes_fusesoc_rejected_core_and_warns_once(self, project: Path, capsys):
+        broken = (
+            "CAPI=2:\nname: acme:ip:broken:1.0\nfilesets:\n  tb:\n    depend:\n"
+            "targets:\n"
+            "  bad_sim_a:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+            "  bad_sim_b:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+        )
+        (project / "broken.core").write_bytes(broken.encode())
+        warning = (
+            "broken.core: FuseSoC rejects this .core (Targets unusable): "
+            "filesets.tb.depend must be array"
+        )
+
+        assert _run(project, "--for", "sim") == 0
+        out = capsys.readouterr().out
+        assert "sim" in out
+        assert "bad_sim_a" not in out and "bad_sim_b" not in out
+        assert out.count(f"WARNING: {warning}") == 1
+
+        assert _run(project, "--for", "sim", "--json") == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert [t["name"] for c in payload["cores"] for t in c["targets"]] == ["sim"]
+        assert payload["warnings"] == [warning]
+
+        (project / "alpha.core").unlink()
+        assert _run(project) == 0
+        all_bad = capsys.readouterr().out
+        assert "(no Targets match)" in all_bad
+        assert f"WARNING: {warning}" in all_bad
+        assert "no .core Targets authored yet" not in all_bad
+
+    def test_host_detail_on_rejected_core_omits_sandbox_entry_hint(
+        self, project: Path, capsys, monkeypatch
+    ):
+        place(monkeypatch, RuntimeLocation.HOST)
+        (project / "broken.core").write_bytes(
+            b"CAPI=2:\nname: acme:ip:broken:1.0\nfilesets:\n  tb:\n    depend:\n"
+            b"targets:\n  bad_sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+            b"    filesets: [tb]\n"
+        )
+        assert _run(project, "bad_sim", "--json") == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert "FuseSoC rejects this .core" in payload["resolved_error"]
+        assert "resolution_command" not in payload
+
     def test_json_listing_parses(self, project: Path, capsys):
         assert _run(project, "--json") == 0
         payload = json.loads(capsys.readouterr().out)

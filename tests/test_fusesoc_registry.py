@@ -241,10 +241,9 @@ def test_core_target_eda_tool(target: dict[str, object] | None, expected: str | 
 def _min_core(vlnv: str, targets: list[str]) -> str:
     """A minimal .core declaring *vlnv* and each name in *targets* (no sources)."""
     body = "".join(
-        f"  {t}:\n    flow: lint\n    flow_options: {{tool: verilator}}\n    filesets: [rtl]\n"
-        for t in targets
+        f"  {t}:\n    flow: lint\n    flow_options: {{tool: verilator}}\n" for t in targets
     )
-    return f"CAPI=2:\nname: {vlnv}\nfilesets:\n  rtl: {{files: []}}\ntargets:\n" + body
+    return f"CAPI=2:\nname: {vlnv}\ntargets:\n" + body
 
 
 _IBEX = "lowrisc:ibex:ibex_top:0.1"
@@ -1140,7 +1139,16 @@ def test_mixed_lint_enumeration_provenance(tmp_path, eda_tool, options):
         "CAPI=2:\n"
         + yaml.safe_dump({"name": "acme:ip:mixed:1.0", "targets": {"lint_mixed": target}})
     )
-    handle = _handles(tmp_path)["lint_mixed"]
+    if options == {"tool": None}:
+        # FuseSoC's CAPI2 schema rejects `flow_options: {tool: null}`, so runnable listing hides it
+        # while raw diagnostic enumeration still preserves its provenance.
+        assert "lint_mixed" not in _handles(tmp_path)
+        raw_handles = {
+            h.name: h for h in TargetCatalog.build(tmp_path).list(include_rejected=True)
+        }
+        handle = raw_handles["lint_mixed"]
+    else:
+        handle = _handles(tmp_path)["lint_mixed"]
     assert handle.eda_tool == eda_tool
     assert handle.lint_flow_eda_tool_missing
     command = _setup_cmd(tmp_path, "lint_mixed")
