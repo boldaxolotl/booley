@@ -1122,3 +1122,32 @@ def test_developer_agent_supplied_severity_is_rejected() -> None:
         with pytest.raises(SystemExit) as exc:
             parser.parse_args(argv)
         assert exc.value.code == 2
+
+
+def test_reviewer_and_recheck_pass_configured_codex_effort(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime.agents import set_backend_config
+
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
+        b'[models]\nreviewer = "gpt-6.1-sol"\ncodex_effort = "medium"\n'
+    )
+    monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
+    monkeypatch.delenv("BOOLEY_GATEWAY_EFFORT", raising=False)
+    set_agent_settings(None)
+    set_backend_config(None)
+    try:
+        rev_res, rev_invoke = run_tool(
+            project, monkeypatch, BASE_ARGS, {"issues": [finding(RESET)]}
+        )
+        assert rev_res.exit_code == 0, rev_res.report_text
+        assert rev_invoke.call_args.args[0].reasoning_effort == "medium"
+        evidence = Path(rev_res.detail["audit_evidence"])
+        fid = rev_res.detail["issue_list"][0]["finding_id"]
+        rec_res, rec_invoke = recheck(project, monkeypatch, evidence, [verdict(fid, "fixed")])
+        assert rec_res.exit_code == 0, rec_res.report_text
+        assert rec_invoke.call_args.args[0].reasoning_effort == "medium"
+    finally:
+        set_agent_settings(None)
+        set_backend_config(None)

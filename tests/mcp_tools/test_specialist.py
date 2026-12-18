@@ -383,6 +383,7 @@ def test_specialist_launch_runs_on_its_models_cli(
     fields: dict[str, Any] = {
         "auth": {"claude": "subscription", "codex": "api_key"},
         "specialist_models": {"reviewer": "gpt-6-luna"},
+        "codex_effort": "medium",
     }
     built, calls = per_cli_backends(
         AgentSettings(default_cli="claude", **fields)
@@ -397,7 +398,7 @@ def test_specialist_launch_runs_on_its_models_cli(
     assert (reviewer_cli, reviewer.model, reviewer.reasoning_effort) == (
         "codex",
         "gpt-6-luna",
-        "high",
+        "medium",
     )
     assert (coverage_cli, coverage.model, coverage.reasoning_effort) == (
         "claude",
@@ -587,12 +588,14 @@ def logins(monkeypatch):
     refused.clear()
 
 
-def _list_settings(models=_OPUS_THEN_LUNA):
+def _list_settings(models=_OPUS_THEN_LUNA, *, codex_effort: str | None = None):
     from booley.config.agent import AgentSettings
 
+    extra = {"codex_effort": codex_effort} if codex_effort is not None else {}
     return AgentSettings(
         auth={"claude": "subscription", "codex": "api_key"},
         specialist_models={"reviewer": tuple(models)},
+        **extra,
     )
 
 
@@ -636,14 +639,14 @@ def test_model_list_skips_entry_whose_cli_cannot_run(
     place(monkeypatch, venue)
     monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
-    _built, calls = per_cli_backends(_list_settings())
+    _built, calls = per_cli_backends(_list_settings(codex_effort="medium"))
 
     result = _launch(_named("reviewer"), tmp_path)
 
     assert result.exit_code == EXIT_SUCCESS
-    # No model call for the skipped Claude entry; Luna runs with Codex's effort.
+    # No model call for the skipped Claude entry; Luna runs with Codex's configured effort.
     assert [(cli, p.model, p.reasoning_effort) for cli, p in calls] == [
-        ("codex", "gpt-6-luna", "high")
+        ("codex", "gpt-6-luna", "medium")
     ]
     note = result.detail["specialist_model"]
     assert note["model"] == "gpt-6-luna"

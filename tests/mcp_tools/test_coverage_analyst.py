@@ -1121,3 +1121,28 @@ def test_specialist_opens_and_closes_bounded_point_query(tmp_path: Path, monkeyp
     )
     assert fail_result.exit_code == 2
     assert events == [("open", 1), ("close", 1), ("open", 2), ("close", 2)]
+
+
+def test_codex_coverage_analyst_passes_configured_effort(tmp_path: Path, monkeypatch) -> None:
+    from booley.config.agent import set_agent_settings
+    from booley.runtime.agents import set_backend_config
+
+    path = persist_coverage_record(tmp_path)
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(
+        b'[models]\ncoverage_analyst = "gpt-6.1-sol"\ncodex_effort = "medium"\n'
+    )
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    monkeypatch.delenv("BOOLEY_GATEWAY_EFFORT", raising=False)
+    set_agent_settings(None)
+    set_backend_config(None)
+    try:
+        model = Model()
+        result = AdapterAnalyst(model=model).execute_cli(
+            ["--work-dir", str(tmp_path), "--record", str(path)]
+        )
+    finally:
+        set_agent_settings(None)
+        set_backend_config(None)
+    assert result.exit_code == 0, result.outcome.report_text
+    assert model.calls[0].reasoning_effort == "medium"
