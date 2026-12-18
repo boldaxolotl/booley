@@ -93,9 +93,10 @@ Try:
   Run `booley bootstrap`; check-only now reports clean. Then run plain `booley
   init`: it asks nothing about Agent CLIs. Run `booley init --scaffold qa_uart`
   with flags for Verilator sim and lint, a SystemVerilog TB and ASIC support: it
-  asks nothing, keeps what init recorded, and reports its defaults. The
-  scaffold's `metrics.toml` holds only the two `[defaults.*]` lines and no
-  table; `booley measure` exits 2 with "nothing to measure".
+  asks nothing, keeps what init recorded, and reports its defaults. Commit the
+  scaffold (including `metrics.toml`) so `HEAD` resolves; its `metrics.toml`
+  holds only the two `[defaults.*]` lines and no table, so `booley measure`
+  exits 2 with "nothing to measure".
 - Repeat `init` and Bootstrap: source, config, generated state, images and skills must not
   drift. A repeated scaffold must keep authored files and Target names. Inspect the core,
   counter, skills and image.
@@ -701,13 +702,15 @@ Simulation Record.
 Try:
 - `runtime-inputs.toml`, tests `alpha` and `beta`: distinct run directories and vectors, owned
   files cleaned after publication, one unchanged shared Simulator Bundle.
-- `literal-cwd.toml`, with a `[sandbox].memory` large enough for at least two
-  items (restart the Session as `docs/user/SANDBOX.md` says and confirm
-  `budget_mb` in a claim file; restore the setting after the area): attempts on
-  the same absolute literal directory don't overlap, but a separate templated
-  Simulation Record started then does (per-directory lock, not global). This
-  step tests the per-directory lock, not memory queueing, so it asserts the
-  overlap only.
+- `literal-cwd.toml`: first create the shared literal directory inside the
+  Sandbox (`mkdir -p /work/.booley-qa/campaign/literal-shared`, since Booley
+  never creates a literal `run_cwd`), with a `[sandbox].memory` large enough
+  for at least two items (restart the Session as `docs/user/SANDBOX.md` says
+  and confirm `budget_mb` in a claim file; restore the setting after the area):
+  attempts on the same absolute literal directory don't overlap, but a separate
+  templated Simulation Record started then does (per-directory lock, not
+  global). This step tests the per-directory lock, not memory queueing, so it
+  asserts the overlap only.
 - `immutable-presim.toml`: the hook sees no `BOOLEY_BUILD_ROOT` and exits 73. Expect an
   attributed setup failure, no pass, and unchanged source and bundle hashes.
 - Optionally cross-check the `runtime-inputs` Simulation Record: pass its
