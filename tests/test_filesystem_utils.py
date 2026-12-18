@@ -88,6 +88,9 @@ class TestSafeRmtree:
         d = tmp_path / "target"
         junction = d / "junction_dir"
         junction.mkdir(parents=True)
+        # Keep the simulated junction non-empty so Windows pre-strip rmdir() fails
+        # with OSError and safe_rmtree exercises the _on_error junction guard.
+        (junction / "inside.txt").write_bytes(b"target")
         mark_reparse_points(monkeypatch, [junction], reparse_tag=0xA0000003)
 
         chmod_calls: list[Path] = []
@@ -98,7 +101,9 @@ class TestSafeRmtree:
             onerror(retried.append, str(junction), None)
 
         monkeypatch.setattr("booley.core.directories.shutil.rmtree", failing_rmtree)
-        safe_rmtree(d)
+        with monkeypatch.context() as windows:
+            use_sys_platform(windows, windows=True)
+            safe_rmtree(d)
 
         assert chmod_calls == []
         assert retried == [str(junction)]
