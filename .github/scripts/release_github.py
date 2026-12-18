@@ -115,10 +115,12 @@ def _gh_runner(repo: Path) -> Callable[[list[str], str | None], str]:
     return run_gh
 
 
-def _scan(repo: Path, title: str, body: str) -> None:
+def _scan(repo: Path, title: str, body: str, *extras: str) -> None:
     with tempfile.TemporaryDirectory() as directory:
-        files = [Path(directory) / "title", Path(directory) / "body"]
-        for file, text in zip(files, (title, body), strict=True):
+        root = Path(directory)
+        names = ["title", "body", *(f"extra-{i}" for i in range(1, len(extras) + 1))]
+        files = [root / name for name in names]
+        for file, text in zip(files, (title, body, *extras), strict=True):
             file.write_bytes(text.encode("utf-8"))
         with redirect_stdout(sys.stderr):
             blocked = confidential_content_guard.pr_text_main(repo, files)
@@ -144,7 +146,7 @@ def open_release_pr(repo: Path, target: str, *, cutoff: str | None = None) -> li
     """Push the release commit at ``HEAD`` and open its pull request.
 
     The description is the changelog entry for *target*, followed by the
-    Docs post-review section.
+    Docs post-review section (spilling overflow entries into bot comments).
     """
     command = "open-release-pr"
     with _step(command, "read the release notes"):
@@ -156,10 +158,10 @@ def open_release_pr(repo: Path, target: str, *, cutoff: str | None = None) -> li
         section = release_docs_postreview.build_section(
             _gh_runner(repo), classifier, _REPOSITORY, cutoff_dt
         )
-        body = release_docs_postreview.compose_release_body(notes, section)
+        body, comments = release_docs_postreview.split_release_body(notes, section)
     title, branch = f"chore: release {target}", f"release/{target}"
     with _step(command, "scan the pull request text"):
-        _scan(repo, title, body)
+        _scan(repo, title, body, *comments)
     with _step(command, "push the branch"):
         candidate = _run(["git", "rev-parse", "HEAD"], cwd=repo).strip()
         _push(repo, branch, candidate)
@@ -170,6 +172,15 @@ def open_release_pr(repo: Path, target: str, *, cutoff: str | None = None) -> li
     create += ["--title", title, "--label", _LABEL, "--body-file", "-"]
     with _step(command, "open the pull request", advice):
         url = _run(create, cwd=repo, stdin=body).strip()
+    if comments:
+        comment_advice = (
+            f"; pull request {url} was already opened for {branch} with an incomplete "
+            "docs post-review list"
+        )
+        post = ["gh", "pr", "comment", url, "--repo", _REPOSITORY, "--body-file", "-"]
+        with _step(command, "post docs post-review continuation comments", comment_advice):
+            for comment in comments:
+                _run(post, cwd=repo, stdin=comment)
     return [f"branch={branch}", f"candidate={candidate}", f"pull_request={url}"]
 
 
