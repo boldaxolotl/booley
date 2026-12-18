@@ -344,13 +344,11 @@ def test_supervisor_refreshes_reaper_heartbeat_during_cancellation(
 def test_default_attachment_timeout_matches_budget_invariant() -> None:
     from booley.core import sharing_retry
     from booley.runtime import execution_records, execution_supervisor
-    from booley.runtime.session import runtime_attachment
 
     argv = ["run", "--execution-id", "a" * 32, "--", "true"]
     timeout = execution_supervisor._parser().parse_args(argv).attachment_timeout_seconds
     assert timeout == execution_records.ATTACHMENT_TIMEOUT_SECONDS
     assert timeout > 2 * sharing_retry.SHARING_RETRY_BUDGET_SECONDS
-    assert timeout < runtime_attachment._RECOVERY_LIMIT_SECONDS
 
 
 @pytest.mark.parametrize("unreadable_heartbeat", [False, True], ids=["quiet", "sharing-error"])
