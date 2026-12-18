@@ -31,9 +31,11 @@ defaults:
 
 jobs:
   readiness:
+    if: ${{ github.ref == 'refs/heads/main' && inputs.dry_run != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions: {contents: read, actions: read, issues: read, pull-requests: read}
+    environment: release
+    permissions: {contents: read}
     outputs:
       outcome: ${{ steps.decide.outputs.outcome }}
       version: ${{ steps.decide.outputs.version }}
@@ -49,10 +51,21 @@ jobs:
         with: {ref: main, persist-credentials: false}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.13"}
+      # GitHub lists draft releases only to a token with push access; readiness writes nothing.
+      - name: Create the release App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-actions: read
+          permission-issues: read
+          permission-pull-requests: read
       - name: Decide readiness
         id: decide
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           EVENT: ${{ github.event_name }}
           VERSION: ${{ inputs.version }}
         run: |
@@ -73,23 +86,65 @@ jobs:
             printf '```\n'
           } >> "${GITHUB_STEP_SUMMARY}"
 
+  readiness-dry-run:
+    if: ${{ inputs.dry_run == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {contents: read, actions: read, issues: read, pull-requests: read}
+    outputs:
+      outcome: ${{ steps.decide.outputs.outcome }}
+      version: ${{ steps.decide.outputs.version }}
+      release_base: ${{ steps.decide.outputs.release_base }}
+      reason: ${{ steps.decide.outputs.reason }}
+      fragments: ${{ steps.decide.outputs.fragments }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: main, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Decide readiness (dry run)
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          evidence="${RUNNER_TEMP}/evidence.json"
+          decision="${RUNNER_TEMP}/decision"
+          python .github/scripts/release.py gather-readiness-evidence \
+            --allow-read-only-token \
+            --event "${EVENT}" --requested-version "${VERSION}" > "${evidence}"
+          python .github/scripts/release.py decide-readiness \
+            --event "${EVENT}" --requested-version "${VERSION}" \
+            --evidence "${evidence}" > "${decision}"
+          cat "${decision}" >> "${GITHUB_OUTPUT}"
+          python -c 'import json, sys; record = json.load(open(sys.argv[1], encoding="utf-8")); print("fragments=%d" % len(record["fragments"]))' \
+            "${evidence}" >> "${GITHUB_OUTPUT}"
+          {
+            sed 's/^/- /' "${decision}"
+            printf '\n> Dry run used a read-only token; draft GitHub Releases were not checked.\n'
+            printf '\n```json\n'
+            cat "${evidence}"
+            printf '```\n'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
   prepare-dry-run:
-    needs: readiness
+    needs: readiness-dry-run
     # With no fragment there is nothing to prepare.
-    if: ${{ inputs.dry_run == true && needs.readiness.outputs.fragments != '0' }}
+    if: ${{ inputs.dry_run == true && needs.readiness-dry-run.outputs.fragments != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: "${{ needs.readiness.outputs.release_base }}"
+          ref: "${{ needs.readiness-dry-run.outputs.release_base }}"
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.13"}
       - name: Preview the release
         env:
-          VERSION: ${{ needs.readiness.outputs.version }}
+          VERSION: ${{ needs.readiness-dry-run.outputs.version }}
         run: |
           {
             printf '````text\n'

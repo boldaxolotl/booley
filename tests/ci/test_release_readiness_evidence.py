@@ -242,6 +242,21 @@ def test_gather_accepts_an_installation_token_in_the_jwt_form(
     assert world.fake.requests[0].headers["Authorization"] == f"Bearer {token}"
 
 
+def test_gather_allows_read_only_token_for_dry_run_only(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.fake.answers[_G] = Answer({"permissions": {"push": False}})
+    monkeypatch.setenv("GH_TOKEN", "github_pat_read_only")
+
+    with pytest.raises(_script().EvidenceError, match="draft releases"):
+        world.gather()
+
+    record = _script().gather(
+        world.repo, "workflow_dispatch", "1.2.10", world.fake, require_draft_access=False
+    )
+    assert record["collisions"] == _collisions()
+
+
 def _pull(number: int, ref: str, *labels: str) -> dict[str, Any]:
     return {"number": number, "head": {"ref": ref}, "labels": [{"name": name} for name in labels]}
 

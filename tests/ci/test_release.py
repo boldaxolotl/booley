@@ -55,6 +55,14 @@ def _tree(version: str) -> dict[str, str]:
             'dependencies = [\n "memchr",\n]\n\n'
             f'[[package]]\nname = "memchr"\nversion = "1.2.2"\nsource = "{_REGISTRY}"\n'
         ),
+        "crates/bwave/fuzz/Cargo.lock": (
+            "version = 4\n\n"
+            f'[[package]]\nname = "bwave"\nversion = "{version}"\n'
+            'dependencies = [\n "memchr",\n]\n\n'
+            '[[package]]\nname = "bwave-fuzz"\nversion = "0.0.0"\n'
+            'dependencies = [\n "bwave",\n]\n\n'
+            f'[[package]]\nname = "memchr"\nversion = "1.2.2"\nsource = "{_REGISTRY}"\n'
+        ),
         "crates/bwave/src/output.rs": f'const SCHEMA: &str =\n    "{_url(version)}";\n',
         "crates/bwave/schema/bwave.json": f'{{\n  "$id": "{_url(version)}"\n}}\n',
         # Found by discovery only, whatever the case of the repository name.
@@ -106,6 +114,7 @@ def test_set_version_updates_every_surface_and_check_sync_passes(tmp_path: Path)
         ("VERSION", "VERSION"),
         ("bwave package version", "crates/bwave/Cargo.toml"),
         ("bwave lockfile entry", "crates/bwave/Cargo.lock"),
+        ("bwave fuzz lockfile entry", "crates/bwave/fuzz/Cargo.lock"),
         ("B-Wave schema URL", "crates/bwave/src/output.rs"),
         ("B-Wave schema URL", "crates/bwave/schema/bwave.json"),
         ("B-Wave schema URL", "docs/reference.md"),
@@ -227,7 +236,9 @@ def test_set_version_can_be_rerun_after_a_failed_write(tmp_path: Path) -> None:
     assert _contents(repo, _tree("1.2.3")) == _encoded(_tree("1.2.3"))
 
 
-@pytest.mark.parametrize("name", ["crates/bwave/Cargo.toml", "crates/bwave/Cargo.lock"])
+@pytest.mark.parametrize(
+    "name", ["crates/bwave/Cargo.toml", "crates/bwave/Cargo.lock", "crates/bwave/fuzz/Cargo.lock"]
+)
 def test_check_sync_names_the_file_it_cannot_parse(tmp_path: Path, name: str) -> None:
     repo = _commit(tmp_path, {**_tree("1.2.3"), name: "<<<<<<< HEAD\n"})
 
