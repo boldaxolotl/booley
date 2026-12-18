@@ -62,8 +62,22 @@ def render_metrics_listing(project_root: Path) -> str:
             continue
         tests = _test_keys(project_root, handle) if "sim" in flows else ()
         blocks.extend(_flow_block(store, handle, selector, flow, tests, custom) for flow in flows)
+    notes = _rejected_core_notes(catalog)
+    if notes:
+        blocks.append("\n".join(notes))
     listing = "\n\n".join(blocks) if blocks else NO_TARGET_FLOW
     return f"{left_out}\n\n{listing}" if left_out else listing
+
+
+def _rejected_core_notes(catalog: TargetCatalog) -> list[str]:
+    notes: list[str] = []
+    for core_file, reason in catalog.rejected_cores().items():
+        try:
+            rel = core_file.relative_to(catalog.project_root).as_posix()
+        except ValueError:
+            rel = str(core_file)
+        notes.append(f"# {rel}: FuseSoC rejects this .core (Targets unusable): {reason}")
+    return notes
 
 
 def _custom_metrics(project_root: Path) -> tuple[tuple[CustomSimMetric, ...], str]:

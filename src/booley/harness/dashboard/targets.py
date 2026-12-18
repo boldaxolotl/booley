@@ -117,12 +117,15 @@ class TargetsReader:
         self._lock = threading.Lock()
 
     def listing(self, worktree: Path) -> TargetListing:
-        """The Targets of *worktree*, from its ``.core`` files (YAML reads only)."""
+        """The Targets of *worktree*, from its ``.core`` files (excluding FuseSoC-rejected cores)."""
         try:
             surface = collect_surface(worktree)
         except _READ_ERRORS as exc:
             return TargetListing((), first_line(exc))
-        return TargetListing(tuple(_row(handle) for handle in surface.entries()))
+        rows = tuple(_row(handle) for handle in surface.entries())
+        if not rows and surface.warnings:
+            return TargetListing((), surface.warnings[0])
+        return TargetListing(rows)
 
     def test_runs(self, worktree: Path, selector: str) -> RunChoices:
         """The Test Runs of one Target: each Test, then ``test+variant`` per Test Variant."""

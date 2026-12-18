@@ -1935,7 +1935,7 @@ def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
 
     try:
         surface = target_surface.collect_surface(project_root)
-        nothing_authored = not surface.groups
+        nothing_authored = not surface.groups and not surface.warnings
         surface = target_surface.filter_surface(surface, for_flow=for_flow, glob=selector)
     except FuseSocError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

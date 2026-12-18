@@ -94,7 +94,7 @@ def _audit_section_keys(project_root: Path, sections: dict[str, Any], findings: 
     ambiguous. Both use the lookup rule the Simulation Flow uses.
     """
     try:
-        handles = TargetCatalog.build(project_root).list()
+        handles = TargetCatalog.build(project_root).list(include_rejected=True)
     except FuseSocError:
         return  # enumeration failure is already reported by the structural audit
     if not handles:

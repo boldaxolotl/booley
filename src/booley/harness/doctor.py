@@ -1342,7 +1342,7 @@ def _project_declares_verible_lint(project: ProjectAudit | None) -> bool:
     if project is None:
         return False
     try:
-        handles = TargetCatalog.build(project.project_root).list()
+        handles = TargetCatalog.build(project.project_root).list(include_rejected=True)
     except Exception:  # noqa: BLE001 — unreadable .core files are their own doctor findings
         return False
     return any(
@@ -2162,7 +2162,7 @@ def _doctor_target_incompatibility(
 
 def _check_doctor_target_compatibility(root: Path, _pass: Check, _fail: Fail) -> None:
     """Validate every explicit Doctor Target/Flow pairing."""
-    handles = TargetCatalog.build(root).list()
+    handles = TargetCatalog.build(root).list(include_rejected=True)
     selected = 0
     for handle in handles:
         for flow_name in handle.doctor_flows:
@@ -2211,7 +2211,7 @@ def _enumerate_core_audit_targets(
     """Enumerate selectable Targets, reporting structural failures."""
     try:
         catalog = TargetCatalog.build(root)
-        handles = catalog.list()
+        handles = catalog.list(include_rejected=True)
     except FuseSocError as exc:
         _fail(f".core enumeration failed: {exc}", "fix the malformed .core")
         return None
@@ -2272,7 +2272,7 @@ def _check_target_flow_option_defines(root: Path, _fail: Fail) -> None:
     """
     from booley.core.boundary import as_dict
 
-    for handle in TargetCatalog.build(root).list():
+    for handle in TargetCatalog.build(root).list(include_rejected=True):
         if not handle.doctor_flows:
             continue
         try:

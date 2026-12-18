@@ -522,3 +522,24 @@ def test_plain_init_without_rtl_suggests_new_ip_setup(
     ):
         assert fragment in out
     assert "Reopen in Container" not in out
+
+
+def test_fusesoc_rejected_core_does_not_satisfy_setup_steps(
+    project: Path, send_off: SendOffRunner
+) -> None:
+    (project / ".booley" / "config" / "booley.toml").write_bytes(CONFIGURED_TOML.encode())
+    (project / ".booley" / "config" / "AGENTS.md").write_bytes(b"# guide\n")
+    (project / "demo.core").write_bytes(
+        b"CAPI=2:\nname: ::demo:0\nfilesets:\n  tb:\n    depend:\n"
+        b"targets:\n"
+        b"  sim_core:\n    flow: sim\n"
+        b"    flow_options: {tool: verilator, booley: {doctor: [sim]}}\n    filesets: [tb]\n"
+        b"  lint_core:\n    flow: lint\n"
+        b"    flow_options: {tool: verilator, booley: {doctor: [lint]}}\n    filesets: [tb]\n"
+        b"  synth_core:\n    flow: generic\n"
+        b"    flow_options: {tool: yosys, booley: {doctor: [synth]}}\n    filesets: [tb]\n"
+    )
+
+    off = send_off()
+    assert "already configured" not in off.advice
+    assert "Step 2 (sim)" in off.advice

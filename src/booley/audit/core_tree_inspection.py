@@ -65,7 +65,7 @@ def inspect_core_security(request: CoreSecurityInspectionRequest) -> DiagnosticR
     # The first handle per name, exactly as Doctor's Target enumeration keeps it;
     # both read the same cached TargetCatalog snapshot.
     refs: dict[str, TargetHandle] = {}
-    for handle in catalog.list():
+    for handle in catalog.list(include_rejected=True):
         refs.setdefault(handle.name, handle)
     violations = core_security.validate_project_cores(
         request.project_root, audit_scope=catalog.core_closure(tuple(refs.values()))

@@ -44,7 +44,7 @@ def project_has_cocotb_target(project_root: Path) -> bool:
     plain-SV project is never faulted for a capability it doesn't use.
     """
     try:
-        handles = TargetCatalog.build(project_root).list()
+        handles = TargetCatalog.build(project_root).list(include_rejected=True)
     except FuseSocError:
         return False
     return any(handle.cocotb_module for handle in handles)

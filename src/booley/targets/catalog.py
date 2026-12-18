@@ -7,10 +7,11 @@ import threading
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 from booley.core.doctor_selftest import bad_selftest_requested
-from booley.fusesoc import core_discovery, target_enumeration, target_sources
+from booley.fusesoc import core_discovery, core_schema, target_enumeration, target_sources
 from booley.fusesoc.target_inspection import (
     # Intentional private adapter seam: TargetCatalog is the only production
     # owner allowed to drive source inspection.
@@ -30,6 +31,7 @@ from booley.targets.domain import (
     TargetInspection,
     TargetRef,
     TargetResolutionError,
+    UnknownTargetError,
     flow_can_drive,
     immutable_mapping,
 )
@@ -55,10 +57,20 @@ def _doctor_private_authority() -> bool:
     return bad_selftest_requested(os.environ)
 
 
+def _rejected_cores(documents: Mapping[Path, Mapping[str, Any]]) -> Mapping[Path, str]:
+    rejected: dict[Path, str] = {}
+    for core_file in documents:
+        rejection = core_schema.fusesoc_core_rejection(core_file)
+        if rejection is not None:
+            rejected[core_file] = " ".join(rejection.message.split())
+    return MappingProxyType(rejected)
+
+
 @dataclass
 class _OperationalState:
     authored_cores: core_discovery.CoreDocuments
     documents: dict[Path, dict[str, Any]]
+    rejected_cores: Mapping[Path, str]
     inspector: _TargetSourceInspector | None = None
 
 
@@ -117,6 +129,7 @@ class TargetCatalog:
     project_root: Path
     snapshot_id: str
     _declarations: tuple[tuple[str, tuple[TargetRef, ...]], ...] = field(repr=False)
+    _raw_declarations: tuple[tuple[str, tuple[TargetRef, ...]], ...] = field(repr=False)
     _doctor_private: bool = field(repr=False)
     _state: _OperationalState = field(repr=False, compare=False)
     _cache: ClassVar[dict[tuple[Path, bool], TargetCatalog]] = {}
@@ -133,23 +146,34 @@ class TargetCatalog:
             cached = cls._cache.get(cache_key)
             if cached is not None and cached.snapshot_id == snapshot_id:
                 return cached
-        # Intentional private adapter seam: discovery stays behind this catalog.
-        declarations = target_enumeration._target_declarations(  # pyright: ignore[reportPrivateUsage]
-            root
-        )
         authored_cores = core_discovery.read_core_documents(root)
         documents = {path.resolve(): doc for path, doc in authored_cores.documents.items()}
+        rejected_cores = _rejected_cores(documents)
+        runnable_documents = {
+            path: doc for path, doc in documents.items() if path not in rejected_cores
+        }
+        # Intentional private adapter seam: discovery stays behind this catalog.
+        declarations = target_enumeration._target_declarations(  # pyright: ignore[reportPrivateUsage]
+            root, documents=runnable_documents
+        )
+        raw_declarations = target_enumeration._target_declarations(  # pyright: ignore[reportPrivateUsage]
+            root, documents=documents
+        )
         if core_discovery.target_snapshot_id(root) != snapshot_id:
             raise StaleTargetCatalogError(
                 f"Target inputs for {root} changed while the catalog was being built"
             )
         frozen = tuple((name, tuple(refs)) for name, refs in sorted(declarations.items()))
+        frozen_raw = tuple((name, tuple(refs)) for name, refs in sorted(raw_declarations.items()))
         catalog = cls(
             root,
             snapshot_id,
             frozen,
+            frozen_raw,
             doctor_private,
-            _OperationalState(authored_cores=authored_cores, documents=documents),
+            _OperationalState(
+                authored_cores=authored_cores, documents=documents, rejected_cores=rejected_cores
+            ),
         )
         with cls._cache_lock:
             existing = cls._cache.get(cache_key)
@@ -158,12 +182,20 @@ class TargetCatalog:
             cls._cache[cache_key] = catalog
         return catalog
 
-    def list(self, *, for_flow: str | None = None) -> tuple[TargetHandle, ...]:
+    def rejected_cores(self) -> Mapping[Path, str]:
+        """Map resolved FuseSoC-rejected ``.core`` paths to their single-line parse error."""
+        self._require_fresh()
+        return self._state.rejected_cores
+
+    def list(
+        self, *, for_flow: str | None = None, include_rejected: bool = False
+    ) -> tuple[TargetHandle, ...]:
         """List visible Targets from this snapshot, optionally by compatible Flow."""
         self._require_fresh()
         for_flow = _target_aware_flow(for_flow)
+        source = self._raw_declarations if include_rejected else self._declarations
         handles: list[TargetHandle] = []
-        for _name, refs in self._declarations:
+        for _name, refs in source:
             visible = self._visible(refs)
             for ref in visible:
                 handle = self._handle(ref, visible)
@@ -175,8 +207,7 @@ class TargetCatalog:
         """Resolve one authored token once and return its canonical handle."""
         self._require_fresh()
         for_flow = _target_aware_flow(for_flow)
-        declarations = self._visible_declarations()
-        ref = resolve(declarations, token)
+        ref, declarations = self._resolve_ref(token)
         if for_flow is not None and not flow_can_drive(for_flow, ref):
             guidance = f"Choose a compatible Target with `booley targets --for {for_flow}`."
             if for_flow == "sim":
@@ -234,7 +265,9 @@ class TargetCatalog:
     def declaration_count(self, name: str, *, include_private: bool = False) -> int:
         """Count declarations without granting handles to hidden Doctor Targets."""
         self._require_fresh()
-        refs = next((refs for target_name, refs in self._declarations if target_name == name), ())
+        refs = next(
+            (refs for target_name, refs in self._raw_declarations if target_name == name), ()
+        )
         return len(refs if include_private else self._visible(refs))
 
     def inspect(self, handle: TargetHandle) -> TargetInspection:
@@ -313,10 +346,20 @@ class TargetCatalog:
             return refs
         return tuple(ref for ref in refs if not ref.doctor_selftest)
 
-    def _visible_declarations(self) -> dict[str, tuple[TargetRef, ...]]:
-        return {
-            name: visible for name, refs in self._declarations if (visible := self._visible(refs))
-        }
+    def _visible_declarations(
+        self, source: tuple[tuple[str, tuple[TargetRef, ...]], ...]
+    ) -> dict[str, tuple[TargetRef, ...]]:
+        return {name: visible for name, refs in source if (visible := self._visible(refs))}
+
+    def _resolve_ref(self, token: str) -> tuple[TargetRef, dict[str, tuple[TargetRef, ...]]]:
+        declarations = self._visible_declarations(self._declarations)
+        try:
+            return resolve(declarations, token), declarations
+        except UnknownTargetError:
+            if not self._state.rejected_cores:
+                raise
+            raw_declarations = self._visible_declarations(self._raw_declarations)
+            return resolve(raw_declarations, token), raw_declarations
 
     def _handle(self, ref: TargetRef, bucket: tuple[TargetRef, ...]) -> TargetHandle:
         core_file = ref.core_file.resolve()
