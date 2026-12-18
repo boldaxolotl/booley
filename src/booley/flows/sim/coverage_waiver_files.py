@@ -20,9 +20,10 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
+from booley.core.path_links import is_link_or_junction
+
 PathProblemKind = Literal["missing", "symlink", "invalid", "unreadable"]
 PathEntryKind = Literal["directory", "file"]
-_REPARSE_POINT_ATTR = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
 @dataclass(frozen=True)
@@ -87,12 +88,6 @@ def _problem_kind(exc: OSError) -> PathProblemKind:
     return "unreadable"
 
 
-def _is_link_or_reparse(info: os.stat_result) -> bool:
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & _REPARSE_POINT_ATTR
-    )
-
-
 def _lstat(path: Path, relative: str, entry_kind: PathEntryKind) -> os.stat_result:
     try:
         return path.lstat()
@@ -118,7 +113,7 @@ class SecureTree:
 
     def __enter__(self) -> SecureTree:
         info = _lstat(self._root, ".", "directory")
-        if _is_link_or_reparse(info):
+        if is_link_or_junction(info, any_reparse_point=True):
             raise SecurePathError(".", "symlink", "directory")
         if not stat.S_ISDIR(info.st_mode):
             raise SecurePathError(".", "invalid", "directory")
@@ -144,7 +139,7 @@ class SecureTree:
             current = current / part
             joined = PurePosixPath(*traversed).as_posix()
             info = _lstat(current, joined, "directory")
-            if _is_link_or_reparse(info):
+            if is_link_or_junction(info, any_reparse_point=True):
                 raise SecurePathError(joined, "symlink", "directory")
             if not stat.S_ISDIR(info.st_mode):
                 raise SecurePathError(joined, "invalid", "directory")
@@ -156,7 +151,7 @@ class SecureTree:
         parent = self._walk_directories(root, parts[:-1])
         path = parent / parts[-1]
         info = _lstat(path, relative, "file")
-        if _is_link_or_reparse(info):
+        if is_link_or_junction(info, any_reparse_point=True):
             raise SecurePathError(relative, "symlink", "file")
         if not stat.S_ISREG(info.st_mode):
             raise SecurePathError(relative, "invalid", "file")
@@ -212,7 +207,7 @@ class SecureTree:
         except OSError as exc:
             problems.append(SecurePathProblem(relative, _problem_kind(exc), "file"))
             return
-        if _is_link_or_reparse(info):
+        if is_link_or_junction(info, any_reparse_point=True):
             entry_kind: PathEntryKind = "file" if entry.name.endswith(".toml") else "directory"
             problems.append(SecurePathProblem(relative, "symlink", entry_kind))
         elif stat.S_ISDIR(info.st_mode):

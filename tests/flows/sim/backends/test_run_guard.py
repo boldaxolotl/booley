@@ -122,6 +122,24 @@ def test_dir_size_bytes_skips_symlinks(tmp_path: Path):
     assert rg.dir_size_bytes(run) == 500
 
 
+def test_run_guard_walkers_skip_simulated_windows_junctions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    run = tmp_path / "run"
+    run.mkdir()
+    real = run / "real.bin"
+    real.write_bytes(b"a" * 300)
+    junction_dir = run / "junction_dir"
+    junction_dir.mkdir()
+    (junction_dir / "big.bin").write_bytes(b"b" * 4096)
+    mark_reparse_points(monkeypatch, [junction_dir])
+
+    assert rg.dir_size_bytes(run) == 300
+    assert rg.largest_files_written_since(run, 0.0) == [("real.bin", 300)]
+
+
 # ---------------------------------------------------------------------------
 # DiskBudgetGuard (SETUP-25)
 # ---------------------------------------------------------------------------

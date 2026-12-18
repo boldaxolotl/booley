@@ -23,6 +23,7 @@ from booley.core.booley_layout import (
 from booley.core.boundary import as_str, require_dict, require_list
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.file_lock import nonblocking_file_lock
+from booley.core.path_links import is_link_or_junction
 from booley.flows import state_retention
 from booley.flows.base import ResultCardLink
 from booley.flows.sim import faults
@@ -147,9 +148,7 @@ def is_report_link(path: Path) -> bool:
         info = path.lstat()
     except FileNotFoundError:
         return False
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    )
+    return is_link_or_junction(info, any_reparse_point=True)
 
 
 @dataclass(frozen=True)

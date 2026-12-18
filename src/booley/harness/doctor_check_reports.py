@@ -14,7 +14,6 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import stat
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +23,7 @@ from booley.core.booley_dir import create_build_folder
 from booley.core.booley_layout import DOCTOR_CHECKS_DIR, RETIRED_DOCTOR_REPORTS_DIR
 from booley.core.directories import safe_rmtree
 from booley.core.file_lock import acquire_file_lock, nonblocking_file_lock, release_file_lock
+from booley.core.path_links import is_link_or_junction
 from booley.flows.sim.record import remove_dead_invocation
 
 _RUN_NAME = re.compile(r"[0-9a-f]{12}")
@@ -153,7 +153,7 @@ def _remove_ended_run(key_dir: Path, name: str, project_root: Path) -> None:
     """Delete run *name*'s folder when its lock shows that Doctor run has ended."""
     lock = key_dir / f"{name}.lock"
     run = key_dir / name
-    if _is_link(lock):
+    if is_link_or_junction(lock, any_reparse_point=True):
         return
     # A run creates its lock before it locks it: a lock without a folder may be that run's.
     existed = os.path.lexists(run)
@@ -169,7 +169,7 @@ def _remove_ended_run(key_dir: Path, name: str, project_root: Path) -> None:
 
 def _remove_tree(tree: Path, sim_dir: Path, project_root: Path) -> bool:
     """Delete *tree*, first its Simulation invocations under their own locks."""
-    if _is_link(tree) or _linked_below(tree, sim_dir):
+    if is_link_or_junction(tree, any_reparse_point=True) or _linked_below(tree, sim_dir):
         return False
     names = _invocations(sim_dir)
     if names is None or not _remove_invocations(sim_dir, "sim", names, project_root):
@@ -186,7 +186,7 @@ def _remove_invocations(
     kept = False
     for name in sorted(names):
         path = endpoint / name
-        if _is_link(path):
+        if is_link_or_junction(path, any_reparse_point=True):
             kept = True
         elif flow_name == "sim":
             kept = not remove_dead_invocation(path, project_root) or kept
@@ -221,18 +221,6 @@ def _linked_below(top: Path, path: Path) -> bool:
     for candidate in (path, *path.parents):
         if candidate == top:
             return False
-        if _is_link(candidate):
+        if is_link_or_junction(candidate, any_reparse_point=True):
             return True
     return True
-
-
-def _is_link(path: Path) -> bool:
-    """Whether *path* is a symlink or a Windows junction or other reparse point, never following it."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    except OSError:  # cannot tell: treat it as a link, so nothing below it is deleted
-        return True
-    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse)

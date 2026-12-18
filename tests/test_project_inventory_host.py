@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -46,3 +47,15 @@ def test_inventory_rejects_a_symlinked_config_directory(tmp_path: Path) -> None:
         project_inventory.remember_project(_project(tmp_path / "project"))
 
     assert not (redirected / "projects.json").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows NTFS junctions")
+def test_discovery_skips_native_windows_ntfs_junction(tmp_path: Path) -> None:
+    import _winapi
+
+    search_root = tmp_path / "workplace"
+    inside = _project(search_root / "inside")
+    outside = _project(tmp_path / "outside")
+    _winapi.CreateJunction(str(outside), str(search_root / "outside_junction"))
+
+    assert project_inventory.discover_projects((search_root,)) == (inside.resolve(),)
