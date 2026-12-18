@@ -27,9 +27,11 @@ first line of the report.
    [`missions/picorv32/fixtures/metrics.toml`](missions/picorv32/fixtures/metrics.toml)
    as `config/metrics.toml` in the Booley Directory and commit it (`git add
    .booley/config/metrics.toml`, `git commit`); `booley measure --validate`
-   lists no error;
-   in a new T3 Code thread worktree commit a harmless change
-   and run `booley measure`: exit 0, green header, the commit Measured; read the
-   Measurement Report; run it again: it prints the stored run and starts no
-   Flow.
+   lists no error; in a new T3 Code thread worktree cut from that commit,
+   commit a harmless change and run `booley measure --base <commit that added
+   metrics.toml>` (an explicit `--base` is required because `origin/HEAD` on
+   the pinned upstream clone predates `.booley/config/metrics.toml` and
+   `tests.toml`, which makes a bare `booley measure` amber): exit 0, green
+   header, the commit Measured; read the Measurement Report; run it again: it
+   prints the stored run and starts no Flow.
 10. Booley's cleanup leaves no orphan containers, worktrees, or branches.
