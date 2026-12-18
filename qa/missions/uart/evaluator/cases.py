@@ -396,21 +396,28 @@ def supplement(template: dict, family: str, seed: str, index: int) -> dict:
 
 
 def evaluator_identity() -> str:
-    """Hash source and control files in path order; generated evidence is excluded."""
+    """Hash source and control files in POSIX path order; generated evidence is excluded."""
     root = Path(__file__).resolve().parent
-    files = sorted([*root.glob("*.py"), *root.glob("controls/*.sv")])
+    files = sorted(
+        [*root.glob("*.py"), *root.glob("controls/*.sv")],
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
     digest = hashlib.sha256()
     for path in files:
-        digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes() + b"\0")
+        rel = path.relative_to(root).as_posix()
+        digest.update(rel.encode() + b"\0" + path.read_bytes() + b"\0")
     return digest.hexdigest()
 
 
 def public_identity() -> dict:
     root = Path(__file__).resolve().parent.parent / "spec"
+    files = sorted(
+        (path for path in root.rglob("*") if path.is_file()),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
     return {
-        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(root.rglob("*"))
-        if path.is_file()
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in files
     }
 
 

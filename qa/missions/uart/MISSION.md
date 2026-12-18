@@ -107,8 +107,11 @@ Try:
   inside a Booley-issued Sandbox gets an actionable refusal.
 - Break a run-owned managed resource and force-repair it: caches and sentinel survive, then
   check-only reports ready. Windows CRLF fixture: automatic LF reconciliation, the
-  `--fix-line-endings` compatibility flag, dirty/hardlinked/protected files refused with bytes
-  unchanged, then fix and retry.
+  `--fix-line-endings` compatibility flag, dirty trees and Git-protected paths
+  (`skip-worktree` or `assume-unchanged`) refused with bytes unchanged, then fix
+  and retry. Unrelated external hardlinks and NTFS ReadOnly attributes on clean
+  tracked files do not block normalization (the checkout normalizes to LF while
+  an outside hardlink retains its original bytes).
 - `booley worktree prepare` Snapshot mode and edge cases: on a disposable Git
   Project with untracked `.booley/` (with authored `.booley/config/AGENTS.md`
   and marker files in `.booley/common/` and `.booley/build/`), start its
