@@ -11,6 +11,7 @@ import pytest
 
 from booley.projects import inventory as project_inventory
 from tests import eda_grant_support
+from tests.conftest import symlink_or_skip
 from tests.reparse_point_support import mark_reparse_points
 
 
@@ -118,14 +119,11 @@ def test_discovery_accepts_checkout_beside_booley_project_and_skips_unsupported_
     )
 
 
-def test_discovery_skips_symlinks_and_simulated_windows_junctions(
+def test_discovery_skips_simulated_windows_junctions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     search_root = tmp_path / "workplace"
     inside = _project(search_root / "inside")
-    outside = _project(tmp_path / "outside")
-    (search_root / "outside_link").symlink_to(outside, target_is_directory=True)
-    (search_root / "inside_alias").symlink_to(inside, target_is_directory=True)
     junction_dir = _project(search_root / "junction_dir")
     onedrive_dir = search_root / "onedrive"
     cloud_project = _project(onedrive_dir / "cloud")
@@ -136,6 +134,16 @@ def test_discovery_skips_symlinks_and_simulated_windows_junctions(
         inside.resolve(),
         cloud_project.resolve(),
     )
+
+
+def test_discovery_skips_symlinks(tmp_path: Path) -> None:
+    search_root = tmp_path / "workplace"
+    inside = _project(search_root / "inside")
+    outside = _project(tmp_path / "outside")
+    symlink_or_skip(search_root / "outside_link", outside, target_is_directory=True)
+    symlink_or_skip(search_root / "inside_alias", inside, target_is_directory=True)
+
+    assert project_inventory.discover_projects((search_root,)) == (inside.resolve(),)
 
 
 @pytest.mark.parametrize("case", ["remember", "descend"])

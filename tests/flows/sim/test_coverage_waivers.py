@@ -5,7 +5,7 @@ import stat
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from typing import Literal, cast
 
 import pytest
@@ -230,24 +230,12 @@ def test_reparse_point_components_are_rejected_without_following(
         "rtl_file": roots.rtl_repository / "rtl" / "counter.sv",
     }
     target = targets[target_kind]
-    matched_paths = {target, target.resolve()}
     reparse_attr = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
-    real_lstat = Path.lstat
+    from tests.reparse_point_support import mark_reparse_points
 
-    def fake_lstat(self: Path) -> os.stat_result:
-        info = real_lstat(self)
-        if self in matched_paths:
-            return cast(
-                os.stat_result,
-                SimpleNamespace(
-                    st_mode=info.st_mode,
-                    st_file_attributes=reparse_attr,
-                    st_reparse_tag=0x9000001A,
-                ),
-            )
-        return info
-
-    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    mark_reparse_points(
+        monkeypatch, [target], reparse_tag=0x9000001A, file_attributes=reparse_attr
+    )
 
     if target_kind == "rtl_file":
         with (

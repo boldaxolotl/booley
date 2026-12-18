@@ -17,12 +17,10 @@ _REPARSE_TAG_NAME_SURROGATE = 0x20000000
 def _stat_without_following(target: Path | os.DirEntry[str] | os.stat_result) -> os.stat_result:
     if isinstance(target, Path):
         return target.lstat()
-    if isinstance(target, os.DirEntry):
-        return target.stat(follow_symlinks=False)
     stat_fn = getattr(target, "stat", None)
     if callable(stat_fn):
         return cast(os.stat_result, stat_fn(follow_symlinks=False))
-    return target
+    return cast(os.stat_result, target)
 
 
 def _stat_is_link_or_junction(info: os.stat_result, *, any_reparse_point: bool) -> bool:

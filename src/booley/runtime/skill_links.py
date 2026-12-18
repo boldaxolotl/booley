@@ -7,6 +7,7 @@ only choose roots and render the returned report.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -143,6 +144,8 @@ def _skill_tree_identity(root: Path) -> bytes | None:
         for child in children:
             relative = child.relative_to(root).as_posix().encode()
             metadata = child.lstat()
+            if is_link_or_junction(metadata):
+                return None
             if stat.S_ISDIR(metadata.st_mode):
                 identity.update(b"D\0" + relative + b"\0")
                 continue
@@ -178,7 +181,12 @@ def _read_entry(path: Path) -> _Entry:
         return _Entry("missing")
     if not is_link_or_junction(info):
         return _Entry("foreign")
-    raw = os.readlink(path)  # noqa: PTH115 - target may be dangling
+    try:
+        raw = os.readlink(path)  # noqa: PTH115 - target may be dangling
+    except OSError as exc:
+        if exc.errno == errno.EINVAL or getattr(exc, "winerror", None) in (4390, 4392, 4393, 4394):
+            return _Entry("foreign")
+        raise
     return _Entry("link", _normalize_target(raw, parent=path.parent))
 
 

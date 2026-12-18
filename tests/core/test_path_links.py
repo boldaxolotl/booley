@@ -17,9 +17,7 @@ def _stat_info(**attrs: int) -> os.stat_result:
     return cast(os.stat_result, SimpleNamespace(**attrs))
 
 
-def test_is_link_or_junction_classifies_links_reparse_tags_and_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_is_link_or_junction_classifies_real_paths_and_symlinks(tmp_path: Path) -> None:
     regular_file = tmp_path / "file.txt"
     regular_file.write_text("x", encoding="utf-8")
     regular_dir = tmp_path / "dir"
@@ -44,24 +42,25 @@ def test_is_link_or_junction_classifies_links_reparse_tags_and_errors(
         assert is_link_or_junction(by_name["dir"]) is False
         assert is_link_or_junction(by_name["dir_link"]) is True
 
-    # Windows reparse tags: mount point / junction, symlink, generic name surrogate.
+
+def test_is_link_or_junction_classifies_windows_reparse_tags() -> None:
     for tag in (0xA0000003, 0xA000000C, 0xA000001D):
         info = _stat_info(st_mode=0o40755, st_file_attributes=0x400, st_reparse_tag=tag)
         assert is_link_or_junction(info) is True
         assert is_link_or_junction(info, any_reparse_point=True) is True
 
-    # Non-name-surrogate reparse point (e.g., OneDrive cloud placeholder): allowed by default,
-    # rejected when any_reparse_point=True.
     onedrive = _stat_info(st_mode=0o40755, st_file_attributes=0x400, st_reparse_tag=0x9000001A)
     assert is_link_or_junction(onedrive) is False
     assert is_link_or_junction(onedrive, any_reparse_point=True) is True
 
-    # Unknown reparse point (attribute set, tag absent/zero) fails closed.
     unknown_reparse = _stat_info(st_mode=0o40755, st_file_attributes=0x400, st_reparse_tag=0)
     assert is_link_or_junction(unknown_reparse) is True
     assert is_link_or_junction(unknown_reparse, any_reparse_point=True) is True
 
-    # Non-ENOENT OSError respects fail_closed.
+
+def test_is_link_or_junction_respects_fail_closed_on_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     denied = tmp_path / "denied"
     denied.mkdir()
     real_lstat = Path.lstat

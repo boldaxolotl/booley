@@ -474,6 +474,26 @@ def test_reconcile_recognizes_simulated_windows_junction(
     assert report.count("conflict") == 0
 
 
+def test_reconcile_treats_unreadable_name_surrogate_reparse_point_as_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    require_symlinks(tmp_path)
+    packaged = tmp_path / "packaged"
+    _skill(packaged)
+    target = tmp_path / "skills"
+    wsl_entry = target / "other-wsl-entry"
+    wsl_entry.mkdir(parents=True)
+    mark_reparse_points(monkeypatch, [wsl_entry], reparse_tag=0xA000001D)
+
+    report = reconcile_skill_links(target, packaged)
+
+    assert report.diagnostics == ()
+    assert report.count("created") == 1
+    assert wsl_entry.is_dir()
+
+
 def test_independent_manifest_and_allowlist_do_not_prune_product_links(tmp_path: Path) -> None:
     require_symlinks(tmp_path)
     product = tmp_path / "product"
