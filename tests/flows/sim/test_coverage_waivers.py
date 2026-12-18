@@ -239,7 +239,11 @@ def test_reparse_point_components_are_rejected_without_following(
         if self in matched_paths:
             return cast(
                 os.stat_result,
-                SimpleNamespace(st_mode=info.st_mode, st_file_attributes=reparse_attr),
+                SimpleNamespace(
+                    st_mode=info.st_mode,
+                    st_file_attributes=reparse_attr,
+                    st_reparse_tag=0x9000001A,
+                ),
             )
         return info
 

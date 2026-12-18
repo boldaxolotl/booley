@@ -1732,3 +1732,19 @@ def test_a_killed_command_is_named_by_executable_and_resource_label(
     label: job_resources.ResourceLabel, named: str
 ) -> None:
     assert label.name_command("verilator") == named
+
+
+def test_directory_bytes_skips_simulated_windows_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    root = tmp_path / "measured"
+    root.mkdir()
+    (root / "small.bin").write_bytes(b"x" * 16)
+    junction_dir = root / "junction_dir"
+    junction_dir.mkdir()
+    (junction_dir / "big.bin").write_bytes(b"y" * 65536)
+    mark_reparse_points(monkeypatch, [junction_dir])
+
+    assert job_resources.directory_bytes(root) < 65536

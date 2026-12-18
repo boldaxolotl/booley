@@ -151,3 +151,22 @@ def test_a_lock_without_its_folder_is_kept_for_the_run_about_to_lock_it(tmp_path
 
     assert starting.is_file()
     assert not (key_dir / "ba9876543210").exists()
+
+
+def test_non_surrogate_reparse_check_folder_is_never_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    booley_dir = _booley_dir(tmp_path)
+    ended = booley_dir / DOCTOR_CHECKS_DIR / _KEY / _ENDED / "flow-reports" / "lint" / "1"
+    ended.mkdir(parents=True)
+    mark_reparse_points(
+        monkeypatch, [booley_dir / DOCTOR_CHECKS_DIR / _KEY / _ENDED], reparse_tag=0x9000001A
+    )
+
+    folders = DoctorReportFolders(booley_dir, tmp_path)
+    folders.begin(_KEY, "lint").finish(failed=False)
+    folders.close()
+
+    assert ended.is_dir()

@@ -34,3 +34,16 @@ def test_walk_yields_topmost_uniform_entries(tmp_path):
         "runtime/unknown.json": None,
     }
     assert list(walked) == sorted(walked)
+
+
+def test_walk_treats_simulated_windows_junction_as_leaf(tmp_path, monkeypatch) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    from booley.core.booley_dir_parts import iter_booley_dir
+
+    nested = tmp_path / "runtime" / "doctor" / "core-resolve" / "x"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("x\n", encoding="utf-8")
+    mark_reparse_points(monkeypatch, [tmp_path / "runtime"])
+
+    assert dict(iter_booley_dir(tmp_path)) == {"runtime": None}

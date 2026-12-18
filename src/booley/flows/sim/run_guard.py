@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core.path_links import is_link_or_junction
 from booley.flows.sim.backends.shared import RunTermination
 from booley.runtime.process_group import owned_tree_running
 
@@ -337,7 +338,7 @@ def dir_size_bytes(path: Path) -> int:
         with os.scandir(path) as it:
             for entry in it:
                 try:
-                    if entry.is_symlink():
+                    if is_link_or_junction(entry):
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         total += dir_size_bytes(Path(entry.path))
@@ -391,7 +392,7 @@ def largest_files_written_since(
             with os.scandir(directory) as it:
                 for entry in it:
                     try:
-                        if entry.is_symlink():
+                        if is_link_or_junction(entry):
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             _walk(Path(entry.path))

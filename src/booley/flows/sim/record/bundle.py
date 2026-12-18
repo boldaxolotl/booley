@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from booley.core.path_links import is_link_or_junction
 from booley.flows.sim.record_files import stream_digest
 
 from .codec import SimulationRecordIntegrityError, validate_relative_path
@@ -182,7 +183,7 @@ def _require_only(root: Path, allowed_files: set[str]) -> None:
             ) from exc
         for entry in entries:
             relative = Path(entry.path).relative_to(root).as_posix()
-            if entry.is_symlink():
+            if is_link_or_junction(entry):
                 raise SimulationRecordIntegrityError(f"undeclared bundle entry: {entry.path}")
             if entry.is_dir(follow_symlinks=False) and relative in allowed_directories:
                 pending.append(Path(entry.path))
@@ -200,12 +201,12 @@ def _regular_child(root: Path, relative: str) -> tuple[Path, os.stat_result]:
         info = path.lstat()
     except OSError as exc:
         raise SimulationRecordIntegrityError(f"bundle artifact is unavailable: {path}") from exc
-    if not stat.S_ISREG(info.st_mode):
+    if is_link_or_junction(info) or not stat.S_ISREG(info.st_mode):
         raise SimulationRecordIntegrityError(f"bundle artifact is not regular: {path}")
     current = root
     for part in Path(relative).parts[:-1]:
         current /= part
-        if current.is_symlink():
+        if is_link_or_junction(current):
             raise SimulationRecordIntegrityError(f"bundle path contains a link: {current}")
     return path, info
 

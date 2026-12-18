@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from booley.config.feature_flags import feature_enabled
 from booley.core.boundary import BoundaryError, require_dict, require_int, require_str
+from booley.core.path_links import is_link_or_junction
 from booley.runtime.platform_paths import IS_WINDOWS
 
 MANIFEST_FILENAME = ".booley-skill-links.json"
@@ -162,17 +163,6 @@ def _equivalent_skill(existing_target: str, desired: Path) -> bool:
     return existing_identity is not None and existing_identity == _skill_tree_identity(desired)
 
 
-def _is_junction(path: Path) -> bool:
-    if not IS_WINDOWS or path.is_symlink():
-        return False
-    try:
-        metadata = path.lstat()
-    except OSError:
-        return False
-    mount_point = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-    return getattr(metadata, "st_reparse_tag", None) == mount_point
-
-
 def _occupied(path: Path) -> bool:
     try:
         path.lstat()
@@ -183,10 +173,10 @@ def _occupied(path: Path) -> bool:
 
 def _read_entry(path: Path) -> _Entry:
     try:
-        path.lstat()
+        info = path.lstat()
     except FileNotFoundError:
         return _Entry("missing")
-    if not (path.is_symlink() or _is_junction(path)):
+    if not is_link_or_junction(info):
         return _Entry("foreign")
     raw = os.readlink(path)  # noqa: PTH115 - target may be dangling
     return _Entry("link", _normalize_target(raw, parent=path.parent))
@@ -194,9 +184,10 @@ def _read_entry(path: Path) -> _Entry:
 
 def _regular_directory(path: Path) -> bool:
     try:
-        return stat.S_ISDIR(path.lstat().st_mode)
+        info = path.lstat()
     except FileNotFoundError:
         return False
+    return stat.S_ISDIR(info.st_mode) and not is_link_or_junction(info)
 
 
 def _regular_file(path: Path) -> bool:
@@ -494,7 +485,7 @@ def _make_link(link: Path, target: Path) -> None:
 
 
 def _remove_link(link: Path) -> None:
-    if _is_junction(link):
+    if IS_WINDOWS and not link.is_symlink() and is_link_or_junction(link, fail_closed=False):
         link.rmdir()
     else:
         link.unlink()

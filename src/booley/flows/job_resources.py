@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from booley.audit import resource_policy
+from booley.core.path_links import is_link_or_junction
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.memory_admission import (
     held_reservation_mb,
@@ -499,7 +500,7 @@ def directory_bytes(root: Path) -> int:
                         info = entry.stat(follow_symlinks=False)
                         blocks = getattr(info, "st_blocks", None)
                         total += info.st_size if blocks is None else blocks * 512
-                        if entry.is_dir(follow_symlinks=False):
+                        if entry.is_dir(follow_symlinks=False) and not is_link_or_junction(info):
                             pending.append(Path(entry.path))
         except OSError:
             continue

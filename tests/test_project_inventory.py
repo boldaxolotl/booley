@@ -11,6 +11,7 @@ import pytest
 
 from booley.projects import inventory as project_inventory
 from tests import eda_grant_support
+from tests.reparse_point_support import mark_reparse_points
 
 
 def _project(root: Path, *, booley: bool = True) -> Path:
@@ -115,6 +116,54 @@ def test_discovery_accepts_checkout_beside_booley_project_and_skips_unsupported_
         beside.resolve(),
         clean.resolve(),
     )
+
+
+def test_discovery_skips_symlinks_and_simulated_windows_junctions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    search_root = tmp_path / "workplace"
+    inside = _project(search_root / "inside")
+    outside = _project(tmp_path / "outside")
+    (search_root / "outside_link").symlink_to(outside, target_is_directory=True)
+    (search_root / "inside_alias").symlink_to(inside, target_is_directory=True)
+    junction_dir = _project(search_root / "junction_dir")
+    onedrive_dir = search_root / "onedrive"
+    cloud_project = _project(onedrive_dir / "cloud")
+    mark_reparse_points(monkeypatch, [junction_dir], reparse_tag=0xA0000003)
+    mark_reparse_points(monkeypatch, [onedrive_dir], reparse_tag=0x9000001A)
+
+    assert project_inventory.discover_projects((search_root,)) == (
+        inside.resolve(),
+        cloud_project.resolve(),
+    )
+
+
+@pytest.mark.parametrize("case", ["remember", "descend"])
+def test_discovery_enforces_resolved_containment_before_descending_or_remembering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    search_root = tmp_path / "workplace"
+    search_root.mkdir()
+    outside = _project(tmp_path / "outside") if case == "remember" else tmp_path / "outside_holder"
+    if case == "descend":
+        _project(outside / "nested")
+        candidate = search_root / "holder"
+        _project(candidate / "nested")
+    else:
+        candidate = _project(search_root / "escaped")
+
+    real_resolve = Path.resolve
+    escaped_target = outside.resolve()
+    candidate_key = os.path.normcase(str(candidate.absolute()))
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if os.path.normcase(str(self.absolute())) == candidate_key:
+            return escaped_target
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    assert project_inventory.discover_projects((search_root,)) == ()
 
 
 @pytest.mark.parametrize(
