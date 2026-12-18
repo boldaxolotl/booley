@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,12 +31,20 @@ from booley.core.timefmt import parse_timestamp, rfc3339_from_datetime
 from booley.runtime.changelog import parse_stable_version
 
 MAX_PAGES = 100  # 100 nodes per page: far above any real count, so a loop cannot run away
+MAX_BODY_CHARS = 65536
 _RELEASE_APP_LOGINS = frozenset({"booley-release", "booley-release[bot]"})
 _ISSUE_STATES = frozenset({"OPEN", "CLOSED"})
 _PR_STATES = frozenset({"OPEN", "CLOSED", "MERGED"})
 _SECTION_HEADING = re.compile(r"^## Docs post-review$", re.MULTILINE)
+_PULL_REQUESTS_HEADING = "### Pull requests\n\n"
+_ENTRY_SPLIT = re.compile(r"\n(?=#### #\d+ )")
 _CUTOFF = re.compile(
     r"<!-- docs-postreview(?:-digest)? cutoff=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) -->"
+)
+_CONTINUED = re.compile(r"<!-- docs-postreview-continued parts=(\d+) -->")
+_CONTINUATION = re.compile(
+    r"<!-- docs-postreview-continuation cutoff=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) "
+    r"part=(\d+)/(\d+) -->"
 )
 _ENTRY = re.compile(r"<!-- docs-postreview(?:-digest)?-entry pr=(\d+) kinds=(\S*) -->")
 _REVIEWED = re.compile(r"^- \[([ xX])\] reviewed$", re.MULTILINE)
@@ -77,6 +85,21 @@ query($owner: String!, $name: String!, $cursor: String) {
         headRepository { nameWithOwner }
       }
       pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+_RELEASE_PR_COMMENTS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $cursor) {
+        nodes {
+          author { login }
+          body
+        }
+        pageInfo { hasNextPage endCursor }
+      }
     }
   }
 }
@@ -129,16 +152,28 @@ def parse_cutoff(raw: str | None) -> datetime:
     return parsed.astimezone(UTC).replace(microsecond=0)
 
 
-def _nodes(gh: Gh, repo: str, query: str, field: str) -> list[dict[str, Any]]:
+def _nodes(
+    gh: Gh,
+    repo: str,
+    query: str,
+    field: str,
+    *,
+    parent_field: str | None = None,
+    variables: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Read every node of a GraphQL connection, following its item cursors."""
     owner, sep, name = repo.partition("/")
     if not owner or not sep or not name:
         raise PostReviewError(f"invalid repository name: {repo!r}")
     found: list[dict[str, Any]] = []
     cursor: str | None = None
+    extra = dict(variables or {})
     for _ in range(MAX_PAGES):
         payload = json.dumps(
-            {"query": query, "variables": {"owner": owner, "name": name, "cursor": cursor}}
+            {
+                "query": query,
+                "variables": {"owner": owner, "name": name, "cursor": cursor, **extra},
+            }
         )
         try:
             data = require_dict(
@@ -146,10 +181,12 @@ def _nodes(gh: Gh, repo: str, query: str, field: str) -> list[dict[str, Any]]:
             )
             if data.get("errors"):
                 raise ValueError(f"GraphQL errors: {data['errors']}")
-            repository = require_dict(
-                require_dict(data.get("data"), field="data").get("repository")
+            container = require_dict(
+                require_dict(data.get("data"), field="data").get("repository"), field="repository"
             )
-            connection = require_dict(repository.get(field), field=field)
+            if parent_field is not None:
+                container = require_dict(container.get(parent_field), field=parent_field)
+            connection = require_dict(container.get(field), field=field)
             found += [
                 require_dict(n, field=f"{field} node")
                 for n in require_list(connection.get("nodes"))
@@ -223,7 +260,69 @@ def _is_trusted_release_pr(node: dict[str, Any], repo: str) -> bool:
     return True
 
 
-def parse_record(node: dict[str, Any], *, kind: str) -> PostReviewRecord | None:
+def _section_scope(body: str, *, kind: str) -> str | None:
+    if kind != "pull_request":
+        return body
+    headings = list(_SECTION_HEADING.finditer(body))
+    if not headings and "<!-- docs-postreview" not in body:
+        return None
+    return body[headings[-1].end() :] if headings else body
+
+
+def _parse_continued_parts(tail: str, before: str, bad: Callable[[str], PostReviewError]) -> int:
+    if "<!-- docs-postreview-continued" in before:
+        raise bad("a continuation marker appears before the cut-off marker")
+    raw = tail.count("<!-- docs-postreview-continued")
+    matches = list(_CONTINUED.finditer(tail))
+    if len(matches) != raw or len(matches) > 1:
+        raise bad("multiple or malformed docs post-review continuation markers")
+    if not matches:
+        return 0
+    parts = int(matches[0].group(1))
+    if parts < 1:
+        raise bad("docs post-review continuation parts must be >= 1")
+    return parts
+
+
+def _parse_continuation_comments(
+    comments: Sequence[Mapping[str, Any]],
+    *,
+    expected_cutoff: str,
+    expected_parts: int,
+    bad: Callable[[str], PostReviewError],
+) -> tuple[Entry, ...]:
+    by_part: dict[int, tuple[Entry, ...]] = {}
+    for comment in comments:
+        author = comment.get("author")
+        login = author.get("login") if isinstance(author, Mapping) else None
+        if login not in _RELEASE_APP_LOGINS:
+            continue
+        body = str(comment.get("body") or "").replace("\r\n", "\n").replace("\r", "\n")
+        raw = body.count("<!-- docs-postreview-continuation")
+        if raw == 0:
+            continue
+        matches = list(_CONTINUATION.finditer(body))
+        if len(matches) != raw or len(matches) != 1:
+            raise bad("multiple or malformed docs post-review continuation comment markers")
+        match = matches[0]
+        before = body[: match.start()]
+        if "<!-- docs-postreview-entry" in before or "<!-- docs-postreview-digest-entry" in before:
+            raise bad("an entry marker appears before the continuation marker")
+        cut, part, total = match.group(1), int(match.group(2)), int(match.group(3))
+        if cut != expected_cutoff or total != expected_parts or not 1 <= part <= expected_parts:
+            raise bad("docs post-review continuation comment header does not match pull request")
+        if part in by_part:
+            raise bad(f"duplicate docs post-review continuation comment part {part}")
+        by_part[part] = _parse_entries(body[match.end() :], bad)
+    missing = [p for p in range(1, expected_parts + 1) if p not in by_part]
+    if missing:
+        raise bad(f"missing docs post-review continuation comment part(s): {missing}")
+    return tuple(entry for part in range(1, expected_parts + 1) for entry in by_part[part])
+
+
+def parse_record(
+    node: dict[str, Any], *, kind: str, comments: Sequence[Mapping[str, Any]] = ()
+) -> PostReviewRecord | None:
     """Read an earlier digest issue or release PR; return None for pre-#6004 release PRs."""
     label = "issue" if kind == "issue" else "pull request"
     try:
@@ -236,13 +335,9 @@ def parse_record(node: dict[str, Any], *, kind: str) -> PostReviewRecord | None:
     def bad(message: str) -> PostReviewError:
         return PostReviewError(f"{label} #{number}: {message}")
 
-    if kind == "pull_request":
-        headings = list(_SECTION_HEADING.finditer(body))
-        if not headings and "<!-- docs-postreview" not in body:
-            return None
-        scope = body[headings[-1].end() :] if headings else body
-    else:
-        scope = body
+    scope = _section_scope(body, kind=kind)
+    if scope is None:
+        return None
     cutoffs = list(_CUTOFF.finditer(scope))
     raw_cutoffs = scope.count("<!-- docs-postreview cutoff=") + scope.count(
         "<!-- docs-postreview-digest cutoff="
@@ -255,7 +350,13 @@ def parse_record(node: dict[str, Any], *, kind: str) -> PostReviewRecord | None:
     before = scope[: cutoff_match.start()]
     if "<!-- docs-postreview-entry" in before or "<!-- docs-postreview-digest-entry" in before:
         raise bad("an entry marker appears before the cut-off marker")
-    entries = _parse_entries(scope[cutoff_match.end() :], bad)
+    tail = scope[cutoff_match.end() :]
+    entries = _parse_entries(tail, bad)
+    expected_parts = _parse_continued_parts(tail, before, bad) if kind == "pull_request" else 0
+    if expected_parts:
+        entries += _parse_continuation_comments(
+            comments, expected_cutoff=cutoff_match.group(1), expected_parts=expected_parts, bad=bad
+        )
     try:
         cutoff_dt = parse_timestamp(cutoff_match.group(1))
     except ValueError as error:
@@ -387,6 +488,92 @@ def compose_release_body(notes: str, section: str) -> str:
     return f"{notes}{sep}{section}"
 
 
+def _continued_notice(parts: int) -> str:
+    noun = "comment" if parts == 1 else "comments"
+    return (
+        f"<!-- docs-postreview-continued parts={parts} -->\n"
+        f"Remaining pull requests continue in {parts} {noun} below.\n"
+    )
+
+
+def _continuation_header(cut: str, part: int, total: int) -> str:
+    return (
+        f"## Docs post-review (continued {part}/{total})\n\n"
+        f"<!-- docs-postreview-continuation cutoff={cut} part={part}/{total} -->\n\n"
+    )
+
+
+def _pack_continuation_comments(
+    overflow: Sequence[str], cut: str, max_body_chars: int
+) -> tuple[str, ...]:
+    max_header = len(_continuation_header(cut, len(overflow), len(overflow)))
+    groups: list[list[str]] = []
+    current: list[str] = []
+    current_len = 0
+    for chunk in overflow:
+        if max_header + len(chunk) > max_body_chars:
+            raise PostReviewError(
+                f"single docs post-review entry exceeds {max_body_chars} characters"
+            )
+        added = len(chunk) + (1 if current else 0)
+        if current and max_header + current_len + added > max_body_chars:
+            groups.append(current)
+            current, current_len = [chunk], len(chunk)
+        else:
+            current.append(chunk)
+            current_len += added
+    if current:
+        groups.append(current)
+    total = len(groups)
+    return tuple(
+        _continuation_header(cut, part, total) + "\n".join(group)
+        for part, group in enumerate(groups, 1)
+    )
+
+
+def split_release_body(
+    notes: str, section: str, *, max_body_chars: int = MAX_BODY_CHARS
+) -> tuple[str, tuple[str, ...]]:
+    """Compose the PR body and spill overflow Docs post-review entries into comments."""
+    full = compose_release_body(notes, section)
+    if len(full) <= max_body_chars:
+        return full, ()
+    cutoff_match = _CUTOFF.search(section)
+    idx = section.find(_PULL_REQUESTS_HEADING)
+    if cutoff_match is None or idx < 0:
+        raise PostReviewError(
+            f"release pull request body exceeds {max_body_chars} characters and cannot be split"
+        )
+    head_end = idx + len(_PULL_REQUESTS_HEADING)
+    prefix = compose_release_body(notes, section[:head_end])
+    chunks = [c for c in _ENTRY_SPLIT.split(section[head_end:]) if c.startswith("#### #")]
+    if not chunks:
+        raise PostReviewError(
+            f"release pull request body exceeds {max_body_chars} characters "
+            "with no pull request entries to split"
+        )
+    max_notice = len(_continued_notice(len(chunks)))
+    if len(prefix) + max_notice > max_body_chars:
+        raise PostReviewError(
+            f"release pull request body exceeds {max_body_chars} characters "
+            "even without docs post-review entries"
+        )
+    body_chunks: list[str] = []
+    body_len = 0
+    for chunk in chunks:
+        added = len(chunk) + (1 if body_chunks else 0)
+        if len(prefix) + body_len + added + 1 + max_notice > max_body_chars:
+            break
+        body_chunks.append(chunk)
+        body_len += added
+    overflow = chunks[len(body_chunks) :]
+    comments = _pack_continuation_comments(overflow, cutoff_match.group(1), max_body_chars)
+    notice = _continued_notice(len(comments))
+    joined = "\n".join(body_chunks)
+    body = f"{prefix}{joined}\n{notice}" if body_chunks else f"{prefix}{notice}"
+    return body, comments
+
+
 def default_classifier(repo: Path, *, env: Mapping[str, str] | None = None) -> ClassifyPr:
     """Classify a merged PR commit inside *repo* using the checked-in rules."""
     rules_path = Path(__file__).with_name("doc_change_rules.toml")
@@ -399,6 +586,25 @@ def default_classifier(repo: Path, *, env: Mapping[str, str] | None = None) -> C
         return classify(loaded, f"{sha}^1", sha, cwd=repo, env=env)
 
     return classify_sha
+
+
+def _release_pr_comments(gh: Gh, repo: str, node: dict[str, Any]) -> list[dict[str, Any]]:
+    body = str(node.get("body") or "").replace("\r\n", "\n").replace("\r", "\n")
+    scope = _section_scope(body, kind="pull_request")
+    if scope is None or "<!-- docs-postreview-continued" not in scope:
+        return []
+    try:
+        number = require_int(node.get("number"), field="pull request number")
+    except ValueError as error:
+        raise PostReviewError(f"unreadable pull request node: {error}") from error
+    return _nodes(
+        gh,
+        repo,
+        _RELEASE_PR_COMMENTS_QUERY,
+        "comments",
+        parent_field="pullRequest",
+        variables={"number": number},
+    )
 
 
 def build_section(gh: Gh, classify_pr: ClassifyPr, repo: str, cutoff: datetime) -> str:
@@ -417,7 +623,8 @@ def build_section(gh: Gh, classify_pr: ClassifyPr, repo: str, cutoff: datetime) 
             continue
         if not _is_trusted_release_pr(node, repo):
             continue
-        if (record := parse_record(node, kind="pull_request")) is not None:
+        comments = _release_pr_comments(gh, repo, node)
+        if (record := parse_record(node, kind="pull_request", comments=comments)) is not None:
             releases.append(record)
     previous = (
         max(r.cutoff for r in releases)

@@ -118,11 +118,13 @@ class FakeGh:
         prs: list[list[dict[str, Any]]] | None = None,
         issues: list[dict[str, Any]] | None = None,
         releases: list[dict[str, Any]] | None = None,
+        pr_comments: dict[int, list[dict[str, Any]]] | None = None,
         raw_response: str | None = None,
     ) -> None:
         self.prs = prs or [[]]
         self.issues = issues or []
         self.releases = releases or []
+        self.pr_comments = pr_comments or {}
         self.raw_response = raw_response
         self.calls: list[tuple[list[str], str | None]] = []
         self.pr_cursors: list[str | None] = []
@@ -139,6 +141,11 @@ class FakeGh:
         if "docs-postreview-digest" in query:
             conn = {"nodes": self.issues, "pageInfo": {"hasNextPage": False, "endCursor": None}}
             return json.dumps({"data": {"repository": {"issues": conn}}})
+        if "pullRequest(number:" in query:
+            number = int(payload["variables"]["number"])
+            nodes = self.pr_comments.get(number, [])
+            conn = {"nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}
+            return json.dumps({"data": {"repository": {"pullRequest": {"comments": conn}}}})
         if '"release"' in query:
             conn = {"nodes": self.releases, "pageInfo": {"hasNextPage": False, "endCursor": None}}
             return json.dumps({"data": {"repository": {"pullRequests": conn}}})
@@ -519,3 +526,79 @@ def test_default_classifier_strips_leak_guard_keys_from_git(
         assert env is not None
         assert "BOOLEY_LEAK_GUARD_KEY_B64" not in env
         assert "BOOLEY_LEAK_GUARD_KEY_DIR" not in env
+
+
+def test_split_release_body_overflows_into_comments_and_roundtrips_edit_rates() -> None:
+    mod = _postreview()
+    prs = [
+        _pr(1, "2026-11-10T00:00:00Z", "First doc change"),
+        _pr(2, "2026-11-11T00:00:00Z", "Second doc change"),
+        _pr(3, "2026-11-12T00:00:00Z", "Third doc change"),
+        _pr(4, "2026-11-13T00:00:00Z", "Fourth doc change"),
+    ]
+    gh1 = FakeGh(prs=[prs])
+    section = mod.build_section(gh1, _DEFAULT, "o/r", mod.parse_cutoff(_RELEASE1_CUTOFF))
+    notes = "### Added\n\n- Exact release notes.\n"
+    full = mod.compose_release_body(notes, section)
+    assert mod.split_release_body(notes, section, max_body_chars=len(full)) == (full, ())
+
+    limit = full.index("#### #2") + 80
+    body, comments = mod.split_release_body(notes, section, max_body_chars=limit)
+    assert body.startswith(f"{notes}\n## Docs post-review\n")
+    assert len(body) <= limit
+    assert len(comments) >= 1
+    assert all(len(c) <= limit for c in comments)
+    assert f"<!-- docs-postreview-continued parts={len(comments)} -->" in body
+
+    body_zero, comments_zero = mod.split_release_body(
+        notes, section, max_body_chars=full.index("#### #1") + 110
+    )
+    assert "#### #1" not in body_zero and "#### #1" in comments_zero[0]
+
+    ticked_body = body.replace("- [ ] reviewed", "- [x] reviewed", 1)
+    ticked_comments = [
+        {"author": {"login": "contributor"}, "body": comments[0].replace("- [ ]", "- [x]")},
+        *[
+            {
+                "author": {"login": "booley-release"},
+                "body": c.replace("- [ ] reviewed", "- [x] reviewed").replace(
+                    "- [ ] needed edits", "- [x] needed edits", 1
+                ),
+            }
+            for c in comments
+        ],
+    ]
+    gh2 = FakeGh(
+        prs=[[]],
+        releases=[_release_pr(11, "MERGED", ticked_body)],
+        pr_comments={11: ticked_comments},
+    )
+    sec2 = mod.build_section(gh2, _DEFAULT, "o/r", mod.parse_cutoff(_RELEASE2_CUTOFF))
+    assert f"| `default` | 4 | {len(comments)} |" in sec2
+
+
+def test_split_and_continuation_reject_impossible_limits_and_bad_comments() -> None:
+    mod = _postreview()
+    section = mod.build_section(
+        FakeGh(prs=[[_pr(1, "2026-11-10T00:00:00Z")]]),
+        _DEFAULT,
+        "o/r",
+        mod.parse_cutoff(_RELEASE1_CUTOFF),
+    )
+    with pytest.raises(mod.PostReviewError, match="even without docs post-review entries"):
+        mod.split_release_body("Notes\n", section, max_body_chars=100)
+
+    body, comments = mod.split_release_body("Notes\n", section, max_body_chars=len(section) - 5)
+    node = {"number": 9, "state": "MERGED", "body": body}
+    with pytest.raises(mod.PostReviewError, match="missing docs post-review continuation"):
+        mod.parse_record(node, kind="pull_request", comments=[])
+    bad_cut = comments[0].replace(_RELEASE1_CUTOFF, _RELEASE2_CUTOFF)
+    with pytest.raises(mod.PostReviewError, match="does not match pull request"):
+        mod.parse_record(
+            node,
+            kind="pull_request",
+            comments=[{"author": {"login": "booley-release"}, "body": bad_cut}],
+        )
+    dup = {"author": {"login": "booley-release"}, "body": comments[0]}
+    with pytest.raises(mod.PostReviewError, match="duplicate"):
+        mod.parse_record(node, kind="pull_request", comments=[dup, dup])

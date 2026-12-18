@@ -984,6 +984,7 @@ def _publisher(
     gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
     gh.answer("api", "graphql", reads_input=True, script=_graphql_script())
     gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code, reads_input=True)
+    gh.answer("pr", "comment", reads_input=True)
     gh.answer("issue", "list", stdout=issues)
     gh.answer("issue", "create", stdout=f"{_NEW_URL}\n", reads_input=True)
     gh.answer("issue", "comment", reads_input=True)
@@ -1321,10 +1322,54 @@ def test_release_text_with_a_confidential_term_is_never_sent(
     writes = [
         c
         for c in publisher.gh.calls()
-        if c.args[:2] in (["pr", "create"], ["issue", "create"], ["issue", "comment"])
+        if c.args[:2]
+        in (["pr", "create"], ["pr", "comment"], ["issue", "create"], ["issue", "comment"])
     ]
     assert not writes
     assert git(publisher.origin, "for-each-ref") == refs
+
+
+def test_open_release_pr_spills_oversized_postreview_into_scanned_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    notes = "\n" + "- Release summary item.\n" * 2600
+    publisher = _publisher(tmp_path, monkeypatch, notes=notes)
+    commit_files(publisher.repo, {"docs/internals/ARCHITECTURE.md": "# Architecture\n"})
+    git(publisher.repo, "checkout", "-b", "doc-pr", "HEAD")
+    commit_files(publisher.repo, {"docs/internals/ARCHITECTURE.md": "# Architecture\n\nMore.\n"})
+    git(publisher.repo, "checkout", "main")
+    git(publisher.repo, "merge", "--no-ff", "doc-pr", "-m", "Merge pull request #42")
+    merge_sha = git(publisher.repo, "rev-parse", "HEAD")
+    prs = [
+        {
+            "number": n,
+            "title": f"Document update {n} " + ("x" * 200),
+            "url": f"https://github.com/boldaxolotl/booley/pull/{n}",
+            "mergedAt": "2026-11-12T08:00:00Z",
+            "mergeCommit": {"oid": merge_sha},
+        }
+        for n in range(1, 21)
+    ]
+    publisher.gh.rules[0]["script"] = _graphql_script(docs_postreview_prs=prs)
+    publisher.gh.save()
+
+    result = _open_release_pr(publisher, cutoff="2026-11-16T06:00:00Z")
+
+    assert result.returncode == 0, result.stderr
+    calls = publisher.gh.calls()
+    (create,) = [c for c in calls if c.args[:2] == ["pr", "create"]]
+    comments = [c for c in calls if c.args[:2] == ["pr", "comment"]]
+    assert create.input is not None and len(create.input) <= 65536
+    assert create.input.startswith(f"{notes}\n## Docs post-review\n")
+    assert comments and all(c.input is not None and len(c.input) <= 65536 for c in comments)
+    assert comments[0].args[2] == _PR_URL
+
+    prs[-1]["title"] = f"Document {_TERM} overflow"
+    publisher.gh.rules[0]["script"] = _graphql_script(docs_postreview_prs=prs)
+    publisher.gh.save()
+    blocked = _open_release_pr(publisher, cutoff="2026-11-16T06:00:00Z")
+    assert blocked.returncode == 2
+    assert "leak guard blocked this operation" in blocked.stderr
 
 
 def test_dispatch_candidate_validation_verifies_branch_and_dispatches_all_workflows(
