@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import runpy
 import subprocess
 import sys
@@ -84,12 +85,24 @@ class _ExitedProcess:
         return self.returncode
 
 
+def _info(root: str, os_name: str = "", context: str = "") -> str:
+    data: dict[str, object] = {"DockerRootDir": root}
+    if os_name:
+        data["OperatingSystem"] = os_name
+    if context:
+        data["ClientInfo"] = {"Context": context}
+    return json.dumps(data)
+
+
 def _docker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **replies: tuple[int, str]
 ) -> FakeDocker:
     """The fake Docker CLI answering the storage-root probe; *replies* override its table."""
-    table = {"info": (0, str(tmp_path))}
-    return install_fake_docker(tmp_path, monkeypatch, table | replies)
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    return install_fake_docker(
+        tmp_path, monkeypatch, {"info": (0, _info(str(tmp_path)))} | replies
+    )
 
 
 def _build(docker: FakeDocker | str, image: str = "booley-sandbox", **kwargs) -> DockerBuildResult:
@@ -107,6 +120,19 @@ def _build(docker: FakeDocker | str, image: str = "booley-sandbox", **kwargs) ->
 def _set_free_space(monkeypatch: pytest.MonkeyPatch, gib: int) -> None:
     disk_usage = namedtuple("usage", "total used free")
     monkeypatch.setattr("shutil.disk_usage", lambda _path: disk_usage(100, 88, gib * 2**30))
+
+
+def _set_capacity_platform(monkeypatch: pytest.MonkeyPatch, platform: str) -> None:
+    """Make only ``_capacity`` see *platform* so real subprocess helpers stay native."""
+    from booley.runtime.images import _capacity
+
+    class _PlatformSys:
+        def __getattr__(self, name: str) -> object:
+            return platform if name == "platform" else getattr(sys, name)
+
+    monkeypatch.setattr(  # boundary: host OS platform for _capacity; subprocess helpers stay native
+        _capacity, "sys", _PlatformSys(), raising=False
+    )
 
 
 @pytest.mark.parametrize(
@@ -164,19 +190,137 @@ def test_fake_build_inherits_the_layers_of_a_base_given_by_id(tmp_path: Path, mo
     assert docker.images["out:v1"]["Layers"] == ["sha256:a"]
 
 
-def test_docker_build_refuses_low_capacity_before_starting(tmp_path: Path, monkeypatch) -> None:
-    docker = _docker(tmp_path, monkeypatch)
+@pytest.mark.parametrize(
+    ("platform", "env", "root", "os_name", "context", "extra_replies"),
+    [
+        ("linux", {}, "/var/lib/docker", "Ubuntu 26.04.1 LTS", "default", {}),
+        ("linux", {}, "/mnt/docker\tdata", "Ubuntu 26.04.1 LTS", "", {}),
+        ("win32", {}, "C:\\ProgramData\\Docker", "Windows 11", "", {}),
+        (
+            "linux",
+            {},
+            "/var/lib/docker",
+            "Ubuntu 26.04.1 LTS",
+            "rootless",
+            {"context inspect rootless": (0, '"unix:///run/user/1000/docker.sock"')},
+        ),
+        (
+            "linux",
+            {"DOCKER_HOST": "unix:///var/run/docker.sock", "DOCKER_CONTEXT": "remote-ssh"},
+            "/var/lib/docker",
+            "Ubuntu 26.04.1 LTS",
+            "remote-ssh",
+            {},
+        ),
+    ],
+    ids=[
+        "local-linux",
+        "local-linux-tab",
+        "local-windows",
+        "local-rootless-context",
+        "docker-host-overrides-remote-context",
+    ],
+)
+def test_docker_build_refuses_low_capacity_before_starting(
+    tmp_path: Path,
+    monkeypatch,
+    platform: str,
+    env: dict[str, str],
+    root: str,
+    os_name: str,
+    context: str,
+    extra_replies: dict[str, tuple[int, str]],
+) -> None:
+    docker = _docker(
+        tmp_path, monkeypatch, info=(0, _info(root, os_name, context)), **extra_replies
+    )
+    _set_capacity_platform(monkeypatch, platform)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
     _set_free_space(monkeypatch, 12)
 
     with pytest.raises(OSError) as raised:
         _build(docker)
 
     message = str(raised.value)
+    assert f"at {root}," in message
     assert "12.0 GiB available" in message
     assert "35.0 GiB required" in message
     assert "docker builder prune" in message
     assert "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1" in message
     assert not docker.built
+
+
+_SSH_CTX = {"context inspect remote-ssh": (0, '"ssh://builder@remote"')}
+
+
+def _skip(
+    case: str, platform: str | None, root: str, expected: str, os_name: str = "", **kw: object
+) -> object:
+    info = _info(root, os_name) if root else ""
+    return pytest.param(
+        case, platform, kw.get("env", {}), info, kw.get("replies", {}), expected, id=case
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "platform", "env", "info", "replies", "expected"),
+    [
+        _skip("windows-posix-root", "win32", "/var/lib/docker", "/var/lib/docker"),
+        _skip(
+            "windows-docker-desktop",
+            "win32",
+            "C:\\ProgramData\\Docker",
+            "Docker Desktop",
+            "Docker Desktop",
+        ),
+        _skip(
+            "linux-docker-desktop", "linux", "/var/lib/docker", "Docker Desktop", "Docker Desktop"
+        ),
+        _skip(
+            "linux-remote-docker-host",
+            "linux",
+            "/var/lib/docker",
+            "remote Docker daemon",
+            env={"DOCKER_HOST": "ssh://u:secret@h"},
+        ),
+        _skip("linux-remote-context", "linux", "", "remote Docker daemon", replies=_SSH_CTX),
+        _skip(
+            "linux-remote-docker-context-env",
+            "linux",
+            "/var/lib/docker",
+            "remote Docker daemon",
+            "Ubuntu 26.04.1 LTS",
+            env={"DOCKER_CONTEXT": "remote-ssh"},
+            replies=_SSH_CTX,
+        ),
+        _skip("linux-windows-root", "linux", "C:\\ProgramData\\Docker", "C:\\ProgramData\\Docker"),
+        _skip("missing-local-root", None, "", "missing-docker-root"),
+    ],
+)
+def test_non_local_docker_storage_skips_preflight_with_one_line_notice(
+    tmp_path: Path, monkeypatch, capsys, case, platform, env, info, replies, expected
+) -> None:
+    if case == "linux-remote-context":
+        root = str(tmp_path) if tmp_path.as_posix().startswith("/") else "/var/lib/docker"
+        info = _info(root, "Ubuntu 26.04.1 LTS", "remote-ssh")
+    elif case == "missing-local-root":
+        info = _info(str(tmp_path / "missing-docker-root"))
+    docker = _docker(tmp_path, monkeypatch, info=(0, info), **replies)
+    if platform is not None:
+        _set_capacity_platform(monkeypatch, platform)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    if case != "missing-local-root":
+        _set_free_space(monkeypatch, 1)
+
+    assert _build(docker).returncode == 0
+    assert docker.built
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith("Skipping image disk preflight for booley-sandbox:")
+    assert expected in lines[0]
+    assert "secret" not in lines[0]
 
 
 def test_removed_capacity_planning_symbols_and_df_probe(
@@ -211,7 +355,7 @@ def test_removed_capacity_planning_symbols_and_df_probe(
         command=(docker.name, "build", "."),
         image="booley-sandbox",
     )
-    assert docker.calls == [["info", "--format", "{{.DockerRootDir}}"]]
+    assert docker.calls == [["info", "--format", "{{json .}}"]]
 
 
 @pytest.mark.parametrize(
@@ -365,8 +509,11 @@ def test_capacity_exhaustion_after_preflight_has_cleanup_guidance(verbose: bool)
     ("replies", "fault", "message"),
     [
         ({"info": (1, "Docker daemon unavailable")}, "", "could not query Docker storage root"),
-        ({"info": (0, "relative")}, "", "invalid storage root"),
-        ({"info": (0, "   ")}, "", "invalid storage root"),
+        ({"info": (0, "not-json")}, "", "could not parse Docker info output"),
+        ({"info": (0, _info("relative"))}, "", "invalid storage root"),
+        ({"info": (0, _info("   "))}, "", "invalid storage root"),
+        ({"info": (0, _info("/var/lib/docker\nextra"))}, "", "invalid storage root"),
+        ({}, "context", "could not inspect Docker context remote-ssh"),
         ({}, "blocked", "could not run Docker capacity probe"),
         ({}, "usage", "could not inspect Docker storage"),
     ],
@@ -374,6 +521,11 @@ def test_capacity_exhaustion_after_preflight_has_cleanup_guidance(verbose: bool)
 def test_capacity_probe_failure_stops_build_before_starting(
     tmp_path: Path, monkeypatch, replies, fault: str, message: str
 ) -> None:
+    if fault == "context":
+        replies = {
+            "info": (0, _info(str(tmp_path), context="remote-ssh")),
+            "context inspect remote-ssh": (1, "no such context"),
+        }
     docker = _docker(tmp_path, monkeypatch, **replies)
     program = docker.name
     if fault == "blocked":
@@ -387,26 +539,35 @@ def test_capacity_probe_failure_stops_build_before_starting(
 
         monkeypatch.setattr("shutil.disk_usage", unavailable)
 
-    with pytest.raises(docker_capacity.DockerCapacityError, match=message):
+    with pytest.raises(docker_capacity.DockerCapacityError, match=message) as raised:
         _build(program)
 
+    assert "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1" in str(raised.value)
     assert not docker.built
 
 
-@pytest.mark.parametrize(("free_gib", "status"), [(40, 0), (39, 1)])
+@pytest.mark.parametrize(
+    ("case", "free_gib", "status"), [("ok", 40, 0), ("low", 39, 1), ("non-local", 1, 0)]
+)
 def test_capacity_cli_handles_success_and_failure(
-    tmp_path: Path, monkeypatch, capsys, free_gib: int, status: int
+    tmp_path: Path, monkeypatch, capsys, case: str, free_gib: int, status: int
 ) -> None:
-    _docker(tmp_path, monkeypatch)
+    replies = {"info": (0, _info(str(tmp_path), "Docker Desktop"))} if case == "non-local" else {}
+    _docker(tmp_path, monkeypatch, **replies)
     _set_free_space(monkeypatch, free_gib)
 
     result = docker_capacity.main(["--required-gib", "40", "--image", "booley-sandbox"])
 
     assert result == status
     stderr = capsys.readouterr().err
-    assert ("Docker image-build preflight failed: Insufficient disk capacity" in stderr) is bool(
-        status
-    )
+    if case == "non-local":
+        lines = stderr.splitlines()
+        assert len(lines) == 1 and "Docker Desktop" in lines[0]
+        assert lines[0].startswith("Skipping image disk preflight for booley-sandbox:")
+    else:
+        assert (
+            "Docker image-build preflight failed: Insufficient disk capacity" in stderr
+        ) is bool(status)
 
 
 @pytest.mark.parametrize(

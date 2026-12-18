@@ -6,6 +6,7 @@ image store (``tests/fake_docker_executable.py``): nothing of Booley is patched.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from datetime import UTC, datetime
@@ -37,6 +38,8 @@ GIB = 2**30
 def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Install the store-backed fake Docker CLI; call it again to restart with new state."""
     monkeypatch.setenv(SKIP_PREFLIGHT, "1")
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
 
     def install(replies=None, images=None, **options) -> FakeDocker:
         return install_fake_docker(
@@ -160,8 +163,11 @@ def test_acquire_build_failures(fake, monkeypatch, case) -> None:
         with pytest.raises(RuntimeError, match="incomplete provenance"):
             owner.acquire(ROOT)
     elif case == "capacity":
-        with pytest.raises(DockerCapacityError, match="could not query Docker storage root"):
+        with pytest.raises(
+            DockerCapacityError, match="could not query Docker storage root"
+        ) as caught:
             owner.acquire(ROOT)
+        assert "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1" in str(caught.value)
     else:
         with pytest.raises(owner.RuntimeBaseBuildError) as caught:
             owner.acquire(ROOT)
@@ -232,7 +238,7 @@ def test_acquire_checks_required_capacity_floor(
     monkeypatch.setattr(
         "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=free_gib * GIB)
     )
-    fake({"info": (0, str(tmp_path))})
+    fake({"info": (0, json.dumps({"DockerRootDir": str(tmp_path)}))})
 
     if refused:
         with pytest.raises(DockerCapacityError, match=r"40\.0 GiB required"):

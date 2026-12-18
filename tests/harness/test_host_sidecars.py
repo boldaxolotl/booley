@@ -365,7 +365,11 @@ def test_plan_image_builds_selects_missing_and_refresh_requested_images(
     assert refresh == (sidecars.legacy.PROXY_IMAGE, sidecars.legacy.REAPER_IMAGE)
 
     monkeypatch.delenv(SKIP_PREFLIGHT_ENV, raising=False)
-    docker.answer("info", "--format", "{{.DockerRootDir}}", stdout=str(tmp_path))
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    docker.answer(
+        "info", "--format", "{{json .}}", stdout=json.dumps({"DockerRootDir": str(tmp_path)})
+    )
     monkeypatch.setattr(
         "shutil.disk_usage",
         lambda _path: SimpleNamespace(total=0, used=0, free=9 * docker_capacity.GIB),
@@ -774,18 +778,50 @@ def test_a_failed_reaper_probe_is_reported_with_the_remedy(docker: FakeDocker) -
     assert "retry `booley bootstrap`" in row.detail
 
 
+@pytest.mark.parametrize("case", ["refusal", "non-local"])
 def test_image_reconciliation_reports_capacity_refusal_without_building(
-    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+    docker: FakeDocker,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
 ) -> None:
     monkeypatch.delenv(SKIP_PREFLIGHT_ENV)
-    docker.answer("info", "--format", "{{.DockerRootDir}}", code=1, stderr="daemon unavailable")
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    if case == "refusal":
+        docker.answer("info", "--format", "{{json .}}", code=1, stderr="daemon unavailable")
+    else:
+        docker.answer(
+            "info",
+            "--format",
+            "{{json .}}",
+            stdout=json.dumps(
+                {"DockerRootDir": str(tmp_path), "OperatingSystem": "Docker Desktop"}
+            ),
+        )
+        monkeypatch.setattr(
+            "shutil.disk_usage",
+            lambda _path: SimpleNamespace(total=0, used=0, free=docker_capacity.GIB),
+        )
 
     result = sidecars.reconcile_sidecars(_POLICY, Intent.ENSURE)
 
-    assert result.findings[-1].resource == "proxy-image"
-    assert result.findings[-1].state is _ERROR
-    assert "could not query Docker storage root" in result.findings[-1].detail
-    assert not any(call[0] == "build" for call in docker.calls)
+    if case == "refusal":
+        assert result.findings[-1].resource == "proxy-image"
+        assert result.findings[-1].state is _ERROR
+        assert "could not query Docker storage root" in result.findings[-1].detail
+        assert "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1" in result.findings[-1].detail
+        assert not any(call[0] == "build" for call in docker.calls)
+    else:
+        assert result.ready
+        assert any(call[0] == "build" for call in docker.calls)
+        lines = capsys.readouterr().err.splitlines()
+        assert lines
+        assert all(
+            line.startswith("Skipping image disk preflight for ") and "Docker Desktop" in line
+            for line in lines
+        )
 
 
 def test_docker_cli_failure_is_reported_on_every_row(docker: FakeDocker) -> None:
