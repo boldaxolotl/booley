@@ -859,6 +859,7 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
         contracts=_BUILD_CONTRACTS,
         results={},
         labels={},
+        register_built=True,
     )
 
     def build_wheel(
@@ -884,7 +885,8 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
         )
         if environment:
             docker.environments[image_id] = environment
-        docker.images[image_id] = (image_id, labels)
+        if env.register_built:
+            docker.images[image_id] = (image_id, labels)
         spec.iidfile.write_text(image_id, encoding="utf-8")
         env.parent_ids.extend(
             docker.image_id(src.removeprefix("docker-image://")) for _, src in spec.build_contexts
@@ -1127,6 +1129,11 @@ def test_prepare_labels_the_standard_chain_with_schema_one_inputs(
             {"parent": "missing:parent"}, "could not resolve prepared parent", id="parent"
         ),
         pytest.param({"role": lifecycle.ImageRole.EXTERNAL}, "unsupported image role", id="role"),
+        pytest.param(
+            {"register_built": False},
+            "build metadata provided no usable manifest digest",
+            id="uninspectable-without-metadata",
+        ),
     ],
 )
 def test_prepare_refuses_inconsistent_build_output(

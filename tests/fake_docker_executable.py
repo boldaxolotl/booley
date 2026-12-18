@@ -511,14 +511,28 @@ def _build(state: _State, args: list[str]) -> _Result:
     number = state["counter"]
     key = _find(images, parent) or _find(images, parent.removesuffix(":latest"))
     layers = _layers(images[key]) if key else [f"sha256:layer-{number}"]
-    built = {"Id": f"sha256:{number:064x}", "Labels": labels, "Layers": layers, "Parent": parent}
-    output = built["Id"] if "--iidfile" in args else args[args.index("-t") + 1]
+    manifest_id = f"sha256:{number:064x}"
+    built = {"Id": manifest_id, "Labels": labels, "Layers": layers, "Parent": parent}
+    output = manifest_id if "--iidfile" in args else args[args.index("-t") + 1]
+    iid_value = f"sha256:c{number:063x}" if state.get("containerd_store") else output
     if "--iidfile" in args:
-        Path(args[args.index("--iidfile") + 1]).write_text(output, encoding="utf-8")
+        Path(args[args.index("--iidfile") + 1]).write_text(iid_value, encoding="utf-8")
+    if "--metadata-file" in args:
+        metadata = {
+            "containerimage.digest": manifest_id,
+            "containerimage.config.digest": iid_value,
+        }
+        Path(args[args.index("--metadata-file") + 1]).write_text(
+            json.dumps(metadata), encoding="utf-8"
+        )
     images[output] = built
     edits, state["after_build"] = state["after_build"], {}
     for reference, fields in edits.items():
-        images[output if reference == "<output>" else reference].update(fields)
+        target = output if reference == "<output>" else reference
+        if fields is None:
+            images.pop(target, None)
+        else:
+            images[target].update(fields)
     return 0, "", ""
 
 
@@ -760,6 +774,7 @@ class FakeDocker:
     after_build = _setting("after_build")  # edits applied once after the next build
     after_run = _setting("after_run")  # fields merged once into the next ``run``'s container
     remove_after = _setting("remove_after")  # words of the last call before the CLI is gone
+    containerd_store = _setting("containerd_store")  # write config digest to --iidfile
 
     def __init__(self, path: Path) -> None:
         self.path, self.name = path, path.name
@@ -968,6 +983,7 @@ def install_fake_docker(
             "after_build": after_build or {},
             "after_run": {},
             "remove_after": remove_after,
+            "containerd_store": False,
             "pause": [],
         }
     )

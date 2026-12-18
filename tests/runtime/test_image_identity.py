@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from booley.config.sandbox import project_image_name_for_identity
@@ -424,3 +426,23 @@ def test_managed_tag_ownership_and_project_purge_plan() -> None:
     assert plan.ignored_dangling_ids == (_img("8"), _img("9"), _img("a"), _img("b"), _img("c"))
     assert plan.removable_volumes == ("demo-state-old",)
     assert plan.retained_in_use_volumes == ("demo-state-live",)
+
+
+def test_read_build_metadata_digest_validates_manifest_digest(tmp_path: Path) -> None:
+    metadata = tmp_path / "metadata.json"
+    with pytest.raises(image_contract.ImageContractError, match="could not read build metadata"):
+        image_contract.read_build_metadata_digest(metadata)
+    for raw, match in (
+        (b"\xff\xfe", "could not read build metadata"),
+        (b"{not-json", "malformed build metadata"),
+        (b"[]", "malformed build metadata"),
+        (b"{}", "malformed build metadata"),
+        (b'{"containerimage.digest": ""}', "malformed build metadata"),
+        (b'{"containerimage.digest": "sha256:short"}', "malformed containerimage.digest"),
+    ):
+        metadata.write_bytes(raw)
+        with pytest.raises(image_contract.ImageContractError, match=match):
+            image_contract.read_build_metadata_digest(metadata)
+    digest = _img("a")
+    metadata.write_bytes(f'{{"containerimage.digest": "{digest}"}}'.encode())
+    assert image_contract.read_build_metadata_digest(metadata) == digest
