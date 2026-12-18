@@ -86,6 +86,8 @@ _SCHEMA_URL = re.compile(f"{_URL_HEAD}(?P<version>{_NUMBER}){_URL_TAIL}", re.IGN
 _SCHEMA_URL_FILES = ("crates/bwave/src/output.rs", "crates/bwave/schema/bwave.json")
 _CARGO_TOML = "crates/bwave/Cargo.toml"
 _CARGO_LOCK = "crates/bwave/Cargo.lock"
+_FUZZ_CARGO_LOCK = "crates/bwave/fuzz/Cargo.lock"
+_CARGO_LOCKS = (_CARGO_LOCK, _FUZZ_CARGO_LOCK)
 
 
 class ReleaseError(ValueError):
@@ -141,9 +143,12 @@ def _local_bwave(document: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _locked_version(text: str) -> object:
-    packages = _local_bwave(_parse_toml(text, _CARGO_LOCK))
-    return packages[0].get("version") if packages else None
+def _locked_version(path: str) -> Callable[[str], object]:
+    def reader(text: str) -> object:
+        packages = _local_bwave(_parse_toml(text, path))
+        return packages[0].get("version") if packages else None
+
+    return reader
 
 
 _FIXED_SURFACES = (
@@ -162,7 +167,13 @@ _FIXED_SURFACES = (
         "bwave lockfile entry",
         _CARGO_LOCK,
         re.compile(r'^name = "bwave"\r?\nversion = "(?P<version>[^"]*)"', re.MULTILINE),
-        _locked_version,
+        _locked_version(_CARGO_LOCK),
+    ),
+    Surface(
+        "bwave fuzz lockfile entry",
+        _FUZZ_CARGO_LOCK,
+        re.compile(r'^name = "bwave"\r?\nversion = "(?P<version>[^"]*)"', re.MULTILINE),
+        _locked_version(_FUZZ_CARGO_LOCK),
     ),
     Surface(
         "third-party notices release label",
@@ -231,13 +242,13 @@ def _read(path: Path) -> str:
         raise ReleaseError(f"{path}: not valid UTF-8 ({exc.reason})") from exc
 
 
-def _require_only_bwave_changes(before: str, after: str, target: str) -> None:
+def _require_only_bwave_changes(path: str, before: str, after: str, target: str) -> None:
     """Refuse a lockfile edit that changes anything but the local ``bwave`` version."""
-    original = _parse_toml(before, _CARGO_LOCK)
+    original = _parse_toml(before, path)
     expected = copy.deepcopy(original)
     for package in _local_bwave(expected):
         package["version"] = target
-    updated = _parse_toml(after, _CARGO_LOCK)
+    updated = _parse_toml(after, path)
     if updated == expected:
         return
     packages = zip(
@@ -252,7 +263,7 @@ def _require_only_bwave_changes(before: str, after: str, target: str) -> None:
         if wanted != new
     ]
     raise ReleaseError(
-        f"{_CARGO_LOCK}: setting version {target} would change a dependency: "
+        f"{path}: setting version {target} would change a dependency: "
         + (", ".join(changed) or "content outside [[package]]")
     )
 
@@ -269,7 +280,8 @@ def _version_updates(repo: Path, target: str, surfaces: list[Surface]) -> dict[s
         if surface.path not in originals:
             originals[surface.path] = updated[surface.path] = _read(repo / surface.path)
         updated[surface.path] = surface.set_to(updated[surface.path], target)
-    _require_only_bwave_changes(originals[_CARGO_LOCK], updated[_CARGO_LOCK], target)
+    for lockfile in _CARGO_LOCKS:
+        _require_only_bwave_changes(lockfile, originals[lockfile], updated[lockfile], target)
     changed = [path for path in updated if updated[path] != originals[path]]
     changed.sort(key=lambda path: path == "VERSION")
     return {path: updated[path] for path in changed}
@@ -508,6 +520,11 @@ def _add_candidate_parser(commands: argparse._SubParsersAction[argparse.Argument
     waiter.add_argument("--timeout-seconds", type=float, default=13800.0)
     gatherer.add_argument("--wait-result", default="success")
     gatherer.add_argument("--wait-output", default="completed")
+    gatherer.add_argument(
+        "--allow-read-only-token",
+        action="store_true",
+        help="skip draft-release token proof for dry runs",
+    )
     decider.add_argument("--evidence", type=Path, required=True, help="evidence record JSON file")
 
 
@@ -622,6 +639,11 @@ def _add_readiness_parser(commands: argparse._SubParsersAction[argparse.Argument
             default="",
             help="dispatched version; empty selects the next patch",
         )
+    gatherer.add_argument(
+        "--allow-read-only-token",
+        action="store_true",
+        help="skip draft-release token proof for dry runs",
+    )
     decider.add_argument("--evidence", type=Path, required=True, help="evidence record JSON file")
 
 
@@ -801,7 +823,11 @@ def _gather_readiness_evidence(
     args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
 ) -> int:
     record = release_readiness_evidence.gather(
-        args.repo, args.event, args.requested_version, opener
+        args.repo,
+        args.event,
+        args.requested_version,
+        opener,
+        require_draft_access=not args.allow_read_only_token,
     )
     print(json.dumps(record, indent=2))
     return 0

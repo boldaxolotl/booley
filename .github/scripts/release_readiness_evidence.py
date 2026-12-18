@@ -197,11 +197,11 @@ class Http:
             raise EvidenceError(f"GET {url}: not valid JSON ({exc})") from exc
 
 
-def _token() -> str:
+def _token(*, require_draft_access: bool = True) -> str:
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
         raise EvidenceError("the release tool needs GH_TOKEN or GITHUB_TOKEN")
-    if _TOKEN.fullmatch(token) is None:
+    if require_draft_access and _TOKEN.fullmatch(token) is None:
         raise EvidenceError(
             "the token cannot be shown to list draft releases (not a ghs_, ghp_ or gho_ token)"
         )
@@ -252,11 +252,12 @@ def require_commit(kind: str, url: str) -> None:
             raise ValueError("object.type must be 'commit'")
 
 
-def connect(opener: Opener | None) -> Http:
-    """Return a GitHub client whose token is shown to list draft releases."""
-    token = _token()
+def connect(opener: Opener | None, *, require_draft_access: bool = True) -> Http:
+    """Return a GitHub client; by default requires a token shown to list draft releases."""
+    token = _token(require_draft_access=require_draft_access)
     http_ = Http(token, opener or functools.partial(urllib.request.urlopen, timeout=TIMEOUT))
-    _drafts_visible(http_, token)
+    if require_draft_access:
+        _drafts_visible(http_, token)
     return http_
 
 
@@ -476,10 +477,15 @@ def collisions(http_: Http, version: StableVersion) -> dict[str, bool]:
 
 
 def gather(
-    repo: Path, event: str, requested: str, opener: Opener | None = None
+    repo: Path,
+    event: str,
+    requested: str,
+    opener: Opener | None = None,
+    *,
+    require_draft_access: bool = True,
 ) -> dict[str, object]:
     """Return the evidence record for the release the trigger selects."""
-    http_ = connect(opener)
+    http_ = connect(opener, require_draft_access=require_draft_access)
     base = _release_base(http_)
     _checkout(repo, base)
     current = parse_stable_version((repo / "VERSION").read_text(encoding="utf-8").strip())

@@ -17,22 +17,25 @@ The `Release` workflow (`.github/workflows/release.yml`) runs every Monday at
 06:00 UTC (`0 6 * * 1`) and on manual `workflow_dispatch`. Its concurrency group
 is `release` with `cancel-in-progress: false`, so a newer run cancels an
 already-waiting pending run (GitHub keeps one pending run per group) without
-interrupting an active run. Every write job runs only on `refs/heads/main` in
-the `release` Environment using short-lived `booley-release` GitHub App tokens
-(`RELEASE_APP_ID`, `RELEASE_APP_PRIVATE_KEY`), keeping pull request code away
-from release credentials.
+interrupting an active run. Every job that needs a release credential
+(including `readiness`, which needs push access so GitHub lists draft releases)
+runs only on `refs/heads/main` in the `release` Environment using short-lived
+`booley-release` GitHub App tokens (`RELEASE_APP_ID`,
+`RELEASE_APP_PRIVATE_KEY`), keeping pull request code away from release
+credentials.
 
 `workflow_dispatch` accepts two inputs:
 
 - `version` (string, default empty): empty selects the next patch release
   `X.Y.(Z+1)` above `VERSION`. An explicit `X.Y.Z` must be strictly greater than
   `VERSION`.
-- `dry_run` (boolean, default `false`): `readiness` writes the decision and
-  evidence JSON to the run summary, and `prepare-dry-run` runs
+- `dry_run` (boolean, default `false`): `readiness-dry-run` writes the decision
+  and evidence JSON to the run summary using a read-only token (draft GitHub
+  Releases are not checked), and `prepare-dry-run` runs
   `release.py prepare --target <v> --dry-run` on a scratch copy whenever at
-  least one fragment is selected (even if `readiness` returned `hold`,
-  `skip-for-cause`, or `fail`). Every `release`-Environment write job is skipped
-  and no notification issue is filed.
+  least one fragment is selected (even if `readiness-dry-run` returned `hold`,
+  `skip-for-cause`, or `fail`). Every `release`-Environment job is skipped and
+  no notification issue is filed.
 
 ## Approval and changing release notes
 

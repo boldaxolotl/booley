@@ -129,7 +129,15 @@ def test_app_token_only_in_release_environment_on_default_branch_code() -> None:
             _assert_minting_job_safe(wf_name, name, job)
 
     release_minting = minting_by_wf["release.yml"]
-    assert {"prepare", "dispatch-validation", "candidate-status", "notify"} <= set(release_minting)
+    assert {"readiness", "prepare", "dispatch-validation", "candidate-status", "notify"} <= set(
+        release_minting
+    )
+    assert _app_token_permissions(release_minting["readiness"]) == {
+        "permission-contents": "write",
+        "permission-actions": "read",
+        "permission-issues": "read",
+        "permission-pull-requests": "read",
+    }
     assert _app_token_permissions(release_minting["prepare"]) == {
         "permission-contents": "write",
         "permission-issues": "read",
