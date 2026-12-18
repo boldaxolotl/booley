@@ -3524,7 +3524,7 @@ def _check_doctor_targets(
     catalog = TargetCatalog.build(project.project_root)
     for target in targets:
         try:
-            handle = catalog.select(target)
+            handle = catalog.select(target, include_rejected=True)
         except FuseSocError as exc:
             _fail(f"{flow_name} Doctor Target {target!r} does not resolve: {exc}", "fix the .core")
             continue

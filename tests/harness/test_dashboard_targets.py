@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from booley.harness.dashboard.targets import TargetsReader, enabled_flows
+from booley.harness.dashboard.targets import TargetsReader, enabled_flows, targets_problem
 
 
 @pytest.mark.parametrize(
@@ -44,3 +44,30 @@ def test_targets_reader_excludes_fusesoc_rejected_core(tmp_path):
     assert only_bad.problem == (
         "bad.core: FuseSoC rejects this .core (Targets unusable): filesets.tb.depend must be array"
     )
+
+
+def test_targets_problem_reports_rejected_cores_across_flows_and_multi_core(tmp_path):
+    (tmp_path / "good_lint.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:lint:1.0\ntargets:\n  lint:\n"
+        b"    flow: lint\n    flow_options: {tool: verilator}\n"
+    )
+    (tmp_path / "bad_a.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:broken_a:1.0\nfilesets:\n  tb:\n    depend:\n"
+        b"targets:\n  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+        b"    filesets: [tb]\n"
+    )
+    (tmp_path / "bad_b.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:broken_b:1.0\nfilesets:\n  tb:\n    depend:\n"
+        b"targets:\n  sim_b:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+        b"    filesets: [tb]\n"
+    )
+    reader = TargetsReader()
+
+    mixed = reader.listing(tmp_path)
+    assert targets_problem(mixed, "lint") == ""
+    sim_problem = targets_problem(mixed, "sim")
+    assert "bad_a.core" in sim_problem and "bad_b.core" in sim_problem
+
+    (tmp_path / "good_lint.core").unlink()
+    only_bad = reader.listing(tmp_path)
+    assert "bad_a.core" in only_bad.problem and "bad_b.core" in only_bad.problem

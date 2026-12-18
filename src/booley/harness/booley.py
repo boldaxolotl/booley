@@ -1866,6 +1866,9 @@ def _target_detail_payload(
     )
     if inside_runtime:
         return payload
+    if any("FuseSoC rejects this .core" in warning for warning in payload["warnings"]):
+        payload["resolved_error"] = payload["warnings"][0]
+        return payload
     command = ["booley", "session", "enter", "--", "booley", "targets", selector]
     if show_files:
         command.append("--files")

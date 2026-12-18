@@ -223,6 +223,20 @@ class TestTargetsListing:
         assert f"WARNING: {warning}" in all_bad
         assert "no .core Targets authored yet" not in all_bad
 
+    def test_host_detail_on_rejected_core_omits_sandbox_entry_hint(
+        self, project: Path, capsys, monkeypatch
+    ):
+        place(monkeypatch, RuntimeLocation.HOST)
+        (project / "broken.core").write_bytes(
+            b"CAPI=2:\nname: acme:ip:broken:1.0\nfilesets:\n  tb:\n    depend:\n"
+            b"targets:\n  bad_sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+            b"    filesets: [tb]\n"
+        )
+        assert _run(project, "bad_sim", "--json") == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert "FuseSoC rejects this .core" in payload["resolved_error"]
+        assert "resolution_command" not in payload
+
     def test_json_listing_parses(self, project: Path, capsys):
         assert _run(project, "--json") == 0
         payload = json.loads(capsys.readouterr().out)

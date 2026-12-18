@@ -97,7 +97,11 @@ def owned_core_files(project_root: Path, seed_targets: Iterable[str]) -> set[Pat
         return owned
     for token in seed_targets:
         try:
-            owned.add(_discovered_spelling(project_root, catalog.select(token).core_file))
+            owned.add(
+                _discovered_spelling(
+                    project_root, catalog.select(token, include_rejected=True).core_file
+                )
+            )
         except FuseSocError:
             continue  # unresolvable config tokens are their own doctor finding
     return owned
@@ -137,7 +141,9 @@ def rejected_target_core(
     if not rejected_cores:
         return None
     try:
-        core_file = TargetCatalog.build(project_root).select(target).core_file
+        core_file = (
+            TargetCatalog.build(project_root).select(target, include_rejected=True).core_file
+        )
     except FuseSocError:
         return None  # target-resolution diagnostics report this elsewhere
     core_file = _discovered_spelling(project_root, core_file)
@@ -164,7 +170,7 @@ def _check_setup_hazards(
     selected_handles = []
     for selector in request.seed_targets:
         try:
-            selected_handles.append(catalog.select(selector))
+            selected_handles.append(catalog.select(selector, include_rejected=True))
         except FuseSocError:
             continue
     selected_closure = catalog.core_closure(selected_handles)

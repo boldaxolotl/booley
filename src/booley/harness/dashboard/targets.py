@@ -69,6 +69,7 @@ class TargetListing:
 
     rows: tuple[TargetListRow, ...]
     problem: str = ""
+    warnings: tuple[str, ...] = ()
 
 
 def targets_for(listing: TargetListing, flow: str) -> tuple[str, ...]:
@@ -86,7 +87,11 @@ def targets_problem(listing: TargetListing, flow: str) -> str:
     """Why a Run form offers *flow* no Target and what to do; empty when it offers one."""
     if listing.problem:
         return _advice(f"Targets unavailable: {listing.problem}", TYPE_TARGETS)
-    return "" if targets_for(listing, flow) else NO_FITTING_TARGET
+    if targets_for(listing, flow):
+        return ""
+    if listing.warnings:
+        return _advice(f"Targets unavailable: {'; '.join(listing.warnings)}", TYPE_TARGETS)
+    return NO_FITTING_TARGET
 
 
 @dataclass(frozen=True)
@@ -123,9 +128,8 @@ class TargetsReader:
         except _READ_ERRORS as exc:
             return TargetListing((), first_line(exc))
         rows = tuple(_row(handle) for handle in surface.entries())
-        if not rows and surface.warnings:
-            return TargetListing((), surface.warnings[0])
-        return TargetListing(rows)
+        problem = "; ".join(surface.warnings) if not rows and surface.warnings else ""
+        return TargetListing(rows, problem, surface.warnings)
 
     def test_runs(self, worktree: Path, selector: str) -> RunChoices:
         """The Test Runs of one Target: each Test, then ``test+variant`` per Test Variant."""

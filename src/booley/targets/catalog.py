@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from collections.abc import Collection, Mapping
@@ -53,16 +54,20 @@ def selector_is_alias(authored: str, displayed: str) -> bool:
     )
 
 
+logger = logging.getLogger(__name__)
+
+
 def _doctor_private_authority() -> bool:
     return bad_selftest_requested(os.environ)
 
 
-def _rejected_cores(documents: Mapping[Path, Mapping[str, Any]]) -> Mapping[Path, str]:
+def _rejected_cores(root: Path) -> Mapping[Path, str]:
     rejected: dict[Path, str] = {}
-    for core_file in documents:
-        rejection = core_schema.fusesoc_core_rejection(core_file)
+    for core_file in core_discovery.discover_cores(root):
+        resolved = core_file.resolve()
+        rejection = core_schema.fusesoc_core_rejection(resolved)
         if rejection is not None:
-            rejected[core_file] = " ".join(rejection.message.split())
+            rejected[resolved] = " ".join(rejection.message.split())
     return MappingProxyType(rejected)
 
 
@@ -147,8 +152,10 @@ class TargetCatalog:
             if cached is not None and cached.snapshot_id == snapshot_id:
                 return cached
         authored_cores = core_discovery.read_core_documents(root)
+        for failure in authored_cores.failures:
+            logger.warning("skipping unreadable core during Target enumeration: %s", failure)
         documents = {path.resolve(): doc for path, doc in authored_cores.documents.items()}
-        rejected_cores = _rejected_cores(documents)
+        rejected_cores = _rejected_cores(root)
         runnable_documents = {
             path: doc for path, doc in documents.items() if path not in rejected_cores
         }
@@ -203,11 +210,13 @@ class TargetCatalog:
                     handles.append(handle)
         return tuple(sorted(handles, key=lambda item: (item.vlnv, item.name)))
 
-    def select(self, token: str, *, for_flow: str | None = None) -> TargetHandle:
+    def select(
+        self, token: str, *, for_flow: str | None = None, include_rejected: bool = False
+    ) -> TargetHandle:
         """Resolve one authored token once and return its canonical handle."""
         self._require_fresh()
         for_flow = _target_aware_flow(for_flow)
-        ref, declarations = self._resolve_ref(token)
+        ref, declarations = self._resolve_ref(token, include_rejected=include_rejected)
         if for_flow is not None and not flow_can_drive(for_flow, ref):
             guidance = f"Choose a compatible Target with `booley targets --for {for_flow}`."
             if for_flow == "sim":
@@ -351,15 +360,23 @@ class TargetCatalog:
     ) -> dict[str, tuple[TargetRef, ...]]:
         return {name: visible for name, refs in source if (visible := self._visible(refs))}
 
-    def _resolve_ref(self, token: str) -> tuple[TargetRef, dict[str, tuple[TargetRef, ...]]]:
+    def _resolve_ref(
+        self, token: str, *, include_rejected: bool = False
+    ) -> tuple[TargetRef, dict[str, tuple[TargetRef, ...]]]:
+        if include_rejected:
+            raw_declarations = self._visible_declarations(self._raw_declarations)
+            return resolve(raw_declarations, token), raw_declarations
         declarations = self._visible_declarations(self._declarations)
         try:
             return resolve(declarations, token), declarations
-        except UnknownTargetError:
+        except UnknownTargetError as runnable_err:
             if not self._state.rejected_cores:
                 raise
             raw_declarations = self._visible_declarations(self._raw_declarations)
-            return resolve(raw_declarations, token), raw_declarations
+            try:
+                return resolve(raw_declarations, token), raw_declarations
+            except UnknownTargetError:
+                raise runnable_err from None
 
     def _handle(self, ref: TargetRef, bucket: tuple[TargetRef, ...]) -> TargetHandle:
         core_file = ref.core_file.resolve()
