@@ -454,12 +454,12 @@ def _models_pins(project: ProjectAudit | None) -> dict[str, tuple[str, ...]]:
     A ``[models]`` list pins no CLI: its launch skips an entry it cannot run, and
     ``booley doctor --deep`` grades it (ADR 0084).
     """
-    from booley.config.agent import AGENT_CLIS, cli_for_model
+    from booley.config.agent import AGENT_CLIS, SPECIALISTS, cli_for_model
 
     models = as_dict(project.booley_toml.get("models")) if project is not None else None
     keys: dict[str, list[str]] = {}
     for key, value in (models or {}).items():
-        if isinstance(value, str) and (cli := cli_for_model(value.strip())):
+        if key in SPECIALISTS and isinstance(value, str) and (cli := cli_for_model(value.strip())):
             keys.setdefault(cli, []).append(str(key))
     return {cli: tuple(keys[cli]) for cli in AGENT_CLIS if cli in keys}
 

@@ -252,14 +252,20 @@ Agent CLI runs that Specialist: `claude-*` models run on Claude Code and
 ```toml
 [models]
 reviewer = "gpt-6-astra"   # runs on Codex
+codex_effort = "medium"    # reasoning effort for Codex Specialists (default: "high")
 ```
 
-The `[models]` keys are `reviewer` and `coverage_analyst`. Any other key, or a
-model that is neither `claude-*` nor `gpt-*`, stops Booley from loading the
-config, and `booley doctor` names the entry. A Specialist whose `[models]` CLI
-isn't signed in fails, naming the entry. `[models]` chooses Specialist models
-only: you choose a thread's model in Booley UI, and a Developer Agent outside
-it uses your Agent CLI's own model setting.
+The `[models]` keys are `reviewer`, `coverage_analyst`, and `codex_effort`. Any
+other key, or a model that is neither `claude-*` nor `gpt-*`, stops Booley from
+loading the config, and `booley doctor` names the entry. A Specialist whose
+`[models]` CLI isn't signed in fails, naming the entry. `[models]` chooses
+Specialist models only: you choose a thread's model in Booley UI, and a
+Developer Agent outside it uses your Agent CLI's own model setting.
+
+Codex Specialists default to `high` reasoning effort. Set `codex_effort` to one
+of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or
+`persistent` to change it. `codex_effort` applies to Codex Specialists only;
+Claude Code Specialists and interactive threads ignore it.
 
 A Specialist without an entry runs on the
 [first usable Agent CLI](#agent-clis-agent) with that CLI's built-in model, so

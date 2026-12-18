@@ -14,14 +14,11 @@ from booley.audit.config_common import (
     warn_finding,
 )
 from booley.config.agent import (
-    RETIRED_MODEL_KEYS,
-    SPECIALISTS,
     BackendConfigError,
     DeclaredAgent,
     parse_agent_section,
     retired_cli_keys,
     settings_from_data,
-    unknown_models_key_message,
 )
 from booley.config.gateway import GatewayConfigError
 from booley.core.boundary import as_dict
@@ -92,27 +89,13 @@ def _parsed_agent(
     return declared, ignored
 
 
-def _models_table_problem(models: dict[str, Any] | None) -> ConfigTableAudit | None:
-    """Fail a ``[models]`` that is not a table or names a key that is not a Specialist."""
-    if models is None:
-        return failure("booley.toml [models] must be a table", "rewrite [models] as a TOML table")
-    if unknown := sorted(set(models) - SPECIALISTS - RETIRED_MODEL_KEYS):
-        valid = ", ".join(sorted(SPECIALISTS))
-        keys = ", ".join(f"[models] {key}" for key in unknown)
-        return failure(
-            unknown_models_key_message(unknown[0]), f"delete {keys}; valid keys are {valid}"
-        )
-    return None
-
-
 def audit_models_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Audit the per-Specialist model pins."""
+    """Audit the per-Specialist model pins and Codex reasoning effort."""
     raw_models = data.get("models")
     if raw_models is None:
         return ConfigTableAudit()
-    models = as_dict(raw_models)
-    if (problem := _models_table_problem(models)) is not None:
-        return problem
+    if as_dict(raw_models) is None:
+        return failure("booley.toml [models] must be a table", "rewrite [models] as a TOML table")
     try:
         settings = settings_from_data(data, lazy=False, keep_retired_auth=True)
     except GatewayConfigError:
@@ -120,9 +103,8 @@ def audit_models_table(data: Mapping[str, Any]) -> ConfigTableAudit:
     except BackendConfigError as exc:
         if "agent" in data and _agent_section_fails(data):
             return ConfigTableAudit()  # the [agent] audit reports it
-        return ConfigTableAudit(
-            (fail_finding(str(exc), "pin each Specialist with a claude-* or gpt-* model ID"),)
-        )
+        fix = exc.fix or "pin each Specialist with a claude-* or gpt-* model ID"
+        return ConfigTableAudit((fail_finding(str(exc), fix),))
     findings: list[ConfigFinding] = []
     if settings.specialist_models:
         pins = ", ".join(
@@ -130,6 +112,10 @@ def audit_models_table(data: Mapping[str, Any]) -> ConfigTableAudit:
             for name, model in sorted(settings.specialist_models.items())
         )
         findings.append(pass_finding(f"booley.toml [models] pins: {pins}"))
+    if settings.codex_effort is not None:
+        findings.append(
+            pass_finding(f"booley.toml [models] codex_effort: {settings.codex_effort}")
+        )
     return ConfigTableAudit(tuple(findings))
 
 

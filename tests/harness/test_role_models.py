@@ -84,12 +84,21 @@ def test_older_config_and_its_migration_keep_todays_models(tmp_path, cli, body):
     assert settings.effort_for(cli) == effort
 
 
+_EFFORT_KEYS = ("codex_effort", "medium", "high")
+
+
 @pytest.mark.parametrize(
     ("body", "keys"),
     [
         ('[models]\nreviewer = "o3-mini"\n', ("reviewer",)),
         ('[agent]\ndefault = "claude"\nprovider = "codex"\n', ("default", "provider")),
         ('[agent.auth]\nclaude = "gateway"\n', ("[agent.auth] claude",)),
+        pytest.param('[models]\ncodex_effort = "turbo"\n', _EFFORT_KEYS, id="effort-bad"),
+        pytest.param('[models]\ncodex_effort = ""\n', _EFFORT_KEYS, id="effort-empty"),
+        pytest.param('[models]\ncodex_effort = "HIGH"\n', _EFFORT_KEYS, id="effort-case"),
+        pytest.param('[models]\ncodex_effort = " high "\n', _EFFORT_KEYS, id="effort-pad"),
+        pytest.param("[models]\ncodex_effort = 3\n", _EFFORT_KEYS, id="effort-int"),
+        pytest.param('[models]\ncodex_effort = ["medium"]\n', _EFFORT_KEYS, id="effort-list"),
     ],
 )
 def test_invalid_config_fails_loading_naming_key(tmp_path, body, keys):
@@ -105,8 +114,44 @@ def test_invalid_config_fails_loading_naming_key(tmp_path, body, keys):
 
     data = tomllib.loads(body)
     findings = audit_agent_table(data).findings + audit_models_table(data).findings
-    fails = [f.message for f in findings if f.severity is ConfigFindingSeverity.FAIL]
-    assert fails == [message]
+    fails = [f for f in findings if f.severity is ConfigFindingSeverity.FAIL]
+    assert [f.message for f in fails] == [message]
+    if "codex_effort" in keys:
+        assert "codex_effort" in fails[0].fix and "high" in fails[0].fix
+
+
+def test_codex_effort_setting_loads_defaults_and_audits(tmp_path, monkeypatch):
+    """Unset codex_effort defaults to high; configured values load on all paths and audit PASS."""
+    from booley.audit.agent_schema import audit_models_table
+
+    _write_toml(tmp_path, "")
+    default = load_agent_settings(tmp_path)
+    assert (default.codex_effort, default.effort_for("codex"), default.effort_for("claude")) == (
+        None,
+        "high",
+        None,
+    )
+    assert audit_models_table({}).findings == ()
+
+    body = '[models]\ncodex_effort = "medium"\n'
+    _write_toml(tmp_path, body)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    bc.set_agent_settings(None)
+    for loaded in (
+        load_agent_settings(tmp_path),
+        bc.get_agent_settings(),
+        bc.worktree_agent_settings(tmp_path),
+    ):
+        assert (loaded.codex_effort, loaded.effort_for("codex")) == ("medium", "medium")
+        assert loaded.effort_for("claude") is None
+    assert bc.parse_models_section(
+        {"codex_effort": "low", "reviewer": "gpt-6.1-sol"}, "codex"
+    ) == {"reviewer": "gpt-6.1-sol"}
+    (finding,) = audit_models_table(tomllib.loads(body)).findings
+    assert (finding.severity, finding.message) == (
+        ConfigFindingSeverity.PASS,
+        "booley.toml [models] codex_effort: medium",
+    )
 
 
 def test_stale_mutation_tester_key_reports_retired_flow(tmp_path):
@@ -136,7 +181,7 @@ def test_unknown_models_key_says_delete_without_rename(tmp_path):
 
     expected = (
         "booley.toml [models] has an unknown key 'reviwer'; "
-        "valid keys are coverage_analyst, reviewer; delete [models] reviwer."
+        "valid keys are codex_effort, coverage_analyst, reviewer; delete [models] reviwer."
     )
     body = '[models]\nreviwer = "claude-opus-5-5"\n'
     _write_toml(tmp_path, body)

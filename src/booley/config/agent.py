@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from booley.config.gateway import (
+    CODEX_EFFORT_LEVELS,
     GATEWAY_AUTH,
     GATEWAY_MODEL_ENV,
     VISITOR_AUTH,
@@ -112,12 +113,14 @@ def decode_cli_policies(raw: str, *, legacy_auto: bool = False) -> dict[str, str
 # registry (importing it would drag the endpoint packages into the config layer); a
 # cross-check test fails if a new Specialist is added without extending this set.
 SPECIALISTS = frozenset({"reviewer", "coverage_analyst"})
+CODEX_EFFORT_KEY = "codex_effort"
+MODEL_KEYS = SPECIALISTS | frozenset({CODEX_EFFORT_KEY})
 # ``[models]`` keys of the retired tier scheme; they get their own migration error.
 RETIRED_MODEL_KEYS = frozenset({"heavy", "standard", "light", "roles"})
 
 
 def unknown_models_key_message(name: str) -> str:
-    """The loader's and Doctor's text for a ``[models]`` key that names no Specialist."""
+    """The loader's and Doctor's text for a ``[models]`` key that is not recognized."""
     if flow := RETIRED_SPECIALIST_TO_FLOW.get(name):
         return (
             f"booley.toml [models] {name} is retired: the {name} Specialist is now the "
@@ -125,7 +128,7 @@ def unknown_models_key_message(name: str) -> str:
         )
     return (
         f"booley.toml [models] has an unknown key {name!r}; "
-        f"valid keys are {', '.join(sorted(SPECIALISTS))}; delete [models] {name}."
+        f"valid keys are {', '.join(sorted(MODEL_KEYS))}; delete [models] {name}."
     )
 
 
@@ -155,6 +158,10 @@ class BackendConfigError(RuntimeError):
     unauthenticated Codex call).
     """
 
+    def __init__(self, message: str, *, fix: str = "") -> None:
+        super().__init__(message)
+        self.fix = fix
+
 
 def cli_for_model(model: str) -> str | None:
     """The Agent CLI a model ID implies (``claude-*`` or ``gpt-*``), else ``None``."""
@@ -168,7 +175,8 @@ def required_agent_clis(models: object) -> frozenset[str]:
     or an unknown model prefix adds nothing (``agent.backend-health`` reports an invalid
     one).
     """
-    pins = (as_dict(models) or {}).values()
+    raw_models = as_dict(models) or {}
+    pins = (pin for key, pin in raw_models.items() if key in SPECIALISTS)
     pinned = (cli_for_model(pin.strip()) for pin in pins if isinstance(pin, str))
     return frozenset(cli for cli in pinned if cli)
 
@@ -213,6 +221,8 @@ class AgentSettings:
     # strict single pin and never falls back.
     specialist_models: Mapping[str, str | tuple[str, ...]] = field(default_factory=dict)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+    # Optional [models] codex_effort for Codex Specialists; None falls back to _CODEX_EFFORT.
+    codex_effort: str | None = None
     # Gateway-only pins (BOOLEY_GATEWAY_MODEL / _EFFORT) for gateway-routed Codex.
     model_pin: str | None = None
     effort_pin: str | None = None
@@ -298,7 +308,9 @@ class AgentSettings:
 
     def effort_for(self, cli: str) -> str | None:
         """Reasoning effort for a Specialist call on *cli*; ``None`` = the CLI's default."""
-        return (self.effort_pin or _CODEX_EFFORT) if cli == "codex" else None
+        if cli != "codex":
+            return None
+        return self.effort_pin or self.codex_effort or _CODEX_EFFORT
 
 
 _agent_settings: AgentSettings | None = None
@@ -652,25 +664,41 @@ def _list_entry_model(name: str, value: Any, index: int) -> str:
     return entry
 
 
-def parse_models_section(
-    models: Mapping[str, Any], default_cli: str
-) -> dict[str, str | tuple[str, ...]]:
-    """Check ``[models]``; return the Specialist -> model pins.
+def _parse_codex_effort(models: Mapping[str, Any]) -> str | None:
+    """Validate optional ``[models] codex_effort`` against ``CODEX_EFFORT_LEVELS``."""
+    if CODEX_EFFORT_KEY not in models:
+        return None
+    raw = models[CODEX_EFFORT_KEY]
+    if not isinstance(raw, str) or raw not in CODEX_EFFORT_LEVELS:
+        raise BackendConfigError(
+            f"booley.toml [models] {CODEX_EFFORT_KEY}={raw!r} is invalid; "
+            f"use one of {', '.join(repr(level) for level in CODEX_EFFORT_LEVELS)}.",
+            fix=(
+                f"set [models] {CODEX_EFFORT_KEY} to one of "
+                f"{', '.join(CODEX_EFFORT_LEVELS)}, or delete it to use the default 'high'"
+            ),
+        )
+    return raw
 
-    A value is one model ID (strict: it runs on its prefix's Agent CLI, no fallback) or
-    the hidden fallback list: a non-empty array of model IDs tried in order at launch
-    (ADR 0084 amendment, #2836; deliberately absent from user docs). The launch skips a
-    list entry whose Agent CLI the Sandbox does not offer or has no login, which lets
-    one list serve visitors logged in to different Agent CLIs. *default_cli* fills the
-    retired tier keys' migration text.
-    """
+
+def _parse_models(
+    models: Mapping[str, Any], default_cli: str
+) -> tuple[dict[str, str | tuple[str, ...]], str | None]:
+    """Validate ``[models]``; return ``(specialist_models, codex_effort)``."""
     if RETIRED_MODEL_KEYS & set(models):
         raise _retired_models_error(models, default_cli)
     # Sorted so the loader names the same key Doctor does when several are bad.
-    if unknown := sorted(set(models) - SPECIALISTS):
-        raise BackendConfigError(unknown_models_key_message(unknown[0]))
+    if unknown := sorted(set(models) - MODEL_KEYS):
+        valid = ", ".join(sorted(MODEL_KEYS))
+        keys = ", ".join(f"[models] {key}" for key in unknown)
+        raise BackendConfigError(
+            unknown_models_key_message(unknown[0]), fix=f"delete {keys}; valid keys are {valid}"
+        )
+    codex_effort = _parse_codex_effort(models)
     pins: dict[str, str | tuple[str, ...]] = {}
     for name, value in models.items():
+        if name == CODEX_EFFORT_KEY:
+            continue
         if isinstance(value, list):
             if not value:
                 raise BackendConfigError(
@@ -686,7 +714,22 @@ def parse_models_section(
                 "claude-* models run on Claude Code and gpt-* models on Codex."
             )
         pins[name] = model
-    return pins
+    return pins, codex_effort
+
+
+def parse_models_section(
+    models: Mapping[str, Any], default_cli: str
+) -> dict[str, str | tuple[str, ...]]:
+    """Check ``[models]``; return the Specialist -> model pins.
+
+    A value is one model ID (strict: it runs on its prefix's Agent CLI, no fallback) or
+    the hidden fallback list: a non-empty array of model IDs tried in order at launch
+    (ADR 0084 amendment, #2836; deliberately absent from user docs). The launch skips a
+    list entry whose Agent CLI the Sandbox does not offer or has no login, which lets
+    one list serve visitors logged in to different Agent CLIs. *default_cli* fills the
+    retired tier keys' migration text.
+    """
+    return _parse_models(models, default_cli)[0]
 
 
 def resolve_cli_policies(
@@ -733,11 +776,13 @@ def settings_from_data(
         logger.warning("booley.toml [models] is not a table; ignoring")
         models = {}
     pin = _gateway_pin(offered, policies)
+    specialist_models, codex_effort = _parse_models(models, default_cli)
     return AgentSettings(
         default_cli=default_cli,
         default_picked_at_launch=True,
         auth=policies,
-        specialist_models=parse_models_section(models, default_cli),
+        specialist_models=specialist_models,
+        codex_effort=codex_effort,
         model_pin=pin.model,
         effort_pin=pin.effort,
     )

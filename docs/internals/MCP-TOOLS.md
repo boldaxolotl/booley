@@ -232,9 +232,9 @@ seconds-based `AgentCallParams`, use `self.timeout_seconds()`, which rounds up.
 `--max-turns` and `--timeout` are human CLI controls and never appear in a
 Specialist's MCP schema, even one from `mcp_schema()`.
 
-A built-in Specialist's model comes from its `[models]` key. `[models]` accepts
-only built-in Specialist names, so a Project Specialist always runs on the
-built-in Specialist model of the Project's default Agent CLI.
+A built-in Specialist's model comes from its `[models]` key. For model pins,
+`[models]` accepts only built-in Specialist names, so a Project Specialist
+always runs on the built-in Specialist model of the Project's default Agent CLI.
 
 ### Direct `McpTool` subclasses
 

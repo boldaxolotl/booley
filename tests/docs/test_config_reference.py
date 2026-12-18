@@ -37,12 +37,24 @@ def test_config_reference_documents_known_booley_toml_table(table: str) -> None:
 
 
 def test_config_reference_lists_specialist_model_keys_exactly() -> None:
-    """CONFIG.md names exactly the Specialists a `[models]` key may pin."""
+    """CONFIG.md names every recognized `[models]` key."""
     reference = " ".join(CONFIG_REFERENCE.read_text(encoding="utf-8").split())
     sentence = re.search(r"The `\[models\]` keys are (.+?)\.", reference)
     assert sentence, "CONFIG.md must say 'The `[models]` keys are ...'"
     documented = re.findall(r"`([a-z_]+)`", sentence.group(1))
-    assert sorted(documented) == sorted(bc.SPECIALISTS)
+    assert sorted(documented) == sorted(bc.MODEL_KEYS)
+
+
+def test_config_reference_documents_codex_effort_default_and_levels() -> None:
+    """CONFIG.md documents codex_effort, its built-in default, and every supported level."""
+    from booley.config.gateway import CODEX_EFFORT_LEVELS
+
+    text = CONFIG_REFERENCE.read_text(encoding="utf-8")
+    default = AgentSettings(default_cli="codex").effort_for("codex")
+    assert default is not None
+    assert "`codex_effort`" in text and f"`{default}`" in text
+    for level in CODEX_EFFORT_LEVELS:
+        assert f"`{level}`" in text, level
 
 
 def test_default_model_table_matches_builtin_defaults() -> None:
