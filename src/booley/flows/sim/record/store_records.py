@@ -86,7 +86,7 @@ from .run_directory import (
     target_run_key,
 )
 from .test_run_binding import observation_test_runs
-from .test_run_files import TRACE_WARNING_CODE
+from .test_run_files import TRACE_VALIDATION_CODE, TRACE_WARNING_CODE
 
 #: The failure text of a build that reported neither a reason nor any output.
 BUILD_FAILED_REASON = "build failed"
@@ -1058,7 +1058,11 @@ def bundle_result(
         evidence=evidence,
         runtime_inputs=runtime_input_documents(request, bindings),
         diagnostics=tuple(
-            item for item in outcome.diagnostics if item.startswith("artifact_persistence:")
+            item
+            for item in outcome.diagnostics
+            if item.startswith(
+                ("artifact_persistence:", "reported trace artifact failed validation:")
+            )
         ),
         trace_warnings=tuple(
             warning
@@ -1155,7 +1159,14 @@ def _result_diagnostics(
 ) -> list[dict[str, object]]:
     """The Result's diagnostics: persistence notes, waveform warnings, then item errors."""
     entries = [
-        ("artifact_persistence" if item.startswith("artifact_persistence:") else "execution", item)
+        (
+            "artifact_persistence"
+            if item.startswith("artifact_persistence:")
+            else TRACE_VALIDATION_CODE
+            if item.startswith("reported trace artifact failed validation:")
+            else "execution",
+            item,
+        )
         for item in diagnostics
     ]
     entries.extend((TRACE_WARNING_CODE, warning) for warning in trace_warnings)
