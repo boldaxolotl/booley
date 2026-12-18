@@ -93,6 +93,48 @@ def test_is_app_server_invocation() -> None:
     ]
 
 
+def test_rewrite_login_argv() -> None:
+    mod = _load_launcher()
+
+    rewritten = [
+        ["login"],
+        ["-c", "model=gpt-6.1-sol", "login"],
+        ["--config=k=v", "login"],
+        ["-s", "read-only", "login"],
+        ["login", "-c", "k=v"],
+        ["login", "-cmodel=gpt-6.1-sol"],
+        ["login", "--config=k=v", "--enable", "foo", "--disable=bar"],
+        ["login", "-c", "status"],
+    ]
+    for argv in rewritten:
+        assert mod.rewrite_login_argv(argv) == [*argv, "--device-auth"], argv
+
+    unchanged = [
+        ["login", "--device-auth"],
+        ["login", "-c", "k=v", "--device-auth"],
+        ["login", "--with-api-key"],
+        ["login", "--with-access-token"],
+        ["login", "--help"],
+        ["login", "-h"],
+        ["--help", "login"],
+        ["login", "status"],
+        ["login", "-c", "k=v", "status"],
+        ["login", "help"],
+        ["login", "-c"],
+        ["login", "--"],
+        ["--", "login"],
+        ["-c", "login"],
+        ["login", "--unknown-flag"],
+        [],
+        ["--version"],
+        ["exec", "hi"],
+        ["logout"],
+        ["app-server"],
+    ]
+    for argv in unchanged:
+        assert mod.rewrite_login_argv(argv) == argv, argv
+
+
 def _line(payload: object) -> bytes:
     return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
@@ -230,6 +272,16 @@ def _assert_execv_resets_sigpipe(tmp_path: Path) -> None:
     )
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip() == "args:exec -s danger-full-access"
+
+    for args, expected in (
+        (("login",), "args:login --device-auth"),
+        (("login", "status"), "args:login status"),
+    ):
+        login_res = run_bounded_child(
+            [sys.executable, "-c", exec_script, str(SCRIPT), str(fake_ver), "normal", *args]
+        )
+        assert login_res.returncode == 0, login_res.stderr
+        assert login_res.stdout.strip() == expected
 
     pipe_res = run_bounded_child(
         [sys.executable, "-c", exec_script, str(SCRIPT), str(fake_ver), "broken-pipe", "--version"]
