@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from booley.runtime import job_records as jobrec
-from tests.sharing_error_support import hold_opens, hold_replaces
+from tests.sharing_error_support import hold_opens, hold_replaces, hold_unlinks
 
 _STARTED = "2026-07-04T13:15:02Z"
 _RUN_STARTED = "2026-07-04T13:45:02Z"  # promoted 30 min after submit
@@ -228,6 +228,20 @@ def test_delete_record_is_best_effort(
     jobrec.delete_record(rec.run_id, root=_jobs_env)
 
     assert (jobrec.read_record(rec.run_id, root=_jobs_env) is None) is not unlink_fails
+
+
+def test_delete_record_retries_transient_unlink_error(
+    _jobs_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = _rec(run_id="lint-busy-1")
+    jobrec.write_record(rec, root=_jobs_env)
+    target = _jobs_env / f"{rec.run_id}.json"
+    attempts = hold_unlinks(monkeypatch, {target: 1})
+
+    jobrec.delete_record(rec.run_id, root=_jobs_env)
+
+    assert attempts[target] == 2
+    assert jobrec.read_record(rec.run_id, root=_jobs_env) is None
 
 
 def test_explicit_none_disables_storage() -> None:

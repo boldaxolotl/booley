@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import os
 import stat
 import sys
 import threading
@@ -13,6 +14,7 @@ import pytest
 
 from booley.core.directories import RemovedDirectoryError, make_directories, run_roots, safe_rmtree
 from booley.core.sharing_retry import (
+    is_transient_sharing_error,
     link_file,
     open_with_sharing_retry,
     read_file_bytes,
@@ -261,9 +263,11 @@ def test_does_not_retry_posix_permission_errors(
     calls = _fail_first(monkeypatch, method, path, [PermissionError(13, "Permission denied")])
 
     with monkeypatch.context() as host:
+        if sys.platform != "win32":
+            mount_booley_dir(host, tmp_path, "ext4")
         if op in ("read", "write"):
-            # Only the open paths treat a bare EACCES as a transient C-runtime sharing error
-            # on Windows; replace and unlink run on the real host.
+            # On Windows, open paths treat a bare EACCES as a transient C-runtime
+            # sharing error; on POSIX native mounts, none of the primitives retry it.
             use_sys_platform(host, windows=False)
         with pytest.raises(PermissionError):
             run()
@@ -374,8 +378,11 @@ _REMAPPED_FILESYSTEMS = (
 )
 
 
+_REMAPPED_EACCES_OPS = pytest.mark.parametrize("op", ["replace", "unlink", "write", "read"])
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="a POSIX mount table names POSIX paths")
-@pytest.mark.parametrize("op", ["replace", "unlink"])
+@_REMAPPED_EACCES_OPS
 @pytest.mark.parametrize("filesystem", _REMAPPED_FILESYSTEMS)
 def test_retries_bare_eacces_on_remapped_mounts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, filesystem: str
@@ -428,7 +435,7 @@ def test_retries_bare_eacces_for_symlink_on_remapped_mount(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a POSIX mount table names POSIX paths")
-@pytest.mark.parametrize("op", ["replace", "unlink"])
+@_REMAPPED_EACCES_OPS
 def test_exhausted_bare_eacces_raises_on_remapped_mount(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
 ):
@@ -448,7 +455,7 @@ def test_exhausted_bare_eacces_raises_on_remapped_mount(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a POSIX mount table names POSIX paths")
-@pytest.mark.parametrize("op", ["replace", "unlink"])
+@_REMAPPED_EACCES_OPS
 @pytest.mark.parametrize(
     ("filesystem", "err_no"),
     [("ext4", errno.EACCES), ("tmpfs", errno.EACCES), (None, errno.EACCES), ("9p", errno.EPERM)],
@@ -469,3 +476,29 @@ def test_does_not_retry_bare_eacces_on_native_or_unknown_mount(
         run()
     assert len(calls) == 1
     assert delays == []
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="requires non-root POSIX directory search permissions",
+)
+def test_unsearchable_parent_preserves_original_error_in_classifier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    destination = locked / "target.json"
+    source = tmp_path / "staged.json"
+    source.write_bytes(b"payload")
+    mount_booley_dir(monkeypatch, tmp_path, "ext4")
+    use_sys_platform(monkeypatch, platform="linux")
+    original = PermissionError(errno.EACCES, "original-replace-denied")
+    locked.chmod(0o600)
+    try:
+        assert is_transient_sharing_error(original, destination) is False
+        _fail_first(monkeypatch, "replace", source, [original])
+        with pytest.raises(PermissionError) as exc_info:
+            replace_file(source, destination, sleep=lambda _: None)
+        assert exc_info.value is original
+    finally:
+        locked.chmod(0o700)

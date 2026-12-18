@@ -26,7 +26,7 @@ from tests.bwave.session_store_support import (
 )
 from tests.conftest import FST_HEADER_BYTES, MINIMAL_FST_BYTES
 from tests.path_tool_fake import PathToolFake
-from tests.sharing_error_support import hold_replaces, retry_delays_target, sharing_error
+from tests.sharing_error_support import hold_replaces, hold_writes
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
@@ -807,24 +807,15 @@ def test_save_sessions_retries_transient_staging_write_error(
 ) -> None:
     trace = tmp_path / "trace.fst"
     trace.write_bytes(MINIMAL_FST_BYTES)
-    pending = session_file.with_name(f"{session_file.name}.{os.getpid()}.tmp")
-    monkeypatch.setattr(retry_delays_target(), (0.0,) * 4)
-    real_write_text = Path.write_text
-    attempts = 0
-
-    def flaky_write_text(self: Path, *args: object, **kwargs: object) -> int:
-        nonlocal attempts
-        if self == pending:
-            attempts += 1
-            if attempts <= 3:
-                raise sharing_error()
-        return real_write_text(self, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(Path, "write_text", flaky_write_text)
+    attempts = hold_writes(
+        monkeypatch,
+        lambda path: path.parent == session_file.parent and path != session_file,
+        failures=3,
+    )
 
     sessions.register_trace(trace, alias="dut")
 
-    assert attempts == 4
+    assert len(attempts) == 4
     assert stored_sessions()["dut"]["trace"] == str(trace.resolve())
 
 

@@ -25,6 +25,7 @@ from booley.runtime.session import issuance_invalidation, session_runtime
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import sandbox_image
+from tests.sharing_error_support import hold_replaces, hold_unlinks
 from tests.subprocess_budget import run_bounded_child
 
 _TOKEN = "sk-ant-oat01-abcdef123456"  # claude: one-year setup-token
@@ -385,6 +386,25 @@ def test_codex_auth_link_replaces_legacy_copy_atomically(tmp_path, monkeypatch):
     # A second call with the link in place changes nothing.
     auth_token.link_codex_auth(source, destination, auth_token.VISITOR_AUTH)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["auth.json", "source.json"]
+
+
+def test_link_codex_auth_retries_transient_replace_and_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source.json"
+    destination = tmp_path / "auth.json"
+    source.write_text('{"OPENAI_API_KEY":"NEW_SYNTHETIC"}', encoding="utf-8")
+
+    replace_attempts = hold_replaces(monkeypatch, {destination: 1})
+    auth_token.link_codex_auth(source, destination, auth_token.VISITOR_AUTH)
+    assert replace_attempts[destination] == 2
+    assert destination.is_symlink()
+
+    source.unlink()
+    unlink_attempts = hold_unlinks(monkeypatch, {destination: 1})
+    auth_token.link_codex_auth(source, destination, auth_token.VISITOR_AUTH)
+    assert unlink_attempts[destination] == 2
+    assert not destination.exists() and not destination.is_symlink()
 
 
 def test_codex_subscription_plan_uses_cli_home(isolated_home, monkeypatch, tmp_path):

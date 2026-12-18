@@ -124,6 +124,34 @@ def hold_replaces(
     return attempts
 
 
+def hold_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    match: Callable[[Path], bool],
+    failures: int,
+    *,
+    winerror: int = 32,
+) -> list[Path]:
+    """Fail ``Path.write_text`` for paths matching ``match`` with a sharing violation.
+
+    The first ``failures`` matching writes fail, later ones succeed. Shrinks the
+    retry budget to ``failures + 1`` zero-delay retries and returns every
+    matching write attempt.
+    """
+    monkeypatch.setattr(retry_delays_target(), (0.0,) * (failures + 1))
+    attempts: list[Path] = []
+    real_write_text = Path.write_text
+
+    def write_text_with_holds(path: Path, *args: object, **kwargs: object) -> int:
+        if match(path):
+            attempts.append(path)
+            if len(attempts) <= failures:
+                raise sharing_error(winerror)
+        return real_write_text(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "write_text", write_text_with_holds)
+    return attempts
+
+
 def flaky(function: Callable[..., T], failures: int) -> tuple[Callable[..., T], list[int]]:
     """Wrap ``function`` so its first ``failures`` calls raise a sharing violation.
 

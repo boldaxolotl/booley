@@ -46,21 +46,26 @@ def is_transient_sharing_error(exc: OSError, path: Path | None = None) -> bool:
         and getattr(exc, "winerror", None) is None
         and exc.errno == errno.EACCES
     ):
-        probe = path.parent if path.is_symlink() else path
+        try:
+            probe = path.parent if path.is_symlink() else path
+        except OSError:
+            probe = path
         return remaps_ownership(probe) is True
     return False
 
 
-def is_transient_read_error(exc: OSError) -> bool:
+def is_transient_read_error(exc: OSError, path: Path | None = None) -> bool:
     """Match a sharing error raised by ``open()``, which goes through the C runtime.
 
     The Windows C runtime reports a sharing violation, or a file pending delete
     during a concurrent ``os.replace``, as plain ``EACCES`` without ``winerror``.
-    On POSIX a bare ``EACCES`` is a real permission error and is never retried.
+    On Linux, bare ``EACCES`` is also matched when ``path`` sits on a
+    host-remapped bind mount; on native POSIX mounts a bare ``EACCES`` is a real
+    permission error and is never retried.
     Callers that map "unreadable" to "absent" use this to tell a sharing error
     that outlasted the read retry budget apart from every other ``OSError``.
     """
-    if is_transient_sharing_error(exc):
+    if is_transient_sharing_error(exc, path):
         return True
     return (
         sys.platform == "win32"
@@ -149,21 +154,22 @@ def write_file_text(path: Path, text: str, *, sleep: Callable[[float], None] = t
 
 
 def read_file_bytes(path: Path, *, sleep: Callable[[float], None] = time.sleep) -> bytes:
-    """Read ``path``, tolerating a concurrent atomic replace on Windows.
+    """Read ``path``, tolerating a concurrent atomic replace on Windows or remapped mounts.
 
-    Counterpart of :func:`replace_file`: retries only the transient Windows
-    sharing errors, including the bare ``EACCES`` the C runtime raises from
-    ``open()``, with the same bounded backoff (about 1.1 s in total). A real
-    permission denial on Windows therefore raises after that backoff. The
-    last transient error, ``FileNotFoundError`` and every other ``OSError``
-    propagate unchanged, so an unreadable file is never reported as absent.
-    POSIX reads never hit the retry path.
+    Counterpart of :func:`replace_file`: retries transient Windows sharing
+    errors (including the bare ``EACCES`` the C runtime raises from ``open()``)
+    and, on Linux, bare ``EACCES`` on host-remapped bind mounts, with the same
+    bounded backoff (about 1.1 s in total). A real permission denial on Windows
+    or a remapped mount therefore raises after that backoff. The last transient
+    error, native POSIX ``EACCES``, ``FileNotFoundError`` and every other
+    ``OSError`` propagate unchanged, so an unreadable file is never reported as
+    absent.
     """
     for delay in _SHARING_RETRY_DELAYS_SECONDS:
         try:
             return _read_all(path)
         except PermissionError as exc:
-            if not is_transient_read_error(exc):
+            if not is_transient_read_error(exc, path):
                 raise
             logger.debug("Retrying read of %s after %s", path, exc)
             sleep(delay)
@@ -173,21 +179,21 @@ def read_file_bytes(path: Path, *, sleep: Callable[[float], None] = time.sleep) 
 def open_with_sharing_retry(
     open_once: Callable[[], _T], path: Path, *, sleep: Callable[[float], None] = time.sleep
 ) -> _T:
-    """Call ``open_once`` and retry it while Windows reports a sharing error.
+    """Call ``open_once`` and retry it while Windows or a remapped mount reports a sharing error.
 
     The ``os.open``-level counterpart of :func:`read_file_bytes` for openers
     that cannot use it: no-follow opens, bounded head reads and
     :func:`write_file_text`. Retries only
     the transient errors :func:`is_transient_read_error` matches, with the same
     bounded backoff (about 1.1 s in total). The last transient error and every
-    other error, including ``FileNotFoundError`` and a POSIX ``EACCES``,
-    propagate unchanged. ``path`` only names the file in the debug log.
+    other error, including ``FileNotFoundError`` and a native POSIX ``EACCES``,
+    propagate unchanged.
     """
     for delay in _SHARING_RETRY_DELAYS_SECONDS:
         try:
             return open_once()
         except PermissionError as exc:
-            if not is_transient_read_error(exc):
+            if not is_transient_read_error(exc, path):
                 raise
             logger.debug("Retrying open of %s after %s", path, exc)
             sleep(delay)
