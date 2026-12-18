@@ -213,6 +213,11 @@ def _build_tags(docker: FakeDocker, since: int = 0) -> list[str]:
         ),
         pytest.param({"network": "none"}, [["--network", "none"]], id="layout"),
         pytest.param({}, [["--iidfile", "staged.iid"]], id="staged-untagged"),
+        pytest.param(
+            {"metadata_file": Path("staged.metadata.json")},
+            [["--iidfile", "staged.iid"], ["--metadata-file", "staged.metadata.json"]],
+            id="metadata-file",
+        ),
     ],
 )
 def test_build_command_carries_provenance_labels_and_contexts(tmp_path, fields, expected) -> None:
@@ -316,9 +321,11 @@ def _parent_id(docker: FakeDocker, reference: str) -> str:
     return docker.images[reference]["Labels"][LABEL_IMAGE_PARENT_ID]
 
 
+@pytest.mark.parametrize("store", ["classic", "containerd"])
 def test_local_bootstrap_builds_booley_sandbox_on_the_host_standard_substrate(
-    source_checkout, monkeypatch, docker
+    source_checkout, monkeypatch, docker, store
 ) -> None:
+    docker.containerd_store = store == "containerd"
     _host_build(monkeypatch, source_checkout)
 
     assert _parent_id(docker, SANDBOX) == docker.images[SUBSTRATE]["Id"]
@@ -328,7 +335,8 @@ def test_local_bootstrap_builds_booley_sandbox_on_the_host_standard_substrate(
     assert labels[LABEL_WHEEL_SHA256]
     assert not [name for name in docker.images if name.startswith("booley-lifecycle-")]
     substrate, overlay = [call for call in docker.calls if call[0] == "build"][1:]
-    assert "--iidfile" in substrate + overlay and "-t" not in substrate + overlay
+    for call in (substrate, overlay):
+        assert "--iidfile" in call and "--metadata-file" in call and "-t" not in call
     assert any(
         word.startswith("booley-substrate=docker-image://booley-lifecycle-")
         and word.endswith(":parent")
@@ -336,6 +344,11 @@ def test_local_bootstrap_builds_booley_sandbox_on_the_host_standard_substrate(
     )
     tagged = {call[-1] for call in docker.calls if call[0] == "tag"}
     assert {tag for tag in tagged if not tag.endswith(":parent")} <= {BASE, SUBSTRATE, SANDBOX}
+    if store == "containerd":
+        inspected = [
+            call[2] for call in docker.calls if call[:2] == ["image", "inspect"] and len(call) > 2
+        ]
+        assert any(ref.startswith("sha256:c") for ref in inspected)
 
 
 def _stale_previous_host_path_image(docker: FakeDocker) -> None:
@@ -424,6 +437,62 @@ def test_project_after_bootstrap_builds_only_its_own_recipe(
         )
         assert own["Labels"][LABEL_IMAGE_PARENT_ID] == host_id
     assert result.selected_id == own["Id"]
+
+
+@pytest.mark.parametrize("recipe", ["manual-recipe", "requirements"])
+def test_containerd_store_stages_project_images(
+    source_checkout, tmp_path, monkeypatch, docker, recipe
+) -> None:
+    docker.containerd_store = True
+    _host_build(monkeypatch, source_checkout)
+    project = tmp_path / "project"
+    (project / ".booley" / "common" / "docker").mkdir(parents=True)
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    manual = recipe == "manual-recipe"
+    toml = b"[sandbox]\n" if manual else b'[sandbox]\npip_requirements = ["requirements.txt"]\n'
+    (project / ".booley" / "config" / "booley.toml").write_bytes(toml)
+    if manual:
+        (project / ".booley" / "common" / "docker" / "Dockerfile").write_bytes(
+            b"FROM booley-sandbox\nRUN true\n"
+        )
+    else:
+        (project / "requirements.txt").write_bytes(b"cocotb==2.0.0\n")
+    first = len(docker.calls)
+
+    result = harness_lifecycle.reconcile_planned(ProjectImageScope(project), Intent.ENSURE)
+
+    builds = [call for call in docker.calls[first:] if call[0] == "build"]
+    assert builds and all(
+        "--iidfile" in c and "--metadata-file" in c and "-t" not in c for c in builds
+    )
+    name = project_image.project_image_name(project)
+    own = docker.images[name]
+    assert result.selected_id == own["Id"]
+    parent_ref = SANDBOX if manual else f"{name}-substrate"
+    assert own["Labels"][LABEL_IMAGE_PARENT_ID] == docker.images[parent_ref]["Id"]
+    assert not [tag for tag in docker.images if tag.startswith("booley-lifecycle-")]
+
+
+@pytest.mark.parametrize(
+    ("containerd", "match"),
+    [
+        pytest.param(
+            True,
+            r"neither --iidfile digest sha256:c[0-9a-f]{63} "
+            r"nor build metadata manifest digest sha256:[0-9a-f]{64} is inspectable",
+            id="containerd",
+        ),
+        pytest.param(False, r"build metadata reported the same digest", id="classic-same-digest"),
+    ],
+)
+def test_staged_build_fails_cleanly_when_neither_digest_is_inspectable(
+    source_checkout, monkeypatch, docker, containerd, match
+) -> None:
+    owner.acquire(source_checkout, verbose=False)
+    docker.containerd_store = containerd
+    docker.after_build = {"<output>": None}
+    with pytest.raises(ImageLifecycleError, match=match):
+        _host_build(monkeypatch, source_checkout)
 
 
 _PYVER = f"{sys.version_info.major}.{sys.version_info.minor}"

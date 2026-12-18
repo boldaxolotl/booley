@@ -58,6 +58,7 @@ from booley.runtime.images.image_contract import (
     build_contract_labels,
     compute_input_hash,
     packaged_layer_inputs,
+    read_build_metadata_digest,
     read_iidfile,
     repo_layer_inputs,
 )
@@ -193,6 +194,7 @@ class _DockerBuildSpec:
     context: Path
     exists: bool
     iidfile: Path
+    metadata_file: Path | None = None
     image: str = BASE_IMAGE
     build_note: str = "this can take 20-30 minutes on first build"
     build_contexts: tuple[tuple[str, str], ...] = ()
@@ -439,7 +441,10 @@ def _docker_build_command(spec: _DockerBuildSpec) -> list[str]:
     build_cmd += spec.build_args
     for name, source in sorted(spec.build_contexts):
         build_cmd += ["--build-context", f"{name}={source}"]
-    build_cmd += ["--iidfile", str(spec.iidfile), "-f", str(spec.dockerfile), str(spec.context)]
+    build_cmd += ["--iidfile", str(spec.iidfile)]
+    if spec.metadata_file is not None:
+        build_cmd += ["--metadata-file", str(spec.metadata_file)]
+    build_cmd += ["-f", str(spec.dockerfile), str(spec.context)]
     return build_cmd
 
 
@@ -529,7 +534,10 @@ def required_capacity_gib(lifecycle_plan: LifecyclePlan) -> int | None:
 
 
 class _IncrementalBuildAdapter:
-    """Build role-specific images untagged, by ``--iidfile``, without moving managed tags."""
+    """Build role-specific images untagged via ``--iidfile`` and build metadata.
+
+    Resolves an inspectable daemon image ID without moving managed tags.
+    """
 
     def __init__(
         self,
@@ -561,16 +569,45 @@ class _IncrementalBuildAdapter:
                 f"could not resolve prepared parent {parent_reference!r} for {node.reference}"
             )
         self._materialize_managed_project_recipe(node)
-        self._build_role(node, iidfile, parent_reference, parent_id)
+        metadata_file = iidfile.with_name(f"{iidfile.name}.metadata.json")
+        iidfile.unlink(missing_ok=True)
+        metadata_file.unlink(missing_ok=True)
+        self._build_role(node, iidfile, parent_reference, parent_id, metadata_file=metadata_file)
+        built = self._resolve_staged_image_id(node, iidfile, metadata_file)
+        if node.manual_parent is not None:
+            self._verify_manual_ancestry(built, parent_id)
+        return built
+
+    def _resolve_staged_image_id(self, node: ImageNode, iidfile: Path, metadata_file: Path) -> str:
+        """Return an inspectable daemon image ID for a staged untagged build."""
         try:
-            built = read_iidfile(iidfile)
+            iid = read_iidfile(iidfile)
         except ImageContractError as exc:
             raise ImageLifecycleError(
                 f"{node.reference} build produced no image ID: {exc}"
             ) from exc
-        if node.manual_parent is not None:
-            self._verify_manual_ancestry(built, parent_id)
-        return built
+        resolved = self.docker.image_id(iid)
+        if resolved is not None:
+            return resolved
+        try:
+            manifest_digest = read_build_metadata_digest(metadata_file)
+        except ImageContractError as exc:
+            raise ImageLifecycleError(
+                f"{node.reference}: staged image {iid} is not inspectable by Docker and "
+                f"build metadata provided no usable manifest digest ({exc})"
+            ) from exc
+        if manifest_digest == iid:
+            raise ImageLifecycleError(
+                f"{node.reference}: staged image {iid} is not inspectable by Docker "
+                "(build metadata reported the same digest)"
+            )
+        resolved = self.docker.image_id(manifest_digest)
+        if resolved is None:
+            raise ImageLifecycleError(
+                f"{node.reference}: neither --iidfile digest {iid} nor build metadata "
+                f"manifest digest {manifest_digest} is inspectable by Docker"
+            )
+        return resolved
 
     def _acquire_runtime_base(self, node: ImageNode) -> str:
         """Host Bootstrap reuses a provenance-matching runtime base or builds one."""
@@ -640,7 +677,13 @@ class _IncrementalBuildAdapter:
                     raise ImageLifecycleError(str(exc)) from exc
 
     def _build_role(
-        self, node: ImageNode, iidfile: Path, parent_reference: str | None, parent_id: str | None
+        self,
+        node: ImageNode,
+        iidfile: Path,
+        parent_reference: str | None,
+        parent_id: str | None,
+        *,
+        metadata_file: Path | None = None,
     ) -> None:
         root = self.source_root
         build_context, contexts, build_args = self._role_build_inputs(node, root, parent_reference)
@@ -650,6 +693,7 @@ class _IncrementalBuildAdapter:
                 context=prepared_context,
                 exists=False,
                 iidfile=iidfile,
+                metadata_file=metadata_file,
                 image=node.reference,
                 build_contexts=contexts,
                 build_args=build_args,

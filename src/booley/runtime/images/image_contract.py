@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 from booley.config.sandbox import project_image_name_for_identity
-from booley.core.boundary import BoundaryError
+from booley.core.boundary import BoundaryError, require_dict, require_str
 from booley.core.differences import format_differences
 from booley.core.file_hash import file_sha256
 from booley.runtime.images.image_identity import (
@@ -473,6 +473,21 @@ def read_iidfile(path: Path) -> str:
         raise ImageContractError(f"could not read iidfile {path}: {exc}") from exc
     _check(is_local_image_id(raw), f"malformed iidfile {path}: {raw!r}")
     return raw
+
+
+def read_build_metadata_digest(path: Path) -> str:
+    """Read and validate ``containerimage.digest`` written by ``--metadata-file``."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ImageContractError(f"could not read build metadata {path}: {exc}") from exc
+    try:
+        document = require_dict(json.loads(raw), field="build metadata")
+        digest = require_str(document, "containerimage.digest")
+    except (json.JSONDecodeError, BoundaryError) as exc:
+        raise ImageContractError(f"malformed build metadata {path}: {exc}") from exc
+    _check(is_local_image_id(digest), f"malformed containerimage.digest in {path}: {digest!r}")
+    return digest
 
 
 def _is_live_tag(reference: str) -> bool:
