@@ -280,9 +280,12 @@ class DockerPort(Protocol):
 
 
 class TransactionBuildPort(Protocol):
-    """Role-aware builder: ``prepare`` returns a build's image ID (also written to *iidfile*).
+    """Role-aware builder: ``prepare`` stages via ``--iidfile`` and returns an inspectable image ID.
 
-    A pull or runtime-base acquisition returns a reference instead. It never writes a managed tag.
+    When the daemon indexes an untagged staged image by its manifest digest rather than the
+    ``--iidfile`` config digest, ``prepare`` resolves the inspectable daemon image ID from build
+    metadata. A pull or runtime-base acquisition returns a reference instead. It never writes a
+    managed tag.
     """
 
     source_root: Path | None
