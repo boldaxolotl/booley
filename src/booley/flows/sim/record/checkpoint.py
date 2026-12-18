@@ -37,7 +37,7 @@ _MAX_INLINE_DIAGNOSTICS_BYTES = 4 * 1024
 _REQUIRED_EVIDENCE_KINDS = frozenset(
     {"live_run_log", "trace", "coverage_record_manifest", "coverage_test_run"}
 )
-_TRACE_WARNING_CODE = "trace_conversion"
+_TRACE_DIAGNOSTIC_CODES = frozenset({"trace_conversion", "trace_validation"})
 _ELAB_ONLY_MODES = frozenset(
     {SimulationMode.ELAB_ONLY.value, SimulationMode.ELAB_ONLY_STANDALONE.value}
 )
@@ -114,7 +114,7 @@ def _is_required_evidence(item: object) -> bool:
 
 def _is_required_diagnostic(item: object) -> bool:
     return isinstance(item, Mapping) and (
-        item.get("code") == _TRACE_WARNING_CODE or item.get("severity") == "error"
+        item.get("code") in _TRACE_DIAGNOSTIC_CODES or item.get("severity") == "error"
     )
 
 

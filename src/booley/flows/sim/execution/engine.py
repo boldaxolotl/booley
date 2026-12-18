@@ -1385,7 +1385,7 @@ class SimulationExecution:
         processing_started = time.monotonic()
         output = process.stdout + ("\n" + process.stderr if process.stderr else "")
         logs = _persist_run_logs(attempt, output)
-        trace = _trace_artifact(attempt, adapter, trace_policy)
+        trace, adapter = _reconcile_trace(handle, attempt, adapter, trace_policy)
         compatibility = _compatibility_artifacts(attempt, compatibility_policy)
         if adapter is not None:
             terminal = attempt.identity.result_path
@@ -1399,13 +1399,6 @@ class SimulationExecution:
                     terminal.stat().st_size,
                     attempt.test_names,
                 ),
-            )
-        if attempt.trace_requested and trace is None and adapter is not None and adapter.passed:
-            adapter = _missing_trace_result(adapter)
-        if attempt.trace_requested and trace is None and _is_artifact_failure(adapter):
-            assert trace_policy is not None, "a requested trace always has a policy"
-            adapter = _with_trace_diagnosis(
-                adapter, _trace_candidates_clause(handle, attempt, trace_policy)
             )
         tests = _test_outcomes(handle, attempt, process, build, adapter, output, logs, trace)
         tests = _attach_group_telemetry(
@@ -2383,24 +2376,47 @@ def _persist_run_logs(attempt: _Attempt, output: str) -> tuple[SimulationArtifac
 
 def _trace_artifact(
     attempt: _Attempt, adapter: AdapterResult | None, trace_policy: TraceArtifactPolicy | None
-) -> SimulationArtifactEvidence | None:
+) -> tuple[SimulationArtifactEvidence | None, str | None]:
     trace = adapter.trace if adapter is not None else None
     if trace_policy is None or trace is None or trace.status != "ok":
-        return None
+        return None, None
     try:
         evidence = trace_policy.validate_reported(trace.path)
-    except ArtifactValidationError:
-        return None
-    return SimulationArtifactEvidence(
-        "trace",
-        str(evidence.path),
-        evidence.size,
-        attempt.test_names,
-        trace.top_scope,
-        trace.signal_count,
-        trace.total_ticks,
-        trace.warnings,
+    except ArtifactValidationError as exc:
+        return None, str(exc)
+    return (
+        SimulationArtifactEvidence(
+            "trace",
+            str(evidence.path),
+            evidence.size,
+            attempt.test_names,
+            trace.top_scope,
+            trace.signal_count,
+            trace.total_ticks,
+            trace.warnings,
+        ),
+        None,
     )
+
+
+def _reconcile_trace(
+    handle: TargetHandle,
+    attempt: _Attempt,
+    adapter: AdapterResult | None,
+    trace_policy: TraceArtifactPolicy | None,
+) -> tuple[SimulationArtifactEvidence | None, AdapterResult | None]:
+    trace, trace_error = _trace_artifact(attempt, adapter, trace_policy)
+    if attempt.trace_requested and trace is None and adapter is not None:
+        if adapter.passed:
+            adapter = _missing_trace_result(adapter, trace_error=trace_error)
+        elif trace_error is not None:
+            adapter = _attach_trace_rejection(adapter, trace_error)
+    if attempt.trace_requested and trace is None and _is_artifact_failure(adapter):
+        assert trace_policy is not None, "a requested trace always has a policy"
+        adapter = _with_trace_diagnosis(
+            adapter, _trace_candidates_clause(handle, attempt, trace_policy)
+        )
+    return trace, adapter
 
 
 def _compatibility_artifacts(
@@ -2421,11 +2437,20 @@ def _trace_artifact_policy(handle: TargetHandle, attempt: _Attempt) -> TraceArti
     )
 
 
-def _missing_trace_result(adapter: AdapterResult) -> AdapterResult:
+def _rejected_trace_detail(trace_error: str) -> str:
+    return f"reported trace artifact failed validation: {trace_error}"
+
+
+def _missing_trace_result(
+    adapter: AdapterResult, *, trace_error: str | None = None
+) -> AdapterResult:
+    detail = (
+        f"the simulation passed, but {_rejected_trace_detail(trace_error)}"
+        if trace_error is not None
+        else _NO_WAVEFORM + _NO_WAVEFORM_REMEDY
+    )
     tests = tuple(
-        replace(test, verdict="inconclusive", detail=_NO_WAVEFORM + _NO_WAVEFORM_REMEDY)
-        if test.verdict == "pass"
-        else test
+        replace(test, verdict="inconclusive", detail=detail) if test.verdict == "pass" else test
         for test in adapter.test_results
     )
     return replace(
@@ -2433,8 +2458,23 @@ def _missing_trace_result(adapter: AdapterResult) -> AdapterResult:
         passed=False,
         inconclusive=True,
         failure_kind="artifact",
-        detail=_NO_WAVEFORM + _NO_WAVEFORM_REMEDY,
+        detail=detail,
         test_results=tests,
+    )
+
+
+def _attach_trace_rejection(adapter: AdapterResult, trace_error: str) -> AdapterResult:
+    diagnostic = _rejected_trace_detail(trace_error)
+    fallback = f"{_NO_SENTINEL}; {diagnostic}"
+    tests = tuple(
+        replace(test, detail=fallback)
+        if test.verdict == "inconclusive" and not test.detail
+        else test
+        for test in adapter.test_results
+    )
+    detail = fallback if adapter.inconclusive and not adapter.detail else adapter.detail
+    return replace(
+        adapter, detail=detail, test_results=tests, diagnostics=(*adapter.diagnostics, diagnostic)
     )
 
 

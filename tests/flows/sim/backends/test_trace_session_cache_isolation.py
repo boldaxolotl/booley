@@ -89,12 +89,12 @@ def test_start_fifo_streams_into_the_session_store_path(tmp_path, cache_root):
         (1_000_000, 2_000_000),
         # copy2 preserves mtime; on that tie reports name the host-visible published file.
         (2_000_000, 2_000_000),
+        # Mount timestamp truncation can leave the published copy slightly older than /tmp.
+        (2_000_000.5, 2_000_000.0),
     ],
-    ids=["fresher-published", "equal-mtime"],
+    ids=["fresher-published", "equal-mtime", "truncated-published-mtime"],
 )
-def test_published_store_beats_cache_unless_cache_is_newer(
-    tmp_path, cache_root, cached_mtime, published_mtime
-):
+def test_published_store_beats_cache(tmp_path, cache_root, cached_mtime, published_mtime):
     work = tmp_path / "sim"
     work.mkdir()
 
@@ -109,6 +109,24 @@ def test_published_store_beats_cache_unless_cache_is_newer(
         os.utime(published, (published_mtime, published_mtime))
 
         assert session.find() == published
+
+
+def test_publish_bwave_overwrites_existing_dest_regardless_of_mtime(tmp_path, cache_root):
+    work = tmp_path / "sim"
+    work.mkdir()
+    fresh_bytes = MINIMAL_FST_BYTES[:-1] + b"\x01"
+
+    with _cache_patch(cache_root):
+        session = TraceSession(work)
+        session.work_bwave_path.write_bytes(MINIMAL_FST_BYTES)
+        os.utime(session.work_bwave_path, (2_000_000, 2_000_000))
+        session.bwave_path.write_bytes(fresh_bytes)
+        os.utime(session.bwave_path, (1_000_000, 1_000_000))
+
+        published = session.publish_bwave(session.bwave_path)
+
+    assert published == session.work_bwave_path
+    assert session.work_bwave_path.read_bytes() == fresh_bytes
 
 
 def test_reset_for_run_removes_every_candidate_from_an_earlier_attempt(tmp_path, cache_root):

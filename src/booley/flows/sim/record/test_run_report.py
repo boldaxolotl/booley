@@ -501,6 +501,8 @@ def _row_path_lines(row: Mapping[str, object], found: TestRunFiles) -> list[str]
     if found.trace is not None:
         lines.append(f"      waveform: {found.trace.resolve()}")
         lines.extend(f"        {warning}" for warning in found.trace_warnings)
+    elif found.trace_warnings:
+        lines.extend(f"      waveform: {warning}" for warning in found.trace_warnings)
     return lines
 
 

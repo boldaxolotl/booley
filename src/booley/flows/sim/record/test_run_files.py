@@ -39,6 +39,9 @@ TRACE_KIND = "trace"
 #: Diagnostic code of a ``bwave build`` warning from converting that waveform.
 TRACE_WARNING_CODE = "trace_conversion"
 
+#: Diagnostic code of a reported trace artifact rejected by validation.
+TRACE_VALIDATION_CODE = "trace_validation"
+
 
 @dataclass(frozen=True, slots=True)
 class TestRunFiles:
@@ -149,7 +152,7 @@ def _trace_warnings(diagnostics: Sequence[object]) -> tuple[str, ...]:
     for entry in diagnostics:
         if not isinstance(entry, Mapping):
             raise TypeError("diagnostic entry must be a mapping")
-        if entry.get("code") == TRACE_WARNING_CODE:
+        if entry.get("code") in (TRACE_WARNING_CODE, TRACE_VALIDATION_CODE):
             message = entry["message"]
             if not isinstance(message, str):
                 raise TypeError("trace warning message must be a string")
