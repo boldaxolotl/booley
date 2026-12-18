@@ -122,6 +122,17 @@ def _set_free_space(monkeypatch: pytest.MonkeyPatch, gib: int) -> None:
     monkeypatch.setattr("shutil.disk_usage", lambda _path: disk_usage(100, 88, gib * 2**30))
 
 
+def _set_capacity_platform(monkeypatch: pytest.MonkeyPatch, platform: str) -> None:
+    """Make only ``_capacity`` see *platform* so real subprocess helpers stay native."""
+    from booley.runtime.images import _capacity
+
+    class _PlatformSys:
+        def __getattr__(self, name: str) -> object:
+            return platform if name == "platform" else getattr(sys, name)
+
+    monkeypatch.setattr(_capacity, "sys", _PlatformSys(), raising=False)
+
+
 @pytest.mark.parametrize(
     ("announce", "chatter"), [(True, ""), (True, "compiler chatter"), (False, "")]
 )
@@ -228,7 +239,7 @@ def test_docker_build_refuses_low_capacity_before_starting(
     expected_root: str,
 ) -> None:
     docker = _docker(tmp_path, monkeypatch, info=(0, info), **extra_replies)
-    monkeypatch.setattr(sys, "platform", platform)
+    _set_capacity_platform(monkeypatch, platform)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     _set_free_space(monkeypatch, 12)
@@ -320,7 +331,7 @@ def test_non_local_docker_storage_skips_preflight_with_one_line_notice(
         info = _info(str(tmp_path / "missing-docker-root"))
     docker = _docker(tmp_path, monkeypatch, info=(0, info), **extra_replies)
     if platform is not None:
-        monkeypatch.setattr(sys, "platform", platform)
+        _set_capacity_platform(monkeypatch, platform)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     if case != "missing-local-root":
