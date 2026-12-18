@@ -102,6 +102,7 @@ def test_rewrite_login_argv() -> None:
         ["--config=k=v", "login"],
         ["-s", "read-only", "login"],
         ["login", "-c", "k=v"],
+        ["login", "-cmodel=gpt-6.1-sol"],
         ["login", "--config=k=v", "--enable", "foo", "--disable=bar"],
         ["login", "-c", "status"],
     ]

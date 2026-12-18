@@ -69,7 +69,7 @@ _APP_SERVER_VALUE_FLAGS = _GLOBAL_VALUE_FLAGS | frozenset(
 _GLOBAL_EXIT_FLAGS = frozenset({"-h", "--help", "-V", "--version"})
 _EXEC_REWRITE_SANDBOX_VALUES = frozenset({"read-only", "workspace-write"})
 _LOGIN_VALUE_FLAGS = frozenset({"-c", "--config", "--enable", "--disable"})
-_LOGIN_VALUE_PREFIXES = ("-c=", "--config=", "--enable=", "--disable=")
+_LOGIN_VALUE_PREFIXES = ("-c", "--config=", "--enable=", "--disable=")
 _NON_SERVING_FLAGS = frozenset({"-h", "--help", "--print-startup-config"})
 _NON_SERVING_SUBCOMMANDS = frozenset(
     {"daemon", "proxy", "generate-ts", "generate-json-schema", "help"}
