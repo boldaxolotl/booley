@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -77,7 +76,7 @@ from booley.runtime import paths as runtime_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
-from tests.bwave.session_store_support import isolate_temporary_store
+from tests.bwave.session_store_support import install_truncating_copy2, isolate_temporary_store
 from tests.canned_process_support import canned_command, measured_flow
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session, split_invoker
@@ -2341,19 +2340,15 @@ def test_traced_simulation_passes_with_published_trace_when_mount_truncates_mtim
 ) -> None:
     isolate_temporary_store(monkeypatch, tmp_path)
     answer_vcd_build(fake_native_binary(tmp_path / "bwave-bin", monkeypatch))
-    real_copy2 = shutil.copy2
-
-    def truncating_copy2(src, dst, *args, **kwargs):
-        out = real_copy2(src, dst, *args, **kwargs)
-        mtime = Path(src).stat().st_mtime - 0.5
-        os.utime(dst, (mtime, mtime))
-        return out
-
-    monkeypatch.setattr(shutil, "copy2", truncating_copy2)
+    install_truncating_copy2(monkeypatch)
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(
+        '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8", newline="\n"
+    )
     (tmp_path / "run").mkdir()
-    work_dir = prepared.build_root
+    work_dir = _evidence_path(handle).parent
 
     def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
         del timeout
@@ -2368,7 +2363,7 @@ def test_traced_simulation_passes_with_published_trace_when_mount_truncates_mtim
         _, trace_res = finalize_trace(
             current,
             cast(subprocess.Popen[str], SimpleNamespace(returncode=0)),
-            convert_timeout_s=30,
+            convert_timeout_s=hang_guard_s(),
             raw_vcd=vcd,
         )
         res = AdapterResult(
@@ -2404,42 +2399,49 @@ def test_traced_simulation_passes_with_published_trace_when_mount_truncates_mtim
         pytest.param(
             True, 0, "adapter detail", "inconclusive", "", id="inconclusive-empty-test-detail"
         ),
+        pytest.param(True, 0, "", "inconclusive", None, id="inconclusive-empty-adapter-detail"),
     ],
 )
 def test_non_passing_sim_surfaces_rejected_trace(
-    tmp_path: Path, inconclusive: bool, rc: int, detail: str, verdict: str, test_detail: str
+    tmp_path: Path, inconclusive: bool, rc: int, detail: str, verdict: str, test_detail: str | None
 ) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
     (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     (tmp_path / ".booley" / "config" / "booley.toml").write_text(
-        '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
+        '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8", newline="\n"
     )
     (tmp_path / "run").mkdir()
     outside = tmp_path / "outside" / "trace.fst"
+    names = () if test_detail is None else ("smoke",)
 
     def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
         del timeout
         outside.parent.mkdir(exist_ok=True)
         outside.write_bytes(b"outside")
+        test_results = (
+            ()
+            if test_detail is None
+            else (AdapterTestResult("smoke", verdict, detail=test_detail),)
+        )
         res = AdapterResult(
             False,
             inconclusive,
             0,
-            ("smoke",),
+            names,
             simulator_returncode=rc,
             detail=detail,
-            test_results=(AdapterTestResult("smoke", verdict, detail=test_detail),),
+            test_results=test_results,
             trace=AdapterTraceResult("ok", path=str(outside)),
         )
-        _write_transport(handle, prepared, ("smoke",), res, adapter=prepared.eda_tool)
+        _write_transport(handle, prepared, names, res, adapter=prepared.eda_tool)
         return SubprocessResult(returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n")
 
     outcome = _run_execution(
         handle,
         prepared,
         invoke,
-        ("smoke",),
+        names,
         cocotb=False,
         options=SimulationOptions(trace=True),
         trace_mode=TraceMode.VCD_FIFO,

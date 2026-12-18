@@ -8,9 +8,7 @@ store-queryability probe that needs the native binary.
 
 from __future__ import annotations
 
-import os
 import re
-import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -18,6 +16,7 @@ from typing import NamedTuple
 
 import pytest
 from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
+from tests.bwave.session_store_support import install_truncating_copy2
 from tests.conftest import MINIMAL_FST_BYTES
 
 from booley.bwave import waveform_store
@@ -410,15 +409,7 @@ def test_trace_finalization_reports_published_path_when_mount_truncates_mtime(
     adapter: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, fake_launch, run
 ) -> None:
     """#7775: mount mtime truncation on copy2 must not cause finalization to report /tmp cache."""
-    real_copy2 = shutil.copy2
-
-    def truncating_copy2(src, dst, *args, **kwargs):
-        result = real_copy2(src, dst, *args, **kwargs)
-        mtime = Path(src).stat().st_mtime - 0.5
-        os.utime(dst, (mtime, mtime))
-        return result
-
-    monkeypatch.setattr(shutil, "copy2", truncating_copy2)
+    install_truncating_copy2(monkeypatch)
     if adapter == "verilator":
         answer_vcd_build(fake_native_binary(tmp_path / "bwave-bin", monkeypatch))
         dirs = Dirs(tmp_path / "build", tmp_path / "run", tmp_path / "work")

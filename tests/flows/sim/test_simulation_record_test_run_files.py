@@ -345,6 +345,32 @@ def test_passing_test_run_of_a_traced_run_shows_its_waveform(
     )
 
 
+def test_failing_traced_run_surfaces_rejected_trace_validation_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#7775: a failing simulation keeps its verdict and surfaces trace validation rejections."""
+    outside = tmp_path / "outside" / "trace.fst"
+
+    def fail_with_outside_trace(launch: Launch) -> SubprocessResult:
+        del launch
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        outside.write_bytes(b"waveform")
+        return SubprocessResult(
+            returncode=1, stdout=f"[SIM_RESULT] FAILED\nTRACE_OK: {outside}\n", duration_s=0.1
+        )
+
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"lite": ["irq"]}, fail_with_outside_trace, trace=True
+    )
+    document, _ = _only_work_item(tmp_path)
+    assert document["grade"] == "fail"
+    assert any(
+        item["code"] == "trace_validation" and "escapes its allowed roots" in item["message"]
+        for item in document["diagnostics"]
+    )
+    assert any("escapes its allowed roots" in line for line in _card(run))
+
+
 def test_build_failure_has_no_log_line_and_null_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
