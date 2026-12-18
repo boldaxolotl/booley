@@ -160,12 +160,9 @@ class TargetCatalog:
             path: doc for path, doc in documents.items() if path not in rejected_cores
         }
         # Intentional private adapter seam: discovery stays behind this catalog.
-        declarations = target_enumeration._target_declarations(  # pyright: ignore[reportPrivateUsage]
-            root, documents=runnable_documents
-        )
-        raw_declarations = target_enumeration._target_declarations(  # pyright: ignore[reportPrivateUsage]
-            root, documents=documents
-        )
+        enumerate_declarations = target_enumeration._target_declarations  # pyright: ignore[reportPrivateUsage]
+        declarations = enumerate_declarations(root, documents=runnable_documents)
+        raw_declarations = enumerate_declarations(root, documents=documents)
         if core_discovery.target_snapshot_id(root) != snapshot_id:
             raise StaleTargetCatalogError(
                 f"Target inputs for {root} changed while the catalog was being built"
