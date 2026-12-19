@@ -118,6 +118,7 @@ class FlexNetRelay:
         self.config = config
         self._route_servers: list[asyncio.Server] = []
         self._health_server: asyncio.Server | None = None
+        self._closed = asyncio.Event()
         self._active_connections = 0
         self._connection_serial = 0
 
@@ -135,6 +136,7 @@ class FlexNetRelay:
 
     async def start(self) -> None:
         """Bind every listener atomically; close partial startup on failure."""
+        self._closed.clear()
         try:
             for route in self.config.routes:
                 server = await asyncio.start_server(
@@ -162,12 +164,13 @@ class FlexNetRelay:
         await asyncio.gather(*(server.wait_closed() for server in servers))
         self._route_servers.clear()
         self._health_server = None
+        self._closed.set()
 
     async def serve_forever(self) -> None:
         """Start all listeners and serve until cancellation or termination."""
         await self.start()
         try:
-            await asyncio.Event().wait()
+            await self._closed.wait()
         finally:
             await self.close()
 
