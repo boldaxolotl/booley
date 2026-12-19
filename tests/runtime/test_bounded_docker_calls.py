@@ -74,15 +74,6 @@ def _sites() -> list[_Site]:
             | {"missing": "DockerCapacityError", "timeout": "DockerCapacityError"},
         ),
         _Site(
-            "image_lifecycle repo_digests",
-            image_lifecycle,
-            ["docker", "image", "inspect"],
-            15,
-            lambda _root: cli.repo_digests("img"),
-            "[]",
-            {"ok": "returned:()"} | _same("ImageLifecycleError"),
-        ),
-        _Site(
             "image_lifecycle image_references",
             image_lifecycle,
             ["docker", "image", "ls", "--no-trunc"],

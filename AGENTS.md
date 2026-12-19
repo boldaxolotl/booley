@@ -80,6 +80,17 @@ simulation, synthesis, linting, and measurement workflows.
 - Keep implementation plans under `docs/plans/`. Plans are local-only artifacts
   and must not be committed to version control.
 
+## Documentation Map
+
+- **Architecture:** `docs/internals/ARCHITECTURE.md`
+- **Glossaries:** `GLOSSARY-MAP.md` and `docs/GLOSSARY.md`
+- **Coding principles:** `docs/internals/CODING_PRINCIPLES.md`
+- **Documentation principles:** `docs/internals/DOCS_PRINCIPLES.md` and
+  `docs/internals/USER_DOCS_PRINCIPLES.md`
+- **ADRs:** `docs/adr/` (rules in `docs/adr/README.md`)
+- **Contributing and CI policy:** `docs/internals/CONTRIBUTING.md` and
+  `.github/ci/README.md`
+
 ## Agent skills
 
 - **Confidential vocabulary:** When changing banned terms or their CI

@@ -56,7 +56,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/flows/sim/test_compiler_cache.py",
     "tests/flows/sim/test_coverage_record_reference_host.py",
     "tests/flows/sim/test_coverage_sqlite_host.py",
-    "tests/flows/sim/test_coverage_waiver_conversion_host.py",
     "tests/flows/sim/test_coverage_waivers_host.py",
     "tests/flows/sim/test_elab_only.py",
     "tests/flows/sim/test_execution_engine.py",

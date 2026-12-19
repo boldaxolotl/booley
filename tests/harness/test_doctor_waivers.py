@@ -8,8 +8,7 @@ from booley.audit.doctor_waivers import DoctorWaiverError, load_doctor_waivers, 
 from booley.harness import doctor, doctor_shared
 from booley.presentation import colors
 from tests.harness.doctor_environment_support import patch_doctor_environment
-from tests.harness.doctor_run_support import forward_to_git, git_init, write_project
-from tests.harness.setup.hook_shim_support import install_old_hooks
+from tests.harness.doctor_run_support import write_project
 
 
 def _write(tmp_path, body: str) -> None:
@@ -136,47 +135,24 @@ def test_reporter_dedupes_by_check_subject_and_key(capsys):
 
 
 def test_doctor_subject_waiver_keeps_the_sibling_warning(tmp_path, monkeypatch, capsys):
-    booley_dir = write_project(tmp_path)
-    git_init(tmp_path)
-    # Each installed shim is its own subject of one check.
-    install_old_hooks(tmp_path)
-    _write(
-        booley_dir,
-        """
-version = 1
-[[waiver]]
-check = "stealth.project-git-hooks"
-subject = "pre-push"
-reason = "The push guard stays a while longer."
-permanent = true
-""",
-    )
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    forward_to_git(monkeypatch, "--git-path")
-
-    result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
-
-    hooks = {
-        f.subject: f.severity for f in result.findings if f.check_id == "stealth.project-git-hooks"
-    }
-    assert hooks["commit-msg"] is Severity.WARN
-    assert hooks["pre-push"] is Severity.WAIVED
-    output = colors.strip_ansi(capsys.readouterr().out)
-    assert "stealth.project-git-hooks:pre-push" in output
-    assert "→ reason: The push guard stays a while longer." in output
-    assert result.counts["waived"] == 1
-
-
-def test_doctor_waives_one_target_s_untagged_harness(tmp_path, monkeypatch):
-    """A sim Target's untagged C++ harness is a waivable finding with the Target as subject."""
+    """A subject waiver waives only that Target's untagged harness and keeps the sibling WARN."""
     booley_dir = write_project(tmp_path)
     (tmp_path / "main.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
     (tmp_path / "cpp.core").write_text(
         "CAPI=2:\nname: ::cpp_harness:0\nfilesets:\n"
         "  rtl: {files: [rtl/dut.sv], file_type: systemVerilogSource}\n"
         "  harness: {files: [main.cpp], file_type: cppSource}\n"
-        "targets:\n  sim_cpp:\n    flow: sim\n    flow_options: {tool: verilator}\n"
-        "    filesets: [rtl, harness]\n    toplevel: dut\n",
+        "targets:\n"
+        "  sim_cpp:\n"
+        "    flow: sim\n"
+        "    flow_options: {tool: verilator}\n"
+        "    filesets: [rtl, harness]\n"
+        "    toplevel: dut\n"
+        "  sim_other:\n"
+        "    flow: sim\n"
+        "    flow_options: {tool: verilator}\n"
+        "    filesets: [rtl, harness]\n"
+        "    toplevel: dut\n",
         encoding="utf-8",
         newline="\n",
     )
@@ -189,7 +165,11 @@ def test_doctor_waives_one_target_s_untagged_harness(tmp_path, monkeypatch):
 
     result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
 
-    untagged = [
-        (f.severity, f.subject) for f in result.findings if f.check_id == "sim.harness-untagged"
-    ]
-    assert untagged == [(Severity.WAIVED, "sim_cpp")]
+    untagged = {
+        f.subject: f.severity for f in result.findings if f.check_id == "sim.harness-untagged"
+    }
+    assert untagged == {"sim_cpp": Severity.WAIVED, "sim_other": Severity.WARN}
+    output = colors.strip_ansi(capsys.readouterr().out)
+    assert "sim.harness-untagged:sim_cpp" in output
+    assert "→ reason: Accepted for this fixture" in output
+    assert result.counts["waived"] == 1

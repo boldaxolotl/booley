@@ -16,7 +16,6 @@ from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadat
 from booley.flows.sim.coverage_policy import coverage_metrics
 from booley.flows.sim.coverage_record import CoverageRollup
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome
-from booley.flows.sim.coverage_waiver_entries import UNCONVERTED_CODE
 from booley.flows.sim.coverage_waivers import WAIVER_DIRECTORY_ABSENT_CODE, WAIVER_ENTRY_STALE_CODE
 from booley.flows.sim.record.test_run_files import TestRunFiles, simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import ROW_LIMIT as TEST_RUN_ROW_LIMIT
@@ -178,12 +177,9 @@ def _waiver_block_hint_lines(coverage_record: CoverageRecordMetadata) -> list[st
     ]
     if not any(str(item.get("code", "")).startswith("COV_WAIVER_") for item in diagnostics):
         return []
-    # Only this message names the file to convert and the command that converts it.
-    unconverted = [item for item in diagnostics if item.get("code") == UNCONVERTED_CODE]
     return [
         "  approved coverage waivers are invalid; fix them or rerun with "
-        "--no-waivers for raw coverage",
-        *(f"  {item['message']}" for item in unconverted[:1]),
+        "--no-waivers for raw coverage"
     ]
 
 

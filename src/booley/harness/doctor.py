@@ -403,7 +403,6 @@ def _run_project_phase(project_root: Path, reporter: Reporter) -> ProjectAudit |
         BooleyPaths.from_ambient(project_root).common_dir if booley_dir is not None else None
     )
     _check_upgrade_review(common_dir, reporter)
-    reporter.diagnostics(readiness.inspect_stealth_leftovers(project_root))
     if project is None:
         reporter.skip_("project setup audit skipped - no valid project config")
     else:

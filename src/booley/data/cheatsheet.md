@@ -25,7 +25,7 @@ requires the Sandbox.
 |---------|----------|---------|
 | `booley` | either | Show top-level help; on the host, add a getting-started hint |
 | `booley cheat` | either | List sections; use section flags or `--all` to print the reference |
-| `booley coverage` | either | List uncovered coverage points or convert waiver files |
+| `booley coverage` | either | List uncovered coverage points |
 | `booley help` | either | Show top-level help, same as `booley --help` |
 | `booley init` | either | Initialize the Project; scaffold, reseed, and image work are host-only |
 | `booley resources` | either | Show measured peak memory and run time per Target and Job phase |

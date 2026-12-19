@@ -21,7 +21,6 @@ from booley.flows.sim.coverage_reference import (
     resolve_coverage_record_reference,
 )
 from booley.flows.sim.coverage_sqlite import publish_coverage_record
-from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 from tests.flows.sim.coverage_record_test_support import (
     corrupt_coverage_record_with_invalid_thresholds,
     decode_document,
@@ -141,6 +140,7 @@ def test_building_and_encoding_a_built_reference_never_decodes(
         (("coverage_record", "sha256"), "sha256:" + "0" * 63),
         (("coverage_record", "coverage_record_id"), ""),
         (("coverage_record", "schema"), "booley.coverage-record/v2"),
+        (("coverage_record", "schema"), "booley.coverage-campaign/v4"),
     ],
 )
 def test_reference_codec_rejects_boundary_and_identity_substitutions(
@@ -150,34 +150,6 @@ def test_reference_codec_rejects_boundary_and_identity_substitutions(
 
     with pytest.raises(CoverageRecordReferenceError):
         decode_coverage_record_reference(_rewrite_reference(value, pointer, replacement))
-
-
-def test_reference_codec_refuses_a_nested_v4_coverage_record_as_an_older_booley_record(
-    published,
-) -> None:
-    """Booley 0.3.0 wrote v4: it is too old, not an invalid storage contract."""
-    _, _, value = published
-
-    with pytest.raises(UnsupportedSimulationRecordFormatError, match="older Booley"):
-        decode_coverage_record_reference(
-            _rewrite_reference(value, ("coverage_record", "schema"), "booley.coverage-campaign/v4")
-        )
-
-
-def test_resolving_a_nested_v4_reference_outside_the_report_layout_cannot_name_a_directory(
-    published, tmp_path: Path
-) -> None:
-    _, _, value = published
-    stray = tmp_path / "stray" / "coverage.json"
-    stray.parent.mkdir()
-    stray.write_bytes(
-        _rewrite_reference(value, ("coverage_record", "schema"), "booley.coverage-campaign/v4")
-    )
-
-    with pytest.raises(UnsupportedSimulationRecordFormatError) as excinfo:
-        resolve_coverage_record_reference(stray)
-
-    assert "delete its Simulation invocation directory and start a fresh run" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -245,6 +217,8 @@ def test_resolver_propagates_nested_coverage_record_validation_findings(tmp_path
 
 
 def test_resolver_reads_the_nested_coverage_record_without_rehashing_it(published) -> None:
+    from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
+
     target, nested, value = published
     raw = _rewrite_reference(
         value, ("coverage_record", "sha256"), "sha256:" + hashlib.sha256(b"substitute").hexdigest()
@@ -259,3 +233,11 @@ def test_resolver_reads_the_nested_coverage_record_without_rehashing_it(publishe
         resolved.loaded.coverage_record.coverage_record_id
         == _valid_document()["coverage_record_id"]
     )
+
+    for schema in ("booley.simulation-projection/v99", "booley.simulation-projection/v3"):
+        (target / "simulation.json").write_text(json.dumps({"$schema": schema}), encoding="utf-8")
+        with pytest.raises(
+            CoverageRecordReferenceError,
+            match=rf"unsupported simulation\.json \$schema '{schema}'",
+        ):
+            authenticate_coverage_record_owner(resolved)

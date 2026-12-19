@@ -1,4 +1,4 @@
-"""Schema-1 Sandbox Image identity, untagged staging, and ownership contract."""
+"""Schema-1 Sandbox Image identity and ownership contract."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 from booley.config.sandbox import project_image_name_for_identity
-from booley.core.boundary import BoundaryError, require_dict, require_str
+from booley.core.boundary import BoundaryError
 from booley.core.differences import format_differences
 from booley.core.file_hash import file_sha256
 from booley.core.path_links import is_link_or_junction
@@ -296,35 +296,41 @@ def _validate_layer_invariants(inputs: LayerInputs) -> None:
         _check(inputs.requirements_sha256 is None, f"{layer.value} forbids requirements_sha256")
 
 
-def compute_input_hash(inputs: LayerInputs) -> str:
-    """Compute the canonical schema-1 ``io.booley.image.input-hash`` digest."""
+def validate_layer_inputs(inputs: LayerInputs) -> ParentReference | None:
+    """Validate *inputs* against schema-1 invariants and return its parsed parent."""
     _validate_layer_invariants(inputs)
     parent = validate_parent_id(inputs.layer, inputs.parent_id)
-    ctx = {
-        _context_key(k): _hex64(v, f"context[{k!r}]")
-        for k, v in sorted(inputs.context_file_digests.items())
-    }
-    args = dict(sorted(inputs.build_args.items()))
-    for k in args:
+    _hex64(inputs.dockerfile_sha256, "dockerfile_sha256")
+    for k, v in inputs.context_file_digests.items():
+        _context_key(k)
+        _hex64(v, f"context[{k!r}]")
+    for k in inputs.build_args:
         _check(bool(k) and _ARG_KEY.fullmatch(k) is not None, f"invalid build_arg: {k!r}")
-    pins = dict(sorted(inputs.tooling_pins.items()))
-    for k, v in pins.items():
+    for k, v in inputs.tooling_pins.items():
         _check(bool(k and v) and k == k.strip() and v == v.strip(), f"invalid tooling_pin: {k!r}")
     for name, val in (("target", inputs.target), ("platform", inputs.platform)):
         _check(val is None or (bool(val) and val == val.strip()), f"invalid {name}: {val!r}")
+    _opt_hex64(inputs.wheel_source_fingerprint, "wheel")
+    _opt_hex64(inputs.requirements_sha256, "requirements_sha256")
+    return parent
+
+
+def compute_input_hash(inputs: LayerInputs) -> str:
+    """Compute the canonical schema-1 ``io.booley.image.input-hash`` digest."""
+    parent = validate_layer_inputs(inputs)
     payload = {
         "schema": IMAGE_SCHEMA,
         "layer": inputs.layer.value,
         "flavor": inputs.flavor.value,
-        "dockerfile_sha256": _hex64(inputs.dockerfile_sha256, "dockerfile_sha256"),
-        "context_file_digests": ctx,
-        "build_args": args,
+        "dockerfile_sha256": inputs.dockerfile_sha256,
+        "context_file_digests": dict(sorted(inputs.context_file_digests.items())),
+        "build_args": dict(sorted(inputs.build_args.items())),
         "target": inputs.target,
         "platform": inputs.platform,
         "parent_id": parent.canonical if parent is not None else None,
-        "tooling_pins": pins,
-        "wheel_source_fingerprint": _opt_hex64(inputs.wheel_source_fingerprint, "wheel"),
-        "requirements_sha256": _opt_hex64(inputs.requirements_sha256, "requirements_sha256"),
+        "tooling_pins": dict(sorted(inputs.tooling_pins.items())),
+        "wheel_source_fingerprint": inputs.wheel_source_fingerprint,
+        "requirements_sha256": inputs.requirements_sha256,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     return hashlib.sha256(raw).hexdigest()
@@ -459,31 +465,6 @@ def compare_logical_selection(
             format_differences({"input_hash": left.input_hash}, {"input_hash": right.input_hash}),
         )
     return Comparison(Status.UNKNOWN)
-
-
-def read_iidfile(path: Path) -> str:
-    """Read and validate the local Docker image ID written by ``--iidfile``."""
-    try:
-        raw = path.read_text(encoding="utf-8").rstrip("\r\n")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ImageContractError(f"could not read iidfile {path}: {exc}") from exc
-    _check(is_local_image_id(raw), f"malformed iidfile {path}: {raw!r}")
-    return raw
-
-
-def read_build_metadata_digest(path: Path) -> str:
-    """Read and validate ``containerimage.digest`` written by ``--metadata-file``."""
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ImageContractError(f"could not read build metadata {path}: {exc}") from exc
-    try:
-        document = require_dict(json.loads(raw), field="build metadata")
-        digest = require_str(document, "containerimage.digest")
-    except (json.JSONDecodeError, BoundaryError) as exc:
-        raise ImageContractError(f"malformed build metadata {path}: {exc}") from exc
-    _check(is_local_image_id(digest), f"malformed containerimage.digest in {path}: {digest!r}")
-    return digest
 
 
 def _is_live_tag(reference: str) -> bool:
@@ -733,7 +714,7 @@ def packaged_layer_inputs(data_dir: Path, layer: ImageLayer, *, parent_id: str) 
         context_file_digests={_PACKAGE_DATA_PREFIX + key: digest for key, digest in found.items()},
         parent_id=parent_id,
     )
-    compute_input_hash(inputs)
+    validate_layer_inputs(inputs)
     return inputs
 
 
@@ -767,7 +748,7 @@ def repo_layer_inputs(
         tooling_pins=pins,
         wheel_source_fingerprint=wheel_source_fingerprint,
     )
-    compute_input_hash(inputs)
+    validate_layer_inputs(inputs)
     return inputs
 
 

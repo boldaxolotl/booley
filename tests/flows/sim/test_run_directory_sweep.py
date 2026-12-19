@@ -98,10 +98,10 @@ def _seed_pre_checkpoint_interrupted(
     }
 
 
-def test_sweep_skips_elab_only_complete_v4_and_pre_checkpoint_records(
+def test_sweep_skips_elab_only_complete_v5_and_pre_checkpoint_records(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Sweep skips elab_only, complete v4, complete checkpoints, and pre-checkpoint records cleanly."""
+    """Sweep skips elab_only, complete v5, complete checkpoints, and pre-checkpoint records cleanly."""
     reports = tmp_path / ".booley/build/flow-reports"
     invocation = _invocation(tmp_path, reports)
     targets = reports / "sim/1/targets"
@@ -111,7 +111,7 @@ def test_sweep_skips_elab_only_complete_v4_and_pre_checkpoint_records(
             "elab_standalone",
             {"flow": "sim", "mode": "elab_only_standalone", "target": "e2", "passed": True},
         ),
-        ("complete_v4", {"$schema": "booley.simulation-projection/v4", "complete": True}),
+        ("complete_v5", {"$schema": "booley.simulation-projection/v5", "complete": True}),
     ):
         (targets / name).mkdir(parents=True)
         (targets / name / "simulation.json").write_bytes(json.dumps(payload).encode("utf-8"))

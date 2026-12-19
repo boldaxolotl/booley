@@ -1244,8 +1244,8 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
 
     sim_json.write_text(json.dumps(base_doc), encoding="utf-8")
     SimulationRecord(support._NoEdaExecutor()).run(request)
-    legacy_v4 = {
-        "$schema": "booley.simulation-projection/v4",
+    checkpoint_free_v5 = {
+        "$schema": "booley.simulation-projection/v5",
         "flow": "sim",
         "mode": "simulate",
         "target": "sim",
@@ -1255,15 +1255,14 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
         "tests": [],
         "test_runs": [],
         "simulation_record_id": manifest.document["simulation_record_id"],
-        "simulation_record_manifest": {},
         "complete": True,
     }
-    sim_json.write_bytes(json.dumps(legacy_v4).encode("utf-8"))
+    sim_json.write_bytes(json.dumps(checkpoint_free_v5).encode("utf-8"))
     with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
         SimulationRecord(support._NoEdaExecutor()).run(request)
     with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
         SimulationRecord().publish_new(request)
-    assert json.loads(sim_json.read_text(encoding="utf-8")) == legacy_v4
+    assert json.loads(sim_json.read_text(encoding="utf-8")) == checkpoint_free_v5
     with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
         coord_mod._recover_final_checkpoint(store, manifest)
 

@@ -39,10 +39,6 @@ from tests.flows.sim.simulation_record_test_support import (
 )
 from tests.flows.sim.test_coverage_record import _valid_document
 from tests.flows.sim.test_coverage_record_store import TARGET, _evaluated_coverage_record
-from tests.flows.sim.test_simulation_record_unsupported_formats import (
-    _assert_refused,
-    _assert_unsupported_type,
-)
 from tests.flows.sim.test_simulation_record_unsupported_formats import reports as _reports_fixture
 from tests.harness.test_coverage_cli import _booley
 from tests.sandbox_venue_fake import place
@@ -236,10 +232,10 @@ def test_an_unknown_cp1_reference_is_reported_as_not_in_the_record() -> None:
     assert "cp1_not_in_campaign" not in message
 
 
-# --- AC2: every 0.4.0 Coverage Record and reference is refused as older ----------------------
+# --- AC2: every 0.4.0 Coverage Record and reference fails as unsupported schema --------------
 
 
-def test_a_0_4_0_coverage_record_is_refused_naming_its_invocation(reports: Path) -> None:
+def test_a_0_4_0_coverage_record_is_refused_as_unsupported_schema(reports: Path) -> None:
     manifest, points = _0_4_0_record()
     invocation = reports / "sim" / "1"
     storage = (
@@ -257,43 +253,41 @@ def test_a_0_4_0_coverage_record_is_refused_naming_its_invocation(reports: Path)
     (storage / "coverage.json").write_bytes(manifest)
     (storage / "coverage-points.jsonl.gz").write_bytes(points)
 
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(CoverageRecordStoreError) as refused:
         load_coverage_record(storage / "coverage.json")
 
-    _assert_unsupported_type(refused.value)
-    _assert_refused(str(refused.value), _OLD_RECORD, invocation)
+    assert refused.value.code == "COV_SCHEMA_VERSION_UNSUPPORTED"
+    assert _OLD_RECORD in str(refused.value)
+    assert "older Booley" not in str(refused.value)
 
-    # The same bytes at a path whose layout names no invocation are still refused as old.
-    with pytest.raises(ValueError) as unlocated:
+    with pytest.raises(CoverageRecordStoreError) as unlocated:
         load_coverage_record_bytes(storage.parent / "coverage.json", manifest)
-    _assert_unsupported_type(unlocated.value)
-    _assert_refused(str(unlocated.value), _OLD_RECORD)
-    assert "delete its Simulation invocation directory" in str(unlocated.value)
+    assert unlocated.value.code == "COV_SCHEMA_VERSION_UNSUPPORTED"
+    assert _OLD_RECORD in str(unlocated.value)
+    assert "older Booley" not in str(unlocated.value)
 
 
-def test_a_0_4_0_coverage_record_reference_is_refused_naming_its_invocation(reports: Path) -> None:
+def test_a_0_4_0_coverage_record_reference_is_refused_as_unsupported_schema(reports: Path) -> None:
     raw = _0_4_0_reference()
 
-    # The decoder sees bytes only, so it cannot name a directory.
-    with pytest.raises(ValueError) as decoded:
+    with pytest.raises(CoverageRecordReferenceError, match="unsupported") as decoded:
         decode_coverage_record_reference(raw)
-    _assert_unsupported_type(decoded.value)
-    _assert_refused(str(decoded.value), _OLD_REFERENCE)
+    assert _OLD_REFERENCE in str(decoded.value)
+    assert "older Booley" not in str(decoded.value)
 
-    # Resolving the Target file names the invocation to delete.
     public = reports / "sim" / "1" / "targets" / "sim_0" / "coverage.json"
     public.parent.mkdir(parents=True)
     public.write_bytes(raw)
-    with pytest.raises(ValueError) as resolved:
+    with pytest.raises(CoverageRecordReferenceError, match="unsupported") as resolved:
         resolve_coverage_record_reference(public)
-    _assert_unsupported_type(resolved.value)
-    _assert_refused(str(resolved.value), _OLD_REFERENCE, reports / "sim" / "1")
+    assert _OLD_REFERENCE in str(resolved.value)
+    assert "older Booley" not in str(resolved.value)
 
 
-# --- AC3: analysis and `booley coverage` report it as older, not corrupt ----------
+# --- AC3: analysis and `booley coverage` report unsupported schema ----------
 
 
-def test_coverage_analysis_reports_a_0_4_0_reference_as_older(
+def test_coverage_analysis_reports_a_0_4_0_reference_as_unsupported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = coverage_invocation(tmp_path, monkeypatch)
@@ -303,11 +297,12 @@ def test_coverage_analysis_reports_a_0_4_0_reference_as_older(
     with pytest.raises(CoverageAnalysisError) as analysed:
         read_coverage_record(run.public)
 
-    _assert_refused(str(analysed.value), _OLD_REFERENCE, run.reports / "sim" / "1")
-    assert "fully pruned" not in str(analysed.value)
+    assert "COV_SCHEMA_VERSION_UNSUPPORTED" in str(analysed.value)
+    assert _OLD_REFERENCE in str(analysed.value)
+    assert "older Booley" not in str(analysed.value)
 
 
-def test_coverage_analysis_reports_a_0_4_0_coverage_record_as_older(
+def test_coverage_analysis_reports_a_0_4_0_coverage_record_as_unsupported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = coverage_invocation(tmp_path, monkeypatch)
@@ -316,11 +311,12 @@ def test_coverage_analysis_reports_a_0_4_0_coverage_record_as_older(
     with pytest.raises(CoverageAnalysisError) as analysed:
         read_coverage_record(run.public)
 
-    _assert_refused(str(analysed.value), _OLD_RECORD, run.reports / "sim" / "1")
-    assert "fully pruned" not in str(analysed.value)
+    assert "COV_SCHEMA_VERSION_UNSUPPORTED" in str(analysed.value)
+    assert _OLD_RECORD in str(analysed.value)
+    assert "older Booley" not in str(analysed.value)
 
 
-def test_booley_coverage_reports_a_0_4_0_reference_as_older(
+def test_booley_coverage_reports_a_0_4_0_reference_as_unsupported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     run = coverage_invocation(tmp_path, monkeypatch)
@@ -332,7 +328,9 @@ def test_booley_coverage_reports_a_0_4_0_reference_as_older(
     code, _out, err = _booley(monkeypatch, capsys, "coverage", "uncovered", str(run.public))
 
     assert code == 2
-    _assert_refused(err, _OLD_REFERENCE, run.reports / "sim" / "1")
+    assert "COV_SCHEMA_VERSION_UNSUPPORTED" in err
+    assert _OLD_REFERENCE in err
+    assert "older Booley" not in err
 
 
 # --- AC4: no old key, schema, evidence kind or category is an alias ---------------------------
