@@ -323,11 +323,11 @@ def test_status_follows_the_stored_runs(
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """AC5, AC6: Reviewed means a passing latest verify or a discovery that left nothing open."""
+    """AC5, AC6: Reviewed means the latest run left nothing open."""
     cases: dict[str, tuple[Any, int, str]] = {
         "clean-discovery": ({"issues": []}, 0, "Reviewed (discovery Review Run"),
         "below-resolve": ({"issues": [finding(severity="MINOR")]}, 0, "Reviewed (discovery"),
-        "open-discovery": ({"issues": DISCOVERED}, 1, "no Review Run leaves nothing open"),
+        "open-discovery": ({"issues": DISCOVERED}, 1, "not Reviewed (latest discovery Review Run"),
         "errored-discovery": (RuntimeError("down"), 1, "not Reviewed"),
     }
     for index, (name, (answer, expected, line)) in enumerate(cases.items()):
@@ -385,6 +385,69 @@ def test_the_latest_verify_run_decides_and_a_bad_run_is_an_error(
 
     assert review(monkeypatch, root, "--status", first) == 2
     assert "0-broken.json cannot be read" in capsys.readouterr().err
+    calls = len(agent.calls)
+    assert review(monkeypatch, root, first) == 2
+    assert "0-broken.json cannot be read" in capsys.readouterr().err
+    assert len(agent.calls) == calls
+
+
+def test_the_latest_review_run_of_a_commit_decides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#7928: open, clean, open is not Reviewed; a later passing run of either kind is."""
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    commit = commit_source(root, A_V2, "Edit a")
+    store = root / ".booley" / "common" / "reviews" / commit
+    statuses: list[tuple[int, list[str], dict[str, Any], str]] = []
+
+    def run_then_status(answer: Any, *arguments: str) -> dict[str, Any]:
+        agent.answer(answer)
+        review(monkeypatch, root, *arguments)
+        shown = capsys.readouterr().out
+        code = review(monkeypatch, root, "--status")
+        latest = stored_runs(root, commit)[-1]
+        statuses.append((code, capsys.readouterr().out.splitlines(), latest, shown))
+        return latest
+
+    first = run_then_status({"issues": [finding()]})
+    second = run_then_status({"issues": []})
+    third = run_then_status({"issues": [finding()]})
+    (finding_id,) = ids_of(third).values()
+    verified = run_then_status([{"verdicts": [verdict(finding_id, "fixed")]}], "--verify")
+    run_then_status({"issues": [finding()]})
+    run_then_status({"issues": []})
+
+    assert [code for code, *_ in statuses] == [1, 0, 1, 0, 1, 0]
+    for code, lines, run, _ in statuses:
+        named = f"{run['kind']} Review Run {run['run_id']}"
+        said = f"Reviewed ({named})" if code == 0 else f"not Reviewed (latest {named} is open)"
+        assert lines[0] == f"{commit[:12]}: {said}"
+        report = Path(lines[1].removeprefix("Review Report: "))
+        assert report.resolve() == (store / f"{run['run_id']}.md").resolve()
+    earlier = (
+        f"earlier discovery Review Runs of `{commit[:12]}`: "
+        f"{first['run_id']} (open), {second['run_id']} (pass)"
+    )
+    assert earlier in statuses[2][3]  # the terminal report of the third run
+    assert earlier in stored_markdown(root, commit, third)
+    assert earlier in stored_markdown(root, commit, verified)  # its verify report too
+
+
+def test_the_run_stored_last_decides_when_runs_overlap() -> None:
+    """#7928: the run that started first but finished last is the latest one."""
+    from booley.review.review_run import deciding_run
+
+    slow = {"run_id": "1-slow", "finished_at": "2026-12-19T00:02:00Z", "outcome": "open"}
+    quick = {"run_id": "2-quick", "finished_at": "2026-12-19T00:01:00Z", "outcome": "pass"}
+
+    decided = deciding_run([(Path("1-slow.json"), slow), (Path("2-quick.json"), quick)])
+
+    assert decided == (Path("1-slow.json"), slow, False)
+    assert deciding_run([]) is None
 
 
 def test_the_report_chains_earlier_verify_runs_of_ancestors_only(

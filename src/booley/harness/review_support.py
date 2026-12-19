@@ -21,6 +21,7 @@ from booley.measurement.mcp_job import REVIEW_ENDPOINT, McpCommandJob
 from booley.measurement.run_key import KeyedCommit, RulesNotVersionedError, resolve_measurement_key
 from booley.review.declared_reviews import ReviewsFileError
 from booley.review.review_resolution import DeclaredReview, load_declared_reviews
+from booley.review.review_run import load_review_runs
 from booley.runtime.commit_export import CommitExportError, export_commit
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.pinned_history import FileCommitError, raw_git
@@ -97,6 +98,14 @@ def key_of(project_root: Path, commit: str) -> KeyedCommit:
     try:
         return resolve_measurement_key(project_root, commit)
     except (RulesNotVersionedError, ValueError, FileCommitError) as exc:
+        raise ReviewRefusedError(str(exc)) from exc
+
+
+def stored_runs_of(main: Path, commit: str) -> list[tuple[Path, dict[str, Any]]]:
+    """The stored Review Runs of *commit*; a run that cannot be read is a refusal."""
+    try:
+        return load_review_runs(main, commit)
+    except ValueError as exc:
         raise ReviewRefusedError(str(exc)) from exc
 
 
