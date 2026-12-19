@@ -622,7 +622,7 @@ def test_legacy_init_modes_never_backfill_origin(repo, monkeypatch, capsys):
         # A legacy header without the origin marker never gets the scaffold send-off.
         output = capsys.readouterr().out
         assert "Scaffolded starter project" not in output
-        assert "if it ran this scaffold" not in output
+        assert "AGENTS.md is optional" not in output
 
 
 def _git(root: Path, *args: str) -> str:

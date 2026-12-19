@@ -54,6 +54,4 @@ exact-point query.
 
 CLI commands, MCP evidence tools, presentation, acceptance projections, and
 metrics read validated metadata and bounded point pages directly from
-`coverage.sqlite` without loading all points into RAM. Callers that need a
-complete `CoverageRecord` object hydrate it explicitly from an open SQLite
-query.
+`coverage.sqlite` without loading all points into RAM.

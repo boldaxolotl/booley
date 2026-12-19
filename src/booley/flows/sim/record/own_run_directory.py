@@ -20,14 +20,12 @@ from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
-from booley.flows.sim.config import sim_runs_root
 from booley.runtime.project_repositories import git_ls_files
 
 from .model import SimulationRecordManifest
 
 # The marker's name, also looked up directly in a Job's runtime root.
 _COMMIT_EXPORT_MARKER = PurePosixPath(booley_dir_parts.COMMIT_EXPORT_MARKER.pattern).name
-_PROBE_ATTEMPTS = 3
 
 
 def _is_commit_export(project_root: Path) -> bool:
@@ -41,53 +39,31 @@ def _is_commit_export(project_root: Path) -> bool:
     return marker.is_file()
 
 
-def _ensure_probe_directory(directory: Path, created: list[Path]) -> None:
-    """Create missing directories under *directory* top-down and record each one created."""
-    missing: list[Path] = []
-    current = directory
-    while not os.path.lexists(current) and current != current.parent:
-        missing.append(current)
-        current = current.parent
-    for path in reversed(missing):
-        try:
-            path.mkdir(mode=0o700)
-        except FileExistsError:
-            continue
-        created.append(path)
+def _probe_directory(project_root: Path) -> Path:
+    """Deepest existing directory along the simulation runs path."""
+    paths = BooleyPaths.for_checkout(project_root)
+    runs = paths.path(booley_dir_parts.SIMULATION_RUNS)
+    return next(
+        (candidate for candidate in (runs, runs.parent) if candidate.is_dir()), paths.checkout_dir
+    )
 
 
 def probe_run_view_symlinks(project_root: Path) -> str | None:
-    """Return ``None`` if symlinks can be created and removed under the simulation runs root.
+    """Return ``None`` if symlinks can be created and removed in the Booley Directory.
 
     Returns a single-line failure reason on ``OSError`` or ``NotImplementedError``.
     """
-    runs = sim_runs_root(project_root)
+    probe = _probe_directory(project_root) / f".booley-symlink-probe-{uuid.uuid4().hex}"
     target = project_root.resolve()
-    reason = ""
-    for attempt in range(_PROBE_ATTEMPTS):
-        probe = runs / f".booley-symlink-probe-{uuid.uuid4().hex}"
-        created: list[Path] = []
-        try:
-            _ensure_probe_directory(runs, created)
-            probe.symlink_to(target, target_is_directory=True)
-            probe.unlink()
-            return None
-        except (OSError, NotImplementedError) as exc:
-            if (
-                isinstance(exc, FileNotFoundError)
-                and attempt + 1 < _PROBE_ATTEMPTS
-                and not os.path.lexists(runs)
-            ):
-                continue
-            reason = str(exc) or type(exc).__name__
-            break
-        finally:
-            with suppress(OSError):
-                probe.unlink(missing_ok=True)
-            for directory in reversed(created):
-                with suppress(OSError):
-                    directory.rmdir()
-    return reason
+    try:
+        probe.symlink_to(target, target_is_directory=True)
+        probe.unlink()
+        return None
+    except (OSError, NotImplementedError) as exc:
+        return str(exc) or type(exc).__name__
+    finally:
+        with suppress(OSError):
+            probe.unlink(missing_ok=True)
 
 
 def run_view_fallback_warning(shared_run_cwd: str, reason: str) -> str:
