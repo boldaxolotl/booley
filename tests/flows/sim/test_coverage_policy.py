@@ -497,7 +497,10 @@ def test_fingerprint_ignores_metric_authoring_order_and_numeric_spelling() -> No
 
 
 def test_fingerprint_is_independent_of_coverage_record_storage_version(tmp_path) -> None:
-    from booley.flows.sim.coverage_sqlite import load_coverage_record, publish_coverage_record
+    from booley.flows.sim.coverage_sqlite import (
+        open_coverage_sqlite_query,
+        publish_coverage_record,
+    )
     from tests.flows.sim.test_coverage_record import _valid_document
 
     document = _valid_document()
@@ -505,8 +508,8 @@ def test_fingerprint_is_independent_of_coverage_record_storage_version(tmp_path)
     coverage_record = decode_document(document, _TARGET)
     evaluated = evaluate_coverage_record(coverage_record, _criterion(), _empty_waivers())
     paths = publish_coverage_record(tmp_path, evaluated)
-    loaded = load_coverage_record(paths.coverage_record, _TARGET).coverage_record
-
-    assert (
-        loaded.evaluation["criterion_fingerprint"] == evaluated.evaluation["criterion_fingerprint"]
-    )
+    with open_coverage_sqlite_query(paths.coverage_record, _TARGET) as query:
+        assert (
+            query.metadata.evaluation["criterion_fingerprint"]
+            == evaluated.evaluation["criterion_fingerprint"]
+        )

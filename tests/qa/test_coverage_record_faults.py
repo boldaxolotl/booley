@@ -118,7 +118,7 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
     from booley.flows.sim.coverage_json import MANIFEST_JSON
     from booley.flows.sim.coverage_record import CoverageRecordValidationError
     from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+    from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
 
     for mode, expected_codes in _product_faults().items():
         if mode == "symlink":
@@ -128,7 +128,8 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
                 continue  # only this mode needs symlinks; keep the others running
         owned = tmp_path / mode
         reference = _product_reference(owned, mode)
-        resolve_coverage_record_reference(reference)
+        with open_coverage_record_reference_query(reference):
+            pass
 
         manifest_before = faults.nested_record(reference, owned)[0].read_bytes()
         reference_before = reference.read_bytes()
@@ -145,7 +146,7 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
             assert manifest_after == MANIFEST_JSON.encode(json.loads(manifest_after))
 
         with pytest.raises((CoverageRecordValidationError, CoverageRecordStoreError)) as caught:
-            resolve_coverage_record_reference(reference)
+            open_coverage_record_reference_query(reference)
         error = caught.value
         if isinstance(error, CoverageRecordValidationError):
             codes = {finding.code for finding in error.findings}
@@ -157,7 +158,7 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
 def test_older_layout_is_refused_with_invalid_path_error(tmp_path: Path) -> None:
     from booley.flows.sim.coverage_reference import (
         CoverageRecordReferenceError,
-        resolve_coverage_record_reference,
+        open_coverage_record_reference_query,
     )
 
     owned = tmp_path / "older-layout"
@@ -170,7 +171,7 @@ def test_older_layout_is_refused_with_invalid_path_error(tmp_path: Path) -> None
     assert not (reference.parent / "record").exists()
     assert faults.nested_record(reference, owned)[0].read_bytes() == manifest_before
     with pytest.raises(CoverageRecordReferenceError, match="attempt-scoped Coverage Record path"):
-        resolve_coverage_record_reference(reference)
+        open_coverage_record_reference_query(reference)
 
 
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink", "outside"])

@@ -18,12 +18,9 @@ def _config_pages_text() -> str:
     return "\n".join((USER_DOCS / name).read_text(encoding="utf-8") for name in CONFIG_PAGES)
 
 
-# Project [interactive] recognizes migration inputs only: policy and app are
-# rejected, and no field supplies a current setting. Recognition stays intact;
-# tests/harness/test_doctor.py proves each field's user-visible replacement.
 # [feedback] and [worktree] are recognized so a leftover key gets one warning;
 # neither has a current setting.
-MIGRATION_ONLY_TABLES = {"feedback", "interactive", "worktree"}
+MIGRATION_ONLY_TABLES = {"feedback", "worktree"}
 
 
 @pytest.mark.parametrize("table", sorted(KNOWN_BOOLEY_TOML_TABLES - MIGRATION_ONLY_TABLES))

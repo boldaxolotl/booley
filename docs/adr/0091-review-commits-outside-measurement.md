@@ -37,9 +37,11 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
   waives each introduced finding at or above `resolve`, commits and runs
   `booley review --verify`, which re-checks only those findings and adds none.
   What remains open is reported to the human.
-- **Reviewed Commit:** verify, or a clean discovery run, leaves nothing open at
-  or above `resolve`. It records what happened on that sha, never gates CI and
-  is independent of Measured Commit.
+- **Reviewed Commit:** the commit whose latest Review Run, discovery or verify,
+  leaves nothing open at or above `resolve` and had no failed review. An earlier
+  run never decides: discovery is not reproducible, so a later open run
+  outweighs an earlier clean one. It records what happened on that sha, never
+  gates CI and is independent of Measured Commit.
 - **Local and exact.** Each Review Run is stored per commit in Common Booley
   State in the Main Booley Directory of the clone that ran it, shared by its
   linked worktrees; other clones, pull request reviewers and CI cannot check

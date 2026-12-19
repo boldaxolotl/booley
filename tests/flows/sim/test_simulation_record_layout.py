@@ -15,7 +15,10 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError, read_coverage_record
+from booley.flows.sim.coverage_analysis_input import (
+    CoverageAnalysisError,
+    open_coverage_point_query,
+)
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import collect_pre_sim_firings
 from booley.flows.sim.record.codec import OlderBooleyRecordError, SimulationRecordIntegrityError
@@ -161,7 +164,7 @@ def test_coverage_entry_points_refuse_an_older_layout(reports: Path) -> None:
     coverage_json = invocation / "targets" / "sim_0" / "coverage.json"
 
     with pytest.raises(CoverageAnalysisError) as excinfo:
-        read_coverage_record(coverage_json)
+        open_coverage_point_query(coverage_json)
 
     assert "COV_SCHEMA_VERSION_UNSUPPORTED" in str(excinfo.value)
     assert "booley.coverage-campaign-reference/v1" in str(excinfo.value)

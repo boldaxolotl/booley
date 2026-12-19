@@ -33,7 +33,7 @@ from fractions import Fraction
 
 import pytest
 
-from booley.flows.sim.coverage_sqlite import load_coverage_record, publish_coverage_record
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query, publish_coverage_record
 from booley.specialists.coverage_analysis import CoverageAnalysisError
 
 
@@ -438,14 +438,14 @@ def test_analysis_input_carries_recomputed_rollups_and_evaluation(tmp_path):
     manifest["evaluation"]["status"] = "fail"
     paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
 
-    loaded = load_coverage_record(paths.coverage_record, TARGET)
-    report = (
-        CoverageAnalyzer(
-            lambda prompt: {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
+    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
+        report = (
+            CoverageAnalyzer(
+                lambda prompt: {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
+            )
+            .analyze_coverage_query(query, None, "")
+            .to_dict()
         )
-        .analyze_coverage_record(loaded.coverage_record, None, "", summary=loaded.summary)
-        .to_dict()
-    )
 
     evidence = report["observed_evidence"]["coverage_record_manifest"]
     assert evidence["rollups"] == honest_manifest["rollups"]
@@ -594,14 +594,8 @@ def _persisted_record_and_query(tmp_path, point_count: int = 1, *, with_sources:
         )
         record = decode_document(document, DurableTargetIdentity(document["target"]["identity"]))
         paths = publish_coverage_record(tmp_path / f"rec_{point_count}", record)
-        loaded = load_coverage_record(paths.coverage_record)
         with open_coverage_sqlite_query(paths.coverage_record) as query:
-            yield (
-                loaded.coverage_record,
-                query,
-                [p.id for p in loaded.coverage_record.points],
-                sources,
-            )
+            yield (record, query, [p.id for p in record.points], sources)
 
     return _open()
 

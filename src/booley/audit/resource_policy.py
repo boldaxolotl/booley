@@ -71,19 +71,12 @@ def parse_memory_limit(text: str, *, allow_zero: bool = False) -> int | None:
 def _sandbox_memory_problem(section: Mapping[str, object]) -> tuple[str, str] | None:
     if "memory" not in section:
         return None
-    key = "[sandbox].memory"
     raw: object = section["memory"]
-    memory_table = as_dict(raw)
-    if memory_table is not None:
-        if "default" not in memory_table:
-            return None
-        key = "[sandbox].memory.default"
-        raw = memory_table["default"]
     if not isinstance(raw, str):
-        return (f"booley.toml {key} = {raw!r} is not a string", _MEMORY_QUOTE_FIX)
+        return (f"booley.toml [sandbox].memory = {raw!r} is not a string", _MEMORY_QUOTE_FIX)
     text = raw.strip()
     if text and parse_memory_limit(text) is None:
-        return (f"booley.toml {key} = {text!r} is unparseable", _MEMORY_FIX)
+        return (f"booley.toml [sandbox].memory = {text!r} is unparseable", _MEMORY_FIX)
     return None
 
 
@@ -200,11 +193,7 @@ def cgroup_memory_events(path: Path | None = None) -> MemoryEvents:
 def configured_sandbox_memory(config: Mapping[str, object]) -> str:
     """Return the configured sandbox limit, or an empty string when absent."""
     section = as_dict(config.get("sandbox"), default={}) or {}
-    memory = section.get("memory", "")
-    memory_table = as_dict(memory)
-    if memory_table is not None:
-        memory = memory_table.get("default", "")
-    return (as_str(memory, "") or "").strip()
+    return (as_str(section.get("memory", ""), "") or "").strip()
 
 
 def configured_sandbox_swap(config: Mapping[str, object]) -> str:

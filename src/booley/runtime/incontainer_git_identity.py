@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.config.agent import AGENT_GIT_KEYS
 from booley.core import booley_dir_parts
 from booley.core.boundary import BoundaryError, as_str, require_dict
 from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
@@ -75,6 +76,9 @@ def load_git_identity(booley_dir: Path) -> GitIdentity:
         raise GitIdentityError(f"cannot read Git identity from {path}: {exc}") from exc
     agent = _table(data.get("agent", {}), "[agent]")
     git = _table(agent.get("git", {}), "[agent.git]")
+    unknown = sorted(str(key) for key in git if key not in AGENT_GIT_KEYS)
+    if unknown:
+        raise GitIdentityError(f"booley.toml [agent.git] has unknown key(s): {', '.join(unknown)}")
     return GitIdentity(
         _identity_field(git, "name", _DEFAULT_NAME), _identity_field(git, "email", _DEFAULT_EMAIL)
     )

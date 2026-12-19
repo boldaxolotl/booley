@@ -19,7 +19,7 @@ from booley.flows.sim.coverage_json import coverage_mapping_document, freeze_cov
 from booley.flows.sim.coverage_policy import CoverageCriterion, CoverageThreshold, coverage_metrics
 from booley.flows.sim.coverage_record import NO_DECLARED_INPUTS_FINGERPRINT, DurableTargetIdentity
 from booley.flows.sim.coverage_source_gaps import GAP_CODE
-from booley.flows.sim.coverage_sqlite import load_coverage_record, open_coverage_sqlite_query
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
 from booley.flows.sim.coverage_waivers import CoverageWaiverConfig, load_approved_waiver_set
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
@@ -186,15 +186,17 @@ def test_ungated_target_persists_valid_coverage_record_and_independent_simulatio
     assert document["scoring"] == {"status": "valid", "reason": None}
     assert document["source_rollups"]
     assert "points" not in document
-    coverage_record = load_coverage_record(
+    with open_coverage_sqlite_query(
         outcome.coverage_record_path, DurableTargetIdentity(plan.handle.identity)
-    ).coverage_record
-    assert coverage_record.evaluation["status"] == "not_requested"
-    assert coverage_record.rollups[0].eligible_points == 1
-    assert coverage_record.points[0].hits_by_run == {"run:001:reset@1": 2, "run:002:wrap@1": 2}
+    ) as query:
+        meta = query.metadata
+        first_point = query.points(limit=1).items[0].point
+    assert meta.evaluation["status"] == "not_requested"
+    assert meta.rollups[0].eligible_points == 1
+    assert first_point.hits_by_run == {"run:001:reset@1": 2, "run:002:wrap@1": 2}
     simulation = coverage_mapping_document(outcome.detail)
     assert simulation["passed"] is True
-    assert [run.attributes["cycle_count"] for run in coverage_record.runs] == [42, 42]
+    assert [run.attributes["cycle_count"] for run in meta.runs] == [42, 42]
     assert [row["cycle_count"] for row in simulation["tests"]] == [42, 42]
     assert simulation["coverage_record"] == "coverage.json"
     assert "coverage_campaign" not in simulation
@@ -379,21 +381,20 @@ def _assert_invalid_hook_coverage_record(outcome, plan, events, expected_finding
     if events is not None:
         assert any(item["kind"] == "coverage_hook_evidence" for item in document["artifacts"])
     assert expected_finding in {item["code"] for item in document["findings"]}
-    persisted = load_coverage_record(
+    with open_coverage_sqlite_query(
         outcome.coverage_record_path, DurableTargetIdentity(plan.handle.identity)
-    )
-    loaded = persisted.coverage_record
-    assert loaded.points
-    assert loaded.rollups == ()
+    ) as query:
+        meta = query.metadata
+    assert meta.total_points > 0
+    assert meta.rollups == ()
     target_dir = outcome.coverage_record_path.parent
-    owned = {(target_dir / artifact.path).absolute() for artifact in loaded.artifacts}
+    owned = {(target_dir / artifact.path).absolute() for artifact in meta.artifacts}
     assert all(path.absolute() in owned for path in target_dir.glob("hooks/*.json"))
     if gated:
-        assert loaded.evaluation["status"] == "blocked"
-        assert loaded.evaluation["metrics"] == ()
+        assert meta.evaluation["status"] == "blocked"
+        assert meta.evaluation["metrics"] == ()
         assert all(
-            item["code"] != "COV_EVAL_EMPTY_DENOMINATOR"
-            for item in loaded.evaluation["diagnostics"]
+            item["code"] != "COV_EVAL_EMPTY_DENOMINATOR" for item in meta.evaluation["diagnostics"]
         )
 
 
@@ -457,7 +458,10 @@ def test_collector_errors_are_durable_command_errors_without_changing_simulation
     outcome = run_target(plan, BrokenNative(missing=missing))
     assert outcome.exit_code == 2
     document = json.loads(outcome.coverage_record_path.read_text())
-    load_coverage_record(outcome.coverage_record_path, DurableTargetIdentity(plan.handle.identity))
+    with open_coverage_sqlite_query(
+        outcome.coverage_record_path, DurableTargetIdentity(plan.handle.identity)
+    ):
+        pass
     assert document["evaluation"]["status"] == "not_requested"
     assert document["findings"]
     assert coverage_mapping_document(outcome.detail)["passed"] is True
@@ -486,7 +490,8 @@ def test_ungated_run_applies_approved_waivers_and_no_waivers_reports_raw(tmp_pat
     context = project(tmp_path)
     _plan, first = _run_with_waivers(tmp_path, None, invocation="1", prepare=lambda: context)
     assert first.exit_code == 0
-    point_id = load_coverage_record(first.coverage_record_path).coverage_record.points[0].id
+    with open_coverage_sqlite_query(first.coverage_record_path) as query:
+        point_id = query.points(limit=1).items[0].point.id
     lines = point_id_lines(point_id)
     assert lines is not None
     digest = source_lines_sha256((tmp_path / "rtl/counter.sv").read_bytes(), lines[1], lines[2])
@@ -509,24 +514,27 @@ source_lines_sha256 = "{digest}"
 
     _plan, second = _run_with_waivers(tmp_path, config, invocation="2", prepare=lambda: context)
     assert second.exit_code == 0
-    loaded = load_coverage_record(second.coverage_record_path)
-    assert loaded.coverage_record.evaluation["status"] == "not_requested"
-    assert loaded.coverage_record.points[0].disposition["kind"] == "waived"
-    rollup = loaded.coverage_record.rollups[0]
-    assert (rollup.eligible_points, rollup.waived_points, rollup.percent) == (0, 1, None)
     with open_coverage_sqlite_query(second.coverage_record_path) as query:
+        second_meta = query.metadata
+        second_first_point = query.points(limit=1).items[0].point
         session = CoverageEvidenceSession(query, None)
         matched = session.query({"view": "points", "disposition": "waived"})["matched_points"]
+    assert second_meta.evaluation["status"] == "not_requested"
+    assert second_first_point.disposition["kind"] == "waived"
+    rollup = second_meta.rollups[0]
+    assert (rollup.eligible_points, rollup.waived_points, rollup.percent) == (0, 1, None)
     assert matched == 1
 
     _plan, third = _run_with_waivers(
         tmp_path, config, invocation="3", no_waivers=True, prepare=lambda: context
     )
     assert third.exit_code == 0
-    raw = load_coverage_record(third.coverage_record_path).coverage_record
-    assert raw.evaluation["status"] == "not_requested"
-    assert raw.points[0].disposition["kind"] == "eligible"
-    assert (raw.rollups[0].eligible_points, raw.rollups[0].waived_points) == (1, 0)
+    with open_coverage_sqlite_query(third.coverage_record_path) as query:
+        raw_meta = query.metadata
+        raw_first_point = query.points(limit=1).items[0].point
+    assert raw_meta.evaluation["status"] == "not_requested"
+    assert raw_first_point.disposition["kind"] == "eligible"
+    assert (raw_meta.rollups[0].eligible_points, raw_meta.rollups[0].waived_points) == (1, 0)
 
 
 @pytest.mark.parametrize("invalid", ["unsafe_directory", "malformed_file"])
@@ -620,13 +628,14 @@ def test_infrastructure_failure_preserves_completed_simulation_truth(tmp_path, f
     outcome = run_target(plan, Interrupted())
     assert outcome.exit_code == 2
     assert outcome.abort_remaining is True
-    coverage_record = load_coverage_record(
+    with open_coverage_sqlite_query(
         outcome.coverage_record_path, DurableTargetIdentity(plan.handle.identity)
-    ).coverage_record
+    ) as query:
+        meta = query.metadata
     expected = ["pass", "pass"] if failure_at == "merge" else ["pass", "inconclusive"]
-    assert [run.simulation_verdict for run in coverage_record.runs] == expected
-    assert coverage_record.collection["status"] == "collector_error"
-    assert coverage_record.evaluation["status"] == "not_requested"
+    assert [run.simulation_verdict for run in meta.runs] == expected
+    assert meta.collection["status"] == "collector_error"
+    assert meta.evaluation["status"] == "not_requested"
     simulation = coverage_mapping_document(outcome.detail)
     assert [run["verdict"] for run in simulation["tests"]] == expected
     assert simulation["passed"] is (failure_at == "merge")
@@ -762,34 +771,34 @@ def gap_plan(tmp_path, sources=None, *, includes=(), testbench=None, criterion=F
 def test_direct_publication_preserves_source_gaps(tmp_path):
     plan = gap_plan(tmp_path / "gap", criterion=True)
     outcome = run_target(plan, NativeExecution())
-    loaded = load_coverage_record(outcome.coverage_record_path)
-    assert gaps.source_gap_paths(loaded.coverage_record) == ("rtl/unused.sv",)
     with open_coverage_sqlite_query(outcome.coverage_record_path) as query:
+        meta = query.metadata
+        assert gaps.source_gap_paths(meta) == ("rtl/unused.sv",)
         session = CoverageEvidenceSession(query, None)
         assert session.query({"view": "zero_point_sources"})["paths"] == ["rtl/unused.sv"]
     # The finding is advisory: exit code, Criterion and verdict match a project without the gap.
     clean = gap_plan(tmp_path / "clean", {}, criterion=True)
     baseline = run_target(clean, NativeExecution())
-    other = load_coverage_record(baseline.coverage_record_path).coverage_record
+    with open_coverage_sqlite_query(baseline.coverage_record_path) as query:
+        other = query.metadata
     assert not gaps.source_gap_paths(other)
-    assert (
-        outcome.exit_code,
-        loaded.coverage_record.evaluation,
-        loaded.coverage_record.rollups,
-    ) == (baseline.exit_code, other.evaluation, other.rollups)
-    assert loaded.coverage_record.evaluation["status"] == "pass"
-    assert [r.simulation_verdict for r in loaded.coverage_record.runs] == [
-        r.simulation_verdict for r in other.runs
-    ]
+    assert (outcome.exit_code, meta.evaluation, meta.rollups) == (
+        baseline.exit_code,
+        other.evaluation,
+        other.rollups,
+    )
+    assert meta.evaluation["status"] == "pass"
+    assert [r.simulation_verdict for r in meta.runs] == [r.simulation_verdict for r in other.runs]
 
 
 def test_incomplete_collection_never_accuses_module_sources(tmp_path):
     execution = NativeExecution()
     execution.missing = True
     outcome = run_target(gap_plan(tmp_path), execution)
-    coverage_record = load_coverage_record(outcome.coverage_record_path).coverage_record
+    with open_coverage_sqlite_query(outcome.coverage_record_path) as query:
+        meta = query.metadata
     assert outcome.exit_code == 2
-    assert not any(f.code == GAP_CODE for f in coverage_record.findings)
+    assert not any(f.code == GAP_CODE for f in meta.findings)
 
 
 @pytest.mark.parametrize("boundary", ["point_store", "coverage_record"])
@@ -843,16 +852,14 @@ def test_direct_coverage_outcome_includes_metrics(tmp_path):
             retained = run_target(retained_plan, NativeExecution())
         assert retained.exit_code == 2 and retained.detail["coverage_metrics"] == expected
 
-    coverage_record = load_coverage_record(outcome.coverage_record_path).coverage_record
+    with open_coverage_sqlite_query(outcome.coverage_record_path) as query:
+        meta = query.metadata
     for covered, eligible, percent, met in ((2, 3, 66.67, False), (0, 0, None, False)):
         rollup = replace(
-            coverage_record.rollups[0],
-            covered_points=covered,
-            eligible_points=eligible,
-            percent=percent,
+            meta.rollups[0], covered_points=covered, eligible_points=eligible, percent=percent
         )
         edge = replace(
-            coverage_record,
+            meta,
             rollups=(rollup,),
             evaluation=freeze_coverage_mapping({"thresholds": {"line": 66.67}}),
         )

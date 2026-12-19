@@ -10,10 +10,10 @@ from booley.harness.dashboard.targets import TargetsReader, enabled_flows, targe
 @pytest.mark.parametrize(
     "layout",
     [
-        {".booley/config/booley.toml": "[flows.elab]\n"},
+        {".booley/config/booley.toml": '[flows.sim]\nenabled = "yes"\n'},
         {"booley.toml": '[project]\ndir = "state"\n', ".booley/config/booley.toml": ""},
     ],
-    ids=["retired-key", "removed-project-dir"],
+    ids=["invalid-flow-config", "removed-project-dir"],
 )
 def test_enabled_flows_keeps_a_flow_whose_setting_cannot_be_read(tmp_path, layout):
     for name, text in layout.items():

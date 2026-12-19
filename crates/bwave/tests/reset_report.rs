@@ -660,19 +660,28 @@ fn unwritable_stderr_keeps_each_exit_code() {
             .open("/dev/full")
             .unwrap()
     };
-    for (args, code) in [
-        (&["-s", "data"][..], 101),
-        (&["-s", "[oops", "--format", "json"], 101),
-        (&["-s", "data", "-s", "nomatch", "--format", "json"], 0),
-        (&["-s", "nomatch", "--format", "json"], 2),
+    for (command, args, code) in [
+        ("signal", &["-s", "data"][..], 101),
+        ("signal", &["-s", "data", "--async"], 101),
+        ("signal", &["-s", "[oops", "--format", "json"], 101),
+        (
+            "signal",
+            &["-s", "data", "-s", "nomatch", "--format", "json"],
+            0,
+        ),
+        ("signal", &["-s", "nomatch", "--format", "json"], 2),
+        // The `list` scope line and footer are dropped instead.
+        ("list", &[], 0),
+        ("list", &["--format", "json"], 0),
+        ("list", &["-s", "[oops"], 101),
     ] {
         let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
-            .args(["signal", &fst])
+            .args([command, &fst])
             .args(args)
             .stdout(Stdio::null())
             .stderr(full())
             .status()
             .unwrap();
-        assert_eq!(status.code(), Some(code), "{args:?}");
+        assert_eq!(status.code(), Some(code), "{command} {args:?}");
     }
 }

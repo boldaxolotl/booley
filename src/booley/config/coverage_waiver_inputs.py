@@ -14,6 +14,7 @@ from booley.core.boundary import BoundaryError, as_str, require_dict, require_st
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ANCHORS = frozenset({"rtl_repository", "project_data_repository"})
+COVERAGE_KEYS = frozenset({"waivers"})
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,9 @@ class CoverageWaiverConfig:
 def parse_coverage_waiver_config(config: Mapping[str, object]) -> CoverageWaiverConfig | None:
     """Parse the optional closed ``coverage.waivers`` table."""
     coverage = require_dict(config.get("coverage", {}), field="coverage")
+    unknown = sorted(str(key) for key in coverage if key not in COVERAGE_KEYS)
+    if unknown:
+        raise ValueError(f"[coverage] has unknown key(s): {', '.join(unknown)}")
     raw = coverage.get("waivers")
     if raw is None:
         return None

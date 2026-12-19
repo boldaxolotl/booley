@@ -1,12 +1,12 @@
 pub(super) mod diff;
 pub(super) mod distance;
 mod find;
-mod list;
+pub(super) mod list;
 mod sample;
 mod snapshot;
 pub(super) mod stats;
 mod stuck;
-mod trace;
+pub(super) mod trace;
 mod wave;
 
 pub use diff::diff_from_cache;

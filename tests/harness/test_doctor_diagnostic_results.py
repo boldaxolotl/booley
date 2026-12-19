@@ -308,10 +308,6 @@ _OBSERVATIONS = [
 def test_project_observations_keep_the_existing_order(tmp_path, monkeypatch, valid):
     booley_dir = write_project(tmp_path)
     (booley_dir / "config" / "AGENTS.md").write_text("# Project guidance\n")
-    with (booley_dir / "config" / "booley.toml").open(
-        "a", encoding="utf-8", newline="\n"
-    ) as stream:
-        stream.write("\n[stealth]\nenabled = true\n")
     if not valid:
         (booley_dir / "config" / "booley.toml").unlink()
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
@@ -360,8 +356,6 @@ def _project_files(root: Path) -> dict[str, bytes]:
 def test_manual_and_automatic_doctor_agree_and_write_no_project_file(tmp_path, monkeypatch):
     booley_dir = write_project(tmp_path)
     (booley_dir / "config" / "AGENTS.md").write_text("# Project guidance\n")
-    with (booley_dir / "config" / "booley.toml").open("a") as stream:
-        stream.write("\n[stealth]\nenabled = true\n")
     (booley_dir / "config" / "cores").mkdir()
     (booley_dir / "config" / "cores" / "hidden.core").write_text("CAPI=2:\nname: ::hidden:0\n")
     # A copy an older version wrote: Doctor, read-only, leaves it.

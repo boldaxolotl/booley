@@ -84,14 +84,11 @@ def _load_config() -> dict[str, Any]:
         toml_path = project_toml_path if project_toml_path.exists() else root_toml_path
         with toml_path.open("rb") as f:
             toml = tomllib.load(f)
-        from booley.config.eda import EdaConfigError, parse_eda_config
-        from booley.config.flow_enablement import refuse_protected_inputs, retired_config_error
+        from booley.config.eda import parse_eda_config
+        from booley.config.flow_enablement import refuse_protected_inputs
 
-        migration = retired_config_error(toml)
-        if migration:
-            raise EdaConfigError(migration)
-        parse_eda_config(toml.get("eda"))
         refuse_protected_inputs(toml)
+        parse_eda_config(toml.get("eda"))
     except (FileNotFoundError, OSError, SourceCheckoutProjectError) as exc:
         _logger.debug("booley.toml not found -- using empty config: %s", exc)
         booley_dir = None

@@ -92,7 +92,7 @@ pub fn clock_query_config(cache: &ColumnCache, original: &ExtractConfig) -> Extr
 }
 
 /// `clock_query_config` with its stderr lines collected.
-fn resolve_clock_config(
+pub(super) fn resolve_clock_config(
     cache: &ColumnCache,
     original: &ExtractConfig,
     diagnostics: &mut Diagnostics,
