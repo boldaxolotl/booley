@@ -934,3 +934,57 @@ def test_normalized_tracked_root_attributes_get_no_default_rule(tmp_path: Path):
 
     assert report.status is LineEndingStatus.SAFE
     assert (tmp_path / ".gitattributes").read_bytes() == b"*.bat -text\n"
+
+
+def test_stale_index_reset_failure_recovery_advice_is_path_scoped(
+    tmp_path: Path, git_commands: GitCommandFake
+):
+    _phantom_repo(tmp_path)
+    _commit_file(tmp_path, "b.v", b"module b;\nendmodule\n")
+    (tmp_path / "b.v").write_bytes(b"module b;\nlocalparam STAGED = 1;\nendmodule\n")
+    assert _git(tmp_path, "add", "b.v").returncode == 0
+    git_commands.answer("reset")
+
+    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
+
+    refresh = _action(report, LineEndingActionKind.REFRESH_INDEX)
+    detail = refresh.detail or ""
+    assert refresh.state is LineEndingActionState.FAILED
+    assert "--literal-pathspecs reset HEAD -- a.v" in detail
+    assert "b.v" not in detail
+
+
+def test_custom_filter_with_unreadable_status_warns_before_checkout(
+    tmp_path: Path, git_commands: GitCommandFake
+):
+    _converted_repo(tmp_path, b"a.v ident\n", b"module a; // $Id$\nendmodule\n")
+    git_commands.answer("status", call=2)
+
+    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
+
+    normalize = _action(report)
+    detail = normalize.detail or ""
+    assert normalize.state is LineEndingActionState.REFUSED
+    assert normalize.reason is LineEndingRefusalReason.CUSTOM_FILTER
+    assert "simulated failure" in detail
+    assert "do not run checkout until" in detail
+    assert "--literal-pathspecs" in detail
+    assert "config --local core.autocrlf false" not in detail
+
+
+def test_unmerged_duplicate_index_entries_are_deduplicated(
+    tmp_path: Path, git_commands: GitCommandFake
+):
+    _init(tmp_path)
+    _commit_file(tmp_path, "a.v", b"module a;\nendmodule\n")
+    records = b"M i/lf w/crlf attr/\ta.v\0M i/lf w/crlf attr/\ta.v\0"
+    git_commands.answer("ls-files", returncode=0, stdout=records, stderr=b"")
+
+    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.INSPECT)
+
+    mismatch = next(
+        obs
+        for obs in report.repositories[0].observations
+        if obs.code is LineEndingObservationCode.CRLF_MISMATCH
+    )
+    assert mismatch.count == 1

@@ -1778,19 +1778,17 @@ def _step_line_endings_and_guidance(
     still refusing a tree the user had left dirty.
     """
     booley_dir = _line_ending_booley_dir(ctx.project_root)
-    pre_digest: str | None = None
-    if booley_dir is not None:
-        canon = booley_dir_parts.AGENTS_MD.under(booley_dir)
-        if canon.is_file():
-            pre_digest = file_sha256_or_none(canon)
+    guidance_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
+    canon = booley_dir_parts.AGENTS_MD.under(guidance_dir)
+    pre_digest = file_sha256_or_none(canon) if canon.is_file() else None
     attempted = _step_line_endings(ctx, booley_dir, clean_baseline=clean_baseline)
-    if attempted and booley_dir is not None:
+    if attempted:
         extra = (pre_digest,) if pre_digest is not None else ()
         try:
             guidance_plan = plan_guidance_links(
-                ctx.project_root, booley_dir, extra_legacy_digests=extra
+                ctx.project_root, guidance_dir, extra_legacy_digests=extra
             )
-        except FileNotFoundError:
+        except (OSError, ValueError):
             guidance_plan = None
     _step_guidance_links(ctx, guidance_plan)
 

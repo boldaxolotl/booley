@@ -369,8 +369,15 @@ def _scan_index(root: Path) -> tuple[tuple[_IndexEntry, ...] | None, str | None]
     output, error = _git_output(root, ("ls-files", "-z", "-v", "--eol"))
     if output is None:
         return None, error
-    entries = (_parse_index_record(os.fsdecode(record)) for record in output.split(b"\0"))
-    return tuple(entry for entry in entries if entry is not None), None
+    by_path: dict[str, _IndexEntry] = {}
+    for record in output.split(b"\0"):
+        entry = _parse_index_record(os.fsdecode(record))
+        if entry is None:
+            continue
+        existing = by_path.get(entry.path)
+        if existing is None or (entry.git_protected and not existing.git_protected):
+            by_path[entry.path] = entry
+    return tuple(by_path.values()), None
 
 
 def read_autocrlf_setting(project_root: Path, *, local: bool = False) -> AutocrlfSetting | None:
@@ -536,18 +543,38 @@ def _dirty_tree_refusal(root: Path) -> _Refusal:
     )
 
 
-def _custom_filter_refusal(root: Path, paths: list[str]) -> _Refusal:
+def _path_args(names: Sequence[str], *, limit: int = 10) -> str:
+    return " ".join(quote_arg(name) for name in names) if len(names) <= limit else "<path>..."
+
+
+def _custom_filter_refusal(
+    root: Path, paths: list[str], *, status_error: str | None = None
+) -> _Refusal:
     quoted_root = quote_arg(str(root))
     shown = ", ".join(repr(name) for name in paths[:3])
     suffix = f", and {len(paths) - 3} more" if len(paths) > 3 else ""
-    path_args = " ".join(quote_arg(name) for name in paths) if len(paths) <= 3 else "<path>..."
+    path_args = _path_args(paths)
+    status_warning = (
+        f"\nWarning: `git status` failed ({status_error}); "
+        "do not run checkout until `git status` succeeds and confirms a clean working tree."
+        if status_error
+        else ""
+    )
+    list_hint = (
+        f"\n  git -C {quoted_root} ls-files --eol  # list all affected paths"
+        if len(paths) > 10
+        else ""
+    )
     detail = (
         "refusing to normalize tracked file(s) with custom Git filters or conversion attributes "
-        f"({shown}{suffix}); once the working tree is clean and the filter outputs LF, run:\n"
-        f"  git -C {quoted_root} config --local core.autocrlf false\n"
-        f"  git -C {quoted_root} config --local core.eol lf\n"
-        f"  git -C {quoted_root} rm --cached -q -- {path_args}\n"
-        f"  git -C {quoted_root} checkout HEAD -- {path_args}"
+        f"({shown}{suffix});{status_warning} once the working tree is clean and the filter "
+        "outputs LF, run:\n"
+        f"  git -C {quoted_root} --literal-pathspecs rm --cached -q -- {path_args}\n"
+        f"  git -C {quoted_root} -c core.autocrlf=false -c core.eol=lf "
+        f"--literal-pathspecs checkout HEAD -- {path_args}{list_hint}\n"
+        "If checkout fails, restore the index with:\n"
+        f"  git -C {quoted_root} --literal-pathspecs reset HEAD -- {path_args}\n"
+        f"Then re-run {runtime_context.booley_init_hint(code=True)}."
     )
     return _Refusal(LineEndingRefusalReason.CUSTOM_FILTER, detail)
 
@@ -587,10 +614,19 @@ def _filter_refusal(plan: _RepositoryPlan) -> _Refusal | None:
         )
     if not attributes:
         return None
-    dirty, _status_error = _dirty_tracked_paths(root)
+    dirty, status_error = _dirty_tracked_paths(root)
     if dirty is not None and _has_dirty_conflict(plan, dirty):
         return _dirty_tree_refusal(root)
-    return _custom_filter_refusal(root, sorted(attributes))
+    unreadable = (
+        status_error
+        if dirty is None
+        else (
+            "pre-init `git status` failed"
+            if plan.has_baseline and plan.baseline_clean is None
+            else None
+        )
+    )
+    return _custom_filter_refusal(root, sorted(attributes), status_error=unreadable)
 
 
 def _check_normalization_refusal(plan: _RepositoryPlan) -> _Refusal | None:
@@ -640,21 +676,16 @@ def _clear_index_stat_cache(root: Path, names: tuple[str, ...], *, refresh: bool
         "--pathspec-from-file=-",
         "--pathspec-file-nul",
     )
-    rm_ok = False
-    reset_error: str | None = None
-    try:
-        _output, rm_error = _git_output(root, rm_args, stdin=payload, timeout=300)
-        if rm_error is not None:
-            return f"{rm_error}{_index_lock_hint(root)}"
-        rm_ok = True
-    finally:
-        if rm_ok:
-            _output, reset_error = _git_output(root, reset_args, stdin=payload, timeout=300)
+    _output, rm_error = _git_output(root, rm_args, stdin=payload, timeout=300)
+    if rm_error is not None:
+        return f"{rm_error}{_index_lock_hint(root)}"
+    _output, reset_error = _git_output(root, reset_args, stdin=payload, timeout=300)
     if reset_error is not None:
         quoted_root = quote_arg(str(root))
         return (
             f"{reset_error}{_index_lock_hint(root)}; "
-            f"restore index entries with `git -C {quoted_root} reset HEAD`"
+            f"restore index entries with `git -C {quoted_root} "
+            f"--literal-pathspecs reset HEAD -- {_path_args(names)}`"
         )
     return None
 

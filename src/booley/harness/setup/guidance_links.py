@@ -112,8 +112,11 @@ def plan_guidance_links(
     if not canon.is_file():
         raise FileNotFoundError(f"canonical guidance file not found: {canon}")
     portable_target = _portable_target(project_root, canon)
-    legacy_digest = hashlib.sha256(canon.read_bytes()).hexdigest()
-    recognized_digests = tuple(dict.fromkeys((legacy_digest, *extra_legacy_digests)))
+    canon_bytes = canon.read_bytes()
+    digests = [hashlib.sha256(canon_bytes).hexdigest()]
+    if b"\n" in canon_bytes and b"\r" not in canon_bytes:
+        digests.append(hashlib.sha256(canon_bytes.replace(b"\n", b"\r\n")).hexdigest())
+    recognized_digests = tuple(dict.fromkeys((*digests, *extra_legacy_digests)))
     targets = []
     for name in LINK_NAMES:
         link = project_root / name

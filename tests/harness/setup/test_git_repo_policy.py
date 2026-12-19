@@ -1131,6 +1131,38 @@ def test_init_releases_own_guidance_hardlinks_for_normalization(
     assert (final["line_endings"].status, final["guidance_links"].status) == ("ok", "ok")
 
 
+def test_retry_recovers_stranded_crlf_guidance_hardlink(tmp_path, monkeypatch):
+    _repo(tmp_path, "false", {".booley/config/AGENTS.md": b"line1\nline2\n"})
+    canonical = tmp_path / ".booley" / "config" / "AGENTS.md"
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        (tmp_path / name).write_bytes(b"line1\r\nline2\r\n")
+
+    plan = plan_guidance_links(tmp_path, tmp_path / ".booley")
+
+    assert plan.blockers == ()
+    results = _init(tmp_path, monkeypatch, guidance_plan=plan)
+    assert results["guidance_links"].status == "ok"
+    assert all((tmp_path / name).samefile(canonical) for name in ("AGENTS.md", "CLAUDE.md"))
+
+
+def test_replan_permission_error_after_normalization_records_warning(tmp_path, monkeypatch):
+    _repo(
+        tmp_path,
+        "true",
+        {".booley/config/AGENTS.md": b"line1\nline2\n"},
+        crlf=(".booley/config/AGENTS.md",),
+    )
+
+    def locked(*_args, **_kwargs):
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr(init_cmd, "plan_guidance_links", locked)
+
+    results = _init(tmp_path, monkeypatch)
+
+    assert (results["line_endings"].status, results["guidance_links"].status) == ("ok", "warn")
+
+
 @pytest.mark.parametrize("locked", [False, True])
 def test_link_policy_ignores_ambient_git_repository_selectors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locked: bool
