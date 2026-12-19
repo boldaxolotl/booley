@@ -17,6 +17,7 @@ from booley.flows.sim.coverage_json import (
     coverage_mapping_document,
     freeze_coverage_mapping,
 )
+from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
 from booley.flows.sim.coverage_policy import (
     CoverageCriterion,
     CoverageThreshold,
@@ -39,8 +40,8 @@ from booley.flows.sim.coverage_record_types import (
     CoverageRecordStoreError,
 )
 from booley.flows.sim.coverage_sqlite import (
-    load_coverage_record,
-    load_coverage_record_bytes,
+    open_coverage_sqlite_query,
+    open_coverage_sqlite_query_bytes,
     publish_coverage_record,
 )
 from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
@@ -250,10 +251,14 @@ def test_publish_separates_summary_from_lossless_points(tmp_path: Path) -> None:
     assert manifest["source_rollups"][0]["rollups"][0]["percent"] == 100.0
     assert paths.points.is_file()
 
-    loaded = load_coverage_record(paths.coverage_record, TARGET)
-    assert loaded.summary.document["source_rollups"][0]["source"] == "rtl/counter.sv"
-    assert loaded.coverage_record == _coverage_record()
-    assert not hasattr(loaded.coverage_record, "schema")
+    expected = _coverage_record()
+    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
+        assert query.metadata.summary.document["source_rollups"][0]["source"] == "rtl/counter.sv"
+        assert query.metadata == CoverageRecordMetadata.from_record(
+            expected, len(expected.points), query.metadata.summary
+        )
+        assert tuple(item.point for item in query.points(limit=100).items) == expected.points
+        assert not hasattr(query.metadata, "schema")
 
 
 def test_invalid_scoring_summary_and_deep_load_retain_points(tmp_path: Path) -> None:
@@ -263,10 +268,13 @@ def test_invalid_scoring_summary_and_deep_load_retain_points(tmp_path: Path) -> 
     assert manifest["scoring"] == {"status": "invalid", "reason": "collector_error"}
     assert manifest["rollups"] == []
     assert manifest["source_rollups"] == []
-    loaded = load_coverage_record(paths.coverage_record, TARGET)
-    assert loaded.summary.document["scoring"] == {"reason": "collector_error", "status": "invalid"}
-    assert loaded.coverage_record.points
-    assert loaded.coverage_record.rollups == ()
+    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
+        assert query.metadata.summary.document["scoring"] == {
+            "reason": "collector_error",
+            "status": "invalid",
+        }
+        assert query.metadata.total_points > 0
+        assert query.metadata.rollups == ()
 
 
 def test_manifest_has_canonical_per_source_rollups(tmp_path: Path) -> None:
@@ -325,9 +333,12 @@ def test_publish_decodes_nothing_it_just_encoded(tmp_path: Path, monkeypatch) ->
         patched.setattr(coverage_sqlite, "decode_manifest", refuse_decode)
         paths = publish_coverage_record(tmp_path, _coverage_record())
 
-    assert (
-        load_coverage_record(paths.coverage_record, TARGET).coverage_record == _coverage_record()
-    )
+    expected = _coverage_record()
+    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
+        assert query.metadata == CoverageRecordMetadata.from_record(
+            expected, len(expected.points), query.metadata.summary
+        )
+        assert tuple(item.point for item in query.points(limit=100).items) == expected.points
 
 
 def test_failed_manifest_link_removes_point_store(tmp_path: Path, monkeypatch) -> None:
@@ -370,7 +381,7 @@ def test_deep_reader_rejects_truncated_point_storage(tmp_path: Path) -> None:
     paths.points.write_bytes(paths.points.read_bytes()[:-8])
 
     with pytest.raises(CoverageRecordStoreError) as error:
-        load_coverage_record(paths.coverage_record, TARGET)
+        open_coverage_sqlite_query(paths.coverage_record, TARGET)
     assert error.value.code == "COV_POINT_FORMAT"
 
 
@@ -381,7 +392,7 @@ def test_deep_reader_rejects_linked_point_storage(tmp_path: Path) -> None:
     paths.points.symlink_to(retained.name)
 
     with pytest.raises(CoverageRecordStoreError) as error:
-        load_coverage_record(paths.coverage_record, TARGET)
+        open_coverage_sqlite_query(paths.coverage_record, TARGET)
     assert error.value.code == "COV_PATH_UNSAFE"
 
 
@@ -392,7 +403,7 @@ def test_manifest_reader_rejects_linked_parent(tmp_path: Path) -> None:
     linked.symlink_to(retained, target_is_directory=True)
 
     with pytest.raises(CoverageRecordStoreError) as error:
-        load_coverage_record(linked / paths.coverage_record.name, TARGET)
+        open_coverage_sqlite_query(linked / paths.coverage_record.name, TARGET)
 
     assert error.value.code == "COV_PATH_UNSAFE"
 
@@ -405,13 +416,14 @@ def test_deep_load_validates_the_coverage_record_once(tmp_path: Path, monkeypatc
     structural = codec._structural_findings
     calls = 0
 
-    def counted(document, points):
+    def counted(document):
         nonlocal calls
         calls += 1
-        return structural(document, points)
+        return structural(document)
 
     monkeypatch.setattr(codec, "_structural_findings", counted)
-    load_coverage_record(paths.coverage_record, TARGET)
+    with open_coverage_sqlite_query(paths.coverage_record, TARGET):
+        pass
     assert calls == 1
 
 
@@ -431,7 +443,7 @@ def test_deep_load_rejects_a_forged_verdict(tmp_path: Path, honest: str, forged:
     paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
 
     with pytest.raises(CoverageRecordValidationError) as caught:
-        load_coverage_record(paths.coverage_record, TARGET)
+        open_coverage_sqlite_query(paths.coverage_record, TARGET)
 
     assert [
         (finding.code, finding.pointer, finding.message) for finding in caught.value.findings
@@ -444,11 +456,11 @@ def test_deep_load_rejects_a_forged_verdict(tmp_path: Path, honest: str, forged:
     ]
 
 
-def _load_bytes(path: Path, target: DurableTargetIdentity):
-    return load_coverage_record_bytes(path, path.read_bytes(), target)
+def _open_bytes(path: Path, target: DurableTargetIdentity):
+    return open_coverage_sqlite_query_bytes(path, path.read_bytes(), target)
 
 
-@pytest.mark.parametrize("reader", [load_coverage_record, _load_bytes])
+@pytest.mark.parametrize("reader", [open_coverage_sqlite_query, _open_bytes])
 @pytest.mark.parametrize("version", ["v1", "v2", "v3", "v4", "v5"])
 def test_readers_refuse_every_coverage_record_booley_0_4_0_wrote_as_older(
     tmp_path: Path, reader, version: str
@@ -465,7 +477,7 @@ def test_readers_refuse_every_coverage_record_booley_0_4_0_wrote_as_older(
     _assert_unsupported_type(error.value)
 
 
-@pytest.mark.parametrize("reader", [load_coverage_record, _load_bytes])
+@pytest.mark.parametrize("reader", [open_coverage_sqlite_query, _open_bytes])
 @pytest.mark.parametrize(
     "schema",
     ["booley.coverage-record/v2", [], {}, 5, None],
@@ -495,15 +507,15 @@ def test_unsupported_schema_is_rejected_before_coverage_record_decode(
     decode = coverage_sqlite.decode_manifest
     calls = 0
 
-    def counted_decode(manifest, points, expected_target):
+    def counted_decode(manifest, expected_target):
         nonlocal calls
         calls += 1
-        return decode(manifest, points, expected_target)
+        return decode(manifest, expected_target)
 
     monkeypatch.setattr(coverage_sqlite, "decode_manifest", counted_decode)
 
     with pytest.raises(CoverageRecordStoreError) as error:
-        load_coverage_record(path, TARGET)
+        open_coverage_sqlite_query(path, TARGET)
 
     assert error.value.code == "COV_SCHEMA_VERSION_UNSUPPORTED"
     assert calls == 0
@@ -536,7 +548,7 @@ def test_a_coverage_record_written_by_booley_0_3_0_is_refused_as_older(tmp_path:
     paths = _publish_coverage_record_as_written_by_booley_0_3_0(tmp_path)
 
     with pytest.raises(UnsupportedSimulationRecordFormatError) as error:
-        load_coverage_record(paths.coverage_record, TARGET)
+        open_coverage_sqlite_query(paths.coverage_record, TARGET)
 
     # Outside a report layout no invocation directory can be named.
     assert "booley.coverage-campaign/v4 was written by an older Booley" in str(error.value)
@@ -560,7 +572,7 @@ def test_a_run_without_its_test_run_identity_is_refused(
     paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
 
     with pytest.raises(CoverageRecordValidationError) as error:
-        load_coverage_record(paths.coverage_record, TARGET)
+        open_coverage_sqlite_query(paths.coverage_record, TARGET)
 
     findings = {(finding.code, finding.pointer) for finding in error.value.findings}
     for field in dropped:
@@ -587,13 +599,15 @@ def test_a_scored_coverage_record_written_before_the_change_reloads_unchanged(
         del pinned["point_store"][volatile]
     assert content_digest(MANIFEST_JSON.encode(pinned)) == _PRE_CHANGE_MANIFEST_SHA256
 
-    loaded = load_coverage_record(paths.coverage_record, TARGET)
-
-    summary = coverage_mapping_document(loaded.summary.document)
-    assert loaded.coverage_record == evaluated
-    assert summary["rollups"] == stored["rollups"]
-    assert summary["evaluation"] == stored["evaluation"]
-    assert coverage_metrics(loaded.coverage_record) == coverage_metrics(evaluated)
+    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
+        summary = coverage_mapping_document(query.metadata.summary.document)
+        assert query.metadata == CoverageRecordMetadata.from_record(
+            evaluated, len(evaluated.points), query.metadata.summary
+        )
+        assert tuple(item.point for item in query.points(limit=100).items) == evaluated.points
+        assert summary["rollups"] == stored["rollups"]
+        assert summary["evaluation"] == stored["evaluation"]
+        assert coverage_metrics(query.metadata) == coverage_metrics(evaluated)
 
 
 @pytest.mark.parametrize(
@@ -621,13 +635,15 @@ def test_reload_rescores_threshold_edges_like_the_criterion(
     manifest["evaluation"]["status"] = flipped
     paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
 
-    loaded = load_coverage_record(paths.coverage_record, TARGET)
-
-    assert loaded.coverage_record.evaluation["status"] == verdict
-    assert loaded.coverage_record == evaluated
-    summary = coverage_mapping_document(loaded.summary.document)
-    assert summary["evaluation"]["status"] == verdict
-    assert summary["rollups"][0]["covered_points"] == covered
+    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
+        assert query.metadata.evaluation["status"] == verdict
+        assert query.metadata == CoverageRecordMetadata.from_record(
+            evaluated, len(evaluated.points), query.metadata.summary
+        )
+        assert query.overview().point_counts == {"eligible": total}
+        summary = coverage_mapping_document(query.metadata.summary.document)
+        assert summary["evaluation"]["status"] == verdict
+        assert summary["rollups"][0]["covered_points"] == covered
 
 
 def test_deep_load_rejects_a_malformed_stored_threshold(tmp_path: Path) -> None:
@@ -637,7 +653,7 @@ def test_deep_load_rejects_a_malformed_stored_threshold(tmp_path: Path) -> None:
     paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
 
     with pytest.raises(CoverageRecordValidationError) as caught:
-        load_coverage_record(paths.coverage_record, TARGET)
+        open_coverage_sqlite_query(paths.coverage_record, TARGET)
 
     assert [finding.code for finding in caught.value.findings] == ["COV_EVALUATION_MISMATCH"]
 
@@ -668,7 +684,7 @@ def test_manifest_field_set_and_read_ceiling_keep_their_codes(
         raw = b'{"$schema": 1' + b"0" * 5_000 + b"}"
     paths.coverage_record.write_bytes(raw)
 
-    for reader in (load_coverage_record, _load_bytes):
+    for reader in (open_coverage_sqlite_query, _open_bytes):
         with pytest.raises(CoverageRecordStoreError) as error:
             reader(paths.coverage_record, TARGET)
         assert error.value.code == code

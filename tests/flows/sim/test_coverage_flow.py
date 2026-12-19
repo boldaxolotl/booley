@@ -12,7 +12,10 @@ import pytest
 from booley.core.directories import safe_rmtree
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.coverage_progress import CoverageProgress
-from booley.flows.sim.coverage_reference import REFERENCE_SCHEMA, resolve_coverage_record_reference
+from booley.flows.sim.coverage_reference import (
+    REFERENCE_SCHEMA,
+    open_coverage_record_reference_query,
+)
 from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.flow import SimulateFlow
@@ -160,7 +163,8 @@ def test_console_lifecycle_reports_executed_suite(
     } == {"half", "reset", "wrap", "carry", "zero", "gap", "overflow", "underflow", "saturate"}
     for simulation_record in result.outcome.detail["records"].values():
         path = tmp_path / "reports/sim/1" / simulation_record["artifacts"]["coverage"]["path"]
-        evaluation = resolve_coverage_record_reference(path).loaded.coverage_record.evaluation
+        with open_coverage_record_reference_query(path) as resolved:
+            evaluation = resolved.query.metadata.evaluation
         assert evaluation["status"] == "not_requested"
 
 
@@ -252,12 +256,13 @@ def _prepare_sim_custom_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     (project_data / "config" / "tests.toml").write_text('[sim_custom]\ntests = ["gap"]\n')
 
 
-def _assert_enclosing_result_is_authenticated(coverage_record_path, resolved) -> None:
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+def _assert_enclosing_result_is_authenticated(coverage_record_path) -> None:
+    from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
     from booley.flows.sim.record.codec import canonical_json_bytes
 
     # Public coverage.json authentication uses sibling simulation.json.
-    assert read_coverage_record(coverage_record_path).coverage_record.coverage_record_id
+    with open_coverage_point_query(coverage_record_path) as query:
+        assert query.metadata.coverage_record_id
 
     projection_path = coverage_record_path.with_name("simulation.json")
     projection_raw = projection_path.read_bytes()
@@ -267,7 +272,7 @@ def _assert_enclosing_result_is_authenticated(coverage_record_path, resolved) ->
     )
     projection_path.write_bytes(canonical_json_bytes(hostile))
     with pytest.raises(ValueError, match="enclosing Simulation Record"):
-        read_coverage_record(coverage_record_path)
+        open_coverage_point_query(coverage_record_path)
     projection_path.write_bytes(projection_raw)
 
 
@@ -280,7 +285,7 @@ def _assert_simulation_record_report_schema(
 
 
 def _assert_projection_tamper_rejected(coverage_record_path: Path) -> None:
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
 
     projection_path = coverage_record_path.with_name("simulation.json")
     projection_raw = projection_path.read_bytes()
@@ -288,12 +293,12 @@ def _assert_projection_tamper_rejected(coverage_record_path: Path) -> None:
     projection["coverage_record"]["path"] = "other/coverage.json"
     projection_path.write_text(json.dumps(projection), encoding="utf-8")
     with pytest.raises(ValueError, match="not a regular file"):
-        read_coverage_record(coverage_record_path)
+        open_coverage_point_query(coverage_record_path)
     projection_path.write_bytes(projection_raw)
 
 
 def test_flow_produces_numbered_target_reports_with_public_coverage_input(tmp_path, monkeypatch):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
 
     _coverage_project(tmp_path, monkeypatch, '[sim_0]\ntests = ["reset", "wrap"]\n')
     result = _coverage(tmp_path)
@@ -305,8 +310,8 @@ def test_flow_produces_numbered_target_reports_with_public_coverage_input(tmp_pa
     coverage_record_path = tmp_path / "reports/sim/1" / coverage_reference["path"]
     assert coverage_record_path == tmp_path / "reports/sim/1/targets/sim_0/coverage.json"
     assert json.loads(coverage_record_path.read_text())["$schema"] == REFERENCE_SCHEMA
-    resolved = resolve_coverage_record_reference(coverage_record_path)
-    assert resolved.loaded.coverage_record.evaluation["status"] == "not_requested"
+    with open_coverage_record_reference_query(coverage_record_path) as resolved:
+        assert resolved.query.metadata.evaluation["status"] == "not_requested"
     _assert_ungated_report(result, tmp_path)
     simulation_record = result.outcome.detail["records"]["sim_0"]
     assert simulation_record["dependency"] == "local_record"
@@ -320,8 +325,9 @@ def test_flow_produces_numbered_target_reports_with_public_coverage_input(tmp_pa
         "functional": {"pass": 2},
         "assertions": {"clean": 2},
     }
-    assert read_coverage_record(coverage_record_path).coverage_record.coverage_record_id
-    _assert_enclosing_result_is_authenticated(coverage_record_path, resolved)
+    with open_coverage_point_query(coverage_record_path) as query:
+        assert query.metadata.coverage_record_id
+    _assert_enclosing_result_is_authenticated(coverage_record_path)
     _assert_projection_tamper_rejected(coverage_record_path)
     assert not (tmp_path / "reports/sim_sim_0.json").exists()
     properties = flow_schema(SimulateFlow())["properties"]
@@ -677,7 +683,7 @@ def test_unreadable_unrelated_directory_does_not_block_coverage(
 
 
 def test_copied_complete_invocation_remains_analyzable_and_independent(tmp_path, monkeypatch):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
 
     _coverage_project(tmp_path, monkeypatch, '[sim_0]\ntests = ["reset", "wrap"]\n')
     reports = tmp_path / "reports"
@@ -690,17 +696,20 @@ def test_copied_complete_invocation_remains_analyzable_and_independent(tmp_path,
     shutil.copytree(original, copied)
     copied_coverage = copied / "targets/sim_0/coverage.json"
 
-    assert read_coverage_record(copied_coverage).coverage_record.coverage_record_id
+    with open_coverage_point_query(copied_coverage) as query:
+        assert query.metadata.coverage_record_id
     hidden_original = original.with_name(".origin-hidden")
     original.rename(hidden_original)
     try:
-        assert read_coverage_record(copied_coverage).coverage_record.coverage_record_id
+        with open_coverage_point_query(copied_coverage) as query:
+            assert query.metadata.coverage_record_id
     finally:
         hidden_original.rename(original)
     safe_rmtree(copied_reports)
 
     original_coverage = original / "targets/sim_0/coverage.json"
-    assert read_coverage_record(original_coverage).coverage_record.coverage_record_id
+    with open_coverage_point_query(original_coverage) as query:
+        assert query.metadata.coverage_record_id
 
 
 def test_multi_target_collector_error_preserves_completed_and_later_targets(tmp_path, monkeypatch):
@@ -1068,14 +1077,14 @@ def _pre_change_execution(old: str, infrastructure: bool, stage: str):
 def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evaluates(
     tmp_path, monkeypatch, old: str, infrastructure: bool, stage: str
 ):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
     from booley.flows.sim.coverage_policy import (
         CoverageCriterion,
         CoverageThreshold,
         WaiverSet,
         evaluate_coverage_record,
     )
-    from booley.flows.sim.coverage_record import DurableTargetIdentity
+    from booley.flows.sim.coverage_record import CoverageRecord, DurableTargetIdentity
     from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 
     data = _coverage_project(tmp_path, monkeypatch)
@@ -1093,8 +1102,10 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         return
 
     assert not recovery_of(store).interrupted
-    record = read_coverage_record(invocation / "coverage.json").coverage_record
-    assert record.target.selector == "sim_0"
+    with open_coverage_point_query(invocation / "coverage.json") as query:
+        meta = query.metadata
+    assert meta.total_points == 0
+    assert meta.target.selector == "sim_0"
     assert "COV_COVERAGE_BUILD_FAILED" in result.outcome.report_text
     assert result.outcome.detail["records"]["sim_0"]["grade"] == "error"
     assert "simulation ERROR" in result.outcome.report_text
@@ -1102,11 +1113,31 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         "Test Runs: 1 (not run — coverage-instrumented build failed)" in result.outcome.report_text
     )
     assert "Rerun a failed Test Run" not in result.outcome.report_text
-    assert record.evaluation["status"] == "not_requested"
-    diagnostics = record.collection["diagnostics"]
+    assert meta.evaluation["status"] == "not_requested"
+    diagnostics = meta.collection["diagnostics"]
     assert diagnostics and all(item["message"].endswith(old) for item in diagnostics)
+    record = CoverageRecord(
+        coverage_record_id=meta.coverage_record_id,
+        invocation=meta.invocation,
+        target=meta.target,
+        collector=meta.collector,
+        build=meta.build,
+        coverage_window=meta.coverage_window,
+        fingerprints=meta.fingerprints,
+        source_closure=meta.source_closure,
+        declared_tests=meta.declared_tests,
+        selected_tests=meta.selected_tests,
+        runs=meta.runs,
+        artifacts=meta.artifacts,
+        normalization=meta.normalization,
+        points=(),
+        rollups=meta.rollups,
+        collection=meta.collection,
+        findings=meta.findings,
+        evaluation=meta.evaluation,
+    )
     criterion = CoverageCriterion(
-        DurableTargetIdentity(record.target.identity),
+        DurableTargetIdentity(meta.target.identity),
         (CoverageThreshold("line", Fraction(50)),),
         None,
     )
@@ -1148,7 +1179,7 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
 def test_coverage_build_failure_reports_error_no_reruns_and_warning_hint(
     tmp_path, monkeypatch, output: str, expect_hint: bool, expect_rule: str | None
 ):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
 
     data = _coverage_project(tmp_path, monkeypatch, '[sim_0]\ntests = ["reset", "wrap"]\n')
     result = _coverage(tmp_path, _pre_change_execution(output, False, "build"))
@@ -1170,8 +1201,8 @@ def test_coverage_build_failure_reports_error_no_reruns_and_warning_hint(
     sim_json = json.loads((invocation / "simulation.json").read_text(encoding="utf-8"))
     assert [row["grade"] for row in sim_json["test_runs"]] == ["error", "error"]
 
-    record = read_coverage_record(invocation / "coverage.json").coverage_record
-    message = record.collection["diagnostics"][0]["message"]
+    with open_coverage_point_query(invocation / "coverage.json") as query:
+        message = query.metadata.collection["diagnostics"][0]["message"]
     if expect_hint:
         assert "Hint:" in result.outcome.report_text
         assert "Hint:" in message
@@ -1185,7 +1216,7 @@ def test_coverage_build_failure_reports_error_no_reruns_and_warning_hint(
 
 
 def test_resumed_coverage_build_failure_recovers_persisted_warning_hint(tmp_path, monkeypatch):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
 
     reports = _prepare_coverage_origin(tmp_path, monkeypatch)
     output = (
@@ -1213,8 +1244,8 @@ def test_resumed_coverage_build_failure_recovers_persisted_warning_hint(tmp_path
     assert resumed.exit_code == 2
     assert "simulation ERROR" in resumed.outcome.report_text
     assert "-Wno-UNOPTFLAT" in resumed.outcome.report_text
-    record = read_coverage_record(reports / "sim/1/targets/sim_0/coverage.json").coverage_record
-    assert "-Wno-UNOPTFLAT" in record.collection["diagnostics"][0]["message"]
+    with open_coverage_point_query(reports / "sim/1/targets/sim_0/coverage.json") as query:
+        assert "-Wno-UNOPTFLAT" in query.metadata.collection["diagnostics"][0]["message"]
 
 
 def _prepare_coverage_origin(tmp_path, monkeypatch, *, skipped=()):
@@ -1647,9 +1678,8 @@ def _configure_waiver_directory(root: Path, directory: str) -> None:
 
 def _coverage_evaluation_status(reports: Path, selector: str) -> str:
     coverage_record = next(reports.rglob(f"targets/{selector}/coverage.json"))
-    return resolve_coverage_record_reference(coverage_record).loaded.coverage_record.evaluation[
-        "status"
-    ]
+    with open_coverage_record_reference_query(coverage_record) as resolved:
+        return str(resolved.query.metadata.evaluation["status"])
 
 
 def _finding_codes(outcome) -> list[str]:
@@ -1975,7 +2005,7 @@ def test_job_report_coverage_metrics_match_coverage_record(tmp_path, monkeypatch
 def test_coverage_analysis_refuses_a_coverage_record_written_by_booley_0_3_0(tmp_path):
     from booley.flows.sim.coverage_analysis_input import (
         CoverageAnalysisError,
-        read_coverage_record,
+        open_coverage_point_query,
     )
     from tests.flows.sim.coverage_record_test_support import rewrite_manifest_as_v4
     from tests.mcp_tools.test_coverage_analyst import persist_coverage_record
@@ -1986,7 +2016,7 @@ def test_coverage_analysis_refuses_a_coverage_record_written_by_booley_0_3_0(tmp
     coverage_record_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     with pytest.raises(CoverageAnalysisError) as error:
-        read_coverage_record(coverage_record_path)
+        open_coverage_point_query(coverage_record_path)
 
     # An older Booley's record, not an unreadable one: the invocation to delete is named.
     message = str(error.value)

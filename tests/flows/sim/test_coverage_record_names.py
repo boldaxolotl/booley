@@ -16,16 +16,22 @@ from typing import Any
 
 import pytest
 
-from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError, read_coverage_record
+from booley.flows.sim.coverage_analysis_input import (
+    CoverageAnalysisError,
+    open_coverage_point_query,
+)
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReferenceError,
     decode_coverage_record_reference,
-    resolve_coverage_record_reference,
+    open_coverage_record_reference_query,
 )
 from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
-from booley.flows.sim.coverage_sqlite import load_coverage_record, load_coverage_record_bytes
+from booley.flows.sim.coverage_sqlite import (
+    open_coverage_sqlite_query,
+    open_coverage_sqlite_query_bytes,
+)
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.runtime.runtime_context import RuntimeLocation
@@ -120,15 +126,13 @@ def _install_0_4_0_record(run: CoverageInvocation) -> None:
 
 def _run_analysis(summary_from: Path | None = None) -> dict[str, Any]:
     """The analysis report of the Coverage Record at *summary_from*, or of an in-memory one."""
+    analyzer = CoverageAnalyzer(lambda _prompt: _NO_FACTS)
     if summary_from is None:
         document = _valid_document()
         coverage_record = decode_document(document, TARGET)
-        summary = None
-    else:
-        loaded = load_coverage_record(summary_from, TARGET)
-        coverage_record, summary = loaded.coverage_record, loaded.summary
-    analyzer = CoverageAnalyzer(lambda _prompt: _NO_FACTS)
-    return analyzer.analyze_coverage_record(coverage_record, None, "", summary=summary).to_dict()
+        return analyzer.analyze_coverage_record(coverage_record, None, "").to_dict()
+    with open_coverage_sqlite_query(summary_from, TARGET) as query:
+        return analyzer.analyze_coverage_query(query, None, "").to_dict()
 
 
 # --- AC1: the names a run writes -----------------------------------------------------------
@@ -258,14 +262,14 @@ def test_a_0_4_0_coverage_record_is_refused_naming_its_invocation(reports: Path)
     (storage / "coverage-points.jsonl.gz").write_bytes(points)
 
     with pytest.raises(ValueError) as refused:
-        load_coverage_record(storage / "coverage.json")
+        open_coverage_sqlite_query(storage / "coverage.json")
 
     _assert_unsupported_type(refused.value)
     _assert_refused(str(refused.value), _OLD_RECORD, invocation)
 
     # The same bytes at a path whose layout names no invocation are still refused as old.
     with pytest.raises(ValueError) as unlocated:
-        load_coverage_record_bytes(storage.parent / "coverage.json", manifest)
+        open_coverage_sqlite_query_bytes(storage.parent / "coverage.json", manifest)
     _assert_unsupported_type(unlocated.value)
     _assert_refused(str(unlocated.value), _OLD_RECORD)
     assert "delete its Simulation invocation directory" in str(unlocated.value)
@@ -285,7 +289,7 @@ def test_a_0_4_0_coverage_record_reference_is_refused_naming_its_invocation(repo
     public.parent.mkdir(parents=True)
     public.write_bytes(raw)
     with pytest.raises(ValueError) as resolved:
-        resolve_coverage_record_reference(public)
+        open_coverage_record_reference_query(public)
     _assert_unsupported_type(resolved.value)
     _assert_refused(str(resolved.value), _OLD_REFERENCE, reports / "sim" / "1")
 
@@ -301,7 +305,7 @@ def test_coverage_analysis_reports_a_0_4_0_reference_as_older(
     _rewrite(run.public, _0_4_0_reference())
 
     with pytest.raises(CoverageAnalysisError) as analysed:
-        read_coverage_record(run.public)
+        open_coverage_point_query(run.public)
 
     _assert_refused(str(analysed.value), _OLD_REFERENCE, run.reports / "sim" / "1")
     assert "fully pruned" not in str(analysed.value)
@@ -314,7 +318,7 @@ def test_coverage_analysis_reports_a_0_4_0_coverage_record_as_older(
     _install_0_4_0_record(run)
 
     with pytest.raises(CoverageAnalysisError) as analysed:
-        read_coverage_record(run.public)
+        open_coverage_point_query(run.public)
 
     _assert_refused(str(analysed.value), _OLD_RECORD, run.reports / "sim" / "1")
     assert "fully pruned" not in str(analysed.value)
@@ -349,7 +353,7 @@ def _record_alias_refusals(run: CoverageInvocation) -> list[str]:
     aliased = {k: v for k, v in record.items() if k != "coverage_record_id"}
     aliased["campaign_id"] = record["coverage_record_id"]
     with pytest.raises(CoverageRecordStoreError) as keyed:
-        load_coverage_record_bytes(record_path, canonical_json_bytes(aliased))
+        open_coverage_sqlite_query_bytes(record_path, canonical_json_bytes(aliased))
     refusals.append(str(keyed.value))
 
     # Legacy gzip point store schemas in the manifest are refused as unsupported.
@@ -357,7 +361,7 @@ def _record_alias_refusals(run: CoverageInvocation) -> list[str]:
         stale_store = json.loads(json.dumps(record))
         stale_store["point_store"]["$schema"] = legacy_schema
         with pytest.raises(CoverageRecordStoreError) as stale:
-            load_coverage_record_bytes(record_path, canonical_json_bytes(stale_store))
+            open_coverage_sqlite_query_bytes(record_path, canonical_json_bytes(stale_store))
         assert stale.value.code == "COV_SCHEMA_VERSION_UNSUPPORTED"
         refusals.append(str(stale.value))
     return refusals
@@ -382,29 +386,31 @@ def _reference_alias_refusals(reference: dict[str, Any]) -> list[str]:
 
 def _evidence_kind_refusal(run: CoverageInvocation) -> str:
     """The refusal when the enclosing result names the nested record by the old evidence kind."""
-    resolved = resolve_coverage_record_reference(run.public)
-    genuine = authenticate_coverage_record_owner(resolved)
-    evidence = genuine.result["evidence"]
-    assert isinstance(evidence, list)
-    assert any(item["kind"] == "coverage_record_manifest" for item in evidence)
-    sim_path = genuine.simulation_path
-    original = sim_path.read_bytes()
-    doc = json.loads(original)
-    for item in doc["checkpoint"]["work_item_states"]:
-        if item["work_item_id"] == genuine.work_item_id:
-            item["result"]["evidence"] = [
-                {**ev, "kind": "coverage_campaign_manifest"}
-                if ev["kind"] == "coverage_record_manifest"
-                else ev
-                for ev in item["result"]["evidence"]
-            ]
-    sim_path.write_text(json.dumps(doc), encoding="utf-8")
-    try:
-        with pytest.raises(CoverageRecordReferenceError, match="disagrees with reference") as kind:
-            authenticate_coverage_record_owner(resolved)
-    finally:
-        sim_path.write_bytes(original)
-    return str(kind.value)
+    with open_coverage_record_reference_query(run.public) as resolved:
+        genuine = authenticate_coverage_record_owner(resolved)
+        evidence = genuine.result["evidence"]
+        assert isinstance(evidence, list)
+        assert any(item["kind"] == "coverage_record_manifest" for item in evidence)
+        sim_path = genuine.simulation_path
+        original = sim_path.read_bytes()
+        doc = json.loads(original)
+        for item in doc["checkpoint"]["work_item_states"]:
+            if item["work_item_id"] == genuine.work_item_id:
+                item["result"]["evidence"] = [
+                    {**ev, "kind": "coverage_campaign_manifest"}
+                    if ev["kind"] == "coverage_record_manifest"
+                    else ev
+                    for ev in item["result"]["evidence"]
+                ]
+        sim_path.write_text(json.dumps(doc), encoding="utf-8")
+        try:
+            with pytest.raises(
+                CoverageRecordReferenceError, match="disagrees with reference"
+            ) as kind:
+                authenticate_coverage_record_owner(resolved)
+        finally:
+            sim_path.write_bytes(original)
+        return str(kind.value)
 
 
 def test_old_coverage_record_names_are_not_aliases(

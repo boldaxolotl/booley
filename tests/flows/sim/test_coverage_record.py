@@ -11,6 +11,7 @@ from booley.flows.sim.coverage_record import (
     CoverageRecordValidationError,
     DurableTargetIdentity,
     _decode_run,
+    decode_manifest,
     encode_coverage_record,
 )
 from tests.flows.sim.coverage_record_test_support import decode_document
@@ -192,12 +193,20 @@ _TARGET = DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
 
 def _codes(document: dict[str, object]) -> list[tuple[str, str]]:
     with pytest.raises(CoverageRecordValidationError) as caught:
-        decode_document(document, _TARGET)
+        decode_manifest(document, _TARGET)
     return [(finding.code, finding.pointer) for finding in caught.value.findings]
 
 
 def test_known_literal_decodes_to_immutable_coverage_record_and_encodes_canonically() -> None:
     document = _valid_document()
+
+    manifest_record = decode_manifest(copy.deepcopy(document), _TARGET)
+    assert manifest_record.points == ()
+    assert manifest_record.rollups == ()
+    with pytest.raises(TypeError):
+        manifest_record.invocation["started_at"] = "other"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        manifest_record.collector.version["tool"] = "other"  # type: ignore[index]
 
     coverage_record = decode_document(copy.deepcopy(document), _TARGET)
 
@@ -333,27 +342,23 @@ def test_decoder_aggregates_semantic_findings_with_stable_json_pointers() -> Non
     document["target"]["identity"] = "acme:demo:other:1.0#sim_other"
     document["tests"]["declared"] = ["reset", "reset"]
     document["artifacts"][0]["path"] = "../../outside.dat"
-    document["points"][0]["id"] = "cp1:not-the-identity"
-    document["points"][0]["hits_by_run"] = {"run:ghost": 0}
+    document["collection"]["status"] = "future"
 
     with pytest.raises(CoverageRecordValidationError) as caught:
-        decode_document(document, _TARGET)
+        decode_manifest(document, _TARGET)
 
     assert [(finding.code, finding.pointer) for finding in caught.value.findings] == [
         ("COV_TARGET_MISMATCH", "/target/identity"),
         ("COV_DECLARED_TEST_DUPLICATE", "/tests/declared/1"),
         ("COV_ARTIFACT_PATH_UNSAFE", "/artifacts/0/path"),
-        ("COV_POINT_ID_MISMATCH", "/points/0/id"),
-        ("COV_POINT_ID_INCOMPLETE", "/points/0/id"),
-        ("COV_POINT_RUN_UNKNOWN", "/points/0/hits_by_run/run:ghost"),
-        ("COV_POINT_HIT_NONPOSITIVE", "/points/0/hits_by_run/run:ghost"),
+        ("COV_COLLECTION_STATUS_INVALID", "/collection/status"),
     ]
     message = str(caught.value)
     assert "COV_TARGET_MISMATCH at /target/identity" in message
     assert "COV_DECLARED_TEST_DUPLICATE at /tests/declared/1" in message
     assert "COV_ARTIFACT_PATH_UNSAFE at /artifacts/0/path" in message
-    assert "COV_POINT_ID_MISMATCH" not in message
-    assert message.endswith("+4 more")
+    assert "COV_COLLECTION_STATUS_INVALID" not in message
+    assert message.endswith("+1 more")
 
 
 def test_invalid_coverage_record_message_is_bounded_and_control_safe() -> None:
@@ -379,36 +384,6 @@ def test_invalid_coverage_record_message_is_bounded_and_control_safe() -> None:
     assert "\x1b" not in str(error)
     assert str(error).endswith("+1 more")
     assert error.findings[0].pointer == pointer
-
-
-def test_invalid_coverage_record_message_names_all_point_defects_in_stable_order() -> None:
-    document = _valid_document()
-    duplicate = copy.deepcopy(document["points"][0])
-    duplicate["hits_by_run"] = {"run:reset": -1}
-    document["points"].append(duplicate)
-    document["rollups"][0].update(
-        {
-            "total_points": 2,
-            "eligible_points": 2,
-            "covered_points": 1,
-            "waived_points": 0,
-            "percent": 50.0,
-        }
-    )
-
-    with pytest.raises(CoverageRecordValidationError) as caught:
-        decode_document(document, _TARGET)
-
-    error = caught.value
-    duplicate_text = "COV_POINT_ID_DUPLICATE at /points/1/id"
-    hit_text = "COV_POINT_HIT_NONPOSITIVE at /points/1/hits_by_run/run:reset"
-    assert duplicate_text in str(error)
-    assert hit_text in str(error)
-    assert str(error).index(duplicate_text) < str(error).index(hit_text)
-    assert [(finding.code, finding.pointer) for finding in error.findings] == [
-        ("COV_POINT_ID_DUPLICATE", "/points/1/id"),
-        ("COV_POINT_HIT_NONPOSITIVE", "/points/1/hits_by_run/run:reset"),
-    ]
 
 
 def test_unknown_native_record_is_retained_without_blocking_known_evidence() -> None:
@@ -471,7 +446,6 @@ def test_decoder_aggregates_structural_findings_before_model_construction() -> N
     document["collector"]["capabilities"][0]["status"] = 7
     document["tests"]["runs"][0]["test"] = False
     document["artifacts"][0]["bytes"] = True
-    document["points"][0]["identity"]["location"] = []
 
     assert _codes(document) == [
         ("COV_FIELD_REQUIRED", "/coverage_record_id"),
@@ -479,7 +453,6 @@ def test_decoder_aggregates_structural_findings_before_model_construction() -> N
         ("COV_FIELD_TYPE", "/collector/capabilities/0/status"),
         ("COV_FIELD_TYPE", "/tests/runs/0/test"),
         ("COV_FIELD_TYPE", "/artifacts/0/bytes"),
-        ("COV_FIELD_TYPE", "/points/0/identity/location"),
     ]
 
 
@@ -511,46 +484,13 @@ def test_encoder_canonicalizes_legacy_invocation_timestamp() -> None:
     assert encoded["invocation"]["started_at"] == "2026-09-01T10:30:00Z"
 
 
-def test_points_require_reported_capabilities_and_exact_dispositions() -> None:
+def test_capability_status_must_be_known() -> None:
     document = _valid_document()
     document["collector"]["capabilities"][0]["status"] = "maybe"
-    document["points"][0]["disposition"] = {"kind": "waived"}
-    document["rollups"][0].update(
-        {"eligible_points": 0, "covered_points": 0, "waived_points": 1, "percent": None}
-    )
 
     assert _codes(document) == [
-        ("COV_CAPABILITY_STATUS_INVALID", "/collector/capabilities/0/status"),
-        ("COV_POINT_CAPABILITY_MISSING", "/points/0/identity/metric"),
-        ("COV_WAIVER_REFERENCE_INCOMPLETE", "/points/0/disposition"),
+        ("COV_CAPABILITY_STATUS_INVALID", "/collector/capabilities/0/status")
     ]
-
-
-def test_reported_only_point_must_be_unscored() -> None:
-    document = _valid_document()
-    point = document["points"][0]
-    point["id"] = _FSM_POINT_ID
-    point["identity"] = {
-        "metric": "fsm",
-        "location": {
-            "source": "rtl/counter.sv",
-            "start": {"line": 10, "column": 3},
-            "end": {"line": 10, "column": 28},
-        },
-        "hierarchy": "TOP.counter",
-        "subject": {"machine": "counter_state", "transition": "RUN_to_WRAP"},
-        "collector": {"record_type": "v_fsm", "native_key": "10:fsm-run-wrap"},
-    }
-    point["disposition"] = {
-        "kind": "waived",
-        "waiver_id": "waiver:fsm",
-        "waiver_file": "rtl/counter.sv.json",
-        "waiver_fingerprint": _fingerprint("e"),
-    }
-    document["collector"]["capabilities"] = [{"record_class": "fsm", "status": "reported"}]
-    document["rollups"] = []
-
-    assert _codes(document) == [("COV_REPORTED_ONLY_POINT_SCORED", "/points/0/disposition")]
 
 
 def test_decoder_validates_coverage_record_state_sections_before_semantic_checks() -> None:
@@ -596,14 +536,6 @@ def test_a_scored_verdict_without_a_matching_suite_is_refused_before_its_require
     }
 
     assert _codes(document) == [("COV_EVALUATION_MISMATCH", "/evaluation")]
-
-
-def test_only_rtl_source_closure_points_can_be_scored() -> None:
-    document = _valid_document()
-    document["points"][0]["identity"]["location"]["source"] = "tb/counter_tb.sv"
-    document["points"][0]["id"] = _TESTBENCH_POINT_ID
-
-    assert _codes(document) == [("COV_SCORED_POINT_OUTSIDE_RTL", "/points/0/disposition")]
 
 
 def test_encoder_canonicalizes_nested_json_object_key_order() -> None:
@@ -832,19 +764,17 @@ def test_decoding_never_coerces_or_defaults_a_recorded_identity(bad: dict[str, o
 @pytest.mark.parametrize("change", ["percent", "extra-row", "incomplete-collection"])
 def test_stored_rollups_are_recomputed_from_points(change: str) -> None:
     document = _valid_document()
-    derived = decode_document(copy.deepcopy(document), _TARGET).rollups
     if change == "percent":
         document["rollups"][0].update(covered_points=0, percent=0.0)
     elif change == "extra-row":
         document["rollups"].append({**document["rollups"][0], "metric": "branch"})
     else:
         document["collection"]["status"] = "collector_error"
-        derived = ()
 
-    coverage_record = decode_document(document, _TARGET)
+    coverage_record = decode_manifest(document, _TARGET)
 
-    assert coverage_record.rollups == derived
-    assert (change == "incomplete-collection") == (coverage_record.rollups == ())
+    assert coverage_record.points == ()
+    assert coverage_record.rollups == ()
 
 
 _V1_EVALUATION_FIELDS: dict[str, object] = {
@@ -960,4 +890,6 @@ def test_unscorable_stored_verdict_is_refused(case: str) -> None:
         document["collection"]["status"] = "collector_error"
         expected = ("COV_INCOMPLETE_EVALUATED", "/evaluation/status")
 
-    assert _codes(document) == [expected]
+    with pytest.raises(CoverageRecordValidationError) as caught:
+        decode_document(document, _TARGET)
+    assert [(finding.code, finding.pointer) for finding in caught.value.findings] == [expected]

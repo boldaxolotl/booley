@@ -724,7 +724,6 @@ def test_evidence_tool_keeps_no_copy_of_the_point_rules():
     assert "CoverageRecord" not in imported
     assert "coverage_point_matches" not in imported
     assert "open_coverage_point_query" in mcp_imported
-    assert "read_coverage_record" not in mcp_imported
 
 
 class _SpyPointQuery:
@@ -920,13 +919,21 @@ def test_bound_tool_closes_queries_on_setup_error_and_key_switch(
 def test_mcp_dispatch_points_page_stays_within_response_budget(
     tmp_path, monkeypatch, fresh_evidence_session
 ):
-    from booley.flows.sim.coverage_record import encode_coverage_point, encode_coverage_point_id
-    from booley.flows.sim.coverage_sqlite import load_coverage_record, publish_coverage_record
+    from booley.flows.sim.coverage_record import (
+        CoverageRecord,
+        encode_coverage_point,
+        encode_coverage_point_id,
+    )
+    from booley.flows.sim.coverage_sqlite import (
+        open_coverage_sqlite_query,
+        publish_coverage_record,
+    )
     from booley.mcp._protocol_handlers import dispatch_coverage_evidence
 
     record_path = source_project(tmp_path, TEN_LINE_RTL)
-    base_record = load_coverage_record(record_path).coverage_record
-    base_point = base_record.points[0]
+    with open_coverage_sqlite_query(record_path) as query:
+        meta = query.metadata
+        base_point = query.points(limit=1).items[0].point
     base_identity_doc = encode_coverage_point(base_point)["identity"]
     assert isinstance(base_identity_doc, dict)
     padded_key = "k" * 200
@@ -938,9 +945,28 @@ def test_mcp_dispatch_points_page_stays_within_response_budget(
         points.append(replace(base_point, id=point_id, identity=identity))
     rollups = tuple(
         replace(rollup, total_points=100, eligible_points=100, covered_points=100)
-        for rollup in base_record.rollups
+        for rollup in meta.rollups
     )
-    record = replace(base_record, points=tuple(points), rollups=rollups)
+    record = CoverageRecord(
+        coverage_record_id=meta.coverage_record_id,
+        invocation=meta.invocation,
+        target=meta.target,
+        collector=meta.collector,
+        build=meta.build,
+        coverage_window=meta.coverage_window,
+        fingerprints=meta.fingerprints,
+        source_closure=meta.source_closure,
+        declared_tests=meta.declared_tests,
+        selected_tests=meta.selected_tests,
+        runs=meta.runs,
+        artifacts=meta.artifacts,
+        normalization=meta.normalization,
+        points=tuple(points),
+        rollups=rollups,
+        collection=meta.collection,
+        findings=meta.findings,
+        evaluation=meta.evaluation,
+    )
     target_dir = record_path.parent
     record_path.unlink()
     (target_dir / "coverage.sqlite").unlink()

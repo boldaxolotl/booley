@@ -21,7 +21,10 @@ from typing import Any
 
 import pytest
 
-from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError, read_coverage_record
+from booley.flows.sim.coverage_analysis_input import (
+    CoverageAnalysisError,
+    open_coverage_point_query,
+)
 from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.record.codec import canonical_json_bytes, raise_if_retired
 from booley.flows.sim.record.projection import decode_simulation_projection
@@ -146,7 +149,7 @@ def test_a_0_4_0_projection_is_refused_naming_its_invocation(
     run = coverage_invocation(tmp_path / "coverage", monkeypatch)
     _write(run.target / "simulation.json", _0_4_0_projection("coverage"))
     with pytest.raises(CoverageAnalysisError) as analysed:
-        read_coverage_record(run.target / "coverage.json")
+        open_coverage_point_query(run.target / "coverage.json")
     _assert_refused(str(analysed.value), _OLD_PROJECTION, run.reports / "sim" / "1")
 
 
@@ -210,7 +213,7 @@ def test_old_projection_keys_and_kinds_are_not_aliases(
     altered["coverage_record"]["kind"] = _OLD_KINDS[1]
     _write(path, altered)
     with pytest.raises(CoverageAnalysisError) as analysed:
-        read_coverage_record(run.target / "coverage.json")
+        open_coverage_point_query(run.target / "coverage.json")
     refusals.append(str(analysed.value))
 
     assert refusals

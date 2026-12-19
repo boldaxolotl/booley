@@ -17,8 +17,8 @@ from booley.flows.sim.coverage_reference import (
     build_coverage_record_reference,
     decode_coverage_record_reference,
     encode_coverage_record_reference,
+    open_coverage_record_reference_query,
     publish_coverage_record_reference,
-    resolve_coverage_record_reference,
 )
 from booley.flows.sim.coverage_sqlite import publish_coverage_record
 from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
@@ -175,7 +175,7 @@ def test_resolving_a_nested_v4_reference_outside_the_report_layout_cannot_name_a
     )
 
     with pytest.raises(UnsupportedSimulationRecordFormatError) as excinfo:
-        resolve_coverage_record_reference(stray)
+        open_coverage_record_reference_query(stray)
 
     assert "delete its Simulation invocation directory and start a fresh run" in str(excinfo.value)
 
@@ -237,7 +237,7 @@ def test_resolver_propagates_nested_coverage_record_validation_findings(tmp_path
     publish_coverage_record_reference(path, reference)
 
     with pytest.raises(CoverageRecordValidationError) as caught:
-        resolve_coverage_record_reference(path)
+        open_coverage_record_reference_query(path)
 
     message = str(caught.value)
     assert "COV_FIELD_TYPE at /evaluation/thresholds/run:reset" in message
@@ -252,10 +252,8 @@ def test_resolver_reads_the_nested_coverage_record_without_rehashing_it(publishe
     path = target / "coverage.json"
     path.write_bytes(raw)
 
-    resolved = resolve_coverage_record_reference(path)
-
-    assert resolved.coverage_record_path == nested
-    assert (
-        resolved.loaded.coverage_record.coverage_record_id
-        == _valid_document()["coverage_record_id"]
-    )
+    with open_coverage_record_reference_query(path) as resolved:
+        assert resolved.coverage_record_path == nested
+        assert (
+            resolved.query.metadata.coverage_record_id == _valid_document()["coverage_record_id"]
+        )

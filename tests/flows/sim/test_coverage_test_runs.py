@@ -21,7 +21,9 @@ from booley.flows.sim.coverage_invocation import (
     prepare_coverage_invocation,
 )
 from booley.flows.sim.coverage_json import coverage_mapping_document
-from booley.flows.sim.coverage_sqlite import load_coverage_record
+from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
+from booley.flows.sim.coverage_record import CoveragePoint
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.verilator_coverage import (
     SelectedCoverageRun,
@@ -138,8 +140,9 @@ def test_two_variants_and_a_seed_count_are_one_process_each(tmp_path, monkeypatc
         run.fingerprint for run in plan.test_runs
     ]
     # The merged result is the union: every run contributes its own hits.
-    coverage_record = load_coverage_record(outcome.coverage_record_path).coverage_record
-    assert dict(coverage_record.points[0].hits_by_run) == {
+    with open_coverage_sqlite_query(outcome.coverage_record_path) as query:
+        first_point = query.points(limit=1).items[0].point
+    assert dict(first_point.hits_by_run) == {
         f"run:{index:03d}:{name}": 2 for index, name in enumerate(names, start=1)
     }
     rows = coverage_mapping_document(outcome.detail)["tests"]
@@ -438,7 +441,8 @@ def _published(
     """What a coverage run publishes, without its record and attempt identities."""
     if expect_record:
         nested = next((root / "reports").rglob("coverage-record/coverage.json"))
-        load_coverage_record(nested)
+        with open_coverage_sqlite_query(nested):
+            pass
     return {
         "exit_code": result.exit_code,
         "processes": [request.test.run_name for request in execution.runs],
@@ -631,14 +635,17 @@ def _setup_flagged_project(root: Path, monkeypatch) -> None:
     _resumable_project(root, monkeypatch)
 
 
-def _assert_single_coverage_record(sim_json: Path) -> object:
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+def _assert_single_coverage_record(
+    sim_json: Path,
+) -> tuple[CoverageRecordMetadata, tuple[CoveragePoint, ...]]:
+    from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
     from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
 
     ref_path = sim_json.parent / "coverage.json"
-    resolved = resolve_coverage_record_reference(ref_path)
-    authenticate_coverage_record_owner(resolved)
-    return load_coverage_record(resolved.coverage_record_path).coverage_record
+    with open_coverage_record_reference_query(ref_path) as resolved:
+        authenticate_coverage_record_owner(resolved)
+        points = tuple(item.point for item in resolved.query.points(limit=100).items)
+        return resolved.query.metadata, points
 
 
 def _assert_zero_committed_and_merge_only_resumes(tmp_path, monkeypatch) -> None:
@@ -699,11 +706,12 @@ def _assert_design_failure_merge_only_resume(tmp_path, monkeypatch) -> None:
         df_resume_exec = NativeExecution()
         df_resumed = _coverage(df_root, df_resume_exec, resume_from=_sim_json(df_root))
         assert df_resumed.exit_code == 2 and df_resume_exec.builds == 0
-        df_rec = load_coverage_record(
+        with open_coverage_sqlite_query(
             next((df_root / "reports").rglob("coverage-record/coverage.json"))
-        ).coverage_record
-        assert df_rec.findings[0].code == "COV_COVERAGE_BUILD_FAILED"
-        assert df_rec.findings[0].message == (
+        ) as query:
+            df_meta = query.metadata
+        assert df_meta.findings[0].code == "COV_COVERAGE_BUILD_FAILED"
+        assert df_meta.findings[0].message == (
             "Verilator rejected or could not build the coverage-instrumented model. "
             + output.strip()[-1000:]
         )
@@ -742,24 +750,26 @@ def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupte
     plain = _coverage(plain_root, NativeExecution(cycles=7), test=tuple(names))
     assert plain.exit_code == 0, plain.outcome.report_text
 
-    resumed_record = _assert_single_coverage_record(sim_json)
-    plain_record = load_coverage_record(
+    resumed_meta, resumed_points = _assert_single_coverage_record(sim_json)
+    with open_coverage_sqlite_query(
         next((plain_root / "reports").rglob("coverage-record/coverage.json"))
-    ).coverage_record
+    ) as query:
+        plain_meta = query.metadata
+        plain_points = tuple(item.point for item in query.points(limit=100).items)
     assert (
-        _strip_run_provenance(resumed_record.runs),
-        resumed_record.points,
-        resumed_record.rollups,
-        coverage_metrics(resumed_record),
-        resumed_record.collection,
-        resumed_record.evaluation,
+        _strip_run_provenance(resumed_meta.runs),
+        resumed_points,
+        resumed_meta.rollups,
+        coverage_metrics(resumed_meta),
+        resumed_meta.collection,
+        resumed_meta.evaluation,
     ) == (
-        _strip_run_provenance(plain_record.runs),
-        plain_record.points,
-        plain_record.rollups,
-        coverage_metrics(plain_record),
-        plain_record.collection,
-        plain_record.evaluation,
+        _strip_run_provenance(plain_meta.runs),
+        plain_points,
+        plain_meta.rollups,
+        coverage_metrics(plain_meta),
+        plain_meta.collection,
+        plain_meta.evaluation,
     )
 
     cp = json.loads(sim_json.read_text(encoding="utf-8"))["checkpoint"]
@@ -770,7 +780,7 @@ def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupte
     ]
     actual_prov = [
         (run.attributes["producer_invocation_id"], run.attributes["attempt_id"])
-        for run in resumed_record.runs
+        for run in resumed_meta.runs
     ]
     assert actual_prov == expected_prov and [p[0] for p in actual_prov] == [1, 1, 2, 2, 2]
 
@@ -1118,7 +1128,7 @@ def test_coverage_record_validates_run_provenance_boundary_types(tmp_path, monke
         bad = json.loads(json.dumps(doc))
         bad["tests"]["runs"][0]["producer_invocation_id"] = bad_inv
         with pytest.raises(CoverageRecordValidationError) as exc_info:
-            decode_manifest(bad, [], target_id)
+            decode_manifest(bad, target_id)
         assert any(
             f.code == "COV_FIELD_TYPE" and f.pointer.endswith("/producer_invocation_id")
             for f in exc_info.value.findings
@@ -1127,26 +1137,27 @@ def test_coverage_record_validates_run_provenance_boundary_types(tmp_path, monke
         bad = json.loads(json.dumps(doc))
         bad["tests"]["runs"][0]["attempt_id"] = bad_aid
         with pytest.raises(CoverageRecordValidationError) as exc_info:
-            decode_manifest(bad, [], target_id)
+            decode_manifest(bad, target_id)
         assert any(
             f.code == "COV_FIELD_TYPE" and f.pointer.endswith("/attempt_id")
             for f in exc_info.value.findings
         ), f"expected COV_FIELD_TYPE for attempt_id={bad_aid!r}"
 
 
-def _coverage_record_comparable(record):
+def _coverage_record_comparable(record: tuple[CoverageRecordMetadata, tuple[CoveragePoint, ...]]):
     from booley.flows.sim.coverage_policy import coverage_metrics
 
+    meta, points = record
     return (
-        _strip_run_provenance(record.runs),
-        record.points,
-        record.rollups,
-        coverage_metrics(record),
-        record.collection,
-        record.evaluation,
-        record.findings,
-        record.normalization,
-        record.fingerprints,
+        _strip_run_provenance(meta.runs),
+        points,
+        meta.rollups,
+        coverage_metrics(meta),
+        meta.collection,
+        meta.evaluation,
+        meta.findings,
+        meta.normalization,
+        meta.fingerprints,
     )
 
 
@@ -1154,23 +1165,24 @@ def _assert_partial_publication_rejected(sim_json: Path, point: str) -> Path:
     from booley.flows.sim.coverage_analysis_input import (
         CoverageAnalysisError,
         open_coverage_point_query,
-        read_coverage_record,
     )
     from booley.flows.sim.coverage_reference import (
         CoverageRecordReferenceError,
-        resolve_coverage_record_reference,
+        open_coverage_record_reference_query,
     )
     from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
 
     public_cov = sim_json.parent / "coverage.json"
     assert json.loads(sim_json.read_text(encoding="utf-8"))["complete"] is False
-    for reader in (open_coverage_point_query, read_coverage_record):
-        with pytest.raises(CoverageAnalysisError):
-            reader(public_cov)
+    with pytest.raises(CoverageAnalysisError):
+        open_coverage_point_query(public_cov)
     if point == "before:compatibility_projection":
         assert public_cov.is_file()
-        with pytest.raises(CoverageRecordReferenceError):
-            authenticate_coverage_record_owner(resolve_coverage_record_reference(public_cov))
+        with (
+            pytest.raises(CoverageRecordReferenceError),
+            open_coverage_record_reference_query(public_cov) as resolved,
+        ):
+            authenticate_coverage_record_owner(resolved)
     else:
         assert not public_cov.exists()
     return public_cov
@@ -1190,7 +1202,7 @@ def _interrupt_coverage_publication(
         if point in {"after:coverage_sqlite", "after:coverage_sqlite_orphan"}:
             sq = next((resumed_root / "reports").rglob("coverage-record/coverage.sqlite"))
             with pytest.raises(CoverageRecordStoreError):
-                load_coverage_record(sq.parent / "coverage.json")
+                open_coverage_sqlite_query(sq.parent / "coverage.json")
             if point == "after:coverage_sqlite_orphan":
                 orphan["path"], orphan["bytes"] = sq, sq.read_bytes()
         raise KeyboardInterrupt(f"interrupted at {point}")
@@ -1206,7 +1218,7 @@ def _interrupt_coverage_publication(
         assert isinstance(orphan_path, Path) and isinstance(orphan_bytes, bytes)
         orphan_path.write_bytes(orphan_bytes)
         with pytest.raises(CoverageRecordStoreError):
-            load_coverage_record(orphan_path.parent / "coverage.json")
+            open_coverage_sqlite_query(orphan_path.parent / "coverage.json")
 
 
 @pytest.mark.parametrize(
@@ -1389,7 +1401,8 @@ def test_flagged_coverage_merge_resume_freezes_waiver_set_and_in_flight_edits(
     waiver_root = tmp_path / "waivers"
     _setup_flagged_project(waiver_root, monkeypatch)
     assert _coverage(waiver_root, NativeExecution(cycles=7), test=("reset", "wrap")).exit_code == 0
-    point_id = _assert_single_coverage_record(_sim_json(waiver_root)).points[0].id
+    _, waived_base_points = _assert_single_coverage_record(_sim_json(waiver_root))
+    point_id = waived_base_points[0].id
     booley_toml = waiver_root / ".booley/config/booley.toml"
     booley_toml.write_bytes(
         (booley_toml.read_bytes() if booley_toml.exists() else b"")
@@ -1434,9 +1447,9 @@ def test_flagged_coverage_merge_resume_freezes_waiver_set_and_in_flight_edits(
         resume_from=waiver_sim,
     )
     assert restored.exit_code == 0 and ok_exec.builds == 0 and ok_exec.runs == []
-    waived_rec = _assert_single_coverage_record(waiver_sim)
-    assert waived_rec.points[0].disposition["kind"] == "waived"
-    assert waived_rec.rollups[0].waived_points == 1
+    waived_meta, waived_points = _assert_single_coverage_record(waiver_sim)
+    assert waived_points[0].disposition["kind"] == "waived"
+    assert waived_meta.rollups[0].waived_points == 1
 
 
 def test_flagged_coverage_merge_resume_freezes_waiver_advisories_and_criterion(
@@ -1575,13 +1588,14 @@ def test_coverage_merge_preserves_raw_file_failure_classification(
     merge_diags = merge_state["result"]["diagnostics"]
     assert any(d["code"] == code and fragment in d["message"] for d in merge_diags)
     cov_json = next((root / "reports").rglob("coverage-record/coverage.json"))
-    record = load_coverage_record(cov_json).coverage_record
-    assert record.points == () and record.artifacts == ()
-    assert any(f.code == code and fragment in f.message for f in record.findings)
+    with open_coverage_sqlite_query(cov_json) as query:
+        meta = query.metadata
+    assert meta.total_points == 0 and meta.artifacts == ()
+    assert any(f.code == code and fragment in f.message for f in meta.findings)
     if code != "COV_RAW_FILE_MISSING":
         assert "COV_RAW_FILE_MISSING" not in result.outcome.report_text
         assert all(d["code"] != "COV_RAW_FILE_MISSING" for d in merge_diags)
-        assert all(f.code != "COV_RAW_FILE_MISSING" for f in record.findings)
+        assert all(f.code != "COV_RAW_FILE_MISSING" for f in meta.findings)
     kept_ref = next(
         e for e in test_state["result"]["evidence"] if e["kind"] == "coverage_test_run"
     )
@@ -1632,10 +1646,8 @@ def test_coverage_replay_rejects_outside_hook_symlink(
     ]["diagnostics"]
     assert any(d["code"] == "COV_WINDOW_HOOK_MISSING" for d in merge_diags)
     cov_json = next((root / "reports").rglob("coverage-record/coverage.json"))
-    assert any(
-        f.code == "COV_WINDOW_HOOK_MISSING"
-        for f in load_coverage_record(cov_json).coverage_record.findings
-    )
+    with open_coverage_sqlite_query(cov_json) as query:
+        assert any(f.code == "COV_WINDOW_HOOK_MISSING" for f in query.metadata.findings)
     kept_doc = json.loads(
         next((root / "reports").rglob("coverage-test-run/kept-run.json")).read_text("utf-8")
     )

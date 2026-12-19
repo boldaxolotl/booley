@@ -14,7 +14,7 @@ import pytest
 from booley.core.file_hash import file_sha256
 from booley.flows.sim.backends import cocotb_results
 from booley.flows.sim.build_session import SimulationBuildLeaseTimeoutError
-from booley.flows.sim.coverage_sqlite import load_coverage_record
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 from booley.flows.sim.execution.contract import (
     SimulationArtifactEvidence,
     SimulationTargetOutcome,
@@ -874,7 +874,8 @@ class _HitsPerTest(NativeExecution):
 
 def _merged(store: SimulatorBundleStore):
     (path,) = store.root.rglob("coverage-record/coverage.json")
-    return load_coverage_record(path).coverage_record
+    with open_coverage_sqlite_query(path) as query:
+        return query.metadata, tuple(item.point for item in query.points(limit=100).items)
 
 
 @pytest.mark.parametrize("missing", [False, True], ids=["raw", "missing"])
@@ -906,7 +907,7 @@ def test_flagged_test_runs_share_one_build_and_name_their_data(
         else:
             assert kept["native_sha256"] == "sha256:" + file_sha256(raw[0])
             assert kept["missing_reason"] is None
-    assert (_merged(store).collection["status"] == "complete") is not missing
+    assert (_merged(store)[0].collection["status"] == "complete") is not missing
 
 
 def test_flagged_merge_ignores_test_run_completion_order(tmp_path: Path) -> None:
@@ -933,10 +934,10 @@ def test_flagged_merge_ignores_test_run_completion_order(tmp_path: Path) -> None
     states = checkpoint["work_item_states"]
     assert {item["state"] for item in states} == {"complete"}
     assert states[1]["attempt_count"] == 1, "the committed wrap Test Run is skipped"
-    first, second = _merged(store), _merged(late_store)
-    assert first.collection["status"] == "complete"
-    for record_obj in (first, second):
-        for run in record_obj.runs:
+    (first_meta, first_points), (second_meta, second_points) = _merged(store), _merged(late_store)
+    assert first_meta.collection["status"] == "complete"
+    for meta in (first_meta, second_meta):
+        for run in meta.runs:
             assert run.attributes["producer_invocation_id"] == 1
             assert isinstance(run.attributes["attempt_id"], str) and run.attributes["attempt_id"]
 
@@ -946,10 +947,10 @@ def test_flagged_merge_ignores_test_run_completion_order(tmp_path: Path) -> None
             for run in runs
         )
 
-    assert (_without_attempt_id(second.runs), second.points, second.collection) == (
-        _without_attempt_id(first.runs),
-        first.points,
-        first.collection,
+    assert (_without_attempt_id(second_meta.runs), second_points, second_meta.collection) == (
+        _without_attempt_id(first_meta.runs),
+        first_points,
+        first_meta.collection,
     )
 
 
