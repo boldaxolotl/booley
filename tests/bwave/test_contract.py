@@ -4,7 +4,7 @@
 these tests run the *built binary* and assert the promise holds, so a
 metadata or diagnostic change fails here instead of silently breaking a Python
 consumer (TraceSession and bwave_sessions'
-identity probe). The Rust side pins the same markers in ``crates/bwave/src/cache.rs``
+identity probe). The Rust side pins the same markers in ``crates/bwave/src/cache/tests.rs``
 (contract tests at the bottom of its test mod).
 """
 
@@ -262,7 +262,7 @@ def test_empty_store_marker_survives_in_binary() -> None:
     """
     binary = _native_bwave_binary().read_bytes()
     assert NO_SIGNALS_IN_STORE_MARKER.encode() in binary, (
-        "the empty-store diagnostic (cache.rs no_signals_in_store_message) "
+        "the empty-store diagnostic (cache/diagnostics.rs no_signals_in_store_message) "
         f"no longer contains the pinned marker {NO_SIGNALS_IN_STORE_MARKER!r}"
     )
 
