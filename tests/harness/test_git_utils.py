@@ -2,37 +2,22 @@
 
 from __future__ import annotations
 
-import shlex
-import subprocess
-import sys
-import time
 from pathlib import Path
 
 import pytest
 
 from booley.runtime.git import (
     BOOLEY_EXCLUDE_HEADER,
-    BlockingError,
     add_git_excludes,
-    commit_scope,
-    git_common_dir,
+    find_git_common_dir,
     git_exclude_entries,
     git_excludes_pending,
-    git_run,
     is_linked_worktree,
     remove_git_excludes,
 )
 from tests.conftest import symlink_or_skip
-from tests.git_support import hostile, no_live_git_processes
-from tests.harness.git_support import fake_powershell, git_stdout
-from tests.pipe_holding_tree import (
-    heartbeat_tree,
-    parent_argv,
-    start_deadline_after_tree_start,
-    wait_until_heartbeat_stops,
-)
+from tests.git_support import hostile
 from tests.subprocess_budget import run_bounded_child
-from tests.time_budget import scaled
 
 
 def _init_repo(path: Path) -> Path:
@@ -78,10 +63,6 @@ def wt(tmp_path: Path) -> Path:
     return _make_worktree(_init_repo(tmp_path), tmp_path / "wt")
 
 
-def _committed(wt: Path) -> list[str]:
-    return git_stdout(wt, "show", "--format=", "--name-only", "HEAD").splitlines()
-
-
 def _snapshot(path: Path) -> dict[str, bytes]:
     return {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
 
@@ -95,111 +76,6 @@ def test_is_linked_worktree(wt: Path, where: str, linked: bool) -> None:
     (wt / "rtl").mkdir()
     (wt.parent / "plain").mkdir()
     assert is_linked_worktree(wt.parent / where) is linked
-
-
-# ===========================================================================
-# commit_scope
-# ===========================================================================
-
-
-@pytest.mark.parametrize(
-    ("linked", "scope", "staged"),
-    [(False, ["new.sv"], True), (True, [], True), (True, ["init.txt"], False)],
-    ids=["main-checkout", "empty-scope", "nothing-to-commit"],
-)
-def test_commit_scope_without_work_changes_nothing(
-    tmp_path: Path, linked: bool, scope: list[str], staged: bool
-) -> None:
-    """The main-checkout guard, an empty Scope and a clean tree leave HEAD and index alone."""
-    repo = _init_repo(tmp_path)
-    target = _make_worktree(repo, tmp_path / "wt") if linked else repo
-    if staged:
-        (target / "new.sv").write_text("wire x;\n", encoding="utf-8")
-        git_stdout(target, "add", "new.sv")
-    before = (git_stdout(target, "rev-parse", "HEAD"), git_stdout(target, "status", "--short"))
-
-    commit_scope(target, scope, "feat: nothing to record")
-
-    assert (
-        git_stdout(target, "rev-parse", "HEAD"),
-        git_stdout(target, "status", "--short"),
-    ) == before
-
-
-def test_literal_scope_with_pathspec_metacharacters(wt: Path) -> None:
-    """Literal staging accepts real filenames that contain glob syntax."""
-    literal_path = "rtl/mem[0].sv"
-    (wt / "rtl").mkdir()
-    (wt / literal_path).write_text("wire x;\n", encoding="utf-8")
-
-    commit_scope(wt, [literal_path], "feat: add literal path", literal=True)
-
-    assert _committed(wt) == [literal_path]
-
-
-@pytest.mark.parametrize(
-    ("stage", "left"),
-    [(["add", "outside.sv"], "?? outside.sv"), (["rm", "--quiet", "init.txt"], " D init.txt")],
-    ids=["added", "deleted"],
-)
-def test_pre_staged_outsider_is_left_uncommitted(wt: Path, stage: list[str], left: str) -> None:
-    """Authorized work commits even when an unrelated addition or deletion was staged."""
-    (wt / "authorized.sv").write_text("wire allowed;\n", encoding="utf-8")
-    (wt / "outside.sv").write_text("wire needs_triage;\n", encoding="utf-8")
-    git_stdout(wt, *stage)
-
-    commit_scope(wt, ["authorized.sv"], "fix: preserve scoped work")
-
-    assert _committed(wt) == ["authorized.sv"]
-    status = run_bounded_child(["git", "-C", str(wt), "status", "--short"], check=True).stdout
-    assert left in status.splitlines()
-
-
-def test_unmatched_glob_scope_is_ignored(wt: Path) -> None:
-    """Missing glob matches do not make git add fail."""
-    (wt / "rtl").mkdir()
-    (wt / "rtl" / "new.sv").write_text("wire x;\n", encoding="utf-8")
-
-    commit_scope(wt, ["rtl/*.sv", "verif/lane2/*.sv"], "feat: add scoped rtl")
-
-    assert _committed(wt) == ["rtl/new.sv"]
-
-
-def test_git_add_failure_raises_blocking(wt: Path) -> None:
-    with pytest.raises(BlockingError, match="git add failed"):
-        commit_scope(wt, ["this_file_does_not_exist.sv"], "feat: ghost")
-
-
-def test_unknown_scope_commits_every_change(wt: Path) -> None:
-    """Wildcard scope ['*'] stages tracked edits and untracked files alike."""
-    (wt / "init.txt").write_text("modified content\n", encoding="utf-8")
-    (wt / "new.sv").write_text("wire x;\n", encoding="utf-8")
-
-    commit_scope(wt, ["*"], "fix: wildcard commit")
-
-    assert sorted(_committed(wt)) == ["init.txt", "new.sv"]
-
-
-@pytest.mark.skipif(sys.platform == "darwin", reason="Booley has no Git process probe on macOS")
-def test_active_git_owner_keeps_index_lock(wt: Path) -> None:
-    """A lock with a matching live git process is left alone."""
-    (wt / "new.sv").write_text("wire x;\n", encoding="utf-8")
-    lock_path = Path(git_stdout(wt, "rev-parse", "--absolute-git-dir")) / "index.lock"
-    lock_path.write_text("", encoding="utf-8")
-    # A live Git process that names the worktree, as an interrupted add would.
-    owner = subprocess.Popen(
-        ["git", "-C", str(wt.resolve()), "hash-object", "--stdin"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-    )
-    try:
-        with pytest.raises(BlockingError, match="git add failed"):
-            commit_scope(wt, ["new.sv"], "feat: keep busy lock")
-    finally:
-        owner.kill()  # never leave the blocked Git process running, whatever the outcome
-        owner.communicate()
-
-    assert lock_path.exists()
 
 
 # ===========================================================================
@@ -296,21 +172,16 @@ def test_git_helpers_keep_the_intended_linked_worktree_under_foreign_selectors(
     tmp_path, monkeypatch
 ):
     """Inherited GIT_DIR-style variables never redirect a helper to another repository."""
-    no_live_git_processes(monkeypatch)
     main = _init_repo(tmp_path / "main")
     linked = _make_worktree(main, tmp_path / "linked")
     foreign = _init_repo(tmp_path / "foreign")
-    lock = Path(git_stdout(linked, "rev-parse", "--absolute-git-dir")) / "index.lock"
-    lock.write_bytes(b"stale fixture")
     before = _snapshot(foreign)
     for key, value in hostile(foreign).items():
         monkeypatch.setenv(key, value)
 
-    assert git_common_dir(linked) == (main / ".git").resolve()
-    assert git_run(linked, ["symbolic-ref", "--short", "HEAD"]).stdout.strip() == "test-branch"
-    result = git_run(linked, ["add", "init.txt"])  # retried after removing the stale lock
-    assert result.returncode == 0, result.stderr
-    assert not lock.exists()
+    assert find_git_common_dir(linked) == (main / ".git").resolve()
+    assert add_git_excludes(linked, [".booley"]) is True
+    assert "/.booley" in (main / ".git" / "info" / "exclude").read_text(encoding="utf-8")
     assert _snapshot(foreign) == before
 
 
@@ -370,90 +241,3 @@ def test_git_exclude_entries_ignores_an_undecodable_exclude_file(tmp_path):
     repo = _init_repo(tmp_path / "repo")
     (repo / ".git" / "info" / "exclude").write_bytes(b"/.booley\n\xff\xfe\n")
     assert git_exclude_entries(repo, [".booley"]) == ()
-
-
-# ---------------------------------------------------------------------------
-# Bounded capture (#3860)
-# ---------------------------------------------------------------------------
-
-
-def _hanging_alias(argv: list[str]) -> list[str]:
-    """Git arguments running *argv* as a ``!`` shell alias, so Git is the hung command's parent."""
-    # POSIX spellings for the interpreter and script, so Git for Windows ``sh`` accepts them.
-    command = " ".join(
-        shlex.quote(Path(part).as_posix() if index < 2 else part)
-        for index, part in enumerate(argv)
-    )
-    return ["-c", f"alias.hang=!{command}", "hang"]
-
-
-def test_git_run_timeout_kills_the_tree_and_returns_promptly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A hung Git tree (git -> sh -> python -> heartbeat) is killed at the timeout."""
-    with heartbeat_tree(tmp_path) as paths:
-        argv = parent_argv(tmp_path, sys.executable, paths, "live-until-stop")
-        started = start_deadline_after_tree_start(monkeypatch, paths)
-        with pytest.raises(subprocess.TimeoutExpired):
-            git_run(tmp_path, _hanging_alias(argv), timeout=scaled(5))
-        elapsed = time.monotonic() - started[0]
-        # Timeout plus the helper's documented Windows worst case (~32 s), inside the test budget.
-        assert elapsed < scaled(40), f"git_run took {elapsed:.1f}s to give up"
-        assert wait_until_heartbeat_stops(paths["heartbeat"]), "a descendant is still running"
-
-
-def test_git_run_keeps_its_result_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Success, non-zero exit and a missing executable behave as before the bounded helper."""
-    repo = _init_repo(tmp_path / "repo")
-    ok = git_run(repo, ["rev-parse", "--is-inside-work-tree"])
-    assert (ok.returncode, ok.stdout.strip()) == (0, "true")
-    failed = git_run(repo, ["rev-parse", "--verify", "no-such-ref"])
-    assert failed.returncode != 0
-    assert isinstance(failed.stderr, str)
-    monkeypatch.setenv("PATH", "")
-    with pytest.raises(FileNotFoundError):
-        git_run(repo, ["status"])
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX fake powershell")
-@pytest.mark.parametrize(
-    ("script", "kept"),
-    [("exec sleep 60", True), ("exit 1", True), ("", True), ("exit 0", False)],
-    ids=["hung", "failed", "unlaunchable", "no-owner"],
-)
-def test_windows_git_process_check_decides_the_index_lock(
-    wt: Path, tmp_path: Path, monkeypatch, caplog, script: str, kept: bool
-) -> None:
-    (wt / "new.sv").write_text("wire x;\n", encoding="utf-8")
-    lock_path = Path(git_stdout(wt, "rev-parse", "--absolute-git-dir")) / "index.lock"
-    lock_path.write_text("", encoding="utf-8")
-    fake_powershell(tmp_path, monkeypatch, script)
-    monkeypatch.setattr(sys, "platform", "win32")
-    if kept:
-        with pytest.raises(BlockingError, match="git add failed"):
-            commit_scope(wt, ["new.sv"], "feat: keep unchecked lock")
-        assert "Could not inspect Git processes" in caplog.text
-    else:
-        commit_scope(wt, ["new.sv"], "feat: clear stale lock")
-        assert _committed(wt) == ["new.sv"]
-    assert lock_path.exists() is kept
-
-
-@pytest.mark.skipif(
-    sys.platform == "win32", reason="a fake `powershell` script cannot shadow powershell.exe"
-)
-def test_windows_git_process_probe_stops_a_hung_tree(tmp_path: Path, monkeypatch) -> None:
-    from booley.runtime.git import _GitProcessCheckError, _iter_git_process_cmdlines_windows
-
-    with heartbeat_tree(tmp_path) as paths:
-        argv = parent_argv(tmp_path, sys.executable, paths, "live-until-stop")
-        fake_powershell(tmp_path, monkeypatch, f"exec {shlex.join(argv)}")
-        started = time.monotonic()
-
-        with pytest.raises(_GitProcessCheckError):
-            _iter_git_process_cmdlines_windows()
-
-        assert time.monotonic() - started < scaled(38)
-        assert wait_until_heartbeat_stops(paths["heartbeat"]), "the descendant was left running"

@@ -28,8 +28,8 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   `core.resources`, `core.docker_cli`, and `core.user_paths`; D25 keeps these mechanisms free of
   caller policy. `runtime.paths.package_data_dir` only re-exports; new code imports the owner.
 - Targets and FuseSoC (D12, D13, D27, D28): `core.build_paths.work_root_for` owns the Edalize
-  build directory name, so neither package needs Runtime or Flows. Runtime keeps glob expansion
-  and Git staging. These two packages are the one approved cyclic group.
+  build directory name, so neither package needs Runtime or Flows. These two packages are the one
+  approved cyclic group.
 - Flows (D8-D11, D16, D38): `booley.evidence` holds the values that cross from an evidence
   producer into Criteria, so both depend downward. Source scanning and fingerprints stay in Flows
   (`flows.source_fingerprint`).
@@ -477,7 +477,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.audit": InterfaceCeiling(30, 13),
     "booley.bwave": InterfaceCeiling(15, 5),
     "booley.config": InterfaceCeiling(143, 17),
-    "booley.core": InterfaceCeiling(180, 33),
+    "booley.core": InterfaceCeiling(179, 32),
     "booley.data": InterfaceCeiling(0, 0),
     "booley.data.docker": InterfaceCeiling(1, 1),
     "booley.data.edalize": InterfaceCeiling(0, 0),
