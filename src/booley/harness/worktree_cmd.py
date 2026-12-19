@@ -133,6 +133,14 @@ def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
         return
     try:
         with worktree_mutation_lock(main):  # concurrent prepares share info/exclude
-            ensure_guidance_links(worktree, booley_dir)
+            entries = ensure_guidance_links(worktree, booley_dir)
     except (OSError, BooleyLayoutError) as exc:
         print(f"WARNING: root guidance links not created: {exc}", file=sys.stderr)
+        return
+    for entry in entries:
+        if entry.state == "conflict":
+            print(
+                f"WARNING: root guidance links not created: {entry.path.name}: kept, "
+                "differs from the canonical guidance",
+                file=sys.stderr,
+            )
