@@ -28,6 +28,11 @@ from booley.config.sandbox import project_image_name
 from booley.core.user_paths import config_dir
 from booley.runtime import sandbox_spec
 from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.regular_file import (
+    open_dir_from_pinned_root,
+    open_from_pinned_root,
+    pin_trusted_root,
+)
 from booley.runtime.session import session_issuance as runtime_spec
 
 
@@ -294,3 +299,29 @@ def test_validate_issued_and_reissue_handle_corrupt_records_and_symlinks(
     stamp_file.write_bytes(b"{not-json")
     reissued_spec, _reissued_stamp = issue_project(project)
     assert runtime_spec.validate_issued(project).spec.image == reissued_spec.image
+
+
+@pytest.mark.skipif(os.name == "nt", reason="pinned roots use POSIX directory descriptors")
+def test_pinned_root_refuses_symlinks(tmp_path: Path) -> None:
+    real, outside = tmp_path / "real", tmp_path / "outside"
+    (real / "sub").mkdir(parents=True)
+    (outside / "nested").mkdir(parents=True)
+    (real / "sub" / "f.txt").write_bytes(b"ok")
+    (outside / "f.txt").write_bytes(b"secret")
+    symlink_or_skip(tmp_path / "linked", real, target_is_directory=True)
+    for root in (tmp_path / "linked", tmp_path / "linked" / "sub"):
+        with pytest.raises(OSError):
+            pin_trusted_root(root)
+
+    root_fd = pin_trusted_root(real)
+    try:
+        os.close(open_from_pinned_root(root_fd, Path("sub/f.txt"))[0])
+        (real / "sub" / "f.txt").unlink()
+        (real / "sub").rmdir()
+        symlink_or_skip(real / "sub", outside, target_is_directory=True)
+        with pytest.raises(OSError):
+            open_from_pinned_root(root_fd, Path("sub/f.txt"))
+        with pytest.raises(OSError):
+            open_dir_from_pinned_root(root_fd, Path("sub/nested"))
+    finally:
+        os.close(root_fd)

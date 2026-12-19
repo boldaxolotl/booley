@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block topbar_left %}<span class="brand">Booley Dashboard</span>{% endblock %}
+{% block main %}
+<h2>Which worktree?</h2>
+<div class="picker-list">
+{% for card in cards -%}
+<a class="card picker-card" href="{{ card.href }}"><div class="picker-card-hd"><span class="{{ card.branch_class }}">{{ card.branch_text }}</span>{% if card.is_main %}<span class="pill pill-neutral">Main checkout</span>{% endif %}</div><div class="wt-path mono" title="{{ card.path_text }}">{{ card.path_text }}</div></a>
+{% endfor -%}
+</div>
+{% endblock %}

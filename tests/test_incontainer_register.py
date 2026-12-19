@@ -1154,31 +1154,23 @@ def test_codex_registration_parses_config_once(tmp_path, monkeypatch):
     assert parsed["other"] == tomli.loads(source)["other"]
 
 
-@pytest.mark.parametrize("failing_publication", [0, 1])
-def test_codex_publication_failure_preserves_destination(
-    tmp_path, monkeypatch, failing_publication
-):
+def test_codex_publication_failure_preserves_destination(tmp_path, monkeypatch):
     existing = 'model="existing"\n'
     path = _seed_codex(tmp_path, existing)
     path.chmod(0o640)
-    replaced = []
-    real_replace = type(path).replace
 
-    def replace(source, destination):
+    def fail_replace(source, destination):
         assert destination == path
-        if len(replaced) == failing_publication:
-            raise OSError("interrupted publication")
-        replaced.append(destination)
-        real_replace(source, destination)
+        raise OSError("interrupted publication")
 
-    monkeypatch.setattr(type(path), "replace", replace)
+    monkeypatch.setattr(Path, "replace", fail_replace)
     with pytest.raises(OSError, match="interrupted publication"):
         reg.register("codex", home=tmp_path)
 
     parsed = tomllib.loads(path.read_text(encoding="utf-8"))
     assert parsed["model"] == "existing"
-    assert ("approval_policy" in parsed) is False
-    assert ("mcp_servers" in parsed) is bool(failing_publication)
+    assert "approval_policy" not in parsed
+    assert "mcp_servers" not in parsed
     assert path.stat().st_mode & 0o777 == 0o640
     assert list(path.parent.iterdir()) == [path]
 
@@ -1240,14 +1232,15 @@ def test_codex_credential_failure_does_not_publish_permissions(tmp_path, monkeyp
         reg.register("codex", home=tmp_path)
     failed = tomllib.loads(path.read_text(encoding="utf-8"))
     assert failed["approval_policy"] == "on-request"
-    assert failed["mcp_servers"]["booley"]["url"] == reg.http_url()
+    assert "mcp_servers" not in failed
 
     login.unlink()
-    assert "perm:written" in reg.register("codex", home=tmp_path)
+    status = reg.register("codex", home=tmp_path)
+    assert "codex:written" in status and "perm:written" in status
 
     healed = tomllib.loads(path.read_text(encoding="utf-8"))
     assert healed["approval_policy"] == "never"
-    assert healed["mcp_servers"] == failed["mcp_servers"]
+    assert healed["mcp_servers"]["booley"]["url"] == reg.http_url()
 
 
 def test_codex_publish_refuses_invalid_text_by_default(tmp_path):
@@ -1832,12 +1825,13 @@ def test_subscription_refusal_on_shared_volume_names_the_file(first_run, monkeyp
     assert "auth.json" in err
     assert "codex login --device-auth" in err
     assert "recreate the Sandbox" not in err
+    assert not reg.codex_config_path(first_run.home).exists()
 
     auth_path.unlink()
     code, err = _main(capsys)
 
     assert code == 0 and "refused" not in err
-    assert "codex:current" in err
+    assert "codex:written" in err
 
 
 @pytest.mark.parametrize(
@@ -2030,3 +2024,137 @@ def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
         assert reg.ensure_dashboard_server(project) == "failed"
         assert reg.ensure_t3_server(project) == "failed"
     assert not removed.exists()
+
+
+def _track_config_writes(
+    monkeypatch: pytest.MonkeyPatch, targets: tuple[Path, ...]
+) -> tuple[dict[Path, int], dict[Path, int]]:
+    """Count atomic ``Path.replace`` vs direct non-atomic writes to each resolved target."""
+    resolved_targets = [path.resolve() for path in targets]
+    atomic = dict.fromkeys(resolved_targets, 0)
+    direct = dict.fromkeys(resolved_targets, 0)
+    real_replace = Path.replace
+    real_write_text = Path.write_text
+    real_open = os.open
+
+    def counted_replace(self: Path, target: Path | str) -> Path:
+        resolved = Path(target).resolve()
+        if resolved in atomic:
+            atomic[resolved] += 1
+        return real_replace(self, target)
+
+    def counted_write_text(self: Path, data: str, *args, **kwargs) -> int:
+        resolved = self.resolve()
+        if resolved in direct:
+            direct[resolved] += 1
+        return real_write_text(self, data, *args, **kwargs)
+
+    def counted_open(path, flags: int, *args, **kwargs) -> int:
+        if flags & (os.O_WRONLY | os.O_RDWR) and isinstance(path, (str, bytes, os.PathLike)):
+            resolved = Path(os.fsdecode(path)).resolve()
+            if resolved in direct:
+                direct[resolved] += 1
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "replace", counted_replace)
+    monkeypatch.setattr(Path, "write_text", counted_write_text)
+    monkeypatch.setattr(os, "open", counted_open)
+    return atomic, direct
+
+
+def _check_single_atomic_codex(scenario: str, first_run, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = first_run.home
+    config, auth = reg.codex_config_path(home), reg.codex_auth_path(home)
+    if scenario == "codex-gateway":
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_bytes(b'# user comment\r\nmodel = "existing"\r\n')
+        monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
+        monkeypatch.setenv("BOOLEY_GATEWAY_URL", _GATEWAY_URL)
+        monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GATEWAY_TOKEN")
+        atomic, direct = _track_config_writes(monkeypatch, (config,))
+        reg.register("codex", home=home, trust_paths=first_run.keys)
+        assert atomic == {config.resolve(): 1} and direct == {config.resolve(): 0}
+        assert b"# user comment\r\n" in config.read_bytes()
+        parsed = _codex_config(home)
+        assert parsed["mcp_servers"]["booley"]["url"] == reg.http_url()
+        assert parsed["approval_policy"] == "never"
+        assert parsed["projects"][first_run.root]["trust_level"] == "trusted"
+        assert "booley_gateway" in parsed["model_providers"]
+        reg.register("codex", home=home, trust_paths=first_run.keys)
+        assert atomic == {config.resolve(): 1} and direct == {config.resolve(): 0}
+        return
+
+    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_KEY")
+    atomic, direct = _track_config_writes(monkeypatch, (config, auth))
+    reg.register("codex", home=home, trust_paths=first_run.keys)
+    assert atomic == {config.resolve(): 1, auth.resolve(): 1}
+    assert direct == {config.resolve(): 0, auth.resolve(): 0}
+    if os.name != "nt":
+        assert auth.stat().st_mode & 0o777 == 0o600
+    assert json.loads(auth.read_text(encoding="utf-8")) == {"OPENAI_API_KEY": "SYNTHETIC_KEY"}
+    reg.register("codex", home=home, trust_paths=first_run.keys)
+    assert atomic == {config.resolve(): 1, auth.resolve(): 1}
+    assert direct == {config.resolve(): 0, auth.resolve(): 0}
+
+
+def _check_single_atomic_claude(
+    scenario: str, first_run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = first_run.home
+    claude_cfg, claude_settings = reg.claude_config_path(home), reg.claude_settings_path(home)
+    claude_settings.parent.mkdir(parents=True, exist_ok=True)
+    if scenario == "claude-credential":
+        monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
+        monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "ws-123")
+        claude_settings.write_bytes(
+            json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": "STALE"}}).encode()
+        )
+        atomic, direct = _track_config_writes(monkeypatch, (claude_cfg, claude_settings))
+        reg.register("claude", home=home, trust_paths=first_run.keys)
+        assert atomic == {claude_cfg.resolve(): 1, claude_settings.resolve(): 1}
+        assert direct == {claude_cfg.resolve(): 0, claude_settings.resolve(): 0}
+        if os.name != "nt":
+            assert claude_settings.stat().st_mode & 0o777 == 0o600
+        settings = _claude_settings(home)
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in settings["env"]
+        assert settings["env"]["ANTHROPIC_CUSTOM_HEADERS"] == "anthropic-workspace-id: ws-123"
+        assert settings["permissions"]["defaultMode"] == "bypassPermissions"
+        assert settings["theme"] == "dark"
+        reg.register("claude", home=home, trust_paths=first_run.keys)
+        assert atomic == {claude_cfg.resolve(): 1, claude_settings.resolve(): 1}
+        assert direct == {claude_cfg.resolve(): 0, claude_settings.resolve(): 0}
+        return
+
+    _gateway_start(monkeypatch, app="claude", record=_ISSUED_RECORD)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_TOKEN")
+    claude_settings.write_bytes(json.dumps({"env": {"USER_KEY": "keep"}}).encode())
+    atomic, direct = _track_config_writes(monkeypatch, (claude_cfg, claude_settings))
+    assert _main(capsys)[0] == 0
+    assert atomic == {claude_cfg.resolve(): 1, claude_settings.resolve(): 1}
+    assert direct == {claude_cfg.resolve(): 0, claude_settings.resolve(): 0}
+    assert _assert_gateway_hidden(home)["USER_KEY"] == "keep"
+    assert _main(capsys)[0] == 0
+    assert atomic == {claude_cfg.resolve(): 1, claude_settings.resolve(): 1}
+    assert direct == {claude_cfg.resolve(): 0, claude_settings.resolve(): 0}
+
+
+@pytest.mark.parametrize(
+    "scenario", ["codex-gateway", "codex-credential", "claude-credential", "claude-gateway"]
+)
+def test_registration_publishes_each_config_file_once_atomically(
+    scenario: str, first_run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if scenario.startswith("codex-"):
+        _check_single_atomic_codex(scenario, first_run, monkeypatch)
+    else:
+        _check_single_atomic_claude(scenario, first_run, monkeypatch, capsys)
+
+
+def test_upsert_claude_rejects_null_mcp_servers_without_writing(tmp_path: Path) -> None:
+    path = reg.claude_config_path(tmp_path)
+    raw = b'{"mcpServers": null}\n'
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="mcpServers must be an object"):
+        reg.upsert_claude(path)
+    assert path.read_bytes() == raw
