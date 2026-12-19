@@ -834,3 +834,100 @@ def test_catalog_select_unknown_omits_rejected_and_malformed_yaml_warns(
     with pytest.raises(UnknownTargetError) as qual_exc:
         catalog.select("nonexistent#sim")
     assert "acme:ip:demo:1.0" not in str(qual_exc.value)
+
+
+def test_closure_and_inspect_exclude_outside_root_symlinked_dependency(tmp_path: Path) -> None:
+    outside, project = tmp_path / "outside", tmp_path / "project"
+    outside.mkdir()
+    project.mkdir()
+    (outside / "ext.sv").write_bytes(b"module ext; endmodule\n")
+    (outside / "ext.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:ext:0\nfilesets: {rtl: {files: [ext.sv]}}\n"
+        b"targets: {default: {filesets: [rtl]}}\n"
+    )
+    (project / "top.sv").write_bytes(b"module top; endmodule\n")
+    (project / "top.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:top:0\nfilesets: {rtl: {files: [top.sv], depend: [acme:lib:ext]}}\n"
+        b"targets: {sim: {flow: sim, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}}\n"
+    )
+    try:
+        (project / "ip").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    catalog = TargetCatalog.build(project)
+    handle = catalog.select("sim")
+    assert catalog.inspect(handle).toplevel == "top"
+    assert catalog.core_closure([handle]) == frozenset({(project / "top.core").resolve()})
+
+
+def test_closure_and_inspect_exclude_leftover_projected_core(tmp_path: Path) -> None:
+    (tmp_path / "top.sv").write_bytes(b"module top; endmodule\n")
+    (tmp_path / "dep.sv").write_bytes(b"module dep; endmodule\n")
+    (tmp_path / "top.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:top:0\nfilesets: {rtl: {files: [top.sv], depend: [acme:lib:dep]}}\n"
+        b"targets: {sim: {flow: sim, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}}\n"
+    )
+    (tmp_path / ".booley-projected-dep.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:dep:0\nfilesets: {rtl: {files: [dep.sv]}}\n"
+        b"targets: {default: {filesets: [rtl]}}\n"
+    )
+    catalog = TargetCatalog.build(tmp_path)
+    handle = catalog.select("sim")
+    assert catalog.inspect(handle).toplevel == "top"
+    assert catalog.core_closure([handle]) == frozenset({(tmp_path / "top.core").resolve()})
+
+
+def test_inspect_with_sim_dependencies_does_not_scale_quadratically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "top.sv").write_bytes(b"module top; endmodule\n")
+    (tmp_path / "dep.sv").write_bytes(b"module dep; endmodule\n")
+    (tmp_path / "dep.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:dep:0\nfilesets: {rtl: {files: [dep.sv]}}\n"
+        b"targets: {default: {filesets: [rtl]}}\n"
+    )
+    (tmp_path / "top.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:top:0\nfilesets: {rtl: {files: [top.sv], depend: [acme:lib:dep]}}\n"
+        b"targets:\n"
+        b"  sim_a: {flow: sim, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}\n"
+        b"  sim_b: {flow: sim, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}\n"
+        b"  lint: {flow: lint, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}\n"
+    )
+    managers, solves = 0, 0
+    real_manager = core_schema.IgnoringCoreManager
+    real_get_depends = real_manager.get_depends
+
+    def counting_manager(*args: Any, **kwargs: Any) -> Any:
+        nonlocal managers
+        managers += 1
+        return real_manager(*args, **kwargs)
+
+    def counting_get_depends(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal solves
+        solves += 1
+        return real_get_depends(self, *args, **kwargs)
+
+    monkeypatch.setattr(core_schema, "IgnoringCoreManager", counting_manager)  # boundary: FuseSoC
+    monkeypatch.setattr(real_manager, "get_depends", counting_get_depends)
+
+    catalog = TargetCatalog.build(tmp_path)
+    catalog.compile_inputs(catalog.select("sim_a"))
+    catalog.inspect(catalog.select("lint"))
+    assert managers == 1
+    assert solves == 5
+
+
+def test_strict_classification_rejects_non_string_file_key_and_tolerant_reader_skips_multi_key(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "bad.core").write_bytes(
+        b"CAPI=2:\nname: ::bad:0\nfilesets: {rtl: {files: [{42: {tags: [tb]}}]}}\n"
+    )
+    with pytest.raises(FuseSocError):
+        target_sources.classified_sources(tmp_path, strict=True)
+    (tmp_path / "bad.core").unlink()
+    (tmp_path / "multi.core").write_bytes(
+        b"CAPI=2:\nname: ::multi:0\nfilesets:\n  rtl:\n    files:\n"
+        b"      - a.sv\n      - {b.sv: {tags: [tb]}, c.sv: {tags: [rtl]}}\n"
+    )
+    assert target_sources.all_referenced_files(tmp_path) == ["a.sv"]

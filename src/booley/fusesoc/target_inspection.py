@@ -163,6 +163,11 @@ class _TargetSourceInspector:
         self._inspections: dict[TargetHandle, TargetInspection] = {}
         self._inspection_templates: dict[tuple[object, ...], TargetInspection] = {}
 
+    @property
+    def prepared_core_manager(self) -> CoreManager | None:
+        """Return the prepared ``CoreManager`` if inspection has already built one."""
+        return self._prepared_state[1] if self._prepared_state is not None else None
+
     def _prepare(self) -> tuple[core_discovery.CoreLibraryPlan, CoreManager]:
         """Prepare and retain the shared FuseSoC state on first use."""
         if self._startup_error is not None:
@@ -229,7 +234,7 @@ class _TargetSourceInspector:
         except (DependencyError, OSError, SyntaxError, RuntimeError, ValueError) as exc:
             seed = TargetRef(name=str(flags["target"]), vlnv=vlnv, core_file=core_file.resolve())
             hint = target_sources.unprovided_dependency_suffix(
-                self.root, [seed], documents=self._documents
+                self.root, [seed], documents=self._documents, core_manager=manager
             )
             raise FuseSocError(f"could not inspect Target {identity!r}: {exc}{hint}") from exc
 

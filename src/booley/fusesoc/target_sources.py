@@ -1,9 +1,9 @@
 """Classify a Target's sources and close over its core dependencies.
 
 Walks CAPI2 ``depend`` closures for the selectable Targets, canonicalizes
-core-relative paths against the Project Root, inventories filesets and
-parameters a Target can select, preflights missing sources, and classifies
-each file as RTL or testbench source.
+core-relative paths against the Project Root, inventories filesets a Target
+can select, preflights missing sources, and classifies each file as RTL or
+testbench source.
 """
 
 from __future__ import annotations
@@ -145,7 +145,7 @@ def _core_depend_entries(core_doc: Mapping[str, Any]) -> set[tuple[str, str]]:
 def _index_core_documents(
     project_root: Path, documents: Mapping[Path, Mapping[str, Any]] | None = None
 ) -> tuple[dict[Path, Mapping[str, Any]], dict[str, list[Path]]]:
-    """Capture/index core documents by VLNV and ``virtual:`` identities."""
+    """Capture/index core documents by VLNV identity."""
     if documents is None:
         documents = core_discovery.read_core_documents(project_root).documents
     docs = {core_file.resolve(): doc for core_file, doc in documents.items()}
@@ -154,11 +154,6 @@ def _index_core_documents(
         vlnv = doc.get("name")
         if isinstance(vlnv, str) and vlnv:
             by_key.setdefault(_vln_identity(vlnv), []).append(core_file)
-        virtual = doc.get("virtual")
-        if isinstance(virtual, (list, tuple)):
-            for provided in virtual:
-                if isinstance(provided, str) and provided:
-                    by_key.setdefault(_vln_identity(provided), []).append(core_file)
     return docs, by_key
 
 
@@ -171,16 +166,22 @@ def _safe_project_core_manager(project_root: Path) -> Any | None:
 
 
 def _core_manager_closure(
-    project_root: Path, seed_refs: Collection[TargetRef | TargetHandle], core_manager: Any | None
-) -> set[Path]:
-    """Return dependency core paths resolved by FuseSoC's ``CoreManager``."""
+    project_root: Path,
+    seed_refs: Collection[TargetRef | TargetHandle],
+    core_manager: Any | None,
+    docs: Mapping[Path, Mapping[str, Any]],
+) -> tuple[set[Path], set[str]]:
+    """Return in-project dependency core paths and provided keys resolved by ``CoreManager``."""
     manager = (
         core_manager if core_manager is not None else _safe_project_core_manager(project_root)
     )
     if manager is None:
-        return set()
+        return set(), set()
     resolved_paths: set[Path] = set()
+    provided_keys: set[str] = set()
     for ref in seed_refs:
+        if not ref.vlnv:
+            continue
         try:
             top = manager.get_core(Vlnv(ref.vlnv))
             if Path(top.core_file).resolve() != ref.core_file.resolve():
@@ -191,8 +192,14 @@ def _core_manager_closure(
         except (DependencyError, OSError, RuntimeError, SyntaxError, ValueError):
             continue
         for core in resolved:
-            resolved_paths.add(Path(core.core_file).resolve())
-    return resolved_paths
+            core_path = Path(core.core_file).resolve()
+            if core_path not in docs:
+                continue
+            resolved_paths.add(core_path)
+            provided_keys.add(_vln_identity(str(core.name)))
+            for virtual in core.get_virtuals():
+                provided_keys.add(_vln_identity(str(virtual)))
+    return resolved_paths, provided_keys
 
 
 def _walk_core_closure(
@@ -201,16 +208,17 @@ def _walk_core_closure(
     *,
     documents: Mapping[Path, Mapping[str, Any]] | None = None,
     core_manager: Any | None = None,
+    use_core_manager: bool = True,
 ) -> tuple[frozenset[Path], frozenset[str]]:
     """Walk the dependency cores of *seed_refs*: ``(closure, unprovided entries)``.
 
     Combines the conservative all-branch identity walk with FuseSoC's
-    ``CoreManager`` resolution (unioning any ``virtual:`` / ``mapping:``
-    providers ``CoreManager`` resolves without shrinking the conservative set).
+    ``CoreManager`` resolution (unioning any in-project ``virtual:`` providers
+    ``CoreManager`` resolves without shrinking the conservative set).
     """
     docs, by_key = _index_core_documents(project_root, documents)
     closure: set[Path] = set()
-    unprovided: set[str] = set()
+    unprovided: set[tuple[str, str]] = set()
     frontier: set[tuple[str, str]] = set()
     for ref in seed_refs:
         resolved_ref = ref.core_file.resolve()
@@ -219,28 +227,30 @@ def _walk_core_closure(
         if doc is not None:
             frontier |= _target_depend_entries(doc, ref.name)
     has_depends = bool(frontier)
-    checked_manager = False
+    checked_manager = not use_core_manager
     while frontier or (has_depends and not checked_manager):
         if not frontier:
             checked_manager = True
-            for core_file in (
-                _core_manager_closure(project_root, seed_refs, core_manager) - closure
-            ):
+            manager_paths, provided_keys = _core_manager_closure(
+                project_root, seed_refs, core_manager, docs
+            )
+            unprovided = {(k, w) for k, w in unprovided if k not in provided_keys}
+            for core_file in manager_paths - closure:
                 closure.add(core_file)
-                frontier |= _core_depend_entries(docs.get(core_file, {}))
+                frontier |= _core_depend_entries(docs[core_file])
             continue
         next_frontier: set[tuple[str, str]] = set()
         for key, written in frontier:
             providers = by_key.get(key, ())
             if not providers:
-                unprovided.add(written)
+                unprovided.add((key, written))
             for core_file in providers:
                 if core_file in closure:
                     continue
                 closure.add(core_file)
                 next_frontier |= _core_depend_entries(docs.get(core_file, {}))
         frontier = next_frontier
-    return frozenset(closure), frozenset(unprovided)
+    return frozenset(closure), frozenset(written for _key, written in unprovided)
 
 
 def _selectable_core_closure_for_refs(
@@ -249,10 +259,15 @@ def _selectable_core_closure_for_refs(
     *,
     documents: Mapping[Path, Mapping[str, Any]] | None = None,
     core_manager: Any | None = None,
+    use_core_manager: bool = True,
 ) -> frozenset[Path]:
     """Walk dependency cores from references already selected by an adapter."""
     return _walk_core_closure(
-        project_root, seed_refs, documents=documents, core_manager=core_manager
+        project_root,
+        seed_refs,
+        documents=documents,
+        core_manager=core_manager,
+        use_core_manager=use_core_manager,
     )[0]
 
 
@@ -261,9 +276,16 @@ def _unprovided_dependencies(
     seed_refs: Collection[TargetRef | TargetHandle],
     *,
     documents: Mapping[Path, Mapping[str, Any]] | None = None,
+    core_manager: Any | None = None,
 ) -> tuple[str, ...]:
     """Written ``depend:`` entries in the closure that no Project core provides, sorted."""
-    return tuple(sorted(_walk_core_closure(project_root, seed_refs, documents=documents)[1]))
+    return tuple(
+        sorted(
+            _walk_core_closure(
+                project_root, seed_refs, documents=documents, core_manager=core_manager
+            )[1]
+        )
+    )
 
 
 def unprovided_dependency_hint(dependencies: Sequence[str]) -> str:
@@ -283,9 +305,12 @@ def unprovided_dependency_suffix(
     seed_refs: Collection[TargetRef | TargetHandle],
     *,
     documents: Mapping[Path, Mapping[str, Any]] | None = None,
+    core_manager: Any | None = None,
 ) -> str:
     """``"\\n" + hint`` for a failure message, or ``""`` when every depend is provided."""
-    missing = _unprovided_dependencies(project_root, seed_refs, documents=documents)
+    missing = _unprovided_dependencies(
+        project_root, seed_refs, documents=documents, core_manager=core_manager
+    )
     return f"\n{unprovided_dependency_hint(missing)}" if missing else ""
 
 
@@ -362,7 +387,7 @@ def _fileset_file_attrs(fileset: Mapping[str, Any]) -> Iterator[tuple[str, Mappi
         for item in parsed.files:
             if isinstance(item, str):
                 yield str(item), {}
-            else:
+            elif len(item) == 1:
                 ((name, attrs),) = item.items()
                 yield str(name), attrs.model_dump(exclude_none=True)
         return
@@ -457,14 +482,12 @@ def effective_source_tags(tags: tuple[str, ...], file_type: str, *, sim: bool) -
 
 
 def _sim_fileset_inventory(
-    root: Path, documents: Mapping[Path, Mapping[str, Any]], *, core_manager: Any | None = None
+    root: Path, documents: Mapping[Path, Mapping[str, Any]]
 ) -> dict[Path, set[str]]:
     """Read Sim dependency declarations, never resolve unselected EDA Targets."""
     from booley.targets.domain import flow_can_drive
 
     inventory: dict[Path, set[str]] = {path: set() for path in documents}
-    manager = core_manager
-    manager_built = core_manager is not None
     for core_file, doc in documents.items():
         targets = doc.get("targets") or {}
         for name, target in targets.items():
@@ -472,11 +495,8 @@ def _sim_fileset_inventory(
             if not flow_can_drive("sim", ref):
                 continue
             inventory[core_file].update(possible_target_fileset_names(target))
-            if not manager_built and _target_depend_entries(doc, name):
-                manager_built = True
-                manager = _safe_project_core_manager(root)
             for dependency in _selectable_core_closure_for_refs(
-                root, [ref], documents=documents, core_manager=manager
+                root, [ref], documents=documents, use_core_manager=False
             ):
                 if dependency != core_file and dependency in documents:
                     inventory[dependency].update(
@@ -558,18 +578,9 @@ def _selected_core_document(
     return doc if doc is not None else core_discovery.read_core(ref.core_file)
 
 
-def _effective_tb_files(
-    root: Path, documents: Mapping[Path, Mapping[str, Any]], *, core_manager: Any | None = None
-) -> set[str]:
+def _effective_tb_files(root: Path, documents: Mapping[Path, Mapping[str, Any]]) -> set[str]:
     """The testbench files :func:`classified_sources` reports, from already-read documents."""
-    return set(
-        _classify(
-            root,
-            _usable_classification_documents(documents),
-            strict=False,
-            core_manager=core_manager,
-        ).tb_files
-    )
+    return set(_classify(root, _usable_classification_documents(documents), strict=False).tb_files)
 
 
 def target_source_files_for_ref(
@@ -598,7 +609,7 @@ def target_source_files_for_ref(
     target_def = targets.get(ref.name) if isinstance(targets, Mapping) else None
     rtl: list[str] = []
     tb: list[str] = []
-    effective_tb = _effective_tb_files(root, documents, core_manager=core_manager)
+    effective_tb = _effective_tb_files(root, documents)
     _partition_fileset_files(
         ref.core_file,
         project_root,
@@ -784,7 +795,7 @@ def _validate_classification_doc(doc: Mapping[str, Any], core_file: Path) -> Non
     """Validate classification-relevant CAPI2 shapes via FuseSoC's ``Core2Parser``."""
     try:
         core_schema.validate_capi2_classification(doc)
-    except (SyntaxError, ValueError) as exc:
+    except (SyntaxError, TypeError, ValueError) as exc:
         raise FuseSocError(f"{core_file}: {exc}") from exc
 
 
@@ -817,13 +828,9 @@ def _classification_documents(root: Path, *, strict: bool) -> dict[Path, Mapping
 
 
 def _classification_declarations(
-    root: Path,
-    documents: Mapping[Path, Mapping[str, Any]],
-    *,
-    strict: bool,
-    core_manager: Any | None = None,
+    root: Path, documents: Mapping[Path, Mapping[str, Any]], *, strict: bool
 ) -> dict[str, list[tuple[str, bool, str]]]:
-    sim_sets = _sim_fileset_inventory(root, documents, core_manager=core_manager)
+    sim_sets = _sim_fileset_inventory(root, documents)
     declarations: dict[str, list[tuple[str, bool, str]]] = {}
     for core_file, doc in documents.items():
         for fs_name, path, tags, _include, explicit in _role_entries(
@@ -850,16 +857,10 @@ def classified_sources(project_root: Path | str, *, strict: bool = False) -> Cor
 
 
 def _classify(
-    root: Path,
-    documents: Mapping[Path, Mapping[str, Any]],
-    *,
-    strict: bool,
-    core_manager: Any | None = None,
+    root: Path, documents: Mapping[Path, Mapping[str, Any]], *, strict: bool
 ) -> CoreSources:
     """Classify already-read documents' declarations as RTL or testbench sources."""
-    declarations = _classification_declarations(
-        root, documents, strict=strict, core_manager=core_manager
-    )
+    declarations = _classification_declarations(root, documents, strict=strict)
     rtl: list[str] = []
     tb: list[str] = []
     for path, roles in declarations.items():

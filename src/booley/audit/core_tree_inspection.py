@@ -256,8 +256,8 @@ def _check_schema(
     that parses to ``None`` — where FuseSoC's schema demands an array, and an
     unknown property (a ``booley:`` mapping beside ``flow_options``); cheap
     enumeration then greenlights a ``.core`` the deep resolve later rejects.
-    Reproduce FuseSoC's verdict host-side (no subprocess): Booley's array-field
-    subset plus FuseSoC's own parser.
+    Reproduce FuseSoC's verdict host-side (no subprocess) via FuseSoC's own
+    parser plus Booley's Target metadata checks.
 
     Whole-core schema severity follows ownership. A violation FAILs when the
     core is one the project actually drives — it hosts a Doctor-selected Target.

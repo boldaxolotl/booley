@@ -195,10 +195,11 @@ def portable_core_data(data: Any) -> Mapping[str, Any]:
                 entry.replace("\\", "/")
                 if isinstance(entry, str)
                 else (
-                    {str(pair[0]).replace("\\", "/"): pair[1]}
+                    {pair[0].replace("\\", "/"): pair[1]}
                     if isinstance(entry, Mapping)
                     and len(entry) == 1
                     and (pair := next(iter(entry.items())))
+                    and isinstance(pair[0], str)
                     else entry
                 )
                 for entry in raw
@@ -363,7 +364,7 @@ def _project_classification_fileset(fileset: Any) -> Any:
                 if isinstance(e, Mapping)
                 and len(e) == 1
                 and isinstance((pair := next(iter(e.items())))[1], Mapping)
-                and (p := pair[0]) is not None
+                and isinstance((p := pair[0]), str)
                 and (a := pair[1]) is not None
                 else e
                 for e in raw
