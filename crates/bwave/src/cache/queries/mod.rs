@@ -6,7 +6,7 @@ mod sample;
 mod snapshot;
 pub(super) mod stats;
 mod stuck;
-mod trace;
+pub(super) mod trace;
 mod wave;
 
 pub use diff::diff_from_cache;
