@@ -13,7 +13,7 @@ from fusesoc.coremanager import CoreManager
 from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.baseline_worktree import baseline_worktree
-from booley.fusesoc import core_schema, target_inspection, target_setup, target_sources
+from booley.fusesoc import core_schema, target_setup, target_sources
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
@@ -229,8 +229,8 @@ def test_catalog_reuses_condition_safe_inspection(
 ) -> None:
     managers = 0
     resolutions = 0
-    real_manager = target_inspection.CoreManager
-    real_get_depends = target_inspection.CoreManager.get_depends
+    real_manager = core_schema.IgnoringCoreManager
+    real_get_depends = core_schema.IgnoringCoreManager.get_depends
 
     def counting_manager(*args, **kwargs):
         nonlocal managers
@@ -243,7 +243,7 @@ def test_catalog_reuses_condition_safe_inspection(
         return real_get_depends(self, *args, **kwargs)
 
     monkeypatch.setattr(real_manager, "get_depends", counting_get_depends)
-    monkeypatch.setattr(target_inspection, "CoreManager", counting_manager)
+    monkeypatch.setattr(core_schema, "IgnoringCoreManager", counting_manager)
     catalog = TargetCatalog.build(project)
     a = catalog.select("lint_a")
     b = catalog.select("lint_b")

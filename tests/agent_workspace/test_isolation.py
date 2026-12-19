@@ -130,6 +130,21 @@ def test_strict_inventory_allows_metadata_core_without_filesets(tmp_path):
     assert "rtl/dut.sv" in classified_sources(tmp_path, strict=True).rtl_source_files
 
 
+def test_strict_inventory_allows_vendored_core_with_bare_depend(tmp_path):
+    _write_core(tmp_path)
+    (tmp_path / "vendored.core").write_text(
+        "CAPI=2:\n"
+        "name: ::vendored:0\n"
+        "filesets:\n"
+        "  rtl:\n"
+        "    files:\n"
+        "      - vendored.v: {file_type: verilogSource}\n"
+        "    depend:\n",
+        encoding="utf-8",
+    )
+    assert "vendored.v" in classified_sources(tmp_path, strict=True).rtl_source_files
+
+
 @pytest.mark.parametrize("category", ["rtl", "tb"])
 @pytest.mark.parametrize(
     ("name", "visible"),

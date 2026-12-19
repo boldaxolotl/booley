@@ -306,45 +306,26 @@ def _check_schema(
 def _core_schema_findings(
     core_file: Path,
 ) -> tuple[list[tuple[str, str]], core_schema.FuseSocCoreValidation]:
-    """Return ``([(message, fix), ...], FuseSoC's validation)`` for one ``.core``.
-
-    Booley's host-side subset runs first; FuseSoC's own verdict follows as one
-    more row unless a FuseSoC-class subset row (array fields, per-file keys)
-    already describes the same CAPI2 entry. Booley-only metadata rows never
-    suppress it: they do not say why FuseSoC ignores the file.
-    """
-    findings = [(msg, _CORE_SCHEMA_FIX) for msg in core_schema.core_schema_errors(core_file)]
-    validation = _fusesoc_core_validation(core_file)
-    rejection = validation.core_rejection
-    if rejection is None:
-        return findings, validation
-    entry = rejection.entry
-    if entry is not None and any(
-        msg == entry or msg.startswith((f"{entry}.", f"{entry} "))
-        for msg, _ in findings
-        if ".flow_options.booley" not in msg
-    ):
-        return findings, validation
-    fix = _CORE_SCHEMA_FIX
-    if rejection.misplaced_booley:
-        fix = f"move the booley: mapping under targets.{rejection.target}.flow_options"
-    findings.append(
-        (
-            f"{rejection.message} — FuseSoC ignores this whole .core, "
-            "so none of its Targets resolve",
-            fix,
-        )
-    )
-    return findings, validation
-
-
-def _fusesoc_core_validation(core_file: Path) -> core_schema.FuseSocCoreValidation:
-    """FuseSoC's verdict on a readable ``.core``; unreadable files have their own row."""
+    """Return ``([(message, fix), ...], FuseSoC's validation)`` for one ``.core``."""
     try:
-        core_discovery.read_core(core_file)
-    except FuseSocError:
-        return core_schema.FuseSocCoreValidation()
-    return core_schema.validate_fusesoc_core(core_file)
+        doc = core_discovery.read_core(core_file)
+    except FuseSocError as exc:
+        return [(str(exc), _CORE_SCHEMA_FIX)], core_schema.FuseSocCoreValidation()
+    findings = [(msg, _CORE_SCHEMA_FIX) for msg in core_schema.booley_metadata_errors(doc)]
+    validation = core_schema.validate_fusesoc_core(core_file)
+    rejection = validation.core_rejection
+    if rejection is not None:
+        fix = _CORE_SCHEMA_FIX
+        if rejection.misplaced_booley:
+            fix = f"move the booley: mapping under targets.{rejection.target}.flow_options"
+        findings.append(
+            (
+                f"{rejection.message} — FuseSoC ignores this whole .core, "
+                "so none of its Targets resolve",
+                fix,
+            )
+        )
+    return findings, validation
 
 
 def _fusesoc_core_rejection(core_file: Path) -> core_schema.FuseSocCoreRejection | None:

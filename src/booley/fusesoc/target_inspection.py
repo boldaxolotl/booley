@@ -5,14 +5,12 @@ from __future__ import annotations
 import configparser
 import json
 import os
-import re
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from fusesoc.coremanager import DependencyError
-from fusesoc.librarymanager import Library, LibraryManager
 from fusesoc.utils import merge_dict
 from fusesoc.vlnv import Vlnv
 
@@ -26,14 +24,6 @@ from booley.targets.domain import (
     TargetInspection,
     TargetRef,
 )
-
-
-@dataclass(frozen=True)
-class _InspectionConfig:
-    cache_root: str = ""
-    library_root: str = ""
-    resolve_env_vars_early: bool = False
-    allow_additional_properties: bool = False
 
 
 def _target_flags(name: str, flow: str | None, eda_tool: str | None) -> dict[str, Any]:
@@ -135,15 +125,14 @@ def _inspect_parameters(cores: list[Any], flags: Mapping[str, Any]) -> dict[str,
     return parameters
 
 
-_TARGET_CONDITION_RE = re.compile(r"\btarget_(?P<name>[A-Za-z0-9_.-]+)\b")
-
-
 def _conditioned_target_names(value: Any) -> set[str]:
     """Return Target names referenced by CAPI2 conditional expressions."""
     if isinstance(value, str):
-        if "?" not in value:
-            return set()
-        return {match.group("name") for match in _TARGET_CONDITION_RE.finditer(value)}
+        return {
+            flag.removeprefix("target_")
+            for flag in core_schema.capi2_expr_flags(value, include_negated=True)
+            if flag.startswith("target_")
+        }
     if isinstance(value, Mapping):
         names: set[str] = set()
         for key, item in value.items():
@@ -181,15 +170,7 @@ class _TargetSourceInspector:
         if self._prepared_state is not None:
             return self._prepared_state
         try:
-            plan = core_discovery.prepare_core_library_plan(self.root)
-            manager = CoreManager(_InspectionConfig(), library_manager=LibraryManager())
-            manager.core2parser = core_schema.fusesoc_core_parser()
-            for index, (library_root, ignored_dirs) in enumerate(
-                zip(plan.roots, plan.ignored_dirs, strict=True)
-            ):
-                manager.add_library(
-                    Library(f"project-{index}", str(library_root)), ignored_dirs=set(ignored_dirs)
-                )
+            plan, manager = core_schema.project_core_manager(self.root)
             if self._authored_cores.failures:
                 raise self._authored_cores.failures[0]
             documents = {
@@ -276,8 +257,12 @@ class _TargetSourceInspector:
 
     def _inspect_handle(self, handle: TargetHandle) -> TargetInspection:
         """Inspect one canonical handle with fresh Target-specific flags."""
+        _plan, manager = self._prepare()
         flags = _inspection_flags(handle)
         inventory_flags = dict(flags)
+        cores = self._cores(
+            identity=handle.identity, vlnv=handle.vlnv, core_file=handle.core_file, flags=flags
+        )
         source_ref = TargetRef(
             name=handle.name,
             vlnv=handle.vlnv,
@@ -294,10 +279,8 @@ class _TargetSourceInspector:
             source_ref,
             include_dependencies=True,
             documents=self._authored_cores.documents,
+            core_manager=manager,
         ).tb_files
-        cores = self._cores(
-            identity=handle.identity, vlnv=handle.vlnv, core_file=handle.core_file, flags=flags
-        )
         core = cores[-1]
         try:
             toplevel = str(core.get_toplevel(flags))
