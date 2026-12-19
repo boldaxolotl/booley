@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from mcp.types import CallToolResult
 
 from booley.flows.mutation.flow import MutationFlow
-from booley.mcp.application import McpApplication
+from booley.mcp import _bootstrap
 from booley.mcp.base import McpTool, McpToolResult
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.schema_extractor import extract_schema
@@ -48,18 +49,21 @@ def test_custom_flow_keeps_its_model_and_turn_arguments() -> None:
     assert "model" in schema["required"]
     received = []
 
-    async def dispatch(_name, arguments, _source):
+    async def dispatch(_name, arguments, _source, _checkout, _agent):
         # The conversion the server applies to MCP arguments before the endpoint parses them.
         args = endpoint.parse_args(params_to_argv(arguments))
         received.append((args.model, args.max_turns))
-        return []
+        return CallToolResult(content=[])
 
-    application = McpApplication(
+    tools = _bootstrap.register_tools(
         [{"name": endpoint.name, "description": "", "schema": schema}],
-        dispatch=dispatch,
         on_discovery_error=lambda _message: None,
     )
-    result = asyncio.run(application.call_tool(endpoint.name, {"model": "logic", "max_turns": 3}))
+    result = asyncio.run(
+        _bootstrap.call_registered_tool(
+            tools, endpoint.name, {"model": "logic", "max_turns": 3}, dispatch=dispatch
+        )
+    )
     assert result.is_error is False
     assert received == [("logic", 3)]
 
@@ -258,18 +262,19 @@ def test_specialist_schema_rejects_undeclared_arguments(
     arguments[undeclared] = "injected"
     dispatched = False
 
-    async def dispatch(*_args: object) -> list[object]:
+    async def dispatch(*_args: object) -> CallToolResult:
         nonlocal dispatched
         dispatched = True
-        return []
+        return CallToolResult(content=[])
 
-    application = McpApplication(
+    tools = _bootstrap.register_tools(
         [{"name": specialist.name, "description": "", "schema": schema}],
-        dispatch=dispatch,
         on_discovery_error=lambda _message: None,
     )
 
-    result = asyncio.run(application.call_tool(specialist.name, arguments))
+    result = asyncio.run(
+        _bootstrap.call_registered_tool(tools, specialist.name, arguments, dispatch=dispatch)
+    )
 
     assert result.is_error is True
     assert dispatched is False
@@ -285,19 +290,24 @@ def test_specialist_schema_accepts_omitted_agent_controls(specialist: type[Any])
     }
     calls: list[dict[str, Any]] = []
 
-    async def dispatch(_name: str, received: dict[str, Any], _source: object) -> list[object]:
+    async def dispatch(
+        _name: str, received: dict[str, Any], _source: object, _checkout: object, _agent: object
+    ) -> CallToolResult:
         calls.append(received)
-        return []
+        return CallToolResult(content=[])
 
-    application = McpApplication(
+    tools = _bootstrap.register_tools(
         [{"name": specialist.name, "description": "", "schema": schema}],
-        dispatch=dispatch,
         on_discovery_error=lambda _message: None,
     )
 
     invalid = dict(arguments, max_turns=0)
-    invalid_result = asyncio.run(application.call_tool(specialist.name, invalid))
-    result = asyncio.run(application.call_tool(specialist.name, arguments))
+    invalid_result = asyncio.run(
+        _bootstrap.call_registered_tool(tools, specialist.name, invalid, dispatch=dispatch)
+    )
+    result = asyncio.run(
+        _bootstrap.call_registered_tool(tools, specialist.name, arguments, dispatch=dispatch)
+    )
 
     assert invalid_result.is_error is True
     assert result.is_error is False
