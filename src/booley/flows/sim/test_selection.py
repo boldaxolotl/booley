@@ -48,7 +48,7 @@ def _get_test_selects(work_dir: Path | str) -> dict[str, str]:
     """Load per-target explicit ``select`` templates (tests.toml ``select``).
 
     Only *explicitly declared* templates appear here (the rendering default,
-    ``DEFAULT_TEST_SELECT``, does not) — exactly the set A2 must reject on a
+    ``DEFAULT_TEST_SELECT``, does not) — exactly the set rejected on a
     Cocotb Target, where selection is the ``COCOTB_TEST_FILTER`` env var and a
     plusarg template is a config contradiction.
     """
@@ -138,12 +138,12 @@ class SimulationTestSelectionMixin:
         return None
 
     def _validate_cocotb_targets(self, targets: list[str]) -> EndpointOutcome | None:
-        """Reject a plusarg ``select`` template on a Cocotb Target (A2).
+        """Reject a plusarg ``select`` template on a Cocotb Target.
 
         On a Cocotb Target test selection is the ``COCOTB_TEST_FILTER`` env var
         Booley builds from the ``tests`` list — a plusarg ``select`` template is
-        a config contradiction, rejected up front (a setup-time error, ADR 0034
-        decision 5) rather than silently ignored. ``skip`` works unchanged.
+        a config contradiction, rejected up front as a setup-time error rather
+        than silently ignored. ``skip`` works unchanged.
         Returns an ``EXIT_ERROR`` EndpointOutcome on the first offending target,
         else ``None``.
         """

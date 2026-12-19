@@ -33,7 +33,7 @@ _FAKE_TRACE_BYTES = MINIMAL_FST_BYTES
 
 @pytest.fixture(autouse=True)
 def _inside_session_runtime(monkeypatch):
-    """bwave is container-only (ADR 0028); simulate the Sandbox."""
+    """bwave is container-only; simulate the Sandbox."""
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
 
 

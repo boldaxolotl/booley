@@ -83,7 +83,7 @@ def inspect_core_security(request: CoreSecurityInspectionRequest) -> DiagnosticR
 
 
 def owned_core_files(project_root: Path, seed_targets: Iterable[str]) -> set[Path]:
-    """The ``.core`` files whose findings the project can act on (ADR 0036).
+    """The ``.core`` files whose findings the project can act on.
 
     A core is "owned" when it hosts a Target selected by Doctor metadata (the
     project drives it, so its defects are the project's problem). Everything

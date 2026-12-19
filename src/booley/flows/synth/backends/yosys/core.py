@@ -799,16 +799,16 @@ def _toml_bool(cfg: dict, key: str, default: bool) -> bool:
 
 
 # Every key ``synth_timing_config`` still consumes from
-# ``[flows.synth.timing]``. These are the genuine flow/backend knobs
-# (ADR 0029 decision 2). Anything else is a typo or stale knob that would be
-# *silently ignored*, so we warn on unknown keys.
+# ``[flows.synth.timing]``. These are the genuine flow/backend knobs. Anything
+# else is a typo or stale knob that would be *silently ignored*, so we warn on
+# unknown keys.
 TIMING_CONFIG_KEYS = frozenset({"utilization_pct", "repair_timing"})
 
-# ADR 0029 decision 3 (hard cutoff): the portable *design constraints* moved
-# out of ``booley.toml`` and into a ``file_type: SDC`` fileset on the FuseSoC
-# Target. These keys are no longer read; a project that still sets one gets a
-# setup-time error naming the migration (no additive fallback — a dual source
-# of truth would resurrect the design-list drift ADR 0022 decision 3 deleted).
+# Hard cutoff: the portable *design constraints* moved out of ``booley.toml``
+# and into a ``file_type: SDC`` fileset on the FuseSoC Target. These keys are
+# no longer read; a project that still sets one gets a setup-time error naming
+# the migration (no additive fallback — a dual source of truth would resurrect
+# design-list drift).
 _MIGRATED_CONSTRAINT_KEYS = frozenset(
     {"sdc", "period_ps", "input_delay_pct", "output_delay_pct", "clock"}
 )
@@ -817,14 +817,13 @@ _MIGRATED_CONSTRAINT_KEYS = frozenset(
 def load_timing_config(project_root: Path | None = None) -> dict:
     """Load ``[flows.synth.timing]`` from booley.toml and validate its keys.
 
-    Hard cutoff (ADR 0029 decision 3): a migrated design-constraint key still
-    present in booley.toml is a setup-time error naming the migration, not a
-    silent second source of truth. Unknown keys are left for
-    ``_warn_unknown_timing_keys``.
+    Hard cutoff: a migrated design-constraint key still present in booley.toml
+    is a setup-time error naming the migration, not a silent second source of
+    truth. Unknown keys are left for ``_warn_unknown_timing_keys``.
 
     *project_root* pins the booley.toml lookup to an explicit worktree (the
-    in-process asic_synthesize configure half, ADR 0037 §8); ``None`` keeps the
-    default project-root resolution path.
+    in-process asic_synthesize configure half); ``None`` keeps the default
+    project-root resolution path.
     """
     from booley.runtime.shared_infra import load_rtl_config
 
@@ -875,9 +874,9 @@ def _resolve_synth_mode(mode: str | SynthMode | None) -> SynthMode:
 def _resolve_sta_sdc_paths(sdc: list[str] | None, root: Path | None = None) -> list[Path]:
     """Resolve STA SDC paths against *root* or the active checkout.
 
-    STA constraint SDC files (ADR 0029) come from the Target's
-    ``file_type: SDC`` fileset. A relative path resolves against the Project
-    Root (``/work`` in the Sandbox), not cwd. There is no TOML fallback:
+    STA constraint SDC files come from the Target's ``file_type: SDC``
+    fileset. A relative path resolves against the Project Root (``/work`` in
+    the Sandbox), not cwd. There is no TOML fallback:
     ``[flows.synth.timing].sdc`` is a hard-removed key.
     """
     if not sdc:
@@ -938,10 +937,10 @@ def synth_timing_config(
     repair, parasitic estimation, and STA. Logical mode stops after Yosys and
     reports mapped area without timing.
 
-    Design constraints are **not** read from ``booley.toml`` (ADR 0029). They
-    arrive only as *sdc* files sourced from the Target's
-    ``file_type: SDC`` fileset. Physical synthesis requires at least one such
-    file; logical synthesis does not.
+    Design constraints are **not** read from ``booley.toml``. They arrive only
+    as *sdc* files sourced from the Target's ``file_type: SDC`` fileset.
+    Physical synthesis requires at least one such file; logical synthesis does
+    not.
 
     *ppa* carries the resolved OpenROAD placement and repair controls
     (``repair_setup`` becomes the config's ``repair_timing``). ``None`` means
@@ -949,8 +948,8 @@ def synth_timing_config(
     their defaults.
 
     *project_root* pins the booley.toml lookup and relative-SDC resolution to
-    an explicit worktree (in-process configure, ADR 0037 §8); ``None`` resolves
-    the active checkout lazily.
+    an explicit worktree (in-process configure); ``None`` resolves the active
+    checkout lazily.
 
     The two ``legacy_*_fallback`` controls source utilization and setup repair
     from ``[flows.synth.timing]``. ``None`` means: use TOML only when *ppa* is

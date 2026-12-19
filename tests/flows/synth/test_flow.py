@@ -89,13 +89,13 @@ def _layer_target_handle(project_root: Path | str, selector: str) -> TargetHandl
 
 
 @pytest.fixture(autouse=True)
-def _adr0039_lenient_selection(monkeypatch):
-    """Pre-0039 pass-through target selection for these layer-focused tests.
+def _lenient_target_selection(monkeypatch):
+    """Pass-through target selection for these layer-focused tests.
 
-    ADR 0039 made resolve_target_selection validate every token against a
-    real .core surface. These unit tests mock the build/run layers and name
-    ad-hoc targets (lite/full/...) without authoring cores, so give them the
-    old pass-through selection — the .core-mandatory behavior itself is
+    ``resolve_target_selection`` validates every token against a real .core
+    surface. These unit tests mock the build/run layers and name ad-hoc targets
+    (lite/full/...) without authoring cores, so give them pass-through
+    selection — the .core-mandatory behavior itself is
     pinned in test_fusesoc_registry.py (test_no_core_rejects_any_token) and
     the .core-authoring integration tests.
     """
@@ -218,9 +218,9 @@ def _fake_synth_resolved(
         target_setup.ResolvedFile(
             name="src/syn_demo_0/rtl/dut.sv", file_type="systemVerilogSource"
         ),
-        # A file_type:SDC fileset is the post-ADR-0029 norm for a synth Target
-        # and (ADR 0031) the thing whose absence is now a hard error — so the
-        # default fake carries one, exercising the timing SDC path.
+        # A file_type:SDC fileset is required for a synth Target (its absence is
+        # a hard error) — so the default fake carries one, exercising the timing
+        # SDC path.
         target_setup.ResolvedFile(name="src/syn_demo_0/constraints/dut.sdc", file_type="SDC"),
         target_setup.ResolvedFile(
             name="src/syn_demo_0/tb/tb_dut.sv", file_type="systemVerilogSource", tags=("tb",)
@@ -384,7 +384,7 @@ class _Configure:
 
 @pytest.fixture(autouse=True)
 def _stub_configure_synth():
-    """Default the configure half (ADR 0037 §8) to a canned plan.
+    """Default the configure half to a canned plan.
 
     The execution-path tests mock the boundary executor and write canned stage
     files; real script rendering would fail on a host without a Liberty file.
@@ -1520,8 +1520,8 @@ def test_real_fusesoc_synth_setup(
     sources = [path.as_posix() for path in spec.sources]
     assert [path.rsplit("/", 2)[-2:] for path in sources] == [["rtl", "pkg.sv"], ["rtl", "dut.sv"]]
     assert any(path.as_posix().endswith("rtl/include") for path in spec.inc_dirs)
-    # The file_type:SDC fileset is the timing SDC (ADR 0029; ADR 0031: a no-SDC
-    # Target would have hard-errored).
+    # The file_type:SDC fileset supplies the timing SDC (a Target with no SDC
+    # would have hard-errored).
     assert [Path(path).name.endswith("dut.sdc") for path in spec.timing.sdc] == [True]
     assert spec.defines == ("SYNTHESIS",)
     assert spec.params == {"WIDTH": "8"}
@@ -3453,11 +3453,6 @@ class TestBaselineFlow:
 
 # ===========================================================================
 # Synth-target sanity warnings (testbench top / SIMULATION define)
-# ===========================================================================
-
-
-# ===========================================================================
-# FuseSoC resolution slice (ADR 0022 Phase 2)
 # ===========================================================================
 
 
