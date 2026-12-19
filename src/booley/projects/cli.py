@@ -58,7 +58,7 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
         "--purge",
         action="store_true",
         help="Also remove the Project's unused managed image tags and state volumes "
-        "(agent login and history, T3 Code threads)",
+        "(agent login and history, Booley UI threads)",
     )
     forget.add_argument(
         "--json", action="store_true", default=argparse.SUPPRESS, help="Emit machine-readable JSON"

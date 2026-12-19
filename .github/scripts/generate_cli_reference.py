@@ -40,6 +40,8 @@ from booley.mcp.registry import discover_mcp_tools
 
 # Explained once in the reference's "Selecting a Project" section.
 _PROJECT_OPTIONS = frozenset({"-C", "--project"})
+# For working on Booley's own source checkout, which user docs leave out.
+_MAINTAINER_OPTIONS = frozenset({"--with-qa-skills", "--without-qa-skills", "--source-checkout"})
 
 _Section = tuple[str, str, argparse.ArgumentParser]
 
@@ -91,11 +93,13 @@ def _nested_sections(route: str, parser: argparse.ArgumentParser) -> Iterator[_S
 def _sections() -> Iterator[_Section]:
     """Every public command line as ``(route, intro, parser)``."""
     root = _build_parser()
-    commands = {name: child for name, _, child in _subcommands(root)}
+    commands = {name: (summary, child) for name, summary, child in _subcommands(root)}
     yield "booley", "", root
     for name in command_locations():
-        yield f"booley {name}", "", commands[name]
-        yield from _nested_sections(f"booley {name}", commands[name])
+        summary, parser = commands[name]
+        # The command table carries the summary; repeat it only so no section is bare.
+        yield f"booley {name}", "" if _rows(parser) else summary, parser
+        yield from _nested_sections(f"booley {name}", parser)
         if name in ("flow", "specialist"):
             yield from _endpoint_sections(name)
 
@@ -115,7 +119,7 @@ def _rows(parser: argparse.ArgumentParser) -> list[str]:
     parser.color = False
     formatter = parser._get_formatter()
     negatives = formatter.negative_options if isinstance(formatter, FlowHelpFormatter) else set()
-    hidden = _PROJECT_OPTIONS | negatives | {"--help"}
+    hidden = _PROJECT_OPTIONS | _MAINTAINER_OPTIONS | negatives | {"--help"}
     rows: list[str] = []
     for action in parser._actions:
         if action.help == argparse.SUPPRESS or isinstance(action, argparse._SubParsersAction):

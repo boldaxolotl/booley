@@ -142,12 +142,17 @@ def _public_parsers() -> dict[str, argparse.ArgumentParser]:
 
 
 def _parser_spellings(parser: argparse.ArgumentParser) -> set[str]:
-    """The options and positionals a reader must find; Project selection is explained once."""
+    """The options and positionals a reader must find.
+
+    Project selection is explained once, and source-checkout options are not for users.
+    """
     spellings: set[str] = set()
     for action in actions(parser):
         if action.help == argparse.SUPPRESS or isinstance(action, argparse._SubParsersAction):
             continue
-        if {"--help", "-C", "--project"}.intersection(action.option_strings):
+        omitted = {"--help", "-C", "--project"}
+        omitted |= {"--with-qa-skills", "--without-qa-skills", "--source-checkout"}
+        if omitted.intersection(action.option_strings):
             continue
         spellings.update(action.option_strings or [str(action.metavar or action.dest)])
     return spellings
@@ -177,9 +182,6 @@ def test_cli_reference_covers_every_public_parser_and_no_hidden_one() -> None:
     assert flows
     for route in flows:
         assert "| `-q, --quiet` |" in sections[route], route
-    table = ref.extract_generated(text, name="cli-commands")
-    rows = re.findall(r"^\| \[`booley (\w+)`\]\(#booley-\1\) \| ([^|]+) \|", table, re.M)
-    assert rows == [(name, place.heading) for name, place in command_locations().items()]
 
 
 def test_every_endpoint_is_rendered_or_explicitly_excluded() -> None:

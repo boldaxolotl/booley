@@ -687,7 +687,7 @@ def _add_doctor_subparser(sub) -> None:
     """Add setup and environment diagnostics."""
     doctor_p = sub.add_parser(
         "doctor",
-        help="Run setup and environment health checks [may invoke provider probe]",
+        help="Run setup and environment health checks",
         description="Check setup and environment health. Deep checks may invoke a Specialist provider authorization and memory probe unless skipped.",
     )
     _add_report_mode_arguments(doctor_p)
@@ -797,7 +797,7 @@ def _add_init_subparser(sub) -> None:
     init_p.add_argument(
         "--fix-line-endings",
         action="store_true",
-        help="Compatibility option; clean CRLF checkouts are repaired automatically",
+        help=argparse.SUPPRESS,  # accepted for compatibility; repair is automatic
     )
     init_p.add_argument(
         "--seed",

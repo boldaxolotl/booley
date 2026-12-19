@@ -75,7 +75,6 @@ booley doctor                     # check setup and environment health
 booley doctor --deep              # also run short real simulations, lints, syntheses, and FPGA implementations
 booley measure                    # measure HEAD against its committed metrics.toml and store the run
 booley measure <sha> --base <sha> # measure another commit; compare with another Base
-booley measure --validate         # check .booley/config/metrics.toml; measures nothing
 ```
 
 - `booley dashboard` serves a page and JSON on `127.0.0.1` until you stop it,
@@ -133,7 +132,6 @@ booley cheat                      # list the cheatsheet sections
 booley cheat --all                # the whole cheatsheet
 booley cheat --metrics            # the measuring rules, then each Target's metrics as metrics.toml text (needs a Project)
 booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
-booley coverage uncovered <coverage.json> --waiver-entries  # pasteable waiver entries
 booley coverage convert-waivers   # convert v1 approval-record waiver files to v2 entries
 booley targets                    # list Targets
 booley targets <name>             # one Target in detail (Sandbox)
@@ -150,7 +148,6 @@ listing in [Finding uncovered points](COVERAGE.md#finding-uncovered-points).
 booley projects                          # list known Projects and their EDA Grants
 booley projects discover <dir>...        # find existing Projects under these directories
 booley projects forget <project>         # forget a Project and list what it still holds in Docker
-booley projects forget --purge <project> # also remove its unused managed image tags and state volumes
 booley projects prune-stamps [<project>...]   # list, or remove, stamps of deleted Projects
 ```
 
