@@ -26,8 +26,7 @@ directory holding Booley inputs and local state (#1361).
   repository. Commit exports (measurements, Reviews and `--baseline` runs)
   refuse a checkout whose `.booley/` has its own `.git`, because the files in
   use could then differ from the commit. Booley does not delete that `.git`;
-  `booley doctor` reports it with the steps to keep its history and commit
-  `.booley/`.
+  the user archives it and removes it by hand before committing `.booley/`.
 - **Refuse `[project].dir` in `booley.toml`.** Project-authored configuration
   must not relocate the Booley Directory across discovery, Git hooks, and
   Sandbox Issuance. Any `booley.toml` setting `[project].dir` (at the Project
