@@ -266,7 +266,7 @@ def make_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Worl
         ctl.mkdir()
         tools = live / ".booley" / "config" / "mcp_tools"
         tools.mkdir(parents=True)
-        settings = "[jobs]\nmax_tickets = SLOTS\n" + config.replace("{live}", str(live))
+        settings = "[jobs.seats]\nverilator = SLOTS\n" + config.replace("{live}", str(live))
         (live / ".booley" / "config" / "booley.toml").write_bytes(
             settings.replace("SLOTS", "4").encode()
         )

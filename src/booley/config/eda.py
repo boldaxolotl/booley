@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.config.flow_enablement import refuse_protected_inputs, retired_config_error
+from booley.config.flow_enablement import refuse_protected_inputs
 from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import BooleyTomlError, resolve_toml
 
@@ -93,9 +93,6 @@ def load_eda_config(project_root: Path) -> dict[str, EdaConfig]:
         line = toml_error_line(exc) if isinstance(exc, tomllib.TOMLDecodeError) else None
         raise EdaConfigError(f"cannot read {path}: {exc}", path=path, line=line) from exc
     try:
-        migration = retired_config_error(raw)
-        if migration:
-            raise EdaConfigError(migration)
         try:
             refuse_protected_inputs(raw)
         except ValueError as exc:

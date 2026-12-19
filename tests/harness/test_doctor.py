@@ -1119,9 +1119,7 @@ class TestKnownTablesMatchLiveConfig:
         unknown = {
             table: where
             for table, where in tables.items()
-            if table
-            not in project_schema.KNOWN_BOOLEY_TOML_TABLES
-            | project_schema.IGNORED_BOOLEY_TOML_TABLES
+            if table not in project_schema.KNOWN_BOOLEY_TOML_TABLES
         }
         assert unknown == {}, f"live booley.toml tables doctor calls ignored: {unknown}"
 
@@ -1132,9 +1130,7 @@ class TestKnownTablesMatchLiveConfig:
         unknown = {
             table: where
             for table, where in tables.items()
-            if table
-            not in project_schema.KNOWN_BOOLEY_TOML_TABLES
-            | project_schema.IGNORED_BOOLEY_TOML_TABLES
+            if table not in project_schema.KNOWN_BOOLEY_TOML_TABLES
         }
         assert unknown == {}, f"live booley.toml tables doctor calls ignored: {unknown}"
 
@@ -1187,14 +1183,6 @@ class TestKnownTablesMatchLiveConfig:
         assert tables <= project_schema.KNOWN_BOOLEY_TOML_TABLES, (
             f"setup template offers unrecognized tables: "
             f"{tables - project_schema.KNOWN_BOOLEY_TOML_TABLES}"
-        )
-
-    def test_known_and_retired_tables_do_not_overlap(self):
-        """A table cannot be both live and retired — the retired hint would
-        never fire, or the known set would silence a real migration."""
-        assert not (
-            project_schema.KNOWN_BOOLEY_TOML_TABLES
-            & set(project_schema.RETIRED_BOOLEY_TOML_TABLES)
         )
 
 
@@ -2934,7 +2922,7 @@ def _incomplete(reason):
     ("utilization", "toml", "message"),
     [
         (150, "", "dry-run [synth_dut] failed with exit 2"),
-        (50, '[flows.synth.timing]\nengine = "sta"\n', "build input(s): timing"),
+        (50, '[flows.synth.timing]\nengine = "sta"\n', "dry-run [synth_dut] failed with exit 2"),
     ],
 )
 def test_doctor_fails_synth_configure_errors(tmp_path, monkeypatch, utilization, toml, message):
@@ -3184,50 +3172,7 @@ def _probed_binaries(monkeypatch, project_root, target, flow_name) -> list[str]:
 
 @pytest.mark.parametrize(
     ("config", "item", "fix", "severity"),
-    [
-        ("[notifications]\nenabled = true\n", "[notifications]", "delete this table", "WARN"),
-        ("[mcp_tools.reviewer]\nenabled = false\n", "[mcp_tools]", "[specialists.*]", "FAIL"),
-        (
-            "[mcp_tools.submit_run_report]\nenabled = false\n",
-            "[mcp_tools]",
-            "remove protocol utility settings",
-            "FAIL",
-        ),
-        (
-            "[mcp_tools.project_check]\nenabled = false\n",
-            "[mcp_tools]",
-            "filename with '_'",
-            "FAIL",
-        ),
-        ('[tools]\nbuiltin = ["sim"]\n', "[tools]", "[flows.*]", "FAIL"),
-        ('[tools]\ncustom = ["reviewer"]\n', "[tools]", "[specialists.*]", "FAIL"),
-        ('[flows.sim]\ntarget = "sim_core"\n', ".target", "explicit target", "FAIL"),
-        (
-            '[flows.sim]\ndefault_target = "sim_core"\n',
-            ".default_target",
-            "explicit target",
-            "FAIL",
-        ),
-        (
-            '[flows.sim]\ncalibration_target = "sim_core"\n',
-            ".calibration_target",
-            "doctor",
-            "FAIL",
-        ),
-        (
-            '[flows.sim.selftest]\ngood = "sim_core"\n',
-            "[flows.sim.selftest]",
-            "delete the table",
-            "FAIL",
-        ),
-        ('[feedback]\nmode = "off"\n', "[feedback]", "delete [feedback] from booley.toml", "WARN"),
-        (
-            '[interactive]\napp = "codex"\n',
-            "[interactive].app",
-            "every Sandbox offers both Agent CLIs",
-            "FAIL",
-        ),
-    ],
+    [('[feedback]\nmode = "off"\n', "[feedback]", "delete [feedback] from booley.toml", "WARN")],
 )
 def test_doctor_renders_removed_documentation_item_with_fix(
     tmp_path, monkeypatch, capsys, config, item, fix, severity
@@ -3245,25 +3190,6 @@ def test_doctor_renders_removed_documentation_item_with_fix(
     glyph = {"WARN": "!", "FAIL": "✗"}[severity]
     assert any(line.startswith(f"  {glyph}  ") and item in line for line in output.splitlines())
     assert fix in output
-
-
-def test_doctor_warns_on_unused_sources_and_preflight_checks(tmp_path, monkeypatch, capsys):
-    """Doctor renders WARNs for the retired `[sources]` table and `preflight_checks`."""
-    booley_dir = write_project(tmp_path)
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    toml_path = booley_dir / "config" / "booley.toml"
-    text = toml_path.read_text(encoding="utf-8")
-    assert 'name = "unit"\n' in text
-    text = text.replace('name = "unit"\n', 'name = "unit"\npreflight_checks = ["lint"]\n', 1)
-    toml_path.write_text(text + '\n[sources.testbench]\nsource_dirs = ["tb"]\n', encoding="utf-8")
-
-    result = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
-
-    output = colors.strip_ansi(capsys.readouterr().out)
-    warn_lines = [line for line in output.splitlines() if line.startswith("  !  ")]
-    assert result == 0
-    assert any("[sources]" in line and ".core" in line for line in warn_lines)
-    assert any("[project].preflight_checks" in line for line in warn_lines)
 
 
 @pytest.mark.parametrize(
@@ -3295,7 +3221,7 @@ def test_doctor_warns_once_on_feedback_table_or_scalar(tmp_path, monkeypatch, ca
 
 
 @pytest.mark.parametrize("key", ["idle_timeout_seconds", "max_sessions", "egress_allowlist"])
-@pytest.mark.parametrize("table", ["interactive", "sandbox"])
+@pytest.mark.parametrize("table", ["sandbox"])
 def test_doctor_renders_each_project_policy_migration(tmp_path, monkeypatch, capsys, key, table):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
@@ -3841,10 +3767,7 @@ def test_init_fix_hints_name_where_to_run_init(
 ) -> None:
     """Plain `booley init` fix hints follow the runtime location, in Doctor and readiness."""
     _core_project(
-        tmp_path,
-        monkeypatch,
-        {".booley/config/cores/hidden.core": "CAPI=2:\nname: ::hidden:0\n"},
-        toml="\n[stealth]\nenabled = true\n",
+        tmp_path, monkeypatch, {".booley/config/cores/hidden.core": "CAPI=2:\nname: ::hidden:0\n"}
     )
     place(monkeypatch, RuntimeLocation[location])
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
@@ -3861,7 +3784,7 @@ def test_doctor_ignores_files_older_versions_left(
 ) -> None:
     """Leftover copies and their state change no Doctor row; an unreadable core is still named."""
     cores = {f".booley/config/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
-    booley_dir = _core_project(tmp_path, monkeypatch, cores, toml="\n[stealth]\nenabled = true\n")
+    booley_dir = _core_project(tmp_path, monkeypatch, cores)
     owned = b"CAPI=2:\n# Booley stealth core projection: .booley/config/cores/c.core\n"
     leftover = tmp_path / ".booley-projected-c.core"
     if case != "foreign":
@@ -4180,70 +4103,6 @@ def test_design_size_counts_only_doctor_target_filesets(tmp_path, monkeypatch, t
     assert size_row.startswith(row)
     assert (tree == "large") is bool(_rows(result, Severity.NOTE, "large design"))
     assert not _rows(result, Severity.WARN, "large design")
-
-
-@pytest.mark.parametrize(
-    ("snippet", "present", "absent"),
-    [
-        pytest.param(
-            b'\n[jobs]\nmax_heavy = 2\nheavy_memory = "8g"\n',
-            (
-                "booley.toml sets retired [jobs] key max_heavy (line 17)",
-                "delete [jobs].max_heavy (line 17); memory admission replaced it",
-                "retired [jobs] key heavy_memory (line 18)",
-                # Doctor did not stop at the config: later checks still ran.
-                "project guidance file missing",
-            ),
-            (),
-            id="max-heavy",
-        ),
-        pytest.param(
-            b"\n[jobs]\nqueue_max = 8\n",
-            (
-                "booley.toml sets retired [jobs] key queue_max (line 17)",
-                "delete [jobs].queue_max (line 17); the Job queue has no limit:"
-                " a Job waits until it runs or is cancelled",
-            ),
-            ("memory admission replaced it",),
-            id="queue-max",
-        ),
-        pytest.param(
-            b"\n[jobs]\nmax_light = 2\n",
-            (
-                "booley.toml sets retired [jobs] key max_light (line 17)",
-                "delete [jobs].max_light (line 17);"
-                " Specialists and the Mutation Flow are admitted by memory",
-            ),
-            ("memory admission replaced it",),
-            id="max-light",
-        ),
-        pytest.param(
-            b'\n[jobs]\nmemory_budget = "24g"\n',
-            (
-                "booley.toml sets retired [jobs] key memory_budget (line 17)",
-                "delete [jobs].memory_budget (line 17);",
-                "set [sandbox].memory instead",
-            ),
-            ("memory admission replaced it",),
-            id="memory-budget",
-        ),
-    ],
-)
-def test_retired_jobs_key_fails_with_its_own_fix(
-    tmp_path, monkeypatch, capsys, snippet, present, absent
-):
-    """ADR 0087: Doctor reports a retired ``[jobs]`` key as a FAIL and keeps checking."""
-    booley_dir = write_project(tmp_path)
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    toml = booley_dir / "config" / "booley.toml"
-    toml.write_bytes(toml.read_bytes() + snippet)
-
-    rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
-
-    output = colors.strip_ansi(capsys.readouterr().out)
-    assert rc != 0
-    assert all(text in output for text in present)
-    assert not any(text in output for text in absent)
 
 
 _LINT_WARN = "RESULT: WARN (58 warnings)\n"
@@ -4701,12 +4560,7 @@ def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypa
     excludes.write_bytes(b"# local policy\n.booley/config/booley.toml\n")
     _history_git(tmp_path, "config", "core.excludesFile", str(excludes))
     # The fixture's `/.booley` exclude would hide every input and mask the selective rule.
-    _core_project(
-        tmp_path,
-        monkeypatch,
-        {".git/info/exclude": "/.devcontainer\n"},
-        toml="\n[stealth]\nenabled = false\n",
-    )
+    _core_project(tmp_path, monkeypatch, {".git/info/exclude": "/.devcontainer\n"})
     forward_to_git(monkeypatch, "check-ignore")
 
     result = run_doctor(tmp_path)

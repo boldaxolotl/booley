@@ -30,7 +30,6 @@ from booley.config.eda import EdaConfig, parse_eda_config
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths, linked_worktree_main, resolve_main_checkout_root
 from booley.core.booley_dir_parts import in_linked_worktree
-from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup.git_repo_policy import (
@@ -594,13 +593,6 @@ def _check_project_setup(
         return None
 
     valid = _validate_booley_toml(booley_toml, booley_dir, report, init_checkout)
-    # Nothing reads the retired keys any more, so they fail without invalidating
-    # the rest of the Project (Doctor keeps checking). Audit the Main Booley
-    # Directory's file: the one every command's refusal reads, so a linked worktree's
-    # Doctor reports what the refusal names.
-    main_toml = resolve_toml(BooleyPaths.from_ambient(project_root).common_dir)
-    report.extend(project_schema.audit_retired_jobs_keys(main_toml))
-    report.extend(project_schema.audit_retired_stealth_table(main_toml))
 
     first_target = _first_target(project_root)
 
@@ -653,31 +645,30 @@ def _validate_booley_toml(
     if eda.health.fail_count:
         return False
     init = runtime_context.booley_init_command(init_checkout)
+    from booley.mcp.registry import discover_mcp_tools
+
+    endpoints = discover_mcp_tools(
+        project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(booley_dir)
+    )
+    flows = {endpoint.name for endpoint in endpoints if endpoint.kind == "flow"}
+    specialists = {endpoint.name for endpoint in endpoints if endpoint.kind == "specialist"}
     tables = DiagnosticReport.merge(
         project_schema.audit_project_table(data),
         agent_schema.audit_agent_table(data, init=init),
         agent_schema.audit_models_table(data),
         project_schema.audit_feedback_table(data),
-        flow_schema.audit_flow_tables(data, _REQUIRED_FLOW_TABLES),
+        flow_schema.audit_flow_tables(data, _REQUIRED_FLOW_TABLES, flow_names=flows),
         project_schema.audit_sandbox_table(data),
         project_schema.audit_jobs_table(data),
+        project_schema.audit_submodules_table(data),
+        project_schema.audit_coverage_table(data),
         project_schema.audit_retention_table(data),
-        project_schema.audit_interactive_table(data),
         project_schema.audit_ignored_settings(data),
         project_schema.audit_known_tables(data),
         project_schema.audit_features_table(data),
         project_schema.audit_synth_waivers_table(data),
     )
     report.extend(tables)
-    from booley.mcp.registry import discover_mcp_tools
-
-    specialists = {
-        endpoint.name
-        for endpoint in discover_mcp_tools(
-            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(booley_dir)
-        )
-        if endpoint.kind == "specialist"
-    }
     specialist_audit = project_schema.audit_specialist_table(data, specialists)
     report.extend(specialist_audit)
     valid = tables.health.fail_count == 0 and specialist_audit.health.fail_count == 0
