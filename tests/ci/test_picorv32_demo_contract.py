@@ -105,6 +105,17 @@ esac
 """
 
 
+def test_pull_requests_run_demo_when_an_action_it_calls_changes() -> None:
+    paths = _workflow_events()["pull_request"]["paths"]
+    used = [str(step.get("uses", "")) for step in _demo_job()["steps"]]
+    local = [uses for uses in used if uses.startswith("./.github/actions/")]
+
+    assert local
+    for uses in local:
+        action = f"{uses.removeprefix('./')}/action.yml"
+        assert any(_glob_matches(pattern, action) for pattern in paths), action
+
+
 def test_demo_evidence_names_candidate_digest_and_base_source(tmp_path: Path) -> None:
     step = next(
         (
