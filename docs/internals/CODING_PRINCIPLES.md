@@ -1,22 +1,15 @@
 # Booley Coding Principles
 
-Design and correctness rules for Booley's own Python code, not the user's RTL
-(see the [README](../../README.md) for what Booley is). Formatting is left to
-Ruff, the Python linter and formatter. Docs follow
-[DOCS_PRINCIPLES.md](DOCS_PRINCIPLES.md); environment setup and the
-contribution workflow are in [CONTRIBUTING.md](CONTRIBUTING.md).
-
-**Audience:** this document is written mainly for agents. Agents should apply
-these principles to improve the codebase, both when writing new code and when
-reviewing or refactoring existing code. Human contributors follow the same
-principles when working on Booley itself.
+Design and correctness rules for Booley's Python code (not user RTL; see the
+[README](../../README.md)), written mainly for agents (human contributors
+follow the same rules). Formatting is left to Ruff; docs follow
+[DOCS_PRINCIPLES.md](DOCS_PRINCIPLES.md); setup and workflow are in
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 Sources: NASA Power of Ten (Holzmann), SOLID (Martin), A Philosophy of
-Software Design (Ousterhout).
-
-These principles are enforced by review and automated checks where practical.
-The repository's configuration and `.github/workflows/test.yml` are the source
-of truth for the current tools, thresholds, and CI matrix.
+Software Design (Ousterhout). Enforced by review and automated checks; the
+repo config and `.github/workflows/test.yml` are the source of truth for
+tools, thresholds, and CI matrix.
 
 ---
 
@@ -53,20 +46,16 @@ Validate all external input (CLI args, file content, API responses, user
 data). Inside the module, trust your own types: don't re-validate what
 you constructed.
 
-Reach for the `booley.core.boundary` helpers (`src/booley/core/boundary.py`) —
+Use `booley.core.boundary` (`src/booley/core/boundary.py`) —
 `as_dict`/`require_dict`, `as_str_list`, `as_int`/`as_float`,
-`require_finite_number`, `as_positive_int`, … — instead of hand-rolling another
-`isinstance`/`float()`/try-except guard. Every numeric coercer there already
-rejects NaN/inf and the `isinstance(True, int)` bool trap (in Python, `bool`
-subclasses `int`, so a naive `isinstance(x, int)` wrongly accepts `True`/`False`).
+`require_finite_number`, `as_positive_int`, … — instead of hand-rolling guards;
+its numeric coercers reject NaN/inf and the `bool`-is-`int` trap.
 
-Docker CLI output is external input too. Read `docker inspect` output (an
-object, one value or a list), a registry image's `docker buildx imagetools
-inspect` output, and Booley's labels, through `booley.core.docker_cli`
-(`src/booley/core/docker_cli.py`): its `Runner`, `inspect`, `inspect_value`,
-`inspect_registry_image`, `inspect_label`, `inspect_labels`, `exists`, `labels`,
-`failure_detail`, and label-name constants, instead of another runner type or
-JSON guard.
+Read `docker inspect`, `docker buildx imagetools inspect`, and Booley labels
+through `booley.core.docker_cli` (`src/booley/core/docker_cli.py`: `Runner`,
+`inspect`, `inspect_value`, `inspect_registry_image`, `inspect_label`,
+`inspect_labels`, `exists`, `labels`, `failure_detail`, and label-name
+constants) instead of another runner type or JSON guard.
 
 ### 6. Fail fast, fail loud
 
@@ -235,18 +224,12 @@ code. When a test needs something replaced:
   the clock does it through one function (principle 9), so a test has one
   name to replace.
 
-The `test-ratio` job in the `Tests` workflow, part of `ci-required`, counts
-patches in the `.py` files under `tests/` that a pull request adds, changes or
-deletes, test modules and support modules alike
-([exact definitions](../../.github/scripts/ci_patch_count.py)). It fails when
-the pull request raises the patches of Booley names (public plus private) or,
-separately, the patches of commands (`subprocess` or its `run`, `Popen`,
-`check_output`, `check_call` or `call`; `os.exec*`, `os.fork`,
-`os.posix_spawn*`, `os.system`, `shutil.which`, `run_captured_bounded`), and
-names each added patch. Moving a patch between files does not raise the total.
-A patch marked as above does not count; reviewers judge the reason. A
-maintainer exempts a pull request with the `patch-count-exempt` label; the job
-reads the label each time it is re-run.
+The `test-ratio` job in the `Tests` workflow (`ci-required`) counts patches
+under `tests/` ([exact definitions](../../.github/scripts/ci_patch_count.py))
+and fails when a PR raises Booley-name patches (public or private) or,
+separately, command patches. Moving a patch between files is neutral;
+`# boundary: <reason>` exempts a boundary patch (reviewers judge the reason),
+and `patch-count-exempt` exempts a PR.
 
 To check a new test, break the code it covers: flip a condition, swap `min`
 for `max`, drop a call. If the test still passes, it catches nothing.
@@ -284,15 +267,12 @@ Tests that touch time, processes, sockets, or the filesystem also:
   (`SIGKILL`, `SIGHUP`), file modes, and symlinks, and close handles before
   deleting or renaming files.
 - **Run a test on Windows only when it must.** Most Booley code runs in the
-  Linux Sandbox, so Linux CI covers it. A test belongs on Windows only when
-  the code it exercises runs on a Windows host and the test drives real OS
-  behavior there: links, locks, file sharing, permissions, processes, console
-  encoding, or a native path reaching an OS API or a Docker mount. A faked
-  platform or a mocked process proves nothing extra on Windows. Register such
-  a test in `tests/os_specific.py`, and only those tests: move them into a
-  small registered module rather than registering a large mixed one. Register
-  tests of Sandbox-only code in `tests/sandbox_only.py`. Guards enforce the
-  platform-branch cases (see
+  Linux Sandbox; run a test on Windows only when it drives real Windows host
+  OS behavior (links, locks, file sharing, permissions, processes, console
+  encoding, native OS paths, or Docker mounts), not a faked platform or mocked
+  process. Register those tests in `tests/os_specific.py` (in a small
+  registered module, not a large mixed one) and Sandbox-only tests in
+  `tests/sandbox_only.py` (see
   [OS-specific tests](../../.github/ci/README.md#os-specific-tests)).
 - **Leave nothing running.** A test ends with every thread, subprocess, and
   detached job it started stopped, including work that tools start on their
@@ -380,38 +360,27 @@ plus deletions:
 Tests count toward the total. More than two test lines per changed source line
 means duplicated cases (principle 17).
 
-The `test-ratio` job in the `Tests` workflow, part of `ci-required`, fails a
-pull request whose added test lines exceed twice its changed source lines,
-unless it removes more test lines than it adds. Test lines are `.py` and `.rs`
-files under test directories and inline `#[cfg(test)]` items in Rust; data
-files under test directories (`.vcd`, `.json`) do not count. A maintainer
-exempts a pull request with the `test-ratio-exempt` label; the job reads the
-label each time it is re-run. The same job runs principle 14's patch count.
+The `test-ratio` job in the `Tests` workflow (`ci-required`) enforces the 2:1
+added-test-to-changed-source ratio unless the PR removes more test lines than
+it adds ([exact rules](../../.github/scripts/ci_test_ratio.py)); the
+`test-ratio-exempt` label exempts a PR. The same job runs principle 14's patch
+count.
 
-A PR that removes more lines than it adds counts only its additions. The caps
-exist to keep new code reviewable; deleting duplicated or obsolete code shrinks
-what reviewers must hold in their heads, so it should not force a split. Check
-each cap on its own: non-test code and the total each qualify only when their
-own net change is negative. Every addition still counts, so a cleanup cannot
-carry a large rewrite in under it.
+A PR that removes more lines than it adds counts only its additions (checked
+separately for non-test code and the total).
 
-Not counted: deletions of whole files or dead code, mechanical renames or
-moves with no logic change, files regenerated by a committed generator,
-lockfiles, and vendored upstream sources. Say in the PR body what was
-excluded and why. A net-reduction PR states its added and deleted line counts
-in its body.
+Not counted: whole-file or dead-code deletions, mechanical renames or moves
+with no logic change, files regenerated by a committed generator, lockfiles,
+and vendored upstream sources. State exclusions and net-reduction line counts
+in the PR body.
 
-A rename of a term or identifier with no behavior change stays in one PR,
-with its docs, however many lines the mechanical replacement touches. Split
-by layer (code, messages, docs), the names disagree between merges and each
-part rebases over the others. Only its hand-written edits count toward the
-caps; a rename whose hand-written edits exceed them still splits.
+A mechanical rename of a term or identifier stays in one PR with its docs;
+only its hand-written edits count toward the caps.
 
-Work over a cap is split before implementation into sub-issues that each merge
-on their own. When a change truly cannot be split, the PR body explains why,
-and the maintainer approves the size before review starts. A PR that is over
-the cap because of review rounds is a sign of bloat: remove code, do not add
-more.
+Work over a cap is split before implementation into independently mergeable
+sub-issues; if it truly cannot be split, explain why in the PR body for
+maintainer approval before review. If review rounds push a PR over the cap,
+remove code instead of adding more.
 
 ## Comments
 
