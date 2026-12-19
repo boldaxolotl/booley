@@ -65,17 +65,16 @@ class BlockTomlkit(importlib.abc.MetaPathFinder):
                 raise AssertionError("Booley eagerly imported tomlkit: " + importer)
             raise ImportError("blocked tomlkit import")
 sys.meta_path.insert(0, BlockTomlkit())
+from pathlib import Path
+import os
 from booley.runtime import mcp_config
 from booley.runtime.session import incontainer_setup
 from booley.harness import incontainer_register
 import booley.mcp.server
 assert isinstance(mcp_config.http_port(), int)
-for name in ("upsert_claude", "deploy_skills", "deploy_host_skills"):
-    setattr(incontainer_setup, name, lambda *args: 0)
-incontainer_setup.apply_stored_credential = lambda *args: "none"
-incontainer_setup._apply_claude_permission_mode = lambda *args: "current"
-incontainer_setup._apply_claude_first_run = lambda *args, **kwargs: "current"
-assert incontainer_setup.register("claude").startswith("claude:current")
+assert incontainer_setup.register("claude", home=Path(os.environ["HOME"])).startswith(
+    "claude:written"
+)
 assert "tomlkit" not in sys.modules
 strict = False  # the Codex route legitimately needs tomlkit and must fail clearly
 try:
@@ -85,9 +84,11 @@ except RuntimeError as error:
 else:
     raise AssertionError("Codex route accepted a missing tomlkit")
 """
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("BOOLEY_")}
     result = run_bounded_child(
         [sys.executable, "-c", script],
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "HOME": str(tmp_path)},
+        cwd=tmp_path,
+        env={**clean_env, "PYTHONPATH": os.pathsep.join(sys.path), "HOME": str(tmp_path)},
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

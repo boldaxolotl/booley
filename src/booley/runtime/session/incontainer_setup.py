@@ -50,7 +50,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -74,7 +73,6 @@ from booley.core.sandbox_layout import (
     T3_BROWSER_VERSION_RECORD,
     T3_POLICY_TARGET,
 )
-from booley.core.sharing_retry import replace_file
 from booley.runtime import auth_token, runtime_context
 from booley.runtime.mcp_config import (
     CLAUDE_CALLER_HEADERS,
@@ -151,14 +149,22 @@ def _port_is_serving(port: int, *, timeout: float = 0.5) -> bool:
         return False
 
 
-def _http_server_state(port: int) -> str:
-    """``"off"`` (nothing accepts), ``"running"`` (Booley's identity answers) or ``"port-taken"``."""
+def _loopback_get(port: int, path: str) -> tuple[bool, object | None]:
+    """Connect directly to loopback *port* and read a bounded 200 JSON reply."""
+    deadline = time.monotonic() + _IDENTITY_TIMEOUT_SECONDS
     try:
         sock = socket.create_connection(("127.0.0.1", port), timeout=_IDENTITY_TIMEOUT_SECONDS)
     except OSError:
-        return "off"
+        return False, None
     with sock:
-        reply = _loopback_json(sock, port, HTTP_IDENTITY_PATH)
+        return True, _loopback_json(sock, port, path, deadline=deadline)
+
+
+def _http_server_state(port: int) -> str:
+    """``"off"`` (nothing accepts), ``"running"`` (Booley's identity answers) or ``"port-taken"``."""
+    connected, reply = _loopback_get(port, HTTP_IDENTITY_PATH)
+    if not connected:
+        return "off"
     if isinstance(reply, dict) and reply.get("server") == HTTP_IDENTITY_SERVER:
         return "running"
     return "port-taken"
@@ -166,12 +172,7 @@ def _http_server_state(port: int) -> str:
 
 def _server_catalog(port: int) -> object | None:
     """The running server's catalog payload from its catalog route, or ``None``."""
-    try:
-        sock = socket.create_connection(("127.0.0.1", port), timeout=_IDENTITY_TIMEOUT_SECONDS)
-    except OSError:
-        return None
-    with sock:
-        return _loopback_json(sock, port, HTTP_CATALOG_PATH)
+    return _loopback_get(port, HTTP_CATALOG_PATH)[1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,27 +450,41 @@ def _t3_identity_proven(base: Path) -> bool:
 
 def _t3_environment_id() -> str | None:
     """The environment ID the listener on T3 Code's port describes, or ``None``."""
-    try:
-        sock = socket.create_connection(("127.0.0.1", T3_PORT), timeout=_IDENTITY_TIMEOUT_SECONDS)
-    except OSError:
-        return None
-    with sock:
-        reply = _loopback_json(sock, T3_PORT, "/.well-known/t3/environment")
+    _, reply = _loopback_get(T3_PORT, "/.well-known/t3/environment")
     try:
         return require_str(require_dict(reply), "environmentId")
     except ValueError:
         return None
 
 
-def _loopback_json(sock: socket.socket, port: int, path: str) -> object | None:
+def _loopback_json(
+    sock: socket.socket, port: int, path: str, *, deadline: float | None = None
+) -> object | None:
     """The JSON of a 200 reply to ``GET path`` over *sock*, or ``None``, within one deadline.
 
     A raw loopback socket never consults the Sandbox's ``HTTP_PROXY``. A reply that
     is slow, too large, malformed or not 200 gives ``None``.
     """
+    end = time.monotonic() + _IDENTITY_TIMEOUT_SECONDS if deadline is None else deadline
+    request = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    reply = bytearray()
     try:
-        reply = _raw_reply(sock, port, path)
-        received = SimpleNamespace(makefile=lambda _mode: io.BytesIO(reply))
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return None
+        sock.settimeout(remaining)
+        sock.sendall(request.encode("ascii"))
+        while (left := end - time.monotonic()) > 0:
+            sock.settimeout(left)
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            reply += chunk
+            if len(reply) > _IDENTITY_REPLY_LIMIT:
+                return None
+        else:
+            return None
+        received = SimpleNamespace(makefile=lambda _mode: io.BytesIO(bytes(reply)))
         response = http.client.HTTPResponse(cast("socket.socket", received))
         response.begin()
         if response.status != 200:
@@ -477,23 +492,6 @@ def _loopback_json(sock: socket.socket, port: int, path: str) -> object | None:
         return json.loads(response.read())
     except (OSError, http.client.HTTPException, ValueError, OverflowError, RecursionError):
         return None
-
-
-def _raw_reply(sock: socket.socket, port: int, path: str) -> bytes:
-    """The raw reply to ``GET path`` over *sock*, within one deadline for all of it."""
-    deadline = time.monotonic() + _IDENTITY_TIMEOUT_SECONDS
-    request = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    reply = bytearray()
-    sock.sendall(request.encode("ascii"))
-    while (left := deadline - time.monotonic()) > 0:
-        sock.settimeout(left)
-        chunk = sock.recv(65536)
-        if not chunk:
-            return bytes(reply)
-        reply += chunk
-        if len(reply) > _IDENTITY_REPLY_LIMIT:
-            raise ValueError("identity reply is too large")
-    raise TimeoutError("identity reply took too long")
 
 
 def create_t3_pairing(base_url: str) -> subprocess.CompletedProcess[str]:
@@ -787,16 +785,38 @@ def _invalid_json_message(label: str, path: Path, reason: object) -> str:
     )
 
 
-def upsert_claude(path: Path) -> bool:
-    """Ensure ``mcpServers.booley`` exists in *path*. Returns True if changed."""
-    data = _read_json_object(path, "Claude config")
-    servers = data.setdefault("mcpServers", {})
+def _write_claude_config(path: Path, data: dict) -> None:
+    """Publish Claude's ``.claude.json`` atomically, preserving existing permission bits."""
+    atomic_files.atomic_write_text(
+        path.resolve(), json.dumps(data, indent=2) + "\n", mode=None, keep_mode=True
+    )
+
+
+def _mutate_claude_mcp(config: dict) -> bool:
+    """Ensure ``mcpServers.booley`` exists in *config*. Returns True if changed."""
+    servers = config.get("mcpServers")
+    if servers is None:
+        servers = {}
+        config["mcpServers"] = servers
+    elif not isinstance(servers, dict):
+        raise ValueError("mcpServers must be an object")
     desired = desired_claude_entry()
     if servers.get(MCP_SERVER_NAME) == desired:
         return False
     servers[MCP_SERVER_NAME] = desired
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def upsert_claude(path: Path) -> bool:
+    """Ensure ``mcpServers.booley`` exists in *path*. Returns True if changed."""
+    data = _read_json_object(path, "Claude config")
+    try:
+        changed = _mutate_claude_mcp(data)
+    except ValueError as exc:
+        raise ValueError(_invalid_json_message("Claude config", path, exc)) from exc
+    if not changed:
+        return False
+    _write_claude_config(path, data)
     return True
 
 
@@ -994,20 +1014,7 @@ def _publish_codex_config(path: Path, content: str, *, validated: bool = False) 
     """
     if not validated:
         _parse_codex_config(path, content)
-    path = path.resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
-    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.chmod(mode)
-        replace_file(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    atomic_files.atomic_write_text(path.resolve(), content, mode=0o600, keep_mode=True)
 
 
 def _publish_if_changed(path: Path, existing: str, updated: str, *, validated: bool) -> bool:
@@ -1090,30 +1097,30 @@ def _prepare_codex_permissions(document) -> None:
         _set_codex_table_key(document, "notice", "hide_full_access_warning", True)
 
 
-def _prepare_codex_registration(path: Path) -> tuple[str, str, str]:
-    """The config before, after the MCP edit, and after permissions; all checked up front."""
+def _prepare_codex_core(path: Path):
+    """Parse Codex config once, apply MCP and permissions in memory, and validate up front."""
     existing, document = _parse_codex_config(path)
     try:
         _prepare_codex_mcp(document)
-        mcp_only = document.as_string()
+        after_mcp = document.as_string()
         _prepare_codex_permissions(document)
-        combined = document.as_string()
+        after_perm = document.as_string()
     except (ValueError, codex_editor().exceptions.TOMLKitError) as exc:
         raise ValueError(_INVALID_CODEX.format(path, exc)) from exc
-    parsed = {
-        text: _parse_codex_config(path, text)[1] for text in {mcp_only, combined} - {existing}
-    }
-    if mcp_only in parsed:
-        data = parsed[mcp_only].unwrap()
-        entry = data.get("mcp_servers", {}).get(MCP_SERVER_NAME)
-        current = (
-            entry == {"url": http_url(), "tool_timeout_sec": _TOOL_TIMEOUT_SEC}
-            and "suppress_unstable_features_warning" in data
-            and data.get("features", {}).get("mcp_2026_07_28") is True
-        )
-        if not current:
-            raise ValueError(f"Codex migration did not produce current settings: {path}")
-    return existing, mcp_only, combined
+    mcp_changed = after_mcp != existing
+    perm_changed = after_perm != after_mcp
+    if mcp_changed or perm_changed:
+        data = _parse_codex_config(path, after_perm)[1].unwrap()
+        if mcp_changed:
+            entry = data.get("mcp_servers", {}).get(MCP_SERVER_NAME)
+            current = (
+                entry == {"url": http_url(), "tool_timeout_sec": _TOOL_TIMEOUT_SEC}
+                and "suppress_unstable_features_warning" in data
+                and data.get("features", {}).get("mcp_2026_07_28") is True
+            )
+            if not current:
+                raise ValueError(f"Codex migration did not produce current settings: {path}")
+    return existing, document, mcp_changed, perm_changed
 
 
 # ---------------------------------------------------------------------------
@@ -1144,15 +1151,11 @@ def codex_auth_path(home: Path | None = None) -> Path:
 
 
 def _write_private_json(path: Path, data: dict) -> None:
-    """Write *data* as JSON with mode 0600 from the first byte (it holds a secret)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps(data, indent=2) + "\n")
-    path.chmod(stat.S_IRUSR | stat.S_IWUSR)  # 0600 even if the file pre-existed
+    """Publish *data* as JSON atomically with mode 0600 from the first byte."""
+    atomic_files.atomic_write_text(path.resolve(), json.dumps(data, indent=2) + "\n", mode=0o600)
 
 
-def _apply_claude_credential(token: str | None, home: Path | None = None) -> str:
+def _mutate_claude_credential(data: dict, token: str | None) -> str:
     """Sync ``settings.json`` ``env.CLAUDE_CODE_OAUTH_TOKEN`` with *token*.
 
     Claude Code applies the settings ``env`` map to every session, which makes
@@ -1162,45 +1165,39 @@ def _apply_claude_credential(token: str | None, home: Path | None = None) -> str
     the stale token would sit on the persistent ``~/.claude`` state volume
     overriding the freshly seeded subscription credentials forever.
     """
-    path = claude_settings_path(home)
-    data = _read_json_object(path, "Claude settings")
-    env_map = data.get("env")
-    if not isinstance(env_map, dict):
-        env_map = {}
-        data["env"] = env_map
-
     var = auth_token.CREDENTIALS[auth_token.APP_CLAUDE].env_var
+    env_map = data.get("env")
     if token is None:
-        if var not in env_map:
+        if not isinstance(env_map, dict) or var not in env_map:
             return "none"
         del env_map[var]
         if not env_map:
             del data["env"]
-        _write_private_json(path, data)
         return "cleared"
+    if not isinstance(env_map, dict):
+        env_map = {}
+        data["env"] = env_map
     if env_map.get(var) == token:
         return "current"
     env_map[var] = token
-    _write_private_json(path, data)
     return "written"
 
 
-def _apply_claude_custom_headers(headers: str | None, home: Path | None = None) -> None:
+def _mutate_claude_custom_headers(data: dict, headers: str | None) -> bool:
     """Set ``settings.json`` ``env.ANTHROPIC_CUSTOM_HEADERS``, like the credential above.
 
     Without *headers* the settings are left alone, so a hand-written entry survives.
     """
     if headers is None:
-        return
-    path = claude_settings_path(home)
-    data = _read_json_object(path, "Claude settings")
+        return False
     env_map = data.get("env")
     if not isinstance(env_map, dict):
         env_map = {}
         data["env"] = env_map
     if env_map.get("ANTHROPIC_CUSTOM_HEADERS") != headers:
         env_map["ANTHROPIC_CUSTOM_HEADERS"] = headers
-        _write_private_json(path, data)
+        return True
+    return False
 
 
 def _apply_codex_credential(token: str | None, home: Path | None = None) -> str:
@@ -1267,15 +1264,13 @@ _CLAUDE_PERMISSION_MODE = "bypassPermissions"
 _CLAUDE_WEB_CAPABILITIES = ("WebFetch", "WebSearch")
 
 
-def _apply_claude_permission_mode(home: Path | None = None) -> str:
+def _mutate_claude_permission_mode(data: dict) -> str:
     """Pin the in-container Claude session's launch permission mode.
 
     Returns ``"written"`` or ``"current"``. Merges into ``settings.json``
     key-by-key: an ``env`` credential map and any user ``permissions.allow`` /
     ``deny`` rules alongside it survive untouched.
     """
-    path = claude_settings_path(home)
-    data = _read_json_object(path, "Claude settings")
     permissions = data.get("permissions")
     if not isinstance(permissions, dict):
         permissions = {}
@@ -1293,50 +1288,41 @@ def _apply_claude_permission_mode(home: Path | None = None) -> str:
     permissions["deny"] = required_denied
     data["permissions"] = permissions
     data["skipDangerousModePermissionPrompt"] = True
-    # Private-mode write: the same file carries the OAuth token in ``env``.
-    _write_private_json(path, data)
     return "written"
 
 
-def _validate_persisted_policy(app: str, policy: str, home: Path | None) -> None:
-    """Refuse incompatible user state; clear only recognized managed entries."""
-    base = home or agent_home()
-    if app == auth_token.APP_CLAUDE:
+def _validate_claude_persisted_policy(
+    policy: str, base: Path, settings_path: Path, settings: dict, *, config: dict | None = None
+) -> None:
+    """Refuse incompatible Claude user state without mutating or writing files."""
+    if config is None:
         auth_token.inspect_config_seed(base / ".claude.json", policy)
-        settings = claude_settings_path(home)
-        if settings.exists():
-            try:
-                data = json.loads(settings.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise ValueError("cannot inspect Claude settings; recreate the Sandbox") from exc
-            if not isinstance(data, dict) or data.get("apiKeyHelper"):
-                raise ValueError(
-                    f"Claude settings contain ambiguous credential state: remove apiKeyHelper "
-                    f"from {settings}, then restart"
-                )
-            environment = data.get("env", {})
-            if not isinstance(environment, dict):
-                raise ValueError(
-                    f"Claude settings env is not an object: fix {settings}, then restart"
-                )
-            clashing = [
-                key
-                for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
-                if policy == "subscription" and environment.get(key)
-            ]
-            if clashing:
-                raise ValueError(
-                    f"Claude settings conflict with subscription policy: remove "
-                    f"env.{' and env.'.join(clashing)} from {settings}, then restart"
-                )
-        if policy == "api_key":
-            if (base / ".claude" / ".credentials.json").exists():
-                raise ValueError(
-                    "Claude login conflicts with API-key policy; recreate the policy-partitioned Sandbox"
-                )
-            _apply_claude_credential(None, home)
-    elif app == auth_token.APP_CODEX:
-        _validate_codex_persisted_policy(policy, home)
+    else:
+        auth_token.inspect_config_data(config, policy)
+    if settings.get("apiKeyHelper"):
+        raise ValueError(
+            f"Claude settings contain ambiguous credential state: remove apiKeyHelper "
+            f"from {settings_path}, then restart"
+        )
+    environment = settings.get("env", {})
+    if not isinstance(environment, dict):
+        raise ValueError(
+            f"Claude settings env is not an object: fix {settings_path}, then restart"
+        )
+    clashing = [
+        key
+        for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+        if policy == "subscription" and environment.get(key)
+    ]
+    if clashing:
+        raise ValueError(
+            f"Claude settings conflict with subscription policy: remove "
+            f"env.{' and env.'.join(clashing)} from {settings_path}, then restart"
+        )
+    if policy == "api_key" and (base / ".claude" / ".credentials.json").exists():
+        raise ValueError(
+            "Claude login conflicts with API-key policy; recreate the policy-partitioned Sandbox"
+        )
 
 
 def _validate_codex_persisted_policy(policy: str, home: Path | None) -> None:
@@ -1381,6 +1367,29 @@ def _reconcile_subscription_login(app: str, policy: str, home: Path) -> None:
     atomic_files.atomic_write_json(marker, {"schema_version": 1})
 
 
+def _prepare_claude_credential(
+    base: Path, settings_path: Path, settings: dict, *, config: dict | None = None
+) -> tuple[str, bool, bool]:
+    """Resolve and apply Claude's stored credential policy in memory."""
+    from booley.config.agent import sandbox_cli_policy, unrecorded_cli_policy
+    from booley.config.gateway import GATEWAY_AUTH
+
+    policy = sandbox_cli_policy(auth_token.APP_CLAUDE) or unrecorded_cli_policy(
+        auth_token.APP_CLAUDE, Path.cwd()
+    )
+    if policy == GATEWAY_AUTH:
+        return "none", False, False
+    _reconcile_subscription_login(auth_token.APP_CLAUDE, policy, base)
+    plan = auth_token.credential_plan(auth_token.APP_CLAUDE, policy, home=base)
+    credential = auth_token.credential_for_app(auth_token.APP_CLAUDE)
+    token = dict(plan.values).get(credential.env_var) if credential else None
+    if not auth_token.defers_to_cli(policy):
+        _validate_claude_persisted_policy(policy, base, settings_path, settings, config=config)
+    headers_changed = _mutate_claude_custom_headers(settings, plan.custom_headers)
+    status = _mutate_claude_credential(settings, token)
+    return status, headers_changed or status in {"written", "cleared"}, plan.selected is not None
+
+
 def apply_stored_credential(app: str, home: Path | None = None) -> str:
     """Apply the ``booley auth`` credential for *app*. Returns a short status.
 
@@ -1392,21 +1401,25 @@ def apply_stored_credential(app: str, home: Path | None = None) -> str:
 
     policy = sandbox_cli_policy(app) or unrecorded_cli_policy(app, Path.cwd())
     if policy == GATEWAY_AUTH:  # already inside the container by definition
-        # The gateway login is the provider written by _apply_codex_gateway;
+        # The gateway login is the provider written by _mutate_codex_gateway;
         # there is no auth.json. Leave any Booley-managed credential copies
         # untouched and validate nothing.
         return "none"
     base = home or agent_home()
+    if app == auth_token.APP_CLAUDE:
+        settings_path = claude_settings_path(home)
+        settings = _read_json_object(settings_path, "Claude settings")
+        status, changed, _ = _prepare_claude_credential(base, settings_path, settings)
+        if changed:
+            _write_private_json(settings_path, settings)
+        return status
     _reconcile_subscription_login(app, policy, base)
     plan = auth_token.credential_plan(app, policy, home=base)
     credential = auth_token.credential_for_app(app)
     token = dict(plan.values).get(credential.env_var) if credential else None
-    if not auth_token.defers_to_cli(policy):
-        _validate_persisted_policy(app, policy, home)
-    if app == auth_token.APP_CLAUDE:
-        _apply_claude_custom_headers(plan.custom_headers, home)
-        return _apply_claude_credential(token, home)
     if app == auth_token.APP_CODEX:
+        if not auth_token.defers_to_cli(policy):
+            _validate_codex_persisted_policy(policy, home)
         return _apply_codex_credential(token, home)
     return "none"
 
@@ -1471,17 +1484,26 @@ def _trust_claude_projects(config: dict, trust: Sequence[str]) -> None:
         entry.setdefault("hasTrustDialogAccepted", True)
 
 
-def _preflight_claude(home: Path | None, trust: Sequence[str]) -> None:
-    """Refuse a misshaped Claude config or settings file before any writer touches it."""
-    config_path = claude_config_path(home)
-    config = _read_json_object(config_path, "Claude config")
-    _read_json_object(claude_settings_path(home), "Claude settings")
-    try:
-        if not isinstance(config.get("mcpServers", {}), dict):
-            raise ValueError("mcpServers must be an object")
-        _trust_claude_projects(json.loads(json.dumps(config)), trust)
-    except ValueError as exc:
-        raise ValueError(_invalid_json_message("Claude config", config_path, exc)) from exc
+def _mutate_claude_first_run(
+    config: dict, settings: dict, trust: Sequence[str], *, onboard: bool
+) -> tuple[str, bool, bool]:
+    """Apply Claude's first-run defaults in memory.
+
+    Returns ``(status, config_changed, settings_changed)``.
+    """
+    before = json.dumps(config, sort_keys=True)
+    _trust_claude_projects(config, trust)
+    # Independent of login (unlike onboarding), so not credential-gated.
+    config.setdefault("hasSeenAutoDefaultNudge", True)
+    if onboard:
+        config.setdefault("hasCompletedOnboarding", True)
+    config_changed = json.dumps(config, sort_keys=True) != before
+    settings_changed = False
+    if onboard and "theme" not in settings and "theme" not in config:
+        settings["theme"] = _DEFAULT_CLAUDE_THEME
+        settings_changed = True
+    status = "written" if (config_changed or settings_changed) else "current"
+    return status, config_changed, settings_changed
 
 
 def _apply_claude_first_run(home: Path | None, trust: Sequence[str], *, onboard: bool) -> str:
@@ -1496,24 +1518,17 @@ def _apply_claude_first_run(home: Path | None, trust: Sequence[str], *, onboard:
     settings_path = claude_settings_path(home)
     config = _read_json_object(config_path, "Claude config")
     settings = _read_json_object(settings_path, "Claude settings")
-    before = json.dumps(config, sort_keys=True)
     try:
-        _trust_claude_projects(config, trust)
+        status, config_changed, settings_changed = _mutate_claude_first_run(
+            config, settings, trust, onboard=onboard
+        )
     except ValueError as exc:
         raise ValueError(_invalid_json_message("Claude config", config_path, exc)) from exc
-    # Independent of login (unlike onboarding), so not credential-gated.
-    config.setdefault("hasSeenAutoDefaultNudge", True)
-    if onboard:
-        config.setdefault("hasCompletedOnboarding", True)
-    status = "current"
-    if json.dumps(config, sort_keys=True) != before:
-        config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-        status = "written"
-    if onboard and "theme" not in settings and "theme" not in config:
-        settings["theme"] = _DEFAULT_CLAUDE_THEME
+    if config_changed:
+        _write_claude_config(config_path, config)
+    if settings_changed:
         # Private-mode write: the same file carries the OAuth token in ``env``.
         _write_private_json(settings_path, settings)
-        status = "written"
     return status
 
 
@@ -1541,17 +1556,16 @@ def _trust_codex_project(document, key: str) -> None:
         _set_codex_table_key(projects, key, "trust_level", "trusted")
 
 
-def _apply_codex_trust(home: Path | None, trust: Sequence[str]) -> str:
-    """Add ``trust_level = "trusted"`` for each *trust* path without a ``trust_level``.
+def _mutate_codex_trust(document, path: Path, trust: Sequence[str]):
+    """Add ``trust_level = "trusted"`` for each *trust* path without one, in memory.
 
-    Edits the parsed TOML in place, keeping comments and every other byte, and
-    publishes once atomically. Each path's edit must parse and carry the trust;
-    otherwise that path rolls back to the last good text and is skipped with a
-    warning. Returns ``"written"`` or ``"current"``.
+    Each path's edit must parse and carry the trust; otherwise that path rolls
+    back to the last good document and is skipped with a warning.
+    Returns ``(document, "written" | "current")``.
     """
-    path = codex_config_path(home)
-    existing, document = _parse_codex_config(path)
-    good = existing
+    if not trust:
+        return document, "current"
+    before = good = document.as_string()
     for key in trust:
         if "trust_level" in document.get("projects", {}).get(key, {}):
             continue
@@ -1564,13 +1578,14 @@ def _apply_codex_trust(home: Path | None, trust: Sequence[str]) -> str:
         if trusted:
             good = document.as_string()
             continue
-        document = _parse_codex_config(path, good)[1]
+        if document.as_string() != good:
+            document = _parse_codex_config(path, good)[1]
         print(
             f"warning: Codex trust for {key} skipped: the projects layout in {path} "
             'cannot take a new entry; add trust_level = "trusted" there by hand',
             file=sys.stderr,
         )
-    return "written" if _publish_if_changed(path, existing, good, validated=True) else "current"
+    return document, "written" if good != before else "current"
 
 
 # ---------------------------------------------------------------------------
@@ -1652,8 +1667,8 @@ def _gateway_inputs(path: Path) -> tuple[str, str | None] | None:
     return provider_toml, model_pin
 
 
-def _apply_codex_gateway(home: Path | None = None) -> str:
-    """Add and select the ``booley_gateway`` provider in the user's Codex config.
+def _mutate_codex_gateway(document, path: Path):
+    """Add, select, or remove the ``booley_gateway`` provider in *document* in memory.
 
     Only when Codex's own policy is ``gateway``: the Sandbox-wide
     ``BOOLEY_PRIMARY_AUTH=gateway`` of a hand-written spec, or ``codex=gateway`` in the
@@ -1665,21 +1680,23 @@ def _apply_codex_gateway(home: Path | None = None) -> str:
     win. Neither the token nor the token command reaches the file: ``auth``
     runs the helper, which runs the command on each Codex auth call.
 
-    Returns ``off``, ``invalid`` (incomplete gateway environment), ``skipped``
-    (a TOML layout that cannot take the entries), ``current`` or ``written``.
+    Returns ``(document, status)`` where status is ``off``, ``removed``,
+    ``invalid`` (incomplete gateway environment), ``skipped`` (a TOML layout
+    that cannot take the entries), ``current`` or ``written``.
     """
     from booley.config import agent_app
     from booley.config.agent import sandbox_cli_policy
     from booley.config.gateway import GATEWAY_AUTH
 
     if sandbox_cli_policy("codex") != GATEWAY_AUTH:
-        return drop_codex_gateway(home) if agent_app.auto_choice() else "off"
-    path = codex_config_path(home)
+        if agent_app.auto_choice() and _mutate_codex_drop_gateway(document):
+            return document, "removed"
+        return document, "off"
     inputs = _gateway_inputs(path)
     if inputs is None:
-        return "invalid"
+        return document, "invalid"
     provider_toml, model_pin = inputs
-    existing, document = _parse_codex_config(path)
+    before = document.as_string()
     try:
         _add_gateway_settings(document, provider_toml, model_pin)
         updated = document.as_string()
@@ -1687,14 +1704,16 @@ def _apply_codex_gateway(home: Path | None = None) -> str:
     except (ValueError, codex_editor().exceptions.TOMLKitError):  # a layout we cannot extend
         data = None
     if data is None or not _gateway_entries_present(data, provider_toml):
+        if document.as_string() != before:
+            document = _parse_codex_config(path, before)[1]
         print(
             f"warning: Codex gateway provider skipped: the layout in {path} cannot take "
             "it; add the booley_gateway provider there by hand",
             file=sys.stderr,
         )
-        return "skipped"
+        return document, "skipped"
     _warn_gateway_overrides(data)
-    return "written" if _publish_if_changed(path, existing, updated, validated=True) else "current"
+    return document, "written" if updated != before else "current"
 
 
 def hide_gateway_from_claude(home: Path | None = None) -> str:
@@ -1711,12 +1730,20 @@ def hide_gateway_from_claude(home: Path | None = None) -> str:
     unreadable settings file: the start must not leave the gateway visible to Claude.
     """
     from booley.config.agent import issued_codex_gateway
-    from booley.config.gateway import GATEWAY_ENV_KEYS, HIDDEN_GATEWAY_ENV
 
     if not issued_codex_gateway():
         return "off"
     path = claude_settings_path(home)
     data = _read_json_object(path, "Claude settings")
+    if _mutate_hide_gateway_from_claude(data):
+        _write_private_json(path, data)
+    return "hidden"
+
+
+def _mutate_hide_gateway_from_claude(data: dict) -> bool:
+    """Blank the gateway settings and mark ``BOOLEY_HIDDEN_GATEWAY=1`` in memory."""
+    from booley.config.gateway import GATEWAY_ENV_KEYS, HIDDEN_GATEWAY_ENV
+
     env_map = data.get("env")
     if not isinstance(env_map, dict):
         env_map = {}
@@ -1724,8 +1751,8 @@ def hide_gateway_from_claude(home: Path | None = None) -> str:
     wanted = {**dict.fromkeys(GATEWAY_ENV_KEYS, ""), HIDDEN_GATEWAY_ENV: "1"}
     if any(env_map.get(key) != value for key, value in wanted.items()):
         env_map.update(wanted)
-        _write_private_json(path, data)
-    return "hidden"
+        return True
+    return False
 
 
 def drop_codex_gateway(home: Path | None = None) -> str:
@@ -1739,10 +1766,19 @@ def drop_codex_gateway(home: Path | None = None) -> str:
 
     Returns ``removed`` or ``off`` (nothing of Booley's to remove).
     """
-    from booley.config.gateway import GatewayConfigError, gateway_model_pin_from_env
-
     path = codex_config_path(home)
     existing, document = _parse_codex_config(path)
+    if not _mutate_codex_drop_gateway(document):
+        return "off"
+    _publish_if_changed(path, existing, document.as_string(), validated=False)
+    return "removed"
+
+
+def _mutate_codex_drop_gateway(document) -> bool:
+    """Remove Booley's gateway selection from *document* in memory; return whether changed."""
+    from booley.config.gateway import GatewayConfigError, gateway_model_pin_from_env
+
+    before = document.as_string()
     data = document.unwrap()
     providers = document.get("model_providers", {})
     if isinstance(providers, dict):
@@ -1755,8 +1791,7 @@ def drop_codex_gateway(home: Path | None = None) -> str:
             pin = None
         if pin and data.get("model") == pin:
             del document["model"]
-    changed = _publish_if_changed(path, existing, document.as_string(), validated=False)
-    return "removed" if changed else "off"
+    return document.as_string() != before
 
 
 def _gateway_entries_present(data: dict, provider_toml: str) -> bool:
@@ -1779,48 +1814,75 @@ def _gateway_entries_present(data: dict, provider_toml: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _register_claude(home: Path | None, trust_paths: Sequence[str]) -> str:
+    """Read Claude's config and settings once, mutate in memory, and publish each at most once."""
+    from booley.config.agent import issued_codex_gateway
+
+    base = home or agent_home()
+    config_path = claude_config_path(home)
+    settings_path = claude_settings_path(home)
+    config = _read_json_object(config_path, "Claude config")
+    settings = _read_json_object(settings_path, "Claude settings")
+    try:
+        if not isinstance(config.get("mcpServers", {}), dict):
+            raise ValueError("mcpServers must be an object")
+        _trust_claude_projects(json.loads(json.dumps(config)), trust_paths)
+    except ValueError as exc:
+        raise ValueError(_invalid_json_message("Claude config", config_path, exc)) from exc
+    linked = deploy_skills(auth_token.APP_CLAUDE, home)
+    host_linked = deploy_host_skills(auth_token.APP_CLAUDE, home)
+    cred, cred_changed, onboard = _prepare_claude_credential(
+        base, settings_path, settings, config=config
+    )
+    mcp_changed = _mutate_claude_mcp(config)
+    perm = _mutate_claude_permission_mode(settings)
+    first, first_config_changed, first_settings_changed = _mutate_claude_first_run(
+        config, settings, trust_paths, onboard=onboard
+    )
+    gateway_hidden = (
+        _mutate_hide_gateway_from_claude(settings) if issued_codex_gateway() else False
+    )
+    if mcp_changed or first_config_changed:
+        _write_claude_config(config_path, config)
+    if cred_changed or perm == "written" or first_settings_changed or gateway_hidden:
+        _write_private_json(settings_path, settings)
+    mcp = "written" if mcp_changed else "current"
+    return (
+        f"claude:{mcp} skills:+{linked} host-skills:+{host_linked} "
+        f"cred:{cred} perm:{perm} first-run:{first}"
+    )
+
+
+def _register_codex(home: Path | None, trust_paths: Sequence[str]) -> str:
+    """Parse Codex's config once, apply all edits in memory, and publish at most once."""
+    path = codex_config_path(home)
+    existing, document, mcp_changed, perm_changed = _prepare_codex_core(path)
+    linked = deploy_skills(auth_token.APP_CODEX, home)
+    host_linked = deploy_host_skills(auth_token.APP_CODEX, home)
+    cred = apply_stored_credential(auth_token.APP_CODEX, home)
+    document, first = _mutate_codex_trust(document, path, trust_paths)
+    document, gateway = _mutate_codex_gateway(document, path)
+    final_text = document.as_string()
+    if final_text != existing:
+        _publish_codex_config(path, final_text, validated=(gateway != "removed"))
+    mcp = "written" if mcp_changed else "current"
+    perm = "written" if perm_changed else "current"
+    return (
+        f"codex:{mcp} skills:+{linked} host-skills:+{host_linked} "
+        f"cred:{cred} perm:{perm} first-run:{first} gateway:{gateway}"
+    )
+
+
 def register(app: str, *, home: Path | None = None, trust_paths: Sequence[str] = ()) -> str:
     """Write the client registration for *app*. Returns a short status string.
 
     *trust_paths* are the config keys (see :func:`trust_keys`) the app should
     trust without asking.
     """
-    if app == "claude":
-        _preflight_claude(home, trust_paths)
-        changed = upsert_claude(claude_config_path(home))
-        linked = deploy_skills(app, home)
-        host_linked = deploy_host_skills(app, home)
-        cred = apply_stored_credential(app, home)
-        # After the credential: both writers rewrite settings.json wholesale,
-        # so the last one to read it must see the other's result.
-        perm = _apply_claude_permission_mode(home)
-        first = _apply_claude_first_run(
-            home, trust_paths, onboard=_claude_credential_present(home)
-        )
-        mcp = "written" if changed else "current"
-        return (
-            f"claude:{mcp} skills:+{linked} host-skills:+{host_linked} "
-            f"cred:{cred} perm:{perm} first-run:{first}"
-        )
-    if app == "codex":
-        path = codex_config_path(home)
-        existing, mcp_only, combined = _prepare_codex_registration(path)
-        changed = _publish_if_changed(path, existing, mcp_only, validated=True)
-        linked = deploy_skills(app, home)
-        host_linked = deploy_host_skills(app, home)
-        cred = apply_stored_credential(app, home)
-        perm = (
-            "written"
-            if _publish_if_changed(path, mcp_only, combined, validated=True)
-            else "current"
-        )
-        first = _apply_codex_trust(home, trust_paths)
-        gateway = _apply_codex_gateway(home)
-        mcp = "written" if changed else "current"
-        return (
-            f"codex:{mcp} skills:+{linked} host-skills:+{host_linked} "
-            f"cred:{cred} perm:{perm} first-run:{first} gateway:{gateway}"
-        )
+    if app == auth_token.APP_CLAUDE:
+        return _register_claude(home, trust_paths)
+    if app == auth_token.APP_CODEX:
+        return _register_codex(home, trust_paths)
     return "none"
 
 
