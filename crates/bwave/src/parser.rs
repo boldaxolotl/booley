@@ -572,6 +572,7 @@ $enddefinitions $end\r\n\
         assert_eq!(header.signals[0].id, "!");
         assert_eq!(header.signals[1].name, "tb.data[7:0]");
         assert_eq!(header.signals[1].id, "#");
+        assert_eq!(&vcd[header.body_offset as usize..], "#0\r\n0!\r\n");
         assert_eq!(header.unterminated_final_line, None);
     }
 
