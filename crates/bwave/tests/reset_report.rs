@@ -674,6 +674,10 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("list", &[], 0),
         ("list", &["--format", "json"], 0),
         ("list", &["-s", "[oops"], 101),
+        // The `stats` scope line is dropped; its reset line panics.
+        ("stats", &[], 101),
+        ("stats", &["--async"], 0),
+        ("stats", &["-s", "nomatch", "--format", "json"], 2),
     ] {
         let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
             .args([command, &fst])

@@ -6,7 +6,7 @@ use crate::format::{format_value_with_radix, Radix};
 use crate::signal::{compile_patterns, match_signal};
 use crate::ExtractConfig;
 
-use super::diagnostics::{explicit_glob, Diagnostics, Shown};
+use super::diagnostics::{exit_with, explicit_glob, Diagnostics, QueryError, Shown};
 use super::ColumnCache;
 
 use std::borrow::Cow;
@@ -23,16 +23,19 @@ pub struct VirtualEntry {
     pub transitions: Vec<(u64, String)>,
 }
 
-fn resolve_virtuals(cache: &ColumnCache, cfg: &ExtractConfig) -> Vec<ResolvedVirtual> {
+fn resolve_virtuals(
+    cache: &ColumnCache,
+    cfg: &ExtractConfig,
+) -> Result<Vec<ResolvedVirtual>, QueryError> {
     let stored = &cache.signals[..cache.stored];
     let signal_names: Vec<String> = stored.iter().map(|s| s.name.clone()).collect();
     let signal_widths: Vec<u32> = stored.iter().map(|s| s.width).collect();
-    resolve_virtual_definitions(&cfg.virtual_defs, &signal_names, &signal_widths).unwrap_or_else(
-        |error| {
-            eprintln!("ERROR: --virtual '{}': {}", error.definition, error.message);
-            std::process::exit(2);
-        },
-    )
+    resolve_virtual_definitions(&cfg.virtual_defs, &signal_names, &signal_widths).map_err(|error| {
+        QueryError::BadVirtual {
+            definition: error.definition,
+            message: error.message,
+        }
+    })
 }
 
 fn build_virtual_entries(cache: &ColumnCache, resolved: &[ResolvedVirtual]) -> Vec<VirtualEntry> {
@@ -83,20 +86,25 @@ pub(crate) struct VirtualBank {
 
 impl VirtualBank {
     pub(crate) fn new(cache: &ColumnCache, cfg: &ExtractConfig) -> Self {
+        Self::try_new(cache, cfg).unwrap_or_else(|error| exit_with(&error))
+    }
+
+    /// `new` without exiting: a bad definition is returned.
+    pub(super) fn try_new(cache: &ColumnCache, cfg: &ExtractConfig) -> Result<Self, QueryError> {
         if cfg.virtual_defs.is_empty() {
-            return Self {
+            return Ok(Self {
                 resolved: Vec::new(),
                 names: Vec::new(),
                 entries: OnceLock::new(),
-            };
+            });
         }
-        let resolved = resolve_virtuals(cache, cfg);
+        let resolved = resolve_virtuals(cache, cfg)?;
         let names = resolved.iter().map(|v| v.name.clone()).collect();
-        Self {
+        Ok(Self {
             resolved,
             names,
             entries: OnceLock::new(),
-        }
+        })
     }
 
     pub(crate) fn names(&self) -> &[String] {
