@@ -22,10 +22,20 @@ from tests.git_command_fake import GitCommandFake
 from tests.harness import test_dashboard_web as web_tests
 from tests.harness.test_dashboard_web import _web
 from tests.uvicorn_support import capture_serving
+from tests.waveform_url_support import waveform_query
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 world = web_tests.world
+
+
+def _record_ref(url: str):
+    from booley.bwave import view_url as vu
+
+    params = dict(waveform_query(url))
+    assert set(params) == {"worktree", "record"}
+    return vu.ViewRecordRef(params["worktree"], params["record"])
+
 
 WINDOW = {"start": 10, "end": 20, "columns": 3, "rows": []}
 LISTING = {
@@ -750,18 +760,15 @@ def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_ro
     bwave.cmd_gui(_gui_ns("@a", signals=["*"]))
     long_url = capsys.readouterr().out.strip()
     assert len(long_url) <= vu.MAX_INLINE_URL_LENGTH
-    long_ref = vu.parse_view_url(long_url)
-    assert isinstance(long_ref, vu.ViewRecordRef)
+    long_ref = _record_ref(long_url)
 
     # 2) Direct unregistered .fst trace yields a worktree-scoped view record, even for a short selection.
     direct_fst = tmp_path / "unregistered.fst"
     direct_fst.write_bytes(MINIMAL_FST_BYTES)
     bwave.cmd_gui(_gui_ns(str(direct_fst)))
-    fst_ref = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert isinstance(fst_ref, vu.ViewRecordRef)
+    fst_ref = _record_ref(capsys.readouterr().out.strip())
     bwave.cmd_gui(_gui_ns(str(direct_fst), signals=["clk"]))
-    short_fst_ref = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert isinstance(short_fst_ref, vu.ViewRecordRef)
+    short_fst_ref = _record_ref(capsys.readouterr().out.strip())
     from booley.bwave import gui_view, view_records
 
     short_loaded = view_records.load_view_record(world.main, short_fst_ref.record)
@@ -776,8 +783,7 @@ def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_ro
     sibling_fst = tmp_path / "raw.fst"
     sibling_fst.write_bytes(b"keep-sibling-bytes")
     bwave.cmd_gui(_gui_ns(str(raw_vcd)))
-    vcd_ref = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert isinstance(vcd_ref, vu.ViewRecordRef)
+    vcd_ref = _record_ref(capsys.readouterr().out.strip())
     assert sibling_fst.read_bytes() == b"keep-sibling-bytes"
 
     # Failed VCD conversion also leaves sibling .fst untouched.
@@ -798,7 +804,6 @@ def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
     world, tmp_path, monkeypatch, capsys
 ):
     from booley.bwave import cli as bwave
-    from booley.bwave import view_url as vu
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     _engine(tmp_path, monkeypatch)
@@ -807,9 +812,9 @@ def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
 
     bwave.cmd_gui(_gui_ns("@a"))
     url = capsys.readouterr().out.strip()
-    parsed = vu.parse_view_url(url)
-    assert isinstance(parsed, vu.ViewSelection)
-    assert Path(parsed.worktree).resolve() == world.wt.resolve()
+    params = dict(waveform_query(url))
+    assert "trace" in params and "record" not in params
+    assert Path(params["worktree"]).resolve() == world.wt.resolve()
 
     parts = urlsplit(url)
     with _client(world) as client:
@@ -824,7 +829,6 @@ def test_bwave_gui_directory_vcd_progress_and_failed_conversion(
     world, tmp_path, monkeypatch, capsys
 ):
     from booley.bwave import cli as bwave
-    from booley.bwave import view_url as vu
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     _setup_long_fake(tmp_path, monkeypatch)
@@ -838,7 +842,7 @@ def test_bwave_gui_directory_vcd_progress_and_failed_conversion(
     out, err = capsys.readouterr()
     assert "[bwave]" not in out
     assert "[bwave]" in err
-    assert isinstance(vu.parse_view_url(out.strip()), vu.ViewRecordRef)
+    assert _record_ref(out.strip()).record
 
     # Failed directory conversion: exits cleanly via from_directory guard without retrying.
     sim_bad = tmp_path / "sim_bad"
@@ -912,9 +916,8 @@ def test_bwave_gui_and_dashboard_retry_listing_past_one_million_signals(
     fake.answer("list", "--limit", "1000000", stdout=json.dumps(truncated))
 
     bwave.cmd_gui(_gui_ns("@a"))
-    sel = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert isinstance(sel, vu.ViewSelection)
-    assert [r.name for r in sel.rows] == ["tb.clk", "tb.a"]
+    pairs = waveform_query(capsys.readouterr().out.strip())
+    assert [vu.parse_row(v).name for k, v in pairs if k == "row"] == ["tb.clk", "tb.a"]
 
     with _client(world) as client:
         resp = _info(client, world.main, trace)
@@ -1071,7 +1074,6 @@ def test_sim_job_result_card_maps_recorded_traces_and_omits_missing_or_deleted(
 def test_sim_card_waveform_link_opens_default_view_and_unbuilt_store_shows_note(
     world, tmp_path, monkeypatch, which
 ):
-    from booley.bwave import view_url
 
     checkout = world.main if which == "main" else world.wt
     fake = _engine(tmp_path, monkeypatch)
@@ -1145,8 +1147,7 @@ def test_sim_card_waveform_link_opens_default_view_and_unbuilt_store_shows_note(
         fake.answer("list", stdout=json.dumps(long_listing))
         spill = client.get(built_link["url"], follow_redirects=False)
         assert spill.status_code == 307
-        parsed = view_url.parse_view_url(spill.headers["location"])
-        assert isinstance(parsed, view_url.ViewRecordRef)
+        parsed = _record_ref(spill.headers["location"])
         rec = client.get(
             "/api/waveform/record", params={"worktree": str(checkout), "record": parsed.record}
         )
@@ -1352,7 +1353,8 @@ def test_link_route_builds_inline_and_spillover_links_without_altering_existing_
             origin="http://localhost:8090",
         )
         assert short.status_code == 200 and short.json()["record"] is None
-        assert isinstance(view_url.parse_view_url(short.json()["url"]), view_url.ViewSelection)
+        short_params = dict(waveform_query(short.json()["url"]))
+        assert "trace" in short_params and "record" not in short_params
         sel0 = view_url.ViewSelection(
             str(world.wt), str(trace), (view_url.ViewRow("tb.clk", "h"),), 0, 5
         )
@@ -1368,9 +1370,7 @@ def test_link_route_builds_inline_and_spillover_links_without_altering_existing_
         assert spilled.status_code == 200, spilled.text
         rec_id = spilled.json()["record"]
         assert isinstance(rec_id, str) and rec_id != existing.record_id
-        assert view_url.parse_view_url(spilled.json()["url"]) == view_url.ViewRecordRef(
-            str(world.wt), rec_id
-        )
+        assert _record_ref(spilled.json()["url"]) == view_url.ViewRecordRef(str(world.wt), rec_id)
         loaded = c.get(
             "/api/waveform/record", params={"worktree": str(world.wt), "record": rec_id}
         )
