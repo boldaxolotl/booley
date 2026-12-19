@@ -1,8 +1,8 @@
 """Shared file, JSON and digest helpers for Simulation Records and Coverage Records.
 
-The bounded record read, canonical-JSON object read, sha256 helper, streaming hash
-and relative-path containment of the record modules live here so each rule is
-stated once.  The module
+The bounded record read, canonical-JSON object read, sha256 helper and streaming
+hash of the record modules live here so each rule is stated once, as does the
+path containment of Coverage Record and artifact references.  The module
 imports nothing from ``booley.flows.sim.record`` (whose package ``__init__`` pulls
 in the coordinator), so the Coverage Record reference can use it without a cycle.
 Callers name the domain error type each refusal raises.

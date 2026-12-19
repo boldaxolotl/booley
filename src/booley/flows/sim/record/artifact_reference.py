@@ -109,14 +109,13 @@ def resolve_artifact_reference(
 
 
 def _artifact_reference(
-    *, path_base: object, path: object, bytes_: object, sha256: str, kind: object, owner: object
+    *, path_base: object, path: str, bytes_: object, sha256: str, kind: object, owner: object
 ) -> ArtifactReference:
     base = _nonempty(path_base, "path_base")
-    relative = str(path) if isinstance(path, str) else ""
     if type(bytes_) is not int or bytes_ < 1:
         raise ArtifactReferenceError("artifact byte count is invalid")
     return ArtifactReference(
-        base, relative, bytes_, sha256, _nonempty(kind, "kind"), _nonempty(owner, "owner")
+        base, path, bytes_, sha256, _nonempty(kind, "kind"), _nonempty(owner, "owner")
     )
 
 
