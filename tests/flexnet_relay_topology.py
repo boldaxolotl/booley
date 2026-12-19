@@ -43,6 +43,7 @@ def relay_inspect(
         "State": {"Running": True},
         "Config": config,
         "HostConfig": host,
+        "Mounts": [],
         "NetworkSettings": {"Networks": networks},
         **(state_overrides or {}),
     }
