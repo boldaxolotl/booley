@@ -32,7 +32,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/core/test_atomic_files.py",
     "tests/core/test_booley_dir_parts_host.py",
     "tests/core/test_private_store.py",
-    "tests/core/test_scope_matching.py",
     "tests/core/test_worktree_lock.py",
     "tests/core/test_worktree_snapshot_links.py",
     "tests/docker/test_sandbox_dockerfile.py",
