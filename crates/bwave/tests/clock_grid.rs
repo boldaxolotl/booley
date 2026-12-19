@@ -471,6 +471,72 @@ fn stops_keep_edge_triggers_and_distance_statistics() {
         assert_eq!(p["data"]["count"], count);
         assert_eq!(p["data"]["matches"][0]["time"], first);
     }
+
+    // Virtual signal parity across clock_stopped find, distance, and wave.
+    for (include_stopped, count) in [(false, 3), (true, 6)] {
+        let mut args = vec![
+            "v_valid",
+            "'b1",
+            "--count",
+            "-t",
+            "1:6",
+            "--virtual",
+            "v_valid=valid=='b1",
+        ];
+        if include_stopped {
+            args.push("--include-stopped");
+        }
+        let p = json("find", &path, &args);
+        assert_eq!(p["data"]["count"], count);
+        assert_eq!(
+            p["clock_stopped"],
+            serde_json::json!([{"from_cycle": 3, "to_cycle": 5}])
+        );
+    }
+    let p = json(
+        "distance",
+        &path,
+        &[
+            "v_valid",
+            "'b1",
+            "--to",
+            "v_four",
+            "'b1",
+            "--stats",
+            "-t",
+            "1:6",
+            "--virtual",
+            "v_valid=valid=='b1",
+            "--virtual",
+            "v_four=data=='h4",
+        ],
+    );
+    assert_eq!(p["data"]["count"], 5);
+    assert_eq!(p["data"]["stopped_cycles"], 9);
+
+    let w = json(
+        "wave",
+        &path,
+        &[
+            "-s",
+            "data",
+            "-s",
+            "v_valid",
+            "-t",
+            "1:6",
+            "--virtual",
+            "v_valid=valid=='b1",
+        ],
+    );
+    assert_eq!(w["data"]["names"], serde_json::json!(["data", "v_valid"]));
+    let stopped_col = w["data"]["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c.as_str().unwrap().starts_with("clk stopped "))
+        .expect("expected stopped column");
+    assert_eq!(w["data"]["values"][0][stopped_col], "—");
+    assert_eq!(w["data"]["values"][1][stopped_col], "—");
 }
 
 /// Period 10, clk rises at 5, 15, 25, 35 and 45. `data` becomes 1, 2, 3 at

@@ -2851,6 +2851,58 @@ fn issue_1100_raw_pulses_unknowns_virtuals_and_fallback() {
             issue_1100_query(&store, "find", "scalar", "change", &["--async", "--count"]),
             "4"
         );
+        // Unified `'outer` stops after the first match for `--async --first`
+        // even when the pattern matches both stored and virtual signals.
+        assert_eq!(
+            issue_1100_query(
+                &store,
+                "find",
+                "*",
+                "change",
+                &[
+                    "--async",
+                    "--first",
+                    "-t",
+                    "20t:40t",
+                    "--virtual",
+                    "v=scalar=='b1",
+                ]
+            )
+            .lines()
+            .count(),
+            1
+        );
+        // X/Z on scalar makes `v=scalar=='b1` stay 0 until tick 40.
+        assert_eq!(
+            issue_1100_query(
+                &store,
+                "find",
+                "v",
+                "'b1",
+                &["--async", "--virtual", "v=scalar=='b1", "-t", "0t:40t"]
+            ),
+            "40 v 1"
+        );
+        assert_eq!(
+            issue_1100_query(
+                &store,
+                "sample",
+                "scalar",
+                "change",
+                &[
+                    "--async",
+                    "--virtual",
+                    "v=scalar=='b1",
+                    "-t",
+                    "20t:40t",
+                    "-s",
+                    "scalar",
+                    "-s",
+                    "v",
+                ]
+            ),
+            "20 scalar x\n20 v 0\n30 scalar z\n30 v 0\n40 scalar 1\n40 v 1"
+        );
     }
 }
 
