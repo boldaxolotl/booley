@@ -45,6 +45,7 @@ from booley.harness.review_support import (
     resolve_base_of,
     resolve_commit,
     run_reviewer,
+    stored_runs_of,
 )
 from booley.harness.review_verify import review_status, verify_review
 from booley.measurement.base import ChangedFiles, changed_files
@@ -52,6 +53,7 @@ from booley.review.declared_reviews import review_rules_changes
 from booley.review.review_report import markdown_report, terminal_report
 from booley.review.review_resolution import DeclaredReview
 from booley.review.review_run import (
+    DISCOVERY_KIND,
     ERROR,
     NOT_NEEDED,
     OPEN,
@@ -208,6 +210,15 @@ def _call_reviewer(planned: PlannedReview, under: _Commit) -> ReviewResult:
     return ReviewResult(OPEN if outcome.exit_code == 1 else PASS, introduced, pre)
 
 
+def _earlier_discovery(main: Path, commit: str) -> tuple[tuple[str, str], ...]:
+    """(run id, outcome) of the discovery runs of *commit* stored so far, oldest first."""
+    return tuple(
+        (run["run_id"], run["outcome"])
+        for _, run in stored_runs_of(main, commit)
+        if run["kind"] == DISCOVERY_KIND
+    )
+
+
 def _review(project_root: Path, request: ReviewRequest) -> int:
     load_live_settings(project_root)
     started_at = datetime.now(UTC)
@@ -215,6 +226,7 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
     base, base_commit = resolve_base_of(project_root, commit, request.base)
     key_of(project_root, commit)  # a refusal now saves the export
     main = BooleyPaths.for_checkout(project_root).common_dir
+    earlier = _earlier_discovery(main, commit) if request.target is None else ()
     run_id = new_run_id()
     with exported_commit(project_root, commit, main, run_id) as checkout:
         keyed = key_of(project_root, commit)
@@ -237,6 +249,7 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
         results,
         keyed.message,
         rules_changed,
+        earlier,
     )
     return _report(main, request, review_document(facts), results)
 

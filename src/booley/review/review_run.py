@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import secrets
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -90,6 +90,7 @@ class RunFacts:
     reviews: tuple[tuple[PlannedReview, ReviewResult], ...]
     message: str  # the commit message
     rules_changed: tuple[str, ...]  # review rules changed since the Base, as declared
+    earlier: tuple[tuple[str, str], ...]  # (run id, outcome) of earlier discovery runs
 
 
 def new_run_id() -> str:
@@ -164,6 +165,7 @@ def review_document(facts: RunFacts) -> dict[str, Any]:
         "rules_changed": list(facts.rules_changed),
         "base": asdict(facts.base),  # the choice is a StrEnum: JSON writes its wording
         "changed_files": list(facts.changed_files),
+        "earlier_discovery": [{"run_id": i, "outcome": o} for i, o in facts.earlier],
         "reviews": [
             {
                 "role": planned.role,
@@ -320,16 +322,17 @@ def load_review_runs(main_booley_dir: Path, commit: str) -> list[tuple[Path, dic
     return runs
 
 
-def reviewed_by(runs: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
-    """The run that makes its commit a Reviewed Commit, or ``None``.
+def deciding_run(
+    runs: Collection[tuple[Path, dict[str, Any]]],
+) -> tuple[Path, dict[str, Any], bool] | None:
+    """The stored run that decides whether its commit is Reviewed; ``None`` without one.
 
-    The latest verify run when it passed; else any discovery run that passed or had nothing
-    to review. A run with an open or errored outcome never does.
+    The run stored last decides, discovery or verify: discovery is not reproducible, so an
+    earlier clean run must not outweigh a later open one, nor an earlier passing verify a
+    later discovery. A run is stored as it finishes; the run id (its start) breaks a tie.
+    Returns its file, its document, and whether the commit is Reviewed: it left nothing open.
     """
-    verified = [run for run in runs if run["kind"] == VERIFY_KIND]
-    if verified and verified[-1]["outcome"] == PASS:
-        return verified[-1]
-    clean = (PASS, NOTHING_TO_REVIEW)
-    return next(
-        (run for run in runs if run["kind"] == DISCOVERY_KIND and run["outcome"] in clean), None
-    )
+    if not runs:
+        return None
+    path, run = max(runs, key=lambda item: (item[1]["finished_at"], item[1]["run_id"]))
+    return path, run, run["outcome"] in (PASS, NOTHING_TO_REVIEW)

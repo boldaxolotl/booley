@@ -11,7 +11,8 @@ A finding is blocking exactly when it was introduced, is still open in the repor
 is at or above its review's ``resolve`` (:func:`booley.specialists.reviewer.at_or_above`,
 the rule ``--fail-on`` applies). A review whose re-check errored judged nothing, so its
 findings keep their discovery state, never "fixed". A section with
-nothing to show is left out; the Run section and the state line are always shown.
+nothing to show is left out; the Run section and the state line are always shown. The Run
+section lists the discovery runs of the commit stored before the chain's discovery run.
 """
 
 from __future__ import annotations
@@ -147,6 +148,13 @@ def _run_section(chain: Sequence[_Run]) -> Section:
     earlier = [earlier["run_id"] for earlier in chain[1:-1]]
     if earlier:
         blocks.append(Text(f"earlier verify Review Runs: {', '.join(earlier)}"))
+    # A run stored by v0.6.0 has no such list.
+    repeated = ", ".join(
+        f"{r['run_id']} ({r['outcome']})" for r in discovery.get("earlier_discovery", ())
+    )
+    if repeated:
+        commit = _short(discovery["commit"])
+        blocks.append(Text(f"earlier discovery Review Runs of `{commit}`: {repeated}"))
     asked = base["requested"]
     extra = f", requested `{_short(asked)}`" if asked not in (None, base["commit"]) else ""
     blocks.append(Text(f"Base `{_short(base['commit'])}` ({base['choice']}){extra}"))
