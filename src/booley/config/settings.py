@@ -53,14 +53,11 @@ def _load_booley_toml(project_root: Path) -> dict:
         return {}
     if not isinstance(data, dict):
         return {}
-    from booley.config.eda import EdaConfigError, parse_eda_config
-    from booley.config.flow_enablement import refuse_protected_inputs, retired_config_error
+    from booley.config.eda import parse_eda_config
+    from booley.config.flow_enablement import refuse_protected_inputs
 
-    migration = retired_config_error(data)
-    if migration:
-        raise EdaConfigError(migration)
-    parse_eda_config(data.get("eda"))
     refuse_protected_inputs(data)
+    parse_eda_config(data.get("eda"))
     return data
 
 
@@ -75,21 +72,33 @@ class SubmoduleConfig:
     paths: tuple[str, ...] | None = None
 
 
-def load_submodule_config(project_root: Path) -> SubmoduleConfig:
-    """Load and strictly validate the Project's ``[submodules]`` configuration."""
-    raw_section = _load_booley_toml(project_root).get("submodules")
+SUBMODULES_KEYS = frozenset({"paths"})
+
+
+def parse_submodule_config(data: Mapping[str, Any]) -> SubmoduleConfig:
+    """Strictly validate the ``[submodules]`` table of a parsed ``booley.toml``."""
+    raw_section = data.get("submodules")
     if raw_section is None:
         return SubmoduleConfig()
     try:
         section = require_dict(raw_section, field="[submodules]")
     except BoundaryError as exc:
         raise SubmoduleConfigError(str(exc)) from exc
+    unknown = sorted(str(key) for key in section if key not in SUBMODULES_KEYS)
+    if unknown:
+        raise SubmoduleConfigError(f"[submodules] has unknown key(s): {', '.join(unknown)}")
     if "paths" not in section:
         return SubmoduleConfig()
     raw_paths = section["paths"]
     if not is_str_list(raw_paths):
         raise SubmoduleConfigError("[submodules].paths must be an array of strings")
     return SubmoduleConfig(paths=tuple(raw_paths))
+
+
+def load_submodule_config(project_root: Path) -> SubmoduleConfig:
+    """Load and strictly validate the Project's ``[submodules]`` configuration."""
+    raw_section = _load_booley_toml(project_root).get("submodules")
+    return parse_submodule_config({"submodules": raw_section})
 
 
 class RetentionConfigError(ValueError):

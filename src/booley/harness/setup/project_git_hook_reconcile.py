@@ -14,10 +14,10 @@ import re
 import shlex
 import stat
 import subprocess
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.audit import project_schema
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import resolve_toml
@@ -437,9 +437,17 @@ def _stealth_declared(project_root: Path) -> bool:
     """Whether the Main ``booley.toml`` still declares ``[stealth]``."""
     try:
         main_toml = resolve_toml(BooleyPaths.from_ambient(project_root).common_dir)
-    except (FileNotFoundError, ValueError, RuntimeError):
+        data = tomllib.loads(main_toml.read_text(encoding="utf-8"))
+    except (
+        FileNotFoundError,
+        OSError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+        ValueError,
+        RuntimeError,
+    ):
         return False
-    return bool(project_schema.audit_retired_stealth_table(main_toml).findings)
+    return "stealth" in data
 
 
 def step_project_git_hooks(ctx: InitContext) -> None:

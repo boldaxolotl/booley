@@ -330,11 +330,11 @@ _API_KEY = {"auth": "api_key"}
             id="last-table",
         ),
         pytest.param(
-            b'[agent]\nprovider = "claude"\nnotes = [\n  ["a", "b"],\n]\n\n[sandbox]\n',
+            b'[agent]\nprovider = "claude"\nclis = [\n  "claude",\n]\n\n[sandbox]\n',
             _API_KEY,
-            b'[agent]\nprovider = "claude"\nnotes = [\n  ["a", "b"],\n]\n'
+            b'[agent]\nprovider = "claude"\nclis = [\n  "claude",\n]\n'
             b'auth = "api_key"\n\n[sandbox]\n',
-            id="nested-array",
+            id="multiline-array",
         ),
         pytest.param(
             b'[agent]\nprovider = "claude"\n\n# sandbox settings\n[sandbox]\nenabled = true\n',

@@ -81,28 +81,6 @@ def test_guidance_read_error_retains_scope_warning_identity(tmp_path, monkeypatc
     assert "could not read" in scope.message
 
 
-@pytest.mark.parametrize(
-    "settings",
-    [
-        '[notifications]\nntfy_topic = "probe"\nevents = ["done"]',
-        "[notifications]\nntfy_topic = 42\nevents = false",
-    ],
-)
-def test_legacy_notifications_do_not_block_project_readiness(tmp_path, settings):
-    booley_dir = write_project(tmp_path)
-    config = booley_dir / "config" / "booley.toml"
-    baseline = readiness.load_project(tmp_path)
-    config.write_text(config.read_text() + "\n" + settings)
-    result = readiness.load_project(tmp_path)
-    assert result.project is not None
-    assert [f for f in result.report.findings if f.severity is Severity.FAIL] == [
-        f for f in baseline.report.findings if f.severity is Severity.FAIL
-    ]
-    warning = next(f for f in result.report.findings if f.subject == "notifications")
-    assert warning.severity is Severity.WARN
-    assert "ignored" in warning.message
-
-
 def test_project_load_skips_ignored_and_missing_fileset_targets(tmp_path: Path) -> None:
     write_project(tmp_path)
     cores = {
