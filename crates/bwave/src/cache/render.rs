@@ -28,6 +28,35 @@ pub(super) trait QueryResult {
     fn into_json(self) -> (Self::Data, EnvelopeMeta);
 }
 
+/// A typed query result with a text form only.
+pub(super) trait TextResult {
+    /// The rows to `out`, the stderr lines that belong to them to `err`.
+    /// A failed stdout write does not stop the later writes and is returned.
+    /// Each implementation picks, per stderr line, whether a failed write
+    /// panics ([`line_or_panic`]) or is ignored.
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()>;
+}
+
+/// Write `line` to `err`; a failed write panics, as `eprintln!` does.
+pub(super) fn line_or_panic(err: &mut dyn Write, line: &str) {
+    if let Err(error) = err.write_all(format!("{line}\n").as_bytes()) {
+        panic!("failed printing to stderr: {error}");
+    }
+}
+
+/// CLI facade: write the collected text diagnostics, then the result to
+/// stdout (buffered) and stderr, or report the error and exit 2.
+pub(super) fn print_text_or_exit<R: TextResult>(
+    diagnostics: &Diagnostics,
+    result: Result<R, QueryError>,
+) {
+    let result = report_or_exit(diagnostics, false, result);
+    let mut out = BufWriter::new(io::stdout().lock());
+    // A failed stdout write is ignored.
+    let _ = result.write_text(&mut out, &mut io::stderr());
+    let _ = out.flush();
+}
+
 /// The envelope metadata of a query: `warnings` first, then the query
 /// context's warnings not already among them, and the context's clock and
 /// reset facts.

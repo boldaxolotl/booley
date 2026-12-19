@@ -5,7 +5,7 @@ pub(super) mod list;
 mod sample;
 mod snapshot;
 pub(super) mod stats;
-mod stuck;
+pub(super) mod stuck;
 pub(super) mod trace;
 mod wave;
 

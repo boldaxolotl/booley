@@ -64,13 +64,17 @@ pub(super) enum QueryError {
     BadPattern(String),
     /// Every pattern matched nothing: the message and its array hints.
     NoSignalMatch { message: String, hints: Vec<String> },
+    /// An input the query rejects, with its message.
+    InvalidInput(String),
 }
 
 impl QueryError {
     /// The stderr lines: `ERROR: ...`, then one indented line per hint.
     pub(super) fn lines(&self) -> Vec<String> {
         match self {
-            Self::BadPattern(error) => vec![format!("ERROR: {error}")],
+            Self::BadPattern(error) | Self::InvalidInput(error) => {
+                vec![format!("ERROR: {error}")]
+            }
             Self::NoSignalMatch { message, hints } => std::iter::once(format!("ERROR: {message}"))
                 .chain(hints.iter().map(|hint| format!("  {hint}")))
                 .collect(),
@@ -80,11 +84,14 @@ impl QueryError {
 
 /// Transitional: print the error's lines and exit 2.
 ///
-/// A failed write panics on a bad pattern and is ignored on a total miss.
+/// A failed write panics on a bad pattern or a rejected input and is ignored
+/// on a total miss.
 pub(super) fn exit_with(error: &QueryError) -> ! {
     let lines = error.lines();
     match error {
-        QueryError::BadPattern(_) => lines.iter().for_each(|line| eprintln!("{line}")),
+        QueryError::BadPattern(_) | QueryError::InvalidInput(_) => {
+            lines.iter().for_each(|line| eprintln!("{line}"));
+        }
         QueryError::NoSignalMatch { .. } => print_lines(&lines),
     }
     std::process::exit(2);
