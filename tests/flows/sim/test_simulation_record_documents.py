@@ -131,10 +131,10 @@ def test_a_cocotb_attempt_writes_the_record_transport(tmp_path: Path) -> None:
     assert _OLD_TRANSPORT not in schemas
 
 
-# --- AC2: every 0.4.0 document is refused as older ------------------------------------------
+# --- AC2: 0.4.0 projection fails with unsupported-schema error ------------------------------
 
 
-def test_a_0_4_0_projection_is_refused_naming_its_invocation(
+def test_a_0_4_0_projection_is_refused_as_unsupported_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Coverage analysis reads the projection beside a Coverage reference.

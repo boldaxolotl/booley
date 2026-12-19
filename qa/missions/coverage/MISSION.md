@@ -203,8 +203,8 @@ Try:
   old Coverage Record unchanged; Target-scoped waiver for one Target never
   leaks to another.
 - In separate copies, test file-level errors (invalid anchor, absolute or `../`
-  directory, symlink, bad schema, duplicate scope, unknown field, bad reason,
-  retired `booley.coverage-waivers/v1` schema) → blocked with exit 2, neither
+  directory, symlink, bad schema such as `booley.coverage-waivers/v1`,
+  duplicate scope, unknown field, bad reason) → blocked with exit 2, neither
   entry applied.
 - In separate copies, keep one valid entry and stale the other (changed source
   lines, unknown Target identity, missing point, TB point) → valid sibling still
@@ -236,9 +236,9 @@ Try:
   `campaign/` directory) and `v5` (0.4.0's `booley.coverage-campaign/v5`) copies
   → the Analyst CLI and `booley coverage uncovered` on each copy refuse with an
   unsupported-schema or invalid-path error, and
-  `booley flow sim --resume-from` on the `older-layout` copy's
-  `targets/<Target>/campaign/manifest.json` refuses with exit 2 without
-  mutating the directory.
+  `booley flow sim --resume-from` passed `targets/<Target>/campaign/manifest.json`
+  under the `older-layout` copy (the file need not exist) refuses with exit 2
+  without mutating the directory.
 - Publication faults with `../../shared/coverage/faults/filesystem.py` (table in RUNBOOK.md): fail `link …/coverage-record/coverage.json`, `rename
   …/simulation.json` and terminal `progress.json`; shared
   abort across three Targets; `--gate interrupt` then reap the producer → no complete claim, lock released;

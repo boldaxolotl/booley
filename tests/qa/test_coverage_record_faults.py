@@ -154,7 +154,7 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
         assert expected_codes <= codes
 
 
-def test_older_layout_reaches_the_older_booley_refusal(tmp_path: Path) -> None:
+def test_older_layout_is_refused_with_invalid_path_error(tmp_path: Path) -> None:
     from booley.flows.sim.coverage_reference import (
         CoverageRecordReferenceError,
         resolve_coverage_record_reference,

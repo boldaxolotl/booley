@@ -232,10 +232,10 @@ def test_an_unknown_cp1_reference_is_reported_as_not_in_the_record() -> None:
     assert "cp1_not_in_campaign" not in message
 
 
-# --- AC2: every 0.4.0 Coverage Record and reference is refused as older ----------------------
+# --- AC2: every 0.4.0 Coverage Record and reference fails as unsupported schema --------------
 
 
-def test_a_0_4_0_coverage_record_is_refused_naming_its_invocation(reports: Path) -> None:
+def test_a_0_4_0_coverage_record_is_refused_as_unsupported_schema(reports: Path) -> None:
     manifest, points = _0_4_0_record()
     invocation = reports / "sim" / "1"
     storage = (
@@ -267,7 +267,7 @@ def test_a_0_4_0_coverage_record_is_refused_naming_its_invocation(reports: Path)
     assert "older Booley" not in str(unlocated.value)
 
 
-def test_a_0_4_0_coverage_record_reference_is_refused_naming_its_invocation(reports: Path) -> None:
+def test_a_0_4_0_coverage_record_reference_is_refused_as_unsupported_schema(reports: Path) -> None:
     raw = _0_4_0_reference()
 
     with pytest.raises(CoverageRecordReferenceError, match="unsupported") as decoded:
@@ -287,7 +287,7 @@ def test_a_0_4_0_coverage_record_reference_is_refused_naming_its_invocation(repo
 # --- AC3: analysis and `booley coverage` report unsupported schema ----------
 
 
-def test_coverage_analysis_reports_a_0_4_0_reference_as_older(
+def test_coverage_analysis_reports_a_0_4_0_reference_as_unsupported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = coverage_invocation(tmp_path, monkeypatch)
@@ -302,7 +302,7 @@ def test_coverage_analysis_reports_a_0_4_0_reference_as_older(
     assert "older Booley" not in str(analysed.value)
 
 
-def test_coverage_analysis_reports_a_0_4_0_coverage_record_as_older(
+def test_coverage_analysis_reports_a_0_4_0_coverage_record_as_unsupported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = coverage_invocation(tmp_path, monkeypatch)
@@ -316,7 +316,7 @@ def test_coverage_analysis_reports_a_0_4_0_coverage_record_as_older(
     assert "older Booley" not in str(analysed.value)
 
 
-def test_booley_coverage_reports_a_0_4_0_reference_as_older(
+def test_booley_coverage_reports_a_0_4_0_reference_as_unsupported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     run = coverage_invocation(tmp_path, monkeypatch)

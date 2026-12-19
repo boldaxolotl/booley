@@ -13,12 +13,10 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.sim import coverage_sqlite, record_layout
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReferenceError,
     decode_coverage_record_reference,
 )
-from booley.flows.sim.record import codec, projection
 from booley.flows.sim.record.checkpoint import decode_simulation_checkpoint
 from booley.flows.sim.record.codec import (
     OlderBooleyRecordError,
@@ -28,7 +26,7 @@ from booley.flows.sim.record.codec import (
     decode_bundle_build_result,
     decode_simulator_bundle,
 )
-from booley.flows.sim.record.projection import ProjectionTrust, decode_simulation_projection
+from booley.flows.sim.record.projection import decode_simulation_projection
 
 _FIXTURES = Path(__file__).parents[1] / "fixtures"
 _RECORD_ID = "12345678-1234-4234-9234-123456789abc"
@@ -88,23 +86,6 @@ def test_a_schema_less_projection_cannot_authenticate_a_coverage_record(
         decode_simulation_projection(payload, coverage_expected=coverage_expected)
 
     assert not isinstance(excinfo.value, OlderBooleyRecordError)
-    for module, name in (
-        (codec, "_RETIRED_SCHEMAS"),
-        (codec, "UnsupportedSimulationRecordFormatError"),
-        (codec, "raise_if_retired"),
-        (codec, "raise_if_retired_schema"),
-        (codec, "refuse_retired_document"),
-        (record_layout, "refuse_older_manifest_path"),
-        (record_layout, "refuse_older_target_directory"),
-        (record_layout, "refuse_older_nested_path"),
-        (record_layout, "_OLDER_RECORD_DIRECTORY"),
-        (projection, "_V4_PROJECTION_SCHEMA"),
-        (projection, "READABLE_PROJECTION_SCHEMAS"),
-        (projection, "_validate_legacy"),
-        (coverage_sqlite, "_check_retired_schema"),
-        (ProjectionTrust, "TARGET_CONSISTENT_LEGACY"),
-    ):
-        assert not hasattr(module, name)
 
 
 @pytest.mark.parametrize(

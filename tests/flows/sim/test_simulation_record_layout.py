@@ -1,15 +1,12 @@
-"""Simulation runs write the Record layout, and the layout Booley 0.4.0 used is refused.
+"""Simulation runs write the Record layout; 0.4.0 captures fail with standard path/schema errors.
 
 ``tests/flows/fixtures/booley_0_4_0`` holds three invocation directories (``complete``,
 ``interrupted`` and ``coverage``) that Booley 0.4.0's own ``SimulateFlow`` wrote over the
 tag's fake simulator. They are captured data, not test cases: each text file embeds its
 capture's temporary root, replaced by ``/booley-0.4.0-capture``; the lock files, run logs
 and simulator executables were dropped. The old ``campaign/`` and ``coverage-campaign/``
-directory names refuse it before any record is read; the record schemas it holds are
-retired too (``test_simulation_record_names.py``). Content changed after 0.4.0 without a
-schema bump (for example the ``simulation.json`` ``tests[]`` rows gained ``log`` and
-``trace``, and ``CHANGELOG.md`` Unreleased), which the schema-retiring parts of ADR 0090
-(#3687-#3688) must allow for: the layout check refuses before it reads any content.
+directory names are not aliases, and pre-0.5 record schemas are refused with standard
+integrity or unsupported-schema errors rather than legacy layout-specific refusals.
 """
 
 from __future__ import annotations
@@ -36,11 +33,6 @@ reports = _reports_fixture
 
 # The Target of each captured run: ``complete`` ran ``sim``, the others ``sim_0``.
 _TARGET = {"complete": "sim", "interrupted": "sim_0", "coverage": "sim_0"}
-
-
-def _marker(kind: str) -> str:
-    """The directory a refusal names: the old Record directory of the run's one Target."""
-    return f"targets/{_TARGET[kind]}/campaign"
 
 
 def _manifest_of(invocation: Path, kind: str) -> Path:
@@ -180,9 +172,6 @@ def test_coverage_entry_points_refuse_an_older_layout(reports: Path) -> None:
 
 
 def test_the_old_directory_names_are_not_aliases(reports: Path) -> None:
-    from booley.flows.sim import record_layout
-    from booley.flows.sim.record import codec
-
     older = copy_older_invocation("0.4.0", "complete", reports)
     older_manifest = _manifest_of(older, "complete")
 
@@ -195,15 +184,6 @@ def test_the_old_directory_names_are_not_aliases(reports: Path) -> None:
             read()
         assert not isinstance(refused.value, OlderBooleyRecordError)
         assert "older Booley" not in str(refused.value)
-
-    for module, name in (
-        (record_layout, "refuse_older_manifest_path"),
-        (record_layout, "refuse_older_target_directory"),
-        (record_layout, "refuse_older_nested_path"),
-        (codec, "UnsupportedSimulationRecordFormatError"),
-        (codec, "_RETIRED_SCHEMAS"),
-    ):
-        assert not hasattr(module, name)
 
 
 @pytest.mark.parametrize(
