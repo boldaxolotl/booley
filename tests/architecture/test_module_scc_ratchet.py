@@ -20,7 +20,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.config.agent", "booley.config.agent_app")),
     frozenset(("booley.config.jobs", "booley.config.retired")),
     frozenset(("booley.flows.mutation.flow", "booley.flows.mutation.memory_claims")),
-    frozenset(("booley.flows.sim.config", "booley.flows.sim.record.own_run_directory")),
     frozenset(("booley.flows.sim.coverage_invocation", "booley.flows.sim.coverage_provenance")),
     frozenset(
         (

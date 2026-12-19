@@ -561,7 +561,7 @@ def test_resume_keeps_the_run_view(
     assert resumed_in.is_relative_to(sim_runs.resolve())
     assert resumed_in.as_posix().endswith(run_cwd or "")
     kept = [path.resolve() for path in sim_runs.glob("*/*/*") if path.is_dir()]
-    assert kept == ([] if run_cwd else [resumed_in])  # nothing is kept when run_cwd is set
+    assert kept == []
 
 
 @pytest.mark.parametrize("run_cwd", [None, "tests/work"], ids=["unset", "literal"])

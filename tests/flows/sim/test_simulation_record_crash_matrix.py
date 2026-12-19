@@ -544,13 +544,7 @@ _TIMING_KEYS = {
 }
 
 
-_ROOT_KEYS = {
-    "kept_run_directory",
-    "manifest_sha256",
-    "simulation_record_id",
-    "work_item_id",
-    "workload_sha256",
-}
+_ROOT_KEYS = {"manifest_sha256", "simulation_record_id", "work_item_id", "workload_sha256"}
 
 
 def _comparable(value, *, per_root: bool = False):

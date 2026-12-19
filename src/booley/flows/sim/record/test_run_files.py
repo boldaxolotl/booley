@@ -5,8 +5,7 @@ A Simulation Record keeps a Test Run's evidence under its work item's accepted a
 say nothing about the Test Run, so reports and tools ask this module instead
 of searching. The accepted attempt is the one the acceptance facts consumed:
 each entry in ``consumed_results`` carries the accepted attempt's identity,
-evidence references, diagnostics, and optional kept run directory from the
-``simulation.json`` checkpoint.
+evidence references, and diagnostics from the ``simulation.json`` checkpoint.
 
 Every lookup is read-only presentation: a record that is missing, unreadable or
 malformed yields no files rather than an error, so a report never fails a run.
@@ -24,7 +23,6 @@ from booley.flows.sim.record_layout import RECORD_DIRECTORY
 
 from .codec import SimulationRecordIntegrityError, validate_relative_path
 from .record_paths import attempt_directory_name, work_item_directory_name
-from .run_directory import stored_run_path
 
 __all__ = ["TestRunFiles", "simulation_record_test_run_files"]
 
@@ -53,8 +51,6 @@ class TestRunFiles:
     log: Path | None
     trace: Path | None
     trace_warnings: tuple[str, ...] = ()
-    # The attempt's own run directory, when the run kept it (#6425) and it still exists.
-    run_directory: Path | None = None
 
     def relative_to(self, base: Path) -> dict[str, str | None]:
         """The ``log`` and ``trace`` keys of a report row: POSIX paths from *base*, or ``None``."""
@@ -115,7 +111,7 @@ def _relative(path: Path | None, base: Path) -> str | None:
 
 
 def _work_item_files(target_root: Path, item: Mapping[str, object]) -> TestRunFiles:
-    """The log, waveform, trace warnings, and kept run directory for one consumed result."""
+    """The log, waveform, and trace warnings for one consumed result."""
     try:
         attempt = (
             target_root
@@ -141,7 +137,6 @@ def _work_item_files(target_root: Path, item: Mapping[str, object]) -> TestRunFi
             _evidence_file(attempt, evidence, LOG_KIND),
             _evidence_file(attempt, evidence, TRACE_KIND),
             warnings,
-            _kept_run_directory(item),
         )
     except (OSError, KeyError, TypeError, ValueError, SimulationRecordIntegrityError):
         return _NO_FILES
@@ -158,15 +153,6 @@ def _trace_warnings(diagnostics: Sequence[object]) -> tuple[str, ...]:
                 raise TypeError("trace warning message must be a string")
             warnings.append(message)
     return tuple(warnings)
-
-
-def _kept_run_directory(result: Mapping[str, object]) -> Path | None:
-    """The run directory *result* names, unless it was removed since."""
-    kept = result.get("kept_run_directory")
-    if not isinstance(kept, str):
-        return None
-    path = stored_run_path({"resolved": kept})
-    return path if path.is_dir() else None
 
 
 def _evidence_file(attempt: Path, evidence: Sequence[object], kind: str) -> Path | None:
