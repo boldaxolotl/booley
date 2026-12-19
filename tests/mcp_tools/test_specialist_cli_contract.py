@@ -17,6 +17,7 @@ from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.registry import McpToolInfo
 from booley.specialists.specialist import Specialist
 from tests.adapter_call_support import adapter_call
+from tests.builtin_source_guard import forbid_builtin_source_parsing
 
 
 @pytest.fixture(autouse=True)
@@ -99,6 +100,7 @@ def test_dispatch_preserves_arguments_and_exit(tmp_path, monkeypatch, separator,
 
 
 def test_listing_filters_disabled_and_discovers_project_specialist(tmp_path, monkeypatch, capsys):
+    forbid_builtin_source_parsing(monkeypatch)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     directory = tmp_path / ".booley"
     (directory / "config" / "mcp_tools").mkdir(parents=True)
@@ -119,7 +121,10 @@ def test_listing_filters_disabled_and_discovers_project_specialist(tmp_path, mon
     ("route", "name", "suggestion"),
     [("specialist", "sim", "booley flow sim"), ("flow", "reviewer", "booley specialist reviewer")],
 )
-def test_wrong_kind_suggests_canonical_command(tmp_path, capsys, route, name, suggestion):
+def test_wrong_kind_suggests_canonical_command(
+    tmp_path, capsys, route, name, suggestion, monkeypatch
+):
+    forbid_builtin_source_parsing(monkeypatch)
     # The route handlers are private; the CLI has no public per-route entry (see command()).
     handler = cli._cmd_specialist if route == "specialist" else cli._cmd_flow
     assert handler(command([route, name]), tmp_path) == 2

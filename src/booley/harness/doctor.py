@@ -1958,7 +1958,7 @@ def _check_disabled_endpoints(project: ProjectAudit, _note: Check) -> None:
     Invalid endpoint configuration is reported by the custom-endpoint check instead.
     """
     from booley.mcp.endpoint_config import EndpointConfigError, parse_endpoint_config
-    from booley.mcp.registry import BUILTIN_FLOW_PACKAGES, discover_mcp_inventory, filter_mcp_tools
+    from booley.mcp.registry import BUILTIN_ENDPOINTS, discover_mcp_inventory, filter_mcp_tools
 
     try:
         specialists, flows = parse_endpoint_config(project.booley_toml)
@@ -1969,12 +1969,13 @@ def _check_disabled_endpoints(project: ProjectAudit, _note: Check) -> None:
     except EndpointConfigError:
         return
     enabled_names = {info.name for info in enabled}
+    builtin_flows = {entry.name for entry in BUILTIN_ENDPOINTS if entry.kind == "flow"}
     disabled = sorted(
         {
             info.name
             for info in inventory
             if info.name not in enabled_names
-            and not (info.kind == "flow" and info.name in BUILTIN_FLOW_PACKAGES)
+            and not (info.kind == "flow" and info.name in builtin_flows)
         }
     )
     if disabled:

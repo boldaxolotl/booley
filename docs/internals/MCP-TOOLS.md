@@ -85,17 +85,18 @@ report/progress-only.
 
 ## Discovery and visibility
 
-The registry reads endpoint metadata from Python source with the standard
-`ast` module and never imports the file, so a broken or slow Project module
-cannot crash or stall discovery. It scans:
+The built-in Flows and Specialists are listed in one static table,
+`BUILTIN_ENDPOINTS` in `booley.mcp.registry`. A new built-in needs an entry
+there, and a test fails when an entry's metadata differs from its class.
 
-- the built-in Flow packages under `booley.flows`;
-- the built-in Specialists in `booley.specialists`;
-- the Project's `config/mcp_tools/*.py` in the selected Booley Directory (by
-  default `.booley/config/mcp_tools/`). Files whose name starts with `_` are
-  skipped.
+Project endpoints live in `config/mcp_tools/*.py` in the selected Booley
+Directory (by default `.booley/config/mcp_tools/`). The registry reads their
+metadata from Python source with the standard `ast` module and never imports the
+file, so a broken or slow Project module cannot crash or stall discovery. They
+are listed after the built-ins, and files whose name starts with `_` are
+skipped.
 
-A file registers the first class whose direct base is named `BooleyFlow`,
+A Project file registers the first class whose direct base is named `BooleyFlow`,
 `Specialist`, or `McpTool` and whose `name` and `description` are string
 literals. A class that inherits through your own intermediate base is not
 found. The protocol utilities (`booley_status`, `booley_poll`,
