@@ -1309,10 +1309,12 @@ def test_unmatched_scope_is_an_error(
         resolved=lambda handle, _root: stub_resolved(files=files, build_root=build_root),
     )
 
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
     assert result.exit_code == EXIT_ERROR
-    assert all(text in out for text in present)
-    assert not any(text in out for text in absent)
+    assert "RESULT:" not in captured.out
+    assert captured.err.count("RESULT: ERROR") == 1
+    assert all(text in captured.err for text in present)
+    assert not any(text in captured.err for text in absent)
 
 
 def test_unmatched_scope_entries() -> None:
@@ -1610,12 +1612,13 @@ def test_authored_verible_public_run(
         _process(stdout=SAMPLE_VERIBLE_OUTPUT), target="lint_style", resolved=None
     )
 
-    output = capsys.readouterr().out
+    captured = capsys.readouterr()
     (command,) = commands
-    assert "verible-verilog-lint" in command[2], output
-    assert "interface-name-style" in output
+    assert "verible-verilog-lint" in command[2], captured.out
+    assert "interface-name-style" in captured.out
     assert result.exit_code == EXIT_FAILURE
-    assert "RESULT: WARN" in output
+    assert "RESULT:" not in captured.out
+    assert captured.err.count("RESULT: WARN") == 1
     assert result.outcome.detail["eda_tools"] == {"lint_style": spelling}
     makefile = next(tmp_path.rglob("Makefile")).read_text(encoding="utf-8")
     for flag in (

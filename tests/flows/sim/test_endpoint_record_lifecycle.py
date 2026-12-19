@@ -192,7 +192,6 @@ def _report_endpoint(flow, invocation, eda_tool):
         _automatic_target_notice="",
         _automatic_target_notice_published=False,
         _console_publication_requested=True,
-        _stdout_witness=None,
         _holds_report_run=False,
         _report_run_hold=None,
     )
@@ -1653,11 +1652,11 @@ def test_prepared_simulation_record_active_write_failure_preserves_durable_succe
     publish = live_progress.write_progress_json
     failures = []
 
-    def fail_active(path, payload, **kwargs):
-        if "lock_timeout_s" in kwargs:
+    def fail_active(path, payload):
+        if payload.get("active"):
             failures.append(payload["phase"])
             raise OSError("advisory checkpoint unavailable")
-        return publish(path, payload, **kwargs)
+        return publish(path, payload)
 
     monkeypatch.setattr(live_progress, "write_progress_json", fail_active)
     reports = tmp_path / "reports"

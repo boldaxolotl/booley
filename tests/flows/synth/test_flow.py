@@ -4941,13 +4941,16 @@ class TestSummaryTable:
 
     @pytest.mark.parametrize("targets", [("lite",), ("lite", _LONG_NAME)], ids=["one", "two"])
     def test_targets_share_one_aligned_table(
-        self, synth_cli: SynthCli, targets: tuple[str, ...]
+        self, synth_cli: SynthCli, capsys: pytest.CaptureFixture[str], targets: tuple[str, ...]
     ) -> None:
         runs: dict[str, _Run] = {"lite": _PASS_OUTPUT}
         runs[_LONG_NAME] = (_ok(), _stat_files(1200.0, 100))
         _by_target(synth_cli, runs)
 
         outcome = synth_cli.run(target=",".join(targets))
+        captured = capsys.readouterr()
+        assert captured.out.count("RESULT: PASS") == 1
+        assert "RESULT:" not in captured.err
 
         header, rows = self._table(outcome.report_text)
         assert len(rows) == len(targets)
@@ -4972,14 +4975,45 @@ class TestSummaryTable:
             key: invocation[key] for key in ("eda_tool", "eda_tools") if key in invocation
         } == (expected)
 
-    def test_tty_table_is_coloured_once_and_record_is_plain(
-        self, synth_cli: SynthCli, monkeypatch: pytest.MonkeyPatch
+        # Typed execution does not print the verdict directly.
+        synth_cli.run_request(target=",".join(targets))
+        typed = capsys.readouterr()
+        assert "RESULT:" not in typed.out and "RESULT:" not in typed.err
+
+    def test_passing_tty_table_is_coloured_on_stdout_and_record_is_plain(
+        self,
+        synth_cli: SynthCli,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         from booley.presentation.colors import strip_ansi
 
         self._force_color(monkeypatch)
         out = _TtyOut()
         monkeypatch.setattr("sys.stdout", out)
+        _by_target(synth_cli, {"lite": _PASS_OUTPUT})
+
+        outcome = synth_cli.run(target="lite")
+
+        printed = out.getvalue()
+        assert capsys.readouterr().err == ""
+        assert outcome.exit_code == 0
+        assert printed.count("RESULT: PASS") == 1
+        assert f"{_GREEN}PASS\x1b[0m" in printed
+        assert "\x1b" not in outcome.report_text
+        assert strip_ansi(printed).rstrip() == outcome.report_text.rstrip()
+
+    def test_tty_table_is_coloured_once_and_record_is_plain(
+        self,
+        synth_cli: SynthCli,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from booley.presentation.colors import strip_ansi
+
+        self._force_color(monkeypatch)
+        err = _TtyOut()
+        monkeypatch.setattr("sys.stderr", err)
         _by_target(
             synth_cli,
             {
@@ -4998,21 +5032,22 @@ class TestSummaryTable:
 
         outcome = synth_cli.run(target="lite,slow,latched,dead")
 
-        printed = out.getvalue()
+        printed = err.getvalue()
+        stdout = capsys.readouterr().out
         text = outcome.report_text
         statuses = self._status_by_target(text)
         assert (statuses["lite"], statuses["slow"]) == ("PASS", "WARN (timing)")
         assert statuses["latched"].startswith("FAIL") and statuses["dead"] == "ERROR"
         _, rows = self._table(text)
         assert "—" in rows[3]
+        assert "RESULT:" not in stdout
+        assert printed.count("RESULT:") == 1
         assert f"{_GREEN}PASS\x1b[0m" in printed
         assert f"{_AMBER}WARN (timing)\x1b[0m" in printed
         assert f"{_RED}ERROR\x1b[0m" in printed
         assert f"{_RED}CRITICAL\x1b[0m" in printed
         assert "\x1b" not in text
-        # The console record is the report text up to the memory-admission note.
-        assert strip_ansi(printed).rstrip() == text.partition("No memory measurement")[0].rstrip()
-        assert printed.count("RESULT:") == 1
+        assert strip_ansi(printed).rstrip() == text.rstrip()
         # Notes follow the table, without the Flow prefix, up to the RESULT line.
         lines = text.splitlines()
         assert not [line for line in lines if line.lstrip().startswith("[synth]")]

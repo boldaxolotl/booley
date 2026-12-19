@@ -148,7 +148,7 @@ class LiveProgressSink:
         if self._base is None:
             return
         try:
-            write_progress_json(self.path, self._document(), lock_timeout_s=0.05)
+            write_progress_json(self.path, self._document())
         except (OSError, ValueError, TypeError) as error:
             self._record_error(error)
 

@@ -49,6 +49,7 @@ class EndpointOutcome:
     exit_code: int = EXIT_SUCCESS
     detail: dict[str, Any] = field(default_factory=dict)
     report_text: str = ""
+    console_report_text: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cached_tokens: int = 0
