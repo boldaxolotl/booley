@@ -1,8 +1,8 @@
 """MCP tool registry for built-in and project-defined endpoints.
 
-Scans endpoint directories for McpTool subclasses via AST parsing (no imports),
-applies endpoint enablement, and returns metadata for prompt
-construction.
+Built-in endpoints come from the static ``BUILTIN_ENDPOINTS`` table. Project
+endpoint metadata is read from source via AST parsing (no imports). Applies
+endpoint enablement and returns metadata for prompt construction.
 """
 
 from __future__ import annotations
@@ -33,20 +33,108 @@ class McpToolInfo:
     kind: str = "mcp_tool"
 
 
-# Modules in endpoint packages that must be excluded from discovery even though (or
-# because) they parse as endpoint modules. Public: consumed by mcp_server.py and
-# discover_mcp_tools() below.
+# Modules in the Project MCP tools folder that must be excluded from discovery even
+# though (or because) they parse as endpoint modules.
 #
 # Support modules without an endpoint subclass do not belong here: discovery
-# paths gate on extract_mcp_tool_info() (import-free AST check), so a helper
-# module is skipped automatically. This set is only for modules that WOULD
-# pass that check but must stay unregistered, plus endpoint infrastructure that
+# gates on extract_mcp_tool_info() (import-free AST check), so a helper module
+# is skipped automatically. This set is only for modules that WOULD pass that
+# check but must stay unregistered, plus endpoint infrastructure names that
 # should never be considered a candidate in the first place.
 SKIP_MODULES = frozenset({"__init__", "base", "specialist", "registry"})
 
-BUILTIN_FLOW_PACKAGES = ("sim", "lint", "synth", "fpga", "mutation")
 _FLOW_BASE_NAMES = frozenset({"BooleyFlow", "BuiltinFlow", "ImplementationFlow"})
 _ENDPOINT_BASE_NAMES = _FLOW_BASE_NAMES | {"McpTool", "Specialist"}
+
+# The built-in Flows and Specialists, in discovery order. Each entry repeats its
+# endpoint class's metadata so discovery imports nothing;
+# tests/mcp_tools/test_registry.py ties every entry to its class.
+BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
+    McpToolInfo(
+        name="sim",
+        path="flows/sim/flow.py",
+        description=(
+            "Run RTL simulation for one or more Targets. Set mode=elab_only to "
+            "compile, elaborate, and link the ordinary untraced simulator image "
+            "without running tests, or mode=elab_only_standalone to add the "
+            "reusable-module sweep. "
+            "Do NOT use --trace for initial pass/fail checks — tracing adds "
+            "overhead and is only useful after a failure, when you need waveforms "
+            "for debugging via the B-Wave (`bwave`) MCP tool."
+        ),
+        kind="flow",
+    ),
+    McpToolInfo(
+        name="lint",
+        path="flows/lint/flow.py",
+        description=(
+            "Run lint for one or more Targets. The linter comes from the "
+            "resolved Target's flow_options.tool (Verilator or Verible)."
+        ),
+        kind="flow",
+    ),
+    McpToolInfo(
+        name="synth",
+        path="flows/synth/flow.py",
+        description=(
+            "Run ASIC synthesis for one or more Targets with optional baseline comparison. "
+            "This is a QUICK PPA (power/performance/area) ESTIMATE to optimize RTL "
+            "against — not tape-out sign-off (which is out of scope for Booley), "
+            "whatever engine backs it. "
+            "Design timing constraints (clock period, I/O delays, false/multicycle "
+            "paths) come from the Target's `file_type: SDC` fileset in the .core, "
+            "NOT booley.toml: add an SDC file with your create_clock / "
+            "set_input_delay / set_output_delay / set_false_path to the Target. A "
+            "physical Target with NO SDC is a hard configuration error; logical "
+            "synthesis remains valid without timing constraints. "
+            "Persistent ppa_profile (compact|balanced|max_frequency), flatten, "
+            "frontend, synth_mode, and advanced_settings_yosys/advanced_settings_openroad "
+            "recipe knobs belong in the selected .core Target's flow_options. "
+            "Per-call flags can override ppa_profile, flatten, frontend, and expert "
+            "backend settings; synth_mode remains Target-owned. [flows.synth] in "
+            "booley.toml is only for enablement, verdict, and report "
+            "policy such as enabled, timeout_ms, fail_on_timing_violation, and "
+            "timing_report_paths."
+        ),
+        kind="flow",
+    ),
+    McpToolInfo(
+        name="fpga",
+        path="flows/fpga/flow.py",
+        description=(
+            "Run FPGA implementation for one or more Targets with optional baseline comparison"
+        ),
+        kind="flow",
+    ),
+    McpToolInfo(
+        name="mutation",
+        path="flows/mutation/flow.py",
+        description=(
+            "Deterministic mutation testing: seeded Mutants from fixed Mutation "
+            "Operators, each built and tested in isolation"
+        ),
+        kind="flow",
+    ),
+    McpToolInfo(
+        name="coverage_analyst",
+        path="specialists/coverage_analyst.py",
+        description=(
+            "Explain one exact coverage.json Coverage Record and propose advisory next steps"
+        ),
+        kind="specialist",
+    ),
+    McpToolInfo(
+        name="reviewer",
+        path="specialists/reviewer.py",
+        description=(
+            "Single-focus code review: reports issues by severity. Run one full review, then pass "
+            "its evidence file as recheck until its findings are fixed; run another full review "
+            "only on purpose, not as the check that ends the loop. A recheck may propose waivers "
+            "with waive, [finding ID, reason] pairs; the Reviewer accepts or refuses each."
+        ),
+        kind="specialist",
+    ),
+)
 
 
 def selected_directory() -> Path | None:
@@ -91,7 +179,6 @@ def flow_blurb(description: str) -> str:
 
 def discover_mcp_tools(
     *,
-    booley_src: Path | None = None,
     project_mcp_tools_dir: Path | None = None,
     specialist_config: dict[str, Any] | None = None,
     flow_config: dict[str, Any] | None = None,
@@ -100,8 +187,6 @@ def discover_mcp_tools(
     """Discover and filter available MCP endpoints.
 
     Args:
-        booley_src: Path to the installed ``booley`` package directory.
-            Defaults to the parent of this file's package.
         project_mcp_tools_dir: Project custom MCP tool directory.
         specialist_config: ``booley.toml [specialists]`` Specialist config.
         flow_config: ``booley.toml [flows]`` deterministic Flow config.
@@ -111,25 +196,17 @@ def discover_mcp_tools(
         Enabled MCP endpoints, built-ins first and then project-defined ones.
     """
     if inventory is None:
-        inventory = discover_mcp_inventory(
-            booley_src=booley_src, project_mcp_tools_dir=project_mcp_tools_dir
-        )
+        inventory = discover_mcp_inventory(project_mcp_tools_dir=project_mcp_tools_dir)
     return filter_mcp_tools(
         inventory, specialist_config=specialist_config, flow_config=flow_config
     )
 
 
-def discover_mcp_inventory(
-    *, booley_src: Path | None = None, project_mcp_tools_dir: Path | None = None
-) -> list[McpToolInfo]:
+def discover_mcp_inventory(*, project_mcp_tools_dir: Path | None = None) -> list[McpToolInfo]:
     """Read unfiltered endpoint metadata without executing Project Python."""
-    if booley_src is None:
-        booley_src = Path(__file__).resolve().parent.parent
-    discovered = _scan_builtin_flows(booley_src / "flows")
-    for package in ("mcp", "specialists"):
-        discovered.extend(_scan_directory(booley_src / package, builtin=True, package=package))
-    if project_mcp_tools_dir and project_mcp_tools_dir.is_dir():
-        discovered.extend(_scan_directory(project_mcp_tools_dir, builtin=False))
+    discovered = list(BUILTIN_ENDPOINTS)
+    if project_mcp_tools_dir:
+        discovered.extend(_scan_directory(project_mcp_tools_dir))
     return discovered
 
 
@@ -149,23 +226,7 @@ def filter_mcp_tools(
     ]
 
 
-def _scan_builtin_flows(flows_dir: Path) -> list[McpToolInfo]:
-    """Discover only the explicitly registered built-in Flow packages."""
-    results: list[McpToolInfo] = []
-    for package_name in BUILTIN_FLOW_PACKAGES:
-        flow_file = flows_dir / package_name / "flow.py"
-        if not flow_file.is_file():
-            logger.warning("Built-in Flow implementation missing: %s", flow_file)
-            continue
-        info = extract_mcp_tool_info(flow_file, builtin=True, package=f"flows/{package_name}")
-        if info is None:
-            logger.warning("Built-in Flow metadata missing: %s", flow_file)
-            continue
-        results.append(info)
-    return results
-
-
-def _scan_directory(endpoint_dir: Path, *, builtin: bool, package: str = "") -> list[McpToolInfo]:
+def _scan_directory(endpoint_dir: Path) -> list[McpToolInfo]:
     """Scan a directory for MCP endpoint subclasses via AST."""
     results: list[McpToolInfo] = []
     if not endpoint_dir.is_dir():
@@ -176,7 +237,7 @@ def _scan_directory(endpoint_dir: Path, *, builtin: bool, package: str = "") -> 
         if module_name.startswith("_") or module_name in SKIP_MODULES:
             continue
 
-        info = extract_mcp_tool_info(py_file, builtin=builtin, package=package)
+        info = extract_mcp_tool_info(py_file)
         if info is None:
             continue
 
@@ -185,9 +246,7 @@ def _scan_directory(endpoint_dir: Path, *, builtin: bool, package: str = "") -> 
     return results
 
 
-def extract_mcp_tool_info(
-    py_file: Path, *, builtin: bool, package: str = ""
-) -> McpToolInfo | None:
+def extract_mcp_tool_info(py_file: Path) -> McpToolInfo | None:
     """Extract endpoint metadata from a Python file via AST (no import).
 
     Public API: peer modules (mcp_server, endpoint_validation) depend on this name rather
@@ -210,9 +269,7 @@ def extract_mcp_tool_info(
 
         attrs = _extract_endpoint_metadata_attrs(node)
         if attrs["name"] and attrs["description"]:
-            return _build_mcp_tool_info(
-                py_file, builtin=builtin, package=package, base_names=base_names, attrs=attrs
-            )
+            return _build_mcp_tool_info(py_file, base_names=base_names, attrs=attrs)
 
     return None
 
@@ -247,10 +304,9 @@ def _extract_endpoint_metadata_attrs(node: ast.ClassDef) -> dict[str, Any]:
 
 
 def _build_mcp_tool_info(
-    py_file: Path, *, builtin: bool, package: str, base_names: set[str], attrs: dict[str, Any]
+    py_file: Path, *, base_names: set[str], attrs: dict[str, Any]
 ) -> McpToolInfo:
     """Assemble MCP endpoint metadata from extracted class attributes."""
-    rel_path = f"{package}/{py_file.name}" if builtin and package else str(py_file)
     if base_names & _FLOW_BASE_NAMES:
         kind = "flow"
     elif "Specialist" in base_names:
@@ -259,7 +315,7 @@ def _build_mcp_tool_info(
         kind = "mcp_tool"
     return McpToolInfo(
         name=attrs["name"],
-        path=rel_path,
+        path=str(py_file),
         description=attrs["description"],
         code_modifying=attrs["code_modifying"],
         kind=kind,
@@ -270,7 +326,7 @@ def _get_base_names(classdef: ast.ClassDef) -> set[str]:
     """Extract base class names from a ClassDef AST node."""
     names: set[str] = set()
     for declared_base in classdef.bases:
-        # Typed built-ins retain the same literal base name and metadata.
+        # A typed base retains the same literal base name and metadata.
         base = declared_base.value if isinstance(declared_base, ast.Subscript) else declared_base
         if isinstance(base, ast.Name):
             names.add(base.id)

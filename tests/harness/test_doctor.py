@@ -69,6 +69,7 @@ from booley.targets.domain import FuseSocError
 from tests.adapter_call_support import adapter_call
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, linked_worktree
+from tests.builtin_source_guard import forbid_builtin_source_parsing
 from tests.conftest import symlink_or_skip
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import (
@@ -2153,6 +2154,7 @@ _CUSTOM_FLOW = (
 @pytest.mark.parametrize("row", ["custom-and-specialist", "none", "builtin-only"])
 def test_disabled_endpoints_note(row, tmp_path, monkeypatch):
     """One NOTE names disabled Specialists and custom Flows, never a built-in Flow."""
+    forbid_builtin_source_parsing(monkeypatch)
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     disabled = {

@@ -14,6 +14,7 @@ from mcp import Client, MCPError
 
 from booley.mcp import _bootstrap, _job_dispatch, server
 from tests import mcp_runner_fake
+from tests.builtin_source_guard import forbid_builtin_source_parsing
 from tests.time_budget import hang_guard_s, scaled
 
 
@@ -213,7 +214,10 @@ def test_duplicate_custom_names_reject_startup(project: Path) -> None:
         build_catalog()
 
 
-def test_disabled_duplicate_custom_flows_do_not_reject_startup(project: Path) -> None:
+def test_disabled_duplicate_custom_flows_do_not_reject_startup(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    forbid_builtin_source_parsing(monkeypatch)
     for name in ("one", "two"):
         path = write_endpoint(project, name, family="BooleyFlow")
         path.write_text(
