@@ -406,48 +406,37 @@ class _VerdictLifecycleFlow(BuiltinFlow):
 
     name = "verdict_contract"
 
-    def __init__(self, outcome: EndpointOutcome, *, self_print: bool = False) -> None:
+    def __init__(self, outcome: EndpointOutcome) -> None:
         super().__init__()
         self.outcome = outcome
-        self.self_print = self_print
 
     def _pre_state_gate(self) -> EndpointOutcome | None:
         return None
 
     def _run(self) -> EndpointOutcome:
-        if self.self_print:
-            print(self.outcome.report_text)
         return self.outcome
 
 
 @pytest.mark.parametrize(
-    ("outcome", "self_print", "shown", "absent"),
+    ("outcome", "shown", "absent"),
     [
-        (EndpointOutcome(report_text="Simulation verdict: PASS"), False, "out", "err"),
+        (EndpointOutcome(report_text="Simulation verdict: PASS"), "out", "err"),
         (
             EndpointOutcome(exit_code=EXIT_ERROR, report_text="Simulation verdict: ERROR"),
-            False,
             "err",
             "out",
-        ),
-        (
-            EndpointOutcome(exit_code=EXIT_ERROR, report_text="Simulation verdict: FAIL"),
-            True,
-            "out",
-            "err",
         ),
     ],
-    ids=["success", "failure", "self-printed"],
+    ids=["success", "failure"],
 )
 def test_state_backed_flow_verdict_reaches_one_stream_once(
     outcome: EndpointOutcome,
-    self_print: bool,
     shown: str,
     absent: str,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    flow = _VerdictLifecycleFlow(outcome, self_print=self_print)
+    flow = _VerdictLifecycleFlow(outcome)
 
     execution = adapter_call(flow).execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
 

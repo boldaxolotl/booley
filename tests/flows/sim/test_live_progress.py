@@ -130,9 +130,9 @@ def test_concurrent_attempts_retain_results_and_close_before_late_event(tmp_path
 
     original = live_progress.write_progress_json
 
-    def publish(*args, **kwargs):
-        writes.append(kwargs.get("lock_timeout_s"))
-        original(*args, **kwargs)
+    def publish(path, document):
+        writes.append("active" in document)
+        original(path, document)
 
     monkeypatch.setattr(live_progress, "write_progress_json", publish)
 
@@ -203,12 +203,12 @@ def test_advisory_lock_failures_retry_without_changing_checkpoint_authority(tmp_
     original = live_progress.write_progress_json
     errors = iter([TimeoutError("contended"), ValueError("nonregular lock"), OSError("full")])
 
-    def publish(path, document, **kwargs):
-        if kwargs.get("lock_timeout_s") == 0.05:
+    def publish(path, document):
+        if "active" in document:
             error = next(errors, None)
             if error is not None:
                 raise error
-        original(path, document, **kwargs)
+        original(path, document)
 
     monkeypatch.setattr(live_progress, "write_progress_json", publish)
     with install_progress(sink):
@@ -287,45 +287,6 @@ def test_ephemeral_baseline_is_removed_before_cleanup_and_never_completes_candid
         assert "active" not in json.loads(path.read_text())
 
 
-def test_nonregular_progress_lock_is_observational_and_recovers(tmp_path, monkeypatch):
-    path = tmp_path / "progress.json"
-    sink = LiveProgressSink(path, tmp_path, "current-run")
-    with install_progress(sink):
-        _checkpoint(path)
-        lock = tmp_path / ".progress.lock"
-        lock.unlink()
-        lock.mkdir()
-        observe_stage("sim", "executing")
-        assert sink.error is not None
-        assert json.loads(path.read_text())["phase"] == "starting"
-        lock.rmdir()
-        observe_stage("sim", "postprocessing")
-        assert json.loads(path.read_text())["phase"] == "running"
-
-
-def test_active_writer_uses_short_lock_timeout_and_mandatory_keeps_default(tmp_path, monkeypatch):
-    from booley.flows import progress_lifecycle
-
-    timeouts = []
-
-    def wait(handle, *, timeout_s):
-        del handle
-        timeouts.append(timeout_s)
-        if timeout_s == 0.05:
-            raise TimeoutError("busy")
-
-    monkeypatch.setattr(progress_lifecycle, "wait_for_file_lock", wait)
-    monkeypatch.setattr(progress_lifecycle, "release_file_lock", lambda _: None)
-    path = tmp_path / "progress.json"
-    sink = LiveProgressSink(path, tmp_path, "current-run")
-    with install_progress(sink):
-        _checkpoint(path)
-        observe_stage("sim", "executing")
-        _checkpoint(path, phase="aborted")
-    assert timeouts == [5, 0.05, 5]
-    assert json.loads(path.read_text())["phase"] == "aborted"
-
-
 @pytest.mark.parametrize("origin_phase", ["running", "starting"])
 def test_reap_removes_active_pointers(tmp_path, origin_phase):
     from booley.flows.progress_lifecycle import repair_progress_after_reap, write_progress_json
@@ -382,10 +343,10 @@ def test_coverage_build_and_launch_stages_survive_observation_failure(tmp_path, 
             run = execution.run(_run_request(target, raw))
             original_write = live_progress.write_progress_json
 
-            def failing_write(path, document, **kwargs):
-                if kwargs.get("lock_timeout_s") == 0.05:
+            def failing_write(path, document):
+                if "active" in document:
                     raise ValueError("nonregular observational lock")
-                original_write(path, document, **kwargs)
+                original_write(path, document)
 
             monkeypatch.setattr(live_progress, "write_progress_json", failing_write)
             execution._invoke = original_invoke
@@ -406,10 +367,10 @@ def test_failed_mandatory_checkpoint_does_not_become_worker_base(tmp_path, monke
     with install_progress(LiveProgressSink(path, tmp_path, "current-run")):
         _checkpoint(path)
 
-        def publish(path, document, **kwargs):
-            if not kwargs:
+        def publish(path, document):
+            if "active" not in document:
                 raise OSError("required checkpoint unavailable")
-            original(path, document, **kwargs)
+            original(path, document)
 
         monkeypatch.setattr(live_progress, "write_progress_json", publish)
         with pytest.raises(OSError):

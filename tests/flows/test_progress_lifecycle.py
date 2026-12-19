@@ -5,9 +5,8 @@ from __future__ import annotations
 import errno
 import json
 import os
-import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -16,12 +15,12 @@ from booley.flows.progress_lifecycle import (
     ProgressLifecycle,
     ProgressPublicationError,
     abort_open_progress,
-    after_progress_publication,
     progress_document,
     read_progress_for_run,
     repair_progress_after_reap,
     write_progress_json,
 )
+from booley.harness.standalone_job import StandaloneJob
 from tests.conftest import symlink_or_skip
 from tests.sharing_error_support import flaky, hold_replaces, no_retry_delay, sharing_error
 
@@ -33,68 +32,86 @@ def test_normal_completion_publishes_once() -> None:
     assert phases == ["complete"]
 
 
-def test_signal_during_a_lock_held_write_waits_for_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_progress_write_is_atomic_without_lock_or_signal_deferral(tmp_path: Path) -> None:
+    path = tmp_path / "sim" / "1" / "progress.json"
+    document = progress_document(
+        flow="sim",
+        run_id="run-1",
+        phase="running",
+        targets=("sim_a",),
+        completed_targets=(),
+        detail={},
+    )
+    write_progress_json(path, document)
+    assert json.loads(path.read_text(encoding="utf-8"))["phase"] == "running"
+    assert not (path.parent / ".progress.lock").exists()
+
+    assert repair_progress_after_reap((tmp_path,), "sim", "run-1")
+    repaired = json.loads(path.read_text(encoding="utf-8"))
+    assert repaired["phase"] == "aborted"
+    assert repaired["complete"] is True
+    assert not (path.parent / ".progress.lock").exists()
+
+    assert not hasattr(progress_module, "after_progress_publication")
+    assert not hasattr(progress_module, "_progress_file_lock")
+    assert not hasattr(progress_module, "_replace_if_unchanged")
+    with pytest.raises(TypeError):
+        write_progress_json(path, document, lock_timeout_s=0.1)  # type: ignore[call-arg]
+
+
+def test_signal_during_terminal_publication_still_writes_terminal_progress(tmp_path: Path) -> None:
     path = tmp_path / "progress.json"
-    events: list[str] = []
-    original = tempfile.mkstemp
-
-    def handler() -> None:
-        events.append(f"handler saw {json.loads(path.read_text(encoding='utf-8'))['phase']}")
-        abort_open_progress()
-
-    def signalled_mkstemp(*args: Any, **kwargs: Any) -> Any:
-        if not events:
-            # The signal lands while this write holds the progress lock.
-            events.append("signal")
-            after_progress_publication(handler)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(progress_module.tempfile, "mkstemp", signalled_mkstemp)
+    signalled = False
 
     def publish(phase: str) -> None:
+        nonlocal signalled
+        if phase == "complete" and not signalled:
+            signalled = True
+            # Signal arrives while complete() is still running before replacement finishes.
+            abort_open_progress()
+            return
         write_progress_json(
             path,
             progress_document(
                 flow="f", run_id="r", phase=phase, targets=["a"], completed_targets=[], detail={}
             ),
-            lock_timeout_s=0.2,
         )
-
-    with ProgressLifecycle(publish):
-        publish("running")
-
-    assert events == ["signal", "handler saw running"]  # it ran after the write landed
-    assert json.loads(path.read_text(encoding="utf-8"))["phase"] == "aborted"
-
-
-def test_second_signal_during_the_abort_waits_for_it() -> None:
-    events: list[str] = []
-
-    def publish(phase: str) -> None:
-        events.append(f"publish {phase}")
-        if phase == "aborted":  # a second signal lands before the abort is written
-            after_progress_publication(lambda: events.append("second"))
-            events.append("abort written")
-
-    with ProgressLifecycle(publish):
-        after_progress_publication(abort_open_progress)
-
-    assert events == ["publish aborted", "abort written", "second"]
-
-
-def test_signal_during_the_terminal_publication_waits_for_it() -> None:
-    events: list[str] = []
-
-    def publish(phase: str) -> None:
-        after_progress_publication(lambda: events.append("handler") or abort_open_progress())
-        events.append(f"published {phase}")
 
     with ProgressLifecycle(publish) as lifecycle:
         lifecycle.complete()
+    assert json.loads(path.read_text(encoding="utf-8"))["phase"] == "aborted"
+    assert json.loads(path.read_text(encoding="utf-8"))["complete"] is True
 
-    assert events == ["published complete", "handler"]  # no `aborted` follows a landed `complete`
+    # A signal after complete() has returned leaves "complete" untouched.
+    path2 = tmp_path / "progress2.json"
+
+    def publish_clean(phase: str) -> None:
+        write_progress_json(
+            path2,
+            progress_document(
+                flow="f", run_id="r", phase=phase, targets=["a"], completed_targets=[], detail={}
+            ),
+        )
+
+    with ProgressLifecycle(publish_clean) as lifecycle2:
+        lifecycle2.complete()
+        abort_open_progress()
+    assert json.loads(path2.read_text(encoding="utf-8"))["phase"] == "complete"
+
+    # A second signal entering StandaloneJob._on_signal while _die_by runs is ignored.
+    class ReentrantJob(StandaloneJob):
+        def __init__(self) -> None:
+            super().__init__(tmp_path, cast(Any, None))
+            self.seen: list[int] = []
+
+        def _die_by(self, signum: int) -> None:
+            self.seen.append(signum)
+            if len(self.seen) == 1:
+                self._on_signal(signum + 1, None)
+
+    job = ReentrantJob()
+    job._on_signal(15, None)
+    assert job.seen == [15]
 
 
 def test_early_return_terminalizes_aborted() -> None:
@@ -133,21 +150,6 @@ def test_failed_complete_repairs_aborted_but_remains_an_error() -> None:
     assert phases == ["complete", "aborted"]
 
 
-def test_failed_aborted_publication_retries_without_masking_failure() -> None:
-    phases: list[str] = []
-
-    def publish(phase: str) -> None:
-        phases.append(phase)
-        if len(phases) == 1:
-            raise OSError("transient rename failure")
-
-    failure = RuntimeError("Flow failed")
-    with pytest.raises(RuntimeError, match="Flow failed") as raised, ProgressLifecycle(publish):
-        raise failure
-    assert raised.value is failure
-    assert phases == ["aborted", "aborted"]
-
-
 @pytest.mark.parametrize(
     ("raised", "expected"),
     [(KeyboardInterrupt(), KeyboardInterrupt), (None, ProgressPublicationError)],
@@ -163,7 +165,7 @@ def test_persistent_cleanup_failure_is_reported_without_masking(
         if raised is not None:
             raise raised
     if raised is None:
-        assert "aborted retry failed" in str(caught.value)
+        assert "disk unavailable" in str(caught.value)
     else:
         assert caught.value is raised
 

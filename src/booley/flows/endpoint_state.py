@@ -118,9 +118,6 @@ class EndpointState(ABC):
         # Transport adapters opt in to automatic stdout/stderr verdict
         # publication. Typed in-process execution stays side-effect free.
         self._console_publication_requested = False
-        # Set for the duration of _run(); console publication reads it to avoid
-        # echoing a verdict block the endpoint already printed itself (F-28).
-        self._stdout_witness: endpoint_reporting.StdoutWitness | None = None
         # The underlying EDA tool that actually ran (e.g. "verilator",
         # "verible", "yosys", "vivado"). Endpoints set this at target-resolution
         # time; write_report() emits it as ``eda_tool`` so reports say which

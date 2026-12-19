@@ -7,7 +7,6 @@ import logging
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
 from pathlib import Path
 from time import monotonic
 from typing import IO, TYPE_CHECKING, Any, ClassVar, Protocol
@@ -20,8 +19,6 @@ from booley.flows import state_retention
 from booley.presentation.colors import strip_ansi
 from booley.runtime.endpoint_execution import (
     EXIT_SUCCESS,
-    HOST_OOM_KILL_NOTE,
-    OOM_KILL_NOTE,
     EndpointOutcome,
     normalize_completion_error,
 )
@@ -81,7 +78,6 @@ class ReportingEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, ReportRunEndpo
     _automatic_target_notice: str
     _automatic_target_notice_published: bool
     _console_publication_requested: bool
-    _stdout_witness: StdoutWitness | None
     _eda_tool: str | None
     _eda_tools: dict[str, str | None]
 
@@ -107,157 +103,6 @@ def runtime_report_root(endpoint_kind: str) -> Path | None:
 def automatic_target_notice(flow: str, target: str) -> str:
     """Format the announcement for one implicitly selected canonical Target."""
     return f"{flow}: --target omitted; selected Target {target}."
-
-
-class _BufferWitness:
-    """Byte-level tee for :attr:`StdoutWitness.buffer`.
-
-    ``bwave._safe_print``'s legacy-Windows fallback writes encoded bytes
-    straight to ``sys.stdout.buffer``, which bypasses ``write`` entirely.
-    Decoding them back into the text witness keeps "did the endpoint already print
-    this?" honest on that path instead of silently answering no.
-    """
-
-    def __init__(self, wrapped: Any, witness: StdoutWitness) -> None:
-        self.wrapped = wrapped
-        self._witness = witness
-
-    def _record(self, data: Any) -> None:
-        if isinstance(data, (bytes, bytearray, memoryview)):
-            encoding = getattr(self._witness.wrapped, "encoding", None) or "utf-8"
-            self._witness._record(bytes(data).decode(encoding, errors="replace"))
-
-    def write(self, data: Any) -> Any:
-        self._record(data)
-        return self.wrapped.write(data)
-
-    def writelines(self, lines: Any) -> None:
-        chunks = list(lines)
-        for chunk in chunks:
-            self._record(chunk)
-        self.wrapped.writelines(chunks)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.wrapped, name)
-
-
-class StdoutWitness:
-    """A tee that remembers the tail of what a endpoint wrote to ``sys.stdout``.
-
-    Several Booley Flows end ``_run()`` with ``print(report_text)`` — the verdict
-    block belongs on stdout, where a human running ``booley flow`` and an MCP
-    wrapper both see it. Completion publication also emits an otherwise unseen
-    failure ``report_text`` on stderr, so its reason is never trapped in a
-    report.json that may not exist.
-    On any console that merges the two streams every FAIL path therefore
-    rendered its whole verdict block twice (fpu F-28).
-
-    Fixing that per endpoint would need every one of them to cooperate with a flag
-    and would silently regress the moment a new endpoint printed its own report.
-    Instead the base layer observes what actually reached stdout and skips the
-    echo when the text is already there — one fix, all endpoints, no contract to
-    remember. This also covers callers that capture stdout/stderr separately
-    and merge them afterward. Only the tail is retained: enough to cover any
-    report_text an endpoint could plausibly print, bounded so a chatty Specialist
-    cannot grow it.
-
-    Every path stdout offers is teed — ``write``, ``writelines`` and the
-    byte-level ``buffer`` — because an unwitnessed write reads as "the endpoint
-    never printed this", and the wrong answer there costs a diagnostic.
-    """
-
-    _MAX_CHARS = 1 << 20  # 1 MiB of stdout tail
-
-    def __init__(self, wrapped: Any) -> None:
-        self.wrapped = wrapped
-        self._chunks: list[str] = []
-        self._size = 0
-        # True once the ring buffer has dropped a chunk: the retained text no
-        # longer starts at a line boundary, so `saw` must stop trusting
-        # position 0 as one.
-        self._truncated = False
-        self._buffer: _BufferWitness | None = None
-
-    def _record(self, text: str) -> None:
-        """Remember *text* in the bounded tail (no forwarding)."""
-        self._chunks.append(text)
-        self._size += len(text)
-        while self._size > self._MAX_CHARS and len(self._chunks) > 1:
-            self._size -= len(self._chunks.pop(0))
-            self._truncated = True
-
-    def write(self, text: str) -> int:
-        self._record(text)
-        return self.wrapped.write(text)
-
-    def writelines(self, lines: Any) -> None:
-        # Not covered by ``write``: file objects implement writelines natively,
-        # so delegating it through __getattr__ would let a whole verdict block
-        # reach the terminal unwitnessed.
-        chunks = list(lines)
-        for chunk in chunks:
-            self._record(chunk)
-        self.wrapped.writelines(chunks)
-
-    @property
-    def buffer(self) -> Any:
-        """The byte-level stream, teed — see :class:`_BufferWitness`.
-
-        A real attribute so it wins over ``__getattr__``; raises
-        ``AttributeError`` like the wrapped stream would when there is no
-        binary layer (``hasattr(sys.stdout, "buffer")`` must stay truthful).
-        """
-        wrapped_buffer = getattr(self.wrapped, "buffer", None)
-        if wrapped_buffer is None:
-            raise AttributeError("buffer")
-        if self._buffer is None or self._buffer.wrapped is not wrapped_buffer:
-            self._buffer = _BufferWitness(wrapped_buffer, self)
-        return self._buffer
-
-    def __getattr__(self, name: str) -> Any:
-        # flush/fileno/encoding/isatty/... belong to the real stream.
-        return getattr(self.wrapped, name)
-
-    def saw(self, text: str) -> bool:
-        """Whether *text* was printed to stdout as a block of whole lines.
-
-        Line-anchored on purpose. An unanchored substring scan over a megabyte
-        of stdout tail is far too eager: a short report_text — a bare
-        ``"BLOCKED"``, or any ``str(exc)`` — matches the moment those
-        characters appear anywhere inside a streamed agent log, and then the
-        stderr echo, the only place that failure reason exists, disappears.
-        Requiring the text to occupy whole lines still recognises the
-        ``print(report_text)`` this exists for (F-28), while a mention inside a
-        longer line no longer silences the diagnostic.
-
-        The stdout tail is compared without ANSI codes: a Flow may print a
-        coloured console copy of its plain report on a terminal, and that copy
-        still counts as the report having been shown.
-        """
-        return contains_whole_line_block(
-            strip_ansi("".join(self._chunks)), text, leading_truncated=self._truncated
-        )
-
-
-def contains_whole_line_block(blob: str, text: str, *, leading_truncated: bool = False) -> bool:
-    """Return whether *text* appears in *blob* as complete lines.
-
-    Leading indentation belongs to the needle: a block that begins with an
-    indented line (a table header) matches only where that exact indentation
-    starts a line, so an indented echo of a one-line verdict never counts.
-    """
-    needle = (text or "").lstrip("\r\n").rstrip()
-    if not needle:
-        return False
-    start = 0
-    while (idx := blob.find(needle, start)) >= 0:
-        starts_line = blob[idx - 1] == "\n" if idx else not leading_truncated
-        end = idx + len(needle)
-        ends_line = end == len(blob) or blob[end] == "\n"
-        if starts_line and ends_line:
-            return True
-        start = idx + 1
-    return False
 
 
 def emit_progress(endpoint: ReportingEndpoint, line: str) -> None:
@@ -553,132 +398,24 @@ def publish_console_report(endpoint: ReportingEndpoint, result: EndpointOutcome)
         endpoint._automatic_target_notice_published = True
 
 
+def _console_verdict_text(result: EndpointOutcome, *, stream: Any) -> str:
+    """Use ANSI-styled console text on a TTY when it still matches the verdict body."""
+    if result.console_report_text and getattr(stream, "isatty", lambda: False)():
+        plain = strip_ansi(result.console_report_text)
+        if plain and plain in result.report_text:
+            return result.report_text.replace(plain, result.console_report_text, 1)
+    return result.report_text
+
+
 def _publish_console_verdict(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     """Publish the original verdict body before any invocation notice."""
     if not result.report_text:
         return
-    witness = endpoint._stdout_witness
-    # The OOM kill lines lead the result; the Flow's own verdict, printed while it ran, follows them.
-    kill_lines, text = _split_oom_kill_lines(result.report_text)
-    if witness is not None and witness.saw(text):
-        if kill_lines:
-            print(kill_lines, file=sys.stderr, flush=True)
-        return
-    if witness is not None:
-        suffix = _strip_witnessed_base(text, result.detail, witness.saw)
-        if suffix is not None:
-            unseen = "\n".join(filter(None, (kill_lines, suffix)))
-            if result.exit_code != EXIT_SUCCESS or kill_lines:
-                print(unseen, file=sys.stderr, flush=True)
-            elif endpoint.endpoint_kind == "flow" or endpoint.announce_success_report:
-                print(unseen, flush=True)
-            return
     if result.exit_code != EXIT_SUCCESS:
-        print(result.report_text, file=sys.stderr, flush=True)
+        print(_console_verdict_text(result, stream=sys.stderr), file=sys.stderr, flush=True)
         return
     if endpoint.endpoint_kind == "flow" or endpoint.announce_success_report:
-        print(result.report_text, flush=True)
-
-
-def report_text_shown_in_streams(
-    report_text: str,
-    detail: Mapping[str, Any] | None,
-    *,
-    shown_stdout: str,
-    stdout_truncated: bool = False,
-    shown_stderr: str,
-    stderr_truncated: bool = False,
-) -> bool:
-    """Return whether *report_text* is already shown in the displayed stream tails."""
-    if contains_whole_line_block(
-        shown_stdout, report_text, leading_truncated=stdout_truncated
-    ) or contains_whole_line_block(shown_stderr, report_text, leading_truncated=stderr_truncated):
-        return True
-    kill_lines, text = _split_oom_kill_lines(report_text)
-
-    def saw_stdout(block: str) -> bool:
-        return contains_whole_line_block(shown_stdout, block, leading_truncated=stdout_truncated)
-
-    suffix = "" if saw_stdout(text) else _strip_witnessed_base(text, detail or {}, saw_stdout)
-    if suffix is None:
-        return False
-    unseen = "\n".join(filter(None, (kill_lines, suffix)))
-    return contains_whole_line_block(
-        shown_stderr, unseen, leading_truncated=stderr_truncated
-    ) or contains_whole_line_block(shown_stdout, unseen, leading_truncated=stdout_truncated)
-
-
-def _strip_witnessed_base(
-    text: str, detail: Mapping[str, Any], saw: Callable[[str], bool]
-) -> str | None:
-    """Peel post-execution suffixes from *text* until *saw* matches the base verdict."""
-    candidates = _detail_report_suffixes(detail)
-    remaining = text
-    stripped: list[str] = []
-    while remaining:
-        matched = _peel_suffix(remaining, candidates)
-        if matched is None:
-            break
-        remaining, piece = matched
-        stripped.append(piece)
-        if saw(remaining):
-            return "\n".join(reversed(stripped))
-    return None
-
-
-def _peel_suffix(remaining: str, candidates: list[str]) -> tuple[str, str] | None:
-    for index in range(len(candidates) - 1, -1, -1):
-        suffix = candidates[index]
-        marker = f"\n{suffix}"
-        if remaining.endswith(marker):
-            candidates.pop(index)
-            return remaining[: -len(marker)], suffix
-    if "\nCompletion failure (" in remaining:
-        head, tail = remaining.rsplit("\nCompletion failure (", 1)
-        return head, f"Completion failure ({tail}"
-    return None
-
-
-def _detail_report_suffixes(detail: Mapping[str, Any]) -> list[str]:
-    suffixes: list[str] = []
-    warning = detail.get("memory_admission_warning")
-    if isinstance(warning, str) and warning:
-        suffixes.append(warning)
-    fallback = _specialist_fallback_summary(detail)
-    if fallback is not None:
-        suffixes.append(fallback)
-    return suffixes
-
-
-def _specialist_fallback_summary(detail: Mapping[str, Any]) -> str | None:
-    model_note = detail.get("specialist_model")
-    if not isinstance(model_note, Mapping):
-        return None
-    fallback = model_note.get("fallback")
-    model = model_note.get("model")
-    if not isinstance(fallback, Mapping) or not isinstance(model, str):
-        return None
-    first_choice = fallback.get("first_choice")
-    skipped = fallback.get("skipped")
-    if not isinstance(first_choice, str) or not isinstance(skipped, list):
-        return None
-    reasons = [
-        f"{item['model']}: {item['reason']}"
-        for item in skipped
-        if isinstance(item, Mapping)
-        and isinstance(item.get("model"), str)
-        and isinstance(item.get("reason"), str)
-    ]
-    return f"Ran on {model} instead of {first_choice} ({'; '.join(reasons)})."
-
-
-def _split_oom_kill_lines(report_text: str) -> tuple[str, str]:
-    """The OOM kill lines a result leads with, and the rest of it."""
-    lines = report_text.split("\n")
-    count = 0
-    while count < len(lines) and lines[count].startswith((HOST_OOM_KILL_NOTE, OOM_KILL_NOTE)):
-        count += 1
-    return "\n".join(lines[:count]), "\n".join(lines[count:])
+        print(_console_verdict_text(result, stream=sys.stdout), flush=True)
 
 
 def removed_root(endpoint: RunRootEndpoint) -> str | None:

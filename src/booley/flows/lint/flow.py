@@ -1232,7 +1232,6 @@ class LintFlow(BuiltinFlow[LintRequest]):
         errored = [cr for cr in target_results if cr.error]
         if errored:
             summary += "; " + _target_errors_text(errored)
-        print(f"\n{summary}")
         detail: dict[str, Any] = {
             "targets": selectors,
             "scope_unmatched": unmatched,
@@ -1347,7 +1346,6 @@ class LintFlow(BuiltinFlow[LintRequest]):
                 report_path,
                 warnings_as_errors=_lint_warnings_as_errors(self.args.work_dir),
             )
-        print(f"\n{summary}")
 
         return EndpointOutcome(
             exit_code=exit_code, report_text=summary, detail=detail, display_lines=display

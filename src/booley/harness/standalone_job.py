@@ -33,7 +33,7 @@ from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_dir import create_common_folder
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
-from booley.flows.progress_lifecycle import abort_open_progress, after_progress_publication
+from booley.flows.progress_lifecycle import abort_open_progress
 from booley.presentation.job_log_stream import JobLogStream
 from booley.runtime import detached_job, job_records
 from booley.runtime.handles import register_job
@@ -119,6 +119,7 @@ class StandaloneJob:
         self._record = record
         self._root = standalone_jobs_dir(booley_dir)
         self._finished = False
+        self._dying = False
         # The caller's ``BOOLEY_RUN_ID`` an own-run Job replaced; ``discard`` puts it back.
         self._previous_run_id: str | None = None
         # An adopted Job's fds 1 and 2 already are its ``job.log``: nothing to tee.
@@ -333,8 +334,11 @@ class StandaloneJob:
         return restore
 
     def _on_signal(self, signum: int, _frame: FrameType | None) -> None:
-        """Die by the signal once an in-flight progress publication has ended."""
-        after_progress_publication(lambda: self._die_by(signum))
+        """Die by the signal once; ignore a second signal while cleanup is running."""
+        if self._dying:
+            return
+        self._dying = True
+        self._die_by(signum)
 
     def _die_by(self, signum: int) -> None:
         """Abort open Flow progress, write the terminal record, restore the default, re-send."""

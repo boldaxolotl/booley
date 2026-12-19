@@ -9,21 +9,14 @@ from __future__ import annotations
 import json
 import os
 import stat
-import tempfile
-import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
-from booley.core.directories import make_directories
-from booley.core.file_lock import release_file_lock, wait_for_file_lock
+from booley.core.atomic_files import atomic_write_json
 from booley.core.progress_shape import TERMINAL_PHASES, validate_progress_shape
-from booley.core.sharing_retry import (
-    is_transient_read_error,
-    open_with_sharing_retry,
-    replace_file,
-)
+from booley.core.sharing_retry import is_transient_read_error, open_with_sharing_retry
 from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime.regular_file import open_regular_nofollow
 
@@ -35,51 +28,8 @@ class ProgressPublicationError(OSError):
 
 
 # Entered lifecycles not yet terminal: a signal handler that ends the process without
-# unwinding publishes their ``aborted`` state. ``_publication_depth`` counts the main
-# thread's progress publications in flight, and ``_after_publication`` is the callback a
-# signal asked to run once they end. None is locked: a signal handler that took a lock
-# could deadlock against the main thread it interrupted.
+# unwinding publishes their ``aborted`` state.
 _OPEN: set[ProgressLifecycle] = set()
-_publication_depth = 0
-_after_publication: Callable[[], None] | None = None
-
-
-@contextmanager
-def _publication() -> Iterator[None]:
-    """Mark a main-thread progress publication so a signal can wait for it."""
-    global _publication_depth, _after_publication
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    _publication_depth += 1
-    try:
-        yield
-    finally:
-        _publication_depth -= 1
-        callback = _after_publication
-        if _publication_depth == 0 and callback is not None:
-            _after_publication = None
-            _run_marked(callback)
-
-
-def _run_marked(callback: Callable[[], None]) -> None:
-    """Run a signal's callback as a publication: a second signal during it waits for it."""
-    with _publication():
-        callback()
-
-
-def after_progress_publication(callback: Callable[[], None]) -> None:
-    """Run *callback* now or, while the main thread is inside a progress publication, after it.
-
-    For a signal handler that ends the process: ending it mid-publication would keep the
-    progress lock held and the document non-terminal. A call while one is pending keeps
-    the first, and a signal during *callback* itself waits for it.
-    """
-    global _after_publication
-    if _publication_depth == 0:
-        _run_marked(callback)
-    elif _after_publication is None:
-        _after_publication = callback
 
 
 def abort_open_progress() -> None:
@@ -114,38 +64,36 @@ class ProgressLifecycle:
 
     def complete(self) -> None:
         """Publish normal completion, repairing once as aborted on failure."""
-        with _publication():
-            if self._terminal_attempted:
-                raise RuntimeError("progress lifecycle was already terminalized")
+        if self._terminal_attempted:
+            raise RuntimeError("progress lifecycle was already terminalized")
+        try:
+            self._publish("complete")
+        except Exception as first:
             self._terminal_attempted = True
             _OPEN.discard(self)
-            try:
-                self._publish("complete")
-            except Exception as first:
-                with suppress(Exception):
-                    self._publish("aborted")
-                raise ProgressPublicationError(str(first)) from first
+            with suppress(Exception):
+                self._publish("aborted")
+            raise ProgressPublicationError(str(first)) from first
+        self._terminal_attempted = True
+        _OPEN.discard(self)
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> Literal[False]:
         del traceback
         if self._terminal_attempted:
             return False
-        with _publication():
+        try:
+            self._publish_aborted(exc_type)
+        finally:
             self._terminal_attempted = True
             _OPEN.discard(self)
-            self._publish_aborted(exc_type)
         return False
 
     def _publish_aborted(self, exc_type: object) -> None:
         try:
             self._publish("aborted")
-        except Exception as cleanup:  # noqa: BLE001 — retry any publication failure
-            try:
-                self._publish("aborted")
-            except Exception as retry:  # noqa: BLE001 — preserve the original Flow failure
-                if exc_type is None:
-                    message = f"{cleanup}; aborted retry failed: {retry}"
-                    raise ProgressPublicationError(message) from cleanup
+        except Exception as cleanup:
+            if exc_type is None:
+                raise ProgressPublicationError(str(cleanup)) from cleanup
 
 
 def progress_document(
@@ -178,13 +126,12 @@ def progress_document(
     return document
 
 
-def write_progress_json(
-    path: Path, document: Mapping[str, object], *, lock_timeout_s: float = 5
-) -> None:
-    """Atomically publish one progress document under its shared writer lock."""
-    make_directories(path.parent)
-    with _progress_file_lock(path, timeout_s=lock_timeout_s):
-        _write_progress_json_unlocked(path, document)
+def write_progress_json(path: Path, document: Mapping[str, object]) -> None:
+    """Atomically publish one progress document."""
+    if document.get("phase") in TERMINAL_PHASES:
+        document = dict(document)
+        document.pop("active", None)
+    atomic_write_json(path, document)
 
 
 def read_progress_for_run(
@@ -253,7 +200,7 @@ def repair_progress_after_reap(report_roots: Sequence[Path], endpoint: str, run_
     )
     validate_progress_shape(repaired)
     try:
-        _replace_if_unchanged(path, document, repaired)
+        write_progress_json(path, repaired)
     except (OSError, ValueError):
         return False
     return True
@@ -302,59 +249,6 @@ def _has_link_between(path: Path, root: Path) -> bool:
         if current == root:
             return False
         current = current.parent
-
-
-def _replace_if_unchanged(
-    path: Path, original: Mapping[str, object], updated: Mapping[str, object]
-) -> None:
-    with _progress_file_lock(path):
-        current = _read_json_object_nofollow(path)
-        if current != original:
-            raise ValueError("progress changed concurrently")
-        _write_progress_json_unlocked(path, updated)
-
-
-@contextmanager
-def _progress_file_lock(path: Path, *, timeout_s: float = 5) -> Iterator[None]:
-    # The publication ends after the lock is released, so a signal's abort can take it.
-    with _publication(), _held_progress_lock(path, timeout_s=timeout_s):
-        yield
-
-
-@contextmanager
-def _held_progress_lock(path: Path, *, timeout_s: float) -> Iterator[None]:
-    lock_path = path.with_name(".progress.lock")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(lock_path, flags, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise ValueError("progress lock must be a regular file")
-        with os.fdopen(descriptor, "a+", encoding="utf-8") as handle:
-            descriptor = -1
-            wait_for_file_lock(handle, timeout_s=timeout_s)
-            try:
-                yield
-            finally:
-                release_file_lock(handle)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-
-
-def _write_progress_json_unlocked(path: Path, document: Mapping[str, object]) -> None:
-    if document.get("phase") in TERMINAL_PHASES:
-        document = dict(document)
-        document.pop("active", None)
-    descriptor, temporary = tempfile.mkstemp(prefix=".progress-", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(document, stream, sort_keys=True, indent=2, allow_nan=False)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        replace_file(Path(temporary), path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
 
 
 def _read_json_object_nofollow(path: Path) -> dict[str, Any]:
