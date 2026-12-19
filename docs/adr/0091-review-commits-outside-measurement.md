@@ -6,7 +6,9 @@ number; amended 2026-11-11: reviews are declared in `reviews.toml`; amended
 2026-11-14: firmware has no special handling; amended 2026-12-19: a Reviewed
 Commit is local to one clone and one sha; see Amendments; amended 2026-12-19:
 the latest Review Run decides, see
-[#7928](https://github.com/boldaxolotl/booley/issues/7928))
+[#7928](https://github.com/boldaxolotl/booley/issues/7928); amended 2026-12-20:
+only a Review Run against the default Base makes a Reviewed Commit, see
+[#7927](https://github.com/boldaxolotl/booley/issues/7927))
 
 Supersedes ADR 0074's Goal-owned review contract once Goal Mode is removed
 (0.5.0). ADR 0074's verification and waiver rules carry over to
@@ -50,13 +52,18 @@ in `booley measure`.
 - **One bounded loop.** Discovery runs once. The Developer Agent fixes or
   waives every introduced finding at or above `resolve`, commits, and runs
   `booley review --verify`, which re-checks only those findings and adds none.
+  It pairs with a discovery run of the same kind of Base, requested or default.
   What remains open is reported for the human.
-- **Reviewed Commit.** The commit whose latest Review Run, discovery or verify,
-  leaves nothing open at or above `resolve` and had no failed review. An earlier
-  run never decides: discovery is not reproducible, so a later open run
-  outweighs an earlier clean one. It is a record of what happened on that sha,
-  not a reproducible property, and never gates CI. It is independent of Measured
-  Commit; the user may ask for either or both.
+- **Reviewed Commit.** The commit whose latest Review Run against the default
+  Base, discovery or verify, leaves nothing open at or above `resolve` and had
+  no failed review. An earlier run never decides: discovery is not
+  reproducible, so a later open run outweighs an earlier clean one. A run with a
+  requested Base (`--base`) is stored and reported but never decides: the Base
+  is a scope choice, which the Developer Agent must not make (see Context). A
+  commit with no default Base therefore cannot become a Reviewed Commit. It is a
+  record of what happened on that sha, not a reproducible property, and never
+  gates CI. It is independent of Measured Commit; the user may ask for either or
+  both.
 - **Review Run.** One stored `booley review` run, kept under
   `<booley_dir>/common/reviews/<sha>/`. A verify run links to the discovery run
   it checked. Its report lists waivers first and every fix made for a finding.

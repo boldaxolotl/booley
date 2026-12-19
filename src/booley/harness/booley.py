@@ -962,7 +962,10 @@ def _add_review_subparser(sub) -> None:
         help="The commit to review (default: HEAD); uncommitted work is never reviewed",
     )
     parser.add_argument(
-        "--base", metavar="<sha>", help="Compare with this commit instead of the default Base"
+        "--base",
+        metavar="<sha>",
+        help="Compare with this commit instead of the default Base; "
+        "the run never makes a Reviewed Commit",
     )
     parser.add_argument(
         "--target",

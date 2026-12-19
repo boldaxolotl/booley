@@ -437,12 +437,92 @@ def test_the_latest_review_run_of_a_commit_decides(
     assert earlier in stored_markdown(root, commit, verified)  # its verify report too
 
 
+def test_a_requested_base_never_makes_a_reviewed_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#7927: a `--base` that empties the change is stored but never decides the commit."""
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    write(root / "rtl" / "a.sv", A_V2)
+    risky = commit_all(root, "Edit a")
+    write(root / "docs" / "notes.md", "notes\n")
+    tip = commit_all(root, "Add notes")
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--base", "HEAD~1") == 0
+
+    (run,) = stored_runs(root, tip)
+    assert run["base"]["requested"] == risky
+    line = f"Not Reviewed: requested Base {risky[:12]}"
+    assert line in capsys.readouterr().out
+    assert line in stored_markdown(root, tip, run)
+    assert agent.calls == []
+    assert review(monkeypatch, root, "--status") == 1
+    shown = capsys.readouterr().out
+    assert (
+        f"{tip[:12]}: not Reviewed (no Review Run against the default Base; latest discovery "
+        f"Review Run {run['run_id']} used requested Base {risky[:12]})"
+    ) in shown
+    assert "Review Report:" not in shown
+
+    agent.answer([{"issues": [finding(summary=RESET, line=2)]}])
+    assert review(monkeypatch, root) == 1
+    (default,) = [r for r in stored_runs(root, tip) if r["base"]["requested"] is None]
+    for _ in range(2):
+        capsys.readouterr()
+        assert review(monkeypatch, root, "--status") == 1
+        named = f"latest discovery Review Run {default['run_id']} is open"
+        assert named in capsys.readouterr().out
+        assert review(monkeypatch, root, "--base", "HEAD~1") == 0
+
+
+def test_verify_pairs_only_runs_of_the_same_kind_of_base(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#7927: requested and default Base chains stay separate, even at the same sha."""
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    write(root / "rtl" / "a.sv", A_V2)
+    commit = commit_all(root, "Edit a")
+    answer: Any = {"issues": [finding(summary=RESET, line=2)]}
+    agent.answer([answer])
+    assert review(monkeypatch, root, "--base", "main") == 1
+    (requested,) = stored_runs(root, commit)
+    calls = len(agent.calls)
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--verify") == 2
+
+    assert "against the default Base" in capsys.readouterr().err
+    assert len(agent.calls) == calls
+    assert stored_runs(root, commit) == [requested]
+
+    agent.answer([answer])
+    assert review(monkeypatch, root) == 1
+    (default,) = [r for r in stored_runs(root, commit) if r["run_id"] != requested["run_id"]]
+    for arguments, discovery in ((("--base", "main"), requested), ((), default)):
+        still: Any = {"verdicts": [verdict(ids_of(discovery)[RESET], "still_open", "weak")]}
+        agent.answer([still])
+        known = {r["run_id"] for r in stored_runs(root, commit)}
+        assert review(monkeypatch, root, "--verify", *arguments) == 1
+        (verified,) = [r for r in stored_runs(root, commit) if r["run_id"] not in known]
+        assert verified["discovery"]["run_id"] == discovery["run_id"]
+
+
 def test_the_run_stored_last_decides_when_runs_overlap() -> None:
     """#7928: the run that started first but finished last is the latest one."""
     from booley.review.review_run import deciding_run
 
+    base = {"commit": "b" * 40, "requested": None}
     slow = {"run_id": "1-slow", "finished_at": "2026-12-19T00:02:00Z", "outcome": "open"}
     quick = {"run_id": "2-quick", "finished_at": "2026-12-19T00:01:00Z", "outcome": "pass"}
+    slow["base"] = quick["base"] = base
 
     decided = deciding_run([(Path("1-slow.json"), slow), (Path("2-quick.json"), quick)])
 
