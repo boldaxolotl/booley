@@ -154,9 +154,8 @@ A typed reference stores a relative `path` and names its base in `path_base`:
 
 Copying a whole run directory, or the whole report root, keeps every reference
 valid. Copying only a resumed run does not: its report points back into the
-original run. Existing files are never migrated to a newer schema, and a
-directory or schema from Booley 0.4.0 or earlier (`campaign/`,
-`booley.coverage-campaign/v5`) is refused, not read.
+original run. Existing files are never migrated to a newer schema; documents
+with an unsupported `$schema` are refused, not read.
 
 If writing the final report fails, the run exits `2` with
 `detail.completion_error`; results already written stay.

@@ -141,7 +141,6 @@ booley cheat --metrics            # the measuring rules, then each Target's metr
 booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
 booley coverage uncovered <coverage.json> --metric branch --source rtl/fifo.sv
 booley coverage uncovered <coverage.json> --waiver-entries  # pasteable waiver entries
-booley coverage convert-waivers   # convert v1 approval-record waiver files to v2 entries
 booley targets                    # list Targets
 booley targets --for sim          # only Targets a Flow can use
 booley targets <name>             # one Target in detail (Sandbox)
@@ -207,12 +206,11 @@ booley session -C ../other status
 ```
 
 Give it once, before or after the command name. Every command that works on a
-Project accepts it except `coverage` (run `coverage convert-waivers` and
-`coverage uncovered --waiver-entries` from inside the Project checkout);
-`bootstrap`, `projects`, and `eda` don't, because they work on the whole
-machine. Inside the Sandbox, `booley -C <path>` picks the Project the Developer
-Agent opens in. The directory must exist; only `booley init` accepts one that
-Booley hasn't set up yet.
+Project accepts it except `coverage` (run `coverage uncovered --waiver-entries`
+from inside the Project Root) and `worktree prepare` (pass the path
+positionally); `bootstrap`, `projects`, and `eda` don't, because they work on
+the whole machine. The directory must exist; only `booley init` accepts one
+that Booley hasn't set up yet.
 
 If a command misbehaves or this page is wrong, see
 [When Booley itself misbehaves](USAGE.md#when-booley-itself-misbehaves).

@@ -16,20 +16,10 @@ from booley.flows.sim.mode import SimulationMode
 from booley.flows.sim.record_files import read_json_object
 from booley.flows.sim.record_reports import report_link_ancestor
 
-from .codec import (
-    FrozenJson,
-    OlderBooleyRecordError,
-    SimulationRecordIntegrityError,
-    canonical_json_bytes,
-    raise_if_retired,
-)
+from .codec import FrozenJson, SimulationRecordIntegrityError, canonical_json_bytes
 from .model import SimulationAttempt, SimulationRecordManifest, SimulationResult
 from .planning import PLAN_FIELDS, manifest_digest
-from .projection import (
-    READABLE_PROJECTION_SCHEMAS,
-    SIMULATION_CHECKPOINT_SCHEMA,
-    SIMULATION_PROJECTION_SCHEMA,
-)
+from .projection import SIMULATION_CHECKPOINT_SCHEMA, SIMULATION_PROJECTION_SCHEMA
 
 CHECKPOINT_MAX_BYTES = 64 * 1024 * 1024  # 16 MiB plan + 1,000 results + 4,000 observations
 _MAX_INLINE_EVIDENCE_BYTES = 4 * 1024
@@ -243,7 +233,10 @@ def decode_simulation_checkpoint(document: Mapping[str, object]) -> CheckpointRe
     rstr = boundary.require_str_value
     try:
         env = boundary.require_dict(document, field="simulation.json")
-        raise_if_retired(env)
+        if "$schema" in env and env["$schema"] != SIMULATION_PROJECTION_SCHEMA:
+            raise SimulationRecordIntegrityError(
+                f"unsupported simulation.json $schema {env['$schema']!r}"
+            )
         raw_cp = env.get("checkpoint")
         if raw_cp is None:
             raise SimulationRecordIntegrityError(
@@ -251,7 +244,9 @@ def decode_simulation_checkpoint(document: Mapping[str, object]) -> CheckpointRe
             )
         cp = boundary.require_dict(raw_cp, field="checkpoint")
         if cp.get("$schema") != SIMULATION_CHECKPOINT_SCHEMA:
-            raise SimulationRecordIntegrityError("unsupported simulation checkpoint schema")
+            raise SimulationRecordIntegrityError(
+                f"unsupported simulation checkpoint $schema {cp.get('$schema')!r}"
+            )
         complete = boundary.require_bool_value(env.get("complete"), field="complete")
         plan, items = _decode_plan(cp)
         return CheckpointRecovery(
@@ -292,9 +287,8 @@ def probe_checkpoint_envelope(
     env: dict[str, object], *, allow_elab_only: bool = True
 ) -> CheckpointRecovery | None:
     """Decode a parsed ``simulation.json`` as :func:`probe_simulation_checkpoint` does after reading it."""
-    raise_if_retired(env)
     if "checkpoint" not in env:
-        if env.get("$schema") in READABLE_PROJECTION_SCHEMAS and env.get("complete") is True:
+        if env.get("$schema") == SIMULATION_PROJECTION_SCHEMA and env.get("complete") is True:
             return None
         if (
             allow_elab_only
@@ -330,7 +324,7 @@ def _extract_checkpoint_payload(
         return None
     try:
         rec = decode_simulation_checkpoint(doc)
-    except (SimulationRecordIntegrityError, OlderBooleyRecordError) as exc:
+    except SimulationRecordIntegrityError as exc:
         _LOGGER.warning("Ignoring invalid simulation.json checkpoint at %s: %s", path, exc)
         return None
     if rec.simulation_record_id != simulation_record_id or rec.manifest_sha256 != manifest_sha256:

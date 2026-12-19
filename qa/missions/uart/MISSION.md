@@ -151,7 +151,7 @@ Try:
   (`booley -C <project> bootstrap --check-only`,
   `booley -C <project> projects`,
   `booley -C <project> eda installation list`,
-  `booley -C <project> coverage convert-waivers`,
+  `booley -C <project> coverage uncovered <coverage.json>`,
   `booley -C <project> worktree prepare`, and `booley bootstrap -C <project>`),
   duplicate selectors (`booley -C <project> targets --project <project>`), a
   nonexistent path, and an uninitialized existing directory (refused by

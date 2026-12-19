@@ -23,14 +23,10 @@ import pytest
 
 from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError, read_coverage_record
 from booley.flows.sim.execution.contract import SimulationTestOutcome
-from booley.flows.sim.record.codec import canonical_json_bytes, raise_if_retired
+from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.projection import decode_simulation_projection
 from tests.flows.sim.simulation_record_test_support import coverage_invocation
 from tests.flows.sim.test_simulation_record_cocotb_coverage_items import _run_cocotb
-from tests.flows.sim.test_simulation_record_unsupported_formats import (
-    _assert_refused,
-    _assert_unsupported_type,
-)
 from tests.flows.sim.test_simulation_record_unsupported_formats import reports as _reports_fixture
 
 # The report-root fixture of the Part 1 tests, collected here under the same name.
@@ -135,10 +131,10 @@ def test_a_cocotb_attempt_writes_the_record_transport(tmp_path: Path) -> None:
     assert _OLD_TRANSPORT not in schemas
 
 
-# --- AC2: every 0.4.0 document is refused as older ------------------------------------------
+# --- AC2: 0.4.0 projection fails with unsupported-schema error ------------------------------
 
 
-def test_a_0_4_0_projection_is_refused_naming_its_invocation(
+def test_a_0_4_0_projection_is_refused_as_unsupported_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Coverage analysis reads the projection beside a Coverage reference.
@@ -147,19 +143,8 @@ def test_a_0_4_0_projection_is_refused_naming_its_invocation(
     _write(run.target / "simulation.json", _0_4_0_projection("coverage"))
     with pytest.raises(CoverageAnalysisError) as analysed:
         read_coverage_record(run.target / "coverage.json")
-    _assert_refused(str(analysed.value), _OLD_PROJECTION, run.reports / "sim" / "1")
-
-
-def test_a_0_4_0_cocotb_transport_is_refused_as_older() -> None:
-    """Nothing decodes the transport after it is written, so the retired-schema registry is the contract."""
-    document = _json(_FIXTURES / "cocotb" / "cocotb-transport.json")
-    assert document["$schema"] == _OLD_TRANSPORT
-
-    with pytest.raises(ValueError) as refused:
-        raise_if_retired(document)
-
-    _assert_unsupported_type(refused.value)
-    _assert_refused(str(refused.value), _OLD_TRANSPORT)
+    assert f"unsupported Simulation projection $schema {_OLD_PROJECTION!r}" in str(analysed.value)
+    assert "older Booley" not in str(analysed.value)
 
 
 # --- AC3: no old key or kind is an alias -------------------------------------------------------
@@ -195,15 +180,12 @@ def test_old_projection_keys_and_kinds_are_not_aliases(
         decode_simulation_projection(carried, coverage_expected=True)
     refusals.append(str(extra.value))
 
-    # (c) A Booley 0.5 v4 projection still decodes, and still checks its reference kind.
+    # (c) A Booley 0.5 v4 projection is rejected as an unsupported schema.
     older = dict(carried)
     older["$schema"] = "booley.simulation-projection/v4"
-    decoded = decode_simulation_projection(older, coverage_expected=True)
-    assert decoded.trust == "authenticated"
-    older["simulation_record_manifest"] = dict(manifest_reference, kind=_OLD_KINDS[0])
-    with pytest.raises(ValueError, match="manifest reference kind") as kind:
+    with pytest.raises(ValueError, match=r"unsupported Simulation projection \$schema") as v4_err:
         decode_simulation_projection(older, coverage_expected=True)
-    refusals.append(str(kind.value))
+    refusals.append(str(v4_err.value))
 
     # (d) An old evidence kind in a current reference is a mismatch, not accepted.
     altered = json.loads(json.dumps(current))
