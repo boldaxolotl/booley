@@ -362,6 +362,7 @@ def _assert_markdown_report_css(css: str) -> None:
 
 
 def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeypatch):
+    git(world.wt, "checkout", "-q", "-b", "booley/wt's")
     wt_head = _commit_metrics(world.wt, REVIEW_FLAG_TOML)
     other_head = _commit_metrics(world.other)
     digest = "a" * 64
@@ -403,6 +404,7 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
         for fragment in (
             "/assets/dashboard.css",
             "Back to Dashboard",
+            "booley/wt&#39;s",
             '<article class="card markdown-body">',
             "<h1>Heading One</h1>",
             "<h2>Subheading</h2>",

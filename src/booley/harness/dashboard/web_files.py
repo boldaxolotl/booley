@@ -1,41 +1,37 @@
-"""Trusted side-artifact resolution, pinned-root safe opening, and themed file viewer."""
+"""Trusted side-artifact resolution, symlink-safe containment, and themed file viewer."""
 
 from __future__ import annotations
 
 import codecs
 import contextlib
-import errno
 import hashlib
-import html
 import json
 import os
 import re
 import stat
-from collections.abc import Iterator, Sequence
+import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
 
-from starlette.responses import HTMLResponse, Response, StreamingResponse
+from markupsafe import Markup
+from starlette.responses import FileResponse, HTMLResponse, Response
+from starlette.types import Receive, Scope, Send
 
 from booley.core import booley_dir_parts
 from booley.core.path_links import is_link_or_junction
 from booley.harness import standalone_job
+from booley.harness.dashboard import web_templates
 from booley.harness.dashboard.git_worktrees import Registration
 from booley.harness.dashboard.jobs import (
+    FINISHED_JOB_STATES,
     JobView,
     checkout_booley_dir,
     match_root_relative,
     safe_segment,
-    verify_no_symlink_components,
 )
 from booley.harness.dashboard.web_report import render_markdown
-from booley.runtime.regular_file import (
-    open_dir_from_pinned_root,
-    open_from_pinned_root,
-    open_regular_nofollow,
-    pin_trusted_root,
-)
 
 VIEW_MAX_BYTES = 256 * 1024
 MAX_DIRECTORY_ENTRIES = 200
@@ -55,14 +51,14 @@ _SHARED_REPORT_DIRS = frozenset({"flow-reports", "mcp-tool-reports"})
 
 
 @dataclass(frozen=True)
-class PinnedFile:
-    """An authorized file expressed relative to a resolved trusted root."""
+class ViewableFile:
+    """An authorized regular file resolved within a trusted Dashboard root."""
 
-    root: Path
-    relative: Path
+    path: Path
     display_path: str
     kind: str
     size: int | None = None
+    mutable: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,6 +69,17 @@ class IndexRow:
     href: str
     size: int | None
     subtitle: str = ""
+
+
+class _SnapshotFileResponse(FileResponse):
+    """Serve a temporary snapshot via ``FileResponse`` and delete it once the transfer ends."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with contextlib.suppress(OSError):
+                Path(self.path).unlink(missing_ok=True)
 
 
 def card_key(job: JobView) -> str:
@@ -144,41 +151,86 @@ def job_artifacts_url(worktree: Path, job_key: str) -> str:
     )
 
 
-def _safe_resolve(path: Path) -> Path | None:
+def _safe_resolve(path: Path, *, strict: bool = False) -> Path | None:
     try:
-        return path.resolve()
+        return path.resolve(strict=strict)
     except (OSError, ValueError, RuntimeError):
         return None
 
 
-def _root_pair(path: Path | None) -> tuple[Path, Path] | None:
+def _trusted_root(path: Path | None) -> tuple[Path, Path] | None:
     if path is None:
         return None
-    return path, _safe_resolve(path) or path
+    try:
+        st = path.lstat()
+        if is_link_or_junction(st, any_reparse_point=True) or not stat.S_ISDIR(st.st_mode):
+            return None
+        return path, path.resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
-def _anchor_for(scope: Path, anchors: Sequence[tuple[Path, Path]]) -> tuple[Path, Path]:
-    scope_res = _safe_resolve(scope)
-    for logical, resolved in anchors:
+def _resolve_scope(scope: Path, anchors: Sequence[tuple[Path, Path]]) -> Path | None:
+    for logical, resolved_anchor in anchors:
+        if scope == logical:
+            expected = resolved_anchor
+        elif (matched := match_root_relative(scope, logical)) is not None:
+            expected = resolved_anchor / matched[1]
+        else:
+            continue
+        resolved = _safe_resolve(expected, strict=True)
         if (
-            match_root_relative(scope, logical) is not None
-            or scope == logical
-            or (scope_res is not None and scope_res == resolved)
+            resolved is None
+            or resolved != expected
+            or not resolved.is_relative_to(resolved_anchor)
         ):
-            return logical, resolved
-    return scope, scope_res or scope
+            return None
+        with contextlib.suppress(OSError):
+            return resolved if stat.S_ISDIR(resolved.stat().st_mode) else None
+        return None
+    return None
+
+
+def _trusted_job_root(
+    job_root: Path, booley_dir: Path, booley_pair: tuple[Path, Path] | None
+) -> tuple[Path, Path] | None:
+    if job_root == booley_dir or match_root_relative(job_root, booley_dir) is not None:
+        resolved = _resolve_scope(job_root, (booley_pair,)) if booley_pair is not None else None
+        return None if resolved is None else (job_root, resolved)
+    return _trusted_root(job_root)
+
+
+def _contained_regular_file(
+    candidate: Path, allowed_root: Path, *, excluded: Sequence[Path] = ()
+) -> tuple[Path, os.stat_result] | None:
+    resolved = _safe_resolve(candidate, strict=True)
+    if (
+        resolved is None
+        or resolved == allowed_root
+        or not resolved.is_relative_to(allowed_root)
+        or any(resolved == ex or resolved.is_relative_to(ex) for ex in excluded)
+    ):
+        return None
+    with contextlib.suppress(OSError):
+        st = resolved.stat()
+        return (resolved, st) if stat.S_ISREG(st.st_mode) else None
+    return None
 
 
 def _job_scopes(
-    job: JobView, worktree: Path, cb: Path | None, booley_dir: Path
-) -> list[tuple[Path, Path, Path]]:
+    job: JobView,
+    worktree: Path,
+    booley_dir: Path,
+    booley_pair: tuple[Path, Path] | None,
+    cb_pair: tuple[Path, Path] | None,
+) -> list[tuple[Path, Path]]:
     anchors = [
         p
         for p in (
-            _root_pair(booley_dir),
-            _root_pair(cb),
-            _root_pair(job.root),
-            (worktree, worktree),
+            booley_pair,
+            cb_pair,
+            _trusted_job_root(job.root, booley_dir, booley_pair),
+            _trusted_root(worktree),
         )
         if p is not None
     ]
@@ -188,7 +240,7 @@ def _job_scopes(
     scopes.append(job.root / job.record.run_id)
     if job.root == standalone_job.standalone_jobs_dir(booley_dir):
         scopes.append(standalone_job.standalone_log_root(booley_dir) / job.record.run_id)
-    return [(s, *_anchor_for(s, anchors)) for s in scopes]
+    return [(s, r) for s in scopes if (r := _resolve_scope(s, anchors)) is not None]
 
 
 def _forbidden_broad_dirs(root: Path) -> tuple[Path, ...]:
@@ -212,7 +264,10 @@ def _forbidden_broad_dirs(root: Path) -> tuple[Path, ...]:
 
 
 def _broad_exclusions(
-    worktree: Path, registrations: Sequence[Registration], booley_res: Path, cb_res: Path | None
+    worktree: Path,
+    registrations: Sequence[Registration],
+    booley_res: Path | None,
+    cb_res: Path | None,
 ) -> tuple[Path, ...]:
     excluded: list[Path] = [worktree / ".git"]
     if cb_res is not None:
@@ -232,26 +287,21 @@ def _broad_exclusions(
     return tuple(excluded)
 
 
-def _match_artifact_scope(
+def _resolve_artifact_file(
     candidate: Path,
-    per_job: Sequence[tuple[Path, Path, Path]],
+    per_job: Sequence[tuple[Path, Path]],
     broad: Sequence[tuple[Path, Path]],
     excluded: Sequence[Path],
-) -> tuple[Path, Path] | None:
-    for scope, anchor_logical, anchor_resolved in per_job:
-        if match_root_relative(candidate, scope) is not None:
-            matched = match_root_relative(candidate, anchor_logical)
-            if matched is not None:
-                return anchor_resolved, matched[1]
+) -> tuple[Path, os.stat_result] | None:
+    for scope_logical, scope_resolved in per_job:
+        if (matched := match_root_relative(candidate, scope_logical)) is not None:
+            return _contained_regular_file(scope_resolved / matched[1], scope_resolved)
     for root_logical, root_resolved in broad:
-        matched = match_root_relative(candidate, root_logical)
-        if matched is None:
-            continue
-        rel = matched[1]
-        full = root_resolved / rel
-        if any(full == ex or full.is_relative_to(ex) for ex in excluded):
-            return None
-        return root_resolved, rel
+        if (matched := match_root_relative(candidate, root_logical)) is not None:
+            unresolved = root_resolved / matched[1]
+            if any(unresolved == ex or unresolved.is_relative_to(ex) for ex in excluded):
+                return None
+            return _contained_regular_file(unresolved, root_resolved, excluded=excluded)
     return None
 
 
@@ -263,53 +313,42 @@ def _primary_ids(job: JobView) -> tuple[set[str], set[tuple[int, int]]]:
             continue
         strings.add(str(p))
         with contextlib.suppress(OSError):
-            st = p.lstat()
+            st = p.stat()
             inodes.add((st.st_dev, st.st_ino))
     return strings, inodes
 
 
 def trusted_side_artifacts(
     job: JobView, worktree: Path, registrations: Sequence[Registration], booley_dir: Path
-) -> tuple[PinnedFile, ...]:
+) -> tuple[ViewableFile, ...]:
     """Resolve and deduplicate trusted side artifacts owned by *job* under *worktree*."""
-    booley_res = _safe_resolve(booley_dir) or booley_dir
+    booley_pair = _trusted_root(booley_dir)
     cb = checkout_booley_dir(worktree)
-    cb_res = _safe_resolve(cb) if cb is not None else None
-    per_job = _job_scopes(job, worktree, cb, booley_dir)
-    broad = [p for p in (_root_pair(cb), (worktree, worktree)) if p is not None]
-    excluded = _broad_exclusions(worktree, registrations, booley_res, cb_res)
+    cb_pair = _trusted_root(cb)
+    wt_pair = _trusted_root(worktree)
+    per_job = _job_scopes(job, worktree, booley_dir, booley_pair, cb_pair)
+    broad = [pair for pair in (cb_pair, wt_pair) if pair is not None]
+    excluded = _broad_exclusions(
+        worktree,
+        registrations,
+        booley_pair[1] if booley_pair is not None else _safe_resolve(booley_dir),
+        cb_pair[1] if cb_pair is not None else (_safe_resolve(cb) if cb is not None else None),
+    )
     primary_str, seen_ids = _primary_ids(job)
-    out: list[PinnedFile] = []
+    mutable = job.state not in FINISHED_JOB_STATES
+    out: list[ViewableFile] = []
     for raw in job.artifacts:
         if not raw or "\x00" in raw or raw in primary_str:
             continue
         candidate = Path(raw)
         if not candidate.is_absolute() or ".." in candidate.parts:
             continue
-        matched = _match_artifact_scope(candidate, per_job, broad, excluded)
-        if matched is None:
+        found = _resolve_artifact_file(candidate, per_job, broad, excluded)
+        if found is None or (found[1].st_dev, found[1].st_ino) in seen_ids:
             continue
-        anchor, rel = matched
-        st = verify_no_symlink_components(anchor, rel, directory=False)
-        if st is None or (st.st_dev, st.st_ino) in seen_ids:
-            continue
-        seen_ids.add((st.st_dev, st.st_ino))
-        out.append(PinnedFile(anchor, rel, raw, "artifact", st.st_size))
+        seen_ids.add((found[1].st_dev, found[1].st_ino))
+        out.append(ViewableFile(found[0], raw, "artifact", found[1].st_size, mutable=mutable))
     return tuple(out)
-
-
-def open_pinned_regular_file(root: Path, relative: Path) -> tuple[int, os.stat_result]:
-    """Open regular file *relative* under *root* without following symlinks or reparse points."""
-    if os.name == "nt":  # pragma: no cover
-        if verify_no_symlink_components(root, relative, directory=False) is None:
-            raise OSError(errno.ELOOP, "unsafe path component", root / relative)
-        fd = open_regular_nofollow(root / relative)
-        return fd, os.fstat(fd)
-    root_fd = pin_trusted_root(root)
-    try:
-        return open_from_pinned_root(root_fd, relative)
-    finally:
-        os.close(root_fd)
 
 
 def _match_job_file(
@@ -318,172 +357,122 @@ def _match_job_file(
     worktree: Path,
     registrations: Sequence[Registration],
     booley_dir: Path,
-) -> PinnedFile | None:
+    booley_pair: tuple[Path, Path] | None,
+) -> ViewableFile | None:
     if job.log_path and job.log_path == wanted:
-        for logical, resolved in (
-            (booley_dir, _safe_resolve(booley_dir) or booley_dir),
-            (job.root, _safe_resolve(job.root) or job.root),
-        ):
-            if (matched := match_root_relative(Path(job.log_path), logical)) is not None:
-                return PinnedFile(resolved, matched[1], job.log_path, "log")
+        job_pair = _trusted_job_root(job.root, booley_dir, booley_pair)
+        anchors = [p for p in (booley_pair, job_pair) if p is not None]
+        log_dirs = [job.root / job.record.run_id]
+        if job.root == standalone_job.standalone_jobs_dir(booley_dir):
+            log_dirs.append(standalone_job.standalone_log_root(booley_dir) / job.record.run_id)
+        for scope_logical in log_dirs:
+            if (matched := match_root_relative(Path(job.log_path), scope_logical)) is None:
+                continue
+            scope_resolved = _resolve_scope(scope_logical, anchors)
+            if scope_resolved is None:
+                continue
+            found = _contained_regular_file(scope_resolved / matched[1], scope_resolved)
+            if found is not None:
+                return ViewableFile(
+                    found[0],
+                    job.log_path,
+                    "log",
+                    found[1].st_size,
+                    mutable=job.state not in FINISHED_JOB_STATES,
+                )
     for artifact in trusted_side_artifacts(job, worktree, registrations, booley_dir):
         if artifact.display_path == wanted:
             return artifact
     return None
 
 
-def resolve_and_open_viewable_file(
+def resolve_viewable_file(
     jobs: Sequence[JobView],
     worktree: Path,
     registrations: Sequence[Registration],
     booley_dir: Path,
     wanted_path: str,
-) -> tuple[PinnedFile, int, os.stat_result] | None:
-    """Authorize *wanted_path* against *worktree*'s Jobs and open its verified descriptor."""
-    with contextlib.ExitStack() as stack:
-        pinned_roots: dict[Path, int] = {}
-        if os.name != "nt":
-            booley_res = _safe_resolve(booley_dir) or booley_dir
-            roots: list[Path] = [worktree, booley_res]
-            if (cb := checkout_booley_dir(worktree)) is not None and (
-                cb_res := _safe_resolve(cb)
-            ) is not None:
-                roots.append(cb_res)
-            for job in jobs:
-                jr = _safe_resolve(job.root)
-                if jr is not None and not jr.is_relative_to(booley_res):
-                    roots.append(jr)
-            for root in dict.fromkeys(roots):
-                with contextlib.suppress(OSError):
-                    rfd = pin_trusted_root(root)
-                    stack.callback(os.close, rfd)
-                    pinned_roots[root] = rfd
-        for job in jobs:
-            pinned = _match_job_file(job, wanted_path, worktree, registrations, booley_dir)
-            if pinned is None:
-                continue
-            try:
-                if os.name != "nt" and pinned.root in pinned_roots:
-                    fd, st = open_from_pinned_root(pinned_roots[pinned.root], pinned.relative)
-                else:
-                    fd, st = open_pinned_regular_file(pinned.root, pinned.relative)
-                return pinned, fd, st
-            except OSError:
-                return None
+) -> ViewableFile | None:
+    """Authorize *wanted_path* against *worktree*'s Jobs and return its resolved file."""
+    booley_pair = _trusted_root(booley_dir)
+    for job in jobs:
+        resolved = _match_job_file(
+            job, wanted_path, worktree, registrations, booley_dir, booley_pair
+        )
+        if resolved is not None:
+            return resolved
     return None
 
 
-def _transcript_dir_anchor(
-    job: JobView, worktree: Path, booley_dir: Path
-) -> tuple[Path, Path] | None:
-    anchors: list[tuple[Path, Path]] = []
-    for pair in (
-        _root_pair(booley_dir),
-        _root_pair(checkout_booley_dir(worktree)),
-        (worktree, worktree),
-    ):
-        if pair is not None:
-            anchors.append(pair)
-    parent = job.root.parent
-    try:
-        st = parent.lstat()
-    except OSError:
-        st = None
-    if (
-        st is not None
-        and not is_link_or_junction(st, any_reparse_point=True)
-        and (pair := _root_pair(parent))
-    ):
-        anchors.append(pair)
-    candidate = Path(job.transcript_dir)
-    for logical, resolved in anchors:
-        if (matched := match_root_relative(candidate, logical)) is not None:
-            return resolved, matched[1]
-    return None
-
-
-def _scan_dir_regular_files(target: int | Path) -> tuple[list[tuple[str, int]], bool, bool]:
-    entries: list[tuple[str, int]] = []
-    scanned, scan_truncated = 0, False
-    with os.scandir(target) as it:
-        for de in it:
-            if scanned >= MAX_DIRECTORY_SCAN:
-                scan_truncated = True
-                break
-            scanned += 1
-            if not is_valid_entry_name(de.name):
-                continue
-            with contextlib.suppress(OSError):
-                st = (
-                    os.stat(de.name, dir_fd=target, follow_symlinks=False)
-                    if isinstance(target, int)
-                    else de.stat(follow_symlinks=False)
-                )
-                if not is_link_or_junction(st, any_reparse_point=True) and stat.S_ISREG(
-                    st.st_mode
-                ):
-                    entries.append((de.name, st.st_size))
-    entries.sort(key=lambda item: item[0])
-    return entries[:MAX_DIRECTORY_ENTRIES], len(entries) > MAX_DIRECTORY_ENTRIES, scan_truncated
-
-
-def _list_pinned_regular_files(
-    root: Path, relative: Path
-) -> tuple[list[tuple[str, int]], bool, bool]:
-    if os.name == "nt":  # pragma: no cover
-        if verify_no_symlink_components(root, relative, directory=True) is None:
-            raise OSError(errno.ELOOP, "unsafe directory component", root / relative)
-        return _scan_dir_regular_files(root / relative)
-    root_fd = pin_trusted_root(root)
-    try:
-        dir_fd = open_dir_from_pinned_root(root_fd, relative)
-    finally:
-        os.close(root_fd)
-    try:
-        return _scan_dir_regular_files(dir_fd)
-    finally:
-        os.close(dir_fd)
-
-
-def _find_transcript_anchor(
+def _resolve_transcript_dir(
     jobs: Sequence[JobView], worktree: Path, booley_dir: Path, wanted_dir: str
-) -> tuple[Path, Path] | None:
+) -> tuple[Path, bool] | None:
+    booley_pair = _trusted_root(booley_dir)
+    base_anchors = [
+        p
+        for p in (
+            booley_pair,
+            _trusted_root(checkout_booley_dir(worktree)),
+            _trusted_root(worktree),
+        )
+        if p is not None
+    ]
+    resolved_dir: Path | None = None
+    mutable = False
     for job in jobs:
         if job.transcript_dir and job.transcript_dir == wanted_dir:
-            return _transcript_dir_anchor(job, worktree, booley_dir)
-    return None
+            if job.state not in FINISHED_JOB_STATES:
+                mutable = True
+            if resolved_dir is None:
+                parent_pair = _trusted_job_root(job.root.parent, booley_dir, booley_pair)
+                anchors = [*base_anchors, *((parent_pair,) if parent_pair is not None else ())]
+                resolved_dir = _resolve_scope(Path(job.transcript_dir), anchors)
+    return None if resolved_dir is None else (resolved_dir, mutable)
 
 
 def resolve_and_list_transcript_dir(
     jobs: Sequence[JobView], worktree: Path, booley_dir: Path, wanted_dir: str
 ) -> tuple[list[tuple[str, int]], bool, bool] | None:
     """Authorize *wanted_dir* against *worktree*'s Jobs and list its regular files."""
-    anchored = _find_transcript_anchor(jobs, worktree, booley_dir, wanted_dir)
-    if anchored is None:
+    found_dir = _resolve_transcript_dir(jobs, worktree, booley_dir, wanted_dir)
+    if found_dir is None:
         return None
+    resolved_dir, _ = found_dir
+    entries: list[tuple[str, int]] = []
+    scanned, scan_truncated = 0, False
     try:
-        return _list_pinned_regular_files(*anchored)
+        with os.scandir(resolved_dir) as it:
+            for de in it:
+                if scanned >= MAX_DIRECTORY_SCAN:
+                    scan_truncated = True
+                    break
+                scanned += 1
+                if is_valid_entry_name(de.name) and (
+                    found := _contained_regular_file(resolved_dir / de.name, resolved_dir)
+                ):
+                    entries.append((de.name, found[1].st_size))
     except OSError:
         return None
+    entries.sort(key=lambda item: item[0])
+    return entries[:MAX_DIRECTORY_ENTRIES], len(entries) > MAX_DIRECTORY_ENTRIES, scan_truncated
 
 
-def resolve_and_open_transcript_entry(
+def resolve_transcript_entry(
     jobs: Sequence[JobView], worktree: Path, booley_dir: Path, wanted_dir: str, entry: str
-) -> tuple[PinnedFile, int, os.stat_result] | None:
-    """Authorize *entry* inside *wanted_dir* and open its verified regular-file descriptor."""
+) -> ViewableFile | None:
+    """Authorize *entry* inside *wanted_dir* and return its resolved regular file."""
     if not is_valid_entry_name(entry):
         return None
-    anchored = _find_transcript_anchor(jobs, worktree, booley_dir, wanted_dir)
-    if anchored is None:
+    found_dir = _resolve_transcript_dir(jobs, worktree, booley_dir, wanted_dir)
+    if found_dir is None:
         return None
-    anchor, rel = anchored
-    entry_rel = rel / entry
-    try:
-        fd, st = open_pinned_regular_file(anchor, entry_rel)
-    except OSError:
+    resolved_dir, mutable = found_dir
+    found = _contained_regular_file(resolved_dir / entry, resolved_dir)
+    if found is None:
         return None
-    pinned = PinnedFile(anchor, entry_rel, str(Path(wanted_dir) / entry), "transcript", st.st_size)
-    return pinned, fd, st
+    return ViewableFile(
+        found[0], str(Path(wanted_dir) / entry), "transcript", found[1].st_size, mutable=mutable
+    )
 
 
 def resolve_job_artifacts(
@@ -492,7 +481,7 @@ def resolve_job_artifacts(
     registrations: Sequence[Registration],
     booley_dir: Path,
     job_key: str,
-) -> tuple[JobView, tuple[PinnedFile, ...]] | None:
+) -> tuple[JobView, tuple[ViewableFile, ...]] | None:
     """Authorize *job_key* against *worktree*'s Jobs and return its trusted side artifacts."""
     for job in jobs:
         if card_key(job) != job_key:
@@ -500,21 +489,6 @@ def resolve_job_artifacts(
         artifacts = trusted_side_artifacts(job, worktree, registrations, booley_dir)
         return (job, artifacts) if artifacts else None
     return None
-
-
-def _read_bounded(fd: int, limit: int) -> bytes:
-    chunks: list[bytes] = []
-    remaining = limit
-    try:
-        while remaining > 0:
-            chunk = os.read(fd, min(_RAW_CHUNK_BYTES, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-    finally:
-        os.close(fd)
-    return b"".join(chunks)
 
 
 def _format_size(size: int) -> str:
@@ -548,99 +522,77 @@ def _pretty_json(text: str) -> str:
     return text
 
 
-def _render_body(
-    pinned: PinnedFile, text: str | None, *, truncated: bool, total: int, dl_url: str
-) -> str:
-    if text is None:
-        return (
-            '<div class="card viewer-notice">'
-            f"<p>Binary or non-UTF-8 file ({_format_size(total)}). Inline preview is unavailable.</p>"
-            f'<p><a class="btn" href="{html.escape(dl_url)}">Download file</a></p></div>'
-        )
-    suffix = Path(pinned.display_path).suffix.lower()
-    if pinned.kind in {"artifact", "transcript"} and suffix in {".md", ".markdown"}:
-        return (
-            f'<article class="card markdown-body">'
-            f"{render_markdown(text, allow_images=False)}</article>"
-        )
-    if pinned.kind in {"artifact", "transcript"} and suffix == ".json" and not truncated:
-        text = _pretty_json(text)
-    return f'<pre class="card viewer-pre"><code>{html.escape(text, quote=True)}</code></pre>'
+def _preview_body(
+    target: ViewableFile, text: str | None, *, truncated: bool
+) -> tuple[Markup | None, str | None]:
+    if text is None or target.kind not in {"artifact", "transcript"}:
+        return None, text
+    suffix = Path(target.display_path).suffix.lower()
+    if suffix in {".md", ".markdown"}:
+        return Markup(render_markdown(text, allow_images=False)), text
+    if suffix == ".json" and not truncated:
+        return None, _pretty_json(text)
+    return None, text
 
 
-def _viewer_shell(title: str, subtitle: str, actions_html: str, main_html: str) -> Response:
-    esc_title = html.escape(title, quote=True)
-    esc_sub = html.escape(subtitle, quote=True)
-    page = (
-        '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        f"<title>{esc_title} — Booley Dashboard</title>\n"
-        '<link rel="stylesheet" href="/assets/dashboard.css">\n'
-        '<script src="/assets/theme.js"></script>\n</head>\n<body>\n'
-        '<header class="topbar"><div class="topbar-inner"><div class="topbar-row">'
-        f'<div class="wt-identity"><span class="brand">{esc_title}</span>'
-        f'<span class="wt-path mono" title="{esc_sub}">{esc_sub}</span></div>'
-        '<div class="topbar-actions">'
-        '<button id="theme-toggle" type="button" data-theme-toggle'
-        ' aria-label="Switch to light theme" title="Switch to light theme">Light</button>'
-        f"{actions_html}</div>"
-        "</div></div></header>\n"
-        f'<main class="viewer-main">\n{main_html}\n</main>\n</body>\n</html>\n'
-    )
-    return HTMLResponse(page.encode(errors="replace"), headers=_VIEW_PAGE_HEADERS)
+def _read_preview(path: Path) -> tuple[bytes, int] | None:
+    try:
+        with path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            return fh.read(VIEW_MAX_BYTES + 1), st.st_size
+    except OSError:
+        return None
 
 
 def render_file_response(
-    pinned: PinnedFile,
+    target: ViewableFile,
     worktree: Path,
-    fd: int,
-    st: os.stat_result,
     *,
     raw_url: str | None = None,
     dl_url: str | None = None,
     extra_back: tuple[str, str] | None = None,
-) -> Response:
-    """Read a bounded prefix from *fd* and render a Booley Dashboard-themed HTML viewer page."""
-    raw = _read_bounded(fd, VIEW_MAX_BYTES + 1)
-    truncated = len(raw) > VIEW_MAX_BYTES or st.st_size > VIEW_MAX_BYTES
-    total = max(st.st_size, len(raw))
+) -> Response | None:
+    """Read a bounded prefix of *target* and render a Booley Dashboard-themed HTML viewer page."""
+    loaded = _read_preview(target.path)
+    if loaded is None:
+        return None
+    raw, size = loaded
+    truncated = len(raw) > VIEW_MAX_BYTES or size > VIEW_MAX_BYTES
+    total = max(size, len(raw))
     text = _decode_preview(raw[:VIEW_MAX_BYTES], truncated=truncated)
     back = "/?" + urlencode({"worktree": str(worktree)}, errors="replace")
-    raw_href = (
-        file_view_url(worktree, pinned.display_path, raw=True) if raw_url is None else raw_url
-    )
-    dl_href = (
-        file_view_url(worktree, pinned.display_path, raw=True, download=True)
-        if dl_url is None
-        else dl_url
-    )
-    raw_btn = (
-        ""
-        if text is None
-        else f'<a class="btn" href="{html.escape(raw_href, quote=True)}">Raw</a>'
-    )
-    extra_btn = (
-        ""
-        if extra_back is None
-        else f'<a class="btn" href="{html.escape(extra_back[1], quote=True)}">'
-        f"{html.escape(extra_back[0], quote=True)}</a>"
-    )
-    actions = (
-        f'<a class="btn" href="{html.escape(back, quote=True)}">Back to Dashboard</a>'
-        f'{extra_btn}{raw_btn}<a class="btn" href="{html.escape(dl_href, quote=True)}">Download</a>'
-    )
+    raw_href = raw_url or file_view_url(worktree, target.display_path, raw=True)
+    dl_href = dl_url or file_view_url(worktree, target.display_path, raw=True, download=True)
+    actions = [("Back to Dashboard", back)]
+    if extra_back is not None:
+        actions.append(extra_back)
+    if text is not None:
+        actions.append(("Raw", raw_href))
+    actions.append(("Download", dl_href))
+    markdown_html, body_text = _preview_body(target, text, truncated=truncated)
+    heading = Path(target.display_path).name
     notice = (
-        ""
-        if not truncated or text is None
-        else '<div class="card viewer-warn">'
-        f"Showing first {_format_size(VIEW_MAX_BYTES)} of {_format_size(total)} ({total} bytes). "
-        f'<a href="{html.escape(raw_href, quote=True)}">View raw</a> · '
-        f'<a href="{html.escape(dl_href, quote=True)}">Download</a></div>\n'
+        f"Showing first {_format_size(VIEW_MAX_BYTES)} of {_format_size(total)} ({total} bytes)."
+        if truncated and text is not None
+        else None
     )
-    body = _render_body(pinned, text, truncated=truncated, total=total, dl_url=dl_href)
-    return _viewer_shell(
-        Path(pinned.display_path).name, pinned.display_path, actions, f"{notice}{body}"
+    page = web_templates.render_template(
+        "file_viewer.html",
+        title=f"{heading} — Booley Dashboard",
+        heading=heading,
+        subtitle=target.display_path,
+        actions=actions,
+        main_class="viewer-main",
+        truncated_notice=notice,
+        raw_href=raw_href,
+        dl_href=dl_href,
+        binary_size_text=_format_size(total) if text is None else None,
+        markdown_html=markdown_html,
+        text=body_text,
     )
+    return HTMLResponse(page, headers=_VIEW_PAGE_HEADERS)
 
 
 def render_index_response(
@@ -654,35 +606,27 @@ def render_index_response(
 ) -> Response:
     """Render a Booley Dashboard-themed index page listing *rows* with a Back to Dashboard link."""
     back = "/?" + urlencode({"worktree": str(worktree)}, errors="replace")
-    actions = f'<a class="btn" href="{html.escape(back, quote=True)}">Back to Dashboard</a>'
-    warn = (
-        f'<div class="card viewer-warn">{html.escape(notice, quote=True)}</div>\n'
-        if notice
-        else ""
+    formatted_rows = [
+        {
+            "label": row.label,
+            "href": row.href,
+            "subtitle": row.subtitle,
+            "size_text": _format_size(row.size) if row.size is not None else None,
+        }
+        for row in rows
+    ]
+    page = web_templates.render_template(
+        "file_index.html",
+        title=f"{title} — Booley Dashboard",
+        heading=title,
+        subtitle=subtitle,
+        actions=(("Back to Dashboard", back),),
+        main_class="viewer-main",
+        notice=notice,
+        empty_message=empty_message,
+        rows=formatted_rows,
     )
-    if not rows:
-        body = f'<div class="card viewer-notice"><p>{html.escape(empty_message, quote=True)}</p></div>'
-    else:
-        items = [
-            f'<a class="viewer-list-row" href="{html.escape(row.href, quote=True)}">'
-            f'<span class="viewer-list-main"><span class="viewer-list-name">'
-            f"{html.escape(row.label, quote=True)}</span>"
-            + (
-                f'<span class="viewer-list-sub mono">{html.escape(row.subtitle, quote=True)}</span>'
-                if row.subtitle
-                else ""
-            )
-            + "</span>"
-            + (
-                f'<span class="viewer-list-size mono">{_format_size(row.size)}</span>'
-                if row.size is not None
-                else ""
-            )
-            + "</a>"
-            for row in rows
-        ]
-        body = '<div class="card viewer-list">\n' + "\n".join(items) + "\n</div>"
-    return _viewer_shell(title, subtitle, actions, f"{warn}{body}")
+    return HTMLResponse(page, headers=_VIEW_PAGE_HEADERS)
 
 
 def render_transcript_dir_response(
@@ -717,7 +661,7 @@ def render_transcript_dir_response(
 
 
 def render_artifacts_index_response(
-    worktree: Path, job: JobView, artifacts: Sequence[PinnedFile], labels: Sequence[str]
+    worktree: Path, job: JobView, artifacts: Sequence[ViewableFile], labels: Sequence[str]
 ) -> Response:
     """Render the Job side-artifacts overflow index for *artifacts*."""
     truncated = len(artifacts) > MAX_DIRECTORY_ENTRIES
@@ -739,40 +683,52 @@ def render_artifacts_index_response(
     )
 
 
-def stream_raw_response(pinned: PinnedFile, fd: int, *, download: bool) -> StreamingResponse:
-    """Stream *fd* as chunked raw/download bytes without setting ``Content-Length``."""
+def _write_bounded_snapshot(source: Path) -> Path | None:
+    tmp_path: Path | None = None
     try:
-        fh = os.fdopen(fd, "rb")
-    except OSError:
-        os.close(fd)
-        raise
-    try:
-        first = fh.read(8192)
-    except OSError:
-        fh.close()
-        raise
-    is_binary = _decode_preview(first, truncated=len(first) == 8192) is None
-    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(pinned.display_path).name) or "file"
-    as_attachment = download or is_binary
-    headers = {
-        **_RAW_HEADERS,
-        "Content-Disposition": f'{"attachment" if as_attachment else "inline"}; filename="{safe_name}"',
-    }
-    media_type = "application/octet-stream" if as_attachment else "text/plain; charset=utf-8"
-
-    def chunks() -> Iterator[bytes]:
-        sent = 0
-        try:
-            if first:
-                sent += len(first)
-                yield first
-            while sent < _RAW_STREAM_MAX_BYTES:
-                data = fh.read(min(_RAW_CHUNK_BYTES, _RAW_STREAM_MAX_BYTES - sent))
-                if not data:
+        with (
+            source.open("rb") as src,
+            tempfile.NamedTemporaryFile(prefix="booley-raw-", delete=False) as dst,
+        ):
+            tmp_path = Path(dst.name)
+            remaining = _RAW_STREAM_MAX_BYTES
+            while remaining > 0:
+                chunk = src.read(min(_RAW_CHUNK_BYTES, remaining))
+                if not chunk:
                     break
-                sent += len(data)
-                yield data
-        finally:
-            fh.close()
+                dst.write(chunk)
+                remaining -= len(chunk)
+    except OSError:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        return None
+    return tmp_path
 
-    return StreamingResponse(chunks(), media_type=media_type, headers=headers)
+
+def file_raw_response(target: ViewableFile, *, download: bool) -> FileResponse | None:
+    """Serve *target* as raw or download bytes via Starlette ``FileResponse``."""
+    try:
+        st = target.path.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        first = b""
+        if not download:
+            with target.path.open("rb") as fh:
+                first = fh.read(8192)
+    except OSError:
+        return None
+    is_binary = False if download else _decode_preview(first, truncated=len(first) == 8192) is None
+    as_attachment = download or is_binary
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(target.display_path).name) or "file"
+    path = _write_bounded_snapshot(target.path) if target.mutable else target.path
+    if path is None:
+        return None
+    response_cls = _SnapshotFileResponse if target.mutable else FileResponse
+    return response_cls(
+        path=path,
+        media_type="application/octet-stream" if as_attachment else "text/plain; charset=utf-8",
+        filename=safe_name,
+        content_disposition_type="attachment" if as_attachment else "inline",
+        headers=_RAW_HEADERS,
+    )
