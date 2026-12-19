@@ -667,8 +667,8 @@ fn is_store_path(path: &str) -> bool {
     path.ends_with(".fst")
 }
 
-/// The v7 columnar `.bwave` format was retired after the FST migration
-/// (ADR 0041). `.bwave` files were ephemeral
+/// The v7 columnar `.bwave` format was retired after the FST migration.
+/// `.bwave` files were ephemeral
 /// per-run caches, always regenerable from the VCD.
 fn reject_legacy_bwave(path: &str) {
     if path.ends_with(".bwave") {

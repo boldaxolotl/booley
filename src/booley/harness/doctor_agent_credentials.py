@@ -530,7 +530,7 @@ def _check_agent_auth_token(
     plan: auth_token.CredentialPlan | None = None,
     missing_fix: str = "",
 ) -> _Missing | None:
-    """ADR 0018: verify the agent's credential where it actually lives (not assumed).
+    """Verify the agent's credential where it actually lives (not assumed).
 
     Usable is the launch's rule (``auth_token.credential_usable``); an unusable CLI is
     returned, whether or not it is installed here.

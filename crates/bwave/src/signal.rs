@@ -202,7 +202,8 @@ fn escape_index_bracket(p: &str, open: usize) -> String {
 }
 
 /// Auto-wrap a pattern with a leading `*` if it contains no glob metacharacters.
-/// This gives suffix matching for bare signal names — see ADR 0013.
+/// This gives suffix matching for bare signal names, so a bare name
+/// matches the signal at any hierarchy depth.
 ///   "input_data"  -> "*input_data"  (matches "tb.dut.input_data", NOT "input_data_plain")
 ///   "*input_data" -> "*input_data"  (already has wildcards, keep as-is)
 ///   "*data*"      -> "*data*"       (explicit substring opt-in)
@@ -423,7 +424,7 @@ mod tests {
 
     #[test]
     fn test_auto_wrap_bare_pattern() {
-        // Bare name (no glob chars) → suffix match (ADR 0013)
+        // Bare name (no glob chars) → suffix match
         let pats = compile_patterns(&["input_data".into()], "").unwrap();
         assert!(match_signal("tb.dut.input_data", &pats));
         assert!(match_signal("tb.dut.input_data[7:0]", &pats));
@@ -440,7 +441,7 @@ mod tests {
         assert!(match_signal("tb.dut.clk", &pats));
     }
 
-    // ---- Suffix-match semantics (ADR 0013) -------------------------------
+    // ---- Suffix-match semantics ------------------------------------------
 
     #[test]
     fn bare_name_suffix_matches() {

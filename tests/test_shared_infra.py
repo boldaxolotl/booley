@@ -11,7 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
-# ADR 0026: source_dirs entries may be files (exact prefix) or dirs. A root-level file has
+# source_dirs entries may be files (exact prefix) or dirs. A root-level file has
 # identical '/' and '\\' forms, so it yields one prefix; base_dir None (legacy CWD path) treats
 # every entry as a directory.
 @pytest.mark.parametrize(
@@ -122,7 +122,7 @@ class TestResolveProjectRoot:
 # ---------------------------------------------------------------------------
 
 # _sort_packages_first / build_file_list were removed with the legacy
-# configs.toml registry path (ADR 0022 decision 23 retired); FuseSoC now owns
+# configs.toml registry path (retired); FuseSoC now owns
 # fileset ordering. Their tests were deleted with them.
 
 
@@ -171,7 +171,7 @@ class TestCheckPaths:
 class TestProjectRootScoping:
     """Verify source-dir accessors read the ``.core`` under an explicit project_root.
 
-    ADR 0026 follow-through: the source of truth is each project's ``.core``
+    The source of truth is each project's ``.core``
     ``tags:[tb]`` partition (read fresh per root by ``source_dirs_from_core``),
     not ``[sources.*]`` in a gitignored ``.booley/booley.toml``.
     """
@@ -218,7 +218,7 @@ class TestProjectRootScoping:
     def test_worktree_reads_its_own_tracked_core(self, tmp_path: Path):
         """A git worktree resolves source dirs from its own checked-out ``.core``.
 
-        Premise reframed for the ``.core`` era: the pre-ADR-0026 test asserted a
+        Premise reframed for the ``.core`` era: the earlier test asserted a
         worktree WALKS BACK to the main repo because its ``.booley/``
         (holding ``booley.toml``) was gitignored and absent from the checkout.
         ``.core`` files are *tracked*, so ``git worktree add`` materializes them

@@ -120,7 +120,7 @@ auth = "subscription"
 """.lstrip().replace("{sandbox_section}", sandbox_section)
     (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     (booley_dir / "config" / "booley.toml").write_text(booley_toml, encoding="utf-8")
-    # ADR 0039: a resolvable .core Target is mandatory — without one the core
+    # A resolvable .core Target is mandatory — without one the core
     # audit hard-FAILs and every doctor E2E fixture here would go red.
     (root / "unit.core").write_text(
         "CAPI=2:\n"

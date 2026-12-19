@@ -148,7 +148,7 @@ def test_every_path_init_creates_is_classified(repo, monkeypatch):
     from tests.harness.doctor_environment_support import patch_doctor_environment
     from tests.harness.doctor_run_support import run_doctor
 
-    # Seed minimal RTL + .core (ADR 0039 requires a resolvable .core for Doctor to pass).
+    # Seed minimal RTL + .core (Doctor requires a resolvable .core to pass).
     (repo / "rtl").mkdir()
     (repo / "tb").mkdir()
     (repo / "rtl" / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
