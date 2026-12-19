@@ -8,27 +8,54 @@ import logging
 import os
 import sys
 import tomllib
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import replace
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError, ValidationError
+from jsonschema.protocols import Validator
+from jsonschema.validators import validator_for
+from mcp import MCPError
+from mcp.types import INVALID_PARAMS, CallToolResult, Tool
+
 from booley.config.feature_flags import enabled_features, readable_features
 from booley.core.booley_layout import BooleyLayoutError
-from booley.mcp import _job_dispatch, _protocol_handlers, catalog, job_ownership
-from booley.mcp._job_dispatch import JobManager
-from booley.mcp._subprocess_runner import McpToolContent
-from booley.mcp.application import (
-    McpApplication,
-    McpInputRequired,
-    McpRequestContext,
-    McpToolPayload,
+from booley.core.boundary import BoundaryError, require_dict
+from booley.mcp import (
+    _job_dispatch,
+    _protocol_handlers,
+    _subprocess_runner,
+    catalog,
+    job_ownership,
 )
+from booley.mcp._job_dispatch import JobManager
+from booley.mcp.agent_thread import AgentThread
 from booley.mcp.job_lifecycle import JobActivity
 from booley.mcp.job_notice import UnreadNotice
 from booley.mcp.registry import custom_directory, ensure_unique_names, selected_directory
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredTool:
+    """One validated MCP tool definition paired with its source metadata and validator."""
+
+    tool: Tool
+    source: Mapping[str, Any]
+    validator: Validator
+
+
+ToolDispatch = Callable[
+    [str, dict[str, Any], Mapping[str, Any], Path | None, AgentThread | None],
+    Awaitable[CallToolResult],
+]
+ToolFinalize = Callable[[CallToolResult, AgentThread | None], CallToolResult]
+ToolInvoker = Callable[
+    [str, dict[str, Any], Path | None, AgentThread | None], Awaitable[CallToolResult]
+]
 
 
 def exposure() -> catalog.Exposure:
@@ -155,107 +182,170 @@ def _create_job_manager(
     return jobs
 
 
-def _application_dispatchers(
+def _register_tool(entries: dict[str, RegisteredTool], source: Mapping[str, Any]) -> None:
+    name = str(source["name"])
+    if name in entries:
+        raise ValueError(f"Duplicate MCP wire name: {name!r}")
+    schema = require_dict(source.get("schema"), field=f"MCP tool {name!r} input schema")
+    validator_type = validator_for(schema, default=Draft202012Validator)
+    validator_type.check_schema(schema)
+    output_schema = source.get("output_schema")
+    if output_schema is not None:
+        output_schema = require_dict(output_schema, field=f"MCP tool {name!r} output schema")
+        output_validator = validator_for(output_schema, default=Draft202012Validator)
+        output_validator.check_schema(output_schema)
+    tool = Tool(
+        name=name,
+        description=str(source.get("description") or ""),
+        input_schema=schema,
+        output_schema=output_schema,
+    )
+    entries[name] = RegisteredTool(tool=tool, source=source, validator=validator_type(schema))
+
+
+def register_tools(
+    definitions: Iterable[Mapping[str, Any]], *, on_discovery_error: Callable[[str], None]
+) -> dict[str, RegisteredTool]:
+    """Validate MCP tool schemas and return registered tools in sorted wire-name order."""
+    entries: dict[str, RegisteredTool] = {}
+    for source in definitions:
+        try:
+            _register_tool(entries, source)
+        except (BoundaryError, SchemaError) as exc:
+            if not source.get("is_custom"):
+                raise
+            name = str(source.get("name") or "<unnamed>")
+            detail = exc.message if isinstance(exc, SchemaError) else str(exc)
+            on_discovery_error(f"INVALID CUSTOM MCP SCHEMA: {name}: {detail}")
+    return {name: entries[name] for name in sorted(entries)}
+
+
+def _with_routed_work_dir(
+    arguments: dict[str, Any], schema: Mapping[str, Any], checkout: Path
+) -> dict[str, Any]:
+    """Fill an absent or empty ``work_dir`` with the caller's checkout after validation."""
+    if arguments.get("work_dir") or "work_dir" not in schema.get("properties", {}):
+        return arguments
+    return {**arguments, "work_dir": str(checkout)}
+
+
+def _format_validation_error(error: ValidationError) -> str:
+    """Render one rejected argument without echoing its possibly-sensitive value."""
+    path = "$"
+    for part in error.absolute_path:
+        path += f"[{part}]" if isinstance(part, int) else f".{part}"
+    return f"Invalid tool arguments at {path}: {error.message}"
+
+
+async def call_registered_tool(
+    tools: Mapping[str, RegisteredTool],
+    name: str,
+    arguments: dict[str, Any],
     *,
-    jobs: JobManager,
-    status_mcp_tool_names: list[str],
-    mcp_tool_call_counts: dict[str, int],
-    server_identity: str,
-) -> tuple[
-    Callable[
-        [str, dict[str, Any], Mapping[str, Any]], Awaitable[McpToolContent | McpInputRequired]
-    ],
-    Callable[
-        [str, dict[str, Any], Mapping[str, Any], McpRequestContext],
-        Awaitable[McpToolContent | McpInputRequired],
-    ],
-]:
-    """Build the context-free and request-context dispatch callbacks for McpApplication."""
-
-    async def dispatch(
-        name: str, arguments: dict[str, Any], mcp_tool_def: Mapping[str, Any]
-    ) -> McpToolContent | McpInputRequired:
-        return await _protocol_handlers.dispatch_application_tool(
-            name,
-            arguments,
-            mcp_tool_def,
-            jobs=jobs,
-            status_mcp_tool_names=status_mcp_tool_names,
-            mcp_tool_call_counts=mcp_tool_call_counts,
-            server_identity=server_identity,
+    dispatch: ToolDispatch,
+    checkout: Path | None = None,
+    agent: AgentThread | None = None,
+    finalize: ToolFinalize | None = None,
+) -> CallToolResult:
+    """Validate and dispatch one tool call through the registered catalog."""
+    entry = tools.get(name)
+    if entry is None:
+        raise MCPError(
+            INVALID_PARAMS, f"Unknown MCP tool: {name}. Available tools: {', '.join(tools)}"
         )
+    error = next(entry.validator.iter_errors(arguments), None)
+    if error is not None:
+        result = _subprocess_runner.error_result(_format_validation_error(error))
+    else:
+        if checkout is not None:
+            arguments = _with_routed_work_dir(arguments, entry.tool.input_schema, checkout)
+        result = await dispatch(name, arguments, entry.source, checkout, agent)
+    if finalize is not None:
+        return finalize(result, agent)
+    return result
 
-    async def request_dispatch(
+
+def _make_tool_dispatch(
+    *, jobs: JobManager, status_names: list[str], call_counts: dict[str, int], identity: str
+) -> ToolDispatch:
+    async def dispatch(
         name: str,
         arguments: dict[str, Any],
-        mcp_tool_def: Mapping[str, Any],
-        context: McpRequestContext,
-    ) -> McpToolContent | McpInputRequired:
-        return await _protocol_handlers.dispatch_application_tool(
+        tool_def: Mapping[str, Any],
+        checkout: Path | None,
+        agent: AgentThread | None,
+    ) -> CallToolResult:
+        return await _protocol_handlers.dispatch_tool(
             name,
             arguments,
-            mcp_tool_def,
+            tool_def,
             jobs=jobs,
-            status_mcp_tool_names=status_mcp_tool_names,
-            mcp_tool_call_counts=mcp_tool_call_counts,
-            server_identity=server_identity,
-            request_context=context,
+            status_mcp_tool_names=status_names,
+            mcp_tool_call_counts=call_counts,
+            checkout=checkout,
+            agent=agent,
+            server_identity=identity,
         )
 
-    return dispatch, request_dispatch
+    return dispatch
 
 
-def build_mcp_application(
+def build_mcp_dispatch(
     mcp_tools: list[dict[str, Any]],
     discovery_errors: list[str],
     lifetime: JobActivity,
     *,
     server_identity: str | None = None,
-) -> McpApplication:
-    """Build the SDK-independent catalog and endpoint dispatcher.
+) -> tuple[list[Tool], ToolInvoker]:
+    """Build the validated MCP tool list and bound dispatcher.
 
     *server_identity* names the owner of Jobs this server starts (see
     :mod:`booley.mcp.job_ownership`); a client-spawned server derives its own.
     """
-    server_identity = server_identity or job_ownership.server_identity()
+    identity = server_identity or job_ownership.server_identity()
     mcp_tool_index = build_mcp_tool_index(mcp_tools)
-    status_mcp_tool_names: list[str] = []
     jobs = _create_job_manager(lifetime, mcp_tool_index)
-    mcp_tool_call_counts: dict[str, int] = collections.defaultdict(int)
-    dispatch, request_dispatch = _application_dispatchers(
-        jobs=jobs,
-        status_mcp_tool_names=status_mcp_tool_names,
-        mcp_tool_call_counts=mcp_tool_call_counts,
-        server_identity=server_identity,
-    )
     notice = UnreadNotice(jobs)
-
-    def append_unread_notice(
-        payload: McpToolPayload, context: McpRequestContext
-    ) -> McpToolPayload:
-        """End every tool response with the caller's finished-but-unread Jobs."""
-        return notice.append(payload, job_ownership.caller_for(server_identity, context))
-
-    application = McpApplication(
+    tools = register_tools(
         catalog.visible_definitions(exposure(), mcp_tools),
-        dispatch=dispatch,
         on_discovery_error=discovery_errors.append,
-        request_dispatch=request_dispatch,
-        finalize=append_unread_notice,
     )
-    status_mcp_tool_names.extend(
-        tool.name for tool in application.list_tools() if tool.name in mcp_tool_index
+    dispatch = _make_tool_dispatch(
+        jobs=jobs,
+        status_names=[name for name in tools if name in mcp_tool_index],
+        call_counts=collections.defaultdict(int),
+        identity=identity,
     )
-    return application
+
+    def append_unread_notice(result: CallToolResult, agent: AgentThread | None) -> CallToolResult:
+        return notice.append(result, job_ownership.caller_for(identity, agent))
+
+    async def call_tool(
+        name: str,
+        arguments: dict[str, Any],
+        checkout: Path | None = None,
+        agent: AgentThread | None = None,
+    ) -> CallToolResult:
+        return await call_registered_tool(
+            tools,
+            name,
+            arguments,
+            dispatch=dispatch,
+            checkout=checkout,
+            agent=agent,
+            finalize=append_unread_notice,
+        )
+
+    return [entry.tool for entry in tools.values()], call_tool
 
 
 def build_mcp_catalog(
     lifetime: JobActivity, server_identity: str | None = None
-) -> tuple[McpApplication, list[dict[str, Any]], list[str]]:
+) -> tuple[list[Tool], ToolInvoker, list[dict[str, Any]], list[str]]:
     """Discover and validate the startup catalog shared by the server and probes."""
     mcp_tools, discovery_errors = discover_booley_mcp_tools()
     logger.info("Discovered %d Booley MCP tools", len(mcp_tools))
-    application = build_mcp_application(
+    tools, call_tool = build_mcp_dispatch(
         mcp_tools, discovery_errors, lifetime, server_identity=server_identity
     )
-    return application, mcp_tools, discovery_errors
+    return tools, call_tool, mcp_tools, discovery_errors

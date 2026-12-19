@@ -58,12 +58,12 @@ async def test_cli_and_mcp_adapters_return_equivalent_structured_outcomes(
         "is_specialist": False,
         "default_timeout": 60,
     }
-    # No public function builds the MCP application without starting the stdio
-    # server, so this reaches the same in-process application `main()` serves.
-    application = _bootstrap.build_mcp_application(
+    # No public function builds the MCP dispatcher without starting the stdio
+    # server, so this reaches the same in-process dispatcher `main()` serves.
+    _tools, call_tool = _bootstrap.build_mcp_dispatch(
         [definition], [], mcp_server._McpLifetime(None, None)
     )
-    mcp_result = await application.call_tool("lint", {"target": "missing"})
+    mcp_result = await call_tool("lint", {"target": "missing"}, None, None)
 
     assert cli_result.exit_code == EXIT_ERROR
     assert mcp_result.structured_content is not None

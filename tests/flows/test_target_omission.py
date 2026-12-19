@@ -23,7 +23,6 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.mcp import _endpoint_dispatch, _job_dispatch, _protocol_handlers, server
-from booley.mcp.application import McpDispatchResult
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
@@ -200,18 +199,16 @@ def invoke(entry, name, project, arguments=None):
             collections.defaultdict(int),
             jobs,
         )
-        started = "\n".join(block.text for block in result)
+        started = "\n".join(block.text for block in result.content)
         # The call returns at once with the Job's run id; poll it to the result.
         run_id = re.search(r"run_id=([\w-]+)", started)
         assert run_id, started
         result = await _protocol_handlers.dispatch_special_mcp_tool(
             "booley_poll", {"run_id": run_id[1]}, jobs, []
         )
-        error = isinstance(result, McpDispatchResult) and result.is_error
-        raw = result.value if isinstance(result, McpDispatchResult) else result
-        blocks = raw[0] if isinstance(raw, tuple) else raw
-        text = "\n".join(block.text for block in blocks)
-        return (2 if error else 0), text
+        assert result is not None
+        text = "\n".join(block.text for block in result.content)
+        return (2 if result.is_error else 0), text
 
     return asyncio.run(scenario())
 
