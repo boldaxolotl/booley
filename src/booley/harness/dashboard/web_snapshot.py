@@ -503,7 +503,10 @@ def _results(
     features: frozenset[str] = frozenset(),
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
 ) -> dict[str, Any]:
-    """The listed finished Jobs, with pass/fail counts and totals over all retained Jobs."""
+    """The listed finished Jobs, with pass/fail counts and totals over all retained Jobs.
+
+    ``truncated`` is true when *limit* leaves older finished Jobs out.
+    """
     rows: list[dict[str, Any]] = []
     passed = failed = 0
     for index, job in enumerate(finished):
