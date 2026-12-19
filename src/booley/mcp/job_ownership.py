@@ -12,7 +12,6 @@ import os
 from dataclasses import dataclass
 
 from booley.mcp.agent_thread import AgentThread
-from booley.mcp.application import McpRequestContext
 from booley.runtime.display_identity import DisplayScope
 from booley.runtime.job_records import JobRecord
 from booley.runtime.pid import ProcessIdentity, capture_process_identity
@@ -59,9 +58,8 @@ def job_owner(server: str, agent: AgentThread | None = None) -> str:
     return server
 
 
-def caller_for(server: str, request_context: McpRequestContext | None) -> Caller:
+def caller_for(server: str, agent: AgentThread | None = None) -> Caller:
     """The caller of one MCP request."""
-    agent = None if request_context is None else request_context.agent
     return Caller(job_owner(server, agent), agent)
 
 

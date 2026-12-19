@@ -3,22 +3,22 @@
 Status: accepted (2026-11-10 plan of
 [#2710](https://github.com/boldaxolotl/booley/issues/2710))
 
-Supersedes the fixed-frontend choice of ADR 0042 (the standalone-elaboration
-check probes with Icarus) and the `[flows.sim].standalone_frontend` workaround
-added after the fpu port (F-25). ADR 0042 is no longer in this directory.
+Replaces the earlier fixed-frontend standalone-elaboration choice (probing
+only with Icarus) and the `[flows.sim].standalone_frontend` workaround added
+after the fpu port (F-25).
 
 ## Context
 
 The `elaborate_standalone` sweep compiles each reusable RTL module on its own.
-ADR 0042 fixed one cheap compiler, Icarus. The fpu port showed that
-`iverilog -g2012` rejects SystemVerilog that Verilator, the compiler the
-Targets build with, accepts. `standalone_frontend` (`auto|iverilog|verilator`)
-then chose one compiler for the whole sweep, with `auto` preferring Verilator
-when on PATH. One compiler for a whole project is wrong whenever Targets
-simulate with different tools: an Icarus-only project was probed with Verilator
-and a Verilator-only project with Icarus whenever Verilator was missing, and a
-parse error from the other compiler was graded "ungraded" (exit 2), hiding real
-findings.
+The original standalone-elaboration design fixed one cheap compiler, Icarus.
+The fpu port showed that `iverilog -g2012` rejects SystemVerilog that
+Verilator, the compiler the Targets build with, accepts. `standalone_frontend`
+(`auto|iverilog|verilator`) then chose one compiler for the whole sweep, with
+`auto` preferring Verilator when on PATH. One compiler for a whole project is
+wrong whenever Targets simulate with different simulators: an Icarus-only
+project was probed with Verilator and a Verilator-only project with Icarus
+whenever Verilator was missing, and a parse error from the other compiler was
+graded "ungraded" (exit 2), hiding real findings.
 
 ## Decision
 

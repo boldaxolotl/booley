@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
@@ -17,8 +17,6 @@ from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.directories import make_directories
 from booley.mcp import _job_dispatch, _subprocess_runner, endpoint_process
 from booley.mcp._job_dispatch import JobManager
-from booley.mcp._subprocess_runner import McpToolContent
-from booley.mcp.application import McpRequestContext
 from booley.mcp.call_context import CallContext, resolve_call_context
 from booley.mcp.job_ownership import Caller
 from booley.runtime import job_records as jobrec
@@ -201,16 +199,14 @@ async def run_inline_endpoint(
     )
 
 
-def unroutable_endpoint_error(
-    arguments: Mapping[str, Any], request_context: McpRequestContext | None
-) -> str | None:
+def unroutable_endpoint_error(arguments: Mapping[str, Any], checkout: Path | None) -> str | None:
     """Refuse a routed caller's call that still names no ``work_dir`` after routing.
 
     The endpoint cannot be retargeted at the caller's checkout (it gets one only
     through ``--work-dir``); running it would silently use the server cwd while the
     Session shows the worktree.
     """
-    if request_context is None or request_context.checkout is None or arguments.get("work_dir"):
+    if checkout is None or arguments.get("work_dir"):
         return None
     return (
         "ERROR: Project-defined endpoints must declare `work_dir` to run for a caller "
@@ -224,7 +220,7 @@ def _render_inline_endpoint_result(
     stderr: str,
     arguments: Mapping[str, Any],
     mcp_tool_def: Mapping[str, Any],
-) -> McpToolContent:
+) -> CallToolResult:
     """Format an inline endpoint run with its optional persisted report."""
     skip_report = bool(arguments.get("dry_run")) and bool(
         mcp_tool_def.get("non_persisting_dry_run")
@@ -243,8 +239,7 @@ def _render_inline_endpoint_result(
             + report_note,
         )
     ]
-    rendered = _subprocess_runner.with_structured_report(content, report)
-    return _subprocess_runner.dispatch_result(rendered, is_error=exit_code != 0)
+    return _subprocess_runner.with_structured_report(content, report, is_error=exit_code != 0)
 
 
 async def dispatch_booley_mcp_tool(
@@ -253,9 +248,9 @@ async def dispatch_booley_mcp_tool(
     mcp_tool_def: dict[str, Any],
     mcp_tool_call_counts: dict[str, int],
     jobs: JobManager,
-    request_context: McpRequestContext | None = None,
+    checkout: Path | None = None,
     caller: Caller | None = None,
-) -> McpToolContent:
+) -> CallToolResult:
     """Run a Booley Flow subprocess and return an MCP result.
 
     Memory-admitted endpoints (``memory_admitted`` in the definition) go through
@@ -265,7 +260,7 @@ async def dispatch_booley_mcp_tool(
     inline.
     """
     work_dir_error = validate_work_dir(arguments.get("work_dir")) or unroutable_endpoint_error(
-        arguments, request_context
+        arguments, checkout
     )
     if work_dir_error is not None:
         return _subprocess_runner.error_result(work_dir_error)

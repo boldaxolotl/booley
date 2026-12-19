@@ -837,7 +837,7 @@ class UnsupportedSimTargetError(RuntimeError):
 
 @dataclass(frozen=True)
 class CocotbSimTarget:
-    """The cocotb identity of a sim Target (ADR 0034).
+    """The cocotb identity of a sim Target.
 
     ``module`` is the Target's declared ``cocotb_module``; ``eda_tool`` is the
     normalized run-half family (``icarus``/``verilator``). Absence of this
@@ -2019,10 +2019,10 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     def cocotb_target(self, target: str, work_dir: Path) -> CocotbSimTarget | None:
         """Resolve *target*'s cocotb identity, or ``None`` for a classic Target.
 
-        ADR 0034 decision 2: cocotb-ness lives in the Target's ``.core`` flow
-        options, so this is a subprocess-free YAML read — cheap enough to run
-        before any build, which is exactly where the mutation loop needs
-        it (a Cocotb Target must never reach the ``V<top>`` run-half).
+        Cocotb-ness lives in the Target's ``.core`` flow options, so this is a
+        subprocess-free YAML read — cheap enough to run before any build, which
+        is exactly where the mutation loop needs it (a Cocotb Target must never
+        reach the ``V<top>`` run-half).
 
         Raises :class:`UnsupportedSimTargetError` for a Cocotb Target the mutation
         loop cannot drive, so the caller fails fast with the reason named

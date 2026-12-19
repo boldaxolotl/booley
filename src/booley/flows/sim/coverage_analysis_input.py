@@ -27,10 +27,6 @@ from booley.flows.sim.record import (
     decode_simulation_projection,
     resolve_artifact_reference,
 )
-from booley.flows.sim.record.codec import (
-    UnsupportedSimulationRecordFormatError,
-    raise_if_retired_schema,
-)
 from booley.flows.sim.record_reports import report_link_ancestor, target_report_directory
 
 if TYPE_CHECKING:
@@ -66,10 +62,6 @@ def _open_validated_target_query(path: Path) -> SqliteCoveragePointQuery:
             "Coverage Record must belong to one numbered Simulation invocation"
         )
     schema = require_dict(json.loads(path.read_text(encoding="utf-8"))).get("$schema")
-    try:
-        raise_if_retired_schema(schema)
-    except UnsupportedSimulationRecordFormatError as exc:
-        raise exc.located(invocation) from None
     resolved = open_coverage_record_reference_query(path) if schema == REFERENCE_SCHEMA else None
     query = resolved.query if resolved is not None else open_coverage_sqlite_query(path)
     try:
@@ -78,9 +70,7 @@ def _open_validated_target_query(path: Path) -> SqliteCoveragePointQuery:
             invocation, meta.target.selector
         ):
             raise CoverageAnalysisError("Coverage Record identity disagrees with its exact path")
-        projection = _projection(
-            path.parent / "simulation.json", meta, coverage_expected=resolved is not None
-        )
+        projection = _projection(path.parent / "simulation.json", meta)
         if resolved is not None:
             authenticated = authenticate_coverage_record_owner(resolved)
             _reference_projection(path, projection, resolved, authenticated)
@@ -94,8 +84,6 @@ def open_coverage_point_query(path: Path) -> SqliteCoveragePointQuery:
     """Require an exact canonical path and open its validated ``coverage.sqlite`` query."""
     try:
         return _open_validated_target_query(path.absolute())
-    except UnsupportedSimulationRecordFormatError as exc:
-        raise CoverageAnalysisError(str(exc)) from exc
     except (OSError, ValueError, BoundaryError) as exc:
         raise CoverageAnalysisError(
             f"Cannot analyze Coverage Record at {path}: {exc}. Use an exact retained, completed Coverage Record; fully pruned invocations cannot be analyzed."
@@ -119,17 +107,11 @@ def _safe_path(path: Path) -> None:
         raise CoverageAnalysisError(f"Expected a retained regular file: {path}")
 
 
-def _projection(
-    path: Path, coverage_record: CoverageRecordMetadata, *, coverage_expected: bool
-) -> SimulationProjection:
+def _projection(path: Path, coverage_record: CoverageRecordMetadata) -> SimulationProjection:
     _safe_path(path)
-    try:
-        projection = decode_simulation_projection(
-            require_dict(json.loads(path.read_text(encoding="utf-8"))),
-            coverage_expected=coverage_expected,
-        )
-    except UnsupportedSimulationRecordFormatError as exc:
-        raise exc.located(path.parents[2]) from None
+    projection = decode_simulation_projection(
+        require_dict(json.loads(path.read_text(encoding="utf-8"))), coverage_expected=True
+    )
     expected = {
         "flow": "sim",
         "target": coverage_record.target.selector,

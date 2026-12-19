@@ -426,6 +426,8 @@ Run**, left no finding open at or above the Declared Reviews' threshold. A
 over changes since the **Base**, or the verify pass re-checking open findings.
 It is not reproducible, never gates CI, and is independent of being a **Measured
 Commit**.
+It is local to one clone and one commit sha: another clone does not inherit its
+Review Runs, and the commit rewritten under a new sha has none.
 _Avoid_: approved commit, signed-off commit, clean review; review session, review receipt (for a Review Run)
 
 ## Retired and ambiguous terminology

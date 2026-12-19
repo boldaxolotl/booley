@@ -3,7 +3,8 @@
 Status: accepted (2026-11-10; renumbered from 0087 on 2026-11-11, because
 [ADR 0087](0087-admit-jobs-against-a-measured-memory-budget.md) already had the
 number; amended 2026-11-11: reviews are declared in `reviews.toml`; amended
-2026-11-14: firmware has no special handling, see Amendments)
+2026-11-14: firmware has no special handling; amended 2026-12-19: a Reviewed
+Commit is local to one clone and one sha; see Amendments)
 
 Supersedes ADR 0074's Goal-owned review contract once Goal Mode is removed
 (0.5.0). ADR 0074's verification and waiver rules carry over to
@@ -105,3 +106,28 @@ Decided in [#4052](https://github.com/boldaxolotl/booley/issues/4052).
   **Readable context**: category membership comes only from the `.core`
   filesets, and every file outside a Reviewer's opposite category, except HDL
   files no fileset declares, is readable context.
+
+## Amendments (2026-12-19)
+
+Decided in the triage of
+[#7930](https://github.com/boldaxolotl/booley/issues/7930): a Reviewed Commit is
+local only.
+
+- **A Reviewed Commit is a local record.** Its Review Runs are Common Booley
+  State in the Main Booley Directory of the clone that ran them. That clone's
+  linked worktrees share them; other clones never have them, so a teammate, a
+  pull request reviewer or CI cannot check that a commit is Reviewed.
+- **It is keyed by the exact commit sha.** A rewritten commit (amend, rebase,
+  squash) has a new sha and no Review Run, and must be reviewed again.
+- **It has no trusted CI form**, unlike a Measured Commit. Rejected:
+  - A commit trailer naming the Review Run: writing it into the commit changes
+    the sha it names.
+  - A Git note naming the Review Run: notes are not pushed or fetched by
+    default, so the record still stays in one clone.
+  - A review in CI as the trusted one: an LLM review is not reproducible, so a
+    CI run would be no more trustworthy than a local one.
+
+  Attaching the Review Report to a pull request is left as a possible later
+  enhancement.
+- **The user docs** published when the `reviewed-commits` Feature Flag is
+  deleted must state these limits.

@@ -18,7 +18,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode
 
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_int, require_list
 
@@ -29,8 +29,6 @@ MAX_INLINE_URL_LENGTH = 2000
 DEFAULT_SIGNAL_CAP = 64
 RADIXES = ("h", "d", "b")
 COLORS = ("red", "blue", "green")
-_INLINE_ONLY_PARAMS = frozenset({"trace", "row", "group", "ticks", "marker", "bracket", "cursor"})
-_PARAMS = frozenset({"worktree", "record", *_INLINE_ONLY_PARAMS})
 _RECORD_ID = re.compile(r"[0-9a-f]{32}")
 _TICK = re.compile(r"(0|[1-9][0-9]*)")
 _TICKS = re.compile(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*)")
@@ -174,29 +172,6 @@ def view_url(selection: ViewSelection | ViewRecordRef) -> str:
     return f"{VIEW_PATH}?{urlencode(pairs, quote_via=quote, safe='/:')}"
 
 
-def parse_view_url(url: str) -> ViewSelection | ViewRecordRef:
-    """Return the selection or record reference ``url`` addresses; any origin is ignored."""
-    parts = urlsplit(url)
-    if parts.path != VIEW_PATH:
-        raise ViewUrlError(f"path: must be {VIEW_PATH}")
-    pairs = parse_qsl(parts.query, keep_blank_values=True)
-    keys = {key for key, _ in pairs}
-    if unknown := sorted(keys - _PARAMS):
-        raise ViewUrlError(f"{unknown[0]}: not a view URL parameter")
-    if "record" in keys:
-        if keys & _INLINE_ONLY_PARAMS:
-            raise ViewUrlError("record: cannot be combined with inline selection parameters")
-        return ViewRecordRef(_single(pairs, "worktree"), _single(pairs, "record"))
-    worktree = _single(pairs, "worktree")
-    trace = _single(pairs, "trace")
-    start, end = parse_ticks(_single(pairs, "ticks"))
-    rows, groups = _parse_rows_and_groups(pairs)
-    markers = tuple(parse_marker(v) for k, v in pairs if k == "marker")
-    bracket = parse_bracket(v) if (v := _opt(pairs, "bracket")) is not None else None
-    cursor = parse_cursor(v) if (v := _opt(pairs, "cursor")) is not None else None
-    return ViewSelection(worktree, trace, rows, start, end, groups, markers, bracket, cursor)
-
-
 def parse_row(value: str) -> ViewRow:
     """The row ``value`` spells as ``NAME%RADIX[@COLOR]``; the name ends at its last ``%``."""
     name, sep, suffix = value.rpartition("%")
@@ -219,39 +194,8 @@ def parse_ticks(value: str, label: str = "ticks") -> tuple[int, int]:
     return start, end
 
 
-def parse_bracket(value: str) -> ViewBracket:
-    return ViewBracket(*parse_ticks(value, "bracket"))
-
-
-def parse_marker(value: str) -> ViewMarker:
-    name, sep, raw_tick = value.rpartition(":")
-    if not sep:
-        raise ViewUrlError("marker: must be NAME:TICK")
-    return ViewMarker(name, _parse_tick(raw_tick, "marker"))
-
-
 def parse_cursor(value: str, label: str = "cursor") -> int:
     return _parse_tick(value, label)
-
-
-def _parse_rows_and_groups(
-    pairs: list[tuple[str, str]],
-) -> tuple[tuple[ViewRow, ...], tuple[ViewGroup, ...]]:
-    rows: list[ViewRow] = []
-    groups: list[ViewGroup] = []
-    cur: str | None = None
-    g_rows: list[ViewRow] = []
-    for key, value in pairs:
-        if key == "group":
-            if cur is not None:
-                groups.append(ViewGroup(cur, tuple(g_rows)))
-                g_rows = []
-            cur = value
-        elif key == "row":
-            (rows if cur is None else g_rows).append(parse_row(value))
-    if cur is not None:
-        groups.append(ViewGroup(cur, tuple(g_rows)))
-    return tuple(rows), tuple(groups)
 
 
 def _parse_tick(value: str, label: str) -> int:
@@ -279,20 +223,6 @@ def _require_window(start: int, end: int, label: str = "ticks") -> None:
         raise ViewUrlError(f"{label}: must be START:END with 0 <= START < END") from None
     if not 0 <= start_int < end_int:
         raise ViewUrlError(f"{label}: must be START:END with 0 <= START < END")
-
-
-def _single(pairs: list[tuple[str, str]], key: str) -> str:
-    values = [value for name, value in pairs if name == key]
-    if len(values) != 1:
-        raise ViewUrlError(f"{key}: must appear exactly once")
-    return values[0]
-
-
-def _opt(pairs: list[tuple[str, str]], key: str) -> str | None:
-    values = [value for name, value in pairs if name == key]
-    if len(values) > 1:
-        raise ViewUrlError(f"{key}: must appear at most once")
-    return values[0] if values else None
 
 
 def default_view_rows(

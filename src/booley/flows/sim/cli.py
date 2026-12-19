@@ -101,9 +101,9 @@ class SimArguments(BuiltinArguments):
 
     @staticmethod
     def add_args(parser: Any) -> None:
-        # tb_top left the surface (ADR 0021): a sim Target's `toplevel` IS its
-        # TB top, so it comes from the resolved Target (tb_top_for_target), not
-        # a per-call arg.
+        # tb_top is omitted from the CLI surface: a sim Target's `toplevel` IS
+        # its TB top, so it comes from the resolved Target (tb_top_for_target),
+        # not a per-call arg.
         parser.add_argument(
             "--coverage",
             "--cov",
@@ -147,8 +147,8 @@ class SimArguments(BuiltinArguments):
             action="store_true",
             help="Enable waveform trace (debugging only — do not use for pass/fail checks)",
         )
-        # --trace-scope left the surface (ADR 0022, 2026-06-23): a --trace
-        # build traces the full hierarchy at a fixed depth, so there is no
-        # per-call scope knob. Scoping, when a specialist needs it, lives on the
-        # specialist's own surface, not the built-in simulate one.
+        # --trace-scope is omitted from the CLI surface: a --trace build traces
+        # the full hierarchy at a fixed depth, so there is no per-call scope
+        # knob. Scoping, when a specialist needs it, lives on the specialist's
+        # own surface, not the built-in simulate one.
         parser.add_argument("--no-kill", action="store_true", help="Skip zombie process cleanup")

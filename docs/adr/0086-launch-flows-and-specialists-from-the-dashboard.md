@@ -70,7 +70,7 @@ fix when authentication is missing.
   records, satisfies or invalidates evidence, even in a worktree in Goal Mode.
   The Developer Agent must run its own check.
 - Standalone Jobs live as long as the Sandbox; a terminal attachment releases
-  them as [ADR 0095][adr-0095] describes. `booley session down` lists the
+  them as [ADR 0113][adr-0113] describes. `booley session down` lists the
   running ones and warns before it proceeds.
 
 ## Consequences
@@ -78,4 +78,4 @@ fix when authentication is missing.
 - The Dashboard now starts processes. Two runners share one record format:
   foreground for the shell, detached for the Dashboard.
 
-[adr-0095]: 0095-release-detached-job-workers-from-terminal-attachment-cleanup.md
+[adr-0113]: 0113-release-detached-job-workers-from-terminal-attachment-cleanup.md

@@ -12,57 +12,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from booley.core import booley_dir_parts
-from booley.core.config_paths import main_repository_root
-from booley.flows.endpoint_diff import read_source_dirs_from_toml
 
 if TYPE_CHECKING:
     from booley.core.booley_dir import BooleyPaths
 
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-# Legacy fallback when no ``.core`` is authored. Category membership otherwise
-# comes only from the ``.core`` filesets; no project directory is special-cased.
-CATEGORY_DIRS_DEFAULT: dict[str, tuple[str, ...]] = {"rtl": ("rtl/",), "tb": ("tb/",)}
-
-# ---------------------------------------------------------------------------
-# Category directory resolution
-# ---------------------------------------------------------------------------
-
-
-def get_category_dirs(work_dir: Path) -> dict[str, tuple[str, ...]]:
-    """Resolve category source prefixes in *work_dir* from its ``.core`` filesets.
-
-    Falls back to the main Project Root (for git worktrees where .booley/ is
-    gitignored), then to hardcoded defaults. Directory prefixes end in ``/``;
-    root-level flat-repository files are exact paths so snapshot isolation can
-    remove the file itself.
-    """
-    parsed = read_source_dirs_from_toml(work_dir)
-    if parsed is None:
-        main_root = main_repository_root(work_dir)
-        if main_root is not None:
-            parsed = read_source_dirs_from_toml(main_root)
-            if parsed is not None:
-                logger.debug(
-                    "Resolved category dirs from main Project Root %s "
-                    "(worktree %s lacks .booley/)",
-                    main_root,
-                    work_dir,
-                )
-    if parsed is None:
-        return CATEGORY_DIRS_DEFAULT
-
-    from booley.runtime.shared_infra import source_dir_prefixes
-
-    rtl_dirs, tb_dirs = parsed
-    return {
-        "rtl": tuple(sorted(p for p in source_dir_prefixes(rtl_dirs, work_dir) if "\\" not in p)),
-        "tb": tuple(sorted(p for p in source_dir_prefixes(tb_dirs, work_dir) if "\\" not in p)),
-    }
 
 
 @dataclass(frozen=True)

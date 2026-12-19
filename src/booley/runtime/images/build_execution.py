@@ -55,11 +55,8 @@ from booley.runtime.images.image_build_contracts import source_image_build_contr
 from booley.runtime.images.image_contract import (
     ImageContractError,
     ImageLayer,
-    build_contract_labels,
     compute_input_hash,
     packaged_layer_inputs,
-    read_build_metadata_digest,
-    read_iidfile,
     repo_layer_inputs,
 )
 from booley.runtime.images.image_lifecycle import (
@@ -76,7 +73,6 @@ from booley.runtime.images.image_lifecycle import (
     LifecyclePlan,
     LifecycleResult,
     PlanAction,
-    PreparedConvergence,
     ProjectImageScope,
     Status,
 )
@@ -193,8 +189,6 @@ class _DockerBuildSpec:
     dockerfile: Path
     context: Path
     exists: bool
-    iidfile: Path
-    metadata_file: Path | None = None
     image: str = BASE_IMAGE
     build_note: str = "this can take 20-30 minutes on first build"
     build_contexts: tuple[tuple[str, str], ...] = ()
@@ -441,10 +435,7 @@ def _docker_build_command(spec: _DockerBuildSpec) -> list[str]:
     build_cmd += spec.build_args
     for name, source in sorted(spec.build_contexts):
         build_cmd += ["--build-context", f"{name}={source}"]
-    build_cmd += ["--iidfile", str(spec.iidfile)]
-    if spec.metadata_file is not None:
-        build_cmd += ["--metadata-file", str(spec.metadata_file)]
-    build_cmd += ["-f", str(spec.dockerfile), str(spec.context)]
+    build_cmd += ["-t", spec.image, "-f", str(spec.dockerfile), str(spec.context)]
     return build_cmd
 
 
@@ -533,11 +524,8 @@ def required_capacity_gib(lifecycle_plan: LifecyclePlan) -> int | None:
     return HEAVY_BUILD_REQUIRED_GIB
 
 
-class _IncrementalBuildAdapter:
-    """Build role-specific images untagged via ``--iidfile`` and build metadata.
-
-    Resolves an inspectable daemon image ID without moving managed tags.
-    """
+class _ImageBuildAdapter:
+    """Build and directly tag role-specific images via ``docker build -t``."""
 
     def __init__(
         self,
@@ -558,58 +546,27 @@ class _IncrementalBuildAdapter:
 
         self.source_root = booley.version_attribution.source_root
 
-    def prepare(self, node: ImageNode, *, parent_reference: str | None, iidfile: Path) -> str:
+    def build(
+        self,
+        node: ImageNode,
+        *,
+        parent_reference: str | None,
+        parent_id: str | None,
+        contract_labels: tuple[tuple[str, str], ...],
+    ) -> str:
         if node.role is ImageRole.RUNTIME_BASE:
-            return self._acquire_runtime_base(node)
+            return self._acquire_runtime_base(node, contract_labels)
         if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
             return self._pull_complete_release(node)
-        parent_id = self.docker.image_id(parent_reference) if parent_reference else None
-        if parent_reference is not None and parent_id is None:
-            raise ImageLifecycleError(
-                f"could not resolve prepared parent {parent_reference!r} for {node.reference}"
-            )
         self._materialize_managed_project_recipe(node)
-        metadata_file = iidfile.with_name(f"{iidfile.name}.metadata.json")
-        iidfile.unlink(missing_ok=True)
-        metadata_file.unlink(missing_ok=True)
-        self._build_role(node, iidfile, parent_reference, parent_id, metadata_file=metadata_file)
-        built = self._resolve_staged_image_id(node, iidfile, metadata_file)
+        self._build_role(node, parent_reference, parent_id, contract_labels)
         if node.manual_parent is not None:
-            self._verify_manual_ancestry(built, parent_id)
-        return built
+            self._verify_manual_ancestry(node.reference, parent_id)
+        return node.reference
 
-    def _resolve_staged_image_id(self, node: ImageNode, iidfile: Path, metadata_file: Path) -> str:
-        """Return an inspectable daemon image ID for a staged untagged build."""
-        try:
-            iid = read_iidfile(iidfile)
-        except ImageContractError as exc:
-            raise ImageLifecycleError(
-                f"{node.reference} build produced no image ID: {exc}"
-            ) from exc
-        resolved = self.docker.image_id(iid)
-        if resolved is not None:
-            return resolved
-        try:
-            manifest_digest = read_build_metadata_digest(metadata_file)
-        except ImageContractError as exc:
-            raise ImageLifecycleError(
-                f"{node.reference}: staged image {iid} is not inspectable by Docker and "
-                f"build metadata provided no usable manifest digest ({exc})"
-            ) from exc
-        if manifest_digest == iid:
-            raise ImageLifecycleError(
-                f"{node.reference}: staged image {iid} is not inspectable by Docker "
-                "(build metadata reported the same digest)"
-            )
-        resolved = self.docker.image_id(manifest_digest)
-        if resolved is None:
-            raise ImageLifecycleError(
-                f"{node.reference}: neither --iidfile digest {iid} nor build metadata "
-                f"manifest digest {manifest_digest} is inspectable by Docker"
-            )
-        return resolved
-
-    def _acquire_runtime_base(self, node: ImageNode) -> str:
+    def _acquire_runtime_base(
+        self, node: ImageNode, contract_labels: tuple[tuple[str, str], ...]
+    ) -> str:
         """Host Bootstrap reuses a provenance-matching runtime base or builds one."""
         from booley.runtime.images import host_base_acquisition
 
@@ -619,12 +576,21 @@ class _IncrementalBuildAdapter:
             )
         if self.source_root is None:
             raise ImageLifecycleError("runtime-base acquisition has no verified source context")
+        expected_labels = (
+            {
+                runtime_lifecycle.LABEL_RUNTIME_BASE_CONTRACT: node.runtime_base_contract,
+                **dict(contract_labels),
+            }
+            if contract_labels and node.runtime_base_contract is not None
+            else None
+        )
         try:
             host_base_acquisition.acquire(
                 self.source_root,
                 rebuild=self.rebuild_runtime_base,
                 required_gib=THIN_OVERLAY_REQUIRED_GIB,
                 verbose=self.verbose,
+                expected_labels=expected_labels,
             )
         except DockerCapacityError:
             raise
@@ -679,28 +645,23 @@ class _IncrementalBuildAdapter:
     def _build_role(
         self,
         node: ImageNode,
-        iidfile: Path,
         parent_reference: str | None,
         parent_id: str | None,
-        *,
-        metadata_file: Path | None = None,
+        contract_labels: tuple[tuple[str, str], ...],
     ) -> None:
         root = self.source_root
         build_context, contexts, build_args = self._role_build_inputs(node, root, parent_reference)
+        if not contract_labels:
+            raise ImageLifecycleError(f"{_built_role(node).value} build has no computable inputs")
         with self._role_context(node, build_context) as (recipe, prepared_context):
             spec = _DockerBuildSpec(
                 dockerfile=recipe,
                 context=prepared_context,
                 exists=False,
-                iidfile=iidfile,
-                metadata_file=metadata_file,
                 image=node.reference,
                 build_contexts=contexts,
                 build_args=build_args,
-                labels=(
-                    *self._build_labels(node, parent_id),
-                    *self._contract_labels(node, parent_id),
-                ),
+                labels=(*self._build_labels(node, parent_id), *contract_labels),
                 build_note=f"preparing {_built_role(node).value}",
                 required_gib=THIN_OVERLAY_REQUIRED_GIB,
             )
@@ -728,17 +689,6 @@ class _IncrementalBuildAdapter:
                 context / "Dockerfile" if node.role is ImageRole.PROJECT_SUBSTRATE else node.recipe
             )
             yield recipe, context
-
-    def _contract_labels(
-        self, node: ImageNode, parent_id: str | None
-    ) -> tuple[tuple[str, str], ...]:
-        """Schema-1 provenance labels, from the inputs the currency check compares."""
-        inputs = runtime_lifecycle.expected_layer_inputs(
-            node, parent_id, source_root=self.source_root
-        )
-        if inputs is None:
-            raise ImageLifecycleError(f"{_built_role(node).value} build has no computable inputs")
-        return tuple(build_contract_labels(inputs).items())
 
     def _inherited_wheel_sha(self, node: ImageNode, parent_id: str | None) -> str:
         if node.role is ImageRole.PROJECT_OVERLAY and parent_id is not None:
@@ -818,9 +768,8 @@ class _IncrementalBuildAdapter:
             ),
         )
 
-    @staticmethod
     def _source_role_build_inputs(
-        node: ImageNode, root: Path | None, parent: str
+        self, node: ImageNode, root: Path | None, parent: str
     ) -> tuple[Path, tuple[tuple[str, str], ...], tuple[str, ...]] | None:
         if node.role is ImageRole.RUNTIME_BASE:
             raise ImageLifecycleError("runtime-base acquisition belongs to Host Bootstrap")
@@ -830,14 +779,19 @@ class _IncrementalBuildAdapter:
                     "standard-substrate build has no verified source context"
                 )
             if (
-                source_image_build_contracts(root).standard_substrate
+                self.preserve_stamp
+                and source_image_build_contracts(root).standard_substrate
                 != runtime_lifecycle.expected_build_contracts().standard_substrate
             ):
                 raise ImageLifecycleError(
                     "standard-substrate build context differs from the planned "
                     "compatibility inputs"
                 )
-            _refuse_drifted_substrate(root)
+            if (
+                runtime_lifecycle.docker_data_dir().parent.resolve()
+                != (root / "src" / "booley" / "data").resolve()
+            ):
+                _refuse_drifted_substrate(root)
             return root, (("booley-runtime-base", parent),), ()
         return None
 
@@ -869,14 +823,14 @@ def _docker_adapter() -> DockerPort:
     return runtime_lifecycle.docker_adapter()
 
 
-def _transaction_build_adapter(
+def _build_adapter(
     project_root: Path | None,
     docker: DockerPort,
     *,
     verbose: bool,
     reporter: ImageBuildReporter | None = None,
-) -> _IncrementalBuildAdapter:
-    return _IncrementalBuildAdapter(project_root, docker, verbose=verbose, reporter=reporter)
+) -> _ImageBuildAdapter:
+    return _ImageBuildAdapter(project_root, docker, verbose=verbose, reporter=reporter)
 
 
 def _artifact_policy(project_root: Path | None = None) -> ArtifactPolicy:
@@ -906,7 +860,7 @@ def reconcile_host(
     reporter: ImageBuildReporter | None = None,
     source_checkout: Path | None = None,
 ) -> LifecycleResult:
-    """Plan, prepare, and commit the host chain under the installation's artifact policy."""
+    """Plan and build-then-tag the host chain under the installation's artifact policy."""
     docker = _docker_adapter()
     observed = runtime_lifecycle.plan(
         HostImageScope(), docker=docker, artifact_policy=_artifact_policy(), intent=intent
@@ -914,14 +868,9 @@ def reconcile_host(
     if intent is Intent.CHECK:
         return runtime_lifecycle.planned_result(observed, docker)
     builds = any(step.action is PlanAction.BUILD for step in observed.steps)
-    prepared = prepare_convergence(
+    result = execute_plan(
         observed, verbose=verbose, reporter=reporter, source_checkout=source_checkout
     )
-    try:
-        result = commit_convergence(prepared)
-    except BaseException:
-        abort_convergence(prepared)
-        raise
     if result.status is Status.CHANGED and builds:
         _report_build_cache(reporter=reporter)
     return result
@@ -989,14 +938,14 @@ def _refuse_unbuildable_wheel(lifecycle_plan: LifecyclePlan) -> None:
         raise ImageLifecycleError(error)
 
 
-def prepare_convergence(
+def execute_plan(
     lifecycle_plan: LifecyclePlan,
     *,
     verbose: bool = False,
     reporter: ImageBuildReporter | None = None,
     source_checkout: Path | None = None,
-) -> PreparedConvergence:
-    """Build and verify candidates while leaving managed tags unchanged."""
+) -> LifecycleResult:
+    """Preflight and execute *lifecycle_plan* using direct build-then-tag."""
     _refuse_unbuildable_wheel(lifecycle_plan)
     docker = _docker_adapter()
     floor = required_capacity_gib(lifecycle_plan)
@@ -1021,7 +970,7 @@ def prepare_convergence(
         for node, step in zip(lifecycle_plan.nodes, lifecycle_plan.steps, strict=True)
     )
     with _verified_source_context(needs_source, source_checkout=source_checkout) as source_root:
-        builder = _transaction_build_adapter(
+        builder = _build_adapter(
             lifecycle_plan.project_root, docker, verbose=verbose, reporter=reporter
         )
         builder.source_root = source_root
@@ -1032,17 +981,7 @@ def prepare_convergence(
         builder.preserve_stamp = (
             needs_source and booley.version_attribution.origin is VersionOrigin.DISTRIBUTION
         )
-        return runtime_lifecycle.prepare(lifecycle_plan, docker=docker, builder=builder)
-
-
-def commit_convergence(prepared: PreparedConvergence) -> LifecycleResult:
-    """Adopt one previously prepared convergence."""
-    return runtime_lifecycle.commit(prepared, docker=_docker_adapter())
-
-
-def abort_convergence(prepared: PreparedConvergence) -> None:
-    """Discard one previously prepared convergence."""
-    runtime_lifecycle.abort(prepared, docker=_docker_adapter())
+        return runtime_lifecycle.execute(lifecycle_plan, docker=docker, builder=builder)
 
 
 def reconcile_project(
@@ -1052,15 +991,10 @@ def reconcile_project(
     verbose: bool = False,
     reporter: ImageBuildReporter | None = None,
 ) -> LifecycleResult:
-    """Plan, preflight, prepare, and atomically adopt one Project image graph."""
+    """Plan, preflight, and build-then-tag one Project image graph."""
     observed = plan_project(scope, intent=intent)
     if intent is Intent.CHECK or (
         observed.nodes[0].role is ImageRole.EXTERNAL and len(observed.nodes) == 1
     ):
         return runtime_lifecycle.planned_result(observed, _docker_adapter())
-    prepared = prepare_convergence(observed, verbose=verbose, reporter=reporter)
-    try:
-        return commit_convergence(prepared)
-    except BaseException:
-        abort_convergence(prepared)
-        raise
+    return execute_plan(observed, verbose=verbose, reporter=reporter)

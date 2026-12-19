@@ -1,4 +1,4 @@
-"""Sandbox e2e for Verible lint (ADR 0033): ``booley.flows.lint`` run inside the image.
+"""Sandbox e2e for Verible lint: ``booley.flows.lint`` run inside the image.
 
 Covers the image's ``verible-verilog-lint``, the patched Edalize node, FuseSoC Target
 resolution, Booley's warning parser, the verdict and the ``lint_report.json`` gate. Skips

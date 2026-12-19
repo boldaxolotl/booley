@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from tests.sharing_error_support import hold_opens, hold_unlinks, no_retry_delay, sharing_error
+from tests.sharing_error_support import hold_opens, hold_unlinks, no_retry_delay
 
 from booley.core.atomic_files import atomic_write_json
 from booley.runtime.execution_records import (
@@ -19,11 +19,9 @@ from booley.runtime.execution_records import (
     child_context_matches,
     execution_paths,
     gc_terminal_executions,
-    read_attachment_heartbeat,
     read_json,
     request_cancellation,
     verify_inherited_execution_id,
-    write_attachment_heartbeat,
 )
 from booley.runtime.pid import (
     DEAD,
@@ -293,12 +291,6 @@ def test_terminal_gc_retries_transient_unlink_error(
     assert not record.exists()
 
 
-def _heartbeat(tmp_path: Path):
-    paths = _protocol_paths(tmp_path)
-    write_attachment_heartbeat(paths, generation=7)
-    return paths
-
-
 def _record(tmp_path: Path):
     paths = _protocol_paths(tmp_path)
     paths.record.write_text(json.dumps({"state": "running"}), encoding="utf-8")
@@ -322,7 +314,6 @@ def _record(tmp_path: Path):
             True,
             id="context",
         ),
-        pytest.param(_heartbeat, "heartbeat", read_attachment_heartbeat, 7, id="heartbeat"),
     ],
 )
 @pytest.mark.parametrize("held_opens", [1, 5], ids=["transient", "lasting"])
@@ -341,52 +332,12 @@ def test_protocol_read_retries_a_sharing_error_within_its_budget(
     assert attempts[held] > 1
 
 
-_DENIED = PermissionError("[WinError 5] Access is denied")
-
-
-@pytest.mark.parametrize(
-    ("op", "error", "failures", "published"),
-    [
-        pytest.param("replace", sharing_error(), 1, 8, id="sharing-error-retried"),
-        pytest.param("replace", sharing_error(), 99, 7, id="lasting-sharing-error"),
-        pytest.param("replace", _DENIED, 99, 7, id="access-denied"),
-        pytest.param("write_text", _DENIED, 1, 7, id="staging-write-denied"),
-    ],
-)
-def test_heartbeat_write_survives_a_refused_rename(
-    tmp_path: Path, monkeypatch, caplog, op: str, error, failures: int, published: int
-) -> None:
-    paths = _heartbeat(tmp_path)
-    no_retry_delay(monkeypatch)
-    real_op, remaining = getattr(Path, op), [failures]
-
-    def failing_op(self, *args, **kwargs):
-        target = args[0] if op == "replace" else self
-        if "attachment-heartbeat" in str(target) and remaining[0] > 0:
-            remaining[0] -= 1
-            raise error
-        return real_op(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, op, failing_op)
-    write_attachment_heartbeat(paths, generation=8)  # a refused write or rename does not fail
-    assert read_attachment_heartbeat(paths) == published
-    assert [p.name for p in paths.root.iterdir()] == ["attachment-heartbeat"]
-    assert ("Cannot publish attachment heartbeat" in caplog.text) is (published == 7)
-    if published == 7:
-        assert str(paths.heartbeat) in caplog.text and "generation 8" in caplog.text
-    if op == "write_text":
-        write_attachment_heartbeat(paths, generation=9)
-        assert read_attachment_heartbeat(paths) == 9
-
-
 @pytest.mark.parametrize("corrupt", [False, True], ids=["missing", "corrupt"])
 def test_missing_or_corrupt_protocol_files_read_as_absent(tmp_path: Path, corrupt: bool) -> None:
     paths = _protocol_paths(tmp_path)
     if corrupt:
         paths.record.write_bytes(b"\xff{not json")
-        paths.heartbeat.write_bytes(b"abc")
     assert read_json(paths.record) is None
-    assert read_attachment_heartbeat(paths) is None
 
 
 def test_posix_unreadable_protocol_file_reads_as_absent(tmp_path: Path, monkeypatch) -> None:
@@ -411,6 +362,15 @@ def test_gc_keeps_record_whose_read_outlasts_sharing_budget(tmp_path: Path, monk
     hold_opens(monkeypatch, {paths.record: 99})
     gc_terminal_executions(tmp_path)
     assert paths.record.exists()
+
+
+def test_gc_removes_legacy_terminal_record_with_retired_protocol_files(tmp_path: Path) -> None:
+    _old_terminal(tmp_path, _EXEC_ID)
+    paths = execution_paths(_EXEC_ID, booley_dir=tmp_path)
+    (paths.root / "attachment-heartbeat").write_text('{"generation": 1}\n', encoding="utf-8")
+    (paths.root / "force-cancel").write_text("", encoding="utf-8")
+    assert gc_terminal_executions(tmp_path) == [_EXEC_ID]
+    assert not paths.root.exists()
 
 
 def test_cancellation_request_is_rewritten_when_the_cancel_read_stays_held(

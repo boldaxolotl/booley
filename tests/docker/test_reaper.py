@@ -1,4 +1,4 @@
-"""Tests for the Sandbox idle reaper (ADR 0018 WS2).
+"""Tests for the Sandbox idle reaper.
 
 The Docker CLI is the shared fake on ``PATH``, so the reaper's own runner and its
 ``--host`` pin run for real. The Engine API is stood in for with ``exec_inspector``.

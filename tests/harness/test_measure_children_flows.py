@@ -63,16 +63,21 @@ def declare_stub_metrics(monkeypatch: pytest.MonkeyPatch, tier: CostTier = CostT
 
 def measure(world: World, tables: list[TableRules], **options: object) -> ChildrenOutcome:
     """Measure *tables* in the world's checkout; ``all_tables`` and ``cancelled`` default off."""
-    from booley.harness.measure_children import measure_tables
+    from booley.harness.measure_children import prepare_children, run_children
 
     arguments: dict[str, object] = {"all_tables": False, "cancelled": lambda: False}
     arguments.update(options)
-    return measure_tables(
+    prepared = prepare_children(
         tables,
         checkout=world.checkout,
         main_booley_dir=world.main,
         report_dir=world.report_dir,
         timeout_s=TIMEOUT_S,
+    )
+    return run_children(
+        prepared,
+        tables,
+        main_booley_dir=world.main,
         **arguments,  # type: ignore[arg-type]
     )
 

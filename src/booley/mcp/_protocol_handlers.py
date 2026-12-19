@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent
 
 from booley.config.retired import RetiredConfigError, refuse_retired_config
 from booley.mcp import (
@@ -24,8 +24,7 @@ from booley.mcp import (
     review_tool,
 )
 from booley.mcp._job_dispatch import JobManager
-from booley.mcp._subprocess_runner import McpToolContent
-from booley.mcp.application import McpDispatchResult, McpInputRequired, McpRequestContext
+from booley.mcp.agent_thread import AgentThread
 from booley.mcp.call_context import CallContext, resolve_call_context, resolve_work_dir
 from booley.mcp.job_ownership import Caller
 from booley.measurement import mcp_job
@@ -96,36 +95,28 @@ def format_status_card(mcp_tool_names: list[str], checkout: Path | None) -> str:
     )
 
 
-def dispatch_status(
-    mcp_tool_names: list[str], request_context: McpRequestContext | None
-) -> list[TextContent]:
+def dispatch_status(mcp_tool_names: list[str], checkout: Path | None = None) -> CallToolResult:
     """Handle the synthetic status MCP tool without spawning a subprocess."""
-    checkout = request_context.checkout if request_context is not None else None
-    return [TextContent(type="text", text=format_status_card(mcp_tool_names, checkout))]
+    return _subprocess_runner.text_result(format_status_card(mcp_tool_names, checkout))
 
 
-def prepend_changed_health_alert(content: McpToolContent) -> McpToolContent:
+def prepend_changed_health_alert(result: CallToolResult) -> CallToolResult:
     """Prepend a changed automatic-health issue to the first interactive result."""
     if not catalog.status_visible(request_exposure()):
-        return content
+        return result
     try:
         from booley.runtime.health_presentation import consume_changed_summary
 
         alert = consume_changed_summary(Path.cwd(), channel="mcp-tool", issues_only=True)
     except Exception:  # noqa: BLE001 — health reporting must never break a Booley Flow result
-        return content
+        return result
     if alert is None:
-        return content
+        return result
     block = TextContent(type="text", text=f"HEALTH WARNING: {alert}")
-    if isinstance(content, McpDispatchResult):
-        return McpDispatchResult(
-            value=_subprocess_runner.prepend_health_block(content.value, block),
-            is_error=content.is_error,
-        )
-    return _subprocess_runner.prepend_health_block(content, block)
+    return _subprocess_runner.prepend_text_block(result, block)
 
 
-def dispatch_targets(arguments: dict[str, Any]) -> list[TextContent]:
+def dispatch_targets(arguments: dict[str, Any]) -> CallToolResult:
     """Handle the synthetic targets-listing MCP tool in-process (no subprocess).
 
     The same cheap ``.core``-YAML surface as ``booley targets --json``
@@ -140,7 +131,7 @@ def dispatch_targets(arguments: dict[str, Any]) -> list[TextContent]:
 
     work_dir_error = _endpoint_dispatch.validate_work_dir(arguments.get("work_dir"))
     if work_dir_error is not None:
-        return [TextContent(type="text", text=work_dir_error)]
+        return _subprocess_runner.text_result(work_dir_error)
     project_root = resolve_work_dir(arguments)
 
     try:
@@ -149,10 +140,10 @@ def dispatch_targets(arguments: dict[str, Any]) -> list[TextContent]:
             surface, for_flow=arguments.get("for_flow"), glob=arguments.get("glob")
         )
     except (FuseSocError, ValueError) as exc:
-        return [TextContent(type="text", text=f"ERROR: {exc}")]
+        return _subprocess_runner.text_result(f"ERROR: {exc}")
 
     payload = target_surface.surface_payload(surface, project_root, synth_tools=synth_target_tools)
-    return [TextContent(type="text", text=_json.dumps(payload, indent=2))]
+    return _subprocess_runner.text_result(_json.dumps(payload, indent=2))
 
 
 def _format_report_card(
@@ -185,7 +176,7 @@ def _format_report_card(
     return card
 
 
-def dispatch_report(arguments: dict[str, Any]) -> McpToolContent:
+def dispatch_report(arguments: dict[str, Any]) -> CallToolResult:
     """Handle the synthetic report-fetch MCP tool without spawning a subprocess."""
     raw = arguments.get("endpoint")
     endpoint = raw.strip() if isinstance(raw, str) and raw.strip() else None
@@ -204,8 +195,8 @@ def dispatch_report(arguments: dict[str, Any]) -> McpToolContent:
 
 
 async def dispatch_bwave(
-    name: str, arguments: dict[str, Any], request_context: McpRequestContext | None = None
-) -> list[TextContent] | None:
+    name: str, arguments: dict[str, Any], checkout: Path | None = None
+) -> CallToolResult | None:
     """Handle B-Wave MCP tool calls. Returns None if *name* is not a B-Wave MCP tool.
 
     The child runs in the calling agent's routed checkout, so ``@<alias>`` resolves
@@ -220,18 +211,15 @@ async def dispatch_bwave(
     if not catalog.tool_visible(name, request_exposure()):
         return None
     cmd = builder(arguments)
-    checkout = request_context.checkout if request_context is not None else None
     exit_code, stdout, stderr, _timed_out = await _subprocess_runner.run_subprocess(
         cmd, cwd=checkout
     )
-    return [
-        TextContent(
-            type="text", text=_subprocess_runner.format_mcp_tool_result(exit_code, stdout, stderr)
-        )
-    ]
+    return _subprocess_runner.text_result(
+        _subprocess_runner.format_mcp_tool_result(exit_code, stdout, stderr)
+    )
 
 
-def dispatch_coverage_evidence(arguments: dict[str, Any]) -> McpToolContent:
+def dispatch_coverage_evidence(arguments: dict[str, Any]) -> CallToolResult:
     """Serve one bounded query from the Coverage Record-scoped evidence module."""
     from booley.mcp.coverage_evidence import query_active_coverage_evidence
 
@@ -239,12 +227,9 @@ def dispatch_coverage_evidence(arguments: dict[str, Any]) -> McpToolContent:
         result = query_active_coverage_evidence(arguments)
     except (OSError, ValueError) as exc:
         result = {"error": "coverage_evidence_rejected", "message": str(exc)}
-    return [
-        TextContent(
-            type="text",
-            text=json.dumps(result, ensure_ascii=True, separators=(",", ":"), sort_keys=True),
-        )
-    ]
+    return _subprocess_runner.text_result(
+        json.dumps(result, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    )
 
 
 async def dispatch_command_job(
@@ -253,7 +238,7 @@ async def dispatch_command_job(
     arguments: dict[str, Any],
     jobs: JobManager,
     caller: Caller | None,
-) -> McpToolContent:
+) -> CallToolResult:
     """Submit ``booley measure`` or ``booley review`` as a Job; hand its ``run_id`` back at once.
 
     The command runs with the plain call context. It never
@@ -295,7 +280,7 @@ _COMMAND_TOOLS: dict[
 
 async def dispatch_command_or_cancel(
     name: str, arguments: dict[str, Any], jobs: JobManager, caller: Caller | None
-) -> McpToolContent | None:
+) -> CallToolResult | None:
     """Route a command Job tool and ``booley_cancel``; ``None`` when the tool is hidden."""
     exposure = request_exposure()
     if name == catalog.CANCEL_MCP_TOOL_NAME:
@@ -315,9 +300,9 @@ async def dispatch_special_mcp_tool(
     arguments: dict[str, Any],
     jobs: JobManager,
     status_mcp_tool_names: list[str],
-    request_context: McpRequestContext | None = None,
+    checkout: Path | None = None,
     caller: Caller | None = None,
-) -> McpToolContent | McpInputRequired | None:
+) -> CallToolResult | None:
     """Route the catalog's synthetic MCP tools according to current exposure.
 
     Returns ``None`` when *name* isn't one of these or is hidden — the caller
@@ -326,10 +311,10 @@ async def dispatch_special_mcp_tool(
     # The synchronous meta MCP tools share one shape (visibility gate + handler);
     # a hidden-but-named MCP tool falls through to None like an unknown name.
     exposure = request_exposure()
-    sync_meta: dict[str, tuple[Callable[[], bool], Callable[[], McpToolContent]]] = {
+    sync_meta: dict[str, tuple[Callable[[], bool], Callable[[], CallToolResult]]] = {
         catalog.STATUS_MCP_TOOL_NAME: (
             lambda: catalog.status_visible(exposure),
-            lambda: dispatch_status(status_mcp_tool_names, request_context),
+            lambda: dispatch_status(status_mcp_tool_names, checkout),
         ),
         catalog.REPORT_MCP_TOOL_NAME: (
             lambda: catalog.report_visible(exposure),
@@ -355,7 +340,7 @@ async def dispatch_special_mcp_tool(
     return None
 
 
-async def dispatch_application_tool(
+async def dispatch_tool(
     name: str,
     arguments: dict[str, Any],
     mcp_tool_def: Mapping[str, Any],
@@ -363,26 +348,18 @@ async def dispatch_application_tool(
     jobs: JobManager,
     status_mcp_tool_names: list[str],
     mcp_tool_call_counts: dict[str, int],
-    request_context: McpRequestContext | None = None,
+    checkout: Path | None = None,
+    agent: AgentThread | None = None,
     server_identity: str | None = None,
-) -> McpToolContent | McpInputRequired:
-    """Dispatch one validated application call to its concrete endpoint."""
-    caller = (
-        None
-        if server_identity is None
-        else job_ownership.caller_for(server_identity, request_context)
-    )
+) -> CallToolResult:
+    """Dispatch one validated MCP tool call to its concrete endpoint."""
+    caller = None if server_identity is None else job_ownership.caller_for(server_identity, agent)
     special_result = await dispatch_special_mcp_tool(
-        name,
-        arguments,
-        jobs,
-        status_mcp_tool_names,
-        request_context=request_context,
-        caller=caller,
+        name, arguments, jobs, status_mcp_tool_names, checkout=checkout, caller=caller
     )
     if special_result is not None:
         return special_result
-    bwave_result = await dispatch_bwave(name, arguments, request_context)
+    bwave_result = await dispatch_bwave(name, arguments, checkout)
     if bwave_result is not None:
         return prepend_changed_health_alert(bwave_result)
     # Status, poll, cancel and report tools were dispatched above and stay open, so
@@ -391,12 +368,13 @@ async def dispatch_application_tool(
         refuse_retired_config(None)
     except RetiredConfigError as exc:
         return _subprocess_runner.error_result(f"ERROR: {exc}")
-    args = (name, arguments, dict(mcp_tool_def), mcp_tool_call_counts, jobs)
-    result = (
-        await _endpoint_dispatch.dispatch_booley_mcp_tool(*args, caller=caller)
-        if request_context is None
-        else await _endpoint_dispatch.dispatch_booley_mcp_tool(
-            *args, request_context=request_context, caller=caller
-        )
+    result = await _endpoint_dispatch.dispatch_booley_mcp_tool(
+        name,
+        arguments,
+        dict(mcp_tool_def),
+        mcp_tool_call_counts,
+        jobs,
+        checkout=checkout,
+        caller=caller,
     )
     return prepend_changed_health_alert(result)

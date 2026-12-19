@@ -1,6 +1,6 @@
 """FpgaImplFlow - run FPGA implementation per config via the Edalize vivado flow.
 
-Invocation is delegated to Edalize (ADR 0019): ``fusesoc run --setup`` resolves
+Invocation is delegated to Edalize: ``fusesoc run --setup`` resolves
 the design-description, ``build_fpga_edam`` + Edalize ``configure()`` materialize
 the Vivado project + Tcl in the Sandbox, and the resolved ``make``
 command runs there via ``BooleyFlow._execute_boundary``. Interpretation
@@ -13,7 +13,7 @@ field controls FuseSoC resolution inputs, not the implementation backend.
 
 ``--baseline <ref>`` re-implements the design at a past commit in a throwaway
 commit export (see :mod:`booley.flows.baseline_worktree`) rather than checking the ref
-out in place, so it never disturbs the caller's tree (ADR 0012).
+out in place, so it never disturbs the caller's tree.
 """
 
 from __future__ import annotations
@@ -544,12 +544,12 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         return part
 
     def _resolve_xdc_files(self, resolved: Any, target: str) -> list[Path]:
-        """Resolve the per-target XDC constraint files (ADR 0031).
+        """Resolve the per-target XDC constraint files.
 
         An XDC carries pin placement *and* ``create_clock``/false-paths — a
         **design constraint**, not a board knob — so it travels with the design
         as a ``file_type: xdc`` fileset on the FuseSoC Target, mirroring
-        ADR 0029's SDC. The fileset is the sole source of truth: its paths
+        synth's SDC fileset. The fileset is the sole source of truth: its paths
         resolve absolute under the FuseSoC build root, so they ride into the
         vivado EDAM the same way the RTL sources do. A Target with no
         ``file_type: xdc`` fileset is a hard error — XDC stays mandatory.
@@ -638,7 +638,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         # legacy non-project tcl that printed report_* to the console. So the
         # log alone has no metrics; concatenate the Vivado-generated route
         # report files (read off the shared workspace — interpretation stays in
-        # Booley, ADR 0019) before the post-processor parses them.
+        # Booley) before the post-processor parses them.
         log_text, stderr_text = result.stdout, result.stderr
         # Age-gate the on-disk reports against the dispatch instant: only reports
         # written by THIS run count. Otherwise a run that did nothing (e.g. an

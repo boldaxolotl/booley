@@ -19,11 +19,7 @@ from booley.flows.sim.coverage_record_types import (
     LoadedCoverageRecord,
 )
 from booley.flows.sim.record_files import canonical_json, parse_json_object, read_bounded
-from booley.flows.sim.record_layout import (
-    COVERAGE_RECORD_DIRECTORY,
-    RECORD_DIRECTORY,
-    refuse_older_nested_path,
-)
+from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 
 if TYPE_CHECKING:
     from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
@@ -95,11 +91,6 @@ def decode_coverage_record_reference(raw: bytes) -> CoverageRecordReference:
     if not raw or len(raw) > MAX_REFERENCE_BYTES:
         raise CoverageRecordReferenceError("Coverage Record reference exceeds size limit")
     value = parse_json_object(raw, error=CoverageRecordReferenceError, canonical=True)
-    # Imported here: ``booley.flows.sim.record`` imports this module through its coordinator.
-    from booley.flows.sim.record.codec import raise_if_retired_schema
-
-    # An older Booley's reference is refused as old before its fields are checked.
-    raise_if_retired_schema(value.get("$schema"))
     _validate_reference(value)
     return CoverageRecordReference(freeze_coverage_mapping(value))
 
@@ -128,7 +119,7 @@ def open_coverage_record_reference_query(path: Path) -> ResolvedCoverageQuery:
     """Validate the reference and open its nested ``coverage.sqlite`` without hydrating points."""
     absolute = path.absolute()
     raw = read_bounded(absolute, limit=MAX_REFERENCE_BYTES, error=CoverageRecordReferenceError)
-    return _resolve_located_query(absolute, raw)
+    return _resolve_coverage_record_reference_query_bytes(absolute, raw)
 
 
 def resolve_coverage_record_reference(path: Path) -> ResolvedCoverageRecord:
@@ -142,20 +133,6 @@ def resolve_coverage_record_reference(path: Path) -> ResolvedCoverageRecord:
             resolved.coverage_record_path,
             hydrate_coverage_sqlite_record(resolved.query),
         )
-
-
-def _resolve_located_query(absolute: Path, raw: bytes) -> ResolvedCoverageQuery:
-    """Resolve the reference bytes; an older-Booley refusal names the directory to delete."""
-    # Imported here: ``booley.flows.sim.record`` imports this module through its coordinator.
-    from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
-
-    try:
-        return _resolve_coverage_record_reference_query_bytes(absolute, raw)
-    except UnsupportedSimulationRecordFormatError as exc:
-        # ``<invocation>/targets/<target>/coverage.json``: name the directory to delete.
-        if absolute.parent.parent.name == "targets":
-            raise exc.located(absolute.parents[2]) from None
-        raise
 
 
 def _resolve_coverage_record_reference_query_bytes(
@@ -284,6 +261,10 @@ def build_coverage_record_reference(
 
 
 def _validate_reference(value: Mapping[str, object]) -> None:
+    if "$schema" in value and value["$schema"] != REFERENCE_SCHEMA:
+        raise CoverageRecordReferenceError(
+            f"unsupported Coverage Record reference $schema {value['$schema']!r}"
+        )
     _exact(
         value,
         {
@@ -299,8 +280,6 @@ def _validate_reference(value: Mapping[str, object]) -> None:
         },
         "reference",
     )
-    if value["$schema"] != REFERENCE_SCHEMA:
-        raise CoverageRecordReferenceError("unsupported Coverage Record reference schema")
     _uuid(value["simulation_record_id"], "simulation_record_id")
     _uuid(value["simulation_attempt_id"], "simulation_attempt_id")
     _digest(value["simulation_manifest_sha256"], "simulation_manifest_sha256")
@@ -327,14 +306,13 @@ def _validate_reference(value: Mapping[str, object]) -> None:
 
 
 def _validate_nested_reference(nested: Mapping[str, object]) -> None:
-    # Imported here: ``booley.flows.sim.record`` imports this module through its coordinator.
-    from booley.flows.sim.record.codec import raise_if_retired_schema
-
-    raise_if_retired_schema(nested["schema"])
-    if nested["path_base"] != "origin_target" or nested["schema"] != COVERAGE_RECORD_SCHEMA:
+    if nested["schema"] != COVERAGE_RECORD_SCHEMA:
+        raise CoverageRecordReferenceError(
+            f"unsupported nested Coverage Record schema {nested['schema']!r}"
+        )
+    if nested["path_base"] != "origin_target":
         raise CoverageRecordReferenceError("coverage_record storage contract is invalid")
     nested_path = _relative_path(nested["path"])
-    refuse_older_nested_path(nested_path)
     nested_parts = Path(nested_path).parts
     if (
         len(nested_parts) != 7

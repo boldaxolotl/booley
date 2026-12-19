@@ -31,6 +31,10 @@ def closed_port(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
 def test_serving_port_passes_with_restart_hint(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv("no_proxy", "")
     with McpServerLaunchFake.installed(monkeypatch) as server:
         server.serve()
         port = server.port.getsockname()[1]
