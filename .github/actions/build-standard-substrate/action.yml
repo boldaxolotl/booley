@@ -1,0 +1,121 @@
+# Callers: bwave-smoke and riscv-image in the Tests workflow, and demo-contract
+# in the PicoRV32 demo workflow. Each runs docker/setup-buildx-action first.
+name: Build standard substrate
+description: >-
+  Select the stable runtime base, building it locally when the published one
+  cannot serve this tree, then build booley-standard-substrate:ci on it into the
+  local Docker store.
+
+inputs:
+  published-base:
+    description: Published base reference to check.
+    required: true
+  build-stable-base:
+    description: '"true" skips the lookup and builds the base locally.'
+    default: "false"
+  write-cache:
+    description: >-
+      "true" lets a push to main write the shared sandbox-substrate cache scope;
+      only bwave-smoke sets it.
+    default: "false"
+
+outputs:
+  build:
+    description: '"true" when the stable runtime base was built locally.'
+    value: ${{ steps.runtime-base.outputs.build }}
+  image:
+    description: The runtime base the substrate was built on.
+    value: ${{ steps.runtime-base.outputs.image }}
+
+runs:
+  using: composite
+  steps:
+    - name: Compute stable-base compatibility contract
+      id: base-contract
+      shell: bash
+      run: |
+        python .github/scripts/docker_base_contract.py \
+          --repo . --github-output "${GITHUB_OUTPUT}"
+        image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+        {
+          echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "image_input_hash=${image_input_hash}"
+        } >> "${GITHUB_OUTPUT}"
+
+    - name: Select compatible stable runtime base
+      id: runtime-base
+      shell: bash
+      env:
+        BUILD_STABLE_BASE: ${{ inputs.build-stable-base }}
+        PUBLISHED_BASE: ${{ inputs.published-base }}
+      run: bash .github/scripts/select_runtime_base.sh "${PUBLISHED_BASE}"
+
+    # A PR that changes a stable-base input must test that candidate without
+    # publishing untrusted layers. Reuse the trusted main-branch cache, but do
+    # not export the PR's result back into that shared scope.
+    - name: Build changed stable runtime base locally
+      if: steps.runtime-base.outputs.build == 'true'
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        file: src/booley/data/docker/Dockerfile.base
+        load: true
+        tags: booley-runtime-base:ci
+        build-args: |
+          BOOLEY_BASE_SOURCE_REVISION=${{ github.sha }}
+          BOOLEY_BASE_CONTRACT=${{ steps.base-contract.outputs.contract }}
+          BOOLEY_BASE_BUILT_AT=${{ steps.base-contract.outputs.built_at }}
+          BOOLEY_IMAGE_SCHEMA=1
+          BOOLEY_IMAGE_INPUT_HASH=${{ steps.base-contract.outputs.image_input_hash }}
+        cache-from: type=gha,scope=sandbox-runtime-base
+
+    # The default daemon-backed builder can consume the locally loaded base
+    # by named context (verified by the workflow contract).
+    - name: Build candidate from changed stable base
+      if: steps.runtime-base.outputs.build == 'true'
+      shell: bash
+      run: |
+        set -o pipefail
+        parent_id="$(docker image inspect booley-runtime-base:ci --format '{{.Id}}')"
+        input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${parent_id}")"
+        docker buildx build --builder default --load \
+          --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+          --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+          --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
+          --file src/booley/data/docker/Dockerfile.substrate \
+          --tag booley-standard-substrate:ci \
+          --build-context booley-runtime-base=docker-image://booley-runtime-base:ci . \
+          2>&1 | tee "${RUNNER_TEMP}/stable-base-build.log"
+
+    - name: Compute standard substrate schema-1 input hash
+      id: substrate-contract
+      if: steps.runtime-base.outputs.build != 'true'
+      shell: bash
+      env:
+        RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
+      run: |
+        input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+          --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
+        echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
+
+    # Load into the local docker store (not push) so `docker run` below works.
+    # Every validation context may restore the trusted main-branch cache, but
+    # only a push to main may replace that shared scope.
+    - name: Build candidate from published stable base
+      if: steps.runtime-base.outputs.build != 'true'
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        file: src/booley/data/docker/Dockerfile.substrate
+        build-contexts: |
+          booley-runtime-base=docker-image://${{ steps.runtime-base.outputs.image }}
+        build-args: |
+          BOOLEY_IMAGE_SCHEMA=1
+          BOOLEY_IMAGE_INPUT_HASH=${{ steps.substrate-contract.outputs.input_hash }}
+          BOOLEY_IMAGE_PARENT_ID=${{ steps.runtime-base.outputs.image }}
+        load: true
+        tags: booley-standard-substrate:ci
+        cache-from: type=gha,scope=sandbox-substrate
+        cache-to: >-
+          ${{ inputs.write-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          'type=gha,scope=sandbox-substrate,mode=max,ignore-error=true' || '' }}

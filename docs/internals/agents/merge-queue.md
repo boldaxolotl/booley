@@ -244,8 +244,8 @@ every 60 seconds and queue state every ten minutes. While it waits:
   [Recover missing required checks](#recover-missing-required-checks).
 - Ignore a failing predecessor or batchmate: Mergify advances the queue while
   that PR's owner handles recovery.
-- A `bwave-smoke` or `riscv-image` job that runs the step
-  `Build changed stable runtime base locally` is slow by design: in a
+- A `bwave-smoke` or `riscv-image` job whose `Build standard substrate` step
+  builds the stable runtime base from source is slow by design: in a
   base-input PR's own runs, in a queue candidate that contains a base-input
   PR, and after a base-input merge (see
   [Schedule stable-base input merges](#schedule-stable-base-input-merges)).
