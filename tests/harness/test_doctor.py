@@ -105,7 +105,6 @@ from tests.harness.doctor_run_support import (
     write_bad_overlay,
     write_project,
 )
-from tests.harness.setup.hook_shim_support import install_old_hooks, write_hook
 from tests.host_platform_fake import use_python_311_windows_paths
 from tests.mcp_server_launch_fake import McpServerLaunchFake
 from tests.sandbox_venue_fake import mount_booley_dir, place
@@ -1320,28 +1319,6 @@ def _warnings(result: doctor.DoctorRunResult, check_id: str) -> dict[str, str]:
         for f in result.findings
         if f.severity is Severity.WARN and f.check_id == check_id
     }
-
-
-def test_cores_left_in_booley_cores_warn_with_migration_steps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Cores an older Stealth setup left in .booley/cores warn once and say how to move them."""
-    _core_project(
-        tmp_path,
-        monkeypatch,
-        {
-            ".booley/config/cores/legacy.core": "CAPI=2:\nname: ::legacy:0\n",
-            ".booley/config/cores/sub/other.core": "CAPI=2:\nname: ::other:0\n",
-        },
-    )
-
-    result = run_doctor(tmp_path)
-
-    (message,) = _warnings(result, "stealth.booley-dir-cores").values()
-    assert "legacy.core" in message and "sub/other.core" in message
-    (fix,) = _fixes(result, message)
-    assert "booley targets" in fix
-    assert not _rows(result, Severity.FAIL, ".booley/config/cores")
 
 
 class TestCoreAudit:
@@ -4764,47 +4741,6 @@ def test_slot_store_probe_verifies_sqlite_wal_writability(
     assert len(passes) == 1 and len(fails) == 1
     assert "database invalid" in str(fails[0][0])
     assert "corrupt admission database" in str(fails[0][1])
-
-
-@pytest.mark.parametrize("inner", ["git-dir", "git-file"])
-def test_doctor_reports_stealth_leftovers_in_one_run(tmp_path, monkeypatch, inner):
-    booley_dir = write_project(tmp_path)
-    git_init(tmp_path)
-    with (booley_dir / "config" / "booley.toml").open(
-        "a", encoding="utf-8", newline="\n"
-    ) as stream:
-        stream.write("\n[stealth]\nenabled = false\n")
-    if inner == "git-dir":
-        (booley_dir / ".git").mkdir()
-        (booley_dir / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
-    else:
-        (booley_dir / ".git").write_bytes(b"gitdir: ../elsewhere\n")
-    exclude = tmp_path / ".git" / "info" / "exclude"
-    exclude.write_bytes(b"/.devcontainer\n# mine\n/.booley\n")
-    hooks = install_old_hooks(tmp_path)
-    write_hook(hooks / "commit-msg.pre-booley", b"#!/bin/sh\nexit 0\n")
-    watched = [exclude, *hooks.iterdir(), booley_dir / ".managed" / "project-git-hooks.pyz"]
-    watched += [booley_dir / ".git" / "HEAD" if inner == "git-dir" else booley_dir / ".git"]
-    before = {path: path.read_bytes() for path in watched}
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    forward_to_git(monkeypatch, "--git-path")
-
-    result = run_doctor(tmp_path)
-
-    assert any("[stealth]" in text for text in finding_messages(result, Severity.FAIL))
-    found = {
-        (finding.check_id, finding.subject)
-        for finding in result.findings
-        if (finding.check_id or "").startswith("stealth.")
-    }
-    assert found == {
-        ("stealth.booley-dir-repository", ".booley/.git"),
-        ("stealth.booley-dir-excluded", ".booley"),
-        ("stealth.project-git-hooks", "commit-msg"),
-        ("stealth.project-git-hooks", "pre-push"),
-        ("stealth.project-git-hooks", "project-git-hooks.pyz"),
-    }
-    assert {path: path.read_bytes() for path in watched} == before
 
 
 def _assert_symlink_refusal_text(text: str, entry: Path, target: Path) -> None:

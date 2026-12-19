@@ -6,9 +6,10 @@ status: accepted
 
 Booley resolves, refreshes, and verifies the selected **Sandbox Image** through
 one deep image-lifecycle module (`reconcile_host` and `reconcile_project`).
-Ancestry, Docker operations, provenance comparison, and tag adoption stay
-behind that seam, distinguishing `CHECK` (read-only), `ENSURE` (make usable),
-and `REFRESH` (replace managed stale or selected images in dependency order).
+Ancestry, Docker operations, provenance comparison, and build-then-tag
+convergence stay behind that seam, distinguishing `CHECK` (read-only),
+`ENSURE` (make usable), and `REFRESH` (replace managed stale or selected images
+in dependency order).
 
 **Sandbox** recreation stays outside the image-lifecycle module and rolls
 forward without a restore journal. A refresh hands the reconciled immutable
@@ -39,23 +40,33 @@ of effective build inputs), and `io.booley.image.parent-id` (omitted on
 canonical registry digests (`<repo>@sha256:<64hex>`). Retained metadata outside
 those labels (Open Container Initiative (OCI) version/revision, wheel source
 fingerprint and SHA-256, base/substrate contracts, and `BOOLEY_SANDBOX_FLAVOR`)
-is decoded separately, while staged verification also checks flavor and
-expected wheel source fingerprint. Images missing or differing on the current
-schema are stale.
+is decoded separately, while post-build and pull verification also checks flavor
+and expected wheel source fingerprint. Images missing or differing on the
+current schema are stale.
 
-## Untagged staging, revalidation, and tag adoption
+## Direct build-then-tag
 
-Builds stage untagged via `docker build --iidfile` and are verified by image
-ID. Reuse pins an existing image by ID, and a release pull keeps only its
-registry tag, so neither gets a transient tag. BuildKit cannot read an untagged
-image as a build parent, and removing an image's last tag deletes it. So a
-staged layer that a later build in the same run uses as its parent gets one
-transient tag, held until the run adopts or discards that layer. Before the
-Sandbox is replaced, Booley re-checks every staged and reused layer. Edited
-recipes or contexts, retagged parents, drifted reused ancestors, and vanished
-staged images stop the run before any live tag moves. Adoption applies
-`docker tag <iid> <managed-tag>` parent-before-child; on failure, Booley
-restores prior tag IDs and removes new tags in reverse order.
+Managed layers build directly with `docker build -t <managed-tag>` in
+dependency order (parent before child). BuildKit reuses unchanged layers via
+its native cache and updates `<managed-tag>` only on exit 0, leaving the
+previous tag intact on build failure. Once built, a parent's managed tag is
+directly inspectable and consumable as a named build context on both classic
+and containerd stores. Failures roll forward without tag rollback: valid parent
+layers remain tagged, a local post-build verification failure leaves that tag
+stale for the next run to rebuild, and re-running `booley bootstrap` or
+`booley init` converges.
+
+Published release pulls fetch the registry tag first and verify schema-1
+provenance, digest-qualified parent ID, flavor, version, wheel identity, and
+base/substrate contracts before tagging the managed reference; unverifiable
+pulls are untagged without touching the managed reference.
+
+When a Project node's managed tag is missing or stale on `CHECK` or `ENSURE`
+(and its ancestors are valid), planning checks only its fixed host-owned
+reference, pinning the verified image ID before tagging on `ENSURE`. Local
+inputs are hashed once per phase: `REFRESH` skips planning hashes for replaced
+layers, `ENSURE` hashes missing layers only during execution, and post-build
+verification reuses the build's computed hash.
 
 ## Managed-tag ownership and Project purge
 
@@ -70,9 +81,13 @@ volumes. Unattributable dangling images are left to `docker image prune`.
 - **Separate freshness rules** across **Host Bootstrap**, **Sandbox Issuance**,
   and **Doctor**: rejected because callers disagree about ancestry and
   staleness.
-- **Candidate tag on every staged image**: rejected because interrupted builds
-  leak temporary tags and need extra cleanup. Only a layer that a later build
-  uses as its parent gets a transient tag.
+- **Two-phase untagged staging and tag rollback**: rejected because staging via
+  `--iidfile`, transient `:parent` tags, commit-time revalidation, and reverse
+  rollback duplicate BuildKit's atomic tag update on exit 0 and add containerd
+  indexing and cleanup failure modes.
+- **Daemon-wide compatible-image adoption scan**: rejected because inspecting
+  and hashing every daemon image scales with unrelated images and couples
+  Projects across boundaries.
 - **Host JSON ownership store**: rejected because daemon state drifts from host
   files and cannot safely attribute shared or dangling layers.
 - **Restore-on-failure Sandbox rollback**: rejected because it needs a journal,

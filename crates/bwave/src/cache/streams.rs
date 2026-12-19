@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::{self, BufWriter, Write};
 
 use rayon::prelude::*;
 
@@ -7,7 +6,7 @@ use crate::format::{format_value_with_radix, Radix};
 use crate::signal::{compile_patterns, match_signal};
 use crate::ExtractConfig;
 
-use super::diagnostics::explicit_glob;
+use super::diagnostics::{explicit_glob, Diagnostics, Shown};
 use super::ColumnCache;
 
 use std::borrow::Cow;
@@ -407,19 +406,32 @@ pub(crate) fn value_in_window<'a>(
     }
 }
 
+/// `resolve_radix_map` with its collision lines printed to stderr.
+pub(super) fn build_radix_map(
+    cache: &ColumnCache,
+    matched: &[usize],
+    cfg: &ExtractConfig,
+) -> (HashMap<usize, Radix>, Vec<String>) {
+    let mut diagnostics = Diagnostics::default();
+    let resolved = resolve_radix_map(cache, matched, cfg, &mut diagnostics);
+    diagnostics.print(cfg.json_format);
+    resolved
+}
+
 /// Build a radix map: signal_index → Radix, from cfg.signal_radixes.
 /// Each (pattern, radix) in signal_radixes is matched against signal names.
 ///
 /// When the same signal index is matched by multiple `-s` patterns that
 /// request *different* radixes (e.g. `-s "foo%h" -s "foo%d"`), only the last
 /// radix is recorded — we can't emit the same signal twice in one snapshot
-/// row. The collision is reported on stderr so users notice; otherwise the
-/// extra `-s` flags would silently disappear and look like the radix syntax
-/// was broken.
-pub(super) fn build_radix_map(
+/// row. The collision is collected in `diagnostics`, shown in both modes, and
+/// returned as a JSON warning, so users notice; otherwise the extra `-s` flags
+/// would silently disappear and look like the radix syntax was broken.
+pub(super) fn resolve_radix_map(
     cache: &ColumnCache,
     matched: &[usize],
     cfg: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
 ) -> (HashMap<usize, Radix>, Vec<String>) {
     let mut map = HashMap::new();
     let mut warnings = Vec::new();
@@ -464,8 +476,6 @@ pub(super) fn build_radix_map(
         }
     }
     // Warn on collisions — multiple distinct radixes for the same signal.
-    let stderr = io::stderr();
-    let mut err = BufWriter::new(stderr.lock());
     for (&idx, rads) in &requested {
         // Radix doesn't implement Hash, but the variant set is tiny — just
         // dedup by equality.
@@ -481,11 +491,10 @@ pub(super) fn build_radix_map(
                 cache.signals[idx].name, distinct,
                 map.get(&idx).copied().unwrap_or(Radix::Hex),
             );
-            let _ = writeln!(err, "# WARNING: {}", warning);
+            diagnostics.push(Shown::Both, format!("# WARNING: {warning}"));
             warnings.push(warning);
         }
     }
-    let _ = err.flush();
     (map, warnings)
 }
 

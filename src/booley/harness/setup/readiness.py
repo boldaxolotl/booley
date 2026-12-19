@@ -28,16 +28,10 @@ from booley.audit import (
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.eda import EdaConfig, parse_eda_config
 from booley.core import booley_dir_parts
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    BooleyPaths,
-    linked_worktree_main,
-    resolve_main_checkout_root,
-)
+from booley.core.booley_dir import BooleyPaths, linked_worktree_main, resolve_main_checkout_root
 from booley.core.booley_dir_parts import in_linked_worktree
 from booley.core.host_shell import quote_arg
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
-from booley.harness.setup import stealth_retirement
 from booley.harness.setup.git_repo_policy import (
     WORKTREE_RELATIVE_KEY,
     read_local_config,
@@ -133,11 +127,6 @@ def check_booley_dir_cores(project: ProjectAudit) -> DiagnosticReport:
     report = Findings()
     _check_booley_dir_cores(project.booley_dir, report)
     return report.report()
-
-
-def inspect_stealth_leftovers(project_root: Path) -> DiagnosticReport:
-    """Report what Stealth Mode left on disk; never repairs."""
-    return stealth_retirement.inspect_stealth_leftovers(project_root)
 
 
 def inspect_installation() -> DiagnosticReport:
@@ -757,32 +746,20 @@ def _in_nested_git_checkout(relative: Path, booley_dir: Path) -> bool:
 
 
 def _check_booley_dir_cores(booley_dir: Path, report: Findings) -> None:
-    """Diagnose leftover and stranded authored cores."""
-    cores_root = booley_dir_parts.CORES.under(booley_dir)
-    # Unfiltered: Booley reads no core here, so report every one, ``cores/tmp`` included.
-    leftover = sorted(cores_root.rglob("*.core"))
-    if leftover:
-        cores_display = f"{BOOLEY_DIR_NAME}/{booley_dir_parts.CORES.pattern.rstrip('/')}"
-        names = ", ".join(p.relative_to(cores_root).as_posix() for p in leftover)
-        report.warn(
-            f"{len(leftover)} authored core(s) left in {cores_display} by an older "
-            f"Stealth setup: {names}",
-            "move each core, with the files only it uses, into the RTL repository "
-            "(at the repository root its fileset paths, written relative to the Project "
-            "Root, stay valid), commit them, then run booley targets to check that "
-            "every Target still resolves",
-            check_id="stealth.booley-dir-cores",
-            subject=cores_display,
-        )
-
+    """Diagnose stranded authored cores inside the Booley Directory."""
+    config_root = booley_dir_parts.CONFIG_FOLDER.under(booley_dir)
     stranded = [
         p
         for p in booley_dir.rglob("*.core")
-        if not p.is_relative_to(cores_root)
-        and (rel := p.relative_to(booley_dir))
-        and not _STATE_TRANSIENT_DIR_NAMES.intersection(rel.parts)
-        and not in_linked_worktree(rel)
-        and not _in_nested_git_checkout(rel, booley_dir)
+        if (rel := p.relative_to(booley_dir))
+        and (
+            p.is_relative_to(config_root)
+            or (
+                not _STATE_TRANSIENT_DIR_NAMES.intersection(rel.parts)
+                and not in_linked_worktree(rel)
+                and not _in_nested_git_checkout(rel, booley_dir)
+            )
+        )
     ]
     if stranded:
         names = ", ".join(str(p.relative_to(booley_dir)) for p in sorted(stranded))

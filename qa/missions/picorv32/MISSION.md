@@ -157,12 +157,11 @@ Try:
   generate one with the published 0.4.0 wheel in a separate disposable Project,
   or copy `tests/flows/fixtures/booley_0_4_0/complete/sim/1` from the source
   checkout. Never substitute a hand-written `simulation.json` document; save
-  the tested `simulation.json` under `evidence/sim-record/`. The candidate
-  reports that run directory as written by an older Booley, never as corrupt,
-  and names the directory to delete, for `--resume-from` on that run's Target
-  `simulation.json`.
+  the tested `simulation.json` under `evidence/sim-record/`. For `--resume-from`
+  on that run's Target `simulation.json`, the candidate exits `2` with a clear
+  unsupported-`$schema` error and leaves the run directory untouched.
 Look for: leftover Campaign names, a resume that redoes finished work, and a
-refusal that doesn't say what to delete.
+refusal that omits the unsupported `$schema` or mutates the run directory.
 
 ### 5. hunt — Free bug hunt on the demo (~210 min)
 Intent: find as many real Booley bugs as possible, guided only by the user docs.

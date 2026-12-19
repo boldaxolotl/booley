@@ -429,6 +429,10 @@ _FILE_ERRORS: dict[str, tuple[bytes, str]] = {
         _document(_line_entry(), _line_entry()).encode(),
         "COV_WAIVER_BINDING_DUPLICATE",
     ),
+    "retired_v1_schema": (
+        b'schema = "booley.coverage-waivers/v1"\n',
+        "COV_WAIVER_SCHEMA_UNSUPPORTED",
+    ),
 }
 
 
@@ -452,18 +456,4 @@ def test_file_level_error_blocks_with_exit_2(
     [diagnostic] = [item for item in evaluation["diagnostics"] if item["code"] == code]
     assert diagnostic["pointer"].startswith(f"/files/{_WAIVER_FILE}")
     assert diagnostic["message"].startswith(_WAIVER_FILE)
-
-
-def test_current_format_file_names_the_converter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    waiver_file = _waiver_project(tmp_path, monkeypatch)
-    waiver_file.write_bytes(b'schema = "booley.coverage-waivers/v1"\n')
-
-    result = _coverage(tmp_path)
-
-    assert result.exit_code == 2, result.outcome
-    [diagnostic] = _published(tmp_path / "reports")[1].evaluation["diagnostics"]
-    assert diagnostic["code"] == "COV_WAIVER_FORMAT_UNCONVERTED"
-    assert "booley coverage convert-waivers" in diagnostic["message"]
-    assert f"  {diagnostic['message']}" in result.outcome.report_text.splitlines()
+    assert "convert-waivers" not in diagnostic["message"]
