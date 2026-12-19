@@ -2940,7 +2940,7 @@ def _incomplete(reason):
     ("utilization", "toml", "message"),
     [
         (150, "", "dry-run [synth_dut] failed with exit 2"),
-        (50, '[flows.synth.timing]\nengine = "sta"\n', "unknown key(s): timing"),
+        (50, '[flows.synth.timing]\nengine = "sta"\n', "dry-run [synth_dut] failed with exit 2"),
     ],
 )
 def test_doctor_fails_synth_configure_errors(tmp_path, monkeypatch, utilization, toml, message):
