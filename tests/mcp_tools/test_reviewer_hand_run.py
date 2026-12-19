@@ -394,6 +394,43 @@ def test_duplicates_never_merge_across_open_finding_and_observation(
     assert len(open_findings(result.detail)) == 1
 
 
+def test_duplicate_finding_id_keeps_first_open_for_counts_and_gating(
+    project: Path, agent: ScriptedAgent
+) -> None:
+    """Duplicate finding_ids keep the first open row for counts, outcome, and gating."""
+    args = [*BASE_ARGS, "--fail-on", "major"]
+    shared_current = issue(severity="MAJOR", disposition="current")
+    shared_advisory = issue(severity="MAJOR", disposition="advisory")
+    agent.answer(
+        {
+            "bugs-checklist": {"issues": [shared_current]},
+            "bugs-hunt": {"issues": [shared_advisory]},
+        }
+    )
+    mixed = review(project, args)
+    assert mixed.exit_code == 1, mixed.report_text
+    assert len(mixed.detail["issue_list"]) == 2
+    assert mixed.detail["observation_count"] == 2
+    assert mixed.detail["issues"] == 1
+    assert mixed.detail["MAJOR"] == 1
+    assert mixed.detail["review_outcome"] == "corrective"
+    assert "INFO: preserved 1 advisory/historical observation(s)." in mixed.report_text
+
+    first_open = issue(severity="MINOR", disposition="current")
+    second_open = issue(severity="CRITICAL", disposition="current")
+    agent.answer(
+        {"bugs-checklist": {"issues": [first_open, second_open]}, "bugs-hunt": {"issues": []}}
+    )
+    same_call = review(project, args)
+    assert same_call.exit_code == 0, same_call.report_text
+    assert len(same_call.detail["issue_list"]) == 2
+    assert same_call.detail["observation_count"] == 2
+    assert same_call.detail["issues"] == 1
+    assert same_call.detail["MINOR"] == 1
+    assert same_call.detail["CRITICAL"] == 0
+    assert same_call.detail["review_outcome"] == "corrective"
+
+
 def test_findings_record_guide_kinds_and_gating_ignores_them(
     project: Path, agent: ScriptedAgent
 ) -> None:

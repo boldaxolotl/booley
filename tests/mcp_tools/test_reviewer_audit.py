@@ -9,7 +9,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from booley.evidence.review_dispositions import collect_review_dispositions
 from booley.mcp.report_encoding import ReportEncoder
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.specialists.reviewer import ReviewerSpecialist, parse_review_output
@@ -140,6 +139,12 @@ def test_explicit_disposition_survives_deferred_headings(
     agent.answer({"issues": [finding]})
     result, _ = run_review(argv(project, "--spec", str(spec)))
     assert bool(open_findings(result.detail)) == (disposition == "current")
+    assert result.detail["issues"] == (1 if disposition == "current" else 0)
+    assert result.detail["MAJOR"] == (1 if disposition == "current" else 0)
+    assert result.detail["observation_count"] == 1
+    assert result.detail["review_outcome"] == (
+        "corrective" if disposition == "current" else "advisory"
+    )
     assert result.detail["issue_list"][0]["disposition"] == disposition
     assert result.detail["filtered"] == []
 
@@ -281,14 +286,20 @@ def test_configured_tb_policy_does_not_discard_valid_current_finding(
 def test_interactive_discovery_replaces_prior_advisory(
     project: Path, agent: ScriptedAgent
 ) -> None:
-    key = "review_rtl_bugs_done"
     agent.answer({"issues": [issue(disposition="advisory")]})
     first, _ = run_review(argv(project))
     assert first.exit_code == 0
-    assert collect_review_dispositions({key: {"detail": first.detail}})
+    assert len(first.detail["issue_list"]) == 1
+    assert first.detail["issues"] == 0
+    assert first.detail["observation_count"] == 1
+    assert first.detail["review_outcome"] == "advisory"
     agent.answer({"issues": []})
     second, _ = run_review(argv(project))
-    assert collect_review_dispositions({key: {"detail": second.detail}}) == []
+    assert second.exit_code == 0
+    assert second.detail["issue_list"] == []
+    assert second.detail["issues"] == 0
+    assert second.detail["observation_count"] == 0
+    assert second.detail["review_outcome"] == "no_findings"
 
 
 def test_fresh_superseded_proposal_is_rejected(project: Path, agent: ScriptedAgent) -> None:

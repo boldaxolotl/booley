@@ -508,6 +508,13 @@ def _finding_record(issue: ReviewIssue) -> dict[str, Any]:
     return record
 
 
+def _is_corrective_record(record: Mapping[str, Any]) -> bool:
+    """True for an open corrective finding record produced by ``_finding_record``."""
+    return (
+        record.get("origin") != ORIGIN_PRE_EXISTING and record.get("status") == DISPOSITION_CURRENT
+    )
+
+
 def _validate_issue_dict(
     d: Any, allowed_category: str | None = None, *, require_origin: bool = False
 ) -> list[str]:
@@ -1198,15 +1205,6 @@ class ReviewerSpecialist(Specialist):
         groups = self._guide_calls(focus, category, contract=contract)
         return max(1, len(groups))
 
-    def _criterion_base_key(self) -> str:
-        """Derive the criterion base key from category and focus.
-
-        Returns the base key without the _done suffix.
-        Produces e.g. ``review_rtl_spec``, ``review_tb_quality``.
-        """
-        focus = self._primary_focus() or ""
-        return f"review_{self.args.category}_{focus}"
-
     def _resolve_scope_contract(self) -> str | None:
         """Resolve source-language-specific review behavior once per invocation."""
         if self._scope_contract is not None:
@@ -1630,12 +1628,6 @@ finding in that one call. A ``ReportFindings`` call with an empty
 this final message does. Always end your final message with the JSON
 object, even after calling the capability.
 """
-
-    # --- Mode detection helpers ---
-
-    def _criterion_key(self) -> str:
-        """Return the full criterion key: ``{base}_done``."""
-        return f"{self._criterion_base_key()}_done"
 
     # --- Main execution override ---
 
@@ -2429,17 +2421,12 @@ object, even after calling the capability.
         for issue in all_issues:
             if not issue.disposition:
                 issue.disposition = DISPOSITION_CURRENT
-        current_records = [
-            _finding_record(issue) for issue in [*all_issues, *self._non_corrective_issues]
-        ]
-        crit_key = self._criterion_key()
-        records = current_records
-        from booley.evidence.review_dispositions import corrective_done_findings
-
-        corrective_records = corrective_done_findings(
-            {crit_key: {"detail": {"issue_list": records}}}
-        )
-        return records, corrective_records
+        records = [_finding_record(issue) for issue in [*all_issues, *self._non_corrective_issues]]
+        corrective_by_id: dict[str, dict[str, Any]] = {}
+        for row in records:
+            if _is_corrective_record(row):
+                corrective_by_id.setdefault(row["finding_id"], row)
+        return records, list(corrective_by_id.values())
 
     def _done_detail(self, outcome: _DoneReviewOutcome, *, elapsed: float) -> dict[str, Any]:
         return {
