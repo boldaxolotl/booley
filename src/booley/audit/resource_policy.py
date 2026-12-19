@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import re
-import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from booley.core.boundary import as_dict, as_str
+from booley.core.config_paths import BooleyTomlError, read_booley_toml
 
 KIB_BYTES = 1024
 MIB_BYTES = 1024**2
@@ -108,14 +108,11 @@ def sandbox_limit_problems_in_file(toml_path: Path) -> tuple[tuple[str, str], ..
     parse as TOML; callers are expected to handle missing or malformed files
     separately.
     """
-    if not toml_path.is_file():
-        return ()
     try:
-        with toml_path.open("rb") as handle:
-            data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
+        data = read_booley_toml(toml_path)
+    except (OSError, BooleyTomlError):
         return ()
-    return sandbox_limit_problems(data)
+    return () if data is None else sandbox_limit_problems(data)
 
 
 def cgroup_memory_limit_bytes() -> int | None:

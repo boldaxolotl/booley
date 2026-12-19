@@ -22,7 +22,7 @@ from booley.config.sandbox import SANDBOX_IMAGE, project_sandbox_image
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict
-from booley.core.config_paths import resolve_toml
+from booley.core.config_paths import BooleyTomlError, read_booley_toml, resolve_toml
 from booley.core.sandbox_detection import inside_session_runtime
 from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
@@ -456,6 +456,10 @@ class RetiredAuthError(BackendConfigError):
     """``auth = "auto"`` was read by a loader that does not repair it."""
 
 
+class ModelsConfigError(BackendConfigError):
+    """``[models]`` is invalid, as opposed to ``[agent]`` or the environment."""
+
+
 def _retired_auth_error(where: str) -> BackendConfigError:
     """The load error for ``auth = "auto"``; *where* names the string or table entry."""
     return RetiredAuthError(
@@ -652,7 +656,7 @@ def _recorded_cli_policies() -> dict[str, str]:
     }
 
 
-def _retired_models_error(models: Mapping[str, Any], default_cli: str) -> BackendConfigError:
+def _retired_models_error(models: Mapping[str, Any], default_cli: str) -> ModelsConfigError:
     """The migration error for tier keys and ``[models.roles]``, showing the new entries."""
     tiers = dict(_RETIRED_TIER_MODELS[default_cli])
     tiers.update({t: models[t].strip() for t in tiers if isinstance(models.get(t), str)})
@@ -667,7 +671,7 @@ def _retired_models_error(models: Mapping[str, Any], default_cli: str) -> Backen
             notes.append(f"replace the {name} model with a claude-* or gpt-* ID")
     if "heavy" in models or "light" in models:
         notes.append("heavy and light have no equivalent; delete them")
-    return BackendConfigError(
+    return ModelsConfigError(
         "booley.toml [models] tier keys and [models.roles] are retired: each Specialist now "
         "has its own [models] key and its model implies the Agent CLI. Replace them with:\n"
         "[models]\n" + "\n".join(lines) + (f"\n({'; '.join(notes)})" if notes else "")
@@ -678,11 +682,11 @@ def _list_entry_model(name: str, value: Any, index: int) -> str:
     """One fallback-list entry of ``[models] <name>``: a non-empty string with a known prefix."""
     entry = value.strip() if isinstance(value, str) else ""
     if not entry:
-        raise BackendConfigError(
+        raise ModelsConfigError(
             f"booley.toml [models] {name} entry {index} must be a model ID string, not {value!r}."
         )
     if cli_for_model(entry) is None:
-        raise BackendConfigError(
+        raise ModelsConfigError(
             f"booley.toml [models] {name} entry {entry!r} names no known Agent CLI: "
             "claude-* models run on Claude Code and gpt-* models on Codex."
         )
@@ -695,7 +699,7 @@ def _parse_codex_effort(models: Mapping[str, Any]) -> str | None:
         return None
     raw = models[CODEX_EFFORT_KEY]
     if not isinstance(raw, str) or raw not in CODEX_EFFORT_LEVELS:
-        raise BackendConfigError(
+        raise ModelsConfigError(
             f"booley.toml [models] {CODEX_EFFORT_KEY}={raw!r} is invalid; "
             f"use one of {', '.join(repr(level) for level in CODEX_EFFORT_LEVELS)}.",
             fix=(
@@ -716,7 +720,7 @@ def _parse_models(
     if unknown := sorted(set(models) - MODEL_KEYS):
         valid = ", ".join(sorted(MODEL_KEYS))
         keys = ", ".join(f"[models] {key}" for key in unknown)
-        raise BackendConfigError(
+        raise ModelsConfigError(
             unknown_models_key_message(unknown[0]), fix=f"delete {keys}; valid keys are {valid}"
         )
     codex_effort = _parse_codex_effort(models)
@@ -726,7 +730,7 @@ def _parse_models(
             continue
         if isinstance(value, list):
             if not value:
-                raise BackendConfigError(
+                raise ModelsConfigError(
                     f"booley.toml [models] {name} is an empty list; list at least one model ID."
                 )
             pins[name] = tuple(_list_entry_model(name, item, i) for i, item in enumerate(value, 1))
@@ -734,7 +738,7 @@ def _parse_models(
         model = value.strip() if isinstance(value, str) else ""
         cli = cli_for_model(model)
         if cli is None:
-            raise BackendConfigError(
+            raise ModelsConfigError(
                 f"booley.toml [models] {name}={value!r} names no known Agent CLI: "
                 "claude-* models run on Claude Code and gpt-* models on Codex."
             )
@@ -864,14 +868,9 @@ def _project_toml_in(base: Path) -> dict[str, Any]:
 
 def _read_toml(path: Path) -> dict[str, Any] | None:
     """The parsed toml at *path*, or ``None`` when it is missing or unreadable."""
-    import tomllib
-
-    if not path.is_file():
-        return None
     try:
-        with path.open("rb") as f:
-            return tomllib.load(f)
-    except (OSError, ValueError) as e:
+        return read_booley_toml(path)
+    except (OSError, BooleyTomlError) as e:
         logger.warning("Failed to read agent config from %s: %s", path, e)
         return None
 
@@ -1083,20 +1082,15 @@ def _project_declared_agent(
     project_root: Path, *, booley_dir: Path | None = None, keep_retired_auth: bool = False
 ) -> DeclaredAgent:
     """Read and validate the ``[agent]`` section of a Project's ``booley.toml``."""
-    import tomllib
-
     if booley_dir is None:
         booley_dir = BooleyPaths.for_authoritative_root(project_root).checkout_dir
     path = _resolve_booley_toml(booley_dir)
-    data: dict[str, Any] = {}
-    if path.exists():
-        try:
-            with path.open("rb") as stream:
-                data = tomllib.load(stream)
-        except (OSError, ValueError) as exc:
-            raise BackendConfigError(
-                "cannot read Project credential policy; repair booley.toml"
-            ) from exc
+    try:
+        data = read_booley_toml(path) or {}
+    except (OSError, BooleyTomlError) as exc:
+        raise BackendConfigError(
+            "cannot read Project credential policy; repair booley.toml"
+        ) from exc
     agent = data.get("agent", {})
     if not isinstance(agent, dict):
         raise BackendConfigError("booley.toml [agent] must be a table")

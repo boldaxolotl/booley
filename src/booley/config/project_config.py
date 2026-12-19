@@ -31,7 +31,7 @@ from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_dict, as_str, is_str_list
 from booley.core.checkout_role import SourceCheckoutProjectError
-from booley.core.config_paths import resolve_toml
+from booley.core.config_paths import BooleyTomlError, read_booley_toml, resolve_toml
 from booley.targets.selection import target_section_key
 
 _logger = _logging.getLogger(__name__)
@@ -82,13 +82,16 @@ def _load_config() -> dict[str, Any]:
         project_toml_path = resolve_toml(booley_dir)
         root_toml_path = resolve_toml(_PIPELINE_DIR)
         toml_path = project_toml_path if project_toml_path.exists() else root_toml_path
-        with toml_path.open("rb") as f:
-            toml = tomllib.load(f)
-        from booley.config.eda import parse_eda_config
-        from booley.config.flow_enablement import refuse_protected_inputs
+        document = read_booley_toml(toml_path)
+        if document is None:
+            booley_dir = None
+        else:
+            toml = document
+            from booley.config.eda import parse_eda_config
+            from booley.config.flow_enablement import refuse_protected_inputs
 
-        refuse_protected_inputs(toml)
-        parse_eda_config(toml.get("eda"))
+            refuse_protected_inputs(toml)
+            parse_eda_config(toml.get("eda"))
     except (FileNotFoundError, OSError, SourceCheckoutProjectError) as exc:
         _logger.debug("booley.toml not found -- using empty config: %s", exc)
         booley_dir = None
@@ -177,11 +180,8 @@ def project_name(work_dir: Path | None = None) -> str:
 def configured_project_name(booley_dir: Path) -> str | None:
     """Return ``[project].name`` from *booley_dir*; ``None`` when unset or unreadable."""
     try:
-        with resolve_toml(booley_dir).open("rb") as stream:
-            document = tomllib.load(stream)
-    except FileNotFoundError:
-        return None
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        document = read_booley_toml(resolve_toml(booley_dir)) or {}
+    except (OSError, BooleyTomlError) as exc:
         _logger.warning("could not read Project name in %s: %s", booley_dir, exc)
         return None
     from booley.config.flow_enablement import refuse_protected_inputs

@@ -1004,7 +1004,7 @@ def test_deep_timeout_honors_configured_timeout_ms(
 # table. Only two exist; a third would have to be added here, but the
 # "no call sites found" guard below catches a wholesale rename. These names are read from
 # production source on purpose (the repository-text scan of #4359), not called.
-_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "load_rtl_config"})
+_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "load_rtl_config", "read_booley_toml"})
 
 
 def _is_root_load(node: ast.AST) -> bool:

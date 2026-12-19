@@ -10,6 +10,8 @@ import pytest
 from tests.subprocess_budget import run_bounded_child
 
 from booley.config import eda, project_config, settings
+from booley.core import config_paths
+from booley.core.config_paths import BooleyTomlError
 from booley.runtime import shared_infra
 
 
@@ -53,12 +55,14 @@ def test_eda_loader_absent_and_malformed_documents(document):
         eda.load_eda_config(document.parents[2])
 
 
-def test_readers_preserve_different_malformed_document_behavior(document, caplog):
-    document.write_text("[broken")
+@pytest.mark.parametrize("content", [b"[broken", b"\xff\xfe"], ids=["syntax", "not-utf-8"])
+def test_readers_preserve_different_malformed_document_behavior(document, caplog, content):
+    document.write_bytes(content)
     assert settings._load_booley_toml(document.parents[2]) == {}
     assert "Failed to load" in caplog.text
-    with pytest.raises(tomllib.TOMLDecodeError):
+    with pytest.raises(BooleyTomlError) as raised:
         project_config.project_name()
+    assert raised.value.path.samefile(document)
 
 
 @pytest.mark.parametrize(
@@ -152,8 +156,8 @@ def test_toml_error_line_reads_only_the_trailing_location_suffix():
         lineno = None  # type: ignore[assignment]
 
     quoted = Old("Cannot declare ('at line 9, column 9',) twice (at line 4, column 2)")
-    assert eda.toml_error_line(quoted) == 4
-    assert eda.toml_error_line(Old("Unclosed array (at end of document)")) is None
+    assert config_paths.toml_error_line(quoted) == 4
+    assert config_paths.toml_error_line(Old("Unclosed array (at end of document)")) is None
 
 
 def test_config_readers_read_the_target_project(

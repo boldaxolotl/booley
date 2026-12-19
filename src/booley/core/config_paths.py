@@ -1,4 +1,4 @@
-"""Canonical booley.toml path resolution.
+"""Canonical booley.toml path resolution and reading.
 
 One home for the two path-resolution shapes that were previously copy-pasted
 across ``project_config``, ``shared_infra``, ``harness.config`` and
@@ -10,7 +10,10 @@ table, so it sits at the bottom of the import graph with no cycle risk.
 from __future__ import annotations
 
 import os
+import re
+import tomllib
 from pathlib import Path
+from typing import Any
 
 from booley.core.booley_dir_parts import BOOLEY_TOML, PIPELINE_TOML
 
@@ -26,6 +29,33 @@ class BooleyTomlError(ValueError):
         super().__init__(message)
         self.path = path
         self.line = line
+
+
+_LOCATION_SUFFIX = re.compile(r"\(at line (\d+), column \d+\)$")
+
+
+def toml_error_line(exc: tomllib.TOMLDecodeError) -> int | None:
+    lineno: int | None = getattr(exc, "lineno", None)
+    if lineno is not None:
+        return lineno
+    match = _LOCATION_SUFFIX.search(str(exc))
+    return int(match.group(1)) if match else None
+
+
+def read_booley_toml(path: Path) -> dict[str, Any] | None:
+    """The parsed booley.toml (or legacy pipeline.toml) at *path*; ``None`` when not a file.
+
+    An unreadable file raises its ``OSError``; a document that is not UTF-8 TOML
+    raises ``BooleyTomlError`` carrying *path* and the parser's line.
+    """
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as stream:
+            return tomllib.load(stream)
+    except ValueError as exc:  # TOMLDecodeError, UnicodeDecodeError, an oversized integer
+        line = toml_error_line(exc) if isinstance(exc, tomllib.TOMLDecodeError) else None
+        raise BooleyTomlError(str(exc), path=path, line=line) from exc
 
 
 def resolve_toml(directory: Path) -> Path:

@@ -18,7 +18,6 @@ from typing import NoReturn
 
 from booley.audit import resource_policy
 from booley.config.agent import AGENT_CLIS, SandboxConfig
-from booley.config.eda import toml_error_line
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.config.gateway import (
     GATEWAY_AUTH,
@@ -40,7 +39,7 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.checkout_role import is_booley_qa_skill_path
-from booley.core.config_paths import BooleyTomlError, resolve_toml
+from booley.core.config_paths import BooleyTomlError, resolve_toml, toml_error_line
 from booley.core.differences import format_differences
 from booley.core.egress_modes import declared_egress
 from booley.core.private_store import PrivateStore, ProjectStore

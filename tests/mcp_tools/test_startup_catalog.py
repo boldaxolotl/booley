@@ -246,6 +246,13 @@ def test_server_start_refuses_an_invalid_features_table(project: Path, feature_f
     assert _bootstrap.exposure().features == frozenset()
 
 
+def test_server_start_tolerates_an_unparsable_booley_toml(project: Path) -> None:
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_bytes(b"[broken")
+
+    _bootstrap.validate_features()
+
+
 def test_startup_refuses_retired_custom_directory(project: Path) -> None:
     (project / "config" / "tools").mkdir(parents=True)
     with pytest.raises(RuntimeError, match="retired"):
