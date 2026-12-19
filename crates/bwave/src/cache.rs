@@ -529,16 +529,7 @@ impl ColumnCache {
     /// matched" instead of "bad pattern" — and erased the exit-code signal
     /// for scripts and CI.
     pub fn match_signals(&self, patterns: &[String]) -> Vec<usize> {
-        self.match_signals_with_names(patterns, &[]).0
-    }
-
-    fn match_signals_with_names(
-        &self,
-        patterns: &[String],
-        extra_names: &[String],
-    ) -> (Vec<usize>, Vec<usize>) {
-        let selection = self.select_signals_with_names(patterns, extra_names, true);
-        (selection.stored, selection.extra)
+        self.select_signals_with_names(patterns, &[], true).stored
     }
 
     fn select_signals_with_names(
@@ -1654,29 +1645,42 @@ fn prefetch_streams(cache: &ColumnCache, streams: &[SignalStream<'_>], tick_max:
 pub(crate) fn evaluate_streams_at_tick(
     cache: &ColumnCache,
     streams: &[SignalStream<'_>],
-    bank: &VirtualBank,
     target_tick: u64,
     sample_tick: Option<u64>,
 ) -> Vec<String> {
     let Some(tick) = sample_tick else {
         return vec!["x".to_string(); streams.len()];
     };
-    let has_virtual = streams.iter().any(|s| s.is_virtual());
-    let mut prefetch_indices: Vec<usize> = streams
-        .iter()
-        .filter_map(SignalStream::stored_index)
-        .collect();
-    if has_virtual {
+    let mut virtual_bank: Option<&VirtualBank> = None;
+    let mut prefetch_indices: Vec<usize> = Vec::new();
+    for stream in streams {
+        assert!(
+            std::ptr::eq(stream.cache, cache),
+            "evaluate_streams_at_tick received a SignalStream from a different ColumnCache"
+        );
+        match stream.source {
+            StreamSource::Stored(idx) => prefetch_indices.push(idx),
+            StreamSource::Virtual { bank, .. } => {
+                if let Some(existing) = virtual_bank {
+                    assert!(
+                        std::ptr::eq(existing, bank),
+                        "evaluate_streams_at_tick received virtual streams from different VirtualBanks"
+                    );
+                } else {
+                    virtual_bank = Some(bank);
+                }
+            }
+        }
+    }
+    if let Some(bank) = virtual_bank {
         prefetch_indices.extend(bank.referenced_signal_indices());
         prefetch_indices.sort_unstable();
         prefetch_indices.dedup();
     }
     cache.prefetch_window(&prefetch_indices, target_tick.max(tick));
-    let virtual_values = if has_virtual {
-        bank.evaluate_at_tick_from_reads(cache, tick)
-    } else {
-        Vec::new()
-    };
+    let virtual_values = virtual_bank
+        .map(|bank| bank.evaluate_at_tick_from_reads(cache, tick))
+        .unwrap_or_default();
     streams
         .par_iter()
         .map(|stream| match stream.source {
@@ -3091,7 +3095,7 @@ pub fn snapshot_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
 
     let (radix_map, radix_warnings) = build_radix_map_for_streams(cache, &streams, cfg);
     json_warnings.extend(radix_warnings);
-    let values = evaluate_streams_at_tick(cache, &streams, &bank, target_tick, sample_tick);
+    let values = evaluate_streams_at_tick(cache, &streams, target_tick, sample_tick);
 
     json_warnings.extend(record_limit(cfg, streams.len()));
     if cfg.json_format {
@@ -6321,7 +6325,24 @@ b0001 !
                     tick
                 );
             }
+            // Start window between transitions so tick 15 hits the `end == 0` -> `before` branch.
+            let (mid_before, mid_window) = stream.read_range(15, 35);
+            assert!(mid_before.is_some());
+            assert_eq!(
+                value_in_window(
+                    mid_before.as_deref(),
+                    &mid_window,
+                    15,
+                    stream.initial_value()
+                ),
+                value_at_tick(&full, 15),
+                "stream {} disagreed on mid-window before value at tick 15",
+                stream.name()
+            );
         }
+        // `before = None` with `end == 0` must fall back to `default_initial`.
+        assert_eq!(value_in_window(None, &[(10, "1".into())], 5, "x"), "x");
+        assert_eq!(value_in_window(None, &[(10, "1".into())], 5, "0"), "0");
         // X on tb.bus at tick 20 forces composed virtual predicate `v` to "0".
         assert_eq!(value_at_tick(&virtual_stream.transitions(), 10), "1");
         assert_eq!(value_at_tick(&virtual_stream.transitions(), 20), "0");
@@ -6362,19 +6383,19 @@ bzzzz !
         let selection = select_streams(&cache, &bank, &["tb.bus".into(), "v".into()], false);
 
         assert_eq!(
-            evaluate_streams_at_tick(&cache, &selection.streams, &bank, 10, Some(10)),
+            evaluate_streams_at_tick(&cache, &selection.streams, 10, Some(10)),
             vec!["5".to_string(), "1".to_string()]
         );
         assert_eq!(
-            evaluate_streams_at_tick(&cache, &selection.streams, &bank, 20, Some(20)),
+            evaluate_streams_at_tick(&cache, &selection.streams, 20, Some(20)),
             vec!["x".to_string(), "0".to_string()]
         );
         assert_eq!(
-            evaluate_streams_at_tick(&cache, &selection.streams, &bank, 30, Some(30)),
+            evaluate_streams_at_tick(&cache, &selection.streams, 30, Some(30)),
             vec!["z".to_string(), "0".to_string()]
         );
         assert_eq!(
-            evaluate_streams_at_tick(&cache, &selection.streams, &bank, 10, None),
+            evaluate_streams_at_tick(&cache, &selection.streams, 10, None),
             vec!["x".to_string(), "x".to_string()]
         );
         // Point queries must never materialize full virtual transition vectors.
