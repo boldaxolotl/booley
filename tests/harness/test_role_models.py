@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit import project_schema
-from booley.audit.config_common import ConfigFindingSeverity
+from booley.audit.diagnostic_results import Severity
 from booley.config import agent as bc
 from booley.config.agent import AgentSettings, BackendConfigError, load_agent_settings
 from tests.harness.agent_auth_support import pin_venue
@@ -114,7 +114,7 @@ def test_invalid_config_fails_loading_naming_key(tmp_path, body, keys):
 
     data = tomllib.loads(body)
     findings = audit_agent_table(data).findings + audit_models_table(data).findings
-    fails = [f for f in findings if f.severity is ConfigFindingSeverity.FAIL]
+    fails = [f for f in findings if f.severity is Severity.FAIL]
     assert [f.message for f in fails] == [message]
     if "codex_effort" in keys:
         assert "codex_effort" in fails[0].fix and "high" in fails[0].fix
@@ -149,7 +149,7 @@ def test_codex_effort_setting_loads_defaults_and_audits(tmp_path, monkeypatch):
     ) == {"reviewer": "gpt-6.1-sol"}
     (finding,) = audit_models_table(tomllib.loads(body)).findings
     assert (finding.severity, finding.message) == (
-        ConfigFindingSeverity.PASS,
+        Severity.PASS,
         "booley.toml [models] codex_effort: medium",
     )
 
@@ -170,7 +170,7 @@ def test_stale_mutation_tester_key_reports_retired_flow(tmp_path):
     assert str(excinfo.value) == expected
 
     (finding,) = audit_models_table(tomllib.loads(body)).findings
-    assert finding.severity is ConfigFindingSeverity.FAIL
+    assert finding.severity is Severity.FAIL
     assert finding.message == expected
     assert "delete [models] mutation_tester" in finding.fix
 

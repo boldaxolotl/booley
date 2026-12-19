@@ -474,7 +474,7 @@ APPROVED_LEGACY_SCCS = (frozenset(("booley.fusesoc", "booley.targets")),)
 # See "Interface widths" above before changing a ceiling.
 INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.agent_workspace": InterfaceCeiling(4, 1),
-    "booley.audit": InterfaceCeiling(33, 14),
+    "booley.audit": InterfaceCeiling(30, 13),
     "booley.bwave": InterfaceCeiling(15, 5),
     "booley.config": InterfaceCeiling(143, 17),
     "booley.core": InterfaceCeiling(180, 33),
