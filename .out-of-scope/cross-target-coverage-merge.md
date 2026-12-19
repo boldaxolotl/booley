@@ -1,10 +1,11 @@
 # Merge coverage across Targets
 
 Booley does not combine coverage from several Targets into one number. Each
-Target's coverage run produces its own Coverage Record, and each Target
+Target's coverage run produces its own Coverage Record
+([COVERAGE.md](../docs/user/COVERAGE.md), Reading results), and each Target
 declares its own coverage Target Metrics in `metrics.toml`
-([COVERAGE.md](../docs/user/COVERAGE.md), Reading results). A module covered
-by both a unit-level and a top-level Target gets one result per Target.
+([METRIC-DRIVEN-DEVELOPMENT.md][mdd-metrics]). A module covered by both a
+unit-level and a top-level Target gets one result per Target.
 
 ## Why this is out of scope
 
@@ -42,3 +43,5 @@ module or per instance.
 ## Prior requests
 
 - #2748: "Idea: combine coverage across Targets (unit-level + top-level)"
+
+[mdd-metrics]: ../docs/user/METRIC-DRIVEN-DEVELOPMENT.md#write-metricstoml
