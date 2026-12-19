@@ -1896,19 +1896,35 @@ def _result_line(report_text: str) -> str:
 
 
 def test_summary_table_aligns_targets_and_colors_only_the_console(
-    tmp_path: Path, vivado: FakeVivado, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    vivado: FakeVivado,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from booley.presentation import colors
 
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-    out = _TtyOut()
-    monkeypatch.setattr("sys.stdout", out)
+    err = _TtyOut()
+    monkeypatch.setattr("sys.stderr", err)
     _write_project_config(tmp_path)
     long_name = "a_very_long_target_name_" * 3
     passing = {"lut_count": 12034, "ff_count": 8100}
     vivado.answer(metrics=[passing, {**passing, "lut_count": 77, "wns_ns": -0.5}])
 
-    outcome, _ = _run_fpga(tmp_path, targets=f"default,{long_name}")
+    outcome = (
+        adapter_call(FpgaImplFlow())
+        .execute_cli(
+            [
+                "--target",
+                f"default,{long_name}",
+                "--work-dir",
+                str(tmp_path),
+                "--report-dir",
+                str(tmp_path / "reports"),
+            ]
+        )
+        .outcome
+    )
 
     header, rows = _fpga_table(outcome.report_text)
     assert len(rows) == 2
@@ -1923,16 +1939,25 @@ def test_summary_table_aligns_targets_and_colors_only_the_console(
     # #2802: a timing violation reads FAIL in the row and in the RESULT line.
     assert [row.split()[-1] for row in rows] == ["PASS", "FAIL"]
     assert f"RESULT: FAIL ({long_name}: timing not met" in outcome.report_text
-    printed = out.getvalue()
+    printed = err.getvalue()
+    assert "RESULT:" not in capsys.readouterr().out
     assert f"{_GREEN}PASS\x1b[0m" in printed
     assert f"{_RED}FAIL\x1b[0m" in printed
     assert "\x1b" not in outcome.report_text
-    # The console shows the whole report up to its RESULT line; only the record carries the
-    # memory-admission note after it.
-    assert outcome.report_text.startswith(colors.strip_ansi(printed).rstrip("\n"))
+    assert colors.strip_ansi(printed).rstrip("\n") == outcome.report_text.rstrip("\n")
     assert _result_line(colors.strip_ansi(printed)) == _result_line(outcome.report_text)
     flat = json.loads((tmp_path / "reports" / "fpga.json").read_text(encoding="utf-8"))
     assert flat["eda_tools"] == {"default": "vivado", long_name: "vivado"}
+
+    # Typed execution stays silent on both stdout and stderr.
+    typed_dir = tmp_path / "typed"
+    typed_dir.mkdir()
+    _write_project_config(typed_dir)
+    err_before = len(err.getvalue())
+    vivado.answer(metrics=[passing, {**passing, "lut_count": 77, "wns_ns": -0.5}])
+    _run_fpga(typed_dir, targets=f"default,{long_name}")
+    assert len(err.getvalue()) == err_before
+    assert "RESULT:" not in capsys.readouterr().out
 
 
 def test_baseline_summary_rows_notes_and_result(
@@ -1941,8 +1966,8 @@ def test_baseline_summary_rows_notes_and_result(
     from booley.presentation import colors
 
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-    out = _TtyOut()
-    monkeypatch.setattr("sys.stdout", out)
+    err = _TtyOut()
+    monkeypatch.setattr("sys.stderr", err)
     _commit_project(tmp_path)
     clocks = per_clock_to_json(
         {
@@ -1977,7 +2002,22 @@ def test_baseline_summary_rows_notes_and_result(
         + [{_TRACE_FILE: _recorded_trace(("latch", "u_ib/q_reg"))}, {_TRACE_FILE: ""}],
     )
 
-    outcome, _ = _run_fpga(tmp_path, "--baseline", "HEAD", targets="default,tight,design")
+    outcome = (
+        adapter_call(FpgaImplFlow())
+        .execute_cli(
+            [
+                "--target",
+                "default,tight,design",
+                "--work-dir",
+                str(tmp_path),
+                "--report-dir",
+                str(tmp_path / "reports"),
+                "--baseline",
+                "HEAD",
+            ]
+        )
+        .outcome
+    )
 
     text = outcome.report_text
     assert outcome.exit_code == EXIT_ERROR
@@ -2019,7 +2059,7 @@ def test_baseline_summary_rows_notes_and_result(
     assert any("tight: CRITICAL --" in note for note in notes)
     assert any("baseline default: ERROR --" in note for note in notes)
     assert any(note.strip().startswith("tight: log:") for note in notes)
-    printed = out.getvalue()
+    printed = err.getvalue()
     assert f"{_RED}CRITICAL\x1b[0m" in printed
     assert f"{_RED}ERROR\x1b[0m" in printed
     assert f"{_DIM}Δ +1.0%" in printed, "the delta sub-row is dimmed on the console"
@@ -2039,7 +2079,7 @@ def test_baseline_summary_rows_notes_and_result(
 
 
 @pytest.mark.parametrize("tty", [True, False])
-def test_summary_failure_prints_once_on_stdout(
+def test_summary_failure_prints_once_on_stderr(
     tmp_path: Path,
     vivado: FakeVivado,
     monkeypatch: pytest.MonkeyPatch,
@@ -2055,7 +2095,7 @@ def test_summary_failure_prints_once_on_stdout(
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
     vivado.answer(metrics={"wns_ns": -0.5})
     sink = _TtyOut() if tty else io.StringIO()
-    monkeypatch.setattr("sys.stdout", sink)
+    monkeypatch.setattr("sys.stderr", sink)
     capsys.readouterr()  # argument-parsing notices are not the report under test
     monkeypatch.chdir(tmp_path)
 
@@ -2065,9 +2105,9 @@ def test_summary_failure_prints_once_on_stdout(
 
     printed = sink.getvalue()
     assert result.exit_code == EXIT_FAILURE
-    assert (f"{_RED}FAIL\x1b[0m" in printed) is tty
     assert printed.count("RESULT: FAIL") == 1
-    assert capsys.readouterr().err.count("RESULT: FAIL") == 0
+    assert (f"{_RED}FAIL\x1b[0m" in printed) is tty
+    assert capsys.readouterr().out.count("RESULT: FAIL") == 0
 
 
 @pytest.mark.parametrize("case", ["plain", "baseline"])
