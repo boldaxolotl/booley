@@ -8,7 +8,7 @@ including one labeled `confidential-review`, is in
 
 Every guard command is a subcommand of
 `python3 .github/scripts/confidential_content_guard.py --repo .`; `--help` on
-each lists its options.
+each, including `publish-pr <action>`, lists its options.
 
 ## Publish PR text
 
@@ -31,13 +31,9 @@ python3 .github/scripts/confidential_content_guard.py --repo . publish-pr review
   --pr 123 --verdict comment --body-file /tmp/pr-review.md
 ```
 
-- `create` adds `--draft` for a draft PR.
-- `edit` takes `--title-file`, `--body-file`, or both.
-- `comment --edit-last` edits your last comment instead of adding one.
-- `review --verdict` is `approve`, `comment`, or `request-changes`.
-
-After a successful write, `publish-pr` prints `GitHub reference: <url>`.
-Record it: it is how you later tell your own write from an identical one.
+When `gh` reports the written URL, `publish-pr` prints
+`GitHub reference: <url>`. Record it: it is how you later tell your own write
+from an identical one.
 
 ## Scan issue text
 

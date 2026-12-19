@@ -775,6 +775,22 @@ def test_publish_pr_reports_only_the_created_reference(
     assert "GitHub reference" not in silent.stdout
 
 
+@pytest.mark.parametrize(
+    ("action", "phrase"),
+    [
+        ("create", "open it as a draft"),
+        ("edit", "give at least one draft"),
+        ("comment", "edit your last comment"),
+        ("review", "review verdict"),
+    ],
+)
+def test_publish_pr_help_describes_each_action(tmp_path: Path, action: str, phrase: str) -> None:
+    result = _guard(tmp_path, "publish-pr", action, "--help")
+
+    _expect_exit(result, 0)
+    assert phrase in " ".join(result.stdout.split())
+
+
 def test_sync_ci_key_uses_sealed_vocabulary_and_not_stale_ci_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
