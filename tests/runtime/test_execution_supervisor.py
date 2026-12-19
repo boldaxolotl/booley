@@ -5,10 +5,11 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
-import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,10 +35,8 @@ from booley.runtime.execution_records import (
     ExecutionId,
     ExecutionPaths,
     execution_paths,
-    force_cancellation_requested,
     read_json,
     request_cancellation,
-    write_attachment_heartbeat,
 )
 from booley.runtime.process_group import new_group_kwargs
 from booley.runtime.supervised_execution import SupervisedProcessSet
@@ -62,12 +61,11 @@ class _Execution:
 
 @pytest.fixture
 def execution(tmp_path: Path) -> _Execution:
-    """A fresh execution whose Attachment has beaten once."""
+    """A fresh execution directory."""
     booley_dir = tmp_path / ".booley"
     booley_dir.mkdir()
     execution_id = _unique_execution_id()
     paths = execution_paths(execution_id, booley_dir=booley_dir)
-    write_attachment_heartbeat(paths, generation=1)
     return _Execution(booley_dir, execution_id, paths)
 
 
@@ -114,14 +112,9 @@ def _start_supervisor_with_test_heartbeat(
     # Kept on Popen: the test waits on the supervisor itself.
     return subprocess.Popen(
         _supervisor_argv(
-            execution_id,
-            command,
-            "--grace-seconds",
-            str(grace_seconds),
-            "--attachment-timeout-seconds",
-            str(2 * hang_guard_s()),
-            entry=("-c", bootstrap),
+            execution_id, command, "--grace-seconds", str(grace_seconds), entry=("-c", bootstrap)
         ),
+        stdin=subprocess.DEVNULL,
         env=runtime_env(booley_dir),
         text=True,
     )
@@ -132,7 +125,10 @@ def _run_command(execution: _Execution, command: list[str], *, path: str | None 
     if path is not None:
         env["PATH"] = path
     result = run_bounded_child(
-        _supervisor_argv(execution.id, command), env=env, timeout=2 * hang_guard_s()
+        _supervisor_argv(execution.id, command),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        timeout=2 * hang_guard_s(),
     )
     return result, read_json(execution.paths.record)
 
@@ -176,8 +172,8 @@ def test_force_cancellation_is_monotonic(tmp_path: Path) -> None:
     request_cancellation(paths, force=True)
     request_cancellation(paths, force=False)
 
-    assert force_cancellation_requested(paths) is True
     assert read_json(paths.cancel)["force"] is True
+    assert [p.name for p in paths.root.iterdir()] == ["cancel.json"]
 
 
 @pytest.mark.parametrize(
@@ -341,66 +337,174 @@ def test_supervisor_refreshes_reaper_heartbeat_during_cancellation(
         supervisor.wait(timeout=hang_guard_s())
 
 
-def test_default_attachment_timeout_matches_budget_invariant() -> None:
-    from booley.core import sharing_retry
-    from booley.runtime import execution_records, execution_supervisor
-
-    argv = ["run", "--execution-id", "a" * 32, "--", "true"]
-    timeout = execution_supervisor._parser().parse_args(argv).attachment_timeout_seconds
-    assert timeout == execution_records.ATTACHMENT_TIMEOUT_SECONDS
-    assert timeout > 2 * sharing_retry.SHARING_RETRY_BUDGET_SECONDS
-
-
-@pytest.mark.parametrize("unreadable_heartbeat", [False, True], ids=["quiet", "sharing-error"])
-def test_attachment_heartbeat_expiry_cancels_execution(
-    execution: _Execution, unreadable_heartbeat: bool
-) -> None:
-    mount_point = os.path.realpath(execution.booley_dir).replace(" ", "\\040")
-    mountinfo = execution.booley_dir.parent / "mountinfo"
-    mountinfo.write_text(
-        f"3 0 0:1 / {mount_point} rw - virtiofs /dev/x rw\n", encoding="utf-8", newline="\n"
-    )
-    bootstrap = (
+def _setsid_leader_command(descendant_pid_file: Path) -> list[str]:
+    descendant_script = (
+        "import os,signal,time\n"
         "from pathlib import Path\n"
-        "import booley.core.sandbox_detection as sd, booley.core.sharing_retry as sr\n"
-        "import booley.runtime.execution_supervisor as sup\n"
-        f"sd._MOUNTINFO = Path({str(mountinfo)!r})  # boundary: host-remapped bind mount\n"
-        "# private: no public input shortens retry delays inside the child supervisor\n"
-        "sr._SHARING_RETRY_DELAYS_SECONDS, real_open, calls = (0.0,), Path.open, [0]\n"
-        "def open_with_holds(self, *a, **kw):\n"
-        "    if self.name == 'attachment-heartbeat':\n"
-        "        calls[0] += 1\n"
-        "        if calls[0] % 3 in (1, 2):\n"
-        "            raise PermissionError(13, 'Permission denied')\n"
-        "    return real_open(self, *a, **kw)\n"
-        "Path.open = open_with_holds; raise SystemExit(sup.main())\n"
+        "signal.signal(signal.SIGINT,signal.SIG_IGN)\n"
+        f"pid_file = Path({str(descendant_pid_file)!r})\n"
+        "pending = pid_file.with_suffix('.tmp')\n"
+        "pending.write_text(str(os.getpid()),encoding='utf-8')\n"
+        "pending.replace(pid_file)\n"
+        "time.sleep(120)\n"
     )
-    timeout = scaled(0.2) if unreadable_heartbeat else scaled(0.1)
-    extra = {"entry": ("-c", bootstrap)} if unreadable_heartbeat else {}
-    wait_timeout = scaled(4.0) if unreadable_heartbeat else hang_guard_s()
-    # Kept on Popen: the test waits on the supervisor itself.
+    leader_script = (
+        "import subprocess,sys,time\n"
+        f"subprocess.Popen([sys.executable,'-c',{descendant_script!r}],start_new_session=True)\n"
+        "time.sleep(120)\n"
+    )
+    return [sys.executable, "-c", leader_script]
+
+
+def _wait_pid_exit(pid: int, *, timeout_s: float) -> int:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        waited, status = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            return os.waitstatus_to_exitcode(status)
+        time.sleep(0.01)
+    raise AssertionError(f"process {pid} did not exit within {timeout_s:g} s")
+
+
+def _run_pipe_stdin_eof(
+    execution: _Execution, command: list[str], descendant_pid_file: Path, env: dict[str, str]
+) -> None:
+    descendant_pid: int | None = None
     supervisor = subprocess.Popen(
-        _supervisor_argv(
-            execution.id,
-            ["sleep", "120"],
-            "--grace-seconds",
-            "0.1",
-            "--attachment-timeout-seconds",
-            str(timeout),
-            **extra,
-        ),
-        env=runtime_env(execution.booley_dir),
+        _supervisor_argv(execution.id, command, "--grace-seconds", str(scaled(0.1))),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
     )
     try:
-        assert supervisor.wait(timeout=wait_timeout) == 130
-        payload = json.loads(execution.paths.record.read_text(encoding="utf-8"))
-        assert payload["state"] == "terminal"
-        assert payload["terminal_cause"] == "attachment_expired"
-        assert payload["tree_terminal"] is True
+        wait_for(
+            lambda: (
+                (execution.paths.record.exists() and descendant_pid_file.exists())
+                or supervisor.poll() is not None
+            ),
+            failure="supervisor and descendant did not become ready",
+        )
+        assert supervisor.poll() is None, (
+            f"supervisor exited before stdin EOF: {supervisor.returncode}"
+        )
+        descendant_pid = int(descendant_pid_file.read_text(encoding="utf-8"))
+        assert supervisor.stdin is not None
+        supervisor.stdin.close()
+        assert supervisor.wait(timeout=hang_guard_s()) == 143
+        assert not _non_zombie_alive(descendant_pid)
     finally:
+        if supervisor.stdin is not None and not supervisor.stdin.closed:
+            supervisor.stdin.close()
         if supervisor.poll() is None:
             supervisor.kill()
         supervisor.wait(timeout=hang_guard_s())
+        if descendant_pid is not None and _non_zombie_alive(descendant_pid):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(descendant_pid, signal.SIGKILL)
+
+
+def _cleanup_tty_attach(
+    attach: subprocess.Popen[bytes],
+    child_pid: int | None,
+    pty_master: int | None,
+    descendant_pid: int | None,
+) -> None:
+    for stream in (attach.stdin, attach.stdout, attach.stderr):
+        if stream is not None and not stream.closed:
+            stream.close()
+    if child_pid is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child_pid, signal.SIGKILL)
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(child_pid, 0)
+    if pty_master is not None:
+        with contextlib.suppress(OSError):
+            os.close(pty_master)
+    if attach.poll() is None:
+        attach.kill()
+    attach.wait(timeout=hang_guard_s())
+    if descendant_pid is not None and _non_zombie_alive(descendant_pid):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(descendant_pid, signal.SIGKILL)
+
+
+def _run_tty_attach_stdin_eof(
+    execution: _Execution, command: list[str], descendant_pid_file: Path, env: dict[str, str]
+) -> None:
+    attach = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "booley.runtime.execution_supervisor",
+            "attach",
+            "--execution-id",
+            execution.id,
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    child_pid: int | None = None
+    pty_master: int | None = None
+    descendant_pid: int | None = None
+    try:
+        assert attach.stdout is not None and attach.stdin is not None
+        ready, _, _ = select.select([attach.stdout], [], [], hang_guard_s())
+        ready_line = attach.stdout.readline() if ready else b""
+        assert ready_line == b"ready\n", f"attach did not report ready (code={attach.poll()})"
+
+        argv = _supervisor_argv(
+            execution.id, command, "--grace-seconds", str(scaled(0.1)), "--tty", "--attach-channel"
+        )
+        pid, pty_master = pty.fork()
+        if pid == 0:
+            os.execve(sys.executable, argv, env)
+        child_pid = pid
+        exited_early: list[int] = []
+
+        def _ready_or_exited() -> bool:
+            if execution.paths.record.exists() and descendant_pid_file.exists():
+                return True
+            waited, status = os.waitpid(pid, os.WNOHANG)
+            if waited == pid:
+                exited_early.append(os.waitstatus_to_exitcode(status))
+                return True
+            return False
+
+        wait_for(_ready_or_exited, failure="tty supervisor and descendant did not become ready")
+        assert not exited_early, f"tty supervisor exited before attach EOF: {exited_early[0]}"
+        descendant_pid = int(descendant_pid_file.read_text(encoding="utf-8"))
+
+        # Keep pty_master open throughout teardown, modeling containerd-shim holding the PTY.
+        attach.stdin.close()
+        exit_code = _wait_pid_exit(pid, timeout_s=hang_guard_s())
+        child_pid = None
+        assert exit_code == 143
+        assert attach.wait(timeout=hang_guard_s()) == 0
+        assert not _non_zombie_alive(descendant_pid)
+    finally:
+        _cleanup_tty_attach(attach, child_pid, pty_master, descendant_pid)
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty-attach"])
+def test_stdin_eof_cancels_command_and_setsid_descendants(
+    tmp_path: Path, execution: _Execution, mode: str
+) -> None:
+    descendant_pid_file = tmp_path / "descendant.pid"
+    command = _setsid_leader_command(descendant_pid_file)
+    env = runtime_env(execution.booley_dir, execution.id)
+    if mode == "pipe":
+        _run_pipe_stdin_eof(execution, command, descendant_pid_file, env)
+    else:
+        _run_tty_attach_stdin_eof(execution, command, descendant_pid_file, env)
+
+    payload = json.loads(execution.paths.record.read_text(encoding="utf-8"))
+    assert payload["state"] == "terminal"
+    assert payload["terminal_cause"] == "transport_lost"
+    assert payload["exit_code"] == 143
+    assert payload["tree_terminal"] is True
 
 
 def test_tty_child_owns_the_foreground_process_group(execution: _Execution) -> None:
@@ -555,6 +659,7 @@ def test_orphan_exiting_after_direct_child_is_reaped_by_end(
             entry=("-c", bootstrap),
         ),
         env=runtime_env(execution.booley_dir),
+        stdin=subprocess.DEVNULL,
         timeout=2 * hang_guard_s(),
     )
 
@@ -686,54 +791,41 @@ def _recorded_pids(tmp_path: Path) -> dict[str, int]:
     }
 
 
-def _beat(paths: ExecutionPaths, ready: threading.Event) -> None:
-    """Change the attachment heartbeat until *ready*; it then expires."""
-    generation = 1
-    while not ready.wait(0.1):
-        generation += 1
-        write_attachment_heartbeat(paths, generation=generation)
-
-
-@pytest.mark.parametrize(
-    "ending", ["exited", "cancelled", "force_cancelled", "attachment_expired"]
-)
+@pytest.mark.parametrize("ending", ["exited", "cancelled", "force_cancelled", "stdin_eof"])
 def test_released_worker_outlives_the_attachment(
     tmp_path: Path, execution: _Execution, ending: str
 ) -> None:
     """A detached worker and its adopted grandchild survive; every other descendant ends."""
     booley_dir, execution_id, paths = execution.booley_dir, execution.id, execution.paths
-    expired = ending == "attachment_expired"
     command = _write_scenario(tmp_path, exit_after_ready=ending == "exited")
     # Kept on Popen: the test cancels and waits on the supervisor itself.
     supervisor = subprocess.Popen(
-        _supervisor_argv(
-            execution_id,
-            command,
-            "--grace-seconds",
-            str(scaled(0.1)),
-            "--attachment-timeout-seconds",
-            str(scaled(1.0) if expired else 2 * hang_guard_s()),
-        ),
+        _supervisor_argv(execution_id, command, "--grace-seconds", str(scaled(0.1))),
+        stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         text=True,
         env=runtime_env(booley_dir, execution_id),
     )
-    ready = threading.Event()
-    heartbeat = threading.Thread(target=_beat, args=(paths, ready))
     try:
-        if expired:
-            heartbeat.start()
         wait_for(
-            lambda: len(_recorded_pids(tmp_path)) == len(_RELEASED_PROCESSES),
+            lambda: (
+                len(_recorded_pids(tmp_path)) == len(_RELEASED_PROCESSES)
+                or supervisor.poll() is not None
+            ),
             failure="the scenario did not start every process",
         )
-        ready.set()
+        assert len(_recorded_pids(tmp_path)) == len(_RELEASED_PROCESSES), (
+            f"supervisor exited before processes became ready: {supervisor.returncode}"
+        )
         if ending == "cancelled":
             request_cancellation(paths)
         elif ending == "force_cancelled":
             request_cancellation(paths, force=True)
-        expected = 0 if ending == "exited" else 130
+        elif ending == "stdin_eof":
+            assert supervisor.stdin is not None
+            supervisor.stdin.close()
+        expected = 0 if ending == "exited" else 143 if ending == "stdin_eof" else 130
         assert supervisor.wait(timeout=hang_guard_s()) == expected
 
         pids = _recorded_pids(tmp_path)
@@ -759,7 +851,8 @@ def test_released_worker_outlives_the_attachment(
         assert (record["state"], record["tree_terminal"]) == ("terminal", True)
         assert record["exit_code"] == expected
     finally:
-        ready.set()
+        if supervisor.stdin is not None and not supervisor.stdin.closed:
+            supervisor.stdin.close()
         if supervisor.poll() is None:
             supervisor.kill()
         # Kept on Popen: reaps the supervisor the test drives itself.
@@ -773,12 +866,13 @@ def test_unrecordable_release_token_starts_no_worker(
     tmp_path: Path, execution: _Execution
 ) -> None:
     """A release token that cannot be recorded makes the spawn raise before any worker starts."""
-    (execution.paths.root / "release-tokens").mkdir()
+    (execution.paths.root / "release-tokens").mkdir(parents=True)
     command = _write_scenario(tmp_path, exit_after_ready=True)
 
     result = run_bounded_child(
         _supervisor_argv(execution.id, command),
         env=runtime_env(execution.booley_dir, execution.id),
+        stdin=subprocess.DEVNULL,
         timeout=2 * hang_guard_s(),
     )
 
