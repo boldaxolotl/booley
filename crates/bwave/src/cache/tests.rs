@@ -1215,6 +1215,9 @@ fn list_json(cache: &ColumnCache, patterns: &[&str], limit: usize) -> (serde_jso
     let (out, err) = run_list(cache, patterns, false, limit, true);
     let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
     assert_eq!(json["command"], "list");
+    if !cache.signals.is_empty() {
+        assert_eq!(err, "", "{patterns:?}");
+    }
     (json, err)
 }
 
@@ -1230,8 +1233,7 @@ fn list_result_renders_text_and_json() {
         (rows.to_string(), footer.to_string())
     );
 
-    let (json, err) = list_json(&cache, &["*"], 2);
-    assert_eq!(err, "");
+    let (json, _) = list_json(&cache, &["*"], 2);
     assert_eq!(
         json["data"],
         serde_json::json!({

@@ -78,8 +78,8 @@ pub(super) fn print_or_exit<R: QueryResult>(
     let _ = out.flush();
 }
 
-/// Stderr whose failed write panics, as `eprintln!` does, so a text query
-/// that cannot write its stderr lines still exits 101.
+/// Stderr whose failed write panics, as `eprintln!` does, so a query that
+/// writes through it and fails exits 101.
 struct PanickingStderr;
 
 impl Write for PanickingStderr {
