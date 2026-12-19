@@ -1,9 +1,9 @@
 """Classify a Target's sources and close over its core dependencies.
 
 Walks CAPI2 ``depend`` closures for the selectable Targets, canonicalizes
-core-relative paths against the Project Root, inventories filesets and
-parameters a Target can select, preflights missing sources, and classifies
-each file as RTL or testbench source.
+core-relative paths against the Project Root, inventories filesets a Target
+can select, preflights missing sources, and classifies each file as RTL or
+testbench source.
 """
 
 from __future__ import annotations
@@ -13,11 +13,15 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from fusesoc.capi2 import exprs as _fusesoc_exprs
+from fusesoc.capi2.exprs import Expr
+from fusesoc.capi2.schema.fileset import Fileset
+from fusesoc.capi2.schema.target import Target
+from fusesoc.coremanager import DependencyError
+from fusesoc.vlnv import Vlnv
+from pydantic import ValidationError
 
-from booley.core.boundary import is_str_list
 from booley.core.host_shell import quote_arg
-from booley.fusesoc import core_discovery, target_enumeration
+from booley.fusesoc import core_discovery, core_schema, target_enumeration
 from booley.targets.domain import (
     CoreSources,
     FuseSocError,
@@ -37,44 +41,78 @@ from booley.targets.selection import vlnv_key as _vlnv_key
 # ---------------------------------------------------------------------------
 
 
-def _depend_entries(entries: Any) -> set[tuple[str, str]]:
-    """``(identity key, written form)`` pairs named by a CAPI2 ``depend:`` list.
+def _vln_identity(token: str) -> str:
+    """Canonical ``vendor:library:name`` identity via FuseSoC's ``Vlnv``."""
+    try:
+        return str(Vlnv(token).vln_str())
+    except (SyntaxError, ValueError):
+        return _vlnv_key(token)
 
-    A ``depend`` entry may carry a version and a comparison operator
-    (``vendor:lib:name``, ``vendor:lib:name:1.2``, ``(>=vendor:lib:name:1.0)``);
-    the closure matches on the version-independent ``vendor:library:name``
-    identity (:func:`_vlnv_key`), so parentheses, a leading operator, and the
-    version segment are stripped before keying. The written form keeps the
-    operator and version (without parentheses) so a failure can name the entry
-    as authored. Non-string / non-list input yields no entries — a malformed
-    ``depend`` is FuseSoC's to reject at resolve.
-    """
+
+def _str_tuple(raw: Any) -> tuple[str, ...]:
+    return (
+        tuple(item for item in raw if isinstance(item, str))
+        if isinstance(raw, (list, tuple))
+        else ()
+    )
+
+
+def _parse_target_filesets(raw: Any) -> list[str]:
+    """Merge a Target's ``filesets`` and ``filesets_append`` via FuseSoC's ``Target`` model."""
+    if not isinstance(raw, Mapping):
+        return []
+    projected = {
+        k: raw[k] for k in ("filesets", "filesets_append") if k in raw and raw[k] is not None
+    }
+    if not projected:
+        return []
+    try:
+        return [str(name) for name in Target[Expr].model_validate(projected).filesets]
+    except ValidationError:
+        return [
+            *_str_tuple(projected.get("filesets")),
+            *_str_tuple(projected.get("filesets_append")),
+        ]
+
+
+def _parse_fileset(raw: Any, *, keys: tuple[str, ...]) -> Fileset[Expr] | None:
+    """Project *keys* of a raw fileset mapping through FuseSoC's ``Fileset`` model."""
+    if not isinstance(raw, Mapping):
+        return None
+    projected = {key: raw[key] for key in keys if key in raw and raw[key] is not None}
+    if not projected:
+        return Fileset[Expr]()
+    try:
+        return Fileset[Expr].model_validate(projected)
+    except ValidationError:
+        return None
+
+
+def _depend_entries(entries: Any) -> set[tuple[str, str]]:
+    """``(identity key, written form)`` pairs named by a CAPI2 ``depend:`` list."""
     pairs: set[tuple[str, str]] = set()
     if not isinstance(entries, (list, tuple)):
         return pairs
     for entry in entries:
         if not isinstance(entry, str):
             continue
-        for possible in _possible_expression_values(entry):
+        for possible in core_schema.capi2_expr_values(entry):
             written = possible.strip().strip("()").strip()
-            token = written.lstrip("<>=~^! ").strip()
-            if token:
-                pairs.add((_vlnv_key(token), written))
+            if written:
+                pairs.add((_vln_identity(written), written))
     return pairs
 
 
-def _fileset_depend_entries(fileset: Mapping[str, Any]) -> set[tuple[str, str]]:
-    """A fileset's ``depend`` plus ``depend_append``, which FuseSoC merges into it."""
+def _fileset_depends(fileset: Mapping[str, Any]) -> set[tuple[str, str]]:
+    """A fileset's ``depend`` merged with ``depend_append`` via FuseSoC's ``Fileset``."""
+    parsed = _parse_fileset(fileset, keys=("depend", "depend_append"))
+    if parsed is not None:
+        return _depend_entries(parsed.depend)
     return _depend_entries(fileset.get("depend")) | _depend_entries(fileset.get("depend_append"))
 
 
 def _target_depend_entries(core_doc: Mapping[str, Any], target: str) -> set[tuple[str, str]]:
-    """Depend entries a single Target pulls in.
-
-    Its own ``depend`` plus the ``depend`` of each fileset it references
-    (``filesets`` union ``filesets_append``, via :func:`target_fileset_names`, so a
-    YAML-anchor ``filesets_append`` dependency is not silently dropped).
-    """
+    """Depend entries a single Target pulls in."""
     targets = core_doc.get("targets") or {}
     target_def = targets.get(target) if isinstance(targets, Mapping) else None
     if not isinstance(target_def, Mapping):
@@ -84,18 +122,12 @@ def _target_depend_entries(core_doc: Mapping[str, Any], target: str) -> set[tupl
     for fs_name in possible_target_fileset_names(target_def):
         fileset = filesets.get(fs_name) if isinstance(filesets, Mapping) else None
         if isinstance(fileset, Mapping):
-            pairs |= _fileset_depend_entries(fileset)
+            pairs |= _fileset_depends(fileset)
     return pairs
 
 
 def _core_depend_entries(core_doc: Mapping[str, Any]) -> set[tuple[str, str]]:
-    """Every depend entry a core declares (all targets + all filesets).
-
-    A core reached *transitively* is pulled in generically — a ``depend`` selects
-    the whole core, not one Target — so its full depend surface is walked. (A
-    *root* core, by contrast, seeds the closure from only its selectable Targets'
-    depends, so its other, unselectable Targets never widen the audit scope.)
-    """
+    """Every depend entry a core declares (all targets + all filesets)."""
     pairs: set[tuple[str, str]] = set()
     targets = core_doc.get("targets")
     if isinstance(targets, Mapping):
@@ -106,17 +138,14 @@ def _core_depend_entries(core_doc: Mapping[str, Any]) -> set[tuple[str, str]]:
     if isinstance(filesets, Mapping):
         for fileset in filesets.values():
             if isinstance(fileset, Mapping):
-                pairs |= _fileset_depend_entries(fileset)
+                pairs |= _fileset_depends(fileset)
     return pairs
 
 
 def _index_core_documents(
     project_root: Path, documents: Mapping[Path, Mapping[str, Any]] | None = None
 ) -> tuple[dict[Path, Mapping[str, Any]], dict[str, list[Path]]]:
-    """Capture/index core documents, or index a catalog's frozen capture.
-
-    Unreadable cores are left out of a fresh capture.
-    """
+    """Capture/index core documents by VLNV identity."""
     if documents is None:
         documents = core_discovery.read_core_documents(project_root).documents
     docs = {core_file.resolve(): doc for core_file, doc in documents.items()}
@@ -124,8 +153,53 @@ def _index_core_documents(
     for core_file, doc in docs.items():
         vlnv = doc.get("name")
         if isinstance(vlnv, str) and vlnv:
-            by_key.setdefault(_vlnv_key(vlnv), []).append(core_file)
+            by_key.setdefault(_vln_identity(vlnv), []).append(core_file)
     return docs, by_key
+
+
+def _safe_project_core_manager(project_root: Path) -> Any | None:
+    """Build an ``IgnoringCoreManager`` for *project_root*, returning ``None`` on error."""
+    try:
+        return core_schema.project_core_manager(project_root)[1]
+    except (DependencyError, FuseSocError, OSError, RuntimeError, SyntaxError, ValueError):
+        return None
+
+
+def _core_manager_closure(
+    project_root: Path,
+    seed_refs: Collection[TargetRef | TargetHandle],
+    core_manager: Any | None,
+    docs: Mapping[Path, Mapping[str, Any]],
+) -> tuple[set[Path], set[str]]:
+    """Return in-project dependency core paths and provided keys resolved by ``CoreManager``."""
+    manager = (
+        core_manager if core_manager is not None else _safe_project_core_manager(project_root)
+    )
+    if manager is None:
+        return set(), set()
+    resolved_paths: set[Path] = set()
+    provided_keys: set[str] = set()
+    for ref in seed_refs:
+        if not ref.vlnv:
+            continue
+        try:
+            top = manager.get_core(Vlnv(ref.vlnv))
+            if Path(top.core_file).resolve() != ref.core_file.resolve():
+                continue
+            flags = core_schema.target_dependency_flags(top, ref.name)
+            top.get_depends(dict(flags))
+            resolved = manager.get_depends(top.name, dict(flags))
+        except (DependencyError, OSError, RuntimeError, SyntaxError, ValueError):
+            continue
+        for core in resolved:
+            core_path = Path(core.core_file).resolve()
+            if core_path not in docs:
+                continue
+            resolved_paths.add(core_path)
+            provided_keys.add(_vln_identity(str(core.name)))
+            for virtual in core.get_virtuals():
+                provided_keys.add(_vln_identity(str(virtual)))
+    return resolved_paths, provided_keys
 
 
 def _walk_core_closure(
@@ -133,42 +207,50 @@ def _walk_core_closure(
     seed_refs: Collection[TargetRef | TargetHandle],
     *,
     documents: Mapping[Path, Mapping[str, Any]] | None = None,
+    core_manager: Any | None = None,
+    use_core_manager: bool = True,
 ) -> tuple[frozenset[Path], frozenset[str]]:
     """Walk the dependency cores of *seed_refs*: ``(closure, unprovided entries)``.
 
-    The unprovided entries are the written forms of every ``depend:`` in the
-    closure whose identity no Project core provides.
+    Combines the conservative all-branch identity walk with FuseSoC's
+    ``CoreManager`` resolution (unioning any in-project ``virtual:`` providers
+    ``CoreManager`` resolves without shrinking the conservative set).
     """
     docs, by_key = _index_core_documents(project_root, documents)
-
-    # Seed the closure with the declaring core of each seeded Target; the first
-    # frontier is only those Targets' depends (precise per-Target — a root core's
-    # *other*, unselectable Targets must not widen the closure).
     closure: set[Path] = set()
-    unprovided: set[str] = set()
+    unprovided: set[tuple[str, str]] = set()
     frontier: set[tuple[str, str]] = set()
     for ref in seed_refs:
-        closure.add(ref.core_file)
-        doc = docs.get(ref.core_file)
+        resolved_ref = ref.core_file.resolve()
+        closure.add(resolved_ref)
+        doc = docs.get(resolved_ref)
         if doc is not None:
             frontier |= _target_depend_entries(doc, ref.name)
-
-    # BFS the depend graph. Visited-tracking is by core file, so a key whose cores
-    # are all already in the closure contributes nothing — the walk terminates
-    # even on a cyclic depend graph.
-    while frontier:
+    has_depends = bool(frontier)
+    checked_manager = not use_core_manager
+    while frontier or (has_depends and not checked_manager):
+        if not frontier:
+            checked_manager = True
+            manager_paths, provided_keys = _core_manager_closure(
+                project_root, seed_refs, core_manager, docs
+            )
+            unprovided = {(k, w) for k, w in unprovided if k not in provided_keys}
+            for core_file in manager_paths - closure:
+                closure.add(core_file)
+                frontier |= _core_depend_entries(docs[core_file])
+            continue
         next_frontier: set[tuple[str, str]] = set()
         for key, written in frontier:
             providers = by_key.get(key, ())
             if not providers:
-                unprovided.add(written)
+                unprovided.add((key, written))
             for core_file in providers:
                 if core_file in closure:
                     continue
                 closure.add(core_file)
                 next_frontier |= _core_depend_entries(docs.get(core_file, {}))
         frontier = next_frontier
-    return frozenset(closure), frozenset(unprovided)
+    return frozenset(closure), frozenset(written for _key, written in unprovided)
 
 
 def _selectable_core_closure_for_refs(
@@ -176,13 +258,17 @@ def _selectable_core_closure_for_refs(
     seed_refs: Collection[TargetRef | TargetHandle],
     *,
     documents: Mapping[Path, Mapping[str, Any]] | None = None,
+    core_manager: Any | None = None,
+    use_core_manager: bool = True,
 ) -> frozenset[Path]:
-    """Walk dependency cores from references already selected by an adapter.
-
-    A catalog supplies its frozen *documents*. Legacy registry-internal callers
-    omit them and get one live document capture without any token selection.
-    """
-    return _walk_core_closure(project_root, seed_refs, documents=documents)[0]
+    """Walk dependency cores from references already selected by an adapter."""
+    return _walk_core_closure(
+        project_root,
+        seed_refs,
+        documents=documents,
+        core_manager=core_manager,
+        use_core_manager=use_core_manager,
+    )[0]
 
 
 def _unprovided_dependencies(
@@ -190,9 +276,16 @@ def _unprovided_dependencies(
     seed_refs: Collection[TargetRef | TargetHandle],
     *,
     documents: Mapping[Path, Mapping[str, Any]] | None = None,
+    core_manager: Any | None = None,
 ) -> tuple[str, ...]:
     """Written ``depend:`` entries in the closure that no Project core provides, sorted."""
-    return tuple(sorted(_walk_core_closure(project_root, seed_refs, documents=documents)[1]))
+    return tuple(
+        sorted(
+            _walk_core_closure(
+                project_root, seed_refs, documents=documents, core_manager=core_manager
+            )[1]
+        )
+    )
 
 
 def unprovided_dependency_hint(dependencies: Sequence[str]) -> str:
@@ -212,9 +305,12 @@ def unprovided_dependency_suffix(
     seed_refs: Collection[TargetRef | TargetHandle],
     *,
     documents: Mapping[Path, Mapping[str, Any]] | None = None,
+    core_manager: Any | None = None,
 ) -> str:
     """``"\\n" + hint`` for a failure message, or ``""`` when every depend is provided."""
-    missing = _unprovided_dependencies(project_root, seed_refs, documents=documents)
+    missing = _unprovided_dependencies(
+        project_root, seed_refs, documents=documents, core_manager=core_manager
+    )
     return f"\n{unprovided_dependency_hint(missing)}" if missing else ""
 
 
@@ -285,39 +381,38 @@ def all_referenced_files(project_root: Path | str) -> list[str]:
 
 
 def _fileset_file_attrs(fileset: Mapping[str, Any]) -> Iterator[tuple[str, Mapping[str, Any]]]:
-    """Yield ``(path, attrs)`` for each file entry in a ``.core`` fileset.
-
-    Normalizes the three accepted entry forms — a bare string (no attrs), the
-    CAPI2 ``{path: attrs}`` map, and a defensive resolved-EDAM ``{name, ...}``
-    map — to a path plus its attribute mapping (empty for a bare string). This
-    is the shared entry-shape dispatch behind :func:`_fileset_entries` and the
-    per-file annotation readers (``tags``, ``is_include_file``).
-    """
-    for entry in fileset.get("files") or []:
-        if isinstance(entry, str):
-            yield entry, {}
-            continue
-        if not isinstance(entry, Mapping):
-            continue
-        if "name" in entry:  # defensive: resolved-EDAM-style entry
-            yield str(entry["name"]), entry
-        elif len(entry) == 1:  # CAPI2 ``{path: attrs}``
-            ((name, raw_attrs),) = entry.items()
-            yield str(name), raw_attrs if isinstance(raw_attrs, Mapping) else {}
+    """Yield ``(path, attrs)`` for each file entry via FuseSoC's ``Fileset`` model."""
+    parsed = _parse_fileset(fileset, keys=("files", "files_append"))
+    if parsed is not None:
+        for item in parsed.files:
+            if isinstance(item, str):
+                yield str(item), {}
+            elif len(item) == 1:
+                ((name, attrs),) = item.items()
+                yield str(name), attrs.model_dump(exclude_none=True)
+        return
+    for key in ("files", "files_append"):
+        raw = fileset.get(key)
+        for entry in raw if isinstance(raw, (list, tuple)) else ():
+            if isinstance(entry, str):
+                yield entry, {}
+            elif isinstance(entry, Mapping):
+                if "name" in entry:
+                    yield str(entry["name"]), entry
+                elif len(entry) == 1:
+                    ((name, raw_attrs),) = entry.items()
+                    yield str(name), raw_attrs if isinstance(raw_attrs, Mapping) else {}
 
 
 def _fileset_entries(fileset: Mapping[str, Any]) -> Iterator[tuple[str, tuple[str, ...], bool]]:
-    """Yield ``(path, tags, is_include)`` for each file in a ``.core`` fileset.
-
-    Fileset-level ``tags`` are the per-file default; a file given as a
-    ``{path: {tags: [...]}}`` map appends its own (CAPI2 semantics, ADR Q1).
-    Both the CAPI2 ``{path: attrs}`` form and a defensive ``{name, ...}`` form
-    are accepted; a bare string carries only the fileset default tags.
-    """
-    default_tags = tuple(fileset.get("tags") or ())
+    """Yield ``(path, tags, is_include)`` for each file in a ``.core`` fileset."""
+    default_tags = _str_tuple(fileset.get("tags"))
     for name, attrs in _fileset_file_attrs(fileset):
-        file_tags = tuple(attrs.get("tags") or ())
-        yield name, default_tags + file_tags, bool(attrs.get("is_include_file"))
+        yield (
+            name,
+            default_tags + _str_tuple(attrs.get("tags")),
+            bool(attrs.get("is_include_file")),
+        )
 
 
 def vendored_files(project_root: Path | str) -> set[str]:
@@ -349,7 +444,7 @@ def vendored_files(project_root: Path | str) -> set[str]:
                 continue
             for name, attrs in _fileset_file_attrs(fs):
                 tags = attrs.get("tags")
-                if isinstance(tags, list) and "vendored" in tags:
+                if isinstance(tags, (list, tuple)) and "vendored" in tags:
                     vendored.add(name)
     return vendored
 
@@ -400,12 +495,14 @@ def _sim_fileset_inventory(
             if not flow_can_drive("sim", ref):
                 continue
             inventory[core_file].update(possible_target_fileset_names(target))
-            for dependency in _selectable_core_closure_for_refs(root, [ref], documents=documents):
+            for dependency in _selectable_core_closure_for_refs(
+                root, [ref], documents=documents, use_core_manager=False
+            ):
                 if dependency != core_file and dependency in documents:
                     inventory[dependency].update(
-                        name
+                        fs_name
                         for expression in _dependency_fileset_names(documents[dependency])
-                        for name in _possible_expression_values(expression)
+                        for fs_name in core_schema.capi2_expr_values(expression)
                     )
     return inventory
 
@@ -441,14 +538,14 @@ def _partition_fileset_files(
     if not isinstance(filesets, Mapping):
         return
     names = [
-        name for expression in fileset_names for name in _possible_expression_values(expression)
+        name for expression in fileset_names for name in core_schema.capi2_expr_values(expression)
     ]
     for fs_name in names:
         fileset = filesets.get(fs_name)
         if not isinstance(fileset, Mapping):
             continue
         for path, tags, is_include in _fileset_entries(fileset):
-            for declared in _possible_expression_values(path):
+            for declared in core_schema.capi2_expr_values(path):
                 lexical = core_relative_to_project(core_file, project_root, declared)
                 rel = canonical_project_path(project_root, lexical)
                 if rel in effective_tb or ("tb" in tags and "rtl" not in tags):
@@ -493,6 +590,7 @@ def target_source_files_for_ref(
     *,
     include_headers: bool = False,
     documents: Mapping[Path, Mapping[str, Any]] | None = None,
+    core_manager: Any | None = None,
 ) -> CoreSources:
     """Partition sources for a Target reference already resolved by the caller.
 
@@ -524,8 +622,10 @@ def target_source_files_for_ref(
     )
 
     if include_dependencies:
-        closure = _selectable_core_closure_for_refs(root, [ref], documents=documents)
-        for core_file in sorted(closure - {ref.core_file}):
+        closure = _selectable_core_closure_for_refs(
+            root, [ref], documents=documents, core_manager=core_manager
+        )
+        for core_file in sorted(closure - {ref.core_file.resolve()}):
             dep_doc = indexed[core_file]
             _partition_fileset_files(
                 core_file,
@@ -548,54 +648,11 @@ def target_fileset_names(target_def: Mapping[str, Any] | None) -> list[str]:
     """Fileset names a Target pulls in — ``filesets`` unioned with ``filesets_append``.
 
     Public interface: Simulation trace patching and Doctor depend on this
-    name rather than reaching for a private helper (principle 9). Both keys it
-    consumes are schema-audited as arrays (:data:`_CAPI2_TARGET_ARRAY_FIELDS`),
-    so the splat below cannot silently explode a stray scalar into
-    per-character fileset names.
-
-    CAPI2 lets a target extend an inherited list with ``<key>_append`` — the
-    idiom for YAML-anchor targets (``<<: *default_target`` + ``filesets_append``),
-    since a plain ``filesets:`` override REPLACES the anchor's list. Every
-    pre-resolve reader that walks a Target's filesets must union both keys or
-    appended filesets silently vanish (the source-existence preflight, the
-    tagged-TB / simulation-tag audits, and the trace dump-module check
-    all shared this blind spot). Order is base filesets then appended, matching
-    CAPI2 append semantics.
+    name rather than reaching for a private helper (principle 9). Merged via
+    FuseSoC's ``Target`` model (and validated by FuseSoC's ``Core2Parser``), so
+    a stray scalar cannot explode into per-character fileset names.
     """
-    td = target_def or {}
-    return [*(td.get("filesets") or []), *(td.get("filesets_append") or [])]
-
-
-def _possible_expression_values(value: str) -> list[str]:
-    """Return every value a CAPI2 conditional expression can select.
-
-    This is a conservative inventory, independent of the active FuseSoC flag
-    set: callers that promise every Target-referenced input must include both
-    conditional branches. Invalid expressions are returned unchanged so the
-    caller can apply the same conservative non-literal policy as FuseSoC.
-    """
-    try:
-        ast = _parse_capi2_expression(value)
-    except ValueError:
-        return [value]
-
-    values: list[str] = []
-
-    def _walk(nodes: list[Any]) -> None:
-        for node in nodes:
-            if isinstance(node, str):
-                # A leaf is one expanded value; spaces may belong to a filename.
-                values.append(node)
-            elif isinstance(node, tuple) and len(node) == 3 and isinstance(node[2], list):
-                _walk(node[2])
-
-    _walk(ast)
-    return values
-
-
-def _parse_capi2_expression(value: str) -> list[Any]:
-    """Parse a CAPI2 expression with FuseSoC's expression parser."""
-    return _fusesoc_exprs.parse(value)
+    return _parse_target_filesets(target_def)
 
 
 def possible_target_fileset_names(target_def: Mapping[str, Any] | None) -> list[str]:
@@ -603,79 +660,8 @@ def possible_target_fileset_names(target_def: Mapping[str, Any] | None) -> list[
     return [
         name
         for expression in target_fileset_names(target_def)
-        if isinstance(expression, str)
-        for name in _possible_expression_values(expression)
+        for name in core_schema.capi2_expr_values(expression)
     ]
-
-
-def target_fileset_definitions(
-    core_doc: Mapping[str, Any], target_def: Mapping[str, Any] | None
-) -> dict[str, Any]:
-    """Return every possibly selected local fileset, rejecting unresolved names."""
-    raw_filesets = core_doc.get("filesets", {})
-    if raw_filesets is None:
-        raw_filesets = {}
-    if not isinstance(raw_filesets, Mapping):
-        raise FuseSocError("core filesets must be a mapping")
-    names = tuple(dict.fromkeys(possible_target_fileset_names(target_def)))
-    missing = sorted(set(names) - set(raw_filesets))
-    if missing:
-        raise FuseSocError("Target references undefined fileset(s): " + ", ".join(missing))
-    return {name: raw_filesets[name] for name in names}
-
-
-def target_parameter_specs(target_def: Mapping[str, Any] | None) -> list[str]:
-    """Parameter specifications selected by a Target, including appended entries."""
-    td = target_def or {}
-    return [*(td.get("parameters") or []), *(td.get("parameters_append") or [])]
-
-
-def _possible_parameter_specs(value: str) -> list[str]:
-    """Return possible CAPI2 parameter specs without splitting values on spaces."""
-    try:
-        ast = _parse_capi2_expression(value)
-    except ValueError:
-        return [value]
-
-    values: list[str] = []
-
-    def _walk(nodes: list[Any]) -> None:
-        for node in nodes:
-            if isinstance(node, str):
-                values.append(node)
-            elif isinstance(node, tuple) and len(node) == 3 and isinstance(node[2], list):
-                _walk(node[2])
-
-    _walk(ast)
-    return values
-
-
-def possible_target_parameter_names(target_def: Mapping[str, Any] | None) -> list[str]:
-    """Every parameter a Target may select, preserving FuseSoC ``NAME=value`` syntax."""
-    names = (
-        spec.split("=", 1)[0]
-        for expression in target_parameter_specs(target_def)
-        if isinstance(expression, str)
-        for spec in _possible_parameter_specs(expression)
-    )
-    return list(dict.fromkeys(name for name in names if name))
-
-
-def target_parameter_definitions(
-    core_doc: Mapping[str, Any], target_def: Mapping[str, Any] | None
-) -> dict[str, Any]:
-    """Return locally declared parameters selected by a Target.
-
-    A Target may also select a parameter supplied by a dependency core. FuseSoC
-    resolution, rather than this source-level inventory, validates those names.
-    """
-    raw_parameters = core_doc.get("parameters", {})
-    if raw_parameters is None:
-        raw_parameters = {}
-    if not isinstance(raw_parameters, Mapping):
-        raise FuseSocError("core parameters must be a mapping")
-    names = possible_target_parameter_names(target_def)
-    return {name: raw_parameters[name] for name in names if name in raw_parameters}
 
 
 # Characters that mark a fileset path as non-literal (a glob or a CAPI2
@@ -805,49 +791,12 @@ def _core_relative_path(core_file: Path, root: Path, declared: str) -> str:
     return canonical_project_path(root, candidate)
 
 
-def _validate_source_attributes(attrs: Mapping[str, Any], core_file: Path, location: str) -> None:
-    """Validate role/type metadata before it can affect category membership."""
-    if "tags" in attrs and not is_str_list(attrs["tags"]):
-        raise FuseSocError(f"{core_file}: {location}.tags must be an array of strings")
-    if "file_type" in attrs and not isinstance(attrs["file_type"], str):
-        raise FuseSocError(f"{core_file}: {location}.file_type must be a string")
-    if "is_include_file" in attrs and not isinstance(attrs["is_include_file"], bool):
-        raise FuseSocError(f"{core_file}: {location}.is_include_file must be a boolean")
-
-
 def _validate_classification_doc(doc: Mapping[str, Any], core_file: Path) -> None:
-    """Validate the declaration shapes consumed by security-critical inventory."""
-    filesets = doc.get("filesets", {})
-    if not isinstance(filesets, Mapping):
-        raise FuseSocError(f"{core_file}: category isolation needs usable filesets")
-    for name, fileset in filesets.items():
-        if not isinstance(fileset, Mapping):
-            raise FuseSocError(f"{core_file}: invalid fileset {name}")
-        if "files" in fileset and not isinstance(fileset["files"], list):
-            raise FuseSocError(f"{core_file}: filesets.{name}.files must be array")
-        _validate_source_attributes(fileset, core_file, f"filesets.{name}")
-        for entry in fileset.get("files", ()):
-            if isinstance(entry, str):
-                continue
-            if not isinstance(entry, Mapping) or len(entry) != 1:
-                raise FuseSocError(f"{core_file}: malformed file declaration: {entry}")
-            path, attrs = next(iter(entry.items()))
-            if not isinstance(path, str) or not isinstance(attrs, Mapping):
-                raise FuseSocError(f"{core_file}: malformed source {path}")
-            _validate_source_attributes(attrs, core_file, path)
-    _validate_classification_targets(doc.get("targets", {}), core_file)
-
-
-def _validate_classification_targets(targets: Any, core_file: Path) -> None:
-    """Validate only Target fields needed to identify potential Sim inputs."""
-    if not isinstance(targets, Mapping):
-        raise FuseSocError(f"{core_file}: targets must be a mapping")
-    for name, target in targets.items():
-        if not isinstance(target, Mapping):
-            raise FuseSocError(f"{core_file}: invalid Target {name}")
-        for key in ("filesets", "filesets_append"):
-            if key in target and not is_str_list(target[key]):
-                raise FuseSocError(f"{core_file}: Target {name}.{key} must be array of strings")
+    """Validate classification-relevant CAPI2 shapes via FuseSoC's ``Core2Parser``."""
+    try:
+        core_schema.validate_capi2_classification(doc)
+    except (SyntaxError, TypeError, ValueError) as exc:
+        raise FuseSocError(f"{core_file}: {exc}") from exc
 
 
 def _usable_classification_documents(
@@ -887,7 +836,7 @@ def _classification_declarations(
         for fs_name, path, tags, _include, explicit in _role_entries(
             doc, core_file, sim_sets[core_file]
         ):
-            for candidate in _possible_expression_values(path):
+            for candidate in core_schema.capi2_expr_values(path):
                 rel = _core_relative_path(core_file, root, candidate)
                 if strict and Path(rel).is_absolute():
                     raise FuseSocError(f"{core_file}: source escapes Project Root: {path}")
@@ -964,7 +913,7 @@ def source_dirs_from_core(project_root: Path | str) -> tuple[list[str], list[str
     for core_file, doc in documents.items():
         for fileset in doc.get("filesets", {}).values():
             for path, _tags, include in _fileset_entries(fileset):
-                for candidate in _possible_expression_values(path):
+                for candidate in core_schema.capi2_expr_values(path):
                     rel = _core_relative_path(core_file, root, candidate)
                     if include and rel in effective_tb:
                         tb_incl.add(_entry(rel))
@@ -986,17 +935,17 @@ def explicit_target_sources(
         doc = core_discovery.read_core(core_file)
         names = (
             possible_target_fileset_names((doc.get("targets") or {}).get(ref.name))
-            if core_file == ref.core_file
+            if core_file == ref.core_file.resolve()
             else _dependency_fileset_names(doc)
         )
         for name in (
-            name for expression in names for name in _possible_expression_values(expression)
+            name for expression in names for name in core_schema.capi2_expr_values(expression)
         ):
             fileset = (doc.get("filesets") or {}).get(name)
             if not isinstance(fileset, Mapping):
                 continue
             for path, tags, _include in _fileset_entries(fileset):
-                for candidate in _possible_expression_values(path):
+                for candidate in core_schema.capi2_expr_values(path):
                     rel = _core_relative_path(core_file, Path(project_root), candidate)
                     (tb if "tb" in tags else rtl).append(rel)
     return CoreSources(rtl_source_files=tuple(rtl), tb_files=tuple(tb))
