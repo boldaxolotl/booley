@@ -6,7 +6,6 @@ An explicit `enabled = false` is a deliberate "Flow disabled" that must not be n
 from __future__ import annotations
 
 import re
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
@@ -150,12 +149,17 @@ def test_send_off_lists_only_outstanding_setup_steps(
 
     assert re.findall(r"\* (Step [23] \([^)]*\))", off.advice) == outstanding
     if outstanding:
+        assert "Finish project setup with the booley-setup skill" in off.advice
         assert "Step 0, the plan phase" in off.advice
         assert "Step 4 (doctor)" in off.advice
         assert "plans setup with you first" in off.summary
         assert "T3 Code thread" in off.summary and "Reopen in Container" not in off.summary
     else:
         assert off.detail == "configured"
+        assert (
+            "Verify with `booley doctor --deep` in a T3 Code thread's terminal on the main checkout."
+            in off.advice
+        )
 
 
 PUBLISHED_ORIGIN = "https://github.com/boldaxolotl/booley-prj-picorv32.git"
@@ -166,7 +170,7 @@ def _git(repo: Path, *args: str) -> None:
     run_bounded_child(["git", "-C", str(repo), *identity, *args], check=True)
 
 
-def _publish(project: Path, origin: str, toml: str, *, fetched: bool = True) -> None:
+def _publish(project: Path, origin: str, toml: str) -> None:
     """Make the Project state look like a fresh clone of *origin*.
 
     ``update-ref`` stands in for the fetch a real clone performs, so the
@@ -174,135 +178,41 @@ def _publish(project: Path, origin: str, toml: str, *, fetched: bool = True) -> 
     """
     _write(project, toml)
     state_dir = project / ".booley"
-    (state_dir / "config" / "scripts").mkdir(parents=True)
-    (state_dir / "config" / "scripts" / "build.sh").write_text("exit 0\n", encoding="utf-8")
     _git(state_dir, "init", "-q", "-b", "main")
     _git(state_dir, "remote", "add", "origin", origin)
     _git(state_dir, "add", "-A")
     _git(state_dir, "commit", "-q", "-m", "published project")
-    if fetched:
-        _git(state_dir, "update-ref", "refs/remotes/origin/main", "HEAD")
-
-
-def test_published_probe_reports_git_execution_failure(
-    project: Path, monkeypatch: pytest.MonkeyPatch, send_off: SendOffRunner
-) -> None:
-    _write(project, CONFIGURED_TOML)
-    GitCommandFake.install(monkeypatch).crash(
-        "remote.origin.url", error=subprocess.TimeoutExpired(["git", "config"], timeout=5)
-    )
-
-    off = send_off()
-
-    assert off.detail == "configured"
-    assert "could not inspect published Project state" in off.advice
-    assert "timed out" in off.advice
+    _git(state_dir, "update-ref", "refs/remotes/origin/main", "HEAD")
 
 
 @pytest.mark.parametrize(
-    "origin",
+    ("toml", "expected_detail"),
     [
-        "https://github.com/boldaxolotl/booley-prj-picorv32.git",
-        "git@github.com:boldaxolotl/booley-prj-caliptra",
-        "ssh://git@github.com/boldaxolotl/booley-prj-future-ip.git",
+        pytest.param(CONFIGURED_TOML, "configured", id="configured"),
+        pytest.param(_NO_FPGA, "", id="unwired-fpga"),
     ],
 )
-def test_published_project_gets_runtime_steps_instead_of_setup_skill(
-    project: Path, send_off: SendOffRunner, origin: str
+def test_published_origin_uses_standard_advisories_without_git(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    send_off: SendOffRunner,
+    toml: str,
+    expected_detail: str,
 ) -> None:
-    """Any maintainer-published Project qualifies, not one hardcoded repository.
-
-    The published toml leaves FPGA unconfigured, which the per-step probe would
-    otherwise report as an outstanding booley-setup step.
-    """
-    _publish(project, origin, _NO_FPGA)
+    """Cloned maintainer-published Projects use on-disk probes without spawning git."""
+    _publish(project, PUBLISHED_ORIGIN, toml)
+    fake = GitCommandFake.install(monkeypatch)
 
     off = send_off()
 
-    out = off.advice + off.summary
+    assert fake.commands == []
+    assert "preconfigured" not in off.advice + off.summary
+    assert off.detail == expected_detail
     assert off.code == 0
-    for fragment in (
-        "preconfigured demo_cpu Project",
-        "the booley-setup skill does not apply",
-        "this preconfigured Project is ready",
-        "booley session up",
-        "pairing link",
-        "T3 Code",
-        "start a thread",
-    ):
-        assert fragment in out
-    assert "VS Code" not in out and "Reopen in Container" not in out
-    assert "booley session up" in off.summary
-    assert "`booley doctor --deep` in that thread's terminal" in off.advice
-    assert "Run the booley-setup skill" not in out
-    assert "Step 2 (fpga)" not in out
-    assert off.detail == "published"
-    # Sandbox start runs a shipped post-setup hook, so no step asks the user to.
-    hook = project / ".booley" / "config" / "hooks" / "post-setup.sh"
-    hook.parent.mkdir()
-    hook.write_bytes(b"#!/bin/sh\n")
-    assert "hooks/post-setup" not in send_off().advice
-
-
-#: Files a change writes into a pristine published checkout (None deletes AGENTS.md).
-_CHANGES = {
-    # Init writes untracked state on every run.
-    "init-owned": {".managed/project-git-hooks.pyz": ""},
-    # Init records the agent choice when the published file leaves it open.
-    "agent-choice": {
-        "config/booley.toml": CONFIGURED_TOML + '[agent]\ndefault="claude"\nauth="api"\n'
-    },
-    # Reports and notes from ordinary use are not setup changes.
-    "setup-notes": {"SETUP-NOTES.md": "x\n"},
-    "edit-toml": {"config/booley.toml": CONFIGURED_TOML + "\n[flows.formal]\n"},
-    "break-toml": {"config/booley.toml": "[project\n"},
-    "add-core": {"config/cores/extra.core": "CAPI=2:\n"},
-    "delete-agents": None,
-    "edit-script": {"config/scripts/build.sh": "exit 1\n"},  # any tracked published file counts
-    "commit": {"notes.md": "mine\n"},
-}
-_KEEPS_PUBLISHED = ["init-owned", "agent-choice", "setup-notes"]
-_OTHER_ORIGINS = [
-    "https://github.com/someone-else/booley-prj-picorv32.git",
-    "https://github.com/boldaxolotl/booley.git",
-    "https://github.com/boldaxolotl/booley-prj-.git",
-    "https://example.com/github.com/boldaxolotl/booley-prj-picorv32.git",
-]
-
-
-def _change(state_dir: Path, change: str) -> None:
-    files = _CHANGES[change]
-    if files is None:
-        (state_dir / "config" / "AGENTS.md").unlink()
-    for name, text in (files or {}).items():
-        (state_dir / name).parent.mkdir(parents=True, exist_ok=True)
-        (state_dir / name).write_text(text, encoding="utf-8")
-    if change == "commit":
-        _git(state_dir, "add", "notes.md")
-        _git(state_dir, "commit", "-q", "-m", "local work")
-
-
-@pytest.mark.parametrize(
-    ("origin", "change", "fetched"),
-    [
-        *[pytest.param(o, None, True, id=f"origin-{n}") for n, o in enumerate(_OTHER_ORIGINS)],
-        *[pytest.param(PUBLISHED_ORIGIN, c, True, id=c) for c in _CHANGES],
-        # Without a remote-tracking ref nothing proves HEAD matches the origin.
-        pytest.param(PUBLISHED_ORIGIN, None, False, id="unfetched"),
-    ],
-)
-def test_only_an_unmodified_published_checkout_is_sent_to_its_runtime_steps(
-    project: Path, send_off: SendOffRunner, origin: str, change: str | None, fetched: bool
-) -> None:
-    """A user who changed the published files owns them; the per-step probe decides."""
-    _publish(project, origin, CONFIGURED_TOML, fetched=fetched)
-    if change is not None:
-        _change(project / ".booley", change)
-
-    off = send_off()
-
-    assert (off.detail == "published") is (change in _KEEPS_PUBLISHED)
-    assert "could not inspect" not in off.advice
+    if expected_detail == "configured":
+        assert "already configured" in off.advice
+    else:
+        assert "Step 2 (fpga)" in off.advice
 
 
 @pytest.mark.parametrize("stamp", ["none", "clean", "unreadable"])
@@ -327,6 +237,10 @@ def test_configured_project_send_off_routes_through_doctor(
     off = send_off()
 
     assert "already configured" in off.advice
+    assert (
+        "Verify with `booley doctor --deep` in a T3 Code thread's terminal on the main checkout."
+        in off.advice
+    )
     assert ("you're good to go" in off.advice) is (stamp != "none")
     assert "booley doctor" in off.advice
     assert "booley-setup skill" not in off.advice
@@ -394,7 +308,7 @@ def test_only_a_failed_step_replaces_the_ready_send_off(
     assert "Re-run `booley init`" in off.advice
     # Even a fully configured project must not be called ready.
     assert "already configured" not in off.advice
-    assert "Before running the harness" not in off.advice
+    assert "Finish project setup" not in off.advice
     assert off.detail == "incomplete"
     assert off.code == 2
     assert "Setup incomplete" in off.summary
