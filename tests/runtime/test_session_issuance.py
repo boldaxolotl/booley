@@ -2825,6 +2825,11 @@ _GENERATOR_BUGS: dict[str, tuple[Any, Callable[..., sandbox_spec.SandboxSpec], s
         ),
         "not scoped to the canonical Project",
     ),
+    "state-dir-bind-shadow": (
+        _no_setup,
+        lambda s, f: _add_bind(s, f"{sandbox_spec.AGENT_HOME}/.claude/x", f),
+        "not scoped to the canonical Project",
+    ),
     "host-mcp": (
         _no_setup,
         lambda s, f: replace(s, env={**s.env, "BOOLEY_HOST_MCP_URL": "http://127.0.0.1:9"}),

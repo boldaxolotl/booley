@@ -1182,6 +1182,7 @@ def _validate_mount_surfaces(spec: sandbox_spec.SandboxSpec) -> None:
             raise RuntimeSpecError(
                 f"issued Sandbox spec exposes forbidden host authority: {target}"
             )
+    # Precondition: _validate_workspace_and_targets already verified bind_mounts[0] is /work.
     for bind in spec.bind_mounts[1:]:
         target = _norm_target(bind.target)
         if not bind.readonly and target not in writable_targets:
@@ -1466,11 +1467,11 @@ def _legacy_subscription_clis(project_root: Path) -> frozenset[str]:
     record vouches for does. Without either there is none.
     """
     root = project_root.resolve()
-    project_id = sandbox_spec.canonical_project_id(project_root)
     try:
         raw = stamp_store().read(str(root))
         if raw is None:
             return frozenset()
+        project_id = sandbox_spec.canonical_project_id(project_root)
         if raw.get("version") == STAMP_VERSION:
             return _legacy_volume_clis(
                 _issued_record_from_document(raw).spec.volume_mounts, project_id
@@ -1737,6 +1738,8 @@ def _validate_state_volume(spec: sandbox_spec.SandboxSpec, project: Path) -> Non
         f"{sandbox_spec.AGENT_HOME}/.codex",
         T3_BASE_DIR,
     )
+    # A volume other than an expected one may hold a login copied for a dropped CLI or
+    # another Project; a bind at or under a state dir would shadow what the volume owns.
     shadowed = any(
         (norm := _norm_target(bind.target)) in targets
         or any(norm.startswith(f"{t}/") for t in targets)
@@ -2079,6 +2082,7 @@ def _validate_typed_mounts(
     published: bool,
 ) -> None:
     _validate_workspace_and_targets(project, spec)
+    # _validate_workspace_and_targets pinned bind_mounts[0] to /work; [1:] is all other binds.
     _require_project_data_mount(spec, stamp.project_data_source, project)
     assert stamp.project_data_source is not None
     _validate_allowed_cli_policies(project, Path(stamp.project_data_source), spec)
