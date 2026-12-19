@@ -159,7 +159,7 @@ class BackendConfigError(RuntimeError):
     """
 
     #: ``[models]`` is invalid, as opposed to ``[agent]`` or the environment.
-    in_models = False
+    in_models: bool = False
 
     def __init__(self, message: str, *, fix: str = "") -> None:
         super().__init__(message)

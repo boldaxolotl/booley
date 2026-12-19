@@ -84,6 +84,7 @@ def _load_config() -> dict[str, Any]:
         toml_path = project_toml_path if project_toml_path.exists() else root_toml_path
         document = read_booley_toml(toml_path)
         if document is None:
+            _logger.debug("booley.toml not found -- using empty config: %s", toml_path)
             booley_dir = None
         else:
             toml = document
