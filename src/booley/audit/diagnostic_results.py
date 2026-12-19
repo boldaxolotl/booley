@@ -80,23 +80,17 @@ class DiagnosticReport:
         )
 
     @classmethod
+    def failure(cls, message: str, fix: str) -> DiagnosticReport:
+        """Build a single-finding FAIL report."""
+        return cls((DiagnosticFinding(Severity.FAIL, message, fix),))
+
+    @classmethod
     def merge(cls, *reports: DiagnosticReport) -> DiagnosticReport:
         """Combine ordered diagnostic reports while preserving detail finding offsets."""
-        findings = tuple(finding for report in reports for finding in report.findings)
-        offsets: list[tuple[int, DiagnosticReport]] = []
-        offset = 0
+        merged = Findings()
         for report in reports:
-            offsets.append((offset, report))
-            offset += len(report.findings)
-        details = tuple(
-            replace(
-                detail,
-                after_finding=detail.after_finding + base if detail.after_finding > 0 else 0,
-            )
-            for base, report in offsets
-            for detail in report.details
-        )
-        return cls(findings, details)
+            merged.extend(report)
+        return merged.report()
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +115,20 @@ class Findings:
 
     _findings: list[DiagnosticFinding] = field(default_factory=list)
     _details: list[DiagnosticDetail] = field(default_factory=list)
+
+    def add(self, finding: DiagnosticFinding) -> None:
+        self._findings.append(finding)
+
+    def extend(self, report: DiagnosticReport) -> None:
+        base = len(self._findings)
+        self._findings.extend(report.findings)
+        self._details.extend(
+            replace(
+                detail,
+                after_finding=detail.after_finding + base if detail.after_finding > 0 else 0,
+            )
+            for detail in report.details
+        )
 
     def pass_(self, message: str, *, check_id: str | None = None) -> None:
         self._findings.append(DiagnosticFinding(Severity.PASS, message, check_id=check_id))

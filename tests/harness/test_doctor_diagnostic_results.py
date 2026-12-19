@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from booley.audit import host_environment
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.config.host_config import SandboxHostPolicy
 from booley.core.host_shell import quote_arg
 from booley.harness import auto_doctor, doctor, host_diagnostics
@@ -83,11 +83,7 @@ def _use_real_host_checks(monkeypatch, root, booley_dir, bootstrap_result):
         host_diagnostics.bootstrap, "reconcile_bootstrap", lambda _intent: bootstrap_result
     )
     monkeypatch.setattr(
-        host_environment,
-        "probe_host_clock",
-        lambda: host_environment.EnvironmentFinding(
-            host_environment.EnvironmentSeverity.SKIP, "offline"
-        ),
+        host_environment, "probe_host_clock", lambda: DiagnosticFinding(Severity.SKIP, "offline")
     )
     return calls
 
