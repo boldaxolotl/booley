@@ -17,32 +17,9 @@ def relay_inspect(
     **host_overrides: object,
 ) -> dict:
     """The relay's ``container inspect`` document; arguments override one drifted field."""
-    host = {
-        "Binds": None,
-        "PortBindings": {},
-        "PublishAllPorts": False,
-        "ReadonlyRootfs": True,
-        "CapAdd": None,
-        "CapDrop": ["ALL"],
-        "Privileged": False,
-        "PidMode": "",
-        "IpcMode": "private",
-        "UsernsMode": "",
-        "Devices": [],
-        "DeviceRequests": None,
-        "SecurityOpt": ["no-new-privileges:true"],
-        "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=1m"},
-        "PidsLimit": 64,
-        "Memory": 64 * 1024 * 1024,
-        "NanoCpus": 500_000_000,
-        "Ulimits": [{"Name": "nofile", "Hard": 256, "Soft": 256}],
-        "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
-        "LogConfig": {"Type": "json-file", "Config": {"max-file": "2", "max-size": "1m"}},
-        **host_overrides,
-    }
+    host = {"PortBindings": {}, "PublishAllPorts": False, **host_overrides}
     config = {
         "Image": image_id,
-        "User": "65532:65532",
         "Env": env
         or [
             "BOOLEY_FLEXNET_UPSTREAM_IPV4=10.20.30.40",
@@ -66,7 +43,6 @@ def relay_inspect(
         "State": {"Running": True},
         "Config": config,
         "HostConfig": host,
-        "Mounts": [],
         "NetworkSettings": {"Networks": networks},
         **(state_overrides or {}),
     }

@@ -639,7 +639,7 @@ def _check_issued_license_relay(
     issuance: runtime_spec.Issuance,
     report: Findings,
 ) -> None:
-    """Validate exact live relay bytes, endpoints, aliases, and hardening."""
+    """Validate live relay identity, topology, endpoints, and aliases."""
     project_root = request.project_root
     try:
         profile = runtime_spec.requested_license(project_root)
@@ -672,7 +672,7 @@ def _check_issued_license_relay(
             f"live FlexNet relay topology differs from host issuance: {exc}", _RELAY_REPAIR
         )
         return
-    report.pass_("live FlexNet relay bytes, hardening, endpoints, and aliases verified")
+    report.pass_("live FlexNet relay identity, topology, endpoints, and aliases verified")
 
 
 def _check_mounted_vivado_runtime(report: Findings) -> None:
