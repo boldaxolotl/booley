@@ -24,7 +24,7 @@ from tests.harness.agent_auth_support import credential_findings
 from tests.source_checkout_support import source_checkout_files
 
 from booley.audit import agent_schema, flow_schema, project_schema
-from booley.audit.config_common import ConfigTableAudit
+from booley.audit.diagnostic_results import DiagnosticReport
 from booley.config import agent as agent_config
 from booley.config import settings
 from booley.config.flow_enablement import flow_enabled_from_config
@@ -89,7 +89,7 @@ def _raised(call: Callable[[], object]) -> str:
     pytest.fail("the call did not refuse")
 
 
-def _audit(result: ConfigTableAudit) -> str:
+def _audit(result: DiagnosticReport) -> str:
     return "\n".join(f"{item.message}\n{item.fix or ''}" for item in result.findings)
 
 
