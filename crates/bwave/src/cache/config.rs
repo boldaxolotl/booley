@@ -5,7 +5,7 @@ use crate::signal::compile_patterns;
 use crate::virtual_signal::resolve_virtual_definitions;
 use crate::ExtractConfig;
 
-use super::diagnostics::explicit_glob;
+use super::diagnostics::{explicit_glob, report_or_exit, Diagnostics, QueryError, Shown};
 use super::grid::{cycle_base, sampled_cycle_window, window_outside_trace};
 use super::{tick_to_cycle, ColumnCache, SyncGrid};
 
@@ -22,15 +22,15 @@ fn alias_warnings(
     patterns: &[String],
     event: bool,
     budget: &mut AliasBudget,
-) -> Vec<String> {
+) -> Result<Vec<String>, QueryError> {
     let mut warnings = Vec::new();
-    let rows = cache.select_signals_with_names(patterns, &[], false).stored;
+    // Alias analysis reports no selection misses, so its lines are dropped.
+    let rows = cache
+        .select_signals(patterns, &[], &mut Diagnostics::default())?
+        .stored;
     for pattern in patterns.iter().filter(|p| explicit_glob(p)) {
         let matchers = compile_patterns(std::slice::from_ref(pattern), cache.scope_prefix())
-            .unwrap_or_else(|error| {
-                eprintln!("ERROR: {error}");
-                std::process::exit(2);
-            });
+            .map_err(QueryError::BadPattern)?;
         let mut representative = HashMap::new();
         if event {
             for (i, signal) in cache
@@ -80,11 +80,23 @@ fn alias_warnings(
             }
         }
     }
-    warnings
+    Ok(warnings)
 }
 
 /// Shared advisory metadata: analysis never changes a query's chosen mode.
 pub fn clock_query_config(cache: &ColumnCache, original: &ExtractConfig) -> ExtractConfig {
+    let mut diagnostics = Diagnostics::default();
+    let cfg = resolve_clock_config(cache, original, &mut diagnostics);
+    diagnostics.print(cfg.json_format);
+    cfg
+}
+
+/// `clock_query_config` with its stderr lines collected.
+fn resolve_clock_config(
+    cache: &ColumnCache,
+    original: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
+) -> ExtractConfig {
     let mut cfg = original.clone();
     let cycle_tokens = cfg
         .time_str
@@ -129,9 +141,7 @@ pub fn clock_query_config(cache: &ColumnCache, original: &ExtractConfig) -> Extr
                 .map_or(String::new(), |t| format!(" at tick {t}")),
             finding.detail
         );
-        if !cfg.json_format {
-            eprintln!("{warning}");
-        }
+        diagnostics.push(Shown::Text, warning.clone());
         cfg.warnings.push(warning);
     }
     if !cfg.async_mode {
@@ -148,14 +158,15 @@ pub fn clock_query_config(cache: &ColumnCache, original: &ExtractConfig) -> Extr
             .into_iter()
             .filter(|r| lo <= hi && r.from_cycle <= hi && r.to_cycle >= lo)
             .collect();
-        if !cfg.json_format && cfg.diff_points.is_some() {
+        if cfg.diff_points.is_some() {
             for r in &cfg.clock_stopped {
-                eprintln!("# clk stopped {}:{}", r.from_cycle, r.to_cycle);
+                let line = format!("# clk stopped {}:{}", r.from_cycle, r.to_cycle);
+                diagnostics.push(Shown::Text, line);
             }
         }
-        if !cfg.json_format && (cfg.find_pattern.is_some() || cfg.sample_at_pattern.is_some()) {
+        if cfg.find_pattern.is_some() || cfg.sample_at_pattern.is_some() {
             for r in &cfg.clock_stopped {
-                eprintln!(
+                let line = format!(
                     "# clk stopped {}:{}{}",
                     r.from_cycle,
                     r.to_cycle,
@@ -165,6 +176,7 @@ pub fn clock_query_config(cache: &ColumnCache, original: &ExtractConfig) -> Extr
                         " (excluded from level matching)"
                     }
                 );
+                diagnostics.push(Shown::Text, line);
             }
         }
     }
@@ -213,11 +225,21 @@ pub fn reset_report(cache: &ColumnCache, with_reset: bool) -> ResetReport {
 }
 
 pub(super) fn query_config(cache: &ColumnCache, original: &ExtractConfig) -> ExtractConfig {
-    let mut cfg = clock_query_config(cache, original);
+    let mut diagnostics = Diagnostics::default();
+    let result = resolve_query_config(cache, original, &mut diagnostics);
+    report_or_exit(&diagnostics, original.json_format, result)
+}
+
+/// `query_config` without side effects: the stderr lines go to `diagnostics`
+/// and a bad glob is returned, after the lines that precede it.
+pub(super) fn resolve_query_config(
+    cache: &ColumnCache,
+    original: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
+) -> Result<ExtractConfig, QueryError> {
+    let mut cfg = resolve_clock_config(cache, original, diagnostics);
     if let Some(text) = window_outside_trace(cache, &cfg) {
-        if !cfg.json_format {
-            eprintln!("# WARNING: {text}");
-        }
+        diagnostics.push(Shown::Text, format!("# WARNING: {text}"));
         cfg.warnings = crate::output::merge_warnings(cfg.warnings, &[text]);
     }
     if !cfg.async_mode && cache.clock_period_ticks == 0 {
@@ -230,22 +252,18 @@ pub(super) fn query_config(cache: &ColumnCache, original: &ExtractConfig) -> Ext
             .find(|f| f.reason == "insufficient_edges");
         if let Some(detail) = detail {
             let text = format!("no usable clock: {}", detail.detail);
-            if !cfg.json_format {
-                eprintln!("# WARNING: {text}");
-            }
+            diagnostics.push(Shown::Text, format!("# WARNING: {text}"));
             cfg.warnings = crate::output::merge_warnings(cfg.warnings, &[text]);
         }
     }
     if !cfg.async_mode {
         let report = reset_report(cache, cfg.with_reset);
-        if !cfg.json_format {
-            eprintln!("{}", report.text());
-        }
+        diagnostics.push(Shown::Text, report.text());
         cfg.reset_report = Some(report);
     }
     let mut budget = AliasBudget::default();
     let mut warnings = if cfg.explicit_selectors {
-        alias_warnings(cache, &cfg.patterns, false, &mut budget)
+        alias_warnings(cache, &cfg.patterns, false, &mut budget)?
     } else {
         Vec::new()
     };
@@ -257,7 +275,7 @@ pub(super) fn query_config(cache: &ColumnCache, original: &ExtractConfig) -> Ext
         .chain(cfg.distance_a.iter().map(|(p, _)| p.clone()))
         .chain(cfg.distance_b.iter().map(|(p, _)| p.clone()))
         .collect();
-    warnings.extend(alias_warnings(cache, &event_patterns, true, &mut budget));
+    warnings.extend(alias_warnings(cache, &event_patterns, true, &mut budget)?);
     if budget.withheld > 0 {
         warnings.push(if budget.event_withheld {
             format!(
@@ -271,26 +289,25 @@ pub(super) fn query_config(cache: &ColumnCache, original: &ExtractConfig) -> Ext
             )
         });
     }
-    if !cfg.json_format {
-        for warning in &warnings {
-            eprintln!("{warning}");
-        }
+    for warning in &warnings {
+        diagnostics.push(Shown::Text, warning.clone());
     }
     cfg.warnings = crate::output::merge_warnings(cfg.warnings, &warnings);
-    let fit = literal_fit_warnings(cache, &cfg);
-    if !cfg.json_format {
-        for warning in &fit {
-            eprintln!("# WARNING: {warning}");
-        }
+    let fit = literal_fit_warnings(cache, &cfg)?;
+    for warning in &fit {
+        diagnostics.push(Shown::Text, format!("# WARNING: {warning}"));
     }
     cfg.warnings = crate::output::merge_warnings(cfg.warnings, &fit);
-    cfg
+    Ok(cfg)
 }
 
 /// Warnings for value literals that overflow their width prefix or cannot
 /// fit the signals they are compared with, then the `--virtual` comparison
 /// warnings. Virtual Signals targeted by a pattern count as 1-bit.
-fn literal_fit_warnings(cache: &ColumnCache, cfg: &ExtractConfig) -> Vec<String> {
+fn literal_fit_warnings(
+    cache: &ColumnCache,
+    cfg: &ExtractConfig,
+) -> Result<Vec<String>, QueryError> {
     let stored = &cache.signals[..cache.stored];
     let signal_names: Vec<String> = stored.iter().map(|s| s.name.clone()).collect();
     let signal_widths: Vec<u32> = stored.iter().map(|s| s.width).collect();
@@ -303,7 +320,8 @@ fn literal_fit_warnings(cache: &ColumnCache, cfg: &ExtractConfig) -> Vec<String>
         let Some(bits) = literal.bits() else {
             continue;
         };
-        let selection = cache.select_signals_with_names(patterns, &virtual_names, false);
+        let selection =
+            cache.select_signals(patterns, &virtual_names, &mut Diagnostics::default())?;
         let mut groups = std::collections::HashSet::new();
         let mut narrow: Vec<(&str, u32)> = Vec::new();
         for &i in &selection.stored {
@@ -325,7 +343,7 @@ fn literal_fit_warnings(cache: &ColumnCache, cfg: &ExtractConfig) -> Vec<String>
     for virtual_signal in resolved {
         warnings.extend(virtual_signal.warnings);
     }
-    warnings
+    Ok(warnings)
 }
 
 pub(super) fn query_reset_deassert_tick(cache: &ColumnCache, cfg: &ExtractConfig) -> Option<u64> {

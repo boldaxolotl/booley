@@ -6,7 +6,8 @@ use crate::signal::{anchored_form, compile_patterns, match_signal};
 use crate::slice::SliceOf;
 
 use super::diagnostics::{
-    at_scope_boundary, explicit_glob, report_selection, scope_depth_note, selection_warnings,
+    at_scope_boundary, explicit_glob, report_or_exit, scope_depth_note, selection_diagnostics,
+    selection_warnings, Diagnostics, QueryError,
 };
 
 /// Clock entry for the multi-clock table (re-derived at FST load).
@@ -524,13 +525,27 @@ impl ColumnCache {
         extra_names: &[String],
         report: bool,
     ) -> SignalSelection {
-        let matchers = match compile_patterns(patterns, self.scope_prefix()) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("ERROR: {}", e);
-                std::process::exit(2);
-            }
-        };
+        let mut diagnostics = Diagnostics::default();
+        let result = self.select_signals(patterns, extra_names, &mut diagnostics);
+        let selection = report_or_exit(&Diagnostics::default(), false, result);
+        // The selection collects only lines shown in both modes, so the mode
+        // passed here does not matter.
+        if report {
+            diagnostics.print(false);
+        }
+        selection
+    }
+
+    /// `select_signals_with_names` without side effects: the stderr lines go
+    /// to `diagnostics` and a bad glob is returned.
+    pub(super) fn select_signals(
+        &self,
+        patterns: &[String],
+        extra_names: &[String],
+        diagnostics: &mut Diagnostics,
+    ) -> Result<SignalSelection, QueryError> {
+        let matchers =
+            compile_patterns(patterns, self.scope_prefix()).map_err(QueryError::BadPattern)?;
         let mut pattern_hit = vec![false; matchers.len()];
         let mut boundary_matches: Vec<Vec<&str>> = vec![Vec::new(); matchers.len()];
         let mut exact = std::collections::HashSet::new();
@@ -579,13 +594,11 @@ impl ColumnCache {
             .zip(&boundary_matches)
             .filter_map(|(pattern, matched)| scope_depth_note(pattern, matched))
             .collect();
-        if report {
-            report_selection(patterns, &pattern_hit, all_empty, &notes);
-        }
-        SignalSelection {
+        selection_diagnostics(patterns, &pattern_hit, all_empty, &notes, diagnostics);
+        Ok(SignalSelection {
             warnings: selection_warnings(patterns, &pattern_hit, all_empty, &notes),
             stored: results,
             extra: extra_results,
-        }
+        })
     }
 }

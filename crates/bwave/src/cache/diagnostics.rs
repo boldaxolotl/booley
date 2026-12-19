@@ -5,6 +5,83 @@ use crate::ExtractConfig;
 use super::grid::cycle_base;
 use super::ColumnCache;
 
+/// The output modes whose stderr shows a diagnostic line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shown {
+    Text,
+    Both,
+}
+
+/// The stderr lines a query reports, in order, each tagged with its modes.
+#[derive(Debug, Default)]
+pub(super) struct Diagnostics(Vec<(Shown, String)>);
+
+impl Diagnostics {
+    pub(super) fn push(&mut self, shown: Shown, line: String) {
+        self.0.push((shown, line));
+    }
+
+    /// The lines a query in this output mode shows, in order.
+    pub(super) fn lines(&self, json_format: bool) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|(shown, _)| !json_format || *shown == Shown::Both)
+            .map(|(_, line)| line.as_str())
+            .collect()
+    }
+
+    /// Transitional: write `lines(json_format)` to stderr.
+    pub(super) fn print(&self, json_format: bool) {
+        print_lines(&self.lines(json_format));
+    }
+}
+
+fn print_lines<S: AsRef<str>>(lines: &[S]) {
+    let mut err = BufWriter::new(io::stderr().lock());
+    for line in lines {
+        let _ = writeln!(err, "{}", line.as_ref());
+    }
+    let _ = err.flush();
+}
+
+/// A query input error; the CLI exits with code 2 for each.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum QueryError {
+    /// A glob pattern that does not compile.
+    BadPattern(String),
+    /// Every pattern matched nothing: the message and its array hints.
+    NoSignalMatch { message: String, hints: Vec<String> },
+}
+
+impl QueryError {
+    /// The stderr lines: `ERROR: ...`, then one indented line per hint.
+    pub(super) fn lines(&self) -> Vec<String> {
+        match self {
+            Self::BadPattern(error) => vec![format!("ERROR: {error}")],
+            Self::NoSignalMatch { message, hints } => std::iter::once(format!("ERROR: {message}"))
+                .chain(hints.iter().map(|hint| format!("  {hint}")))
+                .collect(),
+        }
+    }
+}
+
+/// Transitional: print the error's lines and exit 2.
+pub(super) fn exit_with(error: &QueryError) -> ! {
+    print_lines(&error.lines());
+    std::process::exit(2);
+}
+
+/// Transitional: print `diagnostics` for the mode, then return the value or
+/// exit on the error.
+pub(super) fn report_or_exit<T>(
+    diagnostics: &Diagnostics,
+    json_format: bool,
+    result: Result<T, QueryError>,
+) -> T {
+    diagnostics.print(json_format);
+    result.unwrap_or_else(|error| exit_with(&error))
+}
+
 pub(super) fn explicit_glob(pattern: &str) -> bool {
     let scan = match (pattern.rfind('['), pattern.strip_suffix(']')) {
         (Some(open), Some(_)) => {
@@ -54,11 +131,22 @@ pub(super) fn limit_warning(limit: usize) -> String {
 }
 
 pub(super) fn record_limit(cfg: &ExtractConfig, count: usize) -> Vec<String> {
+    let mut diagnostics = Diagnostics::default();
+    let warnings = limit_warnings(cfg, count, &mut diagnostics);
+    diagnostics.print(cfg.json_format);
+    warnings
+}
+
+/// The JSON warnings for `count` results against the limit; the line a text
+/// query shows goes to `diagnostics`.
+pub(super) fn limit_warnings(
+    cfg: &ExtractConfig,
+    count: usize,
+    diagnostics: &mut Diagnostics,
+) -> Vec<String> {
     if count > cfg.max_lines {
         let warning = limit_warning(cfg.max_lines);
-        if !cfg.json_format {
-            eprintln!("{warning}");
-        }
+        diagnostics.push(Shown::Text, warning.clone());
         vec![warning]
     } else {
         Vec::new()
@@ -197,62 +285,48 @@ pub(super) fn selection_warnings(
     warnings
 }
 
-/// Print the stderr diagnostics for a selection: the miss block, then notes.
-pub(super) fn report_selection(
+/// The stderr lines for a selection, shown in both modes: the miss block,
+/// then the notes.
+///
+/// The miss block is empty when every pattern matched, and when *nothing*
+/// matched at all: the total miss is a hard error the callers report through
+/// `no_signal_match`, so repeating it here would only duplicate it.
+pub(super) fn selection_diagnostics(
     patterns: &[String],
     hit: &[bool],
     all_empty: bool,
     notes: &[String],
+    diagnostics: &mut Diagnostics,
 ) {
-    report_unmatched_patterns(patterns, hit, all_empty);
-    if notes.is_empty() {
-        return;
-    }
-    let mut err = BufWriter::new(io::stderr().lock());
-    for note in notes {
-        let _ = writeln!(err, "# NOTE: {note}");
-    }
-    let _ = err.flush();
-}
-
-/// Warn (once per query) about `-s` patterns that matched no signal.
-///
-/// Silent when every pattern matched, and silent when *nothing* matched at
-/// all — the total-miss case is a hard error handled by the callers via
-/// `exit_no_signal_match`, so reporting it here would only duplicate it.
-fn report_unmatched_patterns(patterns: &[String], hit: &[bool], all_empty: bool) {
-    if all_empty {
-        return;
-    }
+    let mut push = |line: String| diagnostics.push(Shown::Both, line);
     let misses: Vec<&String> = patterns
         .iter()
-        .zip(hit.iter())
+        .zip(hit)
         .filter(|(_, &h)| !h)
         .map(|(p, _)| p)
         .collect();
-    if misses.is_empty() {
-        return;
-    }
-    let mut err = BufWriter::new(io::stderr().lock());
-    // One hint per *array base*, not per pattern: `-s mem[0] … mem[15]`
-    // would otherwise print 16 near-identical hint blocks.
-    let mut hinted_bases = std::collections::HashSet::new();
-    for pat in &misses {
-        let _ = writeln!(err, "# WARNING: {}", unmatched_pattern_message(pat));
-        if looks_like_array_element(pat) && hinted_bases.insert(array_base_name(pat)) {
-            let _ = writeln!(err, "#   {}", array_element_hint(pat));
+    if !all_empty && !misses.is_empty() {
+        // One hint per *array base*, not per pattern: `-s mem[0] … mem[15]`
+        // would otherwise print 16 near-identical hint blocks.
+        let mut hinted_bases = std::collections::HashSet::new();
+        for pat in &misses {
+            push(format!("# WARNING: {}", unmatched_pattern_message(pat)));
+            if looks_like_array_element(pat) && hinted_bases.insert(array_base_name(pat)) {
+                push(format!("#   {}", array_element_hint(pat)));
+            }
+        }
+        push(format!(
+            "# {} of {} -s patterns matched nothing",
+            misses.len(),
+            patterns.len()
+        ));
+        if rows_missing_hint(patterns, hit) {
+            push(format!("# {ROWS_MISSING_HINT}"));
         }
     }
-    let _ = writeln!(
-        err,
-        "# {} of {} -s patterns matched nothing",
-        misses.len(),
-        patterns.len()
-    );
-    if rows_missing_hint(patterns, hit) {
-        let _ = writeln!(err, "# {ROWS_MISSING_HINT}");
+    for note in notes {
+        push(format!("# NOTE: {note}"));
     }
-    let _ = err.flush();
 }
 
 /// The empty-store diagnostic, shared by the `list` footer (cache path) and
@@ -308,32 +382,32 @@ pub(super) fn did_you_mean(suggestions: &[String]) -> Option<String> {
     Some(format!("did you mean {}?", quoted.join(", ")))
 }
 
-/// Hard-fail for the total-miss case: *every* pattern matched nothing.
+/// The total-miss error: *every* pattern matched nothing.
 ///
 /// An empty result with exit 0 reads as "the signal exists and is idle" — the
 /// caller then debugs the design instead of the glob. Exit 2 matches the
-/// other input errors (bad radix, bad pattern, missing store). Callers that
-/// owe consumers a JSON envelope emit it on stdout *before* calling this.
-pub(crate) fn exit_no_signal_match(patterns: &[String], cache: &ColumnCache) -> ! {
-    let mut err = BufWriter::new(io::stderr().lock());
-    let _ = writeln!(err, "ERROR: {}", no_match_message(patterns, cache));
+/// other input errors (bad radix, bad pattern, missing store).
+pub(super) fn no_signal_match(patterns: &[String], cache: &ColumnCache) -> QueryError {
     // Same hint as the partial-miss path: an element-indexed name usually
     // means an undumped unpacked array, not a typo. Dedup by array base so
     // a 16-element pattern list prints one hint, not 16.
     let mut hinted_bases = std::collections::HashSet::new();
-    for pat in patterns {
-        if looks_like_array_element(pat) && hinted_bases.insert(array_base_name(pat)) {
-            let _ = writeln!(
-                err,
-                "  (indexed element: simulators do not dump unpacked \
-                 array/memory elements by default — probe the element into a \
-                 wire, or check `bwave list -s '*{}*'` for what was dumped)",
-                array_base_name(pat)
-            );
-        }
+    QueryError::NoSignalMatch {
+        message: no_match_message(patterns, cache),
+        hints: patterns
+            .iter()
+            .filter(|pat| {
+                looks_like_array_element(pat) && hinted_bases.insert(array_base_name(pat))
+            })
+            .map(|pat| array_element_hint(pat))
+            .collect(),
     }
-    let _ = err.flush();
-    std::process::exit(2);
+}
+
+/// Hard-fail for the total-miss case. Callers that owe consumers a JSON
+/// envelope emit it on stdout *before* calling this.
+pub(crate) fn exit_no_signal_match(patterns: &[String], cache: &ColumnCache) -> ! {
+    exit_with(&no_signal_match(patterns, cache))
 }
 
 /// True for patterns ending in a numeric element index — `words[56]`,

@@ -1,9 +1,14 @@
 use std::path::Path;
 
+use crate::format::Radix;
 use crate::format::TriggerMode;
 use crate::ExtractConfig;
 
-use super::diagnostics::{beyond_range_message, did_you_mean, no_match_message};
+use super::config::resolve_query_config;
+use super::diagnostics::{
+    beyond_range_message, did_you_mean, limit_warnings, no_match_message, no_signal_match,
+    Diagnostics, QueryError,
+};
 use super::grid::{
     checked_cycle_base, edge_on_multi_bit_only, sampled_event_runs, sampled_events,
     union_cycle_runs, value_at_tick,
@@ -11,7 +16,7 @@ use super::grid::{
 use super::queries::diff::resolve_time_to_tick;
 use super::queries::distance::{distance_summary, pair_summary, sampled_pair_segments};
 use super::queries::stats::scan_stats;
-use super::streams::stored_scope_prefix;
+use super::streams::{resolve_radix_map, stored_scope_prefix};
 use super::*;
 #[test]
 fn time_token_phase_checked_grid_overflow() {
@@ -1002,4 +1007,131 @@ bzzzz !
     );
     // Point queries must never materialize full virtual transition vectors.
     assert!(bank.entries.get().is_none());
+}
+
+const RESET_LINE: &str = "# reset: tb.rstn (active-low by name, auto) deasserts @ 15ns; \
+     1 cycle skipped (--with-reset to include)";
+const MEM_HINT: &str = "(indexed element: simulators do not dump unpacked array/memory elements \
+     by default — probe the element into a wire, or check `bwave list -s '*mem*'` for what was \
+     dumped)";
+
+fn owned(patterns: &[&str]) -> Vec<String> {
+    patterns.iter().map(|p| p.to_string()).collect()
+}
+
+#[test]
+fn query_context_diagnostics_show_in_text_mode_only() {
+    let cache = build_cache(BASIC_VCD);
+    let cfg = ExtractConfig {
+        patterns: owned(&["data"]),
+        window_flag: Some("-t 99:100".into()),
+        time_min: 99,
+        time_max: Some(100),
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let resolved = resolve_query_config(&cache, &cfg, &mut diagnostics).expect("valid query");
+    let window = "-t 99:100 lies outside the trace: counted cycles are 1..2 (counted after \
+                  reset), and the trace ends at 30ns";
+    assert_eq!(
+        diagnostics.lines(false),
+        [format!("# WARNING: {window}").as_str(), RESET_LINE]
+    );
+    assert!(diagnostics.lines(true).is_empty());
+    assert_eq!(resolved.warnings, [window]);
+    assert!(resolved.reset_report.is_some());
+}
+
+#[test]
+fn selection_reports_misses_in_both_modes() {
+    let cache = build_cache(BASIC_VCD);
+    let mut diagnostics = Diagnostics::default();
+    let selection = cache
+        .select_signals(
+            &owned(&["data", "nomatch", "mem[3]", "mem[4]"]),
+            &[],
+            &mut diagnostics,
+        )
+        .expect("partial miss");
+    assert_eq!(selection.stored, [2]);
+    let hint = format!("#   {MEM_HINT}");
+    let expected = [
+        "# WARNING: no signals match 'nomatch' — filter dropped",
+        "# WARNING: no signals match 'mem[3]' — filter dropped",
+        hint.as_str(),
+        "# WARNING: no signals match 'mem[4]' — filter dropped",
+        "# 3 of 4 -s patterns matched nothing",
+        "# rows for these patterns are missing from the result; the signal may never have \
+         been dumped — check `bwave list`",
+    ];
+    assert_eq!(diagnostics.lines(false), expected);
+    assert_eq!(diagnostics.lines(true), expected);
+}
+
+#[test]
+fn bad_glob_and_total_miss_are_query_errors() {
+    let cache = build_cache(BASIC_VCD);
+    let bad_glob = "ERROR: invalid glob pattern '[oops': error parsing glob '[oops': unclosed \
+                    character class; missing ']'";
+    let error = cache
+        .select_signals(&owned(&["[oops"]), &[], &mut Diagnostics::default())
+        .err()
+        .expect("bad glob");
+    assert!(matches!(error, QueryError::BadPattern(_)));
+    assert_eq!(error.lines(), [bad_glob]);
+
+    let miss = no_signal_match(&owned(&["mem[3]", "mem[4]"]), &cache);
+    assert_eq!(
+        miss.lines(),
+        [
+            "ERROR: no signals match pattern(s) 'mem[3]', 'mem[4]' (3 signals in store; try \
+             `bwave list` or a broader -s glob); bare names match the end of the full path; \
+             use `*name*` to match a substring"
+                .to_string(),
+            format!("  {MEM_HINT}"),
+        ]
+    );
+
+    let cfg = ExtractConfig {
+        patterns: owned(&["[oops"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let error = resolve_query_config(&cache, &cfg, &mut diagnostics)
+        .err()
+        .expect("bad glob");
+    assert!(matches!(error, QueryError::BadPattern(_)));
+    assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+}
+
+#[test]
+fn radix_collision_and_limit_diagnostics() {
+    let cache = build_cache(BASIC_VCD);
+    let cfg = ExtractConfig {
+        patterns: owned(&["data", "data"]),
+        signal_radixes: vec![("data".into(), Radix::Hex), ("data".into(), Radix::Dec)],
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let (radixes, warnings) = resolve_radix_map(&cache, &[2], &cfg, &mut diagnostics);
+    let collision = "signal 'tb.data[7:0]' matched by multiple -s patterns with different \
+                     radixes ([Hex, Dec]); using last: Dec";
+    assert_eq!(radixes.get(&2), Some(&Radix::Dec));
+    assert_eq!(warnings, [collision]);
+    let line = format!("# WARNING: {collision}");
+    assert_eq!(diagnostics.lines(false), [line.as_str()]);
+    assert_eq!(diagnostics.lines(true), [line.as_str()]);
+
+    let cfg = ExtractConfig {
+        max_lines: 1,
+        ..Default::default()
+    };
+    let limit = "# WARNING: limit (1) reached, output truncated";
+    let mut diagnostics = Diagnostics::default();
+    assert!(limit_warnings(&cfg, 1, &mut diagnostics).is_empty());
+    assert!(diagnostics.lines(false).is_empty());
+    assert_eq!(limit_warnings(&cfg, 2, &mut diagnostics), [limit]);
+    assert_eq!(diagnostics.lines(false), [limit]);
+    assert!(diagnostics.lines(true).is_empty());
 }
