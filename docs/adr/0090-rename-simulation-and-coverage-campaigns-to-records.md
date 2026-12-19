@@ -79,7 +79,7 @@ CHANGELOG).
   transition note saying so.
 - Earlier ADRs keep their wording as historical records. This mapping applies
   to every earlier ADR that predates the rename: ADRs 0058 (simulation adapter
-  seam), 0075, 0086 and 0087 (admit jobs) also use the old words.
+  seam), 0086, and 0087 (admit jobs) also use the old words.
 - Interrupted runs and stored coverage from 0.4.x cannot be resumed or loaded
   after the contract rename; users rerun them.
 - Mutation Campaign is the only defined glossary term that says "campaign".

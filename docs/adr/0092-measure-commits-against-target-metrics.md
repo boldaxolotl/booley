@@ -5,9 +5,8 @@ Status: accepted (2026-11-11)
 Decided in [#3045](https://github.com/boldaxolotl/booley/issues/3045)
 (Metric-Driven Development). Once Goal Mode is removed (0.5.0) this ADR:
 
-- **supersedes [ADR 0067](0067-replace-ticket-mode-with-goal-mode.md)**: Goal
-  Mode, its Goal Records, Goal changes and Review Package are removed, and
-  acceptance becomes a **Measured Commit**;
+- **replaces Goal Mode**: Goal Mode, its Goal Records, Goal changes and Review
+  Package are removed, and acceptance becomes a **Measured Commit**;
 - **supersedes the acceptance gate of
   [ADR 0074](0074-make-the-review-goal-the-whole-review-contract.md)**: a
   review is no longer part of what makes work acceptable. Its review contract
@@ -21,16 +20,16 @@ Decided in [#3045](https://github.com/boldaxolotl/booley/issues/3045)
   are declared, where that ADR says Goal status and Review Package. The
   positioning stands.
 
-It also replaces the Result Cache design (ADR 0076, deleted), which was never
-finished: its remaining code is removed with Goal Mode.
+It also replaces the unfinished Result Cache design, whose remaining code is
+removed with Goal Mode.
 
 ## Context
 
 Three planned features each carried part of one job, "measure a commit and
 decide whether it is acceptable":
 
-- Goal Mode (ADR 0067) and its planned successor, Sign-off (#2811), ask the
-  user to approve a list of criteria per task before any work starts.
+- Goal Mode and its planned successor, Sign-off (#2811), ask the user to
+  approve a list of criteria per task before any work starts.
 - The Result Cache guards a whole-tree key against wrong hits on a
   mutable working tree: dirty trees, ignored files, overlapping runs, before
   and after snapshots, sampled re-runs.
