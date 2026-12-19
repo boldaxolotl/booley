@@ -656,7 +656,12 @@ def _add_auth_subparser(sub) -> None:
 def _add_report_mode_arguments(doctor_p) -> None:
     """Add Doctor's output modes."""
     output = doctor_p.add_mutually_exclusive_group()
-    output.add_argument("--verbose", "-v", action="store_true")
+    output.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Show extra detail that the default report omits",
+    )
     output.add_argument(
         "--concise",
         action="store_true",
@@ -682,7 +687,7 @@ def _add_doctor_subparser(sub) -> None:
     """Add setup and environment diagnostics."""
     doctor_p = sub.add_parser(
         "doctor",
-        help="Run setup and environment health checks [may invoke provider probe]",
+        help="Run setup and environment health checks",
         description="Check setup and environment health. Deep checks may invoke a Specialist provider authorization and memory probe unless skipped.",
     )
     _add_report_mode_arguments(doctor_p)
@@ -792,7 +797,7 @@ def _add_init_subparser(sub) -> None:
     init_p.add_argument(
         "--fix-line-endings",
         action="store_true",
-        help="Compatibility option; clean CRLF checkouts are repaired automatically",
+        help=argparse.SUPPRESS,  # accepted for compatibility; repair is automatic
     )
     init_p.add_argument(
         "--seed",
