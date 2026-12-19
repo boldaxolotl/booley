@@ -20,11 +20,7 @@ def test_run_evidence_records_only_artifact_provenance(tmp_path, monkeypatch):
     )
 
     evidence = run_evidence.build_flow_run_evidence(
-        flow="synth",
-        target="core",
-        recipe_sha256="d" * 64,
-        work_dir=tmp_path,
-        run_id="run-1",
+        flow="synth", target="core", recipe_sha256="d" * 64, work_dir=tmp_path, run_id="run-1"
     )
 
     assert evidence.run_id == "run-1"
@@ -100,3 +96,35 @@ targets:
     after = run_evidence.capture_flow_source_evidence(tmp_path, "synth")
     assert after.source_sha256 != before.source_sha256
     assert core.read_bytes() == definition
+
+
+def test_run_evidence_uses_explicit_source_revision_without_git(tmp_path):
+    (tmp_path / "top.v").write_text("module top; endmodule\n", encoding="utf-8")
+    (tmp_path / "top.core").write_text(
+        """CAPI=2:
+name: acme:demo:top:1
+filesets:
+  rtl:
+    files: [top.v]
+    file_type: verilogSource
+targets:
+  synth:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx}
+    filesets: [rtl]
+    toplevel: top
+""",
+        encoding="utf-8",
+    )
+
+    evidence = run_evidence.build_flow_run_evidence(
+        flow="synth",
+        target="synth",
+        recipe_sha256="d" * 64,
+        work_dir=tmp_path,
+        run_id="run-baseline",
+        source_revision="e" * 40,
+    )
+
+    assert evidence.source_revision == "e" * 40
+    assert len(evidence.source_sha256) == 64

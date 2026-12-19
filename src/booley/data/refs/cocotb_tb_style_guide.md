@@ -122,8 +122,8 @@ Same bar as the SV guide: every stimulus needs a checked expectation.
 
 ## 6. Tracing
 
-Nothing to add in the testbench: `--trace` works out of the box (the trace
-overlay supplies the dump mechanism on Icarus; Verilator uses cocotb's built-in
+Nothing to add in the testbench: `--trace` works out of the box (Booley
+adds the dump module to a traced Icarus build; Verilator uses cocotb's built-in
 `--trace` main flags). **Never call `$dumpvars` equivalents or write VCDs from
 Python** — the harness owns the trace lifecycle.
 

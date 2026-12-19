@@ -9,67 +9,43 @@ from typing import cast
 
 from booley.config.project_config import load_test_configuration, lookup_target_section
 from booley.config.tests_toml_rules import parse_test_variants
-from booley.core.booley_dir import BooleyDirOutsideCheckoutError, own_booley_dir_relative
-from booley.core.booley_dir_links import lexical_booley_path
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.config import (
+    configured_run_cwd,
+    own_run_cwd,
     parse_run_cwd_template,
     resolve_pre_sim_build_access,
     resolve_pre_sim_commands,
     resolve_run_cwd,
+    run_view_cwd,
 )
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.execution.contract import SimulationPreview
 from booley.flows.sim.record_files import document_digest
-from booley.flows.sim.record_reports import simulation_booley_dir
 from booley.flows.test_runs import TestRun, TestRunLimitError, test_run_document
-from booley.runtime.timefmt import utc_now_rfc3339
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 
-from .codec import (
-    MANIFEST_SCHEMA,
-    MAX_OBSERVATIONS,
-    MAX_WORK_ITEMS,
-    SimulationRecordIntegrityError,
-)
+from .codec import MAX_OBSERVATIONS, MAX_WORK_ITEMS, SimulationRecordIntegrityError
 from .model import SimulationRecordPlan, create_simulation_record_plan
-from .planning import (
-    derive_runtime_input_declarations,
-    finalize_manifest,
-)
+from .own_run_directory import probe_run_view_symlinks, run_view_fallback_warning
+from .planning import derive_runtime_input_declarations, finalize_manifest
+from .projection import SIMULATION_CHECKPOINT_SCHEMA
+
+_PER_TEST_RUN = "coverage_test_run"
 
 
 def _require_ordinary_hdl_inputs(
-    handle: TargetHandle,
-    inspection: TargetInspection,
-    preview: SimulationPreview,
-    role: str,
-    revision: str,
+    handle: TargetHandle, inspection: TargetInspection, preview: SimulationPreview, revision: str
 ) -> None:
     """Refuse Target facts the ordinary-HDL planner cannot plan from."""
     if inspection.handle != handle or preview.target_identity != handle.identity:
         raise SimulationRecordIntegrityError("record planning Target facts disagree")
     if inspection.flow_options.get("cocotb_module"):
         raise SimulationRecordIntegrityError("ordinary HDL planner cannot plan Cocotb")
-    if role not in {"candidate", "cycle_count_baseline"}:
-        raise SimulationRecordIntegrityError("record planning role is invalid")
     if not revision:
         raise SimulationRecordIntegrityError("record revision is required")
-
-
-def _require_baseline_prerequisites(documents: Sequence[Mapping[str, object]]) -> None:
-    """Refuse a prerequisite whose Target was not planned as a Cycle Count baseline.
-
-    The coarse (Cocotb) planner labels its Target ``candidate``, so a Cocotb
-    Target cannot be the baseline of an ordinary HDL Target: its record would
-    not be where the prerequisite link points.
-    """
-    for document in documents:
-        target = cast(Mapping[str, object], document["target"])
-        if target.get("role") != "cycle_count_baseline":
-            raise SimulationRecordIntegrityError(
-                f"prerequisite Target {target.get('selector')!r} was not planned as a Cycle "
-                "Count baseline (a Cocotb Target cannot be the baseline of an ordinary HDL Target)"
-            )
 
 
 def plan_ordinary_hdl_simulation_record(
@@ -83,33 +59,32 @@ def plan_ordinary_hdl_simulation_record(
     invocation_id: int,
     execution_id: str,
     trace: bool,
-    prerequisite_documents: Sequence[Mapping[str, object]] = (),
     planning_disclosures: Sequence[Mapping[str, object]] = (),
-    role: str = "candidate",
     required_suite_catalog_backed: bool | None = None,
+    recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> SimulationRecordPlan:
     """Build one strict immutable plan from already-resolved Target facts."""
-    _require_ordinary_hdl_inputs(handle, inspection, preview, role, revision)
-    _require_baseline_prerequisites(prerequisite_documents)
+    _require_ordinary_hdl_inputs(handle, inspection, preview, revision)
     root = handle.project_root.resolve()
     sources = _source_entries(root, inspection.inputs)
     if len(groups) != len(preview.commands):
         raise SimulationRecordIntegrityError("planned groups and commands disagree")
     run_groups = preview.run_groups
     _require_matching_run_groups(groups, run_groups)
-    workload, configured_cwd, run_kind, sources = _workload_document(
-        handle, inspection, sources, trace, coverage=False
+    workload, sources, warnings = _workload_document(
+        handle, inspection, sources, trace, coverage=False, recorded_run_cwd=recorded_run_cwd
     )
-    target = _target_document(handle, root, revision, role)
+    target = _target_document(handle, root, revision)
     suite = _required_suite(
-        root,
-        required_suite,
-        handle.identity,
-        catalog_backed=required_suite_catalog_backed,
+        root, required_suite, handle.identity, catalog_backed=required_suite_catalog_backed
     )
     variant = _variant_document(workload, sources, trace)
     work_items = _work_items(
-        run_groups, target, variant, configured_cwd, run_kind, kind="ordinary_hdl"
+        run_groups,
+        target,
+        variant,
+        cast(Mapping[str, object], workload["run_cwd"]),
+        kind="ordinary_hdl",
     )
     manifest = _manifest_document(
         invocation_id,
@@ -119,10 +94,37 @@ def plan_ordinary_hdl_simulation_record(
         suite,
         variant,
         planning_disclosures,
-        prerequisite_documents,
         work_items,
     )
-    return create_simulation_record_plan(manifest)
+    return create_simulation_record_plan(manifest, diagnostics=warnings)
+
+
+def _item_runs(
+    kind: str, run_groups: Sequence[tuple[TestRun, ...]]
+) -> Sequence[tuple[TestRun, ...]]:
+    """Split one coverage group into per-Test-Run items plus an empty merge item."""
+    if kind != _PER_TEST_RUN:
+        return run_groups
+    return (*((run,) for run in run_groups[0]), ())
+
+
+def _coarse_variant_and_items(
+    handle: TargetHandle,
+    root: Path,
+    revision: str,
+    runs: Sequence[tuple[TestRun, ...]],
+    workload: Mapping[str, object],
+    sources: list[dict[str, object]],
+    *,
+    trace: bool,
+    kind: str,
+) -> tuple[dict[str, object], dict[str, object], list[dict[str, object]]]:
+    target = _target_document(handle, root, revision)
+    variant = _variant_document(workload, sources, trace)
+    work_items = _work_items(
+        runs, target, variant, cast(Mapping[str, object], workload["run_cwd"]), kind=kind
+    )
+    return target, variant, work_items
 
 
 def plan_coarse_simulation_record(
@@ -140,34 +142,31 @@ def plan_coarse_simulation_record(
     planning_disclosures: Sequence[Mapping[str, object]] = (),
     required_suite_catalog_backed: bool | None = None,
     no_waivers: bool = False,
+    evaluation_sha256: str | None = None,
+    recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> SimulationRecordPlan:
-    """Plan honest coarse work: Cocotb batches, or one native coverage aggregate.
-
-    ``preview.run_groups`` holds each work item's Test Runs: one group per Cocotb
-    batch (shared environment and seed), or the one group a coverage aggregate
-    collects. Only a coverage aggregate may freeze ``no_waivers`` into its workload.
-    """
-    _validate_coarse_inputs(handle, inspection, preview, selected_tests, kind, no_waivers)
-    runs = preview.run_groups
+    """Plan coarse work (Cocotb batches or native coverage); only coverage freezes waivers."""
+    _validate_coarse_inputs(
+        handle, inspection, preview, selected_tests, kind, no_waivers, evaluation_sha256
+    )
+    runs = _item_runs(kind, preview.run_groups)
     root = handle.project_root.resolve()
-    sources = _source_entries(root, inspection.inputs)
-    workload, configured_cwd, run_kind, sources = _workload_document(
+    workload, sources, warnings = _workload_document(
         handle,
         inspection,
-        sources,
+        _source_entries(root, inspection.inputs),
         trace,
-        coverage=kind == "coverage_aggregate",
+        coverage=kind == _PER_TEST_RUN,
         no_waivers=no_waivers,
+        evaluation_sha256=evaluation_sha256 if kind == _PER_TEST_RUN else None,
+        recorded_run_cwd=recorded_run_cwd,
     )
-    target = _target_document(handle, root, revision, "candidate")
+    target, variant, work_items = _coarse_variant_and_items(
+        handle, root, revision, runs, workload, sources, trace=trace, kind=kind
+    )
     suite = _required_suite(
-        root,
-        required_suite,
-        handle.identity,
-        catalog_backed=required_suite_catalog_backed,
+        root, required_suite, handle.identity, catalog_backed=required_suite_catalog_backed
     )
-    variant = _variant_document(workload, sources, trace)
-    work_items = _work_items(runs, target, variant, configured_cwd, run_kind, kind=kind)
     manifest = _manifest_document(
         invocation_id,
         execution_id,
@@ -176,10 +175,9 @@ def plan_coarse_simulation_record(
         suite,
         variant,
         planning_disclosures,
-        (),
         work_items,
     )
-    return create_simulation_record_plan(manifest)
+    return create_simulation_record_plan(manifest, diagnostics=warnings)
 
 
 def _validate_coarse_inputs(
@@ -189,12 +187,15 @@ def _validate_coarse_inputs(
     selected_tests: Sequence[str],
     kind: str,
     no_waivers: bool,
+    evaluation_sha256: str | None = None,
 ) -> None:
     run_groups = preview.run_groups
-    if kind not in {"cocotb_batch", "coverage_aggregate"}:
+    if kind not in {"cocotb_batch", _PER_TEST_RUN}:
         raise SimulationRecordIntegrityError("coarse record kind is invalid")
-    if no_waivers and kind != "coverage_aggregate":
-        raise SimulationRecordIntegrityError("no_waivers requires a coverage aggregate")
+    if no_waivers and kind != _PER_TEST_RUN:
+        raise SimulationRecordIntegrityError("no_waivers requires a coverage record")
+    if evaluation_sha256 is not None and kind != _PER_TEST_RUN:
+        raise SimulationRecordIntegrityError("evaluation_sha256 requires a coverage record")
     if inspection.handle != handle or preview.target_identity != handle.identity:
         raise SimulationRecordIntegrityError("record planning Target facts disagree")
     is_cocotb = bool(inspection.flow_options.get("cocotb_module"))
@@ -202,11 +203,11 @@ def _validate_coarse_inputs(
         raise SimulationRecordIntegrityError("coarse record kind disagrees with Target")
     names = tuple(selected_tests)
     planned = tuple(_selection_names(group) for group in run_groups)
-    if kind == "coverage_aggregate":
-        # One aggregate collects every selected Test Run, however many of one Test.
+    if kind == _PER_TEST_RUN:
+        # One coverage run collects every selected Test Run, however many of one Test.
         if len(run_groups) != 1 or planned != (names,) or not names:
             raise SimulationRecordIntegrityError(
-                "coverage aggregate requires one group of named Test Runs"
+                "coverage record requires one group of named Test Runs"
             )
     elif preview.groups != planned or tuple(name for group in planned for name in group) != names:
         raise SimulationRecordIntegrityError(
@@ -218,20 +219,12 @@ def _validate_coarse_inputs(
 
 
 def _manifest_document(
-    invocation_id,
-    execution_id,
-    target,
-    workload,
-    suite,
-    variant,
-    planning_disclosures,
-    prerequisite_documents,
-    work_items,
+    invocation_id, execution_id, target, workload, suite, variant, planning_disclosures, work_items
 ):
-    # v4: every work item records its concrete Test Runs (ADR 0072).
+    # Every work item records its concrete Test Runs (ADR 0072).
     return finalize_manifest(
         {
-            "$schema": MANIFEST_SCHEMA,
+            "$schema": SIMULATION_CHECKPOINT_SCHEMA,
             "simulation_record_id": str(uuid.uuid4()),
             "created_at": utc_now_rfc3339(),
             "origin": {"execution_id": execution_id, "invocation_id": invocation_id},
@@ -240,7 +233,7 @@ def _manifest_document(
             "required_suite": suite,
             "build_variants": [variant],
             "planning_disclosures": list(planning_disclosures),
-            "prerequisites": list(prerequisite_documents),
+            "prerequisites": [],
             "work_items": work_items,
         }
     )
@@ -287,6 +280,42 @@ def _recipes(
     return source_recipe, build_recipe
 
 
+def _planned_run_cwd(
+    root: Path, recorded: Mapping[str, object] | None
+) -> tuple[str, str, str | None, str | None]:
+    """The run directory setting, its kind, in-directory ``cwd``, and any fallback warning.
+
+    A resume with ``run_cwd`` unset keeps its record's setting: the default
+    may change between releases, and each work item identity hashes it. So does a resume
+    of a record planned as a literal directory while ``run_cwd`` still names it, so
+    changing defaults or falling back on symlink failure never refuses a running record.
+    """
+    set_cwd = configured_run_cwd(root)
+    if recorded is not None and (
+        set_cwd is None or (recorded["kind"] == "literal" and recorded["configured"] == set_cwd)
+    ):
+        return (
+            cast(str, recorded["configured"]),
+            cast(str, recorded["kind"]),
+            cast("str | None", recorded.get("cwd")),
+            None,
+        )
+    own = own_run_cwd(root)
+    if own is not None:
+        reason = probe_run_view_symlinks(root)
+        if reason is None:
+            return own, "own", run_view_cwd(root), None
+        shared = set_cwd or "."
+        return shared, "literal", None, run_view_fallback_warning(shared, reason)
+    configured = resolve_run_cwd(root)
+    return (
+        configured,
+        "templated" if parse_run_cwd_template(configured) else "literal",
+        None,
+        None,
+    )
+
+
 def _workload_document(
     handle: TargetHandle,
     inspection: TargetInspection,
@@ -295,20 +324,18 @@ def _workload_document(
     *,
     coverage: bool,
     no_waivers: bool = False,
-) -> tuple[dict[str, object], str, str, list[dict[str, object]]]:
+    evaluation_sha256: str | None = None,
+    recorded_run_cwd: Mapping[str, object] | None = None,
+) -> tuple[dict[str, object], list[dict[str, object]], tuple[str, ...]]:
     root = handle.project_root.resolve()
     source_recipe, build_recipe = _recipes(handle, inspection, sources, trace)
-    configured_cwd = resolve_run_cwd(root)
+    configured_cwd, run_kind, view_cwd, warning = _planned_run_cwd(root, recorded_run_cwd)
     placeholders = parse_run_cwd_template(configured_cwd)
-    run_kind = "templated" if placeholders else "literal"
     workload = {
         "mode": "simulate",
         "trace": trace,
         "coverage": coverage,
-        "eda": {
-            "kind": inspection.eda_tool or "",
-            "version": _eda_identity(inspection.eda_tool),
-        },
+        "eda": {"kind": inspection.eda_tool or "", "version": _eda_identity(inspection.eda_tool)},
         "planner_contract_version": "1",
         "adapter_contract_version": "1",
         "pre_sim_build_access": resolve_pre_sim_build_access(root),
@@ -316,6 +343,7 @@ def _workload_document(
             "configured": configured_cwd,
             "kind": run_kind,
             "placeholders": list(placeholders),
+            **({} if view_cwd is None else {"cwd": view_cwd}),
         },
         "runtime_inputs": list(derive_runtime_input_declarations(inspection.inputs)),
         "source_recipe": source_recipe,
@@ -324,19 +352,19 @@ def _workload_document(
     if no_waivers:
         # Written only when requested and never as ``false``: absence means waivers apply.
         workload["no_waivers"] = True
-    return workload, configured_cwd, run_kind, sources
+    if evaluation_sha256 is not None:
+        workload["evaluation_sha256"] = evaluation_sha256
+    return workload, sources, (warning,) if warning is not None else ()
 
 
-def _target_document(
-    handle: TargetHandle, root: Path, revision: str, role: str
-) -> dict[str, object]:
+def _target_document(handle: TargetHandle, root: Path, revision: str) -> dict[str, object]:
     return {
         "vlnv": handle.vlnv,
         "name": handle.name,
         "selector": handle.selector,
         "project_identity": document_digest(str(root)),
         "revision": revision,
-        "role": role,
+        "role": "candidate",
         "display_name": handle.selector,
     }
 
@@ -358,7 +386,7 @@ def _variant_document(
     return {
         "build_variant_id": "variant:" + digest.removeprefix("sha256:"),
         "kind": recipe["kind"],
-        "sharing_eligible": workload["pre_sim_build_access"] == "immutable",
+        "sharing_eligible": True,
         "source_closure": sources,
         "recipe_sha256": digest,
     }
@@ -366,12 +394,9 @@ def _variant_document(
 
 def _source_entries(root: Path, inputs: Sequence[TargetInput]) -> list[dict[str, object]]:
     entries = []
-    booley_dir = simulation_booley_dir(root)
     for item in inputs:
         path = Path(item.path)
         resolved = (path if path.is_absolute() else root / path).resolve()
-        # Inputs behind a symlinked Booley Directory stay project-relative (#2191).
-        resolved = lexical_booley_path(booley_dir, resolved)
         try:
             relative = resolved.relative_to(root).as_posix()
             raw = resolved.read_bytes()
@@ -393,12 +418,7 @@ def _source_entries(root: Path, inputs: Sequence[TargetInput]) -> list[dict[str,
             else "rtl"
         )
         entries.append(
-            {
-                "path": relative,
-                "bytes": len(raw),
-                "sha256": content_digest(raw),
-                "kind": kind,
-            }
+            {"path": relative, "bytes": len(raw), "sha256": content_digest(raw), "kind": kind}
         )
     return entries
 
@@ -418,11 +438,7 @@ def _eda_identity(kind: str | None) -> str:
 
 
 def _required_suite(
-    root: Path,
-    names: Sequence[str],
-    identity: str,
-    *,
-    catalog_backed: bool | None = None,
+    root: Path, names: Sequence[str], identity: str, *, catalog_backed: bool | None = None
 ) -> dict[str, object]:
     ordered = list(dict.fromkeys(names))
     backed = bool(ordered) if catalog_backed is None else catalog_backed
@@ -431,13 +447,12 @@ def _required_suite(
         relative = ""
     else:
         try:
-            suite_file = own_booley_dir_relative(root) / "tests.toml"
-            raw = (root / suite_file).read_bytes()
-        except (OSError, BooleyDirOutsideCheckoutError) as exc:
+            raw = booley_dir_parts.TESTS_TOML.under(root / BOOLEY_DIR_NAME).read_bytes()
+        except OSError as exc:
             raise SimulationRecordIntegrityError(
                 "registered Required Simulation Suite has no readable tests.toml"
             ) from exc
-        relative = suite_file.as_posix()
+        relative = f"{BOOLEY_DIR_NAME}/{booley_dir_parts.TESTS_TOML.pattern}"
     return {
         "names": ordered,
         "default_invocation": not backed,
@@ -521,14 +536,13 @@ def _work_items(
     run_groups: Sequence[tuple[TestRun, ...]],
     target: Mapping[str, object],
     variant: Mapping[str, object],
-    configured_cwd: str,
-    run_kind: str,
+    run_cwd: Mapping[str, object],
     *,
     kind: str,
 ) -> list[dict[str, object]]:
     _require_simulation_record_fits(run_groups, str(target["selector"]))
     items = []
-    collision = _collision_template(configured_cwd)
+    collision = _collision_template(cast(str, run_cwd["configured"]))
     for ordinal, runs in enumerate(run_groups):
         names = _selection_names(runs)
         if kind == "ordinary_hdl" and len(runs) != 1:
@@ -540,20 +554,18 @@ def _work_items(
             selection_kind = "unfiltered"
         identity = {
             "ordinal": ordinal,
-            "kind": kind,
+            "kind": "coverage_merge" if kind == _PER_TEST_RUN and not runs else kind,
             "role": target["role"],
             "revision": target["revision"],
             "target": target,
-            "selection": {
-                "kind": selection_kind,
-                "names": list(names),
-            },
+            "selection": {"kind": selection_kind, "names": list(names)},
             "arguments": list(names),
             "test_runs": [test_run_document(run) for run in runs],
             "build_variant_id": variant["build_variant_id"],
             "run_directory": {
-                "configured": configured_cwd,
-                "kind": run_kind,
+                "configured": run_cwd["configured"],
+                "kind": run_cwd["kind"],
+                **({"cwd": run_cwd["cwd"]} if "cwd" in run_cwd else {}),
                 "collision_template": collision,
             },
         }

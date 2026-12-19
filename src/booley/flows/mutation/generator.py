@@ -19,6 +19,7 @@ from booley.flows.mutation.operators import (
     OPERATOR_NAMES,
     PYSLANG_MISSING_MESSAGE,
     DesignFile,
+    ElaborationOptions,
     MissingPyslangError,
     MutantGeneratorError,
     Site,
@@ -44,7 +45,12 @@ def parser_version() -> str:
 
 @dataclass(frozen=True)
 class Mutant:
-    """One Mutant; ``file``, ``line``, ``original_code`` and ``mutated_code`` are applier input."""
+    """One Mutant.
+
+    ``file``, ``line``, ``original_code``, and ``mutated_code`` are applier input (possibly
+    widened to the full line for unique matching); ``site_original`` and ``site_mutated``
+    are the minimal site text and replacement before any line-widened anchoring.
+    """
 
     id: str
     operator: str
@@ -54,6 +60,8 @@ class Mutant:
     mutated_code: str
     start: int  # byte offsets of original_code in the file
     end: int
+    site_original: str
+    site_mutated: str
 
 
 @dataclass(frozen=True)
@@ -88,6 +96,9 @@ class TargetDesign:
     # itself: the elaboration sees the headers and `ifdef` branches the build sees.
     include_dirs: tuple[str, ...] = ()
     builtin_defines: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    default_timescale: str | None = None
+    timescale_override: str | None = None
+    timescale_error: str | None = None
 
 
 def generate_mutants(
@@ -125,10 +136,16 @@ def generate_mutants(
             [f"{name}={value}" for name, value in design.parameters.items()],
             defines,
             include_paths,
-            design_defines={**design.builtin_defines, **defines},
-            design_include_dirs=[
-                root / rel for rel in _relative_paths(root, design.include_dirs, "include_dirs")
-            ],
+            design_options=ElaborationOptions(
+                defines={**design.builtin_defines, **defines},
+                include_dirs=[
+                    root / rel
+                    for rel in _relative_paths(root, design.include_dirs, "include_dirs")
+                ],
+                default_timescale=design.default_timescale,
+                timescale_override=design.timescale_override,
+                timescale_error=design.timescale_error,
+            ),
         )
         sites, fallback = found.sites, found.fallback
     candidates: dict[str, Mutant] = {}  # by ID: identical sites collapse to one Mutant
@@ -220,7 +237,18 @@ def _to_mutant(source: bytes, rel: str, site: Site) -> Mutant | None:
     fields = (site.operator, rel, site.unit_key, *map(str, relative), site_text, site.replacement)
     digest = hashlib.sha256("\0".join(fields).encode()).hexdigest()
     line = source.count(b"\n", 0, start) + 1
-    return Mutant(digest[:_ID_LENGTH], site.operator, rel, line, original, mutated, start, end)
+    return Mutant(
+        digest[:_ID_LENGTH],
+        site.operator,
+        rel,
+        line,
+        original,
+        mutated,
+        start,
+        end,
+        site_text,
+        site.replacement,
+    )
 
 
 def _anchor(source: bytes, start: int, end: int) -> tuple[int, int]:

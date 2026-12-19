@@ -1,30 +1,25 @@
-"""MCP Simulation capacity sizing: Work Units a Simulation request will run."""
+"""Simulation Job time budget, and the Work Units a request will run."""
 
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
-from booley.config.project_config import (
-    lookup_target_section,
-)
-from booley.flows.target_test_plan import (
-    batch_test_runs,
-)
+from booley.config.project_config import lookup_target_section
+from booley.flows.base import DEFAULT_TIMEOUT_S
+from booley.flows.target_test_plan import batch_test_runs
 from booley.flows.target_test_plan_loading import load_target_test_plan
-from booley.flows.test_runs import (
-    SeedCount,
-    SeedRequest,
-    parse_seed_request,
-    parse_test_selector,
-)
-from booley.fusesoc import fusesoc_registry
+from booley.flows.test_runs import SeedCount, SeedRequest, parse_seed_request, parse_test_selector
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
+from booley.targets.domain import FuseSocError
 from booley.targets.selection import TargetSectionConflictError
 
+from .config import resolve_sim_build_timeout_ms, resolve_sim_trace_convert_timeout_ms
+from .execution.engine import TRACE_CLEANUP_MARGIN_S
 from .mode import SimulationMode, normalize_simulation_mode
-from .test_selection import _get_test_names, _get_test_skips
+from .test_selection import get_test_names, get_test_skips
 
 
 def _target_is_cocotb(work_dir: Path, target: str) -> bool:
@@ -43,7 +38,7 @@ def _sizing_identity(work_dir: Path, target: str) -> str:
     """
     try:
         return TargetCatalog.build(work_dir).select(target, for_flow="sim").identity
-    except (fusesoc_registry.FuseSocError, OSError, ValueError):
+    except (FuseSocError, OSError, ValueError):
         return target.rsplit("#", 1)[-1]
 
 
@@ -99,7 +94,7 @@ def _resolved_work_units(
 
     The request is resolved the way the Flow resolves it, then grouped into
     processes the way the Flow groups it: one per Test Run on an HDL Target,
-    one per environment and seed on a Cocotb Target. A seed Booley would draw
+    one per arguments, environment and seed on a Cocotb Target. A seed Booley would draw
     (``--seed random``, ``test@xN``) is unknown here, so each such Test Run
     counts as its own process, which is the most it can need. Raises
     ``ValueError`` for a request the Flow itself refuses.
@@ -108,12 +103,14 @@ def _resolved_work_units(
     # Sizing only: every HDL simulator launches one process per Test Run, and
     # the seeded one accepts each seed form the real Target might accept.
     plan = load_target_test_plan(
-        work_dir, target, identity=identity, adapter="cocotb" if cocotb else "verilator"
+        work_dir,
+        target,
+        identity=identity,
+        adapter="cocotb" if cocotb else "verilator",
+        eda_tool="verilator",
     )
     plan = replace(
-        plan,
-        tests=tuple(registered),
-        skipped=tuple(name for name in registered if name in skips),
+        plan, tests=tuple(registered), skipped=tuple(name for name in registered if name in skips)
     )
     drawn: set[int] = set()
 
@@ -162,7 +159,7 @@ def resolve_simulation_record_work_units(
             selection = PreparedTargetSelection.resolve(
                 work_dir, "", for_flow="sim", select_omitted=True
             )
-        except (fusesoc_registry.FuseSocError, OSError, ValueError):
+        except (FuseSocError, OSError, ValueError):
             return 1
         targets = [handle.selector for handle in selection.handles]
     selected_mode = normalize_simulation_mode(mode)
@@ -170,8 +167,8 @@ def resolve_simulation_record_work_units(
         return len(targets)
     if selected_mode is SimulationMode.ELAB_ONLY_STANDALONE:
         return len(targets) + 1
-    test_names = _get_test_names(work_dir)
-    configured_skips = _get_test_skips(work_dir)
+    test_names = get_test_names(work_dir)
+    configured_skips = get_test_skips(work_dir)
     selectors = (test_selector,) if isinstance(test_selector, str) else test_selector
     units = 0
     for target in targets:
@@ -199,3 +196,59 @@ def resolve_simulation_record_work_units(
             identity, test_names, configured_skips, test_selector, skip_arg
         )
     return max(1, units)
+
+
+def simulation_job_time_budget_s(
+    arguments: Mapping[str, Any], work_dir: Path, *, timeout_ms: int, target_count: int
+) -> int:
+    """Whole-invocation Simulation watchdog budget, before the definition's floor."""
+    build_timeout_ms = resolve_sim_build_timeout_ms(work_dir)
+    run_s = max(1, timeout_ms // 1000)
+    build_s = max(1, build_timeout_ms // 1000)
+    convert_s = max(1, resolve_sim_trace_convert_timeout_ms(work_dir) // 1000)
+    raw_target = str(arguments.get("target") or "").strip()
+    mode = normalize_simulation_mode(str(arguments.get("mode") or SimulationMode.SIMULATE.value))
+    try:
+        work_units = (
+            1
+            if arguments.get("resume_from") is not None
+            else resolve_simulation_record_work_units(
+                work_dir, raw_target, arguments.get("test"), None, mode, seed=arguments.get("seed")
+            )
+        )
+    except Exception:  # noqa: BLE001 — malformed project input is graded by the child
+        work_units = target_count
+    return _planned_budget_s(
+        arguments,
+        mode=mode,
+        target_count=target_count,
+        work_units=work_units,
+        run_s=run_s,
+        build_s=build_s,
+        convert_s=convert_s,
+    )
+
+
+def _planned_budget_s(
+    arguments: Mapping[str, Any],
+    *,
+    mode: SimulationMode,
+    target_count: int,
+    work_units: int,
+    run_s: int,
+    build_s: int,
+    convert_s: int,
+) -> int:
+    """Sum child stage limits plus finalization slack for one Simulation call."""
+    if mode.elaborates_only:
+        sweep_s = run_s if mode is SimulationMode.ELAB_ONLY_STANDALONE else 0
+        return target_count * build_s + sweep_s + 30
+    if arguments.get("coverage"):
+        trace_s = convert_s if arguments.get("trace") else 0
+        runs_s = work_units * (run_s + DEFAULT_TIMEOUT_S + TRACE_CLEANUP_MARGIN_S + trace_s)
+        targets_s = target_count * (build_s + 30 + DEFAULT_TIMEOUT_S)
+        return runs_s + targets_s + 30
+    planned_s = target_count * build_s + work_units * (DEFAULT_TIMEOUT_S + run_s)
+    if arguments.get("trace"):
+        planned_s += (convert_s + TRACE_CLEANUP_MARGIN_S) * work_units
+    return planned_s + 30

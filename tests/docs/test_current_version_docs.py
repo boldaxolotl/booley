@@ -36,6 +36,9 @@ class ExceptionRule:
     count: int
 
 
+CLI_HELP_EXCEPTIONS = ()
+
+
 def normalized_text(text: str) -> tuple[str, list[int]]:
     """Collapse wrapped prose while retaining its original offsets for diagnostics."""
     words = list(re.finditer(r"\S+", text))
@@ -134,7 +137,7 @@ def test_visible_cli_help_describes_current_version() -> None:
         "booley projects",
         "booley projects discover",
         "booley eda grant add",
-        "booley worktree new",
+        "booley worktree prepare",
         "booley flow sim",
         "booley flow synth",
         "booley flow lint",
@@ -142,18 +145,10 @@ def test_visible_cli_help_describes_current_version() -> None:
         "booley specialist reviewer",
         "bwave query help",
     } <= rendered.keys()
-    assert (
-        not {
-            "booley session",
-            "booley feedback",
-            "booley cleanup",
-            "booley upgrade",
-        }
-        & rendered.keys()
-    )
+    assert not {"booley session", "booley cleanup", "booley upgrade"} & rendered.keys()
     # Skill-only groups are omitted; still exercise the nested public help tree.
     assert len(rendered) > 40
-    failures = history_failures(rendered)
+    failures = history_failures(rendered, CLI_HELP_EXCEPTIONS)
     assert not failures, "\n".join(failures)
 
 

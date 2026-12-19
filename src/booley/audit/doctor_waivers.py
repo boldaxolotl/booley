@@ -6,10 +6,12 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-WAIVER_FILENAME = "doctor-waivers.toml"
+from booley.core import booley_dir_parts
+
+WAIVER_FILENAME = PurePosixPath(booley_dir_parts.DOCTOR_WAIVERS_TOML.pattern).name
 _CHECK_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$")
 
 
@@ -25,12 +27,7 @@ class DoctorWarning(str):
     dedupe: str | None
 
     def __new__(
-        cls,
-        check_id: str,
-        message: str,
-        *,
-        subject: str | None = None,
-        dedupe: str | None = None,
+        cls, check_id: str, message: str, *, subject: str | None = None, dedupe: str | None = None
     ) -> DoctorWarning:
         _validate_check_id(check_id)
         if subject is not None and not subject.strip():
@@ -43,11 +40,7 @@ class DoctorWarning(str):
 
 
 def warning(
-    check_id: str,
-    message: str,
-    *,
-    subject: str | None = None,
-    dedupe: str | None = None,
+    check_id: str, message: str, *, subject: str | None = None, dedupe: str | None = None
 ) -> DoctorWarning:
     """Construct a warning that can be matched without parsing its prose."""
 
@@ -104,7 +97,7 @@ class DoctorWaivers:
 def load_doctor_waivers(booley_dir: Path, *, today: date | None = None) -> DoctorWaivers:
     """Load and validate ``doctor-waivers.toml`` from *booley_dir*."""
 
-    path = booley_dir / WAIVER_FILENAME
+    path = booley_dir_parts.DOCTOR_WAIVERS_TOML.under(booley_dir)
     if not path.is_file():
         return DoctorWaivers.empty(path)
     try:

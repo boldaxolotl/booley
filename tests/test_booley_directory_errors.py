@@ -9,35 +9,21 @@ import sys
 import pytest
 
 from booley.audit.diagnostic_results import Findings
-from booley.core.booley_dir import checkout_booley_dir_relative_to, reset_cache
+from booley.core.booley_layout import BooleyLayoutError
 from booley.core.host_shell import quote_arg
 from booley.eda.provisioning.authority import AuthorityError, grant_project_identity
-from booley.evidence.acceptance import PairedProjectBaseline
-from booley.flows import baseline_worktree as baseline
 from booley.harness import init_cmd
-from booley.harness.setup import docker_image, guidance_links, readiness
+from booley.harness.setup import guidance_links, readiness
 from booley.harness.setup.common import InitContext
 from booley.projects import inventory
-from booley.runtime import project_worktree_pairing
+from booley.runtime.worktrees import prepare_worktree
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
-from tests.flows.test_baseline_worktree import _init_repo, _paired_checkout_without_upstream
+from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_host_support import answer_doctor_commands
-from tests.harness.doctor_run_support import run_doctor
+from tests.harness.doctor_run_support import run_doctor, write_project
 from tests.harness.init_agent_support import empty_host, seed_init, stub_host_images
-from tests.harness.test_doctor import _patch_environment, _write_project
 from tests.project_runtime_git_support import git
 from tests.test_guidance_links import _make_project
-
-
-def test_checkout_cannot_be_its_own_booley_directory(tmp_path, monkeypatch):
-    config = tmp_path / "booley.toml"
-    original = '[project]\ndir = "."\n'
-    config.write_text(original, encoding="utf-8")
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    with pytest.raises(ValueError, match="Booley Directory cannot be the checkout root"):
-        checkout_booley_dir_relative_to(tmp_path)
-    assert config.read_text(encoding="utf-8") == original
 
 
 def test_authority_refuses_unavailable_project_root(tmp_path):
@@ -48,58 +34,8 @@ def test_authority_refuses_unavailable_project_root(tmp_path):
     assert not missing.exists()
 
 
-def test_paired_baseline_requires_a_commit():
-    with pytest.raises(ValueError, match="Paired Checkout baseline requires a commit"):
-        PairedProjectBaseline.entry_pinned("")
-
-
-def test_missing_paired_baseline_preserves_source_and_cleans_scratch(tmp_path, monkeypatch):
-    _init_repo(tmp_path)
-    directory = tmp_path / ".booley"
-    directory.mkdir()
-    monkeypatch.setenv("BOOLEY_DIR", str(directory))
-    reset_cache()
-    head = baseline.git_full_sha("HEAD", tmp_path)
-    before = git(tmp_path, "worktree", "list", "--porcelain")
-    with (
-        pytest.raises(baseline.BaselineWorktreeError, match="Paired Checkout is unavailable"),
-        baseline.baseline_worktree(
-            tmp_path, "HEAD", paired_project=PairedProjectBaseline.entry_pinned(head)
-        ),
-    ):
-        pytest.fail("missing paired inputs were accepted")
-    assert baseline.git_full_sha("HEAD", tmp_path) == head
-    assert git(tmp_path, "worktree", "list", "--porcelain") == before
-
-
-def test_absent_pairing_policy_refuses_existing_paired_inputs(tmp_path, monkeypatch):
-    outer, paired, _base = _paired_checkout_without_upstream(tmp_path)
-    monkeypatch.setenv("BOOLEY_DIR", str(paired))
-    reset_cache()
-    head = baseline.git_full_sha("HEAD", paired)
-    with (
-        pytest.raises(baseline.BaselineWorktreeError, match="unexpected Paired Checkout"),
-        baseline.baseline_worktree(outer, "HEAD", paired_project=PairedProjectBaseline.absent()),
-    ):
-        pytest.fail("unexpected paired inputs were accepted")
-    assert baseline.git_full_sha("HEAD", paired) == head
-
-
-def test_missing_pairing_on_cleanup_preserves_unowned_directory(tmp_path, caplog):
-    _init_repo(tmp_path)
-    scratch = tmp_path / "unowned-baseline"
-    scratch.mkdir()
-    sentinel = scratch / "keep.txt"
-    sentinel.write_text("keep", encoding="utf-8")
-    # private: baseline_worktree removes the whole outer worktree right after this
-    # step, so only the step shows that it leaves a directory it does not own alone.
-    baseline._remove_paired_project_baseline(tmp_path, scratch)
-    assert "Paired Checkout disappeared before baseline cleanup" in caplog.text
-    assert sentinel.read_text(encoding="utf-8") == "keep"
-
-
 def test_doctor_outside_git_names_the_rtl_repository(tmp_path, monkeypatch):
-    _patch_environment(monkeypatch, tmp_path, _write_project(tmp_path))
+    patch_doctor_environment(monkeypatch, tmp_path, write_project(tmp_path))
     outside_git = subprocess.CompletedProcess([], 128, "", "fatal: not a git repository")
     answer_doctor_commands(
         monkeypatch,
@@ -121,7 +57,7 @@ def test_missing_booley_directory_prevents_agent_selection_write(tmp_path, monke
     empty_host(tmp_path, monkeypatch)
     stub_host_images(monkeypatch)
 
-    assert seed_init(root, provider="claude") == 2
+    assert seed_init(root, auth="api_key") == 2
 
     out = capsys.readouterr().out
     assert "cannot persist agent selection: Booley Directory is missing" in out
@@ -151,21 +87,6 @@ def test_interactive_init_banner_names_selected_project_root(tmp_path, monkeypat
     seed_init(root)
 
     assert f"Project Root  : {root}" in capsys.readouterr().out
-
-
-def test_local_image_build_reports_missing_source_checkout(tmp_path, capsys):
-    docker_dir = tmp_path / "src" / "booley" / "data" / "docker"
-    docker_dir.mkdir(parents=True)
-    for name in ("Dockerfile", "Dockerfile.base"):
-        (docker_dir / name).write_text("FROM example", encoding="utf-8")
-    ctx = InitContext(project_root=tmp_path)
-    # private: the image step finds the Dockerfiles inside the installed package; no
-    # public entry point can point it at a directory outside a source checkout.
-    assert docker_image._local_build_inputs(ctx, docker_dir) is None
-    assert ctx.results[-1].detail == "Booley repository root not found"
-    output = capsys.readouterr()
-    assert "cannot determine Booley repository root" in output.out
-    assert "build manually" in output.out
 
 
 def test_guidance_rejects_another_project_roots_plan_before_writing(tmp_path):
@@ -203,39 +124,50 @@ def test_forget_unremembered_project_preserves_inventory(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def versioned_source(tmp_path, monkeypatch):
-    """A committed Versioned Booley Directory to pair a new worktree with."""
+def linked_versioned_worktree(tmp_path, monkeypatch):
+    """A linked worktree of a Project whose Booley Directory is its own repository."""
     isolate_git(tmp_path, monkeypatch)
-    source = tmp_path / "versioned"
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    root = tmp_path / "project"
+    init_repo(root)
+    (root / "rtl.v").write_bytes(b"module m; endmodule\n")
+    commit_all(root)
+    source = root / ".booley"
     init_repo(source)
-    (source / "booley.toml").write_text("", encoding="utf-8")
+    (source / "config").mkdir(parents=True, exist_ok=True)
+    (source / "config" / "booley.toml").write_bytes(b"")
     commit_all(source)
-    return source
+    linked = tmp_path / "p1"
+    git(root, "worktree", "add", "-q", "-b", "p1", str(linked), "HEAD")
+    return linked, source
 
 
-def _pair(tmp_path, outer, source):
-    with pytest.raises(project_worktree_pairing.ProjectPairingError) as refused:
-        project_worktree_pairing.pair_project_worktree(tmp_path, outer, "p1", source=source)
-    assert "booley-worktree/p1" not in git(source, "branch", "--list")
-    return str(refused.value)
+@pytest.mark.parametrize("metadata", ["git-dir", "git-file"])
+def test_prepare_worktree_keeps_an_existing_booley_directory_with_its_own_git(
+    linked_versioned_worktree, metadata
+):
+    linked, source = linked_versioned_worktree
+    nested = linked / ".booley"
+    marker = nested / ".git" / "keep" if metadata == "git-dir" else nested / ".git"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_bytes(b"gitdir: keep\n")
+    refs = git(source, "for-each-ref")
 
+    prepared = prepare_worktree(linked)
 
-def test_pairing_refuses_to_replace_an_existing_git_checkout(tmp_path, versioned_source):
-    nested = tmp_path / "outer" / ".booley"
-    nested.mkdir(parents=True)
-    (nested / ".git").write_text("gitdir: keep", encoding="utf-8")
-    assert "Booley Directory with a Git checkout" in _pair(
-        tmp_path, nested.parent, versioned_source
-    )
-    assert (nested / ".git").read_text(encoding="utf-8") == "gitdir: keep"
+    assert prepared is not None and not prepared.booley_dir.created
+    assert marker.read_bytes() == b"gitdir: keep\n"
+    assert git(source, "for-each-ref") == refs
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires host privilege")
-def test_pairing_refuses_an_escaping_directory_symlink(tmp_path, versioned_source):
+def test_prepare_worktree_refuses_an_escaping_directory_symlink(
+    tmp_path, linked_versioned_worktree
+):
+    linked, _source = linked_versioned_worktree
     outside = tmp_path / "outside"
     outside.mkdir()
-    outer = tmp_path / "outer"
-    outer.mkdir()
-    (outer / ".booley").symlink_to(outside, target_is_directory=True)
-    assert "escapes its containing worktree" in _pair(tmp_path, outer, versioned_source)
+    (linked / ".booley").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(BooleyLayoutError, match="is a symlink"):
+        prepare_worktree(linked)
     assert outside.is_dir()

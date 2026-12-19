@@ -96,6 +96,11 @@ pub struct CachedSignal {
 }
 
 impl CachedSignal {
+    /// Whether the signal holds real numbers rather than bit vectors.
+    pub fn is_real(&self) -> bool {
+        self.var_type == "real" || self.var_type == "realtime"
+    }
+
     /// Whether any of `patterns` selects this signal: a stored signal by its
     /// name, a slice row by its exact name (see `SignalPattern::selects`).
     pub fn matches(&self, patterns: &[crate::signal::SignalPattern]) -> bool {
@@ -124,6 +129,8 @@ pub struct ColumnCache {
     pub clock_table: Vec<ClockEntry>,
     /// Stored signals first, then the slice rows `add_slices` appends.
     pub signals: Vec<CachedSignal>,
+    /// The declared scope hierarchy, recorded while the store loaded.
+    pub scopes: crate::scope_index::ScopeIndex,
     stored: usize,
     fst: crate::fst::FstBacking,
     clock_analysis: std::sync::OnceLock<crate::clock::ClockAnalysis>,
@@ -142,6 +149,38 @@ impl ColumnCache {
     /// if the file is missing, truncated or not a readable FST.
     pub fn load_from_file(store_path: &Path) -> Result<ColumnCache, crate::fst::StoreLoadError> {
         crate::fst::load_fst(store_path)
+    }
+
+    /// Like `load_from_file`, but reads no signal at load: the store has no
+    /// clock period and no reset.
+    pub fn load_without_probe(
+        store_path: &Path,
+    ) -> Result<ColumnCache, crate::fst::StoreLoadError> {
+        crate::fst::load_fst_with(store_path, false)
+    }
+
+    /// The first stored signal named exactly `name`, as stored or without the
+    /// store-wide scope (the form `list` prints). Unlike `-s` patterns, a
+    /// bare name does not match the end of a longer one. A miss names why: a
+    /// bit slice and a glob are refused, anything else is unknown.
+    pub fn exact_signal(&self, name: &str, option: &str) -> Result<usize, String> {
+        let prefix = self.scope_prefix();
+        let found = self.signals[..self.stored].iter().position(|s| {
+            s.name == name || s.name.strip_prefix(prefix).is_some_and(|rest| rest == name)
+        });
+        if let Some(index) = found {
+            return Ok(index);
+        }
+        self.refuse_slice(name, option)?;
+        // Only `*` and `?` mark a glob: a `[` in a scope is part of the name.
+        if name.contains(['*', '?']) {
+            return Err(format!(
+                "{option} '{name}' is a glob; {option} takes exact signal names"
+            ));
+        }
+        Err(format!(
+            "{option}: no signal is named '{name}'; {option} takes exact names as `bwave list` prints them"
+        ))
     }
 
     /// Distinct signals in the store, deduplicated by `group_id` the same
@@ -226,6 +265,7 @@ impl ColumnCache {
         clock_id: String,
         clock_table: Vec<ClockEntry>,
         backing: crate::fst::FstBacking,
+        scopes: crate::scope_index::ScopeIndex,
     ) -> ColumnCache {
         ColumnCache {
             sim_end_tick,
@@ -241,6 +281,7 @@ impl ColumnCache {
             clock_table,
             stored: signals.len(),
             signals,
+            scopes,
             fst: backing,
             clock_analysis: std::sync::OnceLock::new(),
             scope_prefix: std::sync::OnceLock::new(),
@@ -410,6 +451,35 @@ impl ColumnCache {
         self.fst.prefetch_to(&sources, tick_max);
     }
 
+    /// Stream the writes of window rows to `sink(row, tick, value)`, where
+    /// `row` indexes `indices` (stored signals only): one pass from the block
+    /// holding `start`, with nothing kept. A window past the trace end is read
+    /// from its last block, so the final value still reaches `sink`.
+    pub fn read_window(
+        &self,
+        indices: &[usize],
+        start: u64,
+        end: u64,
+        mut sink: impl FnMut(usize, u64, &str),
+    ) {
+        let mut rows_of: rustc_hash::FxHashMap<usize, Vec<usize>> =
+            rustc_hash::FxHashMap::default();
+        for (row, &index) in indices.iter().enumerate() {
+            rows_of
+                .entry(self.fst.handle_of(index))
+                .or_default()
+                .push(row);
+        }
+        let handles: Vec<usize> = rows_of.keys().copied().collect();
+        let seek = start.min(self.sim_end_tick);
+        self.fst
+            .read_window(&handles, seek, end, |handle, tick, value| {
+                for &row in &rows_of[&handle] {
+                    sink(row, tick, &value);
+                }
+            });
+    }
+
     /// Read all transitions for a signal by index.
     pub fn read_transitions(&self, sig_idx: usize) -> Vec<(u64, String)> {
         match self.signals[sig_idx].slice {
@@ -459,16 +529,7 @@ impl ColumnCache {
     /// matched" instead of "bad pattern" — and erased the exit-code signal
     /// for scripts and CI.
     pub fn match_signals(&self, patterns: &[String]) -> Vec<usize> {
-        self.match_signals_with_names(patterns, &[]).0
-    }
-
-    fn match_signals_with_names(
-        &self,
-        patterns: &[String],
-        extra_names: &[String],
-    ) -> (Vec<usize>, Vec<usize>) {
-        let selection = self.select_signals_with_names(patterns, extra_names, true);
-        (selection.stored, selection.extra)
+        self.select_signals_with_names(patterns, &[], true).stored
     }
 
     fn select_signals_with_names(
@@ -1246,6 +1307,9 @@ fn array_base_name(pattern: &str) -> &str {
 
 // -- Virtual signal integration ------------------------------------------------
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use crate::virtual_signal::{
     build_virtual_transitions, evaluate_virtual_values, resolve_virtual_definitions,
     ResolvedVirtual, VirtualValue,
@@ -1269,10 +1333,7 @@ fn resolve_virtuals(cache: &ColumnCache, cfg: &ExtractConfig) -> Vec<ResolvedVir
     )
 }
 
-/// Build virtual signal entries from cfg.virtual_defs, resolving against cache signals.
-/// Returns (resolved_virtuals, their transition lists).
-fn build_virtuals(cache: &ColumnCache, cfg: &ExtractConfig) -> Vec<VirtualEntry> {
-    let resolved_virtuals = resolve_virtuals(cache, cfg);
+fn build_virtual_entries(cache: &ColumnCache, resolved: &[ResolvedVirtual]) -> Vec<VirtualEntry> {
     let mut prior_transitions: Vec<Vec<(u64, String)>> = Vec::new();
     let mut entries: Vec<VirtualEntry> = Vec::new();
 
@@ -1282,15 +1343,15 @@ fn build_virtuals(cache: &ColumnCache, cfg: &ExtractConfig) -> Vec<VirtualEntry>
     let mut real_transitions: Vec<Vec<(u64, String)>> = vec![Vec::new(); cache.signals.len()];
     let mut loaded_real_signals = std::collections::HashSet::new();
 
-    for resolved in resolved_virtuals {
-        for idx in resolved.referenced_signal_indices() {
+    for resolved_entry in resolved {
+        for idx in resolved_entry.referenced_signal_indices() {
             if loaded_real_signals.insert(idx) {
                 real_transitions[idx] = cache.read_transitions(idx);
             }
         }
 
         let transitions = build_virtual_transitions(
-            &resolved,
+            resolved_entry,
             &prior_transitions,
             &real_transitions,
             0,
@@ -1299,7 +1360,7 @@ fn build_virtuals(cache: &ColumnCache, cfg: &ExtractConfig) -> Vec<VirtualEntry>
 
         prior_transitions.push(transitions.clone());
         entries.push(VirtualEntry {
-            name: resolved.name,
+            name: resolved_entry.name.clone(),
             transitions,
         });
     }
@@ -1307,22 +1368,340 @@ fn build_virtuals(cache: &ColumnCache, cfg: &ExtractConfig) -> Vec<VirtualEntry>
     entries
 }
 
-fn evaluate_virtuals_at_tick(
-    cache: &ColumnCache,
-    resolved: &[ResolvedVirtual],
-    tick: u64,
-) -> Vec<VirtualValue> {
-    let mut referenced = std::collections::BTreeSet::new();
-    for entry in resolved {
-        referenced.extend(entry.referenced_signal_indices());
+/// Query-scoped store for resolved virtual signals.
+///
+/// Validates `--virtual` definitions eagerly (so invalid expressions exit 2
+/// before any query output) while deferring full transition materialization
+/// until a stream-based traversal actually requests transitions.
+pub(crate) struct VirtualBank {
+    resolved: Vec<ResolvedVirtual>,
+    names: Vec<String>,
+    entries: OnceLock<Vec<VirtualEntry>>,
+}
+
+impl VirtualBank {
+    pub(crate) fn new(cache: &ColumnCache, cfg: &ExtractConfig) -> Self {
+        if cfg.virtual_defs.is_empty() {
+            return Self {
+                resolved: Vec::new(),
+                names: Vec::new(),
+                entries: OnceLock::new(),
+            };
+        }
+        let resolved = resolve_virtuals(cache, cfg);
+        let names = resolved.iter().map(|v| v.name.clone()).collect();
+        Self {
+            resolved,
+            names,
+            entries: OnceLock::new(),
+        }
     }
-    let referenced: Vec<usize> = referenced.into_iter().collect();
-    cache.prefetch_window(&referenced, tick);
-    let real_values: HashMap<usize, String> = referenced
-        .into_iter()
-        .map(|idx| (idx, cache.value_at_tick_direct(idx, tick)))
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.resolved.len()
+    }
+
+    pub(crate) fn ensure_materialized(&self, cache: &ColumnCache) -> &[VirtualEntry] {
+        self.entries
+            .get_or_init(|| build_virtual_entries(cache, &self.resolved))
+    }
+
+    pub(crate) fn referenced_signal_indices(&self) -> Vec<usize> {
+        let mut referenced = std::collections::BTreeSet::new();
+        for entry in &self.resolved {
+            referenced.extend(entry.referenced_signal_indices());
+        }
+        referenced.into_iter().collect()
+    }
+
+    pub(crate) fn evaluate_at_tick_from_reads(
+        &self,
+        cache: &ColumnCache,
+        tick: u64,
+    ) -> Vec<VirtualValue> {
+        let referenced = self.referenced_signal_indices();
+        let real_values: HashMap<usize, String> = referenced
+            .into_iter()
+            .map(|idx| (idx, cache.value_at_tick_direct(idx, tick)))
+            .collect();
+        evaluate_virtual_values(&self.resolved, &|idx| real_values[&idx].clone())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StreamSource<'a> {
+    Stored(usize),
+    Virtual { bank: &'a VirtualBank, index: usize },
+}
+
+/// Unified read interface over stored cache signals and virtual signals.
+#[derive(Clone, Copy)]
+pub(crate) struct SignalStream<'a> {
+    cache: &'a ColumnCache,
+    source: StreamSource<'a>,
+}
+
+impl<'a> SignalStream<'a> {
+    pub(crate) fn stored(cache: &'a ColumnCache, sig_idx: usize) -> Self {
+        Self {
+            cache,
+            source: StreamSource::Stored(sig_idx),
+        }
+    }
+
+    pub(crate) fn virtual_signal(
+        cache: &'a ColumnCache,
+        bank: &'a VirtualBank,
+        index: usize,
+    ) -> Self {
+        Self {
+            cache,
+            source: StreamSource::Virtual { bank, index },
+        }
+    }
+
+    pub(crate) fn name(&self) -> &'a str {
+        match self.source {
+            StreamSource::Stored(idx) => &self.cache.signals[idx].name,
+            StreamSource::Virtual { bank, index } => &bank.names[index],
+        }
+    }
+
+    pub(crate) fn display_name(&self, prefix: &str) -> &'a str {
+        match self.source {
+            StreamSource::Stored(idx) => {
+                let name = self.cache.signals[idx].name.as_str();
+                if !prefix.is_empty() {
+                    name.strip_prefix(prefix).unwrap_or(name)
+                } else {
+                    name
+                }
+            }
+            StreamSource::Virtual { bank, index } => &bank.names[index],
+        }
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        match self.source {
+            StreamSource::Stored(idx) => self.cache.signals[idx].width,
+            StreamSource::Virtual { .. } => 1,
+        }
+    }
+
+    pub(crate) fn initial_value(&self) -> &'static str {
+        match self.source {
+            StreamSource::Stored(_) => "x",
+            StreamSource::Virtual { .. } => "0",
+        }
+    }
+
+    pub(crate) fn stored_index(&self) -> Option<usize> {
+        match self.source {
+            StreamSource::Stored(idx) => Some(idx),
+            StreamSource::Virtual { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_virtual(&self) -> bool {
+        matches!(self.source, StreamSource::Virtual { .. })
+    }
+
+    pub(crate) fn is_clock_group(&self, clock_group_id: Option<u64>) -> bool {
+        match self.source {
+            StreamSource::Stored(idx) => clock_group_id == Some(self.cache.signals[idx].group_id),
+            StreamSource::Virtual { .. } => false,
+        }
+    }
+
+    pub(crate) fn format_value(&self, val: &str, radix_map: &HashMap<usize, Radix>) -> String {
+        match self.source {
+            StreamSource::Stored(idx) => {
+                fmt_val(val, idx, self.cache.signals[idx].width, radix_map)
+            }
+            StreamSource::Virtual { .. } => val.to_string(),
+        }
+    }
+
+    pub(crate) fn transitions(&self) -> Cow<'a, [(u64, String)]> {
+        match self.source {
+            StreamSource::Stored(idx) => Cow::Owned(self.cache.read_transitions(idx)),
+            StreamSource::Virtual { bank, index } => {
+                Cow::Borrowed(&bank.ensure_materialized(self.cache)[index].transitions)
+            }
+        }
+    }
+
+    pub(crate) fn read_range(
+        &self,
+        tick_min: u64,
+        tick_max: u64,
+    ) -> (Option<String>, Vec<(u64, String)>) {
+        match self.source {
+            StreamSource::Stored(idx) => self.cache.read_transitions_range(idx, tick_min, tick_max),
+            StreamSource::Virtual { bank, index } => crate::fst::split_window(
+                &bank.ensure_materialized(self.cache)[index].transitions,
+                tick_min,
+                tick_max,
+            ),
+        }
+    }
+}
+
+pub(crate) struct StreamSelection<'a> {
+    pub(crate) streams: Vec<SignalStream<'a>>,
+    pub(crate) warnings: Vec<String>,
+}
+
+pub(crate) fn select_streams<'a>(
+    cache: &'a ColumnCache,
+    bank: &'a VirtualBank,
+    patterns: &[String],
+    report: bool,
+) -> StreamSelection<'a> {
+    let selection = cache.select_signals_with_names(patterns, bank.names(), report);
+    let mut streams = Vec::with_capacity(selection.stored.len() + selection.extra.len());
+    streams.extend(
+        selection
+            .stored
+            .into_iter()
+            .map(|idx| SignalStream::stored(cache, idx)),
+    );
+    streams.extend(
+        selection
+            .extra
+            .into_iter()
+            .map(|idx| SignalStream::virtual_signal(cache, bank, idx)),
+    );
+    StreamSelection {
+        streams,
+        warnings: selection.warnings,
+    }
+}
+
+pub(crate) fn select_target_streams<'a>(
+    cache: &'a ColumnCache,
+    bank: &'a VirtualBank,
+    pattern: &str,
+) -> Vec<SignalStream<'a>> {
+    let matchers = match compile_patterns(&[pattern.to_string()], cache.scope_prefix()) {
+        Ok(m) => m,
+        Err(error) => {
+            eprintln!("ERROR: {error}");
+            std::process::exit(2);
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut streams: Vec<SignalStream<'a>> = cache
+        .signals
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.matches(&matchers))
+        .filter(|(_, s)| seen.insert(s.group_id))
+        .map(|(idx, _)| SignalStream::stored(cache, idx))
         .collect();
-    evaluate_virtual_values(resolved, &|idx| real_values[&idx].clone())
+    streams.extend(
+        bank.names()
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| match_signal(name, &matchers))
+            .map(|(idx, _)| SignalStream::virtual_signal(cache, bank, idx)),
+    );
+    streams
+}
+
+fn stored_scope_prefix(streams: &[SignalStream<'_>]) -> String {
+    let all_names: Vec<String> = streams
+        .iter()
+        .filter(|stream| !stream.is_virtual())
+        .map(|stream| stream.name().to_string())
+        .collect();
+    crate::signal::common_scope_prefix(&all_names)
+}
+
+fn build_radix_map_for_streams(
+    cache: &ColumnCache,
+    streams: &[SignalStream<'_>],
+    cfg: &ExtractConfig,
+) -> (HashMap<usize, Radix>, Vec<String>) {
+    let stored: Vec<usize> = streams
+        .iter()
+        .filter_map(SignalStream::stored_index)
+        .collect();
+    build_radix_map(cache, &stored, cfg)
+}
+
+fn prefetch_streams(cache: &ColumnCache, streams: &[SignalStream<'_>], tick_max: u64) {
+    let stored: Vec<usize> = streams
+        .iter()
+        .filter_map(SignalStream::stored_index)
+        .collect();
+    cache.prefetch_window(&stored, tick_max);
+}
+
+pub(crate) fn evaluate_streams_at_tick(
+    cache: &ColumnCache,
+    streams: &[SignalStream<'_>],
+    target_tick: u64,
+    sample_tick: Option<u64>,
+) -> Vec<String> {
+    let Some(tick) = sample_tick else {
+        return vec!["x".to_string(); streams.len()];
+    };
+    let mut virtual_bank: Option<&VirtualBank> = None;
+    let mut prefetch_indices: Vec<usize> = Vec::new();
+    for stream in streams {
+        assert!(
+            std::ptr::eq(stream.cache, cache),
+            "evaluate_streams_at_tick received a SignalStream from a different ColumnCache"
+        );
+        match stream.source {
+            StreamSource::Stored(idx) => prefetch_indices.push(idx),
+            StreamSource::Virtual { bank, .. } => {
+                if let Some(existing) = virtual_bank {
+                    assert!(
+                        std::ptr::eq(existing, bank),
+                        "evaluate_streams_at_tick received virtual streams from different VirtualBanks"
+                    );
+                } else {
+                    virtual_bank = Some(bank);
+                }
+            }
+        }
+    }
+    if let Some(bank) = virtual_bank {
+        prefetch_indices.extend(bank.referenced_signal_indices());
+        prefetch_indices.sort_unstable();
+        prefetch_indices.dedup();
+    }
+    cache.prefetch_window(&prefetch_indices, target_tick.max(tick));
+    let virtual_values = virtual_bank
+        .map(|bank| bank.evaluate_at_tick_from_reads(cache, tick))
+        .unwrap_or_default();
+    streams
+        .par_iter()
+        .map(|stream| match stream.source {
+            StreamSource::Stored(idx) => cache.value_at_tick_direct(idx, tick),
+            StreamSource::Virtual { index, .. } => virtual_values[index].value.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn value_in_window<'a>(
+    before: Option<&'a str>,
+    transitions: &'a [(u64, String)],
+    tick: u64,
+    default_initial: &'a str,
+) -> &'a str {
+    let end = transitions.partition_point(|(t, _)| *t <= tick);
+    if end == 0 {
+        before.unwrap_or(default_initial)
+    } else {
+        &transitions[end - 1].1
+    }
 }
 
 /// Build a radix map: signal_index → Radix, from cfg.signal_radixes.
@@ -1624,16 +2003,17 @@ fn sampled_occupancy(
 pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let resolved_cfg = query_config(cache, cfg);
     let cfg = &resolved_cfg;
+    let bank = VirtualBank::new(cache, cfg);
     let matched = cache.match_signals(&cfg.patterns);
-    let virtuals = build_virtuals(cache, cfg);
+    let mut streams: Vec<SignalStream<'_>> = matched
+        .iter()
+        .map(|&idx| SignalStream::stored(cache, idx))
+        .collect();
+    streams.extend((0..bank.len()).map(|idx| SignalStream::virtual_signal(cache, &bank, idx)));
 
     let mut json_warnings = if cfg.json_format {
-        let names: Vec<String> = resolve_virtuals(cache, cfg)
-            .iter()
-            .map(|v| v.name.clone())
-            .collect();
         cache
-            .select_signals_with_names(&cfg.patterns, &names, false)
+            .select_signals_with_names(&cfg.patterns, bank.names(), false)
             .warnings
     } else {
         Vec::new()
@@ -1646,7 +2026,7 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let total_ticks = window_end.saturating_sub(effective_start);
     let total_ns = (total_ticks as f64 * cache.ticks_to_ns) as i64;
 
-    if matched.is_empty() && virtuals.is_empty() {
+    if streams.is_empty() {
         if cfg.json_format {
             // JSON consumers (coverage_analyst) still get a parseable empty
             // envelope on stdout; the exit code carries the failure.
@@ -1671,7 +2051,7 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         }
         exit_no_signal_match(&cfg.patterns, cache);
     }
-    let (radix_map, radix_warnings) = build_radix_map(cache, &matched, cfg);
+    let (radix_map, radix_warnings) = build_radix_map_for_streams(cache, &streams, cfg);
     json_warnings.extend(radix_warnings);
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -1698,7 +2078,7 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         } else {
             let _ = writeln!(out, "# Simulation: {}", total_time);
         }
-        let _ = writeln!(out, "# {} signals analyzed", matched.len() + virtuals.len());
+        let _ = writeln!(out, "# {} signals analyzed", streams.len());
         let _ = writeln!(out, "");
     }
 
@@ -1706,7 +2086,8 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     // The cache stores a flag indicating whether clock came before reset
     // at the deassert tick. Signals sharing clock's data_offset use > T
     // when clock_before_reset is true; all others use >= T.
-    let mut entries: Vec<CacheStatsEntry> = Vec::new();
+    let mut entries: Vec<CacheStatsEntry> = Vec::with_capacity(streams.len());
+    let mut occupancy: HashMap<String, _> = HashMap::with_capacity(streams.len());
 
     // Find clock signal data_offset for boundary disambiguation
     let clock_group_id: Option<u64> = if reset_deassert_tick.is_some() {
@@ -1719,12 +2100,9 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         None
     };
 
-    for &sig_idx in &matched {
-        let transitions = cache.read_transitions(sig_idx);
-        let sig = &cache.signals[sig_idx];
-        let is_clock_sig = clock_group_id == Some(sig.group_id);
-
-        let strict_boundary = is_clock_sig
+    for stream in &streams {
+        let transitions = stream.transitions();
+        let strict_boundary = stream.is_clock_group(clock_group_id)
             && cache.clock_before_reset_at_deassert
             && reset_deassert_tick == Some(effective_start);
         entries.push(scan_stats(
@@ -1732,22 +2110,14 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
             effective_start,
             window_end,
             strict_boundary,
-            "x",
-            sig.name.clone(),
-            sig.width,
+            stream.initial_value(),
+            stream.name().to_string(),
+            stream.width(),
         ));
-    }
-
-    for ve in &virtuals {
-        entries.push(scan_stats(
-            &ve.transitions,
-            effective_start,
-            window_end,
-            false,
-            "0",
-            ve.name.clone(),
-            1,
-        ));
+        occupancy.insert(
+            stream.name().to_string(),
+            sampled_occupancy(cache, cfg, &transitions),
+        );
     }
 
     // Sort by transitions descending
@@ -1755,22 +2125,6 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
 
     json_warnings.extend(record_limit(cfg, entries.len()));
     entries.truncate(cfg.max_lines);
-
-    let occupancy: HashMap<_, _> = matched
-        .iter()
-        .map(|&i| {
-            (
-                cache.signals[i].name.clone(),
-                sampled_occupancy(cache, cfg, &cache.read_transitions(i)),
-            )
-        })
-        .chain(virtuals.iter().map(|v| {
-            (
-                v.name.clone(),
-                sampled_occupancy(cache, cfg, &v.transitions),
-            )
-        }))
-        .collect();
 
     // JSON output mode — wrap in envelope and return early.
     // v0.2 bugfix: keys are now Verilog literals (matching the text-mode
@@ -1788,11 +2142,10 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         };
 
         // Build name→sig_idx lookup so we can resolve the per-signal radix
-        // for histogram key formatting. Virtuals (not in `matched`) default
-        // to Hex.
-        let name_to_idx: HashMap<&str, usize> = matched
+        // for histogram key formatting. Virtuals default to Hex.
+        let name_to_idx: HashMap<&str, usize> = streams
             .iter()
-            .map(|&i| (cache.signals[i].name.as_str(), i))
+            .filter_map(|stream| stream.stored_index().map(|i| (stream.name(), i)))
             .collect();
 
         let json_entries: Vec<crate::output::JsonStatsEntry> = entries
@@ -2100,50 +2453,23 @@ pub fn find_value_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         None => return,
     };
 
-    let find_matchers = match compile_patterns(&[find_pattern.clone()], cache.scope_prefix()) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("ERROR: {}", e);
-            std::process::exit(2);
-        }
-    };
-    let target_indices: Vec<usize> = {
-        let mut seen = std::collections::HashSet::new();
-        cache
-            .signals
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.matches(&find_matchers))
-            .filter(|(_, s)| seen.insert(s.group_id))
-            .map(|(i, _)| i)
-            .collect()
-    };
-
-    // Also check virtual signals early so we can report "no match" correctly
-    let virtuals = build_virtuals(cache, cfg);
-    let virtual_matches: Vec<&VirtualEntry> = virtuals
-        .iter()
-        .filter(|ve| match_signal(&ve.name, &find_matchers))
-        .collect();
+    let bank = VirtualBank::new(cache, cfg);
+    let streams = select_target_streams(cache, &bank, find_pattern);
 
     // A missing target historically emits its error envelope before validating
     // watched selectors unless query_config already validated explicit selectors.
-    let target_empty = target_indices.is_empty() && virtual_matches.is_empty();
+    let target_empty = streams.is_empty();
     let mut json_warnings = if cfg.json_format
         && (!target_empty || compile_patterns(&cfg.patterns, cache.scope_prefix()).is_ok())
     {
-        let virtual_names: Vec<String> = resolve_virtuals(cache, cfg)
-            .iter()
-            .map(|v| v.name.clone())
-            .collect();
         cache
-            .select_signals_with_names(&cfg.patterns, &virtual_names, false)
+            .select_signals_with_names(&cfg.patterns, bank.names(), false)
             .warnings
     } else {
         Vec::new()
     };
 
-    if target_indices.is_empty() && virtual_matches.is_empty() {
+    if streams.is_empty() {
         if cfg.json_format {
             // Emit an empty envelope so consumers get valid JSON to parse.
             let mode = if cfg.async_mode { "async" } else { "sync" };
@@ -2175,7 +2501,7 @@ pub fn find_value_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         exit_no_signal_match(std::slice::from_ref(find_pattern), cache);
     }
 
-    let (radix_map, radix_warnings) = build_radix_map(cache, &target_indices, cfg);
+    let (radix_map, radix_warnings) = build_radix_map_for_streams(cache, &streams, cfg);
     json_warnings.extend(radix_warnings);
     let mode = TriggerMode::classify(find_value_str);
     let sync_mode = !cfg.async_mode;
@@ -2270,28 +2596,26 @@ pub fn find_value_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         }};
     }
 
-    'outer: for &sig_idx in &target_indices {
-        let transitions = cache.read_transitions(sig_idx);
-        let sig = &cache.signals[sig_idx];
-        // Use the find-matched signal's own name (not a watched-set alias
-        // that may share the same data_offset).
-        let full_name: &str = &sig.name;
-        let dname = if !prefix.is_empty() && full_name.starts_with(&prefix) {
-            &full_name[prefix.len()..]
-        } else {
-            full_name
-        };
+    'outer: for stream in &streams {
+        let transitions = stream.transitions();
+        let dname = stream.display_name(&prefix);
 
         if use_cycle_walk {
-            let runs =
-                sampled_event_runs(cache, cfg, &grid, &transitions, sig.width, find_value_str);
+            let runs = sampled_event_runs(
+                cache,
+                cfg,
+                &grid,
+                &transitions,
+                stream.width(),
+                find_value_str,
+            );
             let (omitted, cycles) = find_run_selection(&runs, cfg, line_count);
             find_count = find_count
                 .checked_add(omitted)
                 .expect("find count overflow");
             for cycle in cycles {
                 let val = grid.value(&transitions, cycle);
-                let dval = fmt_val(&val, sig_idx, sig.width, &radix_map);
+                let dval = stream.format_value(&val, &radix_map);
                 record_match!(cycle, dname, val.clone(), dval);
                 if truncated || cfg.first_match {
                     break 'outer;
@@ -2303,10 +2627,10 @@ pub fn find_value_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
                 cfg,
                 &transitions,
                 effective_start,
-                sig.width,
+                stream.width(),
                 find_value_str,
             ) {
-                let dval = fmt_val(val, sig_idx, sig.width, &radix_map);
+                let dval = stream.format_value(val, &radix_map);
                 record_match!(tick, dname, val.to_string(), dval);
                 if truncated || cfg.first_match {
                     break 'outer;
@@ -2318,58 +2642,18 @@ pub fn find_value_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         }
     }
 
-    // Search virtual signals whose names match find_pattern.
-    // (Virtuals already use raw cache values — no fmt_val applied.)
-    'vouter: for ve in &virtual_matches {
-        if truncated || (use_cycle_walk && cfg.first_match && find_count > 0) {
-            break;
-        }
-        let dname = &ve.name;
-
-        if use_cycle_walk {
-            let runs = sampled_event_runs(cache, cfg, &grid, &ve.transitions, 1, find_value_str);
-            let (omitted, cycles) = find_run_selection(&runs, cfg, line_count);
-            find_count = find_count
-                .checked_add(omitted)
-                .expect("find count overflow");
-            for cycle in cycles {
-                let val = grid.value(&ve.transitions, cycle);
-                record_match!(cycle, dname.as_str(), val.clone(), &val);
-                if truncated || cfg.first_match {
-                    break 'vouter;
-                }
-            }
-        } else {
-            // Async mode, or sync without a usable clock: walk virtual
-            // transitions in ticks.
-            for (tick, val) in
-                tick_window_matches(cfg, &ve.transitions, effective_start, 1, find_value_str)
-            {
-                record_match!(tick, dname.as_str(), val.to_string(), val);
-                if truncated || cfg.first_match {
-                    break 'vouter;
-                }
-            }
-        }
-        if let (0, Some(window)) = (find_count, held_window) {
-            held |= holds_in_window(&ve.transitions, window, find_value_str);
-        }
-    }
-
     // Why nothing matched, when it can be told.
     let no_match_note = if find_count > 0 {
         None
-    } else if edge_on_multi_bit_only(cache, mode, &target_indices, virtual_matches.len()) {
+    } else if edge_on_multi_bit_only(&streams, mode) {
         Some((
             multi_bit_edge_note("find", find_pattern, find_value_str),
             false,
         ))
     } else {
         find_no_match_note(
-            cache,
             cfg,
-            &target_indices,
-            virtual_matches.len(),
+            &streams,
             held_window,
             held,
             use_cycle_walk,
@@ -2477,16 +2761,16 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     };
     let sa_value = cfg.sample_at_value.as_deref().unwrap_or("");
 
-    let virtuals = build_virtuals(cache, cfg);
-    let virtual_names: Vec<String> = virtuals.iter().map(|entry| entry.name.clone()).collect();
-    let (mut trigger_indices, trigger_virtual_indices) =
-        cache.match_signals_with_names(std::slice::from_ref(sa_pattern), &virtual_names);
+    let bank = VirtualBank::new(cache, cfg);
+    let mut triggers = select_streams(cache, &bank, std::slice::from_ref(sa_pattern), true).streams;
     let mut trigger_groups = std::collections::HashSet::new();
-    trigger_indices.retain(|&i| trigger_groups.insert(cache.signals[i].group_id));
-    let (watched_indices, watched_virtual_indices) =
-        cache.match_signals_with_names(&cfg.patterns, &virtual_names);
+    triggers.retain(|stream| match stream.stored_index() {
+        Some(idx) => trigger_groups.insert(cache.signals[idx].group_id),
+        None => true,
+    });
+    let watched = select_streams(cache, &bank, &cfg.patterns, true).streams;
 
-    if trigger_indices.is_empty() && trigger_virtual_indices.is_empty() {
+    if triggers.is_empty() {
         // Same class of failure as the other total-miss exits — unified to 2
         // (was 1) so every "your pattern matched nothing" ends the same way.
         eprintln!(
@@ -2496,7 +2780,7 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         std::process::exit(2);
     }
 
-    if !cfg.count_only && watched_indices.is_empty() && watched_virtual_indices.is_empty() {
+    if !cfg.count_only && watched.is_empty() {
         exit_no_signal_match(&cfg.patterns, cache);
     }
 
@@ -2513,15 +2797,14 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
 
     let grid = SyncGrid::new(cache, cfg, effective_start);
     let sampled = sync_mode && cache.clock_period_ticks > 0;
-    let mut trigger_data: Vec<(Vec<(u64, String)>, u32)> = trigger_indices
-        .iter()
-        .map(|&idx| (cache.read_transitions(idx), cache.signals[idx].width))
-        .collect();
-    trigger_data.extend(
-        trigger_virtual_indices
-            .iter()
-            .map(|&idx| (virtuals[idx].transitions.clone(), 1)),
-    );
+    let trigger_transitions: Vec<Cow<'_, [(u64, String)]>> =
+        triggers.iter().map(SignalStream::transitions).collect();
+    let watched_transitions: Vec<Cow<'_, [(u64, String)]>> =
+        if !cfg.count_only || (level_mode && !sync_mode) {
+            watched.iter().map(SignalStream::transitions).collect()
+        } else {
+            Vec::new()
+        };
 
     // Read trigger signal transitions and identify trigger ticks.
     // Synchronous predicates compare observations on the eligible clock grid.
@@ -2529,15 +2812,16 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let mut compressed_sample_count = None;
     // The output limit counts watched rows, not trigger events. Retain the
     // first event containing a row beyond the limit to prove truncation.
-    let rows_per_event = watched_indices.len() + watched_virtual_indices.len();
+    let rows_per_event = watched.len();
     let discovery_limit = cfg.max_lines / rows_per_event.max(1);
 
     if sampled {
         let runs = union_cycle_runs(
-            trigger_data
+            triggers
                 .iter()
-                .flat_map(|(transitions, width)| {
-                    sampled_event_runs(cache, cfg, &grid, transitions, *width, sa_value)
+                .zip(&trigger_transitions)
+                .flat_map(|(stream, transitions)| {
+                    sampled_event_runs(cache, cfg, &grid, transitions, stream.width(), sa_value)
                 })
                 .collect(),
         );
@@ -2565,22 +2849,15 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         // Async level mode: trigger at every watched-signal-change timestamp
         // where the settled trigger value matches.
         let mut change_ticks: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-        for &w_idx in &watched_indices {
-            for (tick, _) in &cache.read_transitions(w_idx) {
-                if *tick >= effective_start {
-                    change_ticks.insert(*tick);
-                }
-            }
-        }
-        for &w_idx in &watched_virtual_indices {
-            for (tick, _) in &virtuals[w_idx].transitions {
+        for transitions in &watched_transitions {
+            for (tick, _) in transitions.as_ref() {
                 if *tick >= effective_start {
                     change_ticks.insert(*tick);
                 }
             }
         }
         for tick in &change_ticks {
-            for (trig_trans, _) in &trigger_data {
+            for trig_trans in &trigger_transitions {
                 if values_match(&value_at_tick(trig_trans, *tick), sa_value) {
                     trigger_ticks.push(*tick);
                     break;
@@ -2588,10 +2865,10 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
             }
         }
     } else {
-        for (transitions, width) in &trigger_data {
+        for (stream, transitions) in triggers.iter().zip(&trigger_transitions) {
             let mut previous = None;
-            for (tick, val) in transitions {
-                let triggered = mode.matches(previous, val, *width, sa_value);
+            for (tick, val) in transitions.as_ref() {
+                let triggered = mode.matches(previous, val, stream.width(), sa_value);
                 previous = Some(val.as_str());
                 if *tick >= effective_start && triggered {
                     trigger_ticks.push(*tick);
@@ -2626,12 +2903,8 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     }
 
     // For each trigger tick, sample all watched signals
-    let (radix_map, _) = build_radix_map(cache, &watched_indices, cfg);
-    let all_names: Vec<String> = watched_indices
-        .iter()
-        .map(|&i| cache.signals[i].name.clone())
-        .collect();
-    let prefix = crate::signal::common_scope_prefix(&all_names);
+    let (radix_map, _) = build_radix_map_for_streams(cache, &watched, cfg);
+    let prefix = stored_scope_prefix(&watched);
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -2641,21 +2914,7 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     if !prefix.is_empty() {
         let _ = writeln!(err, "# scope: {}", &prefix[..prefix.len() - 1]);
     }
-    let _ = writeln!(
-        err,
-        "# sample: {} trigger signal(s)",
-        trigger_indices.len() + trigger_virtual_indices.len()
-    );
-
-    // Preload watched signal transitions for binary search
-    let watched_data: Vec<Vec<(u64, String)>> = watched_indices
-        .iter()
-        .map(|&i| cache.read_transitions(i))
-        .collect();
-    let watched_virtual_data: Vec<&VirtualEntry> = watched_virtual_indices
-        .iter()
-        .map(|&idx| &virtuals[idx])
-        .collect();
+    let _ = writeln!(err, "# sample: {} trigger signal(s)", triggers.len());
 
     let mut sample_count = compressed_sample_count.unwrap_or(0u64);
     let mut line_count: usize = 0;
@@ -2668,23 +2927,7 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
 
         let time_label = trigger_tick.to_string();
 
-        let stored_rows = watched_indices.iter().enumerate().map(|(wi, &w_idx)| {
-            let sig = &cache.signals[w_idx];
-            let dname = if !prefix.is_empty() && sig.name.starts_with(&prefix) {
-                &sig.name[prefix.len()..]
-            } else {
-                &sig.name
-            };
-            // Binary search for value at trigger_tick
-            let val = read(&watched_data[wi], trigger_tick);
-            let dval = fmt_val(&val, w_idx, cache.signals[w_idx].width, &radix_map);
-            (dname.to_string(), dval)
-        });
-        let virtual_rows = watched_virtual_data.iter().map(|entry| {
-            let val = read(&entry.transitions, trigger_tick);
-            (entry.name.clone(), val)
-        });
-        for (name, value) in stored_rows.chain(virtual_rows) {
+        for (stream, transitions) in watched.iter().zip(&watched_transitions) {
             if line_count >= cfg.max_lines {
                 let _ = writeln!(
                     err,
@@ -2693,7 +2936,15 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
                 );
                 break 'samples;
             }
-            let _ = writeln!(out, "{} {} {}", time_label, name, value);
+            let val = read(transitions, trigger_tick);
+            let dval = stream.format_value(&val, &radix_map);
+            let _ = writeln!(
+                out,
+                "{} {} {}",
+                time_label,
+                stream.display_name(&prefix),
+                dval
+            );
             line_count += 1;
         }
     }
@@ -2703,7 +2954,7 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     } else {
         let _ = writeln!(err, "# {} trigger events", sample_count);
     }
-    if edge_on_multi_bit_only(cache, mode, &trigger_indices, trigger_virtual_indices.len()) {
+    if edge_on_multi_bit_only(&triggers, mode) {
         let _ = writeln!(
             err,
             "# {}",
@@ -2729,15 +2980,10 @@ pub fn snapshot_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         .as_deref()
         .map_or_else(|| at_time.to_string(), |s| s.trim().to_string());
 
-    let resolved_virtuals = resolve_virtuals(cache, cfg);
-    let virtual_names: Vec<String> = resolved_virtuals
-        .iter()
-        .map(|entry| entry.name.clone())
-        .collect();
-    let selection = cache.select_signals_with_names(&cfg.patterns, &virtual_names, true);
-    let matched = selection.stored;
-    let matched_virtuals = selection.extra;
-    if matched.is_empty() && matched_virtuals.is_empty() {
+    let bank = VirtualBank::new(cache, cfg);
+    let selection = select_streams(cache, &bank, &cfg.patterns, true);
+    let streams = selection.streams;
+    if streams.is_empty() {
         if cfg.json_format {
             let mode = if cfg.async_mode { "async" } else { "sync" };
             emit_query_json(
@@ -2764,11 +3010,7 @@ pub fn snapshot_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     // Sync mode requires both --at-cycle flag AND a detected clock
     let sync_mode = cfg.at_time_is_cycle && cache.clock_period_ticks > 0;
 
-    let all_names: Vec<String> = matched
-        .iter()
-        .map(|&i| cache.signals[i].name.clone())
-        .collect();
-    let prefix = crate::signal::common_scope_prefix(&all_names);
+    let prefix = stored_scope_prefix(&streams);
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -2851,19 +3093,11 @@ pub fn snapshot_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         format!("{}", at_time)
     };
 
-    let (radix_map, radix_warnings) = build_radix_map(cache, &matched, cfg);
+    let (radix_map, radix_warnings) = build_radix_map_for_streams(cache, &streams, cfg);
     json_warnings.extend(radix_warnings);
-    cache.prefetch_window(&matched, target_tick);
-    let values: Vec<String> = matched
-        .par_iter()
-        .map(|&sig_idx| {
-            sample_tick.map_or_else(|| "x".into(), |t| cache.value_at_tick_direct(sig_idx, t))
-        })
-        .collect();
-    let virtual_values =
-        evaluate_virtuals_at_tick(cache, &resolved_virtuals, sample_tick.unwrap_or(0));
+    let values = evaluate_streams_at_tick(cache, &streams, target_tick, sample_tick);
 
-    json_warnings.extend(record_limit(cfg, matched.len() + matched_virtuals.len()));
+    json_warnings.extend(record_limit(cfg, streams.len()));
     if cfg.json_format {
         let scope_prefix = if prefix.is_empty() {
             String::new()
@@ -2878,35 +3112,15 @@ pub fn snapshot_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         } else {
             "ns"
         };
-        let mut signals: Vec<crate::output::SignalValue> = matched
+        let signals: Vec<crate::output::SignalValue> = streams
             .iter()
-            .enumerate()
-            .map(|(idx, &sig_idx)| {
-                let sig = &cache.signals[sig_idx];
-                let name = if !prefix.is_empty() && sig.name.starts_with(&prefix) {
-                    sig.name[prefix.len()..].to_string()
-                } else {
-                    sig.name.clone()
-                };
-                // Raw cache value — text mode still applies radix via fmt_val below.
-                crate::output::SignalValue {
-                    name,
-                    value: values[idx].clone(),
-                }
+            .zip(&values)
+            .take(cfg.max_lines)
+            .map(|(stream, value)| crate::output::SignalValue {
+                name: stream.display_name(&prefix).to_string(),
+                value: value.clone(),
             })
             .collect();
-        signals.extend(matched_virtuals.iter().map(|&idx| {
-            let entry = &virtual_values[idx];
-            crate::output::SignalValue {
-                name: entry.name.clone(),
-                value: if sample_tick.is_none() {
-                    "x".into()
-                } else {
-                    entry.value.clone()
-                },
-            }
-        }));
-        signals.truncate(cfg.max_lines);
         emit_query_json(
             cfg,
             "value",
@@ -2927,31 +3141,9 @@ pub fn snapshot_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
 
     let _ = writeln!(out, "# Snapshot at {}", time_label);
 
-    for (idx, &sig_idx) in matched.iter().take(cfg.max_lines).enumerate() {
-        let sig = &cache.signals[sig_idx];
-        let dname = if !prefix.is_empty() && sig.name.starts_with(&prefix) {
-            &sig.name[prefix.len()..]
-        } else {
-            &sig.name
-        };
-        let dval = fmt_val(&values[idx], sig_idx, sig.width, &radix_map);
-        let _ = writeln!(out, "{:<40} = {}", dname, dval);
-    }
-    for &idx in matched_virtuals
-        .iter()
-        .take(cfg.max_lines.saturating_sub(matched.len()))
-    {
-        let entry = &virtual_values[idx];
-        let _ = writeln!(
-            out,
-            "{:<40} = {}",
-            entry.name,
-            if sample_tick.is_none() {
-                "x"
-            } else {
-                &entry.value
-            }
-        );
+    for (stream, value) in streams.iter().zip(&values).take(cfg.max_lines) {
+        let dval = stream.format_value(value, &radix_map);
+        let _ = writeln!(out, "{:<40} = {}", stream.display_name(&prefix), dval);
     }
     let _ = out.flush();
     let _ = err.flush();
@@ -3117,78 +3309,42 @@ fn collect_event_ticks(
     sync_mode: bool,
     cfg: &ExtractConfig,
     grid: &SyncGrid,
-    virtuals: &[VirtualEntry],
+    bank: &VirtualBank,
 ) -> EventCollect {
-    let cb = grid.base;
-    let matchers = match compile_patterns(&[pattern.to_string()], cache.scope_prefix()) {
-        Ok(m) => m,
-        Err(error) => {
-            eprintln!("ERROR: {error}");
-            std::process::exit(2);
-        }
-    };
-    let target_indices: Vec<usize> = {
-        let mut seen = std::collections::HashSet::new();
-        cache
-            .signals
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.matches(&matchers))
-            .filter(|(_, s)| seen.insert(s.group_id))
-            .map(|(i, _)| i)
-            .collect()
-    };
-    let virtual_matches: Vec<&VirtualEntry> = virtuals
-        .iter()
-        .filter(|ve| match_signal(&ve.name, &matchers))
-        .collect();
-    if target_indices.is_empty() && virtual_matches.is_empty() {
+    let streams = select_target_streams(cache, bank, pattern);
+    if streams.is_empty() {
         return EventCollect::NoPatternMatch;
     }
 
     let mode = TriggerMode::classify(value_str);
     // Directional keywords require 1-bit signals; Change also accepts buses.
     // Track all-multibit matches for the existing directional diagnostic.
-    let edge_on_multibit_only =
-        edge_on_multi_bit_only(cache, mode, &target_indices, virtual_matches.len());
+    let edge_on_multibit_only = edge_on_multi_bit_only(&streams, mode);
     let mut ticks = Vec::new();
     let mut runs = Vec::new();
 
-    for &sig_idx in &target_indices {
-        let transitions = cache.read_transitions(sig_idx);
+    for stream in &streams {
+        let transitions = stream.transitions();
         if sync_mode && cache.clock_period_ticks > 0 {
             runs.extend(sampled_event_runs(
                 cache,
                 cfg,
                 grid,
                 &transitions,
-                cache.signals[sig_idx].width,
+                stream.width(),
                 value_str,
             ));
             continue;
         }
         let mut prev_val: Option<&str> = None;
 
-        for (tick, val) in &transitions {
+        for (tick, val) in transitions.as_ref() {
             if *tick < effective_start {
                 prev_val = Some(val.as_str());
                 continue;
             }
 
-            // Time range filtering
-            if sync_mode && cache.clock_period_ticks > 0 && (cb > 0 || mode == TriggerMode::Change)
-            {
-                let cycle = tick_to_cycle(*tick, cb, cache.clock_period_ticks);
-                if (cycle as i64) < cfg.time_min {
-                    prev_val = Some(val.as_str());
-                    continue;
-                }
-                if let Some(max) = cfg.time_max {
-                    if (cycle as i64) > max {
-                        break;
-                    }
-                }
-            } else if !sync_mode {
+            if !sync_mode {
                 if (*tick as i64) < cfg.time_min {
                     prev_val = Some(val.as_str());
                     continue;
@@ -3200,60 +3356,7 @@ fn collect_event_ticks(
                 }
             }
 
-            let matched = mode.matches(prev_val, val, cache.signals[sig_idx].width, value_str);
-            prev_val = Some(val.as_str());
-
-            if matched {
-                ticks.push(*tick);
-            }
-        }
-    }
-    for ve in virtual_matches {
-        if sync_mode && cache.clock_period_ticks > 0 {
-            runs.extend(sampled_event_runs(
-                cache,
-                cfg,
-                grid,
-                &ve.transitions,
-                1,
-                value_str,
-            ));
-            continue;
-        }
-        let mut prev_val: Option<&str> = None;
-
-        for (tick, val) in &ve.transitions {
-            if *tick < effective_start {
-                prev_val = Some(val.as_str());
-                continue;
-            }
-
-            // Time range filtering
-            if sync_mode && cache.clock_period_ticks > 0 && (cb > 0 || mode == TriggerMode::Change)
-            {
-                let cycle = tick_to_cycle(*tick, cb, cache.clock_period_ticks);
-                if (cycle as i64) < cfg.time_min {
-                    prev_val = Some(val.as_str());
-                    continue;
-                }
-                if let Some(max) = cfg.time_max {
-                    if (cycle as i64) > max {
-                        break;
-                    }
-                }
-            } else if !sync_mode {
-                if (*tick as i64) < cfg.time_min {
-                    prev_val = Some(val.as_str());
-                    continue;
-                }
-                if let Some(max) = cfg.time_max {
-                    if (*tick as i64) > max {
-                        break;
-                    }
-                }
-            }
-
-            let matched = mode.matches(prev_val, val, 1, value_str);
+            let matched = mode.matches(prev_val, val, stream.width(), value_str);
             prev_val = Some(val.as_str());
 
             if matched {
@@ -3602,11 +3705,11 @@ fn distance_from_runs(
     cfg: &ExtractConfig,
     grid: &SyncGrid,
     a: CycleRuns,
-    virtuals: &[VirtualEntry],
+    bank: &VirtualBank,
 ) {
     let (pat_a, val_a) = cfg.distance_a.as_ref().unwrap();
     let b = if let Some((pattern, value)) = &cfg.distance_b {
-        match collect_event_ticks(cache, pattern, value, grid.base, true, cfg, grid, virtuals) {
+        match collect_event_ticks(cache, pattern, value, grid.base, true, cfg, grid, bank) {
             EventCollect::Runs(runs) => Some(runs),
             EventCollect::NoPatternMatch => {
                 exit_no_signal_match(std::slice::from_ref(pattern), cache)
@@ -3762,7 +3865,7 @@ pub fn distance_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     };
     let grid = SyncGrid::new(cache, cfg, effective_start);
     let cb = grid.base;
-    let virtuals = build_virtuals(cache, cfg);
+    let bank = VirtualBank::new(cache, cfg);
 
     // Resolve event A; report `no signals match` vs `no events found` distinctly
     // so the caller can tell whether their pattern was the problem.
@@ -3774,10 +3877,10 @@ pub fn distance_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         sync_mode,
         cfg,
         &grid,
-        &virtuals,
+        &bank,
     ) {
         EventCollect::Runs(runs) => {
-            distance_from_runs(cache, cfg, &grid, runs, &virtuals);
+            distance_from_runs(cache, cfg, &grid, runs, &bank);
             return;
         }
         EventCollect::Ticks(t) => t,
@@ -3813,7 +3916,7 @@ pub fn distance_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
                 false,
                 cfg,
                 &grid,
-                &virtuals,
+                &bank,
             ) {
                 EventCollect::Ticks(t) => t,
                 EventCollect::NoPatternMatch => {
@@ -3897,7 +4000,7 @@ pub fn distance_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
             sync_mode,
             cfg,
             &grid,
-            &virtuals,
+            &bank,
         ) {
             EventCollect::Runs(_) => {
                 unreachable!("synchronous distance handled by compressed runs")
@@ -4270,6 +4373,9 @@ pub fn list_signals_from_cache(
             Some(cache.clock_id.clone())
         };
         let total_ticks = cache.sim_end_tick;
+        let time_unit = cache
+            .timescale_exponent
+            .map(|_| cache.timescale_str.clone());
         // An empty *store* (not an empty match) rides along as a warning so
         // JSON consumers can tell "bad pattern" from "bad trace". It ALSO
         // goes to stderr like the text path does — stderr is free in JSON
@@ -4311,6 +4417,7 @@ pub fn list_signals_from_cache(
                 signal_count,
                 clock,
                 total_ticks,
+                time_unit,
                 signals,
             },
             crate::output::merge_warnings(warnings, &clock_cfg.warnings),
@@ -4546,15 +4653,8 @@ fn last_counted_cycle(cache: &ColumnCache, base: u64) -> u64 {
 
 /// True when a directional edge keyword met only multi-bit stored signals,
 /// which it never matches (`Change` also accepts buses).
-fn edge_on_multi_bit_only(
-    cache: &ColumnCache,
-    mode: TriggerMode,
-    targets: &[usize],
-    virtual_targets: usize,
-) -> bool {
-    mode.directional()
-        && virtual_targets == 0
-        && targets.iter().all(|&i| cache.signals[i].width > 1)
+fn edge_on_multi_bit_only(streams: &[SignalStream<'_>], mode: TriggerMode) -> bool {
+    mode.directional() && streams.iter().all(|stream| stream.width() > 1)
 }
 
 /// The note a `rising`/`falling` query prints when `edge_on_multi_bit_only`.
@@ -4626,12 +4726,9 @@ fn holds_in_window(transitions: &[(u64, String)], (lo, hi): (u64, u64), value: &
 /// Why a literal `find` matched nothing, when it can be told (unprefixed).
 /// `window` is the searched tick span and `held` whether any target held the
 /// value in it. Only the width warning that names every target suppresses it.
-#[allow(clippy::too_many_arguments)]
 fn find_no_match_note(
-    cache: &ColumnCache,
     cfg: &ExtractConfig,
-    targets: &[usize],
-    virtual_targets: usize,
+    streams: &[SignalStream<'_>],
     window: Option<(u64, u64)>,
     held: bool,
     use_cycle_walk: bool,
@@ -4639,12 +4736,7 @@ fn find_no_match_note(
 ) -> Option<String> {
     window?;
     let literal = cfg.value_literals.first().map(|(_, literal)| literal);
-    let widest = targets
-        .iter()
-        .map(|&i| cache.signals[i].width)
-        .chain((virtual_targets > 0).then_some(1))
-        .max()
-        .unwrap_or(0);
+    let widest = streams.iter().map(SignalStream::width).max().unwrap_or(0);
     if literal
         .and_then(|literal| literal.bits())
         .is_some_and(|bits| bits > widest)
@@ -5008,30 +5100,18 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
 
     // Resolve every virtual so later definitions can depend on unselected
     // helpers, then apply the same row-selection rule as value and sample.
-    let all_virtuals = build_virtuals(cache, cfg);
-    let virtual_names: Vec<String> = all_virtuals
-        .iter()
-        .map(|entry| entry.name.clone())
-        .collect();
-    let selection = cache.select_signals_with_names(&cfg.patterns, &virtual_names, true);
-    let (matched, selected_virtual_indices) = (selection.stored, selection.extra);
-    if matched.is_empty() && selected_virtual_indices.is_empty() {
+    let bank = VirtualBank::new(cache, cfg);
+    let selection = select_streams(cache, &bank, &cfg.patterns, true);
+    let streams = selection.streams;
+    if streams.is_empty() {
         exit_no_signal_match(&cfg.patterns, cache);
     }
     let selection_warnings = selection.warnings;
-    let selected_virtuals: Vec<&VirtualEntry> = selected_virtual_indices
-        .iter()
-        .map(|&idx| &all_virtuals[idx])
-        .collect();
-    let (radix_map, _) = build_radix_map(cache, &matched, cfg);
+    let (radix_map, _) = build_radix_map_for_streams(cache, &streams, cfg);
 
     let sync_mode = !cfg.async_mode && cache.clock_period_ticks > 0;
 
-    let all_names: Vec<String> = matched
-        .iter()
-        .map(|&i| cache.signals[i].name.clone())
-        .collect();
-    let prefix = crate::signal::common_scope_prefix(&all_names);
+    let prefix = stored_scope_prefix(&streams);
 
     let stderr = io::stderr();
     let mut err = BufWriter::new(stderr.lock());
@@ -5115,55 +5195,42 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         let tick_max = col_reads.last().unwrap().unwrap_or(0);
 
         // Range-bounded read: only decode transitions in [tick_min, tick_max]
-        cache.prefetch_window(&matched, tick_max);
-        let range_results: Vec<(Option<String>, Vec<(u64, String)>)> = matched
+        prefetch_streams(cache, &streams, tick_max);
+        if streams.iter().any(|s| s.is_virtual()) {
+            bank.ensure_materialized(cache);
+        }
+        let range_results: Vec<(Option<String>, Vec<(u64, String)>)> = streams
             .par_iter()
-            .map(|&i| cache.read_transitions_range(i, tick_min, tick_max))
+            .map(|stream| stream.read_range(tick_min, tick_max))
             .collect();
 
         // Build grid using range results
-        let mut display_names: Vec<String> = matched
+        let display_names: Vec<String> = streams
             .iter()
-            .map(|&i| {
-                let name = &cache.signals[i].name;
-                if !prefix.is_empty() && name.starts_with(&prefix) {
-                    name[prefix.len()..].to_string()
-                } else {
-                    name.clone()
-                }
-            })
+            .map(|stream| stream.display_name(&prefix).to_string())
             .collect();
 
-        let mut grid: Vec<Vec<String>> = Vec::with_capacity(matched.len());
-        for (ri, (before_val, transitions)) in range_results.iter().enumerate() {
-            let sig_idx = matched[ri];
-            let width = cache.signals[sig_idx].width;
-            let row: Vec<String> = col_reads
-                .iter()
-                .map(|&t| {
-                    let Some(t) = t else {
-                        return "x".into();
-                    };
-                    let v = match transitions.binary_search_by_key(&t, |(tick, _)| *tick) {
-                        Ok(i) => transitions[i].1.clone(),
-                        Err(0) => before_val.clone().unwrap_or_else(|| "x".to_string()),
-                        Err(i) => transitions[i - 1].1.clone(),
-                    };
-                    fmt_val(&v, sig_idx, width, &radix_map)
-                })
-                .collect();
-            grid.push(row);
-        }
-
-        // Append selected virtual rows in definition order.
-        for ve in &selected_virtuals {
-            display_names.push(ve.name.clone());
-            let row: Vec<String> = col_reads
-                .iter()
-                .map(|t| t.map_or_else(|| "x".into(), |t| value_at_tick(&ve.transitions, t)))
-                .collect();
-            grid.push(row);
-        }
+        let mut grid: Vec<Vec<String>> = streams
+            .iter()
+            .zip(&range_results)
+            .map(|(stream, (before_val, transitions))| {
+                col_reads
+                    .iter()
+                    .map(|&t| {
+                        let Some(t) = t else {
+                            return "x".into();
+                        };
+                        let v = value_in_window(
+                            before_val.as_deref(),
+                            transitions,
+                            t,
+                            stream.initial_value(),
+                        );
+                        stream.format_value(v, &radix_map)
+                    })
+                    .collect()
+            })
+            .collect();
 
         for (column, header) in col_headers.iter().enumerate() {
             if header.starts_with("clk stopped ") {
@@ -5226,26 +5293,22 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
             })
             .unwrap_or(cache.sim_end_tick);
 
-        cache.prefetch_window(&matched, range_end_tick);
-        let range_results: Vec<(Option<String>, Vec<(u64, String)>)> = matched
+        prefetch_streams(cache, &streams, range_end_tick);
+        if streams.iter().any(|s| s.is_virtual()) {
+            bank.ensure_materialized(cache);
+        }
+        let range_results: Vec<(Option<String>, Vec<(u64, String)>)> = streams
             .par_iter()
-            .map(|&i| cache.read_transitions_range(i, range_start_tick, range_end_tick))
+            .map(|stream| stream.read_range(range_start_tick, range_end_tick))
             .collect();
 
-        // Build tick set from range results
+        // Build tick set from range results (stored + selected virtuals).
+        // Unselected helpers remain available to composition without changing
+        // the rendered grid.
         let mut tick_set = std::collections::BTreeSet::new();
         for (_, transitions) in &range_results {
             for (tick, _) in transitions {
                 tick_set.insert(*tick);
-            }
-        }
-        // Selected virtual signals contribute columns too. Unselected helpers
-        // remain available to composition without changing the rendered grid.
-        for ve in &selected_virtuals {
-            for (tick, _) in &ve.transitions {
-                if *tick >= range_start_tick && *tick <= range_end_tick {
-                    tick_set.insert(*tick);
-                }
             }
         }
         // A marker is itself a requested observation point. Keep an in-window
@@ -5278,51 +5341,29 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
             return;
         }
 
-        let mut display_names: Vec<String> = matched
+        let display_names: Vec<String> = streams
             .iter()
-            .map(|&i| {
-                let name = &cache.signals[i].name;
-                if !prefix.is_empty() && name.starts_with(&prefix) {
-                    name[prefix.len()..].to_string()
-                } else {
-                    name.clone()
-                }
-            })
+            .map(|stream| stream.display_name(&prefix).to_string())
             .collect();
 
-        let mut grid: Vec<Vec<String>> = Vec::with_capacity(matched.len());
-        for (ri, (before_val, transitions)) in range_results.iter().enumerate() {
-            let sig_idx = matched[ri];
-            let width = cache.signals[sig_idx].width;
-            let row: Vec<String> = col_ticks
-                .iter()
-                .map(|&t| {
-                    let v = match transitions.binary_search_by_key(&t, |(tick, _)| *tick) {
-                        Ok(i) => transitions[i].1.clone(),
-                        Err(0) => before_val.clone().unwrap_or_else(|| "x".to_string()),
-                        Err(i) => transitions[i - 1].1.clone(),
-                    };
-                    fmt_val(&v, sig_idx, width, &radix_map)
-                })
-                .collect();
-            grid.push(row);
-        }
-
-        // Append selected virtual rows in definition order.
-        for ve in &selected_virtuals {
-            display_names.push(ve.name.clone());
-            let row: Vec<String> = col_ticks
-                .iter()
-                .map(
-                    |&t| match ve.transitions.binary_search_by_key(&t, |(tick, _)| *tick) {
-                        Ok(i) => ve.transitions[i].1.clone(),
-                        Err(0) => "0".to_string(),
-                        Err(i) => ve.transitions[i - 1].1.clone(),
-                    },
-                )
-                .collect();
-            grid.push(row);
-        }
+        let grid: Vec<Vec<String>> = streams
+            .iter()
+            .zip(&range_results)
+            .map(|(stream, (before_val, transitions))| {
+                col_ticks
+                    .iter()
+                    .map(|&t| {
+                        let v = value_in_window(
+                            before_val.as_deref(),
+                            transitions,
+                            t,
+                            stream.initial_value(),
+                        );
+                        stream.format_value(v, &radix_map)
+                    })
+                    .collect()
+            })
+            .collect();
 
         // Hint when the wave is long and the user didn't ask for compression
         // — agents and humans both get blasted by 1000-column rows otherwise.
@@ -5558,6 +5599,13 @@ mod tests {
     /// Build an FST store from VCD text via the streaming build handler and
     /// load it back through the query-facing `ColumnCache` interface.
     fn build_cache(vcd_text: &str) -> ColumnCache {
+        build_cache_with(vcd_text, ColumnCache::load_from_file)
+    }
+
+    fn build_cache_with(
+        vcd_text: &str,
+        load: fn(&Path) -> Result<ColumnCache, crate::fst::StoreLoadError>,
+    ) -> ColumnCache {
         let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("bwave_cache_test_{}_{}.fst", std::process::id(), n));
@@ -5567,7 +5615,7 @@ mod tests {
             crate::fst::FstBuildHandler::new(&header, None, &path).expect("open fst for writing");
         h.parse_bytes(&mut reader, None).unwrap();
         h.finalize_and_write().unwrap();
-        let cache = ColumnCache::load_from_file(&path).expect("load fst");
+        let cache = load(&path).expect("load fst");
         let _ = std::fs::remove_file(&path);
         cache
     }
@@ -5613,6 +5661,17 @@ b00001010 #
         assert_eq!(cache.first_rise_tick, 5);
         assert_eq!(cache.sim_end_tick, 30);
         assert_eq!(cache.timescale_str, "1ns");
+    }
+
+    #[test]
+    fn load_without_probe_reads_no_clock_or_reset() {
+        let probed = build_cache(BASIC_VCD);
+        assert_eq!(probed.clock_period_ticks, 10);
+        assert!(probed.reset.is_some());
+        let bare = build_cache_with(BASIC_VCD, ColumnCache::load_without_probe);
+        assert_eq!(bare.clock_period_ticks, 0);
+        assert!(bare.reset.is_none());
+        assert_eq!(bare.read_transitions(0).len(), 7);
     }
 
     #[test]
@@ -6187,5 +6246,159 @@ b0 #
         assert_eq!(cfg.at_time, Some(1369600));
         assert_eq!(cfg.diff_points, Some((1369500, 1369600)));
         assert_eq!(cfg.markers, vec![("edge".into(), 1369600)]);
+    }
+
+    #[test]
+    fn signal_stream_unifies_stored_and_virtual_traversal_and_range_reads() {
+        let vcd = "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 4 ! bus $end
+$var wire 1 \" flag $end
+$upscope $end
+$enddefinitions $end
+#0
+b0000 !
+0\"
+#10
+b0101 !
+1\"
+#20
+bxxxx !
+1\"
+#30
+b0101 !
+0\"
+#40
+b0001 !
+1\"
+";
+        let cache = build_cache(vcd);
+        let cfg = ExtractConfig {
+            virtual_defs: vec![
+                "helper=tb.bus=='h5".into(),
+                "v=helper && tb.flag=='b1".into(),
+            ],
+            ..Default::default()
+        };
+        let bank = VirtualBank::new(&cache, &cfg);
+        assert_eq!(bank.names(), &["helper".to_string(), "v".to_string()]);
+        assert!(bank.entries.get().is_none());
+
+        let selection = select_streams(&cache, &bank, &["tb.bus".into(), "v".into()], false);
+        assert_eq!(selection.streams.len(), 2);
+        let stored_stream = selection.streams[0];
+        let virtual_stream = selection.streams[1];
+        assert_eq!(stored_stream.name(), "tb.bus");
+        assert_eq!(virtual_stream.name(), "v");
+        assert!(!stored_stream.is_virtual());
+        assert!(virtual_stream.is_virtual());
+        assert_eq!(stored_stream.width(), 4);
+        assert_eq!(virtual_stream.width(), 1);
+        assert_eq!(stored_stream.initial_value(), "x");
+        assert_eq!(virtual_stream.initial_value(), "0");
+
+        let prefix = stored_scope_prefix(&selection.streams);
+        assert_eq!(prefix, "tb.");
+        assert_eq!(stored_stream.display_name(&prefix), "bus");
+        assert_eq!(virtual_stream.display_name(&prefix), "v");
+
+        // Multi-bit stored + 1-bit virtual is NOT all-multi-bit.
+        assert!(edge_on_multi_bit_only(
+            &[stored_stream],
+            TriggerMode::Rising
+        ));
+        assert!(!edge_on_multi_bit_only(
+            &selection.streams,
+            TriggerMode::Rising
+        ));
+
+        for stream in &selection.streams {
+            let full = stream.transitions();
+            let (before, window) = stream.read_range(10, 35);
+            for tick in [10, 15, 20, 25, 30, 35] {
+                assert_eq!(
+                    value_in_window(before.as_deref(), &window, tick, stream.initial_value()),
+                    value_at_tick(&full, tick),
+                    "stream {} disagreed at tick {}",
+                    stream.name(),
+                    tick
+                );
+            }
+            // Start window between transitions so tick 15 hits the `end == 0` -> `before` branch.
+            let (mid_before, mid_window) = stream.read_range(15, 35);
+            assert!(mid_before.is_some());
+            assert_eq!(
+                value_in_window(
+                    mid_before.as_deref(),
+                    &mid_window,
+                    15,
+                    stream.initial_value()
+                ),
+                value_at_tick(&full, 15),
+                "stream {} disagreed on mid-window before value at tick 15",
+                stream.name()
+            );
+        }
+        // `before = None` with `end == 0` must fall back to `default_initial`.
+        assert_eq!(value_in_window(None, &[(10, "1".into())], 5, "x"), "x");
+        assert_eq!(value_in_window(None, &[(10, "1".into())], 5, "0"), "0");
+        // X on tb.bus at tick 20 forces composed virtual predicate `v` to "0".
+        assert_eq!(value_at_tick(&virtual_stream.transitions(), 10), "1");
+        assert_eq!(value_at_tick(&virtual_stream.transitions(), 20), "0");
+        assert_eq!(value_at_tick(&virtual_stream.transitions(), 40), "0");
+    }
+
+    #[test]
+    fn signal_stream_point_evaluation_skips_full_virtual_materialization() {
+        let vcd = "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 4 ! bus $end
+$var wire 1 \" flag $end
+$upscope $end
+$enddefinitions $end
+#0
+b0000 !
+0\"
+#10
+b0101 !
+1\"
+#20
+bxxxx !
+1\"
+#30
+bzzzz !
+1\"
+";
+        let cache = build_cache(vcd);
+        let cfg = ExtractConfig {
+            virtual_defs: vec![
+                "helper=tb.bus=='h5".into(),
+                "v=helper && tb.flag=='b1".into(),
+            ],
+            ..Default::default()
+        };
+        let bank = VirtualBank::new(&cache, &cfg);
+        let selection = select_streams(&cache, &bank, &["tb.bus".into(), "v".into()], false);
+
+        assert_eq!(
+            evaluate_streams_at_tick(&cache, &selection.streams, 10, Some(10)),
+            vec!["5".to_string(), "1".to_string()]
+        );
+        assert_eq!(
+            evaluate_streams_at_tick(&cache, &selection.streams, 20, Some(20)),
+            vec!["x".to_string(), "0".to_string()]
+        );
+        assert_eq!(
+            evaluate_streams_at_tick(&cache, &selection.streams, 30, Some(30)),
+            vec!["z".to_string(), "0".to_string()]
+        );
+        assert_eq!(
+            evaluate_streams_at_tick(&cache, &selection.streams, 10, None),
+            vec!["x".to_string(), "x".to_string()]
+        );
+        // Point queries must never materialize full virtual transition vectors.
+        assert!(bank.entries.get().is_none());
     }
 }

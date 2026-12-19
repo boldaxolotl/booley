@@ -10,7 +10,6 @@ no Reviewer and prints nothing.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import secrets
 from collections.abc import Collection, Mapping, Sequence
@@ -18,18 +17,19 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
+from booley.core.atomic_files import atomic_replace_bytes, atomic_write_json
+from booley.core.booley_dir import common_path
+from booley.core.file_hash import file_sha256
+from booley.core.timefmt import compact_utc_now
 from booley.evidence.review_vocabulary import OPEN_STATUSES
 from booley.measurement.base import Base
 from booley.review.review_resolution import DeclaredReview
-from booley.runtime.atomic_files import atomic_replace_bytes
-from booley.runtime.execution_records import atomic_write_json
-from booley.runtime.timefmt import compact_utc_now
 from booley.specialists.review_contract import reviewable
 
 SCHEMA_VERSION = 1
 DISCOVERY_KIND = "discovery"
 VERIFY_KIND = "verify"
-REVIEWS_DIR = "reviews"
 NOT_NEEDED = "not-needed"
 PASS = "pass"
 OPEN = "open"
@@ -85,7 +85,6 @@ class RunFacts:
     started_at: str
     finished_at: str
     commit: str
-    booley_commit: str | None
     base: Base
     changed_files: tuple[str, ...]
     reviews: tuple[tuple[PlannedReview, ReviewResult], ...]
@@ -102,7 +101,7 @@ def spec_digest(checkout: Path, spec: str | None) -> str | None:
     """``sha256:<hex>`` of the bytes of *spec* in *checkout*; null without a spec."""
     if spec is None:
         return None
-    return "sha256:" + hashlib.sha256((checkout / spec).read_bytes()).hexdigest()
+    return "sha256:" + file_sha256(checkout / spec)
 
 
 def plan_reviews(
@@ -161,7 +160,6 @@ def review_document(facts: RunFacts) -> dict[str, Any]:
         "started_at": facts.started_at,
         "finished_at": facts.finished_at,
         "commit": facts.commit,
-        "booley_commit": facts.booley_commit,
         "message": facts.message,
         "rules_changed": list(facts.rules_changed),
         "base": asdict(facts.base),  # the choice is a StrEnum: JSON writes its wording
@@ -186,12 +184,18 @@ def review_document(facts: RunFacts) -> dict[str, Any]:
 
 
 def store_review_run(main_booley_dir: Path, document: dict[str, Any], markdown: str) -> Path:
-    """Write *markdown* and then *document* under ``reviews/<commit>/<run id>``; earlier runs stay.
+    """Write *markdown* and then *document* under ``common/reviews/<commit>/<run id>``.
+
+    Earlier runs stay.
 
     The JSON is the source of truth: a failure between the two writes leaves a Markdown file
     no loader reads. Returns the JSON path.
     """
-    path = main_booley_dir / REVIEWS_DIR / document["commit"] / f"{document['run_id']}.json"
+    path = (
+        common_path(main_booley_dir, booley_dir_parts.REVIEW_RUNS)
+        / document["commit"]
+        / f"{document['run_id']}.json"
+    )
     atomic_replace_bytes(path.with_suffix(".md"), markdown.encode("utf-8"), mode=0o644)
     atomic_write_json(path, document)
     return path
@@ -262,7 +266,6 @@ class VerifyFacts:
     started_at: str
     finished_at: str
     commit: str
-    booley_commit: str | None
     base: Base
     discovery: Mapping[str, Any]  # the discovery run being verified
     commits: tuple[str, ...]  # after the discovery commit, up to ``commit``, oldest first
@@ -280,7 +283,6 @@ def verify_document(facts: VerifyFacts) -> dict[str, Any]:
         "started_at": facts.started_at,
         "finished_at": facts.finished_at,
         "commit": facts.commit,
-        "booley_commit": facts.booley_commit,
         "message": facts.message,
         "rules_changed": list(facts.rules_changed),
         "base": asdict(facts.base),
@@ -303,7 +305,9 @@ def verify_document(facts: VerifyFacts) -> dict[str, Any]:
 def load_review_runs(main_booley_dir: Path, commit: str) -> list[tuple[Path, dict[str, Any]]]:
     """The stored runs of *commit*, oldest first; a malformed file raises ``ValueError``."""
     runs: list[tuple[Path, dict[str, Any]]] = []
-    for path in sorted((main_booley_dir / REVIEWS_DIR / commit).glob("*.json")):
+    for path in sorted(
+        (booley_dir_parts.REVIEW_RUNS.under(main_booley_dir) / commit).glob("*.json")
+    ):
         try:
             document: Any = json.loads(path.read_bytes())
         except (OSError, ValueError) as exc:

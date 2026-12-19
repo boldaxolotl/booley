@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
+from tests.bwave.session_store_support import install_truncating_copy2
 from tests.conftest import MINIMAL_FST_BYTES
 
 from booley.bwave import waveform_store
@@ -26,6 +28,7 @@ from booley.flows.sim.adapter_transport import (
 )
 from booley.flows.sim.backends.cocotb import run_cocotb_sim
 from booley.flows.sim.backends.icarus import run_icarus_image
+from booley.flows.sim.backends.shared import RunTermination
 from booley.flows.sim.backends.verilator import TraceMode, run_verilated_binary
 from booley.flows.sim.trace_session import TraceArtifact, TraceInspection, TraceSession
 
@@ -75,8 +78,7 @@ def _convert(success: bool):
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(MINIMAL_FST_BYTES)
         return waveform_store.ConversionResult(
-            destination,
-            inspection=waveform_store.inspect_store(destination, probe_reader=False),
+            destination, inspection=waveform_store.inspect_store(destination, probe_reader=False)
         )
 
     return convert
@@ -248,8 +250,7 @@ def test_two_fresh_declared_stores_give_named_incident(adapter, run):
 def test_fresh_undeclared_fst_is_not_adopted(adapter, run):
     """AC7: a store nobody declared is not evidence about this run."""
     out = run(
-        adapter,
-        produce=lambda dirs: (dirs.work / "extra.fst").write_bytes(MINIMAL_FST_BYTES),
+        adapter, produce=lambda dirs: (dirs.work / "extra.fst").write_bytes(MINIMAL_FST_BYTES)
     )
 
     assert "TRACE_OK" not in out
@@ -290,6 +291,7 @@ def _check_cocotb_verdicts(pending, identity, passed: bool) -> None:
     verdicts = {test.name: test.verdict for test in pending.test_results}
     final = read_adapter_result(identity)
     assert verdicts == {test.name: test.verdict for test in final.test_results}
+    assert pending.failure_kind == final.failure_kind
     assert verdicts == ({"t_ok": "inconclusive"} if passed else {"t_ok": "fail", "t_bad": "fail"})
 
 
@@ -373,3 +375,60 @@ def test_pending_partial_holds_verdict_during_conversion(tmp_path, monkeypatch, 
             case = tmp_path / f"{adapter}-{sim_output[13:19].strip()}"
             case.mkdir()
             _check_pending_partial(adapter, sim_output, case, monkeypatch, fake_launch)
+
+
+@pytest.mark.parametrize(
+    "termination",
+    [
+        RunTermination("timeout", "timed out", "timeout"),
+        RunTermination("sim_time_stall", "stalled", "infrastructure"),
+    ],
+    ids=["timeout", "stall"],
+)
+def test_cocotb_pending_partial_keeps_pass_logged_before_abort(
+    termination, tmp_path, monkeypatch, fake_launch
+):
+    """#6165: a pass logged before an abort stays a pass in the partial, as in the result."""
+    identity = AdapterTransportIdentity("cocotb", "a", "a:b:c:1#sim", (), tmp_path / "r")
+    seen = _spy_conversion(monkeypatch, identity)
+    (tmp_path / "sim_cfg.scr").write_text("")
+    fake_launch.output = ["cocotb.regression running t (1/1)\ncocotb.regression t passed\n"]
+    fake_launch.returncode = -9
+    fake_launch.termination = termination
+    fake_launch.during = lambda _launch: (tmp_path / "dump.vcd").write_text(_VCD_TEXT)
+    kwargs = dict.fromkeys(("build_dir", "run_cwd", "work_dir"), tmp_path)
+    kwargs |= {"eda_tool": "icarus", "cocotb_module": "m", "expected_trace_scope": "tb"}
+    run_cocotb_sim(**kwargs, transport=identity, vcd=True)
+    final = read_adapter_result(identity)
+    assert seen[0].failure_kind == final.failure_kind == termination.failure_kind
+    assert [t.verdict for t in (*seen[0].test_results, *final.test_results)] == ["pass", "pass"]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_trace_finalization_reports_published_path_when_mount_truncates_mtime(
+    adapter: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, fake_launch, run
+) -> None:
+    """#7775: mount mtime truncation on copy2 must not cause finalization to report /tmp cache."""
+    install_truncating_copy2(monkeypatch)
+    if adapter == "verilator":
+        answer_vcd_build(fake_native_binary(tmp_path / "bwave-bin", monkeypatch))
+        dirs = Dirs(tmp_path / "build", tmp_path / "run", tmp_path / "work")
+        for d in dirs:
+            d.mkdir()
+        (dirs.build / "Vtb_top").touch()
+        fake_launch.during = lambda _: (
+            dirs.work / ("trace.fifo" if (dirs.work / "trace.fifo").exists() else "trace.vcd")
+        ).write_text(_VCD_TEXT, encoding="utf-8", newline="\n")
+        ver = run_verilated_binary(
+            run_cwd=dirs.run,
+            work_dir=dirs.work,
+            top_module="tb_top",
+            bin_dir=dirs.build,
+            vcd=True,
+            trace_scope="tb",
+            trace_mode=TraceMode.VCD_FIFO,
+        )
+        out = ver.output + "\n" + capsys.readouterr().out
+    else:
+        out = run(adapter, produce=_own_trace(adapter))
+    assert Path(_ok_path(out)) == tmp_path / "work" / "trace.fst"

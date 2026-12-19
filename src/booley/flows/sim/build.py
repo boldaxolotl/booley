@@ -19,14 +19,19 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from fusesoc.vlnv import Vlnv
+
+from booley.core.booley_dir import BooleyPaths
 from booley.core.build_paths import work_root_for
+from booley.core.doctor_selftest import bad_selftest_requested
 from booley.flows import job_resources
 from booley.flows.eda_failures import classify_eda_failure
-from booley.flows.source_paths import ProjectSourcePaths
-from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
+from booley.flows.sim import selftest_overlay
+from booley.flows.source_paths import ProjectSourcePaths, core_files_roots
+from booley.fusesoc import target_setup
+from booley.fusesoc.launcher import OptionPatch
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle, TargetInspection
+from booley.targets.domain import FuseSocError, TargetHandle, TargetInspection
 from booley.targets.parameter_integrity import (
     ParameterIntegrityError,
     validate_top_parameter_intent,
@@ -47,7 +52,7 @@ from .compiler_cache import (
 )
 from .config import DEFAULT_SIM_BUILD_TIMEOUT_MS
 
-# Runs one command for ``fusesoc_registry``: ``(cmd, *, cwd, env, capture_output, text)``.
+# Runs one command for ``target_setup``: ``(cmd, *, cwd, env, capture_output, text)``.
 SetupRunner = Callable[..., subprocess.CompletedProcess[str]]
 # What the Flow's process transport accepts: ``(command, *, timeout, cwd)``.
 SetupInvoker = Callable[..., SubprocessResult]
@@ -60,19 +65,14 @@ class SimulationBuildPreparationError(RuntimeError):
     """An expected Target/configuration failure before the build can run."""
 
 
-def _validated_simulator(
-    handle: TargetHandle,
-    resolved: fusesoc_registry.ResolvedTarget,
-) -> str:
+def _validated_simulator(handle: TargetHandle, resolved: target_setup.ResolvedTarget) -> str:
     """Return the configured simulator after authenticating it against the Target."""
     declaration_help = (
         "declare either `flow: sim` with `flow_options.tool`, or legacy `default_tool`"
     )
     try:
         eda_tool = matching_eda_tool(
-            handle.eda_tool,
-            resolved.configured_eda_tool,
-            target=handle.selector,
+            handle.eda_tool, resolved.configured_eda_tool, target=handle.selector
         )
     except ValueError as exc:
         raise SimulationBuildPreparationError(
@@ -106,7 +106,7 @@ class PreparedSimulationBuild:
 
     target: str
     target_identity: str
-    resolved: fusesoc_registry.ResolvedTarget
+    resolved: target_setup.ResolvedTarget
     work_root: Path
     build_root: Path
     eda_tool: str
@@ -115,9 +115,15 @@ class PreparedSimulationBuild:
     environment: Mapping[str, str] = field(default_factory=dict)
     fileset: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     compiler_cache: CompilerCachePolicy | None = None
-    # Verilator only: every resolved core's path and digest, captured while
-    # Booley's overlay cores still exist; ``None`` when reuse cannot prove them.
+    # Verilator only: every resolved core's path and digest; ``None`` when reuse
+    # cannot prove them.
     core_closure: Mapping[str, str] | None = None
+    # The make options Booley appended at FuseSoC setup (``-jN VM_PARALLEL_BUILDS=1``);
+    # empty when the Target authors a jobs option or the build is not Verilator.
+    # The reuse key leaves their jobs count out.
+    booley_make_options: tuple[str, ...] = ()
+    # The launcher's option patch of this build, part of the Verilator reuse key.
+    option_patch: OptionPatch | None = None
 
 
 @dataclass(frozen=True)
@@ -153,35 +159,29 @@ def prepare_simulation_build(
     *,
     variant: str = "",
     build_root: Path | None = None,
-    resolution_vlnv: str | None = None,
     environment: Mapping[str, str] | None = None,
     lane_kind: LaneKind = "admitted",
-    core_library: fusesoc_registry.CoreLibraryPlan | None = None,
     setup_runner: SetupRunner | None = None,
+    option_patch: OptionPatch | None = None,
 ) -> PreparedSimulationBuild:
     """Resolve and prepare the simulator image used by normal Simulation.
 
-    *core_library* replaces the Project's prepared FuseSoC library view, e.g.
-    with a private per-build mirror that a build may edit. Without it, an
-    ``ignore_native_cores`` Project resolves through a fresh private mirror
-    under the build root, which holds only fileset-listed files.
-
     *setup_runner* runs the FuseSoC setup command (see
     :func:`measured_setup_runner`); without one the setup runs unmeasured.
+    *option_patch* edits the resolved build description (see ``booley.fusesoc.launcher``).
     """
     try:
         return _prepare_simulation_build(
             handle,
             variant=variant,
             build_root=build_root,
-            resolution_vlnv=resolution_vlnv,
             environment=environment,
             lane_kind=lane_kind,
-            core_library=core_library,
             setup_runner=setup_runner,
+            option_patch=option_patch,
         )
     except (
-        fusesoc_registry.FuseSocError,
+        FuseSocError,
         ParameterIntegrityError,
         selftest_overlay.SelftestOverlayError,
         OSError,
@@ -194,24 +194,58 @@ def _resolve_judged_setup(
     handle: TargetHandle,
     *,
     work_root: Path,
-    resolution_vlnv: str | None,
     backend_arguments: Sequence[str],
-    core_library: fusesoc_registry.CoreLibraryPlan | None,
     setup_runner: SetupRunner | None,
-) -> fusesoc_registry.ResolvedTarget:
+    option_patch: OptionPatch | None,
+) -> target_setup.ResolvedTarget:
     """Resolve the Target; its FuseSoC setup records a failure when the Flow refuses its output."""
     with job_resources.judged_commands_failing_on_error() as setup:
-        resolved = fusesoc_registry.resolve_target_handle(
+        resolved = target_setup.resolve_target_handle(
             handle,
             build_root=work_root,
-            resolution_vlnv=resolution_vlnv,
             backend_arguments=backend_arguments,
-            library_plan=core_library,
             # Without a measured runner FuseSoC setup runs unmeasured.
             runner=setup_runner or subprocess.run,
+            option_patch=option_patch,
         )
         setup.judge(True)
     return resolved
+
+
+# Directory levels FuseSoC creates between ``--build-root`` and a core's
+# export directory: ``<sanitized_vlnv>/<target>/src/<sanitized_vlnv>``.
+_FUSESOC_EXPORT_DEPTH = 4
+
+
+def _fusesoc_setup_root(
+    work_root: Path, handle: TargetHandle, inspection: TargetInspection
+) -> Path:
+    """Place FuseSoC's ``--build-root`` deep enough inside *work_root* to contain exports."""
+    setup_inputs = inspection.setup_inputs if hasattr(inspection, "setup_inputs") else None
+    selected = setup_inputs if setup_inputs is not None else inspection.inputs
+    if not selected:
+        return work_root
+    root = handle.project_root.resolve()
+    core_roots = core_files_roots(TargetCatalog.build(root), handle)
+    max_up = 0
+    for item in selected:
+        core_root = core_roots.get(str(Vlnv(item.core)))
+        candidate = Path(os.path.normpath(root / item.path))
+        if core_root is None or not candidate.is_relative_to(root):
+            continue
+        rel = Path(os.path.relpath(candidate, core_root.resolve()))
+        max_up = max(max_up, sum(1 for part in rel.parts if part == ".."))
+    if hasattr(inspection, "setup_inputs") and setup_inputs is None:
+        max_up = max(
+            max_up,
+            *(
+                len(core_root.resolve().relative_to(root).parts)
+                for core_root in core_roots.values()
+                if core_root.resolve().is_relative_to(root)
+            ),
+        )
+    extra = max(0, max_up - _FUSESOC_EXPORT_DEPTH)
+    return work_root.joinpath(*(".e",) * extra) if extra else work_root
 
 
 def _prepare_simulation_build(
@@ -219,43 +253,28 @@ def _prepare_simulation_build(
     *,
     variant: str,
     build_root: Path | None,
-    resolution_vlnv: str | None,
     environment: Mapping[str, str] | None,
     lane_kind: LaneKind,
-    core_library: fusesoc_registry.CoreLibraryPlan | None,
     setup_runner: SetupRunner | None,
+    option_patch: OptionPatch | None,
 ) -> PreparedSimulationBuild:
     """Prepare one supported simulator Target after boundary normalization."""
     root, inspection, backend_arguments = _simulation_recipe_inputs(handle, lane_kind=lane_kind)
     target = handle.selector
     work_root = build_root or work_root_for(root, "sim", target, variant=variant)
-    if core_library is None:
-        # Isolated Projects resolve through a private mirror so the build reads
-        # only fileset-listed headers; ``None`` elsewhere (shared view).
-        core_library = fusesoc_registry.build_library_plan(root, work_root)
     resolved = _resolve_judged_setup(
         handle,
-        work_root=work_root,
-        resolution_vlnv=resolution_vlnv,
+        work_root=_fusesoc_setup_root(work_root, handle, inspection),
         backend_arguments=backend_arguments,
-        core_library=core_library,
         setup_runner=setup_runner,
+        option_patch=option_patch,
     )
     validate_top_parameter_intent(resolved, flow="sim")
     eda_tool = _validated_simulator(handle, resolved)
-    cache_policy = None
-    core_closure = None
-    build_environment = dict(environment or {})
-    if eda_tool == "verilator":
-        cache_policy, build_environment = _verilator_cache_environment(
-            root, build_environment, Path(resolved.build_root), inspection
-        )
-        core_closure = capture_core_closure(resolved.edam_path, root, generation=work_root)
+    cache_policy, build_environment, core_closure = _verilator_build_inputs(
+        eda_tool, root, dict(environment or {}), resolved, inspection, work_root
+    )
     _stage_doctor_overlay(root, resolved.build_root)
-    fileset = {
-        "rtl": tuple(inspection.rtl_files),
-        "tb": tuple(inspection.tb_files),
-    }
     rel = edam_layer.relpath_for_make(resolved.build_root, root)
     return PreparedSimulationBuild(
         target=target,
@@ -268,16 +287,36 @@ def _prepare_simulation_build(
         make_argv=tuple(edam_layer.make_command(rel)),
         environment=build_environment,
         compiler_cache=cache_policy,
-        fileset=fileset,
+        fileset={"rtl": tuple(inspection.rtl_files), "tb": tuple(inspection.tb_files)},
         core_closure=core_closure,
+        booley_make_options=tuple(backend_arguments),
+        option_patch=option_patch,
+    )
+
+
+def _verilator_build_inputs(
+    eda_tool: str,
+    root: Path,
+    environment: dict[str, str],
+    resolved: target_setup.ResolvedTarget,
+    inspection: TargetInspection,
+    work_root: Path,
+) -> tuple[CompilerCachePolicy | None, dict[str, str], Mapping[str, str] | None]:
+    """The compiler-cache policy, build environment, and core closure; Verilator only."""
+    if eda_tool != "verilator":
+        return None, environment, None
+    policy, environment = _verilator_cache_environment(
+        root, environment, Path(resolved.build_root), inspection
+    )
+    return (
+        policy,
+        environment,
+        capture_core_closure(resolved.edam_path, root, generation=work_root),
     )
 
 
 def _verilator_cache_environment(
-    root: Path,
-    environment: Mapping[str, str],
-    build_root: Path,
-    inspection: TargetInspection,
+    root: Path, environment: Mapping[str, str], build_root: Path, inspection: TargetInspection
 ) -> tuple[CompilerCachePolicy, dict[str, str]]:
     """Resolve the compiler-cache policy and its managed build environment.
 
@@ -293,18 +332,12 @@ def _verilator_cache_environment(
 
 
 def _simulation_recipe_inputs(
-    handle: TargetHandle,
-    *,
-    lane_kind: LaneKind,
-    inspection: TargetInspection | None = None,
+    handle: TargetHandle, *, lane_kind: LaneKind, inspection: TargetInspection | None = None
 ) -> tuple[Path, TargetInspection, tuple[str, ...]]:
     """Return validated Project, Target facts, and backend setup arguments."""
-    root = fusesoc_registry.require_current_target_handle(handle)
+    root = target_setup.require_current_target_handle(handle)
     selected = inspection or TargetCatalog.build(root).inspect(handle)
-    backend_arguments = verilator_backend_arguments(
-        selected,
-        lane_kind=lane_kind,
-    )
+    backend_arguments = verilator_backend_arguments(selected, lane_kind=lane_kind)
     return root, selected, backend_arguments
 
 
@@ -312,38 +345,31 @@ def simulation_setup_command(
     handle: TargetHandle,
     *,
     build_root: Path,
-    resolution_vlnv: str | None = None,
     lane_kind: LaneKind = "admitted",
     inspection: TargetInspection | None = None,
 ) -> list[str]:
-    """Preview the exact FuseSoC setup command used by Simulation preparation."""
+    """Preview the FuseSoC setup command Simulation preparation runs, less the temporary
+    ignored-directories file setup adds."""
     try:
-        root, _, backend_arguments = _simulation_recipe_inputs(
-            handle,
-            lane_kind=lane_kind,
-            inspection=inspection,
+        _, selected, backend_arguments = _simulation_recipe_inputs(
+            handle, lane_kind=lane_kind, inspection=inspection
         )
-        # Isolated Projects name the private mirror the run will render.
-        library_plan = fusesoc_registry.describe_build_library_plan(root, build_root)
-    except (fusesoc_registry.FuseSocError, OSError) as exc:
+        setup_root = _fusesoc_setup_root(build_root, handle, selected)
+    except (FuseSocError, OSError) as exc:
         raise SimulationBuildPreparationError(str(exc)) from exc
-    kwargs: dict[str, Any] = {"build_root": build_root}
-    if library_plan is not None:
-        kwargs["library_plan"] = library_plan
-    if resolution_vlnv is not None:
-        kwargs["resolution_vlnv"] = resolution_vlnv
+    kwargs: dict[str, Any] = {"build_root": setup_root}
     if backend_arguments:
         kwargs["backend_arguments"] = backend_arguments
-    return fusesoc_registry.setup_command_for_handle(handle, **kwargs)
+    return target_setup.setup_command_for_handle(handle, **kwargs)
 
 
 def _stage_doctor_overlay(project_root: Path, build_root: Path) -> None:
     """Apply Doctor's conventional bad fixture to the resolved build root."""
     import os
 
-    if os.environ.get(selftest_overlay.INTERNAL_KIND_ENV) != selftest_overlay.BAD_KIND:
+    if not bad_selftest_requested(os.environ):
         return
-    booley_dir = resolve_checkout_booley_dir(project_root)
+    booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     copied = selftest_overlay.stage_bad_overlay(booley_dir, "sim", build_root)
     if copied == 0:
         raise selftest_overlay.SelftestOverlayError(
@@ -405,26 +431,18 @@ def simulation_build_environment(prepared: PreparedSimulationBuild) -> dict[str,
     return execution_environment(prepared.compiler_cache, prepared.environment, ambient=os.environ)
 
 
-def simulation_build_script(
-    prepared: PreparedSimulationBuild,
-    token: str,
-) -> str:
+def simulation_build_script(prepared: PreparedSimulationBuild, token: str) -> str:
     """Render one build to execute now; finalizes compiler-cache availability.
 
     Only call this when the script will run: it may create cache storage.
     """
     return build_stage_script(
-        prepared.make_argv,
-        token,
-        build_environment=simulation_build_environment(prepared),
+        prepared.make_argv, token, build_environment=simulation_build_environment(prepared)
     )
 
 
 def classify_build_outcome(
-    result: SubprocessResult,
-    token: str,
-    *,
-    timeout_s: int | None = None,
+    result: SubprocessResult, token: str, *, timeout_s: int | None = None
 ) -> BuildOutcome:
     """Classify current-attempt build evidence, failing closed on ambiguity."""
     output = result.stdout + ("\n" + result.stderr if result.stderr else "")
@@ -436,11 +454,7 @@ def classify_build_outcome(
             result, timeout_s, "missing or duplicate authenticated terminal build record"
         )
         return _infrastructure_outcome(
-            result,
-            output,
-            ran=bool(records),
-            reason=reason,
-            terminal_record=False,
+            result, output, ran=bool(records), reason=reason, terminal_record=False
         )
     record = records[0]
     build_rc = int(record["rc"])
@@ -453,13 +467,7 @@ def classify_build_outcome(
         build_output += "\n" + result.stderr
     if build_rc == 0:
         return _successful_build_outcome(build_result, output, build_rc)
-    return _failed_build_outcome(
-        build_result,
-        output,
-        build_output,
-        build_rc,
-        timeout_s=timeout_s,
-    )
+    return _failed_build_outcome(build_result, output, build_output, build_rc, timeout_s=timeout_s)
 
 
 def setup_timeout_s(build_timeout_s: int) -> int:
@@ -487,7 +495,7 @@ def measured_setup_runner(invoke: SetupInvoker, *, target: str, timeout_s: int) 
     """Run FuseSoC setup through the Flow's measured transport as phase ``sim_prepare``.
 
     *invoke* is the Flow's process runner. The result is a runner for
-    ``fusesoc_registry.resolve_target_handle``: it records the setup in the
+    ``target_setup.resolve_target_handle``: it records the setup in the
     Resource History under *target* and no Test Run (the key the Job request
     lists), so memory admission can reserve it and see an OOM kill of it.
 
@@ -561,9 +569,7 @@ def _abnormal_build_reason(result: SubprocessResult, timeout_s: int | None, gene
 
 
 def _successful_build_outcome(
-    result: SubprocessResult,
-    output: str,
-    build_rc: int,
+    result: SubprocessResult, output: str, build_rc: int
 ) -> BuildOutcome:
     """Return authenticated success while retaining later run-stage evidence."""
     return BuildOutcome(
@@ -592,11 +598,7 @@ def _failed_build_outcome(
     if result.timed_out or result.oom_blamed or build_rc < 0 or build_rc >= 128:
         reason = _abnormal_build_reason(result, timeout_s, "abnormal build termination")
         return _infrastructure_outcome(
-            result,
-            output,
-            ran=True,
-            returncode=build_rc,
-            reason=reason,
+            result, output, ran=True, returncode=build_rc, reason=reason
         )
     failure = classify_eda_failure(
         replace(result, returncode=build_rc, stdout=build_output, stderr=""),
@@ -604,11 +606,7 @@ def _failed_build_outcome(
     )
     if failure is not None and failure.kind == "infrastructure":
         return _infrastructure_outcome(
-            result,
-            output,
-            ran=True,
-            returncode=build_rc,
-            reason=failure.reason,
+            result, output, ran=True, returncode=build_rc, reason=failure.reason
         )
     if _recognized_design_diagnostic(build_output):
         return BuildOutcome(

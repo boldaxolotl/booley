@@ -25,10 +25,12 @@ from booley.core.boundary import (
     require_finite_number,
     require_int,
     require_list,
+    require_positive_int,
     require_sha256_digest,
     require_str,
     require_str_value,
 )
+from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
 from booley.flows.sim.coverage_json import (
     POINT_ID_JSON,
     FrozenJson,
@@ -37,7 +39,6 @@ from booley.flows.sim.coverage_json import (
 )
 from booley.flows.sim.coverage_metrics import SCORED_METRICS
 from booley.flows.test_runs import build_test_run, declared_inputs_fingerprint
-from booley.runtime.timefmt import parse_timestamp, rfc3339_from_epoch
 
 DurableTargetIdentity = NewType("DurableTargetIdentity", str)
 CoverageCapabilityStatus: TypeAlias = Literal["reported", "absent", "unsupported"]
@@ -347,10 +348,7 @@ def _check_field(
 
 
 def _check_array_items(
-    values: Sequence[object],
-    expected: str,
-    pointer: str,
-    findings: list[CoverageFinding],
+    values: Sequence[object], expected: str, pointer: str, findings: list[CoverageFinding]
 ) -> list[object]:
     valid: list[object] = []
     for index, value in enumerate(values):
@@ -406,10 +404,7 @@ def _validate_capability_shapes(
     for index, capability in enumerate(valid):
         assert isinstance(capability, Mapping)
         _check_string_fields(
-            capability,
-            ("record_class", "status"),
-            f"/collector/capabilities/{index}",
-            findings,
+            capability, ("record_class", "status"), f"/collector/capabilities/{index}", findings
         )
 
 
@@ -423,10 +418,7 @@ def _validate_collector_shape(
     native_format = _check_field(collector, "native_format", "object", "/collector", findings)
     if isinstance(native_format, Mapping):
         _check_string_fields(
-            native_format,
-            ("name", "compatibility"),
-            "/collector/native_format",
-            findings,
+            native_format, ("name", "compatibility"), "/collector/native_format", findings
         )
     capabilities = _check_field(collector, "capabilities", "array", "/collector", findings)
     if isinstance(capabilities, list):
@@ -477,10 +469,7 @@ def _validate_source_closure_shape(
         for index, source in enumerate(valid):
             assert isinstance(source, Mapping)
             _check_string_fields(
-                source,
-                ("path", "sha256"),
-                f"/source_closure/{category}/{index}",
-                findings,
+                source, ("path", "sha256"), f"/source_closure/{category}/{index}", findings
             )
 
 
@@ -518,7 +507,25 @@ def _validate_run_shapes(runs: list[object], findings: list[CoverageFinding]) ->
             )
         if "raw_artifact" in run:
             _check_field(run, "raw_artifact", "string", pointer, findings)
+        _validate_run_provenance_shape(run, pointer, findings)
         _validate_run_identity_shape(run, pointer, findings)
+
+
+def _validate_run_provenance_shape(
+    run: Mapping[str, object], pointer: str, findings: list[CoverageFinding]
+) -> None:
+    if "producer_invocation_id" in run:
+        try:
+            require_positive_int(run["producer_invocation_id"], field="producer_invocation_id")
+        except BoundaryError as exc:
+            findings.append(
+                _error("COV_FIELD_TYPE", f"{pointer}/producer_invocation_id", str(exc))
+            )
+    if "attempt_id" in run:
+        try:
+            require_str_value(run["attempt_id"], field="attempt_id")
+        except BoundaryError as exc:
+            findings.append(_error("COV_FIELD_TYPE", f"{pointer}/attempt_id", str(exc)))
 
 
 #: What every run records about its Test Run (storage v5).
@@ -721,13 +728,7 @@ def _validate_evaluation_shape(
         evaluation, "criterion_fingerprint", "string_or_null", "/evaluation", findings
     )
     if isinstance(fingerprint, str):
-        _check_field(
-            evaluation,
-            "approved_waiver_set_digest",
-            "string",
-            "/evaluation",
-            findings,
-        )
+        _check_field(evaluation, "approved_waiver_set_digest", "string", "/evaluation", findings)
     suite = _check_field(evaluation, "suite", "object", "/evaluation", findings)
     thresholds = _check_field(evaluation, "thresholds", "object", "/evaluation", findings)
     metrics = _check_field(evaluation, "metrics", "array", "/evaluation", findings)
@@ -1058,13 +1059,13 @@ def _validate_point_disposition(
                 f"Metric {metric!r} must be retained as unscored in V1.",
             )
         )
-    waiver_fields = {"waiver_id", "waiver_file", "waiver_fingerprint"}
+    waiver_fields = {"waiver_file", "waiver_fingerprint"}
     if kind == "waived" and not waiver_fields.issubset(disposition):
         findings.append(
             _error(
                 "COV_WAIVER_REFERENCE_INCOMPLETE",
                 f"{pointer}/disposition",
-                "Waived point must identify its approval and exact waiver file.",
+                "Waived point must identify its waiver file.",
             )
         )
     source = str(identity["location"]["source"])
@@ -1135,10 +1136,7 @@ def _validate_capabilities(document: Mapping[str, object]) -> list[CoverageFindi
     assert isinstance(collector, Mapping)
     capabilities = collector["capabilities"]
     findings = _duplicate_key_findings(
-        capabilities,
-        "record_class",
-        "COV_CAPABILITY_DUPLICATE",
-        "/collector/capabilities",
+        capabilities, "record_class", "COV_CAPABILITY_DUPLICATE", "/collector/capabilities"
     )
     for index, capability in enumerate(capabilities):
         if capability["status"] not in {"reported", "absent", "unsupported"}:
@@ -1462,7 +1460,7 @@ def _decode_valid_coverage_record(
     )
 
 
-def _decode_manifest(
+def decode_manifest(
     manifest: Mapping[str, object],
     points: list[dict[str, object]],
     expected_target: DurableTargetIdentity,
@@ -1504,10 +1502,7 @@ def _encode_run(run: CoverageRun) -> dict[str, object]:
 
 
 def _encode_artifact(artifact: CoverageArtifact) -> dict[str, object]:
-    document: dict[str, object] = {
-        "id": artifact.id,
-        "kind": artifact.kind,
-    }
+    document: dict[str, object] = {"id": artifact.id, "kind": artifact.kind}
     if artifact.owner_run is not None:
         document["owner_run"] = artifact.owner_run
     document.update(

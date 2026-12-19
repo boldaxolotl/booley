@@ -21,12 +21,17 @@ from typing import Any
 
 import tomlkit
 
-sys.path.insert(0, str(Path(__file__).parents[3] / "src"))
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+_ROOT = _SCRIPTS_DIR.parents[1]
+for _entry in (str(_SCRIPTS_DIR), str(_ROOT / "src")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
 
-from booley.dev_support.demo_contract_codec import load_contract
+from demo_contract_codec import load_contract
+
+from booley.core.atomic_files import atomic_replace_bytes
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 from booley.measurement.run_document import is_measured
-from booley.runtime.atomic_files import atomic_replace_bytes
 
 SCHEMA = 1
 _TIMEOUT_S = 1800
@@ -112,7 +117,6 @@ def _commit_all(repository: Path, message: str) -> str:
 
 def demo_leg(
     project: Path,
-    project_state: Path,
     target_metrics: Mapping[str, Mapping[str, Mapping[str, object]]],
     workspace: Path,
 ) -> dict[str, Any]:
@@ -120,14 +124,10 @@ def demo_leg(
     clone = workspace / "demo"
     state = clone / ".booley"
     _git(workspace, "clone", "--quiet", str(project), str(clone))
-    _git(workspace, "clone", "--quiet", str(project_state), str(state))
-    exclude = clone / ".git" / "info" / "exclude"
-    exclude.parent.mkdir(parents=True, exist_ok=True)
-    with exclude.open("ab") as stream:
-        stream.write(b"\n/.booley\n")
-    (state / "metrics.toml").write_bytes(render_metrics(target_metrics).encode("utf-8"))
-    state_commit = _commit_all(state, "Declare the demo contract's Target Metrics")
-    head = _git(clone, "rev-parse", "HEAD")
+    metrics_path = state / "config" / "metrics.toml"
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    metrics_path.write_bytes(render_metrics(target_metrics).encode("utf-8"))
+    head = _commit_all(clone, "Declare the demo contract's Target Metrics")
 
     first = _measure(clone, state, "--json")
     if first.returncode != 0:
@@ -153,7 +153,6 @@ def demo_leg(
         raise RoundTripError(f"{_describe('demo (second measure)', again)}\nno verdict line")
     return {
         "commit": head,
-        "booley_directory_commit": state_commit,
         "run_id": str(document.get("run_id", "")),
         "verdict": verdict,
         "exit_code": first.returncode,
@@ -223,7 +222,9 @@ def submodule_leg(workspace: Path) -> dict[str, Any]:
     _git(project, "init", "--quiet", "-b", "main")
     _write_scaffold(project, files, only_rtl=False)
     metrics = render_metrics({target: {"lint": {"errors_max": 0}}})
-    (project / ".booley" / "metrics.toml").write_bytes(metrics.encode("utf-8"))
+    metrics_path = project / ".booley" / "config" / "metrics.toml"
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    metrics_path.write_bytes(metrics.encode("utf-8"))
     _git(project, "add", "-A")
     _git(project, "submodule", "add", "--quiet", "--name", _SUBMODULE_NAME, str(ip), "rtl")
     _git(project / "rtl", "checkout", "--quiet", good)
@@ -259,16 +260,14 @@ def write_evidence(path: Path, document: Mapping[str, Any]) -> None:
     atomic_replace_bytes(path, json.dumps(document, indent=2, sort_keys=True).encode() + b"\n")
 
 
-def round_trip(
-    *, project: Path, project_state: Path, contract: Path, image_digest: str
-) -> dict[str, Any]:
+def round_trip(*, project: Path, contract: Path, image_digest: str) -> dict[str, Any]:
     """Run both legs on disposable copies and return the evidence document."""
     metrics = load_contract(contract).target_metrics
     with tempfile.TemporaryDirectory(prefix="booley-measure-round-trip-") as scratch:
         root = Path(scratch)
         (root / "demo-leg").mkdir()
         (root / "submodule-leg").mkdir()
-        demo = demo_leg(project.resolve(), project_state.resolve(), metrics, root / "demo-leg")
+        demo = demo_leg(project.resolve(), metrics, root / "demo-leg")
         submodule = submodule_leg(root / "submodule-leg")
     return {"schema": SCHEMA, "image_digest": image_digest, "demo": demo, "submodule": submodule}
 
@@ -276,7 +275,6 @@ def round_trip(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, required=True)
-    parser.add_argument("--project-state", type=Path, required=True)
     parser.add_argument("--contract", type=Path, required=True)
     parser.add_argument("--image-digest", required=True)
     parser.add_argument("--evidence", type=Path, required=True)
@@ -286,10 +284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         evidence = round_trip(
-            project=args.project,
-            project_state=args.project_state,
-            contract=args.contract,
-            image_digest=args.image_digest,
+            project=args.project, contract=args.contract, image_digest=args.image_digest
         )
     except (RoundTripError, subprocess.TimeoutExpired, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

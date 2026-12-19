@@ -19,8 +19,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
+from booley.core.timefmt import rfc3339_from_datetime
 from booley.evidence.review_vocabulary import OPEN_STATUSES, STATUS_WAIVED
-from booley.harness.review_command import (
+from booley.harness.review_support import (
+    ReviewProgress,
     ReviewRefusedError,
     ReviewRequest,
     exported_commit,
@@ -28,6 +32,7 @@ from booley.harness.review_command import (
     key_of,
     load_live_settings,
     load_reviews,
+    publish_review_report,
     resolve_base_of,
     resolve_commit,
     run_reviewer,
@@ -56,7 +61,6 @@ from booley.review.review_run import (
     verify_document,
 )
 from booley.runtime.pinned_history import FileCommitError, raw_git
-from booley.runtime.timefmt import rfc3339_from_datetime
 from booley.specialists.review_recheck import RecheckInput
 from booley.specialists.reviewer import ReviewerSpecialist
 
@@ -82,7 +86,7 @@ def _runs_of(main: Path, commit: str) -> list[tuple[Path, dict[str, Any]]]:
 
 def _history(project_root: Path, main: Path, sha: str) -> list[dict[str, Any]]:
     """Every stored run of *sha* or an ancestor, by commit folder."""
-    folder = main / "reviews"
+    folder = booley_dir_parts.REVIEW_RUNS.under(main)
     names = sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
     return [
         document
@@ -198,6 +202,19 @@ def _verify_one(
     return VerifiedReview(review, ReviewResult(verdict, rows), _waivers(mine, rows, refused))
 
 
+def _verify_all(
+    discovery: dict[str, Any], run_path: str, checkout: Path, proposals: dict[str, str]
+) -> tuple[VerifiedReview, ...]:
+    """Re-check every review of *discovery* that has an open finding, one after another."""
+    stored = [discovery["reviews"][index] for index in open_finding_ids(discovery)]
+    progress = ReviewProgress(len(stored))
+    verified: list[VerifiedReview] = []
+    for review in stored:
+        with progress.running(review["role"], review["focus"]):
+            verified.append(_verify_one(review, run_path, checkout, proposals))
+    return tuple(verified)
+
+
 def _waivers(
     mine: dict[str, str],
     rows: tuple[dict[str, Any], ...] | None,
@@ -236,36 +253,34 @@ def _refuse_changed_declarations(
 
 def verify_review(project_root: Path, request: ReviewRequest) -> int:
     """Re-check the open findings of the latest discovery run against ``<sha>``; store the run."""
-    from booley.core.booley_dir import main_booley_dir_of
-
     load_live_settings(project_root)
     started_at = datetime.now(UTC)
     sha = resolve_commit(project_root, request.revision)
     base, base_commit = resolve_base_of(project_root, sha, request.base)
     key_of(project_root, sha)
-    main = main_booley_dir_of(project_root)
+    main = BooleyPaths.for_checkout(project_root).common_dir
     history = _history(project_root, main, sha)
     discovery = _latest_discovery(history, sha, base_commit)
     proposals = _proposals(discovery, request.waive)
     run_id = new_run_id()
-    with exported_commit(project_root, sha, main, run_id) as (checkout, export):
-        keyed = key_of(project_root, sha, export.paired_commit)
+    with exported_commit(project_root, sha, main, run_id) as checkout:
+        keyed = key_of(project_root, sha)
         declared = load_reviews(checkout, None)
         planned = plan_reviews(declared, frozenset(), checkout)
         _refuse_changed_declarations(discovery, planned, sha)
-        rules_changed = review_rules_changes(project_root, keyed, base_commit)
-        path = str(main / "reviews" / discovery["commit"] / f"{discovery['run_id']}.json")
-        reviews = tuple(
-            _verify_one(discovery["reviews"][index], path, checkout, proposals)
-            for index in open_finding_ids(discovery)
+        rules_changed = review_rules_changes(project_root, sha, base_commit)
+        path = str(
+            booley_dir_parts.REVIEW_RUNS.under(main)
+            / discovery["commit"]
+            / f"{discovery['run_id']}.json"
         )
+        reviews = _verify_all(discovery, path, checkout, proposals)
     between = raw_git(project_root, "rev-list", "--reverse", f"{discovery['commit']}..{sha}")
     facts = VerifyFacts(
         run_id,
         rfc3339_from_datetime(started_at),
         rfc3339_from_datetime(datetime.now(UTC)),
         sha,
-        keyed.booley_commit,
         base,
         discovery,
         tuple(between.decode("ascii").split()),
@@ -276,6 +291,7 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
     document = verify_document(facts)
     chain = _chain(history, discovery, document)
     stored = store_review_run(main, document, markdown_report(chain))
+    publish_review_report(document)
     _print_report(chain, stored, as_json=request.as_json)
     return exit_code_of(document["outcome"])
 
@@ -299,10 +315,11 @@ def _print_report(chain: list[dict[str, Any]], stored: Path, *, as_json: bool) -
 
 def review_status(project_root: Path, request: ReviewRequest) -> int:
     """Print whether ``<sha>`` is a Reviewed Commit; exit 0 when it is, 1 when it is not."""
-    from booley.core.booley_dir import main_booley_dir_of
-
     sha = resolve_commit(project_root, request.revision)
-    runs = [document for _, document in _runs_of(main_booley_dir_of(project_root), sha)]
+    runs = [
+        document
+        for _, document in _runs_of(BooleyPaths.for_checkout(project_root).common_dir, sha)
+    ]
     reviewer = reviewed_by(runs)
     short = sha[:_SHORT]
     if reviewer is not None:

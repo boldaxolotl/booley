@@ -8,8 +8,8 @@ a Job read.
 
 from __future__ import annotations
 
-import itertools
 import logging
+from collections.abc import Sequence
 from dataclasses import replace
 
 from booley.mcp import catalog
@@ -26,12 +26,31 @@ _MAX_NOTICE_LINES = 10
 _LINE_PREFIX = "UNREAD JOB RESULT:"
 
 
+def requested_targets(argv: Sequence[str]) -> str | None:
+    """The Targets supplied on *argv*, stopping at ``--``; ``None`` when none were named."""
+    targets: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--":
+            break
+        if arg == "--target" and index + 1 < len(argv):
+            value = argv[index + 1].strip()
+            if value:
+                targets.append(value)
+            index += 2
+            continue
+        if arg.startswith("--target="):
+            value = arg.partition("=")[2].strip()
+            if value:
+                targets.append(value)
+        index += 1
+    return ", ".join(targets) or None
+
+
 def target_label(argv: list[str]) -> str:
     """The Targets a Job was started with, for listings; ``default`` when none were named."""
-    targets = [value for flag, value in itertools.pairwise(argv) if flag == "--target"] + [
-        arg.partition("=")[2] for arg in argv if arg.startswith("--target=")
-    ]
-    return ", ".join(targets) or "default"
+    return requested_targets(argv) or "default"
 
 
 class UnreadNotice:
@@ -78,7 +97,7 @@ class UnreadNotice:
         )
 
     def _verdict(self, rec: jobrec.JobRecord) -> str:
-        """``WORD`` or ``WORD · metric``, as the Dashboard shows the same Job."""
+        """``WORD`` or ``WORD · metric``."""
         result = self._jobs.terminal_result(rec.run_id)
         report = result.report if result.report_fresh and result.report is not None else {}
         flow_result = present_job_report(

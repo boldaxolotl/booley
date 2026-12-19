@@ -3,8 +3,8 @@
 # Builds the Python wheel first, then runs docker build.
 # Usage: ./build.sh [--no-cache]
 set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BOOLEY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+BOOLEY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 
 # Resolve a Python that actually ships the pypa `build` module. A project
 # `.venv` is often first on PATH but installs Booley without its build deps, so
@@ -44,6 +44,11 @@ if [ -z "$PYBUILD" ]; then
 fi
 echo ">>> Using Python for build: $("$PYBUILD" -c 'import sys; print(sys.executable)')"
 
+if [ -z "${_BOOLEY_CAPACITY_PREFLIGHT_DONE:-}" ]; then
+  PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -m booley.runtime.images.docker_capacity \
+    --required-gib 40 --image booley-sandbox
+fi
+
 # Build wheel into dist/ (docker build COPY expects it there).
 # -P: keep the repo-root build/ setuptools artifact dir from shadowing the
 # pypa `build` module (python -m prepends cwd to sys.path otherwise; the
@@ -55,18 +60,17 @@ echo ">>> Using Python for build: $("$PYBUILD" -c 'import sys; print(sys.executa
 # (F-5). Generated, not tracked — see .gitignore.
 #
 # The rule for *what* to stamp (short HEAD, `+dirty` suffix, empty outside a
-# checkout) lives in booley.runtime.build_stamp, which `booley init`'s own wheel
+# checkout) lives in booley.runtime.images.build_stamp, which `booley init`'s own wheel
 # build calls too — a second copy here is how init ended up building unstamped
 # wheels in the first place (F-3).
 STAMP="$BOOLEY_ROOT/src/booley/_build_commit.py"
 # Transient: the stamp only has to survive until the wheel is built and the
 # docker COPY layer runs. Leaving it behind makes the checkout report a
 # baked commit it doesn't have (and fails test_absent_stamp_module_yields_none).
-OWN_CAPACITY_PLAN=""
 WHEEL_MARKER=""
-trap 'rm -f "$STAMP" "${WHEEL_MARKER:-}" "${OWN_CAPACITY_PLAN:-}"' EXIT
+trap 'rm -f "$STAMP" "${WHEEL_MARKER:-}"' EXIT
 COMMIT="$(PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -c \
-  'import sys; from pathlib import Path; from booley.runtime.build_stamp import BuildProfile, write_build_stamp; print(write_build_stamp(Path(sys.argv[1]), profile=BuildProfile.RUNTIME_IMAGE))' \
+  'import sys; from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; print(write_build_stamp(Path(sys.argv[1]), profile=BuildProfile.RUNTIME_IMAGE))' \
   "$BOOLEY_ROOT")"
 echo ">>> Stamped build commit: ${COMMIT:-<unknown>}"
 
@@ -101,96 +105,69 @@ FRESH_WHEEL="${FRESH_WHEELS[0]}"
 echo ">>> Fresh wheel: $(basename "$FRESH_WHEEL")"
 
 WHEEL_SOURCE_FINGERPRINT="$(PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -c \
-  'import sys; from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path(sys.argv[1])) or "")' \
+  'import sys; from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path(sys.argv[1])) or "")' \
   "$BOOLEY_ROOT")"
 WHEEL_SHA256="$(sha256sum "$FRESH_WHEEL" | cut -d' ' -f1)"
 STANDARD_INPUTS="$(PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -c \
-  'import sys; from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path(sys.argv[1])))' \
+  'import sys; from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path(sys.argv[1])))' \
   "$BOOLEY_ROOT")"
-recipe_fingerprint() {
-  PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -c \
-    'import sys; from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path(sys.argv[1]),)))' "$1"
-}
-BASE_RECIPE="$(recipe_fingerprint "$SCRIPT_DIR/Dockerfile.base")"
-STANDARD_RECIPE="$(recipe_fingerprint "$SCRIPT_DIR/Dockerfile.substrate")"
-OVERLAY_RECIPE="$(recipe_fingerprint "$SCRIPT_DIR/Dockerfile.wheel")"
 SOURCE_UPDATED_AT="$(git -C "$BOOLEY_ROOT" log -1 --format=%cI HEAD 2>/dev/null || true)"
-IMAGE_BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 BUILD_METADATA_ARGS=(
   --build-arg "BOOLEY_VERSION=$(cat "$BOOLEY_ROOT/VERSION")"
   --build-arg "BOOLEY_SOURCE_REVISION=${COMMIT:-unknown}"
   --build-arg "BOOLEY_SOURCE_UPDATED_AT=${SOURCE_UPDATED_AT:-unknown}"
-  --build-arg "BOOLEY_IMAGE_BUILT_AT=$IMAGE_BUILT_AT"
   --build-arg "BOOLEY_PAYLOAD_FINGERPRINT=${WHEEL_SOURCE_FINGERPRINT:-unknown}"
   --build-arg "BOOLEY_WHEEL_SHA256=$WHEEL_SHA256"
 )
 
 BASE_CONTRACT="$($PYBUILD "$BOOLEY_ROOT/.github/scripts/docker_base_contract.py" \
   --repo "$BOOLEY_ROOT")"
-SELECTION_FINGERPRINT="$(PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -c \
-  'import sys; from booley.runtime.image_identity import logical_selection_fingerprint_for_chain as fingerprint; values=sys.argv[2:]; print(fingerprint(sys.argv[1], tuple(tuple(values[index:index+5]) for index in range(0, len(values), 5))))' \
-  booley-sandbox \
-  runtime-base "$BASE_CONTRACT" "$BASE_RECIPE" "" "" \
-  standard-substrate "$STANDARD_INPUTS" "$STANDARD_RECIPE" "" "" \
-  wheel-overlay "" "$OVERLAY_RECIPE" "$BASE_CONTRACT" "$STANDARD_INPUTS")"
-
-CAPACITY_PLAN_INDEX="${BOOLEY_IMAGE_BUILD_PLAN_INDEX:-0}"
-if [ -z "${BOOLEY_IMAGE_BUILD_PLAN_FILE:-}" ]; then
-  BOOLEY_IMAGE_BUILD_PLAN_FILE="$(mktemp "${TMPDIR:-/tmp}/booley-image-plan.XXXXXX")"
-  chmod 600 "$BOOLEY_IMAGE_BUILD_PLAN_FILE"
-  OWN_CAPACITY_PLAN="$BOOLEY_IMAGE_BUILD_PLAN_FILE"
-  printf '%s\n' '{"requests":[' \
-    '{"managed_image":"runtime base","output_tag":"booley-runtime-base:local","estimate_class":"heavyweight"},' \
-    '{"managed_image":"standard substrate","output_tag":"booley-sandbox-standard-substrate:local","estimate_class":"heavyweight"},' \
-    '{"managed_image":"booley-sandbox wheel overlay","output_tag":"booley-sandbox","estimate_class":"thin-overlay"}' \
-    ']}' >"$BOOLEY_IMAGE_BUILD_PLAN_FILE"
-fi
 
 run_docker_build() {
-  local image="$1"
-  shift
-  PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -m booley.runtime.docker_capacity \
-    --image "$image" --plan-file "$BOOLEY_IMAGE_BUILD_PLAN_FILE" \
-    --current-index "$CAPACITY_PLAN_INDEX" -- "$@"
+  local required_gib="$1"
+  local image="$2"
+  shift 2
+  PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -m booley.runtime.images.docker_capacity \
+    --required-gib "$required_gib" --image "$image"
   "$@"
-  CAPACITY_PLAN_INDEX=$((CAPACITY_PLAN_INDEX + 1))
 }
 
 echo ">>> Acquiring Bootstrap-owned EDA/runtime base..."
-PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -m booley.runtime.host_base_acquisition \
-  --repo "$BOOLEY_ROOT" "${BASE_REFRESH[@]}" \
-  --plan-file "$BOOLEY_IMAGE_BUILD_PLAN_FILE" --current-index "$CAPACITY_PLAN_INDEX"
-CAPACITY_PLAN_INDEX=$((CAPACITY_PLAN_INDEX + 1))
+PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -m booley.runtime.images.host_base_acquisition \
+  --repo "$BOOLEY_ROOT" "${BASE_REFRESH[@]}" --required-gib 10
 RUNTIME_BASE_ID="$(docker image inspect booley-runtime-base:local --format '{{.Id}}')"
+STANDARD_INPUT_HASH="$(PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -m booley.runtime.images.image_contract \
+  --repo "$BOOLEY_ROOT" --layer standard-substrate --parent-id "$RUNTIME_BASE_ID")"
 
 echo ">>> Building standard tool substrate..."
-run_docker_build booley-sandbox-standard-substrate:local docker build "$@" \
-  --label "io.booley.provenance.schema=3" \
-  --label "io.booley.artifact.role=standard-substrate" \
-  --label "io.booley.artifact.effective-inputs=$STANDARD_INPUTS" \
-  --label "io.booley.build.recipe-fingerprint=$STANDARD_RECIPE" \
-  --label "io.booley.build.parent-artifact-kind=local-image-id" \
-  --label "io.booley.build.parent-artifact=$RUNTIME_BASE_ID" \
-  --label "io.booley.build.origin=local" \
+run_docker_build 10 booley-sandbox-standard-substrate:local docker build "$@" \
+  --build-arg "BOOLEY_IMAGE_SCHEMA=1" \
+  --build-arg "BOOLEY_IMAGE_INPUT_HASH=$STANDARD_INPUT_HASH" \
+  --build-arg "BOOLEY_IMAGE_PARENT_ID=$RUNTIME_BASE_ID" \
+  --label "io.booley.image.schema=1" \
+  --label "io.booley.image.input-hash=$STANDARD_INPUT_HASH" \
+  --label "io.booley.image.parent-id=$RUNTIME_BASE_ID" \
   --build-context booley-runtime-base=docker-image://booley-runtime-base:local \
   -t booley-sandbox-standard-substrate:local \
   -f "$SCRIPT_DIR/Dockerfile.substrate" "$BOOLEY_ROOT"
 STANDARD_ID="$(docker image inspect booley-sandbox-standard-substrate:local --format '{{.Id}}')"
+OVERLAY_INPUT_HASH="$(PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -m booley.runtime.images.image_contract \
+  --repo "$BOOLEY_ROOT" --layer wheel-overlay --flavor standard --parent-id "$STANDARD_ID" \
+  --wheel-source-fingerprint "$WHEEL_SOURCE_FINGERPRINT")"
 
 echo ">>> Building booley-sandbox wheel overlay..."
-run_docker_build booley-sandbox docker build "${BUILD_METADATA_ARGS[@]}" "$@" \
-  --label "io.booley.provenance.schema=3" \
-  --label "io.booley.artifact.role=wheel-overlay" \
-  --label "io.booley.artifact.effective-inputs=$WHEEL_SOURCE_FINGERPRINT" \
+run_docker_build 10 booley-sandbox docker build "${BUILD_METADATA_ARGS[@]}" "$@" \
+  --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=$WHEEL_SOURCE_FINGERPRINT" \
+  --build-arg "BOOLEY_IMAGE_SCHEMA=1" \
+  --build-arg "BOOLEY_IMAGE_INPUT_HASH=$OVERLAY_INPUT_HASH" \
+  --build-arg "BOOLEY_IMAGE_PARENT_ID=$STANDARD_ID" \
   --label "io.booley.wheel.source-fingerprint=$WHEEL_SOURCE_FINGERPRINT" \
   --label "io.booley.wheel.sha256=$WHEEL_SHA256" \
   --label "io.booley.runtime-base.contract=$BASE_CONTRACT" \
   --label "io.booley.standard-substrate.contract=$STANDARD_INPUTS" \
-  --label "io.booley.build.recipe-fingerprint=$OVERLAY_RECIPE" \
-  --label "io.booley.sandbox.selection-fingerprint=$SELECTION_FINGERPRINT" \
-  --label "io.booley.build.parent-artifact-kind=local-image-id" \
-  --label "io.booley.build.parent-artifact=$STANDARD_ID" \
-  --label "io.booley.build.origin=local" \
+  --label "io.booley.image.schema=1" \
+  --label "io.booley.image.input-hash=$OVERLAY_INPUT_HASH" \
+  --label "io.booley.image.parent-id=$STANDARD_ID" \
   --build-context booley-substrate=docker-image://booley-sandbox-standard-substrate:local \
   -t booley-sandbox -f "$SCRIPT_DIR/Dockerfile.wheel" "$BOOLEY_ROOT"
 echo "✓ booley-sandbox image built successfully"

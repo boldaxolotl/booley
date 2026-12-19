@@ -1,19 +1,37 @@
 """Small projects exercising real Booley execution and coverage finalization."""
 
 import math
+import subprocess
 from pathlib import Path
 
 import yaml
-from tests.time_budget import scaled
+from tests.time_budget import hang_guard_s, scaled
 
-# The custom timeout child must outlive the 2 s wall timeout the acceptance run sets, at any factor.
-_CUSTOM_TIMEOUT_SLEEP_S = math.ceil(15 * scaled(2))
+from booley.flows.sim.execution import SimulationOptions
+from booley.runtime.platform_paths import run_captured_bounded
+
+# Base wall limit that the ``timeout`` outcome asserts on.
+TIMEOUT_CASE_WALL_S = 2
+# The custom timeout child must outlive that limit, at any time scale factor.
+_CUSTOM_TIMEOUT_SLEEP_S = math.ceil(15 * scaled(TIMEOUT_CASE_WALL_S))
+
+
+def simulation_options(outcome: str) -> SimulationOptions:
+    """Return the simulation wall limit for one acceptance *outcome*.
+
+    The ``timeout`` outcome asserts on its short limit. The others only need a
+    hang guard: a loaded runner must not time out a run whose verdict is not
+    ``timeout``.
+    """
+    if outcome == "timeout":
+        return SimulationOptions(timeout_ms=math.ceil(scaled(TIMEOUT_CASE_WALL_S) * 1000))
+    return SimulationOptions(timeout_ms=hang_guard_s() * 1000)
 
 
 def write_project(root: Path, harness: str, outcome: str) -> None:
     root.mkdir(parents=True)
-    (root / ".booley").mkdir()
-    (root / ".booley" / "booley.toml").write_text('[project]\nname = "acceptance"\n')
+    (root / ".booley" / "config").mkdir(parents=True)
+    (root / ".booley" / "config" / "booley.toml").write_text('[project]\nname = "acceptance"\n')
     rtl = "module counter(input logic clk, output logic [1:0] value = 0);\n"
     rtl += "always_ff @(posedge clk) value <= value + 1'b1;\nendmodule\n"
     if outcome == "compile":
@@ -43,6 +61,14 @@ def write_project(root: Path, harness: str, outcome: str) -> None:
         },
     }
     (root / "acceptance.core").write_text("CAPI=2:\n" + yaml.safe_dump(core))
+    if not (root / ".git").exists():
+        result = run_captured_bounded(
+            ["git", "-C", str(root), "init", "-q"], timeout=hang_guard_s()
+        )
+        if result.returncode:
+            raise subprocess.CalledProcessError(
+                result.returncode, result.args, result.stdout, result.stderr
+            )
 
 
 def _generated(root: Path, outcome: str):

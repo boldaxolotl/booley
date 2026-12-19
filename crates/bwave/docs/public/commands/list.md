@@ -48,6 +48,8 @@ JSON mode produces a `listData` envelope:
   "command": "list",
   "data": {
     "scope_prefix": "tb.dut",
+    "total_ticks": 200,
+    "time_unit": "1ns",
     "signals": [
       {"name": "clk",      "width": 1,  "var_type": "wire"},
       {"name": "state",    "width": 3,  "var_type": "reg"},
@@ -58,6 +60,8 @@ JSON mode produces a `listData` envelope:
 }
 ```
 
+`time_unit` is one tick of the trace (`1ns`, `10ps`), the unit of
+`total_ticks`; it is null when the trace records none.
 `bwave schema` has the full grammar.
 
 ## Examples

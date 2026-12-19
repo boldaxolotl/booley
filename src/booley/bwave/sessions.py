@@ -4,7 +4,7 @@ bwave trace-session + marker persistence.
 
 Owns the "persist/lookup registered traces and named markers on disk"
 responsibility, split out of ``cli.py`` (which keeps trace *discovery* and
-the CLI/flag-translation layer). Concretely this module holds:
+the CLI dispatch layer). Concretely this module holds:
 
   - The on-disk session store (``SessionStore``) and its load/save primitives.
   - Trace registration under named aliases (``register`` subcommand).
@@ -15,8 +15,6 @@ Consumers:
     and calls a few of them from its CLI dispatch / marker-resolution code.
   - ``booley.flows.sim.bwave_registration`` calls ``register_trace`` to register
     a traced simulation run's waveforms into the run's own checkout store.
-  - ``tests/bwave/test_sessions.py`` imports _load_sessions, _save_sessions,
-    register_trace via the ``bwave`` facade.
 
 Cross-module coupling is one-directional at import time: ``bwave`` imports this
 module eagerly; this module imports ``bwave`` only *lazily* (inside functions)
@@ -26,7 +24,7 @@ to reach names that stay in ``bwave`` — the CLI subcommand tables
 
 Store location (issue #3483): every checkout keeps its own sessions, so
 ``@<target>`` and the default session are that checkout's latest traced run.
-The store is ``<Booley Directory>/.runtime/bwave/bwave_sessions.json`` of the
+The store is ``<Booley Directory>/build/bwave/bwave_sessions.json`` of the
 checkout that registers or reads. Outside any Project (no Git checkout or
 initialized directory above the working directory, or a checkout with no
 Booley Directory of its own) it is ``<temporary directory>/bwave/``, resolved
@@ -49,17 +47,18 @@ from pathlib import Path
 from booley.bwave.contract import decode_list_metadata
 from booley.bwave.contract import exit_usage as _exit_usage
 from booley.bwave.waveform_store import ExistingStorePolicy, convert_vcd, inspect_store
-from booley.core.booley_dir import resolve_authoritative_booley_dir
-from booley.core.booley_dir_pin import BooleyDirPinError
+from booley.core import booley_dir_parts
+from booley.core.atomic_files import keep_unreadable
+from booley.core.booley_dir import BooleyPaths, create_build_folder
 from booley.core.booley_layout import BooleyLayoutError
-from booley.core.boundary import BoundaryError
+from booley.core.boundary import BoundaryError, as_dict
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.directories import make_directories
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.core.host_shell import quote_arg
-from booley.runtime.atomic_files import keep_unreadable
-from booley.runtime.filesystem_utils import make_directories
+from booley.core.sharing_retry import replace_file, unlink_file, write_file_text
+from booley.core.timefmt import format_age, utc_now_rfc3339
 from booley.runtime.project_discovery import session_store_checkout
-from booley.runtime.timefmt import format_age, utc_now_rfc3339
 
 # ---------------------------------------------------------------------------
 # Session file (named aliases)
@@ -68,7 +67,7 @@ _DEFAULT_ALIAS = "_last"
 # Bounded wait for the registration lock: a held lock is another registration.
 _LOCK_TIMEOUT_S = 5
 # Failures that mean "this directory has no Booley Directory to keep sessions in".
-_NO_STORE_ERRORS = (SourceCheckoutProjectError, BooleyLayoutError, BooleyDirPinError, OSError)
+_NO_STORE_ERRORS = (SourceCheckoutProjectError, BooleyLayoutError, OSError)
 
 
 @dataclass(frozen=True)
@@ -92,6 +91,29 @@ class SessionStore:
             return path
         return self.checkout / path
 
+    def named_traces(self) -> frozenset[Path]:
+        """The traces this store's sessions name, symlinks resolved.
+
+        Empty for the temporary-directory store: it is shared by every checkout outside a
+        Project, so it grants nothing.
+        """
+        if self.checkout is None:
+            return frozenset()
+        entries: object = _load_sessions(self)  # a hand-edited file may hold any JSON
+        sessions = as_dict(entries)
+        if sessions is None:
+            return frozenset()
+        named: set[Path] = set()
+        for entry in sessions.values():
+            trace = (as_dict(entry) or {}).get("trace")
+            if not isinstance(trace, str) or not trace:
+                continue
+            try:
+                named.add(self.trace_path(trace).resolve())
+            except (OSError, RuntimeError):  # one unresolvable alias must not refuse the others
+                continue
+        return frozenset(named)
+
 
 def _temporary_store() -> SessionStore:
     """The store outside any Project, in the temporary directory current at call time."""
@@ -108,13 +130,13 @@ def session_store(checkout: Path | None) -> SessionStore:
     if checkout is None:
         return _temporary_store()
     try:
-        data = resolve_authoritative_booley_dir(checkout)
-        if not data.is_dir():
+        paths = BooleyPaths.for_authoritative_root(checkout)
+        if not paths.checkout_dir.is_dir():
             return _temporary_store()
         root = checkout.resolve()
     except _NO_STORE_ERRORS:
         return _temporary_store()
-    return SessionStore(data / ".runtime" / "bwave" / "bwave_sessions.json", root)
+    return SessionStore(paths.path(booley_dir_parts.BWAVE_SESSIONS) / "bwave_sessions.json", root)
 
 
 def current_session_store() -> SessionStore:
@@ -166,26 +188,26 @@ def _save_sessions(data: dict, store: SessionStore | None = None) -> bool:
     so a concurrent reader sees the old or the new sessions, never a torn file
     that ``_load_sessions`` would read as empty.
 
-    Retries on PermissionError — Windows can transiently lock files when
-    another process or sandbox holds a handle. Returns False (after a warning
-    on stderr) when every attempt was refused; other OSErrors propagate.
+    Retries on transient sharing errors — Windows or host-remapped bind mounts
+    can transiently lock files when another process holds a handle. Returns
+    False (after a warning on stderr) when every attempt was refused; other
+    OSErrors propagate.
     """
-    import time as _time
-
-    session_file = (store or current_session_store()).path
+    store = store or current_session_store()
+    session_file = store.path
+    if store.checkout is not None:
+        create_build_folder(BooleyPaths.for_authoritative_root(store.checkout).checkout_dir)
     make_directories(session_file.parent)
     pending = session_file.with_name(f"{session_file.name}.{os.getpid()}.tmp")
     try:
-        for attempt in range(3):
-            try:
-                pending.write_text(json.dumps(data, indent=2) + "\n")
-                pending.replace(session_file)
-                return True
-            except PermissionError:
-                if attempt < 2:
-                    _time.sleep(0.1 * (attempt + 1))
+        try:
+            write_file_text(pending, json.dumps(data, indent=2) + "\n")
+            replace_file(pending, session_file)
+            return True
+        except PermissionError:
+            pass
     finally:
-        pending.unlink(missing_ok=True)
+        unlink_file(pending, missing_ok=True)
     # Non-critical for markers — warn and continue
     print(
         f"[bwave] WARNING: could not write session file {session_file} (PermissionError)",
@@ -223,10 +245,7 @@ def _register_trace_locked(trace: Path, alias: str | None, store: SessionStore) 
     """Load-modify-save one registration; the caller holds the store lock."""
     sessions = _sessions_for_update(store)
     alias = alias or _DEFAULT_ALIAS
-    entry = {
-        "trace": store.record(trace),
-        "registered_at": utc_now_rfc3339(),
-    }
+    entry = {"trace": store.record(trace), "registered_at": utc_now_rfc3339()}
     # Preserve existing markers
     if alias in sessions and "markers" in sessions[alias]:
         entry["markers"] = sessions[alias]["markers"]
@@ -260,15 +279,7 @@ def _trace_identity(trace: Path) -> str:
 
     try:
         result = subprocess.run(
-            [
-                *bwave._bwave_cmd(),
-                "list",
-                str(trace),
-                "--format",
-                "json",
-                "--limit",
-                "1",
-            ],
+            [*bwave._bwave_cmd(), "list", str(trace), "--format", "json", "--limit", "1"],
             capture_output=True,
             text=True,
             timeout=60,
@@ -368,8 +379,7 @@ def _resolve_raw_vcd(trace: Path, build: bool, diagnostics: str = "") -> Path:
     for event in result.events:
         print(f"[bwave] {event}")
     if not result.success:
-        if result.detail:
-            (trace.parent / "trace.fst.stderr").write_text(result.detail + "\n", encoding="utf-8")
+        (trace.parent / "trace.fst.stderr").write_text(result.detail + "\n", encoding="utf-8")
         sys.exit(
             f"ERROR: could not build a queryable store from {trace}.\n"
             f"Run `bwave build {trace_arg} -o {out_arg}` directly to see the failure."
@@ -479,6 +489,14 @@ def is_time_token(name: str) -> bool:
     return _TIME_TOKEN.fullmatch(name) is not None
 
 
+def _is_unresolved_marker_candidate(token: str) -> bool:
+    """True when *token* looks like an unresolved marker name rather than time/flag syntax."""
+    stripped = token.strip()
+    if not stripped or stripped.startswith("-") or ":" in stripped:
+        return False
+    return not is_time_token(stripped)
+
+
 def _validate_marker_name(name: str) -> bool:
     """Marker names must contain at least one non-digit character, no
     whitespace or ':' (it separates the ends of a -t range), no leading dash
@@ -513,7 +531,9 @@ _MARKER_CYCLE_SOFT_MAX = 10**10
 
 def _get_markers(sessions: dict, alias: str) -> dict:
     """Get markers dict for an alias (empty if none)."""
-    return sessions.get(alias, {}).get("markers", {})
+    entry = sessions.get(alias)
+    markers = entry.get("markers") if isinstance(entry, dict) else None
+    return markers if isinstance(markers, dict) else {}
 
 
 class MarkerLookup:
@@ -528,9 +548,21 @@ class MarkerLookup:
         self._markers = markers
         self._warned: set[str] = set()
 
+    def _unknown_marker_message(self, token: str) -> str:
+        available = sorted(name for name in self._markers if not is_time_token(name))
+        header = (
+            f"ERROR: unknown marker '{token}' on @{self._alias} "
+            "(not a stored marker or valid time token)."
+        )
+        if available:
+            return f"{header}\nAvailable markers: {', '.join(available)}"
+        return f"{header}\nNo markers are set on @{self._alias}."
+
     def cycle(self, token: str) -> int | None:
-        """The stored cycle for *token*, or None when it names no usable Marker."""
+        """The stored cycle for *token*, or None for non-marker syntax; exits 2 on unknown markers."""
         if token not in self._markers:
+            if _is_unresolved_marker_candidate(token):
+                _exit_usage(self._unknown_marker_message(token))
             return None
         if is_time_token(token):
             if token not in self._warned:
@@ -544,6 +576,11 @@ class MarkerLookup:
                 )
             return None
         return self._markers[token]
+
+
+def alias_markers(alias: str) -> dict[str, int]:
+    """Return the stored Markers for *alias* in the current session store."""
+    return _get_markers(_load_sessions(), alias)
 
 
 def _marker_set(sessions: dict, alias: str, extra: list[str], store: SessionStore) -> None:

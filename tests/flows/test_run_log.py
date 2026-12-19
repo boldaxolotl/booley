@@ -12,6 +12,22 @@ from tests.conftest import symlink_or_skip
 from tests.fusesoc_test_support import symlinked_booley_dir
 from tests.sharing_error_support import flaky, hold_opens, hold_replaces, no_retry_delay
 
+
+@pytest.mark.parametrize("refused", [False, True], ids=["written", "filesystem-error"])
+def test_persist_run_log_is_best_effort(tmp_path, refused):
+    path = tmp_path / "logs" / "mutant_1.log"
+    if refused:
+        path.parent.write_bytes(b"a file where the log folder belongs")
+    else:
+        path.parent.mkdir()
+        path.write_bytes(f"{run_log.RUN_LOG_HEADER_PREFIX} stale\n".encode())
+
+    relative = run_log.persist_run_log(path, "output\n", root=tmp_path)
+
+    assert relative == ("" if refused else "logs/mutant_1.log")
+    assert refused or path.read_bytes() == b"output\n"
+
+
 # ---------------------------------------------------------------------------
 # write_run_log
 # ---------------------------------------------------------------------------
@@ -33,7 +49,7 @@ class TestWriteRunLog:
     def test_written_verbatim(self, tmp_path, writes, max_bytes, expected):
         for text in writes:
             path = run_log.write_run_log(tmp_path, text, max_bytes=max_bytes)
-        # CONTRACT: the simulate summary prints <work_dir>/run.log — the
+        # CONTRACT: the sim summary prints <work_dir>/run.log — the
         # filename must not drift.
         assert path == tmp_path / "run.log"
         assert path.read_text(encoding="utf-8") == expected
@@ -56,10 +72,10 @@ class TestWriteRunLog:
         assert body.splitlines()[0].startswith("line ")
 
     def test_atomic_leaves_no_tmp_file(self, tmp_path):
-        # Atomic tmp+rename: the PID-suffixed staging file must be gone.
+        # Atomic tmp+rename: the staging file must be gone.
         run_log.write_run_log(tmp_path, "output")
         assert (tmp_path / "run.log").exists()
-        assert list(tmp_path.glob("run.log.*.tmp")) == []
+        assert list(tmp_path.glob(".run.log.*.tmp")) == []
 
     def test_undecodable_text_never_raises(self, tmp_path):
         # A lone surrogate (undecoded byte smuggled through errors="replace"
@@ -106,8 +122,8 @@ class TestRunLogHeader:
         assert raw.startswith(run_log.RUN_LOG_HEADER_PREFIX.encode())
 
     def test_run_token_prefers_the_job_run_id(self, monkeypatch):
-        monkeypatch.setenv("BOOLEY_RUN_ID", "simulate-20260726T120000-1")
-        assert run_log.current_run_token() == "simulate-20260726T120000-1"
+        monkeypatch.setenv("BOOLEY_RUN_ID", "sim-20260726T120000-1")
+        assert run_log.current_run_token() == "sim-20260726T120000-1"
         monkeypatch.delenv("BOOLEY_RUN_ID")
         assert run_log.current_run_token().startswith("pid")
 
@@ -118,11 +134,7 @@ class TestRunLogProgress:
     def test_progress_shows_a_live_tail_and_keeps_the_header(self, tmp_path):
         run_log.begin_run_log(tmp_path, flow="sim", target="sim_float", run="run-9")
         run_log.write_run_log_progress(
-            tmp_path,
-            "cycle 100\ncycle 200\n",
-            elapsed_s=42.0,
-            line_count=2,
-            idle_s=3.0,
+            tmp_path, "cycle 100\ncycle 200\n", elapsed_s=42.0, line_count=2, idle_s=3.0
         )
         content = (tmp_path / "run.log").read_text(encoding="utf-8")
         assert content.splitlines()[0].startswith(run_log.RUN_LOG_HEADER_PREFIX)
@@ -204,29 +216,22 @@ def test_identity_checks_only_through_owning_root(tmp_path):
 
 
 @pytest.mark.parametrize("linked", ["entry", "below"])
-def test_run_log_identity_follows_only_the_booley_dir_entry(tmp_path, linked):
-    """#2191: the run log crosses the Booley Directory link, never a link below it."""
+def test_run_log_identity_refuses_symlinked_booley_dir_entry(tmp_path, linked):
     project = tmp_path / "project"
     project.mkdir()
     entry = project / ".booley"
-    symlinked_booley_dir(project, tmp_path / "external")
-    if linked == "below":
-        # A link below the entry (.runtime) stays refused.
+    if linked == "entry":
+        symlinked_booley_dir(project, tmp_path / "external")
+    else:
+        entry.mkdir()
         outside = tmp_path / "outside"
         outside.mkdir()
         symlink_or_skip(entry / ".runtime", outside, target_is_directory=True)
     work = entry / ".runtime" / "attempt"
     work.mkdir(parents=True, exist_ok=True)
 
-    if linked == "below":
-        with pytest.raises(OSError, match="symbolic link"):
-            run_log.RunLogIdentity.create(work, "sim", "attempt", (project,), booley_dir=entry)
-        return
-    identity = run_log.RunLogIdentity.create(work, "sim", "attempt", (project,), booley_dir=entry)
-    # Appending changes the fingerprint, so pointer() re-opens through the entry.
-    with identity.path.open("a", encoding="utf-8") as stream:
-        stream.write("output\n")
-    assert identity.pointer(work, "attempt", project) is not None
+    with pytest.raises(OSError, match="symbolic link"):
+        run_log.RunLogIdentity.create(work, "sim", "attempt", (project,))
 
 
 def _started_log(tmp_path):

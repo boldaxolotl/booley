@@ -18,8 +18,8 @@ from .freshness import (
     validate_fresh_artifact,
 )
 
-_TRACE_FILE_PATTERNS = ("**/*.fst", "**/*.vcd")
-_COMPATIBILITY_ARTIFACTS = (
+TRACE_FILE_PATTERNS = ("**/*.fst", "**/*.vcd")
+COMPATIBILITY_ARTIFACTS = (
     ("result", "result.json"),
     ("results_xml", "results.xml"),
     ("cocotb_results_json", "cocotb_results.json"),
@@ -47,7 +47,7 @@ class CompatibilityArtifactPolicy:
         root = build_root.resolve()
         before = tuple(
             (kind, root / name, snapshot_artifact(root / name))
-            for kind, name in _COMPATIBILITY_ARTIFACTS
+            for kind, name in COMPATIBILITY_ARTIFACTS
         )
         return cls(root, before)
 
@@ -64,8 +64,7 @@ class CompatibilityArtifactPolicy:
 
 
 def _configured_trace_paths(
-    patterns: tuple[str, ...],
-    search_roots: tuple[Path, ...],
+    patterns: tuple[str, ...], search_roots: tuple[Path, ...]
 ) -> tuple[Path, ...]:
     matches: list[Path] = []
     for pattern in patterns:
@@ -101,11 +100,7 @@ class TraceArtifactPolicy:
 
     @classmethod
     def capture(
-        cls,
-        *,
-        run_cwd: Path,
-        build_root: Path,
-        patterns: tuple[str, ...],
+        cls, *, run_cwd: Path, build_root: Path, patterns: tuple[str, ...]
     ) -> TraceArtifactPolicy:
         """Capture configured trace identities immediately before dispatch."""
         resolved_run_cwd = run_cwd.resolve()
@@ -114,7 +109,7 @@ class TraceArtifactPolicy:
         for root in roots:
             if not root.is_dir():
                 continue
-            for pattern in _TRACE_FILE_PATTERNS:
+            for pattern in TRACE_FILE_PATTERNS:
                 for path in root.glob(pattern):
                     resolved = _without_symlink_escape(path)
                     if resolved is not None and path.is_file():
@@ -126,10 +121,7 @@ class TraceArtifactPolicy:
                 stamps.append((path, stamp))
         return cls(resolved_run_cwd, roots, patterns, tuple(stamps))
 
-    def validate_reported(
-        self,
-        reported: str,
-    ) -> ArtifactEvidence:
+    def validate_reported(self, reported: str) -> ArtifactEvidence:
         """Resolve and validate a trace path reported by the completed adapter."""
         path = Path(reported)
         if not path.is_absolute():
@@ -148,11 +140,7 @@ class TraceArtifactPolicy:
         )
 
     def fresh_candidates(
-        self,
-        *,
-        owned: frozenset[Path],
-        ignored_dirs: tuple[Path, ...],
-        limit: int,
+        self, *, owned: frozenset[Path], ignored_dirs: tuple[Path, ...], limit: int
     ) -> tuple[tuple[Path, ...], int]:
         """List waveform files this attempt created or changed, for diagnostics only.
 
@@ -171,7 +159,7 @@ class TraceArtifactPolicy:
             if not root.is_dir():
                 continue
             skipped = tuple(d for d in ignored_dirs if not root.is_relative_to(d))
-            for pattern in _TRACE_FILE_PATTERNS:
+            for pattern in TRACE_FILE_PATTERNS:
                 for path in root.glob(pattern):
                     resolved = _without_symlink_escape(path)
                     if (
@@ -189,8 +177,4 @@ class TraceArtifactPolicy:
         return tuple(ordered[:limit]), max(0, len(ordered) - limit)
 
 
-__all__ = [
-    "CompatibilityArtifactPolicy",
-    "TraceArtifactPolicy",
-    "artifact_path_component",
-]
+__all__ = ["CompatibilityArtifactPolicy", "TraceArtifactPolicy", "artifact_path_component"]

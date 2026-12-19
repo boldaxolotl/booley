@@ -36,26 +36,82 @@ queue_rules:
       - base = main
       - check-success = @github-actions/ci-required
       - check-success = @github-actions/confidential-content
+      - or:
+          - and:
+              - -label = release
+              - -head ~= ^release/
+          - and:
+              - author = booley-release[bot]
+              - label = release
+              - -from-fork
+              - 'head ~= ^release/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+              - approved-reviews-by = boldaxolotl
+              - check-success = booley-release/approval
+              - check-success = booley-release/candidate
+              - -check-failure = booley-release/branch-guard
     # Require the same checks for queue admission and speculative candidates.
     merge_conditions:
       - base = main
       - check-success = @github-actions/ci-required
       - check-success = @github-actions/confidential-content
 
-# Urgent incident fixes and CI fixes share one elevated tier ahead of ordinary
-# work. Running checks are deliberately allowed to finish so an expedited PR
-# does not discard CI time that the serial queue has already spent.
+# Release PRs stay at ordinary priority even if labeled urgent/ci; urgent
+# incident fixes and CI fixes share one elevated tier ahead of ordinary work.
+# Running checks are deliberately allowed to finish so an expedited PR does not
+# discard CI time that the serial queue has already spent.
 priority_rules:
+  - name: release
+    conditions:
+      - or:
+          - label = release
+          - head ~= ^release/
+    priority: medium
+    allow_checks_interruption: false
   - name: urgent incident fix
     conditions:
       - label = urgent
+      - -label = release
+      - -head ~= ^release/
     priority: high
     allow_checks_interruption: false
   - name: CI fix
     conditions:
       - label = ci
+      - -label = release
+      - -head ~= ^release/
     priority: high
     allow_checks_interruption: false
+
+# Release pull requests enter the default queue automatically once approved and
+# validated; approved-reviews-by = boldaxolotl mirrors RELEASE_MAINTAINER (#3830).
+pull_request_rules:
+  - name: dismiss stale approvals on release pull request
+    conditions:
+      - or:
+          - label = release
+          - head ~= ^release/
+    actions:
+      dismiss_reviews:
+        approved: true
+        changes_requested: false
+        when: synchronize
+  - name: queue approved release pull request
+    conditions:
+      - base = main
+      - author = booley-release[bot]
+      - label = release
+      - -from-fork
+      - 'head ~= ^release/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+      - -draft
+      - approved-reviews-by = boldaxolotl
+      - check-success = booley-release/approval
+      - check-success = booley-release/candidate
+      - -check-failure = booley-release/branch-guard
+      - check-success = @github-actions/ci-required
+      - check-success = @github-actions/confidential-content
+    actions:
+      queue:
+        name: default
 
 # Agents act through an authenticated repository writer. External contributors
 # submit ready PRs; a maintainer or repository agent queues them.

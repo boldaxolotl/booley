@@ -25,8 +25,10 @@ from booley.bwave.waveform_store import (
     start_streaming_conversion,
     waveform_cache_dir,
 )
-from booley.runtime.filesystem_utils import make_directories
-from booley.runtime.timefmt import utc_now_rfc3339
+from booley.core.directories import make_directories
+from booley.core.sharing_retry import replace_file
+from booley.core.timefmt import utc_now_rfc3339
+from booley.runtime.process_group import owned_tree_running
 
 TRACE_STATUS_SCHEMA_VERSION = 1
 TRACE_METADATA_PREFIX = "TRACE_METADATA: "
@@ -184,28 +186,18 @@ class TraceSession:
         self._status["updated_at"] = _utc_now()
         self._status["paths"] = self._manifest_paths()
         tmp = self.manifest_path.with_name(
-            f".trace_status.{os.getpid()}.{time.monotonic_ns()}.tmp",
+            f".trace_status.{os.getpid()}.{time.monotonic_ns()}.tmp"
         )
         tmp.write_text(
-            json.dumps(self._status, indent=2, sort_keys=False) + "\n",
-            encoding="utf-8",
+            json.dumps(self._status, indent=2, sort_keys=False) + "\n", encoding="utf-8"
         )
-        tmp.replace(self.manifest_path)
+        replace_file(tmp, self.manifest_path)
 
     def record_attempt(
-        self,
-        kind: str,
-        status: str,
-        *,
-        detail: str = "",
-        return_code: int | None = None,
+        self, kind: str, status: str, *, detail: str = "", return_code: int | None = None
     ) -> None:
         """Append a trace attempt record to the canonical manifest."""
-        attempt: dict[str, object] = {
-            "kind": kind,
-            "status": status,
-            "timestamp": _utc_now(),
-        }
+        attempt: dict[str, object] = {"kind": kind, "status": status, "timestamp": _utc_now()}
         if detail:
             attempt["detail"] = detail
         if return_code is not None:
@@ -220,10 +212,7 @@ class TraceSession:
 
     def record_event(self, kind: str, detail: str = "") -> None:
         """Append a trace lifecycle event to the canonical manifest."""
-        event: dict[str, object] = {
-            "kind": kind,
-            "timestamp": _utc_now(),
-        }
+        event: dict[str, object] = {"kind": kind, "timestamp": _utc_now()}
         if detail:
             event["detail"] = detail
         events = self._status.setdefault("events", [])
@@ -399,8 +388,7 @@ class TraceSession:
             "total_ticks": artifact.total_ticks,
         }
         self.record_event(
-            "validated",
-            f"{artifact.signal_count} signals under {artifact.top_scope}",
+            "validated", f"{artifact.signal_count} signals under {artifact.top_scope}"
         )
         return TraceInspection(artifact)
 
@@ -514,8 +502,8 @@ class TraceSession:
 
         With *spare_simulator* (a declared-file stream the testbench owns) a
         window only counts while the pipe holds unread bytes, a stall kills
-        just the converter, and a converter that exits while the simulator
-        lives has its input drained so the writer never blocks.
+        just the converter, and a converter that exits while any member of
+        the simulator's tree runs has its input drained so the writer never blocks.
 
         The caller must pair this with :meth:`stop_monitor` once the run is over;
         a monitor started after a stop ends at once.
@@ -559,7 +547,7 @@ class TraceSession:
         last_size = -1
         stall_start: float | None = None
         stall_count = 0
-        while sim_proc.poll() is None and bwave_proc.poll() is None:
+        while owned_tree_running(sim_proc) and bwave_proc.poll() is None:
             if self._monitor_stop.wait(poll_interval):
                 return
             size = bwave_proc.progress_size()
@@ -574,13 +562,7 @@ class TraceSession:
             stall_count += 1
             stalled_for = stall_timeout * stall_count
             self._log_stall_window(
-                bwave_proc.store_path,
-                size,
-                stalled_for,
-                stall_count,
-                kill_after_stalls,
-                sim_proc,
-                bwave_proc,
+                size, stalled_for, stall_count, kill_after_stalls, sim_proc, bwave_proc
             )
             if stall_count >= kill_after_stalls:
                 if spare_simulator:
@@ -591,18 +573,11 @@ class TraceSession:
                     return
                 break
             stall_start = None
-        if spare_simulator and sim_proc.poll() is None:
+        if spare_simulator and owned_tree_running(sim_proc):
             bwave_proc.discard_input()
 
     def _log_stall_window(
-        self,
-        bpath,
-        sz,
-        stalled_for,
-        stall_count,
-        kill_after_stalls,
-        sim_proc,
-        bwave_proc,
+        self, sz, stalled_for, stall_count, kill_after_stalls, sim_proc, bwave_proc
     ) -> None:
         """Warn about one stall window and echo any bwave stderr tail."""
         import logging
@@ -625,30 +600,20 @@ class TraceSession:
         if txt:
             log.warning("[bwave monitor] stderr: %s", txt)
 
-    def _kill_stalled_pipeline(
-        self,
-        sz,
-        stalled_for,
-        sim_proc,
-        bwave_proc,
-    ) -> None:
+    def _kill_stalled_pipeline(self, sz, stalled_for, sim_proc, bwave_proc) -> None:
         """Record the stall incident and tree-kill sim + bwave processes."""
         import logging
 
         from booley.runtime.platform_paths import kill_process_tree
 
         log = logging.getLogger(__name__)
-        if sim_proc.poll() is not None:
+        if not owned_tree_running(sim_proc):
             return
         stall_message = (
             f"bwave trace pipeline stalled (no growth for {stalled_for:.0f}s at {sz} bytes)"
         )
-        self.write_incident(
-            stall_message,
-            sim_proc=sim_proc,
-            bwave_proc=bwave_proc,
-        )
-        if sim_proc.poll() is not None:
+        self.write_incident(stall_message, sim_proc=sim_proc, bwave_proc=bwave_proc)
+        if not owned_tree_running(sim_proc):
             return
         self._stall_killed = True
         self._stall_message = stall_message
@@ -751,12 +716,10 @@ class TraceSession:
         try:
             make_directories(self._work_dir)
             if move:
-                trace_path.replace(dest)
+                replace_file(trace_path, dest)
                 with contextlib.suppress(OSError):  # the store is already published
                     self.record_event("bwave_published", str(dest))
                 return self._published(trace_path, dest)
-            if dest.exists() and dest.stat().st_mtime >= trace_path.stat().st_mtime:
-                return dest
             shutil.copy2(trace_path, dest)
             self.record_event("bwave_published", str(dest))
             return self._published(trace_path, dest)

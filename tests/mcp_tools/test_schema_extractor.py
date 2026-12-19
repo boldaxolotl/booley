@@ -26,8 +26,8 @@ def _make_parser(**kwargs) -> argparse.ArgumentParser:
 
 
 def test_custom_flow_keeps_its_model_and_turn_arguments() -> None:
-    from booley.mcp.server import (  # no public entry short of a running server
-        _params_to_argv,
+    from booley.mcp._endpoint_dispatch import (
+        params_to_argv,  # no public entry short of a running server
     )
 
     class CustomFlow(McpTool):
@@ -50,14 +50,13 @@ def test_custom_flow_keeps_its_model_and_turn_arguments() -> None:
 
     async def dispatch(_name, arguments, _source):
         # The conversion the server applies to MCP arguments before the endpoint parses them.
-        args = endpoint.parse_args(_params_to_argv(arguments))
+        args = endpoint.parse_args(params_to_argv(arguments))
         received.append((args.model, args.max_turns))
         return []
 
     application = McpApplication(
         [{"name": endpoint.name, "description": "", "schema": schema}],
         dispatch=dispatch,
-        canonicalize=lambda name: name,
         on_discovery_error=lambda _message: None,
     )
     result = asyncio.run(application.call_tool(endpoint.name, {"model": "logic", "max_turns": 3}))
@@ -211,24 +210,15 @@ def test_mutation_target_schema_remains_single_required_scalar() -> None:
     assert "Exactly one Simulation Target" in target["description"]
 
 
-@pytest.mark.parametrize(
-    "specialist",
-    [ReviewerSpecialist, CoverageAnalystSpecialist],
-)
-def test_specialist_schemas_expose_bounded_agent_controls(
-    specialist: type[Any],
-) -> None:
+@pytest.mark.parametrize("specialist", [ReviewerSpecialist, CoverageAnalystSpecialist])
+def test_specialist_schemas_expose_bounded_agent_controls(specialist: type[Any]) -> None:
     schema = flow_schema(specialist())
     properties = schema["properties"]
 
     assert schema["additionalProperties"] is False
-    assert {
-        "max_turns",
-        "timeout_ms",
-        "timeout",
-        "report_dir",
-        "transcript_dir",
-    }.isdisjoint(properties)
+    assert {"max_turns", "timeout_ms", "timeout", "report_dir", "transcript_dir"}.isdisjoint(
+        properties
+    )
 
 
 def test_specialist_custom_schema_keeps_public_agent_controls() -> None:
@@ -247,21 +237,17 @@ def test_specialist_custom_schema_keeps_public_agent_controls() -> None:
     schema = flow_schema(CustomSchemaReviewer())
 
     assert schema["additionalProperties"] is False
-    assert set(schema["properties"]) == {"custom"}
+    assert set(schema["properties"]) == {"custom", "wait_seconds"}
     assert schema["required"] == ["custom"]
 
 
-@pytest.mark.parametrize(
-    "specialist",
-    [ReviewerSpecialist, CoverageAnalystSpecialist],
-)
+@pytest.mark.parametrize("specialist", [ReviewerSpecialist, CoverageAnalystSpecialist])
 @pytest.mark.parametrize(
     "undeclared",
     ["report_dir", "transcript_dir", "timeout", "timeout_ms", "model", "max_turns", "policy"],
 )
 def test_specialist_schema_rejects_undeclared_arguments(
-    specialist: type[Any],
-    undeclared: str,
+    specialist: type[Any], undeclared: str
 ) -> None:
     schema = flow_schema(specialist())
     arguments = {
@@ -280,7 +266,6 @@ def test_specialist_schema_rejects_undeclared_arguments(
     application = McpApplication(
         [{"name": specialist.name, "description": "", "schema": schema}],
         dispatch=dispatch,
-        canonicalize=lambda name: name,
         on_discovery_error=lambda _message: None,
     )
 
@@ -290,10 +275,7 @@ def test_specialist_schema_rejects_undeclared_arguments(
     assert dispatched is False
 
 
-@pytest.mark.parametrize(
-    "specialist",
-    [ReviewerSpecialist, CoverageAnalystSpecialist],
-)
+@pytest.mark.parametrize("specialist", [ReviewerSpecialist, CoverageAnalystSpecialist])
 def test_specialist_schema_accepts_omitted_agent_controls(specialist: type[Any]) -> None:
     schema = flow_schema(specialist())
     arguments = {
@@ -303,18 +285,13 @@ def test_specialist_schema_accepts_omitted_agent_controls(specialist: type[Any])
     }
     calls: list[dict[str, Any]] = []
 
-    async def dispatch(
-        _name: str,
-        received: dict[str, Any],
-        _source: object,
-    ) -> list[object]:
+    async def dispatch(_name: str, received: dict[str, Any], _source: object) -> list[object]:
         calls.append(received)
         return []
 
     application = McpApplication(
         [{"name": specialist.name, "description": "", "schema": schema}],
         dispatch=dispatch,
-        canonicalize=lambda name: name,
         on_discovery_error=lambda _message: None,
     )
 

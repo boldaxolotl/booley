@@ -20,8 +20,9 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from booley.core.booley_dir import BooleyPaths
+from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime import job_records
-from booley.runtime.booley_dir import resolve_booley_dir
 from booley.runtime.execution_records import (
     RELEASE_TOKEN_ENV,
     RUNTIME_EXECUTION_ENV,
@@ -31,7 +32,6 @@ from booley.runtime.execution_records import (
     verify_inherited_execution_id,
 )
 from booley.runtime.process_group import new_group_kwargs
-from booley.runtime.timefmt import utc_now_rfc3339
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +83,7 @@ def _release_token() -> str | None:
     except ValueError:
         return None
     try:
-        booley_dir = resolve_booley_dir()
+        booley_dir = BooleyPaths.from_ambient().common_dir
     except (RuntimeError, ValueError) as exc:
         raise OSError(f"cannot resolve the Booley directory for execution {execution_id}") from exc
     owner = verify_inherited_execution_id(
@@ -103,13 +103,7 @@ def worker_command(*args: str) -> list[str]:
     return [sys.executable, "-m", WORKER_MODULE, *args]
 
 
-def spawn(
-    command: list[str],
-    log_path: Path,
-    *,
-    jobs_root: Path,
-    run_id: str,
-) -> None:
+def spawn(command: list[str], log_path: Path, *, jobs_root: Path, run_id: str) -> None:
     """Start *command* detached in its own session, output appended to *log_path*.
 
     The caller already published the pid-less ``running`` record *run_id* under
@@ -140,10 +134,7 @@ def spawn(
 
 
 def _reap_unstarted(
-    process: subprocess.Popen[Any],
-    log_path: Path,
-    jobs_root: Path,
-    run_id: str,
+    process: subprocess.Popen[Any], log_path: Path, jobs_root: Path, run_id: str
 ) -> None:
     """Fail a still pid-less record when its worker exits; errors are logged, never raised."""
     code = process.wait()

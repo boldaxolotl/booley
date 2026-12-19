@@ -4,7 +4,8 @@ The chain is a discovery Review Run, the verify Review Runs of it that lead to t
 commit (oldest first), and the reported run last; a discovery run alone is its own chain.
 Both views render from the runs' JSON alone (no store, repository or clock) out of one
 content model, so they hold the same facts in the same order: the state, the Run, the
-Waivers, what Needs you, what is Fixed, what is non-blocking, and the reviews not needed.
+Waivers, the Re-grades, what Needs you, what is Fixed, what is non-blocking, and the reviews not
+needed.
 
 A finding is blocking exactly when it was introduced, is still open in the reported run and
 is at or above its review's ``resolve`` (:func:`booley.specialists.reviewer.at_or_above`,
@@ -185,6 +186,39 @@ def _waivers(chain: Sequence[_Run]) -> Section:
     return ("Waivers", blocks)
 
 
+def _regrades(chain: Sequence[_Run], findings: Sequence[_Finding]) -> Section:
+    """Every Reviewer re-grade of every non-errored verify run of the chain, oldest first."""
+    latest_by_id = {finding.row["finding_id"]: finding.row for finding in findings}
+    blocks: list[Block] = []
+    for run in chain[1:]:
+        for review in run["reviews"]:
+            if review["outcome"] == ERROR:
+                continue
+            for row in review["introduced"]:
+                regrade = row.get("regrade")
+                if not isinstance(regrade, Mapping):
+                    continue
+                orig, new = (
+                    str(regrade["original_severity"]).upper(),
+                    str(regrade["severity"]).upper(),
+                )
+                move = f"{orig} → {new} (restored)" if orig == new else f"{orig} → {new}"
+                latest = latest_by_id.get(row["finding_id"])
+                superseded = run is not chain[-1] and (
+                    latest is None
+                    or latest.get("severity") != row["severity"]
+                    or latest.get("regrade") != regrade
+                )
+                stale = "; superseded" if superseded else ""
+                text = (
+                    f"`{row['finding_id']}` {row['file']}:{row['line']} {move} re-graded: "
+                    f"{row['summary']}; reason: {regrade['reason']}; "
+                    f"verify Review Run {run['run_id']}{stale}"
+                )
+                blocks.append(Text(text, "warn"))
+    return ("Re-grades", blocks)
+
+
 def _line(finding: _Finding, word: str, tail: str = "") -> str:
     return f"{_where(finding.row)} {word}: {finding.row['summary']}{tail}"
 
@@ -216,6 +250,7 @@ def _sections(chain: Sequence[_Run], findings: Sequence[_Finding]) -> list[Secti
     sections: list[Section] = [
         _run_section(chain),
         _waivers(chain),
+        _regrades(chain, findings),
         ("Needs you", [_blocking_line(f) for f in shown if f.blocking]),
         ("Fixed", [_fixed_line(f) for f in shown if f.row["status"] == STATUS_FIXED]),
         (
@@ -246,11 +281,27 @@ def _sections(chain: Sequence[_Run], findings: Sequence[_Finding]) -> list[Secti
     return [section for section in sections if section[1]]
 
 
+@dataclass(frozen=True)
+class ReviewReportSections:
+    """Canonical Review Report state and sections from a Review Run chain."""
+
+    state: Text
+    sections: tuple[Section, ...]
+
+
+def report_sections(chain: Sequence[_Run], *, stored: bool = True) -> ReviewReportSections:
+    """Build the canonical Review Report state and sections from *chain*."""
+    findings = _findings(chain)
+    return ReviewReportSections(
+        state=_state(chain, findings, stored=stored), sections=tuple(_sections(chain, findings))
+    )
+
+
 def markdown_report(chain: Sequence[_Run]) -> str:
     """The Markdown Review Report of *chain*: the discovery run, its verify runs, the reported run."""
-    findings = _findings(chain)
-    parts = ["# Review Report", f"**{_state(chain, findings, stored=True).text}**"]
-    parts.extend(markdown_sections(_sections(chain, findings)))
+    built = report_sections(chain, stored=True)
+    parts = ["# Review Report", f"**{built.state.text}**"]
+    parts.extend(markdown_sections(built.sections))
     return "\n\n".join(parts) + "\n"
 
 
@@ -259,8 +310,7 @@ def terminal_report(chain: Sequence[_Run], *, stored: bool = True) -> str:
 
     *stored* is false for a ``--target`` run, which is never Reviewed.
     """
-    findings = _findings(chain)
-    state = _state(chain, findings, stored=stored)
-    lines = [bold("Review Report"), paint(state.tone)(state.text)]
-    lines.extend(terminal_sections(_sections(chain, findings), None))
+    built = report_sections(chain, stored=stored)
+    lines = [bold("Review Report"), paint(built.state.tone)(built.state.text)]
+    lines.extend(terminal_sections(built.sections, None))
     return "\n".join(lines) + "\n"

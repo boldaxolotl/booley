@@ -11,8 +11,14 @@
         "description": "Exact canonical coverage.json path",
         "type": "string"
       },
+      "wait_seconds": {
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s).",
+        "maximum": 270,
+        "minimum": 0,
+        "type": "number"
+      },
       "work_dir": {
-        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo \u2014 create one under .booley/worktrees/ with `booley worktree new <name>`. Omit to use the current workspace.",
+        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo, such as a T3 Code thread's worktree. Omit to use the current workspace.",
         "type": "string"
       }
     },
@@ -25,7 +31,7 @@
     "additionalProperties": false,
     "properties": {
       "base": {
-        "description": "Review only the --scope files changed since the merge-base of COMMIT and HEAD, uncommitted changes included; problems already present before the change are reported as non-blocking pre-existing observations",
+        "description": "Review only the change to --scope files since the merge-base of COMMIT and HEAD (uncommitted changes included), rather than whole files; any pre-existing issues encountered in the changed code are listed separately as non-blocking observations",
         "type": "string"
       },
       "category": {
@@ -77,6 +83,12 @@
         },
         "type": "array"
       },
+      "wait_seconds": {
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s).",
+        "maximum": 270,
+        "minimum": 0,
+        "type": "number"
+      },
       "waive": {
         "description": "Propose waiving the open finding FINDING_ID for REASON, only with --recheck; repeatable. The Reviewer may refuse a waiver. Over MCP, pass [finding ID, reason] pairs.",
         "items": {
@@ -90,7 +102,7 @@
         "type": "array"
       },
       "work_dir": {
-        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo \u2014 create one under .booley/worktrees/ with `booley worktree new <name>`. Omit to use the current workspace.",
+        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo, such as a T3 Code thread's worktree. Omit to use the current workspace.",
         "type": "string"
       }
     },

@@ -4,7 +4,7 @@ Three properties are checked here, because a regression in any of them is a supp
 chain hole (coding principle 14, "Repository pins"): the GitHub App token reaches no
 update-branch code, nothing automerges, and post-upgrade commands stay within the
 runner's allowlist. Renovate's own validator (the ``renovate-config`` CI job) checks
-the rest of the configuration.
+the rest of the configuration. Separately, zizmor updates must wait for approval (#7054).
 """
 
 from __future__ import annotations
@@ -41,13 +41,13 @@ def _steps(workflow: dict[Any, Any]) -> list[dict[str, Any]]:
 
 def _runner_step(workflow: dict[Any, Any]) -> dict[str, Any]:
     """The one step that runs ``docker run``, found by what it does."""
-    [step] = [s for s in _steps(workflow) if str(s.get("run", "")).startswith("docker run")]
+    [step] = [s for s in _steps(workflow) if "docker run" in str(s.get("run", ""))]
     return step
 
 
 def _docker_arguments(command: str) -> tuple[list[str], list[str]]:
     """Names passed as ``--env NAME`` (no value) and ``-v`` mounts of a ``docker run`` command."""
-    tokens = shlex.split(command)
+    tokens = shlex.split(command.rsplit("&&", maxsplit=1)[-1])
     assert tokens[:3] == ["docker", "run", "--rm"], tokens[:3]
     names: list[str] = []
     mounts: list[str] = []
@@ -149,3 +149,14 @@ def test_post_upgrade_commands_are_allowlisted_default_branch_scripts() -> None:
     # Renovate no shell to run commands through.
     assert _docker_arguments(run_step["run"])[1] == [_CHECKOUT_MOUNT]
     assert "SHELL_EXECUTOR" not in _WORKFLOW_PATH.read_text(encoding="utf-8")
+
+
+def test_zizmor_updates_wait_for_dashboard_approval() -> None:
+    """A new release may flag code on main, and the gate's output is public."""
+    rules = [
+        rule
+        for rule in _config()["packageRules"]
+        if "zizmorcore/zizmor" in rule.get("matchDepNames", [])
+    ]
+    assert any(rule.get("dependencyDashboardApproval") is True for rule in rules)
+    assert not any(rule.get("groupName") == "ci-tooling" for rule in rules)

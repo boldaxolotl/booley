@@ -5,12 +5,7 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
-try:
-    from booley.core.boundary import as_dict
-except ModuleNotFoundError:
-    # Project Git-hook bundles package this stdlib-only module and
-    # boundary.py side by side.
-    from boundary import as_dict  # pyright: ignore[reportMissingImports]
+from booley.core.boundary import as_dict
 
 
 class SourceCheckoutProjectError(RuntimeError):

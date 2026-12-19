@@ -6,12 +6,14 @@ import copy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 
-from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.metric_declarations import Better, FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement.base import Base
+from booley.measurement.base_run import BaseRunView, MetricDelta, NoDelta, base_run_view
 from booley.measurement.metrics_file import Bound, MetricsRules, TableRules, TrackedMetric
 from booley.measurement.run_document import (
     MeasurementRun,
@@ -19,14 +21,12 @@ from booley.measurement.run_document import (
     RunStatus,
     TableRun,
     Verdict,
+    is_measured,
 )
 from booley.measurement.run_store import MeasurementStore
+from booley.measurement.toolchain import ToolchainFingerprint
 from tests.measurement.test_run_store import fingerprint, in_tree_repository, key_of
 from tests.runtime.test_commit_export import commit_all, git, write
-
-if TYPE_CHECKING:
-    from booley.measurement.base_run import BaseRunView, MetricDelta
-    from booley.measurement.toolchain import ToolchainFingerprint
 
 EPOCH = datetime(2026, 2, 1, tzinfo=UTC)
 
@@ -54,6 +54,7 @@ class Table:
     values: FlowMetricValues | None = None
     identity: str = "acme:core:1.0#top"
     target: str = "core"
+    custom: tuple[CustomSimMetric, ...] = ()
 
 
 def values(
@@ -111,7 +112,14 @@ def build_run(
                 )
             )
         rules.append(
-            TableRules(table.target, table.identity, table.flow, tuple(bounds), tuple(tracked))
+            TableRules(
+                table.target,
+                table.identity,
+                table.flow,
+                tuple(bounds),
+                tuple(tracked),
+                custom_metrics=table.custom,
+            )
         )
         runs.append(TableRun(table.identity, table.flow, 1.0, table.values, tuple(results)))
     finished = EPOCH + timedelta(minutes=minute)
@@ -150,9 +158,7 @@ class World:
         return self.view_against(head, self.base)
 
     def view_against(self, head: dict[str, Any], base: Base) -> BaseRunView:
-        from booley.measurement.base_run import base_run_view
-
-        return base_run_view(self.repository, self.store, head, base, None)
+        return base_run_view(self.repository, self.store, head, base)
 
 
 @pytest.fixture
@@ -175,13 +181,12 @@ def delta_of(view: BaseRunView, flow: str, key: str) -> MetricDelta:
 
 
 def test_delta_for_every_reported_metric_with_a_value_in_both_runs(world: World) -> None:
-    from booley.measurement.base_run import NoDelta
-
     head_tables = (
         Table(
             "synth",
             (
                 Entry("cell_count_max", "cell_count", 90, bound=100),
+                Entry("reg2reg_fmax_mhz_min", "reg2reg_fmax_mhz", 250.0, bound=200.0),
                 Entry("area_um2", "area_um2", 12.5),
                 Entry("clk_i.fmax_mhz_min", "fmax_mhz", 210.0, bound=100, prefix="clk_i"),
                 Entry("critical_path_ps", "critical_path_ps", 900),  # bare, one clock in base
@@ -193,16 +198,13 @@ def test_delta_for_every_reported_metric_with_a_value_in_both_runs(world: World)
         Table("sim", (Entry("cycles", "cycle_count", 70, prefix="smoke", test_run="smoke_1"),)),
         Table("coverage", (Entry("line_coverage", "line_coverage", 80),)),  # base values: null
         Table("fpga", (Entry("lut_count", "lut_count", 5),)),  # no base table
-        Table(
-            "lint",
-            (Entry("errors_max", "errors", None, bound=0, verdict=Verdict.ERROR),),
-        ),
+        Table("lint", (Entry("errors_max", "errors", None, bound=0, verdict=Verdict.ERROR),)),
     )
     base_tables = (
         Table(
             "synth",
             values=values(
-                plain={"cell_count": 100, "area_um2": 10.0},
+                plain={"cell_count": 100, "area_um2": 10.0, "reg2reg_fmax_mhz": 265.0},
                 per_clock={
                     "fmax_mhz": {"clk_i": 200.0, "clk_j": 1.0},
                     "critical_path_ps": {"only": 1000},
@@ -212,6 +214,7 @@ def test_delta_for_every_reported_metric_with_a_value_in_both_runs(world: World)
             identity="acme:core:1.0#top",
             entries=(
                 Entry("cell_count_max", "cell_count", 100, bound=100),
+                Entry("reg2reg_fmax_mhz_min", "reg2reg_fmax_mhz", 265.0, bound=200.0),
                 Entry("area_um2", "area_um2", 10.0),
                 Entry("clk_i.fmax_mhz_min", "fmax_mhz", 200.0, bound=100, prefix="clk_i"),
                 Entry("critical_path_ps", "critical_path_ps", 1000),
@@ -235,6 +238,7 @@ def test_delta_for_every_reported_metric_with_a_value_in_both_runs(world: World)
 
     expected: dict[tuple[str, str], tuple[Any, Any]] = {
         ("synth", "cell_count_max"): (-10, None),
+        ("synth", "reg2reg_fmax_mhz_min"): (-15.0, None),
         ("synth", "area_um2"): (2.5, None),
         ("synth", "clk_i.fmax_mhz_min"): (10.0, None),
         ("synth", "critical_path_ps"): (-100, None),
@@ -295,6 +299,23 @@ def test_worse_metric_is_warned_by_its_better_direction(world: World) -> None:
         ("clk_i.fmax_mhz_min", 200.0, 150.0, "higher"),
         ("wns_ns", 0.4, 0.1, "higher"),
     ]
+
+
+def test_custom_metric_in_another_unit_has_no_delta(world: World) -> None:
+    def sim(unit: str, latency: float) -> Table:
+        key = "smoke.latency"
+        entry = Entry(key, "latency", latency, prefix="smoke", test_run="smoke@1")
+        measured = values(per_test={"latency": {"smoke@1": latency}})
+        return Table(
+            "sim", (entry,), measured, custom=(CustomSimMetric("latency", Better.LOWER, unit),)
+        )
+
+    world.store_base("base", (sim("ms", 1),))
+
+    view = world.view(world.head_document("head", (sim("us", 900),), minute=1))
+
+    (delta,) = view.deltas
+    assert (delta.delta, delta.missing, view.worsened) == (None, NoDelta.UNIT_DIFFERS, ())
 
 
 def test_tests_total_drop_is_warned_even_when_not_reported(world: World) -> None:
@@ -365,8 +386,6 @@ def test_toolchain_difference_is_warned_with_the_fields_that_differ(world: World
 
 
 def test_without_a_base_run_delta_reads_no_base_run_and_gives_the_command(world: World) -> None:
-    from booley.measurement.base_run import NoDelta
-
     tables = (Table("synth", (Entry("cell_count", "cell_count", 1),), values({"cell_count": 1})),)
     # The store holds the head's own run, a run of another tree: it is not the base run.
     head = world.head_document("head", tables)
@@ -377,30 +396,18 @@ def test_without_a_base_run_delta_reads_no_base_run_and_gives_the_command(world:
     assert view.command == f"booley measure --all {world.base.commit}"
     assert (view.base, view.base_run_id, view.problem) == (world.base.commit, None, None)
     assert (view.worsened, view.tests_dropped, view.toolchain_changes) == ((), (), ())
-    assert [p.name for p in (world.store._root).iterdir()] == [  # pyright: ignore[reportPrivateUsage]
-        world.head_keyed.key.project_tree
-    ]  # nothing was started or stored by the view
-
-
-def test_without_a_base_delta_reads_no_base_and_gives_no_command(world: World) -> None:
-    from booley.measurement.base_run import NoDelta
-
-    tables = (Table("synth", (Entry("cell_count", "cell_count", 1),), values({"cell_count": 1})),)
-    head = world.head_document("head", tables)
-
-    view = world.view_against(head, Base(None, None, None, "no default branch"))
-
-    assert [(d.missing, d.delta) for d in view.deltas] == [(NoDelta.NO_BASE, None)]
-    assert (view.base, view.command, view.problem, view.base_run_id) == (None, None, None, None)
+    kept = (world.repository / ".booley" / "common" / "measurements").iterdir()
+    assert [p.name for p in kept] == [world.head_keyed.key.project_tree]  # the view stored none
 
 
 def test_unreadable_base_run_is_reported_without_a_command(world: World) -> None:
-    from booley.measurement.base_run import NoDelta
-
     tables = (Table("synth", (Entry("cell_count", "cell_count", 1),), values({"cell_count": 1})),)
     head = world.head_document("head", tables)
     base_tree = git(world.repository, "rev-parse", f"{world.base.commit}^{{tree}}")
-    write(world.store._root / base_tree / "bad.json", "{not json")  # pyright: ignore[reportPrivateUsage]
+    write(
+        world.repository / ".booley" / "common" / "measurements" / base_tree / "bad.json",
+        "{not json",
+    )
 
     view = world.view(head)
 
@@ -410,8 +417,6 @@ def test_unreadable_base_run_is_reported_without_a_command(world: World) -> None
 
 
 def test_unmet_or_error_base_run_leaves_the_measured_run_unchanged(world: World) -> None:
-    from booley.measurement.run_document import is_measured
-
     entries = (Entry("cell_count_max", "cell_count", 95, bound=100),)
     cases = [
         (Verdict.UNMET, RunStatus.COMPLETED),

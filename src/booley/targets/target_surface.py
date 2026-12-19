@@ -6,10 +6,10 @@ JSON payloads; the terminal views of those payloads live in
 :mod:`booley.harness.targets_view`.
 
 Vocabulary (docs/GLOSSARY.md): a **Target** is a named FuseSoC ``.core`` build
-target, identified by ``(VLNV, name)`` (ADR 0030). "Doctor" means the Target
+target, identified by ``(VLNV, name)``. "Doctor" means the Target
 selects a smoke Flow in ``flow_options.booley.doctor``; "drivable" means the
 Booley Flow *could* run it (Flow/EDA-tool compatibility), selected or not. Health auditing
-(legacy upstream FuseSoC ``tools:`` authoring, missing ``tags:[tb]``, …) stays in doctor —
+(missing ``tags:[tb]``, …) stays in doctor —
 this module only describes, it never judges.
 """
 
@@ -23,15 +23,21 @@ from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 from booley.core.boundary import as_str_list
-from booley.core.build_paths import work_root_for
-from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.core_projection import lexical_stealth_path
+from booley.core.build_paths import (
+    BuildTreeLeaseError,
+    prepare_work_roots,
+    shared_work_root_lease,
+    work_root_for,
+)
+from booley.fusesoc import target_setup, target_sources
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TARGET_AWARE_FLOWS, TargetHandle
+from booley.targets.domain import TARGET_AWARE_FLOWS, FuseSocError, TargetHandle
 
 # Glob metacharacters: a `booley targets` positional containing any of these is
 # a filter pattern; anything else is a selection token for the detail view.
 _GLOB_CHARS = frozenset("*?[")
+# How long `booley targets <name>` waits for a build-tree lease a cleanup holds.
+_INSPECTION_LEASE_WAIT_S = 60.0
 
 
 def is_glob(token: str) -> bool:
@@ -125,6 +131,10 @@ class ResolvedDetail(TypedDict):
     rtl_hdl_sources: int
     rtl_include_dirs: int
     tb_files: int
+    rtl_hdl_source_paths: list[str]
+    rtl_include_dir_paths: list[str]
+    tb_file_paths: list[str]
+    user_files: list[str]
     sdc_files: list[str]
     xdc_files: list[str]
     build_root: str
@@ -150,8 +160,15 @@ class TargetDetailPayload(_SynthFields):
 
 
 def collect_surface(project_root: Path | str) -> TargetSurface:
-    """Build the public Target surface for *project_root* — YAML reads only."""
+    """Build the public Target surface for *project_root* — YAML reads only.
+
+    FuseSoC-rejected ``.core`` files are excluded from ``groups`` and reported in ``warnings``.
+    """
     return _surface_from_catalog(TargetCatalog.build(project_root))
+
+
+def _rejected_core_warning(core_file: Path, root: Path, reason: str) -> str:
+    return f"{_rel_to(core_file, root)}: FuseSoC rejects this .core (Targets unusable): {reason}"
 
 
 def _surface_from_catalog(catalog: TargetCatalog) -> TargetSurface:
@@ -170,14 +187,15 @@ def _surface_from_catalog(catalog: TargetCatalog) -> TargetSurface:
     flow_options = {
         entry.identity: catalog.declared_flow_options(entry) for entry in catalog.list()
     }
-    return TargetSurface(groups=groups, warnings=(), flow_options=flow_options)
+    warnings = tuple(
+        _rejected_core_warning(core_file, catalog.project_root, reason)
+        for core_file, reason in catalog.rejected_cores().items()
+    )
+    return TargetSurface(groups=groups, warnings=warnings, flow_options=flow_options)
 
 
 def filter_surface(
-    surface: TargetSurface,
-    *,
-    for_flow: str | None = None,
-    glob: str | None = None,
+    surface: TargetSurface, *, for_flow: str | None = None, glob: str | None = None
 ) -> TargetSurface:
     """Narrow *surface* to Targets *for_flow* could drive and/or a name glob.
 
@@ -187,20 +205,11 @@ def filter_surface(
     Raises :class:`ValueError` when *for_flow* is not a target-aware Booley Flow.
     """
 
-    if for_flow is not None:
-        from booley.targets.flow_names import canonical
-
-        for_flow = canonical(for_flow)
-
     def keep(entry: TargetHandle) -> bool:
         if for_flow is not None and for_flow not in entry.drivable_by:
             return False
         if glob is not None:
-            candidates = (
-                entry.name,
-                entry.selector,
-                f"{_vlnv_identity(entry.vlnv)}#{entry.name}",
-            )
+            candidates = (entry.name, entry.selector, f"{_vlnv_identity(entry.vlnv)}#{entry.name}")
             if not any(fnmatch.fnmatchcase(c, glob) for c in candidates):
                 return False
         return True
@@ -227,9 +236,9 @@ def _vlnv_identity(vlnv: str) -> str:
 
 
 def _rel_to(path: Path, root: Path) -> str:
-    """Project-relative POSIX display path (absolute when outside *root*)."""
+    """POSIX path relative to *root* (absolute when outside *root*)."""
     try:
-        return lexical_stealth_path(root, path).relative_to(root).as_posix()
+        return path.relative_to(root).as_posix()
     except ValueError:
         return str(path)
 
@@ -294,42 +303,77 @@ def surface_payload(
                 }
             )
         cores.append(
-            {
-                "vlnv": group.vlnv,
-                "core_file": _rel_to(group.core_file, root),
-                "targets": targets,
-            }
+            {"vlnv": group.vlnv, "core_file": _rel_to(group.core_file, root), "targets": targets}
         )
     return {"cores": cores, "warnings": warnings}
 
 
-def _resolved_error(
-    catalog: TargetCatalog, handle: TargetHandle, exc: fusesoc_registry.FuseSocError
-) -> str:
+def _resolved_error(catalog: TargetCatalog, handle: TargetHandle, exc: FuseSocError) -> str:
     """First line of a resolution failure, plus the hint the first line would drop."""
     message = str(exc).strip()
     first_line = message.splitlines()[0] if message else type(exc).__name__
     try:
         missing = catalog.unprovided_dependencies(handle)
-    except fusesoc_registry.FuseSocError:  # catalog drifted mid-failure: keep the original line
+    except FuseSocError:  # catalog drifted mid-failure: keep the original line
         return first_line
     if missing:
-        return f"{first_line} {fusesoc_registry.unprovided_dependency_hint(missing)}"
+        return f"{first_line} {target_sources.unprovided_dependency_hint(missing)}"
     return first_line
 
 
-def _resolved_detail(resolved: fusesoc_registry.ResolvedTarget, root: Path) -> ResolvedDetail:
+def _resolved_detail(resolved: target_setup.ResolvedTarget, root: Path) -> ResolvedDetail:
+    build_root = resolved.build_root.resolve()
+    rtl_hdl_source_paths = [f.name for f in resolved.rtl_hdl_source_files]
+    rtl_include_dir_paths = [_rel_to(d, build_root) for d in resolved.rtl_include_dirs]
+    tb_file_paths = [f.name for f in resolved.tb_files]
+    user_files = [f.name for f in resolved.user_files]
     return {
         "toplevel": resolved.toplevel,
         "eda_tool": resolved.configured_eda_tool,
         "cocotb_module": resolved.cocotb_module,
         "parameters": dict(resolved.parameters),
-        "rtl_hdl_sources": len(resolved.rtl_hdl_source_files),
-        "rtl_include_dirs": len(resolved.rtl_include_dirs),
-        "tb_files": len(resolved.tb_files),
+        "rtl_hdl_sources": len(rtl_hdl_source_paths),
+        "rtl_include_dirs": len(rtl_include_dir_paths),
+        "tb_files": len(tb_file_paths),
+        "rtl_hdl_source_paths": rtl_hdl_source_paths,
+        "rtl_include_dir_paths": rtl_include_dir_paths,
+        "tb_file_paths": tb_file_paths,
+        "user_files": user_files,
         "sdc_files": [f.name for f in resolved.sdc_files],
         "xdc_files": [f.name for f in resolved.xdc_files],
         "build_root": _rel_to(resolved.build_root, root),
+    }
+
+
+def _base_detail_payload(
+    catalog: TargetCatalog,
+    handle: TargetHandle,
+    rejection: str | None,
+    synth_tools: SynthToolsResolver,
+) -> TargetDetailPayload:
+    warnings: list[str] = []
+    if rejection is not None:
+        warnings.append(_rejected_core_warning(handle.core_file, catalog.project_root, rejection))
+        drivable_by: list[str] = []
+        synth_fields: _SynthFields = {"synth_mode": None, "frontend": None, "eda_tools": None}
+    else:
+        drivable_by = list(handle.drivable_by)
+        synth_fields = _synth_fields(
+            handle, catalog.declared_flow_options(handle), synth_tools, warnings
+        )
+    return {
+        "name": handle.name,
+        "selector": handle.selector,
+        "vlnv": handle.vlnv,
+        "core_file": _rel_to(handle.core_file, catalog.project_root),
+        "flow": handle.flow,
+        "eda_tool": handle.eda_tool,
+        "cocotb_module": handle.cocotb_module,
+        "toplevel": handle.declared_toplevel or None,
+        "doctor_flows": list(handle.doctor_flows),
+        "drivable_by": drivable_by,
+        "warnings": warnings,
+        **synth_fields,
     }
 
 
@@ -338,7 +382,7 @@ def detail_payload(
     token: str,
     *,
     resolve: bool = True,
-    fusesoc_cmd: Sequence[str] = fusesoc_registry.DEFAULT_FUSESOC_CMD,
+    fusesoc_cmd: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     synth_tools: SynthToolsResolver,
@@ -351,46 +395,30 @@ def detail_payload(
     ambiguous *token*\\ s DO raise (:class:`booley.targets.domain.UnknownTargetError`
     / :class:`booley.targets.domain.AmbiguousTargetError`) — their messages already
     name the candidates. The remaining keyword arguments mirror
-    :func:`fusesoc_registry.resolve_target_handle`.
+    :func:`target_setup.resolve_target_handle`.
     """
     root = Path(project_root)
     catalog = TargetCatalog.build(root)
     handle = catalog.select(token)
-    surface = _surface_from_catalog(catalog)
-    entry = next(e for e in surface.entries() if e.selector == handle.selector)
-    selected = entry
-    warnings = list(surface.warnings)
-    synth_fields = _synth_fields(
-        entry, surface.flow_options.get(entry.identity, {}), synth_tools, warnings
-    )
-
-    payload: TargetDetailPayload = {
-        "name": selected.name,
-        "selector": entry.selector,
-        "vlnv": selected.vlnv,
-        "core_file": _rel_to(selected.core_file, root),
-        "flow": selected.flow,
-        "eda_tool": selected.eda_tool,
-        "cocotb_module": selected.cocotb_module,
-        "toplevel": entry.declared_toplevel or None,
-        "doctor_flows": list(entry.doctor_flows),
-        "drivable_by": list(entry.drivable_by),
-        "warnings": warnings,
-        **synth_fields,
-    }
+    rejection = catalog.rejected_cores().get(handle.core_file)
+    payload = _base_detail_payload(catalog, handle, rejection, synth_tools)
     if not resolve:
+        return payload
+    if rejection is not None:
+        rel = _rel_to(handle.core_file, catalog.project_root)
+        payload["resolved_error"] = f"FuseSoC rejected {rel}: {rejection}"
         return payload
 
     build_root = work_root_for(root, "targets", handle.selector)
+    prepare_work_roots(root)
     try:
-        resolved = fusesoc_registry.resolve_target_handle(
-            handle,
-            build_root=build_root,
-            fusesoc_cmd=fusesoc_cmd,
-            env=env,
-            runner=runner,
-        )
-    except fusesoc_registry.FuseSocError as exc:
+        with shared_work_root_lease(build_root, timeout_s=_INSPECTION_LEASE_WAIT_S):
+            resolved = target_setup.resolve_target_handle(
+                handle, build_root=build_root, fusesoc_cmd=fusesoc_cmd, env=env, runner=runner
+            )
+    except BuildTreeLeaseError as exc:
+        payload["resolved_error"] = str(exc)
+    except FuseSocError as exc:
         payload["resolved_error"] = _resolved_error(catalog, handle, exc)
     else:
         payload["resolved"] = _resolved_detail(resolved, root)

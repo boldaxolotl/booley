@@ -1,3 +1,5 @@
-# Packaging tools: publish.yml, docker-publish.yml, deep-tests.yml, and the test.yml build-dist job.
+# Packaging tools and the setuptools build backend: the input of requirements-build.lock.
+# Workflows install only the hashed lock, through .github/actions/packaging-tools.
 build==1.6.1
 twine==7.0.0
+setuptools==84.2.1

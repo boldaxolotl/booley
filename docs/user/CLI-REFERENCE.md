@@ -15,17 +15,20 @@ in the wrong place stops and prints how to run it in the right one.
 
 | Location | Public commands, in order |
 |---|---|
-| Sandbox | `chat`, `dashboard`, `flow`, `measure`, `specialist`, `worktree` |
-| Either | `cheat`, `coverage`, `doctor`, `help`, `init`, `resources`, `targets` |
-| Host-only | `auth`, `bootstrap`, `eda`, `projects` |
+| Sandbox | `dashboard`, `doctor`, `flow`, `measure`, `specialist`, `worktree` |
+| Either | `cheat`, `coverage`, `help`, `init`, `resources`, `targets` |
+| Host-only | `auth`, `bootstrap`, `eda`, `host`, `projects` |
 
 `booley flow` and `booley specialist` run and list only in the Sandbox, but
 `booley flow <name> --help` and `booley specialist <name> --help` also work on
-the host inside an initialized Project. `booley targets` lists Targets
+the host inside an initialized Project. `booley auth --status` also runs inside
+the Sandbox to report in-Sandbox sign-in state. `booley targets` lists Targets
 anywhere; showing one Target in full detail needs the Sandbox.
-`booley cheat --metrics` lists a Project's Targets, so it needs an initialized Project.
+`booley cheat --metrics` lists a Project's Targets, so it needs an initialized
+Project.
 
-`booley help` and `booley --help` print the same command list.
+`booley help`, `booley --help` and bare `booley` print the same command list;
+on the host, bare `booley` adds a getting-started hint.
 `booley --version` prints the version, plus its commit and that commit's UTC
 date when known. [A few more commands](#commands-for-skills) serve the agent's
 skills and stay out of that list.
@@ -38,10 +41,14 @@ booley bootstrap --update         # rerun after every Booley upgrade
 booley bootstrap --check-only     # report pending work; change nothing
 booley bootstrap --egress unproxied  # record the Sandbox egress mode, then bootstrap
 booley init                       # set up the Project in the current directory
-booley auth                       # save a long-lived Claude login so long runs stay signed in
-booley auth --cli codex           # the same for Codex: paste an API key
-booley auth --status              # show which login each agent would use
+booley auth --cli codex           # save an OpenAI API key for Codex
+booley auth --cli codex --clear   # remove the saved Codex API key
+booley auth --status              # show auth status (run in Sandbox for subscription)
+booley host doctor                # check the host's readiness; change nothing
 ```
+
+Inside a Project, `booley host doctor` also runs before Host Bootstrap
+([Check the host only](DOCTOR.md#check-the-host-only)).
 
 Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);
 `init` and its options in [SETUP.md](SETUP.md); logins and billing in
@@ -50,59 +57,62 @@ Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);
 ### Work in the Sandbox · container
 
 ```bash
-booley                            # open the Developer Agent (same as booley chat)
-booley chat --cli codex           # open another Agent CLI your Project allows
-booley chat --name uart-fix       # label the session: the tab and Dashboard show S3 · uart-fix
-booley chat --new-worktree        # start in a new worktree s<N> even if the main checkout is free
-booley chat --here                # start in the main checkout even if it is in use (in a linked worktree: stay there)
-booley chat --resume <id>         # Claude: arguments after chat and its options go to the agent CLI
-booley chat resume --last         # Codex: the same, with its own subcommands
-booley chat -- --help             # the agent CLI's help (Booley's is booley chat --help)
-booley dashboard                  # sessions and Jobs; see Usage
-booley dashboard --web            # serve each worktree's Jobs page and JSON (--port PORT, default 8090)
+booley dashboard                  # serve each worktree's Dashboard page and JSON (--port PORT, default 8090)
+booley doctor                     # check setup and environment health
+booley doctor --concise           # show only problems
+booley doctor --deep              # also run short real simulations, lints, syntheses, and FPGA implementations
+booley doctor --deep --skip-agent-checks   # skip the agent login and provider checks
 booley measure                    # measure HEAD against its committed metrics.toml and store the run
 booley measure <sha> --base <sha> # measure another commit; compare with another Base
 booley measure --all --json       # evaluate every table after a failure; print the report as JSON
 booley measure --again            # measure again even when the commit is already Measured
 booley measure --target <name>    # measure one Target's tables only
-booley measure --validate         # check .booley/metrics.toml; measures nothing
+booley measure --validate         # check .booley/config/metrics.toml; measures nothing
 ```
 
-- Booley's `chat` options are read only before the agent's own arguments.
-  Claude's own `--name` is `booley chat -- --name <name>`.
-- `--new-worktree` and `--here` are mutually exclusive.
-- `--name` takes 1-32 ASCII letters, digits, spaces, `.`, `_` or `-`, starting
-  with a letter or digit; an invalid name exits with status 2.
-- `--new-worktree` is refused when you run it from inside a linked worktree.
-- If Booley cannot reserve a session handle for a worktree launch, it exits
-  with status 2 and suggests `--here`.
-- `booley dashboard --web` serves a page and JSON on `127.0.0.1` until you
-  stop it, on port 8090 unless `--port` names another; `--port` needs `--web`.
+- `booley dashboard` serves a page and JSON on `127.0.0.1` until you stop it,
+  on port 8090 unless `--port` names another. A Sandbox with Booley UI already
+  runs this server on 8090, so to start another, pass `--port`.
   Open `http://127.0.0.1:<port>/?worktree=<absolute path>` for a worktree's
-  page, which refreshes every 3 s.
+  page, which refreshes every 3 s. Without `?worktree=`, `/` lists the main
+  checkout and Booley UI's worktrees to pick from, or goes to the main checkout
+  when it is the only one. The page's **Run** button launches enabled built-in
+  Booley Flows and Specialists as Standalone Jobs in that worktree
+  ([The dashboard](USAGE.md#the-dashboard)). It also serves scoped waveform
+  views, opened in Booley UI's preview panel, and adds **Waveform** links on
+  finished traced simulation Job cards
+  ([Viewing waveforms](USAGE.md#viewing-waveforms)). For a worktree whose
+  `metrics.toml`
+  declares Target Metrics, the header shows its Measurement status and links to
+  the rendered Measurement Report when one exists.
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
   a linked worktree with that worktree's Jobs only: the unfinished Jobs, the
-  newest 50 finished Jobs with a `report_url` for each report, and the
-  Sandbox's CPU, memory, disk and Job admission figures. A missing, relative or
-  unknown `worktree` gets a JSON error (status 400 or 404) and no Jobs.
+  newest 50 finished Jobs by default (set `results_limit` to any positive
+  integer or `all`) with a `report_url` (HTML report page), `raw_report_url`
+  (raw JSON) for each report, and `links` for the Job log, artifacts, and
+  Specialist transcripts, aggregate `total`, `passed`, and `failed` counts over
+  all retained finished Jobs of the worktree plus a boolean `truncated` flag
+  when older finished Jobs are omitted, and the Sandbox's CPU, memory, disk and
+  Job admission figures. A Job started from an agent's thread has an `owner`.
+  For Claude it is the thread's Booley UI title, else the agent and a short
+  thread id. For Codex it is the agent and the time the Job was submitted. A
+  Standalone Job's `owner` is `you`. A missing, relative or unknown `worktree`,
+  or an invalid `results_limit`, gets a JSON error (status 400 or 404) and no
+  Jobs.
 
 Sessions and parallel work are explained in
 [Several agents at once](USAGE.md#several-agents-at-once), and measuring in
-[Metric-Driven Development](METRIC-DRIVEN-DEVELOPMENT.md). The Dashboard opens
-by itself when you attach to the container; see
-[The dashboard](USAGE.md#the-dashboard).
+[Metric-Driven Development](METRIC-DRIVEN-DEVELOPMENT.md). Doctor also runs by
+itself at certain points; see [Doctor](DOCTOR.md).
 
 ### Worktrees
 
 ```bash
-booley worktree new <name>               # a linked worktree for parallel work
-booley worktree list                     # each worktree's branch, changes, and use
-booley worktree rm <name> [--force]      # remove a worktree, keeping its evidence and branches
-booley worktree gc [--older-than AGE]    # remove idle worktrees (default: a week), where safe
+booley worktree prepare [PATH]           # give a worktree made with Git or Booley UI its own Booley Directory
 ```
 
-Run them in a container terminal. What each one creates, checks, and keeps is
-in [Worktrees](WORKTREES.md).
+Run it in a container terminal. What it creates, checks, and keeps is in
+[Worktrees](WORKTREES.md).
 
 ### Run a Flow or a Specialist · container
 
@@ -130,18 +140,16 @@ booley cheat --all                # the whole cheatsheet
 booley cheat --metrics            # the measuring rules, then each Target's metrics as metrics.toml text (needs a Project)
 booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
 booley coverage uncovered <coverage.json> --metric branch --source rtl/fifo.sv
-booley doctor                     # check setup and environment health
-booley doctor --concise           # show only problems
-booley doctor --deep              # also run short real simulations, lints, syntheses, and FPGA implementations
-booley doctor --deep --skip-agent-checks   # skip the agent login and provider checks
+booley coverage uncovered <coverage.json> --waiver-entries  # pasteable waiver entries
+booley coverage convert-waivers   # convert v1 approval-record waiver files to v2 entries
 booley targets                    # list Targets
 booley targets --for sim          # only Targets a Flow can use
 booley targets <name>             # one Target in detail (Sandbox)
-booley resources                  # peak memory and run time per Target and Job phase, and per Specialist
+booley targets <name> --files     # one Target in detail with untruncated resolved file lists (Sandbox)
+booley resources                  # peak memory and run time per Target and Job phase
 booley resources --json           # the same, machine-readable
 ```
 
-Doctor also runs by itself at certain points; see [Doctor](DOCTOR.md).
 Targets are explained in [TARGETS.md](TARGETS.md), resource history in
 [Job resource history](CONFIG.md#job-resource-history), and the coverage
 listing in [Finding uncovered points](COVERAGE.md#finding-uncovered-points).
@@ -152,9 +160,7 @@ listing in [Finding uncovered points](COVERAGE.md#finding-uncovered-points).
 booley projects                          # list known Projects and their EDA Grants
 booley projects discover <dir>...        # find existing Projects under these directories
 booley projects forget <project>         # forget a Project and list what it still holds in Docker
-booley projects forget --purge <project> # also remove its unused images and state volumes
-booley projects prune-keepers            # preview images left by earlier forgets
-booley projects prune-keepers --confirm <digest>   # remove exactly that preview
+booley projects forget --purge <project> # also remove its unused managed image tags and state volumes
 booley projects prune-stamps [<project>...]   # list, or remove, stamps of deleted Projects
 ```
 
@@ -183,9 +189,8 @@ These commands exist mainly for the agent's skills and are left out of
 
 | Command | Where | What it's for |
 |---|---|---|
-| `booley session` | host | Start, enter, or stop the Sandbox without VS Code; see [SANDBOX.md](SANDBOX.md#entering-the-sandbox-without-vs-code) |
+| `booley session` | host | Start, enter, or stop the Sandbox; see [SANDBOX.md](SANDBOX.md#entering-the-sandbox) |
 | `booley upgrade` | either | Review a Booley upgrade; see [Upgrade review](DOCTOR.md#upgrade-review) |
-| `booley feedback` | either | Record Booley bugs and impressions; use `/booley-feedback` instead |
 | `booley cleanup` | either | Remove a skill's scratch files |
 
 ## Selecting a Project
@@ -202,10 +207,12 @@ booley session -C ../other status
 ```
 
 Give it once, before or after the command name. Every command that works on a
-Project accepts it; `bootstrap`, `projects`, and `eda` don't, because they work
-on the whole machine. Inside the Sandbox, `booley -C <path>` picks the Project
-the Developer Agent opens in. The directory must exist; only `booley init`
-accepts one that Booley hasn't set up yet.
+Project accepts it except `coverage` (run `coverage convert-waivers` and
+`coverage uncovered --waiver-entries` from inside the Project checkout);
+`bootstrap`, `projects`, and `eda` don't, because they work on the whole
+machine. Inside the Sandbox, `booley -C <path>` picks the Project the Developer
+Agent opens in. The directory must exist; only `booley init` accepts one that
+Booley hasn't set up yet.
 
 If a command misbehaves or this page is wrong, see
 [When Booley itself misbehaves](USAGE.md#when-booley-itself-misbehaves).

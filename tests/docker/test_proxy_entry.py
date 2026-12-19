@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import signal
+import socket
 import sys
+import threading
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
+from tests.time_budget import hang_guard_s
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "src"))
 sys.path.insert(
@@ -15,133 +19,78 @@ sys.path.insert(
 )
 
 
-class TestMainEnvParsing:
-    """Test environment variable parsing in main()."""
+@pytest.mark.parametrize(
+    "variable,value,reason",
+    [
+        ("PROXY_PORT", "notanumber", "must be an integer"),
+        ("PROXY_ALLOWLIST", "not json", "not valid JSON"),
+        ("PROXY_ALLOWLIST", '{"not": "array"}', "must be a JSON array"),
+        # A non-string entry would reach .lower() mid-request.
+        ("PROXY_ALLOWLIST", '["ok.com", 123]', "entries must be strings"),
+    ],
+)
+def test_invalid_environment_exits_with_its_reason(monkeypatch, variable, value, reason):
+    import proxy_entry
 
-    @patch("proxy_entry.EgressProxy")
-    @patch("proxy_entry.signal.signal")
-    def test_default_port(self, mock_signal, mock_proxy_cls, monkeypatch):
-        monkeypatch.delenv("PROXY_PORT", raising=False)
-        monkeypatch.delenv("PROXY_ALLOWLIST", raising=False)
-        mock_proxy = MagicMock()
-        mock_proxy.port = 8080
-        mock_proxy.stats = MagicMock(allowed=0, blocked=0, errors=0, blocked_log=[])
-        mock_proxy_cls.return_value = mock_proxy
+    monkeypatch.setenv("PROXY_PORT", "0")
+    monkeypatch.setenv(variable, value)
 
-        stop_event = MagicMock()
-        stop_event.wait = MagicMock(return_value=True)
-        with patch("proxy_entry.threading.Event", return_value=stop_event):
-            import proxy_entry
-
-            proxy_entry.main()
-
-        mock_proxy_cls.assert_called_once_with(port=8080, host="0.0.0.0", allowlist=None)
-
-    @patch("proxy_entry.EgressProxy")
-    @patch("proxy_entry.signal.signal")
-    def test_custom_port(self, mock_signal, mock_proxy_cls, monkeypatch):
-        monkeypatch.setenv("PROXY_PORT", "9090")
-        monkeypatch.delenv("PROXY_ALLOWLIST", raising=False)
-        mock_proxy = MagicMock()
-        mock_proxy.port = 9090
-        mock_proxy.stats = MagicMock(allowed=0, blocked=0, errors=0, blocked_log=[])
-        mock_proxy_cls.return_value = mock_proxy
-
-        stop_event = MagicMock()
-        stop_event.wait = MagicMock(return_value=True)
-        with patch("proxy_entry.threading.Event", return_value=stop_event):
-            import proxy_entry
-
-            proxy_entry.main()
-
-        mock_proxy_cls.assert_called_once_with(port=9090, host="0.0.0.0", allowlist=None)
-
-    def test_invalid_port_exits(self, monkeypatch):
-        monkeypatch.setenv("PROXY_PORT", "notanumber")
-        with pytest.raises(SystemExit):
-            import proxy_entry
-
-            proxy_entry.main()
-
-    def test_invalid_allowlist_json_exits(self, monkeypatch):
-        monkeypatch.setenv("PROXY_PORT", "8080")
-        monkeypatch.setenv("PROXY_ALLOWLIST", "not json")
-        with pytest.raises(SystemExit):
-            import proxy_entry
-
-            proxy_entry.main()
-
-    def test_allowlist_not_array_exits(self, monkeypatch):
-        monkeypatch.setenv("PROXY_PORT", "8080")
-        monkeypatch.setenv("PROXY_ALLOWLIST", '{"not": "array"}')
-        with pytest.raises(SystemExit):
-            import proxy_entry
-
-            proxy_entry.main()
-
-    def test_allowlist_non_string_element_exits(self, monkeypatch):
-        # A non-string element would reach allowed.lower() in
-        # EgressProxy._is_allowed and raise AttributeError mid-request.
-        monkeypatch.setenv("PROXY_PORT", "8080")
-        monkeypatch.setenv("PROXY_ALLOWLIST", '["ok.com", 123]')
-        with pytest.raises(SystemExit):
-            import proxy_entry
-
-            proxy_entry.main()
-
-    @patch("proxy_entry.EgressProxy")
-    @patch("proxy_entry.signal.signal")
-    def test_valid_allowlist(self, mock_signal, mock_proxy_cls, monkeypatch):
-        monkeypatch.setenv("PROXY_PORT", "8080")
-        monkeypatch.setenv("PROXY_ALLOWLIST", '["example.com", "api.test.io"]')
-        mock_proxy = MagicMock()
-        mock_proxy.port = 8080
-        mock_proxy.stats = MagicMock(allowed=1, blocked=2, errors=0, blocked_log=["x"])
-        mock_proxy_cls.return_value = mock_proxy
-
-        stop_event = MagicMock()
-        stop_event.wait = MagicMock(return_value=True)
-        with (
-            patch("proxy_entry.threading.Event", return_value=stop_event),
-            patch("builtins.print"),
-        ):
-            import proxy_entry
-
-            proxy_entry.main()
-
-        mock_proxy_cls.assert_called_once_with(
-            port=8080,
-            host="0.0.0.0",
-            allowlist=["example.com", "api.test.io"],
-        )
+    with pytest.raises(SystemExit, match=reason):
+        proxy_entry.main()
 
 
-class TestStatsOutput:
-    @patch("proxy_entry.EgressProxy")
-    @patch("proxy_entry.signal.signal")
-    def test_prints_stats_json_on_shutdown(self, mock_signal, mock_proxy_cls, monkeypatch, capsys):
-        monkeypatch.delenv("PROXY_PORT", raising=False)
-        monkeypatch.delenv("PROXY_ALLOWLIST", raising=False)
-        mock_proxy = MagicMock()
-        mock_proxy.port = 8080
-        mock_proxy.stats = MagicMock(
-            allowed=5,
-            blocked=3,
-            errors=1,
-            blocked_log=["CONNECT evil.com:443"],
-        )
-        mock_proxy_cls.return_value = mock_proxy
+@pytest.mark.parametrize(
+    "allowlist,listening,status,counted",
+    [
+        pytest.param(None, True, b"403", "blocked", id="defaults-only"),
+        pytest.param('["127.0.0.1"]', True, b"200", "allowed", id="env-allowlist"),
+        pytest.param('["127.0.0.1"]', False, b"502", "errors", id="unreachable-target"),
+    ],
+)
+def test_entry_serves_until_sigterm_and_prints_stats(
+    monkeypatch, caplog, capsys, allowlist, listening, status, counted
+):
+    import proxy_entry
 
-        stop_event = MagicMock()
-        stop_event.wait = MagicMock(return_value=True)
-        with patch("proxy_entry.threading.Event", return_value=stop_event):
-            import proxy_entry
+    monkeypatch.setenv("PROXY_PORT", "0")
+    monkeypatch.delenv("PROXY_ALLOWLIST", raising=False)
+    if allowlist:
+        monkeypatch.setenv("PROXY_ALLOWLIST", allowlist)
+    handlers = {}
+    registered = threading.Event()
 
-            proxy_entry.main()
+    def record(signum, handler):
+        handlers[signum] = handler
+        if signum == signal.SIGINT:
+            registered.set()
 
-        captured = capsys.readouterr()
-        data = json.loads(captured.out.strip())
-        assert data["allowed"] == 5
-        assert data["blocked"] == 3
-        assert data["errors"] == 1
-        assert "CONNECT evil.com:443" in data["blocked_log"]
+    # The process's signal table: main() runs off the main thread, as no signal is sent.
+    monkeypatch.setattr(proxy_entry.signal, "signal", record)
+    caplog.set_level(logging.INFO, logger="proxy_entry")
+    entry = threading.Thread(target=proxy_entry.main, daemon=True)
+    with socket.socket() as upstream:
+        # A bound socket that does not listen holds its port and refuses connections.
+        upstream.bind(("127.0.0.1", 0))
+        if listening:
+            upstream.listen()
+        target = f"127.0.0.1:{upstream.getsockname()[1]}"
+        entry.start()
+        try:
+            assert registered.wait(timeout=hang_guard_s())
+            ready = next(r for r in caplog.records if r.msg.startswith("Proxy ready on port"))
+            port = ready.args[0]
+            assert port != 8080  # PROXY_PORT=0 was honored: no ephemeral range holds 8080
+            with socket.create_connection(("127.0.0.1", port), timeout=hang_guard_s()) as client:
+                client.sendall(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+                with client.makefile("rb") as response:
+                    assert response.readline().split(b" ")[1] == status
+        finally:
+            if signal.SIGTERM in handlers:
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+            entry.join(timeout=hang_guard_s())
+
+    assert not entry.is_alive()
+    assert json.loads(capsys.readouterr().out) == {
+        **{"allowed": 0, "blocked": 0, "errors": 0, counted: 1},
+        "blocked_log": [f"CONNECT {target}"] if counted == "blocked" else [],
+    }

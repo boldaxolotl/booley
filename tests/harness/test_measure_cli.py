@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -38,17 +39,19 @@ from booley.measurement.run_key import resolve_measurement_key
 from booley.measurement.run_store import MeasurementStore
 from booley.measurement.verdicts import FlowFailed, FlowValues, evaluate_table
 from booley.runtime import job_records
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.flows.sim.test_coverage_record import _POINT_ID
+from tests.flows.sim.test_coverage_waiver_entries import _document, _entry
 from tests.harness.test_checkout_flow import git
 from tests.measurement.metrics_project_support import EXAMPLE_METRICS, write_metrics_project
+from tests.sandbox_venue_fake import place
 from tests.time_budget import scaled
 
 
 def _measure(monkeypatch: pytest.MonkeyPatch, project: Path, *arguments: str) -> int:
     """Run the real entry point as ``booley -C <project> measure <arguments>`` in a Sandbox."""
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: True)
-    # Windows has no mountinfo, which reads as an issued Sandbox that mounts no ``/work``.
-    hand_written = cli.runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX
-    monkeypatch.setattr(cli.runtime_context, "runtime_location", lambda: hand_written)
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # no proxy restoration into os.environ
     monkeypatch.setattr(sys, "argv", ["booley", "-C", str(project), "measure", *arguments])
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)  # main() quiets a Ctrl-C's traceback
     return cli.main()
@@ -72,6 +75,13 @@ def _listing(project: Path) -> list[str]:
             id="table-free",
         ),
         pytest.param(None, ["no metrics.toml", "declares nothing"], id="no-file"),
+        pytest.param(
+            '[sim_metrics.queue_depth]\nbetter = "lower"\nunit = "entries"\n'
+            '[sim_metrics.ipc]\nbetter = "higher"\n'
+            '[sim_core.sim]\n"smoke.queue_depth_max" = 4\ntrack = ["smoke.ipc"]\n',
+            ["metrics.toml is valid: 1 table", "[sim_core.sim] 1 bounds, 1 tracked"],
+            id="custom-metrics",
+        ),
     ],
 )
 def test_validate_a_loadable_file_exits_zero_and_writes_nothing(
@@ -87,6 +97,73 @@ def test_validate_a_loadable_file_exits_zero_and_writes_nothing(
     out = capsys.readouterr().out
     assert [text for text in said if text not in out] == []
     assert _listing(tmp_path) == before
+
+
+# The four ways to name a test metric, in a coverage default and in a coverage table.
+_TEST_METRIC_FORMS = (
+    'tests_failed_max = 0\ntrack = ["tests_total"]\noff = ["tests_failed_max"]\n'
+    'notes = { tests_failed_max = "every test passes \U0001f600" }\n'
+)
+
+
+def test_validate_lists_each_test_metric_of_a_coverage_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_metrics_project(
+        tmp_path,
+        "[defaults.sim]\ntests_failed_max = 0\n"
+        f"[defaults.coverage]\n{_TEST_METRIC_FORMS}[sim_core.coverage]\n{_TEST_METRIC_FORMS}"
+        '[sim_fifo.coverage]\nline_coverage_min = 90\n[sim_fifo.sim]\ntrack = ["tests_total"]\n',
+    )
+    expected = [
+        f"[defaults.coverage] {key}: `[defaults.<flow>]` holds bounds only; "
+        "put it in a Target table"
+        for key in ("track", "off", "notes")
+    ]
+    forms = [
+        ("defaults", "tests_failed_max", "tests_failed_max = 0"),
+        ("sim_core", "tests_failed_max", "tests_failed_max = 0"),
+        ("sim_core", "tests_total", 'track = ["tests_total"]'),
+        ("sim_core", "tests_failed_max", 'off = ["tests_failed_max"]'),
+        (
+            "sim_core",
+            "tests_failed_max",
+            'notes = { tests_failed_max = "every test passes \U0001f600" }',
+        ),
+    ]
+    expected += [
+        f"[{target}.coverage] {key}: a `coverage` table declares coverage metrics only\n"
+        f"  write instead: [{target}.sim]\n  write instead: {line}"
+        for target, key, line in forms
+    ]
+    expected.append("ERROR: metrics.toml has 8 load errors")
+
+    assert _measure(monkeypatch, tmp_path, "--validate") == 2
+    assert capsys.readouterr().err == "\n".join(expected) + "\n"
+
+
+def test_validate_moves_a_coverage_test_metric_whatever_its_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_metrics_project(
+        tmp_path,
+        '[defaults.coverage]\ntests_failed_max = "0%"\n[sim_core.coverage]\n'
+        "tests_total_min = -1\nnotes = { tests_total_min = 1 }\n",
+    )
+    forms = [
+        ("defaults", "tests_failed_max", 'tests_failed_max = "0%"'),
+        ("sim_core", "tests_total_min", "tests_total_min = -1"),
+        ("sim_core", "tests_total_min", "notes = { tests_total_min = 1 }"),
+    ]
+    expected = [
+        f"[{target}.coverage] {key}: a `coverage` table declares coverage metrics only\n"
+        f"  write instead: [{target}.sim]\n  write instead: {line}"
+        for target, key, line in forms
+    ]
+    expected.append("ERROR: metrics.toml has 3 load errors")
+
+    assert _measure(monkeypatch, tmp_path, "--validate") == 2
+    assert capsys.readouterr().err == "\n".join(expected) + "\n"
 
 
 BOUND_IS_ABSOLUTE = "; a bound is an absolute number, not a percentage"
@@ -121,6 +198,15 @@ BOUND_IS_ABSOLUTE = "; a bound is an absolute number, not a percentage"
                 "got 'zero'\n",
             ],
             id="percentage",
+        ),
+        pytest.param(
+            '[sim_metrics.Bad]\nbetter = "up"\n[sim_metrics.ipc]\nbetter = "sideways"\n',
+            [
+                "[sim_metrics.Bad]",
+                "[sim_metrics.ipc] better: must be 'lower' or 'higher'",
+                "metrics.toml has 3 load errors",
+            ],
+            id="sim-metrics",
         ),
     ],
 )
@@ -165,7 +251,7 @@ def test_validate_warns_on_a_clock_no_stored_run_reported(
     assert "metrics.toml is valid: 1 table" in captured.out
     assert captured.err == ""
 
-    keyed = KeyedCommit(MeasurementKey("0" * 40, None), "1" * 40, "m", (), None)
+    keyed = KeyedCommit(MeasurementKey("0" * 40, None), "1" * 40, "m", ())
     identity = "::synth_core:0#synth_core"
     store = MeasurementStore(tmp_path / ".booley")
     first = make_run(
@@ -296,12 +382,40 @@ def job_dir(project: Path) -> Path:
 
 
 def stored_runs(project: Path) -> list[Path]:
-    return sorted((project / ".booley" / "measurements").glob("*/*.json"))
+    return sorted((project / ".booley" / "common" / "measurements").glob("*/*.json"))
 
 
 def key_of(project: Path):
     commit = git(project, "rev-parse", "HEAD")
     return resolve_measurement_key(project, commit).key
+
+
+def dashboard_session(monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
+    """Keep this session's Job records where the Project's web Dashboard scans them."""
+    logs = project / ".booley" / "common" / "job_logs" / "sess"
+    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(logs / ".runtime"))
+
+
+def dashboard_results(project: Path, flow: str) -> list[tuple[str, Any]]:
+    """Each *flow* Results row of the web Dashboard, newest first: result and linked report."""
+    from starlette.testclient import TestClient
+
+    from booley.harness.dashboard.web import create_app
+
+    app = create_app(project, project / ".booley", cgroup=project / "no-cgroup")
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        snapshot = client.get("/api/snapshot", params={"worktree": str(project)}).json()
+        return [
+            (
+                row["result"],
+                None
+                if row["raw_report_url"] is None
+                else client.get(row["raw_report_url"]).json(),
+            )
+            for row in snapshot["results"]["jobs"]
+            if row["flow"] == flow
+        ]
 
 
 def test_unmet_and_error_together_exit_two(
@@ -318,6 +432,8 @@ def test_unmet_and_error_together_exit_two(
     verdicts = {r["verdict"] for t in json.loads(path.read_text())["tables"] for r in t["results"]}
     assert verdicts == {"unmet", "error"}
     assert job_record(project).exit_code == 2
+    [(result, served)] = dashboard_results(project, "measure")
+    assert (result, served and served["run_id"]) == ("ERROR", path.stem)
 
 
 @pytest.mark.parametrize(
@@ -369,9 +485,10 @@ def test_a_refused_measurement_exits_two_and_stores_nothing(
     *_, refusal, rule = capsys.readouterr().err.rstrip().splitlines()
     assert said in refusal and rule == ERROR_RULE
     assert steps == []
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     assert not (job_dir(project) / "measurements").exists()
     assert (job_record(project).status, job_record(project).exit_code) == ("failed", 2)
+    assert dashboard_results(project, "measure") == [("ERROR", None)]
 
 
 def test_a_load_error_in_the_checkout_exits_two_and_stores_nothing(
@@ -379,7 +496,7 @@ def test_a_load_error_in_the_checkout_exits_two_and_stores_nothing(
 ) -> None:
     project = committed_project(tmp_path, "[nope.lint]\nwarnings_max = 0\n")
     # The working tree's copy is valid: only the committed one is a load error.
-    (project / ".booley" / "metrics.toml").write_bytes(ONE_LINT_TABLE.encode())
+    (project / ".booley" / "config" / "metrics.toml").write_bytes(ONE_LINT_TABLE.encode())
     steps = script_children(monkeypatch, lambda *_: pytest.fail("no child may run"))
 
     assert run_command(monkeypatch, project) == 2
@@ -387,7 +504,7 @@ def test_a_load_error_in_the_checkout_exits_two_and_stores_nothing(
     err = capsys.readouterr().err
     assert "[nope.lint]" in err and "metrics.toml has 1 load error" in err
     assert steps == []
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     record = job_record(project)
     assert (record.status, record.exit_code) == ("failed", 2)
     assert "[nope.lint]" in job_log(project)
@@ -407,7 +524,7 @@ def test_a_preflight_refusal_exits_two_and_stores_nothing(
 
     assert "checkout run refused: unsafe path" in capsys.readouterr().err
     assert steps == ["prepare"]
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     assert (job_record(project).status, job_record(project).exit_code) == ("failed", 2)
     assert "checkout run refused: unsafe path" in job_log(project)
 
@@ -415,7 +532,7 @@ def test_a_preflight_refusal_exits_two_and_stores_nothing(
 def test_a_failing_post_setup_hook_refuses_with_its_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    hook = tmp_path / "proj" / ".booley" / "hooks" / "post-setup.py"
+    hook = tmp_path / "proj" / ".booley" / "config" / "hooks" / "post-setup.py"
     hook.parent.mkdir(parents=True)
     hook.write_bytes(b"import sys\nprint('hook-output')\nsys.exit(3)\n")
     project = committed_project(tmp_path, ONE_LINT_TABLE)
@@ -426,11 +543,11 @@ def test_a_failing_post_setup_hook_refuses_with_its_log(
     run_id = job_record(project).run_id
     log = standalone_log_root(project / ".booley") / run_id / "post-setup.log"
     err = capsys.readouterr().err
-    assert ".booley/hooks/post-setup.py" in err.replace("\\", "/")
+    assert ".booley/config/hooks/post-setup.py" in err.replace("\\", "/")
     assert f"post-setup hook failed (rc=3); log: {log}" in err
     assert "hook-output" in log.read_text(encoding="utf-8")
     assert steps == []
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     assert (job_record(project).status, job_record(project).exit_code) == ("failed", 2)
 
 
@@ -459,7 +576,7 @@ def test_children_that_fail_to_run_exit_two_and_store_nothing(
 
     assert run_command(monkeypatch, project) == 2
     assert said in capsys.readouterr().err
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     assert not list(_measuring_environment.iterdir())  # the scratch checkout is gone
 
 
@@ -501,6 +618,48 @@ def test_json_prints_the_report_view(
     assert "view" in document
     assert document["run_id"] == job_record(project).run_id
     assert job_record(project).argv == ["booley", "measure", "--all", "--json"]
+    assert dashboard_results(project, "measure") == [("PASSED", document)]
+
+
+def test_a_stored_run_whose_markdown_report_fails_is_linked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = committed_project(tmp_path, ONE_LINT_TABLE)
+    tree = project / ".booley" / "common" / "measurements" / key_of(project).project_tree
+
+    def run(tables: Sequence[TableRules], _cancelled: Callable[[], bool]) -> ChildrenOutcome:
+        # A directory where the Markdown report goes: the real write of it fails.
+        (tree / f"{os.environ['BOOLEY_RUN_ID']}.md").mkdir(parents=True)
+        return outcome_of(tables, [0])
+
+    script_children(monkeypatch, run)
+
+    assert run_command(monkeypatch, project) == 2
+
+    record = job_record(project)
+    assert record.status == "failed"
+    [(result, served)] = dashboard_results(project, "measure")
+    assert (result, served and served["run_id"]) == ("ERROR", record.run_id)
+
+
+def test_a_report_that_cannot_be_written_only_drops_the_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = committed_project(tmp_path, ONE_LINT_TABLE)
+    jobs = standalone_jobs_dir(project / ".booley")
+
+    def run(tables: Sequence[TableRules], _cancelled: Callable[[], bool]) -> ChildrenOutcome:
+        # A directory where the Job's report goes: the real write of it fails.
+        (jobs / os.environ["BOOLEY_RUN_ID"] / "report.json").mkdir(parents=True)
+        return outcome_of(tables, [0])
+
+    script_children(monkeypatch, run)
+
+    assert run_command(monkeypatch, project) == 0
+
+    record = job_record(project)
+    assert (record.status, record.exit_code) == ("done", 0)
+    assert dashboard_results(project, "measure") == [("PASSED", None)]
 
 
 def test_rules_that_are_not_versioned_are_refused(
@@ -575,7 +734,8 @@ def test_an_unwritable_store_exits_two_with_the_error_in_the_job_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = committed_project(tmp_path, ONE_LINT_TABLE)
-    (project / ".booley" / "measurements").write_bytes(b"a file, not a directory")
+    (project / ".booley" / "common").mkdir(exist_ok=True)
+    (project / ".booley" / "common" / "measurements").write_bytes(b"a file, not a directory")
     script_children(monkeypatch, lambda tables, _c: outcome_of(tables, [0]))
 
     assert run_command(monkeypatch, project) == 2
@@ -586,6 +746,7 @@ def test_an_unwritable_store_exits_two_with_the_error_in_the_job_log(
     record = job_record(project)
     assert (record.status, record.exit_code) == ("failed", 2)
     assert "measurement failed" in job_log(project)
+    assert dashboard_results(project, "measure") == [("ERROR", None)]
 
 
 def test_a_measured_commit_is_shown_without_a_checkout_or_a_flow(
@@ -624,6 +785,45 @@ def test_a_measured_commit_is_shown_without_a_checkout_or_a_flow(
     assert run_command(monkeypatch, project, "--json") == 0
     document = json.loads(capsys.readouterr().out)
     assert "view" in document and document["status"] == "completed"
+    rows = dashboard_results(project, "measure")
+    # The measuring Job and both showing Jobs link the one stored run.
+    assert [(result, served and served["run_id"]) for result, served in rows] == [
+        ("PASSED", run_id)
+    ] * 3
+    assert document in [served for _result, served in rows]
+
+
+@pytest.mark.parametrize(("warnings", "code"), [(0, 0), (3, 1)], ids=["green", "red"])
+def test_the_waiver_section_never_changes_the_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    warnings: int,
+    code: int,
+) -> None:
+    project = write_metrics_project(tmp_path / "proj", ONE_LINT_TABLE)
+    booley_toml = project / ".booley" / "config" / "booley.toml"
+    booley_toml.write_bytes(
+        b'[project]\n[coverage.waivers]\nanchor = "rtl_repository"\ndirectory = "waivers"\n'
+    )
+    git(project, "init", "-q", "-b", "main")
+    git(project, "add", "-A", "-f")
+    git(project, "commit", "-q", "-m", "base")
+    git(project, "checkout", "-q", "-b", "feature")
+    (project / "waivers").mkdir()
+    waiver = _document(_entry(_POINT_ID, b"x"))
+    (project / "waivers" / "top.sv.toml").write_bytes(waiver.encode())
+    git(project, "add", "waivers")
+    git(project, "commit", "-q", "-m", "waive")
+    script_children(monkeypatch, lambda tables, _c: outcome_of(tables, [warnings]))
+
+    assert run_command(monkeypatch, project, "--base", "main", "--json") == code
+
+    document = json.loads(capsys.readouterr().out)
+    verdicts = [result["verdict"] for table in document["tables"] for result in table["results"]]
+    assert verdicts == ["met" if code == 0 else "unmet"]
+    assert "coverage waivers changed" in document["view"]["amber"]
+    assert document["view"]["protected_edits"]["repository"] == ["waivers/top.sv.toml"]
 
 
 @pytest.mark.parametrize("later", ["unmet", "error", "stopped", "cancelled"])
@@ -734,12 +934,17 @@ def test_live_tree_notices(
         assert "untracked" not in err
 
 
-def stealth_project(tmp_path: Path, metrics: str) -> Path:
-    """A project whose ``.booley/`` is its own Git repository, excluded from the RTL one."""
+def nested_repository_project(tmp_path: Path, metrics: str, layout: str) -> Path:
+    """A project whose ``.booley/`` is its own Git repository.
+
+    *layout* ``nested-only`` excludes it from the RTL repository; ``also-in-project``
+    commits the same rules there too.
+    """
     project = write_metrics_project(tmp_path / "proj", metrics)
     git(project, "init", "-q", "-b", "main")
-    exclude = project / ".git" / "info" / "exclude"
-    exclude.write_bytes(exclude.read_bytes() + b"/.booley/\n")
+    if layout == "nested-only":
+        exclude = project / ".git" / "info" / "exclude"
+        exclude.write_bytes(exclude.read_bytes() + b"/.booley/\n")
     git(project, "add", "-A")
     git(project, "commit", "-q", "-m", "rtl")
     data = project / ".booley"
@@ -749,42 +954,20 @@ def stealth_project(tmp_path: Path, metrics: str) -> Path:
     return project
 
 
-@pytest.mark.parametrize("edited", ["tests.toml", "metrics.toml"])
-def test_stealth_notes_uncommitted_booley_directory_changes(
+@pytest.mark.parametrize("layout", ["nested-only", "also-in-project"])
+def test_measure_refuses_a_booley_directory_repository(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    edited: str,
+    layout: str,
 ) -> None:
-    project = stealth_project(tmp_path, ONE_LINT_TABLE)
+    project = nested_repository_project(tmp_path, ONE_LINT_TABLE, layout)
     script_children(monkeypatch, lambda tables, _c: outcome_of(tables, [0]))
-    assert run_command(monkeypatch, project) == 0
-    capsys.readouterr()
-    assert run_command(monkeypatch, project) == 0
-    clean = capsys.readouterr()
-    assert "note:" not in clean.err
-    before = {path: path.read_bytes() for path in stored_runs(project)}
-    with (project / ".booley" / edited).open("ab") as handle:
-        handle.write(b"# edited\n")
-    marker = "uncommitted changes in the Booley Directory's repository"
 
-    for arguments in ((), ("--again",)):
-        assert run_command(monkeypatch, project, *arguments) == 0
-        captured = capsys.readouterr()
-        lines = [text for text in captured.err.splitlines() if marker in text]
-        assert len(lines) == 1, captured.err
-        line = lines[0]
-        assert ("metrics.toml" in line) is (edited == "metrics.toml")
-        assert "working tree" not in captured.err
-        assert "note:" not in captured.out
-        if not arguments:
-            assert captured.out == clean.out
-            assert {path: path.read_bytes() for path in stored_runs(project)} == before
+    assert run_command(monkeypatch, project) != 0
 
-    git(project, "commit", "-q", "--allow-empty", "-m", "same tree")
-    for arguments in (("HEAD~1",), ("--again", "HEAD~1")):
-        assert run_command(monkeypatch, project, *arguments) == 0
-        assert "note:" not in capsys.readouterr().err
+    assert "its own Git repository" in capsys.readouterr().err
+    assert not stored_runs(project)
 
 
 def test_an_unreadable_status_does_not_hide_the_stored_run(
@@ -841,6 +1024,7 @@ def test_cancelled_after_a_finished_child_is_stored_as_cancelled_and_not_measure
     (path,) = stored_runs(project)
     assert path.with_suffix(".md").is_file()
     assert f"Run {path.stem}: cancelled" in capsys.readouterr().out
+    assert dashboard_results(project, "measure") == [("CANCELLED", None)]
 
 
 def test_cancelled_before_any_child_finished_stores_nothing(
@@ -860,7 +1044,7 @@ def test_cancelled_before_any_child_finished_stores_nothing(
     err = capsys.readouterr().err
     assert "nothing stored" in err  # a cancelled run prints no rule
     assert UNMET_RULE not in err and ERROR_RULE not in err
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     record = job_record(project)
     assert (record.status, record.exit_code) == ("cancelled", 130)
 
@@ -933,7 +1117,7 @@ def test_a_signal_before_the_children_aborts_at_once_and_stores_nothing(
 
     assert time.monotonic() - started < DEADLINE_S
     assert steps == ["prepare"]
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     assert not list(_measuring_environment.iterdir())
     record = job_record(project)
     assert (record.status, record.exit_code) == ("cancelled", 130)
@@ -962,6 +1146,11 @@ def test_a_signal_while_storing_leaves_a_complete_run_and_a_matching_exit(
 
 class _BrokenPipe:
     """A stdout whose reader is gone."""
+
+    encoding = "utf-8"  # ``booley.main`` and the table renderer ask the stream about itself
+
+    def isatty(self) -> bool:
+        return False
 
     def write(self, _text: str) -> int:
         raise BrokenPipeError
@@ -1092,6 +1281,38 @@ def test_only_report_artifacts_are_stored_listed_and_counted(
     assert path.with_suffix(".md").read_text().count(" report: `") == len(reports)
 
 
+def test_a_sim_table_from_the_coverage_run_is_stored_and_reported_as_such(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = committed_project(tmp_path, TABLE_OF_KIND["sim"] + TABLE_OF_KIND["coverage"])
+    report = tmp_path / "report.json"
+    report.write_bytes(b"{}")
+    values = FlowMetricValues(plain={"tests_failed": 0, "line_coverage": 95.0}, per_clock={})
+
+    def run(tables: Sequence[TableRules], _cancelled: Callable[[], bool]) -> ChildrenOutcome:
+        measured: list[TableMeasurement] = []
+        for rules in tables:
+            results = evaluate_table(rules, FlowValues(values, ()))
+            source = "coverage" if rules.flow == "sim" else None
+            table = TableRun(rules.identity, rules.flow, 1.5, values, results, source)
+            measured.append(TableMeasurement(table, (report,), True))
+        return ChildrenOutcome(RunStatus.COMPLETED, tuple(measured))
+
+    script_children(monkeypatch, run)
+    assert run_command(monkeypatch, project) == 0
+
+    (path,) = stored_runs(project)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    stored = {entry["flow"]: entry for entry in document["tables"]}
+    assert stored["sim"]["evaluated_from"] == "coverage"
+    assert "evaluated_from" not in stored["coverage"]
+    assert len(document["reports"]) == 2
+    lines = path.with_suffix(".md").read_text(encoding="utf-8").splitlines()
+    (sim_line,) = [line for line in lines if "sim: " in line and "evaluated from" in line]
+    assert "(evaluated from the coverage run)" in sim_line
+    assert not any("coverage: " in line and "evaluated from" in line for line in lines)
+
+
 def test_the_signal_handlers_are_restored_after_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1146,9 +1367,9 @@ def test_a_target_run_is_kept_with_its_job_and_stores_nothing(
 
     captured = capsys.readouterr()
     assert stored_runs(project) == []
-    assert not (project / ".booley" / "measurements").exists()
+    assert not (project / ".booley" / "common" / "measurements").exists()
     run_id = job_record(project).run_id
-    (document,) = (job_dir(project) / "measurements").glob(f"*/{run_id}.json")
+    (document,) = (job_dir(project) / "common" / "measurements").glob(f"*/{run_id}.json")
     assert document.with_suffix(".md").is_file()
     tables = json.loads(document.read_text())["tables"]
     assert [table["identity"].split("#")[1] for table in tables] == ["sim_two"]
@@ -1157,6 +1378,9 @@ def test_a_target_run_is_kept_with_its_job_and_stores_nothing(
     assert str(document.with_suffix(".md")) in job_log(project)
     assert f"Run {run_id}: not stored" in captured.out
     assert job_record(project).argv == ["booley", "measure", "--target", "sim_two"]
+    [(result, served)] = dashboard_results(project, "measure")
+    assert (result, served and served["run_id"]) == ("PASSED", run_id)
+    assert served["view"]["target"]
     # The commit is not Measured: the next plain measurement runs the children.
     assert run_command(monkeypatch, project) == 0
     assert steps == ["prepare", "run", "prepare", "run"]
@@ -1224,7 +1448,7 @@ def test_validate_init_defaults_bound_listed_sim_headers(
     from booley.measurement.metrics_listing import render_metrics_listing
 
     write_metrics_project(tmp_path)
-    (tmp_path / ".booley" / "tests.toml").write_bytes(
+    (tmp_path / ".booley" / "config" / "tests.toml").write_bytes(
         b'[sim_core]\ntests = ["smoke"]\n[sim_two]\ntests = ["a", "b"]\n[shared]\ntests = ["t"]\n'
     )
     headers: list[str] = []
@@ -1235,7 +1459,7 @@ def test_validate_init_defaults_bound_listed_sim_headers(
             headers.append(header)
     assert len(headers) == 4
     assert any(header.startswith('["') for header in headers)  # quoted identities
-    (tmp_path / ".booley" / "metrics.toml").write_bytes(
+    (tmp_path / ".booley" / "config" / "metrics.toml").write_bytes(
         (METRICS_TOML_SKELETON + "\n" + "\n\n".join(headers) + "\n").encode()
     )
     capsys.readouterr()
@@ -1295,7 +1519,7 @@ def test_a_mutation_table_runs_its_child_with_count_and_seed_and_keys_the_run(
     keys = [key_of(project)]
     assert run_command(monkeypatch, project) == 0
     for count, seed in ((5, 3), (5, 4)):  # change one setting at a time, each in its own commit
-        (project / ".booley" / "metrics.toml").write_bytes(
+        (project / ".booley" / "config" / "metrics.toml").write_bytes(
             MUTATION_TABLE.format(count=count, seed=seed).encode()
         )
         git(project, "commit", "-q", "-a", "-m", f"count {count} seed {seed}")
@@ -1310,3 +1534,111 @@ def test_a_mutation_table_runs_its_child_with_count_and_seed_and_keys_the_run(
     assert len(set(keys)) == 3
     store = MeasurementStore(project / ".booley")
     assert [len(store.history(key)) for key in keys] == [1, 1, 1]
+
+
+def test_measure_in_linked_worktree_stores_in_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from booley.harness.measure_command import MeasureRequest, run_measure
+
+    main = committed_project(tmp_path, "[sim_core.lint]\nwarnings_max = 0\n")
+    linked = tmp_path / "linked"
+    git(main, "worktree", "add", "-q", "-b", "feature", str(linked), "HEAD")
+    (linked / ".booley" / "config" / "metrics.toml").write_bytes(
+        b"[sim_core.lint]\nwarnings_max = 3\n"
+    )
+    git(linked, "commit", "-q", "-a", "-m", "linked bound")
+    commit, seen = git(linked, "rev-parse", "HEAD"), []
+    script_children(
+        monkeypatch, lambda t, _c: (seen.append(t[0].bounds[0].value), outcome_of(t, [2]))[1]
+    )
+    assert run_measure(linked, MeasureRequest(commit, None, False, False, False, ())) == 0
+    assert seen == [3] and len(stored_runs(main)) == 1
+    assert not (linked / ".booley" / "common" / "measurements").exists()
+    shutil.rmtree(linked / ".booley")
+    monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
+    assert run_measure(linked, MeasureRequest(commit, None, False, True, False, ())) == 0
+    assert len(stored_runs(main)) == 2
+
+
+def _make_old_and_migrated_measure_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    project = write_metrics_project(tmp_path / "proj", None)
+    cfg = project / ".booley/config"
+    moved_names = [entry.name for entry in cfg.iterdir()]
+    for name in moved_names:
+        (cfg / name).replace(project / ".booley" / name)
+    cfg.rmdir()
+    (project / ".booley/metrics.toml").write_bytes(b"[sim_core.lint]\nwarnings_max = 1\n")
+    (project / ".booley/cores").mkdir()
+    (project / ".booley/cores/ip.core").write_bytes(b"CAPI=2:\nname: x:ip:old:1\n")
+    git(project, "init", "-q", "-b", "main")
+    git(project, "add", "-A", "-f")
+    git(project, "commit", "-q", "-m", "old with cores")
+    old_cores = git(project, "rev-parse", "HEAD")
+    git(project, "rm", "-q", "-r", ".booley/cores")
+    (project / ".booley/metrics.toml").write_bytes(b"[sim_core.lint]\nwarnings_max = 4\n")
+    git(project, "commit", "-q", "-a", "-m", "old without cores")
+    old_no_cores = git(project, "rev-parse", "HEAD")
+    cfg.mkdir()
+    for name in (*moved_names, "metrics.toml"):
+        git(project, "mv", f".booley/{name}", f".booley/config/{name}")
+    (cfg / "metrics.toml").write_bytes(b"[sim_core.lint]\nwarnings_max = 0\n")
+    git(project, "commit", "-q", "-a", "-m", "migrated")
+    return project, old_cores, old_no_cores
+
+
+def test_measure_old_layout_normalizes_and_refuses_cores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project, old_cores, old_no_cores = _make_old_and_migrated_measure_repo(tmp_path)
+    seen: list[float] = []
+    script_children(
+        monkeypatch, lambda t, _c: (seen.append(t[0].bounds[0].value), outcome_of(t, [2]))[1]
+    )
+
+    assert run_command(monkeypatch, project, old_no_cores) == 0
+    assert seen == [4]
+    capsys.readouterr()
+
+    assert run_command(monkeypatch, project, old_cores) == 2
+    err = capsys.readouterr().err
+    assert old_cores[:12] in err and "after the move" in err
+
+
+def test_measure_reads_stored_evidence_for_old_commit_with_cores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from booley.measurement.base_run import base_run_view
+    from booley.measurement.run_view import resolve_base, run_view
+    from tests.flows.baseline_reuse_helpers import write_stored_baseline_run
+
+    project, old_cores, _ = _make_old_and_migrated_measure_repo(tmp_path)
+    write_stored_baseline_run(
+        project,
+        old_cores,
+        flow="synth",
+        target="sim_core",
+        identity="sim_core",
+        payload=None,
+        run_id="old-1",
+    )
+    script_children(monkeypatch, lambda t, _c: outcome_of(t, [0]))
+
+    assert run_command(monkeypatch, project, old_cores) == 0
+    assert "old-1" in capsys.readouterr().err
+
+    assert run_command(monkeypatch, project) == 0
+    head = git(project, "rev-parse", "HEAD")
+    store = MeasurementStore(project / ".booley")
+    head_run = store.measured(resolve_measurement_key(project, head).key)
+    assert head_run is not None
+    view = run_view(project, store, head_run, head, base=old_cores)
+    assert view["view"]["base_run"]["base_run_id"] == "old-1"
+    assert (
+        base_run_view(
+            project, store, head_run.document, resolve_base(project, head, old_cores)
+        ).base_run_id
+        == "old-1"
+    )

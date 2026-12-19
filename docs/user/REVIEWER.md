@@ -84,14 +84,21 @@ lists it under `ACCEPTED WAIVERS` with your reason, and later re-checks keep it
 waived. A refused waiver leaves the finding judged as
 `fixed`, `still open` or `can't tell`, and the report says why it was refused.
 
+During a re-check, the Reviewer may also re-grade a `still open` finding's
+severity up or down with a reason when inspecting the current files justifies
+it. Runs that fail on a severity threshold use the new severity, and the report
+lists re-grades with their reasons under `RE-GRADES`. Only the Reviewer can
+re-grade a finding.
+
 ### Reviewing only a change
 
 Ask for a review of what changed since a commit or branch, for example
-*"Review my changes since `main` for bugs."* The Reviewer then reports only on
-the changed files, using the unchanged ones as context and the diff and commit
-messages as its brief. Problems that were already there before the change are
-listed separately as pre-existing, and never count as open. A change that
-touches none of the files in scope finishes without a review.
+*"Review my changes since `main` for bugs."* The Reviewer focuses on the change
+itself rather than whole files or untouched lines, reading unchanged files in
+scope that reference the changed ones for context, with the diff and commit
+messages as its brief. Any pre-existing issues encountered in the changed code
+are listed separately as non-blocking observations and never count as open. A
+change that touches none of the files in scope finishes without a review.
 
 ### What a review can read
 
@@ -106,16 +113,17 @@ evidence and never counts as open.
 ## Your project's style rules
 
 The `code_style` and testbench `quality` reviews follow style guides shipped
-with Booley. Add your own rules in `.booley/rtl_style_guide.md` (RTL) and
-`.booley/tb_style_guide.md` (testbench), in plain Markdown. Where your rules
-and Booley's conflict, yours win.
+with Booley. Add your own rules in `.booley/config/rtl_style_guide.md` (RTL)
+and `.booley/config/tb_style_guide.md` (testbench), in plain Markdown. Where
+your rules and Booley's conflict, yours win.
 
 ## Declare reviews in `reviews.toml`
 
-`reviews.toml` sits in the Booley Directory, `.booley/` at the top of your
-Project. It lists, for each Target, the reviews Booley runs on it, so you
-write them once instead of in each request. No released version runs them yet.
-Without the file, a Project declares no reviews.
+`reviews.toml` sits at `config/reviews.toml` in the Booley Directory
+(`.booley/config/reviews.toml` at the top of your Project). It lists, for each
+Target, the reviews Booley runs on it, so you write them once instead of in
+each request. No released version runs them yet. Without the file, a Project
+declares no reviews.
 
 A Target's reviews are a `[<target>.review]` table. Its keys:
 
@@ -182,7 +190,7 @@ booley specialist reviewer --category rtl --focus spec --scope rtl/fifo.sv --spe
 | `--scope <file,...>` | Files to review: Verilog and SystemVerilog (`.v`, `.vh`, `.sv`, `.svh`); with `--category tb` also Python (`.py`) and C/C++ sources and headers. |
 | `--spec <path>` / `--spec-text "<text>"` | The specification to check against (one, not both). Required for `--focus spec`. |
 | `--steer "<text>"` | Extra context for the Reviewer. Repeatable. |
-| `--base <commit>` | [Review only the change](#reviewing-only-a-change) since the merge-base of `<commit>` and HEAD, uncommitted changes included. Pass every file of the category as `--scope` so the Reviewer also reads the files that use the changed ones. |
+| `--base <commit>` | [Review only the change](#reviewing-only-a-change) to `--scope` files since the merge-base of `<commit>` and HEAD (uncommitted changes included), rather than whole files. Pass every file of the category as `--scope` so the Reviewer also reads the unchanged files that use the changed ones. |
 | `--fail-on critical\|major\|minor` | Exit 1 when an open finding is at or above that severity. Without it, a completed review exits 0 even with open findings. With `--recheck`, only `still open` and `can't tell` findings count. |
 | `--recheck <evidence file>` | [Re-check the open findings](#checking-your-fixes) of the saved review report at that path. It takes the category, focus and files from the report, so it refuses `--category`, `--focus`, `--scope`, `--base`, `--spec`, `--spec-text` and `--steer`. |
 | `--waive <finding ID> "<reason>"` | With `--recheck` only: [propose a waiver](#checking-your-fixes) for an open finding. Repeat it for more findings. A reason that starts with `-` is not accepted. |

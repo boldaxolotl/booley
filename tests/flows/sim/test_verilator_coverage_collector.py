@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import replace
+import shutil
+from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
@@ -10,10 +11,12 @@ import pytest
 from booley.flows import job_resources
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.execution.contract import PreSimEvidence
+from booley.flows.sim.execution.freshness import ArtifactFailure
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     CoverageCollectionRequest,
     CoverageSource,
+    CoverageSourceKind,
     CoverageTarget,
     SelectedCoverageRun,
     SimulationBuildResult,
@@ -21,9 +24,11 @@ from booley.flows.sim.verilator_coverage import (
     SimulationRunResult,
     VerilatorCollectorIdentity,
     collect,
+    collect_test_run,
 )
 from booley.flows.test_runs import build_test_run
 from booley.runtime import resource_history
+from booley.runtime.endpoint_execution import LimitOomContext, job_attempt, note_job_oom_kill
 from tests.canned_process_support import canned_command, measured_flow
 from tests.conftest import symlink_or_skip
 
@@ -208,8 +213,7 @@ class _StagedSourceExecution(_PresenceExecution):
         super().__init__(
             _HEADER
             + _LINE_POINT.replace(
-                "\x01f\x02rtl/counter.sv",
-                "\x01f\x02/build/src/acme_demo_counter_1/rtl/counter.sv",
+                "\x01f\x02rtl/counter.sv", "\x01f\x02/build/src/acme_demo_counter_1/rtl/counter.sv"
             )
         )
 
@@ -274,23 +278,39 @@ class _CocotbExecution(_GeneratedMainExecution):
         hits = len(self.run_requests)
         request.raw_path.parent.mkdir(parents=True, exist_ok=True)
         request.raw_path.write_text(
-            _HEADER + _native_entry("line", "block", hits=hits),
-            encoding="utf-8",
+            _HEADER + _native_entry("line", "block", hits=hits), encoding="utf-8"
         )
         return SimulationRunResult(verdict="pass" if hits == 1 else "fail")
 
     def command(self, request) -> SimulationCommandResult:
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
         request.output_path.write_text(
-            _HEADER + _native_entry("line", "block", hits=3),
-            encoding="utf-8",
+            _HEADER + _native_entry("line", "block", hits=3), encoding="utf-8"
         )
         return SimulationCommandResult(returncode=0)
 
 
 class _MergeFailureExecution(_GeneratedMainExecution):
+    def __init__(
+        self,
+        *,
+        oom_killed: bool = False,
+        host_oom_kill: bool = False,
+        oom_context: LimitOomContext | None = None,
+    ) -> None:
+        self._oom_killed = oom_killed
+        self._host_oom_kill = host_oom_kill
+        self._oom_context = oom_context
+
     def command(self, request) -> SimulationCommandResult:
-        return SimulationCommandResult(returncode=2, stderr="merge rejected an input")
+        if not self._oom_killed:
+            return SimulationCommandResult(returncode=2, stderr="merge rejected an input")
+        return SimulationCommandResult(
+            returncode=-9,
+            oom_killed=True,
+            host_oom_kill=self._host_oom_kill,
+            oom_context=self._oom_context,
+        )
 
 
 class _BadMergeExecution(_GeneratedMainExecution):
@@ -325,8 +345,7 @@ class _BuildFailureExecution(_NoExecution):
 class _WrongVerilatorExecution(_NoExecution):
     def build(self, request) -> SimulationBuildResult:
         return SimulationBuildResult(
-            success=True,
-            collector=VerilatorCollectorIdentity("v5.050", "0" * 40),
+            success=True, collector=VerilatorCollectorIdentity("v5.050", "0" * 40)
         )
 
 
@@ -389,10 +408,7 @@ def test_pre_sim_spawn_error_aborts_later_tests(tmp_path: Path) -> None:
 
     assert execution.tests == ["first"]
     assert result.infrastructure_error is True
-    assert [run.simulation_verdict for run in result.runs] == [
-        "elab_error",
-        "inconclusive",
-    ]
+    assert [run.simulation_verdict for run in result.runs] == ["elab_error", "inconclusive"]
     assert result.runs[1].attributes == {
         "execution": "not_run",
         "failure_kind": "infrastructure",
@@ -401,13 +417,20 @@ def test_pre_sim_spawn_error_aborts_later_tests(tmp_path: Path) -> None:
     assert "missing-generator" in result.findings[-1].message
 
 
-def test_design_abort_retains_termination_without_reading_coverage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("database", [False, True])
+@pytest.mark.parametrize("termination", ["fatal_init", "timeout"])
+def test_design_abort_retains_termination_without_reading_coverage(
+    tmp_path: Path, database: bool, termination: str
+) -> None:
     class MissingInputExecution(_GeneratedMainExecution):
         def run(self, request) -> SimulationRunResult:
+            if database:
+                request.raw_path.parent.mkdir(parents=True, exist_ok=True)
+                request.raw_path.write_bytes((_HEADER + _LINE_POINT).encode())
             return SimulationRunResult(
                 "fail",
                 "$readmemh could not open vectors.hex",
-                termination="fatal_init",
+                termination=termination,
                 failure_kind="missing_input",
             )
 
@@ -418,8 +441,9 @@ def test_design_abort_retains_termination_without_reading_coverage(tmp_path: Pat
 
     assert result.infrastructure_error is False
     assert result.status == "collector_error"
-    assert result.runs[0].attributes["termination"] == "fatal_init"
+    assert result.runs[0].attributes["termination"] == termination
     assert result.runs[0].attributes["failure_kind"] == "missing_input"
+    assert result.merge.status == "not_run" and not result.artifacts
     assert result.findings[0].code == "COV_SIMULATION_ABORTED"
 
 
@@ -427,11 +451,7 @@ def test_protected_surface_failure_takes_priority_over_failed_hook(tmp_path: Pat
     class ChangedImage(_GeneratedMainExecution):
         def run(self, request) -> SimulationRunResult:
             evidence = PreSimEvidence(
-                ("mutate-and-fail",),
-                (request.test.name,),
-                "failed",
-                0.25,
-                "hook exited 1",
+                ("mutate-and-fail",), (request.test.name,), "failed", 0.25, "hook exited 1"
             )
             return SimulationRunResult(
                 "inconclusive",
@@ -472,10 +492,7 @@ def test_generated_main_collects_one_native_database_and_normalizes_line_point(
     assert [(run.test, run.simulation_verdict, run.collection) for run in result.runs] == [
         ("reset", "pass", "included")
     ]
-    assert [artifact.kind for artifact in result.artifacts] == [
-        "raw_native",
-        "merged_native",
-    ]
+    assert [artifact.kind for artifact in result.artifacts] == ["raw_native", "merged_native"]
     assert result.merge.status == "equivalent"
 
 
@@ -534,8 +551,7 @@ def test_missing_raw_database_is_a_collector_error_without_losing_simulation_tru
 
 
 @pytest.mark.parametrize(
-    ("mode", "message_fragment"),
-    [("outside", "escapes"), ("directory", "not a regular file")],
+    ("mode", "message_fragment"), [("outside", "escapes"), ("directory", "not a regular file")]
 )
 def test_unsafe_raw_database_is_reported_as_unsafe(
     tmp_path: Path, mode: str, message_fragment: str
@@ -573,6 +589,23 @@ def test_stale_raw_database_is_retained_but_excluded_from_collection(
     assert [artifact.state for artifact in result.artifacts] == ["stale"]
     assert result.points == ()
     assert [finding.code for finding in result.findings] == [expected_code]
+
+    collected = collect_test_run(request, _StaleRawExecution(), 1)
+    assert collected.raw_failure is ArtifactFailure.STALE
+    replay_request = _request(
+        tmp_path, "wrap", reset_included=reset_included, artifact_root=tmp_path / "replay"
+    )
+
+    class _ReplayStale(_StaleRawExecution):
+        def run(self, run_request) -> SimulationRunResult:
+            run_request.raw_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(raw, run_request.raw_path)
+            return SimulationRunResult("fail", raw_failure=collected.raw_failure)
+
+    replayed = collect(replay_request, _ReplayStale())
+    assert [finding.code for finding in replayed.findings] == [expected_code]
+    assert [artifact.state for artifact in replayed.artifacts] == ["stale"]
+    assert replayed.points == ()
 
 
 @pytest.mark.parametrize(
@@ -613,9 +646,7 @@ def test_incompatible_native_format_blocks_normalization_with_stable_evidence(
     assert [finding.code for finding in result.findings] == ["COV_NATIVE_FORMAT_INCOMPATIBLE"]
 
 
-def test_known_deferred_and_unknown_record_classes_are_retained_losslessly(
-    tmp_path: Path,
-) -> None:
+def test_known_deferred_and_unknown_record_classes_are_retained_losslessly(tmp_path: Path) -> None:
     request = _request(tmp_path, "all_metrics")
 
     result = collect(request, _RichNativeExecution())
@@ -641,10 +672,7 @@ def _assert_rich_points(result) -> None:
     ]
     assert [
         point.identity.hierarchy for point in result.points if point.identity.metric == "line"
-    ] == [
-        "TOP.first",
-        "TOP.second",
-    ]
+    ] == ["TOP.first", "TOP.second"]
     dispositions = {point.identity.metric: point.disposition["kind"] for point in result.points}
     assert dispositions["fsm"] == "unscored"
     assert dispositions["covergroup"] == "unscored"
@@ -664,9 +692,7 @@ def _assert_rich_capabilities(result) -> None:
     }
 
 
-def test_supported_but_unobserved_record_classes_are_explicitly_absent(
-    tmp_path: Path,
-) -> None:
+def test_supported_but_unobserved_record_classes_are_explicitly_absent(tmp_path: Path) -> None:
     result = collect(_request(tmp_path, "line_only"), _GeneratedMainExecution())
 
     statuses = {capability.record_class: capability.status for capability in result.capabilities}
@@ -685,8 +711,7 @@ def test_post_reset_window_requires_one_fresh_successful_start_hook(tmp_path: Pa
     request = _request(tmp_path, "post_reset", reset_included=False)
 
     result = collect(
-        request,
-        _HookFailureExecution([{"hook": "start", "sequence": 1, "success": True}]),
+        request, _HookFailureExecution([{"hook": "start", "sequence": 1, "success": True}])
     )
 
     assert result.status == "complete", _collection_detail(result)
@@ -699,9 +724,7 @@ def test_post_reset_window_requires_one_fresh_successful_start_hook(tmp_path: Pa
     assert result.coverage_window.hook_artifacts == ("artifact:hook:001",)
 
 
-def test_missing_post_reset_hook_evidence_is_a_structured_collector_error(
-    tmp_path: Path,
-) -> None:
+def test_missing_post_reset_hook_evidence_is_a_structured_collector_error(tmp_path: Path) -> None:
     request = _request(tmp_path, "forgot_hook", reset_included=False)
 
     result = collect(request, _GeneratedMainExecution())
@@ -745,20 +768,12 @@ def test_unchanged_prior_hook_evidence_is_rejected_as_stale(tmp_path: Path) -> N
             ],
             "COV_WINDOW_HOOK_DUPLICATE",
         ),
-        (
-            [{"hook": "start", "sequence": 1, "success": False}],
-            "COV_WINDOW_HOOK_FAILED",
-        ),
-        (
-            [{"hook": "start", "sequence": "first", "success": True}],
-            "COV_WINDOW_HOOK_INVALID",
-        ),
+        ([{"hook": "start", "sequence": 1, "success": False}], "COV_WINDOW_HOOK_FAILED"),
+        ([{"hook": "start", "sequence": "first", "success": True}], "COV_WINDOW_HOOK_INVALID"),
     ],
 )
 def test_invalid_start_hook_is_a_collector_error(
-    tmp_path: Path,
-    events: list[dict[str, object]],
-    expected_code: str,
+    tmp_path: Path, events: list[dict[str, object]], expected_code: str
 ) -> None:
     request = _request(tmp_path, "bad_hook", reset_included=False)
 
@@ -770,13 +785,7 @@ def test_invalid_start_hook_is_a_collector_error(
 
 
 _INVALID_HOOK_CASES = [
-    (
-        "generated_main",
-        ("write_hook",),
-        True,
-        "COV_CUSTOM_MAIN_HOOK_FORBIDDEN",
-        "remove it",
-    ),
+    ("generated_main", ("write_hook",), True, "COV_CUSTOM_MAIN_HOOK_FORBIDDEN", "remove it"),
     (
         "custom_main",
         ("write_hook", "write_hook"),
@@ -843,8 +852,7 @@ def test_custom_main_requires_one_successful_runtime_write_hook(tmp_path: Path) 
     request = _request(tmp_path, "custom", harness="custom_main", hooks=("write_hook",))
 
     result = collect(
-        request,
-        _HookFailureExecution([{"hook": "write", "sequence": 1, "success": True}]),
+        request, _HookFailureExecution([{"hook": "write", "sequence": 1, "success": True}])
     )
 
     assert result.status == "complete", _collection_detail(result)
@@ -885,11 +893,7 @@ def test_failed_custom_main_write_hook_precedes_raw_database_failure(
         artifact for artifact in result.artifacts if artifact.kind == "coverage_hook_evidence"
     )
     document = json.loads((request.artifact_root / hook.path).read_text(encoding="utf-8"))
-    assert document["events"][-1] == {
-        "hook": "write",
-        "sequence": 2,
-        "success": False,
-    }
+    assert document["events"][-1] == {"hook": "write", "sequence": 2, "success": False}
 
 
 @pytest.mark.parametrize(
@@ -1012,16 +1016,62 @@ def test_cocotb_trace_coverage_runs_one_process_per_test_and_keeps_failed_run_da
     assert [run.simulation_verdict for run in result.runs] == ["pass", "fail"]
     assert len(execution.run_requests) == 2
     assert execution.run_requests[0].raw_path != execution.run_requests[1].raw_path
-    assert dict(result.points[0].hits_by_run) == {
-        "run:001:increments": 1,
-        "run:002:wraps": 2,
-    }
+    assert dict(result.points[0].hits_by_run) == {"run:001:increments": 1, "run:002:wraps": 2}
 
 
-def test_native_merge_tool_failure_retains_normalized_per_run_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("oom_killed", "host_oom_kill", "prior_item_oom", "numeric", "expected_prefix"),
+    [
+        pytest.param(False, False, False, False, "Verilator native merge failed.", id="plain"),
+        pytest.param(
+            False, False, True, False, "Verilator native merge failed.", id="plain_after_prior_oom"
+        ),
+        pytest.param(
+            True,
+            False,
+            False,
+            False,
+            "OOM-killed at the Sandbox's [sandbox].memory limit; ",
+            id="sandbox_limit",
+        ),
+        pytest.param(
+            True,
+            False,
+            False,
+            True,
+            "OOM-killed at the Sandbox's 8 GiB limit ([sandbox].memory); "
+            "the next run reserves 750 MiB. ",
+            id="sandbox_limit_numeric",
+        ),
+        pytest.param(
+            True, True, False, False, "OOM-killed: the host ran out of memory", id="host"
+        ),
+    ],
+)
+def test_native_merge_tool_failure_retains_normalized_per_run_evidence(
+    tmp_path: Path,
+    oom_killed: bool,
+    host_oom_kill: bool,
+    prior_item_oom: bool,
+    numeric: bool,
+    expected_prefix: str,
+) -> None:
+    from booley.runtime.endpoint_execution import LimitOomContext
+
     request = _request(tmp_path, "reset")
+    oom_context = (
+        LimitOomContext(limit_bytes=8 * 1024**3, next_reservation_mb=750.0) if numeric else None
+    )
 
-    result = collect(request, _MergeFailureExecution())
+    with job_attempt(work_item=True):
+        if prior_item_oom:
+            note_job_oom_kill("simv")
+        result = collect(
+            request,
+            _MergeFailureExecution(
+                oom_killed=oom_killed, host_oom_kill=host_oom_kill, oom_context=oom_context
+            ),
+        )
 
     assert result.status == "collector_error"
     assert result.runs[0].collection == "included"
@@ -1029,6 +1079,8 @@ def test_native_merge_tool_failure_retains_normalized_per_run_evidence(tmp_path:
     assert len(result.points) == 1
     assert result.merge.status == "failed"
     assert [finding.code for finding in result.findings] == ["COV_NATIVE_MERGE_FAILED"]
+    assert result.findings[0].message.startswith(expected_prefix)
+    assert "Verilator native merge failed." in result.findings[0].message
 
 
 @pytest.mark.parametrize(
@@ -1043,11 +1095,7 @@ def test_native_merge_tool_failure_retains_normalized_per_run_evidence(tmp_path:
     ],
 )
 def test_bad_native_merge_never_discards_per_run_evidence(
-    tmp_path: Path,
-    mode: str,
-    expected_code: str,
-    merge_status: str,
-    merged_state: str | None,
+    tmp_path: Path, mode: str, expected_code: str, merge_status: str, merged_state: str | None
 ) -> None:
     request = _request(tmp_path, "reset")
     if mode == "stale":
@@ -1086,6 +1134,56 @@ def test_build_failure_reports_elaboration_truth_for_every_selected_test(tmp_pat
     ]
     assert result.artifacts == ()
     assert [finding.code for finding in result.findings] == ["COV_COVERAGE_BUILD_FAILED"]
+    assert [run.attributes.get("execution") for run in result.runs] == [
+        "blocked_by_build",
+        "blocked_by_build",
+    ]
+    from booley.flows.sim.coverage_acceptance import coverage_run_grade
+
+    assert [coverage_run_grade(run) for run in result.runs] == ["error", "error"]
+    assert "Hint:" not in result.findings[0].message
+
+
+@pytest.mark.parametrize(
+    ("output", "expected_flag"),
+    [
+        (
+            "%Warning-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+            "%Error: Exiting due to 2 warning(s)\n"
+            "%Error: Command Failed /usr/local/bin/verilator_bin",
+            "-Wno-UNOPTFLAT",
+        ),
+        (
+            "... See https://verilator.org/warn/UNOPTFLAT?v=5.046\n"
+            "%Error: Exiting due to 1 warning(s)",
+            "-Wno-UNOPTFLAT",
+        ),
+        (
+            "%Warning-WIDTH: rtl/counter.sv:2:1: Operator expects 32 bits\n"
+            "%Error-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+            "%Error: Exiting due to 1 error(s)\n"
+            "%Error: Command Failed /usr/local/bin/verilator_bin",
+            "-Wno-UNOPTFLAT",
+        ),
+    ],
+    ids=["warning-epilogue", "warn-url-tail", "werror-unoptflat"],
+)
+def test_build_failure_warning_hint_covers_instrumentation_warnings(
+    tmp_path: Path, output: str, expected_flag: str
+) -> None:
+    class _WarningBuildExecution(_NoExecution):
+        def build(self, request) -> SimulationBuildResult:
+            return SimulationBuildResult(success=False, output=output)
+
+    result = collect(_request(tmp_path, "a", sources=()), _WarningBuildExecution())
+
+    assert result.status == "collector_error"
+    assert [finding.code for finding in result.findings] == ["COV_COVERAGE_BUILD_FAILED"]
+    message = result.findings[0].message
+    assert "Hint:" in message
+    assert expected_flag in message
+    assert "-Wno-fatal" in message
+    assert "flow_options.verilator_options" in message
 
 
 def test_collector_rejects_any_verilator_other_than_the_exact_safe_pin(tmp_path: Path) -> None:
@@ -1120,73 +1218,105 @@ def test_native_source_presence_precedes_metric_filtering(
         assert result.unrecognized_records
 
 
-@pytest.mark.parametrize("isolated", [True, False], ids=["isolated", "non-isolated"])
-def test_native_entry_in_a_mirrored_header_is_named_by_project_path(
-    tmp_path: Path, isolated: bool
+_V1 = "src/acme_demo_counter_1"
+_DEFS = "rtl/inc/defs.svh"
+_HDR: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    (f"{_V1}/{_DEFS}", _DEFS, "foreign", True),
+)
+_OVERLAP: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    ("defs.svh", "defs.svh", "rtl", False),
+    (f"{_V1}/rtl/defs.svh", "rtl/defs.svh", "foreign", True),
+)
+_AMBIG_BARE: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    ("defs.svh", "defs.svh", "rtl", False),
+    ("rtl/defs.svh", "rtl/defs.svh", "rtl", False),
+)
+_AMBIG_EXP: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    (f"{_V1}/rtl/defs.svh", "a/defs.svh", "foreign", True),
+    (f"{_V1}/rtl/defs.svh", "b/defs.svh", "foreign", True),
+)
+
+
+@pytest.mark.parametrize(
+    ("specs", "native_path", "expected_source"),
+    [
+        (_HDR, f"{_V1}/{_DEFS}", _DEFS),
+        (_HDR, f"/build/{_V1}/{_DEFS}", _DEFS),
+        (_HDR, f"./{_V1}/rtl/../{_DEFS}", _DEFS),
+        (_HDR, r"src\acme_demo_counter_1\rtl\inc\defs.svh", _DEFS),
+        (_OVERLAP, f"/build/{_V1}/rtl/defs.svh", "rtl/defs.svh"),
+        (
+            _HDR,
+            "/usr/local/share/verilator/include/verilated.v",
+            "/usr/local/share/verilator/include/verilated.v",
+        ),
+        (_HDR, f"src/external_lib_1/{_DEFS}", f"src/external_lib_1/{_DEFS}"),
+        (_HDR, f"{_V1}/rtl/inc/unlisted.svh", f"{_V1}/rtl/inc/unlisted.svh"),
+        (_AMBIG_BARE, f"{_V1}/rtl/defs.svh", f"{_V1}/rtl/defs.svh"),
+        (_AMBIG_EXP, f"{_V1}/rtl/defs.svh", f"{_V1}/rtl/defs.svh"),
+    ],
+    ids=[
+        "project-exact",
+        "project-build-prefix",
+        "project-dot-segments",
+        "project-windows-sep",
+        "export-beats-bare-suffix",
+        "external-eda-tool",
+        "external-core",
+        "unlisted",
+        "ambiguous-bare",
+        "ambiguous-export",
+    ],
+)
+def test_exported_header_normalization(
+    tmp_path: Path,
+    specs: tuple[tuple[str, str, CoverageSourceKind, bool], ...],
+    native_path: str,
+    expected_source: str,
 ) -> None:
-    """AC3: a header the build read through its private mirror shows its Project path."""
-    request = _request(tmp_path, "mirrored-header")
-    if isolated:
-        target = replace(
-            request.target,
-            foreign_paths={
-                "src/acme_demo_counter-booleycoverage_1/rtl/inc/defs.svh": "rtl/inc/defs.svh"
-            },
-        )
-        request = replace(request, target=target)
-    export = "src/acme_demo_counter-booleycoverage_1/rtl/inc/defs.svh"
-    payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", export)
-
-    result = collect(request, _PresenceExecution(payload))
-
+    sources = tuple(CoverageSource(n, p, k, export_qualified=eq) for n, p, k, eq in specs)
+    payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", native_path)
+    result = collect(_request(tmp_path, "hdr", sources=sources), _PresenceExecution(payload))
     assert result.status == "complete", _collection_detail(result)
-    # Non-isolated Projects keep the native name, as before.
-    assert result.native_sources == (("rtl/inc/defs.svh",) if isolated else (export,))
+    assert result.native_sources == (expected_source,)
     (point,) = result.points
-    assert point.identity.source == result.native_sources[0]
+    assert point.identity.source == expected_source and point.disposition == {"kind": "unscored"}
+    if expected_source == _DEFS:
+        v2_exp = f"src/acme_demo_counter_2/{_DEFS}"
+        v2_src = (CoverageSource(v2_exp, _DEFS, "foreign", export_qualified=True),)
+        v2_pay = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", v2_exp)
+        assert (
+            collect(_request(tmp_path / "v2", "hdr", sources=v2_src), _PresenceExecution(v2_pay))
+            .points[0]
+            .id
+            == point.id
+        )
+        dup_pay = payload + _native_entry("line", "block", hits=2).replace(
+            "rtl/counter.sv", f"{_V1}/{_DEFS}"
+        )
+        dup = collect(
+            _request(tmp_path / "dup", "hdr", sources=sources), _PresenceExecution(dup_pay)
+        )
+        assert dup.status == "complete" and len(dup.points) == 1
+        assert dict(dup.points[0].hits_by_run) == {"run:001:hdr": 3}
 
 
-def test_native_entry_in_the_authored_source_matches_through_the_mirror_name(
+def test_native_entry_in_the_authored_source_matches_through_the_export_name(
     tmp_path: Path,
 ) -> None:
     """A native ``src/<core>/rtl/counter.sv`` suffix-matches the Project-relative input."""
-    export = "src/acme_demo_counter-booleycoverage_1/rtl/counter.sv"
+    export = "src/acme_demo_counter_1/rtl/counter.sv"
     payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", export)
 
-    result = collect(_request(tmp_path, "mirrored-source"), _PresenceExecution(payload))
+    request = _request(tmp_path, "exported-source")
+
+    result = collect(request, _PresenceExecution(payload))
 
     assert result.status == "complete", _collection_detail(result)
     (point,) = result.points
     assert point.identity.source == "rtl/counter.sv"
-
-
-def test_mirror_export_name_settles_inputs_that_share_a_name_suffix(tmp_path: Path) -> None:
-    """``tb.sv`` beside ``rtl/tb.sv`` stay two sources, not a header-looking foreign file."""
-    prefix = "src/acme_demo_counter-booleycoverage_1/"
-    exports = {
-        prefix + "tb.sv": "tb.sv",
-        prefix + "rtl/tb.sv": "rtl/tb.sv",
-        prefix + "rtl/tb.vh": "rtl/tb.vh",
-    }
-    sources = (
-        CoverageSource("tb.sv", "tb.sv", "testbench"),
-        CoverageSource("rtl/tb.sv", "rtl/tb.sv", "rtl"),
-    )
-    request = _request(tmp_path, "mirror", sources=sources)
-    request = replace(request, target=replace(request.target, foreign_paths=exports))
-    payload = _HEADER + "".join(
-        _native_entry("line", "block").replace("rtl/counter.sv", prefix + name)
-        for name in ("rtl/tb.sv", "rtl/tb.vh")
-    )
-
-    result = collect(request, _PresenceExecution(payload))
-
-    assert result.status == "complete", _collection_detail(result)
-    assert result.native_sources == ("rtl/tb.sv", "rtl/tb.vh")
-    assert {point.identity.source: point.disposition["kind"] for point in result.points} == {
-        "rtl/tb.sv": "eligible",
-        "rtl/tb.vh": "unscored",
-    }
+    # No mapping step: the target carries no export-name table.
+    assert "foreign_paths" not in {field.name for field in fields(request.target)}
 
 
 def test_run_stems_and_ids_name_the_raw_files_collect_asks_for(tmp_path: Path) -> None:
@@ -1283,6 +1413,7 @@ def test_merge_record_outcome_follows_the_merged_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, outcome: str
 ) -> None:
     """The merge records a failure when Booley rejects the file the zero-exit merge wrote (#4964)."""
+    (tmp_path / ".booley").mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
     inner = (
         _GeneratedMainExecution()

@@ -32,6 +32,7 @@ from booley.flows.terminal_progress import (
     progress_lane,
 )
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
+from tests.adapter_call_support import adapter_call
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
 
@@ -92,7 +93,7 @@ def run_observed(sink, script, *, timeout=SUBPROCESS_TIMEOUT_S, encoding=None, *
         stderr=subprocess.PIPE,
         text=True,
         encoding=encoding,
-        start_new_session=os.name != "nt",
+        start_new_session=True,
         **popen,
     ) as process:
         return communicate_observed(process, sink, timeout=timeout), process
@@ -165,7 +166,7 @@ def test_progress_footer_preserves_each_log_owner(tmp_path):
 @pytest.fixture
 def lint_pair(tmp_path, monkeypatch):
     """Two lint Targets resolved without Verilator; returns ``build(boundary) -> LintFlow``."""
-    from booley.fusesoc import fusesoc_registry
+    from booley.fusesoc import target_setup
 
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     monkeypatch.delenv(INVOCATION_ORIGIN_ENV, raising=False)
@@ -184,8 +185,8 @@ def lint_pair(tmp_path, monkeypatch):
         )
     )
 
-    def resolve(target, *, build_root, library_plan=None, **_kwargs):
-        return fusesoc_registry.ResolvedTarget(
+    def resolve(target, *, build_root, **_kwargs):
+        return target_setup.ResolvedTarget(
             name=target.selector,
             vlnv=target.vlnv,
             toplevel="top",
@@ -194,10 +195,10 @@ def lint_pair(tmp_path, monkeypatch):
             parameters={},
             build_root=build_root,
             edam_path=build_root / "demo.eda.yml",
-            files=(fusesoc_registry.ResolvedFile(str(source), "systemVerilogSource"),),
+            files=(target_setup.ResolvedFile(str(source), "systemVerilogSource"),),
         )
 
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
+    monkeypatch.setattr(target_setup, "resolve_target_handle", resolve)
 
     def build(boundary):
         flow = LintFlow()
@@ -209,12 +210,13 @@ def lint_pair(tmp_path, monkeypatch):
     return build
 
 
-def test_two_target_lint_progress_log_ownership(tmp_path, lint_pair, capsys):
+def test_two_target_lint_progress_log_ownership(tmp_path, monkeypatch, lint_pair, capsys):
     from booley.core.build_paths import work_root_for
     from booley.flows.base import SubprocessResult
 
     flow = lint_pair(lambda _: SubprocessResult(0))
-    result = execute_cli(flow, ["--work-dir", str(tmp_path), "--target", "lint_a,lint_b"])
+    monkeypatch.chdir(tmp_path)
+    result = execute_cli(flow, ["--target", "lint_a,lint_b"])
     assert result.exit_code == 0, result.outcome.report_text
     records = progress_logs(capsys.readouterr().err)
     expected = {
@@ -384,7 +386,6 @@ def test_timeout_preserves_partial_output_and_reaps(tmp_path, startup_delay):
     assert (stdout, stderr, timed_out) == ("partial", "", True)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX inherited pipe descriptor test")
 def test_descendant_held_pipe_does_not_wait_forever(tmp_path):
     sink = observer(tmp_path)
     script = (
@@ -488,8 +489,6 @@ def test_cli_flags_do_not_change_shared_schema(flow_type):
         request = parse_request(flow, ["--target", "demo", flag])
         assert not any(name.startswith("_console") for name in vars(request))
         assert flag in build_cli_parser(flow).format_help()
-    if flow.name == "sim":
-        assert parse_request(flow, ["--target", "demo", "--verbose", "--quiet"]).verbose
     for flag in ("-v", "--tool-output"):
         with pytest.raises(SystemExit) as exc:
             parse_request(flow, ["--target", "demo", flag])
@@ -501,13 +500,14 @@ def test_cli_flags_do_not_change_shared_schema(flow_type):
 def test_cli_installs_only_at_human_adapter_boundary(tmp_path, monkeypatch, mode):
     from booley.flows.base import BuiltinFlow
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     monkeypatch.delenv(INVOCATION_ORIGIN_ENV, raising=False)
     if mode == "runtime":
         monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path))
     if mode == "transport":
         monkeypatch.setenv(INVOCATION_ORIGIN_ENV, "transport")
-    args = ["--target", "demo", "--work-dir", str(tmp_path)]
+    args = ["--target", "demo"]
     if mode == "quiet":
         args.append("-q")
     if mode == "dry-run":
@@ -522,13 +522,13 @@ def test_cli_installs_only_at_human_adapter_boundary(tmp_path, monkeypatch, mode
         execute_cli(LintFlow(), args)
     assert (observed[0] is not None) == (mode == "human")
     assert current_progress() is None
-    assert not (tmp_path / ".runtime" / "flow-console").exists()
+    assert not (tmp_path / "build" / "flow-console").exists()
 
 
 @pytest.mark.parametrize("flow_type", BUILTINS)
 def test_all_builtin_boundary_commands_are_actually_observed(tmp_path, flow_type):
     flow = flow_type()
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
     sink = observer(tmp_path, flow=flow.name, tool_output=True)
     with sink.installed():
         result = boundary(
@@ -540,8 +540,7 @@ def test_all_builtin_boundary_commands_are_actually_observed(tmp_path, flow_type
     assert result.stdout == "observed boundary\n"
     assert result.dispatched_unix > 0
     assert b"observed boundary" in sink.log_path.read_bytes()
-    if flow.name != "synth":
-        assert "observed boundary" in sink.stream.getvalue()
+    assert "observed boundary" in sink.stream.getvalue()
 
 
 @pytest.mark.parametrize("flow_type", BUILTINS)
@@ -560,6 +559,8 @@ def test_pre_sim_observed_without_changing_evidence(tmp_path):
     from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
     from tests.target_test_support import make_target_handle
 
+    (tmp_path / ".booley").mkdir(exist_ok=True)
+
     def fire():
         evidence = run_pre_sim_commands(
             make_target_handle(tmp_path, "sim_demo"),
@@ -569,6 +570,7 @@ def test_pre_sim_observed_without_changing_evidence(tmp_path):
             timeout_s=SUBPROCESS_TIMEOUT_S,
             resource_flags=(),
             commands=("printf 'hook out\\n'; printf 'hook err\\n' >&2",),
+            run_cwd=Path("run"),
         )
         assert evidence is not None
         return (evidence.status, evidence.returncode, evidence.stdout_tail, evidence.stderr_tail)
@@ -605,40 +607,57 @@ def test_observer_failure_never_changes_capture(tmp_path):
     assert sink.log_path is None
 
 
+def _writing_stage(names, extra=""):
+    """A tool stand-in that writes *names* in its build dir, then runs *extra*."""
+    script = f"import pathlib\nfor n in {names!r}: pathlib.Path(n).write_text('x')\n{extra}"
+    return (sys.executable, "-c", script)
+
+
 def prepare_synth_unit(flow, tmp_path, monkeypatch):
     # Private seam: Yosys and Vivado are not on the test host; the work unit is driven past its
-    # configure step with the tool command replaced.
+    # configure step with the tool commands replaced.
     from types import SimpleNamespace
 
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    from booley.flows.synth.backends.pipeline import StageCommand
+
+    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    flow.begin_invocation()
     build = tmp_path / "synth"
     build.mkdir()
-    plan = SimpleNamespace(
-        build_dir=build, spec=SimpleNamespace(timing=SimpleNamespace(mode="logical"))
+    (tmp_path / "cells.lib").write_text("library(cells) {}\n")
+    spec = SimpleNamespace(
+        timing=SimpleNamespace(mode="logical"),
+        frontend="sv2v",
+        design_name="demo",
+        liberty=tmp_path / "cells.lib",
     )
+    plan = SimpleNamespace(build_dir=build, spec=spec)
     recipe = SimpleNamespace(
-        command=["spec"],
         resolved=SimpleNamespace(files=(), build_root=tmp_path),
         project_paths=ProjectSourcePaths(BUILD_NAMES),
     )
     monkeypatch.setattr(flow, "_resolve_synth_recipe", lambda _: recipe)
     monkeypatch.setattr(flow, "_configure_synth", lambda *_: plan)
-    script = (
-        f"import pathlib; pathlib.Path({str(build / 'yosys.log')!r})"
-        ".write_text('BOOLEY_STAGE: yosys\\nsrc/c/top.v:3: real file-only line\\n')"
+    names = ["stat_demo.txt", "premap_check_demo.txt", "check_demo.txt", "synth_demo.v"]
+    line = "src/c/top.v:3: real file-only line"
+    stages = (
+        StageCommand("sv2v", _writing_stage(["sv2v_converted.v"])),
+        StageCommand("yosys", _writing_stage(names, f"print('BOOLEY_STAGE: floorplan\\n{line}')")),
     )
-    monkeypatch.setattr(flow, "_synth_boundary_cmd", lambda _: [sys.executable, "-c", script])
+    monkeypatch.setattr(flow, "_stage_commands", lambda _: stages)
     monkeypatch.setattr(
-        flow, "_interpret_boundary_run", lambda *args, **_: (SimpleNamespace(), args[2].stdout)
+        flow,
+        "_interpret_boundary_run",
+        lambda *args, **_: (SimpleNamespace(), args[2].result.stdout),
     )
-    return flow._run_single_config, build / "yosys.log", "src/c/top.v:3: real file-only line"
+    return flow._execute_target, build / "yosys.log", line
 
 
 def prepare_fpga_unit(flow, tmp_path, monkeypatch):
     # Private seam: same as prepare_synth_unit, for Vivado.
     from booley.flows.fpga.flow import _PreparedFpgaCommand
 
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
     log = tmp_path / "demo.runs" / "impl_1" / "runme.log"
     script = (
         f"import pathlib; p=pathlib.Path({str(log)!r}); p.parent.mkdir(parents=True);"
@@ -654,7 +673,7 @@ def prepare_fpga_unit(flow, tmp_path, monkeypatch):
         project_paths=ProjectSourcePaths(BUILD_NAMES),
     )
     monkeypatch.setattr(flow, "_prepare_fpga_command", lambda _: prepared)
-    return flow._run_single_target, log, "src/c/top.v:3: fresh implementation line"
+    return flow._execute_target, log, "src/c/top.v:3: fresh implementation line"
 
 
 @pytest.mark.parametrize(
@@ -664,8 +683,8 @@ def prepare_fpga_unit(flow, tmp_path, monkeypatch):
             AsicSynthesizeFlow,
             prepare_synth_unit,
             "candidate: configure",
-            ["candidate: synthesis"] * 3,
-            "candidate: yosys",
+            ["candidate: sv2v", "candidate: yosys"],
+            "candidate: floorplan",
             "src/c/top.v:3: real file-only line",
         ),
         (
@@ -734,7 +753,7 @@ def test_keyboard_interrupt_reaps_and_preserves_original_exception(tmp_path, mon
 
 def test_missing_executable_records_no_command_start(tmp_path):
     flow = LintFlow()
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
     sink = observer(tmp_path, flow="lint", tool_output=True)
     with sink.installed():
         assert boundary(flow, [str(tmp_path / "missing-tool")]).returncode == -1
@@ -764,7 +783,7 @@ def test_simulation_record_worker_inherits_invocation_observer(tmp_path):
         outer_permit=nullcontext,
         outer_scope=lambda stopped: SupervisedExecutionScope(None, tmp_path, stopped),
         cancellation_cause=lambda: None,
-        work_item_claim=lambda _item, alone=False: None,
+        work_item_claim=lambda _item: None,
     )
     seen = []
 
@@ -929,25 +948,10 @@ def test_parallel_pipe_sources_do_not_merge_partial_lines(tmp_path):
     assert "stdout:2: second line" in sink.stream.getvalue()
 
 
-# Captured once from the existing transport writer with the fixed invocation id and timestamp.
-DISPLAY_EVENTS = (
-    b'{"type":"endpoint_progress","endpoint":"lint","line":"checking",'
-    b'"timestamp":"2026-10-05T13:00:00Z","invocation_id":"fixed-invocation",'
-    b'"display_scope":"developer"}\n'
-    b'{"type":"endpoint_progress","endpoint":"lint","line":"done",'
-    b'"timestamp":"2026-10-05T13:00:00Z","completion":true,'
-    b'"invocation_id":"fixed-invocation","display_scope":"developer"}\n'
-)
-
-
-def test_agent_console_and_display_bytes_match_existing_transport(tmp_path, monkeypatch, capsys):
+def test_agent_console_progress_is_silent_and_writes_no_event_log(tmp_path, monkeypatch, capsys):
     from booley.flows.base import BuiltinFlow
 
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setenv("BOOLEY_DISPLAY_INVOCATION_ID", "fixed-invocation")
-    monkeypatch.setattr(
-        "booley.flows.endpoint_events.utc_now_rfc3339", lambda: "2026-10-05T13:00:00Z"
-    )
 
     def execute(flow):
         assert flow.terminal_progress is None
@@ -963,12 +967,9 @@ def test_agent_console_and_display_bytes_match_existing_transport(tmp_path, monk
     assert captured.out == "verdict unchanged\n"
     assert captured.err == ""
     assert result.exit_code == 7
-    # The writer opens the file in text mode, so Windows stores CRLF.
-    written = (tmp_path / "display.jsonl").read_bytes().replace(b"\r\n", b"\n")
-    assert written == DISPLAY_EVENTS
+    assert not list(tmp_path.glob("*.jsonl"))
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows anonymous pipe compatibility")
 def test_windows_capture_does_not_require_nonblocking_pipe_support(tmp_path, monkeypatch):
     def unavailable(*_args):
         raise OSError("nonblocking pipes unavailable on Python 3.11")
@@ -1182,7 +1183,7 @@ REDIRECTED_GOLDEN = "\n".join(
     [
         f"{_RECORD} stage=simulation elapsed=0s ",
         f"{_RECORD} stage=simulation elapsed=0s "
-        "transcript=<ROOT>/.runtime/flow-console/invocation-ID/tool-output.log",
+        "transcript=<ROOT>/build/flow-console/invocation-ID/tool-output.log",
         f"{_RECORD} stage=simulation elapsed=0s command started",
         f"{_RECORD} stage=simulation elapsed=5s heartbeat (elapsed time; process health unknown)",
         f"{_RECORD} stage=simulation elapsed=5s output: serial one",
@@ -1194,7 +1195,7 @@ REDIRECTED_GOLDEN = "\n".join(
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s ",
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s log=<ROOT>/run.log",
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s "
-        "transcript=<ROOT>/.runtime/flow-console/invocation-ID/tool-output.log",
+        "transcript=<ROOT>/build/flow-console/invocation-ID/tool-output.log",
         f"{_RECORD} stage={_RESET_STAGE} elapsed=10s log=<ROOT>/run.log",
         "",
     ]
@@ -1335,7 +1336,8 @@ def test_tty_two_target_lint_leaves_compact_output(tmp_path, monkeypatch, lint_p
     screen = Screen(tty=True)  # the Flow's stdout verdict and the observer share one terminal
     monkeypatch.setattr(sys, "stderr", screen)
     monkeypatch.setattr(sys, "stdout", screen)
-    result = execute_cli(flow, ["--work-dir", str(tmp_path), "--target", "lint_a,lint_b"])
+    monkeypatch.chdir(tmp_path)
+    result = execute_cli(flow, ["--target", "lint_a,lint_b"])
     assert result.exit_code == 0, result.outcome.report_text
     assert "[booley-progress]" not in screen.getvalue()
     logs = ", ".join(str(work_root_for(tmp_path, "lint", t) / "run.log") for t in LINT_TARGETS)
@@ -1350,11 +1352,13 @@ def test_tty_two_target_lint_leaves_compact_output(tmp_path, monkeypatch, lint_p
 
 
 @pytest.mark.parametrize(
-    ("flow_type", "prepare"),
-    [(AsicSynthesizeFlow, prepare_synth_unit), (FpgaImplFlow, prepare_fpga_unit)],
+    ("flow_type", "prepare", "commands"),
+    [(AsicSynthesizeFlow, prepare_synth_unit, 2), (FpgaImplFlow, prepare_fpga_unit, 1)],
     ids=["synth", "fpga"],
 )
-def test_tty_watched_log_flows_leave_compact_output(tmp_path, monkeypatch, flow_type, prepare):
+def test_tty_watched_log_flows_leave_compact_output(
+    tmp_path, monkeypatch, flow_type, prepare, commands
+):
     flow = flow_type()
     run_unit, log, watched_line = prepare(flow, tmp_path, monkeypatch)
     sink = observer(tmp_path, tty=True, flow=flow.name, target="demo")
@@ -1365,8 +1369,8 @@ def test_tty_watched_log_flows_leave_compact_output(tmp_path, monkeypatch, flow_
     assert "[booley-progress]" not in text
     lines = settled_lines(text)
     results = [line for line in lines if not line.startswith((" ", "transcript:"))]
-    assert len(results) == 1, lines
-    assert re.fullmatch(r"done   demo · candidate: [\w ]+   0s", results[0]), results
+    assert len(results) == commands, lines  # one compact result line per tool command
+    assert all(re.fullmatch(r"done   demo · candidate: [\w ]+   0s", r) for r in results), results
     assert f"    {watched_line.replace('src/c/', 'rtl/')}" in lines
     prefix = f"transcript: {sink.log_path} · logs: "
     assert lines[-1].startswith(prefix)
@@ -1431,12 +1435,9 @@ def test_tty_lane_keeps_its_first_failing_status(tmp_path):
     assert settled_lines(sink.stream.getvalue()) == ["exit 2   alpha/1   0s"]
 
 
-def test_tty_transcript_failure_prints_one_plain_line(tmp_path, monkeypatch):
+def test_tty_transcript_failure_prints_one_plain_line(tmp_path):
     sink = observer(tmp_path, tty=True)
-    monkeypatch.setattr(
-        "booley.flows.terminal_progress.runtime_dir",
-        lambda _: (_ for _ in ()).throw(PermissionError()),
-    )
+    (tmp_path / "build").write_bytes(b"")
     with sink.installed():
         sink.begin_command()
         sink.end_command()
@@ -1488,7 +1489,6 @@ def test_human_text_shortens_hashes_but_not_design_data(tmp_path, text, shown):
     assert text == shown or text not in sink.stream.getvalue()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX pty or FIFO")
 @pytest.mark.parametrize("terminal", ["pty", "pipe"])
 def test_raw_terminal_lines_reach_job_log_without_frames(tmp_path, monkeypatch, terminal):
     """Raw fd writes bypass a Standalone Job's tee: permanent lines are copied, redraws are not."""
@@ -1512,3 +1512,39 @@ def test_raw_terminal_lines_reach_job_log_without_frames(tmp_path, monkeypatch, 
         sink.close()
     os.close(reader)
     assert log_path.read_text(encoding="utf-8") == "permanent line\n"
+
+
+def test_checkout_runtime_and_per_checkout_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.mutation.workspace import mutation_dir
+    from booley.flows.sim.config import sim_runs_root
+
+    project_b, wt = tmp_path / "b", tmp_path / "b_wt"
+    (project_b / ".booley").mkdir(parents=True)
+    (project_b / "f.txt").write_bytes(b"v1\n")
+    for args in (
+        ["git", "init", "-q"],
+        ["git", "add", "f.txt"],
+        ["git", "-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-qm", "init"],
+        ["git", "worktree", "add", "-q", "-b", "wt", str(wt), "HEAD"],
+    ):
+        run_bounded_child(args, cwd=project_b, check=True)
+    (wt / ".booley").mkdir()
+    for name in ("BOOLEY_DIR", "BOOLEY_RUNTIME_DIR", "BOOLEY_LOGS_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(wt)
+    sink = TerminalProgress("sim", "demo", wt, stream=Screen(tty=False))
+    with sink.installed():
+        sink.begin_command()
+        sink.end_command()
+    sink.close()
+    wt_build = (wt / ".booley" / "build").resolve()
+    assert sink.log_path is not None and sink.log_path.resolve().is_relative_to(
+        wt_build / "flow-console"
+    )
+    assert mutation_dir() == wt_build / "mutation"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("BOOLEY_DIR", str(wt / ".booley"))
+    assert sim_runs_root(plain).resolve() == wt_build / "sim-runs"

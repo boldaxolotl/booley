@@ -40,10 +40,7 @@ from booley.flows.sim.result import SIM_INFRA_ERROR_PREFIX
 class TestBuildCocotbTestFilter:
     @pytest.mark.parametrize(
         ("module", "names", "expected"),
-        [
-            ("test_counter", ["a", "b"], r"^test_counter\.(a|b)$"),
-            ("m", ["only"], r"^m\.(only)$"),
-        ],
+        [("test_counter", ["a", "b"], r"^test_counter\.(a|b)$"), ("m", ["only"], r"^m\.(only)$")],
     )
     def test_names_are_anchored_to_the_module(self, module, names, expected):
         # Fully-qualified anchoring (spike S4): cocotb matches the filter
@@ -239,37 +236,88 @@ def test_selection_dialect_follows_the_installed_cocotb(
 
 
 @pytest.mark.parametrize(
-    ("eda_tool", "libpath", "plusargs", "vcd", "expected"),
+    ("eda_tool", "libpath", "plusargs", "vcd", "seed", "expected"),
     [
         (
             "icarus",
             None,
             ["verbose", "+already"],
             False,
+            None,
             [*_VVP, _SO, _IMG, "+verbose", "+already"],
         ),
-        ("icarus", None, [], True, [*_VVP, _SO, _IMG, "+trace"]),
+        ("icarus", None, [], True, None, [*_VVP, _SO, _IMG, "+trace"]),
         (
             "icarus",
             _EXTENSIONLESS_LIB,  # cocotb 2.0: vvp resolves the extension itself
             [],
             False,
+            None,
             [*_VVP, _EXTENSIONLESS_LIB, _IMG],
         ),
-        ("verilator", None, ["+p"], False, ["{build}/Vtop", "+p"]),  # Vtop, never V<toplevel>
-        ("verilator", None, [], True, ["{build}/Vtop", "--trace", "--trace-file", "dump.vcd"]),
+        (
+            "verilator",
+            None,
+            ["+p"],
+            False,
+            None,
+            ["{build}/Vtop", "+p"],
+        ),  # Vtop, never V<toplevel>
+        (
+            "verilator",
+            None,
+            [],
+            True,
+            None,
+            ["{build}/Vtop", "--trace", "--trace-file", "dump.vcd"],
+        ),
+        (
+            "verilator",
+            None,
+            ["depth=4", "verilator+rand+reset+2"],
+            False,
+            42,
+            ["{build}/Vtop", "+depth=4", "+verilator+rand+reset+2", "+verilator+seed+42"],
+        ),
+        (
+            "verilator",
+            None,
+            ["verilator+rand+reset+2"],
+            True,
+            42,
+            [
+                "{build}/Vtop",
+                "+verilator+rand+reset+2",
+                "+verilator+seed+42",
+                "--trace",
+                "--trace-file",
+                "dump.vcd",
+            ],
+        ),
+        ("icarus", None, [], False, 42, [*_VVP, _SO, _IMG]),
     ],
-    ids=["icarus", "icarus-trace", "icarus-2.0", "verilator", "verilator-trace"],
+    ids=[
+        "icarus",
+        "icarus-trace",
+        "icarus-2.0",
+        "verilator",
+        "verilator-trace",
+        "verilator-seed",
+        "verilator-seed-trace",
+        "icarus-seed",
+    ],
 )
 def test_run_command_golden(
-    tmp_path, cocotb_config, fake_launch, vvp, eda_tool, libpath, plusargs, vcd, expected
+    tmp_path, cocotb_config, fake_launch, vvp, eda_tool, libpath, plusargs, vcd, seed, expected
 ):
     cocotb_config("2.0.1" if libpath else "2.1.0", libpath)
-    _run(tmp_path, eda_tool, plusargs=plusargs, vcd=vcd, expected_trace_scope="tb")
+    _run(tmp_path, eda_tool, plusargs=plusargs, vcd=vcd, seed=seed, expected_trace_scope="tb")
     build = (tmp_path / "build").resolve()
     assert fake_launch.launches[0].command == [
         part.format(vvp=vvp, build=build) for part in expected
     ]
+    if seed is not None:
+        assert fake_launch.launches[0].env["COCOTB_RANDOM_SEED"] == str(seed)
 
 
 @pytest.mark.parametrize(
@@ -321,10 +369,7 @@ def test_stale_results_xml_removed_before_run(tmp_path: Path):
 
 
 def test_document_fields_reach_run_cocotb_sim(tmp_path: Path, monkeypatch):
-    from booley.flows.sim.adapter_contract import (
-        PreparedSimulationWork,
-        encode_simulation_work,
-    )
+    from booley.flows.sim.adapter_contract import PreparedSimulationWork, encode_simulation_work
 
     seen: dict[str, object] = {}
 
@@ -724,11 +769,7 @@ _RUNTIME_SKIPS = (
         "skipped at runtime: requires WIDTH=32\nrebuild with WIDTH=32",
     ),
 )
-_DECORATOR_SKIP = (
-    "test_decorator_skip",
-    "inconclusive",
-    "skipped by its decorator (skip=True)",
-)
+_DECORATOR_SKIP = ("test_decorator_skip", "inconclusive", "skipped by its decorator (skip=True)")
 
 
 @pytest.mark.parametrize(
@@ -790,12 +831,7 @@ def test_a_skip_reason_survives_output_past_the_tail_cap(
     )
     identity = _identity(tmp_path, ["test_runtime_skip"])
 
-    _run(
-        tmp_path,
-        tests=["test_runtime_skip"],
-        transport=identity,
-        cocotb_module="skip_cases",
-    )
+    _run(tmp_path, tests=["test_runtime_skip"], transport=identity, cocotb_module="skip_cases")
 
     (item,) = read_adapter_result(identity).test_results
     assert item.detail == "skipped at runtime: early"
@@ -819,6 +855,8 @@ def test_cocotb_transport_preserves_partial_timeout_progress(
 
     result = read_adapter_result(partial_result_identity(identity))
     assert result.failure_kind == "timeout"
+    # attempt.py::_published_after_simulation relies on the progress partial having no trace.
+    assert result.trace is None
     assert [(item.name, item.verdict) for item in result.test_results] == [
         ("done", "pass"),
         ("active", "timeout"),

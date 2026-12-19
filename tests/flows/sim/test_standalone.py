@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import itertools
 import os
+import time
+from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,40 +14,32 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from booley.core import build_paths as bp
+from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
+from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import standalone as standalone_mod
 from booley.flows.sim.flow import SimulateFlow
 
 # Private seam: the scanner is the lexical rule; the sweep only reports its result.
 from booley.flows.sim.standalone import _scan_hdl_declarations
-from booley.runtime.booley_dir import reset_cache
 from booley.targets.domain import immutable_mapping
+from tests.adapter_call_support import adapter_call
 
 
 @pytest.fixture(autouse=True)
-def _reset_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_inherited_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    yield
-    reset_cache()
 
 
-def _make_flow(
-    tmp_path: Path,
-    *,
-    config: str = "",
-    standalone: bool = True,
-) -> SimulateFlow:
+def _make_flow(tmp_path: Path, *, config: str = "", standalone: bool = True) -> SimulateFlow:
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir(exist_ok=True)
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     if config:
-        (booley_dir / "booley.toml").write_text(config, encoding="utf-8")
+        (booley_dir / "config" / "booley.toml").write_text(config, encoding="utf-8")
     env = os.environ.copy()
-    env.update(
-        BOOLEY_DIR=str(booley_dir),
-        BOOLEY_SLUG="standalone-test",
-    )
-    flow = SimulateFlow()
+    env.update(BOOLEY_DIR=str(booley_dir), BOOLEY_SLUG="standalone-test")
+    flow = adapter_call(SimulateFlow())
     with patch.dict(os.environ, env):
         args = [
             "--work-dir",
@@ -111,9 +106,7 @@ def _stub_sources(
 def _stub_which(monkeypatch: pytest.MonkeyPatch, present: bool) -> None:
     """Make ``shutil.which("verilator")`` report Verilator present or absent."""
     monkeypatch.setattr(
-        standalone_mod.shutil,
-        "which",
-        lambda name: f"/usr/bin/{name}" if present else None,
+        standalone_mod.shutil, "which", lambda name: f"/usr/bin/{name}" if present else None
     )
 
 
@@ -121,6 +114,8 @@ def _stub_probes(
     monkeypatch: pytest.MonkeyPatch,
     flow: SimulateFlow,
     results: dict[str | tuple[str, str], SubprocessResult] | None = None,
+    *,
+    on_probe: Callable[[], None] | None = None,
 ) -> list[list[str]]:
     """Capture probe argv; results key by ``(module, compiler)`` or bare module."""
     # Private seam: the probe compile needs a real toolchain; no public input replaces it.
@@ -130,6 +125,8 @@ def _stub_probes(
     def execute(command: list[str], *, timeout: int) -> SubprocessResult:
         assert timeout > 0
         captured.append(command)
+        if on_probe is not None:
+            on_probe()
         flag = "-s" if command[0] == "iverilog" else "--top-module"
         module = command[command.index(flag) + 1]
         result = by_key.get((module, command[0])) or by_key.get(module)
@@ -177,16 +174,11 @@ def _run_sweep(flow: SimulateFlow, targets: list[str], *, primary_ok: bool = Tru
 
 class TestStandaloneSweep:
     def test_success_probes_each_declaring_file_and_passes(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _write_sources(
             tmp_path,
-            {
-                "rtl/alu.sv": "module alu; endmodule\n",
-                "rtl/top.sv": "module top; endmodule\n",
-            },
+            {"rtl/alu.sv": "module alu; endmodule\n", "rtl/top.sv": "module top; endmodule\n"},
         )
         _stub_sources(monkeypatch, ["rtl/alu.sv", "rtl/top.sv"])
         flow = _make_flow(tmp_path)
@@ -255,13 +247,11 @@ class TestStandaloneSweep:
         assert "iverilog standalone sweep timed out after 1s" in "\n".join(outcome.lines)
 
     def test_prepare_reuses_frozen_standalone_recipe(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Private seam: the frozen recipe is read back only by a resumed run, which needs a prior record.
         flow = _make_flow(tmp_path)
-        recipe = standalone_mod._StandalonePlanRecipe(
+        recipe = standalone_mod.StandalonePlanRecipe(
             probes=(
                 standalone_mod._StandaloneProbe(
                     "top", "rtl/top.sv", "iverilog", (), False, ("rtl/pkg.sv",)
@@ -280,38 +270,38 @@ class TestStandaloneSweep:
         assert recipe.frontend_label == "iverilog"
 
     def test_plan_reports_source_scope_resolution_failure(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Private seam: no public path fails the RTL scope resolution of a Target the endpoint already resolved.
         flow = _make_flow(tmp_path)
         monkeypatch.setattr(
-            flow,
-            "_standalone_rtl_scope",
-            MagicMock(side_effect=OSError("catalog unavailable")),
+            flow, "_standalone_rtl_scope", MagicMock(side_effect=OSError("catalog unavailable"))
         )
 
         with pytest.raises(ValueError, match="could not resolve RTL source scope"):
             flow._plan_standalone_check(["sim_dut"])
 
+    @pytest.mark.parametrize("case", ["nonzero_exit", "icarus_undef_macro_rc0"])
     def test_design_failure_names_module_and_records_fail(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
     ) -> None:
+        monkeypatch.delenv("BOOLEY_MCP_MAX_STDOUT_BYTES", raising=False)
         _write_sources(tmp_path, {"rtl/top.sv": "module top; endmodule\n"})
         _stub_sources(monkeypatch, ["rtl/top.sv"])
         flow = _make_flow(tmp_path)
+        rc, gist = (
+            (2, "Unknown module type: missing_sub")
+            if case == "nonzero_exit"
+            else (0, "warning: macro QA_W undefined (and assumed null) at this point.")
+        )
+        stderr = f"rtl/top.sv:2: {'error: ' if rc else ''}{gist}\n" + (
+            "" if rc else "rtl/top.sv:5: warning: Port 1 (a) of top expects 1 bits, got 2.\n" * 40
+        )
+        stdout = "" if rc else "ivlpp note"
         _stub_probes(
             monkeypatch,
             flow,
-            {
-                "top": SubprocessResult(
-                    returncode=2,
-                    stderr="rtl/top.sv:2: error: Unknown module type: missing_sub\n",
-                )
-            },
+            {"top": SubprocessResult(returncode=rc, stdout=stdout, stderr=stderr)},
         )
 
         outcome = _run_sweep(flow, ["sim_dut"])
@@ -319,16 +309,28 @@ class TestStandaloneSweep:
         assert not outcome.passed
         assert not outcome.eda_tool_failed
         assert outcome.detail["failures"][0]["module"] == "top"
-        assert "top (rtl/top.sv) via iverilog" in "\n".join(outcome.lines)
+        assert gist in outcome.detail["failures"][0]["error_gist"]
+        console = "\n".join(outcome.lines)
+        assert "top (rtl/top.sv) via iverilog" in console and gist in console
+        assert (rc == 0) == ("truncated to last 2000 chars" in console)
         assert outcome.detail["failures"][0]["frontend"] == "iverilog"
         assert outcome.detail["failures"][0]["fallback"] is False
-        log = tmp_path / outcome.detail["log"]
-        assert "$ iverilog" in log.read_text(encoding="utf-8")
+        log_text = (tmp_path / outcome.detail["log"]).read_text(encoding="utf-8")
+        expected_log = f"{stdout}\n{stderr.strip()}" if stdout else stderr.strip()
+        assert "$ iverilog" in log_text and expected_log in log_text
+
+    def test_verilator_rc0_ignores_icarus_macro_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_sources(tmp_path, {"rtl/top.sv": "module top; endmodule\n"})
+        _stub_sources(monkeypatch, ["rtl/top.sv"], eda_tool="verilator")
+        flow = _make_flow(tmp_path)
+        err = "rtl/top.sv:2: warning: macro QA_W undefined (and assumed null) at this point.\n"
+        _stub_probes(monkeypatch, flow, {"top": SubprocessResult(returncode=0, stderr=err)})
+        assert _run_sweep(flow, ["sim_dut"]).passed
 
     def test_shared_files_precede_declaring_file_and_tb_is_excluded(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _write_sources(
             tmp_path,
@@ -340,9 +342,7 @@ class TestStandaloneSweep:
             },
         )
         _stub_sources(
-            monkeypatch,
-            ["rtl/alu_pkg.sv", "rtl/bus_if.sv", "rtl/alu.sv"],
-            tb=["tb/tb_alu.sv"],
+            monkeypatch, ["rtl/alu_pkg.sv", "rtl/bus_if.sv", "rtl/alu.sv"], tb=["tb/tb_alu.sv"]
         )
         flow = _make_flow(tmp_path)
         commands = _stub_probes(monkeypatch, flow)
@@ -387,9 +387,7 @@ class TestStandaloneSweep:
         assert message in "\n".join(outcome.lines)
 
     def test_parse_gap_is_no_verdict(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
         _stub_sources(monkeypatch, ["rtl/alu.sv"], eda_tool="xcelium")
@@ -409,9 +407,7 @@ class TestStandaloneSweep:
         assert "not a design defect" in "\n".join(outcome.lines)
 
     def test_real_failure_and_parse_gap_are_both_retained(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _write_sources(
             tmp_path,
@@ -427,10 +423,7 @@ class TestStandaloneSweep:
             monkeypatch,
             flow,
             {
-                "gapped": SubprocessResult(
-                    returncode=1,
-                    stderr="rtl/gapped.sv:1: syntax error\n",
-                ),
+                "gapped": SubprocessResult(returncode=1, stderr="rtl/gapped.sv:1: syntax error\n"),
                 "broken": SubprocessResult(
                     returncode=1,
                     stderr="rtl/broken.sv:1: error: Unknown module type: missing_sub\n",
@@ -443,6 +436,46 @@ class TestStandaloneSweep:
         assert [item["module"] for item in outcome.detail["failures"]] == ["broken"]
         assert [item["module"] for item in outcome.detail["unparsed"]] == ["gapped"]
         assert "ungraded" in "\n".join(outcome.lines)
+
+    def test_standalone_sweep_leases_and_stamps_its_tree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
+        _stub_sources(monkeypatch, ["rtl/alu.sv"])
+        flow = _make_flow(tmp_path)
+        flow.args.timeout_ms = 100
+        tree = bp.work_root_for(tmp_path, "sim", "standalone", variant="sweep")
+        lock = bp.work_root_lock_path(tree)
+        stamp, now, checked, stack = (
+            lock.with_name(f"{tree.name}.last-used"),
+            time.time(),
+            [],
+            ExitStack(),
+        )
+        stack.enter_context(bp.shared_work_root_lease(tree, timeout_s=5.0))
+        stamp.write_bytes(f"{rfc3339_from_epoch(now - 20 * 86_400)}\n".encode("ascii"))
+
+        def on_probe() -> None:
+            assert abs(parse_timestamp(stamp.read_text("ascii").strip()).timestamp() - now) < 60
+            stack.close()
+            with lock.open("a+b") as h, pytest.raises(LockContentionError):
+                acquire_file_lock(h, preserve_contents=True)
+            checked.append(True)
+
+        _stub_probes(monkeypatch, flow, on_probe=on_probe)
+        with stack:
+            assert _run_sweep(flow, ["sim_dut"]).passed and checked == [True]
+        with lock.open("a+b") as h:
+            acquire_file_lock(h, preserve_contents=True)
+            try:
+                probed, blocked = _stub_probes(monkeypatch, flow), _run_sweep(flow, ["sim_dut"])
+            finally:
+                release_file_lock(h)
+        assert blocked.eda_tool_failed and "cannot lease" in blocked.detail["error"] and not probed
+        flow.args.work_dir, probed = tmp_path / "obstructed", _stub_probes(monkeypatch, flow)
+        (flow.args.work_dir / ".booley").mkdir(parents=True)
+        (flow.args.work_dir / ".booley" / "build").write_bytes(b"file\n")
+        assert _run_sweep(flow, ["sim_dut"]).eda_tool_failed and not probed
 
 
 _SYNTAX = SubprocessResult(returncode=1, stderr="rtl/alu.sv:1: syntax error\n")
@@ -488,9 +521,7 @@ class TestProbeFrontendSelection:
             ver_rtl.insert(0, "rtl/pkg_v.sv")
         _write_sources(tmp_path, files)
         _stub_sources(
-            monkeypatch,
-            [],
-            targets={"ice": (ice_rtl, "icarus"), "ver": (ver_rtl, "verilator")},
+            monkeypatch, [], targets={"ice": (ice_rtl, "icarus"), "ver": (ver_rtl, "verilator")}
         )
         _stub_which(monkeypatch, True)
         return _make_flow(tmp_path)
@@ -819,8 +850,7 @@ class TestProbeDialectFlags:
         "verilator_options",
         [
             pytest.param(
-                ["--default-language 1364-2005", "+1364-2005ext+v", "--timing"],
-                id="one_entry",
+                ["--default-language 1364-2005", "+1364-2005ext+v", "--timing"], id="one_entry"
             ),
             pytest.param(
                 ["--default-language", "1364-2005", "+1364-2005ext+v", "--timing"],
@@ -928,10 +958,7 @@ class TestProbeDialectFlags:
         flow = _dialect_project(
             tmp_path,
             monkeypatch,
-            {
-                "sv": (["rtl/kw.v"], "icarus", options),
-                "ver": (["rtl/kw.v"], "verilator"),
-            },
+            {"sv": (["rtl/kw.v"], "icarus", options), "ver": (["rtl/kw.v"], "verilator")},
         )
 
         unit, error = flow._planned_standalone_unit(["sv", "ver"])
@@ -959,7 +986,7 @@ class TestProbeDialectFlags:
 
 @pytest.mark.parametrize(
     ("kind", "expected_exit"),
-    [("pass", 0), ("design", 1), ("tool", 2)],
+    [("pass", 0), ("benign_warning", 0), ("undef_macro", 1), ("design", 1), ("tool", 2)],
 )
 def test_optional_standalone_exit_codes_for_single_simulator_project(
     tmp_path, monkeypatch, kind, expected_exit
@@ -972,6 +999,14 @@ def test_optional_standalone_exit_codes_for_single_simulator_project(
     flow = _make_flow(tmp_path)
     results = {
         "pass": SubprocessResult(returncode=0),
+        "benign_warning": SubprocessResult(
+            returncode=0,
+            stderr="rtl/alu.sv:2: warning: Port 1 (a) of alu expects 8 bits, got 4.\n",
+        ),
+        "undef_macro": SubprocessResult(
+            returncode=0,
+            stderr="rtl/alu.sv:2: warning: macro QA_W undefined (and assumed null) at this point.\n",
+        ),
         "design": _SYNTAX,
         "tool": SubprocessResult(returncode=-1, stderr="spawn failed"),
     }
@@ -994,8 +1029,7 @@ def test_memory_only_module_sweep_final_headline(tmp_path, monkeypatch, met):
     flow = _make_flow(tmp_path)
     flow.args.target = ""
     process = SubprocessResult(
-        returncode=0 if met else 1,
-        stderr="" if met else "error: Unknown module type: missing_sub",
+        returncode=0 if met else 1, stderr="" if met else "error: Unknown module type: missing_sub"
     )
     _stub_probes(monkeypatch, flow, {"alu": process})
     outcome = _run_sweep(flow, ["sim_dut"])

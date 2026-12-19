@@ -72,7 +72,10 @@ def _invoke(
     """
     root.mkdir()
     catalog, registry_toml = registry
-    files = {"lite.core": _CORE.format(vlnv=vlnv, tool=tool), ".booley/tests.toml": registry_toml}
+    files = {
+        "lite.core": _CORE.format(vlnv=vlnv, tool=tool),
+        ".booley/config/tests.toml": registry_toml,
+    }
     files.update(extra_files or {})
     if any("#" in word for word in argv):
         # A second core with a Target of the same name: only the qualified
@@ -83,13 +86,7 @@ def _invoke(
         return SubprocessResult(returncode=1, stdout=stdout, duration_s=0.1)
 
     run = run_simulation_record_sim(
-        root,
-        monkeypatch,
-        catalog,
-        fail,
-        files=files,
-        build=build,
-        **_request_fields(argv),
+        root, monkeypatch, catalog, fail, files=files, build=build, **_request_fields(argv)
     )
     assert run.result.exit_code == exit_code, run.result.outcome.report_text
     (report_path,) = (root / "reports/sim/1/targets").glob("*/simulation.json")
@@ -229,14 +226,12 @@ def test_executing_the_rerun_command_of_the_unnamed_invocation_reproduces_it(
     assert rerun in again.report_text
 
 
-@pytest.mark.parametrize("access", ["immutable", "legacy-per-test"])
 @pytest.mark.parametrize("stage", ["pre-sim", "build"])
 def test_an_unnamed_invocation_that_fails_before_the_simulator_is_named_by_its_test_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, access: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ):
-    """Pre-sim and build failures bind to the unnamed run in both build access modes."""
-    sim_table = f"pre_sim_build_access = '{access}'\n"
-    config = '[flows.sim]\nrun_cwd = "."\n' + sim_table
+    """Pre-sim and build failures bind to the unnamed run."""
+    config = '[flows.sim]\nrun_cwd = "."\n'
     if stage == "pre-sim":
         config += 'pre_run_commands = ["exit 3"]\n'
     outcome, runs, launches = _invoke(
@@ -246,7 +241,7 @@ def test_an_unnamed_invocation_that_fails_before_the_simulator_is_named_by_its_t
         "verilator",
         "::lite:0",
         registry=_UNNAMED,
-        extra_files={".booley/booley.toml": config},
+        extra_files={".booley/config/booley.toml": config},
         build=SubprocessResult(returncode=1, stdout="build broke\n") if stage == "build" else None,
         exit_code=EXIT_ERROR if stage == "build" else EXIT_FAILURE,
     )
@@ -269,10 +264,7 @@ _DISCOVERED = [("found_a", "pass", ""), ("found_b", "fail", "boom"), ("found_c",
 
 @pytest.mark.parametrize(
     ("argv", "seed"),
-    [
-        pytest.param(["--seed", "9"], 9, id="seeded"),
-        pytest.param([], 1, id="default-seed"),
-    ],
+    [pytest.param(["--seed", "9"], 9, id="seeded"), pytest.param([], 1, id="default-seed")],
 )
 def test_executing_the_batch_rerun_command_of_failed_discovered_tests_reruns_the_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str], seed: int

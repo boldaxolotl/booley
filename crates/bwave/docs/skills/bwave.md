@@ -63,18 +63,13 @@ bwave @dut find hsk 'h1 --virtual "hsk = *valid & *ready" --count
 
 ## Showing the human a waveform
 
-`bwave gui` is for the HUMAN; you read values with the query commands. When
-the human needs to see something, query first, then show a scoped view of
-what you found, in named groups with a radix and color per selector. It
-needs an attached VS Code window and hard-errors when none answers: pass the
-setup hint on rather than assuming it worked. How to compose the view:
-`commands/gui`.
+`bwave gui` prints a Waveform Viewer URL served by the Sandbox's Dashboard.
+Open that URL with T3 Code's `preview_open` when that MCP tool is offered.
+Otherwise, give the engineer the link and say it opens only in
+T3 Code's preview panel, because the server listens on the Sandbox's loopback
+and the host's browser cannot reach it. To change a view,
+repeat the full selection.
 
 ```bash
-bwave @dut find "tb.dut.fifo.overflow" rising --first
-bwave gui @dut \
-  --signals 'tb.clk%b@red' \
-  --group 'FIFO handshake=tb.dut.fifo.*%h@green' \
-  --group 'Control=tb.dut.ctrl.state%h@blue' \
-  --time 1180c:1260c
+bwave gui @dut -g "Control=tb.dut.valid" -g "Control=tb.dut.ready" -g "Data=tb.dut.data%h" -t 100:200
 ```

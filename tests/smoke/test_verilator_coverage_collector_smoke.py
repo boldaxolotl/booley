@@ -28,24 +28,14 @@ def _invoke(command: list[str], *, timeout: int, cwd: Path | None = None) -> Sub
     try:
         # Unbounded child: the test handles the timeout itself and falls back to a timed_out result
         completed = subprocess.run(
-            command,
-            cwd=cwd,
-            timeout=timeout,
-            capture_output=True,
-            text=True,
-            check=False,
+            command, cwd=cwd, timeout=timeout, capture_output=True, text=True, check=False
         )
     except subprocess.TimeoutExpired as exc:
         return SubprocessResult(
-            returncode=-1,
-            stdout=exc.stdout or "",
-            stderr=exc.stderr or "",
-            timed_out=True,
+            returncode=-1, stdout=exc.stdout or "", stderr=exc.stderr or "", timed_out=True
         )
     return SubprocessResult(
-        returncode=completed.returncode,
-        stdout=completed.stdout,
-        stderr=completed.stderr,
+        returncode=completed.returncode, stdout=completed.stdout, stderr=completed.stderr
     )
 
 
@@ -133,6 +123,8 @@ targets:
     toplevel: {top}
 """
     (root / "counter.core").write_text(content, encoding="utf-8")
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
 
 
 def _collect_target(root: Path, test: str):
@@ -226,8 +218,8 @@ def test_real_coverage_flow_publishes_canonical_simulation_record(
     else:
         _write_generated_target(tmp_path, post_reset=harness == "post_reset")
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
     result = SimulateFlow().execute(
         SimRequest(
             target="sim",
@@ -281,8 +273,8 @@ def _prepare_cocotb_cache_project(root: Path) -> Path:
             "async def check(", "async def another("
         )
     )
-    (root / ".booley/tests.toml").write_text('[sim]\ntests = ["check", "another"]\n')
-    (root / ".gitignore").write_text(".booley/.runtime/\nreports/\n", encoding="utf-8")
+    (root / ".booley/config/tests.toml").write_text('[sim]\ntests = ["check", "another"]\n')
+    (root / ".gitignore").write_text("reports/\n", encoding="utf-8", newline="\n")
     run_bounded_child(["git", "init", "-q"], cwd=root, check=True)
     run_bounded_child(["git", "add", "."], cwd=root, check=True)
     run_bounded_child(
@@ -366,7 +358,7 @@ def test_real_flow_preserves_all_four_build_variants(tmp_path: Path) -> None:
             "$dumpfile(tracefile); $dumpvars(0, top); end end",
         )
     )
-    (root / ".booley" / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
+    (root / ".booley" / "config" / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
     previous: set[str] = set()
     for coverage, trace in [(False, False), (False, True), (True, False), (True, True)]:
         result = SimulateFlow().execute(
@@ -410,7 +402,10 @@ def _add_module_sources(root: Path) -> None:
 
 def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     from booley.flows.sim.coverage_evidence import CoverageEvidenceSession
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+    from booley.flows.sim.coverage_reference import (
+        open_coverage_record_reference_query,
+        resolve_coverage_record_reference,
+    )
     from booley.flows.sim.coverage_source_gaps import source_gap_paths
     from booley.flows.sim.flow import SimulateFlow
     from booley.flows.sim.request import SimRequest
@@ -418,8 +413,8 @@ def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     _write_generated_target(tmp_path)
     _add_module_sources(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text('[sim]\ntests = ["smoke"]\n')
     result = SimulateFlow().execute(
         SimRequest(target="sim", work_dir=tmp_path, coverage=True, report_dir=tmp_path / "reports")
     )
@@ -430,6 +425,7 @@ def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     assert paths == ("rtl/conditional.sv", "rtl/unused.sv")
     assert "RTL sources without coverage points: 2" in result.outcome.report_text
     assert "rtl/unused.sv" in result.outcome.report_text
-    assert CoverageEvidenceSession(coverage_record, None).query({"view": "zero_point_sources"})[
-        "paths"
-    ] == list(paths)
+    with open_coverage_record_reference_query(path) as resolved:
+        assert CoverageEvidenceSession(resolved.query, None).query({"view": "zero_point_sources"})[
+            "paths"
+        ] == list(paths)

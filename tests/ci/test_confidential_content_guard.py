@@ -33,11 +33,7 @@ class _DestinationScenario:
 
 
 def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
-    result = run_bounded_child(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        env=env,
-    )
+    result = run_bounded_child(["git", "-C", str(repo), *args], check=True, env=env)
     return result.stdout.strip()
 
 
@@ -79,9 +75,7 @@ def _bare_remote(tmp_path: Path) -> Path:
     return origin
 
 
-def _existing_topic_with_destination_main(
-    tmp_path: Path,
-) -> _DestinationScenario:
+def _existing_topic_with_destination_main(tmp_path: Path) -> _DestinationScenario:
     repo, initial = _repository(tmp_path)
     origin = _bare_remote(tmp_path)
     _git(repo, "remote", "add", "origin", str(origin))
@@ -95,10 +89,7 @@ def _existing_topic_with_destination_main(
     _git(repo, "checkout", "main")
     (repo / "upstream.txt").write_text("destination history\n", encoding="utf-8")
     destination_main = _commit(
-        repo,
-        "add upstream change",
-        name="Destination User",
-        email="destination@example.test",
+        repo, "add upstream change", name="Destination User", email="destination@example.test"
     )
     _git(repo, "push", "origin", f"{destination_main}:refs/heads/main")
 
@@ -112,9 +103,6 @@ KEY_DIR = "BOOLEY_LEAK_GUARD_KEY_DIR"
 TERM_TEXT = f"contains {SENTINEL}\n"
 _PROMPT_SCAN_S = scaled(3.0)
 _NEW_REF = "0" * 40
-_GH_BY_NAME = pytest.mark.skipif(
-    os.name == "nt", reason="the guard runs gh by name, so Windows finds no .cmd launcher"
-)
 
 
 def _change(repo: Path, message: str, files: dict[str, str], **identity: str) -> str:
@@ -269,9 +257,7 @@ def test_mixed_new_and_existing_updates_apply_destination_exclusions_to_both(
     _expect_exit(result, 0)
 
 
-def test_existing_ref_destination_lookup_failure_uses_remote_sha_fallback(
-    tmp_path: Path,
-) -> None:
+def test_existing_ref_destination_lookup_failure_uses_remote_sha_fallback(tmp_path: Path) -> None:
     repo, _initial = _repository(tmp_path)
     remote_topic = _change(
         repo,
@@ -331,9 +317,7 @@ def test_blob_added_then_deleted_in_outgoing_history_is_blocked(tmp_path: Path) 
     _blocked(_push(repo, _update(head, base)), "confidential term")
 
 
-def test_new_ref_does_not_trust_history_reachable_only_from_another_remote(
-    tmp_path: Path,
-) -> None:
+def test_new_ref_does_not_trust_history_reachable_only_from_another_remote(tmp_path: Path) -> None:
     repo, origin_head = _repository(tmp_path)
     origin = _bare_remote(tmp_path)
     _git(repo, "remote", "add", "origin", str(origin))
@@ -516,9 +500,7 @@ def test_restore_draft_refuses_plaintext_inside_worktree(tmp_path: Path) -> None
     assert not (repo / "private.toml").exists()
 
 
-def test_candidate_encrypted_vocabulary_is_validated_against_trusted_key(
-    tmp_path: Path,
-) -> None:
+def test_candidate_encrypted_vocabulary_is_validated_against_trusted_key(tmp_path: Path) -> None:
     repo, _initial = _repository(tmp_path)
     _seal(repo)
     trusted = _commit(repo, "add valid encrypted vocabulary")
@@ -702,7 +684,6 @@ def test_pr_text_uses_sealed_file_over_private_draft_and_stale_ci_env(tmp_path: 
     _blocked(result, "confidential term")
 
 
-@_GH_BY_NAME
 @pytest.mark.parametrize(
     ("arguments", "gh_args", "stdin"),
     [
@@ -725,11 +706,7 @@ def test_pr_text_uses_sealed_file_over_private_draft_and_stale_ci_env(tmp_path: 
     ],
 )
 def test_publish_pr_sends_exact_drafts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    arguments: str,
-    gh_args: str,
-    stdin: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: str, gh_args: str, stdin: str
 ) -> None:
     repo, _base = _repository(tmp_path)
     _seal(repo)
@@ -753,7 +730,6 @@ def test_publish_pr_sends_exact_drafts(
     ("case", "message"),
     [("confidential", "confidential term"), ("old-ci-env", "could not complete")],
 )
-@_GH_BY_NAME
 def test_publish_pr_stops_before_gh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str
 ) -> None:
@@ -776,7 +752,6 @@ def test_publish_pr_stops_before_gh(
     assert gh.calls() == []
 
 
-@_GH_BY_NAME
 def test_publish_pr_reports_only_the_created_reference(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -800,7 +775,6 @@ def test_publish_pr_reports_only_the_created_reference(
     assert "GitHub reference" not in silent.stdout
 
 
-@_GH_BY_NAME
 def test_sync_ci_key_uses_sealed_vocabulary_and_not_stale_ci_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -831,7 +805,6 @@ def test_sync_ci_key_fails_when_sealed_file_is_missing(tmp_path: Path) -> None:
     _blocked(result, "could not complete")
 
 
-@_GH_BY_NAME
 def test_sync_ci_key_does_not_echo_gh_failure_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -875,6 +848,7 @@ def test_workflow_trusts_mergify_identity_for_pr_updates_and_main_history() -> N
 
 
 RENOVATE_BOT_EMAIL = "353471265+booley-renovate[bot]@users.noreply.github.com"
+RELEASE_BOT_EMAIL = "363449203+booley-release[bot]@users.noreply.github.com"
 
 
 def _workflow_allowed_authors(step_name: str, next_step_name: str) -> str:
@@ -901,32 +875,35 @@ def _workflow_allowed_authors(step_name: str, next_step_name: str) -> str:
     ],
 )
 @pytest.mark.parametrize(
-    ("author_email", "allowed"),
+    ("bot_name", "author_email", "allowed"),
     [
-        (RENOVATE_BOT_EMAIL, True),
+        ("booley-renovate[bot]", RENOVATE_BOT_EMAIL, True),
+        ("booley-release[bot]", RELEASE_BOT_EMAIL, True),
         # An unescaped "[bot]" glob is a character class; this lookalike would pass it.
-        ("353471265+booley-renovateb@users.noreply.github.com", False),
+        ("booley-renovate[bot]", "353471265+booley-renovateb@users.noreply.github.com", False),
+        ("booley-release[bot]", "363449203+booley-releaseb@users.noreply.github.com", False),
         # Same App name with another account ID is a different identity.
-        ("1+booley-renovate[bot]@users.noreply.github.com", False),
+        ("booley-renovate[bot]", "1+booley-renovate[bot]@users.noreply.github.com", False),
+        ("booley-release[bot]", "1+booley-release[bot]@users.noreply.github.com", False),
+        ("booley-release[bot]", "353471265+booley-release[bot]@users.noreply.github.com", False),
     ],
 )
-def test_workflow_trusts_only_the_exact_renovate_app_identity(
-    tmp_path: Path, step_name: str, next_step_name: str, author_email: str, allowed: bool
+def test_workflow_trusts_only_the_exact_bot_app_identities(
+    tmp_path: Path,
+    step_name: str,
+    next_step_name: str,
+    bot_name: str,
+    author_email: str,
+    allowed: bool,
 ) -> None:
     repo, _base = _repository(tmp_path)
     (repo / "deps.txt").write_text("clean dependency bump\n", encoding="utf-8")
     _git(repo, "add", ".")
-    # Renovate commits locally with gitAuthor as both author and committer.
-    _git(
-        repo,
-        "commit",
-        "-m",
-        "bump a dependency",
-        env=_identity_env("booley-renovate[bot]", author_email),
-    )
+    # GitHub App bots commit with one identity as both author and committer.
+    _git(repo, "commit", "-m", "bump a dependency", env=_identity_env(bot_name, author_email))
     head = _git(repo, "rev-parse", "HEAD")
     env = _seal(repo) | {
-        "BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS": _workflow_allowed_authors(step_name, next_step_name),
+        "BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS": _workflow_allowed_authors(step_name, next_step_name)
     }
 
     result = subprocess.run(
@@ -959,11 +936,7 @@ def _self_test(*, pythonpath: Path | None = None) -> subprocess.CompletedProcess
     env = os.environ.copy()
     if pythonpath is not None:
         env["PYTHONPATH"] = str(pythonpath)
-    return run_bounded_child(
-        [sys.executable, str(SCANNER), "self-test"],
-        check=False,
-        env=env,
-    )
+    return run_bounded_child([sys.executable, str(SCANNER), "self-test"], check=False, env=env)
 
 
 def test_self_test_passes_with_the_scanner_dependency() -> None:
@@ -1064,12 +1037,7 @@ def _outside_pull_request_history(repo: Path) -> None:
     _branch_commits(
         repo,
         branch,
-        [
-            (
-                (f"Outsider {SENTINEL}", "outsider@example.test"),
-                {f"{SENTINEL}.txt": TERM_TEXT},
-            )
-        ],
+        [((f"Outsider {SENTINEL}", "outsider@example.test"), {f"{SENTINEL}.txt": TERM_TEXT})],
     )
     _merge_pull_request(repo, branch, owner="outsider", number=1, title=f"fix {SENTINEL}")
     (repo / "after.txt").write_bytes(b"clean maintainer follow-up\n")
@@ -1127,9 +1095,7 @@ def _case_octopus_merge_only_file(repo: Path) -> tuple[str, str]:
 
 def _case_allowlisted_author_in_outside_range(repo: Path) -> tuple[str, str]:
     _branch_commits(
-        repo,
-        "outsider-fix",
-        [(OUTSIDER, {"o.txt": "clean\n"}), (SAFE, {"s.txt": TERM_TEXT})],
+        repo, "outsider-fix", [(OUTSIDER, {"o.txt": "clean\n"}), (SAFE, {"s.txt": TERM_TEXT})]
     )
     _merge_pull_request(repo, "outsider-fix", owner="outsider", number=3, title="fix")
     return REPOSITORY_OWNER, "confidential term"
@@ -1487,8 +1453,7 @@ def test_workflow_pr_scan_trusts_base_tip_only_for_main() -> None:
 
 WORKFLOW = SCANNER.parent.parent / "workflows/confidential-content.yml"
 POSIX_ONLY = pytest.mark.skipif(
-    os.name == "nt" or shutil.which("jq") is None,
-    reason="the fake gh runs the real jq selector, and the scan step needs bash",
+    shutil.which("jq") is None, reason="the fake gh runs the real jq selector"
 )
 MERGIFY_USER = {"id": 37929162, "type": "Bot"}
 _FAKE_GH_SCRIPT = """\
@@ -1509,6 +1474,11 @@ if "GH_REPO" in os.environ or os.environ.get("GH_PROMPT_DISABLED") != "1":
 if arguments[:1] != ["api"]:
     sys.exit(2)
 arguments = arguments[1:]
+if "--method" in arguments and "/statuses/" in arguments[arguments.index("--method") + 2]:
+    # The workflow publishes a commit status with `-f key=value` fields.
+    fields = [arguments[i + 1].split("=", 1) for i, a in enumerate(arguments) if a == "-f"]
+    record(method="POST", endpoint=arguments[arguments.index("--method") + 2], body=dict(fields))
+    sys.exit(0)
 if "--method" in arguments:
     # A request body is only accepted verbatim through `--input -`, never as fields.
     if any(flag in arguments for flag in ("-f", "-F", "--field", "--raw-field")):
@@ -1876,6 +1846,156 @@ def test_outside_pr_sharing_its_head_commit_with_other_work_stays_enforced(
     assert all(call["endpoint"].startswith("repos/boldaxolotl/booley/pulls?") for call in lookups)
 
 
+def _publish_step() -> dict:
+    steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["confidential-content"][
+        "steps"
+    ]
+    return next(step for step in steps if step.get("name") == "Publish scan status")
+
+
+def _run_publish_step(
+    repo: Path, event: dict, gh: _FakeGh, **env: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the shipped `Publish scan status` script, by default for a passing PR scan."""
+    environment = {key: value for key, value in gh.env.items() if key != "GH_REPO"} | {
+        "GH_PROMPT_DISABLED": "1",
+        "GITHUB_EVENT_NAME": "pull_request_target",
+        "GITHUB_EVENT_PATH": str(_write_event(repo, event)),
+        "GITHUB_REPOSITORY": "boldaxolotl/booley",
+        "GITHUB_SERVER_URL": "https://github.test",
+        "GITHUB_RUN_ID": "42",
+        "GITHUB_SHA": "c" * 40,
+        "PR_HEAD_SHA": event["pull_request"]["head"]["sha"],
+        "PR_OUTCOME": "success",
+    }
+    return run_bounded_child(
+        ["bash", "-e", "-c", _publish_step()["run"]], cwd=repo, check=False, env=environment | env
+    )
+
+
+def _published(gh: _FakeGh, sha: str) -> list[tuple[str, str]]:
+    """The (state, description) of each confidential-content status posted on `sha`."""
+    posts = gh.posts(f"/statuses/{sha}")
+    assert all(post["body"]["context"] == "confidential-content" for post in posts)
+    assert all(post["body"]["target_url"].endswith("/actions/runs/42") for post in posts)
+    return [(post["body"]["state"], post["body"]["description"]) for post in posts]
+
+
+_SHARED = ("failure", "Head commit is shared with another open pull request")
+_LOOKUP_FAILED = ("failure", "Open pull-request lookup failed")
+_PASSED = ("success", "Confidential-content scan passed")
+# name -> (PR commit, whether the PR is outside work, whether the base already holds the head,
+#          whether another open PR has this head (None: the lookup fails), own live title,
+#          expected statuses, expected publish exit)
+_PUBLISH_CASES = {
+    "shared-head-clean-scan": ((SAFE, _CLEAN_FILE), False, False, True, "public", [_SHARED], 1),
+    # Only the other PR's range holds the term; this PR's own range is empty and scans clean.
+    "shared-head-other-range-empty": (
+        (SAFE, _TERM_FILE),
+        False,
+        True,
+        True,
+        "public",
+        [_SHARED],
+        1,
+    ),
+    "lookup-fails": ((SAFE, _CLEAN_FILE), False, False, None, "public", [_LOOKUP_FAILED], 1),
+    "unshared-outside-term": ((OUTSIDER, _TERM_FILE), True, False, False, "public", [_PASSED], 0),
+    "superseded-event": ((SAFE, _CLEAN_FILE), False, False, False, "renamed", [], 0),
+}
+# A failed scan whose event the PR has since changed publishes nothing, like a passed one.
+_FAILED_CASES = {
+    "superseded-failed-event": ("renamed", []),
+    "current-failed-event": ("public", [("failure", "Confidential-content scan failed")]),
+}
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("case", sorted(_PUBLISH_CASES))
+def test_publish_step_fails_a_head_commit_another_open_pr_shares(
+    tmp_path: Path, case: str
+) -> None:
+    commit, outside, empty_range, shared, title, expected, exit_status = _PUBLISH_CASES[case]
+    repo, base, head = _pr_scenario(tmp_path, [commit])
+    scan_base = head if empty_range else base
+    event = _pr_event(
+        head=head,
+        base=scan_base,
+        head_repo_id=2 if outside else 1,
+        association="NONE" if outside else "OWNER",
+    )
+    own = _open_pull(
+        head=head, head_repo_id=2 if outside else 1, association="NONE" if outside else "OWNER"
+    ) | {"number": 7, "body": "", "title": title}
+    other = _open_pull(head=head if shared else _OTHER_HEAD, head_repo_id=1, association="OWNER")
+    gh = _FakeGh(tmp_path)
+    gh.serve_open_pulls(*((None,) if shared is None else (own, other)))
+    _expect_exit(_run_pr_scan_step(repo, event, gh, base=scan_base), 0)
+    gh.reset()
+
+    result = _run_publish_step(repo, event, gh)
+
+    _expect_exit(result, exit_status)
+    assert _published(gh, head) == expected
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("case", sorted(_FAILED_CASES))
+def test_publish_step_leaves_a_stale_failed_scan_to_the_newer_run(
+    tmp_path: Path, case: str
+) -> None:
+    title, expected = _FAILED_CASES[case]
+    repo, base, head = _pr_scenario(tmp_path, [(SAFE, _CLEAN_FILE)])
+    event = _pr_event(head=head, base=base)
+    own = _open_pull(head=head, head_repo_id=1, association="OWNER") | {
+        "number": 7,
+        "body": "",
+        "title": title,
+    }
+    gh = _FakeGh(tmp_path)
+    gh.serve_open_pulls(own)
+    _expect_exit(_run_pr_scan_step(repo, event, gh, base=base), 0)
+    gh.reset()
+
+    result = _run_publish_step(repo, event, gh, PR_OUTCOME="failure")
+
+    _expect_exit(result, 0)
+    assert _published(gh, head) == expected
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize(
+    ("ref", "published"), [("refs/heads/main", True), ("refs/heads/topic", False)]
+)
+def test_publish_step_sets_a_non_pr_status_only_on_main(
+    tmp_path: Path, ref: str, published: bool
+) -> None:
+    repo, _base, head = _pr_scenario(tmp_path, [(SAFE, _CLEAN_FILE)])
+    gh = _FakeGh(tmp_path)
+    event = _pr_event(head=head, base=head)
+
+    result = _run_publish_step(
+        repo,
+        event,
+        gh,
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        GITHUB_REF=ref,
+        PUSH_OUTCOME="success",
+    )
+
+    _expect_exit(result, 0)
+    assert _published(gh, "c" * 40) == ([_PASSED] if published else [])
+    assert not [call for call in gh.calls() if "/pulls?" in call.get("endpoint", "")]
+
+
+def test_workflow_runs_one_pr_scan_per_head_commit_at_a_time() -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert workflow["concurrency"] == {
+        "group": "confidential-content-${{ github.event.pull_request.head.sha || github.run_id }}",
+        "cancel-in-progress": False,
+    }
+
+
 @POSIX_ONLY
 @pytest.mark.parametrize("raw", ["not json\n", "null\n", '["github-actions[bot]", "Bot", 5]\n'])
 def test_pr_scan_step_fails_on_a_malformed_comment_lookup(tmp_path: Path, raw: str) -> None:
@@ -1984,7 +2104,7 @@ def _candidate_repository(
     maintainer: tuple[str, str] = SAFE,
     stacked: bool = False,
 ) -> tuple:
-    """A Mergify-style candidate merging queued PR branches in `order`, one `Merge of #N` each.
+    """A Mergify-style candidate merging queued PR branches in `order`, one `Merge of PR N` each.
 
     `maintainer` authors PR 12; `stacked` builds PR 11 on top of PR 12's branch.
     Returns (repo, base, candidate head, branch tips by PR number).
@@ -2006,7 +2126,7 @@ def _candidate_repository(
             "merge",
             "--no-ff",
             "-m",
-            f"Merge of #{number}",
+            f"Merge of PR {number}",
             f"pr-{number}",
             env=_identity_env(),
         )
@@ -2058,16 +2178,11 @@ def _candidate_case(tmp_path: Path, case: str) -> tuple[Path, str, dict, _FakeGh
         (repo / "pushed.txt").write_bytes(TERM_TEXT.encode())
         head = _commit(repo, "pushed after the queue", name=OUTSIDER[0], email=OUTSIDER[1])
     if case == "unlisted-merge-commit":
-        # A hand-made `Merge of #11` that also adds a term file under an unlisted identity.
+        # A hand-made `Merge of PR 11` that also adds a term file under an unlisted identity.
         (repo / "evil.txt").write_bytes(TERM_TEXT.encode())
         _git(repo, "add", "evil.txt")
         _git(
-            repo,
-            "commit",
-            "--amend",
-            "--no-edit",
-            "--reset-author",
-            env=_identity_env(*OUTSIDER),
+            repo, "commit", "--amend", "--no-edit", "--reset-author", env=_identity_env(*OUTSIDER)
         )
         head = _git(repo, "rev-parse", "HEAD")
     gh = _FakeGh(tmp_path)
@@ -2157,7 +2272,7 @@ def test_candidate_without_merge_commits_exempts_nothing(tmp_path: Path) -> None
     )
 
     _expect_exit(result, 1)
-    assert "no 'Merge of #N' commit" in result.stderr
+    assert "no 'Merge of PR N' commit" in result.stderr
     assert "plain.txt" in result.stderr
 
 

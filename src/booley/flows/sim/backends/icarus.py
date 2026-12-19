@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run an already-built Icarus (vvp) sim image — the edalize-era Icarus run-half.
 
-ADR 0019/0022: FuseSoC+Edalize own the *build* (``fusesoc run --setup`` →
+FuseSoC+Edalize own the *build* (``fusesoc run --setup`` →
 ``make`` runs ``iverilog`` and produces the vvp image named ``<edam-name>`` with
 a sibling ``<name>.scr``); Booley owns the *run* — it executes that image with
 ``vvp``, optionally postprocesses a VCD into a queryable B-Wave, and re-emits the
@@ -42,36 +42,40 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.flows.sim.adapter_contract import PreparedSimulationWork, run_adapter_entry
+from booley.core.directories import make_directories
+from booley.flows.sim.adapter_contract import (
+    ICARUS_CAPABILITIES,
+    PreparedSimulationWork,
+    run_adapter_entry,
+)
 from booley.flows.sim.adapter_transport import (
+    AdapterTraceResult,
     AdapterTransportIdentity,
     NativeRun,
     evaluate_native_verdict,
     publish_native_adapter_result,
     work_transport_identity,
 )
-from booley.flows.sim.backends.declared_streams import clear_stale_pipes
 from booley.flows.sim.backends.shared import (
     BOOLEY_DUMP_VCD_NAME,
     CurrentRunTraces,
+    RunTermination,
     find_icarus_image,
 )
 from booley.flows.sim.backends.supervision import SimulatorLaunch, run_supervised
-from booley.flows.sim.backends.trace_finalization import (
-    finalize_trace,
-    native_pending_publisher,
-)
+from booley.flows.sim.backends.trace_finalization import finalize_trace, native_pending_publisher
 from booley.flows.sim.config import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.trace_session import TraceSession
-from booley.runtime.filesystem_utils import make_directories
 
 # The dump module's explicit ``$dumpfile`` name — identical to iverilog's
 # default with ``-fst`` omitted. vvp writes it into the run cwd.
 _DEFAULT_VCD_NAME = BOOLEY_DUMP_VCD_NAME
+ADAPTER_CAPABILITIES = ICARUS_CAPABILITIES
 
 
 @dataclass(frozen=True)
@@ -105,10 +109,7 @@ def _find_vvp() -> str:
 
 
 def _build_vvp_cmd(
-    vvp_bin: str,
-    build_dir: Path,
-    image: str,
-    plusargs: list[str] | None,
+    vvp_bin: str, build_dir: Path, image: str, plusargs: list[str] | None
 ) -> list[str]:
     """Assemble the ``vvp`` command line (mirrors edalize's run target, minus -fst).
 
@@ -133,7 +134,7 @@ def _prepare_icarus_run(
     vcd: bool,
     trace_scope: str | None,
     trace_files: list[str] | None,
-    booley_dir: Path | None = None,
+    stream_declared_traces: bool = True,
 ) -> _IcarusRun | str:
     build = Path(build_dir).resolve()
     run = Path(run_cwd).resolve() if run_cwd is not None else build
@@ -153,8 +154,7 @@ def _prepare_icarus_run(
             raw_trace_paths=(run / _DEFAULT_VCD_NAME,),
             patterns=tuple(trace_files or ()),
             roots=tuple(_trace_roots(run, work, build)),
-            stream_from=run,
-            booley_dir=booley_dir,
+            stream_from=run if stream_declared_traces else None,
         )
         if trace is not None
         else None
@@ -163,10 +163,7 @@ def _prepare_icarus_run(
 
 
 def _execute_icarus_run(
-    run: _IcarusRun,
-    timeout: int,
-    max_rundir_bytes: int,
-    runtime_inputs: tuple[str, ...],
+    run: _IcarusRun, timeout: int, max_rundir_bytes: int, runtime_inputs: tuple[str, ...]
 ):
     print(f"\n{'=' * 60}")
     print(f"[iverilog simulation: {run.image}]")
@@ -210,6 +207,35 @@ def _icarus_setup_failure(
     )
 
 
+def _finalize_icarus_trace(
+    run: _IcarusRun,
+    proc: subprocess.Popen[str],
+    output: str,
+    trace_convert_timeout: int,
+    transport: AdapterTransportIdentity | None,
+    pass_sentinels: list[str] | None,
+    fail_sentinels: list[str] | None,
+    termination: RunTermination,
+) -> tuple[str, AdapterTraceResult | None]:
+    if run.current is None:
+        return output, None
+    trace_output, trace_result = finalize_trace(
+        run.current,
+        proc,
+        convert_timeout_s=trace_convert_timeout,
+        publish_pending=native_pending_publisher(
+            transport,
+            output,
+            proc.returncode,
+            pass_sentinels=pass_sentinels,
+            fail_sentinels=fail_sentinels,
+            termination=termination,
+        ),
+        raw_vcd=run.run_cwd / _DEFAULT_VCD_NAME,
+    )
+    return output + trace_output, trace_result
+
+
 def run_icarus_image(
     *,
     build_dir: Path,
@@ -226,11 +252,18 @@ def run_icarus_image(
     runtime_inputs: tuple[str, ...] = (),
     transport: AdapterTransportIdentity | None = None,
     trace_convert_timeout: int = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S,
-    booley_dir: Path | None = None,
+    stream_declared_traces: bool = True,
 ) -> NativeRun:
     """Run an edalize-built vvp image once and return its output and verdict."""
     run = _prepare_icarus_run(
-        build_dir, run_cwd, work_dir, plusargs, vcd, trace_scope, trace_files, booley_dir
+        build_dir,
+        run_cwd,
+        work_dir,
+        plusargs,
+        vcd,
+        trace_scope,
+        trace_files,
+        stream_declared_traces,
     )
     if isinstance(run, str):
         return _icarus_setup_failure(run, transport, pass_sentinels, fail_sentinels)
@@ -245,23 +278,16 @@ def run_icarus_image(
         fail_sentinels=fail_sentinels,
         termination=termination,
     )
-    trace_result = None
-    if run.current is not None:
-        trace_output, trace_result = finalize_trace(
-            run.current,
-            proc,
-            convert_timeout_s=trace_convert_timeout,
-            publish_pending=native_pending_publisher(
-                transport,
-                output,
-                proc.returncode,
-                pass_sentinels=pass_sentinels,
-                fail_sentinels=fail_sentinels,
-                termination=termination,
-            ),
-            raw_vcd=run.run_cwd / _DEFAULT_VCD_NAME,
-        )
-        output += trace_output
+    output, trace_result = _finalize_icarus_trace(
+        run,
+        proc,
+        output,
+        trace_convert_timeout,
+        transport,
+        pass_sentinels,
+        fail_sentinels,
+        termination,
+    )
     return _publish_adapter_result(
         transport,
         output,
@@ -281,7 +307,6 @@ def _run_work(work: PreparedSimulationWork) -> int:
     from booley.flows.sim.run_guard import install_parent_death_guard
 
     install_parent_death_guard()
-    clear_stale_pipes(work.booley_dir)
     run = run_icarus_image(
         build_dir=Path(work.build_dir),
         run_cwd=Path(work.run_cwd) if work.run_cwd else None,
@@ -296,7 +321,7 @@ def _run_work(work: PreparedSimulationWork) -> int:
         runtime_inputs=work.runtime_inputs,
         transport=work_transport_identity(work),
         trace_convert_timeout=work.trace_convert_timeout_s,
-        booley_dir=Path(work.booley_dir) if work.booley_dir else None,
+        stream_declared_traces=work.stream_declared_traces,
     )
     return run.exit_code
 

@@ -11,19 +11,23 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import logging
 import os
+import sys
 import tempfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Generic, Protocol, TypeVar, cast
+from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
-from booley.core.build_paths import work_root_for
+from booley.core.build_paths import prepare_work_roots, work_root_for
+from booley.core.directories import make_directories
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
-from booley.runtime.filesystem_utils import make_directories
 from booley.targets.domain import TargetHandle
 
-from .base import BuiltinFlow, RequestT, SubprocessResult
+from . import edam
+from .base import BuiltinFlow, RequestT
+from .baseline_reuse import ReusedBaseline, resolve_reused_baseline
 from .baseline_worktree import (
     BaselineWorktreeError,
     baseline_worktree,
@@ -52,15 +56,22 @@ from .implementation_report import (
     build_implementation_aggregate,
     implementation_context,
 )
-from .plan import FlowPlan
+from .invocation import BudgetPlan
+from .plan import FlowPlan, WorkUnitPlan
 from .progress_lifecycle import ProgressPublicationError
-from .result_table import compose_result, note_line, tty_text
+from .result_table import compose_result, note_line
+from .run_log import RUN_LOG_NAME, persist_run_log
+from .terminal_progress import announce_unit
+
+logger = logging.getLogger(__name__)
 
 
 class _TargetMetrics(Protocol):
     """The part of a Flow's per-Target metrics the base reads."""
 
     infra_error: str
+    log_path: str
+    recipe_fingerprint: str
 
 
 class _BaselineRequest(Protocol):
@@ -79,38 +90,70 @@ def _ignore_publish(metrics: object) -> None:
 class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     """Target lookup, report publication and checkpoints for an implementation Flow."""
 
+    _baseline_reuse_tools: ClassVar[frozenset[str]] = frozenset()
+    _reused_baseline: ReusedBaseline[MetricsT] | None = None
     _implementation_reports: dict[str, ImplementationReport]
     _baseline_full_sha: str | None
     _execution_role: str
     # The initially selected checkout: it tells primary-run artifacts from the
-    # temporary baseline ones while ``args.work_dir`` points at a baseline worktree.
+    # temporary baseline ones while ``args.work_dir`` points at a baseline export.
     _project_root: Path
 
-    # -- BooleyFlow abstract methods (unused: _run handles Targets directly) ----
+    @classmethod
+    def job_time_budget_s(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:
+        """Every Target run, doubled by ``--baseline``, plus setup and finalize grace."""
+        revisions = 2 if arguments.get("baseline") else 1
+        return BudgetPlan(
+            timeout_ms=cls._call_timeout_ms(arguments, work_dir),
+            work_units=cls._requested_target_count(arguments) * revisions,
+            setup_grace_per_unit_s=60,
+            finalize_grace_s=120,
+        ).outer_timeout_s
 
     def _resolve_job_class(self) -> str:
         """Implementation runs are memory-admitted Sandbox workloads."""
         return job_slots.CLASS_MEMORY
 
-    def _build_command(self) -> list[str]:
-        """Not used: _run drives the Targets."""
-        return []
+    def _target_work_root(self, target: str) -> Path:
+        """Return the shared mutable work root for one Target."""
+        return work_root_for(self.args.work_dir, self.name, target)
 
-    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:
-        """Not used: _run interprets each Target."""
-        return EndpointOutcome()
+    def own_build_trees(self) -> frozenset[Path] | None:
+        """The work root of every selected Target; the Flow-start cleanup keeps them."""
+        return self._selected_build_trees(
+            lambda handle: (self._target_work_root(handle.selector),)
+        )
+
+    def _report_workspace_wait(self, target: str) -> None:
+        """Surface same-Target serialization in logs, stderr, and live progress."""
+        line = f"waiting for {self.name} target workspace [{target}]"
+        logger.info("%s %s: waiting for target workspace", self.name.capitalize(), target)
+        print(f"[{self.name}] {line}", file=sys.stderr, flush=True)
+        self.emit_progress(line)
 
     @contextlib.contextmanager
-    def _dry_run_build_root(self, target: str) -> Iterator[Path]:
+    def _target_workspace_lease(self, target: str) -> Iterator[Path]:
+        """Hold the per-Target workspace lease during execution."""
+        with edam.work_root_lease(
+            self._target_work_root(target),
+            timeout_s=self._get_timeout(),
+            on_wait=lambda: self._report_workspace_wait(target),
+        ) as lease_path:
+            yield lease_path
+
+    @contextlib.contextmanager
+    def _candidate_plan_workspace(self, target: str) -> Iterator[Path]:
         """A disposable build root for planning *target*, beside its real work root.
 
-        A killed dry run cannot remove it, so it lives in the Booley Directory's
-        ignored build tree and never in the Project Root itself.
+        Candidate planning never acquires the shared Target workspace lease or
+        mutates the live build tree; a killed run leaves any leftover scratch
+        inside the Booley Directory's ignored build tree, never in Project Root.
         """
-        parent = work_root_for(self.args.work_dir, self.name, target).parent
-        make_directories(parent)
-        with tempfile.TemporaryDirectory(prefix=".plan-", dir=parent) as scratch:
-            yield Path(scratch) / target
+        work_root = self._target_work_root(target)
+        prepare_work_roots(self.args.work_dir)
+        make_directories(work_root.parent)
+        with tempfile.TemporaryDirectory(prefix=".plan-", dir=work_root.parent) as scratch:
+            yield Path(scratch) / work_root.name
 
     # -- Flow hooks -----------------------------------------------------------
 
@@ -118,9 +161,19 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         """Resolve candidate and baseline recipes before either revision runs."""
         raise NotImplementedError
 
-    def _run_target(self, target: str, publish: Callable[[MetricsT], None], /) -> MetricsT:
-        """Run one Target; call *publish* while its workspace is still owned."""
+    def _execute_target(self, target: str, /) -> tuple[MetricsT, str]:
+        """Run one Target under its workspace lease and return ``(metrics, raw_output)``."""
         raise NotImplementedError
+
+    def _infra_error_metrics(self, message: str, /) -> MetricsT:
+        """Construct a Flow's infrastructure-error metrics record for *message*."""
+        raise NotImplementedError
+
+    def _after_leased_baseline(self, metrics: MetricsT, target: str, /) -> None:
+        """Publish extra baseline artifacts while the baseline export and lease are still owned."""
+
+    def _finish_target_phases(self, target: str, /) -> None:
+        """Release any unreached Memory Reservation phases after a Target finishes."""
 
     def _format_config_line(
         self, target: str, current: MetricsT, baseline: MetricsT | None, /, *, human: bool
@@ -161,19 +214,50 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         """Return the message that blocks the run, or ``None``."""
         return None
 
+    def _reconstruct_baseline_metrics(self, _payload: Mapping[str, Any], /) -> MetricsT | None:
+        """Reconstruct Flow metrics from a stored baseline payload, or ``None``."""
+        return None
+
+    def _baseline_payload_matches(
+        self, _payload: Mapping[str, Any], _plan: TargetPairPlan, /
+    ) -> bool:
+        """Return True iff *payload* matches *plan* and current Flow settings."""
+        return False
+
+    @property
+    def _baseline_reused(self) -> bool:
+        return getattr(self, "_reused_baseline", None) is not None
+
+    @property
+    def _baseline_measurement_run_id(self) -> str | None:
+        reused = getattr(self, "_reused_baseline", None)
+        return reused.run_id if reused is not None else None
+
+    def _plan_baseline_or_reuse(
+        self, baseline_ref: str, plan_fresh: Callable[[str], tuple[list[WorkUnitPlan], list[str]]]
+    ) -> tuple[list[WorkUnitPlan], list[str], list[str]]:
+        """Reuse a matching stored Measurement Run if eligible, else plan a fresh baseline."""
+        self._reused_baseline = resolve_reused_baseline(
+            flow=self.name,
+            project_root=Path(self.args.work_dir),
+            baseline_ref=baseline_ref,
+            request=self.args,
+            request_type=self.request_type,
+            pairs=self._target_pairs,
+            flow_tools=self._baseline_reuse_tools,
+            reconstruct_metrics=self._reconstruct_baseline_metrics,
+            payload_matches=self._baseline_payload_matches,
+        )
+        if self._reused_baseline is not None:
+            return [], [], [self._reused_baseline.planning_disclosure()]
+        units, errors = plan_fresh(baseline_ref)
+        return units, errors, []
+
     def _begin_run(self, targets: list[str], /) -> None:
         """Reset per-run Flow state once planning has succeeded."""
 
-    def _enter_baseline_worktree(
-        self, pairs: Sequence[TargetPairPlan], project_root: Path, worktree: Path, /
-    ) -> None:
-        """Inspect the baseline checkout before its Targets run."""
-
     def _build_implementation_report(
-        self,
-        context: ImplementationContext,
-        current: MetricsT,
-        baseline: MetricsT | None,
+        self, context: ImplementationContext, current: MetricsT, baseline: MetricsT | None
     ) -> ImplementationReport:
         """Adapt the Flow's native evidence to the canonical report."""
         raise NotImplementedError
@@ -194,55 +278,41 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     def _run(self) -> EndpointOutcome:
         """Plan, run the optional baseline pass, run each Target and aggregate."""
         self._baseline_full_sha = None
+        self._reused_baseline = None
         self._implementation_reports = {}
         self._execution_role = "candidate"
         self._project_root = Path(self.args.work_dir)
-        handles = self._selected_target_handles()
+        handles = self._refuse_before_planning()
+        if isinstance(handles, EndpointOutcome):
+            return handles
         self._target_handles = {handle.selector: handle for handle in handles}
         targets = [handle.selector for handle in handles]
-        if not targets:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    f"{self.name}: no Target selected. Pass --target <name> "
-                    "(bare name if unambiguous, else vlnv#name)."
-                ),
-            )
-        refusal = self._prepare_target_pairs(handles)
-        if refusal is None:
-            refusal = self._run_refusal()
-        if refusal is not None:
-            return refusal
         plan = self._plan_implementation(targets)
         self._flow_plan = plan
-        if self.args.dry_run:
-            return self._dry_run_result(plan)
-        if plan.aggregate_errors:
-            return self._planning_error(targets, plan)
+        outcome = self._finish_planning(
+            plan.aggregate_errors,
+            lambda: self._dry_run_result(plan),
+            self._planning_failure_detail(targets, plan) if plan.aggregate_errors else {},
+        )
+        if outcome is not None:
+            return outcome
         self._begin_run(targets)
         return self._run_planned(targets)
 
-    def _prepare_target_pairs(self, handles: Sequence[TargetHandle]) -> EndpointOutcome | None:
-        """Plan each candidate's baseline pair, or refuse the run."""
+    def _refuse_request(self, handles: tuple[TargetHandle, ...]) -> EndpointOutcome | None:
+        """Plan each candidate's baseline pair, then apply the Flow's run policy."""
         try:
             self._target_pairs = target_pair_plans_for_handles(handles, flow=self.name)
             self._target_execution_refs = candidate_execution_refs(handles, self._target_pairs)
         except ImplementationComparisonError as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=f"{self.name}: {exc}")
-        return None
-
-    def _run_refusal(self) -> EndpointOutcome | None:
-        """Refuse a disabled Flow, then whatever the Flow's run policy blocks."""
-        if not self._flow_enabled():
-            message: str | None = f"{self.name} is disabled ([flows.{self.name}].enabled = false)."
-        else:
-            message = self._run_policy_error()
+        message = self._run_policy_error()
         if message is None:
             return None
         return EndpointOutcome(exit_code=EXIT_ERROR, report_text=message, refused=True)
 
-    def _planning_error(self, targets: list[str], plan: FlowPlan) -> EndpointOutcome:
-        """Refuse the run, listing each failing candidate Target's error."""
+    def _planning_failure_detail(self, targets: list[str], plan: FlowPlan) -> dict[str, Any]:
+        """The plan, plus each failing candidate Target's error."""
         detail: dict[str, Any] = {"plan": plan.as_dict()}
         for target in targets:
             prefix = f"candidate {target}: "
@@ -256,14 +326,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             )
             if message is not None:
                 detail[target] = {"infra_error": message}
-        return EndpointOutcome(
-            exit_code=EXIT_ERROR,
-            report_text=(
-                f"{self.name}: infrastructure error during planning: "
-                + "; ".join(plan.aggregate_errors)
-            ),
-            detail=detail,
-        )
+        return detail
 
     def _run_planned(self, targets: list[str]) -> EndpointOutcome:
         """Run the baseline and current passes of a planned run under progress."""
@@ -297,14 +360,33 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         except ProgressPublicationError as exc:
             return progress.publication_failure(exc)
 
-    def _run_baseline_configs(
+    def _apply_reused_baseline(
         self,
+        reused: ReusedBaseline[MetricsT],
+        project_root: Path,
         pairs: Sequence[TargetPairPlan],
-        baseline_results: dict[str, MetricsT] | None = None,
-    ) -> tuple[dict[str, MetricsT] | EndpointOutcome, str | None]:
-        """Run each paired baseline Target in an ephemeral ``git worktree``.
+        baseline_results: dict[str, MetricsT] | None,
+    ) -> tuple[dict[str, MetricsT], str]:
+        self._baseline_full_sha = reused.full_sha
+        self._project_root = project_root
+        results = baseline_results if baseline_results is not None else {}
+        targets = [plan.candidate.selector for plan in pairs]
+        for plan in pairs:
+            results[plan.candidate.selector] = copy.deepcopy(
+                reused.metrics_by_candidate[plan.candidate.selector]
+            )
+        self._write_progress_report(
+            targets, {}, results, phase="baseline", baseline_ref=reused.short_sha
+        )
+        announce_unit(f"baseline: reused from Measurement Run {reused.run_id}")
+        return results, reused.short_sha
 
-        ``args.work_dir`` points at the worktree while it runs and the selected
+    def _run_baseline_configs(
+        self, pairs: Sequence[TargetPairPlan], baseline_results: dict[str, MetricsT] | None = None
+    ) -> tuple[dict[str, MetricsT] | EndpointOutcome, str | None]:
+        """Run each paired baseline Target in an ephemeral commit export.
+
+        ``args.work_dir`` points at the export while it runs and the selected
         checkout's handles, execution refs and role are restored afterwards, even
         when a baseline Target raises.
         """
@@ -312,15 +394,16 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         if not baseline_ref:
             return baseline_results or {}, None
         project_root = Path(self.args.work_dir)
+        reused = getattr(self, "_reused_baseline", None)
+        if reused is not None:
+            return self._apply_reused_baseline(reused, project_root, pairs, baseline_results)
         short_sha = git_short_sha(baseline_ref, project_root)
         full_sha = git_full_sha(str(baseline_ref), project_root)
         if full_sha is not None:
             self._baseline_full_sha = full_sha
         self._project_root = project_root
         try:
-            with baseline_worktree(
-                project_root, baseline_ref, paired_project=self._paired_project_baseline
-            ) as worktree:
+            with baseline_worktree(project_root, baseline_ref) as worktree:
                 handles = getattr(self, "_target_handles", {})
                 refs = getattr(self, "_target_execution_refs", {})
                 role = getattr(self, "_execution_role", "candidate")
@@ -330,7 +413,6 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
                         pairs, worktree
                     )
                     self._execution_role = "baseline"
-                    self._enter_baseline_worktree(pairs, project_root, worktree)
                     results = self._execute_baseline_pairs(pairs, short_sha, baseline_results)
                 finally:
                     self._target_handles = handles
@@ -340,6 +422,35 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         except (BaselineWorktreeError, ImplementationComparisonError) as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=f"{self.name}: {exc}"), None
         return results, short_sha
+
+    def _persist_baseline_log(self, target: str, output: str) -> str:
+        """Keep a baseline run's log in the real Project before its export is deleted."""
+        root = getattr(self, "_project_root", Path(self.args.work_dir))
+        log_dir = work_root_for(root, self.name, target, variant="baseline")
+        return persist_run_log(log_dir / RUN_LOG_NAME, output, root=root)
+
+    def _run_target(self, target: str, publish: Callable[[MetricsT], None], /) -> MetricsT:
+        """Run one Target under its work-root lease, publishing inside the lease."""
+        baseline = getattr(self, "_execution_role", "candidate") == "baseline"
+        output = ""
+        try:
+            with self._target_workspace_lease(target):
+                metrics, output = self._execute_target(target)
+                if baseline:
+                    self._after_leased_baseline(metrics, target)
+                publish(metrics)
+        except edam.WorkRootLeaseError as exc:
+            logger.error(
+                "%s %s%s: %s", self.name.capitalize(), "baseline " if baseline else "", target, exc
+            )
+            output = str(exc)
+            metrics = self._infra_error_metrics(output)
+            publish(metrics)
+        finally:
+            self._finish_target_phases(target)
+        if baseline:
+            metrics.log_path = self._persist_baseline_log(target, output)
+        return metrics
 
     def _execute_baseline_pairs(
         self,
@@ -401,7 +512,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         baseline_results: dict[str, MetricsT],
         short_sha: str | None,
     ) -> EndpointOutcome:
-        """Build and print the run verdict from every Target's published report."""
+        """Build the run verdict from every Target's published report."""
         reports = {
             target: getattr(self, "_implementation_reports", {}).get(target)
             or self._implementation_report(
@@ -410,21 +521,27 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             for target in targets
         }
         aggregate = build_implementation_aggregate(
-            reports, baseline_ref=getattr(self, "_baseline_full_sha", None) or short_sha
+            reports,
+            baseline_ref=getattr(self, "_baseline_full_sha", None) or short_sha,
+            baseline_reused=self._baseline_reused,
+            baseline_measurement_run_id=self._baseline_measurement_run_id,
         )
         table, notes, headline = self._result_text(
             targets, current_results, baseline_results, reports, aggregate
         )
-        result = compose_result(
-            short_sha if cast(_BaselineRequest, self.args).baseline else None,
-            table,
-            notes,
-            headline,
-        )
-        print(tty_text(result), flush=True)
+        baseline_header: str | None = None
+        if cast(_BaselineRequest, self.args).baseline and short_sha is not None:
+            reused = getattr(self, "_reused_baseline", None)
+            baseline_header = (
+                f"{short_sha} (reused from Measurement Run {reused.run_id})"
+                if reused is not None
+                else f"{short_sha} (fresh)"
+            )
+        result = compose_result(baseline_header, table, notes, headline)
         return EndpointOutcome(
             exit_code=aggregate.exit_code,
             report_text=result.record,
+            console_report_text=result.console,
             display_lines=self._display_lines(targets, current_results),
             detail=self._result_detail(
                 targets, current_results, baseline_results, short_sha, reports, aggregate
@@ -436,28 +553,19 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     def _target_handle(self, target: str) -> TargetHandle:
         """Return the selected handle, reselecting only in a baseline checkout."""
         return selected_target_handle(
-            getattr(self, "_target_handles", {}),
-            self.args.work_dir,
-            target,
-            flow=self.name,
+            getattr(self, "_target_handles", {}), self.args.work_dir, target, flow=self.name
         )
 
     def _target_plan(self, target: str) -> TargetPairPlan:
         """Look up the total pair plan by canonical candidate identity."""
         return target_plan_for_handle(
-            getattr(self, "_target_pairs", ()),
-            self._target_handle(target),
-            flow=self.name,
+            getattr(self, "_target_pairs", ()), self._target_handle(target), flow=self.name
         )
 
     # -- Publication ----------------------------------------------------------
 
     def _implementation_report(
-        self,
-        target: str,
-        current: MetricsT,
-        baseline: MetricsT | None,
-        baseline_ref: str | None,
+        self, target: str, current: MetricsT, baseline: MetricsT | None, baseline_ref: str | None
     ) -> ImplementationReport:
         """Build the canonical report for one Target from its run context."""
         context = implementation_context(
@@ -467,12 +575,14 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             baseline_ran=baseline is not None,
             requested_baseline_ref=cast(_BaselineRequest, self.args).baseline,
             resolved_baseline_ref=getattr(self, "_baseline_full_sha", None) or baseline_ref,
+            baseline_reused=self._baseline_reused,
+            baseline_measurement_run_id=self._baseline_measurement_run_id,
         )
         return self._build_implementation_report(context, current, baseline)
 
     def _publisher(self) -> ImplementationPublisher:
         return ImplementationPublisher(
-            work_dir=Path(self.args.work_dir),
+            work_dir=getattr(self, "_project_root", Path(self.args.work_dir)),
             report_dir=self.args.report_dir,
             invocation_dir=self.reserve_invocation_dir(),
         )
@@ -489,7 +599,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         report_dir = self.args.report_dir
         if report_dir is None:
             return implementation
-        make_directories(report_dir)
+        self.make_report_dir(report_dir)
         report_path = target_report_path(self.name, target, report_dir)
         report = self._target_report_payload(target, current, baseline, baseline_ref, report_path)
         report["passed"] = implementation.passed
@@ -521,11 +631,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         self._publisher().publish_progress(progress)
 
     def _persist_target_outcome(
-        self,
-        target: str,
-        current: MetricsT,
-        baseline: MetricsT | None,
-        baseline_ref: str | None,
+        self, target: str, current: MetricsT, baseline: MetricsT | None, baseline_ref: str | None
     ) -> None:
         """Durably record one terminal Target before the next one starts."""
         implementation = self._implementation_report(target, current, baseline, baseline_ref)
@@ -538,8 +644,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
 
     @staticmethod
     def _baseline_error_notes(
-        baseline_results: dict[str, MetricsT],
-        reports: dict[str, ImplementationReport],
+        baseline_results: dict[str, MetricsT], reports: dict[str, ImplementationReport]
     ) -> tuple[list[str], list[str]]:
         """Return note lines and failure reasons for baseline and comparison errors."""
         lines: list[str] = []

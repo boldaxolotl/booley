@@ -1,31 +1,33 @@
 """Memory Reservations for a mutation campaign's builds and simulations.
 
-The campaign is one memory-class Job with a zero companion claim, and each
+The campaign is one memory-class Job with a zero-MiB ordinary claim, and each
 variant build and each simulation of the Target's tests holds a Memory
 Reservation of its own while it runs, sized from the Simulation Target's
 Resource History. One that cannot be sized runs alone,
-as an unsized Simulation Record work item does. A run the OOM killer took at
-the Sandbox's limit runs once more, alone; a host kill is not retried (ADR 0087).
+as an unsized Simulation Record work item does. A run the OOM killer took is not
+run again: its Mutant is inconclusive and names the kill (ADR 0087).
 """
 
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, TypeVar
 
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.prepared_invocation import PreparedInvocation
-from booley.runtime import job_slots, oom_priority
-from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON, host_oom_kill_explanation
-from booley.runtime.job_records import _proc_cmdline
+from booley.flows.tool_runs import oom_context_of, oom_kill_of
+from booley.runtime import job_slots
+from booley.runtime.endpoint_execution import oom_kill_reason
+from booley.runtime.job_records import proc_cmdline
 
 if TYPE_CHECKING:
+    from booley.flows.base import SubprocessResult
     from booley.flows.job_estimates import JobRequest
     from booley.flows.mutation.flow import MutationFlow
-    from booley.flows.tool_runs import OomKill
     from booley.runtime.endpoint_execution import EndpointOutcome
 
 _Run = TypeVar("_Run")
@@ -45,14 +47,12 @@ class CampaignClaims:
         build: bool,
         target: str,
         tests: Sequence[str] = (),
-        alone: bool = False,
     ) -> Iterator[None]:
         """Hold one Memory Reservation for the block, waiting in queue order for it.
 
         *request* names what the block runs (``None``: unknown, so it runs
         alone); it is not called without managed admission. *target* and *tests*
-        name the block in queue reports (a build has no tests). With *alone* the
-        claim is the whole budget: the block runs again after an OOM kill.
+        name the block in queue reports (a build has no tests).
         Raises ``ClaimAbortedError`` when the Job is cancelled while waiting and
         ``ClaimLostError`` when the waiting entry is withdrawn.
         """
@@ -61,66 +61,45 @@ class CampaignClaims:
             yield
             return
         store = admission.slot_store
-        claim = admission.memory_sizing.plan_work_item(request(), build=build)
-        if alone:
-            claim = replace(claim, reservation_mb=None, run_alone=True)
+        planned = admission.memory_sizing.plan_work_item(request(), build=build)
         pid = os.getpid()
         token = store.acquire(
             job_slots.CLASS_MEMORY,
             pid=pid,
-            argv=_proc_cmdline(pid) or [],
+            argv=proc_cmdline(pid) or [],
             role=admission.role,
             timeout_s=admission.timeout_seconds,
             should_abort=admission.cancellation,
-            memory=claim,
-            queue_reason=OOM_REQUEUE_REASON if alone else None,
+            memory=planned.claim,
+            replan=planned.replan,
             job=admission.work_item_label(target, tests),
         )
         try:
-            # Entered last, so ranking stops before the claim is released.
-            with oom_priority.job_oom_priority(store, token):
+            with admission.holding(token, keys=planned.keys):
                 yield
         finally:
             store.release(token)
 
-    def run_retrying_oom(
-        self,
-        run: Callable[[bool], _Run],
-        oom_kill: Callable[[_Run], OomKill | None],
-        *,
-        name: str,
+    @staticmethod
+    def run_once(
+        run: Callable[[], _Run],
+        process: Callable[[_Run], subprocess.CompletedProcess[str] | SubprocessResult | None],
     ) -> tuple[_Run, str]:
-        """Run *run*, once more alone after a kill at the Sandbox's limit; the run and its kill.
+        """Run *run* once; the run and its kill.
 
-        *run* takes whether it runs alone and holds its own claim. The kill is
-        why the final run says nothing about the Mutant (``""``: it was not
-        OOM-killed). Without managed admission nothing could run alone, so a
-        kill is final, as an unadmitted Job's is.
+        The kill is why the run says nothing about the Mutant (``""``: it was not
+        OOM-killed). *run* holds its own claim.
         """
-        result = run(False)
-        killed = oom_kill(result)
-        admission = self._admission
-        managed = (
-            admission is not None
-            and admission.slot_store is not None
-            and admission.memory_sizing is not None
-        )
-        if killed == "sandbox_limit" and managed:
-            print(f"[requeue] {name}: {OOM_REQUEUE_REASON}; it runs again alone", flush=True)
-            result = run(True)
-            return result, _oom_kill_reason(oom_kill(result), retried=True)
-        return result, _oom_kill_reason(killed, retried=False)
+        result = run()
+        return result, _oom_kill_reason(process(result))
 
 
-def _oom_kill_reason(killed: OomKill | None, *, retried: bool) -> str:
-    """Why a run that the OOM killer took is not run again; ``""`` when it was not taken."""
+def _oom_kill_reason(process: subprocess.CompletedProcess[str] | SubprocessResult | None) -> str:
+    """Why a run the OOM killer took says nothing about the Mutant; ``""`` when it was not taken."""
+    killed = oom_kill_of(process)
     if killed is None:
         return ""
-    if killed == "host":
-        return f"OOM-killed: {host_oom_kill_explanation('it')}"
-    if retried:
-        return "OOM-killed at the Sandbox's [sandbox].memory limit, also when run alone"
-    return "OOM-killed at the Sandbox's [sandbox].memory limit; without memory admission it is not retried"
+    return oom_kill_reason(host=killed == "host", context=oom_context_of(process))
 
 
 @dataclass(frozen=True)

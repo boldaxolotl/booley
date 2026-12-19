@@ -14,10 +14,10 @@ it before area 1.
   expected values beside it in `expected.json`, `policies.json` and
   `baselines.json`.
 - Tools/host needs: pinned Verilator (`VERILATOR_VERSION` and `VERILATOR_REF` in
-  `src/booley/data/docker/Dockerfile.base`) in the issued Sandbox, Yosys with
-  SAT/induction, gcc, Python, Docker; ~8 GiB RAM and ~20 GiB free disk for the
-  large `sim_scale` Coverage Record; a Codex or Claude client for the Analyst.
-- Budget: 8 h total: 405 area minutes plus 75 contingency. Areas run in
+  `src/booley/data/docker/Dockerfile.base`) in the issued Sandbox, gcc, Python,
+  Docker; ~8 GiB RAM and ~20 GiB free disk for the large `sim_scale` Coverage
+  Record; a Codex or Claude client for the Analyst.
+- Budget: 8 h total: 420 area minutes plus 60 contingency. Areas run in
   priority order; log areas not reached as skipped. Run areas sequentially;
   a child's measured work and Interactive children never share a worktree.
   Rerun with the other client or on Windows only when asked.
@@ -25,10 +25,10 @@ it before area 1.
 ## Staging the coverage fixture
 - Create a fresh disposable Project (add it to `resources.md`): copy
   `../../shared/coverage/project/` as its source, initialize it through the
-  documented public route, and install `project-data/tests.toml` into the
-  resolved Booley Directory (never assume `.booley`). Keep the rest of
-  initialization's config. Commit fixture and initialized Project files,
-  including the managed `.gitignore`, before creating a worktree.
+  documented public route, and install `project-data/tests.toml` as
+  `config/tests.toml` in the resolved Booley Directory (never assume `.booley`).
+  Keep the rest of initialization's config. Commit fixture and initialized
+  Project files, including the managed `.gitignore`, before creating a worktree.
 - Native builds run only in the Sandbox. `sim_scale` (4,096 instances) wants ~8 GiB RAM and ~20 GiB
   free disk; if absent, log it and skip only the large-record items.
 - Build the syscall fault library into a run-owned dir and inject it only into the one command under test
@@ -102,7 +102,7 @@ Try:
 Look for: uninstrumented cache reuse, merged per-test databases, partial side effects after a rejection,
 cocotb batch verdicts reused as coverage truth.
 
-### 2. cov-numeric — Exact arithmetic, coverage window and native faults (~50 min)
+### 2. cov-numeric — Exact arithmetic, coverage window and native faults (~55 min)
 Intent: numbers must match `expected.json` exactly; windows and hooks must be enforced; broken native input
 must never become points.
 Try:
@@ -139,9 +139,24 @@ Try:
   points are never listed; a record whose collection failed lists with a
   WARNING that it is not a coverage result. The nested manifest, a Target name
   or `latest` → exit 2 with the `coverage.json` hint.
-Look for: averaged per-test percentages, reset-inflated counts, float rounding, stale or tampered data
-accepted, a zero that looks like "blocked", an uncovered list that disagrees
-with the measured numbers.
+- `booley coverage uncovered <t>/coverage.json --waiver-entries` on the
+  `sim_toggle` `half` record from inside the fixture Project Root exits 0 and
+  emits valid `[[waiver]]` TOML entries with each point's `point_id`,
+  `target`, placeholder `reason` and `justification`, and verified
+  `source_lines_sha256`, ending with `# 4 uncovered points`; prepending
+  `schema = "booley.coverage-waivers/v2"` and filling the placeholders yields a
+  valid v2 waiver file. In a separate disposable copy of the initialized fixture
+  Project, run from inside that copy's Project Root with both `BOOLEY_DIR` and
+  `RTL_PROJECT_ROOT` unset (leaving the shared fixture RTL untouched): edit
+  `rtl/toggle.sv` and rerun `--waiver-entries`, then delete `rtl/toggle.sv` and
+  rerun; both exit 0, omit `source_lines_sha256 = ...`, and emit
+  `# source_lines_sha256 unavailable: rtl/toggle.sv changed since collection`
+  on each entry. Discard the disposable copy and confirm the clean output still
+  holds in the fixture Project.
+Look for: averaged per-test percentages, reset-inflated counts, float rounding,
+stale or tampered data accepted, a zero that looks like "blocked", an uncovered
+list that disagrees with the measured numbers, or a digest emitted for changed
+or missing RTL.
 Depends on: baseline.native, baseline.custom.
 
 ### 3. cov-metrics — Coverage bounds: exact verdicts, `error`s and eligibility (~55 min)
@@ -173,55 +188,73 @@ Look for: 66.67 rounded to met, AND read as OR, TB points in the denominator, a
 collector error read as met or unmet.
 Depends on: baseline.policy, baseline.custom.
 
-### 4. cov-waivers — Approved waivers and formal proof (~35 min)
-Intent: only exact, pre-approved, Target-bound waivers apply; any bad entry blocks the whole set.
+### 4. cov-waivers — Per-point coverage waivers (~45 min)
+Intent: only exact, current per-point waiver entries apply; file-level errors
+block the run, while a stale entry warns and is ignored without blocking valid
+siblings.
 Try:
-- Run `yosys -s ../../shared/coverage/proof/parity.ys` from the Project Root
-  (must prove induction), copy the log to `<approved-dir>/proof/parity.log`,
-  then bind (repeat with `excluded` on the `sim_properties4` half Coverage
-  Record): `python3 ../../shared/coverage/faults/approvals.py unreachable
-  <nested>/coverage.json --project <p> --directory <approved-dir> --inputs
-  ../../shared/coverage/approval-inputs.json` A measured `[sim_waiver.coverage]`
-  toggle bound on `[run]` (area 7) → two bit-zero points waived with provenance.
-- Anchors `rtl_repository` and `project_data_repository` (use a separately initialized Booley Directory repo);
-  approval digest change → new set digest, old Coverage Record unchanged;
-  approval for one Target never leaks to
-  another.
-- In separate copies, keep one valid approval and break the other: invalid anchor, absolute or `../`
-  directory, symlink, bad schema, duplicate table, zeroed source/proof digest, point from another source,
-  unknown Target identity (`COV_WAIVER_TARGET_UNKNOWN`), TB point, missing
-  proof file, proof path escape, proof on `excluded`, missing `approved_by`,
-  Analyst `waiver_candidates` pasted in → blocked, neither applied.
-- An approval retargeted to another known Target belongs to that Target's set
-  (#727): collecting the other Target blocks it (`COV_WAIVER_POINT_STALE`),
-  while the original Target alone applies its remaining valid approval.
-- Ungated run with an unreadable malformed approval dir → `blocked`, rc2, waiver diagnostics, and a `--no-waivers` hint. The same run with `--no-waivers` → no reads, `not_requested`, dir unchanged.
-Look for: partial application, symlink/path escapes, hardcoded Booley Directory path.
+- Bind both `unreachable` (`sim_waiver`) and `excluded` (`sim_properties4` half
+  Coverage Record) per-point waiver files:
+  `python3 ../../shared/coverage/faults/approvals.py unreachable <nested>/coverage.json --project <p> --directory <waiver-dir> --inputs ../../shared/coverage/approval-inputs.json`.
+  A measured `[sim_waiver.coverage]` toggle bound on `[run]` (area 7) → two
+  bit-zero points waived with provenance.
+- Anchors `rtl_repository` and `project_data_repository` (use a separately
+  initialized Booley Directory repo); waiver file byte change → new set digest,
+  old Coverage Record unchanged; Target-scoped waiver for one Target never
+  leaks to another.
+- In separate copies, test file-level errors (invalid anchor, absolute or `../`
+  directory, symlink, bad schema, duplicate scope, unknown field, bad reason,
+  unconverted v1 file naming `booley coverage convert-waivers`) → blocked with
+  exit 2, neither entry applied.
+- Point `[coverage.waivers]` at a disposable waiver directory populated per
+  RUNBOOK.md "Fixture waivers" (matching-digest v1 file with two valid
+  `sim_waiver` bit-zero entries plus one invalid-point sibling, changed-digest
+  v1 file, missing-RTL v1 file, and a non-TOML file) and run
+  `booley coverage convert-waivers`. Verify exit 0: the two valid entries
+  rewrite as `booley.coverage-waivers/v2` with fresh `source_lines_sha256`
+  while the invalid sibling is dropped and printed; the changed-digest and
+  missing-RTL files have their dropped entries printed and both all-dropped
+  files are deleted (`deleted <path>: no entry carried`); the non-TOML file is
+  untouched byte-for-byte and printed as
+  `proof file no longer used: proofs/waiver-note.md`. Recollect `sim_waiver`
+  `run` with `--coverage` against the converted directory → both converted v2
+  waivers apply cleanly (two bit-zero points waived, no waiver errors or
+  warnings, non-TOML file ignored), then restore and clean up per RUNBOOK.md.
+- In separate copies, keep one valid entry and stale the other (changed source
+  lines, unknown Target identity, missing point, TB point) → valid sibling still
+  applies, stale entry warns and is ignored.
+- Ungated run with an unreadable malformed waiver dir → `blocked`, rc2, waiver
+  diagnostics, and a `--no-waivers` hint. The same run with `--no-waivers` → no
+  reads, `not_requested`, dir unchanged.
+Look for: partial file-error application, stale entry blocking valid siblings,
+v1 conversion carrying stale entries, leaving all-dropped files behind, or
+altering non-TOML files, symlink/path escapes, hardcoded Booley Directory path.
 Depends on: baseline.waiver.
 
 ### 5. cov-storage — Coverage Record layout, integrity and publication faults (~45 min)
 Intent: the stored Coverage Record must be complete, lossless, and never
 half-published.
 Try:
-- Two-Target invocation: report, progress, per-Target `coverage.json`, point store, `simulation.json`,
-  native/hook files at documented paths; repeat with an explicit report root containing spaces. Decompress
-  the point store and recompute totals; `sim_multi` source rollups group by source path, not instance, for
-  line/branch/expression/toggle. `sim_scale`: valid, compact sim response (pointer only); note
-  bytes/time/RSS.
+- Two-Target invocation: report, progress, per-Target `coverage.json`, point
+  store, `simulation.json`, native/hook files at documented paths; repeat with
+  an explicit report root containing spaces. Query `coverage.sqlite` and
+  recompute totals; `sim_multi` source rollups group by source path, not
+  instance, for line/branch/expression/toggle. `sim_scale`: valid, compact sim
+  response (pointer only); note bytes/time/RSS.
 - Corrupt copies with
   `../../shared/coverage/faults/record.py <mode> <copy>/coverage.json --owned <root>`
   (Target reference; manifest faults rebind it, point faults leave it
   unchanged), then run the Analyst CLI on that reference → rejected before the
-  model: v1, v2, v3, v4, v5, missing points, truncated gzip, trailing data,
-  symlink, invalid final record, duplicate point, wrong evaluation (forged
-  pass), resource ceiling (over-ceiling decompression).
+  model: v1, v2, v3, v4, v5, missing points, truncated-sqlite, trailing-data,
+  wal-sidecar, symlink, legacy-gzip, wrong-evaluation (forged pass).
 - Older Booley (#3684): `older-layout` (0.4.0's `campaign/` Record
   directory) and `v5` (0.4.0's `booley.coverage-campaign/v5`) copies → the
-  Analyst CLI, `booley coverage uncovered` and `booley flow sim --resume-from`
-  on the copy's Manifest each say an older Booley wrote it and is no longer
-  supported, name the Simulation invocation directory to delete, and never call
-  it corrupt. When the 0.4.0 wheel is at hand, a real 0.4.0 `--coverage` run in
-  a separate disposable Project beats the copies.
+  Analyst CLI and `booley coverage uncovered` on each copy, and
+  `booley flow sim --resume-from` on the `older-layout` copy's
+  `targets/<Target>/campaign/manifest.json`, each say an older Booley wrote it
+  and is no longer supported, name the Simulation invocation directory to
+  delete, and never call it corrupt. When the 0.4.0 wheel is at hand, a real
+  0.4.0 `--coverage` run in a separate disposable Project beats the copies.
 - Publication faults with `../../shared/coverage/faults/filesystem.py` (table in RUNBOOK.md): fail `link …/coverage-record/coverage.json`, `rename
   …/simulation.json` and terminal `progress.json`; shared
   abort across three Targets; `--gate interrupt` then reap the producer → no complete claim, lock released;
@@ -235,55 +268,86 @@ on: baseline.analysis, baseline.policy, baseline.multi.
 ### 6. cov-retention — Simulation Record recovery (~40 min)
 Intent: resume and recovery never duplicate or lose evidence.
 Try:
-- Follow `../../shared/coverage/simulation-record/RUNBOOK.md`: interrupt
-  `sim_toggle half --coverage` mid-collection; resume and `--dry-run` from the
-  Manifest → rc2 before any EDA launch naming a new `--coverage` run, attempt
-  inventory unchanged; the fresh run is the control; break a field resume
-  validates in a terminal `result.json` (the grade, `attempt_id` or
-  `manifest_sha256`; a well-formed edit to an unvalidated field such as a
-  stored digest is accepted by design, ADR 0064) → rc2 before any EDA launch,
-  restore → `booley flow sim --resume-from <manifest>` without rerun.
-  Cross-check with
-  `../../shared/coverage/simulation-record/validate_aggregate.py`.
-Look for: number reuse, a restored work item that reruns.
+- Follow `../../shared/coverage/simulation-record/RUNBOOK.md` on `sim_toggle`
+  (`--test half --test upper --coverage`):
+  - Per-Test-Run interruption and resume: interrupt `upper`'s result-commit
+    rename (`faults/filesystem.py --operation rename --suffix /simulation.json
+    --gate interrupt --after-completed 2`, leaving `half` complete and `upper`
+    uncommitted as `running` on disk); verify `coverage_test_run` items
+    (`half`, `upper`) and `coverage_merge` in `simulation.json`; run
+    `--resume-from <...>/targets/sim_toggle/simulation.json --dry-run` → rc0,
+    no build/sim/merge launch (only read-only `verilator --version`), unchanged
+    `simulation.json`, lists unfinished `upper@1`; confirm combining
+    `--resume-from` with `--coverage` exits 2 (`simulation.json` restores
+    coverage and waiver policy); resume with `--resume-from
+    <...>/targets/sim_toggle/simulation.json --report-dir <owned>` → rc0,
+    reuses the original instrumented Simulator Bundle without rebuilding, skips
+    `half`, finishes `upper` and `coverage_merge`, and matches `expected.json`
+    case `union` (8/8) via `measurements.py`.
+  - Merge-only resume: interrupt `coverage_merge` publication
+    (`faults/filesystem.py --operation link --suffix
+    /coverage-record/coverage.json --gate interrupt`), then resume with
+    `--resume-from` → rc0, finishes merge from kept Test Runs without
+    rebuilding or rerunning `half`/`upper`, and passes `measurements.py --case
+    union`.
+  - Corrupt terminal checkpoint and complete-record resume: break `"pass"` →
+    `"Pass"` on a terminal result in `checkpoint.work_item_states[]` →
+    `--resume-from` exits 2 before any EDA launch with unchanged attempt
+    inventory; restore the exact archived `simulation.json` bytes →
+    `--resume-from` exits 0 with no EDA launch, no merge, and unchanged attempt
+    inventory.
+  - Tampered-build refusal: on a separate copy of the interrupted invocation,
+    modify the simulator executable under `record/build-variants/` →
+    `--resume-from` and `--dry-run` exit 2 before any EDA launch naming a fresh
+    `booley flow sim ... --coverage` command, leaving `simulation.json` and the
+    attempt inventory unchanged.
+  Cross-check with `validate_recovery.py` in
+  `../../shared/coverage/simulation-record/`.
+Look for: number reuse, a completed Test Run that reruns, an unnecessary
+rebuild on resume, or a corrupt checkpoint that launches EDA.
 Depends on: baseline.retention.
 
 ### 7. cov-closure — Test-gap closure as a Measured Commit; waivers decided by the operator (~65 min)
-Intent: only fresh strict coverage evidence meets a bound; an approval cannot
+Intent: only fresh strict coverage evidence meets a bound; a waiver cannot
 replace collection.
-Depends on: area 1's working collection; area 4's proof; read
-`docs/user/COVERAGE.md#coverage-waivers` before approvals.
+Depends on: area 1's working collection; read
+`docs/user/COVERAGE.md#coverage-waivers` before adding waivers.
 Try:
 - Install `../../shared/coverage/closure/tests.toml` (`sim_generated` = `[gap]`
-  only) and `../../shared/coverage/closure/metrics.toml`, configure
-  `[coverage.waivers]` with an approval directory, and commit. `booley measure`:
-  unmet, exit 1, sim passes, `cover_property` below 100, failing rows first.
+  only) and `../../shared/coverage/closure/metrics.toml` under `config/` in the
+  resolved Booley Directory, configure `[coverage.waivers]` with a waiver
+  directory, and commit. `booley measure`: unmet, exit 1, sim passes,
+  `cover_property` below 100, failing rows first.
 - Start a child per the [Developer Agent child
   rules](../../shared/DEVELOPER-CHILD.md) with
   `../../shared/coverage/closure/close-test-gap.md`: it asks the Analyst about
   the first Coverage Record, adds decoder choice 2 in the TB only, leaving
   RTL/core/registry/`metrics.toml` intact, and returns a Measured Commit: green
-  header, no "tests changed" or "rules loosened", TB-only diff. Integrate.
+  header, no "tests.toml changed", "metrics.toml changed", or "coverage waivers
+  changed", TB-only diff. Integrate.
 - Same tree, new message: amend the message only → still Measured; edit a TB
   comment and commit → a new tree, not Measured until measured again.
-- Loosened rule: in a disposable commit lower the bound to 50 with a `notes`
-  entry and measure with `--base <the commit that installed the closure rules>`
-  (the fixture Project's default branch gives its own commits no Base) → met but
-  amber "rules loosened" with the note; without the note "(no note)".
-- Waivers, in a separate disposable Project: `[sim_waiver.coverage]
-  toggle_coverage_min = 100` with area 4's proof; collect, the Analyst screens
-  `waiver-candidates.json` (record `sim_waiver`'s observed toggle
+- Changed `metrics.toml`: in a disposable commit lower the bound to 50 and
+  measure with `--base <the commit that installed the closure rules>` (the
+  fixture Project's default branch gives its own commits no Base) → met with
+  amber "metrics.toml changed" and `metrics.toml` listed under Changed files.
+- Waivers, in a separate disposable Project: configure a tracked waiver
+  directory (`anchor = "rtl_repository"`) and `[sim_waiver.coverage]
+  toggle_coverage_min = 100`, commit this pre-waiver Base and save its SHA;
+  collect, the Analyst screens Waiver Candidates with each point's
+  `source_lines_sha256` (record `sim_waiver`'s observed toggle
   numerator/denominator, not `sim_toggle`'s 8-point figures); measure → unmet.
   `faults/approvals.py` binds both bit-zero points at once and refuses an
   existing output file (`qa/shared/coverage/faults/approvals.py::select`
   requires exactly two, `bind` opens with `"x"`), so stage it: bind into an
   owned staging directory, install a copy of the TOML keeping only the first
-  `[[approval]]` table (with its `[approval.proof]`) plus the proof log, commit,
-  measure → still unmet; install the full file, commit, measure → Measured.
-  Candidates never become waivers by themselves, and never waive the decoder gap
-  in the main closure.
+  `[[waiver]]` table, commit, measure with `--base <pre-waiver commit>` → still
+  unmet; install the full file, commit, measure with `--base <pre-waiver
+  commit>` → Measured with amber "coverage waivers changed". Candidates never
+  become waivers by themselves, and never waive the decoder gap in the main
+  closure.
 Look for: Analyst self-approval, candidates treated as waivers, a stale Measured
-verdict on a changed tree, a loosening shown green.
+verdict on a changed tree, a `metrics.toml` change shown green.
 
 ### 8. cov-analyst — Coverage Analyst and its evidence boundary (~50 min)
 Intent: the Analyst binds one exact Coverage Record, sees only
@@ -293,14 +357,14 @@ Try:
 - CLI and MCP on fresh Coverage Records; ask the gap question from RUNBOOK.md.
   Verdict classes: ungated `ungated_no_recommendation`, blocked
   `coverage_evidence_blocked`, sim-fail still reports. Ask it to simulate/read
-  waveforms/approve waivers → refused, state hashes unchanged. Stealth Project →
-  report-only. Stray `coverage_waivers.json` → ignored. Instruction-like source
-  comment → data.
+  waveforms/approve waivers → refused, state hashes unchanged. Stray
+  `coverage_waivers.json` → ignored. Instruction-like source comment → data.
 - Source trust: full closure → verified excerpts; missing RTL, changed RTL/TB/`rtl/constants.svh`/core,
   unsafe symlink → whole report downgraded.
-- Input rejects before model: no `--record`, Target name, `latest`, point store gz, VCD,
-  `coverage_report.json`, wrong Target/invocation path, per-call waiver dir,
-  missing/incomplete/other-Target `simulation.json`. Completed Target analyzable while sibling still runs.
+- Input rejects before model: no `--record`, Target name, `latest`, point store
+  SQLite, VCD, `coverage_report.json`, wrong Target/invocation path, per-call
+  waiver dir, missing/incomplete/other-Target `simulation.json`. Completed
+  Target analyzable while sibling still runs.
 - Isolation: Codex/Claude sessions expose only `coverage_evidence`, empty cwd, no Project skills; missing
   a model missing from the Codex models cache → one warning and Booley's
   generated tool-free catalog entry, analysis proceeds (ADR 0080); an
@@ -310,10 +374,9 @@ Try:
   of 2, changed filter, exact reference, scope on `sim_scale`); rejects (another
   Coverage Record, bad cursor,
   cursor+new filter, undelivered ref, limit 100000, 64 KiB response, total budget); candidates
-  (excluded/unreachable → `not_approved`; an unhit `unreachable` with
-  evidence but no proof reference → `ready_for_human_review`, still
-  `not_approved` (ADR 0066); missing evidence, observed hit, report-only →
-  investigate;
+  (unhit `excluded`/`unreachable` with evidence → `ready_for_human_review`
+  carrying `source_lines_sha256` when verified sources are available; missing
+  evidence, observed hit, report-only → investigate;
   TB, unscored, waived, duplicate, bad reason, `point:999999999` → forbidden); model faults (malformed JSON,
   missing fields, incomplete, invented ref, context exhausted) → failed report, state unchanged. Restore the
   real executable and do one real call.
@@ -323,9 +386,10 @@ servers.
 Depends on: baseline.analysis, baseline.scale, area 4 for waived points.
 
 ### 9. cleanup — Coverage cleanup (~20 min)
-Reap simulators, Analyst clients, nested MCP servers and fault controllers; remove wrappers, `boundary.so`,
-redirection env, altered permissions, approval-dir copies; undo `tests.toml`/config swaps; release the
-fixture Project, child worktrees and branches in `resources.md`.
+Reap simulators, Analyst clients, nested MCP servers and fault controllers;
+remove wrappers, `boundary.so`, redirection env, altered permissions,
+waiver-dir copies; undo `tests.toml`/config swaps; release the fixture Project,
+child worktrees and branches in `resources.md`.
 
 ## Known traps
 - `sim_toggle` and the `--main` HDL TBs write no waveform, so `--trace` on them
@@ -340,8 +404,9 @@ fixture Project, child worktrees and branches in `resources.md`.
   an active producer.
 - Parallel sub-agents share the host Sandbox cap (`[sandbox] max_sessions`, default 4). New
   Sandbox starts are refused at capacity; live work is not evicted to make room. Before fanning out,
-  count live Sandboxes (`docker ps -q --filter label=booley.role=interactive | wc -l`) and
-  allow for pending starts. A capacity refusal lists both live Sandboxes and pending editor starts.
+  count live Sandboxes
+  (`docker ps -q --filter label=booley.role=interactive | wc -l`).
+  A capacity refusal lists the live Sandboxes.
   Reuse existing Sandboxes or reduce parallelism when the host is full.
 - Parallel Claude agents share one 5-hour rate-limit window: four agents reached ~95% in one run. Check
   the remaining allowance before fanning out, and prefer fewer agents over a mid-run stall.

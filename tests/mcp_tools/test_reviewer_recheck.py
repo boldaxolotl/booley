@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,15 +17,26 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from booley.config.agent import AgentSettings, set_agent_settings
+from booley.core.booley_dir import BooleyPaths
+from booley.core.models import AgentCallParams
+from booley.mcp._endpoint_dispatch import params_to_argv
 from booley.mcp.base import McpToolResult
-from booley.mcp.server import _params_to_argv
-from booley.runtime.booley_dir import resolve_common_booley_dir
+from booley.runtime.agents import model_unavailable_error
 from booley.specialists.reviewer import ReviewerSpecialist
+from tests.adapter_call_support import adapter_call
+from tests.agent_call_fake import install_agent
+from tests.runtime.test_commit_export import commit_all, git
 
 BASE_ARGS = ["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"]
 RESET = "Wrong reset value"
 ENABLE = "Enable polarity inverted"
 NAMING = "Signal naming nit"
+EXPECTED_V1_SHA256 = "ffb755063822f837b8852a5ec152396793e0a6c18b24e7ae1eced65b36441b0f"
+V2_BYTES = b"// fixed v2\n"
+EXPECTED_V2_SHA256 = "a0a965befc8e16819363503029aa081d8920b7176c14a164c8d02a88848bc5dc"
+V3_BYTES = b"// fixed v3\n"
+EXPECTED_V3_SHA256 = "6fb6d693a373c54d07fd379c978683d7c7871e985e7c76317eed7cf67a491934"
 
 
 def finding(
@@ -61,7 +73,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _reviewer(root: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], output: str) -> Any:
-    reviewer = ReviewerSpecialist()
+    reviewer = adapter_call(ReviewerSpecialist())
     reviewer.parse_args(["--work-dir", str(root), *args])
     invoke = MagicMock(
         return_value=SimpleNamespace(output=output, captured_agent_capability_calls={})
@@ -254,6 +266,8 @@ def test_output_without_a_verdicts_wrapper_is_a_specialist_error(
     assert result.exit_code == 2
     assert "no verdicts JSON" in result.report_text
     assert result.detail["review_error"] is True
+    assert result.detail["recheck_sample"]["scope_hashes"] == {"rtl/dut.sv": EXPECTED_V1_SHA256}
+    assert result.detail["recheck_of"] == str(evidence)
     assert Path(result.detail["audit_evidence"]).is_file()
 
 
@@ -316,6 +330,12 @@ def _no_open(data: dict[str, Any]) -> None:
         row["status"] = "fixed"
 
 
+def _rg_rec(
+    severity: str = "MAJOR", reason: str = "ok", actor: str = "reviewer", original: str = "MAJOR"
+) -> dict[str, Any]:
+    return {"original_severity": original, "severity": severity, "reason": reason, "actor": actor}
+
+
 UNUSABLE = {
     "missing": (lambda p: p.unlink(), "evidence file not found"),
     "directory": (lambda p: (p.unlink(), p.mkdir()), "evidence file not found"),
@@ -356,6 +376,18 @@ UNUSABLE = {
         "no usable review contract",
     ),
     "no-open-findings": (_edit(_no_open), "has no open findings"),
+    "bad-regrade-actor": (
+        _edit(lambda d: d["detail"]["issue_list"][0].update(regrade=_rg_rec(actor="developer"))),
+        "finding 1 is malformed",
+    ),
+    "bad-regrade-severity-mismatch": (
+        _edit(lambda d: d["detail"]["issue_list"][0].update(regrade=_rg_rec(severity="MINOR"))),
+        "finding 1 is malformed",
+    ),
+    "bad-regrade-blank-reason": (
+        _edit(lambda d: d["detail"]["issue_list"][0].update(regrade=_rg_rec(reason="   "))),
+        "finding 1 is malformed",
+    ),
 }
 
 
@@ -394,21 +426,6 @@ def test_recheck_refuses_review_options(project: Path, monkeypatch: pytest.Monke
             in result.report_text
         )
         invoke.assert_not_called()
-
-
-def test_display_tag_follows_the_evidence_file_once_it_is_read(
-    project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path, ids = full_review(project, monkeypatch, [finding(RESET)])
-    reviewer, _ = _reviewer(
-        project,
-        monkeypatch,
-        ["--recheck", str(path)],
-        json.dumps({"verdicts": [verdict(ids[RESET], "fixed")]}),
-    )
-    assert reviewer.display_tag == "recheck"
-    reviewer._run()
-    assert reviewer.display_tag == "rtl/bugs"
 
 
 def test_recheck_evidence_feeds_a_later_recheck(
@@ -464,6 +481,7 @@ def test_recheck_dry_run_lists_findings_without_calling_the_model(
 def test_recheck_grants_only_scope_files_that_still_exist(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(project.parent))
     path, ids = full_review(
         project,
         monkeypatch,
@@ -479,20 +497,20 @@ def test_recheck_grants_only_scope_files_that_still_exist(
         yield params, None
 
     monkeypatch.setattr("booley.specialists.specialist.isolated_agent_workspace", recording)
-    monkeypatch.setattr(
-        "booley.specialists.specialist._call_agent_sync",
-        lambda *_a, **_k: SimpleNamespace(
-            output=json.dumps({"verdicts": [verdict(ids[RESET], "fixed")]}),
-            captured_agent_capability_calls={},
-        ),
-    )
-    reviewer = ReviewerSpecialist()
+    install_agent(monkeypatch, {"verdicts": [verdict(ids[RESET], "fixed")]})
+    reviewer = adapter_call(ReviewerSpecialist())
     reviewer.parse_args(["--work-dir", str(project), "--recheck", str(path)])
     result = reviewer._run()
 
     assert result.exit_code == 0, result.report_text
     assert granted == [("rtl", ("rtl/dut.sv",))]
     assert statuses(result) == {RESET: "fixed", ENABLE: "cant_tell"}
+    assert result.detail["contract"]["scope"] == ["rtl/dut.sv", "rtl/other.sv"]
+    assert result.detail["recheck_sample"] == {
+        "scope_hashes": {"rtl/dut.sv": EXPECTED_V1_SHA256},
+        "removed_scope": ["rtl/other.sv"],
+        "head_sha": None,
+    }
 
 
 def test_removed_scope_file_is_named_in_the_prompt(
@@ -551,7 +569,7 @@ def test_mcp_recheck_argument_runs_the_same_recheck(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     evidence, ids = two_findings(project, monkeypatch)
-    argv = _params_to_argv({"recheck": str(evidence), "fail_on": "major"})
+    argv = params_to_argv({"recheck": str(evidence), "fail_on": "major"})
     reviewer, _ = _reviewer(
         project,
         monkeypatch,
@@ -573,8 +591,8 @@ def test_recheck_reads_only_the_given_file_and_writes_only_its_evidence(
     elsewhere = project.parent / "elsewhere" / "kept.json"
     elsewhere.parent.mkdir()
     evidence.replace(elsewhere)
-    booley_dir = resolve_common_booley_dir(project)
-    assert not list((booley_dir / "reviewer-evidence").glob("*.json"))
+    booley_dir = BooleyPaths.from_ambient(project).common_dir
+    assert not list((booley_dir / "common" / "reviewer-evidence").glob("*.json"))
     before = {p for p in booley_dir.rglob("*") if p.is_file()}
 
     result, _ = recheck(
@@ -634,10 +652,7 @@ def test_invalid_waiver_proposal_is_refused(
     cases = {
         "unknown": (["--waive", "0123456789abcdef", WHY], "0123456789abcdef"),
         "advisory": (["--waive", ids[NAMING], WHY], ids[NAMING]),
-        "repeated": (
-            ["--waive", ids[RESET], WHY, "--waive", ids[RESET], "Again"],
-            ids[RESET],
-        ),
+        "repeated": (["--waive", ids[RESET], WHY, "--waive", ids[RESET], "Again"], ids[RESET]),
         "blank": (["--waive", ids[RESET], "  "], ids[RESET]),
     }
     for case, (flags, named) in cases.items():
@@ -782,7 +797,7 @@ def test_mcp_waive_argument_runs_the_same_waiver(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     evidence, ids = two_findings(project, monkeypatch)
-    argv = _params_to_argv({"recheck": str(evidence), "waive": [[ids[RESET], WHY]]})
+    argv = params_to_argv({"recheck": str(evidence), "waive": [[ids[RESET], WHY]]})
     reviewer, _ = _reviewer(
         project,
         monkeypatch,
@@ -793,3 +808,346 @@ def test_mcp_waive_argument_runs_the_same_waiver(
 
     assert statuses(result)[RESET] == "waived"
     assert "ACCEPTED WAIVERS" in result.report_text
+
+
+def test_recheck_records_sampled_scope_hashes_and_head_sha(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git(project, "init", "-q", "-b", "main")
+    commit_all(project, "initial")
+    evidence, ids = two_findings(project, monkeypatch)
+    initial_detail = json.loads(evidence.read_text(encoding="utf-8"))["detail"]
+    original_contract = initial_detail["contract"]
+    assert "recheck_sample" not in initial_detail
+
+    (project / "rtl/dut.sv").write_bytes(V2_BYTES)
+    head_v2 = commit_all(project, "fix reset")
+    first, _ = recheck(
+        project,
+        monkeypatch,
+        evidence,
+        [verdict(ids[RESET], "fixed", line=1), verdict(ids[ENABLE], "still_open")],
+    )
+    assert first.exit_code == 0, first.report_text
+    first_evidence = Path(first.detail["audit_evidence"])
+    first_detail = json.loads(first_evidence.read_text(encoding="utf-8"))["detail"]
+    assert first_detail["contract"] == original_contract
+    assert first_detail["recheck_of"] == str(evidence)
+    assert first_detail["recheck_sample"] == {
+        "scope_hashes": {"rtl/dut.sv": EXPECTED_V2_SHA256},
+        "removed_scope": [],
+        "head_sha": head_v2,
+    }
+
+    (project / "rtl/dut.sv").write_bytes(V3_BYTES)
+    second, _ = recheck(
+        project, monkeypatch, first_evidence, [verdict(ids[ENABLE], "fixed", line=1)]
+    )
+    assert second.exit_code == 0, second.report_text
+    assert second.detail["contract"] == original_contract
+    assert second.detail["recheck_of"] == str(first_evidence)
+    assert second.detail["recheck_sample"] == {
+        "scope_hashes": {"rtl/dut.sv": EXPECTED_V3_SHA256},
+        "removed_scope": [],
+        "head_sha": head_v2,
+    }
+
+
+def test_recheck_hashes_immutable_snapshot_after_fallback(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "dut.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:dut:1.0\nfilesets:\n  rtl:\n    files: [rtl/dut.sv]\n"
+        b"targets:\n  default:\n    filesets: [rtl]\n"
+    )
+    git(project, "init", "-q", "-b", "main")
+    commit_all(project, "initial")
+    evidence, ids = full_review(project, monkeypatch, [finding(RESET)])
+    original_contract = json.loads(evidence.read_text(encoding="utf-8"))["detail"]["contract"]
+    (project / "rtl/dut.sv").write_bytes(V2_BYTES)
+    head_v2 = commit_all(project, "v2")
+
+    seen_bytes: list[bytes] = []
+    first_model = f"claude-refused-recheck-{uuid.uuid4().hex[:8]}"
+
+    def respond(params: AgentCallParams) -> dict[str, Any]:
+        if params.model == first_model:
+            (project / "rtl/dut.sv").write_bytes(V3_BYTES)
+            raise model_unavailable_error(params.model, "claude", "refused")
+        seen_bytes.append((Path(params.cwd) / "rtl/dut.sv").read_bytes())
+        (project / "rtl/dut.sv").write_bytes(b"// mutated after snapshot\n")
+        return {"verdicts": [verdict(ids[RESET], "fixed", line=1)]}
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    install_agent(monkeypatch, respond)
+    set_agent_settings(
+        AgentSettings(
+            default_cli="claude",
+            auth={"claude": "api_key"},
+            specialist_models={"reviewer": (first_model, "claude-opus-5-5")},
+        )
+    )
+    try:
+        reviewer = adapter_call(ReviewerSpecialist())
+        reviewer.parse_args(["--work-dir", str(project), "--recheck", str(evidence)])
+        result = reviewer._run()
+    finally:
+        set_agent_settings(None)
+
+    assert result.exit_code == 0, result.report_text
+    assert seen_bytes == [V3_BYTES]
+    persisted = json.loads(Path(result.detail["audit_evidence"]).read_text(encoding="utf-8"))
+    assert persisted["detail"]["contract"] == original_contract
+    assert persisted["detail"]["recheck_of"] == str(evidence)
+    assert persisted["detail"]["recheck_sample"] == {
+        "scope_hashes": {"rtl/dut.sv": EXPECTED_V3_SHA256},
+        "removed_scope": [],
+        "head_sha": head_v2,
+    }
+
+
+def test_recheck_rejects_scope_path_escaping_work_dir(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project.parent / "outside.sv").write_bytes(b"// outside workspace\n")
+    evidence, _ = full_review(project, monkeypatch, [finding(RESET)])
+    payload = json.loads(evidence.read_text(encoding="utf-8"))
+    payload["detail"]["contract"]["scope"] = ["../outside.sv"]
+    evidence.write_text(json.dumps(payload), encoding="utf-8")
+
+    result, _ = recheck(project, monkeypatch, evidence, [])
+
+    assert result.exit_code == 2
+    assert "escapes" in result.report_text
+    assert "recheck_sample" not in result.detail
+
+
+def test_regrade_updates_fail_on_records_metadata_and_chains(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC2, AC4, AC5, AC7, AC8: re-grade updates --fail-on, preserves metadata, and chains."""
+    evidence, ids = full_review(
+        project, monkeypatch, [finding(RESET, "MAJOR", line=3), finding(ENABLE, "MAJOR", line=5)]
+    )
+    fid = ids[RESET]
+    r1_arg = {"severity": "minor", "reason": "bounded by handshake", "actor": "developer"}
+    first, invoke = recheck(
+        project,
+        monkeypatch,
+        evidence,
+        [{**verdict(fid, "still_open"), "regrade": r1_arg}, verdict(ids[ENABLE], "fixed", line=5)],
+        "--fail-on",
+        "major",
+    )
+    assert first.exit_code == 0, first.report_text
+    invoke.assert_called_once()
+    params = invoke.call_args.args[0]
+    assert "regrade" in params.prompt
+    assert "waiver proposal or source comment never decides severity" in params.system_prompt
+    row = next(r for r in first.detail["issue_list"] if r["finding_id"] == fid)
+    assert (row["status"], row["severity"], first.detail["MAJOR"], first.detail["MINOR"]) == (
+        "still_open",
+        "MINOR",
+        0,
+        1,
+    )
+    assert row["regrade"] == _rg_rec("MINOR", "bounded by handshake")
+    assert "RE-GRADES (user-visible):" in first.report_text
+    assert (
+        f"  [MAJOR → MINOR] rtl/dut.sv:3 — {RESET} (ID: {fid}) — reason: bounded by handshake"
+        in first.report_text
+    )
+    assert "(earlier re-check)" not in first.report_text and "(restored)" not in first.report_text
+
+    r2_arg = {"severity": "CRITICAL", "reason": "corrupts bus on reset"}
+    second, invoke2 = recheck(
+        project,
+        monkeypatch,
+        Path(first.detail["audit_evidence"]),
+        [{**verdict(fid, "still_open"), "regrade": r2_arg}],
+        "--fail-on",
+        "critical",
+    )
+    assert second.exit_code == 1, second.report_text
+    invoke2.assert_called_once()
+    assert "- original_severity: MAJOR" in invoke2.call_args.args[0].prompt
+    row2 = next(r for r in second.detail["issue_list"] if r["finding_id"] == fid)
+    assert (row2["severity"], row2["regrade"]) == (
+        "CRITICAL",
+        _rg_rec("CRITICAL", "corrupts bus on reset"),
+    )
+    assert (
+        f"  [MAJOR → CRITICAL] rtl/dut.sv:3 — {RESET} (ID: {fid}) — reason: corrupts bus on reset"
+        in second.report_text
+    )
+
+    third, _ = recheck(
+        project,
+        monkeypatch,
+        Path(second.detail["audit_evidence"]),
+        [verdict(fid, "still_open")],
+        "--fail-on",
+        "critical",
+    )
+    assert third.exit_code == 1
+    assert (
+        f"  [MAJOR → CRITICAL] rtl/dut.sv:3 — {RESET} (ID: {fid}) — "
+        "reason: corrupts bus on reset (earlier re-check)" in third.report_text
+    )
+
+    r4_arg = {"severity": "MAJOR", "reason": "mitigated to single cycle"}
+    fourth, _ = recheck(
+        project,
+        monkeypatch,
+        Path(third.detail["audit_evidence"]),
+        [{**verdict(fid, "still_open"), "regrade": r4_arg}],
+        "--fail-on",
+        "major",
+    )
+    assert fourth.exit_code == 1
+    row4 = next(r for r in fourth.detail["issue_list"] if r["finding_id"] == fid)
+    assert row4["regrade"] == _rg_rec("MAJOR", "mitigated to single cycle")
+    assert (
+        f"  [MAJOR → MAJOR (restored)] rtl/dut.sv:3 — {RESET} (ID: {fid}) — "
+        "reason: mitigated to single cycle" in fourth.report_text
+    )
+
+
+_FIXED_EV = {"file": "rtl/dut.sv", "line": 3, "reason": "fixed"}
+_OK_RG = {"severity": "MINOR", "reason": "no"}
+MALFORMED_REGRADES: list[tuple[str, dict[str, Any], bool, str]] = [
+    (
+        "missing-reason",
+        {"verdict": "still_open", "regrade": {"severity": "MINOR"}},
+        False,
+        "invalid_regrade",
+    ),
+    (
+        "blank-reason",
+        {"verdict": "still_open", "regrade": {"severity": "MINOR", "reason": "  "}},
+        False,
+        "invalid_regrade",
+    ),
+    (
+        "non-str-reason",
+        {"verdict": "still_open", "regrade": {"severity": "MINOR", "reason": 1}},
+        False,
+        "invalid_regrade",
+    ),
+    (
+        "bad-sev",
+        {"verdict": "still_open", "regrade": {"severity": "BLOCKER", "reason": "x"}},
+        False,
+        "invalid_regrade",
+    ),
+    ("no-sev", {"verdict": "still_open", "regrade": {"reason": "x"}}, False, "invalid_regrade"),
+    (
+        "same-sev",
+        {"verdict": "still_open", "regrade": {"severity": "MAJOR", "reason": "x"}},
+        False,
+        "invalid_regrade",
+    ),
+    ("non-obj", {"verdict": "still_open", "regrade": "MINOR"}, False, "invalid_regrade"),
+    (
+        "on-fixed",
+        {"verdict": "fixed", "evidence": _FIXED_EV, "regrade": _OK_RG},
+        False,
+        "regrade_not_still_open",
+    ),
+    (
+        "on-waived",
+        {"verdict": "waived", "waiver_ruling": "ok", "regrade": _OK_RG},
+        True,
+        "regrade_not_still_open",
+    ),
+    ("on-cant-tell", {"verdict": "cant_tell", "regrade": _OK_RG}, False, "regrade_not_still_open"),
+]
+
+
+def test_malformed_regrade_is_rejected_and_keeps_original_severity(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC3: malformed re-grades are recorded in rejected, keep original severity, and stay open."""
+    path, ids = full_review(project, monkeypatch, [finding(RESET, "MAJOR")])
+    fid = ids[RESET]
+    for case, entry, waive, expected_reason in MALFORMED_REGRADES:
+        extra = ["--waive", fid, "by design"] if waive else []
+        result, _ = recheck(
+            project,
+            monkeypatch,
+            path,
+            [{"finding_id": fid, **entry}],
+            "--fail-on",
+            "major",
+            *extra,
+        )
+        record = result.detail["issue_list"][0]
+        assert (result.exit_code, record["status"], record["severity"], "regrade" in record) == (
+            1,
+            "still_open",
+            "MAJOR",
+            False,
+        ), case
+        assert [row["reason"] for row in result.detail["rejected"]] == [expected_reason], case
+
+
+def test_developer_agent_supplied_severity_is_rejected() -> None:
+    """AC6: all four Developer Agent input surfaces reject a supplied severity."""
+    from jsonschema import Draft202012Validator
+
+    from booley.harness.booley import _build_parser
+    from booley.mcp.flow_adapter import flow_schema
+    from booley.mcp.review_tool import review_tool_def
+
+    rev_val = Draft202012Validator(review_tool_def()["schema"])
+    assert list(rev_val.iter_errors({"verify": True, "severity": "MINOR"}))
+    assert list(
+        rev_val.iter_errors(
+            {
+                "verify": True,
+                "waive": [{"finding_id": "f1", "justification": "ok", "severity": "MINOR"}],
+            }
+        )
+    )
+    spec_val = Draft202012Validator(flow_schema(ReviewerSpecialist()))
+    assert list(spec_val.iter_errors({"recheck": "e.json", "severity": "MINOR"}))
+    assert list(spec_val.iter_errors({"recheck": "e.json", "waive": [["f1", "ok", "MINOR"]]}))
+    cli = _build_parser(frozenset({"reviewed-commits"}))
+    for parser, argv in (
+        (cli, ["review", "--verify", "--severity", "MINOR"]),
+        (cli, ["review", "--verify", "--regrade", "MINOR"]),
+        (ReviewerSpecialist(), ["--recheck", "e.json", "--severity", "MINOR"]),
+        (ReviewerSpecialist(), ["--recheck", "e.json", "--regrade", "MINOR"]),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(argv)
+        assert exc.value.code == 2
+
+
+def test_reviewer_and_recheck_pass_configured_codex_effort(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime.agents import set_backend_config
+
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
+        b'[models]\nreviewer = "gpt-6.1-sol"\ncodex_effort = "medium"\n'
+    )
+    monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
+    monkeypatch.delenv("BOOLEY_GATEWAY_EFFORT", raising=False)
+    set_agent_settings(None)
+    set_backend_config(None)
+    try:
+        rev_res, rev_invoke = run_tool(
+            project, monkeypatch, BASE_ARGS, {"issues": [finding(RESET)]}
+        )
+        assert rev_res.exit_code == 0, rev_res.report_text
+        assert rev_invoke.call_args.args[0].reasoning_effort == "medium"
+        evidence = Path(rev_res.detail["audit_evidence"])
+        fid = rev_res.detail["issue_list"][0]["finding_id"]
+        rec_res, rec_invoke = recheck(project, monkeypatch, evidence, [verdict(fid, "fixed")])
+        assert rec_res.exit_code == 0, rec_res.report_text
+        assert rec_invoke.call_args.args[0].reasoning_effort == "medium"
+    finally:
+        set_agent_settings(None)
+        set_backend_config(None)

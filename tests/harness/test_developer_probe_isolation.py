@@ -1,4 +1,4 @@
-"""Doctor's developer probe starts no Booley MCP server and offers no tools (#2437)."""
+"""Doctor's developer probe: no Booley MCP server or tools (#2437), and its billing (#7297)."""
 
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ import pytest
 from booley.config import agent as agent_config
 from booley.core.models import AgentResult
 from booley.harness import developer_probe
-from booley.runtime import _claude_backend, _codex_backend
-from booley.runtime import agent as agent_mod
-from booley.runtime import agent_config as backend_config
-from booley.runtime.booley_dir import reset_cache
+from booley.runtime import agents as backend_config
+from booley.runtime.agents import _claude_backend, _codex_backend
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.agent_call_fake import install_agent
+from tests.sandbox_venue_fake import place
 
 
 @pytest.fixture
@@ -33,37 +34,34 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "project" / ".booley"))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
     (tmp_path / "tmp").mkdir()
-    # Private: the one function in each module that tells the host from the Sandbox.
-    monkeypatch.setattr(agent_config, "_inside_container", lambda: True)
-    monkeypatch.setattr(_codex_backend, "_inside_container", lambda: True)
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     # Private: a process-wide cache of nested Codex homes; an earlier test's home must not leak in.
     monkeypatch.setattr(_codex_backend, "_NESTED_HOMES", {})
     agent_config.set_agent_settings(None)
-    reset_cache()
     yield tmp_path / "project"
     agent_config.set_agent_settings(None)
-    reset_cache()
     backend_config.set_backend_config(None)
 
 
-def _project(root: Path, provider: str) -> None:
-    (root / ".booley").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_text(
-        f'[agent]\nprovider = "{provider}"\nauth = "visitor"\n', encoding="utf-8"
+def _project(root: Path) -> None:
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley" / "config" / "booley.toml").write_text(
+        '[agent]\nauth = "visitor"\n', encoding="utf-8"
     )
 
 
 @pytest.mark.parametrize("flavor", ["claude", "codex-native", "codex-gateway"])
 def test_probe_call_has_no_booley_mcp_server_or_tools(sandbox, monkeypatch, flavor):
-    _project(sandbox, "claude" if flavor == "claude" else "codex")
+    _project(sandbox)
+    # A hand-written spec offers only its BOOLEY_AGENT_APP; the probe runs on it.
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude" if flavor == "claude" else "codex")
     if flavor == "codex-gateway":
         monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
         monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gateway.example/v1")
         monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GATEWAY_TOKEN")
     seen = {}
 
-    async def fake_call_agent(params):
-        seen["params"] = params
+    async def answer(params):
         seen["cwd_existed"] = Path(params.cwd).is_dir()
         # Private: the SDK options and the Codex argv cross to the external agent, and
         # `measure_developer_rss` returns neither, so they are captured at that last step.
@@ -86,12 +84,12 @@ def test_probe_call_has_no_booley_mcp_server_or_tools(sandbox, monkeypatch, flav
             await _codex_backend._codex_spawn(["codex", "exec", "-"], params, auth_mode)
         return AgentResult(output="OK")
 
-    monkeypatch.setattr(agent_mod, "call_agent", fake_call_agent)
+    agent = install_agent(monkeypatch, answer)
     developer_probe.measure_developer_rss(
         sandbox, getrusage=lambda _who: SimpleNamespace(ru_maxrss=1)
     )
 
-    params = seen["params"]
+    params = agent.calls[0]
     assert params.nested_mcp_tools is None
     assert seen["cwd_existed"]
     assert sandbox not in Path(params.cwd).parents and not Path(params.cwd).exists()
@@ -119,3 +117,31 @@ def test_probe_scratch_failure_is_a_probe_error(sandbox, monkeypatch):
     monkeypatch.setattr(developer_probe, "owned_tempdir", refuse)
     with pytest.raises(developer_probe.ProbeError, match="read-only temp"):
         developer_probe.measure_developer_rss(sandbox)
+
+
+def test_probe_bills_a_hand_written_handoff(sandbox, monkeypatch):
+    """The issue's example (#7297): the probe's Codex backend runs under the hand-off."""
+    (sandbox / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (sandbox / ".booley" / "config" / "booley.toml").write_bytes(b"")
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_OPENAI_KEY")
+    seen = {}
+
+    def answer(params):
+        config = backend_config.get_backend_config()
+        seen["backend"] = config.backend_for(params.agent_cli)
+        seen["auth"] = dict(config.settings.auth)
+        return AgentResult(output="OK")
+
+    install_agent(monkeypatch, answer)
+    developer_probe.measure_developer_rss(
+        sandbox, getrusage=lambda _who: SimpleNamespace(ru_maxrss=1)
+    )
+
+    # A hand-written hand-off applies to every Agent CLI.
+    assert seen["auth"] == {"claude": "api_key", "codex": "api_key"}
+    # Eager (Doctor's load) and lazy (a Specialist launch) agree in a Sandbox.
+    assert seen["auth"] == dict(agent_config.settings_from_data({}, lazy=True).auth)
+    assert isinstance(seen["backend"], _codex_backend.CodexBackend)
+    assert seen["backend"]._auth_mode == "api_key"

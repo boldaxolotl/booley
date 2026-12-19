@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 import re
-import sys
+import time
 from collections.abc import Callable
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+from booley.core import doctor_selftest
+from booley.core.file_lock import LockContentionError, acquire_file_lock
+from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
 from booley.flows import artifacts as flow_artifacts
 from booley.flows.base import SubprocessResult
 from booley.flows.lint.flow import (
@@ -21,23 +25,24 @@ from booley.flows.lint.flow import (
     parse_verible_warnings,
     parse_warnings,
 )
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import MissingTargetToplevelError, TargetHandle
+from booley.targets.domain import MissingTargetToplevelError, TargetHandle, TargetResolutionError
 from tests.canned_process_support import canned_command
 from tests.flows.lint import linter_run_fake
 from tests.flows.lint.linter_run_fake import (
     LintRun,
     isolated_verible_fusesoc,
+    launched_fusesoc,
     real_fusesoc_setup,
     stub_resolved,
 )
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 
 _REAL_CATALOG_BUILD = TargetCatalog.build
-_REAL_RESOLVE_TARGET_HANDLE = fusesoc_registry.resolve_target_handle
-_REAL_SETUP_COMMAND_FOR_HANDLE = fusesoc_registry.setup_command_for_handle
+_REAL_RESOLVE_TARGET_HANDLE = target_setup.resolve_target_handle
+_REAL_SETUP_COMMAND_FOR_HANDLE = target_setup.setup_command_for_handle
 
 
 def _target_handle(
@@ -63,13 +68,13 @@ def _target_handle(
 
 
 @pytest.fixture(autouse=True)
-def _adr0039_lenient_selection(monkeypatch):
-    """Pre-0039 pass-through target selection for these layer-focused tests.
+def _lenient_target_selection(monkeypatch):
+    """Pass-through target selection for these layer-focused tests.
 
-    ADR 0039 made resolve_target_selection validate every token against a
-    real .core surface. These unit tests mock the build/run layers and name
-    ad-hoc targets (lite/full/...) without authoring cores, so give them the
-    old pass-through selection — the .core-mandatory behavior itself is
+    ``resolve_target_selection`` validates every token against a real .core
+    surface. These unit tests mock the build/run layers and name ad-hoc targets
+    (lite/full/...) without authoring cores, so give them pass-through
+    selection — the .core-mandatory behavior itself is
     pinned in test_fusesoc_registry.py (test_no_core_rejects_any_token) and
     the .core-authoring integration tests.
     """
@@ -191,7 +196,7 @@ def _lenient_catalog_declaring(monkeypatch: pytest.MonkeyPatch, eda_tool: str | 
         pytest.param(
             "verilator",
             "verilator",
-            fusesoc_registry.TargetResolutionError("boom"),
+            TargetResolutionError("boom"),
             "lint planning failed: lite: lint setup failed: boom",
             id="resolution-fails",
         ),
@@ -225,7 +230,7 @@ def test_lint_rejects_an_unusable_linter_before_running_it(
 
 def test_lint_runs_make_over_the_resolved_build_root(run_lint: LintRun, tmp_path: Path) -> None:
     """Booley resolves the Target through FuseSoC, then `make -C <relpath>`."""
-    resolved_build = tmp_path / ".booley/.runtime/edalize/lint/lite/lint_demo_0/lite"
+    resolved_build = tmp_path / ".booley/build/edalize/lint/lite/lint_demo_0/lite"
     resolver_calls: list[tuple[str, Path]] = []
 
     def resolved(handle: TargetHandle, build_root: Path) -> object:
@@ -236,13 +241,53 @@ def test_lint_runs_make_over_the_resolved_build_root(run_lint: LintRun, tmp_path
 
     assert result.exit_code == EXIT_SUCCESS
     # The resolver gets the per-(EDA tool, config) Edalize dir, not the dir make runs in.
-    assert resolver_calls == [("lite", tmp_path / ".booley/.runtime/edalize/lint/lite")]
+    assert resolver_calls == [("lite", tmp_path / ".booley/build/edalize/lint/lite")]
     (command,) = commands
     assert command[:2] == ["sh", "-c"]
     # The authenticated preflight names the linter before make can turn a child 127 into exit 2.
     assert "command -v verilator" in command[2]
     assert re.search(r"BOOLEY_EDA_FAILURE token=[0-9a-f]{32}", command[2])
-    assert "make -C .booley/.runtime/edalize/lint/lite/lint_demo_0/lite" in command[2]
+    assert "make -C .booley/build/edalize/lint/lite/lint_demo_0/lite" in command[2]
+
+
+def test_concurrent_lint_runs_share_the_target_tree(run_lint: LintRun, tmp_path: Path) -> None:
+    from booley.core.build_paths import shared_work_root_lease
+
+    tree = tmp_path / ".booley/build/edalize/lint/lite"
+    lock, stamp = tree.parent / ".locks/lite.lock", tree.parent / ".locks/lite.last-used"
+    other_run = ExitStack()
+    other_run.enter_context(shared_work_root_lease(tree, timeout_s=5.0))
+    stamp.write_text(f"{rfc3339_from_epoch(time.time() - 20 * 86_400)}\n", encoding="ascii")
+    seen: dict[str, bool] = {}
+
+    def resolved(handle: TargetHandle, build_root: Path) -> object:
+        seen["stamp refreshed"] = (
+            abs(parse_timestamp(stamp.read_text("ascii").strip()).timestamp() - time.time()) < 60
+        )
+        other_run.close()
+        with lock.open("a+b") as probe, suppress(LockContentionError):
+            acquire_file_lock(probe, preserve_contents=True)
+            seen["lock held"] = False
+        seen.setdefault("lock held", True)
+        return stub_resolved(build_root=tmp_path / handle.selector)
+
+    result, _ = run_lint(_process(), args=("--timeout-ms", "1000"), resolved=resolved)
+
+    assert result.exit_code == EXIT_SUCCESS
+    assert seen == {"stamp refreshed": True, "lock held": True}
+
+
+def test_lint_fails_when_the_tree_lease_cannot_be_taken(
+    run_lint: LintRun, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    locks = tmp_path / ".booley/build/edalize/lint/.locks"
+    locks.parent.mkdir(parents=True)
+    locks.write_bytes(b"a file where the lock folder belongs\n")
+
+    result, _ = run_lint(_process(), args=("--timeout-ms", "1000"))
+
+    assert result.exit_code != EXIT_SUCCESS
+    assert "lite: cannot lease" in capsys.readouterr().err
 
 
 _LEGACY_LINT_CORE_TEXT = """\
@@ -283,9 +328,7 @@ def test_real_fusesoc_lint_setup(
     (work_dir / "rtl").mkdir(parents=True)
     (work_dir / "rtl/top.sv").write_text("module top; endmodule\n", encoding="utf-8")
     (work_dir / "lint_demo.core").write_bytes(core_text.encode())
-    real_fusesoc_setup(
-        monkeypatch, [sys.executable, "-c", "from fusesoc.main import main; main()"], tmp_path
-    )
+    real_fusesoc_setup(monkeypatch, launched_fusesoc(), tmp_path)
 
     result, commands = run_lint(_process(), work_dir=work_dir, resolved=None)
 
@@ -308,15 +351,13 @@ def test_failed_fusesoc_setup_is_recorded_as_lint_prepare(
     (work_dir / "rtl").mkdir(parents=True)
     (work_dir / "rtl/top.sv").write_text("module top; endmodule\n", encoding="utf-8")
     (work_dir / "lint_demo.core").write_bytes(_LINT_CORE_TEXT.encode())
-    monkeypatch.setattr(
-        fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_COMMAND_FOR_HANDLE
-    )
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_COMMAND_FOR_HANDLE)
     failing_setup = canned_command(SubprocessResult(returncode=1, stderr="setup broke"))
 
     def resolve(*args: object, **kwargs: object) -> object:
         return _REAL_RESOLVE_TARGET_HANDLE(*args, **{**kwargs, "fusesoc_cmd": failing_setup})
 
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
+    monkeypatch.setattr(target_setup, "resolve_target_handle", resolve)
 
     result, commands = run_lint(_process(), work_dir=work_dir, resolved=None)
 
@@ -343,12 +384,7 @@ def _dry_run_plan(capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
 
 
 def _author_lint_core(
-    root: Path,
-    filename: str,
-    vlnv: str,
-    *,
-    doctor_selftest: bool,
-    target_name: str = "lint",
+    root: Path, filename: str, vlnv: str, *, doctor_selftest: bool, target_name: str = "lint"
 ) -> None:
     root.joinpath(filename).write_bytes(
         (
@@ -365,13 +401,11 @@ def _author_lint_core(
 
 
 def test_public_lint_rejects_doctor_only_target_before_resolution(
-    run_lint: LintRun,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    run_lint: LintRun, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An ordinary Flow invocation cannot cross Doctor's private seam."""
     _author_lint_core(tmp_path, "doctor.core", "acme:ip:doctor:1.0", doctor_selftest=True)
-    monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV, raising=False)
+    monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV, raising=False)
     monkeypatch.setattr(
         TargetCatalog, "build", classmethod(lambda _cls, root: _REAL_CATALOG_BUILD(root))
     )
@@ -400,16 +434,14 @@ def test_selected_doctor_target_keeps_its_core_and_parser(
     _author_lint_core(tmp_path, "doctor.core", "acme:ip:doctor:1.0", doctor_selftest=True)
 
     def build_for_doctor(_cls: object, project_root: Path) -> TargetCatalog:
-        monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+        monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
         try:
             return _REAL_CATALOG_BUILD(project_root)
         finally:
-            monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV)
+            monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV)
 
     monkeypatch.setattr(TargetCatalog, "build", classmethod(build_for_doctor))
-    monkeypatch.setattr(
-        fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_COMMAND_FOR_HANDLE
-    )
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_COMMAND_FOR_HANDLE)
 
     preview, _ = run_lint(target="doctor#lint", args=("--dry-run",))
     setup_script = _dry_run_plan(capsys)["work_units"][0]["commands"][0]["argv"][2]
@@ -426,7 +458,7 @@ def test_selected_doctor_target_keeps_its_core_and_parser(
     result, _ = run_lint(_process(stdout=finding), target="doctor#lint", resolved=resolved)
 
     assert resolver_calls == [
-        ("acme:ip:doctor:1.0", tmp_path / ".booley/.runtime/edalize/lint/doctor_lint")
+        ("acme:ip:doctor:1.0", tmp_path / ".booley/build/edalize/lint/doctor_lint")
     ]
     assert result.exit_code == EXIT_FAILURE
     assert result.outcome.detail["total_warnings"] == 1
@@ -487,8 +519,7 @@ def test_dedup_same_warning_different_configs() -> None:
     w2 = LintWarning("UNUSEDSIGNAL", "mod_a.sv", 42, 5, "msg", "full")
     w3 = LintWarning("UNUSEDSIGNAL", "mod_a.sv", 42, 5, "msg", "combo")
     result = deduplicate_warnings(
-        [w1, w2, w3],
-        {"lite": "verilator", "full": "verilator", "combo": "verible"},
+        [w1, w2, w3], {"lite": "verilator", "full": "verilator", "combo": "verible"}
     )
     assert len(result) == 1
     assert result[0].target == "lite"  # first occurrence kept
@@ -520,8 +551,7 @@ def test_dedup_rejects_incomplete_eda_tool_provenance() -> None:
     ]
 
     with pytest.raises(
-        AssertionError,
-        match=r"missing EDA-tool provenance for contributing Target.*lint_b",
+        AssertionError, match=r"missing EDA-tool provenance for contributing Target.*lint_b"
     ):
         deduplicate_warnings(warnings, {"lint_a": "verilator"})
 
@@ -638,9 +668,9 @@ def test_dry_run_reports_planning_errors(
     if core is None:
 
         def unknown_target(_handle: TargetHandle, **_kwargs: object) -> list[str]:
-            raise fusesoc_registry.TargetResolutionError("Unknown target 'lite'")
+            raise TargetResolutionError("Unknown target 'lite'")
 
-        monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", unknown_target)
+        monkeypatch.setattr(target_setup, "setup_command_for_handle", unknown_target)
     else:
         tmp_path.joinpath("bad.core").write_bytes(core)
 
@@ -767,9 +797,7 @@ def test_dry_run_judges_an_undeclared_toplevel_unless_setup_generates(
 
 
 def test_real_run_rejects_an_undeclared_toplevel_at_planning(
-    run_lint: LintRun,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    run_lint: LintRun, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The real run stops on the planning verdict before FuseSoC setup runs."""
     for name, text in _SETUP_PROJECT.items():
@@ -824,9 +852,7 @@ def test_dry_run_defers_to_setup_when_fusesoc_config_filters_sources(
 
 
 def test_dry_run_previews_fusesoc_setup_without_resolving(
-    run_lint: LintRun,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
+    run_lint: LintRun, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The preview comes from a cheap ``.core`` read; a resolver that fails proves no fusesoc run."""
     tmp_path.joinpath("lint.core").write_bytes(
@@ -953,14 +979,14 @@ def test_linter_outcome_grades_the_run(
     state_path = tmp_path / "state.json"
     monkeypatch.setenv("BOOLEY_STATE_FILE", str(state_path))
     if knob:
-        (tmp_path / ".booley").mkdir()
-        (tmp_path / ".booley/booley.toml").write_text(_NON_BLOCKING_KNOB, encoding="utf-8")
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley/config/booley.toml").write_text(_NON_BLOCKING_KNOB, encoding="utf-8")
 
     result, _ = run_lint(process)
 
     assert result.exit_code == exit_code
     assert report_fragment in result.outcome.report_text
-    run_log = (tmp_path / ".booley/.runtime/edalize/lint/lite/run.log").read_text(encoding="utf-8")
+    run_log = (tmp_path / ".booley/build/edalize/lint/lite/run.log").read_text(encoding="utf-8")
     assert process.stdout in run_log
     assert process.stderr in run_log
     # A hand run records no Criterion and writes no state file.
@@ -981,10 +1007,7 @@ def test_a_single_eda_tool_failure_decides_a_mixed_run(run_lint: LintRun) -> Non
 
 @pytest.mark.parametrize("published", [True, False], ids=["published", "publish-failed"])
 def test_hard_fail_cites_the_published_log(
-    run_lint: LintRun,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    published: bool,
+    run_lint: LintRun, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool
 ) -> None:
     """The report cites the numbered run.log, and never a log that was not published."""
     real_publish = flow_artifacts.publish_bytes
@@ -1013,7 +1036,7 @@ def test_previous_runs_log_is_erased_before_the_run(run_lint: LintRun, tmp_path:
     """F-26: lint's run.log is only written at the END of a run, so it is
     claimed (truncated to a run header) at the start — a tail during the
     run must never show the previous run's findings."""
-    live_log = tmp_path / ".booley/.runtime/edalize/lint/lite/run.log"
+    live_log = tmp_path / ".booley/build/edalize/lint/lite/run.log"
     live_log.parent.mkdir(parents=True)
     live_log.write_text("%Warning: stale finding from an older run\n", encoding="utf-8")
     seen: list[str] = []
@@ -1278,7 +1301,7 @@ def test_unmatched_scope_is_an_error(
     absent: list[str],
 ) -> None:
     """A --scope entry that matches no linted file is an ERROR, not a PASS (#2801)."""
-    build_root = tmp_path / ".booley/.runtime/edalize/lint/lite"
+    build_root = tmp_path / ".booley/build/edalize/lint/lite"
 
     result, _ = run_lint(
         process,
@@ -1286,10 +1309,12 @@ def test_unmatched_scope_is_an_error(
         resolved=lambda handle, _root: stub_resolved(files=files, build_root=build_root),
     )
 
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
     assert result.exit_code == EXIT_ERROR
-    assert all(text in out for text in present)
-    assert not any(text in out for text in absent)
+    assert "RESULT:" not in captured.out
+    assert captured.err.count("RESULT: ERROR") == 1
+    assert all(text in captured.err for text in present)
+    assert not any(text in captured.err for text in absent)
 
 
 def test_unmatched_scope_entries() -> None:
@@ -1307,13 +1332,12 @@ def test_unmatched_scope_entries() -> None:
     [
         pytest.param("", "Eligible Targets: (none)", id="omitted"),
         pytest.param(",", "lint: no Target selected.", id="no-selector"),
-        pytest.param(" ", "lint: --target is required.", id="blank"),
     ],
 )
 def test_a_run_without_a_target_selects_nothing(
     run_lint: LintRun, monkeypatch: pytest.MonkeyPatch, target: str, message: str
 ) -> None:
-    """An empty selection never sweeps every declared Target (ADR 0030)."""
+    """An empty selection never sweeps every declared Target."""
     # The real catalog of an empty Project: the lenient one invents Targets.
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
 
@@ -1361,7 +1385,7 @@ def test_parse_verible_warnings(output: str, expected: list[tuple[str, str, int,
 @pytest.mark.parametrize(
     ("linter", "process", "exit_code", "summary"),
     [
-        # --parse_fatal without --lint_fatal: findings arrive with rc 0 (ADR 0033 decision 5).
+        # --parse_fatal without --lint_fatal: findings arrive with rc 0.
         pytest.param(
             "verible",
             _process(stdout=SAMPLE_VERIBLE_OUTPUT),
@@ -1411,7 +1435,7 @@ def test_verible_and_exit_zero_output_grade_the_run(
             ["missing tool: verilator", "Sandbox Image", "booley doctor"],
             id="verilator-missing",
         ),
-        # An image predating the Verible binary names cause and fix (ADR 0033 decision 8).
+        # An image predating the Verible binary names cause and fix.
         pytest.param(
             "verible",
             _process(127, stderr="make: verible-verilog-lint: No such file or directory\n"),
@@ -1588,12 +1612,13 @@ def test_authored_verible_public_run(
         _process(stdout=SAMPLE_VERIBLE_OUTPUT), target="lint_style", resolved=None
     )
 
-    output = capsys.readouterr().out
+    captured = capsys.readouterr()
     (command,) = commands
-    assert "verible-verilog-lint" in command[2], output
-    assert "interface-name-style" in output
+    assert "verible-verilog-lint" in command[2], captured.out
+    assert "interface-name-style" in captured.out
     assert result.exit_code == EXIT_FAILURE
-    assert "RESULT: WARN" in output
+    assert "RESULT:" not in captured.out
+    assert captured.err.count("RESULT: WARN") == 1
     assert result.outcome.detail["eda_tools"] == {"lint_style": spelling}
     makefile = next(tmp_path.rglob("Makefile")).read_text(encoding="utf-8")
     for flag in (
@@ -1722,7 +1747,7 @@ def test_job_report_lists_warnings_then_errors_by_target(
     listed = detail["findings"]
     assert len(listed) == min(20, total)
     assert {f["target"] for f in listed[:warning_count]} == {"first"}
-    log = "(full log: flow-reports/lint/1/artifacts/{}/run.log)"
+    log = "(full log: build/flow-reports/lint/1/artifacts/{}/run.log)"
     errors = [(f["severity"], f["target"], f["message"]) for f in listed[warning_count:]]
     assert (
         errors
@@ -1872,7 +1897,7 @@ _VERIBLE_FINDINGS = (
             "verilator",
             _process(3, stdout="boom\n"),
             {
-                "unavailable": "lint eda_tool exited 3 (full log: flow-reports/lint/1/artifacts/lite/run.log)"
+                "unavailable": "lint eda_tool exited 3 (full log: build/flow-reports/lint/1/artifacts/lite/run.log)"
             },
             id="rejected-without-readable-error",
         ),
@@ -1915,10 +1940,7 @@ def test_lint_error_findings_verilator() -> None:
 
     cases = [
         # Two different errors on one line count twice; a rule-less, location-less one once.
-        (
-            "%Error: a.v:1:1: first\n%Error: a.v:1:1: other\n%Error: Internal Error\n",
-            3,
-        ),
+        ("%Error: a.v:1:1: first\n%Error: a.v:1:1: other\n%Error: Internal Error\n", 3),
         # A repeated line counts once; the same message under another rule counts again.
         (
             "%Error-UNSUPPORTED: a.v:2:1: nope\n%Error-UNSUPPORTED: a.v:2:1: nope\n"
@@ -1926,10 +1948,7 @@ def test_lint_error_findings_verilator() -> None:
             2,
         ),
         # Continuation lines of a multi-line message are not errors.
-        (
-            "%Error: a.v:3:1: bad\n    ... note\n   3 | wire x;\n      | ^\n",
-            1,
-        ),
+        ("%Error: a.v:3:1: bad\n    ... note\n   3 | wire x;\n      | ^\n", 1),
         ("%Error: Exiting due to 1 error(s)\n", 0),
         ("", 0),
     ]
@@ -1971,21 +1990,6 @@ def _author_alias_project(root: Path) -> None:
         b"    file_type: systemVerilogSource\n"
         b"targets:\n  lint_a:\n    flow: lint\n    flow_options: {tool: verilator}\n"
         b"    filesets: [rtl]\n    toplevel: top\n"
-    )
-
-
-def _author_demo_project(root: Path) -> None:
-    """The stealth demo layout: its core lives in ``.booley/cores`` and lists ``picorv32.v``."""
-    (root / ".booley/cores").mkdir(parents=True)
-    (root / "picorv32.v").write_bytes(b"module picorv32; endmodule\n")
-    (root / ".booley/booley.toml").write_bytes(
-        b"[stealth]\nenabled = true\nignore_native_cores = true\n"
-    )
-    (root / ".booley/cores/picorv32_impl.core").write_bytes(
-        b"CAPI=2:\nname: booley::picorv32-impl:0\nfilesets:\n  rtl:\n"
-        b"    files: [picorv32.v]\n    file_type: systemVerilogSource\n"
-        b"targets:\n  lint_core:\n    flow: lint\n    flow_options: {tool: verilator}\n"
-        b"    filesets: [rtl]\n    toplevel: picorv32\n"
     )
 
 
@@ -2038,21 +2042,6 @@ _GENERATED = "%Warning-WIDTH: gen/generated.sv:2:3: Operator ASSIGN expects 8 bi
             [],
             ["RESULT: PASS"],
             id="scope",
-        ),
-        pytest.param(
-            "demo",
-            "lint_core",
-            (),
-            (
-                _process(
-                    stdout="%Warning-UNUSEDSIGNAL: src/booley__picorv32-impl_0/picorv32.v:10:3: "
-                    "Signal is not used: 'y'\n"
-                ),
-            ),
-            EXIT_FAILURE,
-            [("UNUSEDSIGNAL", "picorv32.v", ["lint_core"])],
-            [],
-            id="demo",
         ),
         pytest.param(
             "cross",
@@ -2147,11 +2136,7 @@ def test_lint_reports_project_paths(
     pytest.importorskip("edalize")
     work_dir = tmp_path / "proj"
     work_dir.mkdir()
-    {
-        "demo": _author_demo_project,
-        "alias": _author_alias_project,
-        "cross": _author_cross_core_project,
-    }[project](work_dir)
+    {"alias": _author_alias_project, "cross": _author_cross_core_project}[project](work_dir)
     real_fusesoc_setup(monkeypatch, isolated_verible_fusesoc(tmp_path, "verible"), tmp_path)
 
     result, _ = run_lint(

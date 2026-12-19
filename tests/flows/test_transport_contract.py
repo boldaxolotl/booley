@@ -13,8 +13,17 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.verilator_identity import PINNED_VERILATOR
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.mcp.flow_adapter import flow_schema
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
 from tests.flows.invocation_doubles import replace_run
 from tests.flows.report_headline import assert_paired_headline
+from tests.flows.run_root_removal_support import (
+    NEEDS_PROC,
+    RemovalRun,
+    in_process_child,
+    watchdog_alive,
+)
+from tests.sandbox_venue_fake import place
 from tests.time_budget import hang_guard_s
 
 FLOWS = (LintFlow, SimulateFlow, AsicSynthesizeFlow, FpgaImplFlow)
@@ -22,6 +31,7 @@ FLOWS = (LintFlow, SimulateFlow, AsicSynthesizeFlow, FpgaImplFlow)
 
 def test_standalone_cli_wires_utc_formatter(monkeypatch):
     from booley.flows import endpoint_cli
+    from booley.flows.base import BooleyFlow
 
     configured = {}
     endpoint = MagicMock()
@@ -39,6 +49,37 @@ def test_standalone_cli_wires_utc_formatter(monkeypatch):
     record.created = 1_790_341_637.0
     assert handler.format(record) == "2026-09-25T13:07:17Z [booley.flow] INFO: event"
 
+    configured.clear()
+
+    class _ProbeFlow(BooleyFlow):
+        name = "probe"
+
+        def _add_args(self, parser):
+            pass
+
+        def main(self, argv=None):
+            return 0
+
+    with pytest.raises(SystemExit) as flow_exc:
+        _ProbeFlow().cli()
+
+    assert flow_exc.value.code == 0
+    assert configured["handlers"][0].format(record) == (
+        "2026-09-25T13:07:17Z [booley.flow] INFO: event"
+    )
+
+    configured.clear()
+
+    class _ProbeBuiltin(LintFlow):
+        def main(self, argv=None):
+            return 0
+
+    with pytest.raises(SystemExit) as builtin_exc:
+        _ProbeBuiltin().cli()
+
+    assert builtin_exc.value.code == 0
+    assert configured == {}
+
 
 def test_complete_builtin_schema_is_compatible():
     expected = json.loads((Path(__file__).parent / "fixtures/builtin_schemas.json").read_text())
@@ -50,16 +91,11 @@ def test_complete_builtin_schema_is_compatible():
 @pytest.fixture
 def runtime(monkeypatch, tmp_path):
     from booley.flows import endpoint_admission
-    from booley.runtime import runtime_context
 
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     # Seat Caps are covered by the admission tests; these tests are about transport.
     monkeypatch.setattr(endpoint_admission, "required_seats", lambda _tools, _config: ())
-    for name in (
-        "BOOLEY_TICKET_FILE",
-        "BOOLEY_LOGS_DIR",
-        "BOOLEY_RUNTIME_DIR",
-    ):
+    for name in ("BOOLEY_TICKET_FILE", "BOOLEY_LOGS_DIR", "BOOLEY_RUNTIME_DIR"):
         monkeypatch.delenv(name, raising=False)
     return tmp_path
 
@@ -75,13 +111,22 @@ def test_typed_request_executes_without_constructing_a_parser(flow_type, runtime
     monkeypatch.setattr(
         argparse, "ArgumentParser", lambda **kwargs: pytest.fail("parser constructed")
     )
-    replace_run(monkeypatch, flow, lambda: EndpointOutcome(detail={"evidence": "same"}))
+    watched: list[bool] = []
+
+    def run() -> EndpointOutcome:
+        watched.append(watchdog_alive())
+        return EndpointOutcome(detail={"evidence": "same"})
+
+    replace_run(monkeypatch, flow, run)
     result = flow.execute(request)
+    assert watched == [True], "no watchdog thread during the run"
+    assert not watchdog_alive()
     assert result.exit_code == 0
     assert result.outcome.detail["evidence"] == "same"
     assert request.report_dir is None
-    report_root = runtime / "flow-reports"
+    report_root = runtime / "build/flow-reports"
     assert flow.args.report_dir == report_root
+    assert (runtime / "build/.gitignore").read_bytes() == b"*\n"
     assert (report_root / f"{flow.name}.json").is_file()
     assert (report_root / flow.name / "1/report.json").is_file()
 
@@ -98,16 +143,14 @@ def test_typed_request_executes_without_constructing_a_parser(flow_type, runtime
 def test_flow_fails_naming_its_removed_root(
     case, publishes, dry_run, runtime, monkeypatch, capsys
 ):
-    from booley.core.booley_dir import reset_cache
+    from booley.core.directories import safe_rmtree
     from booley.runtime.endpoint_execution import EndpointOutcome
-    from booley.runtime.filesystem_utils import safe_rmtree
     from booley.targets.selection import UnknownTargetError
 
     if case == "booley-dir-publishes":
         removed = runtime / "bd"
         removed.mkdir()
         monkeypatch.setenv("BOOLEY_DIR", str(removed))
-        reset_cache()
         work_dir, report_dir = runtime, None
         expected = f"lint failed: Booley Directory {removed} was removed during the run"
     else:
@@ -141,8 +184,8 @@ def test_flow_fails_naming_its_removed_root(
 
 def _flow_removing(monkeypatch, removed, *, raises):
     """A lint Flow whose run deletes *removed* and then raises or returns."""
+    from booley.core.directories import safe_rmtree
     from booley.runtime.endpoint_execution import EndpointOutcome
-    from booley.runtime.filesystem_utils import safe_rmtree
     from booley.targets.selection import UnknownTargetError
 
     flow = LintFlow()
@@ -157,7 +200,7 @@ def _flow_removing(monkeypatch, removed, *, raises):
     return flow
 
 
-def test_booley_directory_removed_before_the_display_event_stays_removed(runtime, monkeypatch):
+def test_booley_directory_removed_during_the_run_stays_removed(runtime, monkeypatch):
     checkout = runtime / "checkout"
     booley_dir = checkout / ".booley"
     booley_dir.mkdir(parents=True)
@@ -202,6 +245,86 @@ def test_report_outside_a_removed_checkout_is_still_written(runtime, monkeypatch
     assert not checkout.exists()
 
 
+@NEEDS_PROC
+def test_removed_checkout_fails_a_standalone_job(runtime, monkeypatch, capsys):
+    from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
+    from booley.harness.standalone_job import StandaloneJob, standalone_jobs_dir
+    from booley.runtime import job_records
+
+    checkout, common = runtime / "checkout", runtime / "main" / ".booley"
+    checkout.mkdir()
+    common.mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(common))
+    for name in ("BOOLEY_RUN_ID", INVOCATION_ORIGIN_ENV):
+        monkeypatch.delenv(name, raising=False)
+    flow, removal = LintFlow(), RemovalRun(checkout, runtime, recreate=True)
+    replace_run(monkeypatch, flow, removal)
+    argv = ["--target", "demo", "--work-dir", str(checkout)]
+    job = StandaloneJob.prepare(checkout, "lint", argv, report_root=None)
+    assert job is not None
+    try:
+        code = job.run(lambda: adapter_call(flow).main(argv))
+        removal.assert_stopped()
+    finally:
+        job.discard()
+        removal.close()
+
+    expected = f"lint failed: checkout {checkout} was removed during the run"
+    record = job_records.read_record(job.run_id, standalone_jobs_dir(common))
+    assert code == 2
+    assert record is not None
+    assert (record.status, record.exit_code) == ("failed", 2)
+    assert expected in capsys.readouterr().err
+    (log,) = common.rglob("job.log")
+    assert expected in log.read_text(encoding="utf-8")
+    assert list(checkout.iterdir()) == []
+    assert not watchdog_alive()
+
+
+@NEEDS_PROC
+def test_removed_checkout_fails_an_mcp_job_and_booley_poll_names_it(runtime, monkeypatch):
+    import asyncio
+
+    from booley.mcp import _job_dispatch
+    from booley.mcp.call_context import resolve_call_context
+    from booley.runtime import job_records
+    from tests import mcp_runner_fake
+
+    checkout = runtime / "checkout"
+    checkout.mkdir()
+    server_runtime = runtime / "common" / ".runtime"
+    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(server_runtime.parent))
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(server_runtime))
+    flow, removal = LintFlow(), RemovalRun(checkout, runtime)
+    replace_run(monkeypatch, flow, removal)
+    argv = ["--target", "demo", "--work-dir", str(checkout)]
+
+    mcp_runner_fake.install(monkeypatch, in_process_child(monkeypatch, adapter_call(flow), argv))
+
+    async def scenario():
+        jobs = _job_dispatch.JobManager()
+        context = resolve_call_context({"work_dir": str(checkout)})
+        run_id = jobs.submit("lint", ["lint", *argv], hang_guard_s(), context=context)
+        await jobs.poll(run_id, hang_guard_s())
+        content = await _job_dispatch.dispatch_poll({"run_id": run_id}, jobs)
+        return run_id, str(content)
+
+    try:
+        run_id, text = asyncio.run(scenario())
+        removal.assert_stopped()
+    finally:
+        removal.close()
+
+    record = job_records.read_record(run_id, server_runtime / "jobs")
+    assert record is not None
+    assert (record.status, record.exit_code) == ("failed", 2)
+    assert "EXIT_CODE: 2" in text
+    assert f"checkout {checkout} was removed during the run" in text
+    assert not checkout.exists()
+    (report,) = server_runtime.glob("flow-reports/lint.json")
+    assert "was removed during the run" in json.loads(report.read_text())["report_text"]
+
+
 def test_flow_report_root_precedence(runtime, monkeypatch):
     from booley.runtime.endpoint_execution import EndpointOutcome
 
@@ -218,7 +341,7 @@ def test_flow_report_root_precedence(runtime, monkeypatch):
 
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR")
     flow.execute(flow.request_type(target="demo", work_dir=runtime))
-    assert flow.args.report_dir == runtime / "flow-reports"
+    assert flow.args.report_dir == runtime / "build/flow-reports"
 
 
 def test_direct_simulation_invocations_share_report_numbering(runtime, monkeypatch):
@@ -236,18 +359,16 @@ def test_direct_simulation_invocations_share_report_numbering(runtime, monkeypat
         result = flow.execute(flow.request_type(target="demo", work_dir=runtime))
         assert result.exit_code == 0
 
-    report_root = runtime / "flow-reports/sim"
+    report_root = runtime / "build/flow-reports/sim"
     assert reserved == [report_root / "1", report_root / "2", report_root / "3"]
 
 
 def test_uninitialized_flow_fails_before_execution(runtime, monkeypatch):
-    from booley.runtime.booley_dir import reset_cache
 
     uninitialized = runtime / "uninitialized"
     uninitialized.mkdir()
     monkeypatch.chdir(uninitialized)
     monkeypatch.delenv("BOOLEY_DIR")
-    reset_cache()
     flow = LintFlow()
     replace_run(monkeypatch, flow, lambda: pytest.fail("executed uninitialized Flow"))
 
@@ -255,13 +376,11 @@ def test_uninitialized_flow_fails_before_execution(runtime, monkeypatch):
 
     assert result.exit_code == 2
     assert "Run 'booley init'" in result.outcome.report_text
-    assert not (uninitialized / "flow-reports").exists()
+    assert not (uninitialized / "build").exists()
 
 
 def _assert_distinct_artifact_invocations(
-    runtime: Path,
-    cli_artifacts: dict[str, str],
-    mcp_artifacts: dict[str, str],
+    runtime: Path, cli_artifacts: dict[str, str], mcp_artifacts: dict[str, str]
 ) -> None:
     assert mcp_artifacts.keys() == cli_artifacts.keys()
     for name, cli_path in cli_artifacts.items():
@@ -277,7 +396,7 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
     import shutil
     from unittest.mock import Mock
 
-    from booley.mcp import catalog, server
+    from booley.mcp import _endpoint_dispatch, _job_dispatch, catalog
     from tests.flows.lint.test_flow import _LINT_CORE_TEXT
     from tests.python_command_support import python_path_entry
 
@@ -312,11 +431,11 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
 
     # Private seam: the server dispatches a tool only from inside a live MCP session.
     async def dispatch():
-        jobs = server._JobManager(Mock())
-        definition = catalog._mcp_tool_def_from_endpoint(
+        jobs = _job_dispatch.JobManager(Mock())
+        definition = catalog.mcp_tool_def_from_endpoint(
             LintFlow(), flow_schema(LintFlow()), "lint", module_path="booley.flows.lint"
         )
-        content = await server._dispatch_booley_mcp_tool(
+        content = await _endpoint_dispatch.dispatch_booley_mcp_tool(
             "lint", {"target": "lite"}, definition, {}, jobs
         )
         assert isinstance(content, tuple), content
@@ -331,9 +450,7 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
     for key in ("flow", "target", "passed", "eda_tool"):
         assert report[key] == cli_report[key]
     _assert_distinct_artifact_invocations(
-        runtime,
-        cli_report["detail"]["artifacts"],
-        report["detail"]["artifacts"],
+        runtime, cli_report["detail"]["artifacts"], report["detail"]["artifacts"]
     )
 
 
@@ -341,10 +458,9 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
 def test_project_endpoint_constructor_schema_loader_and_execution(base, runtime):
     import sys
 
-    # Private seam: the CLI and MCP loaders run only inside `booley tool` dispatch and the
-    # catalog worker process.
+    # Private seam: `_load_mcp_tool_class` runs only inside `booley tool` dispatch.
     from booley.harness.booley import _load_mcp_tool_class
-    from booley.mcp.catalog import _find_mcp_tool_class_in_module
+    from booley.mcp.catalog import find_mcp_tool_class_in_module
     from booley.mcp.registry import extract_mcp_tool_info
 
     extension = runtime / "project_endpoint.py"
@@ -378,19 +494,16 @@ class ProjectEndpoint(BASE):
     assert metadata is not None
     cls = _load_mcp_tool_class(metadata)
     assert cls is not None
-    loaded = _find_mcp_tool_class_in_module(sys.modules[cls.__module__], str(extension))
+    loaded = find_mcp_tool_class_in_module(sys.modules[cls.__module__], str(extension))
     assert loaded is not None
     _, endpoint, schema = loaded
     assert schema["x-project-schema"] is True
     assert "timeout_ms" not in schema["properties"]
     result = endpoint.execute_cli(["--target", "demo", "--timeout", "long"])
     assert result.exit_code == 0
-    expected = {
-        "configured": "initialized by the argument hook",
-        "timeout": "long",
-    }
+    expected = {"configured": "initialized by the argument hook", "timeout": "long"}
     if base == "BooleyFlow":
-        expected["report_dir"] = str(runtime / "flow-reports")
+        expected["report_dir"] = str(runtime / "build/flow-reports")
     else:
         expected["report_dir"] = None
     assert result.outcome.detail == expected
@@ -422,8 +535,6 @@ def test_repeated_typed_calls_get_fresh_invocation_metadata(runtime, monkeypatch
     assert first["eda_tool"] == "verible"
     assert "argv" not in second
     assert "eda_tool" not in second
-    starts = [event for event in _display_events(runtime) if event["type"] == "endpoint_start"]
-    assert len({event["invocation_id"] for event in starts}) == 2
     assert request.report_dir is None
 
 
@@ -440,7 +551,7 @@ def test_flow_exception_produces_actionable_report_without_console_traceback(
 
     assert result.exit_code == 2
     assert "lint failed: ValueError: boom" in result.outcome.report_text
-    report_root = runtime / "flow-reports"
+    report_root = runtime / "build/flow-reports"
     report = json.loads((report_root / "lint.json").read_text(encoding="utf-8"))
     assert report["flow"] == "lint"
     assert report["report_text"] == result.outcome.report_text
@@ -449,12 +560,6 @@ def test_flow_exception_produces_actionable_report_without_console_traceback(
     assert report_root / "lint/1" not in diagnostic.parents
     output = capsys.readouterr()
     assert "Traceback" not in output.out + output.err
-
-
-def _display_events(runtime):
-    """Every event the endpoints appended to the runtime's display.jsonl."""
-    path = runtime / "runtime/display.jsonl"
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
 def _report_targets(root):
@@ -471,10 +576,7 @@ def test_mutation_flow_and_specialist_reports_carry_no_criterion(runtime, monkey
     from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
 
     _report_targets(runtime)
-    classes = {
-        "mutation": MutationFlow,
-        "coverage_analyst": CoverageAnalystSpecialist,
-    }
+    classes = {"mutation": MutationFlow, "coverage_analyst": CoverageAnalystSpecialist}
     endpoint_type = classes[name]
     extras = {
         "mutation": ["--target", "first", "--scope", "rtl"],
@@ -489,10 +591,9 @@ def test_mutation_flow_and_specialist_reports_carry_no_criterion(runtime, monkey
     # Private seam: CoverageAnalystSpecialist is not a BuiltinFlow, so replace_run cannot double it.
     monkeypatch.setattr(endpoint_type, "_run", run)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(runtime / "runtime"))
-    result = endpoint_type().execute_cli(
+    result = adapter_call(endpoint_type()).execute_cli(
         ["--work-dir", str(runtime), "--report-dir", str(runtime / "reports"), *extras]
     )
     assert not hasattr(result.outcome, "criterion_key")
     assert_paired_headline(runtime / "reports", name)
-    (end,) = (event for event in _display_events(runtime) if event["type"] == "endpoint_end")
-    assert "criterion_key" not in end and "criterion_met" not in end
+    assert not list((runtime / "runtime").glob("*.jsonl"))

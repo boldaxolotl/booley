@@ -291,6 +291,13 @@
           },
           "type": "array"
         },
+        "time_unit": {
+          "description": "One tick of the trace, such as `1ns` or `10ps`: the unit of `total_ticks`. Null when the trace records no time unit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "total_ticks": {
           "description": "End of the trace in file-timescale ticks — same value `stats` reports. Trace-level, not filtered by the pattern; here so an open-ended time range does not cost a full stats walk.",
           "minimum": 0,
@@ -303,6 +310,7 @@
         "signal_count",
         "clock",
         "total_ticks",
+        "time_unit",
         "signals"
       ],
       "type": "object"
@@ -767,7 +775,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/boldaxolotl/booley/v0.5.1/crates/bwave/schema/bwave.json",
+  "$id": "https://raw.githubusercontent.com/boldaxolotl/booley/v0.6.0/crates/bwave/schema/bwave.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [

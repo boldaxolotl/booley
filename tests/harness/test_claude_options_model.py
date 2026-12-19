@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from claude_agent_sdk import ClaudeAgentOptions
 
-from booley.runtime import _claude_backend
+from booley.runtime.agents import _claude_backend
 
 
 # _build_sdk_options always sets a model, so no public call produces options

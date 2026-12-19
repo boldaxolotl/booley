@@ -1,9 +1,11 @@
-"""Shared setup for the agent selection and auth tests of ``booley init``."""
+"""Shared setup for the agent selection and auth tests of ``booley init``.
+
+It fakes Host Bootstrap and the Sandbox Image chain.
+"""
 
 from __future__ import annotations
 
 import argparse
-import builtins
 import json
 import sys
 from collections.abc import Iterator
@@ -15,7 +17,7 @@ import pytest
 
 from booley.harness import init_cmd
 from booley.runtime import auth_token
-from booley.runtime.image_lifecycle import ImageLifecycleError, LifecycleResult
+from booley.runtime.images import ImageLifecycleError, LifecycleResult
 
 _CLAUDE_LOGIN = {
     "claudeAiOauth": {"accessToken": "a", "refreshToken": "r", "expiresAt": 4102444800000}
@@ -42,11 +44,6 @@ def empty_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     ):
         monkeypatch.delenv(name, raising=False)
 
-    def no_terminal(_prompt: str = "") -> str:
-        raise EOFError
-
-    monkeypatch.setattr(builtins, "input", no_terminal)
-    init_cmd.reset_cache()
     return home
 
 
@@ -66,16 +63,18 @@ def api_key(monkeypatch: pytest.MonkeyPatch, cli: str) -> None:
 
 def project_config(root: Path, body: bytes | None = None) -> Path:
     """Create *root*'s Booley Directory, write *body* when given, return ``booley.toml``."""
-    booley_dir = root / ".booley"
-    booley_dir.mkdir(parents=True, exist_ok=True)
-    config = booley_dir / "booley.toml"
+    config_dir = root / ".booley" / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config = config_dir / "booley.toml"
     if body is not None:
         config.write_bytes(body)
     return config
 
 
 def stub_host_images(
-    monkeypatch: pytest.MonkeyPatch, image: LifecycleResult | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    image: LifecycleResult | None = None,
+    intents: list[object] | None = None,
 ) -> list[Path]:
     """Stand in for Host Bootstrap and the Sandbox Image chain, which run Docker.
 
@@ -85,8 +84,10 @@ def stub_host_images(
     """
     reached: list[Path] = []
 
-    def reconcile(scope: Any, *_args: object, **_kwargs: object) -> LifecycleResult:
+    def reconcile(scope: Any, *args: object, **_kwargs: object) -> LifecycleResult:
         reached.append(scope.project_root)
+        if intents is not None and args:
+            intents.append(args[0])
         if image is None:
             raise ImageLifecycleError("no Sandbox Image in tests")
         return image
@@ -104,8 +105,7 @@ def stub_host_images(
 
 def seed_init(root: Path, **flags: Any) -> int:
     """Run ``booley init --seed`` for *root* with the given argument overrides."""
-    init_cmd.reset_cache()
-    values: dict[str, Any] = {"seed": True, "provider": None, "auth": None, **flags}
+    values: dict[str, Any] = {"seed": True, "auth": None, **flags}
     return init_cmd.run_init(argparse.Namespace(**values), root)
 
 

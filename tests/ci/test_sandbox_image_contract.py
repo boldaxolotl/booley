@@ -15,11 +15,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import dockerfile_syntax
 import pytest
 import yaml
+from tests.ci.test_release_workflow import _conjuncts
+from tests.fake_docker_executable import install_fake_docker, registry_image, registry_replies
 from tests.subprocess_budget import run_bounded_child
 
-from booley.runtime import dockerfile_syntax
+from booley.runtime.images import docker_base_contract
 
 _ROOT = Path(__file__).parents[2]
 _WORKFLOWS = _ROOT / ".github/workflows"
@@ -128,10 +131,11 @@ def test_published_builds_push_no_shared_tag() -> None:
     """Shared tags move only through promotion, never from a build."""
     for name, _wf, _job, step in _pushing_builds():
         for tag in _lines(step["with"].get("tags")):
-            assert not re.search(r":(latest|main)(?![\w.-])", tag), f"{name}: {tag}"
+            assert not re.search(r":(?:(?:latest|main)(?![\w.-])|contract-)", tag), (
+                f"{name}: {tag}"
+            )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 def test_computed_candidate_tags_are_run_scoped(tmp_path: Path) -> None:
     """A tag computed by an earlier step names this run, so it cannot be a shared tag."""
     shim = tmp_path / "bin"
@@ -311,7 +315,6 @@ esac
 """
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="CI inventory steps run under Linux bash")
 @pytest.mark.parametrize(
     ("step", "env"),
     [
@@ -369,7 +372,6 @@ def test_parent_inventory_mismatch_fails_the_step(
     assert " differ: " in result.stdout, result.stdout + result.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
@@ -416,3 +418,265 @@ def test_selected_base_report(
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert output.read_text(encoding="utf-8").splitlines() == list(expected)
+
+
+_FAKE_RESOLVER = """#!/bin/sh
+if [ "$FAKE_RESOLVER" = match ]; then
+  echo "image=ghcr.io/acme/base@sha256:aaa" >> "$GITHUB_OUTPUT"
+  exit 0
+fi
+echo "error: $FAKE_RESOLVER" >&2
+exit 2
+"""
+_SELECTION_CALLERS = (
+    ("test.yml", "bwave-smoke", "Select compatible stable runtime base"),
+    ("test.yml", "riscv-image", "Select compatible stable runtime base"),
+    ("picorv32-demo.yml", "base-plan", "Select compatible stable runtime base"),
+    ("picorv32-demo.yml", "demo-contract", "Select compatible stable runtime base"),
+)
+
+
+_PUBLISHED = "ghcr.io/acme/base:main"
+
+
+def _run_selection(
+    tmp_path: Path, step: dict[str, Any], resolver: str, env: dict[str, str]
+) -> tuple[int, list[str], str]:
+    """Run a workflow step's shell text with a fake resolver; return status, outputs, logs."""
+    fake = tmp_path / "bin" / "python"
+    fake.parent.mkdir(parents=True)
+    fake.write_bytes(_FAKE_RESOLVER.encode())
+    fake.chmod(0o755)
+    script = tmp_path / "step.sh"
+    script.write_text(step["run"], encoding="utf-8", newline="\n")
+    output = tmp_path / "output"
+    output.touch()
+    result = run_bounded_child(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+        cwd=_ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{fake.parent}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_RESOLVER": resolver,
+            **env,
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=False,
+    )
+    lines = output.read_text(encoding="utf-8").splitlines()
+    return result.returncode, lines, result.stdout + result.stderr
+
+
+def _release_step() -> tuple[dict[str, Any], dict[str, str]]:
+    """Release publication's resolver step: it must never fall back to a local build."""
+    workflow = _workflow("docker-publish.yml")
+    decide = _step_by_id(workflow, "runtime-base", "decide")
+    assert decide["if"] == "github.event_name == 'workflow_dispatch'"
+    return _step_by_id(workflow, "runtime-base", "published"), {"BASE_REF": _PUBLISHED}
+
+
+def test_stable_base_selection(tmp_path: Path) -> None:
+    """A CI image job reuses a matching published base and builds one locally otherwise.
+
+    Release publication keeps refusing a published base without this contract.
+    """
+    notice = f"::notice title=Stable runtime base built locally::{_PUBLISHED}"
+    cases = 0
+    for workflow, job, name in _SELECTION_CALLERS:
+        step = _named_step(workflow, job, name)
+        for flag in (None, "false"):
+            env = {"PUBLISHED_BASE": _PUBLISHED, **({"BUILD_STABLE_BASE": flag} if flag else {})}
+            for resolver in ("match", "label mismatch", "registry error"):
+                cases += 1
+                where = f"{workflow} {job} {flag} {resolver}"
+                status, lines, log = _run_selection(tmp_path / str(cases), step, resolver, env)
+                assert status == 0, f"{where}: {log}"
+                if resolver == "match":
+                    assert lines == ["image=ghcr.io/acme/base@sha256:aaa", "build=false"], where
+                    assert "::notice" not in log, where
+                else:
+                    assert lines == ["build=true", "image=booley-runtime-base:ci"], where
+                    assert notice in log and f"error: {resolver}" in log, where
+    release, env = _release_step()
+    status, lines, log = _run_selection(tmp_path / "release", release, "label mismatch", env)
+    assert status != 0, log
+    assert lines == []
+
+
+def test_release_tag_never_substitutes_a_candidate_base() -> None:
+    """Only a dispatch may fall back to a candidate base after a failed second lookup (#4420)."""
+    workflow = yaml.safe_load((_WORKFLOWS / "docker-publish.yml").read_text(encoding="utf-8"))
+    steps = {s["id"]: s for s in workflow["jobs"]["runtime-base"]["steps"] if "id" in s}
+
+    assert steps["decide"]["if"] == "github.event_name == 'workflow_dispatch'"
+    assert steps["published"]["continue-on-error"] == (
+        "${{ github.event_name == 'workflow_dispatch' }}"
+    )
+    for name in ("candidate-metadata", "candidate-build", "candidate-verify"):
+        assert "steps.published.outcome == 'failure'" in steps[name]["if"]
+
+
+def _run_step(
+    tmp_path: Path, docker: Any, step: dict[str, Any], env: dict[str, str], name: str
+) -> tuple[int, list[str], list[str]]:
+    docker.forget_calls()
+    script, out = tmp_path / f"{name}.sh", tmp_path / f"{name}.out"
+    script.write_text(str(step["run"]), encoding="utf-8", newline="\n")
+    out.touch()
+    res = run_bounded_child(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+        cwd=_ROOT,
+        env={**os.environ, **env, "GITHUB_OUTPUT": str(out)},
+        check=False,
+    )
+    refs = [c[3] for c in docker.calls if c[:3] == ["buildx", "imagetools", "inspect"]]
+    return res.returncode, out.read_text(encoding="utf-8").splitlines(), refs
+
+
+def test_stable_base_promotion_tags_main_and_contract_from_verified_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wf = _workflow("docker-base-publish.yml")
+    for name, body in wf["jobs"].items():
+        assert "github.ref == 'refs/heads/main'" in _conjuncts(body), name
+    promo = next(s for body in wf["jobs"].values() for s in body["steps"] if _promotes(s))
+    env_spec = promo.get("env") or {}
+    dig, chash = f"sha256:{'a' * 64}", "c" * 64
+    vals = {
+        "env.REGISTRY": wf["env"]["REGISTRY"],
+        "env.IMAGE_NAME": wf["env"]["IMAGE_NAME"],
+        "steps.build.outputs.digest": dig,
+        "steps.base.outputs.contract": chash,
+    }
+    step_env = {
+        k: re.sub(r"\$\{\{\s*([\w.-]+)\s*\}\}", lambda m: vals[m[1]], str(v))
+        for k, v in env_spec.items()
+    }
+    docker = install_fake_docker(tmp_path / "bin", monkeypatch, {"imagetools create": (0, "")})
+    assert _run_step(tmp_path, docker, promo, step_env, "promote")[0] == 0
+    repo = f"{wf['env']['REGISTRY']}/{wf['env']['IMAGE_NAME']}"
+    head = ["buildx", "imagetools", "create", "--tag", f"{repo}:main"]
+    assert docker.calls == [[*head, "--tag", f"{repo}:contract-{chash}", f"{repo}@{dig}"]]
+
+
+@pytest.mark.parametrize("case", ["contract-hit", "fallback-main", "contract-mismatch"])
+def test_consumers_probe_contract_tag_before_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    repo, lbl = "ghcr.io/boldaxolotl/booley-sandbox-base", "io.booley.runtime-base.contract"
+    m_ref, chash = f"{repo}:main", docker_base_contract.contract(_ROOT)
+    c_ref, c_dig, m_dig = f"{repo}:contract-{chash}", f"sha256:{'1' * 64}", f"sha256:{'3' * 64}"
+    d_ref, m_lbl = f"{repo}@{c_dig}", "older" if case == "contract-hit" else chash
+    replies = registry_replies(registry_image(m_ref, {lbl: m_lbl}, index="3" * 64, image="4" * 64))
+    replies |= registry_replies(
+        registry_image(d_ref, {lbl: chash}, index="1" * 64, image="2" * 64)
+    )
+    if case == "fallback-main":
+        replies[f"imagetools inspect {c_ref}"] = (1, f"ERROR: {c_ref}: not found")
+    else:
+        c_lbl = chash if case == "contract-hit" else "wrong"
+        replies |= registry_replies(
+            registry_image(c_ref, {lbl: c_lbl}, index="1" * 64, image="2" * 64)
+        )
+    docker = install_fake_docker(tmp_path / "bin", monkeypatch, replies)
+    py = tmp_path / "bin" / "python"
+    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', newline="\n")
+    py.chmod(0o755)
+    want, fb, bad = (
+        c_dig if case == "contract-hit" else m_dig,
+        case == "fallback-main",
+        case == "contract-mismatch",
+    )
+    for wf, job, name in _SELECTION_CALLERS[:3]:
+        step = _named_step(wf, job, name)
+        rc, lines, refs = _run_step(tmp_path, docker, step, {"PUBLISHED_BASE": m_ref}, job)
+        assert rc == 0 and refs[0] == c_ref and (m_ref in refs) is fb
+        ok = f"image={repo}@{want}" in lines and "build=false" in lines
+        assert lines == ["build=true", "image=booley-runtime-base:ci"] if bad else ok
+    if case == "contract-hit":
+        demo = _named_step(*_SELECTION_CALLERS[3])
+        rc, lines, refs = _run_step(tmp_path, docker, demo, {"PUBLISHED_BASE": d_ref}, "demo")
+        assert rc == 0 and refs[0] == d_ref and c_ref not in refs and f"image={d_ref}" in lines
+    for wf, job in (
+        ("docker-base-publish.yml", "stable-base-contract"),
+        ("docker-publish.yml", "runtime-base"),
+    ):
+        dec = _step_by_id(_workflow(wf), job, "decide")
+        rc, lines, refs = _run_step(tmp_path, docker, dec, {"BASE_REF": m_ref}, f"{job}-d")
+        assert rc == 0 and refs[0] == c_ref and f"publish={'true' if bad else 'false'}" in lines
+    pub = _step_by_id(_workflow("docker-publish.yml"), "runtime-base", "published")
+    rc, lines, refs = _run_step(tmp_path, docker, pub, {"BASE_REF": m_ref}, "rel-p")
+    assert refs[0] == c_ref and (m_ref in refs) is fb
+    fail = rc != 0 and not any(x.startswith("image=") for x in lines)
+    assert fail if bad else (rc == 0 and f"image={repo}@{want}" in lines)
+
+
+def _kv_lines(value: object) -> dict[str, str]:
+    pairs: dict[str, str] = {}
+    for line in _lines(value):
+        if "=" in line:
+            k, v = line.split("=", 1)
+            pairs[k] = v
+    return pairs
+
+
+def _assert_schema_v1_with(
+    step_with: dict[str, Any], *, has_parent: bool, is_wheel: bool = False
+) -> None:
+    args = _kv_lines(step_with.get("build-args"))
+    labels = _kv_lines(step_with.get("labels"))
+    assert args.get("BOOLEY_IMAGE_SCHEMA") == "1" and args.get("BOOLEY_IMAGE_INPUT_HASH")
+    assert ("BOOLEY_IMAGE_PARENT_ID" in args) is has_parent
+    retired = [
+        key
+        for key in labels
+        if key.startswith(
+            (
+                "io.booley.provenance.",
+                "io.booley.artifact.",
+                "io.booley.build.",
+                "io.booley.sandbox.",
+            )
+        )
+    ]
+    assert retired == [], f"retired v3 labels remain: {retired}"
+    assert labels.get("io.booley.image.schema") == "1"
+    assert labels.get("io.booley.image.input-hash") == args["BOOLEY_IMAGE_INPUT_HASH"]
+    assert ("io.booley.image.parent-id" in labels) is has_parent
+    if has_parent:
+        assert labels["io.booley.image.parent-id"] == args["BOOLEY_IMAGE_PARENT_ID"]
+    if is_wheel:
+        assert args.get("BOOLEY_WHEEL_SOURCE_FINGERPRINT")
+
+
+def test_publish_and_candidate_builds_emit_schema_v1_contract() -> None:
+    """Every shipped pushing build emits schema-1 build args/labels and publish verifiers check them."""
+    checked_builds = 0
+    for _name, _, _job, step in _pushing_builds():
+        inputs = step.get("with") or {}
+        if inputs.get("target") == "riscv-tooling":
+            continue
+        recipe = str(inputs.get("file", ""))
+        _assert_schema_v1_with(
+            inputs,
+            has_parent=not recipe.endswith("Dockerfile.base"),
+            is_wheel=recipe.endswith("Dockerfile.wheel"),
+        )
+        checked_builds += 1
+    assert checked_builds >= 6, "expected runtime-base, substrates, and wheel overlays"
+
+    base_runs = "\n".join(
+        str(step.get("run", "")) for _, step in _steps(_workflow("docker-base-publish.yml"))
+    )
+    assert "decode_docker_image_contract" in base_runs
+
+    pub_provenance_runs = [
+        str(step.get("run", ""))
+        for _, step in _steps(_workflow("docker-publish.yml"))
+        if "image_provenance.py" in str(step.get("run", ""))
+    ]
+    assert len(pub_provenance_runs) == 2
+    for run_text in pub_provenance_runs:
+        for flag in ("--expected-input-hash", "--expected-flavor", "--expected-version"):
+            assert flag in run_text, flag
+        assert "--expected-recipe" not in run_text

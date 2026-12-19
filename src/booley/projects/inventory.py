@@ -12,6 +12,7 @@ from pathlib import Path
 
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_list
 from booley.core.host_shell import quote_arg
+from booley.core.path_links import is_link_or_junction
 from booley.core.private_store import PrivateStore
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
@@ -51,6 +52,7 @@ class ProjectInventoryEntry:
     status: ProjectStatus
     remembered: bool
     grants: tuple[ProjectGrantSummary, ...]
+    remedy: str | None = None
 
 
 def remember_project(project_root: Path) -> Path:
@@ -124,11 +126,10 @@ def project_inventory() -> tuple[ProjectInventoryEntry, ...]:
         )
     roots = remembered | set(grants_by_root)
     return tuple(
-        ProjectInventoryEntry(
+        _inventory_entry(
             root,
-            _status(Path(root)),
-            root in remembered,
-            tuple(sorted(grants_by_root.get(root, ()), key=lambda grant: grant.kind)),
+            remembered=root in remembered,
+            grants=tuple(sorted(grants_by_root.get(root, ()), key=lambda grant: grant.kind)),
         )
         for root in sorted(roots)
     )
@@ -177,13 +178,10 @@ def _initialized_project(project_root: Path) -> Path:
 
 
 def _has_booley_dir(project: Path) -> bool:
-    """Whether *project* has its own Booley Directory (``.booley`` or a relative ``[project].dir``)."""
-    from booley.core.booley_dir import BooleyDirOutsideCheckoutError, own_booley_dir_relative
+    """Whether *project* has its own Booley Directory (``.booley``)."""
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
 
-    try:
-        return (project / own_booley_dir_relative(project)).is_dir()
-    except BooleyDirOutsideCheckoutError:
-        return False
+    return (project / BOOLEY_DIR_NAME).is_dir()
 
 
 def _existing_search_root(search_root: Path) -> Path:
@@ -198,24 +196,41 @@ def _existing_search_root(search_root: Path) -> Path:
     return root
 
 
+def _resolved_within(path: Path, search_root: Path) -> Path | None:
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(search_root):
+        return None
+    return resolved
+
+
 def _discover_under(search_root: Path) -> set[Path]:
     discovered: set[Path] = set()
+    seen: set[Path] = set()
     pending = [search_root]
     while pending:
-        current = pending.pop()
-        if _is_initialized_checkout(current):
-            discovered.add(current)
+        resolved = _resolved_within(pending.pop(), search_root)
+        if resolved is None or resolved in seen:
             continue
-        pending.extend(_child_directories(current))
+        seen.add(resolved)
+        if _is_initialized_checkout(resolved):
+            discovered.add(resolved)
+            continue
+        pending.extend(_child_directories(resolved))
     return discovered
 
 
 def _is_initialized_checkout(path: Path) -> bool:
-    from booley.core.booley_layout import Layout, classify_layout
+    from booley.core.booley_layout import BooleyLayoutError, Layout, classify_layout
 
     if not (path / ".git").exists():
         return False
-    return classify_layout(path) in {Layout.CURRENT, Layout.RETIRED} or _has_booley_dir(path)
+    try:
+        return classify_layout(path) is Layout.CURRENT
+    except BooleyLayoutError:
+        return False
 
 
 def _child_directories(path: Path) -> list[Path]:
@@ -223,25 +238,45 @@ def _child_directories(path: Path) -> list[Path]:
     try:
         with os.scandir(path) as entries:
             for entry in entries:
-                from booley.core.booley_layout import RETIRED_DIR_NAME
-
-                if entry.name in {".git", ".booley", RETIRED_DIR_NAME}:
+                if entry.name in {".git", ".booley"}:
                     continue
-                if entry.is_dir(follow_symlinks=False):
+                if entry.is_dir(follow_symlinks=False) and not is_link_or_junction(entry):
                     children.append(Path(entry.path))
     except OSError as exc:
         raise ProjectInventoryError(f"cannot scan discovery root {path}: {exc}") from exc
     return children
 
 
+def _inventory_entry(
+    root: str, *, remembered: bool, grants: tuple[ProjectGrantSummary, ...]
+) -> ProjectInventoryEntry:
+    status = _status(Path(root))
+    remedy = (
+        _migration_remedy(root, remembered=remembered, has_grants=bool(grants))
+        if status is ProjectStatus.MIGRATION_NEEDED
+        else None
+    )
+    return ProjectInventoryEntry(root, status, remembered, grants, remedy=remedy)
+
+
+def _migration_remedy(root: str, *, remembered: bool, has_grants: bool) -> str:
+    quoted = quote_arg(root)
+    doctor = f"run `booley -C {quoted} host doctor` for migration steps"
+    if remembered and not has_grants:
+        return f"{doctor}, or `booley projects forget {quoted}`"
+    return doctor
+
+
 def _status(project_root: Path) -> ProjectStatus:
     if not project_root.exists():
         return ProjectStatus.MISSING
-    from booley.core.booley_layout import Layout, classify_layout
+    from booley.core.booley_layout import BooleyLayoutError, Layout, classify_layout
 
-    if classify_layout(project_root) is Layout.RETIRED:
+    try:
+        layout = classify_layout(project_root)
+    except BooleyLayoutError:
         return ProjectStatus.MIGRATION_NEEDED
-    if _has_booley_dir(project_root):
+    if layout is Layout.CURRENT:
         return ProjectStatus.PRESENT
     return ProjectStatus.UNINITIALIZED
 
@@ -325,8 +360,6 @@ def _locked_roots() -> Iterator[set[str]]:
         roots = _load_roots()
         yield roots
         payload = json.dumps(
-            {"schema": SCHEMA_VERSION, "projects": sorted(roots)},
-            indent=2,
-            sort_keys=True,
+            {"schema": SCHEMA_VERSION, "projects": sorted(roots)}, indent=2, sort_keys=True
         )
         store.atomic_write_text(_STATE_FILENAME, payload + "\n")

@@ -36,7 +36,7 @@ def resolve_verilator_trace_mode(verilator_options: Sequence[object]) -> TraceMo
 
     Verilator trace flags select generated runtime objects while project CFLAGS
     often select the matching C++ harness class. Both halves must agree before
-    the overlay can preserve the recipe or inject its default VCD recipe.
+    the trace patch can preserve the recipe or add its default VCD recipe.
     """
     options = {str(option) for option in verilator_options}
     defines = _trace_format_defines(verilator_options)

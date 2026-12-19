@@ -5,7 +5,7 @@ visitor's credentials at every start and publishes its choice (every CLI with a
 credential, and the default among them) as a record in the Sandbox home
 directory. Every other consumer reads that record through
 :func:`auto_choice`; none of them looks at credentials again, so Specialists,
-the MCP server, ``booley chat`` and Doctor cannot disagree with the
+the MCP server and Doctor cannot disagree with the
 registration. The config layer cannot look up credentials itself (it may not
 import ``booley.runtime``), which is why the choice is a published record.
 """
@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.config import agent
+from booley.core.sandbox_detection import inside_session_runtime
 
 AGENT_APP_ENV = "BOOLEY_AGENT_APP"
 AUTO_APP = "auto"
@@ -63,7 +64,7 @@ def auto_requested() -> bool:
     """Whether ``BOOLEY_AGENT_APP`` is ``auto``; refuses ``auto`` outside a Sandbox."""
     if (os.environ.get(AGENT_APP_ENV) or "").strip() != AUTO_APP:
         return False
-    if not agent._inside_container():
+    if not inside_session_runtime():
         raise AgentAppError(
             f"{AGENT_APP_ENV}=auto is honored only inside a Sandbox (for example a "
             "Codespace); set it to claude, codex or none"
@@ -99,9 +100,3 @@ def auto_choice() -> AgentAppChoice | None:
     if choice.clis[:1] != (choice.app,) or not all(cli in agent.AGENT_CLIS for cli in choice.clis):
         raise AgentAppError(unresolved)
     return choice
-
-
-def resolved_app(fallback: str | None) -> str | None:
-    """The start's app under ``auto``; otherwise *fallback* (the explicit value)."""
-    choice = auto_choice()
-    return choice.app if choice else fallback

@@ -1,4 +1,4 @@
-"""Doctor, MCP and the Dashboard agree on one stored observation, without running probes."""
+"""Doctor and MCP agree on one stored observation, without running probes."""
 
 from __future__ import annotations
 
@@ -9,18 +9,16 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from mcp.types import TextContent
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
-from booley.harness import auto_doctor, doctor, upgrade_review
+from booley.core.timefmt import rfc3339_from_datetime
+from booley.harness import auto_doctor, doctor, doctor_shared
 from booley.harness import booley as cli
-from booley.harness.dashboard import model as dashboard
-from booley.mcp import (
-    server,
-)
 from booley.runtime import health, health_presentation
-from booley.runtime.booley_dir import reset_cache
-from booley.runtime.timefmt import rfc3339_from_datetime
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
+from tests.sandbox_venue_fake import place
 
 NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)
 
@@ -28,17 +26,15 @@ NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     directory = tmp_path / ".booley"
-    directory.mkdir()
-    (directory / "booley.toml").write_text('[project]\nname="health-test"\n')
+    (directory / "config").mkdir(parents=True, exist_ok=True)
+    (directory / "config" / "booley.toml").write_text('[project]\nname="health-test"\n')
     yield tmp_path, directory
-    reset_cache()
 
 
 def _result(severity: Severity) -> doctor.DoctorRunResult:
-    # private: `run_doctor_result` would run every real probe; the reporter renders one result.
-    reporter = doctor._Reporter.create()
+    # `run_doctor_result` would run every real probe; the reporter renders one result.
+    reporter = doctor_shared.Reporter.create()
     observation = DiagnosticFinding(
         severity,
         "probe unavailable" if severity is Severity.FAIL else "observed",
@@ -65,16 +61,13 @@ def _write(root, directory, result, *, age=None):
     return document
 
 
-def _isolate_mcp_and_dashboard(monkeypatch, root):
-    """Leave only the health line of the MCP status card and Dashboard to this test."""
+def _isolate_mcp(monkeypatch, root):
+    """Leave only the health line of the MCP status card to this test."""
+    from booley.mcp import _protocol_handlers
+
     monkeypatch.chdir(root)
-    monkeypatch.setattr(server, "format_status_line", lambda: "status")
+    monkeypatch.setattr(_protocol_handlers, "format_status_line", lambda: "status")
     monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-    monkeypatch.setattr(
-        upgrade_review,
-        "read_status",
-        lambda _: upgrade_review.ReviewStatus(upgrade_review.ReviewCondition.CURRENT, "1", "path"),
-    )
 
 
 @pytest.mark.parametrize(
@@ -86,10 +79,8 @@ def _isolate_mcp_and_dashboard(monkeypatch, root):
         (Severity.PASS, True, 0),
     ],
 )
-def test_same_observations_reach_doctor_mcp_and_dashboard(
-    project, monkeypatch, severity, clean, exit_code
-):
-    root, directory = project
+def test_same_observations_reach_doctor_and_mcp(project, monkeypatch, severity, clean, exit_code):
+    root, _directory = project
     result = _result(severity)
     assert (result.clean, result.exit_code) == (clean, exit_code)
     assert doctor.record_manual_result(root, result) is not None
@@ -98,23 +89,22 @@ def test_same_observations_reach_doctor_mcp_and_dashboard(
     assert snapshot.assessment == result.diagnostics.health
     assert snapshot.due is None
     message = health_presentation.brief_message(snapshot)
-    _isolate_mcp_and_dashboard(monkeypatch, root)
+    from booley.mcp import _protocol_handlers
+
+    _isolate_mcp(monkeypatch, root)
     # private: the status card's only public route, `McpApplication.call_tool("booley_status")`,
-    # needs an application that only the private `server._build_mcp_catalog` assembles (see
-    # `tests/mcp_tools/test_live_catalog.py::build_catalog`), which adds private names.
-    assert "Health: " + message in server._format_status_card([], None)
-    lines = dashboard.health_lines(root, directory)
-    expected = "Doctor: OK" if clean else f"Doctor: 1 {severity.name}"
-    assert tuple(line.text for line in lines) == (expected,)
-    content = [server.TextContent(type="text", text="Flow result")]
+    # needs an application that only the private `_bootstrap.build_mcp_catalog` assembles (see
+    # `tests/mcp_tools/test_startup_catalog.py::build_catalog`), which adds private names.
+    assert "Health: " + message in _protocol_handlers.format_status_card([], None)
+    content = [TextContent(type="text", text="Flow result")]
     # private: `call_tool` reaches the alert only after dispatching a Flow or bwave tool, on
     # that same privately built application.
-    announced = server._prepend_changed_health_alert(content)
+    announced = _protocol_handlers.prepend_changed_health_alert(content)
     assert len(announced) == (1 if clean else 2)
     if not clean:
         assert announced[0].text == "HEALTH WARNING: " + message
     # private: see above.
-    assert server._prepend_changed_health_alert(content) == content
+    assert _protocol_handlers.prepend_changed_health_alert(content) == content
 
 
 @pytest.mark.parametrize(
@@ -136,7 +126,7 @@ def test_upgrade_only_uses_weekly_cadence_and_drift_wins(project):
     _write(root, directory, result, age=timedelta(days=7))
     assert health.read_health(root, now=NOW - timedelta(seconds=1)).due is None
     assert health.read_health(root, now=NOW).due == "automatic Doctor result expired"
-    (directory / "booley.toml").write_text('[project]\nname="changed"\n')
+    (directory / "config" / "booley.toml").write_text('[project]\nname="changed"\n')
     assert health.read_health(root, now=NOW).due == "Doctor inputs changed: booley.toml"
 
 
@@ -262,8 +252,8 @@ def test_automatic_crash_becomes_shared_machinery_failure(project, monkeypatch):
 
 def test_interpreted_lint_design_findings_remain_healthy(project):
     root, directory = project
-    # private: `run_doctor_result` would run every real probe.
-    reporter = doctor._Reporter.create()
+    # `run_doctor_result` would run every real probe.
+    reporter = doctor_shared.Reporter.create()
     findings = Findings()
     result = subprocess.CompletedProcess(["lint"], 1, "RESULT: WARN (58 warnings)", "")
     # private: the public flow check runs a Sandbox command; grading its result is all this needs.
@@ -285,11 +275,12 @@ def test_interpreted_lint_design_findings_remain_healthy(project):
     assert "design has lint findings" in outcome.findings[0].message
 
 
-def test_stale_observation_reaches_doctor_mcp_and_dashboard(project, monkeypatch, capsys):
+def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
+    place(monkeypatch, RuntimeLocation.HOST)
     root, directory = project
     result = _result(Severity.FAIL)
     _write(root, directory, result, age=timedelta(days=2))
-    _isolate_mcp_and_dashboard(monkeypatch, root)
+    _isolate_mcp(monkeypatch, root)
     read = health.read_health
     monkeypatch.setattr(health, "read_health", lambda root, **_: read(root, now=NOW))
     expired = "automatic Doctor result expired"
@@ -301,67 +292,22 @@ def test_stale_observation_reaches_doctor_mcp_and_dashboard(project, monkeypatch
     assert "1 FAIL" in message
     # Stale findings are never presented as current health.
     assert message.startswith(f"Automatic Doctor result is out of date ({expired}); ")
-    assert "run `booley doctor`" in message
+    assert "booley session enter -- booley doctor" in message
 
     # Doctor's session start schedules a recheck rather than announcing stale findings.
     # private: `booley session up`, the public route, starts a Sandbox.
     cli._report_session_health(root)
     assert f"Automatic Doctor is running in the Sandbox ({expired})" in capsys.readouterr().err
-    # MCP retains full findings; the Dashboard shows compact counts and freshness.
+    from booley.mcp import _protocol_handlers
+
+    # MCP retains full findings.
     # private: the status card is built only by the private application; see above.
-    assert "Health: " + message in server._format_status_card([], None)
-    assert tuple(line.text for line in dashboard.health_lines(root, directory)) == (
-        "Doctor: 1 FAIL · recheck due",
-    )
+    assert "Health: " + message in _protocol_handlers.format_status_card([], None)
     # A Flow result gains no HEALTH WARNING built from stale findings.
-    content = [server.TextContent(type="text", text="Flow result")]
+    content = [TextContent(type="text", text="Flow result")]
     # private: the alert is reached only through the privately built application.
-    assert server._prepend_changed_health_alert(content) == content
+    assert _protocol_handlers.prepend_changed_health_alert(content) == content
     assert not (health.state_dir(directory) / "announcements.json").exists()
-
-
-def test_dashboard_compact_line_preserves_verbose_brief(tmp_path, monkeypatch):
-    transcript = tmp_path / "sentinel[transcript].log"
-    mixed = health.HealthSnapshot(
-        DiagnosticReport(
-            (
-                DiagnosticFinding(Severity.FAIL, "broken machinery"),
-                DiagnosticFinding(Severity.WARN, "review needed", check_id="test.warning"),
-            )
-        ),
-        "hash",
-        transcript,
-        None,
-    )
-    clean = replace(mixed, diagnostics=DiagnosticReport())
-    monkeypatch.setattr(
-        upgrade_review,
-        "read_status",
-        lambda _: upgrade_review.ReviewStatus(upgrade_review.ReviewCondition.CURRENT, "1", "path"),
-    )
-    for snapshot, brief, compact in (
-        (
-            mixed,
-            f"Automatic Doctor found 1 FAIL, 1 WARN: broken machinery; review needed. Full report: {transcript}",
-            "Doctor: 1 FAIL · 1 WARN",
-        ),
-        (clean, f"Automatic Doctor is clean. Full report: {transcript}", "Doctor: OK"),
-        # A due result leads the verbose brief with its staleness; the compact line gains a marker.
-        (
-            replace(mixed, due="expired"),
-            "Automatic Doctor result is out of date (expired); run `booley doctor` for current"
-            " health. Last result: Automatic Doctor found 1 FAIL, 1 WARN: broken machinery;"
-            f" review needed. Full report: {transcript}",
-            "Doctor: 1 FAIL · 1 WARN · recheck due",
-        ),
-    ):
-        monkeypatch.setattr(health, "read_health", lambda _, observed=snapshot: observed)
-        assert health_presentation.brief_message(snapshot) == brief
-        lines = dashboard.health_lines(tmp_path, tmp_path)
-        texts = tuple(getattr(line, "text", line) for line in lines)
-        assert texts == (compact,), (
-            "Dashboard compact format must preserve the separate verbose brief"
-        )
 
 
 @pytest.mark.parametrize(("held", "loads"), [(1, True), (1000, False)])
@@ -385,8 +331,8 @@ def test_upgrade_review_fingerprint_survives_transient_sharing_error(project, mo
     from tests.sharing_error_support import hold_opens
 
     root, directory = project
-    review = directory / "runtime" / "upgrade_review.json"
-    review.parent.mkdir(exist_ok=True)
+    review = directory / "common" / "runtime" / "upgrade_review.json"
+    review.parent.mkdir(parents=True, exist_ok=True)
     review.write_text('{"schema": 1, "reviewed_through": "1.0.0"}', encoding="utf-8")
     _write(root, directory, _result(Severity.WARN))
     attempts = hold_opens(monkeypatch, {review: 1})
@@ -398,14 +344,28 @@ def test_upgrade_review_fingerprint_survives_transient_sharing_error(project, mo
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_published_result_is_current_in_every_checkout(tmp_path, monkeypatch, layout, runtime):
     """One automatic Doctor result serves main and its worktrees, whoever published it."""
+
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
+    unrelated = tmp_path / "unrelated" / ".booley"
+    unrelated.mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(unrelated))
+    if runtime == "sandbox":
+        monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
+    else:
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
     clean = _result(Severity.PASS)
-    for publisher, reader in ((worktree, main), (main, worktree)):
+    for index, (publisher, reader) in enumerate(((worktree, main), (main, worktree))):
         health.publish_result(
             publisher, trigger="test", duration_s=0, diagnostics=clean.diagnostics, transcript=""
         )
-        reset_cache()  # the reader is another process in real use
         assert health.due_reason(reader) is None
         assert health.load_report(reader) is not None
+        assert health.read_health(reader) is not None
+        assert health.consume_changed_snapshot(reader, channel=f"ch-{index}") is not None
+        assert health.report_path(main / ".booley").is_file()
+        assert (health.state_dir(main / ".booley") / "announcements.json").is_file()
         assert not health.state_dir(worktree / ".booley").exists()
-        reset_cache()
+        assert not health.state_dir(unrelated).exists()
+    health.invalidate(worktree, reason="test")
+    assert (health.state_dir(main / ".booley") / "invalidated.json").is_file()
+    assert not health.state_dir(unrelated).exists()

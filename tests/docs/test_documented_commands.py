@@ -20,7 +20,6 @@ COMMAND = re.compile(r"(?<![\w./-])(?:python -m booley\.[\w.]+|booley)(?=\s|$)")
 # Skill adapters may be documented without appearing in top-level human help.
 # This permits only the top-level groups; hidden nested operations stay blocked.
 HIDDEN_COMMAND_ALLOWLIST: set[tuple[str, ...]] = {
-    ("feedback",),
     ("cleanup",),
     ("upgrade",),
     ("session",),
@@ -52,10 +51,7 @@ def test_specialist_module_names_are_portable(monkeypatch, path_type) -> None:
     monkeypatch.setitem(globals(), "Path", path_type)
     modules = _specialist_modules.__wrapped__()
     assert "booley.specialists.reviewer" in modules
-    assert modules == {
-        "booley.specialists.reviewer",
-        "booley.specialists.coverage_analyst",
-    }
+    assert modules == {"booley.specialists.reviewer", "booley.specialists.coverage_analyst"}
 
 
 def _commands(text: str) -> list[tuple[int, list[str]]]:
@@ -136,8 +132,6 @@ def test_documented_command_paths_are_registered_and_allowed() -> None:
     count = 0
     documents: dict[str, str] = {}
     for doc in source_checkout_files(ROOT, "src/booley/data", "docs/user"):
-        if doc == ROOT / "src/booley/data/refs/CHANGELOG.md":
-            continue
         try:
             documents[doc.relative_to(ROOT).as_posix()] = doc.read_text(encoding="utf-8")
         except UnicodeDecodeError:
@@ -170,6 +164,7 @@ def test_documented_command_paths_are_registered_and_allowed() -> None:
             "python -m booley.flows.sim.record_prune --reports-root r --invocation 1 --full",
             "undocumented module CLI booley.flows.sim.record_prune",
         ),
+        ("booley feedback list", "unknown subcommand feedback"),
     ],
 )
 def test_invalid_documented_commands_fail(command: str, error: str) -> None:
@@ -193,7 +188,6 @@ CLASSIFIED=$(python -m booley.specialists.coverage_analyst --help)
     [
         "booley eda grant add /project --kind vivado",
         "booley eda installation list",
-        "booley feedback list",
         "booley cleanup preview",
         "booley upgrade status",
         "booley session status",

@@ -1,45 +1,46 @@
 """Readiness preserves useful findings when Project files cannot be inspected or repaired."""
 
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.fusesoc import core_projection
 from booley.harness.setup import readiness
-from tests.harness.test_doctor import _write_project
+from tests.harness.doctor_run_support import write_project
 
 
 @pytest.mark.parametrize(
     ("filename", "text", "message"),
     [
-        ("booley.toml", "[broken", "booley.toml does not parse"),
-        ("configs.toml", "[broken", "configs.toml does not parse"),
-        ("booley.toml", None, "unsupported EDA"),
+        ("config/booley.toml", "[broken", "booley.toml does not parse"),
+        ("config/booley.toml", None, "unsupported EDA"),
     ],
-    ids=["malformed-booley-toml", "malformed-configs-toml", "unsupported-eda"],
+    ids=["malformed-booley-toml", "unsupported-eda"],
 )
 def test_project_load_fails_on_bad_configuration_and_keeps_the_directory(
     tmp_path, filename, text, message
 ):
-    booley_dir = _write_project(tmp_path)
+    booley_dir = write_project(tmp_path)
     config = booley_dir / filename
     config.write_text(text or config.read_text() + "\n[eda.unknown]\n")
+    (booley_dir / "config" / "configs.toml").write_text("[broken", encoding="utf-8")
     result = readiness.load_project(tmp_path)
     assert result.project is None
     assert result.booley_dir == booley_dir
     assert any(
         f.severity is Severity.FAIL and message in f.message for f in result.report.findings
     )
+    assert [f.check_id for f in result.report.findings if "configs.toml" in f.message] == [
+        "config.configs-toml-ignored"
+    ]
 
 
 def test_project_load_reports_unreadable_configuration(tmp_path, monkeypatch):
-    booley_dir = _write_project(tmp_path)
+    booley_dir = write_project(tmp_path)
     original = Path.open
 
     def open_file(path, *args, **kwargs):
-        if path == booley_dir / "booley.toml":
+        if path == booley_dir / "config" / "booley.toml":
             raise PermissionError("unreadable project config")
         return original(path, *args, **kwargs)
 
@@ -52,17 +53,17 @@ def test_project_load_reports_unreadable_configuration(tmp_path, monkeypatch):
     )
 
 
-def test_project_load_keeps_legacy_target_fallback_when_no_core_is_available(tmp_path):
-    _write_project(tmp_path)
+def test_project_load_has_no_first_target_when_no_core_is_available(tmp_path):
+    write_project(tmp_path)
     (tmp_path / "unit.core").unlink()
     result = readiness.load_project(tmp_path)
     assert result.project is not None
-    assert result.project.first_target == "fast"
+    assert result.project.first_target == ""
 
 
 def test_guidance_read_error_retains_scope_warning_identity(tmp_path, monkeypatch):
-    booley_dir = _write_project(tmp_path)
-    canon = booley_dir / "AGENTS.md"
+    booley_dir = write_project(tmp_path)
+    canon = booley_dir / "config" / "AGENTS.md"
     canon.write_text("booley_status\n")
     project = readiness.load_project(tmp_path).project
     assert project is not None
@@ -80,72 +81,6 @@ def test_guidance_read_error_retains_scope_warning_identity(tmp_path, monkeypatc
     assert "could not read" in scope.message
 
 
-def test_stealth_inspection_reports_stale_projection_without_creating_it(tmp_path):
-    booley_dir = _write_project(tmp_path)
-    with (booley_dir / "booley.toml").open("a") as stream:
-        stream.write("\n[stealth]\nenabled = true\n")
-    cores = booley_dir / "cores"
-    cores.mkdir()
-    (cores / "hidden.core").write_text("CAPI=2:\nname: ::hidden:0\n")
-    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
-    project = readiness.load_project(tmp_path).project
-    assert project is not None
-    first = readiness.check_stealth_cores(project)
-    failures = [f.message for f in first.findings if f.severity is Severity.FAIL]
-    assert [m for m in failures if "stealth core projections" in m] == [
-        "stealth core projections are not excluded from host git status"
-    ]
-    assert [f.check_id for f in first.findings if f.severity is Severity.WARN] == [
-        "stealth.projections-not-current"
-    ]
-    projected = tmp_path / ".booley-projected-hidden.core"
-    assert not projected.exists()
-    assert readiness.check_stealth_cores(project) == first
-    assert not projected.exists()
-    assert not readiness.stealth_projections_current(project)
-    # Init owns both repairs: it reconciles the projections and adds the Git exclusion.
-    core_projection.reconcile_projected_cores(tmp_path)
-    (tmp_path / ".git/info/exclude").write_text(f"/{core_projection.PROJECTED_CORE_GLOB}\n")
-    before = projected.read_bytes(), projected.stat().st_mtime_ns
-    inspected = readiness.check_stealth_cores(project)
-    assert all(f.severity is Severity.PASS for f in inspected.findings)
-    assert readiness.stealth_projections_current(project)
-    assert (projected.read_bytes(), projected.stat().st_mtime_ns) == before
-
-
-def test_non_utf8_stealth_core_fails_as_unreadable(tmp_path):
-    booley_dir = _write_project(tmp_path)
-    with (booley_dir / "booley.toml").open("a") as stream:
-        stream.write("\n[stealth]\nenabled = true\n")
-    core = booley_dir / "cores" / "a.core"
-    core.parent.mkdir()
-    core.write_bytes(b"CAPI=2:\nname: ::a:\xff\n")
-    project = readiness.load_project(tmp_path).project
-    assert project is not None
-    report = readiness.check_stealth_cores(project)
-    unreadable = (
-        f"could not inspect stealth core projections: could not read authoritative core {core}: "
-    )
-    assert [f.fix for f in report.findings if f.message.startswith(unreadable)] == [
-        "fix the authored core, then run any Booley Flow to refresh the projections, or run booley init"
-    ]
-
-
-def test_uninspectable_projections_are_not_current(tmp_path, monkeypatch):
-    _write_project(tmp_path)
-    project = readiness.load_project(tmp_path).project
-    assert project is not None
-    assert readiness.stealth_projections_current(project)  # stealth is off: nothing to project
-
-    def broken(_root):
-        raise core_projection.CoreProjectionError("conflict")
-
-    # Patched: no public entry point makes Booley's own projection inspection raise.
-    monkeypatch.setattr(core_projection, "projection_enabled", lambda _root: True)
-    monkeypatch.setattr(core_projection, "projection_issues", broken)
-    assert not readiness.stealth_projections_current(project)
-
-
 @pytest.mark.parametrize(
     "settings",
     [
@@ -154,8 +89,8 @@ def test_uninspectable_projections_are_not_current(tmp_path, monkeypatch):
     ],
 )
 def test_legacy_notifications_do_not_block_project_readiness(tmp_path, settings):
-    booley_dir = _write_project(tmp_path)
-    config = booley_dir / "booley.toml"
+    booley_dir = write_project(tmp_path)
+    config = booley_dir / "config" / "booley.toml"
     baseline = readiness.load_project(tmp_path)
     config.write_text(config.read_text() + "\n" + settings)
     result = readiness.load_project(tmp_path)
@@ -166,3 +101,54 @@ def test_legacy_notifications_do_not_block_project_readiness(tmp_path, settings)
     warning = next(f for f in result.report.findings if f.subject == "notifications")
     assert warning.severity is Severity.WARN
     assert "ignored" in warning.message
+
+
+def test_project_load_skips_ignored_and_missing_fileset_targets(tmp_path: Path) -> None:
+    write_project(tmp_path)
+    cores = {
+        "cond_target.core": (
+            "CAPI=2:\nname: ::aa_cond:0\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\ntargets:\n"
+            '  "flag_x ? (sim_cond)": {flow: sim, flow_options: {tool: verilator},'
+            " filesets: [rtl], toplevel: dut}\n"
+        ),
+        "qa_broken.core": (
+            "CAPI=2:\nname: ::qa_broken:0\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\n"
+            "targets:\n  sim_qa_broken: {flow: sim, flow_options: {tool: verilator},"
+            " filesets: [rtl, missing_fileset], toplevel: dut}\n"
+        ),
+        "bad_schema.core": (
+            "CAPI=2:\nname: ::aaa_bad:0\nfilesets:\n"
+            "  rtl: {files: [rtl/dut.sv], depend: not_a_list}\n"
+            "targets:\n  sim_bad: {flow: sim, flow_options: {tool: verilator},"
+            " filesets: [rtl], toplevel: dut}\n"
+        ),
+        "a_top.core": (
+            'CAPI=2:\nname: ::a_top:0\nfilesets:\n  rtl: {files: [rtl/dut.sv], depend: ["::dep:0"]}\n'
+            "targets:\n  sim_bad_dep: {flow: sim, flow_options: {tool: verilator},"
+            " filesets: [rtl], toplevel: dut}\n"
+        ),
+        "dep.core": (
+            "CAPI=2:\nname: ::dep:0\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\n"
+            "targets:\n  default: {filesets: [missing_dep_fs]}\n"
+        ),
+    }
+    for name, body in cores.items():
+        (tmp_path / name).write_text(body, encoding="utf-8", newline="\n")
+
+    result = readiness.load_project(tmp_path)
+    assert result.project is not None and result.project.first_target == "lint_fast"
+    assert any(
+        f.severity is Severity.PASS and f.message == "first deep-check config: lint_fast"
+        for f in result.report.findings
+    )
+
+    (tmp_path / "unit.core").unlink()
+    only_broken = readiness.load_project(tmp_path)
+    assert only_broken.project is not None and only_broken.project.first_target == ""
+    assert not any("first deep-check config" in f.message for f in only_broken.report.findings)
+
+    (tmp_path / "dep.core").write_text(
+        cores["dep.core"].replace("missing_dep_fs", "rtl"), encoding="utf-8", newline="\n"
+    )
+    fixed_dep = readiness.load_project(tmp_path)
+    assert fixed_dep.project is not None and fixed_dep.project.first_target == "sim_bad_dep"

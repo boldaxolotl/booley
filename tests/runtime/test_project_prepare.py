@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
+from tests.git_support import git
 from tests.pipe_holding_tree import (
     PARENT_SCRIPT,
     heartbeat_tree,
@@ -19,7 +18,6 @@ from tests.pipe_holding_tree import (
     wait_for_tree_start,
     wait_until_heartbeat_stops,
 )
-from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
 
 import booley
@@ -32,79 +30,74 @@ _BACKGROUND_CHILD_TIMEOUT_S = math.ceil(scaled(50))
 _BACKGROUND_CHILD_BOUND_S = scaled(30)
 
 
-def _git(repo: Path, *args: str) -> str:
-    return run_bounded_child(["git", *args], cwd=repo, check=True).stdout.strip()
-
-
 def _project(tmp_path: Path) -> tuple[Path, Path]:
     root = tmp_path / "rtl"
     root.mkdir()
-    _git(root, "init", "-b", "main")
-    _git(root, "config", "user.name", "Test")
-    _git(root, "config", "user.email", "test@example.invalid")
+    git(root, "init", "-b", "main")
     (root / ".gitignore").write_text("/generated.hex\n", encoding="utf-8")
     project = root / ".booley"
-    (project / "hooks").mkdir(parents=True)
-    (project / "hooks" / "post-setup.sh").write_text(
-        "#!/bin/sh\nprintf 'firmware\\n' > generated.hex\n",
-        encoding="utf-8",
+    (project / "config" / "hooks").mkdir(parents=True)
+    (project / "config" / "hooks" / "post-setup.sh").write_text(
+        "#!/bin/sh\nprintf 'firmware\\n' > generated.hex\n", encoding="utf-8"
     )
-    _git(root, "add", "-A")
-    _git(root, "commit", "-m", "initial")
+    git(root, "add", "-A")
+    git(root, "commit", "-m", "initial")
     return root, project
 
 
-def test_prepare_project_is_idempotent_and_never_commits_generated_files(tmp_path: Path) -> None:
-    root, _booley_dir = _project(tmp_path)
-    before = _git(root, "rev-parse", "HEAD")
+@pytest.mark.parametrize("kind", ["shell", "python"])
+def test_prepare_project_is_idempotent_and_never_commits_generated_files(
+    tmp_path: Path, kind: str
+) -> None:
+    root, booley_dir = _project(tmp_path)
+    if kind == "python":
+        hooks = booley_dir / "config" / "hooks"
+        (hooks / "post-setup.sh").unlink()
+        (hooks / "helper.py").write_text("VALUE = 'firmware\\n'\n", encoding="utf-8")
+        (hooks / "post-setup.py").write_text(
+            "from pathlib import Path\nimport helper\n"
+            "Path('generated.hex').write_text(helper.VALUE, encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        git(root, "add", "-A")
+        git(root, "commit", "-m", "python hook")
+    before = git(root, "rev-parse", "HEAD")
 
     first = prepare_project(root, root, slug="demo", sim_flow_enabled=True)
     second = prepare_project(root, root, slug="demo", sim_flow_enabled=True)
 
     assert first.ok and second.ok
     assert (root / "generated.hex").read_text(encoding="utf-8") == "firmware\n"
-    assert _git(root, "rev-parse", "HEAD") == before
-    assert _git(root, "status", "--porcelain") == ""
-
-
-def test_prepare_project_returns_hook_failure(tmp_path: Path) -> None:
-    root, project = _project(tmp_path)
-    (project / "hooks" / "post-setup.sh").write_text(
-        "#!/bin/sh\necho broken >&2\nexit 7\n", encoding="utf-8"
-    )
-
-    result = prepare_project(root, root, slug="demo", sim_flow_enabled=True)
-
-    assert not result.ok
-    assert "rc=7" in result.error
-    assert "broken" in result.error
+    assert not (booley_dir / "config" / "hooks" / "__pycache__").exists()
+    assert git(root, "rev-parse", "HEAD") == before
+    assert git(root, "status", "--porcelain") == ""
 
 
 @pytest.mark.parametrize("rc", [0, 7], ids=["succeeds", "fails"])
 def test_captured_hook_output_that_is_not_utf8_does_not_abort(tmp_path: Path, rc: int) -> None:
     root, project = _project(tmp_path)
-    (project / "hooks" / "post-setup.sh").write_bytes(
-        f"#!/bin/sh\nprintf '\\377' >&2\nexit {rc}\n".encode()
+    (project / "config" / "hooks" / "post-setup.sh").write_bytes(
+        f"#!/bin/sh\nprintf 'broken\\377' >&2\nexit {rc}\n".encode()
     )
 
     result = prepare_project(root, root, slug="demo", sim_flow_enabled=True)
 
     assert result.ok is (rc == 0)
-    assert rc == 0 or f"rc={rc}" in result.error
+    assert rc == 0 or (f"rc={rc}" in result.error and "broken" in result.error)
 
 
 #: A Booley command in miniature: report where Booley would put slots and handles.
 _REPORT_ROOTS = """\
 import json, os, sys
 from booley.runtime import job_slots
-from booley.runtime.booley_dir import resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 
 with open(sys.argv[1], "w", encoding="utf-8") as out:
     json.dump(
         {
             "booley_dir": os.environ["BOOLEY_DIR"],
             "slots": str(job_slots.slots_dir()),
-            "handles": str(resolve_common_booley_dir()),
+            "handles": str(BooleyPaths.from_ambient().common_dir),
         },
         out,
     )
@@ -113,25 +106,21 @@ with open(sys.argv[1], "w", encoding="utf-8") as out:
 
 @pytest.mark.parametrize("hook", ["post-setup", "pre-sim"])
 def test_booley_commands_from_checkout_hooks_reach_main_common_state(
-    tmp_path: Path, monkeypatch, request: pytest.FixtureRequest, hook: str
+    tmp_path: Path, monkeypatch, hook: str
 ) -> None:
     """A worktree hook sees the worktree's directory yet shares main's slots and handles."""
     from tests.booley_checkouts_support import linked_worktree
 
-    from booley.runtime.booley_dir import reset_cache
-
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout="snapshot", runtime="sandbox")
-    request.addfinalizer(reset_cache)  # also on failure: no stale resolver cache
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
     # The child interpreter must import the Booley under test, installed or not.
     monkeypatch.setenv("PYTHONPATH", str(Path(booley.__file__).resolve().parent.parent))
     report = tmp_path / "roots.json"
     script = tmp_path / "report_roots.py"
     script.write_text(_REPORT_ROOTS, encoding="utf-8")
-    reset_cache()
 
     if hook == "post-setup":
-        hooks = worktree / ".booley" / "hooks"
+        hooks = worktree / ".booley" / "config" / "hooks"
         hooks.mkdir(parents=True)
         (hooks / "post-setup.py").write_text(
             "import runpy, sys\n"
@@ -147,7 +136,10 @@ def test_booley_commands_from_checkout_hooks_reach_main_common_state(
         from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
         from booley.targets.domain import TargetHandle
 
-        handle = cast(TargetHandle, SimpleNamespace(project_root=worktree.resolve(), selector="t"))
+        handle = cast(
+            TargetHandle,
+            SimpleNamespace(project_root=worktree.resolve(), selector="t", identity="t-id"),
+        )
         evidence = run_pre_sim_commands(
             handle,
             test_names=("smoke",),
@@ -156,6 +148,7 @@ def test_booley_commands_from_checkout_hooks_reach_main_common_state(
             timeout_s=hang_guard_s(),
             resource_flags=(),
             commands=(f'"{sys.executable}" "{script}" "{report}"',),
+            run_cwd=Path("run"),
         )
         assert evidence is not None and evidence.status == "passed", evidence
 
@@ -167,17 +160,19 @@ def test_booley_commands_from_checkout_hooks_reach_main_common_state(
 
 
 def _hook_checkout(tmp_path: Path, body: str) -> Path:
-    """A plain checkout whose ``.booley/hooks/post-setup.py`` runs *body*."""
+    """A plain checkout whose ``.booley/config/hooks/post-setup.py`` runs *body*."""
     root = tmp_path / "logged"
-    hooks = root / ".booley" / "hooks"
+    hooks = root / ".booley" / "config" / "hooks"
     hooks.mkdir(parents=True)
     (hooks / "post-setup.py").write_text(body, encoding="utf-8")
     return root
 
 
-def _heartbeat_hook_checkout(tmp_path: Path, paths: dict[str, Path]) -> Path:
-    """A checkout whose hook is ``PARENT_SCRIPT``: it spawns a heartbeat grandchild and waits."""
-    argv = [str(paths["heartbeat"]), str(paths["stop"]), str(paths["done"]), "live-until-stop"]
+def _heartbeat_hook_checkout(
+    tmp_path: Path, paths: dict[str, Path], mode: str = "live-until-stop"
+) -> Path:
+    """A checkout whose hook is ``PARENT_SCRIPT`` in *mode*: it spawns a heartbeat grandchild."""
+    argv = [str(paths["heartbeat"]), str(paths["stop"]), str(paths["done"]), mode]
     body = f"import sys\nprint('started', flush=True)\nsys.argv[1:] = {argv!r}\n{PARENT_SCRIPT}"
     return _hook_checkout(tmp_path, body)
 
@@ -221,11 +216,13 @@ def test_hook_timeout_stops_the_hook_tree(tmp_path: Path, monkeypatch, logged: b
         assert log is None or "started" in log.read_text(encoding="utf-8")
 
 
-def test_captured_hook_start_failure_is_reported(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("logged", [False, True], ids=["captured", "logged"])
+def test_hook_start_failure_is_reported(tmp_path: Path, monkeypatch, logged: bool) -> None:
+    log = tmp_path / "h.log" if logged else None
     root = _hook_checkout(tmp_path, "pass\n")
     monkeypatch.setattr(sys, "executable", str(tmp_path / "absent-python"))
 
-    result = prepare_project(root, root, slug="s", sim_flow_enabled=False)
+    result = prepare_project(root, root, slug="s", sim_flow_enabled=False, log=log)
 
     assert not result.ok
     assert "OS error" in result.error
@@ -276,29 +273,11 @@ def test_logged_hook_failure_reports_rc_without_output_tail(tmp_path: Path) -> N
     assert result.error == "post-setup hook failed (rc=4)"
 
 
-def test_logged_hook_start_failure_is_reported(tmp_path: Path, monkeypatch) -> None:
-    root = _hook_checkout(tmp_path, "pass\n")
-    monkeypatch.setattr(sys, "executable", str(tmp_path / "absent-python"))
-
-    result = prepare_project(root, root, slug="s", sim_flow_enabled=False, log=tmp_path / "h.log")
-
-    assert not result.ok
-    assert "OS error" in result.error
-
-
 def test_logged_hook_background_child_does_not_hold_success(tmp_path: Path) -> None:
-    """A detached child that keeps the log open must not delay a hook that already exited."""
-    child_pid_file = tmp_path / "child.pid"
-    root = _hook_checkout(
-        tmp_path,
-        "import pathlib, subprocess, sys\n"
-        "child = subprocess.Popen([sys.executable, '-c', "
-        f"'import time; time.sleep({2 * _BACKGROUND_CHILD_BOUND_S:g})'])\n"
-        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
-        "print('parent done')\n",
-    )
-    started = time.monotonic()
-    try:
+    """A background child that keeps the log open neither delays a hook that exited nor dies."""
+    with heartbeat_tree(tmp_path) as paths:
+        root = _heartbeat_hook_checkout(tmp_path, paths, "exit")
+        started = time.monotonic()
         result = prepare_project(
             root,
             root,
@@ -308,29 +287,16 @@ def test_logged_hook_background_child_does_not_hold_success(tmp_path: Path) -> N
             log=tmp_path / "h.log",
         )
         elapsed = time.monotonic() - started
-    finally:
-        _stop_process(child_pid_file)
 
-    assert result.ok
-    assert elapsed < _BACKGROUND_CHILD_BOUND_S
-
-
-def _stop_process(pid_file: Path) -> None:
-    """Terminate the process whose PID the test's hook recorded, if it got that far."""
-    if not pid_file.exists():
-        return
-    pid = int(pid_file.read_text(encoding="utf-8"))
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    deadline = time.monotonic() + hang_guard_s()
-    while os.name != "nt" and time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        time.sleep(0.05)
+        assert result.ok
+        assert elapsed < _BACKGROUND_CHILD_BOUND_S
+        wait_for_tree_start(paths)
+        # A child killed at release could still land one beat: wait for several.
+        size = paths["heartbeat"].stat().st_size
+        deadline = time.monotonic() + hang_guard_s()
+        while paths["heartbeat"].stat().st_size < size + 3:
+            assert time.monotonic() < deadline, "the background child was stopped"
+            time.sleep(0.05)
 
 
 def test_logged_hook_is_stopped_with_its_descendants_when_interrupted(
@@ -339,7 +305,7 @@ def test_logged_hook_is_stopped_with_its_descendants_when_interrupted(
     from booley.runtime import project_prepare
 
     def interrupt_once_started() -> None:
-        # The poll tick is the only point inside the wait loop to inject an interrupt.
+        # `_wait_tick`: the only point inside the logged wait loop to inject an interrupt.
         if paths["heartbeat"].exists():
             raise KeyboardInterrupt("injected interrupt")
         time.sleep(0.05)
@@ -352,14 +318,3 @@ def test_logged_hook_is_stopped_with_its_descendants_when_interrupted(
             prepare_project(root, root, slug="s", sim_flow_enabled=False, log=tmp_path / "h.log")
 
         assert wait_until_heartbeat_stops(paths["heartbeat"]), "the descendant was left running"
-
-
-def test_unlogged_hook_is_found_without_running_it(tmp_path: Path) -> None:
-    from booley.runtime.project_prepare import find_post_setup_hook
-
-    root = _hook_checkout(tmp_path, "raise SystemExit(9)\n")
-
-    assert find_post_setup_hook(root) == root / ".booley" / "hooks" / "post-setup.py"
-    bare = tmp_path / "bare"
-    (bare / ".booley").mkdir(parents=True)
-    assert find_post_setup_hook(bare) is None

@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
+from booley.mcp._endpoint_dispatch import params_to_argv
 from booley.mcp.schema_extractor import extract_schema
-from booley.mcp.server import _params_to_argv
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.specialists.reviewer import ReviewerSpecialist
 from tests.mcp_tools.reviewer_support import ScriptedAgent, install_agent, issue, run_review
@@ -34,11 +34,10 @@ def discovery(project: Path, focus: str = "bugs") -> EndpointOutcome:
 
 
 def test_verify_is_an_unknown_option(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    argv = ["--work-dir", str(tmp_path), "--verify"]
     with pytest.raises(SystemExit) as raised:
-        ReviewerSpecialist().parse_args(argv)
+        ReviewerSpecialist().parse_args(["--verify"])
     assert raised.value.code == 2
-    assert "unrecognized arguments" in capsys.readouterr().err
+    assert "unrecognized arguments: --verify" in capsys.readouterr().err
 
 
 def test_mcp_schema_refuses_verify() -> None:
@@ -65,7 +64,7 @@ def test_done_findings_do_not_block_discovery(
 
 def test_mcp_pair_forwarding_is_generic() -> None:
     # Private seam: the MCP server's argv builder runs only inside the server process.
-    assert _params_to_argv({"pair": [["one", "first"], ["two", "second"]]}) == [
+    assert params_to_argv({"pair": [["one", "first"], ["two", "second"]]}) == [
         "--pair",
         "one",
         "first",

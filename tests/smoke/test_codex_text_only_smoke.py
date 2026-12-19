@@ -15,7 +15,7 @@ import pytest
 from tests.time_budget import hang_guard_s
 
 from booley.core.models import AgentCallParams
-from booley.runtime.text_only_agent import prepare_codex_text_only
+from booley.runtime.agents import prepare_codex_text_only
 
 
 def _model():

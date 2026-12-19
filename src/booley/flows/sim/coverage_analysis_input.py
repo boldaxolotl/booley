@@ -4,25 +4,22 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import BoundaryError, require_dict
 from booley.flows.sim.coverage_json import FrozenJson, freeze_coverage_mapping
-from booley.flows.sim.coverage_record import CoverageRecord
-from booley.flows.sim.coverage_record_store import (
-    LoadedCoverageRecord,
-    load_coverage_record,
-)
+from booley.flows.sim.coverage_record import CoverageTarget
+from booley.flows.sim.coverage_record_types import CoverageSourceClosure, LoadedCoverageRecord
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
     REFERENCE_SCHEMA,
-    ResolvedCoverageRecord,
+    ResolvedCoverageQuery,
+    open_coverage_record_reference_query,
+)
+from booley.flows.sim.coverage_reference_owner import (
+    AuthenticatedCoverageOwner,
     authenticate_coverage_record_owner,
-    resolve_coverage_record_reference,
 )
 from booley.flows.sim.record import (
     SimulationProjection,
@@ -31,67 +28,72 @@ from booley.flows.sim.record import (
     resolve_artifact_reference,
 )
 from booley.flows.sim.record.codec import (
-    MANIFEST_MAX_BYTES,
     UnsupportedSimulationRecordFormatError,
     raise_if_retired_schema,
 )
-from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.sim.record_reports import report_link_ancestor, target_report_directory
-from booley.runtime.booley_dir import crossed_booley_dir_entry
-from booley.runtime.sandbox_layout import canonical_project_alias_path
 
 if TYPE_CHECKING:
-    from booley.flows.sim.record import SimulationRecordWorkItemEvidence
+    from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
+    from booley.flows.sim.coverage_sqlite import SqliteCoveragePointQuery
 
 
 class CoverageAnalysisError(ValueError):
     """Coverage Record evidence cannot support advisory Coverage Analysis."""
 
 
-@dataclass(frozen=True)
-class CoverageSourceClosure:
-    """Verified text snapshot of the producing Target's complete source closure."""
+@runtime_checkable
+class CoverageSourceMetadata(Protocol):
+    """Coverage Record metadata needed to load or verify a Target's source closure."""
 
-    target_identity: str
-    files: Mapping[str, FrozenJson]
+    @property
+    def target(self) -> CoverageTarget: ...
+    @property
+    def fingerprints(self) -> Mapping[str, FrozenJson]: ...
+    @property
+    def source_closure(self) -> Mapping[str, FrozenJson]: ...
 
 
-def read_coverage_record(path: Path) -> LoadedCoverageRecord:
-    """Require an exact canonical path and a matching completed Target projection."""
+def _open_validated_target_query(path: Path) -> SqliteCoveragePointQuery:
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
+
+    _safe_path(path)
+    if path.name != "coverage.json" or path.parent.parent.name != "targets":
+        raise CoverageAnalysisError("Supply the exact canonical Target coverage.json path")
+    invocation = path.parent.parent.parent
+    if invocation.parent.name != "sim" or not invocation.name.isdecimal():
+        raise CoverageAnalysisError(
+            "Coverage Record must belong to one numbered Simulation invocation"
+        )
+    schema = require_dict(json.loads(path.read_text(encoding="utf-8"))).get("$schema")
     try:
-        path = canonical_project_alias_path(path.absolute())
-        _safe_path(path)
-        if path.name != "coverage.json" or path.parent.parent.name != "targets":
-            raise CoverageAnalysisError("Supply the exact canonical Target coverage.json path")
-        invocation = path.parent.parent.parent
-        if invocation.parent.name != "sim" or not invocation.name.isdecimal():
-            raise CoverageAnalysisError(
-                "Coverage Record must belong to one numbered Simulation invocation"
-            )
-        schema = require_dict(json.loads(path.read_text(encoding="utf-8"))).get("$schema")
-        try:
-            raise_if_retired_schema(schema)
-        except UnsupportedSimulationRecordFormatError as exc:
-            # An older Booley's reference or record: name the invocation to delete.
-            raise exc.located(invocation) from None
-        resolved = resolve_coverage_record_reference(path) if schema == REFERENCE_SCHEMA else None
-        loaded = resolved.loaded if resolved is not None else load_coverage_record(path)
-        coverage_record = loaded.coverage_record
-        if str(
-            coverage_record.invocation["id"]
-        ) != invocation.name or path.parent != target_report_directory(
-            invocation, coverage_record.target.selector
+        raise_if_retired_schema(schema)
+    except UnsupportedSimulationRecordFormatError as exc:
+        raise exc.located(invocation) from None
+    resolved = open_coverage_record_reference_query(path) if schema == REFERENCE_SCHEMA else None
+    query = resolved.query if resolved is not None else open_coverage_sqlite_query(path)
+    try:
+        meta = query.metadata
+        if str(meta.invocation["id"]) != invocation.name or path.parent != target_report_directory(
+            invocation, meta.target.selector
         ):
             raise CoverageAnalysisError("Coverage Record identity disagrees with its exact path")
         projection = _projection(
-            path.parent / "simulation.json",
-            coverage_record,
-            coverage_expected=resolved is not None,
+            path.parent / "simulation.json", meta, coverage_expected=resolved is not None
         )
         if resolved is not None:
             authenticated = authenticate_coverage_record_owner(resolved)
             _reference_projection(path, projection, resolved, authenticated)
-        return loaded
+    except BaseException:
+        query.close()
+        raise
+    return query
+
+
+def open_coverage_point_query(path: Path) -> SqliteCoveragePointQuery:
+    """Require an exact canonical path and open its validated ``coverage.sqlite`` query."""
+    try:
+        return _open_validated_target_query(path.absolute())
     except UnsupportedSimulationRecordFormatError as exc:
         raise CoverageAnalysisError(str(exc)) from exc
     except (OSError, ValueError, BoundaryError) as exc:
@@ -100,12 +102,16 @@ def read_coverage_record(path: Path) -> LoadedCoverageRecord:
         ) from exc
 
 
+def read_coverage_record(path: Path) -> LoadedCoverageRecord:
+    """Require an exact canonical path and hydrate its matching completed Coverage Record."""
+    from booley.flows.sim.coverage_sqlite import hydrate_coverage_sqlite_record
+
+    with open_coverage_point_query(path) as query:
+        return hydrate_coverage_sqlite_record(query)
+
+
 def _safe_path(path: Path) -> None:
-    # A symlinked .booley entry is followed; every other link is refused.
-    if (
-        ".." in path.parts
-        or report_link_ancestor(path, crossed_booley_dir_entry(path)) is not None
-    ):
+    if ".." in path.parts or report_link_ancestor(path) is not None:
         raise CoverageAnalysisError(
             "Coverage Record and source paths must not contain links or traversal"
         )
@@ -114,7 +120,7 @@ def _safe_path(path: Path) -> None:
 
 
 def _projection(
-    path: Path, coverage_record: CoverageRecord, *, coverage_expected: bool
+    path: Path, coverage_record: CoverageRecordMetadata, *, coverage_expected: bool
 ) -> SimulationProjection:
     _safe_path(path)
     try:
@@ -143,56 +149,38 @@ def _projection(
 def _reference_projection(
     public_path: Path,
     projection: SimulationProjection,
-    resolved: ResolvedCoverageRecord,
-    authenticated: SimulationRecordWorkItemEvidence,
+    resolved: ResolvedCoverageQuery,
+    authenticated: AuthenticatedCoverageOwner,
 ) -> None:
-    """Authenticate a Simulation projection through local Simulation Record bytes.
-
-    Authority comes from the locally supplied Coverage reference, its enclosing
-    authenticated Simulation Record, and the projection's Target/verdict fields.
-    """
-    expected_manifest = (public_path.parent / RECORD_DIRECTORY / "manifest.json").absolute()
+    """Authenticate a Simulation projection through the completed sibling ``simulation.json``."""
     document = projection.document
     owner = str(resolved.reference.document["simulation_record_id"])
     if document.get("simulation_record_id") != owner:
         raise CoverageAnalysisError("Simulation Record projection owner disagrees")
-    entry = crossed_booley_dir_entry(public_path)
-    manifest_artifact = resolve_artifact_reference(
-        document.get("simulation_record_manifest"),
-        bases={"origin_target": public_path.parent},
-        allowed_bases={"origin_target"},
-        expected_kind="simulation_record_manifest",
-        expected_owner=owner,
-        maximum=MANIFEST_MAX_BYTES,
-        booley_dir=entry,
-    )
     coverage_artifact = resolve_artifact_reference(
         document.get("coverage_record"),
         bases={"origin_target": public_path.parent},
-        allowed_bases={"origin_target"},
         expected_kind="coverage_record_reference",
         expected_owner=owner,
         maximum=MAX_REFERENCE_BYTES,
-        booley_dir=entry,
     )
-    if manifest_artifact.path != expected_manifest or coverage_artifact.path != public_path:
+    if coverage_artifact.path != public_path:
         raise CoverageAnalysisError("Simulation Record projection pointers disagree")
-    _safe_path(expected_manifest)
-    manifest = authenticated.manifest
     reference = resolved.reference.document
-    view = SimulationRecordManifestView(manifest)
+    view = SimulationRecordManifestView(authenticated.manifest)
+    meta = resolved.query.metadata
     if (
         view.simulation_record_id != reference["simulation_record_id"]
-        or authenticated.manifest_path != expected_manifest.absolute()
-        or authenticated.manifest_sha256 != reference["simulation_manifest_sha256"]
-        or view.target.selector != resolved.loaded.coverage_record.target.selector
-        or view.target.identity != resolved.loaded.coverage_record.target.identity
+        or authenticated.recovery.manifest_sha256 != reference["simulation_manifest_sha256"]
+        or view.target.selector != meta.target.selector
+        or view.target.identity != meta.target.identity
+        or authenticated.recovery.coverage_reference != document.get("coverage_record")
     ):
         raise CoverageAnalysisError("Simulation Record manifest disagrees with reference")
 
 
 def coverage_sources(
-    coverage_record: CoverageRecord, project_root: Path
+    coverage_record: CoverageSourceMetadata, project_root: Path
 ) -> CoverageSourceClosure | None:
     """Return the complete verified closure, or report-only on any mismatch."""
     from booley.flows.sim.coverage_json import content_digest
@@ -218,11 +206,7 @@ def coverage_sources(
             if path.suffix.lower() in {".fst", ".vcd"}:
                 return None
             _safe_path(path)
-            # An input behind a symlinked Booley Directory entry counts as inside
-            # when spelled through the entry; _safe_path refused every other link.
-            if not lexical_booley_path(root / BOOLEY_DIR_NAME, path.resolve()).is_relative_to(
-                root
-            ):
+            if not path.resolve().is_relative_to(root):
                 return None
             category = "testbench" if "tb" in item.tags else "rtl"
             data = path.read_bytes()
@@ -243,7 +227,7 @@ def coverage_sources(
 
 
 def verified_source_snapshot(
-    coverage_record: CoverageRecord, sources: CoverageSourceClosure | None
+    coverage_record: CoverageSourceMetadata, sources: CoverageSourceClosure | None
 ) -> CoverageSourceClosure | None:
     """Return a source snapshot only when every Coverage Record-bound digest agrees."""
     from booley.flows.sim.coverage_json import content_digest

@@ -10,10 +10,8 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 from pathlib import Path
 
-import pytest
 import yaml
 from tests.subprocess_budget import run_bounded_child
 
@@ -61,7 +59,6 @@ def _run_report(tmp_path: Path, runner_temp: Path) -> subprocess.CompletedProces
     )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under bash on Linux")
 def test_disk_report_after_validations_never_fails(tmp_path: Path) -> None:
     runner_temp = tmp_path / "runner"
     (runner_temp / "bwave-smoke/verilator").mkdir(parents=True)

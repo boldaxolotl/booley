@@ -21,9 +21,9 @@ import pytest
 
 from booley.flows.job_resources import ResourceLabel
 from booley.flows.sim.execution.pre_sim import _run_pre_sim_process
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
 from booley.flows.sim.record.scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.terminal_progress import TerminalProgress, announce_unit
 from booley.runtime.job_slots import SlotStore
 from tests.flows.sim.simulation_record_test_support import (
@@ -32,6 +32,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _outer_claim,
     _scheduled_attempt,
     _two_item_manifest,
+    publish_record,
 )
 from tests.flows.test_terminal_progress import settled_lines
 from tests.time_budget import hang_guard_s
@@ -90,8 +91,8 @@ def _run_two_lanes(
     ``finish`` runs after the scheduler, while the sink is still installed.
     """
     manifest = _two_item_manifest()
-    simulation_record_store = SimulationRecordStore(tmp_path / "record")
-    simulation_record_store.publish_manifest(manifest)
+    simulation_record_store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(simulation_record_store.root, manifest, tmp_path)
     project = tmp_path / "project"
     project.mkdir()
     (project / ".booley").mkdir()
@@ -168,9 +169,7 @@ def _tty_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, rows: int, now
     return screen, sink
 
 
-def test_overlapping_lanes_show_each_pre_sim_line_once_under_its_own_lane(
-    tmp_path: Path,
-) -> None:
+def test_overlapping_lanes_show_each_pre_sim_line_once_under_its_own_lane(tmp_path: Path) -> None:
     sink = TerminalProgress("sim", "sim_demo", tmp_path, stream=Screen(), clock=lambda: 0.0)
     labels: dict[str, str] = {}
     alpha_first_done = threading.Event()
@@ -217,7 +216,7 @@ def test_lane_coverage_and_simulation_output_keep_their_own_labels(tmp_path: Pat
     both_announced = [threading.Event(), threading.Event()]
 
     def alpha() -> None:
-        announce_unit("coverage: build/elaboration")
+        announce_unit("build/elaboration")
         both_announced[0].set()
         _wait(both_announced[1])
         _child(tmp_path, "print('cov alpha')")
@@ -234,7 +233,7 @@ def test_lane_coverage_and_simulation_output_keep_their_own_labels(tmp_path: Pat
         sink,
         labels,
         (
-            ("alpha", "cov alpha", "stage=coverage: build/elaboration "),
+            ("alpha", "cov alpha", "stage=build/elaboration "),
             ("beta", "sim beta", "stage=simulation: beta attempt=t2 "),
         ),
     )
@@ -334,10 +333,7 @@ def test_tty_lanes_are_summarised_once_after_an_intermediate_drain(
             assert label not in results, f"{label} summarised twice"
             current = label
             results[label] = []
-    assert results == {
-        labels["alpha"]: ["alpha out"],
-        labels["beta"]: ["beta one", "beta two"],
-    }
+    assert results == {labels["alpha"]: ["alpha out"], labels["beta"]: ["beta one", "beta two"]}
 
 
 def test_silent_heartbeat_reports_the_output_lines_it_has_not_shown_yet(tmp_path: Path) -> None:

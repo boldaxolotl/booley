@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.lint.flow import LintFlow
+from booley.mcp import _bootstrap
 from booley.mcp import server as mcp_server
 from booley.runtime.endpoint_execution import EXIT_ERROR
 from tests.python_command_support import python_path_entry
@@ -16,21 +17,18 @@ from tests.python_command_support import python_path_entry
 
 @pytest.mark.asyncio
 async def test_cli_and_mcp_adapters_return_equivalent_structured_outcomes(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Unknown-Target diagnostic parity with an explicit Project-directory stub."""
     project = tmp_path / ".booley"
     project.mkdir()
-    (tmp_path / "booley.toml").write_text('[project]\ndir=".booley"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(project))
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv(
-        "PATH",
-        os.pathsep.join((python_path_entry(tmp_path / "python-shim"), os.environ["PATH"])),
+        "PATH", os.pathsep.join((python_path_entry(tmp_path / "python-shim"), os.environ["PATH"]))
     )
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parents[3] / "src"))
     monkeypatch.delenv("BOOLEY_STATE_FILE", raising=False)
@@ -39,7 +37,7 @@ async def test_cli_and_mcp_adapters_return_equivalent_structured_outcomes(
 
     diagnostic = "lint Target selection failed: Unknown target 'missing'; selectable Targets: (none authored)"
     assert cli_result.outcome.report_text == diagnostic
-    reports = list((project / "flow-reports" / "lint").glob("*/report.json"))
+    reports = list((project / "build" / "flow-reports" / "lint").glob("*/report.json"))
     assert len(reports) == 1
     published = json.loads(reports[0].read_text())
     assert published["report_text"] == diagnostic
@@ -50,9 +48,7 @@ async def test_cli_and_mcp_adapters_return_equivalent_structured_outcomes(
         "description": "Run lint",
         "schema": {
             "type": "object",
-            "properties": {
-                "target": {"type": "string"},
-            },
+            "properties": {"target": {"type": "string"}},
             "required": ["target"],
             "additionalProperties": False,
         },
@@ -64,10 +60,8 @@ async def test_cli_and_mcp_adapters_return_equivalent_structured_outcomes(
     }
     # No public function builds the MCP application without starting the stdio
     # server, so this reaches the same in-process application `main()` serves.
-    application = mcp_server._build_mcp_application(
-        [definition],
-        [],
-        mcp_server._McpLifetime(None, None),
+    application = _bootstrap.build_mcp_application(
+        [definition], [], mcp_server._McpLifetime(None, None)
     )
     mcp_result = await application.call_tool("lint", {"target": "missing"})
 

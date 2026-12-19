@@ -7,20 +7,25 @@ import contextlib
 import dataclasses
 import os
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from booley.core.models import AgentCallParams
 from booley.mcp.base import EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
-from booley.runtime.agent_errors import (
+from booley.runtime.agents import (
     AgentAuthError,
     AgentTimeoutError,
     TransientAPIError,
     UsageLimitError,
 )
+from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.specialist import Specialist
+from tests.adapter_call_support import adapter_call
+from tests.booley_checkouts_support import assert_booley_dir_classified, enter_worktree
 from tests.runtime.test_execution_ports import FAR_RESET_MESSAGE
+from tests.sandbox_venue_fake import place
 
 
 def _env_with_state(state_file: Path, slug: str = "test") -> dict[str, str]:
@@ -79,7 +84,7 @@ def test_reviewer_model_calls_use_the_raised_minimum():
     """The reviewer overrides ``_run`` without the base clamp, so every model call is raised here."""
     from booley.specialists.reviewer import ReviewerSpecialist
 
-    reviewer = ReviewerSpecialist()
+    reviewer = adapter_call(ReviewerSpecialist())
     reviewer.parse_args(["--timeout-ms", "300000"])
     assert reviewer.model_call_timeout_ms(300_000) == 600_000
     assert reviewer.timeout_seconds() == 600  # asked for 5m
@@ -104,7 +109,7 @@ def test_provider_exception_preserves_report_and_persists_traceback(
         # A provider failure cannot be provoked through the public path without a backend.
         patch.object(endpoint, "_invoke_agent", side_effect=RuntimeError(message)),
     ):
-        result = endpoint.execute_cli(
+        result = adapter_call(endpoint).execute_cli(
             [
                 "--work-dir",
                 str(tmp_path),
@@ -145,7 +150,7 @@ def per_cli_backends(monkeypatch):
     ``respond(params)`` replaces the default approving reply (it may raise).
     """
     from booley.core.models import AgentResult
-    from booley.runtime import agent_config
+    from booley.runtime.agents import _config as agent_config
 
     built: list[tuple[str, str]] = []
     calls: list[tuple[str, AgentCallParams]] = []
@@ -186,43 +191,204 @@ def _launch(endpoint: Specialist, tmp_path: Path, *extra: str) -> McpToolResult:
     state_file = tmp_path / "state.json"
     state_file.write_text("{}")
     with patch.dict(os.environ, _env_with_state(state_file)):
-        return endpoint.execute_cli(
-            [
-                "--work-dir",
-                str(tmp_path),
-                "--report-dir",
-                str(tmp_path / "reports"),
-                "--transcript-dir",
-                str(tmp_path / "transcripts"),
-                *extra,
-            ]
-        ).outcome
+        return (
+            adapter_call(endpoint)
+            .execute_cli(
+                [
+                    "--work-dir",
+                    str(tmp_path),
+                    "--report-dir",
+                    str(tmp_path / "reports"),
+                    "--transcript-dir",
+                    str(tmp_path / "transcripts"),
+                    *extra,
+                ]
+            )
+            .outcome
+        )
 
 
 @pytest.mark.parametrize(("asked_ms", "expected_s"), [(300_000, 600), (3_600_000, 3600)])
 def test_model_call_timeout_is_raised_to_the_minimum(
-    tmp_path: Path, per_cli_backends, asked_ms: int, expected_s: int
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    per_cli_backends,
+    asked_ms: int,
+    expected_s: int,
 ) -> None:
     """A below-minimum ``--timeout-ms`` is raised to the Specialist's minimum; above it is kept."""
     from booley.config.agent import AgentSettings
 
-    _built, calls = per_cli_backends(AgentSettings(default_cli="claude", clis=("claude",)))
+    _built, calls = per_cli_backends(AgentSettings(default_cli="claude"))
 
     _launch(_named("reviewer"), tmp_path, "--timeout-ms", str(asked_ms))
 
     assert [params.timeout_seconds for _cli, params in calls] == [expected_s]
+    err = capsys.readouterr().err
+    if asked_ms < 600_000:
+        assert err.count("WARN: reviewer:") == 1
+        assert "5m (300s)" in err and "10m (600s)" in err
+    else:
+        assert err == ""
 
 
-def test_specialist_launch_runs_on_its_models_cli(tmp_path: Path, per_cli_backends) -> None:
+def test_reviewer_dry_run_prints_timeout_clamp_notice_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch
+) -> None:
+    from booley.specialists.reviewer import ReviewerSpecialist
+
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    (tmp_path / ".booley").mkdir()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
+    rtl = tmp_path / "rtl" / "dut.sv"
+    rtl.parent.mkdir()
+    rtl.write_text("module dut; endmodule\n", encoding="utf-8")
+
+    argv = ["--project", str(tmp_path), "--category", "rtl", "--focus", "bugs"]
+    result = ReviewerSpecialist().execute_cli(
+        [*argv, "--scope", "rtl/dut.sv", "--dry-run", "--timeout", "5"]
+    )
+
+    assert result.exit_code == EXIT_SUCCESS
+    assert result.outcome.detail["mode"] == "dry_run"
+    expected = (
+        "WARN: reviewer: requested --timeout 5s is below the Specialist minimum; using 10m (600s)."
+    )
+    assert capsys.readouterr().err.count(expected) == 1
+
+
+@pytest.mark.parametrize(
+    ("cli", "extra", "expected_exit", "expected_max_turns"),
+    [
+        pytest.param("codex", ("--max-turns", "1"), 2, None, id="codex-explicit"),
+        pytest.param(
+            "codex", ("--max-turns", "30"), 2, None, id="codex-explicit-matching-default"
+        ),
+        pytest.param("codex", (), EXIT_SUCCESS, 30, id="codex-omitted-default"),
+        pytest.param("claude", ("--max-turns", "5"), EXIT_SUCCESS, 5, id="claude-explicit"),
+    ],
+)
+def test_max_turns_handling_across_backends(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    per_cli_backends,
+    cli: str,
+    extra: tuple[str, ...],
+    expected_exit: int,
+    expected_max_turns: int | None,
+) -> None:
     from booley.config.agent import AgentSettings
 
-    built, calls = per_cli_backends(
-        AgentSettings(
-            default_cli="claude",
-            clis=("claude", "codex"),
-            auth={"claude": "subscription", "codex": "api_key"},
-            specialist_models={"reviewer": "gpt-6-luna"},
+    class DefaultTurnsSpecialist(ReviewSpecialist):
+        name = "reviewer"
+        default_max_turns = 30
+
+    _built, calls = per_cli_backends(AgentSettings(default_cli=cli))
+    result = _launch(DefaultTurnsSpecialist(), tmp_path, *extra)
+    err = capsys.readouterr().err
+
+    assert result.exit_code == expected_exit
+    if expected_exit == 2:
+        assert calls == []
+        assert "--max-turns is not supported on the codex Agent CLI" in result.report_text
+        assert "--max-turns is not supported on the codex Agent CLI" in err
+    else:
+        assert len(calls) == 1 and calls[0][1].max_turns == expected_max_turns
+
+
+@pytest.mark.parametrize("case", ["claude-not-logged-in", "claude-refused"])
+def test_max_turns_refused_when_model_list_falls_back_to_codex(
+    tmp_path: Path, per_cli_backends, logins, case: str
+) -> None:
+    if case == "claude-not-logged-in":
+        logins.update({"codex"})
+        _built, calls = per_cli_backends(_list_settings())
+    else:
+        logins.update({"claude", "codex"})
+        _built, calls = per_cli_backends(
+            _list_settings(), respond=_refuse_model("claude-opus-5-5")
         )
+
+    result = _launch(_named("reviewer"), tmp_path, "--max-turns", "3")
+
+    assert result.exit_code == 2
+    assert not any(cli == "codex" for cli, _params in calls)
+    assert "--max-turns" in result.report_text and "codex" in result.report_text
+    assert "Diagnostic:" not in result.report_text
+    assert "ValueError" not in result.report_text
+
+
+def test_reviewer_multi_guide_max_turns_fallback_refuses_without_retry_or_diagnostic(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins
+) -> None:
+    import subprocess
+
+    from booley.specialists.reviewer import ReviewerSpecialist
+
+    logins.update({"claude", "codex"})
+    _built, calls = per_cli_backends(_list_settings(), respond=_refuse_model("claude-opus-5-5"))
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".booley").mkdir()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
+    rtl = tmp_path / "rtl" / "dut.sv"
+    rtl.parent.mkdir()
+    rtl.write_text("module dut; endmodule\n", encoding="utf-8")
+    (tmp_path / "dut.core").write_text(
+        "CAPI=2:\nname: ::dut\nfilesets:\n  rtl: {files: [rtl/dut.sv]}\n"
+        "targets:\n  default: {filesets: [rtl], toplevel: dut}\n",
+        encoding="utf-8",
+    )
+
+    result = ReviewerSpecialist().execute_cli(
+        [
+            "--project",
+            str(tmp_path),
+            "--category",
+            "rtl",
+            "--focus",
+            "bugs",
+            "--scope",
+            "rtl/dut.sv",
+            "--max-turns",
+            "3",
+        ]
+    )
+
+    assert result.exit_code == 2
+    assert not any(cli == "codex" for cli, _params in calls)
+    report = result.outcome.report_text
+    assert "--max-turns is not supported on the codex Agent CLI" in report
+    assert "Diagnostic:" not in report
+    assert "retrying it once" not in report
+    assert not list((tmp_path / ".booley").rglob("*.log"))
+
+
+def _picked_at_launch(monkeypatch, venue=RuntimeLocation.HOST, **fields: Any):
+    """Settings that name no default CLI, at *venue* (the host offers every Agent CLI)."""
+    from booley.config.agent import AgentSettings
+
+    place(monkeypatch, venue)
+    return AgentSettings(default_picked_at_launch=True, **fields)
+
+
+@pytest.mark.parametrize("default", ["named", "picked-at-launch"])
+def test_specialist_launch_runs_on_its_models_cli(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, default: str
+) -> None:
+    from booley.config.agent import AgentSettings
+
+    logins.update({"claude", "codex"})
+    fields: dict[str, Any] = {
+        "auth": {"claude": "subscription", "codex": "api_key"},
+        "specialist_models": {"reviewer": "gpt-6-luna"},
+        "codex_effort": "medium",
+    }
+    built, calls = per_cli_backends(
+        AgentSettings(default_cli="claude", **fields)
+        if default == "named"
+        else _picked_at_launch(monkeypatch, **fields)
     )
 
     assert _launch(_named("reviewer"), tmp_path).exit_code == EXIT_SUCCESS
@@ -232,7 +398,7 @@ def test_specialist_launch_runs_on_its_models_cli(tmp_path: Path, per_cli_backen
     assert (reviewer_cli, reviewer.model, reviewer.reasoning_effort) == (
         "codex",
         "gpt-6-luna",
-        "high",
+        "medium",
     )
     assert (coverage_cli, coverage.model, coverage.reasoning_effort) == (
         "claude",
@@ -243,12 +409,114 @@ def test_specialist_launch_runs_on_its_models_cli(tmp_path: Path, per_cli_backen
     assert built == [("claude", "subscription"), ("codex", "api_key")]
 
 
+@pytest.mark.parametrize(
+    ("logged_in", "cli", "model", "effort"),
+    [
+        pytest.param({"claude", "codex"}, "claude", "claude-opus-5-5", None, id="both"),
+        pytest.param({"codex"}, "codex", "gpt-6.1-sol", "high", id="codex-only"),
+    ],
+)
+def test_unpinned_specialist_runs_on_the_first_usable_cli(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, logged_in, cli, model, effort
+) -> None:
+    """No ``[models]`` entry and no named default: the first signed-in CLI, Claude first."""
+    logins.update(logged_in)
+    _built, calls = per_cli_backends(_picked_at_launch(monkeypatch))
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert result.exit_code == EXIT_SUCCESS
+    assert [(c, p.model, p.reasoning_effort) for c, p in calls] == [(cli, model, effort)]
+    assert result.detail["specialist_model"] == {"model": model, "agent_cli": cli}
+
+
+@pytest.mark.parametrize(
+    ("pin", "logged_in", "venue"),
+    [
+        pytest.param("gpt-6.1-sol", {"claude"}, RuntimeLocation.HOST, id="pinned-codex-unusable"),
+        pytest.param(None, set(), RuntimeLocation.HOST, id="nothing-usable"),
+        # A hand-written Sandbox with no BOOLEY_AGENT_APP offers no Agent CLI.
+        pytest.param(None, {"claude"}, RuntimeLocation.HAND_WRITTEN_SANDBOX, id="nothing-offered"),
+    ],
+)
+def test_unusable_cli_fails_the_launch_before_any_call(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, pin, logged_in, venue
+) -> None:
+    from booley.runtime import auth_token
+
+    logins.update(logged_in)
+    models = {"reviewer": pin} if pin else {}
+    for name in ("BOOLEY_AGENT_APP", "BOOLEY_AGENT_CLIS", "BOOLEY_PRIMARY_AUTH"):
+        monkeypatch.delenv(name, raising=False)
+    settings = _picked_at_launch(monkeypatch, venue, specialist_models=models)
+    _built, calls = per_cli_backends(settings)
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert calls == []
+    assert result.exit_code == 2
+    report = result.report_text
+    assert report.startswith("reviewer failed: AgentAuthError: ")
+    codex_fix = auth_token.missing_credential_fix("codex", "subscription")
+    if pin:
+        assert "`[models] reviewer`" in report and codex_fix in report
+    elif venue is RuntimeLocation.HOST:
+        assert auth_token.missing_credential_fix("claude", "subscription") in report
+        assert codex_fix in report
+    else:
+        assert "this Sandbox offers no Agent CLI" in report
+
+
+@pytest.mark.parametrize(
+    ("policy", "pin", "runs"),
+    [
+        pytest.param("visitor", None, True, id="visitor-unpinned"),
+        pytest.param("visitor", "claude-opus-5-5", True, id="visitor-pinned"),
+        pytest.param("subscription", None, False, id="subscription-ignores-it"),
+    ],
+)
+def test_visitor_bearer_token_makes_claude_usable(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, policy, pin, runs
+) -> None:
+    """``visitor`` leaves Claude its own precedence, an inherited bearer token included."""
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "bearer")
+    models = {"reviewer": pin} if pin else {}
+    settings = _picked_at_launch(monkeypatch, auth={"claude": policy}, specialist_models=models)
+    _built, calls = per_cli_backends(settings)
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert result.exit_code == (EXIT_SUCCESS if runs else 2)
+    assert [cli for cli, _params in calls] == (["claude"] if runs else [])
+
+
+def test_gateway_pin_without_gateway_settings_names_the_missing_setting(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins
+) -> None:
+    """No sign-in serves the gateway, so the failure names the gateway setting instead."""
+    from booley.config.gateway import GATEWAY_FORWARDED_ENV
+
+    for name in GATEWAY_FORWARDED_ENV:
+        monkeypatch.delenv(name, raising=False)
+    settings = _picked_at_launch(
+        monkeypatch, auth={"codex": "gateway"}, specialist_models={"reviewer": "gpt-6.1-sol"}
+    )
+    _built, calls = per_cli_backends(settings)
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert (calls, result.exit_code) == ([], 2)
+    assert "`[models] reviewer`" in result.report_text
+    assert "BOOLEY_GATEWAY_URL" in result.report_text
+    assert "codex login" not in result.report_text
+
+
 @pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "built_in"])
 def test_refused_model_raises_refusal_and_tries_no_other_model(
     tmp_path: Path, per_cli_backends, pinned: bool
 ) -> None:
     from booley.config.agent import AgentSettings
-    from booley.runtime.agent_errors import model_unavailable_error
+    from booley.runtime.agents import model_unavailable_error
 
     refused = "gpt-6-luna" if pinned else "gpt-built-in"  # no `[models]` key selects the latter
 
@@ -259,9 +527,7 @@ def test_refused_model_raises_refusal_and_tries_no_other_model(
         )
 
     _built, calls = per_cli_backends(
-        AgentSettings(
-            default_cli="codex", clis=("codex",), specialist_models={"reviewer": "gpt-6-luna"}
-        ),
+        AgentSettings(default_cli="codex", specialist_models={"reviewer": "gpt-6-luna"}),
         respond=refuse,
     )
 
@@ -276,7 +542,7 @@ def test_refused_model_raises_refusal_and_tries_no_other_model(
         assert "`[models] reviewer`" in report
         assert "Protected Input" in report
     else:
-        assert "`[agent] default`" in report
+        assert "use an account that can run it." in report
     assert "model_not_found" not in report
     assert (
         "booley.toml is a Protected Input, so change it before the next measurement. Diagnostic: "
@@ -298,7 +564,7 @@ def _refusal_memory() -> dict:
     fixture setup, on a base that predates the list form.
     """
     try:
-        from booley.runtime import model_fallback
+        from booley.runtime.agents import _fallback as model_fallback
     except ImportError:
         return {}
     # The module-global refusal memory has no public reset; each test must start it empty.
@@ -307,9 +573,11 @@ def _refusal_memory() -> dict:
 
 @pytest.fixture
 def logins(monkeypatch):
-    """Set which Agent CLIs have a login; the process refusal memory starts empty."""
+    """Set which Agent CLIs have a login, on the host (which offers every Agent CLI); the
+    process refusal memory starts empty."""
     from booley.runtime import auth_token
 
+    place(monkeypatch, RuntimeLocation.HOST)
     logged_in: set[str] = set()
     monkeypatch.setattr(
         auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in, raising=False
@@ -320,21 +588,21 @@ def logins(monkeypatch):
     refused.clear()
 
 
-def _list_settings(models=_OPUS_THEN_LUNA, *, clis=("claude", "codex"), default="claude"):
+def _list_settings(models=_OPUS_THEN_LUNA, *, codex_effort: str | None = None):
     from booley.config.agent import AgentSettings
 
+    extra = {"codex_effort": codex_effort} if codex_effort is not None else {}
     return AgentSettings(
-        default_cli=default,
-        clis=clis,
         auth={"claude": "subscription", "codex": "api_key"},
         specialist_models={"reviewer": tuple(models)},
+        **extra,
     )
 
 
 def _refuse_model(refused: str):
     """A backend reply that refuses *refused* as the real backends do, else approves."""
     from booley.core.models import AgentResult
-    from booley.runtime.agent_errors import model_unavailable_error
+    from booley.runtime.agents import model_unavailable_error
 
     def respond(params: AgentCallParams):
         if params.model == refused:
@@ -346,28 +614,44 @@ def _refuse_model(refused: str):
 
 
 @pytest.mark.parametrize(
-    ("logged_in", "clis", "default"),
+    ("logged_in", "venue", "reason"),
     [
-        ({"codex"}, ("claude", "codex"), "claude"),  # Claude has no login
-        ({"claude", "codex"}, ("codex",), "codex"),  # Claude is not in [agent] clis
+        pytest.param(
+            {"codex"},
+            RuntimeLocation.HOST,
+            "Agent CLI claude is not logged in",
+            id="claude-not-logged-in",
+        ),
+        pytest.param(
+            {"claude", "codex"},
+            RuntimeLocation.HAND_WRITTEN_SANDBOX,
+            "this Sandbox does not offer Agent CLI claude",
+            id="claude-not-offered",
+        ),
     ],
 )
 def test_model_list_skips_entry_whose_cli_cannot_run(
-    tmp_path: Path, per_cli_backends, logins, logged_in, clis, default
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, logged_in, venue, reason
 ) -> None:
+    """A list entry is skipped without a model call when its CLI has no login, or when
+    the Sandbox does not offer it (a hand-written spec offers only BOOLEY_AGENT_APP)."""
     logins.update(logged_in)
-    _built, calls = per_cli_backends(_list_settings(clis=clis, default=default))
+    place(monkeypatch, venue)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    _built, calls = per_cli_backends(_list_settings(codex_effort="medium"))
 
     result = _launch(_named("reviewer"), tmp_path)
 
     assert result.exit_code == EXIT_SUCCESS
-    # No model call for the skipped Claude entry; Luna runs with Codex's effort.
+    # No model call for the skipped Claude entry; Luna runs with Codex's configured effort.
     assert [(cli, p.model, p.reasoning_effort) for cli, p in calls] == [
-        ("codex", "gpt-6-luna", "high")
+        ("codex", "gpt-6-luna", "medium")
     ]
     note = result.detail["specialist_model"]
     assert note["model"] == "gpt-6-luna"
     assert note["fallback"]["first_choice"] == "claude-opus-5-5"
+    assert note["fallback"]["skipped"] == [{"model": "claude-opus-5-5", "reason": reason}]
 
 
 def test_model_list_fallback_keeps_the_session_of_the_model_that_ran(
@@ -421,10 +705,7 @@ def test_model_list_refusal_moves_on_and_is_remembered(
     ]
     fallback = second.detail["specialist_model"]["fallback"]
     assert fallback["skipped"] == [
-        {
-            "model": "claude-opus-5-5",
-            "reason": "refused by the provider earlier in this process",
-        }
+        {"model": "claude-opus-5-5", "reason": "refused by the provider earlier in this process"}
     ]
 
 
@@ -492,11 +773,7 @@ def test_single_model_value_ignores_list_memory_and_never_falls_back(
     # ... yet a string pin for Luna still calls it once, and its refusal tries nothing else.
     earlier = len(list_calls)  # the fixture's call log is shared across installs
     _built, calls = per_cli_backends(
-        AgentSettings(
-            default_cli="claude",
-            clis=("claude", "codex"),
-            specialist_models={"reviewer": "gpt-6-luna"},
-        ),
+        AgentSettings(default_cli="claude", specialist_models={"reviewer": "gpt-6-luna"}),
         respond=_refuse_model("gpt-6-luna"),
     )
     result = _launch(_named("reviewer"), tmp_path)
@@ -530,6 +807,33 @@ def test_specialist_result_and_evidence_record_model_and_fallback(
     assert "Ran on gpt-6-luna instead of claude-opus-5-5" in result.report_text
 
 
+def test_specialist_fallback_note_publishes_once_with_verdict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], per_cli_backends, logins
+) -> None:
+    """A Specialist verdict plus its fallback note publishes once on stdout."""
+    logins.update({"codex"})
+    _built, _calls = per_cli_backends(_list_settings())
+    verdict = "  Target   Status\n  top      PASS\n\nRESULT: PASS"
+
+    class AnnouncedSpecialist(ReviewSpecialist):
+        name = "reviewer"
+        announce_success_report = True
+
+        def _interpret_output(self, output: str, structured: dict | None) -> McpToolResult:
+            return McpToolResult(exit_code=EXIT_SUCCESS, report_text=verdict)
+
+    result = _launch(AnnouncedSpecialist(), tmp_path)
+    captured = capsys.readouterr()
+    expected_note = (
+        "Ran on gpt-6-luna instead of claude-opus-5-5 "
+        "(claude-opus-5-5: Agent CLI claude is not logged in)."
+    )
+
+    assert captured.out == f"{verdict}\n{expected_note}\n"
+    assert captured.err == ""
+    assert result.report_text == f"{verdict}\n{expected_note}"
+
+
 @pytest.mark.parametrize("with_dir", [True, False])
 def test_transcript_path_exists_only_when_a_directory_is_given(tmp_path: Path, with_dir: bool):
     endpoint = ReviewSpecialist()
@@ -544,25 +848,49 @@ def test_transcript_path_exists_only_when_a_directory_is_given(tmp_path: Path, w
         assert path is None
 
 
-@pytest.mark.parametrize("where", ["logs_dir", "project_runtime", "no_project", "no_session"])
+@pytest.mark.parametrize(
+    "where",
+    ["logs_dir", "project_runtime", "no_project", "no_session", "env_project", "linked_worktree"],
+)
 def test_session_id_persists_where_resume_can_find_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
 ):
     """SETUP-F-42: outside Ticket Mode there is no BOOLEY_LOGS_DIR, and returning nothing
     there silently disabled resume, so every retry round cold-started the agent."""
-    from booley.runtime.booley_dir import reset_cache
-
-    logs = tmp_path / "logs"
+    logs = tmp_path / "session-logs"
     logs.mkdir()
     if where == "logs_dir":
         monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
     else:
         monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
+    if where == "linked_worktree":
+        # Session records are Common Booley State: every checkout resumes from main's.
+        main, worktree = enter_worktree(tmp_path, monkeypatch)
+        endpoint = ReviewSpecialist()
+        endpoint._last_session_id = "sess-abc-123"
+        endpoint._persist_session_id("k")
+        expected = main / "common" / ".runtime" / "sessions" / "k.session_id"
+        assert expected.is_file() and expected.read_text(encoding="utf-8") == "sess-abc-123"
+        assert_booley_dir_classified(worktree / ".booley", checkout_only=True)
+        assert_booley_dir_classified(main)
+        return
+    if where == "env_project":
+        active = tmp_path / "active" / ".booley"
+        active.mkdir(parents=True)
+        monkeypatch.setenv("BOOLEY_DIR", str(active))
+        endpoint, expected = (
+            ReviewSpecialist(),
+            active / "common" / ".runtime" / "sessions" / "k.session_id",
+        )
+        endpoint._last_session_id = "sess-abc-123"
+        assert endpoint._session_file_path("k") == expected and not (active / ".runtime").exists()
+        endpoint._persist_session_id("k")
+        assert expected.read_text(encoding="utf-8") == "sess-abc-123"
+        return
     if where == "no_project":
         # No ticket and no Project on disk: nowhere to persist.
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
         monkeypatch.chdir(logs)
-        reset_cache()
     endpoint = ReviewSpecialist()
     # The session id is set by an agent call; this test only covers where it is written.
     endpoint._last_session_id = None if where == "no_session" else "sess-abc-123"
@@ -573,11 +901,11 @@ def test_session_id_persists_where_resume_can_find_it(
     written = {
         "logs_dir": logs / "k.session_id",
         # The autouse _set_booley_dir fixture pins BOOLEY_DIR=tmp_path.
-        "project_runtime": tmp_path / ".runtime" / "sessions" / "k.session_id",
+        "project_runtime": tmp_path / "common" / ".runtime" / "sessions" / "k.session_id",
     }.get(where)
     if written is None:
         assert not list(logs.iterdir())
-        assert not (tmp_path / ".runtime" / "sessions" / "k.session_id").exists()
+        assert not (tmp_path / "common" / ".runtime" / "sessions" / "k.session_id").exists()
     else:
         assert written.read_text(encoding="utf-8") == "sess-abc-123"
 

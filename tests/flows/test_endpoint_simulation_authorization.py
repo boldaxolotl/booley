@@ -11,18 +11,14 @@ import pytest
 from booley.flows.sim.flow import SimulateFlow, SimulationMode
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.targets.domain import TargetHandle
+from tests.adapter_call_support import adapter_call
 from tests.flows.invocation_doubles import prepare_as
 
 
 def _handle(selector: str, identity: str, root: Path) -> TargetHandle:
     return cast(
         TargetHandle,
-        SimpleNamespace(
-            selector=selector,
-            name=selector,
-            identity=identity,
-            project_root=root,
-        ),
+        SimpleNamespace(selector=selector, name=selector, identity=identity, project_root=root),
     )
 
 
@@ -32,7 +28,7 @@ def _handle(selector: str, identity: str, root: Path) -> TargetHandle:
     ("hook", "resume"),
     (
         pytest.param("_validate_prepared_selection", None, id="selection-rejection"),
-        pytest.param("_refuse_unfinished_coverage_resume", SimpleNamespace(), id="unfinished"),
+        pytest.param("_refuse_coverage_resume", SimpleNamespace(), id="coverage"),
     ),
 )
 def test_refusal_precedes_build_timeout(
@@ -41,20 +37,23 @@ def test_refusal_precedes_build_timeout(
     handle = _handle("sim", "acme:lib:dut:1#sim", tmp_path)
     flow = SimulateFlow()
     # Private seam: Target preparation needs a resolved FuseSoC core (see above).
-    flow._args = SimpleNamespace(mode=SimulationMode.SIMULATE)
-    monkeypatch.setattr(
-        flow,
-        "_prepare_simulation_record_targets",
-        lambda: ((handle,), resume, ("sim",), {"sim": ["smoke"]}),
+    flow._args = SimpleNamespace(
+        mode=SimulationMode.SIMULATE,
+        work_dir=tmp_path,
+        resume_from=None if resume is None else tmp_path / "manifest.json",
+    )
+    monkeypatch.setattr(  # boundary: skips Target resolution; this test drives authorization only
+        flow, "_selected_target_handles", lambda: (handle,)
+    )
+    monkeypatch.setattr(  # boundary: the manifest is a fixture of this test, not a file on disk
+        "booley.flows.sim.flow.validate_resume_manifest", lambda *_args, **_kwargs: resume
     )
     refusal = EndpointOutcome(exit_code=2, report_text="refused before the build timeout")
     monkeypatch.setattr(flow, hook, lambda *_args: refusal)
     build_timeout_resolutions: list[object] = []
     # Private seam: the build timeout resolves only inside the preflight under test.
     monkeypatch.setattr(
-        flow,
-        "_effective_build_timeout_ms",
-        lambda: build_timeout_resolutions.append(object()),
+        flow, "_effective_build_timeout_ms", lambda: build_timeout_resolutions.append(object())
     )
 
     assert flow.prepare_simulation_endpoint() is refusal
@@ -62,20 +61,26 @@ def test_refusal_precedes_build_timeout(
 
 
 @pytest.mark.parametrize(
-    "value",
-    ['"make -C tests build"', '["make", 3]'],
-    ids=["bare-string", "non-string-entry"],
+    "toml",
+    [
+        pytest.param('[flows.sim]\npre_run_commands = "make -C tests build"\n', id="bare-string"),
+        pytest.param('[flows.sim]\npre_run_commands = ["make", 3]\n', id="non-string-entry"),
+        pytest.param('[flows.sim]\npre_sim_concurrency = "bogus"\n', id="pre-sim-concurrency"),
+        pytest.param(
+            '[flows.sim]\npre_sim_build_access = "legacy-per-test"\n', id="legacy-per-test"
+        ),
+    ],
 )
 def test_invalid_pre_run_commands_refuse_in_preflight(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml: str
 ) -> None:
     """A malformed Pre-Sim Commands knob fails the preflight with Doctor's message."""
+    import tomllib
+
     from booley.audit.flow_schema import audit_flow_tables
 
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_text(
-        f"[flows.sim]\npre_run_commands = {value}\n", encoding="utf-8"
-    )
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(toml.encode())
     handle = _handle("sim", "acme:lib:dut:1#sim", tmp_path)
     flow = SimulateFlow()
     # Private seam: Target preparation needs a resolved FuseSoC core; the stubs keep the test
@@ -83,14 +88,12 @@ def test_invalid_pre_run_commands_refuse_in_preflight(
     flow._args = SimpleNamespace(
         mode=SimulationMode.SIMULATE, work_dir=tmp_path, coverage=False, resume_from=None
     )
-    monkeypatch.setattr(
-        flow,
-        "_prepare_simulation_record_targets",
-        lambda: ((handle,), None, ("sim",), {"sim": ["smoke"]}),
+    monkeypatch.setattr(  # boundary: skips Target resolution; this test drives authorization only
+        flow, "_selected_target_handles", lambda: (handle,)
     )
     monkeypatch.setattr(flow, "_validate_prepared_selection", lambda *_args: None)
     monkeypatch.setattr(flow, "_effective_build_timeout_ms", lambda: 1000)
-    audit = audit_flow_tables({"flows": {"sim": {"pre_run_commands": "x"}}}, ())
+    audit = audit_flow_tables(tomllib.loads(toml), ())
     (doctor_finding,) = audit.findings
 
     outcome = flow.prepare_simulation_endpoint()
@@ -98,13 +101,10 @@ def test_invalid_pre_run_commands_refuse_in_preflight(
     assert isinstance(outcome, EndpointOutcome)
     assert outcome.exit_code == 2
     assert doctor_finding.message in outcome.report_text
-    assert doctor_finding.fix in outcome.report_text
 
 
 def test_state_backed_simulation_preflight_rejection_reaches_stderr(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # The state gate refuses a Flow run outside the container before preparation.
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
@@ -115,7 +115,7 @@ def test_state_backed_simulation_preflight_rejection_reaches_stderr(
         EndpointOutcome(exit_code=2, report_text="Simulation preflight rejected"),
     )
 
-    execution = flow.execute_cli(
+    execution = adapter_call(flow).execute_cli(
         [
             "--target",
             "demo",

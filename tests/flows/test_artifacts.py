@@ -33,10 +33,7 @@ class TestDurablePublication:
         invocation = tmp_path / "reports/lint/1"
 
         relative = artifacts.publish_bytes(
-            invocation,
-            ("artifacts", "../../target", "run.log"),
-            b"evidence",
-            work_dir=tmp_path,
+            invocation, ("artifacts", "../../target", "run.log"), b"evidence", work_dir=tmp_path
         )
 
         published = tmp_path / relative
@@ -51,12 +48,7 @@ class TestDurablePublication:
         source.write_bytes(b"evidence")
         source.chmod(0o600)
 
-        relative = artifacts.publish_file(
-            invocation,
-            ("copy",),
-            source,
-            work_dir=tmp_path,
-        )
+        relative = artifacts.publish_file(invocation, ("copy",), source, work_dir=tmp_path)
 
         _assert_host_readable(tmp_path / relative)
 
@@ -117,7 +109,7 @@ def _touch(root: Path, *names: str) -> None:
         ((), lambda r: r / "nope.log", ".", None),
         ((), lambda _r: None, ".", None),
         ((), lambda _r: "", ".", None),
-        # A ``..`` form is legitimate (a baseline worktree lives beside the
+        # A ``..`` form is legitimate (a baseline export lives outside the
         # work dir), so it must not be dropped.
         (("outside.log", "project/"), lambda r: r / "outside.log", "project", "../outside.log"),
     ],

@@ -10,9 +10,10 @@ because mapped library cells are black boxes to ``check``; the reported loop
 count is the larger of the two. The final check owns multi-driven nets after
 mapping.
 
-A loop or driver warning from an earlier pass that the completed checks no
-longer find was removed by optimization, not reviewed: it stays actionable
-unless it is a loop the Project declared with ``expected_comb_loops``.
+Loop and driver warnings are informational: Synth Waivers judge each latch,
+loop and multi-driven net from the structure check. One from an earlier pass
+that the completed checks no longer find was removed by optimization, and its
+rationale says so.
 """
 
 from __future__ import annotations
@@ -22,9 +23,22 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
+
+from booley.core.boundary import (
+    BoundaryError,
+    require_bool_value,
+    require_dict,
+    require_int,
+    require_list,
+    require_opt_str,
+    require_str_value,
+)
 
 WarningDisposition = Literal["benign", "advisory", "structural", "informational"]
+_VALID_DISPOSITIONS: frozenset[str] = frozenset(
+    {"benign", "advisory", "structural", "informational"}
+)
 # Identity of one warning group: the `_WarningRecord` fields `_warning_summary` counts by
 # (tool, code, category, disposition, message_sha256, message, original_bytes, truncated, rationale).
 _GroupKey = tuple[str, str | None, str, WarningDisposition, str, str, int, bool, str | None]
@@ -44,19 +58,14 @@ _YOSYS_WARNING_RE = re.compile(r"^(?:Warning:|ABC:\s+Warning:)", re.IGNORECASE)
 # (read_verilog, slang on Yosys 0.70) or `path:line:col: warning: body`
 # (slang on Yosys 0.69).
 _LOCATED_WARNING_RE = re.compile(
-    r"^([^\s:][^:]*):(\d+)(?::\d+)?:\s+warning:\s*(.*)$",
-    re.IGNORECASE,
+    r"^([^\s:][^:]*):(\d+)(?::\d+)?:\s+warning:\s*(.*)$", re.IGNORECASE
 )
 _SLANG_CODE_RE = re.compile(r"\[(-W[\w-]+)\]$")
 _OPENROAD_WARNING_RE = re.compile(
-    r"^\[WARNING(?:\s+([A-Z][A-Z0-9_]*-\d+))?\]\s*(.*)$",
-    re.IGNORECASE,
+    r"^\[WARNING(?:\s+([A-Z][A-Z0-9_]*-\d+))?\]\s*(.*)$", re.IGNORECASE
 )
 _PLAIN_WARNING_RE = re.compile(r"^WARNING:\s*", re.IGNORECASE)
-_YOSYS_CHECK_COMPLETE_RE = re.compile(
-    r"^Found and reported \d+ problems?\.$",
-    re.MULTILINE,
-)
+_YOSYS_CHECK_COMPLETE_RE = re.compile(r"^Found and reported \d+ problems?\.$", re.MULTILINE)
 _BENIGN_STA_0503_RE = re.compile(
     r"^\[WARNING STA-0503\]\s*find_timing_paths -group_count is deprecated\. "
     r"Use -group_path_count instead\.$",
@@ -109,6 +118,26 @@ class WarningGroup:
             detail["rationale"] = self.rationale
         return detail
 
+    @classmethod
+    def from_detail(cls, raw: Mapping[str, Any]) -> WarningGroup:
+        """Reconstruct one :class:`WarningGroup` from its serialized detail mapping."""
+        d = require_dict(raw, field="warning_group")
+        disp = require_str_value(d.get("disposition"), field="disposition")
+        if disp not in _VALID_DISPOSITIONS:
+            raise BoundaryError(f"unsupported warning disposition: {disp!r}")
+        return cls(
+            tool=require_str_value(d.get("tool"), field="tool"),
+            code=require_opt_str(d, "code"),
+            category=require_str_value(d.get("category"), field="category"),
+            disposition=cast(WarningDisposition, disp),
+            message=require_str_value(d.get("message"), field="message", allow_empty=True),
+            message_sha256=require_str_value(d.get("message_sha256"), field="message_sha256"),
+            original_bytes=_non_negative_warning_int(d.get("original_bytes"), "original_bytes"),
+            truncated=require_bool_value(d.get("truncated"), field="truncated"),
+            count=_non_negative_warning_int(d.get("count"), "count"),
+            rationale=require_opt_str(d, "rationale"),
+        )
+
 
 @dataclass(frozen=True)
 class WarningSummary:
@@ -148,6 +177,45 @@ class WarningSummary:
         if include_representatives:
             detail["representatives"] = [item.to_detail() for item in self.representatives]
         return detail
+
+    @classmethod
+    def from_detail(
+        cls, raw: Mapping[str, Any], *, actionable_unique_warnings: int | None = None
+    ) -> WarningSummary:
+        """Reconstruct one :class:`WarningSummary` from its serialized detail mapping."""
+        d = require_dict(raw, field="warning_summary")
+        reps = tuple(
+            WarningGroup.from_detail(item)
+            for item in require_list(d.get("representatives", []), field="representatives")
+        )
+        actionable = (
+            actionable_unique_warnings
+            if actionable_unique_warnings is not None
+            else sum(item.disposition in {"advisory", "structural"} for item in reps)
+        )
+        return cls(
+            total_warnings=_non_negative_warning_int(d.get("total_warnings"), "total_warnings"),
+            unique_warnings=_non_negative_warning_int(d.get("unique_warnings"), "unique_warnings"),
+            by_tool=_non_negative_count_map(d.get("by_tool"), "by_tool"),
+            by_category=_non_negative_count_map(d.get("by_category"), "by_category"),
+            by_disposition=_non_negative_count_map(d.get("by_disposition"), "by_disposition"),
+            representatives=reps,
+            actionable_unique_warnings=actionable,
+        )
+
+
+def _non_negative_warning_int(value: Any, field: str) -> int:
+    parsed = require_int(value, field=field)
+    if parsed < 0:
+        raise BoundaryError(f"{field} must be non-negative, got {value!r}")
+    return parsed
+
+
+def _non_negative_count_map(raw: Any, field: str) -> dict[str, int]:
+    return {
+        require_str_value(k, field=f"{field} key"): _non_negative_warning_int(v, f"{field}[{k!r}]")
+        for k, v in require_dict(raw, field=field).items()
+    }
 
 
 @dataclass(frozen=True)
@@ -197,15 +265,7 @@ def _warning_record(
 ) -> _WarningRecord:
     excerpt, digest, original_bytes, truncated = _message_excerpt(message)
     return _WarningRecord(
-        tool,
-        code,
-        category,
-        disposition,
-        excerpt,
-        digest,
-        original_bytes,
-        truncated,
-        rationale,
+        tool, code, category, disposition, excerpt, digest, original_bytes, truncated, rationale
     )
 
 
@@ -243,7 +303,10 @@ def _category(message: str, code: str | None) -> str:
     lowered = message.lower()
     if "found logic loop in module" in lowered:
         return "combinational_loop"
-    if "multiple conflicting drivers for" in lowered:
+    if (
+        "multiple conflicting drivers for" in lowered
+        or "drivers conflicting with a constant" in lowered
+    ):
         return "multi_driver"
     if code in {"STA-0349", "STA-0441"}:
         return "constraint"
@@ -256,7 +319,7 @@ def _disposition(message: str, category: str) -> tuple[WarningDisposition, str |
     # Unknown warning forms default to "advisory" (actionable), so a new message
     # is never silently ignored; only a known-benign form earns "benign".
     if category in {"combinational_loop", "multi_driver"}:
-        return "structural", None
+        return "informational", None
     if _BENIGN_STA_0503_RE.match(message):
         return (
             "benign",
@@ -318,19 +381,13 @@ def _openroad_records(text: str, project_text: Callable[[str], str]) -> list[_Wa
     return result
 
 
-def _removed_rationale(category: str, seen: int, expected_comb_loops: int) -> str:
-    """Say why a removed structure still matters; only loops have an allowance to declare."""
-    if category != "combinational_loop":
-        verdict = "Removed is not reviewed: check the RTL and fix it."
-    else:
-        verdict = (
-            (
-                "Declared as intentional"
-                if seen <= expected_comb_loops
-                else "Removed is not reviewed: check the RTL, then fix it or declare the count"
-            )
-            + f": [flows.synth].expected_comb_loops (this run {seen}, declared {expected_comb_loops})."
-        )
+def _removed_rationale(category: str) -> str:
+    """Say why a removed structure still matters: the structure check judges it."""
+    verdict = (
+        "Synth Waivers judge the design before optimization."
+        if category == "combinational_loop"
+        else "The structure check fails every multi-driven net before optimization."
+    )
     return (
         f"An earlier synthesis pass reported this; {_REMOVED_EVIDENCE[category]}, "
         f"so optimization removed it. {verdict}"
@@ -338,48 +395,29 @@ def _removed_rationale(category: str, seen: int, expected_comb_loops: int) -> st
 
 
 def _annotate_removed(
-    records: list[_WarningRecord],
-    structural: StructuralConditions,
-    expected_comb_loops: int,
+    records: list[_WarningRecord], structural: StructuralConditions
 ) -> list[_WarningRecord]:
-    """Mark earlier-pass loop and driver warnings the completed checks no longer find.
-
-    They stay actionable, except loops within ``expected_comb_loops``: one more
-    than declared warns again. Multi-driven nets have no allowance.
-    """
+    """Name the judge of earlier-pass loop and driver warnings the completed checks no longer find."""
     if not structural.complete:
         return records
     remaining = {
         "combinational_loop": structural.comb_loops,
         "multi_driver": structural.multi_driven,
     }
-    seen = Counter(item.category for item in records)
-    result: list[_WarningRecord] = []
-    for item in records:
-        if remaining.get(item.category, 1):
-            result.append(item)
-            continue
-        declared = (
-            item.category == "combinational_loop" and seen[item.category] <= expected_comb_loops
-        )
-        result.append(
-            replace(
-                item,
-                disposition="informational" if declared else "advisory",
-                rationale=_removed_rationale(
-                    item.category, seen[item.category], expected_comb_loops
-                ),
-            )
-        )
-    return result
+    return [
+        item
+        if remaining.get(item.category, 1)
+        else replace(item, rationale=_removed_rationale(item.category))
+        for item in records
+    ]
 
 
 def _records(
     sources: Mapping[str, str],
     structural: StructuralConditions,
     project_text: Callable[[str], str],
-    expected_comb_loops: int,
 ) -> list[_WarningRecord]:
+    """Every warning record; loop and driver warnings are informational (the structure check judges them)."""
     records: list[_WarningRecord] = []
     for source in _SOURCE_ORDER:
         text = sources.get(source, "")
@@ -392,11 +430,7 @@ def _records(
         elif source == "final_check":
             records.extend(_yosys_records(text, project_text))
         else:
-            records.extend(
-                _annotate_removed(
-                    _yosys_records(text, project_text), structural, expected_comb_loops
-                )
-            )
+            records.extend(_annotate_removed(_yosys_records(text, project_text), structural))
     return records
 
 
@@ -465,7 +499,7 @@ def _structural_conditions(sources: Mapping[str, str]) -> StructuralConditions:
 
     Both checks must carry the completion marker, otherwise the counts are
     not trusted. The loop count is the larger of the two so a loop that the
-    final check ever reports counts toward ``expected_comb_loops``.
+    final check ever reports is counted.
     """
     premap_check = sources.get("premap_check", "")
     final_check = sources.get("final_check", "")
@@ -487,22 +521,17 @@ def _structural_conditions(sources: Mapping[str, str]) -> StructuralConditions:
 
 
 def parse_synth_diagnostics(
-    sources: Mapping[str, str],
-    project_text: Callable[[str], str] = _as_printed,
-    *,
-    expected_comb_loops: int = 0,
+    sources: Mapping[str, str], project_text: Callable[[str], str] = _as_printed
 ) -> SynthDiagnostics:
     """Parse fresh stage text into bounded warnings and structural conditions.
 
     *project_text* renames the source files a warning message names before
-    warnings are grouped; classification reads the message as printed.
-    ``expected_comb_loops`` is the Project's declared loop count, which also
-    covers earlier-pass loop warnings that optimization removed.
+    warnings are grouped; classification reads the message as printed. Every
+    loop and multi-driven warning is informational: the Synth Waiver verdict
+    fails each unwaived finding.
     """
     structural = _structural_conditions(sources)
     return SynthDiagnostics(
-        warnings=_warning_summary(
-            _records(sources, structural, project_text, expected_comb_loops)
-        ),
+        warnings=_warning_summary(_records(sources, structural, project_text)),
         structural=structural,
     )

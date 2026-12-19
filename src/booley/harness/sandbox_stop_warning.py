@@ -1,4 +1,6 @@
-"""Warn, before ``booley session down`` stops a Sandbox, about Standalone Jobs it will kill.
+"""Warn, before a Sandbox is stopped, about Standalone Jobs that will be killed.
+
+``booley session down``, ``session up --rebuild`` and a replacing ``session refresh`` use it.
 
 A Standalone Job (a ``booley flow`` / ``booley specialist`` run typed in a Sandbox shell)
 dies with its Sandbox. Only the Sandbox can say which of its Job records are still live: the
@@ -6,7 +8,7 @@ PIDs and the PID namespace are the Sandbox's, and the records live under the Boo
 the Sandbox itself mounts (``$BOOLEY_DIR``). So one ``docker exec`` runs a stdlib-only probe
 that lists the live running records; this module formats them for the host user.
 
-The check never blocks: when it cannot read the records it says so and ``session down``
+The check never blocks: when it cannot read the records it says so and the command
 proceeds.
 """
 
@@ -14,17 +16,17 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from time import time as wall_clock
 
 from booley.core.boundary import BoundaryError, as_str_list, require_dict
+from booley.core.timefmt import format_duration
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.runtime import job_records
 from booley.runtime.job_records import JobRecord, JobRecordError, target_arg
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.session_admission import Sandbox
-from booley.runtime.session_runtime import exec_argv
-from booley.runtime.timefmt import format_duration
+from booley.runtime.session import Sandbox, exec_argv
 
 _PROBE_TIMEOUT_S = 15
 _SKIPPED = "warning: skipped the running Standalone Job check: "
@@ -114,16 +116,43 @@ def _parse_probe(stdout: str) -> tuple[list[JobRecord], list[str]]:
     return records, unreadable
 
 
+def _test_args(argv: Sequence[str]) -> tuple[str, ...]:
+    """Return every ``--test`` selector in ``argv`` before ``--``, in order."""
+    tests: list[str] = []
+    index = 0
+    while index < len(argv):
+        word = argv[index]
+        if word == "--":
+            break
+        if word == "--test":
+            if index + 1 < len(argv) and not argv[index + 1].startswith("-"):
+                value = argv[index + 1].strip()
+                if value:
+                    tests.append(value)
+                index += 2
+                continue
+        elif word.startswith("--test="):
+            value = word.removeprefix("--test=").strip()
+            if value:
+                tests.append(value)
+        index += 1
+    return tuple(tests)
+
+
 def _warning_line(record: JobRecord, now: float) -> str:
     """One stderr line naming a Job that stops with the Sandbox."""
     kind = record.argv[1] if len(record.argv) > 1 else "job"
-    target = target_arg(record.argv)
-    target_clause = f"Target {target}, " if target else ""
+    details = [f"run_id {record.run_id}"]
+    if target := target_arg(record.argv):
+        details.append(f"Target {target}")
+    if tests := _test_args(record.argv):
+        details.append(f"Test {','.join(tests)}")
+    details.append(f"worktree {record.work_dir or 'unknown'}")
     started = job_records.parse_stamp(record.started_at)
     elapsed = "unknown" if started is None else format_duration(now - started)
     return (
         f"warning: Standalone Job {kind} {record.endpoint} "
-        f"({target_clause}worktree {record.work_dir or 'unknown'}) "
+        f"({', '.join(details)}) "
         f"has run for {elapsed} and stops with the Sandbox"
     )
 

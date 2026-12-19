@@ -58,6 +58,7 @@ def load_target_test_plan(
     identity: str,
     adapter: str,
     target_plusargs: Collection[str] = (),
+    eda_tool: str | None = None,
 ) -> TargetTestPlan:
     """Read ``tests.toml`` of the checkout at *work_dir* and build *target*'s plan.
 
@@ -66,7 +67,7 @@ def load_target_test_plan(
     sections = load_test_configuration(work_dir)
     section = lookup_target_section(sections, identity)
     return build_target_test_plan(
-        target, section, adapter=adapter, target_plusargs=target_plusargs
+        target, section, adapter=adapter, target_plusargs=target_plusargs, eda_tool=eda_tool
     )
 
 
@@ -98,4 +99,5 @@ def load_checkout_target_test_plan(work_dir: Path | str, target: str) -> TargetT
         identity=handle.identity,
         adapter=simulation_adapter_kind(inspection.eda_tool, inspection.flow_options),
         target_plusargs=plusarg_parameter_names(inspection.parameters),
+        eda_tool=inspection.eda_tool,
     )

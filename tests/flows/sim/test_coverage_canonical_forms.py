@@ -13,31 +13,24 @@ is the shared valid Coverage Record document with literal overrides.
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
 
 from booley.flows.sim.coverage_policy import (
-    ApprovedWaiverSet,
     CoverageCriterion,
     CoverageThreshold,
+    WaiverSet,
     evaluate_coverage_record,
 )
 from booley.flows.sim.coverage_provenance import coverage_digest
-from booley.flows.sim.coverage_record import (
-    DurableTargetIdentity,
-    decode_coverage_point_id,
-)
-from booley.flows.sim.coverage_record_store import (
-    load_coverage_record,
-    publish_coverage_record,
-)
+from booley.flows.sim.coverage_record import DurableTargetIdentity, decode_coverage_point_id
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReference,
     encode_coverage_record_reference,
 )
+from booley.flows.sim.coverage_sqlite import load_coverage_record, publish_coverage_record
 from booley.flows.sim.coverage_waivers import (
     CoverageRepositoryRoots,
     CoverageWaiverConfig,
@@ -138,35 +131,25 @@ def _publish(tmp_path: Path):
     return publish_coverage_record(tmp_path / "record", coverage_record)
 
 
-def test_point_store_lines_golden(tmp_path: Path) -> None:
-    paths = _publish(tmp_path)
-
-    lines = gzip.decompress(paths.points.read_bytes())
-
-    assert "zähler".encode() in lines
-    assert lines.endswith(b"\n")
-    assert _sha256_hex(lines) == "00b20bb72d9afbbe2895a1c27e6afd66f4996c0674b228916b12249f736376e9"
-
-
 def test_manifest_golden(tmp_path: Path) -> None:
     paths = _publish(tmp_path)
     raw = paths.coverage_record.read_bytes()
-    compressed = paths.points.read_bytes()
+    sqlite_bytes = paths.points.read_bytes()
 
-    # zlib builds differ in compressed bytes, so only these two values are normalized.
-    normalized = raw.replace(_sha256_hex(compressed).encode(), b"<gz-sha256>")
+    # SQLite page bytes can vary across SQLite builds, so normalize digest and byte count.
+    normalized = raw.replace(_sha256_hex(sqlite_bytes).encode(), b"<sqlite-sha256>")
     assert normalized != raw
-    length_text = f'"bytes": {len(compressed)},\n    "encoding": "jsonl+gzip"'.encode()
+    length_text = f'"bytes": {len(sqlite_bytes)},\n    "encoding": "sqlite3"'.encode()
     assert normalized.count(length_text) == 1
     normalized = normalized.replace(
-        length_text, b'"bytes": <gz-length>,\n    "encoding": "jsonl+gzip"'
+        length_text, b'"bytes": <sqlite-length>,\n    "encoding": "sqlite3"'
     )
 
     assert b"\\u00e4" in raw
     assert "ä".encode() not in raw
     assert (
         _sha256_hex(normalized)
-        == "9472651ded3ee395d84ff35c65558e8fdb7ab2e6050cbb846b70b03ffddbf340"
+        == "735fd127694353254b51447613800bd4d50ad68d0040ba665281694890cc6478"
     )
     loaded = load_coverage_record(paths.coverage_record)
     assert loaded.summary.manifest_sha256 == f"sha256:{_sha256_hex(raw)}"
@@ -205,25 +188,20 @@ def test_approved_waiver_set_digest_golden(tmp_path: Path) -> None:
     rtl = tmp_path / "rtl-repository"
     project_data = tmp_path / "project-data-repository"
     source = rtl / "rtl" / "counter.sv"
-    source_bytes = b"module counter; endmodule\n"
+    source_bytes = b"module counter;\n" * 9 + b"  logic x;\nendmodule\n"
     waiver_file = project_data / "coverage-waivers" / "rtl" / "counter.sv.toml"
     source.parent.mkdir(parents=True)
     waiver_file.parent.mkdir(parents=True)
     source.write_bytes(source_bytes)
     waiver_file.write_bytes(
-        f'''schema = "booley.coverage-waivers/v1"
-source = "rtl/counter.sv"
-source_sha256 = "sha256:{_sha256_hex(source_bytes)}"
+        f'''schema = "booley.coverage-waivers/v2"
 
-[[approval]]
-id = "counter-basic-block"
-target = "acme:demo:counter:1.0#sim_counter"
+[[waiver]]
 point_id = "{GOLDEN_POINT_ID}"
+target = "acme:demo:counter:1.0#sim_counter"
 reason = "excluded"
 justification = "Reserved behavior of zähler is intentionally excluded."
-approved_by = "verification-owner@example.test"
-approved_at = "2026-08-31T09:00:00Z"
-approval_ref = "review:CR-1042"
+source_lines_sha256 = "sha256:{_sha256_hex(b"  logic x;")}"
 '''.encode()
     )
     roots = CoverageRepositoryRoots(rtl_repository=rtl, project_data_repository=project_data)
@@ -233,7 +211,7 @@ approval_ref = "review:CR-1042"
 
     assert (
         approved.digest
-        == "sha256:a97ff6046fe5ab5a68d099fd37481063c18cbf725fad536269ed3fcd875fa4b1"
+        == "sha256:5a046fd77bd798cd34ff5d7e072734eda20119b2a0d0618f08d5ef4d31cb315f"
     )
     assert (
         load_approved_waiver_set(None, roots, known_targets=()).digest
@@ -250,12 +228,11 @@ def test_criterion_fingerprint_golden() -> None:
         ),
         tests=("smoke",),
     )
-    waivers = ApprovedWaiverSet(
+    waivers = WaiverSet(
         configuration=MappingProxyType(
             {"directory": "waivers-zähler", "anchor": "project_data_repository"}
         ),
         digest="sha256:" + "c" * 64,
-        waivers=(),
     )
 
     evaluated = evaluate_coverage_record(_two_metric_coverage_record(), criterion, waivers)

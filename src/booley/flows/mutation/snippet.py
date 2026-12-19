@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 
-from booley.flows.sim.result import has_simulation_timeout
+from booley.flows.sim.execution import has_simulation_timeout
 
 #: Characters a snippet keeps; the manifest carries a hint, ``log_path`` the full log.
 SNIPPET_MAX_CHARS = 200
@@ -37,6 +37,21 @@ _HEADER_PREFIXES = ("CWD:", "CMD:", "FILTER:", "TESTCASE:")
 #: The banner line ahead of them (``[cocotb simulation: <module> on <tool>]``);
 #: it names the top module or test module, which may contain a failure word.
 _BANNER_RE = re.compile(r"^\[\w+ simulation: ")
+#: Machine-protocol lines emitted by Booley's sim run-halves (JSON verdicts
+#: and CPU telemetry) rather than simulator or testbench output.
+_PROTOCOL_SENTINEL_RE = re.compile(
+    r"^(?:\[(?:COCOTB_RESULTS|SIM_SUMMARY)\]|BOOLEY_SIM_CPU_SECONDS:)"
+)
+
+
+def _is_protocol_sentinel(line: str) -> bool:
+    """True for a machine-protocol line emitted by Booley's sim run-halves."""
+    return bool(_PROTOCOL_SENTINEL_RE.match(line.lstrip()))
+
+
+def _non_sentinel_lines(output: str) -> list[str]:
+    """Return *output* split into lines with machine-protocol sentinel lines removed."""
+    return [line for line in output.splitlines() if not _is_protocol_sentinel(line)]
 
 
 def tail(text: str, max_lines: int) -> str:
@@ -48,8 +63,11 @@ def tail(text: str, max_lines: int) -> str:
 
 
 def tail_snippet(output: str) -> str:
-    """Return the last lines of *output*, capped: a survivor's snippet."""
-    return tail(output, _TAIL_LINES)[-SNIPPET_MAX_CHARS:]
+    """Return the last non-sentinel lines of *output*, capped: a survivor's snippet."""
+    lines = [line for line in _non_sentinel_lines(output) if line.strip()]
+    if not lines:
+        return ""
+    return "\n".join(lines[-_TAIL_LINES:])[-SNIPPET_MAX_CHARS:]
 
 
 def _is_failure_line(line: str) -> bool:
@@ -94,14 +112,12 @@ def detection_snippet(
     test the verdict names; a cocotb batch holds many) failed, else at the
     run's first failure line, or shows the run's tail when it printed none.
     """
-    lines = output.splitlines()
+    lines = _non_sentinel_lines(output)
     if timed_out:
         anchor = next((i for i, line in enumerate(lines) if has_simulation_timeout(line)), None)
         if anchor is None:
             stopped = f"{test_name}: ran past its time limit and was stopped"
-            return "\n".join(filter(None, (stopped, tail(output, _TAIL_LINES))))[
-                :SNIPPET_MAX_CHARS
-            ]
+            return "\n".join(filter(None, (stopped, tail_snippet(output))))[:SNIPPET_MAX_CHARS]
     else:
         anchor = _first_failure(lines, killing_test)
         if anchor is None:

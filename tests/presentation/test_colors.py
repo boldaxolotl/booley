@@ -59,18 +59,6 @@ def test_hyperlink_wraps_only_with_colors_and_a_uri(monkeypatch, enabled, uri, e
 
 
 @pytest.mark.parametrize(
-    ("term_program", "expected"),
-    [("vscode", True), ("vsCode", True), ("iTerm.app", False), (None, False)],
-)
-def test_in_vscode_reads_term_program(monkeypatch, term_program, expected):
-    if term_program is None:
-        monkeypatch.delenv("TERM_PROGRAM", raising=False)
-    else:
-        monkeypatch.setenv("TERM_PROGRAM", term_program)
-    assert colors.in_vscode() is expected
-
-
-@pytest.mark.parametrize(
     ("no_color", "term", "expected"),
     [("1", "xterm", False), (None, "dumb", False), (None, "xterm", True)],
     ids=["no-color", "dumb-terminal", "capable-terminal"],

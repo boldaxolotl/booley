@@ -3,61 +3,62 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.commit_policy import stealth_choice_unset
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.path_links import is_link_or_junction
 from booley.runtime import platform_paths, runtime_context
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
-from booley.runtime.git import stealth_exclude_names
 from booley.runtime.git_environment import inherited_git_environment
-from booley.runtime.project_gitignore import project_transient_pattern
 from booley.runtime.project_repositories import is_git_worktree_root, run_git
 
-_SEEDS = (".gitignore", "booley.toml", "tests.toml", "FUSESOC_IGNORE")
+_SEEDS = (
+    booley_dir_parts.BOOLEY_TOML,
+    booley_dir_parts.TESTS_TOML,
+    booley_dir_parts.FUSESOC_IGNORE,
+)
 _OPTIONAL = (
-    "AGENTS.md",
-    "doctor-waivers.toml",
-    "SETUP-PLAN.md",
-    "pipeline.toml",
-    "configs.toml",
+    booley_dir_parts.GITIGNORE,
+    booley_dir_parts.AGENTS_MD,
+    booley_dir_parts.DOCTOR_WAIVERS_TOML,
+    booley_dir_parts.PIPELINE_TOML,
 )
 _INPUT_TREES = (
-    "cores",
-    "selftest",
-    "hooks",
-    "generators",
-    "mcp_tools",
-    "docker",
-    "tickets/history",
+    booley_dir_parts.CORES,
+    booley_dir_parts.SELFTEST,
+    booley_dir_parts.HOOKS,
+    booley_dir_parts.GENERATORS,
+    booley_dir_parts.MCP_TOOLS,
 )
 
 
-def fix() -> str:
+def fix(checkout: Path | None = None) -> str:
     """Return the repair hint, naming where `booley init` runs at the time of the call.
 
     Sandbox ``booley init`` never inspects trackability, so a hand-written Sandbox
-    is sent to ``booley doctor`` alone.
+    is sent to ``booley doctor`` alone. Host ``booley init`` inspects it again and
+    host Doctor does not, so the host is sent to ``booley init`` alone.
     """
-    if runtime_context.runtime_location() is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
+    location = runtime_context.runtime_location()
+    if location is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
         rerun = "booley doctor"
+    elif location is runtime_context.RuntimeLocation.HOST:
+        rerun = runtime_context.booley_init_hint(checkout=checkout)
     else:
-        rerun = f"{runtime_context.booley_init_hint()} or booley doctor"
+        rerun = f"{runtime_context.booley_init_hint(checkout=checkout)} or booley doctor"
+    first = ""
+    if checkout is not None and os.path.lexists(
+        booley_dir_parts.LEFTOVER_GIT.under(checkout / BOOLEY_DIR_NAME)
+    ):
+        # Un-ignoring a repository would commit it as an embedded gitlink.
+        first = f"once {BOOLEY_DIR_NAME}/ is no longer its own repository, "
     return (
-        "edit the reported exclusion (including excluded ancestors) to allow the named paths, "
+        f"{first}edit the reported exclusion (including excluded ancestors) to allow the named paths, "
         f"then rerun {rerun}"
     )
-
-
-STEALTH_UNSET = (
-    "git info/exclude hides /{name}, but booley.toml leaves [stealth] enabled unset, "
-    "so Stealth Mode is off (commit messages are not checked)"
-)
-STEALTH_UNSET_FIX = (
-    "keep Stealth Mode: add `[stealth] enabled = true` to booley.toml and rerun booley init; "
-    "or record it off with `enabled = false`"
-)
 
 
 @dataclass(frozen=True)
@@ -80,7 +81,6 @@ class IgnoredInputs:
     line: int
     pattern: str
     paths: tuple[str, ...]
-    history: bool
     source_identity: str
 
     @property
@@ -159,7 +159,9 @@ def _query_paths(
     for path in paths:
         boundary = next((link for link in links if (owner / path).is_relative_to(link)), None)
         if boundary is None:
-            if any(parent.is_symlink() for parent in (owner / path).parents if parent != owner):
+            if any(
+                is_link_or_junction(parent) for parent in (owner / path).parents if parent != owner
+            ):
                 errors.append(
                     f"trackability inspection incomplete at {owner / path}: symlink ancestor"
                 )
@@ -202,26 +204,22 @@ def _owner(directory: Path) -> Path:
     return Path(result.stdout.strip()).resolve()
 
 
-def _walk_inputs(
-    directory: Path, selected: Path, owners: set[Path], errors: list[str]
-) -> list[Path]:
+def _walk_inputs(directory: Path, owners: set[Path], errors: list[str]) -> list[Path]:
     """Walk only audited input trees; prune transient directories before recursion."""
     paths = []
     try:
         with os.scandir(directory) as entries:
             children = sorted(entries, key=lambda entry: entry.name)
         for entry in children:
-            path = Path(entry.path)
-            relative = path.relative_to(selected).as_posix()
-            if entry.name == ".git":
+            if entry.name in {".git", "__pycache__"}:
                 continue
-            if entry.is_dir(follow_symlinks=False):
-                if project_transient_pattern(relative + "/probe"):
-                    continue
+            path = Path(entry.path)
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode) and not is_link_or_junction(info):
                 if not _discover_owner(path, owners, errors):
                     continue
-                paths.extend(_walk_inputs(path, selected, owners, errors))
-            elif not project_transient_pattern(relative):
+                paths.extend(_walk_inputs(path, owners, errors))
+            elif not entry.name.endswith(".pyc"):
                 paths.append(path)
     except OSError as exc:
         errors.append(f"trackability inspection incomplete at {directory}: {exc}")
@@ -240,41 +238,38 @@ def _discover_owner(directory: Path, owners: set[Path], errors: list[str]) -> bo
 
 
 def _candidates(selected: Path, owners: set[Path], errors: list[str]) -> list[Path]:
-    paths = [selected / name for name in _SEEDS]
+    paths = [entry.under(selected) for entry in _SEEDS]
     paths.extend(
-        selected / name
-        for name in _OPTIONAL
-        if (selected / name).is_file() or (selected / name).is_symlink()
+        path
+        for path in (entry.under(selected) for entry in _OPTIONAL)
+        if path.is_file() or is_link_or_junction(path, fail_closed=False)
     )
-    for name in _INPUT_TREES:
-        directory = selected / name
-        if directory.is_symlink():
+    for entry in _INPUT_TREES:
+        directory = entry.under(selected)
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(f"trackability inspection incomplete at {directory}: {exc}")
+            continue
+        if is_link_or_junction(info):
             paths.append(directory)
-        elif directory.is_dir() and _discover_owner(directory, owners, errors):
-            paths.extend(_walk_inputs(directory, selected, owners, errors))
+        elif stat.S_ISDIR(info.st_mode) and _discover_owner(directory, owners, errors):
+            paths.extend(_walk_inputs(directory, owners, errors))
     return paths
 
 
-def _groups(
-    owner: Path,
-    role: str,
-    selected: Path,
-    matches: tuple[IgnoreMatch, ...],
-    embedded: bool,
-) -> list[IgnoredInputs]:
+def _groups(owner: Path, role: str, matches: tuple[IgnoreMatch, ...]) -> list[IgnoredInputs]:
     if not matches:
         return []
-    grouped: dict[tuple[str, int, str, str], list[str]] = {}
+    grouped: dict[tuple[str, int, str], list[str]] = {}
     info_exclude = Path(
         os.fsdecode(_git(owner, ["rev-parse", "--git-path", "info/exclude"])).removesuffix("\n")
     )
     info_exclude = (owner / info_exclude).resolve()
     for match in matches:
-        path = owner / match.path
-        family = ""
-        if embedded:
-            family = "tickets/history" if path.is_relative_to(selected / "tickets/history") else ""
-        key = (match.source, match.line, match.pattern, family)
+        key = (match.source, match.line, match.pattern)
         grouped.setdefault(key, []).append(match.path)
     return [
         IgnoredInputs(
@@ -284,10 +279,9 @@ def _groups(
             line,
             pattern,
             tuple(paths),
-            bool(family),
             _source_identity(owner, source, info_exclude),
         )
-        for (source, line, pattern, family), paths in grouped.items()
+        for (source, line, pattern), paths in grouped.items()
     ]
 
 
@@ -307,32 +301,15 @@ def _inspect_owner(
 ) -> tuple[IgnoreMatch, ...]:
     links = _gitlinks(owner)
     for link in links:
-        if not any(link.is_relative_to(selected / name) for name in _INPUT_TREES):
+        if not any(link.is_relative_to(entry.under(selected)) for entry in _INPUT_TREES):
             continue
-        relative = link.relative_to(selected).as_posix()
-        if not project_transient_pattern(relative + "/probe") and not is_git_worktree_root(link):
+        if "__pycache__" not in link.relative_to(selected).parts and not is_git_worktree_root(
+            link
+        ):
             errors.append(f"trackability inspection incomplete at unavailable submodule {link}")
     paths, query_errors = _query_paths(owner, tuple(candidates), links)
     errors.extend(query_errors)
     return _matches(owner, paths)
-
-
-def unrecorded_stealth_exclusions(root: Path, booley_dir: Path) -> tuple[str, ...]:
-    """Booley Directory names ``info/exclude`` hides in a Project that never chose Stealth.
-
-    Stealth Mode used to default on, so ``booley init`` hid the Booley Directory
-    without recording ``[stealth] enabled``. A missing key now means off, which
-    silently stops the commit check there. Unreadable Git metadata yields no names:
-    the trackability inspection reports repository access problems itself.
-    """
-    if not stealth_choice_unset(root, booley_dir=booley_dir):
-        return ()
-    try:
-        relative = os.fsdecode(_git(root, ["rev-parse", "--git-path", "info/exclude"]))
-        lines = (root / relative.removesuffix("\n")).read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return ()
-    return tuple(name for name in stealth_exclude_names(root) if f"/{name}" in lines)
 
 
 def inspect_project_trackability(
@@ -340,18 +317,17 @@ def inspect_project_trackability(
 ) -> TrackabilityInspection:
     """Inspect durable inputs in their physical owners without changing repository policy."""
     selected = (
-        booley_dir if booley_dir is not None else resolve_checkout_booley_dir(root)
+        booley_dir if booley_dir is not None else BooleyPaths.for_checkout(root).checkout_dir
     ).resolve()
     root = root.resolve()
     errors: list[str] = []
     ignored: list[IgnoredInputs] = []
     try:
-        primary = _owner(selected)
-        owners = {primary}
-        paths = _candidates(selected, owners, errors)
         rtl_owner = _owner(root)
-        owners.add(rtl_owner)
-        embedded = primary == rtl_owner
+        # Only a BOOLEY_DIR outside the Project Root can belong to another repository.
+        primary = rtl_owner if selected.is_relative_to(root) else _owner(selected)
+        owners = {primary, rtl_owner}
+        paths = _candidates(selected, owners, errors)
         batches: dict[Path, list[str]] = {owner: [] for owner in sorted(owners)}
         for path in sorted(set(paths)):
             owner = max((o for o in owners if path.is_relative_to(o)), key=lambda o: len(o.parts))
@@ -362,9 +338,7 @@ def inspect_project_trackability(
                 role = "RTL repository" if owner == rtl_owner else "Booley repository"
                 if owner not in {primary, rtl_owner}:
                     role += f" ({owner.relative_to(selected).as_posix()})"
-                ignored.extend(
-                    _groups(owner, role, selected, matches, embedded and owner == primary)
-                )
+                ignored.extend(_groups(owner, role, matches))
             except OSError as exc:
                 errors.append(str(exc))
     except (OSError, RuntimeError) as exc:

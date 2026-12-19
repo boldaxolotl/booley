@@ -34,7 +34,7 @@ retain_evidence() {
         files+=("$work/$single")
       fi
     done
-    for directory in abc-control collision-preserve collision-attribute comb-loop repair-off repair-on; do
+    for directory in abc-control collision-preserve collision-attribute comb-loop tristate repair-off repair-on; do
       if (( status == 0 )) || test -d "$work/$directory"; then
         files+=("$work/$directory")
       fi
@@ -94,7 +94,8 @@ from pathlib import Path
 
 from booley.flows.synth.backends.openroad.timing import OpenRoadPdk, write_openroad_script
 from booley.flows.synth.backends.pipeline import SynthSpec
-from booley.flows.synth.backends.yosys.core import _build_yosys_script
+from booley.flows.synth.backends.yosys.core import build_yosys_script
+from booley.flows.synth.backends.yosys.tristate import write_tristate_map
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.timing import StaTimingConfig
 
@@ -122,11 +123,12 @@ def probe_spec(design: str, liberty_path: Path, abc_recipe: str | None) -> Synth
     )
 
 
-yosys_script = _build_yosys_script(
+yosys_script = build_yosys_script(
     probe_spec("dut", liberty, "balanced"),
     sources=[work / "dut.v"],
     inc_dirs=[],
     work_dir=work,
+    tristate_buffer=write_tristate_map(liberty, work),
 )
 write_yosys_script(work / "synth.ys", yosys_script)
 undriven_script = yosys_script.replace(
@@ -138,11 +140,12 @@ write_yosys_script(work / "synth-undriven.ys", undriven_script)
 
 abc_control_dir = work / "abc-control"
 abc_control_dir.mkdir()
-abc_control_script = _build_yosys_script(
+abc_control_script = build_yosys_script(
     probe_spec("dut", liberty, "balanced"),
     sources=[work / "dut.v"],
     inc_dirs=[],
     work_dir=abc_control_dir,
+    tristate_buffer=write_tristate_map(liberty, abc_control_dir),
 )
 abc_control_script = abc_control_script.replace(
     " -dont_use FA_X1 -dont_use HA_X1", ""
@@ -168,11 +171,12 @@ def write_collision_case(label: str, design_name: str, rtl: str) -> None:
     run_dir.mkdir()
     source = run_dir / "dut.v"
     source.write_text(rtl, encoding="utf-8")
-    script = _build_yosys_script(
+    script = build_yosys_script(
         probe_spec(design_name, collision_liberty, None),
         sources=[source],
         inc_dirs=[],
         work_dir=run_dir,
+        tristate_buffer=write_tristate_map(collision_liberty, run_dir),
     )
     write_yosys_script(run_dir / "synth.ys", script)
 
@@ -208,11 +212,41 @@ comb_loop_dir.mkdir()
 )
 write_yosys_script(
     comb_loop_dir / "synth.ys",
-    _build_yosys_script(
+    build_yosys_script(
         probe_spec("dut", liberty, "balanced"),
         sources=[comb_loop_dir / "dut.v"],
         inc_dirs=[],
         work_dir=comb_loop_dir,
+        tristate_buffer=write_tristate_map(liberty, comb_loop_dir),
+    ),
+)
+
+# Tristate drivers: a two-driver inout pad and an internal bus. The pad must
+# map to the liberty's tristate-buffer cell and the bus must become logic.
+# Both driver pairs sit in one module: with flatten off (this probe's spec),
+# drivers in different instances on one net stay a multi-driven finding.
+tristate_dir = work / "tristate"
+tristate_dir.mkdir()
+(tristate_dir / "dut.v").write_text(
+    "module dut(input wire clk, input wire en, input wire [1:0] x, "
+    "input wire [1:0] z, inout wire [1:0] pad, output reg [1:0] q);\n"
+    "  wire [1:0] bus;\n"
+    "  assign pad = en ? x : 2'bz;\n"
+    "  assign pad = en ? 2'bz : z;\n"
+    "  assign bus = en ? x : 2'bz;\n"
+    "  assign bus = en ? 2'bz : z;\n"
+    "  always @(posedge clk) q <= bus;\n"
+    "endmodule\n",
+    encoding="utf-8",
+)
+write_yosys_script(
+    tristate_dir / "synth.ys",
+    build_yosys_script(
+        probe_spec("dut", liberty, "balanced"),
+        sources=[tristate_dir / "dut.v"],
+        inc_dirs=[],
+        work_dir=tristate_dir,
+        tristate_buffer=write_tristate_map(liberty, tristate_dir),
     ),
 )
 
@@ -290,6 +324,7 @@ PYTHONPATH=/booley-source/src python - "$work/comb-loop" <<'PY'
 import sys
 from pathlib import Path
 
+from booley.flows.synth.flow import SynthMetrics
 from booley.flows.synth.warnings import parse_synth_diagnostics
 
 run_dir = Path(sys.argv[1])
@@ -314,18 +349,34 @@ require(
     diagnostics.structural.comb_loops == 1,
     f"expected 1 loop, counted {diagnostics.structural.comb_loops}",
 )
-# The loop warnings must be structural, so the run fails; other warnings (for
-# example from ABC) do not matter here.
+# Loop warnings are informational: the Synth Waiver verdict fails each unwaived
+# loop, not the warning's disposition. Other warnings (for example from ABC)
+# do not matter here.
 loop_groups = [
     group
     for group in diagnostics.warnings.representatives
     if group.category == "combinational_loop"
 ]
 require(
-    bool(loop_groups) and all(group.disposition == "structural" for group in loop_groups),
-    "loop warnings are not all structural",
+    bool(loop_groups) and all(group.disposition == "informational" for group in loop_groups),
+    "loop warnings are not all informational",
 )
+# With no Synth Waiver the counted loop is unwaived, so the run fails.
+metrics = SynthMetrics(comb_loops=diagnostics.structural.comb_loops)
+require(metrics.unexpected_comb_loops == 1, "the loop is not unwaived")
+require(metrics.has_critical, "an unwaived loop does not fail the run")
 PY
+
+yosys -q -s "$work/tristate/synth.ys" > "$work/tristate/yosys.log" 2>&1
+if grep -E '^(Warning:|ERROR:)' "$work/tristate/yosys.log"; then
+  exit 1
+fi
+grep -Fq "Found and reported 0 problems." "$work/tristate/check_dut.txt"
+grep -Fq "Found and reported 0 problems." "$work/tristate/premap_check_dut.txt"
+grep -Fq "TBUF_X1" "$work/tristate/stat_dut.txt"
+if grep -F '$_TBUF_' "$work/tristate/synth_dut.v"; then
+  exit 1
+fi
 
 run_openroad() {
   local label="$1"
@@ -392,4 +443,21 @@ for csv_name, text_name, marker in (
     for row in rows:
         endpoint = row.split(",")[1]
         require(endpoint in text, f"{text_name} misses CSV endpoint {endpoint}")
+
+hold_path = reports / "hold.rpt"
+require(hold_path.is_file(), "hold.rpt was not written")
+hold_text = hold_path.read_text(encoding="utf-8")
+require("Path Type: min" in hold_text, "hold.rpt lacks 'Path Type: min'")
+require("Path Type: max" not in hold_text, "hold.rpt contains 'Path Type: max'")
+hold_listed = hold_text.count("slack (")
+require(2 <= hold_listed <= 12, f"hold.rpt lists {hold_listed} paths")
+hold_slacks = [
+    float(m)
+    for m in re.findall(r"^\s*([-+]?\d+(?:\.\d+)?)\s+slack \(", hold_text, re.MULTILINE)
+]
+require(
+    len(hold_slacks) == hold_listed,
+    f"hold.rpt parsed {len(hold_slacks)} slacks for {hold_listed} entries",
+)
+require(hold_slacks == sorted(hold_slacks), f"hold.rpt is not worst first: {hold_slacks}")
 PY

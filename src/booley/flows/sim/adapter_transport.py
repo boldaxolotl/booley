@@ -25,6 +25,8 @@ from booley.core.boundary import (
     require_int,
     require_list,
 )
+from booley.core.directories import make_directories
+from booley.core.sharing_retry import replace_file
 from booley.flows.run_log import write_run_log
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.backends.shared import (
@@ -41,7 +43,6 @@ from booley.flows.sim.result import (
     parse_sim_verdict,
     write_result_json,
 )
-from booley.runtime.filesystem_utils import make_directories
 
 ADAPTER_RESULT_SCHEMA = 1
 AdapterVerdict = Literal["pass", "fail", "timeout", "inconclusive"]
@@ -187,7 +188,7 @@ def write_adapter_result(identity: AdapterTransportIdentity, result: AdapterResu
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         temporary.write_text(json.dumps(_payload(identity, result)), encoding="utf-8")
-        temporary.replace(path)
+        replace_file(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -233,8 +234,7 @@ def _validated_scalars(payload: dict[str, Any]) -> tuple[bool, bool, int, int]:
 
 
 def _validate_identity(
-    payload: dict[str, Any],
-    identity: AdapterTransportIdentity,
+    payload: dict[str, Any], identity: AdapterTransportIdentity
 ) -> tuple[str, ...]:
     """Require the result to belong to the expected invocation."""
     if payload.get("adapter") != identity.adapter:
@@ -250,10 +250,7 @@ def _validate_identity(
 
 
 def _validated_result_fields(
-    payload: dict[str, Any],
-    identity: AdapterTransportIdentity,
-    passed: bool,
-    inconclusive: bool,
+    payload: dict[str, Any], identity: AdapterTransportIdentity, passed: bool, inconclusive: bool
 ) -> tuple[tuple[str, ...], RunTerminationKind, str, AdapterFailureKind, str]:
     """Decode fields whose constraints depend on the invocation or verdict."""
     tests = _string_tuple(payload, "tests")
@@ -495,7 +492,6 @@ def publish_native_adapter_result(
             identity,
             _native_adapter_result(
                 identity,
-                output,
                 returncode,
                 assessment,
                 failure_kind=failure_kind,
@@ -518,9 +514,7 @@ def assess_native_verdict(
 ) -> NativeVerdictAssessment:
     """Apply shared native sentinel/SVA/termination precedence once."""
     verdict = parse_sim_verdict(
-        output,
-        pass_sentinels=pass_sentinels,
-        fail_sentinels=fail_sentinels,
+        output, pass_sentinels=pass_sentinels, fail_sentinels=fail_sentinels
     )
     sva_errors = count_sva_errors(output)
     termination = termination or RunTermination()
@@ -532,10 +526,7 @@ def assess_native_verdict(
 
 
 def native_verdict_message(
-    tool: str,
-    assessment: NativeVerdictAssessment,
-    returncode: int,
-    termination: RunTermination,
+    tool: str, assessment: NativeVerdictAssessment, returncode: int, termination: RunTermination
 ) -> str:
     """Render the shared native verdict precedence with a backend label."""
     if termination.aborted:
@@ -564,7 +555,6 @@ def first_native_failure(output: str, default: str = "") -> str:
 
 def _native_adapter_result(
     identity: AdapterTransportIdentity,
-    output: str,
     returncode: int,
     assessment: NativeVerdictAssessment,
     *,
@@ -720,10 +710,7 @@ def evaluate_native_verdict(
     vrfc = extract_vrfc_warnings(output)
     print(
         format_summary(
-            assessment.passed,
-            assessment.sva_errors,
-            vrfc,
-            inconclusive=assessment.inconclusive,
+            assessment.passed, assessment.sva_errors, vrfc, inconclusive=assessment.inconclusive
         )
     )
     print(native_verdict_message(tool, assessment, returncode, termination))

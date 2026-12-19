@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from markdown_it import MarkdownIt
 
-from booley.runtime.packaged_docs import (
+from booley.runtime.images.packaged_docs import (
     SHIPPED_DOCS,
     UnclassifiedLinkError,
     link_destinations,

@@ -15,9 +15,10 @@ checkout (``test_run`` set), else they read "no base value".
 a drop appears both in :attr:`BaseRunView.worsened` and in
 :attr:`BaseRunView.tests_dropped`; the renderer (#3505) may merge the two.
 
-A base run is the latest stored run of the Base's project tree measured under the rules
-Base's tree, else the latest whatever its rules tree (``rules_differ``), and whatever its
-status, so an unmet, errored or stopped base run still gives Δ and warnings.
+A base run is the latest stored run of the Base's project tree measured under that tree's
+own rules, else the latest one an older release stored under a separate rules tree
+(``rules_differ``), whatever its status, so an unmet, errored or stopped base run still
+gives Δ and warnings.
 """
 
 from __future__ import annotations
@@ -29,8 +30,10 @@ from pathlib import Path
 from typing import Any
 
 from booley.flows.metric_declarations import Better, MetricKind
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement.base import Base
 from booley.measurement.flow_metrics import metric_declarations
+from booley.measurement.run_document import stored_custom_metrics
 from booley.measurement.run_store import MeasurementStore, MeasurementStoreError
 from booley.runtime.pinned_history import raw_git
 
@@ -43,6 +46,7 @@ class NoDelta(StrEnum):
     NO_BASE = "no base"
     NO_BASE_RUN = "no base run"
     NO_BASE_VALUE = "no base value"
+    UNIT_DIFFERS = "base unit differs"
 
 
 @dataclass(frozen=True)
@@ -94,7 +98,7 @@ class BaseRunView:
     worsened: tuple[Worsened, ...]
     tests_dropped: tuple[TestsDropped, ...]
     toolchain_changes: tuple[str, ...]  # differing fingerprint fields; empty = same toolchain
-    rules_differ: bool = False  # the base run was measured under another rules tree than preferred
+    rules_differ: bool = False  # the base run records a separate rules tree
 
 
 @dataclass(frozen=True)
@@ -109,18 +113,23 @@ class _Row:
     value: int | float | None
     better: Better
     kind: MetricKind
+    unit: str | None  # a custom metric's declared unit; None for a built-in one
 
 
 def _head_rows(head: Mapping[str, Any]) -> list[_Row]:
     """Every result of the head document with where to find its metric."""
     entries: dict[tuple[str, str, str], tuple[str, str | None]] = {}
+    custom: dict[tuple[str, str], tuple[CustomSimMetric, ...]] = {}
     for rules in head["rules"]:
+        custom[(rules["identity"], rules["flow"])] = stored_custom_metrics(rules)
         for entry in (*rules["bounds"], *rules["tracked"]):
             where = entry["test_run"] or entry["prefix"]
             entries[(rules["identity"], rules["flow"], entry["key"])] = (entry["metric"], where)
     rows: list[_Row] = []
     for table in head["tables"]:
-        declared = {item.name: item for item in metric_declarations(table["flow"])}
+        own = custom[(table["identity"], table["flow"])]
+        declared = {item.name: item for item in metric_declarations(table["flow"], own)}
+        units = {item.name: item.unit for item in own}
         for result in table["results"]:
             metric, where = entries[(table["identity"], table["flow"], result["key"])]
             declaration = declared[metric]
@@ -134,6 +143,7 @@ def _head_rows(head: Mapping[str, Any]) -> list[_Row]:
                     result["value"],
                     declaration.better,
                     declaration.kind,
+                    units.get(metric),
                 )
             )
     return rows
@@ -150,6 +160,15 @@ def _tables_by_target(document: Mapping[str, Any]) -> dict[tuple[str, str], Mapp
     return {
         (targets[(table["identity"], table["flow"])], table["flow"]): table
         for table in document["tables"]
+    }
+
+
+def _custom_units(document: Mapping[str, Any]) -> dict[tuple[str, str, str], str]:
+    """``(Target key as written, flow, metric)`` -> the unit of a stored custom metric."""
+    return {
+        (rules["target"], rules["flow"], custom.name): custom.unit
+        for rules in document["rules"]
+        for custom in stored_custom_metrics(rules)
     }
 
 
@@ -213,6 +232,7 @@ def _compare(head: Mapping[str, Any], base: Mapping[str, Any]) -> BaseRunView:
     """Δ and the three warnings of *head* against *base*, both stored documents."""
     head_tables, base_tables = _tables_by_target(head), _tables_by_target(base)
     head_targets = _targets(head)
+    base_units = _custom_units(base)
     by_head_identity = {
         (identity, flow): base_tables.get((target, flow))
         for (identity, flow), target in head_targets.items()
@@ -221,7 +241,10 @@ def _compare(head: Mapping[str, Any], base: Mapping[str, Any]) -> BaseRunView:
     worsened: list[Worsened] = []
     for row in _head_rows(head):
         base_value = _base_value(by_head_identity[(row.identity, row.flow)], row)
-        if row.value is not None and base_value is not None:
+        address = (head_targets[(row.identity, row.flow)], row.flow, row.metric)
+        # Numbers in two units do not subtract; an unrecorded base unit is taken as the same.
+        same_unit = base_units.get(address, row.unit) == row.unit
+        if row.value is not None and base_value is not None and same_unit:
             delta = row.value - base_value
             deltas.append(
                 MetricDelta(row.identity, row.flow, row.key, row.value, base_value, delta, None)
@@ -240,7 +263,7 @@ def _compare(head: Mapping[str, Any], base: Mapping[str, Any]) -> BaseRunView:
                     row.value,
                     base_value,
                     None,
-                    NoDelta.NO_BASE_VALUE,
+                    NoDelta.NO_BASE_VALUE if same_unit else NoDelta.UNIT_DIFFERS,
                 )
             )
     return BaseRunView(
@@ -272,11 +295,7 @@ def _no_base_run(
 
 
 def base_run_view(
-    repository: Path,
-    store: MeasurementStore,
-    head: Mapping[str, Any],
-    base: Base,
-    rules_tree: str | None,
+    repository: Path, store: MeasurementStore, head: Mapping[str, Any], base: Base
 ) -> BaseRunView:
     """The Δ and base-run warnings of the *head* run document against the Base's run.
 
@@ -284,8 +303,7 @@ def base_run_view(
     of: every Δ reads "no base run" and ``command`` would create it (never started here).
     An unreadable stored document: ``problem`` carries the store's message, every Δ reads
     "no base run" and there is no command, because a new run would not heal the lookup.
-    *rules_tree* is the Booley Directory tree a base run should have been measured under
-    (``None``: no preference); a base run under another tree sets ``rules_differ``.
+    A base run stored under a separate rules tree sets ``rules_differ``.
     """
     if base.commit is None:
         return BaseRunView(
@@ -300,7 +318,7 @@ def base_run_view(
         )
     tree = raw_git(repository, "rev-parse", "--verify", f"{base.commit}^{{tree}}")
     try:
-        run = store.base_run(tree.decode("ascii").strip(), rules_tree)
+        run = store.base_run(tree.decode("ascii").strip())
     except MeasurementStoreError as error:
         return _no_base_run(head, base.commit, None, str(error))
     if run is None:
@@ -310,5 +328,5 @@ def base_run_view(
         compared,
         base=base.commit,
         base_run_id=run.run_id,
-        rules_differ=rules_tree is not None and run.key.booley_tree != rules_tree,
+        rules_differ=run.key.booley_tree is not None,
     )

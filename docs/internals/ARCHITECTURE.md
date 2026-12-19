@@ -17,17 +17,17 @@ the agents' claims: it wraps EDA toolchains as **Booley Flows** with
 structured inputs and machine-checkable results, and exposes those Flows and
 LLM-backed **Specialists** to the Developer Agent through MCP.
 
-[![Booley architecture: on the host, Booley issues and supervises one Sandbox per Project folder, and VS Code attaches to it. In the Sandbox, Developer Agent sessions edit the Project's Git worktrees (the main checkout plus one per concurrent session) and call the one MCP server. The MCP server submits each Booley Flow or Specialist run as a Job, admitted against the Memory Budget. A Flow resolves the Target with FuseSoC, runs the EDA tools, and parses their logs into metrics and a report. B-Wave queries FST traces outside any Job and opens them in VaporView. Vivado is mounted read-only from the host, and egress goes through the host's egress proxy by default.](../user/assets/architecture.svg#gh-light-mode-only)](../user/assets/architecture.svg)
-[![Booley architecture: on the host, Booley issues and supervises one Sandbox per Project folder, and VS Code attaches to it. In the Sandbox, Developer Agent sessions edit the Project's Git worktrees (the main checkout plus one per concurrent session) and call the one MCP server. The MCP server submits each Booley Flow or Specialist run as a Job, admitted against the Memory Budget. A Flow resolves the Target with FuseSoC, runs the EDA tools, and parses their logs into metrics and a report. B-Wave queries FST traces outside any Job and opens them in VaporView. Vivado is mounted read-only from the host, and egress goes through the host's egress proxy by default.](../user/assets/architecture-dark.svg#gh-dark-mode-only)](../user/assets/architecture-dark.svg)
+[![Booley architecture: on the host, Booley issues and supervises one Sandbox per Project folder, and the browser reaches T3 Code in it through the T3 Code relay on the host's loopback. In the Sandbox, T3 Code starts the Developer Agent sessions and shows the Booley Dashboard in its preview panel. The sessions edit the Project's Git worktrees (the main checkout plus the worktrees T3 Code creates for its threads, which Booley prepares) and call the one MCP server. The MCP server submits each Booley Flow or Specialist run as a Job, admitted against the Memory Budget. A Flow resolves the Target with FuseSoC, runs the EDA tools, and parses their logs into metrics and a report. B-Wave queries FST traces outside any Job. Vivado is mounted read-only from the host, and egress goes through the host's egress proxy by default.](../user/assets/architecture.svg#gh-light-mode-only)](../user/assets/architecture.svg)
+[![Booley architecture: on the host, Booley issues and supervises one Sandbox per Project folder, and the browser reaches T3 Code in it through the T3 Code relay on the host's loopback. In the Sandbox, T3 Code starts the Developer Agent sessions and shows the Booley Dashboard in its preview panel. The sessions edit the Project's Git worktrees (the main checkout plus the worktrees T3 Code creates for its threads, which Booley prepares) and call the one MCP server. The MCP server submits each Booley Flow or Specialist run as a Job, admitted against the Memory Budget. A Flow resolves the Target with FuseSoC, runs the EDA tools, and parses their logs into metrics and a report. B-Wave queries FST traces outside any Job. Vivado is mounted read-only from the host, and egress goes through the host's egress proxy by default.](../user/assets/architecture-dark.svg#gh-dark-mode-only)](../user/assets/architecture-dark.svg)
 
 The diagram reads from the outside in, and so does this page:
 
 1. [The host and the Sandbox](#the-host-and-the-sandbox): Booley on the host
    prepares and supervises one container per Project folder, and all Booley
    work runs inside it.
-2. [Agent sessions](#agent-sessions): VS Code attaches to the Sandbox, and
-   each Developer Agent session runs in one of its terminals; concurrent
-   sessions get their own worktrees.
+2. [Agent sessions](#agent-sessions): the engineer reaches T3 Code in the
+   Sandbox from a browser, and each Developer Agent session runs as a
+   T3 Code thread; concurrent sessions get their own worktrees.
 3. [The MCP server](#the-mcp-server): the one surface through which every
    session reaches Booley.
 4. [Jobs](#jobs): how every run the MCP server starts shares the container's
@@ -71,14 +71,15 @@ Booley differs from a software ADE in four ways:
 
 The framing also decides where product work goes: into supervising agents
 (several sessions at once, Job progress, fast review), not into editor features.
-VS Code already is a good editor.
+To read or edit code, the engineer uses their own editor on the host, on
+the Project Root or a thread's worktree.
 
 ## The host and the Sandbox
 
 Booley installed on the host manages Host Bootstrap, the Sandbox lifecycle,
-EDA installation registrations and Project Grants, the egress proxy, and the
-idle reaper. Developer Agent commands run only inside the Sandbox, with one
-known exception through shared Git metadata (see
+EDA installation registrations and Project Grants, the egress proxy, the
+T3 Code relay, and the idle reaper. Developer Agent commands run only inside
+the Sandbox, with one known exception through shared Git metadata (see
 [Security & Trust Model](#security--trust-model)).
 
 Preparation runs in one direction: [Host
@@ -95,9 +96,10 @@ timing, and waveform stack, so most Projects need nothing installed; the
 packaged EDA tools are listed in
 [SUPPORTED-EDA-TOOLS.md](../user/SUPPORTED-EDA-TOOLS.md). The container runs
 as the non-root `agent` user with the Project Root and Booley Directory
-mounted in. It stays up when the editor window closes and stops only on
-`booley session down` or when the idle reaper finds it unattached for
-`[sandbox] idle_timeout_seconds` in the host `config.toml` (default 2 hours).
+mounted in. It stops on `booley session down`, or when the idle reaper finds
+no open T3 Code page and no terminal session in it and no Booley activity
+for the last `[sandbox] idle_timeout_seconds` in the host `config.toml`
+(default 2 hours).
 Setup and image customization are in [SETUP.md](../user/SETUP.md) and
 [SANDBOX.md](../user/SANDBOX.md#custom-sandbox-image).
 
@@ -129,47 +131,57 @@ container/host pairs (190 measured legs). Pooled median differences ranged from
 
 Cloud coding agents (Codex cloud, Devin) and research harnesses (SWE-agent,
 OpenHands) start a fresh sandbox per task. Booley uses one container per
-opened project folder instead, because EDA Jobs such as synthesis need a lot
+Project folder instead, because EDA Jobs such as synthesis need a lot
 of memory. A container per agent would have to be sized for the largest Job
 that agent might run, which wastes memory while it runs nothing that large.
 In one container, every session's Jobs draw on one Memory Budget, and
 [Job admission](#jobs) schedules them: a Job starts when its memory is free
 and queues until then.
 
-One container also fits VS Code. The Dev Containers extension attaches one
-container per VS Code window; a container per chat tab would need
-session-to-container plumbing the extension lacks. Every session shares one
-MCP server, one EDA stack, and one configuration, so another parallel session
-is just another tab. The cost is that every worktree in the container shares
-one trust domain.
+One container also suits T3 Code, which runs in it and holds every thread
+of the Project in one app. Every thread shares one MCP server, one EDA
+stack, and one Sandbox configuration; the MCP server routes a call that
+names no `work_dir` to the calling thread's checkout
+([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)), so another
+parallel session is just another thread. The cost is that every worktree
+in the container shares one trust domain.
 
 ## Agent sessions
 
-`booley init` issues the Project's devcontainer specification; reopening the
-folder in the container connects VS Code to the Sandbox. `booley chat` (or bare
-`booley`) starts a Developer Agent session in a Sandbox terminal. The first
-session works in the main checkout, and Booley adds a worktree for each further
-concurrent session. See [SETUP.md](../user/SETUP.md) for the lifecycle and
+`booley session up` starts the Sandbox and T3 Code in it, and prints a
+link that pairs a browser. The browser reaches T3 Code through the T3 Code
+relay, which Booley runs on the host's loopback. A Developer Agent session
+runs as a T3 Code thread, which can have its own worktree
+([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)). See
+[SETUP.md](../user/SETUP.md) for the lifecycle and
 [USAGE.md](../user/USAGE.md#developer-agent-sessions) for daily use.
 
-The MCP surface is the same for every Agent CLI. A Project lists the Agent CLIs
-it may run (Claude Code, Codex, or both) and names a default for agent
-sessions and Booley's own calls. Configuration is under
-[`[agent]`](../user/CONFIG.md#agent-clis-agent) and
+The MCP surface is the same for every Agent CLI. Every Sandbox offers both
+Claude Code and Codex; a Specialist without a `[models]` entry runs on the
+first usable one, Claude Code first. Billing is under
+[`[agent]`](../user/CONFIG.md#agent-clis-agent), Specialist models under
 [`[models]`](../user/CONFIG.md#model-selection-models); sign-in and billing
 are in [SETUP.md](../user/SETUP.md#sign-in-and-billing).
 
-`booley dashboard` is the Sandbox view beside the editor. It shows the Sandbox's
-sessions and Jobs and can start Booley Flows as Standalone Jobs.
+`booley dashboard` serves the Booley Dashboard, a web page of each worktree's
+Jobs for T3 Code's preview panel that also starts enabled built-in Booley Flows
+and Specialists as Standalone Jobs. The design is in
+[ADR 0093](../adr/0093-show-jobs-per-worktree-in-the-t3-code-preview-panel.md).
 
-### Why VS Code
+### Why T3 Code
 
-Claude Code and Codex both run in VS Code terminals, so both Agent CLIs share
-one editor and the Sandbox. The Dev Containers extension makes "open this
-repository inside the Booley container" a built-in operation, so Booley didn't
-have to build it. And the editor itself matters: hardware work is not pure
-delegation, and the user reads and edits RTL between agent turns in the same
-workspace.
+T3 Code is Booley's user interface because it is built around supervising
+agents, where
+[ADR 0083](../adr/0083-position-booley-as-an-agentic-development-environment.md)
+directs an ADE's UI work. It holds Developer Agent sessions as threads and
+gives each thread a terminal. It already gives a thread a worktree and
+removes it with the last thread that uses it, so Booley only prepares each
+new worktree; a second owner would disagree with T3 Code about names,
+location, and removal
+([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)). And T3 Code already
+lists threads, so Booley adds only its Dashboard of Jobs, which T3 Code's
+preview panel shows without a fork, as decided in
+[ADR 0093](../adr/0093-show-jobs-per-worktree-in-the-t3-code-preview-panel.md).
 
 ## The MCP server
 
@@ -216,39 +228,44 @@ CPU, but they fail by running out of memory.
 
 - **Budget.** The Memory Budget is the container's memory limit
   (`[sandbox].memory`, else the host memory the container sees) minus a
-  reserve for the agents and the MCP server.
+  reserve for the agents, the MCP server, `t3 serve` and the headless Chrome
+  processes, each measured while it runs.
 - **Estimate.** A Job reserves its estimated peak memory: the largest recent
   peak recorded for the same Target and phase, plus headroom. A Job with no
   history borrows the largest estimate for that phase elsewhere in the
   Project, except ASIC synthesis and FPGA implementation, which borrow only
-  from the same Target; with nothing to borrow, it runs alone.
+  from the same Target; with nothing to borrow, it runs alone. A Specialist
+  instead reserves a fixed amount for each Agent CLI call it runs at once and
+  records no history, because its memory depends on the Agent CLI, not on the
+  Target.
 - **Admission.** A Job starts when its reservation fits in the memory that is
   free; otherwise it waits, QUEUED, and holds no memory while it waits.
-  Interactive work goes ahead of background work. A later Job may jump ahead
-  of one that doesn't fit yet, but only if it fits now and should finish
-  before the first one could start, so small runs don't wait behind a big
-  synthesis and the big synthesis still gets its turn. A Job estimated above
-  the whole budget waits until nothing else runs, then runs alone. A Job
-  that needs a licensed EDA tool also needs a free seat under the Project's
-  Seat Cap.
+  Queue order is strict: interactive work before background work, oldest
+  first within each. A Job that doesn't fit yet holds back every Job behind it
+  in that order, so a big synthesis is not starved by later, smaller runs. A
+  Job estimated above the whole budget waits until nothing else runs, then
+  runs alone. A Job that needs a licensed EDA tool also needs a free seat
+  under the Project's Seat Cap.
 - **Running.** A running Job is never preempted. Its reservation shrinks as
   its phases finish and never grows, so it never waits partway through.
-- **Out of memory.** Booley ranks processes for the kernel's OOM killer so
-  the newest Job's EDA tools rank first and the Developer Agent and the MCP
-  server last; the kernel also weighs each process's memory, so the order
-  holds only within the bounds of
+- **Out of memory.** On Linux, Booley launches EDA subprocesses with static
+  `oom_score_adj = 500` while coordinators, the Developer Agent, the MCP
+  server, and `t3 serve` stay at `0`; the kernel also weighs each process's
+  memory, so the bias holds within the `50%` share bound of
   [ADR 0087](../adr/0087-admit-jobs-against-a-measured-memory-budget.md).
-  A Job killed at the Sandbox's limit runs once more, alone, with its estimate
-  raised; a second kill fails it. A kill while the Sandbox stayed below its
-  limit is the host's: the Job fails with that cause and is not retried.
+  A Job killed at the Sandbox's limit runs once and fails with a diagnostic
+  naming the kill; its next run's estimate is raised. A kill while the Sandbox
+  stayed below its limit is the host's: the Job fails with that cause.
 - **Parallel tests.** Each test of a Simulation Record is admitted on its
   own, so free memory decides how many tests run at once, never more than the
   cores.
 
-Reservations are plain files (see [Why plain files](#why-plain-files)). Booley
-frees one only when the processes that used it are provably gone; otherwise a
-Job whose root process died could free its memory while its EDA tools still
-run, and the next Job would start on top of them.
+Reservations are rows in the local SQLite database
+(`.booley/common/runtime/jobs/slots/admission.db`; see
+[Why plain files](#why-plain-files)). Booley frees one only when the processes
+that used it are provably gone; otherwise a Job whose root process died could
+free its memory while its EDA tools still run, and the next Job would start on
+top of them.
 
 A `booley session` terminal command is supervised the same way: when it ends,
 every process it started ends with it, so none keeps running on memory that
@@ -316,10 +333,11 @@ A trace is too large for an LLM to read, so B-Wave answers structured
 questions about signals, events, values, and time ranges in an FST store;
 `bwave register --build` converts a VCD into one.
 
-B-Wave doesn't render waveforms. When the user needs to see one, `bwave gui`
-opens the relevant signals and time window in VaporView inside VS Code, through
-a Booley extension bridge. Query and viewing commands are in
-[USAGE.md](../user/USAGE.md#viewing-waveforms).
+For visual inspection, the Booley Dashboard serves a scoped
+[Waveform Viewer](../../crates/bwave/GLOSSARY.md) page in T3 Code's preview
+panel backed by B-Wave data
+([ADR 0098](../adr/0098-draw-scoped-waveform-views-from-b-wave-data.md),
+[Viewing waveforms](../user/USAGE.md#viewing-waveforms)).
 
 ### Why FST is the trace contract
 
@@ -328,8 +346,7 @@ queryable. A VCD is an unindexed text log: finding a signal's value at time T
 means parsing from the top, which for a multi-gigabyte trace is a batch job,
 not a query. FST is indexed and compact, which makes `bwave`'s time-range
 reads, trigger sampling, and data tracing fast enough for an agent to iterate
-on. GTKWave, Surfer, and VaporView all read it, so `bwave gui` needs no export
-step.
+on. GTKWave and Surfer read it, so a viewer needs no export step.
 
 - **A Verilator Target that declares `--trace-fst` stays native.** It already
   has a matching C++ harness and trace options; Booley only points the output
@@ -349,21 +366,27 @@ step.
 
 ## State
 
-A Project's Booley Directory splits into two kinds of state. Common Booley
-State, which every checkout shares (Session and Job coordination, Project-wide
-records and evidence, shared caches), lives only in the main checkout's Booley
-Directory, and a command run in any worktree reaches it there. Checkout Booley
-State belongs to one checkout: configuration versioned with its code
-(`booley.toml`, `cores/`, hooks) and the build trees and Flow reports of its
-sources. The MCP server records evidence for each call.
+A Project's Booley Directory splits into three folders (plus `t3-worktrees/` at
+the root for T3 Code worktrees). Common Booley State, which every checkout
+shares (Session and Job coordination, Project-wide records and evidence, shared
+caches), lives under `common/` in the main checkout's Booley Directory, and a
+command run in any worktree reaches it there. Checkout Booley State belongs to
+one checkout: Booley Config versioned with its code under `config/`
+(`booley.toml`, `cores/`, hooks) and Build Booley State under `build/` (build
+trees and Flow reports of its sources). The MCP server records evidence for
+each call.
 
 ### Why plain files
 
-Booley keeps all state in files: evidence state as JSON, Job claims, and Job
-records. There is no database or state daemon, so nothing needs installing or
-keeping alive, and any state can be read with `ls` and `cat`. The cost is
-that atomic renames and lock files are the concurrency primitives, and they
-take care to get right.
+Booley keeps most state in plain files: evidence state as JSON and Job records,
+so that state can be inspected with `ls` and `cat`. Job claims and Job Resource
+History live together in a local SQLite database
+(`.booley/common/runtime/jobs/slots/admission.db`) in write-ahead log mode so
+concurrent Jobs can admit, release, append records, and advance a committed
+revision without lock files or whole-file rewrites. There is no database server
+or state daemon, so nothing needs installing or keeping alive. For the
+plain-file state, the cost is that atomic renames and lock files are the
+concurrency primitives, and they take care to get right.
 
 ## Security & Trust Model
 

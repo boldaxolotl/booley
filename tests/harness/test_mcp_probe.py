@@ -6,12 +6,11 @@ import json
 import os
 import sys
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 from jsonschema.exceptions import SchemaError
 
-from booley.core.booley_layout import BooleyLayoutError
+from booley.mcp import _bootstrap, _job_dispatch
 from booley.mcp import server as mcp_server
 from tests.subprocess_budget import run_bounded_child
 
@@ -27,10 +26,9 @@ def _definition(name: str) -> dict[str, object]:
 @pytest.mark.parametrize("writable", [True, False], ids=["writable", "unwritable"])
 def test_probe_entrypoint_builds_real_interactive_catalog(tmp_path: Path, writable: bool) -> None:
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text(
-        '[project]\nname = "probe"\n',
-        encoding="utf-8",
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
+        '[project]\nname = "probe"\n', encoding="utf-8"
     )
     env = os.environ.copy()
     env["BOOLEY_DIR"] = str(booley_dir)
@@ -49,9 +47,7 @@ def test_probe_entrypoint_builds_real_interactive_catalog(tmp_path: Path, writab
         if not writable and os.access(booley_dir, os.W_OK):
             pytest.skip("directory permissions are not enforced for this user")
         result = run_bounded_child(
-            [sys.executable, "-m", "booley.mcp.probe"],
-            cwd=tmp_path,
-            env=env,
+            [sys.executable, "-m", "booley.mcp.probe"], cwd=tmp_path, env=env
         )
     finally:
         booley_dir.chmod(0o755)
@@ -63,24 +59,16 @@ def test_probe_entrypoint_builds_real_interactive_catalog(tmp_path: Path, writab
     assert "bwave" in payload["tools"]
     assert payload["logs_dir_ok"] is True
     assert payload["logs_dir_writable"] is writable
-    assert Path(payload["logs_dir"]).parent == booley_dir / "job_logs"
+    assert Path(payload["logs_dir"]).parent == booley_dir / "common" / "job_logs"
 
 
 @pytest.mark.parametrize(
     ("definitions", "error_type"),
     [
-        ([_definition("synth"), _definition("asic_synthesize")], ValueError),
-        (
-            [
-                {
-                    **_definition("broken"),
-                    "schema": {"type": "not-a-json-schema-type"},
-                }
-            ],
-            SchemaError,
-        ),
+        ([_definition("synth"), _definition("synth")], ValueError),
+        ([{**_definition("broken"), "schema": {"type": "not-a-json-schema-type"}}], SchemaError),
     ],
-    ids=["canonical-name-collision", "invalid-schema"],
+    ids=["duplicate-name", "invalid-schema"],
 )
 def test_probe_and_live_server_share_catalog_validation(
     monkeypatch: pytest.MonkeyPatch,
@@ -91,45 +79,10 @@ def test_probe_and_live_server_share_catalog_validation(
     # change, so discovery is replaced; the live server's only public entry, `main()`,
     # also serves on stdio, so `_build_server` is called directly. Reconciliation would
     # scan a Job store this test does not have.
-    monkeypatch.setattr(
-        mcp_server,
-        "_discover_booley_mcp_tools",
-        lambda: (definitions, []),
-    )
-    monkeypatch.setattr(mcp_server, "_reconcile_orphaned_jobs", lambda: None)
+    monkeypatch.setattr(_bootstrap, "discover_booley_mcp_tools", lambda: (definitions, []))
+    monkeypatch.setattr(_job_dispatch, "reconcile_orphaned_jobs", lambda: None)
 
     with pytest.raises(error_type):
         mcp_server.build_mcp_probe_payload()
     with pytest.raises(error_type):
         mcp_server._build_server()
-
-
-def test_mcp_probe_accepts_relocated_job_logs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
-) -> None:
-    """Logs under the checkout's relocated Booley Directory are ok; the default is not."""
-    from booley.config.agent import set_agent_settings
-    from booley.runtime.booley_dir import reset_cache
-
-    (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    # The probe loads this Project's [agent] settings process-wide; undo it even on failure.
-    request.addfinalizer(lambda: set_agent_settings(None))
-    request.addfinalizer(reset_cache)
-
-    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "tools/booley/job_logs/abc"))
-    assert mcp_server.build_mcp_probe_payload()["logs_dir_ok"] is True
-
-    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / ".booley/job_logs/abc"))
-    assert mcp_server.build_mcp_probe_payload()["logs_dir_ok"] is False
-
-    # A retired layout in the working directory reads as "not ok", never a traceback. A real
-    # retired layout also stops the catalog build, so only the layout lookup is replaced.
-    monkeypatch.setattr(
-        mcp_server,
-        "own_booley_dir_repo_path",
-        Mock(side_effect=BooleyLayoutError("retired layout")),
-    )
-    assert mcp_server.build_mcp_probe_payload()["logs_dir_ok"] is False

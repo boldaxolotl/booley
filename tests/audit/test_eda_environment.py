@@ -1,53 +1,49 @@
-"""Focused regression tests for containerized EDA environment audits."""
+"""Focused regression tests for the in-Sandbox EDA environment audits."""
 
 import ast
 from pathlib import Path
 
+import pytest
 from tests.command_runner_fake import CannedRunner, refusing_runner
 
 from booley.audit import eda_environment
+from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 
 _ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_non_riscv_image_has_no_riscv_probe_surface() -> None:
-    findings = eda_environment.audit_riscv_toolchain(
-        "docker",
-        "booley-sandbox",
-        None,
-        run=refusing_runner,
-    )
+    report = eda_environment.audit_riscv_toolchain_in_place(None, run=refusing_runner)
 
-    assert findings == ()
+    assert report == DiagnosticReport()
 
 
 def test_riscv_image_probes_every_advertised_tool_and_document() -> None:
     runner = CannedRunner()
 
-    findings = eda_environment.audit_riscv_toolchain(
-        "docker",
-        "booley-sandbox-riscv",
-        "riscv",
-        run=runner,
-    )
+    report = eda_environment.audit_riscv_toolchain_in_place("riscv", run=runner)
 
-    assert len(findings) == len(eda_environment.riscv_probe_specs())
-    assert all(finding.severity is eda_environment.EdaFindingSeverity.PASS for finding in findings)
+    assert isinstance(report, DiagnosticReport)
+    assert len(report.findings) == len(eda_environment.riscv_probe_specs())
+    assert all(
+        isinstance(finding, DiagnosticFinding) and finding.severity is Severity.PASS
+        for finding in report.findings
+    )
     document_call = next(call for call in runner.calls if "riscv-isa-unprivileged.html" in call)
     assert set(eda_environment.RISCV_DOC_FILES) <= set(document_call)
 
 
-def test_failed_riscv_probe_has_one_stable_rebuild_fix() -> None:
-    findings = eda_environment.audit_riscv_toolchain(
-        "docker",
-        "booley-sandbox-riscv",
-        "riscv",
-        run=CannedRunner(1),
-    )
+@pytest.mark.parametrize(
+    "runner",
+    [CannedRunner(1), CannedRunner(raises=PermissionError(13, "x"))],
+    ids=["exit", "launch"],
+)
+def test_failed_riscv_probe_has_one_stable_rebuild_fix(runner: CannedRunner) -> None:
+    report = eda_environment.audit_riscv_toolchain_in_place("riscv", run=runner)
 
-    assert findings
-    assert all(finding.severity is eda_environment.EdaFindingSeverity.FAIL for finding in findings)
-    assert {finding.fix for finding in findings} == {eda_environment.RISCV_IMAGE_FIX}
+    assert report.findings
+    assert all(finding.severity is Severity.FAIL for finding in report.findings)
+    assert {finding.fix for finding in report.findings} == {eda_environment.RISCV_IMAGE_FIX}
 
 
 def test_eda_environment_does_not_depend_on_presentation_layers() -> None:

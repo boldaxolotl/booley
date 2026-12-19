@@ -37,7 +37,7 @@ catch planted bugs is the job of the Mutation Flow, see
 
     > *"Rerun the failing seed with a waveform and find out why it fails."*
 
-4. To look at the waveform yourself, see
+4. To find out what the waveform shows, see
    [Viewing waveforms](USAGE.md#viewing-waveforms).
 
 To reproduce a run yourself inside the Sandbox:
@@ -57,10 +57,9 @@ booley flow sim --target sim_soc --mode elab-only       # compile only
 | `--seed <N\|random>` | Run every selected Test Run with seed `N`, or with a separate random seed each. |
 | `--trace` | Capture a [waveform](#waveforms). Slows the simulation; use it for debugging, not for pass/fail runs. |
 | `--coverage` / `--cov` | Collect [coverage](COVERAGE.md) (Verilator only). |
-| `--no-waivers` | With `--coverage`, report coverage without applying approved waivers. See [Coverage](COVERAGE.md). |
+| `--no-waivers` | With `--coverage`, report coverage without applying coverage waivers. See [Coverage](COVERAGE.md). |
 | `--mode <simulate\|elab-only\|elab-only-standalone>` | Run the tests (default), or only [compile](#elaboration-checks). |
-| `--resume-from <manifest.json>` | [Resume](#resuming-an-interrupted-run) an interrupted run. |
-| `--verbose` | With `--resume-from`, show every detail of why the manifest doesn't match the current Project. |
+| `--resume-from <simulation.json>` | [Resume](#resuming-an-interrupted-run) an interrupted run. |
 | `--no-kill` | Don't kill leftover simulator processes before the run. For diagnosis only. |
 
 ### Adding a Test
@@ -96,14 +95,82 @@ Naming Tests runs exactly those, skipped or not.
 
 Booley refuses a request before anything builds when a named Test or Variant
 doesn't exist, two selectors mean the same Test Run, it asks for more than 1000
-Test Runs of one Target, or it asks for a seed on an
+Test Runs of one Target (999 with `--coverage`), or it asks for a seed on an
 [unseeded](TESTS.md#seeds-seed-default_seed) Target. `--seed` can't be combined
 with a `--test` that already names a seed, with an elaboration check, or with
 `--resume-from`.
 
 Tests run in the order you name them; with `--coverage`, in order of Test name.
-They run in parallel while their memory reservations fit the Memory Budget
-(see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)).
+By default each attempt runs in its own
+[Run View](#sim-working-directory-flowssimrun_cwd), so a Target's Test Runs run
+in parallel, up to one per CPU core, while their memory reservations fit the
+Memory Budget (see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)). A
+`--coverage` run always runs its Tests one at a time.
+
+<details markdown>
+<summary>With a cocotb testbench</summary>
+
+On a [Cocotb Target](#cocotb-targets-python-testbenches), Tests with the same
+seed, Variant arguments, and environment run as one batch in one simulator
+process, one after another. Separate batches follow the same run-directory
+rule.
+
+</details>
+
+## Reset and X checking
+
+<details markdown>
+<summary>With Verilator</summary>
+
+A reset and X check can find state that the design reads before it writes it,
+typically a flop missing from the reset. A normal Verilator run starts every
+variable at zero, so the bug stays hidden when zero is also the reset value. A
+run with the `xinit` [Test Variant](TESTS.md#test-variants-variants) starts
+unreset state at random values instead.
+
+It works on Verilator Targets with either an HDL or a cocotb testbench. On
+such a Target, a new scaffold gives each Test an `xinit` Variant, and Project
+Setup gives one to the reset and smoke Tests (or to the first Test, when it
+can't identify either). Both also add `--x-assign unique` and
+`--x-initial unique` to the Target's Verilator options.
+
+1. Ask the agent, for example:
+
+    > *"Run the `reset` test with `xinit` at 8 seeds on the `sim_soc` Target."*
+
+2. Each seed is recorded. When a Test Run fails, rerun its name, such as
+   `reset+xinit@42`, and Booley repeats it exactly.
+
+Inside the Sandbox:
+
+```bash
+booley flow sim --target sim_soc --test reset+xinit@x8   # 8 random seeds
+```
+
+To check another Test, ask the agent to add `xinit` to it.
+
+Limits:
+
+- The check is probabilistic: at one seed, missing reset state can happen to
+  start at a value that passes. Run several seeds.
+- It is not X-propagation, and it does not model X-optimism in `if` and `case`.
+- HDL testbench variables and memories start at random values too, so an HDL
+  testbench that relies on them starting at zero must initialize them.
+- A custom C++ `main()` must pass the command-line arguments to Verilator
+  (`commandArgs`) before it builds the model.
+- With `--x-assign unique`, an explicit `X` in the design or testbench takes a
+  value picked from the run's seed in every run, plain runs included.
+
+A Project may also add an all-ones Variant, which passes
+`+verilator+rand+reset+1`. The Verilator guide reports that all-ones
+initialization finds the most problems.
+
+The Sandbox Image's
+[Verilator 5.054](SUPPORTED-EDA-TOOLS.md#versions-in-the-sandbox-image)
+defaults to `--x-assign fast`,
+`--x-initial unique` and `+verilator+rand+reset+0` (all zeros).
+
+</details>
 
 ## Cocotb Targets (Python testbenches)
 
@@ -136,7 +203,7 @@ targets:
 ```
 
 ```toml
-# .booley/tests.toml
+# .booley/config/tests.toml
 [sim_cocotb]
 tests = ["test_reset", "test_basic"]   # cocotb test IDs
 ```
@@ -154,8 +221,12 @@ How it differs from an SV Target:
   ahead of time; a wrong one comes back inconclusive when the test runs, with a
   reason that names this rule.
 - **No `select` or `seed` template in `tests.toml`.** Booley picks tests and
-  seeds through cocotb's own environment variables; a `select` is a setup
-  error. Test Variants carry `env` only. See [Seeds](TESTS.md#seeds-seed-default_seed).
+  seeds through cocotb's own environment variables (and also passes
+  `+verilator+seed+<seed>` on Verilator); a `select` is a setup error. On
+  Verilator, Test Variants (such as `xinit`) may pass runtime plusargs (`+...`)
+  and environment variables; on Icarus, they carry environment variables only.
+  See [Test Variants](TESTS.md#test-variants-variants) and
+  [Seeds](TESTS.md#seeds-seed-default_seed).
 - **Pass/fail comes from cocotb's `results.xml`**, not from
   [sentinels](#passfail-sentinels-and-cycle-counts). A missing
   or truncated `results.xml` is *inconclusive*, never a pass. RTL assertion
@@ -169,8 +240,8 @@ How it differs from an SV Target:
 ## Reading results
 
 The run ends with a block per Target: its verdict (`PASS`, `FAIL`, `ERROR` or
-`INCONCLUSIVE`, see below), the paths to its Simulation Record manifest and the
-report,
+`INCONCLUSIVE`, see below), the paths to its Simulation Record
+(`simulation.json`) and the report,
 and for a failure the end of the simulator output. The Test Runs are listed
 when there is more to say than "everything passed at the Default Seed" (a
 failure, another seed or Variant, a Test that ran more than once, or a
@@ -182,13 +253,13 @@ Example (Verilator):
 
 ```text
 sim_soc: FAIL (Simulation Record 3f2a9c1e-…)
-  manifest: /work/.booley/flow-reports/sim/12/targets/sim_soc/record/manifest.json
-  report: /work/.booley/flow-reports/sim/12/report.json
+  manifest: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/simulation.json
+  report: /work/.booley/build/flow-reports/sim/12/report.json
   <end of the failed test's simulator output>
   Test Runs: 3 (2 passed, 1 failed)
     PASS         stress+soak@1804289383
     FAIL         stress+soak@846930886
-      log: /work/.booley/flow-reports/sim/12/targets/sim_soc/record/work-items/0002-…/attempts/0001-…/execution-evidence/run.log
+      log: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/record/work-items/0002-…/attempts/0001-…/execution-evidence/run.log
     PASS         stress+soak@1681692777
   Rerun a failed Test Run with the same seed:
     booley flow sim --target sim_soc --test=stress+soak@846930886
@@ -216,20 +287,21 @@ Example (Verilator):
 
 ```text
 sim_dma: PASS (Simulation Record 7b1c44d0-…)
-  manifest: /work/.booley/flow-reports/sim/12/targets/sim_dma/record/manifest.json
-  report: /work/.booley/flow-reports/sim/12/report.json
+  manifest: /work/.booley/build/flow-reports/sim/12/targets/sim_dma/simulation.json
+  report: /work/.booley/build/flow-reports/sim/12/report.json
   Test Runs: 1 (1 passed)
     PASS         irq@1
-      waveform: /work/.booley/flow-reports/sim/12/targets/sim_dma/record/work-items/0001-…/attempts/0001-…/execution-evidence/trace.fst
+      waveform: /work/.booley/build/flow-reports/sim/12/targets/sim_dma/record/work-items/0001-…/attempts/0001-…/execution-evidence/trace.fst
 ```
 
 The paths:
 
-- **`manifest`** is the run's plan, written before anything runs: the Target,
-  the Test Runs with their seeds, the builds and the source files. You need
-  it only to [resume an interrupted run](#resuming-an-interrupted-run).
+- **`manifest`** is the Target's `simulation.json` — its results and resume
+  file. Pass it to `--resume-from` to
+  [resume an interrupted run](#resuming-an-interrupted-run).
 - **`report`** is the run's own `report.json`. Booley also keeps a copy of the
-  newest run's report at `flow-reports/sim.json`; the next run overwrites it.
+  newest run's report at `build/flow-reports/sim.json`; the next run overwrites
+  it.
 - **`log`** is the full simulator output of that Test Run. A Test Run that did
   not pass always names it, unless it never got as far as starting a simulator
   (a build failure, for example): then there is no log and no `log:` line.
@@ -254,11 +326,10 @@ is the exception: it gives each Test Run its own simulator process.
 </details>
 
 Each run has its own numbered directory (`sim/12/` above; see
-[Running Flows](FLOW_REFERENCE.md#reading-results)). In it,
-`targets/<target>/simulation.json` holds the Target's results for tools: each
-Test Run with its seed, verdict and cycle count, and its `log` and `trace`
-paths (relative to that directory, `null` for a file that does not exist),
-passing Test Runs included.
+[Running Flows](FLOW_REFERENCE.md#reading-results)). For tools,
+`targets/<target>/simulation.json` records each Test Run with its seed, verdict
+and cycle count, and its `log` and `trace` paths (relative to that directory,
+`null` for a file that does not exist), passing Test Runs included.
 
 Each Test Run gets one verdict:
 
@@ -302,9 +373,7 @@ fail_sentinels = ["ERROR!", "TIMEOUT"]
 ```
 
 Your lists replace the defaults. When both a pass and a fail sentinel appear,
-the test fails. `booley doctor` warns when a sim Target's testbench doesn't
-contain the default pass sentinel; a custom one it can't find is only a note,
-because the testbench may build the message at run time.
+the test fails.
 
 <details markdown>
 <summary>With a cocotb testbench</summary>
@@ -341,15 +410,40 @@ card and in the report.
 
 </details>
 
+## Custom metrics
+
+To track another number your testbench knows, such as
+instructions per cycle or a peak queue depth, declare it in
+`.booley/config/metrics.toml`:
+
+```toml
+[sim_metrics.ipc]
+better = "higher"      # or "lower"
+unit = "instr/cycle"   # optional
+
+[sim_metrics.queue_depth]
+better = "lower"
+sentinel = "Peak queue depth:"  # optional: a line your testbench already prints
+```
+
+The testbench reports the value as `[SIM_METRIC] <test> <metric> <value>`,
+for example `[SIM_METRIC] coremark ipc 0.92`. With a `sentinel` it prints that
+text instead, followed by `<test> <value>` at the end of the line. The test
+name is optional in both forms, and the value is an integer or a decimal
+number.
+
+Values appear as `ipc=0.92` beside `cycles=N` on the verdict card and in the
+report. A test needs exactly one such line of its own; otherwise it has no
+value, and `booley measure` says why. To bound a custom metric, see
+[Write `metrics.toml`](METRIC-DRIVEN-DEVELOPMENT.md#write-metricstoml).
+
 ## Waveforms
 
 Ask the agent to rerun a failing test with a waveform, or pass `--trace`.
 Then ask the agent what happened in that run, for example why a test failed
 or when a signal changed, and it answers by reading the waveform with B-Wave.
-It can also open the part you care about in VS Code
-([Viewing waveforms](USAGE.md#viewing-waveforms)). A traced run
-that produces no fresh, readable waveform is inconclusive rather than passing
-silently. The card names each Test Run's waveform; see
+A traced run that produces no fresh, readable waveform is inconclusive rather
+than passing silently. The card names each Test Run's waveform; see
 [Reading results](#reading-results).
 
 A traced run also registers its waveforms as B-Wave sessions, so queries need
@@ -366,7 +460,7 @@ the temporary directory instead. A failure to
 register never changes the run's result.
 
 Booley stores every waveform as FST, a compact format that B-Wave and common
-viewers (GTKWave, VaporView) read. An FST file from the simulator is used as
+viewers (GTKWave, Surfer) read. An FST file from the simulator is used as
 it is; a VCD file is converted to FST for you. How tracing is switched on, and
 when the conversion runs, depends on the simulator.
 
@@ -456,8 +550,7 @@ define along with it.
 ## Elaboration checks
 
 `--mode elab-only` compiles, elaborates and links the simulator without running
-any tests: a fast "does it still build?" check. A later full run can reuse the
-build.
+any tests: a fast "does it still build?" check.
 
 `--mode elab-only-standalone` also elaborates each reusable RTL module on its
 own. This catches a module that compiles only thanks to a define or include
@@ -478,44 +571,45 @@ RTL exits `1`; a tool, setup or timeout problem exits `2`.
 For a long run, such as a multi-hour regression, resuming saves re-running the
 tests that already finished. For a short run, just start it again.
 
-Every run records its plan and results in a Simulation Record, one per
-Target. The CLI prints each Simulation Record's `manifest.json` path before it
-starts,
-and the verdict card repeats it. Ask the agent to resume the run, or:
+Every run records its plan and results in a Target's `simulation.json`. The CLI
+prints each Target's `simulation.json` path before it starts, and the verdict
+card repeats it. Ask the Developer Agent to resume the run, or:
 
 ```bash
-booley flow sim --resume-from <manifest.json> --dry-run   # show what is left
-booley flow sim --resume-from <manifest.json>
+booley flow sim --resume-from <simulation.json> --dry-run   # list the Test Runs still to run; runs nothing
+booley flow sim --resume-from <simulation.json>
 ```
 
-- The manifest fixes the Target, the Test Runs with their seeds, the mode,
+- `simulation.json` fixes the Target, the Test Runs with their seeds, the mode,
   coverage and tracing, so you can't give those options again. A resumed
   `--seed random` or `@xN` run keeps the seeds it drew at the start. Timeout
   and output options may change.
 - One resume continues one Target. For a run of several Targets, resume each
-  unfinished Target's manifest.
+  unfinished Target's `simulation.json`.
 - Only Test Runs without a result run again.
-- A `--coverage` run resumes only if it was interrupted while publishing its
-  results. Otherwise Booley refuses (exit `2`). Start a new `booley flow sim --coverage` run instead:
-  the refusal prints the command, with the same Test Runs and seeds.
+- A `--coverage` run resumes per Test Run, reuses its instrumented build, and
+  finishes an interrupted merge without rerunning tests; see
+  [Resuming a coverage run](COVERAGE.md#resuming-a-coverage-run).
 - A test with a recorded result is finished, even if it failed. Resume never
   re-runs failures; start a new run for that.
-- Resume refuses when the Target's sources, Tests or simulation settings have
-  changed since the original run. Don't edit Simulation Record files by hand:
-  resume
-  checks that they are intact.
+- Resume refuses (exit `2`) after a new commit, or when the Target's sources,
+  Tests or simulation settings have changed since the original run: start a new
+  run. For uncommitted changes the refusal names what changed and prints the
+  command. A moved checkout or a changed simulator refuses too.
+- If you remove `run_cwd` from `booley.toml`, a resume still runs in the run
+  directory the original run used.
+- Don't edit Simulation Record files by hand: resume checks that they are
+  intact.
 
 <details markdown>
 <summary>With a cocotb testbench</summary>
 
-On a [Cocotb Target](#cocotb-targets-python-testbenches) the unit
-of work is the whole batch. Finished batches are skipped; an interrupted batch
-reruns all its tests. A Cocotb batch is every test that shares a seed and Test
-Variant, run in one simulator process. Resuming a Cocotb Target doesn't start
-it from scratch: only the interrupted batch runs again, and the batches that
-finished are kept. A run with several seeds (`@x20`) or Test Variants has
-several batches. A `--coverage` run has no batches: it gives each Test Run its
-own simulator process.
+On a [Cocotb Target](#cocotb-targets-python-testbenches) outside coverage, the
+unit of work is the whole batch. Finished batches are skipped; an interrupted
+batch reruns all its tests. A Cocotb batch is every test that shares a seed and
+Test Variant, run in one simulator process. A run with several seeds (`@x20`) or
+Test Variants has several batches. Under `--coverage`, each Cocotb Test Run
+runs and resumes on its own.
 
 </details>
 
@@ -553,7 +647,7 @@ directories for you, so `mkdir -p` any you write into. Booley exports:
 | `BOOLEY_TEST_NAMES` | The Tests being prepared, space-separated. |
 | `BOOLEY_TEST_RUN_NAMES` | The Test Runs being prepared (`stress+soak@42`), space-separated. |
 | `BOOLEY_TEST_RUN_NAME`, `BOOLEY_TEST_VARIANT`, `BOOLEY_TEST_SEED` | The Test Run, its Variant and seed, when exactly one Test Run is prepared and it has them. |
-| `BOOLEY_RUN_CWD` | The directory the simulation runs in: `run_cwd`, or the Project Root. |
+| `BOOLEY_RUN_CWD` | The directory the simulation runs in: the attempt's Run View (or the relative `run_cwd` subdirectory inside it), or the configured templated or absolute `run_cwd`. |
 | `BOOLEY_PROJECT_ROOT`, `BOOLEY_DIR` | The Project Root of the checkout being simulated and that checkout's own Booley Directory (`/work/.booley` for the main checkout inside the Sandbox). |
 | `BOOLEY_SIM_EDA_TOOL` | The simulator: `verilator` or `icarus`. |
 
@@ -579,53 +673,96 @@ each test reserves as much as that Target's build. Each firing gets its own
 empty `TMPDIR`, deleted when the firing ends, before the tests it prepared run:
 keep files the tests read under `$BOOLEY_RUN_CWD` or the Project.
 
-By default the commands can't change the simulator build: they run after it is
-built and see only run-time inputs, so the build can be reused across tests.
-If a command must write into the build tree, set
-`pre_sim_build_access = "legacy-per-test"`. Each test then gets its own build,
-exposed as `BOOLEY_BUILD_ROOT`, which is slower.
+The commands can't change the simulator build: they run after it is built and
+see only run-time inputs, so the build can be reused across tests. A step that
+changes what gets compiled, such as generating RTL or a header the RTL
+includes, belongs in a FuseSoC `generators:` entry of the Target's `.core`.
 
-For a setup step that runs once per worktree rather than before every test, use
-the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyhooks) instead.
+Because Test Runs execute in parallel, Pre-Sim Commands of the same Target take
+turns by default (`pre_sim_concurrency = "per-target"`) so parallel firings
+don't race on shared build files. Set `pre_sim_concurrency = "per-test"` when
+your commands are safe to overlap across different Tests of the same Target.
+
+To reuse Pre-Sim Command output across attempts without writing into the
+checkout, build shared outputs under `$BOOLEY_DIR/build/pre-sim` (for
+example `$BOOLEY_DIR/build/pre-sim/fw-cache`) and copy or link what the Test
+reads into `$BOOLEY_RUN_CWD`.
+
+For a setup step that runs per checkout rather than before every test, use
+the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyconfighooks)
+instead.
 
 ## Sim working directory (`[flows.sim].run_cwd`)
 
-Booley runs the simulation from the Project Root. A testbench that loads
-vectors or firmware with relative paths (`data/…`, `../fw/…`) then can't find
-them. Point `run_cwd` at the directory those paths are relative to, usually the
-testbench directory:
+By default each simulation attempt runs in its own **Run View** under the
+Booley Directory. Booley links top-level Project entries except the Booley
+Directory and untracked or ignored top-level files, and gives each attempt its
+own working directory (plus private paths for `copyto` inputs and declared
+trace files), so a Target's Test Runs run in parallel while their memory
+reservations fit the Memory Budget (`--coverage` runs Tests one at a time).
+
+Files the testbench writes stay inside the attempt's Run View instead of the
+Project Root. With `run_cwd` unset, Booley keeps the last run's Run Views and
+the previous run's failed ones, and prints their paths under `run directories:`
+in the report.
+
+A testbench that loads vectors or firmware with relative paths (`data/…`,
+`../fw/…`) can point `run_cwd` at the subdirectory those paths are relative to,
+usually the testbench directory:
 
 ```toml
 [flows.sim]
 run_cwd = "tests/work"   # relative to the Project Root
 ```
 
-`run_cwd` itself must not contain a `..` component: Booley refuses it before
-running. Paths the testbench opens from there, such as `../fw/…`, are fine.
+A relative literal `run_cwd` runs each attempt in its own Run View with that
+subdirectory as its working directory. `run_cwd` itself must not contain a `..`
+component: Booley refuses it before running. Paths the testbench opens from
+there, such as `../fw/…`, work inside the Run View. The directory must already
+exist in every checkout: Booley doesn't create it, so commit a placeholder file
+such as `.gitkeep`.
 
-The directory must already exist in every checkout: Booley doesn't create it.
-Commit a placeholder file such as `.gitkeep` so it does. Tests that share it run
-one at a time. If the directory only receives per-run output, add the
-`{attempt}` placeholder instead (`run_cwd = "runs/{attempt}"`): Booley then
-creates a private directory for each attempt and removes it afterwards, and
-tests can run in parallel. `{target}`, `{test}` and `{record}` are also
-available.
+<details markdown>
+<summary>On Windows</summary>
+
+If symlinks cannot be created in the Booley Directory, Booley warns and falls
+back to running attempts one at a time in the shared directory (the Project
+Root or the literal `run_cwd`); see
+[Windows support](FEATURES.md#windows-support).
+
+</details>
+
+Other `run_cwd` forms:
+
+- **Templated (`{attempt}`, `{target}`, `{test}`, `{record}`):** e.g.
+    `run_cwd = "runs/{attempt}"`. Booley creates the expanded directory, copies
+    only the Target's [`copyto` files](TARGETS.md#design-description-core) into
+    it, and removes it afterwards. Templates with `{attempt}` or `{test}`
+    isolate attempts; templates without either (such as `runs/{target}`) share
+    a directory and run Tests one at a time.
+- **Absolute path:** shared across attempts, so Tests run one at a time.
+
+Because each attempt runs in a Run View under the Booley Directory, a testbench
+must not rely on:
+
+- Relative paths with `../` that escape above the Run View.
+- Top-level files created in the Project Root by something else during the run,
+    or untracked top-level files (untracked top-level files are not linked into
+    the Run View).
+- Writing through a linked top-level directory: those writes reach the
+    checkout, and in a run of several Test Runs Booley warns naming the Test
+    Runs that were running.
+
+If your workflow opens `./dump.vcd` or top-level logs in the Project Root by
+habit, open the attempt path printed under `run directories:` in the report
+instead (or pass `--trace` for waveforms).
 
 ## Build reuse
 
-A repeat run skips the build when nothing that goes into it has changed:
-sources, cores, toolchain, flags and environment. Each Target's result says
-why a build was or wasn't reused.
-
-<details markdown>
-<summary>With Icarus</summary>
-
-Booley reuses an Icarus build only for a run without `--trace`, on a Target
-built from one local `.core` with no dependency cores, generators, VPI
-modules or `user` files, whose sources are plain Verilog or SystemVerilog
-files without `` `include ``. Any other Icarus build is rebuilt on every run.
-
-</details>
+A repeat Verilator run skips the build when nothing that goes into it has
+changed: sources, cores, toolchain, flags and environment. Icarus builds
+again on every run. Each Target's result says why a build was or wasn't
+reused.
 
 <details markdown>
 <summary>With a cocotb testbench</summary>
@@ -652,8 +789,8 @@ in the Sandbox, including worktrees. To inspect or empty it, run inside
 the Sandbox:
 
 ```sh
-CCACHE_DIR=/booley/.runtime/compiler-cache/ccache ccache --show-stats
-CCACHE_DIR=/booley/.runtime/compiler-cache/ccache ccache --clear
+CCACHE_DIR=/work/.booley/common/.runtime/compiler-cache/ccache ccache --show-stats
+CCACHE_DIR=/work/.booley/common/.runtime/compiler-cache/ccache ccache --clear
 ```
 
 If ccache isn't available, the build prints a warning and compiles without it.
@@ -661,8 +798,8 @@ Booley's ccache settings override your shell and the Target's `env`.
 
 ## Configuration (`[flows.sim]`)
 
-Simulation settings live in `.booley/booley.toml`. All are optional; the values
-shown are the defaults. Coverage settings are on the
+Simulation settings live in `.booley/config/booley.toml`. All are optional; the
+values shown are the defaults. Coverage settings are on the
 [Coverage](COVERAGE.md) page, and the Tests themselves are in
 [`tests.toml`](TESTS.md).
 
@@ -675,9 +812,10 @@ shown are the defaults. Coverage settings are on the
 # pass_sentinels = ["[SIM_RESULT] PASSED"]    # see Pass/fail sentinels
 # fail_sentinels = ["[SIM_RESULT] FAILED"]
 # cycle_sentinels = ["[SIM_CYCLES]"]
-# run_cwd = "."                      # see Sim working directory
+# run_cwd = ""                       # unset: each attempt runs in its own Run View
 # pre_run_commands = []              # see Pre-Sim Commands
-# pre_sim_build_access = "immutable" # or a private build per test
+# pre_sim_build_access = "immutable" # the only accepted value
+# pre_sim_concurrency = "per-target" # or "per-test" to overlap Pre-Sim Commands across Tests
 # trace_args = ["+trace", "+tracefile={file}"]   # Verilator; see Waveforms
 # trace_files = []                   # see Waveforms
 # max_rundir_bytes = 5368709120      # stop a run that writes more than 5 GiB; 0 = off

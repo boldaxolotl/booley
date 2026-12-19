@@ -19,8 +19,8 @@ Booley picks the report root in this order:
 2. `$BOOLEY_RUNTIME_DIR/flow-reports`, when that variable is set. Every MCP
    endpoint subprocess sets it: a Developer Agent call uses the server's
    session runtime
-   (`job_logs/<session>/.runtime` in the Booley Directory).
-3. Otherwise, `flow-reports/` in the Booley Directory of the checkout.
+   (`common/job_logs/<session>/.runtime` in the Booley Directory).
+3. Otherwise, `build/flow-reports/` in the Booley Directory of the checkout.
 
 Each run reserves the next number `N` under `<report-root>/<flow>/`. Every Flow
 writes these files:
@@ -68,17 +68,18 @@ run, so you can watch a run or see where an interrupted one stopped. `lint` and
 - `phase: complete`: every planned Target was processed.
 - `phase: aborted`: the run stopped early; `pending_targets` lists the Targets
   that did not finish.
-- `phase: superseded`: an interrupted coverage run that a later run resumed.
-  `superseded_by` names that run; look there for the outcome. Marking is best
-  effort, so an `aborted` run may also have been resumed.
+- `phase: superseded`: a report an older Booley wrote for a Job attempt killed
+  for running out of memory and run again. Booley no longer writes it; readers
+  still accept it.
 
 ## Dry-run plan
 
 `--dry-run` prints a JSON `FlowPlan` and writes it to
-`<report-root>/<flow>/flow_plan.json`, without a numbered directory, and runs no EDA tool. The plan's commands are templates (`template: true`): paths are relative to
-`work_dir` and the environment is left out. For `sim`, only the Elaboration
-Check prints this plan; an ordinary or coverage dry run prints its Record
-preview instead.
+`<report-root>/<flow>/flow_plan.json`, without a numbered directory, and runs no
+EDA tool. The plan's commands are templates (`template: true`): each command's
+`cwd` is relative to `work_dir`, paths in its `argv` are relative to that `cwd`,
+and the environment is left out. For `sim`, only the Elaboration Check prints
+this plan; an ordinary or coverage dry run prints its Record preview instead.
 
 ## `sim`
 
@@ -95,24 +96,20 @@ component):
   progress.json
   targets/<target>/
     record/
-      manifest.json                    what this run will execute (fixed at start)
-      summary.json                     where it stands now
       build-variants/.../              shared simulator builds (launched read-only by every attempt) and their results
       work-items/.../attempts/.../     one directory per test or batch, with its attempts
-    simulation.json                    the Target's results
+    simulation.json                    versioned checkpoint, resume authority, and final Target results
     coverage.json                      coverage runs only: the Coverage Record reference
 ```
 
-Three cases add to this layout:
+Two cases add to this layout:
 
 - **Coverage** nests a Coverage Record inside one attempt (see
   [Coverage Record files](#coverage-record-files)).
 - **Resume** takes a new run number for its own `report.json` and
-  `progress.json`, but writes results into the original run's `record/`
-  directory, so one Record stays in one place.
-- **A Cycle Count baseline** gets its own Target directory beside the
-  candidate's, for the selector `<target>@baseline-<first 12 characters of the
-  baseline revision>`.
+  `progress.json`, but writes results into the original run's
+  `targets/<target>/simulation.json` and `record/` directory, so one Record
+  stays in one place.
 
 ### Attempt files
 
@@ -120,10 +117,8 @@ An attempt directory (`work-items/<id>/attempts/<ordinal>-<attempt id>/`) keeps
 each evidence file once:
 
 ```text
-attempt.json
 execution-evidence/    the run log, the trace and the adapter result, where the run wrote them
 evidence/              files Booley derives, and copies of files written outside the attempt
-private-build/         builds made per test only
 runtime-inputs/        the attempt's runtime inputs
 pre-sim/               pre-sim command evidence
 coverage-record/       coverage runs only
@@ -137,13 +132,15 @@ and infrastructure-failure documents Booley derives, plus a copy of any trace
 or adapter file the simulator wrote outside the attempt (for example in a
 configured run directory) whose original is removed with that directory.
 
-Record files reference each other by size and SHA-256, in two forms. Durable
-records (`summary.json`, work-item results) carry the canonical manifest
-digest: the SHA-256 of `manifest.json` without its trailing newline. Typed
-artifact references, such as `simulation.json`'s `simulation_record_manifest`,
-carry the SHA-256 of the file's exact bytes. Compare each against its own form.
-Resume checks the whole chain, plus the Target's current sources and test
-suite, before it runs anything, and refuses when the suite or sources changed.
+The versioned `simulation.json` checkpoint (`booley.simulation-checkpoint/v2`)
+is the sole authority for `--resume-from`, public `coverage.json` validation,
+and Measurement coverage reading. Its top-level plan fields are the frozen plan,
+covered by the canonical `manifest_sha256`; run state (active-attempt ownership
+and committed work-item results) is in `work_item_states`. Every reader checks
+the plan digest when it decodes the checkpoint. Resume also checks the Target's
+current sources and test suite before it runs anything, and refuses when the
+suite or sources changed.
+`simulation.json` itself is `booley.simulation-projection/v5`.
 
 A typed reference stores a relative `path` and names its base in `path_base`:
 
@@ -175,7 +172,7 @@ the attempt it measured:
   simulation.json             the completed Target results
   record/work-items/<item>/attempts/<attempt>/coverage-record/
     coverage.json             booley.coverage-record/v1, the Coverage Record manifest
-    coverage-points.jsonl.gz  booley.coverage-points/v2: every point and which Test Runs hit it
+    coverage.sqlite           booley.coverage-sqlite/v1: immutable SQLite Coverage Point database
     native/raw/               one Verilator database per Test Run
     native/merged/            the merged database
     hooks/                    hook evidence, when collected
@@ -183,17 +180,19 @@ the attempt it measured:
 
 The reference's `coverage_record` object has `path`, `path_base`, `schema`,
 `coverage_record_id`, `bytes`, and `sha256`. Its `path_base: origin_target`
-resolves `path` against the Target directory to the nested manifest; size,
-digest, and identities authenticate it. Native paths inside the manifest
-resolve from the **Coverage Record directory**, not the Target directory.
+resolves `path` against the Target directory to the nested manifest.
+Identities bind the reference to that manifest; `bytes` and `sha256` are
+recorded but not re-hashed on read. Native paths inside the manifest resolve
+from the **Coverage Record directory**, not the Target directory.
 
 Give the Coverage Analyst the numbered Target-level `coverage.json`: it
-resolves the reference and checks the enclosing Simulation Record and the
-completed `simulation.json`, so the nested path alone is not a valid input.
+resolves the reference and authenticates against the completed sibling
+`simulation.json` checkpoint, so the nested path alone is not a valid input.
 Booley code reads a Coverage Record through
-`booley.flows.sim.coverage_record_store`, which checks the point store's size
-and digest; never open the point store directly. Keep the reference, the
-attempt, and the enclosing Simulation Record together.
+`booley.flows.sim.coverage_analysis_input` or
+`booley.flows.sim.coverage_sqlite`, which authenticate the SQLite point store's
+size, header, and digest; never open the point store directly. Keep the
+reference, the attempt, and the sibling `simulation.json` together.
 
 In `report.json`, `detail.targets[<target>]` keeps each Target's results and a
 `coverage_record` reference to the Target-level `coverage.json`.
@@ -219,15 +218,15 @@ per-Target report. Its `artifacts.live_dirs` are mutable work directories that
 the next run overwrites; read the numbered copies of the STA reports
 (`artifacts/synth_<slug>/timing/`) instead.
 
-Actionable warnings (dispositions `advisory` and `structural`) set
+Actionable warnings (disposition `advisory`) set
 `implementation.status.grade` to `warn` but keep `passed: true`. Located
 frontend warnings are counted too and never set `warn`.
 
-A loop or multi-driven warning from an earlier pass that the completed
-structural checks no longer find carries a `rationale` and is `advisory`:
-optimization removed the structure, which is not a review of the RTL.
-A loop warning is `informational` instead while the run's count of them is
-within `[flows.synth].expected_comb_loops`; multi-driven has no allowance.
+Loop and multi-driven warnings are `informational`: the structure check
+fails each multi-driven net and each latch or loop no Synth Waiver accepts.
+One from an earlier pass that the completed structural checks no longer find
+also carries a `rationale`: optimization removed the structure, and the
+structure check judges the design before optimization.
 
 ## `fpga`
 
@@ -255,5 +254,5 @@ durable evidence of the one campaign:
 ```
 
 A run without a report directory keeps the variants only under the Booley
-Directory's `.runtime/mutation/` scratch tree. A run passes when
+Directory's `build/mutation/` scratch tree. A run passes when
 `detected >= min_detected`.

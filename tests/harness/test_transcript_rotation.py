@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime._retry import transcript_path_for_attempt, transcript_path_for_label
+from booley.runtime.agents._retry import transcript_path_for_attempt, transcript_path_for_label
 
 
 @pytest.mark.parametrize(

@@ -4,19 +4,18 @@ from datetime import date
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
-from booley.audit.doctor_waivers import (
-    DoctorWaiverError,
-    load_doctor_waivers,
-    warning,
-)
-from booley.harness import activity_hooks, doctor, web_isolation
+from booley.audit.doctor_waivers import DoctorWaiverError, load_doctor_waivers, warning
+from booley.harness import doctor, doctor_shared
 from booley.presentation import colors
-from booley.runtime import dashboard_extension, runtime_context
-from tests.harness.test_doctor import _patch_environment, _write_project
+from tests.harness.doctor_environment_support import patch_doctor_environment
+from tests.harness.doctor_run_support import forward_to_git, git_init, write_project
+from tests.harness.setup.hook_shim_support import install_old_hooks
 
 
 def _write(tmp_path, body: str) -> None:
-    (tmp_path / "doctor-waivers.toml").write_text(body, encoding="utf-8", newline="\n")
+    path = tmp_path / "config" / "doctor-waivers.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8", newline="\n")
 
 
 def test_exact_subject_beats_check_wide_waiver(tmp_path):
@@ -79,10 +78,7 @@ expires = 2026-08-03
             'version = 1\n[[waiver]]\ncheck = "Bad ID"\nreason = "x"\npermanent = true\n',
             "lowercase",
         ),
-        (
-            'version = 1\n[[waiver]]\ncheck = "sim.trace"\nreason = "x"\n',
-            "exactly one",
-        ),
+        ('version = 1\n[[waiver]]\ncheck = "sim.trace"\nreason = "x"\n', "exactly one"),
         (
             'version = 1\n[[waiver]]\ncheck = "sim.trace"\nreason = "x"\n'
             "expires = 2027-01-01\npermanent = true\n",
@@ -112,7 +108,7 @@ def test_invalid_file_fails_loud(tmp_path, body, fragment):
 def test_reporter_dedupes_by_check_subject_and_key(capsys):
     # Private: no fixture Doctor run emits two same-key warnings without replacing Booley's own
     # image checks, and the reporter is the unit that owns the deduplication.
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     first = DiagnosticFinding(
         Severity.WARN, "first wording", "repair", "project.example", "target", "same"
     )
@@ -140,43 +136,40 @@ def test_reporter_dedupes_by_check_subject_and_key(capsys):
 
 
 def test_doctor_subject_waiver_keeps_the_sibling_warning(tmp_path, monkeypatch, capsys):
-    booley_dir = _write_project(tmp_path)
-    # Stealth requires both entries in the exclude file, so each subject yields its own finding.
-    with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
-        stream.write("\n[stealth]\nenabled = true\n")
-    (tmp_path / ".git" / "info" / "exclude").write_bytes(b"")
+    booley_dir = write_project(tmp_path)
+    git_init(tmp_path)
+    # Each installed shim is its own subject of one check.
+    install_old_hooks(tmp_path)
     _write(
         booley_dir,
         """
 version = 1
 [[waiver]]
-check = "project.git-excludes-missing"
-subject = ".booley"
-reason = "The project hides .booley another way."
+check = "stealth.project-git-hooks"
+subject = "pre-push"
+reason = "The push guard stays a while longer."
 permanent = true
 """,
     )
-    _patch_environment(monkeypatch, tmp_path, booley_dir)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    forward_to_git(monkeypatch, "--git-path")
 
     result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
 
-    excludes = {
-        f.subject: f.severity
-        for f in result.findings
-        if f.check_id == "project.git-excludes-missing"
+    hooks = {
+        f.subject: f.severity for f in result.findings if f.check_id == "stealth.project-git-hooks"
     }
-    assert excludes == {".devcontainer": Severity.WARN, ".booley": Severity.WAIVED}
+    assert hooks["commit-msg"] is Severity.WARN
+    assert hooks["pre-push"] is Severity.WAIVED
     output = colors.strip_ansi(capsys.readouterr().out)
-    assert "  !  git info/exclude missing Booley entry: .devcontainer" in output
-    assert "  ~  git info/exclude missing Booley entry: .booley" in output
-    assert "project.git-excludes-missing:.booley" in output
-    assert "→ reason: The project hides .booley another way." in output
+    assert "stealth.project-git-hooks:pre-push" in output
+    assert "→ reason: The push guard stays a while longer." in output
     assert result.counts["waived"] == 1
 
 
 def test_doctor_waives_one_target_s_untagged_harness(tmp_path, monkeypatch):
     """A sim Target's untagged C++ harness is a waivable finding with the Target as subject."""
-    booley_dir = _write_project(tmp_path)
+    booley_dir = write_project(tmp_path)
     (tmp_path / "main.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
     (tmp_path / "cpp.core").write_text(
         "CAPI=2:\nname: ::cpp_harness:0\nfilesets:\n"
@@ -192,7 +185,7 @@ def test_doctor_waives_one_target_s_untagged_harness(tmp_path, monkeypatch):
         'version = 1\n[[waiver]]\ncheck = "sim.harness-untagged"\nsubject = "sim_cpp"\n'
         'reason = "Accepted for this fixture"\npermanent = true\n',
     )
-    _patch_environment(monkeypatch, tmp_path, booley_dir)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
     result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
 
@@ -200,37 +193,3 @@ def test_doctor_waives_one_target_s_untagged_harness(tmp_path, monkeypatch):
         (f.severity, f.subject) for f in result.findings if f.check_id == "sim.harness-untagged"
     ]
     assert untagged == [(Severity.WAIVED, "sim_cpp")]
-
-
-def _run_inside_the_sandbox(monkeypatch, root, booley_dir) -> None:
-    """Make Doctor run as inside the Sandbox, with healthy web isolation."""
-    _patch_environment(monkeypatch, root, booley_dir)
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
-    # The egress probe only runs in a marked Sandbox; keep these tests off real DNS.
-    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    monkeypatch.setattr(web_isolation, "policy_error", lambda: None)
-
-
-@pytest.mark.parametrize("waived", [False, True])
-def test_doctor_waives_the_warnings_of_the_in_sandbox_checks(tmp_path, monkeypatch, waived):
-    """Doctor run inside the Sandbox tags both image warnings with waivable check IDs (#2123)."""
-    check_ids = ["sandbox.activity-hooks-unavailable", "sandbox.dashboard-extension-unavailable"]
-    booley_dir = _write_project(tmp_path)
-    if waived:
-        _write(
-            booley_dir,
-            "version = 1\n"
-            + "".join(
-                f'[[waiver]]\ncheck = "{check_id}"\nreason = "Accepted for this fixture"\n'
-                "permanent = true\n"
-                for check_id in check_ids
-            ),
-        )
-    _run_inside_the_sandbox(monkeypatch, tmp_path, booley_dir)
-    monkeypatch.setattr(activity_hooks, "hooks_error", lambda: "hook missing")
-    monkeypatch.setattr(dashboard_extension, "installed_error", lambda: "extension missing")
-
-    result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
-
-    severities = {f.check_id: f.severity for f in result.findings if f.check_id in check_ids}
-    assert severities == dict.fromkeys(check_ids, Severity.WAIVED if waived else Severity.WARN)

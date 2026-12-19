@@ -7,18 +7,14 @@ and nested actions.
 
 #### Sandbox-only commands
 
-On the host, bare `booley` prints help and a getting-started hint.
-Inside the Sandbox, we recommend `booley` / `booley chat`, which launches
-the default Agent CLI (`booley chat --cli <name>` picks another allowed one).
-
 | Command | Purpose |
 |---------|---------|
-| `booley chat` | Explicit spelling of the Sandbox default `booley` command |
-| `booley dashboard` | Show sessions, Jobs, and Targets |
+| `booley dashboard` | Serve the web Dashboard of each worktree's Jobs, its **Run** button for starting enabled built-in Flows and Specialists as Standalone Jobs, and scoped waveform views; a Sandbox with Booley UI already serves it on port 8090 (the Booley Dashboard button opens it), so start another only with `--port` |
+| `booley doctor` | Check Project, Sandbox, and toolchain health |
 | `booley flow` | List or directly run deterministic Booley Flows |
 | `booley measure` | Measure a commit against `metrics.toml`; `--validate` checks the file |
 | `booley specialist` | List or directly run visible Specialists |
-| `booley worktree` | Create, list, remove, or clean up idle linked worktrees (Paired Checkout or Snapshot) |
+| `booley worktree` | Prepare a linked worktree made with Git or Booley UI (copies the main checkout's `.booley/` configuration unless Git tracks it) |
 
 #### Either-location commands
 
@@ -27,10 +23,9 @@ requires the Sandbox.
 
 | Command | Location | Purpose |
 |---------|----------|---------|
-| `booley` | either | Host: help; Sandbox: open the configured Developer Agent CLI |
+| `booley` | either | Show top-level help; on the host, add a getting-started hint |
 | `booley cheat` | either | List sections; use section flags or `--all` to print the reference |
-| `booley coverage` | either | List uncovered coverage points of a finished coverage run |
-| `booley doctor` | either | Check project, Sandbox, and toolchain health |
+| `booley coverage` | either | List uncovered coverage points or convert waiver files |
 | `booley help` | either | Show top-level help, same as `booley --help` |
 | `booley init` | either | Initialize the Project; scaffold, reseed, and image work are host-only |
 | `booley resources` | either | Show measured peak memory and run time per Target and Job phase |
@@ -43,6 +38,7 @@ requires the Sandbox.
 | `booley auth` | Configure or inspect Developer Agent and Specialist credentials |
 | `booley bootstrap` | Check or reconcile reusable host resources |
 | `booley eda` | Manage host commercial-EDA installations, grants, and licenses |
+| `booley host` | `booley host doctor` checks Docker, the Sandbox Image and the Sandbox's setup; changes nothing |
 | `booley projects` | List remembered Project paths and their Grants |
 
 The [Skills](#skills) are guided workflows you start in a Developer Agent chat,
@@ -56,7 +52,12 @@ layer cache.
 
 ### Metric-Driven Development
 
-Metric-Driven Development accepts work by measuring a commit against the Target Metrics in `.booley/metrics.toml`. Commit the work, then run `booley measure`: it measures only committed work, prints a report, and exits 0 when every enforced bound is met, 1 when one is unmet, and 2 on an error or when it cannot run. A Measured Commit is one whose full `booley measure` run met every enforced bound.
+Metric-Driven Development accepts work by measuring a commit against the Target
+Metrics in `.booley/config/metrics.toml`. Commit the work, then run
+`booley measure`: it measures only committed work, prints a report, and exits 0
+when every enforced bound is met, 1 when one is unmet, and 2 on an error or
+when it cannot run. A Measured Commit is one whose full `booley measure` run
+met every enforced bound.
 
 These rules apply to you whether you type the commands or a Developer Agent runs them for you:
 
@@ -70,7 +71,18 @@ These rules apply to you whether you type the commands or a Developer Agent runs
 
 `metrics.toml` holds one `[<target>.<flow>]` table per Target and Flow. A `<metric>_max` or `<metric>_min` key is an enforced bound, `track` lists metrics that are only reported, and `off` removes a bound that `[defaults.<flow>]` would add. `[defaults.<flow>]` adds bounds to every table of that Flow.
 
-The listing `booley cheat --metrics` prints below is `metrics.toml` text: add the blocks you keep to `.booley/metrics.toml`, give each bound you keep a number, delete the rest, and check the file with `booley measure --validate`.
+A `coverage` table names coverage metrics only; bound test counts in the
+Target's `sim` table.
+
+Declare your own simulation number as `[sim_metrics.<name>]`, with
+`better = "higher"` or `"lower"` and optional `unit` and `sentinel`. A `sim`
+table can then bound or track it per test. The testbench prints it as
+`<test> <name> <value>` after the tag `[SIM_METRIC]`, or as `<test> <value>`
+after your `sentinel` text.
+
+The listing `booley cheat --metrics` prints below is `metrics.toml` text: add
+the blocks you keep to `.booley/config/metrics.toml`, give each bound you keep
+a number, delete the rest, and check the file with `booley measure --validate`.
 
 <!-- BEGIN GENERATED: metrics -->
 Run `booley cheat --metrics` in a Project to list its Targets' metrics.
@@ -93,7 +105,7 @@ Common controls: repeat `--target` or use comma-separated values; `--target a --
 
 Key Flow-specific controls:
 
-- `sim`: `--mode elab-only` compiles, elaborates, and links without running tests; `--mode elab-only-standalone` adds the stronger module sweep. Repeat `--test <test-run>` for an exact ordered suite or use `--tests-file <path>`; a Test Run is `test`, `test+variant`, `test@seed`, `test+variant@seed`, or `test[+variant]@xN` for N drawn seeds, and `--seed <N>|random` sets or draws the seed of every selected Test Run; there is no CLI `--skip`, and configured skips apply only to unfiltered selection. A Developer Agent's MCP tool call passes the same suite as a `test` array. Resume one exact durable Simulation Record with `--resume-from <exact-manifest.json>` (optionally with `--dry-run`): Cocotb retries the whole batch; a coverage Simulation Record resumes only after its collection finished (otherwise exit 2: start a new `--coverage` run). `--coverage` / `--cov` collects a native Coverage Record, and `--trace` captures waveforms for the simulation run. Focused Cocotb output summarizes unselected skips; the complete XML and JSON results are always retained
+- `sim`: `--mode elab-only` compiles, elaborates, and links without running tests; `--mode elab-only-standalone` adds the stronger module sweep. Repeat `--test <test-run>` for an exact ordered suite or use `--tests-file <path>`; a Test Run is `test`, `test+variant`, `test@seed`, `test+variant@seed`, or `test[+variant]@xN` for N drawn seeds, and `--seed <N>|random` sets or draws the seed of every selected Test Run; there is no CLI `--skip`, and configured skips apply only to unfiltered selection. A Developer Agent's MCP tool call passes the same suite as a `test` array. Resume one exact durable Simulation Record with `--resume-from <simulation.json>` (optionally with `--dry-run`): ordinary HDL and coverage runs skip finished Test Runs (coverage reuses the verified original build and redoes an interrupted merge without rerunning tests); Cocotb outside coverage retries the whole batch. `--coverage` / `--cov` collects a native Coverage Record, and `--trace` captures waveforms for the simulation run. Each attempt runs in its own Run View by default so a Target's Test Runs run in parallel (`--coverage` stays serial), and kept Run Views appear under `run directories:` in the report. Focused Cocotb output summarizes unselected skips; the complete XML and JSON results are always retained
 - `lint`: `--scope <file,...>` filters reported findings to selected files
 - `synth`: `--baseline <ref>` compares metrics against a git revision; physical Targets must own an SDC fileset that creates a clock
 - `fpga`: `--baseline <ref>` compares metrics against a git revision; `--ppa-profile compact|balanced|max_frequency` selects portable optimization intent; `--no-cache` forces a fresh implementation
@@ -119,9 +131,9 @@ Target in `tests.toml`.
 | `--test stress@x20` | 20 Test Runs with different drawn seeds (N is 1 to 1000) |
 | `--seed 42` / `--seed random` | One seed for every selected Test Run / a drawn seed per Test Run; not with `@seed` or `@xN` |
 
-A request may run at most 1000 Test Runs of one Target. An unseeded Target
-refuses every seed: an HDL-testbench Target on Icarus without a `seed`
-template.
+A request may run at most 1000 Test Runs of one Target (999 with `--coverage`).
+An unseeded Target refuses every seed: an HDL-testbench Target on Icarus without
+a `seed` template.
 
 ### Specialists
 
@@ -130,7 +142,7 @@ Specialists running in scoped, isolated workspaces:
 
 Ask your Developer Agent session to invoke a Specialist by name with the arguments below (written as it passes them, `name="value"`; the CLI spells each as a flag, `--name value`). Or run `booley specialist <name> [args...]` inside the Sandbox. `booley specialist` lists visible Specialists; `booley specialist <name> --help` shows their arguments. `--max-turns` and `--timeout` are CLI-only controls.
 
-For example: `booley specialist reviewer --category rtl --focus bugs --scope rtl`. Common options are `-C/--project PATH`, `--report-dir`, and `--target` where supported. `--timeout DURATION` accepts positive seconds (`90` or `90s`), minutes (`30m`), hours (`2h`), and combinations (`1h30m`). Model-call minimum budgets apply; seconds-only providers round up. A CLI run is a Standalone Job: it shows in the Dashboard and copies its output to `job_logs/standalone/<run_id>/job.log` in the Project's common Booley Directory (the main checkout's `.booley` from a linked worktree).
+For example: `booley specialist reviewer --category rtl --focus bugs --scope rtl`. Common options are `-C/--project PATH`, `--report-dir`, and `--target` where supported. `--timeout DURATION` accepts positive seconds (`90` or `90s`), minutes (`30m`), hours (`2h`), and combinations (`1h30m`). Model-call minimum budgets apply; seconds-only providers round up. A CLI run is a Standalone Job: it shows in the Dashboard and copies its output to `common/job_logs/standalone/<run_id>/job.log` in the Project's common Booley Directory (the main checkout's `.booley` from a linked worktree).
 
 | Specialist | Purpose | Modifies code |
 |------------|---------|:-------------:|
@@ -139,7 +151,7 @@ For example: `booley specialist reviewer --category rtl --focus bugs --scope rtl
 
 #### `coverage_analyst`
 
-Ask your Developer Agent to call the `coverage_analyst` Specialist with `record="<exact-coverage.json>"` and optional `instruction="<question>"`. The Analyst explains retained native evidence and proposes advisory next steps; its model only reads evidence. It does not run Simulation, read waveforms, evaluate Criteria, or approve waivers. Screened Waiver Candidates are advisory and need human approval; advisory reports do not mark strict coverage met. Verified Target sources are optional; stale sources give report-only analysis.
+Ask your Developer Agent to call the `coverage_analyst` Specialist with `record="<exact-coverage.json>"` and optional `instruction="<question>"`. The Analyst explains retained native evidence and proposes advisory next steps; its model only reads evidence. It does not run Simulation, read waveforms, evaluate Criteria, or write waivers. Screened Waiver Candidates are advice with each point's source-line digest when verified sources are available; advisory reports do not mark strict coverage met. Verified Target sources are optional; stale sources give report-only analysis.
 
 #### `reviewer`
 
@@ -163,9 +175,9 @@ Ask your Developer Agent to call the `reviewer` Specialist with `category="<cate
 
 Also pass `scope="<file,...>"`. Add `spec="<path>"` (required for the `spec` focus) or `spec_text="<text>"` (CLI: `--spec-text`; not with `spec`), or `steer=["<context>"]` for context. A completed review exits 0; pass `fail_on="critical|major|minor"` (CLI: `--fail-on`) to exit 1 when an open finding is at or above that severity. `dry_run=true` previews the call. Each new review replaces the previous findings.
 
-**Changes only:** add `base="<commit>"` (CLI: `--base <commit>`) to review only the `scope` files changed since the merge-base of that commit and HEAD, uncommitted changes included. Unchanged `scope` files that use them are context, the diff and commit messages are given to the Reviewer, and no change in scope exits 0 without a review. Pass every file of the category as the `scope` to give the Reviewer the files that use the changed ones. Findings already present before the change are listed separately as pre-existing and are never open.
+**Changes only:** add `base="<commit>"` (CLI: `--base <commit>`) to review only the change to `scope` files since the merge-base of that commit and HEAD (uncommitted changes included), rather than whole files or untouched lines. Unchanged `scope` files that use the changed files are context, the diff and commit messages are given to the Reviewer, and no change in scope exits 0 without a review. Pass every file of the category as the `scope` to give the Reviewer the unchanged files that use the changed ones. Any pre-existing issues encountered in the changed code are listed separately as non-blocking observations and are never open.
 
-**Re-check:** after fixing findings, pass `recheck="<evidence file>"` (CLI: `--recheck <evidence file>`), the `Reviewer evidence:` path of the earlier review or re-check, instead of running a new review. Run one full review, then re-check until its findings are fixed; run another full review only on purpose. Each open finding becomes `fixed`, `still open`, or `can't tell`, and no new finding is reported. `fixed` needs current code that shows it. Category, focus, and scope come from the file, so `scope`, `base`, `category`, `focus`, `spec`, `spec_text`, and `steer` are refused. With `fail_on`, only `still open` and `can't tell` findings count. To leave a finding as it is, pass `waive=[["<finding-id>", "<reason>"]]` (CLI: `--waive <finding-id> "<reason>"`) with `recheck`; the Reviewer accepts or refuses each proposal, and an accepted `waived` finding never counts for `fail_on`.
+**Re-check:** after fixing findings, pass `recheck="<evidence file>"` (CLI: `--recheck <evidence file>`), the `Reviewer evidence:` path of the earlier review or re-check, instead of running a new review. Run one full review, then re-check until its findings are fixed; run another full review only on purpose. Each open finding becomes `fixed`, `still open`, or `can't tell`, and no new finding is reported. `fixed` needs current code that shows it. Category, focus, and scope come from the file, so `scope`, `base`, `category`, `focus`, `spec`, `spec_text`, and `steer` are refused. With `fail_on`, only `still open` and `can't tell` findings count. To leave a finding as it is, pass `waive=[["<finding-id>", "<reason>"]]` (CLI: `--waive <finding-id> "<reason>"`) with `recheck`; the Reviewer accepts or refuses each proposal, and an accepted `waived` finding never counts for `fail_on`. On a `still open` finding, the Reviewer may re-grade severity up or down with a reason; `fail_on` uses the new severity, re-grades are listed under `RE-GRADES`, and neither you nor the Developer Agent can supply a severity.
 <!-- END GENERATED: specialists -->
 
 Booley validates exact replacements and compiles each in isolation. It emits a
@@ -181,36 +193,44 @@ variants, and the first public test that killed each detected mutant.
 | `booley targets` | List every `.core` Target: drivable Booley Flows, the EDA tools it runs (e.g. `sv2v+yosys+openroad` for a physical synth Target, `yosys` for a logical one with the `slang` frontend), toplevel, and `✓` Doctor selection |
 | `booley targets --for sim` | Only Targets that Booley Flow could drive (any target-aware Booley Flow) |
 | `booley targets 'sim_*'` | Glob filter over bare name or `vendor:lib:name#target` |
-| `booley targets <name>` | Detail: synth mode and frontend (synth Targets), parameters, file counts, SDC/XDC (the last three run `fusesoc`, container-side) |
+| `booley targets <name>` | Detail: synth mode and frontend (synth Targets), parameters, resolved file lists (RTL sources, include dirs, TB files, `file_type: user` inputs; capped at 10 per group), SDC/XDC (the last three run `fusesoc`, container-side) |
+| `booley targets <name> --files` | Same detail view with untruncated resolved file lists |
 
 `--json` composes with all of the above and reports each Target's `synth_mode`,
 `frontend`, and `eda_tools`. Developer Agents get the same listing via the
 `booley_targets` MCP tool.
 
-Booley-authored Targets are named `<axis>_<subject>`: axis token for the driving Booley Flow (`sim_`, `lint_`, `synth_`, `fpga_`), then a subject that distinguishes the Target from others, coarse to fine: `sim_smoke`, `synth_timing`. The axis leads because nothing else distinguishes a synth Target from an FPGA Target (CAPI2 has no synth flow). `booley doctor` warns on names that don't, and on a `default:` Target in a core nothing `depend:`s on; vendored upstream cores are exempt.
+Booley-authored Targets are named `<axis>_<subject>`: axis token for the driving
+Booley Flow (`sim_`, `lint_`, `synth_`, `fpga_`), then a subject that
+distinguishes the Target from others, coarse to fine: `sim_smoke`,
+`synth_timing`. The axis leads because nothing else distinguishes a synth Target
+from an FPGA Target (CAPI2 has no synth flow). Vendored upstream cores keep
+their own names. Add a `default:` Target only to a core another core `depend:`s
+on.
 
 For FPGA Targets the `fpga` axis, not `flow_options.tool`, determines drivability. The declared tool still controls FuseSoC resolution conditions; the FPGA Flow always rebuilds those resolved inputs into a Vivado EDAM. Unprefixed vendored Targets retain a `tool: vivado` fallback.
 
 ### Project Files
 
-Recognized user-owned inputs under `.booley/` are listed below.
-Generated runtime state, reports, logs, worktrees, and managed marker files are
-omitted. FuseSoC `.core` design files also stay outside this directory, beside
-the design sources they describe.
+Recognized user-owned inputs under `.booley/` live in `config/` (versioned
+Booley Config) and `common/` (Common Booley State); generated Build Booley
+State lives under `build/`. Generated runtime state, reports, logs, worktrees,
+and managed marker files are omitted below. FuseSoC `.core` design files stay
+outside `.booley/`, beside the design sources they describe.
 
 #### Basic project files
 
 | File | Information | Affects |
 |------|-------------|---------|
-| `booley.toml` | Project, Flow, provider, Sandbox, and Job policy | All Flows and Specialists |
-| `tests.toml` | Per-Target Tests, Test Variants, seeds, skips, environment | `sim`, `mutation` |
-| `doctor-waivers.toml` | Reviewed warning waivers and expiry | No endpoint; `doctor` only |
-| `AGENTS.md` | Project instructions, ownership, and gotchas | Developer Agent and Specialists |
-| `rtl_style_guide.md` | Project RTL style overrides | `reviewer` RTL code-style focus |
-| `tb_style_guide.md` | Project testbench style overrides | `reviewer` TB quality focus |
-| `docker/Dockerfile` | Project image build steps and dependencies | Flows/Specialists in the Sandbox |
+| `config/booley.toml` | Project, Flow, provider, Sandbox, and Job policy | All Flows and Specialists |
+| `config/tests.toml` | Per-Target Tests, Test Variants, seeds, skips, environment | `sim`, `mutation` |
+| `config/doctor-waivers.toml` | Reviewed warning waivers and expiry | No endpoint; `doctor` only |
+| `config/AGENTS.md` | Project instructions, ownership, and gotchas | Developer Agent and Specialists |
+| `config/rtl_style_guide.md` | Project RTL style overrides | `reviewer` RTL code-style focus |
+| `config/tb_style_guide.md` | Project testbench style overrides | `reviewer` TB quality focus |
+| `common/docker/Dockerfile` | Project image build steps and dependencies | Flows/Specialists in the Sandbox |
 | `<requirements>.txt` | Python dependency pins selected by `booley.toml` | Flows/Specialists in the Sandbox |
-| `hooks/post-setup.*` | Per-worktree setup commands | Worktree setup |
+| `config/hooks/post-setup.*` | Per-checkout setup commands | Worktree setup, Sandbox start |
 
 #### Custom tool files
 
@@ -219,7 +239,7 @@ do not need these files.
 
 | File | Information | Affects |
 |------|-------------|---------|
-| `mcp_tools/*.py` | Custom Flow, Specialist, or MCP definitions | The defined in-Sandbox endpoints |
+| `config/mcp_tools/*.py` | Custom Flow, Specialist, or MCP definitions | The defined in-Sandbox endpoints |
 
 ### Skills
 
@@ -227,35 +247,37 @@ do not need these files.
 |-------|-------------|--------|
 | `/booley-setup` | Set up an initialized Project; start on the host | `SETUP-PLAN.md`; configured Project; Doctor audit |
 | `/booley-heal` | Doctor or Flow health has drifted | Repair safe findings; verify Doctor |
-| `/booley-feedback` | Report bugs, friction, praise, or ideas | Redact evidence; export for manual sharing |
+| `/booley-feedback` | Report bugs, friction, praise, or ideas | Draft sanitized GitHub issue for manual submission |
 
 ### Sandbox & Docker
 
 The `booley-sandbox` image contains Booley's EDA toolchain, Developer Agent
-clients, and development dependencies. It backs the per-folder Sandbox
-(devcontainer) where all Booley work executes; a project image selected by
-`[sandbox].image` can extend it.
+clients, and development dependencies. It backs the per-folder Sandbox where all
+Booley work executes; a project image selected by `[sandbox].image` can extend
+it.
 
 | Command | What it does |
 |---------|-------------|
 | `booley init` | Set up project; on the host also pull or build the image |
 | `booley init --force` | Refresh Booley-managed resources; keep caches and user files |
-| `booley doctor` | Verify image + container EDA tools |
-| `booley session up` | Start the Sandbox headlessly (no VS Code) |
-| `booley session enter [-- cmd]` | Shell into it, or run one command |
+| `booley host doctor` | Check the image and the Sandbox's setup from the host |
+| `booley doctor` | Check the Project's configuration and EDA tools, in the Sandbox |
+| `booley session up [--no-ui]` | Start the Sandbox; print a link that pairs a browser with Booley UI (the Sandbox's web interface); `--no-ui` starts none |
+| `booley session pair` | Print a new Booley UI pairing link for the running Sandbox |
+| `booley session enter [-- cmd]` | Open a shell in it from the host, or run one command; in Booley UI, use a thread's terminal |
 | `booley session down` | Stop and remove it |
-| `booley` / `booley chat` | Launch the default `claude` or `codex` command inside the Sandbox; `--cli <name>` picks another allowed one |
 | `docker pull ghcr.io/boldaxolotl/booley-sandbox:<ver>` | Manual pull of pre-built image |
 
 Offline copies of the user docs that skills cite (config, Flows, troubleshooting, Sandbox) are in `/booley-docs/<FILE>.md`.
 
-To extend the image, create `.booley/docker/Dockerfile` with `FROM booley-sandbox`, build it, then set `[sandbox].image` in `.booley/booley.toml`.
+To extend the image, create `.booley/common/docker/Dockerfile` with
+`FROM booley-sandbox` (or `FROM booley-sandbox-riscv` when `[sandbox].image`
+selects that flavor), leave `[sandbox].image` unset for managed overlays, and
+run `booley init` or `booley session refresh` on the host.
 
-Inside the Sandbox, `booley` / `booley chat` is a convenience alias for the selected Developer Agent command:
-it starts the native CLI as a child process and exits with its status. Arguments after `booley chat` and its own options (`--cli`, `-C`) are passed to it unchanged, for example `booley chat --resume <id>` (Claude) or `booley chat resume --last` (Codex); `booley chat -- --help` forwards `--help`.
-
-**`booley chat` and `booley dashboard` run in the Sandbox.**
-Bare `booley` prints help on the host and starts the configured Developer Agent in the
-Sandbox. For parallel work, use one linked worktree per session. The
-Dashboard automatic opening defaults on; set `[sandbox].dashboard=false` to opt out.
-`booley session` runs on the host. `booley init` runs on the host or in a hand-written Sandbox (Project Initialization only); a Booley-issued Sandbox refuses it. Doctor works on either side.
+**`booley dashboard` runs in the Sandbox.**
+For parallel work, use one linked worktree per session.
+`booley session` runs on the host. `booley init` runs on the host or in a
+hand-written Sandbox (Project Initialization only); a Booley-issued Sandbox
+refuses it. Run `booley host doctor` on the host and `booley doctor` in the
+Sandbox.

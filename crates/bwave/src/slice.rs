@@ -86,7 +86,7 @@ pub fn plan(
                 select.text()
             ));
         }
-        if signal.var_type == "real" || signal.var_type == "realtime" {
+        if signal.is_real() {
             return Err(format!(
                 "'{text}': cannot select bits of real signal '{name}'"
             ));

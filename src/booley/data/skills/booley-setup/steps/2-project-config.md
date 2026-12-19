@@ -1,7 +1,7 @@
 # Step 2 — Project config (.core, tests.toml, booley.toml)
 
 > Part of the `booley-setup` skill. Run in order, or invoke this step alone
-> with `booley-setup 2`. Most of this step runs inside the devcontainer. When
+> with `booley-setup 2`. Most of this step runs inside the Sandbox. When
 > the plan selects host-provisioned EDA, the small host-authority bootstrap
 > below runs first, before that Sandbox is created.
 > It **consumes the approved `SETUP-PLAN.md`** (Step 0): every decision-level
@@ -20,10 +20,10 @@ owns verification-intent (what to verify) and Sandbox Policy:**
    (`filesets`), top modules (`toplevel`), build-time parameters/defines
    (`vlogdefine`/`vlogparam`), the EDA tool (`flow_options.tool`), and the
    build targets themselves.
-2. **`.booley/tests.toml`** — *verification-intent*: per-Target test
+2. **`.booley/config/tests.toml`** — *verification-intent*: per-Target test
    lists, the run-time `select` plusarg template, Test Variants, and the seed
    mechanism.
-3. **`.booley/booley.toml`** (slimmed) — *execution policy + project
+3. **`.booley/config/booley.toml`** (slimmed) — *execution policy + project
    meta*: each Booley Flow's `enabled` setting, the Sandbox Image,
    optional approved EDA provisioning, and `[project].name`.
 
@@ -60,8 +60,9 @@ detail.
 Every EDA tool executes inside the Sandbox. The standard image is
 `booley-sandbox`; it mounts the worktree at `/work`, and `fusesoc` is pinned in
 the image. Its
-authoritative build recipe is Booley's bundled `data/docker/Dockerfile` —
-there is **no** `.booley/` directory in a target project; the file ships
+authoritative build recipes are Booley's bundled `data/docker/Dockerfile.base`,
+`Dockerfile.substrate`, and `Dockerfile.wheel` —
+there is **no** `.booley/` directory in a target project; the files ship
 inside the installed `booley` package. Find the data dir with:
 
 ```
@@ -70,15 +71,17 @@ python -c "import booley, pathlib; print(pathlib.Path(booley.__file__).parent / 
 
 Two project-side extension points:
 
-- **`post-setup` hook** — `.booley/hooks/post-setup.sh`, `….py`, or
-  extensionless `post-setup` runs in each new sandboxed worktree that
-  `booley worktree new` creates, and a failure removes the
-  worktree again; make it idempotent. It may install/build dependencies, copy
+- **`post-setup` hook** — `.booley/config/hooks/post-setup.sh`, `….py`, or
+  extensionless `post-setup` runs in each worktree that
+  `booley worktree prepare` prepares, and in the main checkout when
+  `booley session up` starts the Sandbox; make it idempotent. A failure in a
+  worktree removes what the run created; in the main checkout it warns and
+  the Sandbox still starts. It may install/build dependencies, copy
   files, create symlinks, or prepare generated inputs. `booley measure` also
   runs it in its Git-less checkout of a commit, so it must not call `git`.
 - **Project image** — to add open-source tools and project dependencies that
   must exist in every Sandbox, build an image extending `booley-sandbox` from
-  `.booley/docker/Dockerfile` and point `[sandbox].image` at it.
+  `.booley/common/docker/Dockerfile` and point `[sandbox].image` at it.
   Commercial EDA tools require a built-in Booley provisioning policy; a custom
   Project image does not make one publicly supported.
 
@@ -89,7 +92,7 @@ host-provisioned EDA installation. The plan must already name the opaque
 registration, canonical installation root, exact Project Root, and whether an
 approved License Profile is available.
 
-First put the provisioning request in `.booley/booley.toml`; for the
+First put the provisioning request in `.booley/config/booley.toml`; for the
 current policy:
 
 ```toml
@@ -106,7 +109,7 @@ booley eda installation register vivado_2025_2 \
 booley eda grant add /canonical/project/root \
   --kind vivado --installation vivado_2025_2
 booley init --seed
-booley doctor
+booley host doctor
 ```
 
 If the administrator has approved a fixed floating-license topology, register
@@ -120,9 +123,11 @@ booley eda license register <name> \
 
 Do not invent those values from Project files. When the approved paid-site
 inputs are unavailable, omit the License Profile and record floating licensing
-as an experimental, unverified limitation. After the authority and host Doctor
-are clean, create the issued Sandbox with VS Code Rebuild/Reopen or
-`booley session up --rebuild`, then continue the rest of this step inside it.
+as an experimental, unverified limitation. After the authority and `booley host doctor`
+are clean, create the issued Sandbox and move into it as item 3 of the
+[execution phase](../SKILL.md#execution-phase-after-an-approved-plan) says,
+then continue the rest of this step there; in a one-step run, the skill to
+invoke again is `booley-setup 2`.
 
 ## Phase 1 — Gather config-level evidence
 
@@ -163,16 +168,17 @@ instead of silently widening the mapping.
   remedy in the evidence grid (bake the toolchain into a project image +
   rebuild on demand — see "Data files & built artifacts" below). **Never**
   compile it once and vendor the prebuilt blob.
-- Inspect `.booley/hooks/post-setup.*` if present — evidence of
+- Inspect `.booley/config/hooks/post-setup.*` if present — evidence of
   project-specific sandbox setup.
-- Inspect the sandbox build recipe (the bundled `data/docker/Dockerfile`
-  above) and `/booley-docs/SANDBOX.md` when considering image provisioning or the
-  Linux x86-64 host-provisioned Vivado policy. Treat floating FlexNet behavior
-  as experimental until the required paid-site evidence exists.
+- Inspect the sandbox build recipes (the bundled `data/docker/Dockerfile.*`
+  files above) and `/booley-docs/SANDBOX.md` when considering image
+  provisioning or the Linux x86-64 host-provisioned Vivado policy. Treat
+  floating FlexNet behavior as experimental until the required paid-site
+  evidence exists.
 - Read representative RTL/testbench headers only as needed to identify source
   dirs, include dirs, top modules, packages, and testbench tops.
-- Read any existing `.core`, `.booley/tests.toml`, and
-  `.booley/booley.toml`.
+- Read any existing `.core`, `.booley/config/tests.toml`, and
+  `.booley/config/booley.toml`.
 
 Keep the evidence as a Markdown table with columns `Topic`, `Evidence`,
 `Chosen value`, `Source` (a `SETUP-PLAN.md` row, or this step's evidence);
@@ -187,19 +193,16 @@ If files exist, propose minimal diffs instead of wholesale rewrites.
 
 ### 2a. The `.core` (design-description)
 
-Use the ownership decision recorded in plan rows 2 and 16:
+Use the ownership decision recorded in plan row 2:
 
-| Git footprint | Native `.core` present? | Required action |
-| --- | --- | --- |
-| open | yes | Modify/modernize the appropriate native core; never create a parallel adapter core. |
-| open | no | Author a tracked project core at the Project Root or beside the RTL. |
-| hidden | either | Leave every tracked native core unchanged and author a distinct-VLNV adapter under `.booley/cores/`. |
+| Native `.core` present? | Required action |
+| --- | --- |
+| yes | Modify/modernize the appropriate native core; never create a parallel adapter core. |
+| no | Author a tracked project core at the Project Root or beside the RTL. |
 
 In a native core, touch only the Targets the plan selects; unrelated historical
 or board Targets are not setup scope. If more than one native core is a credible
-owner, stop and ask which should carry the new/modernized Target. Core placement
-follows the git-footprint decision, not `[stealth]`, which controls only the
-commit-message scrub.
+owner, stop and ask which should carry the new/modernized Target.
 
 **Template:** `../CORE_TEMPLATE.yaml` (annotated shape; copy it into a real
 `*.core` file — the template ships as `.yaml` only so `.core` discovery does
@@ -240,11 +243,10 @@ Authoring rules:
   `SIM:{target}` / `LINT:{target}` / `SYNTH:{target}` and the value a
   Booley Flow passes as `--target`. The axis leads because nothing in CAPI2
   distinguishes an ASIC Target from an FPGA one — both resolve as `generic`.
-  `booley doctor` notes names that don't. Do not author a `default` target
-  unless another `.core` `depend:`s on this one — it is FuseSoC's
-  dependency-build fallback, never a selectable config, and doctor flags a
-  dead one (drop it from a depended-on core and that core silently
-  contributes zero filesets).
+  Do not author a `default` target unless another `.core` `depend:`s on this
+  one — it is FuseSoC's dependency-build fallback, never a selectable config
+  (drop it from a depended-on core and that core silently contributes zero
+  filesets).
 - **Per-Target Flow families:** the `fpga` name axis is authoritative:
   `fpga_*` ⇒ `FPGA:{target}`, regardless of the resolution tool. The
   FPGA Flow rebuilds those resolved inputs for its fixed Vivado backend, so an
@@ -261,6 +263,16 @@ Authoring rules:
   `flow_options: {tool: verilator, verilator_options: [--timing, --main, --exe]}`
   (`--main`/`--exe` generate and build the C++ main wrapper — there is no
   Booley-injected default). Icarus needs none of this.
+- **Reset and X checking (Verilator, HDL or Cocotb).** To every Verilator sim
+  Target that you write or adapt, add `--x-assign, unique, --x-initial, unique`
+  to `verilator_options`, and the `xinit` Test Variant of §2b. For an HDL
+  testbench, check the Target's main first: `--main` and `--binary` qualify; a
+  Target's own C++ main (a `cppSource` file, no `--main`) qualifies only when
+  it calls `commandArgs(argc, argv)` before it constructs the model. If it does
+  not, add neither the options nor the Variant, and log a §3 deviation naming
+  the file. A Cocotb+Verilator Target qualifies automatically (cocotb's
+  `verilator.cpp` calls `commandArgs` before model construction). Skip Icarus
+  Targets (HDL or Cocotb).
 - **Verilator 5 also promotes warning classes to hard errors** that the RTL's
   own era never tripped — `%Error-ENUMVALUE` (assigning a non-enum value to an
   enum) is the common one, and it hits **lint** Targets as well as sim. Nothing
@@ -356,10 +368,11 @@ Authoring rules:
   validator rules below).
 - **Trace: Icarus needs no wiring; an owned-main Verilator Target needs
   `trace_files`.** For **Icarus** sim Targets (including cocotb on Icarus),
-  `booley flow sim --trace` works without any fileset change — the trace overlay
-  injects the `booley_vcd_dump` dump module from Booley's `refs/` at run time.
+  `booley flow sim --trace` works without any fileset change — Booley
+  adds the `booley_vcd_dump` dump module from its `refs/` when it builds
+  the traced Target.
   Do **not** add it to the design's fileset: a tracked `booley_vcd_dump.sv`
-  leaks Booley into the repo's git history (Stealth Mode). **Verilator** sim
+  adds a Booley file to the design's tracked sources. **Verilator** sim
   Targets get no dump module; they trace through their own C++ harness. For a
   Target that owns its C++ `main()` (`cppSource`, `--exe`), find the file its
   tracer opens (`->open("…vcd|fst")`) and set `[flows.sim].trace_files` to that
@@ -369,23 +382,9 @@ Authoring rules:
   `FUSESOC_IGNORE` marker file in their directory — Booley's `.core` scanner
   skips any directory carrying one (mirrors FuseSoC's own scanner).
 
-#### Authored cores in a hidden Booley Directory
+#### Editing a native `.core` in place
 
-When stealth mode keeps Booley state hidden, leave native tracked `.core` files
-byte-for-byte unchanged and place the adapter `.core` under
-`.booley/cores/`. Give it a distinct VLNV so it cannot collide with a
-native core. Author its filesets relative to the **repository root**:
-`rtl/top.sv` names upstream RTL directly, while a user-supplied constraints
-file (plan row 10) lives at a path such as
-`.booley/cores/constraints/core.sdc`. Do not create
-resolution symlinks or use escaping `../../` paths. With explicit
-`[stealth] enabled = true`, `booley init` materializes ignored root-level core projections
-and every Booley resolution refreshes them. Validate raw FuseSoC only after the
-projection exists.
-
-#### Editing a native `.core` in place (open footprint only)
-
-Required instead of authoring a parallel one when an open-footprint repo already
+Required instead of authoring a parallel one when the repo already
 ships the appropriate CAPI2 core. Modernize only selected Targets; leave
 unrelated EDA-tool-API Targets intact. This has its own traps, and most only explode under *real* fusesoc while
 Booley's cheap `.core` reader stays green. Re-validate after **every** `.core`
@@ -398,8 +397,8 @@ Step 4's final gate:
 - EDA-tool-API Targets (`default_tool:` + `tools:` blocks) should be
   converted to the flow API (`flow:` + `flow_options:`). Booley falls back to
   the declared EDA-tool family, but that cannot express whether a multi-purpose
-  EDA tool such as Verilator means sim or lint. Doctor names the ambiguity and the
-  rewrite shape is in `../CORE_TEMPLATE.yaml`.
+  EDA tool such as Verilator means sim or lint. The rewrite shape is in
+  `../CORE_TEMPLATE.yaml`.
 - `depend:` keys must be YAML **arrays** — an empty scalar `depend:` parses
   fine and then kills target resolution with a truncated fusesoc error.
 - **Delete the `provider:` block.** A published core often carries
@@ -424,10 +423,8 @@ Step 4's final gate:
 
 Implement only the approved Project-wide mapping from Step 0. The Target owns
 its filesets, defines, parameters, and top; the synthesis Flow owns its current
-reference Liberty/LEF selection; and `booley.toml` owns the existing
-structural allowances (`expected_latches` and `expected_comb_loops` under
-`[flows.synth]` and `[flows.fpga]`). Neither gains Tech Cell Replacement
-configuration.
+reference Liberty/LEF selection; and `booley.toml` owns the Synth Waivers
+(`[[synth_waivers]]`). Neither gains Tech Cell Replacement configuration.
 
 - Preserve a semantically valid direct library-cell instantiation or existing
   Project mechanism when the plan selected it. Configure documented
@@ -445,9 +442,8 @@ configuration.
   separate from synthesis-only declarations in appropriately scoped filesets.
 - Treat an existing Project-authored post-inference latch map as migration
   evidence only. Do not author or recommend a new post-inference latch-map
-  fallback. Set `[flows.synth].expected_latches` only to the evidenced
-  intentional-latch remainder after replacement; a passing allowance is not
-  replacement evidence.
+  fallback. Write a Synth Waiver only for an evidenced intentional latch that
+  remains after replacement; a passing waiver is not replacement evidence.
 
 If the approved plan records an incomplete mechanism or Yellow Target, leave
 that status visible and preserve vendored/upstream RTL. Do not silently edit
@@ -485,28 +481,22 @@ For CDC or synchronizer replacement, also verify exact stage count and reset
 semantics, preservation or `dont_touch` intent, applicable timing exceptions,
 and that the selected cell/library data supports the claimed metastability use.
 
-#### Security & confinement
+#### .core security rules
 
-The generated config must pass Booley's `.core` validator (`booley doctor`
-runs it). "Validated" means **provenance + confinement**, not a content scan.
-Author within these limits:
+The generated config must pass Booley's structural `.core` validator (`booley
+doctor` runs it). Author within these limits:
 
 - **No `fpga` hooks.** A Target classified by its `fpga` name axis (or an
   unprefixed vendored Target using the `tool: vivado` fallback) must not declare
   a `hooks:` block. Commercial provisioning is a fixed, reviewed Booley policy;
   Project-supplied imperative hooks are not part of that policy.
-  Resolution-time `generators` are fine for `fpga` (they run inside the Session
-  Runtime).
+  Resolution-time `generators` are fine for `fpga` (they run inside the
+  Sandbox).
 - **No expr-params.** Every `parameters:` entry must use a CAPI2 literal
   `datatype` (`bool`/`file`/`int`/`real`/`str`). An HDL expression cannot be
   a faithful `-G` vlogparam and Booley ships no evaluator, so
   resolve it to a literal, or express it as a `vlogdefine` whose value is the
   expression text.
-- **Imperative scripts stay out of the Developer Agent's write Scope.** Any
-  `generators`/`hooks` script files must live **outside** the writable
-  category dirs (`rtl/`, `tb/`, …) — e.g. under `scripts/` — so the Scope
-  pre-commit hook makes them agent-immutable. Scripts the Developer Agent could edit
-  are rejected.
 
 #### Data files & built artifacts
 
@@ -529,17 +519,17 @@ staged into the build tree at that name.
        RISC-V spec set. Just set `[sandbox].image = "booley-sandbox-riscv"`:
        `booley init` recognises the name and builds/refreshes the image
        itself. If the repo also has Python deps to bake (ibex), extend it in
-       `.booley/docker/Dockerfile` with `FROM booley-sandbox-riscv`
+       `.booley/common/docker/Dockerfile` with `FROM booley-sandbox-riscv`
        (mark `# booley:keep`) and point `[sandbox].image` at that image.
      - **Other toolchains**: add them to a project image extending
-       `booley-sandbox` at `.booley/docker/Dockerfile` and point
+       `booley-sandbox` at `.booley/common/docker/Dockerfile` and point
        `[sandbox].image` at it. Tag it with a name *other* than the
        auto-generated `<slug>-booley-sandbox` (which `booley init` regenerates
        and would overwrite).
-  2. Regenerate the artifact per worktree from a
-     `.booley/hooks/post-setup` hook (or a `.core` build step), e.g.
+  2. Regenerate the artifact in each checkout from a
+     `.booley/config/hooks/post-setup` hook (or a `.core` build step), e.g.
      `make TOOLCHAIN_PREFIX=riscv64-unknown-elf- firmware/firmware.hex`, so
-     every run builds it fresh from source rather than reading a stale
+     each checkout builds it from source rather than reading a stale
      committed blob.
 
   Reach for vendoring only for genuinely **static** inputs the upstream repo
@@ -602,6 +592,8 @@ targets:
       tool: icarus                 # v1: icarus or verilator
       cocotb_module: test_counter  # marks this as a Cocotb Target
       iverilog_options: [-g2012]   # SystemVerilog sources need -g2012
+      # For verilator, replace iverilog_options with:
+      # verilator_options: [--timing, --x-assign, unique, --x-initial, unique]
       timescale: 1ns/1ps
 ```
 
@@ -689,8 +681,9 @@ run. Full rules: `/booley-docs/TESTS.md`.
     the Target is unseeded and refuses every seed. Declare the template when
     the testbench reads a seed argument; otherwise leave the Target unseeded
     and say so in the plan.
-  - Cocotb Target: Booley sets cocotb's seed variable. Do **not** declare
-    `seed`; it is an error there.
+  - Cocotb Target: Booley sets cocotb's seed variable (and also passes
+    `+verilator+seed+<seed>` on Verilator). Do **not** declare `seed`; it is an
+    error there.
   - `default_seed` (1..2147483647) changes one Target's Default Seed. Set it
     only when the repository's regression uses a fixed seed other than `1`.
 - **Test Variants.** When the repository runs one test with several argument
@@ -699,8 +692,18 @@ run. Full rules: `/booley-docs/TESTS.md`.
   `default`. Do not register one Test per argument set, and do not move the
   arguments into the Target. A Variant is a list of arguments, or a table with
   `args` and `env`. A Variant argument cannot set the `select` option, the
-  `seed` option, `+verilator+seed+`, or a plusarg the `.core` Target declares
-  as a parameter. On a Cocotb Target a Variant carries `env` only.
+  `seed` option, `+verilator+seed+`, `+verilator+coverage+file+`, `+trace`, or
+  a plusarg the `.core` Target declares as a parameter. On a Verilator Cocotb
+  Target a Variant may carry runtime plusargs (`+...`) and `env` (`-`-prefixed
+  switches are refused); on other Cocotb simulators a Variant carries `env`
+  only.
+- **The `xinit` Variant.** For each Target that got the x-init options (§2a),
+  add `xinit = ["+verilator+rand+reset+2"]` to the Variants of its reset Test
+  and its smoke Test (plan row 6) where you can identify them, otherwise of its
+  first registered Test. A Test without Variants also gets `default = "plain"`
+  and `plain = []`; a Test that already has Variants keeps its default and
+  gains `xinit`. Add no all-ones Variant. See `/booley-docs/FLOW-SIM.md` →
+  "Reset and X checking".
 - An `env` table (Target or Variant) cannot set `MODULE`, `TESTCASE`,
   `TOPLEVEL`, `TOPLEVEL_LANG`, `RANDOM_SEED`, `LIBPYTHON_LOC`, `PYTHONPATH`,
   `LD_LIBRARY_PATH`, or any `BOOLEY_*`, `COCOTB_*`, `PYGPI_*` or `GPI_*` name. A
@@ -715,47 +718,22 @@ run. Full rules: `/booley-docs/TESTS.md`.
 
 What goes here:
 
-- **Structural allowances — only evidenced counts.** `[flows.synth]` and
-  `[flows.fpga]` each accept `expected_latches` and `expected_comb_loops`. Write
-  a value only from the intentional counts the plan recorded from RTL evidence;
-  leave a key unset when the plan records none, and never raise an allowance to
-  make a run pass: the count is a claim about the design, and one more than
-  declared still fails.
-- **Additional Protected Inputs — write only what the human agreed to.**
-  `[project].protected_inputs` lists the tracked recipe file a hook or generator
-  invokes and the stimulus sources that recipe consumes. A Measurement reports
-  edits to them as protected-set changes. Write the entries that plan row 6
-  records. A candidate you find
-  only now is a decision-level deviation: propose it, explain the reporting, and
-  get approval before adding it. Before writing, confirm that every entry
-  matches tracked files and that no build output lands inside a pattern; prefer
-  `firmware/**/*.c` to `firmware/` when compilation writes into `firmware/`.
-  Keep existing entries. Entry forms and refusals: `/booley-docs/CONFIG.md` → "Additional
-  Protected Inputs".
-- **Stealth mode — always write what rows 16 and 20 settled.** Step 0 row 16
-  owns the merged git-history policy. Write the plan's `[stealth]` values
-  exactly, including hand-set values, volunteered exceptions, and unattended
-  fallbacks.
-  Do not omit the block: a missing `enabled` key means Stealth Mode is off,
-  so omission would silently drop a hidden answer and leave the choice
-  unrecorded (Doctor warns `stealth.enabled-unset` while `.booley/` is excluded).
-  If row 16 explicitly chose to exclude repository-native `.core` files, also
-  write `ignore_native_cores = true`; otherwise omit it (default false). This
-  switch is valid only with `enabled = true`.
-- **Agent backend — preserve row 19 exactly.** `booley init` has already written
-  explicit `default` (older Projects: `provider`) and `auth` values. Carry them forward unchanged; for a
-  Project with a missing field, write only the missing field settled during planning. Preserve
-  an existing `[agent.git]` identity unchanged; it controls the default author
-  and committer for Developer Agent checkouts.
-- **Feedback redaction — preserve it when present.** Booley never transmits
-  feedback. Keep any user-supplied `redact_extra = ["…"]` and
-  `redact_identifiers` settings; they affect only an explicit local export. See
-  `/booley-docs/CONFIG.md` → "Feedback".
+- **Synth Waivers — only evidenced entries.** Write one top-level
+  `[[synth_waivers]]` entry (`module`, `kind` = `latch` or `comb_loop`,
+  `reason`) for each module and kind the plan recorded from RTL evidence,
+  and none when the plan records none. Never add a waiver to make a run
+  pass: a failing run prints a ready-to-paste entry, but each entry is a
+  claim about the design that review approves.
+- **Agent backend — preserve row 19 exactly.** Carry a recorded `auth` value
+  forward unchanged; when it is missing, write only the value settled during
+  planning. Write no other `[agent]` key;
+  keep an existing `[agent.git]` identity unchanged: it controls the default
+  author and committer for Developer Agent checkouts.
 - **MCP tool availability — exactly what the plan decided.** Every installed
-  built-in and every valid MCP tool under `.booley/mcp_tools/` is discovered
-  automatically. Write `[flows.<name>].enabled = false` for an explicit Flow
-  opt-out; use `[specialists.<name>].enabled = false` for a Specialist.
-  Protocol utilities have no Project enable switch.
+  built-in and every valid MCP tool under `.booley/config/mcp_tools/` is
+  discovered automatically. Write `[flows.<name>].enabled = false` for an
+  explicit Flow opt-out; use `[specialists.<name>].enabled = false` for a
+  Specialist. Protocol utilities have no Project enable switch.
   There is no source allowlist.
 - **First-run Flows start disabled** (`enabled = false`) for `sim`,
   `lint`, and `synth` unless the user explicitly asks
@@ -788,10 +766,22 @@ What goes here:
 - **Author fail-path self-tests now, before Step 4.** Every enabled verification
   Flow needs a conventional deliberately bad fixture that the Flow grades as a
   design failure; Doctor infers each known-good case from the Flow's configured
-  first Doctor Target. For simulation, mirror replacement build-tree files beneath
-  `.booley/selftest/sim/bad-overlay/` (Project input: commit it with the
-  rest of the Booley Directory); the overlay must build and then fail the
-  selected smoke Test behaviorally — a compile-only failure is insufficient.
+  first Doctor Target. For simulation, mirror replacement build-tree files
+  beneath `.booley/config/selftest/sim/bad-overlay/` (Project input: commit it
+  with the rest of the Booley Directory); every overlay file must match an
+  existing staged file in the Target's resolved FuseSoC build tree (an
+  unmatched path fails staging). Use the `copyto` destination for scaffold or
+  `copyto` entries (for example, `<name>.sv`), or `src/<sanitized_core>/<path>`
+  for non-scaffold `.core` entries without `copyto`, where `<path>` is relative
+  to the `.core` file's directory and FuseSoC normalizes `name:` to 4-part
+  `vendor:library:name:version` (defaulting an omitted version to `0`) before
+  stripping leading `:` and replacing remaining `:` with `_`, preserving
+  interior empty components (`acme:ip:demo:1.0` → `acme_ip_demo_1.0`,
+  `acme:ip:demo` → `acme_ip_demo_0`, `acme::demo:1.0` → `acme__demo_1.0`,
+  `::my_ip:0` → `my_ip_0`; when unsure, derive from the `.core` file or check a
+  scratch `fusesoc run --setup --build-root <scratch-dir>` tree). The overlay
+  must build and then fail
+  the selected smoke Test behaviorally — a compile-only failure is insufficient.
   Doctor applies the overlay only
   to its bad run, so do not leak this internal fixture through a
   `pre_run_commands` branch. Lint uses a Target named `lint_selftest_bad` in a
@@ -830,10 +820,10 @@ What goes here:
 
 ### 2d. metrics.toml (row 6a)
 
-`booley init` writes `.booley/metrics.toml` with the default bounds and no
-table. With row 6a `later` or `pre-set`, do not edit it. With `now`, after the
-`.core` files and `tests.toml` are written, run `booley cheat --metrics` and
-copy the `[<target>.sim]` header line, spelled exactly as listed, of every
+`booley init` writes `.booley/config/metrics.toml` with the default bounds and
+no table. With row 6a `later` or `pre-set`, do not edit it. With `now`, after
+the `.core` files and `tests.toml` are written, run `booley cheat --metrics`
+and copy the `[<target>.sim]` header line, spelled exactly as listed, of every
 Target that has at least one registered Test. The listing writes a selector
 that reaches exactly that Target: the bare name, or the quoted `vlnv#name`
 identity when a bare name (such as a `tests.toml` key shared by several cores)
@@ -860,7 +850,7 @@ and why those capabilities start disabled, then cover the project-specific bits:
   `booley doctor` can verify the actual image. Licensed EDA support exists only
   through a built-in provisioning policy (currently Vivado 2025.2), not an
   environment module or arbitrary Project extension.
-- Whether `.booley/hooks/post-setup.*` exists or should be proposed
+- Whether `.booley/config/hooks/post-setup.*` exists or should be proposed
   later to prepare project-specific sandbox dependencies.
 - Whether `[sandbox].image` is needed because the project depends on EDA tools
   that must be installed before any sandbox command starts.
@@ -883,8 +873,8 @@ Before writing:
 - Parse the `.core` as YAML and `tests.toml`/`booley.toml` as TOML.
 - Confirm referenced source/include files and category dirs exist.
 - Confirm every sim target has a `tags: [tb]` fileset, target names are
-  project-unique, parameters use literal datatypes, and no `fpga` hooks
-  / in-Scope imperative scripts are present (the security rules in 2a).
+  project-unique, parameters use literal datatypes, and no `fpga` hooks are
+  present (the security rules in 2a).
 - Confirm `tests.toml` `select` templates are single well-formed option tokens.
 - Confirm Doctor's `tests.toml` lines: the file is valid, and each sim Target
   is reported as seeded through the mechanism you intended, or as unseeded
@@ -929,5 +919,4 @@ approved config is on disk.
 
 Do not put `[developer]` or `[jobs].max_tickets` in the Project configuration;
 Doctor treats
-them as ignored settings with delete fixes. Document `[sandbox].dashboard=false`
-when the human opts out of the default Dashboard attachment task.
+them as ignored settings with delete fixes.

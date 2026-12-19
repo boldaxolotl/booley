@@ -5,11 +5,10 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import check_function_length as gate
 import pytest
 from tests.git_support import git, repository
 from tests.subprocess_budget import run_bounded_child
-
-from booley.dev_support import function_length as gate
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 _LAUNCHER = _SOURCE_ROOT / ".github/scripts/check_function_length.py"

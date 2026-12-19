@@ -23,6 +23,7 @@ import pytest
 from booley.harness import booley as cli
 from booley.harness.standalone_job import standalone_jobs_dir, standalone_log_root
 from booley.measurement import metrics_file
+from booley.measurement.measuring_rules import ERROR_RULE, UNMET_RULE
 from booley.measurement.run_key import resolve_measurement_key
 from booley.measurement.run_store import MeasurementStore
 from booley.runtime import job_records
@@ -35,10 +36,9 @@ from tests.harness.test_checkout_flow import (
     make_world,
     use_fusesoc,
 )
-from tests.harness.test_measure_children_flows import (
-    declare_stub_metrics,
-    started_targets,
-)
+from tests.harness.test_checkout_flow_inputs import CORE as SIM_CORE
+from tests.harness.test_checkout_flow_inputs import write_fake_tools
+from tests.harness.test_measure_children_flows import declare_stub_metrics, started_targets
 from tests.time_budget import hang_guard_s
 
 __all__ = ["make_world"]
@@ -70,11 +70,11 @@ def metrics_project(
     """A committed Project with the Targets above and *metrics* as its ``metrics.toml``."""
     files = {f"{name}.core": CORE.format(name=name) for name in TARGETS}
     files["top.v"] = "module top; endmodule\n"
-    files[".booley/metrics.toml"] = metrics
+    files[".booley/config/metrics.toml"] = metrics
     return make_world(files=files, symlinks=symlinks, config=config)
 
 
-LINKED_HOOK = {".booley/hooks/post-setup.sh": "{live}/hook.sh"}
+LINKED_HOOK = {".booley/config/hooks/post-setup.sh": "{live}/hook.sh"}
 
 
 @pytest.fixture(autouse=True)
@@ -87,7 +87,6 @@ def _stub_tables(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def measure(monkeypatch: pytest.MonkeyPatch, world: World, *arguments: str) -> int:
     """Run ``booley -C <live Project> measure <arguments>`` in a Sandbox."""
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: True)
     monkeypatch.setattr(sys, "argv", ["booley", "-C", str(world.live), "measure", *arguments])
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)  # main() quiets a Ctrl-C's traceback
     return cli.main()
@@ -102,7 +101,7 @@ def head_key(world: World):
 
 
 def stored_documents(world: World) -> list[dict[str, object]]:
-    paths = sorted((world.main / "measurements").glob("*/*.json"))
+    paths = sorted((world.main / "common" / "measurements").glob("*/*.json"))
     return [json.loads(path.read_text(encoding="utf-8")) for path in paths]
 
 
@@ -153,8 +152,8 @@ def test_a_hook_built_input_is_built_in_the_checkout_and_measured(
             ),
             "top.v": "module top; endmodule\n",
             ".gitignore": "gen.v\n",
-            ".booley/hooks/post-setup.sh": hook,
-            ".booley/metrics.toml": "[metrics_gen.checkout_stub]\nmarker_max = 10\n",
+            ".booley/config/hooks/post-setup.sh": hook,
+            ".booley/config/metrics.toml": "[metrics_gen.checkout_stub]\nmarker_max = 10\n",
         }
     )
 
@@ -174,29 +173,14 @@ def test_a_hook_built_core_defines_a_target_the_rules_name(
     world = make_world(
         files={
             "top.v": "module top; endmodule\n",
-            ".booley/hooks/post-setup.sh": hook,
-            ".booley/metrics.toml": "[metrics_gen.checkout_stub]\nmarker_max = 10\n",
+            ".booley/config/hooks/post-setup.sh": hook,
+            ".booley/config/metrics.toml": "[metrics_gen.checkout_stub]\nmarker_max = 10\n",
         }
     )
 
     assert measure(monkeypatch, world) == 0
 
     assert len(stored_documents(world)) == 1
-
-
-@linux_only
-def test_a_post_setup_hook_linked_into_the_live_tree_never_runs(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    world = metrics_project(
-        make_world, "[metrics_ok.checkout_stub]\nmarker_max = 10\n", symlinks=LINKED_HOOK
-    )
-    (world.live / "hook.sh").write_bytes(f"touch {world.ctl / 'hook-ran'}\n".encode())
-
-    assert measure(monkeypatch, world) == 2
-
-    assert "links to" in capsys.readouterr().err
-    assert not (world.ctl / "hook-ran").exists()
 
 
 @linux_only
@@ -270,9 +254,7 @@ def test_a_crashing_flow_gives_error_verdicts_with_an_excerpt_and_exits_two(
 
 @linux_only
 @pytest.mark.parametrize(
-    ("retired", "said"),
-    [("max_heavy = 1\n", "max_heavy"), ("\n[goals]\nquiet_after = 60\n", "[goals] section")],
-    ids=["scheduler-key", "goals"],
+    ("retired", "said"), [("max_heavy = 1\n", "max_heavy")], ids=["scheduler-key"]
 )
 def test_retired_config_in_the_commit_does_not_stop_its_measurement(
     make_world: WorldBuilder,
@@ -285,7 +267,7 @@ def test_retired_config_in_the_commit_does_not_stop_its_measurement(
     world = metrics_project(
         make_world, "[metrics_ok.checkout_stub]\nmarker_max = 10\n", config=ONE_AT_A_TIME + retired
     )
-    live_settings = world.main / "booley.toml"
+    live_settings = world.main / "config" / "booley.toml"
     live_settings.write_bytes(b"[jobs]\nmax_tickets = 1\n")
 
     assert measure(monkeypatch, world) == 0
@@ -306,8 +288,8 @@ def test_live_paths_in_files_no_flow_reads_do_not_stop_the_measurement(
     waiver = 'version = 1\n[[waiver]]\ncheck = "interactive.devcontainer-drift"\nreason = "ok"\n'
     waiver += 'subject = "{live}/.devcontainer/devcontainer.json"\npermanent = true\n'
     names = ("doctor-waivers", "configs", "criteria", "reviews", "pipeline", "notes")
-    files = {f".booley/{name}.toml": waiver for name in names}
-    files[".booley/metrics.toml"] = "[metrics_ok.checkout_stub]\nmarker_max = 10\n"
+    files = {f".booley/config/{name}.toml": waiver for name in names}
+    files[".booley/config/metrics.toml"] = "[metrics_ok.checkout_stub]\nmarker_max = 10\n"
     files.update({f"{name}.core": CORE.format(name=name) for name in TARGETS})
     files["top.v"] = "module top; endmodule\n"
 
@@ -326,11 +308,11 @@ def test_a_target_run_measures_one_target_and_keeps_its_reports_with_the_job(
     assert measure(monkeypatch, world, "--target", "metrics_b") == 0
 
     assert started_targets(world) == ["metrics_b"]
-    assert not (world.main / "measurements").exists()
+    assert not (world.main / "common" / "measurements").exists()
     assert store_of(world).measured(head_key(world)) is None
     (record,) = measure_records(world)
     job_dir = standalone_log_root(world.main) / record.run_id
-    (document_path,) = (job_dir / "measurements").glob(f"*/{record.run_id}.json")
+    (document_path,) = (job_dir / "common" / "measurements").glob(f"*/{record.run_id}.json")
     document = json.loads(document_path.read_text(encoding="utf-8"))
     assert [table["identity"].split("#")[1] for table in document["tables"]] == ["metrics_b"]
     (report,) = [r for r in document["reports"] if r["name"] == "report.json"]
@@ -346,12 +328,14 @@ from booley.harness import booley as cli
 from booley.measurement import metrics_file
 from tests.harness.test_checkout_flow import FLOW, use_fusesoc
 from tests.harness.test_measure_children_flows import declare_stub_metrics
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.sandbox_venue_fake import place_child
 
 patches = pytest.MonkeyPatch()
 use_fusesoc(patches)
 declare_stub_metrics(patches)
 patches.setattr(metrics_file, "TABLE_FLOWS", (*metrics_file.TABLE_FLOWS, FLOW))
-patches.setattr(cli.runtime_context, "inside_session_runtime", lambda: True)
+place_child(RuntimeLocation.HAND_WRITTEN_SANDBOX)
 sys.argv = ["booley", *sys.argv[1:]]
 sys.exit(cli.main())
 """
@@ -377,12 +361,11 @@ def processes_under(root: Path) -> list[int]:
 def test_an_mcp_cancel_stops_the_measurement_and_its_children(
     make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from booley.mcp.call_context import resolve_call_context
-
     # The MCP server builds its Job manager only inside its own lifetime, and the public
     # JobLifecycle's default repository finds records differently from the server's; the test
     # drives the server's real submit and cancel with no server around it.
-    from booley.mcp.server import _JobManager
+    from booley.mcp._job_dispatch import JobManager
+    from booley.mcp.call_context import resolve_call_context
     from tests.mcp_tools.test_mcp_dispatch import _FakeLifetime
 
     world = metrics_project(make_world, "[linger.checkout_stub]\nmarker_max = 10\n")
@@ -400,7 +383,7 @@ def test_an_mcp_cancel_stops_the_measurement_and_its_children(
     command = [sys.executable, "-c", MCP_MEASURE_PROCESS, "--project", str(world.live), "measure"]
 
     async def scenario() -> tuple[str | None, float, str]:
-        jobs = _JobManager(_FakeLifetime())
+        jobs = JobManager(_FakeLifetime())
         context = resolve_call_context({})
         run_id = jobs.submit("measure", command, 3 * hang_guard_s(), context=context)
         deadline = time.monotonic() + hang_guard_s()
@@ -427,3 +410,103 @@ def test_an_mcp_cancel_stops_the_measurement_and_its_children(
         for pid in processes_under(scratch):
             with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
+
+
+@linux_only
+@pytest.mark.parametrize(
+    ("commands", "fail_vvp", "expected_exit", "expected_verdict", "expected_rule", "detail_part"),
+    [
+        pytest.param(
+            ["git rev-parse HEAD"],
+            False,
+            2,
+            "error",
+            ERROR_RULE,
+            "git rev-parse HEAD",
+            id="git-shim",
+        ),
+        pytest.param(
+            ["git rev-parse HEAD 2>/dev/null || exit 1"],
+            False,
+            2,
+            "error",
+            ERROR_RULE,
+            "git rev-parse HEAD",
+            id="git-shim-redirected",
+        ),
+        pytest.param(
+            ['env -i PATH="$PATH" git rev-parse HEAD 2>/dev/null'],
+            False,
+            2,
+            "error",
+            ERROR_RULE,
+            "git rev-parse HEAD",
+            id="git-shim-scrubbed-env",
+        ),
+        pytest.param(["exit 1"], False, 1, "unmet", UNMET_RULE, None, id="non-git-failure"),
+        pytest.param(
+            ["git rev-parse HEAD || true", "exit 1"],
+            False,
+            1,
+            "unmet",
+            UNMET_RULE,
+            None,
+            id="git-tolerated-then-non-git-failure",
+        ),
+        pytest.param(
+            ["git rev-parse HEAD || true"],
+            True,
+            1,
+            "unmet",
+            UNMET_RULE,
+            None,
+            id="git-tolerated-test-fail",
+        ),
+    ],
+)
+def test_pre_sim_failure_grading(
+    make_world: WorldBuilder,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    commands: list[str],
+    fail_vvp: bool,
+    expected_exit: int,
+    expected_verdict: str,
+    expected_rule: str,
+    detail_part: str | None,
+) -> None:
+    tools, tool_ctl = tmp_path / "fake-bin", tmp_path / "tool-ctl"
+    tool_ctl.mkdir()
+    write_fake_tools(tools, tool_ctl)
+    if fail_vvp:
+        vvp = tools / "vvp"
+        vvp.write_bytes(
+            vvp.read_bytes().replace(
+                b"echo '[SIM_RESULT] PASSED'", b"echo '[SIM_RESULT] FAILED'\nexit 1"
+            )
+        )
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    world = make_world(
+        files={
+            "rtl/dut.sv": "module dut(input clk); endmodule\n",
+            "tb/tb.sv": "module tb; endmodule\n",
+            "dut.core": SIM_CORE,
+            ".booley/config/tests.toml": '[sim_dut]\ntests = ["good"]\n',
+            ".booley/config/metrics.toml": "[sim_dut.sim]\ntests_failed_max = 0\n",
+        },
+        config=f"[flows.sim]\npre_run_commands = {json.dumps(commands)}\n",
+    )
+
+    exit_code = measure(monkeypatch, world)
+
+    assert exit_code == expected_exit, (
+        f"git-refusal grading: expected exit {expected_exit}, got {exit_code}"
+    )
+    assert expected_rule in capsys.readouterr().err
+    (stored,) = store_of(world).history(head_key(world))
+    assert not stored.measured
+    (table,) = stored.document["tables"]
+    assert [row["verdict"] for row in table["results"]] == [expected_verdict]
+    if detail_part is not None:
+        assert detail_part in table["results"][0]["detail"]

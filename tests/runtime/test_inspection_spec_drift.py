@@ -1,8 +1,9 @@
-"""Doctor's devcontainer drift check: diff the on-disk spec against what init would write.
+"""Doctor's Sandbox spec drift check: diff the issued spec against what init would issue.
 
-Specs are seeded through init's real entry point (``init_cmd._step_sandbox``) against
-a disposable host home with Claude and Codex logins, then hand-edited to produce each
-kind of drift. Doctor's side uses ``init_cmd.current_interactive_spec``, the same
+Specs are seeded through init's real entry point (``init_cmd._step_sandbox``, or a direct
+issuance for the apps init no longer issues) against
+a disposable host home with Claude and Codex logins, then the issued record is edited to
+produce each kind of drift. Doctor's side uses ``init_cmd.current_interactive_spec``, the same
 rebuild ``booley doctor`` injects on the host.
 """
 
@@ -10,49 +11,43 @@ from __future__ import annotations
 
 import functools
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
-from tests.docker_cli_guard import assert_docker_processes_unused, forbid_docker_processes
+from tests import eda_grant_support
 from tests.docker_host_support import fake_docker_host
-from tests.session_issuance_support import install_trusted_validator, stub_keeper
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.sandbox_venue_fake import place
+from tests.session_issuance_support import rewrite_stamp, sandbox_image
+from tests.subprocess_budget import run_bounded_child
 
-from booley.audit.diagnostic_results import DiagnosticFinding, Findings
+from booley.audit import resource_policy
+from booley.audit.diagnostic_results import DiagnosticFinding
 from booley.config.agent import RetiredAuthError
 from booley.config.host_config import host_config_path
+from booley.core.sandbox_layout import devcontainer_path
+from booley.core.user_paths import config_dir
+from booley.eda.provisioning import authority
+from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
-from booley.runtime import (
-    auth_token,
-    dashboard_extension,
-    inspection,
-    project_image,
-    runtime_context,
-    sandbox_apply,
-    session_runtime,
-    vaporview,
-)
-from booley.runtime import devcontainer as dc
-from booley.runtime import session_issuance as runtime_spec
+from booley.runtime import auth_token, sandbox_apply, sandbox_spec, session
+from booley.runtime.images import image_identity, image_inspection, project_image
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.sandbox_spec import SandboxSpec
+from booley.runtime.session import inspection, session_argv, session_runtime
+from booley.runtime.session import session_issuance as runtime_spec
 
 _IMAGE_A = "sha256:" + "a" * 64
 _IMAGE_B = "sha256:" + "b" * 64
 _DRIFT_ID = "interactive.devcontainer-drift"
-
-
-@pytest.fixture(autouse=True)
-def no_docker_process(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Fail any test that starts a real ``docker`` process, even inside a swallowed error."""
-    forbid_docker_processes(monkeypatch)
-    yield
-    assert_docker_processes_unused()
+_MATCHES = "issued Sandbox spec matches the spec `booley init` would issue"
 
 
 @pytest.fixture
-def project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_sandbox_attachment: object
-) -> Path:
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A Project root on a disposable host: isolated home and config, logins, trusted launcher."""
     home = tmp_path / "home"
     home.mkdir()
@@ -76,35 +71,33 @@ def project(
         login = auth_token.subscription_creds_path(app)
         login.parent.mkdir(parents=True, exist_ok=True)
         login.write_text(json.dumps(body), encoding="utf-8")
-    validator = install_trusted_validator(tmp_path, monkeypatch)
-    monkeypatch.setenv("PATH", str(validator.parent))
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: False)
-    stub_keeper(monkeypatch)
-    # No Docker: the image's Booley Directory layout probe reports the plain directory form.
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image_id: False)
-    # ... no Sandbox is running (the one lookup the remedy chain and the active-Sandbox
-    # inspection share) ...
+    # The image's Booley Directory layout probe reports the plain directory form.
+    docker = install_fake_docker(
+        tmp_path / "docker-bin",
+        monkeypatch,
+        {"run --rm --entrypoint=python3": (0, "directory")},
+        images={image: sandbox_image(image) for image in (_IMAGE_A, _IMAGE_B)}
+        | {flexnet_docker.RELAY_IMAGE: "sha256:" + "d" * 64},
+    )
+    monkeypatch.setenv("PATH", str(docker.path.parent))
+    place(monkeypatch, RuntimeLocation.HOST)
+    # No Sandbox is running (the one lookup the remedy chain and the active-Sandbox
+    # inspection share).
     monkeypatch.setattr(session_runtime, "resolve_running_sandbox", lambda *_args, **_kwargs: None)
-    # ... and there is no Sandbox container to reconcile.
+    # There is no Sandbox container to reconcile.
     monkeypatch.setattr(
         session_runtime,
         "plan_stopped_headless_runtime_reconciliation",
         lambda *_args, **_kwargs: session_runtime.StoppedHeadlessRuntimePlan(),
     )
-    # An immutable ID resolves to itself, a keeper tag to what it was last tagged with,
-    # and any other image reference to B.
-    tags: dict[str, str] = {}
-    monkeypatch.setattr(
-        inspection.idk, "tag_image", lambda image_id, tag: tags.__setitem__(tag, image_id)
-    )
+    # An immutable ID resolves to itself and any other image reference to B.
     monkeypatch.setattr(
         runtime_spec,
         "_resolve_image_id",
-        lambda image: image if image.startswith("sha256:") else tags.get(image, _IMAGE_B),
+        lambda image: image if image.startswith("sha256:") else _IMAGE_B,
     )
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", tags.get)
     root = tmp_path / "project"
-    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "config").mkdir(parents=True)
     return root
 
 
@@ -125,59 +118,66 @@ def _seed(
     nangate: Path | None = None,
     auth: str | None = None,
     memory: str = "",
-) -> dict:
-    """Seed the spec the way full init and ``--seed`` do; return it as written."""
-    auth_line = "" if auth is None else f'auth = "{auth}"\n'
-    toml = "" if app == dc.APP_NONE else f'[agent]\nprovider = "{app}"\n{auth_line}'
+    extra_toml: str = "",
+    force: bool = True,
+) -> SandboxSpec:
+    """Seed the spec the way full init and ``--seed`` do; return it as issued."""
+    toml = "" if auth is None else f'[agent]\nauth = "{auth}"\n'
     if memory:
         toml += f'[sandbox]\nmemory = "{memory}"\n'
-    (root / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
+    toml += extra_toml
+    (root / ".booley" / "config" / "booley.toml").write_text(toml, encoding="utf-8")
     _set_host_egress(egress)
-    init_cmd._step_sandbox(
-        InitContext(project_root=root, force=True, verbose=False),
-        nangate_pdk_root=nangate if nangate is not None else init_cmd._NANGATE_PDK_NOT_REQUESTED,
-        agent_app=app,
-        runtime_image_id=image_id,
-    )
-    return _read(root)
+    if app == sandbox_spec.APP_CLAUDE:
+        init_cmd._step_sandbox(
+            InitContext(project_root=root, force=force, verbose=False),
+            nangate_pdk_root=nangate
+            if nangate is not None
+            else init_cmd.NANGATE_PDK_NOT_REQUESTED,
+            runtime_image_id=image_id,
+        )
+    else:
+        # Init issues Claude's spec (ADR 0110); a Project issued under an older release
+        # holds another app's, which only a direct issuance reproduces.
+        request = session.IssuanceRequest(root, image_id, nangate_pdk_root=nangate, agent_app=app)
+        session.issue(request, force=force)
+    return runtime_spec.load_issued_record(root).spec
 
 
-def _read(root: Path) -> dict:
-    return json.loads(dc.devcontainer_path(root).read_text(encoding="utf-8"))
+def _built_spec(app: str) -> dict[str, Any]:
+    """A ``devcontainer.json`` as a user would write it, naming the image `_seed` issued."""
+    return {"image": _IMAGE_A, "remoteEnv": {"BOOLEY_AGENT_APP": app}}
 
 
 def _write(root: Path, spec: dict) -> None:
-    dc.devcontainer_path(root).write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
+    devcontainer_path(root).parent.mkdir(exist_ok=True)
+    devcontainer_path(root).write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
+
+
+def _edit_issued(root: Path, mutate: Callable[[dict], object]) -> None:
+    """Edit the typed spec inside the issued record."""
+    rewrite_stamp(root, lambda document: mutate(document["sandbox_spec"]))
 
 
 def _inspect(
     root: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    expected_spec: Callable[[str | None], dict] | None,
-    declared_provider: str | None = None,
+    expected_spec: Callable[[str | None], SandboxSpec] | None,
 ) -> tuple[DiagnosticFinding, ...]:
     """Doctor's drift findings for *root*; image currency is not what is tested here."""
     monkeypatch.setattr(
-        inspection.idk,
+        image_inspection,
         "compare_issued_image",
-        lambda *_a, **_kw: inspection.image_identity.Comparison(
-            inspection.image_identity.Status.MATCH
-        ),
+        lambda *_a, **_kw: image_identity.Comparison(image_identity.Status.MATCH),
     )
     request = inspection.RuntimeInspectionRequest(
-        root,
-        "booley-sandbox",
-        None,
-        declared_provider=declared_provider,
-        expected_spec=expected_spec,
+        root, "booley-sandbox", None, expected_spec=expected_spec
     )
-    report = Findings()
-    inspection._check_devcontainer_spec(request, report)
-    return report.report().findings
+    return inspection.inspect_runtime(request).configuration.findings
 
 
-def _host(root: Path) -> Callable[[str | None], dict]:
+def _host(root: Path) -> Callable[[str | None], SandboxSpec]:
     """The host Doctor's rebuild, as ``_run_mcp_checks`` injects it."""
     return functools.partial(init_cmd.current_interactive_spec, root)
 
@@ -189,49 +189,117 @@ def _drift(findings: tuple[DiagnosticFinding, ...]) -> DiagnosticFinding:
     return found
 
 
-def _vscode(spec: dict) -> dict:
-    return spec["customizations"]["vscode"]
-
-
-def test_freshly_seeded_spec_has_no_drift(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every supported agent app under both egress modes, each reseeded over the last."""
+def test_freshly_seeded_spec_has_no_drift(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both egress modes, each reseeded over the last."""
     for egress in ("proxy", "unproxied"):
-        for app in (dc.APP_CLAUDE, dc.APP_CODEX, dc.APP_NONE):
-            _assert_fresh_spec_has_no_drift(project, monkeypatch, app, egress)
+        _assert_fresh_spec_has_no_drift(project, monkeypatch, sandbox_spec.APP_CLAUDE, egress)
+        output = capsys.readouterr().out
+        assert f"issued Sandbox spec (app={sandbox_spec.APP_CLAUDE})" in output
+        assert "wrote .devcontainer" not in output
+
+
+@pytest.mark.parametrize("app", [sandbox_spec.APP_CODEX, sandbox_spec.APP_NONE])
+def test_spec_issued_for_another_app_drifts_to_claude(
+    project: Path, monkeypatch: pytest.MonkeyPatch, app: str
+) -> None:
+    """booley.toml names no Agent CLI (ADR 0110): a refreshed spec names Claude."""
+    _seed(project, app)
+
+    findings = _inspect(project, monkeypatch, expected_spec=_host(project))
+
+    assert f'-agent_app: "{app}"\n  +agent_app: "claude"' in _drift(findings).message
 
 
 def _assert_fresh_spec_has_no_drift(
     project: Path, monkeypatch: pytest.MonkeyPatch, app: str, egress: str
 ) -> None:
     seeded = _seed(project, app, egress=egress)
-    assert seeded["remoteEnv"]["BOOLEY_AGENT_APP"] == app
+    assert seeded.agent_app == app
     # The host egress mode really reached the spec, so both modes are exercised.
-    assert (seeded["containerEnv"].get("BOOLEY_EGRESS") == "unproxied") == (egress == "unproxied")
+    assert (seeded.env.get("BOOLEY_EGRESS") == "unproxied") == (egress == "unproxied")
     rebuilds: list[str | None] = []
     rebuild = _host(project)
 
-    def spy(image: str | None) -> dict:
+    def spy(image: str | None) -> SandboxSpec:
         rebuilds.append(image)
         return rebuild(image)
 
     findings = _inspect(project, monkeypatch, expected_spec=spy)
 
     assert rebuilds == [_IMAGE_A]
+    assert [(f.severity.value, f.message) for f in findings] == [("pass", _MATCHES)]
+
+
+def test_host_drift_reads_the_issued_spec(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed(project, sandbox_spec.APP_CLAUDE)
+    _edit_issued(project, lambda spec: spec.update(memory="1g"))
+
+    findings = _inspect(project, monkeypatch, expected_spec=_host(project))
+
+    assert '-memory: "1g"' in _drift(findings).message
+
+
+def _forbidden_rebuild(_image: str | None) -> SandboxSpec:
+    raise AssertionError("no spec may be rebuilt here")
+
+
+def test_issued_sandbox_leaves_spec_drift_to_host_doctor(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    devcontainer_path(project).parent.mkdir(parents=True)
+    devcontainer_path(project).write_bytes(b"{")
+
+    findings = _inspect(project, monkeypatch, expected_spec=_forbidden_rebuild)
+
     assert [(f.severity.value, f.message) for f in findings] == [
-        ("pass", "devcontainer.json matches the spec `booley init` would write")
+        ("note", "Sandbox spec drift is checked by `booley host doctor`")
+    ]
+
+
+def test_hand_written_sandbox_with_a_tracked_spec_keeps_compatibility_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0077 unproxied egress and ADR 0094 visitor auth, in a Codespace that tracks it."""
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path / "home"))
+    for name in ("BOOLEY_AGENT_CLIS", "BOOLEY_PRIMARY_AUTH", "BOOLEY_PRIMARY_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", sandbox_spec.APP_CLAUDE)
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(b'[agent]\nauth = "visitor"\n')
+    spec = {
+        "image": "booley-sandbox",
+        "containerEnv": {"BOOLEY_EGRESS": "unproxied"},
+        "remoteEnv": {"BOOLEY_AGENT_APP": "claude", "BOOLEY_PRIMARY_AUTH": "visitor"},
+    }
+    devcontainer_path(tmp_path).parent.mkdir()
+    _write(tmp_path, spec)
+    for args in (["init", "-q"], ["add", "-f", ".devcontainer"]):
+        run_bounded_child(["git", "-C", str(tmp_path), *args], check=True)
+
+    findings = _inspect(tmp_path, monkeypatch, expected_spec=_forbidden_rebuild)
+
+    assert [(f.severity.value, f.message) for f in findings] == [
+        ("note", "this Sandbox is hand-written: drift against `booley init` is not checked")
     ]
 
 
 @pytest.mark.parametrize(
-    ("app", "policy"), [(dc.APP_CLAUDE, "api_key"), (dc.APP_CODEX, "subscription")]
+    ("cli", "policy"),
+    [(sandbox_spec.APP_CLAUDE, "api_key"), (sandbox_spec.APP_CODEX, "subscription")],
 )
 def test_freshly_seeded_spec_with_non_default_credential_policy_has_no_drift(
-    project: Path, monkeypatch: pytest.MonkeyPatch, app: str, policy: str
+    project: Path, monkeypatch: pytest.MonkeyPatch, cli: str, policy: str
 ) -> None:
     """A policy that deliberately omits the stored token's seed mount is not drift."""
-    auth_token.store_token("SYNTHETIC", app)
+    if cli == sandbox_spec.APP_CODEX:
+        auth_token.store_token("SYNTHETIC", cli)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
-    _seed(project, app, auth=policy)
+    _seed(project, sandbox_spec.APP_CLAUDE, extra_toml=f'[agent.auth]\n{cli} = "{policy}"\n')
 
     findings = _inspect(project, monkeypatch, expected_spec=_host(project))
 
@@ -248,16 +316,11 @@ def _assert_seeded_swap_limit(
     """With memory 12g and no swap, the Sandbox may swap 3 GiB, or the host's swap if lower."""
     images = fake_docker_host(monkeypatch, swap_gib=host_swap_gib)
 
-    seeded = _seed(project, dc.APP_NONE, memory="12g")
+    seeded = _seed(project, sandbox_spec.APP_CLAUDE, memory="12g")
 
     assert images[:1] == [_IMAGE_A]
-    args = seeded["runArgs"]
-    assert args[args.index("--memory") + 1 : args.index("--memory") + 4] == [
-        "12g",
-        "--memory-swap",
-        expected,
-    ]
-    argv = session_runtime.docker_run_argv(seeded, tmp_path, "sandbox")
+    assert (seeded.memory, seeded.memory_swap) == ("12g", expected)
+    argv = session_argv.docker_run_argv_from_spec(seeded, "sandbox")
     assert argv[argv.index("--memory-swap") + 1] == expected
     findings = _inspect(project, monkeypatch, expected_spec=_host(project))
     assert [f.severity.value for f in findings] == ["pass"]
@@ -276,21 +339,21 @@ def test_spec_issued_without_swap_limit_is_drift(
     """A spec written by a Booley that set no swap limit still validates, and is drift."""
     fake_docker_host(monkeypatch)
     with monkeypatch.context() as old_booley:
-        old_booley.setattr(init_cmd, "memory_swap_limit", lambda *_args: "")
-        issued = _seed(project, dc.APP_NONE, memory="12g")
-    assert "--memory-swap" not in issued["runArgs"]
-    assert runtime_spec.validate(project, issued, dc.devcontainer_path(project))
+        old_booley.setattr(resource_policy, "memory_swap_limit", lambda *_args: "")
+        issued = _seed(project, sandbox_spec.APP_NONE, memory="12g")
+    assert not issued.memory_swap
+    assert runtime_spec.validate_issued(project)
 
     finding = _drift(_inspect(project, monkeypatch, expected_spec=_host(project)))
 
-    assert "--memory-swap" in finding.message
+    assert '+memory_swap: "15g"' in finding.message
 
 
 def test_unreadable_docker_host_swap_is_a_spec_error(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_docker_host(monkeypatch)
-    _seed(project, dc.APP_NONE, memory="12g")
+    _seed(project, sandbox_spec.APP_NONE, memory="12g")
 
     def unreadable(_image: str) -> object:
         raise project_image.DockerImageError("probe failed")
@@ -305,13 +368,13 @@ def test_spec_differing_only_in_image_pin_has_no_drift(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Seeded under image A; the project's image reference now resolves to B.
-    seeded = _seed(project, dc.APP_CLAUDE, image_id=_IMAGE_A)
-    assert seeded["image"] == _IMAGE_A
+    seeded = _seed(project, sandbox_spec.APP_CLAUDE, image_id=_IMAGE_A)
+    assert seeded.image == _IMAGE_A
     assert runtime_spec._resolve_image_id("booley-sandbox") == _IMAGE_B
     pins: list[str | None] = []
     rebuild = _host(project)
 
-    def spy(image: str | None) -> dict:
+    def spy(image: str | None) -> SandboxSpec:
         pins.append(image)
         return rebuild(image)
 
@@ -325,13 +388,12 @@ def test_spec_differing_only_in_image_pin_has_no_drift(
 def test_tag_pinned_spec_shows_the_image_in_the_diff(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    spec = _seed(project, dc.APP_CLAUDE)
-    spec["image"] = "booley-sandbox:legacy"
-    _write(project, spec)
+    _seed(project, sandbox_spec.APP_CLAUDE)
+    _edit_issued(project, lambda spec: spec.update(image="booley-sandbox:legacy"))
     pins: list[str | None] = []
     rebuild = _host(project)
 
-    def spy(image: str | None) -> dict:
+    def spy(image: str | None) -> SandboxSpec:
         pins.append(image)
         return rebuild(image)
 
@@ -343,89 +405,29 @@ def test_tag_pinned_spec_shows_the_image_in_the_diff(
 
 
 def _remove_state_volume(spec: dict) -> None:
-    spec["mounts"] = [m for m in spec["mounts"] if "type=volume" not in m]
+    spec["volume_mounts"] = []
 
 
 def _remove_token_seed(spec: dict) -> None:
-    target = dc._APP_TOKEN_SEED_TARGET[dc.APP_CLAUDE]
-    spec["mounts"] = [m for m in spec["mounts"] if dc._parse_mount(m).get("target") != target]
+    target = sandbox_spec.APP_TOKEN_SEED_TARGET[sandbox_spec.APP_CODEX]
+    spec["bind_mounts"] = [m for m in spec["bind_mounts"] if m["target"] != target]
 
 
-def _gallery_vaporview(spec: dict) -> None:
-    extensions = _vscode(spec)["extensions"]
-    extensions[extensions.index(vaporview.BUNDLED_VSIX)] = vaporview.EXTENSION_ID
+def _add_env(spec: dict) -> None:
+    spec["env"]["BOOLEY_EXTRA"] = "1"
 
 
-def _remove_extension(entry: str) -> Callable[[dict], None]:
-    def mutate(spec: dict) -> None:
-        _vscode(spec)["extensions"].remove(entry)
+def _post_start_secret(spec: dict) -> None:
+    spec["post_start_command"] = 'echo password="my secret pw"'
 
-    return mutate
-
-
-def _add_extension(entry: str) -> Callable[[dict], None]:
-    def mutate(spec: dict) -> None:
-        _vscode(spec)["extensions"].append(entry)
-
-    return mutate
-
-
-def _set_setting(key: str, value: object) -> Callable[[dict], None]:
-    def mutate(spec: dict) -> None:
-        _vscode(spec)["settings"][key] = value
-
-    return mutate
-
-
-def _remove_setting(key: str) -> Callable[[dict], None]:
-    def mutate(spec: dict) -> None:
-        del _vscode(spec)["settings"][key]
-
-    return mutate
-
-
-def _unpatch_attach(spec: dict) -> None:
-    spec["postAttachCommand"] = dc.live_preview_port_command()
-
-
-_PALETTE_KEY = next(iter(vaporview.PRESENTATION_COLOR_SETTINGS))
 
 # One case per predicate the per-feature checks used to have: how to damage a freshly
-# seeded Claude spec, and the key path the drift diff must name.
+# issued spec, and the key path the drift diff must name.
 _DRIFT_CASES = {
-    "state-volume": (_remove_state_volume, "mounts[]"),
-    "token-seed-mount": (_remove_token_seed, "mounts[]"),
-    "vaporview-gallery-entry": (_gallery_vaporview, "customizations.vscode.extensions[]"),
-    "booley-integration-vsix": (
-        _remove_extension(dashboard_extension.VSIX_PATH),
-        "customizations.vscode.extensions[]",
-    ),
-    "vaporview-palette": (
-        _set_setting(_PALETTE_KEY, "#123456"),
-        f"customizations.vscode.settings.{_PALETTE_KEY}",
-    ),
-    "attach-patch": (_unpatch_attach, "postAttachCommand"),
-    "hdl-vsix": (_remove_extension(dc.HDL_VSIX), "customizations.vscode.extensions[]"),
-    "retired-extension": (
-        _add_extension("bitwisecook.tcl"),
-        "customizations.vscode.extensions[]",
-    ),
-    "retired-file-association": (
-        _set_setting("files.associations", {"*.sdc": "tcl"}),
-        "customizations.vscode.settings.files.associations.*.sdc",
-    ),
-    "retired-extension-kind": (
-        _set_setting("remote.extensionKind", {"Anthropic.claude-code": ["ui"]}),
-        "customizations.vscode.settings.remote.extensionKind.Anthropic.claude-code",
-    ),
-    "live-preview-setting": (
-        _set_setting("livePreview.portNumber", 3000),
-        "customizations.vscode.settings.livePreview.portNumber",
-    ),
-    "python-activation": (
-        _remove_setting("python-envs.terminal.autoActivationType"),
-        "customizations.vscode.settings.python-envs.terminal.autoActivationType",
-    ),
+    "state-volume": (_remove_state_volume, "volume_mounts[]"),
+    "token-seed-mount": (_remove_token_seed, "bind_mounts[]"),
+    "environment": (_add_env, "env.BOOLEY_EXTRA"),
+    "post-start-secret": (_post_start_secret, "post_start_command"),
 }
 
 
@@ -440,59 +442,78 @@ def test_drift_finding_diff_names_the_changed_key(
 def _assert_drift_diff_names_key(
     project: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    # A stored `booley auth` token makes init mount the token seed (one case damages it).
-    auth_token.store_token("SYNTHETIC_STORED_TOKEN", dc.APP_CLAUDE)
-    spec = _seed(project, dc.APP_CLAUDE)
+    # A stored `booley auth --cli codex` API key makes init mount the token seed.
+    if case == "token-seed-mount":
+        auth_token.store_token("SYNTHETIC_STORED_TOKEN", sandbox_spec.APP_CODEX)
+        _seed(project, sandbox_spec.APP_CODEX, auth="api_key")
+    else:
+        _seed(project, sandbox_spec.APP_CLAUDE)
     mutate, key_path = _DRIFT_CASES[case]
-    mutate(spec)
-    _write(project, spec)
+    _edit_issued(project, mutate)
 
     finding = _drift(_inspect(project, monkeypatch, expected_spec=_host(project)))
 
-    assert "(- on disk, + expected)" in finding.message
+    assert "(- issued, + expected)" in finding.message
     diff = [line.strip() for line in finding.message.splitlines()[1:]]
     assert diff
     assert all(line.startswith(("-", "+")) for line in diff)
     assert any(line[1:].startswith(key_path) for line in diff), finding.message
     assert "SYNTHETIC_STORED_TOKEN" not in finding.message
+    assert "secret" not in finding.message
 
 
 def test_missing_nangate_cache_mount_is_drift(
     project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _seed(project, dc.APP_CLAUDE)  # seeded while the verified Nangate45 cache did not exist
-    cache = tmp_path / "nangate-cache"
-    cache.mkdir()
+    _seed(
+        project, sandbox_spec.APP_CLAUDE
+    )  # seeded while the verified Nangate45 cache did not exist
+    cache = config_dir() / "pdk" / "nangate45-test"  # where the real cache lives
+    cache.mkdir(parents=True)
     monkeypatch.setattr(init_cmd.nangate_pdk, "is_ready", lambda: True)
     monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: cache)
 
     finding = _drift(_inspect(project, monkeypatch, expected_spec=_host(project)))
 
-    assert f"target={init_cmd.nangate_pdk.CONTAINER_ROOT}" in finding.message
-    assert "+mounts[]" in finding.message
+    assert f'"target": "{runtime_spec.NANGATE_PDK_TARGET}"' in finding.message
+    assert "+bind_mounts[]" in finding.message
 
 
 def test_missing_state_volume_reports_lost_transcripts(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    spec = _seed(project, dc.APP_CLAUDE)
-    _remove_state_volume(spec)
-    _write(project, spec)
+    _seed(project, sandbox_spec.APP_CLAUDE)
+    _edit_issued(project, _remove_state_volume)
 
     finding = _drift(_inspect(project, monkeypatch, expected_spec=_host(project)))
 
     assert "no persistent volume for the agent's home-state" in finding.message
     assert "transcripts/plans are lost on every rebuild" in finding.message
-    assert any(
-        line.strip().startswith("+mounts[]") and "type=volume" in line
-        for line in finding.message.splitlines()
-    )
+    assert "+volume_mounts[]" in finding.message
+
+
+def test_missing_t3_volume_reports_lost_threads_not_transcripts(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(project, sandbox_spec.APP_CLAUDE)
+
+    def drop_t3(spec: dict) -> None:
+        spec["volume_mounts"] = [
+            m for m in spec["volume_mounts"] if m["target"] != "/home/agent/.t3"
+        ]
+
+    _edit_issued(project, drop_t3)
+
+    finding = _drift(_inspect(project, monkeypatch, expected_spec=_host(project)))
+
+    assert "no persistent volume for T3 Code's state" in finding.message
+    assert "transcripts" not in finding.message
 
 
 def test_long_diff_is_capped(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    spec = _seed(project, dc.APP_CLAUDE)
-    _vscode(spec)["settings"].update({f"extra.setting{index}": index for index in range(30)})
-    _write(project, spec)
+    _seed(project, sandbox_spec.APP_CLAUDE)
+    extra = {f"BOOLEY_EXTRA{index}": str(index) for index in range(30)}
+    _edit_issued(project, lambda spec: spec["env"].update(extra))
 
     message = _drift(_inspect(project, monkeypatch, expected_spec=_host(project))).message
 
@@ -504,7 +525,7 @@ def test_long_diff_is_capped(project: Path, monkeypatch: pytest.MonkeyPatch) -> 
 def test_unbuildable_expected_spec_warns_unverified(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _seed(project, dc.APP_CLAUDE)
+    _seed(project, sandbox_spec.APP_CLAUDE)
 
     def unbuildable(_image: str | None) -> dict:
         raise runtime_spec.RuntimeSpecError("host skills source vanished")
@@ -515,13 +536,13 @@ def test_unbuildable_expected_spec_warns_unverified(
     assert finding.severity.value == "warn"
     assert finding.check_id == "interactive.devcontainer-unverified"
     assert "host skills source vanished" in finding.message
-    assert "rerun `booley doctor`" in finding.fix
+    assert "rerun `booley host doctor`" in finding.fix
 
 
 def test_retired_auth_skips_the_drift_check_with_a_note(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _seed(project, dc.APP_NONE)
+    _seed(project, sandbox_spec.APP_NONE)
 
     def retired(_image: str | None) -> dict:
         try:
@@ -532,28 +553,23 @@ def test_retired_auth_skips_the_drift_check_with_a_note(
     (finding,) = _inspect(project, monkeypatch, expected_spec=retired)
 
     assert finding.severity.value == "note"
-    assert finding.message == "devcontainer.json drift check skipped - set [agent] auth first"
+    assert finding.message == "Sandbox spec drift check skipped - set [agent] auth first"
     assert "booley doctor" not in finding.message
 
 
 @pytest.mark.parametrize("case", ["auto", "claude-spec", "missing-spec"])
 def test_hand_written_spec_is_not_compared(
-    project: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, case: str
+    project: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    spec = _seed(project, dc.APP_CLAUDE)
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto" if case == "auto" else "claude"
-    spec["name"] = "drifted"
-    _write(project, spec)
-    if case != "auto":
-        request.getfixturevalue("hand_written_sandbox")
-        monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
-    if case == "missing-spec":
-        dc.devcontainer_path(project).unlink()
+    _seed(project, sandbox_spec.APP_CLAUDE)
+    if case != "missing-spec":
+        spec = _built_spec(sandbox_spec.APP_CLAUDE)
+        spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto" if case == "auto" else "claude"
+        spec["name"] = "drifted"
+        _write(project, spec)
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
 
-    def forbidden(_image: str | None) -> dict:
-        raise AssertionError("a hand-written spec must not be rebuilt")
-
-    findings = _inspect(project, monkeypatch, expected_spec=forbidden)
+    findings = _inspect(project, monkeypatch, expected_spec=_forbidden_rebuild)
 
     assert [
         (f.severity.value, "hand-written" in f.message or "not checked" in f.message)
@@ -563,11 +579,11 @@ def test_hand_written_spec_is_not_compared(
 
 
 def test_hand_written_sandbox_unparseable_spec_names_no_init_rerun(
-    project: Path, monkeypatch: pytest.MonkeyPatch, hand_written_sandbox: None
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
-    dc.devcontainer_path(project).parent.mkdir(parents=True, exist_ok=True)
-    dc.devcontainer_path(project).write_bytes(b"{")
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    devcontainer_path(project).parent.mkdir(parents=True, exist_ok=True)
+    devcontainer_path(project).write_bytes(b"{")
 
     (finding,) = _inspect(project, monkeypatch, expected_spec=None)
 
@@ -579,158 +595,103 @@ def test_hand_written_sandbox_unparseable_spec_names_no_init_rerun(
 
 @pytest.mark.parametrize("hand_written", [True, False])
 def test_inconclusive_image_comparison_names_host_doctor_only_off_a_hand_written_sandbox(
-    project: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    request: pytest.FixtureRequest,
-    hand_written: bool,
+    project: Path, monkeypatch: pytest.MonkeyPatch, hand_written: bool
 ) -> None:
+    _seed(project, sandbox_spec.APP_NONE)
     if hand_written:
-        request.getfixturevalue("hand_written_sandbox")
-        monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
+        _write(project, _built_spec(sandbox_spec.APP_NONE))
+        place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     monkeypatch.setattr(
-        inspection.idk,
+        image_inspection,
         "compare_issued_image",
-        lambda *_a, **_kw: inspection.image_identity.Comparison(
-            inspection.image_identity.Status.UNKNOWN
-        ),
+        lambda *_a, **_kw: image_identity.Comparison(image_identity.Status.UNKNOWN),
     )
-    inspected = inspection.RuntimeInspectionRequest(project, "booley-sandbox", None)
-    report = Findings()
+    request = inspection.RuntimeInspectionRequest(project, "booley-sandbox", None)
 
-    assert inspection._image_current(inspected, {"image": _IMAGE_A}, report)
+    findings = inspection.inspect_runtime(request).configuration.findings
 
-    (note,) = report.report().findings
-    assert "image drift is unverified" in note.message
-    assert ("host `booley doctor` is authoritative" in note.message) is not hand_written
+    (note,) = [f for f in findings if "image drift is unverified" in f.message]
+    assert ("`booley host doctor` is authoritative" in note.message) is not hand_written
 
 
 def test_hand_written_sandbox_keeps_compatibility_checks(
-    project: Path, monkeypatch: pytest.MonkeyPatch, hand_written_sandbox: None
-) -> None:
-    spec = _seed(project, dc.APP_CLAUDE)
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto"
-    _write(project, spec)
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
-
-    findings = _inspect(project, monkeypatch, expected_spec=None, declared_provider=dc.APP_CODEX)
-
-    assert _drift(findings).message.endswith(sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS)
-
-
-def test_inside_sandbox_compares_visible_parts(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for case in ("extension", "volume", "token-seed"):
-        _assert_sandbox_compares_visible_part(project, monkeypatch, case)
-
-
-def _assert_sandbox_compares_visible_part(
-    project: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    auth_token.store_token("SYNTHETIC_STORED_TOKEN", dc.APP_CLAUDE)
-    spec = _seed(project, dc.APP_CLAUDE)
-    {
-        "extension": _remove_extension(vaporview.BUNDLED_VSIX),
-        "volume": _remove_state_volume,
-        "token-seed": _remove_token_seed,
-    }[case](spec)
+    _seed(project, sandbox_spec.APP_CLAUDE)
+    spec = _built_spec(sandbox_spec.APP_CLAUDE)
+    spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = "claude=subscription,bogus=subscription"
     _write(project, spec)
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
 
     findings = _inspect(project, monkeypatch, expected_spec=None)
 
-    if case == "token-seed":
-        # A host input: only host `booley doctor` can see it.
-        assert [(f.severity.value, "Sandbox-visible" in f.message) for f in findings] == [
-            ("pass", True)
-        ]
-        return
-    message = _drift(findings).message
-    if case == "extension":
-        assert "customizations.vscode.extensions[]" in message
-    else:
-        assert "+stateVolumeTargets[]" in message
-        assert "transcripts/plans are lost on every rebuild" in message
-
-
-def test_inside_sandbox_fresh_spec_passes(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _seed(project, dc.APP_CODEX)
-
-    findings = _inspect(project, monkeypatch, expected_spec=None)
-
-    assert [f.severity.value for f in findings] == ["pass"]
-    assert "host `booley doctor` checks the rest" in findings[0].message
-
-
-def test_inside_sandbox_malformed_cli_record_is_unverified(
-    project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    spec = _seed(project, dc.APP_NONE)
-    spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = "claude=bogus"
-    _write(project, spec)
-
-    (finding,) = _inspect(project, monkeypatch, expected_spec=None)
-
-    assert finding.check_id == "interactive.devcontainer-unverified"
-
-
-def test_spec_without_run_args_still_compares(
-    project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    spec = _seed(project, dc.APP_CLAUDE)
-    del spec["runArgs"]
-    _write(project, spec)
-
-    message = _drift(_inspect(project, monkeypatch, expected_spec=_host(project))).message
-
-    assert "+runArgs[]" in message
+    (failure,) = [f for f in findings if f.severity.value == "fail"]
+    assert "Agent CLI record is malformed" in failure.message
+    assert failure.fix == sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS
 
 
 def test_current_interactive_spec_reports_build_failures_as_spec_errors(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _seed(project, dc.APP_CLAUDE)
+    _seed(project, sandbox_spec.APP_CLAUDE)
 
     def refuse(*_args: object, **_kwargs: object) -> object:
         raise OSError("unreadable")
 
-    monkeypatch.setattr(init_cmd, "_current_sandbox_spec_sources", refuse)
+    # No public input raises these errors from the sources, so the shared operation refuses.
+    monkeypatch.setattr(runtime_spec, "current_sandbox_spec_sources", refuse)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="unreadable"):
         init_cmd.current_interactive_spec(project, _IMAGE_A)
 
     def refuse_spec(*_args: object, **_kwargs: object) -> object:
         raise runtime_spec.RuntimeSpecError("no trusted launcher")
 
-    monkeypatch.setattr(init_cmd, "_current_sandbox_spec_sources", refuse_spec)
+    monkeypatch.setattr(runtime_spec, "current_sandbox_spec_sources", refuse_spec)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="no trusted launcher"):
         init_cmd.current_interactive_spec(project, _IMAGE_A)
+    # Project Initialization's Sandbox step obtains its sources from the same operation.
+    ctx = InitContext(project_root=project, force=True, verbose=False)
+    init_cmd._step_sandbox(ctx, runtime_image_id=_IMAGE_A)
+    result = ctx.results[-1]
+    assert (result.name, result.status, result.detail) == (
+        "interactive",
+        "err",
+        "no trusted launcher",
+    )
 
 
-def test_spec_differences_ignores_dict_order_and_keeps_list_order() -> None:
-    assert dc.spec_differences({"a": 1, "b": [1, 2]}, {"b": [1, 2], "a": 1}) == []
-    swapped = dc.spec_differences({"b": [1, 2]}, {"b": [2, 1]})
-    assert swapped
-    assert dc.spec_differences({"a": {}, "b": []}, {"a": {}, "b": []}) == []
-    assert dc.spec_differences({"a": {"x": 1}}, {"a": {"x": 2}}) == ["-a.x: 2", "+a.x: 1"]
+_VIVADO = '[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "image"\n'
 
 
-def test_without_issuance_labels_removes_only_issuance_pairs() -> None:
-    spec = {
-        "runArgs": [
-            "--memory=8g",
-            "--label",
-            "booley.spec-digest=abc",
-            "--label",
-            "other=keep",
-            "--label",
-        ]
+def _tree(*roots: Path) -> dict[Path, bytes | None]:
+    return {
+        path: path.read_bytes() if path.is_file() else None
+        for root in roots
+        for path in sorted(root.rglob("*"))
     }
 
-    assert runtime_spec.without_issuance_labels(spec)["runArgs"] == [
-        "--memory=8g",
-        "--label",
-        "other=keep",
-        "--label",
-    ]
-    assert len(spec["runArgs"]) == 6
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="runArgs"):
-        runtime_spec.without_issuance_labels({})
+
+@pytest.mark.parametrize("case", ["unlicensed", "licensed", "declares-volume"])
+def test_doctor_and_init_check_write_nothing(
+    project: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    licensed = case == "licensed"
+    if licensed:
+        eda_grant_support.register_license("site")
+        eda_grant_support.add_grant(project, "vivado", license_profile="site")
+    _seed(project, sandbox_spec.APP_CLAUDE, extra_toml=_VIVADO if licensed else "", force=False)
+    (authority.state_dir() / "authority.lock").unlink(missing_ok=True)
+    docker = FakeDocker(project.parent / "docker-bin" / "docker")
+    if case == "declares-volume":
+        docker.images[_IMAGE_A] = dict(docker.images[_IMAGE_A]) | {"Volumes": ["/data"]}
+    before = _tree(project, config_dir())
+    resources = (dict(docker.containers), dict(docker.volumes))
+    ctx = InitContext(project_root=project, check_only=True, verbose=False)
+
+    _host(project)(_IMAGE_A)
+    init_cmd._step_sandbox(ctx, runtime_image_id=_IMAGE_A)
+    _inspect(project, monkeypatch, expected_spec=_host(project))
+
+    assert _tree(project, config_dir()) == before
+    assert (dict(docker.containers), dict(docker.volumes)) == resources
+    assert ctx.results[-1] == init_cmd.StepResult("interactive", "current", "current")

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
     ExecutionId,
@@ -20,17 +21,13 @@ from booley.runtime.execution_records import (
 )
 from booley.runtime.pid import ProcessIdentity, capture_process_identity
 from booley.runtime.platform_paths import kill_process_tree
-from booley.runtime.timefmt import utc_now_rfc3339
 
 
 class SupervisedProcessSet:
     """Track every command in one whole work item and cancel it as a unit."""
 
     def __init__(
-        self,
-        execution_id: ExecutionId | None,
-        project_data: Path,
-        cancelled: Callable[[], bool],
+        self, execution_id: ExecutionId | None, project_data: Path, cancelled: Callable[[], bool]
     ) -> None:
         self._execution_id = execution_id
         self._project_data = project_data
@@ -76,15 +73,6 @@ class SupervisedProcessSet:
                 return None
 
             update_execution_record(self._paths(self._execution_id), change)
-
-    def pids(self) -> tuple[int, ...]:
-        """The PIDs of the registered processes not yet reaped.
-
-        A reaped process stays registered until its owner unregisters it, and
-        the kernel may reuse its PID before then: never hand out that PID.
-        """
-        with self._gate:
-            return tuple(process.pid for process in self._processes if process.returncode is None)
 
     def terminate_all(self) -> None:
         with self._gate:
@@ -143,9 +131,7 @@ _SCOPE: ContextVar[SupervisedExecutionScope | None] = ContextVar(
 
 
 @contextmanager
-def supervised_execution_scope(
-    scope: SupervisedExecutionScope,
-) -> Iterator[None]:
+def supervised_execution_scope(scope: SupervisedExecutionScope) -> Iterator[None]:
     token: Token = _SCOPE.set(scope)
     stop = threading.Event()
     watcher = threading.Thread(

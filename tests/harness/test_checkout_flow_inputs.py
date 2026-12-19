@@ -21,10 +21,12 @@ from pathlib import Path
 
 import pytest
 
+from booley.core import sandbox_layout
 from booley.harness import checkout_flow
-from booley.runtime import booley_dir, runtime_context, sandbox_layout
 from booley.runtime.commit_export import export_commit
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.harness.test_checkout_flow import git, linux_only
+from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S
 
 TIMEOUT_S = SUBPROCESS_TIMEOUT_S
@@ -77,8 +79,10 @@ COMMITTED_SETTINGS = """\
 pre_run_commands = ['echo "$BOOLEY_DIR" > {ctl}/presim']
 [flows.lint]
 warnings_as_errors = false
-[flows.synth]
-expected_latches = 1
+[[synth_waivers]]
+module = "dut"
+kind = "latch"
+reason = "the commit's waiver"
 """
 POISONED_SETTINGS = """\
 [flows.sim]
@@ -88,7 +92,6 @@ enabled = false
 warnings_as_errors = true
 [flows.synth]
 enabled = false
-expected_latches = 0
 """
 
 # What each fake tool does after the shared preamble (see ``write_fake_tools``).
@@ -98,7 +101,12 @@ TOOL_BEHAVIOR = {
     "vvp": "echo '[SIM_RESULT] PASSED'\n",
     "verilator": "echo '%Warning-UNUSED: rtl/dut.sv:1:1: Signal is not used: clk'\n",
     "sv2v": 'echo "module dut(input clk); endmodule" > sv2v_converted.v\n',
-    "yosys": "cat > stat_dut.txt <<'STAT'\n"
+    # The structure check finds the latch that only the commit's Synth Waiver accepts.
+    "yosys": 'if [ "$2" = structure.ys ]; then printf '
+    "'BOOLEY_LATCH_CELLS\\ndut/l1\\nBOOLEY_LATCH_SIGNALS\\ndut/q\\nBOOLEY_TRISTATE_PORTS\\n"
+    "Checking module dut...\\nFound and reported 0 problems.\\nBOOLEY_SCOPES\\nBOOLEY_LOOPS\\n"
+    "Found and reported 0 problems.\\n' > structure_dut.txt; exit 0; fi\n"
+    "cat > stat_dut.txt <<'STAT'\n"
     "13. Printing statistics.\n=== dut ===\n  16 36.176 cells\n  1 - $_DLATCH_P_\n  Chip area for module '\\dut': 36.176\nSTAT\n"
     "cat stat_dut.txt\n"
     "echo 'Found and reported 0 problems.' > premap_check_dut.txt\n"
@@ -154,12 +162,12 @@ def write_fake_tools(directory: Path, ctl: Path) -> None:
 
 
 def tree_outside_runtime(checkout: Path) -> set[str]:
-    """Every path in *checkout* except the scratch under ``.booley/.runtime``."""
-    runtime = checkout / ".booley" / ".runtime"
+    """Every path in *checkout* except the scratch under ``.booley/common`` and ``build``."""
+    scratch = (checkout / ".booley" / "common", checkout / ".booley" / "build")
     return {
         path.relative_to(checkout).as_posix()
         for path in checkout.rglob("*")
-        if path != runtime and runtime not in path.parents
+        if not any(path == root or root in path.parents for root in scratch)
     }
 
 
@@ -171,13 +179,13 @@ def poisoned_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
             pytest.skip(f"{tool} is not on PATH; the child cannot resolve Targets without it")
     live, ctl = tmp_path / "live", tmp_path / "ctl"
     ctl.mkdir()
-    (live / ".booley").mkdir(parents=True)
+    (live / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     for relative, text in {
         "rtl/dut.sv": "module dut(input clk); endmodule\n",
         "tb/tb.sv": "module tb; endmodule\n",
         "dut.core": CORE,
-        ".booley/booley.toml": COMMITTED_SETTINGS.format(ctl=ctl),
-        ".booley/tests.toml": '[sim_dut]\ntests = ["good"]\n',
+        ".booley/config/booley.toml": COMMITTED_SETTINGS.format(ctl=ctl),
+        ".booley/config/tests.toml": '[sim_dut]\ntests = ["good"]\n',
     }.items():
         (live / relative).parent.mkdir(parents=True, exist_ok=True)
         (live / relative).write_bytes(text.encode())
@@ -188,10 +196,12 @@ def poisoned_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     export_commit(live, git(live, "rev-parse", "HEAD"), checkout)
 
     # Poison Main's Booley Directory and the live working tree.
-    (live / ".booley" / "booley.toml").write_bytes(POISONED_SETTINGS.encode())
-    (live / ".booley" / "tests.toml").write_bytes(b'[sim_dut]\ntests = ["bad_main_test"]\n')
-    (live / ".booley" / "cores").mkdir()
-    (live / ".booley" / "cores" / "poison.core").write_bytes(POISONED_CORE.encode())
+    (live / ".booley" / "config" / "booley.toml").write_bytes(POISONED_SETTINGS.encode())
+    (live / ".booley" / "config" / "tests.toml").write_bytes(
+        b'[sim_dut]\ntests = ["bad_main_test"]\n'
+    )
+    (live / ".booley" / "config" / "cores").mkdir()
+    (live / ".booley" / "config" / "cores" / "poison.core").write_bytes(POISONED_CORE.encode())
     (live / "dut.core").write_bytes(POISONED_CORE.encode())
     (live / "rtl" / "poison.sv").write_bytes(b"module poison; // POISON\nendmodule\n")
     (live / "rtl" / "dut.sv").write_bytes(b"module dut(input clk); // POISON\nendmodule\n")
@@ -207,17 +217,11 @@ def poisoned_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     # The verdict must not depend on the mounts of the host that runs the tests.
-    monkeypatch.setattr(
-        runtime_context,
-        "runtime_location",
-        lambda: runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX,
-    )
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     monkeypatch.setattr(sandbox_layout, "WORK_DIR", str(live.resolve()))
     for name in ("BOOLEY_DIR", "BOOLEY_INTERNAL_SELFTEST_KIND"):
         monkeypatch.delenv(name, raising=False)
-    booley_dir.reset_cache()
     yield PoisonedWorld(live / ".booley", checkout, tmp_path / "reports", ctl)
-    booley_dir.reset_cache()
 
 
 @linux_only
@@ -259,6 +263,7 @@ def test_poisoned_main_flow_returns_the_commits_result(
         assert world.seen_booley_dir("presim") == own  # the Pre-Sim Command, as before
         assert '"good"' in json.dumps(document) and "bad_main_test" not in json.dumps(document)
     if flow == "synth":
-        assert '"expected_latches": 1' in json.dumps(document)
+        assert '"latches": 1' in json.dumps(document)
+        assert '"unexpected_latches": 0' in json.dumps(document)
     # Nothing but the run's scratch appeared in the checkout, and no shared state with it.
     assert tree_outside_runtime(world.checkout) == before

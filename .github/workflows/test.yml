@@ -36,7 +36,7 @@ on:
         description: Ubuntu Python 3.11 shard count (1 = one complete-suite job)
         required: true
         type: choice
-        default: "2"
+        default: "3"
         options:
           - "1"
           - "2"
@@ -76,6 +76,12 @@ concurrency:
   group: tests-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Network retries for package downloads (#4420): pip backs off about 4 minutes.
+  PIP_RETRIES: "10"
+  # cargo waits up to 10 s per retry: about 3 minutes.
+  CARGO_NET_RETRY: "20"
+
 jobs:
   changes:
     # Draft PRs skip CI until marked ready (ready_for_review re-runs it);
@@ -108,11 +114,11 @@ jobs:
       test_matrix: ${{ steps.classify.outputs.test_matrix }}
       linux_shard_count: ${{ steps.classify.outputs.linux_shard_count }}
       linux_scheduler: ${{ steps.classify.outputs.linux_scheduler }}
-      stress_modules: ${{ steps.classify.outputs.stress_modules }}
-      stress_count: ${{ steps.classify.outputs.stress_count }}
+      stress_matrix: ${{ steps.classify.outputs.stress_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Classify changed paths
@@ -137,7 +143,7 @@ jobs:
           --event-name "${EVENT_NAME}" --head-ref "${HEAD_REF}" --ref "${REF}"
           --windows-shard-count "${{ inputs.windows_shard_count || '4' }}"
           --windows-shard-benchmark "${{ inputs.windows_shard_benchmark || false }}"
-          --linux-shard-count "${{ inputs.linux_shard_count || '2' }}"
+          --linux-shard-count "${{ inputs.linux_shard_count || '3' }}"
           --linux-scheduler "${{ inputs.linux_scheduler || 'loadscope' }}"
           --linux-shard-benchmark "${{ inputs.linux_shard_benchmark || false }}"
           --riscv-measurement "${{ inputs.riscv_measurement || 'automatic' }}"
@@ -147,13 +153,18 @@ jobs:
     name: release-semantic
     needs: changes
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    # Step runtime stays bounded by the 60 s budget below; 10 m only backstops
+    # hangs without cancelling a finished job during runner finalization stalls
+    # or a cold pip-cache purge plus retries.
+    timeout-minutes: 10
     steps:
       - name: Start duration budget clock
         id: duration-clock
         run: echo "started_at_epoch=$(date +%s)" >> "${GITHUB_OUTPUT}"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -189,10 +200,12 @@ jobs:
 
       - name: Enforce budget
         if: always()
+        env:
+          STARTED_AT_EPOCH: ${{ steps.duration-clock.outputs.started_at_epoch }}
         run: >-
           PYTHONPATH=src python .github/scripts/ci_duration_budget.py
           --label release-semantic
-          --started-at-epoch "${{ steps.duration-clock.outputs.started_at_epoch }}"
+          --started-at-epoch "${STARTED_AT_EPOCH}"
           --budget-seconds 60
           --summary "${GITHUB_STEP_SUMMARY}"
 
@@ -204,6 +217,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check documentation diff
@@ -245,13 +259,14 @@ jobs:
         run: |
           python .github/scripts/ci_docs_tests.py --repo . > "${RUNNER_TEMP}/content-tests.txt"
           mapfile -t modules < "${RUNNER_TEMP}/content-tests.txt"
-          pytest "${modules[@]}" -q --tb=short -n 4 --dist=loadscope \
-            --basetemp "${RUNNER_TEMP}/pytest" -m "not native_bwave" \
-            --timeout=60 --junitxml="${RUNNER_TEMP}/junit.xml"
+          python .github/scripts/ci_pytest_rerun.py --junitxml "${RUNNER_TEMP}/junit.xml" \
+            --basetemp "${RUNNER_TEMP}/pytest" \
+            pytest "${modules[@]}" -q --tb=short -n 4 --dist=loadscope \
+            -m "not native_bwave" --timeout=60
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: docs-check
 
@@ -265,6 +280,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -282,9 +299,16 @@ jobs:
     if: fromJSON(needs.changes.outputs.jobs)['lint']
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Job permissions replace the workflow's. "issues" is for the quarantine check.
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 2
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -292,7 +316,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install pinned CI quality tools
-        run: pip install -e ".[quality,hdl-parser]" -c .github/ci/constraints.txt
+        run: pip install -e ".[quality,hdl-parser,test]" -c .github/ci/constraints.txt
 
       - name: Install actionlint v1.7.12
         shell: bash
@@ -302,7 +326,7 @@ jobs:
           archive="${RUNNER_TEMP}/actionlint.tar.gz"
           # GitHub's release CDN sometimes answers 504; retry before failing the lint job.
           curl --fail --silent --show-error --location \
-            --retry 5 --retry-all-errors --retry-delay 5 \
+            --retry 8 --retry-all-errors --retry-delay 30 \
             --output "${archive}" \
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum --check --strict
@@ -311,8 +335,21 @@ jobs:
       - name: Validate GitHub Actions workflows
         run: '"${RUNNER_TEMP}/actionlint" -color'
 
+      - uses: ./.github/actions/install-zizmor # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      - name: Audit workflows and composite actions
+        run: >-
+          "${RUNNER_TEMP}/zizmor/zizmor" --offline --no-config --strict-collection
+          --no-progress --format github .github/workflows .github/actions
+
       - name: Reject suppressed test assertions
         run: python .github/scripts/check_suppressed_assertions.py
+
+      - name: Check the flaky-test quarantine registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python .github/scripts/ci_flaky_quarantine.py
 
       - name: Reject new or grown functions over 50 lines
         if: github.event_name == 'pull_request'
@@ -366,12 +403,15 @@ jobs:
     env:
       BOOLEY_TEST_TIME_SCALE: ${{ startsWith(matrix.os, 'windows') && '2' || '1' }}
       PYTHONFAULTHANDLER: "1"
-      TEST_MARK_EXPRESSION: 'not native_bwave'
+      # Windows legs select only the OS-specific modules; see ci_changes.py.
+      TEST_MARK_EXPRESSION: ${{ matrix.mark_expression }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.test_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         timeout-minutes: 5
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -400,11 +440,14 @@ jobs:
           PYTHONPATH: .github/scripts
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
+          LINUX_SCHEDULER: ${{ needs.changes.outputs.linux_scheduler }}
         run: >-
-          pytest tests/ -q --tb=short -n 4 --dist=${{ needs.changes.outputs.linux_scheduler }}
-          --basetemp "${{ runner.temp }}/pytest" -m "${{ env.TEST_MARK_EXPRESSION }}"
-          --timeout=60 ${{ runner.os == 'Windows' && '--timeout-headroom=0.8 --timeout-headroom-warn=0.5' || '' }}
-          --durations=30 --junitxml="${{ runner.temp }}/junit.xml"
+          python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
+          --basetemp "${{ runner.temp }}/pytest"
+          pytest tests/ -q --tb=short -n 4 --dist="${LINUX_SCHEDULER}"
+          -m "${TEST_MARK_EXPRESSION}"
+          --timeout=60 ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }}
+          --durations=30
           -p ci_pytest_shard
           --ci-timing-output "${{ runner.temp }}/timing/test-timings.json"
 
@@ -414,13 +457,14 @@ jobs:
         env:
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
-        run: >-
-          pytest tests/architecture tests/config
+        run: >- # zizmor: ignore[template-injection] expands only values this workflow sets (env, matrix, needs outputs), no event data
+          python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
+          --basetemp "${{ runner.temp }}/pytest"
+          pytest tests/core/test_atomic_files.py tests/runtime/test_host_install.py
           tests/runtime/test_file_lock.py tests/runtime/test_pid.py
-          tests/runtime/test_process_group.py tests/flows/sim/test_coverage_waivers.py
-          -q --tb=short -n 4 --dist=loadscope
-          --basetemp "${{ runner.temp }}/pytest" -m "not native_bwave"
-          --timeout=120 ${{ runner.os == 'Windows' && '--timeout-headroom=0.8 --timeout-headroom-warn=0.5' || '' }} --durations=30 --junitxml="${{ runner.temp }}/junit.xml"
+          tests/runtime/test_process_group.py tests/flows/sim/test_coverage_waivers_host.py
+          -q --tb=short -n 4 --dist=loadscope -m "${{ env.TEST_MARK_EXPRESSION }}"
+          --timeout=120 ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }} --durations=30
 
       - name: Run duration-balanced shard
         if: matrix.mode == 'shard'
@@ -430,10 +474,12 @@ jobs:
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
           BOOLEY_PYTEST_TIMING_FILE: ${{ runner.temp }}/pytest-timeouts/test-timings.jsonl
-        run: >-
+        run: >- # zizmor: ignore[template-injection] expands only values this workflow sets (env, matrix, needs outputs), no event data
+          python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
+          --basetemp "${{ runner.temp }}/pytest"
           pytest tests/ -q --tb=short -n 4 --dist=${{ runner.os == 'Linux' && needs.changes.outputs.linux_scheduler || 'worksteal' }}
-          --basetemp "${{ runner.temp }}/pytest" -m "${{ env.TEST_MARK_EXPRESSION }}"
-          --timeout=${{ runner.os == 'Windows' && 120 || 60 }} ${{ runner.os == 'Windows' && '--timeout-headroom=0.8 --timeout-headroom-warn=0.5' || '' }} --durations=30 --junitxml="${{ runner.temp }}/junit.xml"
+          -m "${{ env.TEST_MARK_EXPRESSION }}"
+          --timeout=${{ runner.os == 'Windows' && 120 || 60 }} ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }} --durations=30
           -p ci_pytest_shard --ci-shard-group "${{ matrix.group }}"
           --ci-shard-index "${{ matrix.shard_index }}"
           --ci-shard-count "${{ matrix.shard_count }}"
@@ -443,7 +489,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: ${{ matrix.name }}
           publish-shard: ${{ matrix.mode == 'shard' }}
@@ -467,16 +513,13 @@ jobs:
       PYTHONFAULTHANDLER: "1"
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: ubuntu-3.14
-            os: ubuntu-latest
-            python: "3.14"
-          - name: windows-3.14
-            os: windows-latest
-            python: "3.14"
+      # Each leg carries its own modules and repeat count; the Windows leg exists
+      # only when OS-specific changed modules fit its budget.
+      matrix: ${{ fromJSON(needs.changes.outputs.stress_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -503,15 +546,15 @@ jobs:
         env:
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
-          STRESS_MODULES: ${{ needs.changes.outputs.stress_modules }}
-          STRESS_COUNT: ${{ needs.changes.outputs.stress_count }}
-          HEADROOM: ${{ runner.os == 'Windows' && '--timeout-headroom=0.8 --timeout-headroom-warn=0.5' || '' }}
+          STRESS_MODULES: ${{ toJSON(matrix.modules) }}
+          STRESS_COUNT: ${{ matrix.count }}
+          HEADROOM: ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }}
           TEST_TIMEOUT: ${{ runner.os == 'Windows' && '120' || '60' }}
         run: |
           # NUL-delimited: Windows Python would turn "\n" into "\r\n".
           mapfile -d '' -t modules < <(python -c 'import json, os, sys; sys.stdout.write("\0".join(json.loads(os.environ["STRESS_MODULES"])))')
           status=0
-          # shellcheck disable=SC2086 # HEADROOM holds zero or two options.
+          # shellcheck disable=SC2086 # HEADROOM holds zero or one option.
           pytest "${modules[@]}" -q --tb=short -n 4 --dist=load \
             --count="${STRESS_COUNT}" --basetemp "${RUNNER_TEMP}/pytest" \
             -m "not native_bwave" --timeout="${TEST_TIMEOUT}" ${HEADROOM} \
@@ -525,7 +568,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: flake-stress-${{ matrix.name }}
 
@@ -581,6 +624,8 @@ jobs:
             shard_count: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         timeout-minutes: 5
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -612,10 +657,13 @@ jobs:
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
           BOOLEY_PYTEST_TIMING_FILE: ${{ runner.temp }}/pytest-timeouts/test-timings.jsonl
         run: >-
+          python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
+          --basetemp "${{ runner.temp }}/pytest"
+          --coverage-file "${COVERAGE_FILE}"
           pytest tests/ -q --tb=short -n 4 --dist=loadscope
-          --basetemp "${{ runner.temp }}/pytest" -m "${{ env.TEST_MARK_EXPRESSION }}"
+          -m "${{ env.TEST_MARK_EXPRESSION }}"
           --timeout=60 --cov=booley --cov-report= --cov-fail-under=0
-          --durations=30 --junitxml="${{ runner.temp }}/junit.xml"
+          --durations=30
           -p ci_pytest_shard --ci-shard-group "${{ matrix.group }}"
           --ci-shard-index "${{ matrix.shard_index }}"
           --ci-shard-count "${{ matrix.shard_count }}"
@@ -625,7 +673,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: ${{ matrix.name }}
           publish-shard: "true"
@@ -648,6 +696,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -691,6 +741,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -737,7 +789,7 @@ jobs:
 
       - name: Fetch pull-request base for changed-line coverage
         if: github.event_name == 'pull_request'
-        run: git fetch --no-tags --unshallow origin
+        run: bash .github/scripts/retry.sh git fetch --no-tags --unshallow origin
 
       - name: Enforce 90% changed-line coverage
         if: github.event_name == 'pull_request'
@@ -775,8 +827,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
@@ -824,6 +878,34 @@ jobs:
           -A clippy::writeln-empty-string
           -A clippy::wrong-self-convention
 
+  # Bans, licenses and sources of both B-Wave lockfiles (#7055). They depend
+  # only on the repository's files, so they gate ci-required; advisories change
+  # with no repository change and run in security-scans.yml.
+  cargo-deny:
+    name: cargo-deny / ${{ matrix.lockfile }}
+    needs: changes
+    if: fromJSON(needs.changes.outputs.jobs)['cargo-deny']
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [crates/bwave/Cargo.lock, crates/bwave/fuzz/Cargo.lock]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: ./.github/actions/install-cargo-deny # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+      - name: Check bans, licenses and sources
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: >-
+          cargo-deny --locked --manifest-path "${LOCKFILE%.lock}.toml"
+          --config .github/ci/deny.toml check --show-stats bans licenses sources
+
   bwave-integration:
     needs: changes
     if: fromJSON(needs.changes.outputs.jobs)['bwave-integration']
@@ -831,6 +913,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -847,7 +931,7 @@ jobs:
         timeout-minutes: 3
         run: python -m pip cache purge
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -904,13 +988,15 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: .github/ci/requirements-build.txt
+          cache-dependency-path: .github/ci/requirements-build.lock
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -918,13 +1004,19 @@ jobs:
         timeout-minutes: 3
         run: python -m pip cache purge
 
+      - name: Install hash-verified packaging tools
+        id: packaging
+        uses: ./.github/actions/packaging-tools # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
       - name: Build wheel and source distribution
+        env:
+          PACKAGING_PYTHON: ${{ steps.packaging.outputs.python }}
+          PACKAGING_WHEELS: ${{ steps.packaging.outputs.wheels }}
         run: |
-          pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.DEVELOPMENT_WHEEL)'
-          trap 'rm -f src/booley/_build_commit.py src/booley/data/development-build-context.tar.gz' EXIT
-          python -m build
-          twine check dist/*
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
+          trap 'rm -f src/booley/_build_commit.py' EXIT
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="${PACKAGING_WHEELS}" "${PACKAGING_PYTHON}" -m build
+          "${PACKAGING_PYTHON}" -m twine check dist/*
 
       - name: Reject redistributed native and Nangate payloads
         run: bash .github/scripts/validate_distribution_payloads.sh dist
@@ -942,6 +1034,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The validations below install the wheel and its dependencies into
       # fresh environments, so the pip cache follows the project's own pins.
@@ -985,11 +1079,17 @@ jobs:
             --inventory "${RUNNER_TEMP}/direct-wheel-files.txt" \
             --forbid-root "${GITHUB_WORKSPACE}"
 
+      - name: Install hash-verified packaging tools
+        id: packaging
+        uses: ./.github/actions/packaging-tools # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
       - name: Build and validate wheel from source distribution
         shell: bash
+        env:
+          PACKAGING_WHEELS: ${{ steps.packaging.outputs.wheels }}
         run: |
           mkdir -p "${RUNNER_TEMP}/sdist-wheel"
-          python -m pip wheel --no-deps --wheel-dir "${RUNNER_TEMP}/sdist-wheel" dist/*.tar.gz
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="${PACKAGING_WHEELS}" python -m pip wheel --no-deps --wheel-dir "${RUNNER_TEMP}/sdist-wheel" dist/*.tar.gz
           python -m venv "${RUNNER_TEMP}/sdist-wheel-venv"
           "${RUNNER_TEMP}/sdist-wheel-venv/bin/pip" install "${RUNNER_TEMP}"/sdist-wheel/*.whl
           cd "${RUNNER_TEMP}"
@@ -1010,6 +1110,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1032,6 +1134,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -1069,7 +1173,7 @@ jobs:
       - name: Pull the Renovate image
         env:
           IMAGE: ${{ steps.image.outputs.image }}
-        run: docker pull "${IMAGE}"
+        run: bash .github/scripts/retry.sh docker pull "${IMAGE}"
 
       # --no-global validates the named file as repository configuration; the
       # default would treat it as global configuration. --strict fails on
@@ -1109,7 +1213,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: renovate-config
 
@@ -1120,6 +1224,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1187,6 +1293,8 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Issue #2681: the validations run concurrently and, with the image
       # builds, share the runner's `/` (RUNNER_TEMP and the Docker root), which
@@ -1195,9 +1303,9 @@ jobs:
       # purpose, so the cleanup time does not count against the test-phase
       # duration budget.
       - name: Free unused runner disk
-        uses: ./.github/actions/free-runner-disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 # zizmor: ignore[cache-poisoning] read-only validation job; no release artifact is built from its cache
         id: setup-python
         with:
           python-version: "3.13"
@@ -1229,7 +1337,11 @@ jobs:
         run: |
           python .github/scripts/docker_base_contract.py \
             --repo . --github-output "${GITHUB_OUTPUT}"
-          echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+          image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+          {
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "image_input_hash=${image_input_hash}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Select compatible stable runtime base
         id: runtime-base
@@ -1241,16 +1353,7 @@ jobs:
             ${{ needs.changes.outputs.build_stable_base == 'true' ||
                 (github.event_name == 'pull_request' && github.base_ref != 'main') }}
           PUBLISHED_BASE: ghcr.io/boldaxolotl/booley-sandbox-base:main
-        run: |
-          if [[ "${BUILD_STABLE_BASE}" == "true" ]]; then
-            echo "build=true" >> "${GITHUB_OUTPUT}"
-            echo "image=booley-runtime-base:ci" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          python .github/scripts/docker_base_contract.py --repo . \
-            --resolver remote --resolve-image "${PUBLISHED_BASE}" \
-            --github-output "${GITHUB_OUTPUT}"
-          echo "build=false" >> "${GITHUB_OUTPUT}"
+        run: bash .github/scripts/select_runtime_base.sh "${PUBLISHED_BASE}"
 
       # A PR that changes a stable-base input must test that candidate without
       # publishing untrusted layers. Reuse the trusted main-branch cache, but do
@@ -1267,6 +1370,8 @@ jobs:
             BOOLEY_BASE_SOURCE_REVISION=${{ github.sha }}
             BOOLEY_BASE_CONTRACT=${{ steps.base-contract.outputs.contract }}
             BOOLEY_BASE_BUILT_AT=${{ steps.base-contract.outputs.built_at }}
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.base-contract.outputs.image_input_hash }}
           cache-from: type=gha,scope=sandbox-runtime-base
 
       # The default daemon-backed builder can consume the locally loaded base
@@ -1276,7 +1381,12 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          parent_id="$(docker image inspect booley-runtime-base:ci --format '{{.Id}}')"
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${parent_id}")"
           docker buildx build --builder default --load \
+            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
             --file src/booley/data/docker/Dockerfile.substrate \
             --tag booley-standard-substrate:ci \
             --build-context booley-runtime-base=docker-image://booley-runtime-base:ci . \
@@ -1290,6 +1400,17 @@ jobs:
           path: ${{ runner.temp }}/stable-base-build.log
           if-no-files-found: warn
 
+      - name: Compute standard substrate schema-1 input hash
+        id: substrate-contract
+        if: steps.runtime-base.outputs.build != 'true'
+        shell: bash
+        env:
+          RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
+        run: |
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+            --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
+          echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
+
       # Load into the local docker store (not push) so `docker run` below works.
       # Every validation context may restore the trusted main-branch cache, but
       # only a push to main may replace that shared scope.
@@ -1301,6 +1422,10 @@ jobs:
           file: src/booley/data/docker/Dockerfile.substrate
           build-contexts: |
             booley-runtime-base=docker-image://${{ steps.runtime-base.outputs.image }}
+          build-args: |
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.substrate-contract.outputs.input_hash }}
+            BOOLEY_IMAGE_PARENT_ID=${{ steps.runtime-base.outputs.image }}
           load: true
           tags: booley-standard-substrate:ci
           cache-from: type=gha,scope=sandbox-substrate
@@ -1311,7 +1436,14 @@ jobs:
       - name: Build standard wheel overlay
         shell: bash
         run: |
+          parent_id="$(docker image inspect booley-standard-substrate:ci --format '{{.Id}}')"
+          wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer wheel-overlay --flavor standard --parent-id "${parent_id}" --wheel-source-fingerprint "${wheel_source}")"
           docker buildx build --builder default --load \
+            --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=${wheel_source}" \
+            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
             --file src/booley/data/docker/Dockerfile.wheel \
             --tag booley-test \
             --build-context booley-substrate=docker-image://booley-standard-substrate:ci .
@@ -1407,13 +1539,13 @@ jobs:
         id: nangate
         shell: bash
         run: |
-          PDK_ROOT="$(PYTHONPATH=src python -c 'from booley.harness import nangate_pdk as p; root = p.cache_root(); p.fetch(root) if not p.is_ready(root) else None; assert p.is_ready(root); print(root)')"
+          PDK_ROOT="$(bash .github/scripts/retry.sh env PYTHONPATH=src python -c 'from booley.harness import nangate_pdk as p; root = p.cache_root(); p.fetch(root) if not p.is_ready(root) else None; assert p.is_ready(root); print(root)')"
           echo "root=${PDK_ROOT}" >> "${GITHUB_OUTPUT}"
 
       - name: Prepare isolated validation temp directories
         shell: bash
         run: |
-          for validation in agent-policy openroad verible isolation fifo native-fst verilator coverage-release simulator cocotb; do
+          for validation in agent-policy t3code t3code-policy t3code-tools claude-headers openroad verible chrome isolation fifo native-fst verilator coverage-release simulator cocotb; do
             install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/${validation}"
           done
 
@@ -1427,13 +1559,14 @@ jobs:
           - name: Run OpenROAD physical runtime probe
             env:
               VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/openroad
+              NANGATE_ROOT: ${{ steps.nangate.outputs.root }}
             run: >-
               .github/scripts/run_with_container_cleanup.sh
               booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-openroad
               docker run --rm --init --network none --user agent
               --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-openroad
               --mount type=bind,src="${{ github.workspace }}",dst=/booley-source,readonly
-              --mount type=bind,src="${{ steps.nangate.outputs.root }}",dst=/opt/pdk,readonly
+              --mount type=bind,src="${NANGATE_ROOT}",dst=/opt/pdk,readonly
               --mount type=bind,src="${VALIDATION_TMP}",dst=/evidence
               booley-test bash /booley-source/.github/scripts/verify_openroad_runtime.sh
               /opt/pdk /evidence
@@ -1453,6 +1586,56 @@ jobs:
               booley-test python /work/tests/docker/agent_policy_probe.py
               --evidence /validation-tmp/agent-policy.json
 
+          - name: Run T3 Code binary probe
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/t3code
+            run: >-
+              .github/scripts/run_with_container_cleanup.sh
+              booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-t3code
+              docker run --rm --init --network none --user agent
+              --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-t3code
+              --tmpfs /home/agent:uid=1000,gid=1000,mode=700
+              --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
+              --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
+              -e TMPDIR=/validation-tmp
+              booley-test python /work/.github/scripts/verify_t3code_runtime.py
+              --evidence /validation-tmp/t3code.json
+
+          # The container name must not extend another probe's prefix: that probe's cleanup
+          # removes every container whose name starts with its prefix, this one included.
+          - name: Run T3 Code agent tool probe
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/t3code-tools
+            run: >-
+              .github/scripts/run_with_container_cleanup.sh
+              booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-agent-tools
+              docker run --rm --init --network none --user agent
+              --cap-drop ALL --security-opt no-new-privileges:true
+              --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-agent-tools
+              --tmpfs /home/agent:uid=1000,gid=1000,mode=700
+              --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
+              --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
+              -e TMPDIR=/validation-tmp
+              booley-test python /work/.github/scripts/verify_t3code_agent_tools.py
+              --evidence /validation-tmp/t3code-tools.json
+
+          # Booley routes Claude calls by the PWD and thread id that T3 Code's launcher gives it
+          # (#6290). This fails when a T3 Code or Claude Code pin change stops that.
+          - name: Run T3 Code Claude header probe
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/claude-headers
+            run: >-
+              .github/scripts/run_with_container_cleanup.sh
+              booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-claude-headers
+              docker run --rm --init --network none --user agent
+              --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-claude-headers
+              --tmpfs /home/agent:uid=1000,gid=1000,mode=700
+              --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
+              --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
+              -e TMPDIR=/validation-tmp
+              booley-test python /work/.github/scripts/verify_t3code_claude_headers.py
+              --evidence /validation-tmp/claude-headers.json
+
           - name: Run Verible production-image end-to-end test
             env:
               VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/verible
@@ -1463,6 +1646,30 @@ jobs:
               "${BOOLEY_DOCKER_NAME_PREFIX}"
               pytest tests/docker/test_sandbox_verible_e2e.py
               -q --tb=short -rs --basetemp "${VALIDATION_TMP}/pytest"
+
+          - name: Run headless Chrome production-image test
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/chrome
+              TMPDIR: ${{ runner.temp }}/bwave-smoke/chrome
+              BOOLEY_DOCKER_NAME_PREFIX: booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-chrome
+            run: >-
+              .github/scripts/run_with_container_cleanup.sh
+              "${BOOLEY_DOCKER_NAME_PREFIX}"
+              pytest tests/docker/test_sandbox_headless_chrome_e2e.py
+              -q --tb=short -rs --basetemp "${VALIDATION_TMP}/pytest"
+
+          - name: Run T3 Code policy production-image test
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/t3code-policy
+              TMPDIR: ${{ runner.temp }}/bwave-smoke/t3code-policy
+              BOOLEY_DOCKER_NAME_PREFIX: booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-t3policy
+            run: |
+              .github/scripts/run_with_container_cleanup.sh \
+                "${BOOLEY_DOCKER_NAME_PREFIX}" \
+                pytest tests/docker/test_t3code_policy_e2e.py \
+                -q --tb=short -rs --basetemp "${VALIDATION_TMP}/pytest" \
+                --junitxml "${VALIDATION_TMP}/junit.xml"
+              python3 -c 'import sys, xml.etree.ElementTree as ET; r = ET.parse(sys.argv[1]).getroot(); ts = r if r.tag == "testsuite" else r.find("testsuite"); assert ts is not None and int(ts.attrib["tests"]) >= 2 and int(ts.attrib.get("skipped", 0)) == 0, ts.attrib if ts is not None else None' "${VALIDATION_TMP}/junit.xml"
 
           - name: Run sandbox isolation suite
             env:
@@ -1567,6 +1774,7 @@ jobs:
               --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
               booley-test bash -c "cp -a /work/tests/fixtures/cocotb_counter /validation-tmp/project &&
               cd /validation-tmp/project &&
+              git init -q &&
               test \"\$(cocotb-config --version)\" = \"\$(sed -n 's/^cocotb==//p' /work/src/booley/data/docker/base-python-requirements.txt)\" &&
               python3 -m booley.flows.sim --project /validation-tmp/project --target sim_icarus &&
               python3 -m booley.flows.sim --project /validation-tmp/project --target sim_verilator"
@@ -1648,6 +1856,19 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Upload T3 Code binary probe evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: t3code-probe-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/bwave-smoke/t3code/t3code.json
+            ${{ runner.temp }}/bwave-smoke/t3code-tools/t3code-tools.json
+            ${{ runner.temp }}/bwave-smoke/claude-headers/claude-headers.json
+            ${{ runner.temp }}/bwave-smoke/t3code-policy/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
       # The clock covers the test phase only (from "Start test-phase duration
       # clock" to here). A run over warn but within fail passes with a
       # ::warning annotation; a run over fail fails. A warning means the
@@ -1722,16 +1943,18 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The standard and RISC-V images together still need the space the
       # shared action frees (#2681).
       - name: Free unused runner disk
-        uses: ./.github/actions/free-runner-disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
       # Python 3.14: the RISC-V substrate exports its new layers as zstd, and
       # the image contract's `docker save` hard-link audit reads zstd layer
       # tars only on Python >= 3.14.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 # zizmor: ignore[cache-poisoning] read-only validation job; no release artifact is built from its cache
         id: setup-python
         with:
           python-version: "3.14"
@@ -1770,7 +1993,7 @@ jobs:
           TOOLING_CONTEXT: ${{ steps.riscv-tooling.outputs.context }}
         run: |
           mkdir -p "${RUNNER_TEMP}/riscv-image-evidence"
-          nohup docker pull --quiet "${TOOLING_CONTEXT#docker-image://}" \
+          nohup bash .github/scripts/retry.sh docker pull --quiet "${TOOLING_CONTEXT#docker-image://}" \
             > "${RUNNER_TEMP}/riscv-image-evidence/tooling-prefetch.log" 2>&1 &
           echo "$!" > "${RUNNER_TEMP}/riscv-tooling-prefetch.pid"
 
@@ -1792,7 +2015,11 @@ jobs:
         run: |
           python .github/scripts/docker_base_contract.py \
             --repo . --github-output "${GITHUB_OUTPUT}"
-          echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+          image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+          {
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "image_input_hash=${image_input_hash}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Select compatible stable runtime base
         id: runtime-base
@@ -1802,16 +2029,7 @@ jobs:
             ${{ needs.changes.outputs.build_stable_base == 'true' ||
                 (github.event_name == 'pull_request' && github.base_ref != 'main') }}
           PUBLISHED_BASE: ghcr.io/boldaxolotl/booley-sandbox-base:main
-        run: |
-          if [[ "${BUILD_STABLE_BASE}" == "true" ]]; then
-            echo "build=true" >> "${GITHUB_OUTPUT}"
-            echo "image=booley-runtime-base:ci" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          python .github/scripts/docker_base_contract.py --repo . \
-            --resolver remote --resolve-image "${PUBLISHED_BASE}" \
-            --github-output "${GITHUB_OUTPUT}"
-          echo "build=false" >> "${GITHUB_OUTPUT}"
+        run: bash .github/scripts/select_runtime_base.sh "${PUBLISHED_BASE}"
 
       - name: Build changed stable runtime base locally
         if: steps.runtime-base.outputs.build == 'true'
@@ -1825,16 +2043,34 @@ jobs:
             BOOLEY_BASE_SOURCE_REVISION=${{ github.sha }}
             BOOLEY_BASE_CONTRACT=${{ steps.base-contract.outputs.contract }}
             BOOLEY_BASE_BUILT_AT=${{ steps.base-contract.outputs.built_at }}
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.base-contract.outputs.image_input_hash }}
           cache-from: type=gha,scope=sandbox-runtime-base
 
       - name: Build candidate from changed stable base
         if: steps.runtime-base.outputs.build == 'true'
         shell: bash
         run: |
+          parent_id="$(docker image inspect booley-runtime-base:ci --format '{{.Id}}')"
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${parent_id}")"
           docker buildx build --builder default --load \
+            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
             --file src/booley/data/docker/Dockerfile.substrate \
             --tag booley-standard-substrate:ci \
             --build-context booley-runtime-base=docker-image://booley-runtime-base:ci .
+
+      - name: Compute standard substrate schema-1 input hash
+        id: substrate-contract
+        if: steps.runtime-base.outputs.build != 'true'
+        shell: bash
+        env:
+          RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
+        run: |
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+            --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
+          echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
 
       # Restores the trusted main-branch cache; bwave-smoke stays its only writer.
       - name: Build candidate from published stable base
@@ -1845,6 +2081,10 @@ jobs:
           file: src/booley/data/docker/Dockerfile.substrate
           build-contexts: |
             booley-runtime-base=docker-image://${{ steps.runtime-base.outputs.image }}
+          build-args: |
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.substrate-contract.outputs.input_hash }}
+            BOOLEY_IMAGE_PARENT_ID=${{ steps.runtime-base.outputs.image }}
           load: true
           tags: booley-standard-substrate:ci
           cache-from: type=gha,scope=sandbox-substrate
@@ -1862,7 +2102,7 @@ jobs:
 
       - name: Prepare exact reviewed PicoRV32 candidate contract
         id: riscv-demo
-        uses: ./.github/actions/prepare-picorv32-demo
+        uses: ./.github/actions/prepare-picorv32-demo # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
       - name: Prepare exact reviewed Ibex candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2042,10 +2282,11 @@ jobs:
             --budget-seconds "${budget}" \
             --summary "${GITHUB_STEP_SUMMARY}"
 
-  # Coding principle 18's test ratio. Mergify's queue drafts skip it: each
-  # queued PR already passed it, and a batch carries none of its labels. Only
-  # a branch of this repository counts as a queue draft, so a fork cannot skip
-  # the check by naming its branch mergify/merge-queue/.
+  # Coding principle 18's test ratio and principle 14's patch count. Mergify's
+  # queue drafts skip them: each queued PR already passed them, and a batch
+  # carries none of its labels. Only a branch of this repository counts as a
+  # queue draft, so a fork cannot skip the checks by naming its branch
+  # mergify/merge-queue/.
   test-ratio:
     needs: changes
     if: >-
@@ -2060,6 +2301,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check test lines per changed source line
@@ -2074,6 +2316,17 @@ jobs:
           labels="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --paginate --jq '.[].name')"
           python .github/scripts/ci_test_ratio.py --repo . --base "${GITHUB_SHA}^1" --head "${GITHUB_SHA}^2" --labels "${labels}"
 
+      - name: Check patches of Booley names and commands in tests
+        # Runs even when the ratio step failed, so both verdicts show.
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        # A live label read, as in the step above.
+        run: |
+          labels="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --paginate --jq '.[].name')"
+          python .github/scripts/ci_patch_count.py --repo . --base "${GITHUB_SHA}^1" --head "${GITHUB_SHA}^2" --labels "${labels}"
+
   ci-required:
     name: ci-required
     needs:
@@ -2087,6 +2340,7 @@ jobs:
       - coverage-shards
       - coverage
       - rust-test
+      - cargo-deny
       - bwave-integration
       - build-dist
       - package-artifacts
@@ -2106,6 +2360,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve required CI status
         env:
@@ -2123,6 +2379,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - if: always()
-        uses: ./.github/actions/collect-ci-metrics
+        uses: ./.github/actions/collect-ci-metrics # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet

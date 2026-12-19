@@ -13,6 +13,7 @@ from booley.flows.memory_admission import plan_memory_claim
 from booley.runtime import job_slots
 from booley.runtime.job_slots import HOLDING, QUEUED, SlotStore
 from booley.runtime.resource_history import HistoryKey
+from tests.adapter_call_support import adapter_call
 from tests.test_job_slots import FakeWorld, make_store, spawn
 
 BUDGET_MIB = 10_000.0
@@ -215,7 +216,9 @@ def test_synth_target_end_is_reported_unless_baseline(
     from booley.flows.synth.flow import SynthMetrics
 
     flow = _synth_flow(role)
-    flow.parse_args(["--target", "a", "--work-dir", str(tmp_path), "--timeout-ms", "1000"])
+    adapter_call(flow).parse_args(
+        ["--target", "a", "--work-dir", str(tmp_path), "--timeout-ms", "1000"]
+    )
 
     def synthesize(_target: str):
         if failure == "raises":
@@ -223,13 +226,16 @@ def test_synth_target_end_is_reported_unless_baseline(
         return SynthMetrics(), ""
 
     monkeypatch.setattr(flow, "_synthesize_target", synthesize)
-    publish = lambda _metrics: None  # noqa: E731
+
+    def publish(_metrics: object) -> None:
+        pass
+
     if failure == "raises":
         with pytest.raises(RuntimeError):
             flow._run_target("a", publish)
     elif failure == "lease":
         # The Flow's own lease fails after its budget: its Target still ends.
-        with edam.work_root_lease(flow._synth_work_root("a"), timeout_s=0):
+        with edam.work_root_lease(flow._target_work_root("a"), timeout_s=0):
             flow._run_target("a", publish)
     else:
         flow._run_target("a", publish)
@@ -292,7 +298,7 @@ def test_synth_job_requests_plan_the_tools_the_target_runs(
     (tmp_path / "chip.sv").write_bytes(b"module chip; endmodule\n")
     (tmp_path / "chip.core").write_bytes(SYNTH_CORE.encode())
     flow = AsicSynthesizeFlow()
-    flow.parse_args(["--target", selector, "--work-dir", str(tmp_path), *argv])
+    adapter_call(flow).parse_args(["--target", selector, "--work-dir", str(tmp_path), *argv])
     handle = TargetCatalog.build(tmp_path).select(selector, for_flow="synth")
 
     assert flow.memory_job_requests((handle, handle)) == (
@@ -301,14 +307,48 @@ def test_synth_job_requests_plan_the_tools_the_target_runs(
 
 
 # Private seam: the per-Target step runs only after Vivado configuration.
-@pytest.mark.parametrize(("role", "reported"), [("candidate", True), ("baseline", False)])
+@pytest.mark.parametrize(
+    ("role", "failure", "reported"),
+    [
+        ("candidate", "none", True),
+        ("baseline", "none", False),
+        ("candidate", "raises", True),
+        ("candidate", "lease", True),
+    ],
+)
 def test_fpga_target_end_is_reported_unless_baseline(
-    role: str, reported: bool, recorder: _Recorder, monkeypatch: pytest.MonkeyPatch
+    role: str,
+    failure: str,
+    reported: bool,
+    tmp_path: Path,
+    recorder: _Recorder,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from booley.flows import edam
     from booley.flows.fpga.flow import FpgaImplFlow, FpgaMetrics
 
     flow = FpgaImplFlow()
+    adapter_call(flow).parse_args(
+        ["--target", "a", "--work-dir", str(tmp_path), "--timeout-ms", "1000"]
+    )
     flow._execution_role = role
-    monkeypatch.setattr(flow, "_implement_target", lambda _target: FpgaMetrics())
-    flow._run_single_target("a")
+
+    def implement(_target: str):
+        if failure == "raises":
+            raise RuntimeError("boom")
+        return FpgaMetrics(), ""
+
+    monkeypatch.setattr(flow, "_implement_target", implement)
+
+    def publish(_metrics: object) -> None:
+        pass
+
+    if failure == "raises":
+        with pytest.raises(RuntimeError):
+            flow._run_target("a", publish)
+    elif failure == "lease":
+        with edam.work_root_lease(flow._target_work_root("a"), timeout_s=0):
+            flow._run_target("a", publish)
+    else:
+        flow._run_target("a", publish)
     assert recorder.ends == ([("a", "fpga_impl", "")] if reported else [])

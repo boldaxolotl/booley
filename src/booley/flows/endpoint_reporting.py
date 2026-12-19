@@ -7,33 +7,97 @@ import logging
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from time import monotonic
+from typing import IO, TYPE_CHECKING, Any, ClassVar, Protocol
 
-from booley.flows.endpoint_events import (
-    _endpoint_end_event,
-    _endpoint_progress_event,
-    _write_display_event,
-)
+from booley.core.atomic_files import atomic_write_json
+from booley.core.booley_dir import create_build_folder
+from booley.core.directories import make_directories
+from booley.core.timefmt import utc_now_rfc3339
+from booley.flows import state_retention
 from booley.presentation.colors import strip_ansi
 from booley.runtime.endpoint_execution import (
     EXIT_SUCCESS,
-    HOST_OOM_KILL_NOTE,
-    OOM_KILL_NOTE,
-    OOM_REQUEUE_NOTE,
     EndpointOutcome,
     normalize_completion_error,
 )
-from booley.runtime.execution_records import atomic_write_json
-from booley.runtime.filesystem_utils import make_directories
-from booley.runtime.timefmt import utc_now_rfc3339
 
 if TYPE_CHECKING:
-    from booley.flows.endpoint_state import EndpointState
+    from booley.flows.terminal_progress import TerminalProgress
+
+
+class RunRootEndpoint(Protocol):
+    """Endpoint state needed to check whether a run root vanished."""
+
+    _run_roots: tuple[Path, Path | None] | None
+    _removed_run_root: Path | None
+
+
+class ReportRootEndpoint(RunRootEndpoint, Protocol):
+    """Endpoint state needed to check whether the report directory vanished."""
+
+    # The Booley Directory whose ``build/`` holds the default report root, if selected.
+    _report_build_booley_dir: Path | None
+
+    @property
+    def args(self) -> Any: ...
+
+
+class ReportRunEndpoint(Protocol):
+    """Endpoint state holding the run lock of its reserved run folder."""
+
+    # Whether the coordinator runs this invocation, so its run folder gets a lock.
+    _holds_report_run: bool
+    _report_run_hold: IO[bytes] | None
+
+
+class ElapsedClockEndpoint(Protocol):
+    """Endpoint state needed to track elapsed wall time."""
+
+    _start_time: float
+
+
+class ReportingEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, ReportRunEndpoint, Protocol):
+    """Endpoint state and hooks consumed by artifact and console reporting."""
+
+    endpoint_kind: ClassVar[str]
+    report_schema: ClassVar[str | None]
+
+    @property
+    def _selected_target(self) -> str: ...
+
+    name: str
+    code_modifying: bool
+    announce_success_report: bool
+    terminal_progress: TerminalProgress | None
+    _pre_run_head: str | None
+    _raw_argv: list[str] | None
+    _reserved_invocation_dir: Path | None
+    _skip_report_detail_refresh: bool
+    _automatic_target_notice: str
+    _automatic_target_notice_published: bool
+    _console_publication_requested: bool
+    _eda_tool: str | None
+    _eda_tools: dict[str, str | None]
+
+    def refresh_report_detail(self, result: EndpointOutcome) -> None: ...
+    def _next_invocation_dir(self, report_dir: Path) -> Path: ...
+    def write_report(self, result: EndpointOutcome) -> Path | None: ...
+    def _warn_no_report_artifact(self) -> None: ...
+    def _stamp_git_diff_stats(self, result: EndpointOutcome) -> None: ...
+    def _publish_console_report(self, result: EndpointOutcome) -> None: ...
 
 
 logger = logging.getLogger(__name__)
+
+
+def runtime_report_root(endpoint_kind: str) -> Path | None:
+    """Report root under ``BOOLEY_RUNTIME_DIR``, or None when the variable is unset."""
+    runtime_env = os.environ.get("BOOLEY_RUNTIME_DIR", "")
+    if not runtime_env:
+        return None
+    return Path(runtime_env) / ("flow-reports" if endpoint_kind == "flow" else "mcp-tool-reports")
 
 
 def automatic_target_notice(flow: str, target: str) -> str:
@@ -41,195 +105,23 @@ def automatic_target_notice(flow: str, target: str) -> str:
     return f"{flow}: --target omitted; selected Target {target}."
 
 
-class _BufferWitness:
-    """Byte-level tee for :attr:`_StdoutWitness.buffer`.
-
-    ``bwave._safe_print``'s legacy-Windows fallback writes encoded bytes
-    straight to ``sys.stdout.buffer``, which bypasses ``write`` entirely.
-    Decoding them back into the text witness keeps "did the endpoint already print
-    this?" honest on that path instead of silently answering no.
-    """
-
-    def __init__(self, wrapped: Any, witness: _StdoutWitness) -> None:
-        self.wrapped = wrapped
-        self._witness = witness
-
-    def _record(self, data: Any) -> None:
-        if isinstance(data, (bytes, bytearray, memoryview)):
-            encoding = getattr(self._witness.wrapped, "encoding", None) or "utf-8"
-            self._witness._record(bytes(data).decode(encoding, errors="replace"))
-
-    def write(self, data: Any) -> Any:
-        self._record(data)
-        return self.wrapped.write(data)
-
-    def writelines(self, lines: Any) -> None:
-        chunks = list(lines)
-        for chunk in chunks:
-            self._record(chunk)
-        self.wrapped.writelines(chunks)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.wrapped, name)
-
-
-class _StdoutWitness:
-    """A tee that remembers the tail of what a endpoint wrote to ``sys.stdout``.
-
-    Several Booley Flows end ``_run()`` with ``print(report_text)`` — the verdict
-    block belongs on stdout, where a human running ``booley flow`` and an MCP
-    wrapper both see it. Completion publication also emits an otherwise unseen
-    failure ``report_text`` on stderr, so its reason is never trapped in a
-    report.json that may not exist.
-    On any console that merges the two streams every FAIL path therefore
-    rendered its whole verdict block twice (fpu F-28).
-
-    Fixing that per endpoint would need every one of them to cooperate with a flag
-    and would silently regress the moment a new endpoint printed its own report.
-    Instead the base layer observes what actually reached stdout and skips the
-    echo when the text is already there — one fix, all endpoints, no contract to
-    remember. This also covers callers that capture stdout/stderr separately
-    and merge them afterward. Only the tail is retained: enough to cover any
-    report_text an endpoint could plausibly print, bounded so a chatty Specialist
-    cannot grow it.
-
-    Every path stdout offers is teed — ``write``, ``writelines`` and the
-    byte-level ``buffer`` — because an unwitnessed write reads as "the endpoint
-    never printed this", and the wrong answer there costs a diagnostic.
-    """
-
-    _MAX_CHARS = 1 << 20  # 1 MiB of stdout tail
-
-    def __init__(self, wrapped: Any) -> None:
-        self.wrapped = wrapped
-        self._chunks: list[str] = []
-        self._size = 0
-        # True once the ring buffer has dropped a chunk: the retained text no
-        # longer starts at a line boundary, so `saw` must stop trusting
-        # position 0 as one.
-        self._truncated = False
-        self._buffer: _BufferWitness | None = None
-
-    def _record(self, text: str) -> None:
-        """Remember *text* in the bounded tail (no forwarding)."""
-        self._chunks.append(text)
-        self._size += len(text)
-        while self._size > self._MAX_CHARS and len(self._chunks) > 1:
-            self._size -= len(self._chunks.pop(0))
-            self._truncated = True
-
-    def write(self, text: str) -> int:
-        self._record(text)
-        return self.wrapped.write(text)
-
-    def writelines(self, lines: Any) -> None:
-        # Not covered by ``write``: file objects implement writelines natively,
-        # so delegating it through __getattr__ would let a whole verdict block
-        # reach the terminal unwitnessed.
-        chunks = list(lines)
-        for chunk in chunks:
-            self._record(chunk)
-        self.wrapped.writelines(chunks)
-
-    @property
-    def buffer(self) -> Any:
-        """The byte-level stream, teed — see :class:`_BufferWitness`.
-
-        A real attribute so it wins over ``__getattr__``; raises
-        ``AttributeError`` like the wrapped stream would when there is no
-        binary layer (``hasattr(sys.stdout, "buffer")`` must stay truthful).
-        """
-        wrapped_buffer = getattr(self.wrapped, "buffer", None)
-        if wrapped_buffer is None:
-            raise AttributeError("buffer")
-        if self._buffer is None or self._buffer.wrapped is not wrapped_buffer:
-            self._buffer = _BufferWitness(wrapped_buffer, self)
-        return self._buffer
-
-    def __getattr__(self, name: str) -> Any:
-        # flush/fileno/encoding/isatty/... belong to the real stream.
-        return getattr(self.wrapped, name)
-
-    def saw(self, text: str) -> bool:
-        """Whether *text* was printed to stdout as a block of whole lines.
-
-        Line-anchored on purpose. An unanchored substring scan over a megabyte
-        of stdout tail is far too eager: a short report_text — a bare
-        ``"BLOCKED"``, or any ``str(exc)`` — matches the moment those
-        characters appear anywhere inside a streamed agent log, and then the
-        stderr echo, the only place that failure reason exists, disappears.
-        Requiring the text to occupy whole lines still recognises the
-        ``print(report_text)`` this exists for (F-28), while a mention inside a
-        longer line no longer silences the diagnostic.
-
-        The stdout tail is compared without ANSI codes: a Flow may print a
-        coloured console copy of its plain report on a terminal, and that copy
-        still counts as the report having been shown.
-        """
-        return _contains_whole_line_block(
-            strip_ansi("".join(self._chunks)),
-            text,
-            leading_truncated=self._truncated,
-        )
-
-
-def _contains_whole_line_block(
-    blob: str,
-    text: str,
-    *,
-    leading_truncated: bool = False,
-) -> bool:
-    """Return whether *text* appears in *blob* as complete lines.
-
-    Leading indentation belongs to the needle: a block that begins with an
-    indented line (a table header) matches only where that exact indentation
-    starts a line, so an indented echo of a one-line verdict never counts.
-    """
-    needle = (text or "").lstrip("\r\n").rstrip()
-    if not needle:
-        return False
-    start = 0
-    while (idx := blob.find(needle, start)) >= 0:
-        starts_line = blob[idx - 1] == "\n" if idx else not leading_truncated
-        end = idx + len(needle)
-        ends_line = end == len(blob) or blob[end] == "\n"
-        if starts_line and ends_line:
-            return True
-        start = idx + 1
-    return False
-
-
-def emit_progress(endpoint: EndpointState, line: str) -> None:
-    """Write progress independently to the event transport and optional CLI sink."""
+def emit_progress(endpoint: ReportingEndpoint, line: str) -> None:
+    """Show one progress line on the optional CLI sink."""
     observer = endpoint.terminal_progress
     if observer is not None:
         observer.stage_changed(line)
-    _write_display_event(
-        _endpoint_progress_event(
-            endpoint.name,
-            line,
-            identity=endpoint._display_identity,
-        )
-    )
 
 
-def emit_completion(endpoint: EndpointState, line: str, *, repeats_at_end: bool = False) -> None:
+def emit_completion(
+    endpoint: ReportingEndpoint, line: str, *, repeats_at_end: bool = False
+) -> None:
     """Render one completed unit immediately inside the open endpoint box."""
     observer = endpoint.terminal_progress
     if observer is not None and not repeats_at_end:
         observer.stage_changed(line)
-    _write_display_event(
-        _endpoint_progress_event(
-            endpoint.name,
-            line,
-            completion=True,
-            repeats_at_end=repeats_at_end,
-            identity=endpoint._display_identity,
-        )
-    )
 
 
-def _next_invocation_dir(endpoint: EndpointState, report_dir: Path) -> Path:
+def next_invocation_dir(endpoint: ReportingEndpoint, report_dir: Path) -> Path:
     """Atomically reserve the next numbered ``{endpoint_name}/{N}`` directory."""
     endpoint_dir = report_dir / endpoint.name
     make_directories(endpoint_dir)
@@ -248,10 +140,26 @@ def _next_invocation_dir(endpoint: EndpointState, report_dir: Path) -> Path:
             # A concurrent same-endpoint writer claimed this number after our
             # scan. Re-scan and reserve the next one instead of failing.
             continue
+        if endpoint.endpoint_kind == "flow" and endpoint._holds_report_run:
+            # The held lock marks the run folder live for the Flow-start cleanup.
+            state_retention.release_report_run(endpoint._report_run_hold)
+            endpoint._report_run_hold = state_retention.hold_report_run(inv_dir)
         return inv_dir
 
 
-def reserve_invocation_dir(endpoint: EndpointState) -> Path | None:
+def make_report_dir(endpoint: ReportRootEndpoint, directory: Path) -> None:
+    """Create *directory* at or below the report root, ``mkdir -p`` style.
+
+    Under the default report root, ``build/`` is first created holding its
+    ``.gitignore`` (ADR 0111); selecting that root creates nothing, so a refused
+    or dry run leaves the Booley Directory as it was.
+    """
+    if endpoint._report_build_booley_dir is not None:
+        create_build_folder(endpoint._report_build_booley_dir)
+    make_directories(directory)
+
+
+def reserve_invocation_dir(endpoint: ReportingEndpoint) -> Path | None:
     """Reserve the numbered report directory before ``write_report()``.
 
     A endpoint may stage artifacts (per-run logs, intermediate outputs) before
@@ -261,13 +169,13 @@ def reserve_invocation_dir(endpoint: EndpointState) -> Path | None:
     report_dir = endpoint.args.report_dir
     if report_dir is None:
         return None
-    make_directories(report_dir)
+    make_report_dir(endpoint, report_dir)
     if endpoint._reserved_invocation_dir is None:
         endpoint._reserved_invocation_dir = endpoint._next_invocation_dir(report_dir)
     return endpoint._reserved_invocation_dir
 
 
-def write_report(endpoint: EndpointState, result: EndpointOutcome) -> Path | None:
+def write_report(endpoint: ReportingEndpoint, result: EndpointOutcome) -> Path | None:
     """Write structured JSON report to report_dir/{endpoint_name}/{N}/report.json.
 
     Also writes a flat ``{endpoint_name}.json`` copy for backward compatibility
@@ -276,7 +184,7 @@ def write_report(endpoint: EndpointState, result: EndpointOutcome) -> Path | Non
     report_dir = endpoint.args.report_dir
     if report_dir is None:
         return None
-    make_directories(report_dir)
+    make_report_dir(endpoint, report_dir)
     if not endpoint._skip_report_detail_refresh:
         endpoint.refresh_report_detail(result)
     report = _report_document(endpoint, result)
@@ -289,7 +197,20 @@ def write_report(endpoint: EndpointState, result: EndpointOutcome) -> Path | Non
     flat_path = report_dir / f"{endpoint.name}.json"
     atomic_write_json(flat_path, report)
     endpoint._reserved_invocation_dir = None
+    release_report_run(endpoint)
     return inv_path
+
+
+def release_report_run(endpoint: ReportRunEndpoint, *, invocation_ended: bool = False) -> None:
+    """Release the run lock of the endpoint's run folder, if it holds one.
+
+    Once the invocation has ended, a later run folder of this endpoint gets no lock
+    until the coordinator runs it again.
+    """
+    state_retention.release_report_run(endpoint._report_run_hold)
+    endpoint._report_run_hold = None
+    if invocation_ended:
+        endpoint._holds_report_run = False
 
 
 def _process_resources() -> dict[str, float] | None:
@@ -312,8 +233,17 @@ def _process_resources() -> dict[str, float] | None:
     }
 
 
-def _report_document(endpoint: EndpointState, result: EndpointOutcome) -> dict[str, Any]:
-    elapsed_s = round(time.monotonic() - endpoint._start_time, 2)
+def start_elapsed_clock(endpoint: ElapsedClockEndpoint) -> None:
+    """Start counting ``elapsed_s`` at the beginning of this invocation's preparation.
+
+    A report written at any later stage (Target selection, admission, the
+    finish) measures this invocation only.
+    """
+    endpoint._start_time = monotonic()
+
+
+def _report_document(endpoint: ReportingEndpoint, result: EndpointOutcome) -> dict[str, Any]:
+    elapsed_s = round(monotonic() - endpoint._start_time, 2)
     passed = result.exit_code == EXIT_SUCCESS
     identity_key = "flow" if endpoint.endpoint_kind == "flow" else "mcp_tool"
     report: dict[str, Any] = {
@@ -339,11 +269,10 @@ def _report_document(endpoint: EndpointState, result: EndpointOutcome) -> dict[s
     resources = _process_resources()
     if resources is not None:
         report["resources"] = resources
-    # Job identity (ADR 0027): the MCP dispatch layer exports the run_id
-    # it handed the agent, so a poll can match this report to ITS run
-    # instead of trusting the last-writer-wins flat copy — concurrent
-    # runs of the same endpoint (Specialists, Flows) would
-    # otherwise cross-attribute results.
+    # Job identity: the MCP dispatch layer exports the run_id it handed the
+    # Developer Agent, so a poll can match this report to ITS run instead of
+    # trusting the last-writer-wins flat copy — concurrent runs of the same
+    # endpoint (Specialists, Flows) would otherwise cross-attribute results.
     run_id = os.environ.get("BOOLEY_RUN_ID", "")
     if run_id:
         report["run_id"] = run_id
@@ -367,7 +296,7 @@ def _report_usage(result: EndpointOutcome) -> dict[str, object]:
     }
 
 
-def _warn_no_report_artifact(endpoint: EndpointState) -> None:
+def warn_no_report_artifact(endpoint: ReportingEndpoint) -> None:
     """Say, once per run, that this run persisted no verdict artifact.
 
     Without ``--report-dir`` (outside a ticket, where the runtime fills it
@@ -382,8 +311,7 @@ def _warn_no_report_artifact(endpoint: EndpointState) -> None:
 
     One channel, deliberately. ``logger.warning`` also lands on stderr (via
     ``cli()``'s basicConfig, or logging's last-resort handler when nothing
-    configured it), so emitting both printed this same sentence twice —
-    the exact defect the F-28 work above set out to remove. The plain
+    configured it), so emitting both printed this same sentence twice. The plain
     ``print`` wins because it carries the operator wording verbatim and
     does not depend on how logging happens to be configured.
     """
@@ -395,7 +323,7 @@ def _warn_no_report_artifact(endpoint: EndpointState) -> None:
     )
 
 
-def _get_head_sha(endpoint: EndpointState) -> str | None:
+def get_head_sha(endpoint: ReportingEndpoint) -> str | None:
     """Return current HEAD SHA, or None on failure."""
     try:
         result = subprocess.run(
@@ -413,7 +341,7 @@ def _get_head_sha(endpoint: EndpointState) -> str | None:
     return None
 
 
-def _finalize_result(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def finalize_result(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     """Hook for subclasses to enrich an EndpointOutcome before reporting.
 
     Called after _run() completes. Base implementation stamps git diff
@@ -424,7 +352,7 @@ def _finalize_result(endpoint: EndpointState, result: EndpointOutcome) -> None:
         endpoint._stamp_git_diff_stats(result)
 
 
-def _stamp_git_diff_stats(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def stamp_git_diff_stats(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     """Compute lines_added/lines_removed from git diff --numstat."""
     ref = endpoint._pre_run_head
     if not ref:
@@ -452,24 +380,12 @@ def _stamp_git_diff_stats(endpoint: EndpointState, result: EndpointOutcome) -> N
         pass
 
 
-def _resolve_display_config(endpoint: EndpointState) -> str | None:
-    """Resolve the config tag shown in display events."""
-    return endpoint.display_tag or (
-        (endpoint._selected_target or None) if endpoint.config_aware else None
-    )
-
-
-def _resolve_display_label(endpoint: EndpointState) -> str | None:
-    """Return an optional human label without changing endpoint semantics."""
-    return None
-
-
-def _publish_report(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def _publish_report(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     if endpoint.write_report(result) is None:
         endpoint._warn_no_report_artifact()
 
 
-def _publish_console_report(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def publish_console_report(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     """Publish one CLI verdict without coupling it to durable persistence."""
     if not endpoint._console_publication_requested:
         return
@@ -480,115 +396,81 @@ def _publish_console_report(endpoint: EndpointState, result: EndpointOutcome) ->
         endpoint._automatic_target_notice_published = True
 
 
-def _publish_console_verdict(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def _console_verdict_text(result: EndpointOutcome, *, stream: Any) -> str:
+    """Use ANSI-styled console text on a TTY when it still matches the verdict body."""
+    if result.console_report_text and getattr(stream, "isatty", lambda: False)():
+        plain = strip_ansi(result.console_report_text)
+        if plain and plain in result.report_text:
+            return result.report_text.replace(plain, result.console_report_text, 1)
+    return result.report_text
+
+
+def _publish_console_verdict(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     """Publish the original verdict body before any invocation notice."""
     if not result.report_text:
         return
-    witness = endpoint._stdout_witness
-    # The host line leads the result; the Flow's own verdict, printed while it ran, follows it.
-    host_line, text = "", result.report_text
-    if text.startswith(HOST_OOM_KILL_NOTE):
-        host_line, _, text = text.partition("\n")
-    if witness is not None and witness.saw(text):
-        if host_line:
-            print(host_line, file=sys.stderr, flush=True)
-        return
-    # A note appended after the report the witness already saw is all that is new.
-    for opening in (
-        "\nCompletion failure (",
-        f"\n{OOM_REQUEUE_NOTE}",
-        f"\n{OOM_KILL_NOTE}",
-    ):
-        original, separator, rest = text.partition(opening)
-        if separator and witness is not None and witness.saw(original):
-            print(
-                "\n".join(filter(None, (host_line, f"{opening[1:]}{rest}"))),
-                file=sys.stderr,
-                flush=True,
-            )
-            return
     if result.exit_code != EXIT_SUCCESS:
-        print(result.report_text, file=sys.stderr, flush=True)
+        print(_console_verdict_text(result, stream=sys.stderr), file=sys.stderr, flush=True)
         return
     if endpoint.endpoint_kind == "flow" or endpoint.announce_success_report:
-        print(result.report_text, flush=True)
+        print(_console_verdict_text(result, stream=sys.stdout), flush=True)
 
 
-def removed_root(endpoint: EndpointState) -> str | None:
-    """Name the checkout or Booley Directory that vanished since the run started."""
+def removed_root(endpoint: RunRootEndpoint) -> str | None:
+    """Name the checkout or Booley Directory that vanished since the run started.
+
+    The first one found stays named: a directory recreated at its path is not the run's.
+    """
     if endpoint._run_roots is None:
         return None
-    checkout, booley_dir = endpoint._run_roots
-    if not checkout.is_dir():
-        return f"checkout {checkout}"
-    if booley_dir is not None and not booley_dir.is_dir():
-        return f"Booley Directory {booley_dir}"
-    return None
+    root = endpoint._removed_run_root
+    if root is None:
+        root = next((r for r in endpoint._run_roots if r is not None and not r.is_dir()), None)
+        if root is None:
+            return None
+        endpoint._removed_run_root = root
+    kind = "checkout" if root == endpoint._run_roots[0] else "Booley Directory"
+    return f"{kind} {root}"
 
 
-def report_root_removed(endpoint: EndpointState) -> bool:
+def report_root_removed(endpoint: ReportRootEndpoint) -> bool:
     """Whether the report directory lies under a checkout or Booley Directory that vanished."""
     report_dir = endpoint.args.report_dir
     if report_dir is None or endpoint._run_roots is None:
         return False
     report_dir = Path(report_dir).absolute()
     return any(
-        root is not None and not root.is_dir() and report_dir.is_relative_to(root)
+        root is not None
+        and (root == endpoint._removed_run_root or not root.is_dir())
+        and report_dir.is_relative_to(root)
         for root in endpoint._run_roots
     )
 
 
-def _finish_main(
-    endpoint: EndpointState,
-    result: EndpointOutcome,
-    display_target: str | None,
-    display_label: str | None,
-    started: float | None,
-    *,
-    dry_run: bool,
-    persist_report: bool,
+def finish_main(
+    endpoint: ReportingEndpoint, result: EndpointOutcome, *, persist_report: bool
 ) -> int:
-    """Post-run bookkeeping + the endpoint_end event, shared by every exit path."""
-    duration = (time.monotonic() - started) if started is not None else 0.0
+    """Post-run bookkeeping shared by every exit path."""
     try:
         if persist_report:
             _publish_report_with_recovery(endpoint, result)
     finally:
         try:
-            try:
-                observer = endpoint.terminal_progress
-                if observer is not None:
-                    observer.close()
-                endpoint._publish_console_report(result)
-                if observer is not None:
-                    sys.stdout.flush()
-                    observer.footer()
-            except OSError as exc:
-                logger.debug("Endpoint console publication failed", exc_info=True)
-                normalize_completion_error(result, exc, "publish console diagnosis")
-                _recover_report_publication(endpoint, result)
-        finally:
-            try:
-                _write_display_event(
-                    _endpoint_end_event(
-                        endpoint.name,
-                        display_target,
-                        result,
-                        duration,
-                        display_label=display_label,
-                        dry_run=dry_run,
-                        identity=endpoint._display_identity,
-                    ),
-                )
-            except Exception:
-                if "completion_error" in result.detail:
-                    logger.debug("Failed to publish endpoint-end event", exc_info=True)
-                else:
-                    raise
+            observer = endpoint.terminal_progress
+            if observer is not None:
+                observer.close()
+            endpoint._publish_console_report(result)
+            if observer is not None:
+                sys.stdout.flush()
+                observer.footer()
+        except OSError as exc:
+            logger.debug("Endpoint console publication failed", exc_info=True)
+            normalize_completion_error(result, exc, "publish console diagnosis")
+            _recover_report_publication(endpoint, result)
     return result.exit_code
 
 
-def _publish_report_with_recovery(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def _publish_report_with_recovery(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     try:
         _publish_report(endpoint, result)
     except Exception as exc:
@@ -597,7 +479,7 @@ def _publish_report_with_recovery(endpoint: EndpointState, result: EndpointOutco
         _recover_report_publication(endpoint, result)
 
 
-def _recover_report_publication(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def _recover_report_publication(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     previous = endpoint._skip_report_detail_refresh
     endpoint._skip_report_detail_refresh = True
     try:

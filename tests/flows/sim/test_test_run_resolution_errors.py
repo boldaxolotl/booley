@@ -12,13 +12,13 @@ from types import SimpleNamespace
 import pytest
 
 from booley.flows.test_runs import UnseededTargetError, build_test_run
-from booley.fusesoc import fusesoc_registry
+from booley.targets.domain import FuseSocError
 from tests.flows.sim.test_flow_test_run_resolution import _MAP, _flow
 
 
 def _unresolvable(flow, monkeypatch) -> None:
     def raise_error(_target):
-        raise fusesoc_registry.FuseSocError("no core declares Target 'sim'")
+        raise FuseSocError("no core declares Target 'sim'")
 
     # Private seam: no public request reaches the Target-plan error once the endpoint resolved the Target (ADR 0072).
     monkeypatch.setattr(flow, "_target_test_plan", raise_error)
@@ -28,7 +28,7 @@ def test_execution_selection_raises_instead_of_selecting_defaults(tmp_path, monk
     flow = _flow(tmp_path, monkeypatch, "--test", "stress+soak")
     _unresolvable(flow, monkeypatch)
     # Private seam: no public request reaches the Target-plan error once the endpoint resolved the Target (ADR 0072).
-    with pytest.raises(fusesoc_registry.FuseSocError, match="no core declares Target 'sim'"):
+    with pytest.raises(FuseSocError, match="no core declares Target 'sim'"):
         flow._test_run_selection("sim", _MAP)
 
 
@@ -40,7 +40,9 @@ def test_planning_reports_the_unresolvable_target_by_name(tmp_path, monkeypatch)
     monkeypatch.setattr(flow, "_simulation_execution", lambda: execution)
     monkeypatch.setattr(flow, "_target_handle", lambda _target: SimpleNamespace())
 
-    planned, errors = flow._preview_targets(["sim"], dict(_MAP))
+    planned, errors = flow._preview_targets(
+        ["sim"], lambda target: flow._test_run_selection(target, dict(_MAP))
+    )
 
     assert (planned, errors) == ([], ["sim: no core declares Target 'sim'"])
 
@@ -56,13 +58,12 @@ def test_labels_fall_back_to_registered_test_names(tmp_path, monkeypatch):
 def test_coverage_reports_a_request_the_target_cannot_run(tmp_path, monkeypatch):
     flow = _flow(tmp_path, monkeypatch, "--coverage", "--seed", "3", adapter="icarus")
     # Private seam: no public request reaches the Target-plan error once the endpoint resolved the Target (ADR 0072).
-    monkeypatch.setattr("booley.flows.sim.flow._get_test_names", lambda _work_dir: dict(_MAP))
+    monkeypatch.setattr("booley.flows.sim.flow.get_test_names", lambda _work_dir: dict(_MAP))
     handle = SimpleNamespace(selector="sim")
 
     with pytest.raises(UnseededTargetError, match="is unseeded"):
         flow._coverage_test_runs([handle])
 
-    monkeypatch.setattr(flow, "_flow_enabled", lambda: True)
     monkeypatch.setattr(
         flow, "_selected_target_selection", lambda: SimpleNamespace(handles=(handle,))
     )
@@ -84,3 +85,11 @@ def test_a_resume_hint_names_every_frozen_run_when_the_plan_cannot_be_built(tmp_
     assert flow._frozen_test_run_options(manifest, "sim") == ""
     _unresolvable(flow, monkeypatch)
     assert flow._frozen_test_run_options(manifest, "sim") == " --test=stress+short@1"
+    (tmp_path / "unnamed").mkdir()
+    unnamed = _hdl_plan(tmp_path / "unnamed", ((build_test_run(None, seed=7),),), ()).manifest
+    assert flow._frozen_test_run_options(unnamed, "sim") == " --seed 7"
+    # Without a plan, nothing shows the Target registers Tests now.
+    assert not flow._unnamed_run_is_replaced(unnamed, "sim")
+    (tmp_path / "unseeded").mkdir()
+    unseeded = _hdl_plan(tmp_path / "unseeded", ((build_test_run(None),),), ()).manifest
+    assert flow._frozen_test_run_options(unseeded, "sim") == ""

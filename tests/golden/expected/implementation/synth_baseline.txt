@@ -26,6 +26,8 @@
   "wns_ns": 0.4,
   "baseline": {
     "ref": "abc1234",
+    "reused": false,
+    "measurement_run_id": null,
     "area_kge": 12.0,
     "area_um2": null,
     "area_source": "",
@@ -48,10 +50,8 @@
   "conditions": {
     "has_critical": false,
     "latches": 0,
-    "expected_latches": 0,
     "unexpected_latches": 0,
     "comb_loops": 0,
-    "expected_comb_loops": 0,
     "unexpected_comb_loops": 0,
     "multi_driven": 0,
     "warning_summary": {
@@ -130,10 +130,8 @@
     "conditions": {
       "has_critical": false,
       "latches": 0,
-      "expected_latches": 0,
       "unexpected_latches": 0,
       "comb_loops": 0,
-      "expected_comb_loops": 0,
       "unexpected_comb_loops": 0,
       "multi_driven": 0,
       "warning_summary": {
@@ -159,6 +157,8 @@
     "comparison": {
       "requested_ref": "v1.0",
       "resolved_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "baseline_reused": false,
+      "baseline_measurement_run_id": null,
       "baseline_target": "lite",
       "candidate_target": "lite",
       "baseline_target_identity": "::test:0#lite",
@@ -204,10 +204,8 @@
         "conditions": {
           "has_critical": false,
           "latches": 0,
-          "expected_latches": 0,
           "unexpected_latches": 0,
           "comb_loops": 0,
-          "expected_comb_loops": 0,
           "unexpected_comb_loops": 0,
           "multi_driven": 0,
           "warning_summary": {
@@ -315,8 +313,6 @@
             "cache": null,
             "conditions": {
               "comb_loops": 0,
-              "expected_comb_loops": 0,
-              "expected_latches": 0,
               "has_critical": false,
               "io_bound_critical": false,
               "latches": 0,
@@ -377,6 +373,8 @@
               "warning_reasons": []
             }
           },
+          "baseline_measurement_run_id": null,
+          "baseline_reused": false,
           "baseline_target": "lite",
           "baseline_target_identity": "::test:0#lite",
           "basis_errors": [],
@@ -438,8 +436,6 @@
         },
         "conditions": {
           "comb_loops": 0,
-          "expected_comb_loops": 0,
-          "expected_latches": 0,
           "has_critical": false,
           "io_bound_critical": false,
           "latches": 0,

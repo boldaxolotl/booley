@@ -118,8 +118,7 @@ def test_paths_and_argv_are_normalized_to_checkout(tmp_path: Path) -> None:
         ".booley_work/sim",
     )
     assert normalize_plan_argv(
-        ("sh", "-c", f"tool --root {tmp_path} --file {nested}"),
-        tmp_path,
+        ("sh", "-c", f"tool --root {tmp_path} --file {nested}"), tmp_path
     ) == ("sh", "-c", "tool --root . --file .booley_work/sim")
     outside = tmp_path.parent / "outside.sv"
     assert normalize_plan_path(outside, tmp_path) == outside.as_posix()
@@ -150,10 +149,7 @@ def test_inputs_are_partitioned_and_normalized_once(tmp_path: Path) -> None:
         SimpleNamespace(path=str(tmp_path / "constraints/top.sdc"), file_type="SDC"),
     )
 
-    assert normalize_plan_inputs(inputs, tmp_path) == (
-        ("rtl/top.sv",),
-        ("constraints/top.sdc",),
-    )
+    assert normalize_plan_inputs(inputs, tmp_path) == (("rtl/top.sv",), ("constraints/top.sdc",))
 
 
 @pytest.mark.parametrize("value", [nan, inf, -inf])
@@ -176,22 +172,15 @@ def test_unsupported_plan_value_is_rejected() -> None:
         plan_value_fingerprint(object())
 
 
-def test_plan_path_names_symlinked_booley_dir_lexically(tmp_path: Path) -> None:
+def test_plan_path_does_not_respell_symlinked_booley_dir(tmp_path: Path) -> None:
     root = tmp_path / "project"
     root.mkdir()
     data = tmp_path / "booley-data"
     data.mkdir()
-    symlink_or_skip(root / ".booley", data)
+    symlink_or_skip(root / ".booley", data, target_is_directory=True)
 
-    assert normalize_plan_path(root / ".booley" / "runtime" / "run.log", root) == (
-        ".booley/runtime/run.log"
-    )
-    # A link below the entry is not re-spelled: it still names another place.
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    symlink_or_skip(data / "linked", elsewhere)
-    below = root / ".booley" / "linked" / "x.log"
-    assert normalize_plan_path(below, root) == below.as_posix()
+    candidate = root / ".booley" / "common" / "runtime" / "run.log"
+    assert normalize_plan_path(candidate, root) == candidate.as_posix()
 
 
 def test_stable_unit_id_is_repeatable_and_scope_sensitive() -> None:

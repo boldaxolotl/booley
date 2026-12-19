@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import sys
@@ -13,17 +14,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from booley.core import booley_dir_parts
+from booley.core.atomic_files import Durability, atomic_replace_bytes
+from booley.core.booley_dir import BooleyPaths, create_build_folder
+from booley.core.directories import make_directories
+from booley.core.file_lock import (
+    LockContentionError,
+    LockTimeoutError,
+    acquire_file_lock,
+    release_file_lock,
+    wait_for_file_lock,
+)
 from booley.flows.sim.config import literal_run_cwd_error
 from booley.flows.sim.record_reports import is_report_link, report_link_ancestor
-from booley.runtime.booley_dir import checkout_runtime_dir
-from booley.runtime.file_lock import LockTimeoutError, release_file_lock, wait_for_file_lock
-from booley.runtime.filesystem_utils import make_directories
-from booley.runtime.mount_history import MountHistoryError, translate_stored_path
 
 from .codec import SimulationRecordIntegrityError, canonical_json_bytes
 
 _MARKER = ".booley-simulation-attempt.json"
 _PARENT_MARKER = ".booley-simulation-parent.json"
+_KEPT_MARKER = ".booley-simulation-kept.json"
+_RETENTION_LOCK = "retention.lock"
 _PARENT_LOCK = "parents.lock"
 _NOTE_SUFFIX = ".creating"
 _FIELDS = frozenset({"simulation_record_id", "work_item_id", "attempt_id"})
@@ -42,8 +52,6 @@ class RunDirectory:
     # Deepest directory above the attempt that no placeholder touches (kept, never
     # removed); None for literal directories.
     template_root: Path | None
-    # The one Booley Directory entry that may be a symlink (#2191); None keeps every link refused.
-    booley_dir: Path | None = None
 
 
 def _template_root(configured: str, resolved: Path) -> Path | None:
@@ -92,6 +100,11 @@ def require_literal_run_directory(path: Path) -> None:
         raise SimulationRecordIntegrityError(message)
 
 
+def target_run_key(selector: str) -> str:
+    """Return *selector* as the one path component that fills ``{target}``."""
+    return selector.replace("/", "%2F")
+
+
 def expand_run_directory(
     configured: str,
     *,
@@ -124,28 +137,34 @@ def expand_run_directory(
         path=resolved,
         collision_key=collision_key,
         owned=rendered != configured,
-        lock_path=checkout_runtime_dir(project_root) / "simulation-run-locks" / lock_name,
+        lock_path=BooleyPaths.for_checkout(project_root).build_path(
+            booley_dir_parts.SIMULATION_RUN_LOCKS
+        )
+        / lock_name,
         template_root=_template_root(configured, resolved) if rendered != configured else None,
-        booley_dir=checkout_runtime_dir(project_root).parent,
     )
 
 
 @contextmanager
 def claimed_run_directory(
-    run: RunDirectory,
-    *,
-    identity: Mapping[str, str],
+    run: RunDirectory, *, identity: Mapping[str, str], keep: bool = False
 ) -> Iterator[Path]:
-    """Claim a templated cwd, cleaning only the matching owned directory."""
+    """Claim a templated cwd, cleaning only the matching owned directory.
+
+    With ``keep`` a body that exits normally leaves the directory to the caller; a body
+    that raises still removes it.
+    """
     with (
         _held_path_lock(run.lock_path, discard=run.owned),
-        _claimed_run_directory(run, identity=identity) as path,
+        _claimed_run_directory(run, identity=identity, keep=keep) as path,
     ):
         yield path
 
 
 @contextmanager
-def _claimed_run_directory(run: RunDirectory, *, identity: Mapping[str, str]) -> Iterator[Path]:
+def _claimed_run_directory(
+    run: RunDirectory, *, identity: Mapping[str, str], keep: bool
+) -> Iterator[Path]:
     """Apply ownership semantics while the canonical collision lock is held."""
     if set(identity) != _FIELDS or any(not value for value in identity.values()):
         raise SimulationRecordIntegrityError("run-directory identity is incomplete")
@@ -153,7 +172,7 @@ def _claimed_run_directory(run: RunDirectory, *, identity: Mapping[str, str]) ->
         require_literal_run_directory(run.path)
         yield run.path
         return
-    _require_no_links(run.path, run.booley_dir)
+    _require_no_links(run.path)
     marker = run.path / _MARKER
     expected = canonical_json_bytes(dict(identity))
     created = False
@@ -167,19 +186,126 @@ def _claimed_run_directory(run: RunDirectory, *, identity: Mapping[str, str]) ->
         created = True
     try:
         yield run.path
-    finally:
-        if marker.is_file() and marker.read_bytes() == expected:
-            _remove_owned_tree(run.path)
-            _remove_booley_parents(run)
-        elif created:
-            raise SimulationRecordIntegrityError(
-                f"run-directory ownership changed before cleanup: {run.path}"
-            )
+    except BaseException:
+        _end_claim(run, expected, created=created)
+        raise
+    if not keep:
+        _end_claim(run, expected, created=created)
 
 
-def cleanup_interrupted_run_directory(run: RunDirectory, *, identity: Mapping[str, str]) -> bool:
-    """Clean one surviving owned cwd only when its marker matches exactly."""
+def _end_claim(run: RunDirectory, expected: bytes, *, created: bool) -> None:
+    """Remove the claimed directory when its marker still matches."""
+    marker = run.path / _MARKER
+    if marker.is_file() and marker.read_bytes() == expected:
+        _remove_owned_tree(run.path)
+        _remove_booley_parents(run)
+    elif created:
+        raise SimulationRecordIntegrityError(
+            f"run-directory ownership changed before cleanup: {run.path}"
+        )
+
+
+def mark_run_directory_kept(
+    run: RunDirectory, identity: Mapping[str, str], *, target: str, failed: bool, invocation: Path
+) -> bool:
+    """Write the kept marker into the attempt's directory; ``False`` when it never existed.
+
+    A build failure ends an attempt before any directory is claimed. The marker names the
+    attempt, its Target, whether it failed, and the record's invocation directory.
+    """
     with _held_path_lock(run.lock_path, discard=run.owned):
+        _require_no_links(run.path)
+        if not run.path.is_dir():
+            return False
+        _require_attempt_marker(run, identity)
+        document = {**identity, "target": target, "failed": failed, "invocation": str(invocation)}
+        marker = run.path / _KEPT_MARKER
+        if (
+            marker.is_symlink()
+        ):  # a Project file of that name: drop the link, never write through it
+            marker.unlink()
+        atomic_replace_bytes(marker, canonical_json_bytes(document), durability=Durability.NONE)
+        return True
+
+
+def discard_run_directory(run: RunDirectory, identity: Mapping[str, str]) -> bool:
+    """Remove the attempt's directory when its attempt marker matches; report whether it did."""
+    return _remove_matching(run, identity, kept=False)
+
+
+def remove_kept_run_directory(run: RunDirectory, identity: Mapping[str, str]) -> bool:
+    """Remove a kept directory when its attempt and kept markers both match."""
+    return _remove_matching(run, identity, kept=True)
+
+
+def _remove_matching(run: RunDirectory, identity: Mapping[str, str], *, kept: bool) -> bool:
+    with _held_path_lock(run.lock_path, discard=run.owned):
+        _require_no_links(run.path)
+        if not run.path.is_dir():
+            return False
+        _require_attempt_marker(run, identity)
+        if kept and not _kept_marker_matches(run.path, identity):
+            raise SimulationRecordIntegrityError(f"run directory is not kept: {run.path}")
+        _remove_owned_tree(run.path)
+        _remove_booley_parents(run)
+        return True
+
+
+def _require_attempt_marker(run: RunDirectory, identity: Mapping[str, str]) -> None:
+    marker = run.path / _MARKER
+    if not marker.is_file() or marker.read_bytes() != canonical_json_bytes(dict(identity)):
+        raise SimulationRecordIntegrityError(
+            f"run directory is not owned by this attempt: {run.path}"
+        )
+
+
+def _kept_marker_matches(directory: Path, identity: Mapping[str, str]) -> bool:
+    document = read_kept_marker(directory)
+    return document is not None and all(document.get(k) == v for k, v in identity.items())
+
+
+def read_kept_marker(directory: Path) -> dict[str, object] | None:
+    """The kept marker of *directory*, or ``None`` unless it is a regular, well-formed file."""
+    marker = directory / _KEPT_MARKER
+    try:
+        if is_report_link(marker) or not marker.is_file():
+            return None
+        document = json.loads(marker.read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    fields: dict[str, object] = dict(document)  # type: ignore[arg-type]
+    complete = all(
+        isinstance(fields.get(name), str) for name in (*_FIELDS, "target", "invocation")
+    )
+    return fields if complete and isinstance(fields.get("failed"), bool) else None
+
+
+@contextmanager
+def retention_lock(run: RunDirectory) -> Iterator[None]:
+    """Hold the one lock that serializes the retention of every kept run directory."""
+    with _held_path_lock(run.lock_path.parent / _RETENTION_LOCK, discard=False):
+        yield
+
+
+def cleanup_interrupted_run_directory(
+    run: RunDirectory,
+    *,
+    identity: Mapping[str, str],
+    wait: bool = True,
+    refuse_links: bool = False,
+) -> bool:
+    """Clean one surviving owned cwd only when its marker matches exactly.
+
+    With ``wait=False`` a busy per-path lock raises ``LockContentionError`` at once
+    instead of waiting for its holder. With ``refuse_links`` a link on the path
+    raises ``SimulationRecordIntegrityError``, checked under the lock just before
+    anything is removed: Booley never creates a link there.
+    """
+    with _held_path_lock(run.lock_path, discard=run.owned, wait=wait):
+        if refuse_links and run.owned:
+            _require_no_links(run.path)
         return _cleanup_interrupted_run_directory(run, identity=identity)
 
 
@@ -226,7 +352,7 @@ def _create_marked_attempt(run: RunDirectory, expected: bytes) -> None:
     """Create the attempt directory and its marker, bracketed by a creation note."""
     note = _noted_mkdir(run, run.path)
     note.write_bytes(_identity_bytes(run.path))
-    _write_marker(run.path / _MARKER, expected)
+    (run.path / _MARKER).write_bytes(expected)
     note.unlink()
 
 
@@ -270,43 +396,27 @@ def _remove_unmarked_attempt(run: RunDirectory, expected: bytes) -> bool:
 
 
 def restore_run_directory_from_project_data(
-    document: Mapping[str, object], *, project_data: Path, booley_dir: Path | None = None
+    document: Mapping[str, object], *, project_data: Path
 ) -> RunDirectory:
     """Reconstruct a persisted run directory from resolved Booley Directory.
 
-    Only *booley_dir*, the caller-validated entry, may be a symlink (#2191).
+    Recovery takes the run's lock next, so ``build/`` is prepared here.
     """
-    return _restore_run_directory(document, project_data / ".runtime", booley_dir)
-
-
-def _current_spelling(value: str) -> str:
-    """Rebase *value* from a former Booley Directory mount onto the current one."""
-    try:
-        return translate_stored_path(value, record="Simulation Record attempt run directory")
-    except MountHistoryError as exc:
-        raise SimulationRecordIntegrityError(str(exc)) from exc
+    create_build_folder(project_data)
+    return _restore_run_directory(
+        document, booley_dir_parts.SIMULATION_RUN_LOCKS.under(project_data)
+    )
 
 
 def stored_run_path(document: Mapping[str, object]) -> Path:
-    """The persisted run directory, rebased from a former Booley Directory mount."""
-    return Path(_current_spelling(str(document["resolved"])))
+    """The persisted run directory."""
+    return Path(str(document["resolved"]))
 
 
-def _stored_collision_key(document: Mapping[str, object]) -> str:
-    """The persisted collision key, canonicalized as the writer did after a mount rebase."""
-    stored = str(document["collision_key"])
-    current = _current_spelling(stored)
-    if current == stored:
-        return stored
-    return os.path.normcase(str(Path(current).resolve(strict=False)))
-
-
-def _restore_run_directory(
-    document: Mapping[str, object], runtime: Path, booley_dir: Path | None
-) -> RunDirectory:
+def _restore_run_directory(document: Mapping[str, object], locks_dir: Path) -> RunDirectory:
     path = stored_run_path(document)
     collision_key = os.path.normcase(str(path.resolve(strict=False)))
-    if collision_key != _stored_collision_key(document):
+    if collision_key != str(document["collision_key"]):
         raise SimulationRecordIntegrityError(
             "persisted run-directory collision key disagrees with resolved path"
         )
@@ -315,11 +425,10 @@ def _restore_run_directory(
         path=path,
         collision_key=collision_key,
         owned=bool(document["owned"]),
-        lock_path=runtime / "simulation-run-locks" / lock_name,
+        lock_path=locks_dir / lock_name,
         template_root=(
             _template_root(str(document["configured"]), path) if bool(document["owned"]) else None
         ),
-        booley_dir=booley_dir,
     )
 
 
@@ -355,14 +464,29 @@ def _acquire_current_lock(lock_path: Path) -> IO[str]:
     raise LockTimeoutError(f"timed out waiting for run-directory lock: {lock_path}")
 
 
+def _try_current_lock(lock_path: Path) -> IO[str]:
+    """Lock ``lock_path`` without waiting; ``LockContentionError`` when it is busy."""
+    make_directories(lock_path.parent)
+    lock = lock_path.open("a+", encoding="utf-8")
+    try:
+        acquire_file_lock(lock)
+        if not _lock_is_current(lock, lock_path):  # a holder just discarded it: it was busy
+            release_file_lock(lock)
+            raise LockContentionError(f"run-directory lock is busy: {lock_path}")
+    except BaseException:
+        lock.close()
+        raise
+    return lock
+
+
 @contextmanager
-def _held_path_lock(lock_path: Path, *, discard: bool) -> Iterator[None]:
+def _held_path_lock(lock_path: Path, *, discard: bool, wait: bool = True) -> Iterator[None]:
     """Hold the lock at ``lock_path``; with ``discard`` unlink it again on exit.
 
     Discarding keeps one lock file per live attempt path instead of one per path
     ever used. The unlink follows a successful acquisition only.
     """
-    lock = _acquire_current_lock(lock_path)
+    lock = _acquire_current_lock(lock_path) if wait else _try_current_lock(lock_path)
     try:
         yield
     finally:
@@ -379,12 +503,6 @@ def _held_path_lock(lock_path: Path, *, discard: bool) -> Iterator[None]:
             # A waiter may still hold the file open; it then needs it, so keep it.
             with suppress(PermissionError, FileNotFoundError):
                 lock_path.unlink()
-
-
-def _write_marker(path: Path, content: bytes) -> None:
-    """Write one ownership marker and make it durable."""
-    path.write_bytes(content)
-    _fsync_file(path)
 
 
 def _create_run_directory(run: RunDirectory, expected: bytes) -> None:
@@ -493,46 +611,54 @@ def _remove_marked_empty_directory(directory: Path) -> bool:
     return True
 
 
+def is_owned_run_directory(run_cwd: Path) -> bool:
+    """Return whether ``run_cwd`` lies inside a Booley-owned attempt run directory."""
+    resolved = run_cwd.resolve(strict=False)
+    for directory in (resolved, *resolved.parents):
+        marker = directory / _MARKER
+        try:
+            if not is_report_link(marker) and marker.is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _remove_owned_tree(root: Path) -> None:
     for path in sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True):
         if is_report_link(path):
             path.unlink()
         elif path.is_dir():
             path.rmdir()
-        elif path.is_file():
+        elif path.is_file() or stat.S_ISFIFO(path.lstat().st_mode):
             path.unlink()
         else:
             raise SimulationRecordIntegrityError(f"unsafe run-directory entry: {path}")
     root.rmdir()
 
 
-def _require_no_links(path: Path, booley_dir: Path | None) -> None:
+def _require_no_links(path: Path) -> None:
     existing = path
     while not existing.exists() and existing != existing.parent:
         existing = existing.parent
-    parent = report_link_ancestor(existing, booley_dir)
+    parent = report_link_ancestor(existing)
     if parent is not None:
         raise SimulationRecordIntegrityError(f"run-directory path contains a link: {parent}")
-
-
-def _fsync_file(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode):
-            raise SimulationRecordIntegrityError("ownership marker is not regular")
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 __all__ = [
     "RunDirectory",
     "claimed_run_directory",
     "cleanup_interrupted_run_directory",
+    "discard_run_directory",
     "expand_run_directory",
+    "is_owned_run_directory",
     "literal_run_path",
+    "mark_run_directory_kept",
+    "read_kept_marker",
+    "remove_kept_run_directory",
     "require_literal_run_directory",
     "restore_run_directory_from_project_data",
+    "retention_lock",
     "stored_run_path",
 ]

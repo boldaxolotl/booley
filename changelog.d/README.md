@@ -1,12 +1,12 @@
 # Changelog fragments
 
 A contributor records a user-visible change's changelog entry as one new file
-in this directory. It does not edit `CHANGELOG.md` or its packaged copy, so
-unrelated pull requests never touch the same lines. At release time
+in this directory. It does not edit `CHANGELOG.md`, so unrelated pull requests
+never touch the same lines. At release time
 `python3 .github/scripts/release_changelog.py cut --target X.Y.Z` writes the
 dated entry for that release directly below `## Unreleased`, sorted into
-sections by kind, deletes the fragments it used, and brings the packaged copy
-in line. Only release preparation edits `CHANGELOG.md` directly.
+sections by kind, and deletes the fragments it used. Only release preparation
+edits `CHANGELOG.md` directly.
 
 ## Name
 
@@ -81,6 +81,8 @@ section of the release entry.
   `######` followed by a space or the end of the line) fails, even when indented
   or right after the bullet marker, so a `# comment` inside an indented code
   block fails too.
+- Break lines with real line breaks. A literal `\n` (a backslash and `n`)
+  fails, except inside an inline code span such as `` `\n` ``.
 - No top-level text after a blank line. Every paragraph is a bullet or indented.
 - Use absolute URLs for links. The text moves to the root `CHANGELOG.md`, where
   a relative link would break there.

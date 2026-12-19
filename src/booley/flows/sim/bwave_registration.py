@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from booley.bwave.sessions import register_trace, session_store
-from booley.flows.sim.record import SimulationRecordOutcome
+from booley.flows.sim.record import SimulationRecordOutcome, SimulationRecordOutcomeView
 from booley.flows.sim.record.test_run_report import (
     simulation_record_test_run_files_by_row,
     simulation_record_test_run_rows,
@@ -46,7 +46,8 @@ def session_traces(outcomes: Sequence[SimulationRecordOutcome]) -> list[tuple[st
         ]
         failing = [trace for grade, trace in traces if grade != _PASS_GRADE]
         if traces:
-            chosen.append((str(outcome.target["name"]), (failing or [t for _, t in traces])[-1]))
+            view = SimulationRecordOutcomeView(outcome)
+            chosen.append((view.target.name, (failing or [t for _, t in traces])[-1]))
     return chosen
 
 

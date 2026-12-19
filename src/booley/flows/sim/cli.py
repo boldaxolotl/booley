@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import logging
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +11,6 @@ from booley.flows.cli_help import HelpGroup, HelpOption, SurfaceHelp
 from booley.flows.test_runs import MAX_SEED, TestRunNameError, parse_seed_request
 
 from .mode import SimulationMode, parse_simulation_mode
-
-logger = logging.getLogger(__name__)
 
 
 def parse_seed_argument(value: str) -> int | str:
@@ -27,10 +24,6 @@ def parse_seed_argument(value: str) -> int | str:
 class SimArguments(BuiltinArguments):
     help_groups = (
         HelpGroup(
-            "Output",
-            (HelpOption("verbose", "Default: off."),),
-        ),
-        HelpGroup(
             "Simulation options",
             (
                 HelpOption(
@@ -39,14 +32,12 @@ class SimArguments(BuiltinArguments):
                 ),
                 HelpOption(
                     "no_waivers",
-                    "When omitted, approved waivers apply on new coverage-collecting Simulation Records; resume restores the manifest's raw-coverage/waiver policy and rejects this flag.",
+                    "When omitted, approved waivers apply on new coverage-collecting Simulation Records; resume restores the manifest's waiver policy and rejects this flag.",
                 ),
                 HelpOption(
                     "mode",
                     "When omitted, use simulate for new Simulation Records; on resume omission is required because the manifest owns the workload.",
                 ),
-                HelpOption("_legacy_elab_only", ""),
-                HelpOption("_legacy_standalone", ""),
                 HelpOption(
                     "test",
                     "When omitted, use the configured suite and skip policy; on resume the manifest owns test selection. Cannot combine with --tests-file or --resume-from.",
@@ -59,7 +50,10 @@ class SimArguments(BuiltinArguments):
                     "tests_file",
                     "When omitted, use --test or the configured suite and skip policy. Cannot combine with --test or --resume-from.",
                 ),
-                HelpOption("resume_from", "When omitted, start a new Simulation Record."),
+                HelpOption(
+                    "resume_from",
+                    "When omitted, start a new Simulation Record; resumes ordinary, Cocotb, and coverage Simulation Records from unfinished work items.",
+                ),
                 HelpOption(
                     "trace",
                     "Default: off for new Simulation Records; resume restores the manifest's trace policy and rejects this flag.",
@@ -107,9 +101,9 @@ class SimArguments(BuiltinArguments):
 
     @staticmethod
     def add_args(parser: Any) -> None:
-        # tb_top left the surface (ADR 0021): a sim Target's `toplevel` IS its
-        # TB top, so it comes from the resolved Target (tb_top_for_target), not
-        # a per-call arg.
+        # tb_top is omitted from the CLI surface: a sim Target's `toplevel` IS
+        # its TB top, so it comes from the resolved Target (tb_top_for_target),
+        # not a per-call arg.
         parser.add_argument(
             "--coverage",
             "--cov",
@@ -127,19 +121,14 @@ class SimArguments(BuiltinArguments):
             "--resume-from",
             type=Path,
             default=None,
-            metavar="MANIFEST",
-            help="Resume one exact Simulation Record manifest.json",
-        )
-        parser.add_argument(
-            "--verbose",
-            action="store_true",
-            help="Include full Simulation Record resume mismatch pointers and values",
+            metavar="SIMULATION_JSON",
+            help="Resume one exact Simulation Record simulation.json",
         )
         SimArguments._add_run_control_args(parser)
 
     @staticmethod
     def _add_elaboration_args(parser: Any) -> None:
-        """Add the canonical mode plus CLI-only compatibility aliases."""
+        """Add the canonical execution mode."""
         parser.add_argument(
             "--mode",
             type=parse_simulation_mode,
@@ -149,43 +138,6 @@ class SimArguments(BuiltinArguments):
             help="Execution mode: run tests, elaborate only, or elaborate then "
             "perform the standalone module sweep",
         )
-        parser.add_argument(
-            "--elab-only",
-            "--build-only",
-            dest="_legacy_elab_only",
-            action="store_true",
-            help=argparse.SUPPRESS,
-        )
-        parser.add_argument(
-            "--standalone",
-            dest="_legacy_standalone",
-            action="store_true",
-            help=argparse.SUPPRESS,
-        )
-
-    @staticmethod
-    def normalize(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-        """Normalize legacy mode flags into the single canonical selector.
-
-        Selection rules are checked once, by ``SimRequest``.
-        """
-        BuiltinArguments.normalize(args, parser)
-        legacy_requested = args._legacy_elab_only or args._legacy_standalone
-        if args.mode is not None and legacy_requested:
-            parser.error("--mode cannot be combined with legacy mode flags")
-        args._legacy_standalone_without_elab = (
-            args._legacy_standalone and not args._legacy_elab_only
-        )
-        if legacy_requested:
-            logger.warning(
-                "--elab-only, --build-only, and --standalone are deprecated; use --mode"
-            )
-        if args._legacy_elab_only and args._legacy_standalone:
-            args.mode = SimulationMode.ELAB_ONLY_STANDALONE
-        elif args._legacy_elab_only:
-            args.mode = SimulationMode.ELAB_ONLY
-        vars(args).pop("_legacy_elab_only")
-        vars(args).pop("_legacy_standalone")
 
     @staticmethod
     def _add_run_control_args(parser: Any) -> None:
@@ -195,12 +147,8 @@ class SimArguments(BuiltinArguments):
             action="store_true",
             help="Enable waveform trace (debugging only — do not use for pass/fail checks)",
         )
-        # --trace-scope left the surface (ADR 0022, 2026-06-23): the --trace
-        # overlay .core traces the full hierarchy at a fixed depth, so there is no
-        # per-call scope knob. Scoping, when a specialist needs it, lives on the
-        # specialist's own surface, not the built-in simulate one.
-        parser.add_argument(
-            "--no-kill",
-            action="store_true",
-            help="Skip zombie process cleanup",
-        )
+        # --trace-scope is omitted from the CLI surface: a --trace build traces
+        # the full hierarchy at a fixed depth, so there is no per-call scope
+        # knob. Scoping, when a specialist needs it, lives on the specialist's
+        # own surface, not the built-in simulate one.
+        parser.add_argument("--no-kill", action="store_true", help="Skip zombie process cleanup")

@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.config.flow_enablement import retired_config_error
-from booley.core.booley_dir import resolve_booley_dir
+from booley.config.flow_enablement import refuse_protected_inputs, retired_config_error
+from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import BooleyTomlError, resolve_toml
 
 SUPPORTED_EDA_KINDS = frozenset({"vivado"})
@@ -50,11 +50,6 @@ def parse_eda_config(raw: object) -> dict[str, EdaConfig]:
 def _parse_kind(kind: str, section: Any) -> EdaConfig:
     if not isinstance(section, dict):
         raise EdaConfigError(f"booley.toml [eda.{kind}] must be a table")
-    if "installation" in section:
-        raise EdaConfigError(
-            f"booley.toml [eda.{kind}].installation is retired; "
-            "select the installation with `booley eda grant add --installation ...`"
-        )
     unknown = set(section) - _ALLOWED_KEYS
     if unknown:
         names = ", ".join(sorted(str(name) for name in unknown))
@@ -71,7 +66,7 @@ _LOCATION_SUFFIX = re.compile(r"\(at line (\d+), column \d+\)$")
 def eda_config_path(project_root: Path) -> Path | None:
     """Return the Project ``booley.toml`` the EDA loader reads, or ``None`` when absent."""
     try:
-        booley_dir = resolve_booley_dir(project_root)
+        booley_dir = BooleyPaths.from_ambient(project_root).checkout_dir
     except FileNotFoundError:
         return None
     path = resolve_toml(booley_dir)
@@ -101,6 +96,10 @@ def load_eda_config(project_root: Path) -> dict[str, EdaConfig]:
         migration = retired_config_error(raw)
         if migration:
             raise EdaConfigError(migration)
+        try:
+            refuse_protected_inputs(raw)
+        except ValueError as exc:
+            raise EdaConfigError(str(exc)) from exc
         return parse_eda_config(raw.get("eda"))
     except EdaConfigError as exc:
         raise EdaConfigError(str(exc), path=path) from exc

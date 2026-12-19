@@ -36,9 +36,9 @@ def main_project(tmp_path: Path, *, relative: str = ".booley", toml: str = "") -
     """A committed Git checkout whose Main Booley Directory is ``<root>/<relative>``."""
     main = tmp_path / "main"
     init_repo(main)
-    (main / relative).mkdir(parents=True)
-    (main / relative / "booley.toml").write_text("", encoding="utf-8")
-    (main / "README.md").write_text("fixture\n", encoding="utf-8")
+    (main / relative / "config").mkdir(parents=True)
+    (main / relative / "config" / "booley.toml").write_text("", encoding="utf-8")
+    (main / "fixture.txt").write_text("fixture\n", encoding="utf-8")
     if toml:
         (main / "booley.toml").write_text(toml, encoding="utf-8")
     if relative == ".booley":
@@ -51,14 +51,18 @@ def snapshot(main: Path, *, relative: str = ".booley", name: str = "s1") -> Path
     """A linked worktree carrying a copy (Snapshot) of the Booley Directory."""
     import shutil
 
+    from booley.core.booley_dir_parts import WORKTREES
     from tests.project_runtime_git_support import git
 
-    worktree = main / relative / "worktrees" / name
+    source = main / relative
+    worktree = WORKTREES.under(source) / name
     git(main, "worktree", "add", "-q", "--detach", str(worktree))
+    # The Snapshot never copies the folder holding the worktrees (Common Booley State).
+    top = WORKTREES.under(Path()).parts[0]
     shutil.copytree(
-        main / relative,
+        source,
         worktree / relative,
-        ignore=shutil.ignore_patterns("worktrees"),
+        ignore=lambda directory, _names: [top] if Path(directory) == source else [],
         dirs_exist_ok=True,
     )
     return worktree
@@ -67,7 +71,7 @@ def snapshot(main: Path, *, relative: str = ".booley", name: str = "s1") -> Path
 def paired_checkout(main: Path, location: Path | None = None) -> Path:
     """A linked worktree whose ``.booley`` is a worktree of the Versioned Booley Directory.
 
-    *location* defaults to a sibling of *main*; pass ``main/.booley/worktrees/<name>``
+    *location* defaults to a sibling of *main*; pass ``main/.booley/common/worktrees/<name>``
     to register it like an Interactive Worktree.
     """
     from tests.project_runtime_git_support import git
@@ -96,36 +100,68 @@ def linked_worktree(
     Booley Directory by walk-up; ``"sandbox"`` selects main's through
     ``BOOLEY_DIR``, as the Sandbox does.
     """
-    from booley.runtime.booley_dir import reset_cache
 
     isolate_git(tmp_path, monkeypatch)
     main = main_project(tmp_path)
     if layout == "snapshot":
         worktree = snapshot(main)
     else:
-        worktree = paired_checkout(main, main / ".booley" / "worktrees" / "p1")
+        worktree = paired_checkout(main, main / ".booley" / "common" / "worktrees" / "p1")
     for root in (main, worktree):
         devcontainer = root / ".devcontainer" / "devcontainer.json"
         devcontainer.parent.mkdir(parents=True, exist_ok=True)
         devcontainer.write_text(f'{{"name": "{root.name}"}}\n', encoding="utf-8")
     if runtime == "sandbox":
         monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
-    reset_cache()
     return main, worktree
 
 
 def enter_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     """Work from a linked Snapshot worktree on the host: ``(Main Booley Directory, worktree)``.
 
-    No ``BOOLEY_DIR`` is set, the CWD is the worktree, and the resolver cache is
-    cleared, so the selected directory is the worktree's own and only the Common
-    resolver reaches main.
+    No ``BOOLEY_DIR`` is set and the CWD is the worktree, so the selected directory is
+    the worktree's own and only Common Booley State reaches main.
     """
-    from booley.runtime.booley_dir import reset_cache
 
     isolate_git(tmp_path, monkeypatch)
     main = main_project(tmp_path)
     worktree = snapshot(main)
     monkeypatch.chdir(worktree)
-    reset_cache()
     return main / ".booley", worktree
+
+
+def committed_linked_worktree(
+    root: Path, location: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> Path:
+    """Commit *root* as a Git checkout and add a detached linked worktree at *location*.
+
+    *path* is the search path with Git, for tests whose Docker fake replaced it.
+    """
+    from tests.project_runtime_git_support import git
+
+    with monkeypatch.context() as patch:
+        patch.setenv("PATH", path)
+        init_repo(root)
+        (root / "fixture.txt").write_bytes(b"fixture\n")
+        commit_all(root)
+        git(root, "worktree", "add", "-q", "--detach", str(location))
+    return location
+
+
+def assert_booley_dir_classified(booley_dir: Path, *, checkout_only: bool = False) -> None:
+    """Assert the classification table covers every entry of *booley_dir*.
+
+    Build Booley State lies only below ``build/``, which holds its ``.gitignore``
+    of ``*`` (ADR 0111). With *checkout_only* (a linked worktree's own directory),
+    also assert it holds no Common Booley State.
+    """
+    from booley.core.booley_dir_parts import BooleyDirClass, iter_booley_dir
+
+    entries = dict(iter_booley_dir(booley_dir))
+    assert [path for path, owner in entries.items() if owner is None] == []
+    source_tied = {path for path, owner in entries.items() if owner is BooleyDirClass.SOURCE_TIED}
+    assert source_tied <= {"build", ".git"}
+    if "build" in source_tied:
+        assert (booley_dir / "build" / ".gitignore").read_bytes() == b"*\n"
+    if checkout_only:
+        assert [path for path, owner in entries.items() if owner is BooleyDirClass.COMMON] == []

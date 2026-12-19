@@ -5,12 +5,11 @@ from __future__ import annotations
 import hashlib
 import re
 import tomllib
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
-from booley.core.boundary import as_dict, require_bool, require_dict
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
+from booley.core.boundary import as_dict
 
 SANDBOX_IMAGE = "booley-sandbox"
 
@@ -30,10 +29,10 @@ def project_image_name_for_identity(identity: str) -> str:
 def project_sandbox_image(project_root: Path) -> str:
     """Return the validated Project-selected Sandbox Image or the default."""
     try:
-        booley_dir = resolve_checkout_booley_dir(project_root)
+        booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     except FileNotFoundError:
         return project_image_name(project_root)
-    toml_path = booley_dir / "booley.toml"
+    toml_path = booley_dir_parts.BOOLEY_TOML.under(booley_dir)
     if not toml_path.is_file():
         return project_image_name(project_root)
     try:
@@ -42,23 +41,12 @@ def project_sandbox_image(project_root: Path) -> str:
     except (OSError, tomllib.TOMLDecodeError):
         return project_image_name(project_root)
     sandbox = as_dict(data.get("sandbox"), default={}) or {}
-    return _selected_from_config(project_root, booley_dir, sandbox)
+    return _selected_from_config(project_root, sandbox)
 
 
-def _selected_from_config(
-    project_root: Path,
-    booley_dir: Path,
-    sandbox: dict[str, object],
-) -> str:
+def _selected_from_config(project_root: Path, sandbox: dict[str, object]) -> str:
     raw = sandbox.get("image", "")
     logical = raw.strip() if isinstance(raw, str) and raw.strip() else SANDBOX_IMAGE
     if logical in {SANDBOX_IMAGE, "booley-sandbox-riscv", project_image_name(project_root)}:
         return project_image_name(project_root)
     return logical
-
-
-def parse_dashboard(data: Mapping[str, Any]) -> bool:
-    """The single strict parser for the Dashboard attachment preference."""
-    return require_bool(
-        require_dict(data.get("sandbox", {}), field="[sandbox]"), "dashboard", default=True
-    )

@@ -116,16 +116,18 @@ class Acceptance(unittest.TestCase):
         self.work = WORK / self._testMethodName
         self.work.mkdir(parents=True, exist_ok=True)
 
-    def build(self, source: str, *, main: str | None = None, coverage: bool = False) -> str:
-        args = ["verilator", "--top-module", "top", "--Mdir", "obj", "-Wno-fatal"]
+    def build(
+        self, *sources: str, top: str = "top", main: str | None = None, coverage: bool = False
+    ) -> str:
+        args = ["verilator", "--top-module", top, "--Mdir", "obj", "-Wno-fatal"]
         args += ["--cc", "--exe", "--build"] if main else ["--binary", "--timing"]
         if coverage:
             args += FLAGS
-        args += [str(FIXTURES / source)]
+        args += [str(FIXTURES / source) for source in sources]
         if main:
             args += [str(FIXTURES / main)]
         run(args, self.work)
-        return str(self.work / "obj" / "Vtop")
+        return str(self.work / "obj" / f"V{top}")
 
     def test_00_identity(self) -> None:
         version = run(["verilator", "--version"], self.work).stdout
@@ -191,17 +193,12 @@ class Acceptance(unittest.TestCase):
             stderr=subprocess.DEVNULL,
         )
         try:
-            try:
-                # Unbounded child: signal control: this code drives the Popen's terminate/kill itself
-                child.wait(timeout=scaled(0.2))
-                self.fail("hang fixture exited before termination")
-            except subprocess.TimeoutExpired:
-                self.assertEqual(terminate_and_reap(child), -signal.SIGTERM)
-        finally:
-            if child.poll() is None:
-                child.kill()
-                # Unbounded child: signal control: this code drives the Popen's terminate/kill itself
-                child.wait(timeout=_HANG_S)
+            # Unbounded child: signal control: this code drives the Popen's terminate/kill itself
+            child.wait(timeout=scaled(0.2))
+            self.fail("hang fixture exited before termination")
+        except subprocess.TimeoutExpired:
+            # terminate_and_reap kills and reaps the child whatever the outcome.
+            self.assertEqual(terminate_and_reap(child), -signal.SIGTERM)
 
     def test_05_native_per_instance_reset_and_merge(self) -> None:
         executable = self.build("coverage source.sv", main="coverage.cpp", coverage=True)
@@ -237,27 +234,10 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(records(self.work / "first.dat"), first)
 
     def test_07_generated_per_instance(self) -> None:
-        run(
-            [
-                "verilator",
-                "--binary",
-                "--timing",
-                "--top-module",
-                "harness",
-                "--Mdir",
-                "obj",
-                "-Wno-fatal",
-                *FLAGS,
-                str(FIXTURES / "coverage source.sv"),
-                str(FIXTURES / "generated_coverage.sv"),
-            ],
-            self.work,
+        executable = self.build(
+            "coverage source.sv", "generated_coverage.sv", top="harness", coverage=True
         )
-        run(
-            [str(self.work / "obj" / "Vharness"), "+verilator+coverage+file+generated.dat"],
-            self.work,
-            timeout=_HANG_S,
-        )
+        run([executable, "+verilator+coverage+file+generated.dat"], self.work, timeout=_HANG_S)
         points = records(self.work / "generated.dat")
         assert_per_instance(points)
 

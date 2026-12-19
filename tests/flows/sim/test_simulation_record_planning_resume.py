@@ -12,40 +12,38 @@ from typing import cast
 
 import pytest
 
+from booley.core.atomic_files import atomic_write_json
 from booley.flows.endpoint_admission import AdmissionGate
 from booley.flows.sim.config import parse_run_cwd_template, resolve_pre_sim_build_access
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record import SimulationCheckpointWriter
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
-    ResumeSimulationRecordPreviewRequest,
-    ResumeSimulationRecordRunRequest,
+    NewSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordCancellationError,
     SimulationRecordPolicy,
-    WorkExecutionRequest,
 )
-from booley.flows.sim.record.model import (
-    create_simulation_record_plan,
-)
-from booley.flows.sim.record.planning import manifest_digest
-from booley.flows.sim.record.resume import (
-    ValidatedManifestNode,
-    ValidatedResumeManifest,
-)
-from booley.flows.sim.record.store import SimulationRecordStore
+from booley.flows.sim.record.model import create_simulation_record_plan
+from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
+from booley.flows.sim.record.resume import ValidatedManifestNode, ValidatedResumeManifest
 from booley.flows.sim.request import SimRequest
 from booley.runtime.endpoint_execution import EXIT_CANCELLED, EXIT_ERROR
-from booley.runtime.execution_records import (
-    ExecutionId,
-)
-from booley.runtime.job_slots import (
-    CLASS_MEMORY,
-)
+from booley.runtime.execution_records import ExecutionId, execution_paths
+from booley.runtime.job_slots import CLASS_MEMORY
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
     _interrupted_simulation_record,
     _manifest_for,
     _NoEdaExecutor,
+    _own_attempt_run_directory,
+    _request,
     _SimulationRecordAdmissionEndpoint,
+    publish_record,
+    recorded_manifest,
+    recovery_of,
 )
 from tests.flows.sim.test_simulation_record_resume_diagnostics import (
     _interrupted_simulation_record as _interrupted_project_record,
@@ -59,8 +57,8 @@ def test_run_directory_parser_rejects_an_unclosed_format_field() -> None:
 
 
 def test_pre_sim_build_access_is_strict(tmp_path: Path) -> None:
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_text(
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_text(
         '[flows.sim]\npre_sim_build_access = "unsafe"\n', encoding="utf-8"
     )
     with pytest.raises(ValueError, match="pre_sim_build_access"):
@@ -69,18 +67,15 @@ def test_pre_sim_build_access_is_strict(tmp_path: Path) -> None:
 
 def _child_parent_ids(project: Path) -> set[str]:
     """Parent execution IDs named by the lane context sidecars under the Booley Directory."""
-    contexts = (project / ".booley/.runtime/executions").glob("*/context.json")
+    contexts = (project / ".booley/common/.runtime/executions").glob("*/context.json")
     return {json.loads(path.read_text())["parent_execution_id"] for path in contexts}
 
 
 @pytest.mark.parametrize("runtime_execution_id", ["b" * 32, None])
 def test_interrupted_managed_simulation_record_exact_resume_preserves_parent_identity(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    runtime_execution_id: str | None,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime_execution_id: str | None
 ) -> None:
     case = _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id)
-    assert not case.store.summary_path.exists()
     assert len(case.state.completion_order) == 3
     parent_ids = _child_parent_ids(case.project)
     # Private seam: _invocation_id is the invocation id this stub admission endpoint carries;
@@ -95,26 +90,18 @@ def test_interrupted_managed_simulation_record_exact_resume_preserves_parent_ide
     ExecutionId(next(iter(parent_ids)))
 
     case.fault_enabled[0] = False
-    summaries, outcomes = _resume_simulation_record_twice(case, runtime_execution_id)
-    assert summaries[0] == summaries[1]
+    checkpoints, outcomes = _resume_simulation_record_twice(case, runtime_execution_id)
+    assert checkpoints[0] == checkpoints[1]
     assert all(outcome.complete for outcome in outcomes)
     assert len(case.state.completion_order) == 3
-    assert case.store.load_manifest().document["origin"]["execution_id"] == (
+    assert recorded_manifest(case.store).document["origin"]["execution_id"] == (
         runtime_execution_id or ""
     )
     assert case.slots.snapshot(CLASS_MEMORY) == ([], [])
 
 
 def _resume_simulation_record_twice(case, runtime_execution_id):
-    request_args = (
-        case.validated,
-        case.plan,
-        case.project,
-        case.invocation.parent,
-        SimulationRecordPolicy(),
-        case.invocation,
-    )
-    summaries = []
+    checkpoints = []
     outcomes = []
     for _ in range(2):
         with AdmissionGate(
@@ -122,69 +109,56 @@ def _resume_simulation_record_twice(case, runtime_execution_id):
         ).enter() as admission:
             outcomes.append(
                 case.simulation_record.run(
-                    ResumeSimulationRecordRunRequest(*request_args, admission)
+                    NewSimulationRecordRunRequest(
+                        case.plan,
+                        case.project,
+                        case.invocation.parent,
+                        SimulationRecordPolicy(),
+                        record_directory=case.store.root,
+                        invocation_directory=case.invocation,
+                        admission=admission,
+                    )
                 )
             )
-        summaries.append(case.store.summary_path.read_bytes())
-    return summaries, outcomes
+        checkpoints.append((case.store.root.parent / "simulation.json").read_bytes())
+    return checkpoints, outcomes
 
 
 def _seed_authenticated_states(
-    store: SimulationRecordStore, project: Path, executor: _NoEdaExecutor
+    store: SimulatorBundleStore, project: Path, executor: _NoEdaExecutor
 ) -> None:
-    manifest = store.load_manifest()
+    """Leave the first work item complete and the second interrupted."""
+    manifest = recorded_manifest(store)
+    writer = SimulationCheckpointWriter.open(store.root.parent, manifest, checkout_root=project)
     items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
     for index, item in enumerate(items[:2]):
-        attempt_id = str(uuid.uuid4())
         item_id = cast(str, item["work_item_id"])
-        digest = item_id.rsplit(":", 1)[-1]
-        item_root = store.root / "work-items" / f"{cast(int, item['ordinal']) + 1:04d}-{digest}"
-        directory = item_root / "attempts" / f"0001-{attempt_id}"
-        directory.mkdir(parents=True)
-        request = WorkExecutionRequest(
-            store,
-            manifest,
-            item,
-            attempt_id,
-            1,
-            directory,
-            1,
-            SimulationRecordPolicy(),
-            _admission(),
-            project,
-        )
-        attempt, build_attempt, build_result, result = executor.documents(request, validate=False)
+        request = _request(store, manifest, item, project, invocation=1)
+        attempt, build_attempt, build_result, result = executor.documents(request)
         executor.calls += 1
-        build_root = directory / "private-build"
-        build_root.mkdir()
-        (directory / "attempt.json").write_bytes(attempt.canonical_bytes())
-        (build_root / "build-attempt.json").write_bytes(build_attempt.canonical_bytes())
-        (build_root / "build-result.json").write_bytes(build_result.canonical_bytes())
+        build_root = executor.build_directory(request)
+        build_root.mkdir(parents=True, exist_ok=True)
+        store.publish_build_attempt(build_root, build_attempt)
+        store.publish_build_result(build_root, build_result)
+        writer.record_active_attempt(attempt)
         if index < 1:
-            (item_root / "result.json").write_bytes(result.canonical_bytes())
+            writer.record_result(item_id, result)
 
 
-def _resume_request(store: SimulationRecordStore, project: Path):
-    manifest = store.load_manifest()
-    validated = ValidatedResumeManifest(
-        ValidatedManifestNode(store.manifest_path, manifest, manifest_digest(manifest)),
+def _validated_manifest(store: SimulatorBundleStore) -> ValidatedResumeManifest:
+    manifest = recorded_manifest(store)
+    return ValidatedResumeManifest(
+        ValidatedManifestNode(
+            store.root.parent / "simulation.json", manifest, manifest_digest(manifest)
+        ),
         (),
-        (),
-    )
-    return ResumeSimulationRecordPreviewRequest(
-        validated=validated,
-        current_plan=create_simulation_record_plan(manifest),
-        project_root=project,
-        report_root=None,
-        policy=SimulationRecordPolicy(),
     )
 
 
 # Windows CI: 3x the slowest observed duration (tests/timeout_headroom.py).
 @pytest.mark.timeout(90)
-def test_maximum_simulation_record_previews_authenticated_mixed_resume_without_eda(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_maximum_simulation_record_inspects_mixed_resume_without_eda(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(os, "fsync", lambda _descriptor: None)
     manifest = _manifest_for(tuple(f"case_{index:04d}" for index in range(1_000)))
@@ -192,72 +166,60 @@ def test_maximum_simulation_record_previews_authenticated_mixed_resume_without_e
     project.mkdir()
     (project / ".booley").mkdir()
     invocation = tmp_path / "reports" / "sim" / "1"
-    store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(invocation / "targets" / "sim" / "record")
+    publish_record(store.root, manifest, tmp_path)
     executor = _NoEdaExecutor()
     _seed_authenticated_states(store, project, executor)
-    recovery = store.scan()
-    assert (len(recovery.complete), len(recovery.interrupted), len(recovery.pending)) == (
+    recovery = recovery_of(store)
+    assert (len(recovery.completed), len(recovery.interrupted), len(recovery.pending)) == (
         1,
         1,
         998,
     )
-    request = _resume_request(store, project)
-    status = SimulationRecord().inspect_resume(request.validated)
+    validated = _validated_manifest(store)
 
     started = time.monotonic()
-    first = store.regenerate_summary()
-    preview = SimulationRecord().preview(request)
+    status = SimulationRecord().inspect_resume(validated)
     elapsed = time.monotonic() - started
-    first_bytes = store.summary_path.read_bytes()
-    second = store.regenerate_summary()
 
     assert executor.calls == 2
-    assert status.manifest_path == store.manifest_path
-    assert status.manifest_sha256 == store.manifest_sha256()
-    assert status.completed == recovery.complete
+    assert status.manifest_path == store.root.parent / "simulation.json"
+    assert status.manifest_sha256 == manifest_digest(manifest)
+    assert status.completed == recovery.completed
     assert status.interrupted == recovery.interrupted
     assert status.pending == recovery.pending
-    assert (
-        len(preview.recovery.completed),
-        len(preview.recovery.interrupted),
-        len(preview.recovery.pending),
-    ) == (
-        1,
-        1,
-        998,
-    )
-    assert first == second
-    assert store.summary_path.read_bytes() == first_bytes
     assert elapsed < scaled(15)
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_resume_endpoint_refreshes_recovery_after_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    cancelled: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, cancelled: bool
 ) -> None:
-    reports, manifest, _executions = _interrupted_project_record(tmp_path, monkeypatch)
-    store = SimulationRecordStore(manifest.parent)
-    pending_before = store.scan().pending
+    reports, sim_json, _executions = _interrupted_project_record(tmp_path, monkeypatch)
+    store = SimulatorBundleStore(sim_json.parent / "record")
+    pending_before = recovery_of(store).pending
     assert pending_before
 
     def fail_after_attempts(_executor: object, _request: object) -> None:
-        # Every still-pending item gets an attempt directory before the run fails.
-        for item_id in store.scan().pending:
-            store.allocate_attempt_directory(item_id, str(uuid.uuid4()))
+        # Every still-pending item gets an interrupted attempt before the run fails.
+        doc = json.loads(sim_json.read_text(encoding="utf-8"))
+        for entry in doc["checkpoint"]["work_item_states"]:
+            if entry["state"] == "pending":
+                store.allocate_attempt_directory(entry["work_item_id"], "interrupted")
+                entry["state"] = "running"
+                entry["attempt_count"] = 1
+        sim_json.write_text(json.dumps(doc), encoding="utf-8")
         if cancelled:
             raise SimulationRecordCancellationError("cancelled")
         raise OSError("failed")
 
     monkeypatch.setattr(
-        "booley.flows.sim.flow_resume.OrdinaryHdlSerialExecutor.execute", fail_after_attempts
+        "booley.flows.sim.execution.record_executor.SimulationRecordExecutor.execute",
+        fail_after_attempts,
     )
 
     result = SimulateFlow().execute(
-        SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports)
+        SimRequest(resume_from=sim_json, work_dir=tmp_path, report_dir=reports)
     )
 
     # The detail shows what the failed run left behind, not the pre-run view.
@@ -265,67 +227,115 @@ def test_resume_endpoint_refreshes_recovery_after_failure(
     assert result.outcome.detail["completed"] == []
     assert result.outcome.detail["pending"] == []
     assert result.outcome.detail["interrupted"] == [
-        item["work_item_id"] for item in store.load_manifest().document["work_items"]
+        item["work_item_id"] for item in recorded_manifest(store).document["work_items"]
     ]
 
 
-def test_resume_execution_uses_a_fresh_scan_after_preview(tmp_path: Path) -> None:
+@pytest.mark.parametrize("via_batch", [False, True], ids=["run", "iter_batch"])
+def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path, via_batch: bool) -> None:
     project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    first_invocation = tmp_path / "reports" / "sim" / "1"
-    store = SimulationRecordStore(first_invocation / "targets" / "sim" / "record")
-    store.publish_manifest(_manifest_for(("smoke",)))
-    preview_request = _resume_request(store, project)
+    (project / ".booley").mkdir(parents=True)
+    store = SimulatorBundleStore(tmp_path / "reports/sim/1/targets/sim/record")
+    publish_record(store.root, _manifest_for(("a", "b", "c")), project)
+    _seed_authenticated_states(store, project, _NoEdaExecutor())  # complete, interrupted
+    manifest_bytes = canonical_json_bytes(recorded_manifest(store).document)
+    document = json.loads(manifest_bytes)
+    del document["fingerprints"]
+    # What a re-planned new run of the same workload differs in.
+    document |= {
+        "simulation_record_id": str(uuid.uuid4()),
+        "created_at": "2026-11-27T00:00:00Z",
+        "origin": {"execution_id": "", "invocation_id": 2},
+    }
+    replanned = create_simulation_record_plan(finalize_manifest(document))
+    simulation = store.root.parent / "simulation.json"
+    envelope = json.loads(simulation.read_bytes())
+    # The checkpoint was first written inside a v4 envelope.
+    envelope |= {"$schema": "booley.simulation-projection/v4", "simulation_record_manifest": {}}
+    atomic_write_json(simulation, envelope)
 
-    preview = SimulationRecord().preview(preview_request)
-    assert preview.recovery.pending
-
-    first_executor = _NoEdaExecutor()
-    first_outcome = SimulationRecord(first_executor).run(
-        ResumeSimulationRecordRunRequest(
-            preview_request.validated,
-            preview_request.current_plan,
+    for number, ran in ((2, 2), (3, 0)):
+        executor = _NoEdaExecutor()
+        request = NewSimulationRecordRunRequest(
+            replanned,
             project,
             None,
             SimulationRecordPolicy(),
-            tmp_path / "reports" / "sim" / "2",
+            tmp_path / f"reports/sim/{number}",
             _admission(),
+            record_directory=store.root,
         )
-    )
-    assert first_executor.calls == 1
-    assert first_outcome.recovery.pending == ()
-
-    manifest_bytes = store.manifest_path.read_bytes()
-    second_executor = _NoEdaExecutor()
-    second_outcome = SimulationRecord(second_executor).run(
-        ResumeSimulationRecordRunRequest(
-            preview_request.validated,
-            preview_request.current_plan,
-            project,
-            None,
-            SimulationRecordPolicy(timeout_seconds=42, build_timeout_seconds=17),
-            tmp_path / "reports" / "sim" / "3",
-            _admission(),
+        coordinator = SimulationRecord(executor)
+        outcome = (
+            next(coordinator.iter_batch([request])) if via_batch else coordinator.run(request)
         )
+        assert executor.calls == ran
+        assert outcome.recovery.manifest_path == store.root.parent / "simulation.json"
+        assert len(outcome.recovery.completed) == 3
+
+    assert canonical_json_bytes(recorded_manifest(store).document) == manifest_bytes
+    continued = json.loads(simulation.read_bytes())
+    assert continued["$schema"] == "booley.simulation-projection/v5"
+    assert "simulation_record_manifest" not in continued
+
+
+@pytest.mark.parametrize("write", [SimulationRecord.publish_new, SimulationRecord.run])
+def test_a_continued_record_without_its_checkpoint_is_refused(tmp_path: Path, write) -> None:
+    project = tmp_path / "project"
+    (project / ".booley").mkdir(parents=True)
+    store = SimulatorBundleStore(tmp_path / "reports/sim/1/targets/sim/record")
+    store.root.mkdir(parents=True)
+    request = NewSimulationRecordRunRequest(
+        create_simulation_record_plan(_manifest_for(("a",))),
+        project,
+        None,
+        SimulationRecordPolicy(),
+        tmp_path / "reports/sim/2",
+        _admission(),
+        record_directory=store.root,
     )
 
-    assert second_executor.calls == 0
-    assert second_outcome.recovery.completed == first_outcome.recovery.completed
+    with pytest.raises(SimulationRecordIntegrityError):
+        write(SimulationRecord(_NoEdaExecutor()), request)
 
-    assert store.manifest_path.read_bytes() == manifest_bytes
+    assert not (store.root.parent / "simulation.json").exists()
 
 
-def test_resume_inspection_scans_the_validated_manifest_without_rereading(
-    tmp_path: Path,
+def test_resume_recovers_interrupted_lanes_before_it_runs_pending_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = SimulationRecordStore(
-        tmp_path / "reports" / "sim" / "1" / "targets" / "sim" / "record"
-    )
-    store.publish_manifest(_manifest_for(("smoke",)))
-    validated = _resume_request(store, tmp_path).validated
-    store.manifest_path.unlink()
+    project = tmp_path / "project"
+    (project / ".booley").mkdir(parents=True)
+    store = SimulatorBundleStore(tmp_path / "reports/sim/1/targets/sim/record")
+    manifest = _manifest_for(("smoke",))
+    publish_record(store.root, manifest, tmp_path)
+    item = manifest.document["work_items"][0]
+    interrupted = _request(store, manifest, item, project, invocation=1)
+    attempt = _NoEdaExecutor().documents(interrupted)[0]
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, checkout_root=project
+    ).record_active_attempt(attempt)
+    lane = uuid.uuid4().hex
+    run_directory, _ = _own_attempt_run_directory(tmp_path, store, item["work_item_id"], lane)
+    record = execution_paths(ExecutionId(lane), booley_dir=project / ".booley").record
+    record.parent.mkdir(parents=True)
+    atomic_write_json(record, {"state": "waiting", "tree_terminal": False})
+    # Patched: no public entry point makes a child's recovery fail.
+    monkeypatch.setattr(ChildExecutionRegistry, "cancel", lambda _registry, _execution_id: False)
+    executor = _NoEdaExecutor()
 
-    status = SimulationRecord().inspect_resume(validated)
+    with pytest.raises(SimulationRecordIntegrityError, match="recovery is incomplete"):
+        SimulationRecord(executor).run(
+            NewSimulationRecordRunRequest(
+                create_simulation_record_plan(manifest),
+                project,
+                None,
+                SimulationRecordPolicy(),
+                record_directory=store.root,
+                invocation_directory=tmp_path / "reports/sim/2",
+                admission=_admission(),
+            )
+        )
 
-    assert status.manifest_sha256 == validated.sha256
+    assert executor.calls == 0
+    assert run_directory.exists()

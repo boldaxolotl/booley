@@ -11,8 +11,8 @@ from abc import abstractmethod
 
 from booley.flows import endpoint_cli, endpoint_session
 from booley.flows.cli_selection import CliInvocation
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.endpoint_state import EndpointState
+from booley.flows.prepared_invocation import PreparedExecution
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 
 
@@ -52,8 +52,7 @@ class EndpointContext(EndpointState):
         return "\n".join(v for v in values if v)
 
     def _prepare_cli_execution(
-        self,
-        argv: list[str] | None,
+        self, argv: list[str] | None
     ) -> PreparedExecution | EndpointOutcome:
         self._console_publication_requested = True
         self.parse_args(argv)

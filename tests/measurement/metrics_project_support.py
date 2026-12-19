@@ -9,12 +9,9 @@ _SIM_CORE = (
     "    flow_options: {{tool: verilator}}\n    toplevel: top\n"
 )
 
-# The example ``metrics.toml`` of issue #3045, verbatim.
+# The example ``metrics.toml`` of issue #3045, without its ``[defaults.coverage]`` test bound (#7377).
 EXAMPLE_METRICS = """\
 [defaults.sim]
-tests_failed_max = 0
-
-[defaults.coverage]
 tests_failed_max = 0
 
 [synth_core.synth]
@@ -53,9 +50,9 @@ def write_metrics_project(root: Path, metrics: str | None = None) -> Path:
     ``metrics.toml`` when given. Returns the Project root.
     """
     data = root / ".booley"
-    data.mkdir(parents=True, exist_ok=True)
-    (data / "booley.toml").write_bytes(b"[project]\n")
-    (data / "tests.toml").write_bytes(
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_bytes(b"[project]\n")
+    (data / "config" / "tests.toml").write_bytes(
         b'[sim_core]\ntests = ["smoke"]\n[sim_two]\ntests = ["a", "b"]\n'
     )
     for name in ("synth_core", "sim_core", "sim_fifo", "sim_two"):
@@ -65,7 +62,7 @@ def write_metrics_project(root: Path, metrics: str | None = None) -> Path:
         text = _SIM_CORE.format(vlnv=f"vendor:{vendor}:x:1.0", target="shared")
         (root / f"shared_{vendor}.core").write_bytes(text.encode())
     if metrics is not None:
-        (data / "metrics.toml").write_bytes(metrics.encode())
+        (data / "config" / "metrics.toml").write_bytes(metrics.encode())
     return root
 
 
@@ -97,10 +94,14 @@ def write_listing_project(root: Path) -> Path:
     write_metrics_project(root)
     (root / "synth_core.core").write_bytes(_YOSYS_CORE.encode())
     (root / "sim_icarus.core").write_bytes(_ICARUS_CORE.encode())
-    (root / ".booley" / "tests.toml").write_bytes(_LISTING_TESTS.encode())
+    (root / ".booley" / "config" / "tests.toml").write_bytes(_LISTING_TESTS.encode())
     return root
 
 
 def fill_listing(listing: str, value: int = 1) -> str:
     """The listing as a ``metrics.toml``: *value* typed after every empty ``key =``."""
     return listing.replace(" =  #", f" = {value}  #") + "\n"
+
+
+SYNTH = "[synth_core.synth]\n"
+AREA = "area_kge_max = 60\n"

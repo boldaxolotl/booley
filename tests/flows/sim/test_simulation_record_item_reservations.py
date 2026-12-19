@@ -3,19 +3,22 @@
 The Flow keeps one reservation for its
 shared builds, then drops to zero and each later item takes a claim of its own
 (#3773: one lane per core, the claims decide how many run at once).
-The Simulation Record, slot store, Flow claim and foreign Jobs are real; only the
-simulators are fake.
+The Simulation Record, slot store and Flow claim are real and the simulators are fake.
+The slot clock is fake too; the lane step machine's scenarios also control process
+liveness, waits and thread order, with its actors as the foreign Jobs.
 """
 
 from __future__ import annotations
 
 import contextvars
+import functools
+import inspect
 import json
 import os
 import threading
-import time
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,45 +26,35 @@ from typing import Any
 
 import pytest
 
-from booley.core.file_lock import acquire_file_lock
-from booley.flows import endpoint_admission
+from booley.core.timefmt import utc_now_rfc3339
+from booley.flows import endpoint_admission, memory_admission
 from booley.flows.endpoint_admission import AdmissionContext, AdmissionGate
 from booley.flows.endpoint_session import _attach_memory_warning
 from booley.flows.job_estimates import JobRequest
-from booley.flows.memory_admission import MemorySizing, job_thread_count
-from booley.flows.sim.build_session import (
-    SimulationBuildLeaseStoppedError,
-    SimulationBuildLeaseTimeoutError,
-    SimulationBuildSession,
-    simulation_build_slot,
-)
-from booley.flows.sim.record import capacity
-from booley.flows.sim.record.capacity import LeaseLostError, SimulationRecordCapacity
+from booley.flows.memory_admission import MemorySizing, job_thread_count, measure_memory_claim
+from booley.flows.sim import build_session
+from booley.flows.sim.build_session import SimulationBuildLeaseTimeoutError
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record import capacity, coordinator
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.capacity import SimulationRecordCapacity
+from booley.flows.sim.record.checkpoint import SimulationCheckpointWriter
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
-    ResumeSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordPolicy,
 )
-from booley.flows.sim.record.model import (
-    SimulationRecordManifest,
-    create_simulation_record_plan,
-)
+from booley.flows.sim.record.model import SimulationRecordManifest, create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
-from booley.flows.sim.record.scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
-from booley.flows.sim.record.store import SimulationRecordStore
+from booley.flows.sim.record.scheduler import ScheduledAttempt
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.runtime import job_slots, oom_priority
-from booley.runtime.endpoint_execution import (
-    EndpointOutcome,
-    job_attempt,
-    job_stopped_after_oom,
-    note_job_oom_kill,
-)
+from booley.runtime import job_slots, resource_history
+from booley.runtime.endpoint_execution import EndpointOutcome, job_attempt, note_job_oom_kill
+from booley.runtime.execution_records import execution_paths
 from booley.runtime.job_slots import (
     CLASS_MEMORY,
+    ROLE_INTERACTIVE,
     ClaimAbortedError,
     ClaimLostError,
     MemoryClaim,
@@ -75,19 +68,37 @@ from tests.flows.sim.simulation_record_test_support import (
     _parallel_environment,
     _ParallelExecution,
     _ParallelGroup,
-    _remove_child_lease,
     _scheduled_attempt,
-    _validated_simulation_record,
-    _wait_until,
+    announced_attempts,
+    committed_results,
+    publish_record,
+    recorded_manifest,
+    recovery_of,
 )
 from tests.flows.test_endpoint_admission import _selection_prepared
+from tests.job_slot_steps import (
+    DRAIN_STEP_CAP,
+    Actor,
+    FakeProcessWorld,
+    StepEvent,
+    Worker,
+    stepped_file_lock_wait,
+    stepped_turn,
+    thread_name,
+)
 from tests.memory_budget_support import pin_budget
-from tests.oom_priority_support import FakeProc
-from tests.time_budget import hang_guard_s
+from tests.test_job_slot_lane_step_machine import (
+    _PARENT_EXECUTION,
+    LaneStepMachine,
+    ScheduledRun,
+    _no_inherited_execution,  # noqa: F401 -- an autouse fixture of the lane step machine
+    _stepped_record_lock,  # noqa: F401 -- an autouse fixture of the lane step machine
+    _waits,
+    build_machine,  # noqa: F401 -- a fixture
+)
 
 NAMES = ("alpha", "beta", "gamma")
 BUDGET_MIB = 1000.0
-_SETTLE_S = 0.3  # time to wait for a wrong extra queued claim to appear
 # History peaks (MiB); the estimator adds 25 %. The build is the largest phase.
 PREPARE_PEAK = 50.0  # FuseSoC setup (#3787): every item runs it, so every item reserves it
 BUILD_PEAK = 400.0
@@ -121,6 +132,27 @@ def _sizer(selector: str, runs: Sequence[object], flags: tuple[str, ...]) -> Job
     return JobRequest("sim", selector, test_runs=tuple(run.name for run in runs), flags=flags)  # type: ignore[attr-defined]
 
 
+def _inject_oom_kill(command: str) -> None:
+    """Note an OOM kill of *command* in the current attempt, with the revision's own arguments.
+
+    The kill is named by its command where ``note_job_oom_kill`` takes one.
+    """
+    if "command" in inspect.signature(note_job_oom_kill).parameters:
+        note_job_oom_kill(command)
+    else:
+        note_job_oom_kill()
+
+
+def _flow_attempt() -> AbstractContextManager[Any]:
+    """The Flow's own attempt, opened with the revision's own arguments.
+
+    An attempt that stops its commands after a kill is asked for where ``job_attempt`` offers it.
+    """
+    if "stop_on_oom" in inspect.signature(job_attempt).parameters:
+        return job_attempt(stop_on_oom=True)
+    return job_attempt()
+
+
 class _ObservedGroup(_ParallelGroup):
     """A fake simulator group that reports to its scenario while an item runs."""
 
@@ -131,7 +163,7 @@ class _ObservedGroup(_ParallelGroup):
         if getattr(self.state, "kill_build", False):
             # The OOM killer took the compiler of the item that builds: the build fails.
             self.state.kill_build = False
-            note_job_oom_kill()
+            _inject_oom_kill("make (sim_build, Target sim)")
             return SimpleNamespace(passed=False)
         return super().compile()
 
@@ -166,22 +198,33 @@ class _Scenario:
     admission: AdmissionContext
     store: job_slots.SlotStore
     seen: dict[str, dict[str, list[object]]] = field(default_factory=dict)
+    # Every attempt the executor announced to the checkpoint.
+    attempts: list[Mapping[str, Any]] = field(default_factory=list)
     hooks: dict[str, Callable[[], None]] = field(default_factory=dict)
     # Per item: does its own child execution hold a Memory Reservation while it runs?
     holds_own: dict[str, bool] = field(default_factory=dict)
     # Item name -> how many of its next launches the OOM killer takes; each launch's own
-    # claim (``(run_alone, queue_reason)``) and whether it was killed, in launch order.
+    # claim (``(run_alone, killed)``) and whether it was killed, in launch order.
     kills: dict[str, int] = field(default_factory=dict)
-    launches: dict[str, list[tuple[bool, str | None, bool]]] = field(default_factory=dict)
+    launches: dict[str, list[tuple[bool, bool]]] = field(default_factory=dict)
     # Per item: the Job thread count it saw while it ran (``None`` when it has none).
     threads: dict[str, int | None] = field(default_factory=dict)
-    # Memory claims held before the Flow was admitted, so the Flow's own count is below the cores.
-    early_holders: list[job_slots.SlotToken] = field(default_factory=list)
+    # Per item: the Memory Reservation its commands saw held (``None`` when it ran alone).
+    held_mb: dict[str, float | None] = field(default_factory=dict)
     # Items running now, the most at once, and the Simulation Record lane threads that ran items.
     active: int = 0
     peak: int = 0
     lanes: set[str] = field(default_factory=set)
     _gate: threading.Lock = field(default_factory=threading.Lock)
+    # Step-machine scenarios: each idle item's thread and scope, the items that closed with a
+    # cancelled scope, the record's outcomes and each lane execution's own token.
+    idle: dict[str, tuple[Worker, Any]] = field(default_factory=dict)
+    cancelled: list[str] = field(default_factory=list)
+    outcomes: list[Any] = field(default_factory=list)
+    # Lane threads ``pause_admitted`` held before they counted threads, in admission order.
+    admitted: list[Worker] = field(default_factory=list)
+    pause_admitted: bool = False
+    flow_attempt: Any = None
 
     @property
     def flow_token(self) -> job_slots.SlotToken:
@@ -203,22 +246,19 @@ class _Scenario:
             token.execution_id == own_id for token in holders
         )
         self.threads[name] = job_thread_count()
+        self.held_mb[name] = memory_admission.held_reservation_mb()
         if name in self.hooks:
             self.hooks[name]()
         own = [token for token in holders if token.execution_id == own_id and own_id is not None]
         killed = self.kills.get(name, 0) > 0
         with self._gate:
             self.launches.setdefault(name, []).append(
-                (
-                    bool(own and own[0].memory is not None and own[0].memory.run_alone),
-                    own[0].queue_reason if own else None,
-                    killed,
-                )
+                (bool(own and own[0].memory is not None and own[0].memory.run_alone), killed)
             )
             if killed:
                 self.kills[name] -= 1
         if killed:
-            note_job_oom_kill()
+            _inject_oom_kill("verilator (sim_run, Target sim)")
         return killed
 
     @contextmanager
@@ -234,8 +274,8 @@ class _Scenario:
             with self._gate:
                 self.active -= 1
 
-    def record(self) -> SimulationRecordStore:
-        return SimulationRecordStore(self.tmp_path / "reports" / "000001" / "targets/sim/record")
+    def record(self) -> SimulatorBundleStore:
+        return SimulatorBundleStore(self.tmp_path / "reports" / "000001" / "targets/sim/record")
 
     def request(
         self, manifest: SimulationRecordManifest, number: int = 1
@@ -252,17 +292,21 @@ class _Scenario:
         )
 
     def simulation_record(self) -> SimulationRecord:
-        executor = OrdinaryHdlSerialExecutor(
+        executor = SimulationRecordExecutor(
             invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
             execution_factory=lambda _options: _ObservedExecution(self.state),  # type: ignore[arg-type,return-value]
         )
         return SimulationRecord(executor, work_item_request=_sizer)
 
 
+# ``_scenario``'s keyword options -> a scenario over the test's lane step machine.
+_Stepped = Callable[..., AbstractContextManager[_Scenario]]
+
+
 def _own_lanes(scenario: _Scenario) -> list[bool]:
     """Per item in manifest order: did it run as a lane of its own (child execution)?"""
-    paths = sorted(scenario.record().root.glob("work-items/*/attempts/*/attempt.json"))
-    return [json.loads(path.read_bytes())["child_execution_id"] is not None for path in paths]
+    attempts = sorted(scenario.attempts, key=lambda a: (a["work_item_id"], a["attempt_ordinal"]))
+    return [attempt["child_execution_id"] is not None for attempt in attempts]
 
 
 def _held(token: job_slots.SlotToken) -> object:
@@ -279,15 +323,14 @@ def _scenario(
     flow_requests: Sequence[JobRequest] | None = FLOW_REQUESTS,
     history: Sequence[dict] = (),
     cores: int = 1,
-    held_at_admission: int = 0,
+    machine: LaneStepMachine | None = None,
 ) -> Iterator[_Scenario]:
     """The Flow of a Simulation Record, admitted under a 1,000 MiB Memory Budget on *cores* cores.
 
-    *held_at_admission* 50 MiB claims are held (``early_holders``) when the Flow is admitted.
+    With a *machine*, its Simulation Record process R is the Flow, over the stepped slots.
     """
     tmp_path.mkdir(parents=True, exist_ok=True)
-    project, state = _parallel_environment(tmp_path, "beta", 0)
-    state.barrier = threading.Barrier(1)  # one item at a time: nothing waits for a peer
+    project, state = _parallel_environment(tmp_path)
     booley_dir = project / ".booley"
     pin_budget(monkeypatch, 1000)
     # The container's cores, as the CPU budget reads them (affinity bounded by the cgroup quota).
@@ -295,11 +338,11 @@ def _scenario(
     # argument sets the core count.
     monkeypatch.setattr("booley.runtime.cpu_budget._affinity_cpu_count", lambda: cores)
     monkeypatch.setattr("booley.runtime.cpu_budget._cgroup_cpu_count", lambda _read_text: None)
-    path = booley_dir / "runtime" / "resources" / "history.json"
+    path = booley_dir / "common" / "runtime" / "resources" / "history.json"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"$schema": SCHEMA, "records": list(history)}), encoding="utf-8")
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(
             select=lambda *_args, **_kwargs: state.handle,
             # A synthesis Job plans its tools from the Target's flow options.
@@ -309,102 +352,219 @@ def _scenario(
     # Private seam: the fake simulators stand in for the Pre-Sim hook runner, which has no public
     # injection point on the executor.
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution._run_hook", lambda *_args, **_kwargs: None
+        "booley.flows.sim.execution.record_executor.run_pre_sim_commands",
+        lambda *_args, **_kwargs: None,
     )
-    monkeypatch.setattr("booley.runtime.job_slots.LEASE_RENEW_INTERVAL_SECONDS", 0.01)
-    # A fake /proc with no process: ranking never touches the worker's real OOM priority.
-    monkeypatch.setattr("booley.runtime.oom_priority.PROC", FakeProc())
     monkeypatch.setenv("BOOLEY_RUNTIME_EXECUTION_ID", "a" * 32)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
     monkeypatch.delenv(job_slots.INHERITED_SLOT_ENV, raising=False)
-    monkeypatch.setattr(endpoint_admission, "resolve_common_booley_dir", lambda: booley_dir)
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     prepared = (
         None
         if flow_requests is None
         else SimpleNamespace(invocation=SimpleNamespace(job_requests=lambda: tuple(flow_requests)))
     )
+    if machine is not None:
+        admission = _machine_admission(machine, monkeypatch, booley_dir, flow_requests)
+        scenario = _Scenario(tmp_path, project, state, admission, machine.record.store)
+        scenario.attempts = announced_attempts(monkeypatch)
+        state.observe, state.running = scenario.observe, scenario.running
+        _pause_admitted_lanes(monkeypatch, scenario, machine)
+        yield scenario
+        return
+    # A lease clock that never moves: no lease expires.
+    clocked = functools.partial(job_slots.SlotStore, now=FakeProcessWorld().now)
+    monkeypatch.setattr(job_slots, "SlotStore", clocked)  # boundary: the slot stores' clock
     store = job_slots.SlotStore(job_slots.slots_dir(booley_dir))
-    early = [
-        store.acquire(
-            CLASS_MEMORY,
-            pid=os.getpid(),
-            memory=MemoryClaim(budget_mb=BUDGET_MIB, reservation_mb=50.0),
-            poll_interval=0.01,
-        )
-        for _ in range(held_at_admission)
-    ]
     with AdmissionGate(AsicSynthesizeFlow(), prepared).enter() as admission:  # type: ignore[arg-type]
-        scenario = _Scenario(tmp_path, project, state, admission, store, early_holders=early)
+        scenario = _Scenario(tmp_path, project, state, admission, store)
+        scenario.attempts = announced_attempts(monkeypatch)
         state.observe = scenario.observe
         state.running = scenario.running
         yield scenario
 
 
-class _ForeignJob:
-    """A Job of another process: it queues for a claim and holds it until released.
+def _machine_admission(
+    machine: LaneStepMachine,
+    monkeypatch: pytest.MonkeyPatch,
+    booley_dir: Path,
+    flow_requests: Sequence[JobRequest] | None,
+) -> AdmissionContext:
+    """R admitted as the Flow: ``AdmissionGate`` would name this process's real PID."""
+    store = machine.record.store
+    assert machine.record.flow_token is not None
+    store.release(machine.record.flow_token)
+    token = store.acquire(
+        CLASS_MEMORY,
+        pid=machine.record.pid,
+        execution_id=_PARENT_EXECUTION,
+        memory=measure_memory_claim(booley_dir, flow_requests).claim,
+    )
+    # Private: the builder AdmissionGate names a lost Flow slot with.
+    cause = endpoint_admission._admission_cancellation_cause(store, token)
+    stepped = functools.partial(
+        coordinator.BoundedSimulationRecordScheduler,
+        clock=machine.world.now,
+        event=lambda: StepEvent(machine.scheduler),
+        take_turn=stepped_turn(machine.scheduler),
+    )
+    monkeypatch.setattr(  # boundary: the lane scheduler's clock and waits
+        coordinator, "BoundedSimulationRecordScheduler", stepped
+    )
+    monkeypatch.setattr(  # boundary: the Simulation slot's file-lock wait
+        build_session, "wait_for_file_lock", stepped_file_lock_wait
+    )
+    # I7 knows R's machine lanes only; this record's lanes keep theirs in the project.
+    machine.scheduler.checks.remove(machine._check_execution_entries)
+    return AdmissionContext(
+        "managed",
+        store,
+        token,
+        ROLE_INTERACTIVE,
+        _PARENT_EXECUTION,
+        None,
+        # The unstepped scope watchers must not scan the stepped slots between steps.
+        lambda: machine.scheduler.owns_caller() and cause() is not None,
+        cause,
+        memory_sizing=MemorySizing(booley_dir),
+    )
 
-    ``started_after`` lists the items finished when its claim started (``None``
-    while it has not started).
+
+def _pause_admitted_lanes(
+    monkeypatch: pytest.MonkeyPatch, scenario: _Scenario, machine: LaneStepMachine
+) -> None:
+    """For ``pause_admitted``, hold each lane before it counts threads: no public entry point
+    stops there.
     """
+    acquire = scenario.store.acquire
 
-    def __init__(self, scenario: _Scenario, claim: MemoryClaim) -> None:
-        self.started_after: list[str] | None = None
-        self._scenario = scenario
-        self._release = threading.Event()
-        self._thread = threading.Thread(target=self._run, args=(claim,), daemon=True)
-        self._thread.start()
-        _wait_until(lambda: bool(scenario.store.snapshot(CLASS_MEMORY)[1]))
+    def remember(*args: Any, **kwargs: Any) -> job_slots.SlotToken:
+        token = acquire(*args, **kwargs)
+        if scenario.pause_admitted:
+            scenario.admitted.append(machine.scheduler.current_worker())
+            machine.scheduler.await_command()
+        return token
 
-    def _run(self, claim: MemoryClaim) -> None:
-        store = self._scenario.store
+    monkeypatch.setattr(scenario.store, "acquire", remember)
+
+
+def _step(machine: LaneStepMachine, until: Callable[[], bool]) -> None:
+    """Grant runnable threads before waiting ones, which take turns, until *until*."""
+    turns: Counter[Worker] = Counter()
+    for _ in range(DRAIN_STEP_CAP):
+        if until():
+            return
+        parked = machine.scheduler.parked()
+        if not parked:
+            break
+        worker = min(parked, key=lambda w: (_waits(w), turns[w], thread_name(w)))
+        turns[worker] += _waits(worker)
+        machine.scheduler.grant(worker)
+    raise AssertionError("the schedule did not get there")
+
+
+def _step_past_waits(machine: LaneStepMachine) -> None:
+    """Step until every waiting thread has tried again at least twice."""
+    seen: set[tuple[Worker, int]] = set()
+
+    def tried() -> bool:
+        parked = machine.scheduler.parked()
+        seen.update((w, w.steps) for w in parked if _waits(w))
+        return all(sum(worker is w for worker, _ in seen) > 2 for w in parked)
+
+    _step(machine, tried)
+
+
+def _start_record(
+    machine: LaneStepMachine,
+    scenario: _Scenario,
+    manifests: Sequence[SimulationRecordManifest],
+    record: SimulationRecord | None = None,
+) -> ScheduledRun:
+    """R publishes and runs a Simulation Record of each manifest, under the Flow's attempt."""
+    record = record or scenario.simulation_record()
+    requests = [scenario.request(manifest, number) for number, manifest in enumerate(manifests, 1)]
+    run = ScheduledRun(scenario.record())
+
+    def work() -> None:
         try:
-            token = store.acquire(
-                CLASS_MEMORY,
-                pid=os.getpid(),
-                memory=claim,
-                poll_interval=0.01,
-                should_abort=self._release.is_set,
-            )
-        except ClaimAbortedError:
-            return  # finished before it ever ran
-        self.started_after = list(self._scenario.state.completion_order)
-        self._release.wait(_PARALLEL_SYNC_TIMEOUT_S)
-        store.release(token)
+            for request in requests:
+                record.publish_new(request)
+            with _flow_attempt() as scenario.flow_attempt:
+                scenario.outcomes.extend(record.run(request) for request in requests)
+        except Exception as exc:  # noqa: BLE001 -- the scenario judges it
+            run.error = exc
 
-    @property
-    def alive(self) -> bool:
-        """True while the Job's thread has neither run nor been refused."""
-        return self._thread.is_alive()
+    run.worker = machine.scheduler.start(machine.record, "record", work)
+    return run
 
-    def release(self) -> None:
-        self._release.set()
 
-    def finish(self) -> None:
-        self._release.set()
-        self._thread.join(_PARALLEL_SYNC_TIMEOUT_S)
-        assert not self._thread.is_alive()
+def _finish(machine: LaneStepMachine, run: ScheduledRun) -> None:
+    assert run.worker is not None
+    worker = run.worker
+    _step(machine, lambda: worker.state == "done")
+
+
+def _idle_until_closed(
+    machine: LaneStepMachine, scenario: _Scenario, name: str
+) -> Callable[[], None]:
+    """A hook that holds item *name* until the scenario closes it."""
+
+    def hook() -> None:
+        scope = current_supervised_execution()
+        assert scope is not None
+        scenario.idle[name] = (machine.scheduler.current_worker(), scope)
+        machine.scheduler.await_command()
+        if scope.cancelled():
+            scenario.cancelled.append(name)
+
+    return hook
+
+
+def _close(machine: LaneStepMachine, scenario: _Scenario, *names: str) -> None:
+    for name in names:
+        machine.scheduler.command(scenario.idle[name][0], "close")
+
+
+def _foreign_job(machine: LaneStepMachine, actor: Actor, claim: MemoryClaim) -> None:
+    """A Job of another process queues for *claim* and holds it until released."""
+
+    def acquire() -> None:
+        actor.store.acquire(
+            CLASS_MEMORY,
+            pid=actor.pid,
+            memory=claim,
+            poll_interval=0.01,
+            on_submitted=actor.tokens.append,
+        )
+
+    machine.scheduler.start(actor, "acquire", acquire)
+
+
+def _release(machine: LaneStepMachine, actor: Actor) -> Worker:
+    return machine.start_operation(actor, "release", ROLE_INTERACTIVE, 0)
+
+
+def _holds(actor: Actor) -> bool:
+    return bool(actor.tokens) and actor.tokens[0].is_holder
+
+
+def _waiting(scenario: _Scenario) -> int:
+    return len(scenario.store.observe(CLASS_MEMORY)[1])
 
 
 def _alone() -> MemoryClaim:
     return MemoryClaim(budget_mb=BUDGET_MIB, run_alone=True)
 
 
-@contextmanager
-def _deadline(scenario: _Scenario) -> Iterator[None]:
-    """Cancel a Simulation Record still waiting after the suite's sync bound (it would hang)."""
-    expired = threading.Event()
+@pytest.fixture
+def machine(build_machine: Callable[[], LaneStepMachine]) -> LaneStepMachine:  # noqa: F811
+    return build_machine()
 
-    def expire() -> None:
-        expired.set()
-        scenario.store.release(scenario.flow_token)
 
-    timer = threading.Timer(_PARALLEL_SYNC_TIMEOUT_S, expire)
-    timer.start()
-    try:
-        yield
-    finally:
-        timer.cancel()
-        assert not expired.is_set(), "the Simulation Record waited past its deadline"
+@pytest.fixture
+def stepped(machine: LaneStepMachine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Stepped:
+    return functools.partial(_scenario, tmp_path, monkeypatch, machine=machine)
 
 
 @pytest.mark.parametrize(
@@ -450,12 +610,15 @@ def test_items_after_the_shared_build_hold_their_own_reservations(
         _attach_memory_warning(result, scenario.admission)
 
     assert outcome.complete is True
-    # The first item builds under the Flow. Once its build is ready it takes over the Flow's
-    # reservation as its own run estimate (no build); the others hold theirs, or run alone
+    # The first item builds under the Flow. Once its build is ready the Flow drops its
+    # reservation and the item takes its own run estimate (no build); the others hold theirs, or run alone
     # when the history cannot size them.
     assert scenario.seen["alpha"] == {"flow": [0], "items": alpha}
     assert scenario.seen["beta"] == {"flow": [0], "items": beta}
     assert scenario.seen["gamma"] == {"flow": [0], "items": gamma}
+    # Each item's commands see its own claim, never the Flow's (0 MiB by then).
+    expected_held = [None if item == ["alone"] else item[0] for item in (alpha, beta, gamma)]
+    assert [scenario.held_mb[name] for name in NAMES] == expected_held
     # Every item ran as a lane of its own: the first one prepared its lane before its build.
     assert _own_lanes(scenario) == [True, True, True]
     warning = "Memory estimate 1125 MiB exceeds the Memory Budget of 1000 MiB; this Job ran alone."
@@ -521,20 +684,20 @@ def test_resumed_simulation_record_items_take_their_own_claims_after_the_build(
     manifest = finalize_manifest(document)
     with _scenario(tmp_path, monkeypatch, flow_requests=None, history=history) as scenario:
         store = scenario.record()
-        store.publish_manifest(manifest)
-        validated = _validated_simulation_record(
-            store, manifest, scenario.project, scenario.state.handle
-        )
+        publish_record(store.root, manifest, tmp_path)
+        SimulationCheckpointWriter.open(
+            store.root.parent, manifest, checkout_root=scenario.project
+        ).publish_initial()
         invocation = scenario.tmp_path / "reports" / "000001"
         outcome = scenario.simulation_record().run(
-            ResumeSimulationRecordRunRequest(
-                validated,
+            NewSimulationRecordRunRequest(
                 create_simulation_record_plan(manifest),
                 scenario.project,
                 invocation.parent,
                 SimulationRecordPolicy(),
-                invocation,
-                scenario.admission,
+                record_directory=store.root,
+                invocation_directory=invocation,
+                admission=scenario.admission,
             )
         )
 
@@ -560,58 +723,34 @@ def _disclosures() -> dict[str, dict]:
     }
 
 
-def _private_manifest() -> SimulationRecordManifest:
-    """Three items that each build privately (the legacy Pre-Sim build access)."""
-    document = json.loads(
-        canonical_json_bytes(_manifest_for(NAMES, access="legacy-per-test").document)
-    )
-    document.pop("fingerprints")
-    document["planning_disclosures"] = list(_disclosures().values())
-    return finalize_manifest(document)
-
-
-@pytest.mark.parametrize("case", ["alone", "sized", "private", "several"])
-def test_simulation_record_completes_beside_a_queued_foreign_job(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+@pytest.mark.parametrize("case", ["alone", "sized", "several"])
+def test_stepped_record_completes_beside_a_queued_foreign_job(
+    machine: LaneStepMachine, stepped: _Stepped, case: str
 ) -> None:
     """A foreign run-alone Job queued ahead of the items runs mid-run; the items wait for it."""
     options: dict = {"alone": {"flow_requests": None, "history": ()}}.get(
         case, {"history": _history("sim")}
     )
-    manifests = [_private_manifest() if case == "private" else _manifest_for(NAMES)]
+    manifests = [_manifest_for(NAMES)]
     if case == "several":  # a second Simulation Record, in its own store, with a build of its own
         manifests.append(manifests[0])
-    with _scenario(tmp_path, monkeypatch, **options) as scenario:
+    actor = machine.actors[0]
+    with stepped(**options) as scenario:
         scenario.state.disclosures = _disclosures()
-        foreign = _ForeignJob(scenario, _alone())
+        _foreign_job(machine, actor, _alone())
+        _step(machine, lambda: _waiting(scenario) == 1)
+        run = _start_record(machine, scenario, manifests)
+        _step(machine, lambda: _holds(actor) and _waiting(scenario) == 1)
+        started_after = list(scenario.state.completion_order)
+        _release(machine, actor)
+        _finish(machine, run)
+        assert scenario.store.observe(CLASS_MEMORY)[1] == []
 
-        def release_once_an_item_waits() -> None:
-            _wait_until(lambda: foreign.started_after is not None)
-            _wait_until(lambda: bool(scenario.store.snapshot(CLASS_MEMORY)[1]))
-            foreign.release()
-
-        try:
-            simulation_record = scenario.simulation_record()
-            requests = [scenario.request(m, number) for number, m in enumerate(manifests, 1)]
-            releaser = threading.Thread(target=release_once_an_item_waits)
-            releaser.start()
-            with _deadline(scenario):
-                for request in requests:
-                    simulation_record.publish_new(request)
-                for request in requests:
-                    outcome = simulation_record.run(request)
-                    assert outcome.complete is True
-            releaser.join(_PARALLEL_SYNC_TIMEOUT_S)
-        finally:
-            foreign.finish()
-
+    assert run.error is None
+    assert [outcome.complete for outcome in scenario.outcomes] == [True] * len(manifests)
     ran = scenario.state.completion_order
     assert len(ran) == 3 * len(manifests)
-    assert foreign.started_after is not None and len(foreign.started_after) < len(ran), case
-    assert scenario.store.observe(CLASS_MEMORY)[1] == []
-    if case == "private":
-        # Each item builds inside itself, so its claim covers the build too.
-        assert [seen["items"] for seen in scenario.seen.values()] == [[500.0]] * 3
+    assert len(started_after) < len(ran), case
 
 
 def _coverage_manifest() -> SimulationRecordManifest:
@@ -629,66 +768,76 @@ def _flow_claim(scenario: _Scenario):
     return FlowClaim(scenario.admission, scenario.admission.memory_sizing, _sizer)
 
 
-@pytest.mark.parametrize("case", ["coverage-record", "private-build", "shared-build"])
-def test_front_run_alone_record_item_starts_before_a_later_job(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+@pytest.mark.parametrize("case", ["coverage-record", "shared-build", "two-builds"])
+def test_stepped_later_job_starts_once_the_flow_drops_its_reservation(
+    machine: LaneStepMachine, stepped: _Stepped, tmp_path: Path, case: str
 ) -> None:
-    """A Job submitted after the Record does not start before the Record's first building item (#4482).
+    """The Flow keeps its reservation until the last shared build settles.
 
-    With a shared build the first item takes its own claim when the build settles: it keeps
-    the Flow's queue place, so the Job does not start before the item runs (#4846).
+    A Job queued behind it starts then, in submission order: before the item's own claim.
     """
     manifest = {
         "coverage-record": _coverage_manifest,
-        "private-build": _private_manifest,
         "shared-build": lambda: _manifest_for(NAMES),
+        "two-builds": lambda: _manifest_for(NAMES),
     }[case]()
-    record_store = SimulationRecordStore(tmp_path / "record")
-    record_store.publish_manifest(manifest)
-    with _scenario(tmp_path / "scenario", monkeypatch, flow_requests=None) as scenario:
+    items = [
+        dict(item) for item in manifest.document["work_items"][: 2 if case == "two-builds" else 1]
+    ]
+    if case == "two-builds":
+        items[1]["build_variant_id"] = "variant:" + "1" * 64
+    record_store = SimulatorBundleStore(tmp_path / "record-store")
+    publish_record(record_store.root, manifest, tmp_path)
+    later = machine.actors[0]
+    seen: list[tuple[str, object]] = []
+    holders: list[object] = []
+    with stepped(flow_requests=None) as scenario:
         flow_claim = _flow_claim(scenario)
-        flow_claim.expect(record_store.root, manifest, manifest.document["work_items"])
-        capacity = SimulationRecordCapacity(
+        flow_claim.expect(record_store.root, items)
+        lanes = SimulationRecordCapacity(
             scenario.admission,
             manifest,
             scenario.project / ".booley",
             lambda item: flow_claim.item_claim(record_store.root, manifest, item),
         )
-        # No wall-clock estimate: the later Job never jumps ahead of a waiting item.
-        later = _ForeignJob(scenario, MemoryClaim(budget_mb=BUDGET_MIB, reservation_mb=100.0))
-        started_before_item: list[bool] = []
-        holders: list[object] = []
+        _foreign_job(machine, later, MemoryClaim(budget_mb=BUDGET_MIB, reservation_mb=100.0))
+        _step(machine, lambda: _waiting(scenario) == 1)
 
         def execute(attempt: ScheduledAttempt, _child_id: str | None) -> None:
             if attempt.build_settled is not None:
                 # What the coordinator does when the shared build is ready.
                 flow_claim.settle(record_store.root, attempt.item)
                 attempt.build_settled()
-            if not started_before_item:
-                started_before_item.append(later.started_after is not None)
-                holders.extend(_held(token) for token in scenario.store.observe(CLASS_MEMORY)[0])
+            tokens = scenario.store.observe(CLASS_MEMORY)[0]
+            flow = next(t for t in tokens if t.lease_id == scenario.flow_token.lease_id)
+            seen.append(("queued" if later.tokens else "ran", _held(flow)))
+            holders[:] = [_held(token) for token in tokens]
 
-        def release_once_started() -> None:
-            _wait_until(lambda: later.started_after is not None, _PARALLEL_SYNC_TIMEOUT_S)
-            later.release()
+        pool = coordinator.BoundedSimulationRecordScheduler(
+            lanes, allocate=lambda item: _scheduled_attempt(record_store, item), execute=execute
+        )
+        run = ScheduledRun(record_store)
+        run.worker = machine.scheduler.start(machine.record, "schedule", lambda: pool.run(items))
+        _step(machine, lambda: _holds(later))
+        _release(machine, later)
+        _finish(machine, run)
 
-        releaser = threading.Thread(target=release_once_started)
-        releaser.start()
-        try:
-            with _deadline(scenario):
-                BoundedSimulationRecordScheduler(
-                    capacity,
-                    allocate=lambda item: _scheduled_attempt(record_store, item),
-                    execute=execute,
-                ).run(manifest.document["work_items"][:1])
-            releaser.join(_PARALLEL_SYNC_TIMEOUT_S)
-        finally:
-            later.finish()
+    first = [("queued", "alone")] if case == "two-builds" else []
+    assert seen == [*first, ("ran", 0.0)]
+    # The last item ran alone: the Flow reserves nothing and no other claim holds memory.
+    assert set(holders) == {0.0, "alone"} and len(holders) == 2
 
-    assert started_before_item == [False], "the later Job started before the Record's first item"
-    # The item ran alone: the Flow reserves nothing and no other claim holds memory.
-    assert sorted(map(str, holders)) == ["0", "alone"]
-    assert later.started_after is not None
+
+def test_an_item_claim_fails_the_record_when_the_flow_cannot_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = _coverage_manifest()
+    with _scenario(tmp_path, monkeypatch, flow_requests=None) as scenario:
+        claim = _flow_claim(scenario)
+        claim.expect(tmp_path, manifest.document["work_items"])
+        scenario.store.release(scenario.flow_token)
+        with pytest.raises(capacity.SimulationRecordCapacityError, match="could not drop"):
+            claim.item_claim(tmp_path, manifest, manifest.document["work_items"][0])
 
 
 def test_flow_claim_waits_only_for_the_running_simulation_records_builds(
@@ -700,8 +849,8 @@ def test_flow_claim_waits_only_for_the_running_simulation_records_builds(
     with _scenario(tmp_path, monkeypatch, history=_history("sim")) as scenario:
         claim = _flow_claim(scenario)
         # Two Simulation Records published, each owing its shared build.
-        claim.expect(tmp_path, manifest, items)
-        claim.expect(other, manifest, items)
+        claim.expect(tmp_path, items)
+        claim.expect(other, items)
         assert not claim.release(tmp_path)
         claim.settle(tmp_path, items[0])
         # The later Simulation Record's build does not keep the Flow's reservation.
@@ -710,7 +859,7 @@ def test_flow_claim_waits_only_for_the_running_simulation_records_builds(
         assert claim.release(other)  # idempotent, once dropped
         # Its building item reserves the build nobody settled (the Flow is zero now).
         building = claim.item_claim(other, manifest, items[0])
-        assert building is not None and building.reservation_mb == 500.0
+        assert building is not None and building.claim.reservation_mb == 500.0
         # A drop the store refuses (the Flow's lease is gone) leaves items under the Flow.
         scenario.store.release(scenario.flow_token)
         assert not _flow_claim(scenario).release(tmp_path)
@@ -722,8 +871,8 @@ def _with_pre_sim_commands(manifest: SimulationRecordManifest, item: dict) -> tu
     return SimpleNamespace(document=document), item
 
 
-def _as_coverage_aggregate(manifest: SimulationRecordManifest, item: dict) -> tuple[object, dict]:
-    return manifest, {**item, "kind": "coverage_aggregate"}
+def _as_coverage_test_run(manifest: SimulationRecordManifest, item: dict) -> tuple[object, dict]:
+    return manifest, {**item, "kind": "coverage_test_run"}
 
 
 def _under_coverage_and_trace(
@@ -738,7 +887,7 @@ def _under_coverage_and_trace(
 @pytest.mark.parametrize(
     ("variant", "reservation", "run_alone"),
     [
-        pytest.param(_as_coverage_aggregate, 500.0, False, id="coverage-aggregate-builds"),
+        pytest.param(_as_coverage_test_run, 500.0, False, id="coverage-test-run-builds"),
         # No history under the coverage and trace flags: the item runs alone.
         pytest.param(_under_coverage_and_trace, None, True, id="no-history-runs-alone"),
     ],
@@ -759,10 +908,10 @@ def test_item_reserves_its_build_when_the_shared_build_does_not_cover_it(
         varied_manifest, varied_item = variant(manifest, item)
         varied = claim.item_claim(tmp_path, varied_manifest, varied_item)  # type: ignore[arg-type]
 
-    assert plain is not None and plain.reservation_mb == 125.0
-    assert varied is not None and varied.run_alone is run_alone
+    assert plain is not None and plain.claim.reservation_mb == 125.0
+    assert varied is not None and varied.claim.run_alone is run_alone
     if reservation is not None:
-        assert varied.reservation_mb == reservation
+        assert varied.claim.reservation_mb == reservation
 
 
 @pytest.mark.parametrize(
@@ -775,15 +924,12 @@ def test_item_reserves_its_build_when_the_shared_build_does_not_cover_it(
     ],
 )
 def test_item_with_pre_sim_commands_reserves_their_estimate_not_the_build(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    pre_sim_peak: float | None,
-    reservation: float,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pre_sim_peak: float | None, reservation: float
 ) -> None:
     sized: list[tuple[JobRequest, bool]] = []
     original = MemorySizing.plan_work_item
 
-    def spy(self: MemorySizing, request: JobRequest | None, *, build: bool) -> MemoryClaim:
+    def spy(self: MemorySizing, request: JobRequest | None, *, build: bool) -> Any:
         assert request is not None
         sized.append((request, build))
         return original(self, request, build=build)
@@ -800,8 +946,8 @@ def test_item_with_pre_sim_commands_reserves_their_estimate_not_the_build(
         with_hook_manifest, with_hook_item = _with_pre_sim_commands(manifest, item)
         claimed = claim.item_claim(tmp_path, with_hook_manifest, with_hook_item)  # type: ignore[arg-type]
 
-    assert claimed is not None and not claimed.run_alone
-    assert claimed.reservation_mb == reservation
+    assert claimed is not None and not claimed.claim.run_alone
+    assert claimed.claim.reservation_mb == reservation
     # The settled build is not the item's; its Pre-Sim Commands are.
     ((request, build),) = sized
     assert request.pre_sim_commands and not build
@@ -838,21 +984,45 @@ def _sized(names: Sequence[str], run_peak: float, cores: int) -> dict[str, Any]:
     }
 
 
-def _meet(barrier: threading.Barrier) -> Callable[[], None]:
-    """A hook that waits until the other parties of *barrier* run beside it."""
-
-    def hook() -> None:
-        barrier.wait()
-
-    return hook
-
-
-def _barrier(parties: int) -> threading.Barrier:
-    return threading.Barrier(parties, timeout=_PARALLEL_SYNC_TIMEOUT_S)
-
-
 def _simulation_record_lanes(scenario: _Scenario) -> set[str]:
     return {name for name in scenario.lanes if name.startswith("booley-record-")}
+
+
+def test_stepped_items_after_the_first_measurement_run_together(
+    machine: LaneStepMachine, stepped: _Stepped
+) -> None:
+    """With no history, the claim waiting behind the first item is sized once it is measured."""
+    with stepped(flow_requests=FLOW_REQUESTS, cores=3) as scenario:
+        for name in NAMES:
+            scenario.hooks[name] = _idle_until_closed(machine, scenario, name)
+        run = _start_record(machine, scenario, [_manifest_for(NAMES)])
+        _step(machine, lambda: "alpha" in scenario.idle and _waiting(scenario) == 1)
+        # Beta was planned before any measurement existed, so it waits to run alone.
+        (beta,) = scenario.store.observe(CLASS_MEMORY)[1]
+        assert beta.memory.run_alone
+        # The first item's commands record their peaks, as they do while it runs.
+        measured = [_record("sim", "sim_prepare", 50.0), _record("sim", "sim_build", 100.0)]
+        measured += [_record("sim", "sim_run", 100.0, test_run=name) for name in NAMES]
+        resource_history.append_records(
+            scenario.project / ".booley",
+            [{**record, "finished_at": utc_now_rfc3339()} for record in measured],
+        )
+
+        # Beta's entry is resized in place while alpha still holds its own.
+        def resized_in_place() -> bool:
+            queued = scenario.store.observe(CLASS_MEMORY)[1]
+            return bool(queued) and not any(t.memory.run_alone for t in queued)
+
+        _step(machine, resized_in_place)
+        (resized,) = scenario.store.observe(CLASS_MEMORY)[1]
+        assert resized.lease_id == beta.lease_id
+        # Alpha is the only one that ran alone: once it is done, beta and gamma run together.
+        _close(machine, scenario, "alpha")
+        _step(machine, lambda: {"beta", "gamma"} <= set(scenario.idle))
+        assert scenario.active == 2
+        assert not any(token.memory.run_alone for token in scenario.store.observe(CLASS_MEMORY)[0])
+        _close(machine, scenario, "beta", "gamma")
+        _finish(machine, run)
 
 
 @pytest.mark.parametrize(
@@ -864,24 +1034,28 @@ def _simulation_record_lanes(scenario: _Scenario) -> set[str]:
         pytest.param(3, 100.0, 3, id="three-items-start-together"),
     ],
 )
-def test_items_run_in_parallel_each_on_their_own_reservation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int, run_peak: float, parties: int
+def test_stepped_items_run_in_parallel_each_on_their_own_reservation(
+    machine: LaneStepMachine, stepped: _Stepped, count: int, run_peak: float, parties: int
 ) -> None:
     names = _names(count)
-    with _scenario(tmp_path, monkeypatch, **_sized(names, run_peak, CORES)) as scenario:
-        # The first *parties* items each hold a claim of their own and meet, so exactly that
+    with stepped(**_sized(names, run_peak, CORES)) as scenario:
+        # The first *parties* items each hold a claim of their own and stay, so exactly that
         # many fit at once: the first takes its own when its build settles, then the rest follow.
-        together = _barrier(parties)
         for name in names[:parties]:
-            scenario.hooks[name] = _meet(together)
-        outcome = scenario.simulation_record().run(scenario.request(_manifest_for(names)))
+            scenario.hooks[name] = _idle_until_closed(machine, scenario, name)
+        run = _start_record(machine, scenario, [_manifest_for(names)])
+        _step(machine, lambda: len(scenario.idle) == parties)
+        _step_past_waits(machine)  # a further item gets its chance to start
+        assert scenario.peak == parties
+        _close(machine, scenario, *names[:parties])
+        _finish(machine, run)
+        assert scenario.peak == parties  # no later item exceeded it either
         (still_held,) = scenario.store.observe(CLASS_MEMORY)[0]
         assert _held(still_held) == 0
         assert scenario.store.observe(CLASS_MEMORY)[1] == []
 
-    assert outcome.complete is True
+    assert run.error is None and scenario.outcomes[0].complete is True
     assert sorted(scenario.state.completion_order) == list(names)
-    assert scenario.peak == parties
     assert len(_simulation_record_lanes(scenario)) <= CORES
     for name in names:
         assert scenario.seen[name]["flow"] == [0], name
@@ -892,162 +1066,134 @@ def test_items_run_in_parallel_each_on_their_own_reservation(
 
 
 @pytest.mark.parametrize("siblings", [False, True], ids=["one-lane", "other-lanes-run"])
-@pytest.mark.parametrize("fault", ["lost-lease", "lease-timeout", "lease-lost-while-waiting"])
-def test_lost_work_item_lease_stops_only_that_item_while_other_lanes_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, siblings: bool, fault: str
+def test_stepped_build_lease_timeout_stops_only_that_item(
+    machine: LaneStepMachine, stepped: _Stepped, siblings: bool
 ) -> None:
     names = _names(6) if siblings else NAMES
     options = _sized(names, 100.0, CORES) if siblings else {"history": _history("sim")}
     lost = "t02" if siblings else "beta"
-    expected = SimulationBuildLeaseTimeoutError if fault == "lease-timeout" else LeaseLostError
-    with _scenario(tmp_path, monkeypatch, **options) as scenario:
-        together = _barrier(2)
+    held = ["t01", lost] if siblings else [lost]  # a sibling lane runs while this item fails
+    with stepped(**options) as scenario:
+        for name in held:
+            scenario.hooks[name] = _idle_until_closed(machine, scenario, name)
 
-        def fail_the_item() -> None:
-            if siblings:
-                together.wait()  # a sibling lane runs while this item fails
-            scope = current_supervised_execution()
-            assert scope is not None
-            if fault == "lease-timeout":
-                # This item never reaches the peers' rendezvous; release the peers' wait.
-                scenario.state.first_finished.set()
-                raise SimulationBuildLeaseTimeoutError("Simulation slot busy for 1s (#4843)")
-            _remove_child_lease(scenario.store, str(scope.execution_id))
-            if fault == "lease-lost-while-waiting":
-                _wait_for_busy_slot(scenario.state.handle)
-            _wait_until(scope.cancelled)
+        def time_out() -> None:
+            _idle_until_closed(machine, scenario, lost)()
+            raise SimulationBuildLeaseTimeoutError("Simulation slot busy for 1s (#4843)")
 
+        scenario.hooks[lost] = time_out
+        run = _start_record(machine, scenario, [_manifest_for(names)])
+        assert run.worker is not None
+        worker = run.worker
+
+        def lost_item_is_there() -> bool:
+            siblings_idle = not siblings or "t01" in scenario.idle
+            return (
+                lost in scenario.idle
+                and siblings_idle
+                and worker.pending == ("lock_wait", "event")
+            )
+
+        _step(machine, lost_item_is_there)
+        _close(machine, scenario, lost)
         if siblings:
-            scenario.hooks["t01"] = _meet(together)
-        scenario.hooks[lost] = fail_the_item
-        with pytest.raises(expected):
-            scenario.simulation_record().run(scenario.request(_manifest_for(names)))
+            _step_past_waits(machine)  # the failure takes effect while the sibling still runs
+            _close(machine, scenario, "t01")
+        _finish(machine, run)
         assert scenario.admission.cancellation_cause() is None
 
-    # Every other item ran and finished; the failed one published no result. A lease wait
-    # that timed out raised before its simulator ran, so it never completes.
-    finished = [name for name in names if name != lost] if fault == "lease-timeout" else names
-    assert sorted(scenario.state.completion_order) == sorted(finished)
-    assert len(list(scenario.record().root.glob("work-items/*/result.json"))) == len(names) - 1
-    if fault == "lease-timeout":
-        # The item is left interrupted, so a later resume runs it.
-        manifest = scenario.record().load_manifest()
-        (interrupted,) = scenario.record().scan(manifest).interrupted
-        (item,) = (i for i in manifest.document["work_items"] if i["work_item_id"] == interrupted)
-        assert list(item["selection"]["names"]) == [lost]
-
-
-def _wait_for_busy_slot(handle: Any) -> None:
-    """Wait for the Target slot lease while another handle holds it, until cancelled."""
-    slot = simulation_build_slot(handle)
-    slot.mkdir(parents=True, exist_ok=True)
-    with (slot / "lease.lock").open("a+", encoding="utf-8") as holder:
-        acquire_file_lock(holder)
-        # The wait ends at the cancellation, well before the guard.
-        with pytest.raises(SimulationBuildLeaseStoppedError):
-            SimulationBuildSession(handle, wait_s=hang_guard_s()).__enter__()
+    assert isinstance(run.error, SimulationBuildLeaseTimeoutError), run.error
+    assert scenario.cancelled == []
+    # Every other item ran and finished; the lease wait that timed out raised before its
+    # simulator ran, so it never completes and publishes no result.
+    assert sorted(scenario.state.completion_order) == sorted(n for n in names if n != lost)
+    assert len(committed_results(scenario.record())) == len(names) - 1
+    # The item is left interrupted, so a later resume runs it.
+    manifest = recorded_manifest(scenario.record())
+    (interrupted,) = recovery_of(scenario.record()).interrupted
+    (item,) = (i for i in manifest.document["work_items"] if i["work_item_id"] == interrupted)
+    assert list(item["selection"]["names"]) == [lost]
 
 
 @pytest.mark.parametrize("parallel", [False, True], ids=["one-lane", "running-lanes"])
-def test_lost_flow_lease_cancels_running_lanes_and_withdraws_the_queued_claim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parallel: bool
+def test_stepped_lost_flow_lease_cancels_lanes_and_withdraws_the_queued_claim(
+    machine: LaneStepMachine, stepped: _Stepped, parallel: bool
 ) -> None:
     names = _names(8) if parallel else NAMES
     # 400 MiB per item: two run, the third waits (one lane: a foreign Job holds the machine).
     options = _sized(names, 320.0, CORES) if parallel else {"history": _history("sim")}
     running = names[1:3] if parallel else ()  # items that run until the Flow's lease goes
-    with _scenario(tmp_path, monkeypatch, **options) as scenario:
-        foreign = None if parallel else _ForeignJob(scenario, _alone())
-        together = _barrier(2)
-        cancelled: list[str] = []
-
-        def run_until_cancelled(name: str) -> Callable[[], None]:
-            def hook() -> None:
-                together.wait()
-                scope = current_supervised_execution()
-                assert scope is not None
-                _wait_until(scope.cancelled, _PARALLEL_SYNC_TIMEOUT_S)
-                cancelled.append(name)
-
-            return hook
-
+    actor = machine.actors[0]
+    with stepped(**options) as scenario:
         for name in running:
-            scenario.hooks[name] = run_until_cancelled(name)
-
-        def lose_the_flow_lease() -> None:
-            # The running items run (or the foreign Job starts once the Flow dropped) and the
-            # next item's claim waits: now the Flow's lease goes.
-            if foreign is None:
-                _wait_until(lambda: set(running) <= set(scenario.seen), _PARALLEL_SYNC_TIMEOUT_S)
-            else:
-                _wait_until(lambda: foreign.started_after is not None, _PARALLEL_SYNC_TIMEOUT_S)
-            _wait_until(
-                lambda: bool(scenario.store.snapshot(CLASS_MEMORY)[1]), _PARALLEL_SYNC_TIMEOUT_S
-            )
-            scenario.store.release(scenario.flow_token)
-
-        killer = threading.Thread(target=lose_the_flow_lease)
-        killer.start()
-        try:
-            # Which lane fails first (a waiting claim, or a cancelled running item) is a race.
-            with pytest.raises(
-                (ClaimAbortedError, ClaimLostError, capacity.SimulationRecordCapacityError)
-            ):
-                scenario.simulation_record().run(scenario.request(_manifest_for(names)))
-        finally:
-            killer.join(_PARALLEL_SYNC_TIMEOUT_S)
-            if foreign is not None:
-                foreign.finish()
+            scenario.hooks[name] = _idle_until_closed(machine, scenario, name)
+        if not parallel:
+            _foreign_job(machine, actor, _alone())
+            _step(machine, lambda: _waiting(scenario) == 1)
+        run = _start_record(machine, scenario, [_manifest_for(names)])
+        assert run.worker is not None
+        # The running items run (or the foreign Job starts once the Flow dropped) and the
+        # next item's claim waits: now the Flow's lease goes.
+        _step(
+            machine,
+            lambda: (
+                set(running) <= set(scenario.idle)
+                and (parallel or _holds(actor))
+                and _waiting(scenario) == 1
+            ),
+        )
+        _step_past_waits(machine)  # the claim's own thread now polls for admission
+        _step(machine, lambda: run.worker.pending == ("lock_wait", "event"))
+        scenario.store.release(scenario.flow_token)
+        machine.supervise(run)  # its cancel_waiters pass, before any lane runs again
+        assert _waiting(scenario) == 0
+        for name in running:
+            execution_id = scenario.idle[name][1].execution_id
+            booley_dir = scenario.project / ".booley"
+            assert execution_paths(execution_id, booley_dir=booley_dir).cancel.exists(), name
+        _close(machine, scenario, *running)
+        if not parallel:
+            _release(machine, actor)
+        _finish(machine, run)
         cause = scenario.admission.cancellation_cause()
         assert cause is not None and scenario.flow_token.path.name in cause
         assert scenario.store.observe(CLASS_MEMORY)[1] == []
 
-    assert sorted(cancelled) == list(running)
+    # Any lane may report the loss: a waiting claim, or a cancelled running item.
+    errors = (ClaimAbortedError, ClaimLostError, capacity.SimulationRecordCapacityError)
+    assert isinstance(run.error, errors), run.error
+    assert sorted(scenario.cancelled) == list(running)
     started = names[:3] if parallel else names[:1]
     assert set(scenario.state.completion_order) <= set(started)
-    assert names[0] in scenario.state.completion_order
+    # One lane: the foreign Job starts when the Flow drops, so the first item's own claim
+    # waits behind it and is withdrawn with the Flow.
+    assert (names[0] in scenario.state.completion_order) is parallel
 
 
-def test_waiting_simulation_record_queues_one_item_claim_in_manifest_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_stepped_record_queues_one_item_claim_at_a_time(
+    machine: LaneStepMachine, stepped: _Stepped
 ) -> None:
     names = _names(8)
-    with _scenario(tmp_path, monkeypatch, **_sized(names, 100.0, CORES)) as scenario:
-        alone = _ForeignJob(scenario, _alone())
-        foreign: list[_ForeignJob] = []
-        waiting = lambda: len(scenario.store.snapshot(CLASS_MEMORY)[1])  # noqa: E731
+    alone, other = machine.actors[:2]
+    with stepped(**_sized(names, 100.0, CORES)) as scenario:
+        _foreign_job(machine, alone, _alone())
+        _step(machine, lambda: _waiting(scenario) == 1)
+        run = _start_record(machine, scenario, [_manifest_for(names)])
+        # The foreign Job runs once the first item finished (its claim holds the Flow's queue
+        # place ahead of the run-alone Job). Exactly one item claim queues behind it: the
+        # turn passes on only when that claim is admitted, however many lanes wait.
+        _step(machine, lambda: _holds(alone) and _waiting(scenario) >= 1)
+        _step_past_waits(machine)  # a second queued item claim would show up here
+        (waiter,) = scenario.store.observe(CLASS_MEMORY)[1]
+        assert waiter.pid == machine.record.pid
+        # The other Job's claim queues beside the item claim.
+        _foreign_job(machine, other, MemoryClaim(budget_mb=BUDGET_MIB, reservation_mb=100.0))
+        _step(machine, lambda: _waiting(scenario) == 2)
+        assert not _holds(other)
+        _release(machine, alone)
+        _finish(machine, run)
 
-        def release_once_waiting() -> None:
-            # The foreign Job runs once the first item finished (its claim holds the Flow's queue
-            # place ahead of the run-alone Job). Exactly one item claim queues behind
-            # it: the turn passes on only when that claim is admitted, however many lanes wait.
-            _wait_until(lambda: alone.started_after is not None, _PARALLEL_SYNC_TIMEOUT_S)
-            _wait_until(lambda: waiting() >= 1, _PARALLEL_SYNC_TIMEOUT_S)
-            time.sleep(_SETTLE_S)  # a second queued item claim would have shown up by now
-            assert waiting() == 1
-            # The other Job's claim queues beside the item claim.
-            foreign.append(
-                _ForeignJob(scenario, MemoryClaim(budget_mb=BUDGET_MIB, reservation_mb=100.0))
-            )
-            _wait_until(lambda: waiting() == 2, _PARALLEL_SYNC_TIMEOUT_S)
-            assert foreign[0].alive
-            released.set()
-            alone.release()
-
-        released = threading.Event()
-        releaser = threading.Thread(target=release_once_waiting)
-        try:
-            releaser.start()
-            with _deadline(scenario):
-                outcome = scenario.simulation_record().run(scenario.request(_manifest_for(names)))
-            releaser.join(_PARALLEL_SYNC_TIMEOUT_S)
-        finally:
-            alone.finish()
-            for job in foreign:
-                job.finish()
-
-    assert released.is_set()
-    assert outcome.complete is True
+    assert run.error is None and scenario.outcomes[0].complete is True
     assert sorted(scenario.state.completion_order) == list(names)
     # Admitted lanes start items concurrently, so the order they record is a thread race: the
     # turn's order is pinned by the one queued item claim above, not by this list.
@@ -1057,177 +1203,120 @@ def test_waiting_simulation_record_queues_one_item_claim_in_manifest_order(
 def _item_attempts(scenario: _Scenario) -> dict[str, tuple[int, dict]]:
     """Per item name: how many attempt directories it has, and its one published result."""
     found: dict[str, tuple[int, dict]] = {}
-    for directory in sorted(scenario.record().root.glob("work-items/*")):
-        results = list(directory.glob("result.json"))
-        assert len(results) == 1, f"{directory.name} has {len(results)} results"
-        result = json.loads(results[0].read_bytes())
-        found[result["observations"][0]["test"]] = (
-            len(list(directory.glob("attempts/*/attempt.json"))),
-            result,
+    for item in recovery_of(scenario.record()).items:
+        assert item.result is not None, f"{item.work_item_id} has no result"
+        directory = scenario.record().work_item_directory(item.work_item_id)
+        found[item.result["observations"][0]["test"]] = (
+            len(list(directory.glob("attempts/*"))),
+            dict(item.result),
         )
     return found
 
 
-def _kill_item_run_beside_another(scenario: _Scenario, name: str, others: str, times: int) -> dict:
-    """Make the OOM killer take item *name*'s next *times* launches while *others* runs beside it.
+def _failing_record(
+    monkeypatch: pytest.MonkeyPatch, scenario: _Scenario, name: str
+) -> SimulationRecord:
+    """A record whose executor fails after item *name*'s OOM-killed launch."""
+    record = scenario.simulation_record()
+    assert record._executor is not None
+    execute = record._executor.execute
 
-    Returns what *others* saw: whether its commands were told to stop after the kill.
-    """
-    scenario.kills[name] = times
-    together = _barrier(2)
-    killed_noted = threading.Event()
-    seen: dict[str, bool] = {}
+    # The executor's evidence I/O is not reachable from a public entry point on demand.
+    def execute_then_fail(request):
+        before = len(scenario.launches.get(name, []))
+        result = execute(request)
+        launches = len(scenario.launches.get(name, []))
+        if launches > before and scenario.kills[name] == 0:
+            raise OSError("evidence write failed")
+        return result
 
-    def killed_item() -> None:
-        if scenario.kills[name] == times:  # first launch only: the peer is there once
-            together.wait()
-
-    def peer() -> None:
-        together.wait()
-        assert killed_noted.wait(_PARALLEL_SYNC_TIMEOUT_S)
-        seen["peer_stopped"] = job_stopped_after_oom()
-
-    scenario.hooks[name] = killed_item
-    scenario.hooks[others] = peer
-    original = scenario.observe
-
-    def observe(launched: str) -> bool:
-        killed = original(launched)
-        if killed:
-            killed_noted.set()
-        return killed
-
-    scenario.state.observe = observe
-    return seen
+    monkeypatch.setattr(record._executor, "execute", execute_then_fail)
+    return record
 
 
-@pytest.mark.parametrize("times", [1, 2], ids=["requeued-once", "killed-again-while-alone"])
+def _killed_beside_beta(
+    machine: LaneStepMachine, scenario: _Scenario, name: str, record: SimulationRecord | None
+) -> ScheduledRun:
+    """Run the record with item *name*'s launch OOM-killed beside beta, until it ends."""
+    scenario.kills[name] = 1
+    scenario.hooks.update(
+        {
+            name: _idle_until_closed(machine, scenario, name),
+            "beta": _idle_until_closed(machine, scenario, "beta"),
+        }
+    )
+    run = _start_record(machine, scenario, [_manifest_for(NAMES)], record)
+    assert run.worker is not None
+    worker = run.worker
+    _step(machine, lambda: {name, "beta"} <= set(scenario.idle))
+    first = scenario.idle[name]
+    _close(machine, scenario, name, "beta")
+    # An item run again would idle a second time: the assertions below then name it.
+    _step(machine, lambda: worker.state == "done" or scenario.idle[name] is not first)
+    if scenario.idle[name] is not first:
+        _close(machine, scenario, name)
+    _finish(machine, run)
+    return run
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["completes", "execution-raises"])
 @pytest.mark.parametrize(
     ("killed", "third"), [("gamma", "alpha"), ("alpha", "gamma")], ids=["later-item", "first-item"]
 )
-def test_oom_killed_item_is_requeued_once_alone_and_never_a_third_time(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, times: int, killed: str, third: str
+def test_stepped_oom_killed_item_runs_once_and_the_others_still_run(
+    machine: LaneStepMachine,
+    stepped: _Stepped,
+    monkeypatch: pytest.MonkeyPatch,
+    killed: str,
+    third: str,
+    raises: bool,
 ) -> None:
-    """The first item is killed after its build settled, so it is requeued like the others."""
-    with _scenario(tmp_path, monkeypatch, history=_history("sim"), cores=2) as scenario:
-        seen = _kill_item_run_beside_another(scenario, killed, "beta", times)
-        with job_attempt(stop_on_oom=True) as flow_attempt, _deadline(scenario):
-            outcome = scenario.simulation_record().run(scenario.request(_manifest_for(NAMES)))
+    """The killed item publishes one failed result naming the kill; the other items still run.
+
+    With *raises*, its executor fails after the kill (for example on evidence I/O): the
+    item is named all the same.
+    """
+    with stepped(history=_history("sim"), cores=2) as scenario:
+        record = _failing_record(monkeypatch, scenario, killed) if raises else None
+        run = _killed_beside_beta(machine, scenario, killed, record)
         assert scenario.store.observe(CLASS_MEMORY)[1] == []
 
-    assert outcome.complete is True
+    flow_attempt = scenario.flow_attempt
+    if raises:
+        assert isinstance(run.error, OSError) and "evidence write failed" in str(run.error)
+        assert flow_attempt.final_item_kills == [killed]
+        return
+    assert run.error is None, repr(run.error)
+    assert scenario.outcomes[0].complete is True
     attempts = _item_attempts(scenario)
-    # Two attempts, one result: the second one, never a third.
     count, result = attempts[killed]
-    assert count == 2, "the killed item was not run again"
-    assert result["attempt_ordinal"] == 2
-    first, second = scenario.launches[killed]
-    assert first[2] and first[:2] == (False, None)
-    assert second[:2] == (True, "requeued after out-of-memory")  # alone, with its reason
-    if times == 1:
-        assert not second[2] and result["grade"] == "pass"
-        # The item beside it was not stopped, and published its own single result.
-        assert seen == {"peer_stopped": False}
-        assert attempts["beta"][0] == 1 and len(scenario.launches["beta"]) == 1
-        assert attempts[third][0] == 1
-    else:
-        assert second[2] and result["state"] == "crash" and result["grade"] != "pass"
-    # Only an item killed again while alone is named, by its tests, on the Flow's attempt.
-    assert flow_attempt.final_item_kills == ([killed] if times == 2 else [])
-    # The Flow's own attempt saw no kill: it is not requeued.
-    assert not flow_attempt.oom_killed.is_set() and not flow_attempt.stopped.is_set()
+    assert count == 1, "the killed item was run again"
+    assert len(scenario.launches[killed]) == 1
+    assert result["grade"] != "pass"
+    reason = result["observations"][0]["detail"]["reason"]
+    assert reason.startswith("OOM-killed at the Sandbox's [sandbox].memory limit")
+    for other in ("beta", third):
+        # The items beside it were not stopped, and published their own single result.
+        assert attempts[other][0] == 1 and len(scenario.launches[other]) == 1
+    assert flow_attempt.final_item_kills == [killed]
+    # The Flow's own attempt saw no kill: only the item's did.
+    assert not flow_attempt.oom_killed.is_set()
 
 
-def _item_killed_then_execution_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, times: int
-) -> list[str]:
-    """Kill item gamma's first *times* launches and fail its executor after the last; return the names."""
-    with _scenario(tmp_path, monkeypatch, history=_history("sim"), cores=2) as scenario:
-        _kill_item_run_beside_another(scenario, "gamma", "beta", times)
-        record = scenario.simulation_record()
-        assert record._executor is not None
-        execute = record._executor.execute
-
-        # The executor's evidence I/O is not reachable from a public entry point on demand.
-        def execute_then_fail(request):
-            before = len(scenario.launches.get("gamma", []))
-            result = execute(request)
-            launches = len(scenario.launches.get("gamma", []))
-            if launches > before and launches == times and scenario.kills["gamma"] == 0:
-                raise OSError("evidence write failed")
-            return result
-
-        monkeypatch.setattr(record._executor, "execute", execute_then_fail)
-        with (
-            job_attempt(stop_on_oom=True) as flow_attempt,
-            _deadline(scenario),
-            pytest.raises(OSError, match="evidence write failed"),
-        ):
-            record.run(scenario.request(_manifest_for(NAMES)))
-    return flow_attempt.final_item_kills
-
-
-def test_item_killed_again_whose_execution_raises_is_still_named(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The second kill is named even when the executor then fails (for example on evidence I/O)."""
-    assert _item_killed_then_execution_fails(tmp_path, monkeypatch, 2) == ["gamma"]
-
-
-def test_item_killed_once_whose_execution_raises_is_named_as_final(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A first attempt that dies and then fails is not requeued, so its kill is named too."""
-    assert _item_killed_then_execution_fails(tmp_path, monkeypatch, 1) == ["gamma"]
-
-
-def test_oom_kill_under_the_flow_claim_keeps_the_flow_requeue(
+def test_oom_kill_under_the_flow_claim_is_the_flows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The first item's build runs under the Flow's claim: a kill of it is the Flow's."""
     with _scenario(tmp_path, monkeypatch, history=_history("sim")) as scenario:
         scenario.state.kill_build = True  # the OOM killer takes alpha's build
-        with job_attempt(stop_on_oom=True) as flow_attempt, _deadline(scenario):
+        with _flow_attempt() as flow_attempt:
             scenario.simulation_record().run(scenario.request(_manifest_for(NAMES)))
 
     attempts = _item_attempts(scenario)
-    # Every item published its blocked result once: no item was requeued on its own.
+    # Every item published its blocked result once: the kill was the Flow's, no item's.
     assert {name: count for name, (count, _result) in attempts.items()} == dict.fromkeys(NAMES, 1)
     assert flow_attempt.oom_killed.is_set()
     assert scenario.launches == {}  # nothing launched after the failed build
-
-
-@pytest.mark.parametrize("pre_sim", [False, True], ids=["no-pre-sim", "pre-sim"])
-def test_only_items_holding_their_own_claim_are_registered_for_oom_ranking(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pre_sim: bool
-) -> None:
-    """An own-claim item's commands rank as its own Job; the Flow-claim item's do not."""
-    registered: dict[str, int] = {}
-
-    def record(name: str) -> Callable[[], None]:
-        def hook() -> None:
-            holders, _waiters = scenario.store.observe(CLASS_MEMORY)
-            # Private seam: the scheduler's OOM registration has no public view.
-            ranked = oom_priority._item_roots({token.lease_id for token in holders})
-            registered[name] = len(ranked)
-
-        return hook
-
-    manifest = _manifest_for(NAMES)
-    if pre_sim:
-        # The build-settled signal does not depend on Pre-Sim Commands, which run after it.
-        document = json.loads(canonical_json_bytes(manifest.document))
-        document.pop("fingerprints")
-        document["workload"]["source_recipe"]["pre_sim_commands"] = ["make prepare"]
-        manifest = finalize_manifest(document)
-    with _scenario(tmp_path, monkeypatch, history=_history("sim")) as scenario:
-        for name in NAMES:
-            scenario.hooks[name] = record(name)
-        with _deadline(scenario):
-            scenario.simulation_record().run(scenario.request(manifest))
-
-    # The first item took its own claim when its build settled: each item holds one.
-    assert registered == {"alpha": 1, "beta": 1, "gamma": 1}
 
 
 # --- Each item's own thread count (#3788) ---
@@ -1235,32 +1324,16 @@ def test_only_items_holding_their_own_claim_are_registered_for_oom_ranking(
 EIGHT_CORES = 8
 
 
-def test_two_items_building_in_parallel_each_get_half_the_cores(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    names = _names(3)
-    # 400 MiB per item: two fit the 1,000 MiB budget.
-    with _scenario(tmp_path, monkeypatch, **_sized(names, 320.0, EIGHT_CORES)) as scenario:
+def _count_threads(machine: LaneStepMachine, scenario: _Scenario, number: int) -> None:
+    """Step until the *number*th admitted lane waits, then run it to its item's idle hook.
 
-        def first_waits_for_a_sibling() -> None:
-            # t00 takes its own claim alone when its build settles; t01 is then admitted beside
-            # it, and t02 (which would not fit beside both) only after t00 returns its claim.
-            # t00 holds on until t01 has fixed its thread count: that count is read a moment
-            # after t01's claim is admitted, and a t00 that returned sooner would leave t01
-            # the whole machine.
-            _wait_until(lambda: "t01" in scenario.threads, _PARALLEL_SYNC_TIMEOUT_S)
-
-        scenario.hooks["t00"] = first_waits_for_a_sibling
-        together = _barrier(2)
-        for name in ("t01", "t02"):
-            scenario.hooks[name] = _meet(together)
-        outcome = scenario.simulation_record().run(scenario.request(_manifest_for(names)))
-
-    assert outcome.complete is True
-    # Admitted alone, t00 has every core; t01 and t02 each share the cores with one sibling.
-    assert scenario.threads["t00"] == EIGHT_CORES
-    assert scenario.threads["t01"] == EIGHT_CORES // 2
-    assert scenario.threads["t02"] == EIGHT_CORES // 2
+    The lane has counted its threads only once it is idle there, not at its next filesystem step.
+    """
+    _step(machine, lambda: len(scenario.admitted) == number)
+    worker = scenario.admitted[number - 1]
+    machine.scheduler.command(worker, "go")
+    machine.scheduler.finish(worker)
+    assert worker.state == "idle"
 
 
 def test_another_job_counts_the_flow_token_and_the_item_claims(
@@ -1298,46 +1371,73 @@ def test_another_job_counts_the_flow_token_and_the_item_claims(
     assert seen["count"] == EIGHT_CORES // 3
 
 
-def test_item_thread_count_stays_fixed_while_holders_change(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _look_while_holders_change(
+    machine: LaneStepMachine, lane: Worker, actor: Actor, claim: MemoryClaim
 ) -> None:
+    """Have the idle item on *lane* read its count as *actor* takes and returns *claim*."""
+    _foreign_job(machine, actor, claim)
+    _step(machine, lambda: _holds(actor))
+    machine.scheduler.command(lane, "look")
+    machine.scheduler.finish(_release(machine, actor))
+    machine.scheduler.command(lane, "look")
+    machine.scheduler.command(lane, "close")
+
+
+@pytest.mark.parametrize(
+    ("order", "first", "count"),
+    [
+        # No early holder: t00, admitted alone, has every core; t01 shares them with t00.
+        pytest.param("half-the-cores", EIGHT_CORES, EIGHT_CORES // 2, id="half-the-cores"),
+        # The early holder, t00 and t01 hold memory; t00 counts the early holder and itself.
+        pytest.param("before-release", EIGHT_CORES // 2, EIGHT_CORES // 3, id="before-release"),
+        pytest.param("after-release", EIGHT_CORES // 2, EIGHT_CORES // 2, id="after-release"),
+        pytest.param("after-return", EIGHT_CORES // 2, EIGHT_CORES, id="after-return"),
+    ],
+)
+def test_stepped_item_thread_count_stays_fixed_while_holders_change(
+    machine: LaneStepMachine, stepped: _Stepped, order: str, first: int, count: int
+) -> None:
+    """*order* says when t01 counts its threads; it keeps that count while holders change."""
     names = _names(2)
-    with _scenario(
-        tmp_path, monkeypatch, **_sized(names, 100.0, EIGHT_CORES), held_at_admission=1
-    ) as scenario:
-        counts: list[int | None] = []
-        counted, released = threading.Event(), threading.Event()
+    early, other = machine.actors[:2]
+    small = MemoryClaim(budget_mb=BUDGET_MIB, reservation_mb=50.0)
+    counts: list[int | None] = []
 
-        def release_the_early_holder_once_t01_counted() -> None:
-            assert counted.wait(_PARALLEL_SYNC_TIMEOUT_S)
-            for token in scenario.early_holders:
-                scenario.store.release(token)
-            released.set()
-
-        def watch_the_count() -> None:
-            counted.set()
-            assert released.wait(_PARALLEL_SYNC_TIMEOUT_S)
-            counts.append(job_thread_count())
-            foreign = scenario.store.acquire(
-                CLASS_MEMORY,
-                pid=os.getpid(),
-                memory=MemoryClaim(budget_mb=BUDGET_MIB, reservation_mb=50.0),
-                poll_interval=0.01,
-            )
-            counts.append(job_thread_count())
-            scenario.store.release(foreign)
+    def watch_the_count() -> None:
+        counts.append(job_thread_count())
+        while machine.scheduler.await_command() != "close":
             counts.append(job_thread_count())
 
-        scenario.hooks["t00"] = release_the_early_holder_once_t01_counted
+    with stepped(**_sized(names, 100.0, EIGHT_CORES)) as scenario:
+        scenario.pause_admitted = True
+        scenario.hooks["t00"] = _idle_until_closed(machine, scenario, "t00")
         scenario.hooks["t01"] = watch_the_count
-        outcome = scenario.simulation_record().run(scenario.request(_manifest_for(names)))
+        if order != "half-the-cores":
+            _foreign_job(machine, early, small)
+            _step(machine, lambda: _holds(early))
+        run = _start_record(machine, scenario, [_manifest_for(names)])
+        _count_threads(machine, scenario, 1)
+        _step(machine, lambda: len(scenario.admitted) == 2)
+        if order == "before-release":
+            _count_threads(machine, scenario, 2)
+            assert scenario.threads["t01"] == count
+        if order != "half-the-cores":
+            machine.scheduler.finish(_release(machine, early))
+        if order == "after-return":
+            _close(machine, scenario, "t00")
+            _step(machine, lambda: len(scenario.store.observe(CLASS_MEMORY)[0]) == 2)
+        if order != "before-release":
+            _count_threads(machine, scenario, 2)
+        _look_while_holders_change(machine, scenario.admitted[1], other, small)
+        if order != "after-return":
+            _close(machine, scenario, "t00")
+        _finish(machine, run)
 
-    assert outcome.complete is True
-    # The Flow's zero claim is never counted. t00 counts the early holder and its own claim; t01,
-    # admitted before t00 lets the holder go, counts both and its own, and keeps that count.
-    assert scenario.threads["t00"] == EIGHT_CORES // 2
+    assert run.error is None and [o.complete for o in scenario.outcomes] == [True]
+    # The Flow's zero claim is never counted.
+    assert scenario.threads["t00"] == first
     assert scenario.holds_own["t01"]
-    assert [scenario.threads["t01"], *counts] == [EIGHT_CORES // 3] * 4
+    assert [scenario.threads["t01"], *counts] == [count] * 4
 
 
 def test_failed_item_thread_count_releases_the_item_claim(
@@ -1357,3 +1457,28 @@ def test_failed_item_thread_count_releases_the_item_claim(
     # Only the Flow's own claim remains: the item's claim was released with its lane.
     assert [token.lease_id for token in holders] == [scenario.flow_token.lease_id]
     assert waiters == []
+
+
+def test_admitted_lane_exposes_planned_keys_to_next_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SimulationRecordCapacity.admitted_lane forwards PlannedMemory.keys into held_claim."""
+    from booley.runtime.resource_history import HistoryKey
+
+    records = [
+        _record("sim", "sim_build", 800.0),
+        _record("sim", "sim_prepare", 600.0),
+        _record("sim", "sim_run", 100.0, test_run="alpha"),
+    ]
+    run_key = HistoryKey("sim", "sim_run", (), "alpha")
+    observed: list[float | None] = []
+
+    with _scenario(tmp_path, monkeypatch, **_sized(("alpha",), 100.0, CORES)) as scenario:
+        scenario.hooks["alpha"] = lambda: observed.append(
+            memory_admission.next_reservation_mb(records, 1.25, (run_key,))
+        )
+        outcome = scenario.simulation_record().run(scenario.request(_manifest_for(("alpha",))))
+
+    assert outcome.complete
+    # Item runs with build=False: sim_build (1000 MiB) is excluded, sim_prepare (750 MiB) is included.
+    assert observed == [750.0]

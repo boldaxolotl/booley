@@ -12,8 +12,8 @@ from typing import Any
 
 import pytest
 
+from booley.core.file_lock import acquire_file_lock, release_file_lock
 from booley.runtime import lifecycle_lock
-from booley.runtime.file_lock import acquire_file_lock, release_file_lock
 from tests.time_budget import hang_guard_s
 
 
@@ -42,8 +42,7 @@ class LifecycleLockHolder:
 
 @contextmanager
 def held_lifecycle_lock(
-    path: Path,
-    owner: str = "pid=41 operation=other lifecycle command",
+    path: Path, owner: str = "pid=41 operation=other lifecycle command"
 ) -> Iterator[LifecycleLockHolder]:
     """Hold *path* in a child process until the caller releases it."""
     context = multiprocessing.get_context("spawn")

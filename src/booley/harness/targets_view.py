@@ -13,14 +13,19 @@ the ``.core flow`` row.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 from booley.presentation.colors import accent, bold, bold_accent, dim, green
 from booley.presentation.terminal_table import render_table
 
 if TYPE_CHECKING:
-    from booley.targets.target_surface import SurfacePayload, TargetDetailPayload, TargetRow
+    from booley.targets.target_surface import (
+        ResolvedDetail,
+        SurfacePayload,
+        TargetDetailPayload,
+        TargetRow,
+    )
 
 _HEADERS = ("TARGET", "FLOW", "EDA TOOL", "TOP", "DOCTOR")
 _TOP_COLUMN = _HEADERS.index("TOP")
@@ -36,6 +41,7 @@ _FOOTER = (
     "`booley targets <name>` resolves parameters/files/SDC/XDC"
 )
 _DETAIL_LABEL_WIDTH = 13
+_DETAIL_FILE_LIMIT = 10
 
 
 def _doctor_cell(doctor_flows: list[str]) -> str:
@@ -89,7 +95,40 @@ def _row(label: str, value: str) -> str:
     return f"  {dim(label.ljust(_DETAIL_LABEL_WIDTH))} {value}"
 
 
-def render_detail(payload: TargetDetailPayload) -> str:
+def _file_list_rows(label: str, paths: Sequence[str], *, limit: int | None) -> list[str]:
+    """Count row followed by indented resolved paths, capped when *limit* is set."""
+    if not paths:
+        return [_row(label, "0")]
+    indent = " " * (_DETAIL_LABEL_WIDTH + 3)
+    shown = paths if limit is None else paths[:limit]
+    lines = [_row(label, str(len(paths))), *(f"{indent}{path}" for path in shown)]
+    hidden = len(paths) - len(shown)
+    if hidden > 0:
+        lines.append(f"{indent}{dim(f'... ({hidden} more; pass --files to show all)')}")
+    return lines
+
+
+def _resolved_lines(resolved: ResolvedDetail, *, show_files: bool) -> list[str]:
+    """Render the FuseSoC-resolved section of a single-Target detail view."""
+    limit = None if show_files else _DETAIL_FILE_LIMIT
+    lines = [
+        "",
+        accent("Resolved via `fusesoc run --setup`:"),
+        _row("toplevel", resolved["toplevel"] or "-"),
+        _row("EDA tool", resolved["eda_tool"] or "-"),
+        _row("parameters", _render_parameters(resolved["parameters"])),
+    ]
+    lines.extend(_file_list_rows("rtl sources", resolved["rtl_hdl_source_paths"], limit=limit))
+    lines.extend(_file_list_rows("include dirs", resolved["rtl_include_dir_paths"], limit=limit))
+    lines.extend(_file_list_rows("tb files", resolved["tb_file_paths"], limit=limit))
+    lines.extend(_file_list_rows("user files", resolved["user_files"], limit=limit))
+    lines.append(_row("SDC", ", ".join(resolved["sdc_files"]) or "(none)"))
+    lines.append(_row("XDC", ", ".join(resolved["xdc_files"]) or "(none)"))
+    lines.append(_row("build dir", resolved["build_root"]))
+    return lines
+
+
+def render_detail(payload: TargetDetailPayload, *, show_files: bool = False) -> str:
     """The single-Target detail view."""
     doctor = payload["doctor_flows"]
     lines = [
@@ -110,30 +149,24 @@ def render_detail(payload: TargetDetailPayload) -> str:
 
     resolved = payload.get("resolved")
     if resolved is not None:
-        lines.append("")
-        lines.append(accent("Resolved via `fusesoc run --setup`:"))
-        lines.append(_row("toplevel", resolved["toplevel"] or "-"))
-        lines.append(_row("EDA tool", resolved["eda_tool"] or "-"))
-        lines.append(_row("parameters", _render_parameters(resolved["parameters"])))
-        lines.append(
-            _row(
-                "rtl",
-                f"{resolved['rtl_hdl_sources']} (System)Verilog sources, "
-                f"{resolved['rtl_include_dirs']} include dirs",
-            )
-        )
-        lines.append(_row("tb files", str(resolved["tb_files"])))
-        lines.append(_row("SDC", ", ".join(resolved["sdc_files"]) or "(none)"))
-        lines.append(_row("XDC", ", ".join(resolved["xdc_files"]) or "(none)"))
-        lines.append(_row("build dir", resolved["build_root"]))
+        lines.extend(_resolved_lines(resolved, show_files=show_files))
     elif resolved_error := payload.get("resolved_error"):
         lines.append("")
         lines.append(f"Resolved view unavailable: {resolved_error}")
         if resolution_command := payload.get("resolution_command"):
-            lines.append(f"  Run `{resolution_command}`.")
+            lines.extend(_entry_lines(resolution_command))
 
     lines.extend(f"WARNING: {warning}" for warning in payload.get("warnings", []))
     return "\n".join(lines)
+
+
+def _entry_lines(host_command: str) -> list[str]:
+    """How to resolve this Target in the Sandbox: T3 Code first, then a host shell."""
+    return [
+        "  Run `booley session up` on the host, open the pairing link it prints and run",
+        "  `booley targets` for this Target in a T3 Code thread's terminal.",
+        f"  From a host shell, run `{host_command}`.",
+    ]
 
 
 def _render_parameters(params: Mapping[str, object]) -> str:

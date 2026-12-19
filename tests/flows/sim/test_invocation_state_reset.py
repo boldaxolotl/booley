@@ -16,7 +16,7 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.runtime.endpoint_execution import EndpointOutcome
 from tests.flows.invocation_doubles import replace_run
-from tests.flows.sim.test_flow_test_run_resolution import _MAP, _flow, _launched
+from tests.flows.sim.test_flow_test_run_resolution import _flow, _launched
 
 
 def test_one_flow_object_resolves_each_request_to_its_own_test_runs(tmp_path, monkeypatch):
@@ -74,8 +74,8 @@ def test_tool_identity_does_not_leak_between_invocations(tmp_path, monkeypatch):
 def test_build_timeout_is_resolved_again_for_the_next_invocation(tmp_path, monkeypatch):
     """A reused Flow object keeps no build budget from the previous request."""
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    config = tmp_path / ".booley" / "booley.toml"
-    config.parent.mkdir()
+    config = tmp_path / ".booley" / "config" / "booley.toml"
+    config.parent.mkdir(parents=True)
     (tmp_path / "sim.core").write_text(
         "CAPI=2:\nname: ::sim:0\ntargets:\n  sim:\n    flow: sim\n"
         "    flow_options: {tool: verilator}\n    toplevel: tb\n",
@@ -97,9 +97,8 @@ def test_build_timeout_is_resolved_again_for_the_next_invocation(tmp_path, monke
 
 
 # Flow state set while preparing a request: a stale value, and what the next invocation starts with.
-# Private seam: set only by coverage, resume and standalone preparation; a second full run of each is the only route.
+# Private seam: set only by coverage and standalone preparation; a second full run of each is the only route.
 _STALE_STATE = {
-    "_resume_coverage_plan": (object(), None),
     "_coverage_prepared": (object(), None),
     "_target_handles": ({"sim": object()}, {}),
     "_current_published_pre_sim_keys": ({("a", "b", "c", 1)}, set()),
@@ -117,27 +116,3 @@ def test_flow_state_restarts_with_each_invocation(tmp_path, monkeypatch, name):
     flow._start_invocation()
 
     assert getattr(flow, name) == fresh
-
-
-def test_requeued_attempt_keeps_drawn_seeds_and_drops_simulation_record_outcomes(
-    tmp_path, monkeypatch, capsys
-):
-    """The OOM requeue reruns the same request: seeds stay, the killed attempt's results go."""
-    # Private seam: the requeue is read only by the job record the run supervisor writes.
-    flow = _flow(tmp_path, monkeypatch, "--seed", "random", "--test", "stress")
-    drawn = flow._resolve_test_runs("sim", _MAP)
-    # Stand-ins for what the killed attempt left behind.
-    flow._simulation_record_outcomes = ("record-outcome",)
-    flow._current_published_pre_sim_keys = {"pre-sim-key"}
-    flow.cycle_report_json = '{"cycle": 1}'
-    flow._reserved_invocation_dir = tmp_path / "reports" / "sim" / "1"
-
-    flow.begin_requeued_attempt()
-
-    assert flow._resolve_test_runs("sim", _MAP) is drawn
-    assert flow._simulation_record_outcomes == ()
-    assert flow._current_published_pre_sim_keys == set()
-    assert flow.cycle_report_json is None
-    assert flow._reserved_invocation_dir is None
-    # The marker separates the killed attempt's stdout from the next attempt's.
-    assert "requeued after out-of-memory" in capsys.readouterr().out

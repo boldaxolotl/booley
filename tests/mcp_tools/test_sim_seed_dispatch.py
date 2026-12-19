@@ -1,63 +1,26 @@
 """The sim MCP tool refuses contradictory seed requests at dispatch (ADR 0072).
 
-The MCP server hands a tool call to a Flow child process. These tests go
-through the real dispatch (argument transport, command construction, watchdog
-sizing) and run the real child, replacing only the job manager that would
-keep it in the background: the refusal must come from the tool call itself,
+The MCP server hands a tool call to a Flow child process. These tests call the real
+MCP application (argument transport, command construction, the Job) and run the real
+child through the endpoint-child fake: the refusal must come from the tool call itself,
 not only from constructing a ``SimRequest`` in-process.
 """
 
 from __future__ import annotations
 
-import asyncio
-import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 
 from booley.flows.sim.flow import SimulateFlow
 from booley.mcp import server
 from booley.mcp.flow_adapter import flow_schema
+from tests import mcp_runner_fake
 from tests.subprocess_budget import run_bounded_child
+from tests.time_budget import hang_guard_s
 
 _SRC = Path(server.__file__).resolve().parents[2]
-
-
-def _sim_tool_definition() -> dict:
-    """The sim tool exactly as the server registers it."""
-    tools, _errors = server._discover_booley_mcp_tools()
-    (definition,) = (tool for tool in tools if tool["name"] == "sim")
-    return definition
-
-
-def _call_sim_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: dict):
-    commands: list[list[str]] = []
-
-    async def run_child_now(name, cmd, _timeout, _jobs, *, context, caller=None):
-        del context, caller
-        assert name == "sim" and cmd[0] == "python"
-        commands.append(cmd)
-        child = run_bounded_child(
-            [sys.executable, *cmd[1:]],
-            cwd=tmp_path,
-            env={**os.environ, "PYTHONPATH": str(_SRC)},
-        )
-        text = SimpleNamespace(type="text", text=child.stdout + child.stderr)
-        return server._dispatch_result([text], is_error=child.returncode != 0)
-
-    monkeypatch.setattr(server, "_dispatch_async_job", run_child_now)
-    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
-    definition = _sim_tool_definition()
-    result = asyncio.run(
-        server._dispatch_booley_mcp_tool(
-            "sim", {"work_dir": str(tmp_path), **arguments}, definition, {}, MagicMock()
-        )
-    )
-    assert len(commands) == 1
-    return result, commands[0]
 
 
 @pytest.mark.parametrize(
@@ -82,13 +45,23 @@ def _call_sim_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: d
 def test_sim_tool_dispatch_refuses_contradictory_seed_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: dict, message: str
 ):
-    result, command = _call_sim_tool(tmp_path, monkeypatch, arguments)
+    async def run_the_real_child(cmd: list[str], *, env: dict[str, str], **_kwargs):
+        assert cmd[0] == "python"
+        child = run_bounded_child(
+            [sys.executable, *cmd[1:]], cwd=tmp_path, env={**env, "PYTHONPATH": str(_SRC)}
+        )
+        return child.returncode, child.stdout, child.stderr, False
 
-    assert isinstance(result, server.McpDispatchResult)
+    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    calls = mcp_runner_fake.install(monkeypatch, run_the_real_child)
+    result = mcp_runner_fake.call(app, "sim", {"work_dir": str(tmp_path), **arguments})
+
     assert result.is_error is True
-    assert message in result.value[0].text
+    assert message in "\n".join(block.text for block in result.content)
     # The refused request reached the child as the tool call wrote it.
-    assert all(f"--test={name}" in command or name in command for name in arguments["test"])
+    (call,) = calls
+    assert all(f"--test={name}" in call.cmd or name in call.cmd for name in arguments["test"])
     # Nothing ran: the request was refused before any report directory existed.
     assert not (tmp_path / "reports").exists()
 

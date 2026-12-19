@@ -3,12 +3,12 @@
 Everything else in init assumes an *existing* RTL project being ported to
 Booley; this step covers the opposite case, designing an IP from scratch. It
 asks nothing: the design choices (simulator, testbench style, lint Targets,
-ASIC/FPGA flows, Stealth) arrive as flags — ``/booley-setup new`` asks the user
+ASIC/FPGA flows) arrive as flags — ``/booley-setup new`` asks the user
 and passes the answers — and a missing flag takes the default init reports. It
 emits a minimal but *working* project — parameterized counter RTL, a
 self-checking testbench, a `.core` with one Target per enabled flow, and
 populated ``booley.toml``/``tests.toml`` — so ``booley doctor`` and the
-simulate/lint/synth flows are green before the user writes a single line.
+sim/lint/synth flows are green before the user writes a single line.
 
 Placeholder-shaped but real on purpose: empty stubs cannot pass doctor's core
 audit or the sim-verdict check, so a from-scratch user's first contact with
@@ -18,31 +18,32 @@ starting point.
 The scaffold refuses to run when the repo already contains design files
 (``.core``/RTL) or a populated config — scaffolding into a live project is a
 porting job, and ``docs/user/SETUP.md`` owns that path. What a completed plain
-``booley init`` wrote (the ``[agent]`` table, the Stealth footprint) does not
-count: the scaffold keeps ``[agent]`` and, for an open scaffold, removes the
-still-empty hidden layout so ``.booley/`` can be committed normally.
+``booley init`` wrote (the ``[agent]`` table) does not count: the scaffold keeps
+``[agent]`` and, for an open scaffold without ``.booley/.git``, removes a stray
+``/.booley`` git exclusion so ``.booley/`` can be committed normally. If
+``.booley/.git`` exists (even without commits), an open scaffold stops without
+changing anything.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import re
-import shutil
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 import tomlkit
 
+from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
-from booley.harness.setup.common import (
-    InitContext,
-    err,
-    info,
-    ok,
-    warn,
-)
-from booley.harness.setup.plan import (
+from booley.core.booley_dir_parts import in_linked_worktree
+from booley.harness.setup.common import InitContext, err, info, ok, warn
+from booley.harness.setup.project_origin import record_scaffold_origin
+from booley.runtime.docs_links import docs_url, sandbox_doc_path
+from booley.runtime.git import git_exclude_entries, remove_git_excludes
+from booley.runtime.init_plan import (
     FilesystemMutation,
     InitFilesystemRequest,
     InitPlan,
@@ -52,11 +53,6 @@ from booley.harness.setup.plan import (
     apply_init_plan,
     plan_init_filesystem,
 )
-from booley.harness.setup.project_origin import record_scaffold_origin
-from booley.runtime.booley_dir import reset_cache
-from booley.runtime.docs_links import docs_url, sandbox_doc_path
-from booley.runtime.git import git_exclude_entries, remove_git_excludes
-from booley.runtime.project_repositories import is_standalone_git_repository, run_git
 
 # Choice vocabulary. `sv` = a plain self-checking SystemVerilog TB scored by
 # stdout sentinels; `cocotb` = a Python TB per ADR 0034 (verdict from
@@ -67,26 +63,9 @@ LINT_EDA_TOOLS = ("verilator", "verible")
 
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
 
-# The ``description:`` texts only the scaffold authors. Doctor recognises a
-# scaffold-authored core by these (shared, so renderer and recognizer cannot
-# drift), never by path or name.
+# The ``description:`` texts of the scaffold's cores.
 _DESIGN_DESCRIPTION = "{name} starter IP (scaffolded by booley init --scaffold)"
 _SELFTEST_DESCRIPTION = "Doctor-only fail-path fixture for {name}"
-_SCAFFOLD_DESCRIPTIONS = tuple(
-    re.compile(re.escape(template).replace(re.escape("{name}"), "[a-z][a-z0-9_]*") + r"\Z")
-    for template in (_DESIGN_DESCRIPTION, _SELFTEST_DESCRIPTION)
-)
-
-# Where a Stealth scaffold puts Booley-authored cores (ADR 0036): the one
-# scanned subtree of the Booley Directory, spelled repository-root-relative.
-_STEALTH_CORE_DIR = ".booley/cores/"
-
-
-def is_scaffold_core_description(description: object) -> bool:
-    """True when *description* is exactly one of the texts the scaffold renders."""
-    return isinstance(description, str) and any(
-        pattern.match(description) for pattern in _SCAFFOLD_DESCRIPTIONS
-    )
 
 
 @dataclass(frozen=True)
@@ -97,22 +76,26 @@ class ScaffoldChoices:
     sim_eda_tool: str  # one of SIM_EDA_TOOLS
     tb_style: str  # one of TB_STYLES
     lint_eda_tool: str  # one of LINT_EDA_TOOLS
-    asic: bool  # emit asic_synthesize Target
+    asic: bool  # emit synth Target
     fpga_part: str | None  # Vivado part → emit fpga Target + XDC; None = skip
     synth_mode: str = "physical"
     # Emit the Verible lint_<name>_style Target; the CLI defaults it on.
     style_lint: bool = False
-    stealth: bool = False  # --stealth: hidden footprint, cores under .booley/cores/
 
 
 class _ScaffoldHostProbe:
-    def is_tracked(self, root: Path, path: Path) -> bool:
+    def is_tracked(self, root: Path, path: Path) -> bool:  # noqa: ARG002 — implements the init plan's host probe protocol
         return False
 
 
 def _plan_scaffold_files(ctx: InitContext, files: dict[str, str]) -> InitPlan:
     targets: list[InitTarget] = []
-    config_paths = frozenset({".booley/booley.toml", ".booley/tests.toml"})
+    config_paths = frozenset(
+        {
+            f"{BOOLEY_DIR_NAME}/{booley_dir_parts.BOOLEY_TOML.pattern}",
+            f"{BOOLEY_DIR_NAME}/{booley_dir_parts.TESTS_TOML.pattern}",
+        }
+    )
     for rel, content in sorted(files.items()):
         target = ctx.project_root / rel
         recognized: tuple[str, ...] = ()
@@ -128,8 +111,7 @@ def _plan_scaffold_files(ctx: InitContext, files: dict[str, str]) -> InitPlan:
             )
         )
     return plan_init_filesystem(
-        InitFilesystemRequest(root=ctx.project_root, targets=tuple(targets)),
-        _ScaffoldHostProbe(),
+        InitFilesystemRequest(root=ctx.project_root, targets=tuple(targets)), _ScaffoldHostProbe()
     )
 
 
@@ -157,17 +139,17 @@ def _scaffold_inputs_available(ctx: InitContext) -> bool:
         )
         ctx.record("scaffold", "err", "existing design files")
         return False
-    for cfg_name in ("booley.toml", "tests.toml"):
-        cfg = ctx.project_root / ".booley" / cfg_name
+    for entry in (booley_dir_parts.BOOLEY_TOML, booley_dir_parts.TESTS_TOML):
+        cfg = entry.under(ctx.project_root / BOOLEY_DIR_NAME)
         # A completed plain `booley init` wrote `[agent]` into booley.toml.
         if _config_is_populated(
-            cfg, ignored_tables=("agent",) if cfg_name == "booley.toml" else ()
+            cfg, ignored_tables=("agent",) if entry is booley_dir_parts.BOOLEY_TOML else ()
         ):
             err(
                 f"{cfg} is already populated — scaffold would overwrite deliberate "
                 "config. Remove it first if you really want a fresh start."
             )
-            ctx.record("scaffold", "err", f"{cfg_name} already populated")
+            ctx.record("scaffold", "err", f"{entry.pattern} already populated")
             return False
     return True
 
@@ -241,7 +223,7 @@ def _flag_or_default(args, flag: str, default: str, label: str) -> str:
     return default
 
 
-def gather_scaffold_choices(args, ctx: InitContext) -> ScaffoldChoices | None:
+def gather_scaffold_choices(args) -> ScaffoldChoices | None:
     """Resolve the scaffold answers from CLI flags and the documented defaults.
 
     Init asks no design questions (``/booley-setup new`` does, and passes every
@@ -290,10 +272,6 @@ def gather_scaffold_choices(args, ctx: InitContext) -> ScaffoldChoices | None:
     if fpga_part is None:
         info("FPGA implementation: skipped (default; set --fpga-part to enable)")
 
-    stealth = bool(getattr(args, "stealth", False))
-    if not stealth:
-        info("Stealth: off (default; set --stealth)")
-
     return ScaffoldChoices(
         name=name,
         sim_eda_tool=sim_eda_tool,
@@ -303,7 +281,6 @@ def gather_scaffold_choices(args, ctx: InitContext) -> ScaffoldChoices | None:
         fpga_part=fpga_part or None,
         synth_mode=synth_mode,
         style_lint=style_lint,
-        stealth=stealth,
     )
 
 
@@ -317,16 +294,18 @@ _RTL_SUFFIXES = {".sv", ".svh", ".v", ".vh", ".vhd", ".vhdl"}
 def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
     """Design files that make the repo a *porting* job, not a scaffold target.
 
-    Hidden trees (``.git/``, ``.booley/`` worktrees, editor state) are
-    skipped — except ``.booley/cores/``, whose stealth ``.core`` files
-    are real design description (ADR 0036).
+    Hidden trees (``.git/``, ``.booley/``, editor state) are skipped. Linked
+    worktrees under the Booley Directory are skipped even when that directory
+    is not hidden.
     """
     found: list[Path] = []
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root)
-        hidden = any(part.startswith(".") for part in rel.parts[:-1])
-        stealth_core = rel.parts[:2] == (".booley", "cores") and path.suffix == ".core"
-        if hidden and not stealth_core:
+    base = Path(os.path.normpath(root.absolute()))
+    booley_dir = base / BOOLEY_DIR_NAME
+    for path in sorted(base.rglob("*")):
+        rel = path.relative_to(base)
+        if path.is_relative_to(booley_dir) and in_linked_worktree(path.relative_to(booley_dir)):
+            continue
+        if any(part.startswith(".") for part in rel.parts[:-1]):
             continue
         if not path.is_file() or rel.name.startswith("."):
             continue
@@ -376,7 +355,7 @@ def _counter_header(c: ScaffoldChoices, *, doctor_bad: bool) -> str:
 // is copied over the staged good RTL only for Doctor's bad simulation run, so
 // a clean scaffold proves that its Simulation Flow detects a behavioral bug.
 """
-    flows = ["simulate", "lint"]
+    flows = ["sim", "lint"]
     if c.asic:
         flows.append("synth")
     if c.fpga_part:
@@ -468,7 +447,7 @@ def _sv_testbench(c: ScaffoldChoices) -> str:
 // Booley decides pass/fail by scanning stdout: print exactly ONE
 // `[SIM_RESULT] PASSED` or `[SIM_RESULT] FAILED` line, then $finish.
 // Test selection arrives as `+test_id=<index>` — the 0-based position of the
-// test name in `.booley/tests.toml` `[sim_{c.name}] tests = [...]`.
+// test name in `.booley/config/tests.toml` `[sim_{c.name}] tests = [...]`.
 `timescale 1ns / 1ps
 
 module tb_{c.name} #(
@@ -575,7 +554,7 @@ def _cocotb_testbench(c: ScaffoldChoices) -> str:
 # test_{c.name} — cocotb testbench for the scaffold counter (Cocotb Target).
 # The verdict comes from cocotb's results.xml: a test passes when its
 # coroutine returns and fails when it raises — assert, never print sentinels.
-# One @cocotb.test() per behavior; `.booley/tests.toml` lists exactly these
+# One @cocotb.test() per behavior; `.booley/config/tests.toml` lists exactly these
 # function names.
 
 import random
@@ -713,7 +692,11 @@ def _sim_flow_options(c: ScaffoldChoices) -> tuple[str, str]:
         sim_opts.append(f"      cocotb_module: test_{c.name}")
         sim_opts.append("      timescale: 1ns/1ps")
         if c.sim_eda_tool == "verilator":
-            sim_opts.append("      verilator_options: [--timing, -Wno-fatal]")
+            sim_opts.append("      # The x-assign/x-initial options serve `xinit` in tests.toml.")
+            sim_opts.append(
+                "      verilator_options: "
+                "[--timing, -Wno-fatal, --x-assign, unique, --x-initial, unique]"
+            )
         else:  # icarus; SV sources need -g2012
             sim_opts.append("      iverilog_options: [-g2012]")
         sim_toplevel = c.name  # cocotb drives the DUT directly — no HDL wrapper
@@ -721,7 +704,10 @@ def _sim_flow_options(c: ScaffoldChoices) -> tuple[str, str]:
         if c.sim_eda_tool == "verilator":
             sim_opts.extend(["        coverage:", "          custom_main_hooks: [write_hook]"])
             # The SV TB owns timing; the authored main owns tracing and cleanup.
-            sim_opts.append("      verilator_options: [--timing, --exe]")
+            sim_opts.append("      # The x-assign/x-initial options serve `xinit` in tests.toml.")
+            sim_opts.append(
+                "      verilator_options: [--timing, --exe, --x-assign, unique, --x-initial, unique]"
+            )
         elif c.sim_eda_tool == "icarus":
             sim_opts.append("      iverilog_options: [-g2012]")
         sim_toplevel = f"tb_{c.name}"  # a sim target's toplevel is its TB top
@@ -800,7 +786,7 @@ def _synth_target(c: ScaffoldChoices) -> str:
         return ""
     filesets = "rtl, constraints" if c.synth_mode == "physical" else "rtl"
     return f"""\
-  synth_{c.name}:  # asic_synthesize
+  synth_{c.name}:  # synth
     flow: generic
     # arch is required by Edalize's Yosys backend even though Booley overrides the pass.
     flow_options: {{tool: yosys, arch: xilinx, synth_mode: {c.synth_mode}, booley: {{doctor: [synth]}}}}
@@ -814,7 +800,7 @@ def _fpga_target(c: ScaffoldChoices) -> str:
     if not c.fpga_part:
         return ""
     return f"""\
-  fpga_{c.name}:  # fpga_impl
+  fpga_{c.name}:  # fpga
     flow: generic
     flow_options: {{tool: vivado, part: {c.fpga_part}, ppa_profile: balanced, out_of_context: true, booley: {{doctor: [fpga]}}}}
     filesets: [rtl, xdc]
@@ -853,7 +839,6 @@ targets:
 def _lint_selftest_core(c: ScaffoldChoices) -> str:
     """Render Doctor's tracked, non-public lint fail-path Target."""
     language_option = _lint_language_option(c)
-    fixture_dir = _STEALTH_CORE_DIR if c.stealth else ""  # root-relative under Stealth
     return f"""\
 CAPI=2:
 name: ::{c.name}_booley_doctor_selftest:0
@@ -862,7 +847,7 @@ description: {_SELFTEST_DESCRIPTION.format(name=c.name)}
 filesets:
   lint_selftest_bad:
     files:
-      - {fixture_dir}booley_doctor_selftest/lint_bad.sv: {{file_type: systemVerilogSource}}
+      - booley_doctor_selftest/lint_bad.sv: {{file_type: systemVerilogSource}}
 
 targets:
   lint_selftest_bad:
@@ -871,24 +856,6 @@ targets:
     filesets: [lint_selftest_bad]
     toplevel: {c.name}_lint_selftest_bad
 """
-
-
-def _stealth_toml_lines(c: ScaffoldChoices) -> list[str]:
-    """The ``[stealth]`` comment and switch: off by default, on for ``--stealth``."""
-    if c.stealth:
-        return [
-            "# Requested with `--stealth`: Booley-authored cores live under .booley/cores/",
-            "# (outside the RTL repository) and commit messages with banned terms are rejected.",
-            "enabled = true",
-        ]
-    return [
-        "# Off for a scaffolded project: this repo exists to exercise Booley, so the",
-        "# commit-message policy (which rejects messages naming protected terms and",
-        "# machine-attribution footers) would only get in the way of honest history. Set this",
-        "# to true if the repo grows into IP whose commit log must not reveal agent",
-        "# involvement (a missing key also means off).",
-        "enabled = false",
-    ]
 
 
 def _booley_toml(c: ScaffoldChoices) -> str:
@@ -900,9 +867,6 @@ def _booley_toml(c: ScaffoldChoices) -> str:
         "",
         "[project]",
         f'name = "{c.name}"',
-        "",
-        "[stealth]",
-        *_stealth_toml_lines(c),
         "",
         "[sandbox]",
         "# Sizes the Memory Budget that Jobs are admitted against.",
@@ -951,6 +915,11 @@ def _booley_toml(c: ScaffoldChoices) -> str:
 
 def _tests_toml(c: ScaffoldChoices) -> str:
     if c.tb_style == "cocotb":
+        seed_note = (
+            "cocotb's seed variable and Verilator +verilator+seed+<seed>"
+            if c.sim_eda_tool == "verilator"
+            else "cocotb's seed variable"
+        )
         return f"""\
 # tests.toml — per-Target verification-intent test lists (generated by --scaffold).
 
@@ -960,10 +929,10 @@ def _tests_toml(c: ScaffoldChoices) -> str:
 # cocotb tests are chosen by name; a select plusarg on a Cocotb Target is a
 # setup-time error.
 tests = ["test_reset", "test_count"]
-# Each Test Run is seeded through cocotb's seed variable, and a run that names
+# Each Test Run is seeded through {seed_note}, and a run that names
 # no seed uses the Default Seed, 1. Rerun one seed with `--test test_reset@42`;
 # set `default_seed = <n>` here to change the default.
-"""
+{_xinit_variants(c)}"""
     return f"""\
 # tests.toml — per-Target verification-intent test lists (generated by --scaffold).
 
@@ -974,7 +943,31 @@ select = "+test_id={{index}}"
 # Each Test Run is seeded: Verilator receives +verilator+seed+<seed>, and a
 # run that names no seed uses the Default Seed, 1. Rerun one seed with
 # `--test reset@42`; set `default_seed = <n>` here to change the default.
+{_xinit_variants(c)}"""
+
+
+def _xinit_variants(c: ScaffoldChoices) -> str:
+    """The `xinit` Test Variant of each scaffold Test, for a Verilator Target (HDL or Cocotb)."""
+    if c.sim_eda_tool != "verilator":
+        return ""
+    tests = ("test_reset", "test_count") if c.tb_style == "cocotb" else ("reset", "count")
+    tables = "".join(
+        f"""
+[sim_{c.name}.variants.{test}]
+default = "plain"
+plain = []
+xinit = ["+verilator+rand+reset+2"]
 """
+        for test in tests
+    )
+    return f"""
+# `xinit` starts every variable the design does not reset (and any HDL
+# testbench's own) at a random value instead of zero, so state missing from
+# reset can make a Test fail. Run it at several seeds:
+# `--test {tests[0]}+xinit@x4`; each seed is recorded and replays exactly.
+# The bare Test name runs `plain`, which adds no argument.
+# More: {docs_url("FLOW-SIM.md", "reset-and-x-checking")}
+{tables}"""
 
 
 def _sdc_file(c: ScaffoldChoices) -> str:
@@ -998,24 +991,23 @@ def _xdc_file(c: ScaffoldChoices) -> str:
 # constraints/{c.name}.xdc — FPGA constraints for the `fpga_{c.name}` Target.
 # Scaffolded for out-of-context implementation (no board pins). When targeting
 # a real board, add pin LOCs/IOSTANDARDs here and drop `out_of_context` from
-# [flows.fpga] in .booley/booley.toml.
+# [flows.fpga] in .booley/config/booley.toml.
 create_clock -name clk -period 10.000 [get_ports clk]
 """
 
 
 def scaffold_files(c: ScaffoldChoices) -> dict[str, str]:
     """All scaffolded files as {repo-relative POSIX path: content}."""
-    # Open layout: cores sit in the repository. Stealth: under .booley/cores/.
-    core_dir = _STEALTH_CORE_DIR if c.stealth else ""
-    selftest_dir = _STEALTH_CORE_DIR if c.stealth else "verif/"
     files = {
         f"rtl/{c.name}.sv": _rtl_source(c),
-        f"{core_dir}{c.name}.core": _core_file(c),
-        f"{selftest_dir}booley_doctor_selftest.core": _lint_selftest_core(c),
-        f"{selftest_dir}booley_doctor_selftest/lint_bad.sv": _lint_bad_source(c),
-        ".booley/booley.toml": _booley_toml(c),
-        ".booley/tests.toml": _tests_toml(c),
-        f".booley/selftest/sim/bad-overlay/{c.name}.sv": _sim_bad_overlay(c),
+        f"{c.name}.core": _core_file(c),
+        "verif/booley_doctor_selftest.core": _lint_selftest_core(c),
+        "verif/booley_doctor_selftest/lint_bad.sv": _lint_bad_source(c),
+        f"{BOOLEY_DIR_NAME}/{booley_dir_parts.BOOLEY_TOML.pattern}": _booley_toml(c),
+        f"{BOOLEY_DIR_NAME}/{booley_dir_parts.TESTS_TOML.pattern}": _tests_toml(c),
+        f"{BOOLEY_DIR_NAME}/{booley_dir_parts.SELFTEST.pattern}sim/bad-overlay/{c.name}.sv": (
+            _sim_bad_overlay(c)
+        ),
     }
     if c.tb_style == "cocotb":
         files[f"tb/test_{c.name}.py"] = _cocotb_testbench(c)
@@ -1031,70 +1023,55 @@ def scaffold_files(c: ScaffoldChoices) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Hidden layout — what a default plain `booley init` left for an open scaffold
+# Hidden layout — stray `/.booley` exclusions and non-destructive `.booley/.git` refusal
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class _HiddenFootprint:
-    """The Stealth footprint an open scaffold removes: ``.booley/.git`` and exclusions."""
+    """The stray ``/.booley`` git exclusions an open scaffold removes."""
 
-    inner_repo: Path | None = None  # the empty inner repository's .git directory
     exclude_entries: tuple[str, ...] = ()  # `/.booley` lines in the honored info/exclude
 
     @property
     def present(self) -> bool:
-        return self.inner_repo is not None or bool(self.exclude_entries)
+        return bool(self.exclude_entries)
 
 
-def _inner_repo_has_history(booley_dir: Path) -> bool:
-    """True unless ``booley_dir`` is a standalone repository with no commits.
-
-    An unreadable or non-standalone repository counts as history: removing it
-    could destroy something this code cannot see.
-    """
-    if not is_standalone_git_repository(booley_dir):
+def _has_entry(path: Path) -> bool:
+    """Whether *path* names any directory entry (file, dir, symlink, or junction)."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
         return True
-    heads = run_git(booley_dir, "rev-list", "-n", "1", "--all")
-    return heads.returncode != 0 or bool(heads.stdout.strip())
+    return True
 
 
-def _inspect_hidden_footprint(
-    ctx: InitContext, choices: ScaffoldChoices
-) -> _HiddenFootprint | None:
-    """Find the footprint to remove, or ``None`` after refusing (nothing changed).
+def _inspect_hidden_footprint(ctx: InitContext) -> _HiddenFootprint | None:
+    """Find stray exclusions to remove, or ``None`` after refusing (nothing changed).
 
-    ``--stealth`` keeps the hidden layout. A symlinked (pinned) ``.booley``
-    belongs to the relocated Booley Directory family and is left alone.
+    The scaffold never deletes ``.booley/.git`` (even when empty) and refuses with a
+    non-destructive diagnostic whenever it is present.
     """
-    if choices.stealth:
-        return _HiddenFootprint()
     booley_dir = ctx.project_root / BOOLEY_DIR_NAME
     exclude_entries = git_exclude_entries(ctx.project_root, (BOOLEY_DIR_NAME,))
-    inner_git = booley_dir / ".git"
-    if booley_dir.is_symlink():
-        if exclude_entries or inner_git.exists():
-            warn(f"{booley_dir} is a symlink; leaving its hidden layout as is")
-        return _HiddenFootprint()
-    if not inner_git.exists() and not inner_git.is_symlink():
-        return _HiddenFootprint(None, exclude_entries)
-    if inner_git.is_symlink() or _inner_repo_has_history(booley_dir):
+    inner_git = booley_dir_parts.LEFTOVER_GIT.under(booley_dir)
+    if _has_entry(inner_git):
         err(
-            f"{booley_dir} is its own git repository with history, so an open scaffold "
-            "would commit an embedded repository. Rerun with `--stealth` to keep the "
-            f"hidden layout, or move or remove {inner_git} and rerun."
+            f"{inner_git} is present, and Booley never deletes `.booley/.git` "
+            "automatically (even when it has no commits). Inspect it, then "
+            f"remove {inner_git} manually and rerun."
         )
-        ctx.record("scaffold", "err", "inner repository has history")
+        ctx.record("scaffold", "err", "inner git repository present")
         return None
-    return _HiddenFootprint(inner_git, exclude_entries)
+    return _HiddenFootprint(exclude_entries)
 
 
 def _remove_hidden_footprint(ctx: InitContext, footprint: _HiddenFootprint) -> bool:
-    """Remove the footprint (inner repo first, so a failure keeps the exclusion); report each part."""
+    """Remove stray ``/.booley`` exclusions; report the change."""
     try:
-        if footprint.inner_repo is not None:
-            shutil.rmtree(footprint.inner_repo)
-            ok(f"removed empty inner git repository {footprint.inner_repo}")
         if footprint.exclude_entries:
             remove_git_excludes(ctx.project_root, footprint.exclude_entries)
             ok("removed /.booley from git info/exclude")
@@ -1106,8 +1083,6 @@ def _remove_hidden_footprint(ctx: InitContext, footprint: _HiddenFootprint) -> b
 
 
 def _report_hidden_footprint(footprint: _HiddenFootprint) -> None:
-    if footprint.inner_repo is not None:
-        warn(f"would remove empty inner git repository {footprint.inner_repo}")
     if footprint.exclude_entries:
         warn("would remove /.booley from git info/exclude")
 
@@ -1126,7 +1101,7 @@ def _keep_agent_table(files: dict[str, str], existing_config: Path) -> None:
     agent_table.update(agent)
     kept = tomlkit.document()
     kept["agent"] = agent_table
-    files[".booley/booley.toml"] += "\n" + kept.as_string()
+    files[f"{BOOLEY_DIR_NAME}/{booley_dir_parts.BOOLEY_TOML.pattern}"] += "\n" + kept.as_string()
 
 
 # ---------------------------------------------------------------------------
@@ -1145,7 +1120,7 @@ class _PreparedScaffold:
 
 def _prepare_scaffold(ctx: InitContext, args) -> _PreparedScaffold | None:
     """Run every refusal in order; ``None`` means refused with nothing changed."""
-    choices = gather_scaffold_choices(args, ctx)
+    choices = gather_scaffold_choices(args)
     if choices is None:
         ctx.record("scaffold", "err", "invalid scaffold options")
         return None
@@ -1154,12 +1129,14 @@ def _prepare_scaffold(ctx: InitContext, args) -> _PreparedScaffold | None:
     if not _scaffold_inputs_available(ctx):
         return None
 
-    footprint = _inspect_hidden_footprint(ctx, choices)
+    footprint = _inspect_hidden_footprint(ctx)
     if footprint is None:
         return None
 
     files = scaffold_files(choices)
-    _keep_agent_table(files, ctx.project_root / ".booley" / "booley.toml")
+    _keep_agent_table(
+        files, booley_dir_parts.BOOLEY_TOML.under(ctx.project_root / BOOLEY_DIR_NAME)
+    )
 
     plan = _plan_scaffold_files(ctx, files)
     if plan.blockers:
@@ -1200,7 +1177,6 @@ def step_scaffold(ctx: InitContext, args) -> bool:
         return False
     if not _apply_scaffold_files(ctx, plan) or not _publish_scaffold_origin(ctx):
         return False
-    reset_cache()  # .booley may have just come into existence
 
     lint_summary = "verilator+verible" if choices.style_lint else choices.lint_eda_tool
     summary = (
@@ -1216,8 +1192,6 @@ def step_scaffold(ctx: InitContext, args) -> bool:
             "the scaffolded XDC has no board pins"
         )
     info("commit the scaffolded files — doctor flags .core-referenced files a clone would lack")
-    if choices.stealth:
-        info("  commit .booley/ (incl. cores/) in its own git repository, not the RTL repo")
     info("`/booley-setup new` runs the Doctor gate in the container; then replace")
     info(f"  {choices.name} (try a sim run of test 'reset' on target 'sim_{choices.name}' first).")
     ctx.record("scaffold", "ok", summary)
@@ -1226,7 +1200,9 @@ def step_scaffold(ctx: InitContext, args) -> bool:
 
 def _publish_scaffold_origin(ctx: InitContext) -> bool:
     try:
-        record_scaffold_origin(ctx.project_root / ".booley/booley.toml")
+        record_scaffold_origin(
+            booley_dir_parts.BOOLEY_TOML.under(ctx.project_root / BOOLEY_DIR_NAME)
+        )
     except OSError as exc:
         err(f"could not record successful scaffold origin: {exc}")
         ctx.record("scaffold", "err", str(exc))

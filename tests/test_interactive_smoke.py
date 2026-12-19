@@ -9,32 +9,39 @@ code paths, and ``booley init``'s Sandbox step that seeds such a session.
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 
 from booley.config.host_config import host_config_path
-from booley.core.booley_dir import reset_cache
+from booley.config.sandbox import project_image_name
+from booley.core.booley_dir import BooleyPaths
+from booley.core.project_identity import project_label_id
+from booley.core.sandbox_layout import devcontainer_path
+from booley.core.user_paths import config_dir
+from booley.eda.provisioning.licensing import flexnet_docker
 from booley.flows.implementation_comparison import target_pair_plans_for_handles
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.harness import init_cmd
-from booley.harness.nangate_pdk import CONTAINER_ROOT
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS
-from booley.runtime import auth_token, devcontainer
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime.endpoint_execution import ExecutionResult
+from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.sandbox_spec import SandboxSpec
+from booley.runtime.session import session_issuance, session_runtime
 from booley.targets.catalog import TargetCatalog
-from tests.conftest import symlink_or_skip
+from tests.adapter_call_support import adapter_call
 from tests.docker_cli_guard import docker_cli_absent
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import git, repository
 from tests.harness.init_agent_support import empty_host, seed_init, stub_host_images
-from tests.harness.session_docker_fake import headless_session_entry
 from tests.path_tool_fake import PathToolFake
-from tests.session_issuance_support import SANDBOX_IMAGE_ID, HostDocker, serve_host_docker
+from tests.session_issuance_support import SANDBOX_IMAGE_ID, sandbox_image
 from tests.target_test_support import write_sim_preview_project
 
 _BOOLEY_ENV_VARS = (
@@ -62,7 +69,6 @@ def _clear_ticket_env() -> None:
     saved = {k: os.environ.get(k) for k in _BOOLEY_ENV_VARS}
     for k in _BOOLEY_ENV_VARS:
         os.environ.pop(k, None)
-    reset_cache()
     try:
         yield
     finally:
@@ -71,7 +77,6 @@ def _clear_ticket_env() -> None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        reset_cache()
 
 
 def _project_with_targets(
@@ -125,7 +130,7 @@ def test_server_start_keeps_job_logs_in_the_booley_directory(tmp_path, monkeypat
     logs = os.environ.get("BOOLEY_LOGS_DIR")
     if layout == "project":
         assert Path(logs).is_dir()
-        assert Path(logs).parent == (tmp_path / ".booley" / "job_logs").resolve()
+        assert Path(logs).parent == (tmp_path / ".booley" / "common" / "job_logs").resolve()
     else:
         assert logs == (str(configured) if layout == "configured" else None)
 
@@ -143,7 +148,11 @@ def test_probe_reports_no_log_location_without_a_usable_booley_directory(
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "gone"))
     elif layout == "unresolvable":
         # An unreadable Booley Directory also stops the catalog build: only the lookup fails.
-        monkeypatch.setattr(mcp_server, "resolve_booley_dir", Mock(side_effect=OSError("denied")))
+        monkeypatch.setattr(
+            mcp_server,
+            "BooleyPaths",
+            SimpleNamespace(from_ambient=Mock(side_effect=OSError("denied"))),
+        )
 
     payload = mcp_server.build_mcp_probe_payload()
 
@@ -151,7 +160,7 @@ def test_probe_reports_no_log_location_without_a_usable_booley_directory(
 
 
 def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> None:
-    """`--baseline` synthesizes a past ref in a throwaway ``git worktree``, so it works in a
+    """`--baseline` synthesizes a past ref in a throwaway commit export, so it works in a
     Developer Agent session (no ``BOOLEY_SLUG``) without disturbing the user's tree."""
     from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics
     from booley.runtime.endpoint_execution import EndpointOutcome
@@ -159,9 +168,8 @@ def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> Non
     repo = repository(tmp_path / "repo")
     marker = repo / "rtl.v"
     marker.write_text("// baseline version\n", encoding="utf-8", newline="\n")
-    cores_dir = repo / ".booley" / "cores"
-    cores_dir.mkdir(parents=True)
-    (cores_dir / "interactive.core").write_text(
+    (repo / ".booley").mkdir()
+    (repo / "interactive.core").write_text(
         "CAPI=2:\nname: ::interactive:0\ntargets:\n  synth_default:\n"
         "    flow: generic\n    flow_options: {tool: yosys}\n    toplevel: dut\n",
         encoding="utf-8",
@@ -175,18 +183,18 @@ def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> Non
     marker.write_text("// uncommitted edits — MUST survive\n", encoding="utf-8", newline="\n")
     before = marker.read_text(encoding="utf-8")
 
-    tool = AsicSynthesizeFlow()
+    tool = adapter_call(AsicSynthesizeFlow())
     tool.parse_args(["--work-dir", str(repo), "--target", "synth_default", "--baseline", "HEAD~1"])
     seen_work_dirs: list[Path] = []
 
     def fake_single(target: str, *, baseline: bool = False):
-        # Capture the tree the baseline run reads from (the worktree, not repo).
+        # Capture the tree the baseline run reads from (the baseline export, not repo).
         seen_work_dirs.append(Path(tool.args.work_dir))
         return SynthMetrics(returncode=0), "baseline output"
 
     # private: the public `execute` runs Yosys for both refs; only the baseline step, which
-    # owns the worktree, is driven here, with the Yosys run replaced.
-    with patch.object(tool, "_run_single_config", side_effect=fake_single):
+    # owns the baseline export, is driven here, with the Yosys run replaced.
+    with patch.object(tool, "_execute_target", side_effect=fake_single):
         handle = TargetCatalog.build(repo).select("synth_default", for_flow="synth")
         plans = target_pair_plans_for_handles((handle,), flow="synth")
         tool._target_pairs = plans
@@ -195,27 +203,51 @@ def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> Non
     assert not isinstance(results, EndpointOutcome), results.report_text
     assert "synth_default" in results
     assert short_sha  # HEAD~1 resolved to a short sha
-    assert seen_work_dirs and ".baseline-wt-" in str(seen_work_dirs[0])
+    assert (
+        seen_work_dirs and seen_work_dirs[0] != repo and not (seen_work_dirs[0] / ".git").exists()
+    )
     assert marker.read_text(encoding="utf-8") == before
     assert Path(tool.args.work_dir) == repo
     assert not seen_work_dirs[0].exists()
 
 
 # booley init: the Sandbox step (ADR 0018), with Sandbox Issuance run for real against
-# the shared in-process Docker host of `tests/session_issuance_support.py`.
+# the shared Docker CLI fake of `tests/fake_docker_executable.py`.
 
 
 @pytest.fixture
-def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> HostDocker:
+def host(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> FakeDocker:
     """An empty host whose Docker holds the Sandbox Image and no container or network."""
-    return serve_host_docker(empty_host(tmp_path, monkeypatch), monkeypatch)
+    home = empty_host(tmp_path, monkeypatch)
+    # Issuance stamps live in a private store: the host's config folder is private.
+    auth_token.config_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+    auth_token.config_dir().chmod(0o700)
+    auth_token.config_dir().parent.chmod(0o700)
+    launcher = home / ".local" / "bin" / ("booley")
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_bytes(b"#!/bin/sh\nexit 0\n")
+    launcher.chmod(0o755)
+    host_path = os.environ["PATH"]  # Git for `repository()`; the fake shadows any `docker`
+    image = sandbox_image(SANDBOX_IMAGE_ID)
+    # Outside `tmp_path`: every call rewrites the fake's log and state.
+    docker = install_fake_docker(
+        tmp_path_factory.mktemp("docker"),
+        monkeypatch,
+        {"run --rm --entrypoint=python3": (0, "directory")},
+        images={SANDBOX_IMAGE_ID: image, project_image_name(tmp_path / "project"): image},
+    )
+    path = os.pathsep.join((str(launcher.parent), str(docker.path.parent), host_path))
+    monkeypatch.setenv("PATH", path)
+    return docker
 
 
 @pytest.fixture
-def project(host: HostDocker, tmp_path: Path) -> Path:
+def project(host: FakeDocker, tmp_path: Path) -> Path:
     """A Git checkout with its Booley Directory."""
     root = repository(tmp_path / "project")
-    (root / ".booley").mkdir()
+    (root / ".booley" / "config").mkdir(parents=True)
     return root
 
 
@@ -230,8 +262,15 @@ def _sandbox(project: Path, *, check_only: bool = False, **options: Any) -> init
     return ctx.results[-1]
 
 
-def _spec(project: Path) -> dict[str, Any]:
-    return json.loads(devcontainer.devcontainer_path(project).read_text(encoding="utf-8"))
+def _spec(project: Path) -> SandboxSpec:
+    return session_issuance.load_issued_record(project).spec
+
+
+def _binds(project: Path) -> set[str]:
+    return {
+        f"source={m.source},target={m.target},type=bind{',readonly' if m.readonly else ''}"
+        for m in _spec(project).bind_mounts
+    }
 
 
 def _tree(root: Path) -> dict[Path, tuple[bytes, int, int] | None]:
@@ -245,30 +284,31 @@ def _tree(root: Path) -> dict[Path, tuple[bytes, int, int] | None]:
     return tree
 
 
-def test_spec_is_untracked_and_excluded(project: Path, monkeypatch) -> None:
-    # Stealth must be explicit for the Booley Directory to join the exclusions.
-    (project / ".booley" / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
-    # Only the host's `booley` launcher stays on PATH: neither Docker nor Git.
-    monkeypatch.setenv("PATH", os.environ["PATH"].split(os.pathsep)[0])
+def test_sandbox_writes_no_spec_file_and_excludes_claude(project: Path, monkeypatch) -> None:
+    # Only the host's `booley` launcher and the fake Docker stay on PATH: no Git.
+    monkeypatch.setenv("PATH", os.pathsep.join(os.environ["PATH"].split(os.pathsep)[:2]))
 
     result = _sandbox(project)
 
-    assert (result.status, result.detail) == ("ok", "app=none")
-    assert _spec(project)["remoteUser"] == "agent"
+    assert (result.status, result.detail) == ("ok", "app=claude")
+    assert _spec(project).remote_user == "agent"
+    assert not (project / ".devcontainer").exists()
     assert not (project / ".gitignore").exists()
     exclude = (project / ".git" / "info" / "exclude").read_text(encoding="utf-8").split()
-    assert {"/.devcontainer", "/.booley", "/.claude"} <= set(exclude)
+    assert "/.claude" in exclude and "/.devcontainer" not in exclude
+    assert "/.booley" not in exclude
     assert not (project / ".mcp.json").exists()
 
 
-def test_spec_mounts_the_setup_pdk_cache_read_only(project: Path, tmp_path: Path) -> None:
-    pdk = tmp_path / "host-cache" / "pdk"
+def test_spec_mounts_the_setup_pdk_cache_read_only(project: Path) -> None:
+    session_issuance.stamp_store().private.ensure_directory()  # the private config chain comes first
+    pdk = config_dir() / "pdk" / "nangate45-test"  # where the real cache lives
     pdk.mkdir(parents=True)
 
     _sandbox(project, nangate_pdk_root=pdk)
 
-    mount = f"source={init_cmd.docker_mount_path(pdk)},target={CONTAINER_ROOT},type=bind,readonly"
-    assert mount in _spec(project)["mounts"]
+    mount = f"source={docker_mount_path(pdk)},target={session_issuance.NANGATE_PDK_TARGET},type=bind,readonly"
+    assert mount in _binds(project)
 
 
 def test_spec_applies_the_host_egress_mode(project: Path) -> None:
@@ -280,15 +320,15 @@ def test_spec_applies_the_host_egress_mode(project: Path) -> None:
     _sandbox(project)
 
     spec = _spec(project)
-    assert devcontainer.UNPROXIED_NETWORK in spec["runArgs"]
-    assert spec["containerEnv"]["BOOLEY_EGRESS"] == "unproxied"
-    assert "HTTP_PROXY" not in spec["remoteEnv"]
+    assert spec.network == sandbox_spec.UNPROXIED_NETWORK
+    assert spec.env["BOOLEY_EGRESS"] == "unproxied"
+    assert "HTTP_PROXY" not in spec.env
 
 
 def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
-    # Each entry hides its /work view, and the /booley view of a .booley subtree; init
-    # creates the empty source dir (docker --mount refuses a missing bind source).
-    (project / ".booley" / "booley.toml").write_text(
+    # Each entry hides its /work view, so a .booley subtree has exactly one mask mount;
+    # issuance creates the empty source dir (docker --mount refuses a missing bind source).
+    (project / ".booley" / "config" / "booley.toml").write_text(
         '[sandbox]\nmask_paths = ["secret/oracle", ".booley/lanes/b"]\n',
         encoding="utf-8",
         newline="\n",
@@ -298,15 +338,18 @@ def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
 
     empty = auth_token.config_dir() / "empty-mask"
     assert empty.is_dir() and not any(empty.iterdir())
-    source = init_cmd.docker_mount_path(empty)
-    for target in ("/work/secret/oracle", "/work/.booley/lanes/b", "/booley/lanes/b"):
-        assert f"source={source},target={target},type=bind,readonly" in _spec(project)["mounts"]
+    source = docker_mount_path(empty)
+    masks = {bind for bind in _binds(project) if bind.startswith(f"source={source},")}
+    assert masks == {
+        f"source={source},target={target},type=bind,readonly"
+        for target in ("/work/secret/oracle", "/work/.booley/lanes/b")
+    }
 
 
 def test_invalid_mask_paths_reported_and_ignored(project: Path, capsys) -> None:
-    # Whole-knob rejection (mirrors passthrough_env): a partially applied
+    # Whole-knob rejection: a partially applied
     # mask list would leave the user believing a path is hidden.
-    (project / ".booley" / "booley.toml").write_text(
+    (project / ".booley" / "config" / "booley.toml").write_text(
         '[sandbox]\nmask_paths = ["ok/path", "../escape"]\n', encoding="utf-8", newline="\n"
     )
 
@@ -314,38 +357,71 @@ def test_invalid_mask_paths_reported_and_ignored(project: Path, capsys) -> None:
 
     out = capsys.readouterr().out
     assert "mask_paths" in out and "no paths will be masked" in out
-    assert not any("empty-mask" in mount for mount in _spec(project)["mounts"])
+    assert not any("empty-mask" in mount for mount in _binds(project))
 
 
 @pytest.mark.parametrize("check_only", [False, True])
-def test_refuses_tracked_devcontainer(project: Path, check_only: bool) -> None:
+def test_tracked_devcontainer_is_issued(project: Path, check_only: bool) -> None:
     (project / ".devcontainer").mkdir()
-    (project / ".devcontainer" / "devcontainer.json").write_text("{}", encoding="utf-8")
+    (project / ".devcontainer" / "devcontainer.json").write_bytes(b"{}\n")
     git(project, "add", ".devcontainer")
 
-    assert _sandbox(project, check_only=check_only).status == "err"
+    result = _sandbox(project, check_only=check_only)
+
+    assert result.status == ("warn" if check_only else "ok")
+    assert (project / ".devcontainer" / "devcontainer.json").read_bytes() == b"{}\n"
 
 
-def _remove_spec(project: Path, _docker: HostDocker) -> None:
-    devcontainer.devcontainer_path(project).unlink()
+def _remove_spec(project: Path, _docker: FakeDocker) -> None:
+    devcontainer_path(project).unlink(missing_ok=True)
 
 
-def _stale_spec(project: Path, _docker: HostDocker) -> None:
-    devcontainer.devcontainer_path(project).write_bytes(b"{}\n")
+def _stale_spec(project: Path, _docker: FakeDocker) -> None:
+    path = devcontainer_path(project)
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"{}\n")
 
 
-def _drop_exclusion(project: Path, _docker: HostDocker) -> None:
+def _drop_exclusion(project: Path, _docker: FakeDocker) -> None:
     exclude = project / ".git" / "info" / "exclude"
     exclude.write_bytes(exclude.read_bytes().replace(b"/.claude\n", b""))
 
 
-def _stopped_runtime(project: Path, docker: HostDocker) -> None:
-    stopped = headless_session_entry("stopped", project, running=False)
-    docker.containers["booley-session-"] = json.dumps(stopped)
+def _stopped_runtime(project: Path, docker: FakeDocker) -> None:
+    canonical = str(project.resolve())
+    labels = {"booley.role": "interactive", "booley.project-id": project_label_id(canonical)}
+    mount = {"Type": "bind", "Source": canonical, "Destination": "/work"}
+    record = {"Image": SANDBOX_IMAGE_ID, "Running": False, "Labels": labels, "Mounts": [mount]}
+    docker.containers[session_runtime.session_container_name(project)] = record
 
 
-def _orphaned_relay(_project: Path, docker: HostDocker) -> None:
-    docker.networks.add("booley-license-private-")
+def _orphaned_relay(project: Path, docker: FakeDocker) -> None:
+    relay = flexnet_docker.resources_for_session(str(project.resolve()))
+    docker.networks[relay.private_network] = {}
+
+
+def _mutations(calls: list[list[str]]) -> list[list[str]]:
+    """Calls that would change Docker state: tags, removals, stops and new containers.
+
+    The Claude spec's image-contract probe creates an inert container and removes it in
+    the same inspection; that pair leaves nothing behind.
+    """
+    changing = {"tag", "rm", "stop", "kill", "create", "start", "connect"}
+
+    def is_create(args: list[str]) -> bool:
+        return args[:2] == ["container", "create"] and "/bin/false" in args
+
+    def is_remove(args: list[str]) -> bool:
+        return args[:4] == ["container", "rm", "-f", "-v"]
+
+    # Exempt the probe only when every creation has its removal.
+    paired = sum(map(is_create, calls)) == sum(map(is_remove, calls))
+    return [
+        args
+        for args in calls
+        if (changing & set(args[:2]) or (args[0] == "run" and "--rm" not in args))
+        and not (paired and (is_create(args) or is_remove(args)))
+    ]
 
 
 @pytest.mark.parametrize(
@@ -354,8 +430,8 @@ def _orphaned_relay(_project: Path, docker: HostDocker) -> None:
         (True, None, False, "current", "current"),
         (True, None, True, "current", "current"),
         (False, None, True, "warn", "specification/issuance"),
-        (True, _remove_spec, True, "warn", "specification/issuance"),
-        (True, _stale_spec, True, "warn", "specification/issuance"),
+        (True, _remove_spec, True, "current", "current"),
+        (True, _stale_spec, True, "current", "current"),
         (True, _drop_exclusion, True, "warn", "Git exclusions"),
         (True, _stopped_runtime, True, "warn", "stopped Sandbox resources"),
         (True, _orphaned_relay, True, "warn", "orphaned license relay"),
@@ -365,82 +441,32 @@ def _orphaned_relay(_project: Path, docker: HostDocker) -> None:
 def test_rerun_reports_pending_work_and_check_only_does_none_of_it(
     host, project, tmp_path, monkeypatch, issued, damage, check_only, status, detail
 ):
-    (project / ".booley" / "booley.toml").write_bytes(b'[sandbox]\nmask_paths = ["secret"]\n')
+    (project / ".booley" / "config" / "booley.toml").write_bytes(
+        b'[sandbox]\nmask_paths = ["secret"]\n'
+    )
     if issued:
         _sandbox(project)
     if damage is not None:
         damage(project, host)
-    PathToolFake.install(tmp_path / "bin", "docker", monkeypatch)  # the relay is looked for
     for path in tmp_path.rglob("*"):  # an old timestamp, so any rewrite shows
         os.utime(path, ns=(1_000_000_000, 1_000_000_000))
-    before, host.calls[:] = _tree(tmp_path), []
+    host.forget_calls()
+    before = _tree(tmp_path)
+    containers = dict(host.containers)
 
     result = _sandbox(project, check_only=check_only)
 
     assert result.status == status and detail in result.detail
     assert _tree(tmp_path) == before
-    assert host.mutations == []
-
-
-@pytest.mark.parametrize(
-    ("entry", "override", "creates", "owned"),
-    [
-        (None, None, True, True),
-        (None, "<own>", True, True),
-        (None, "", True, True),
-        (None, None, False, False),
-        (None, "relative/project-data", True, False),
-        (None, "/external/project-data", True, False),
-        ("file", "<own>", True, False),
-        ("symlink", "<own>", True, False),
-        ("unreadable", "<own>", True, False),
-        ("dir", "<own>", True, False),
-    ],
-)
-def test_missing_project_data_is_pending_only_when_full_init_creates_it(
-    host, tmp_path, monkeypatch, entry, override, creates, owned
-):
-    project = repository(tmp_path / "project")
-    target = init_cmd.booley_dir_for_init(project)
-    if override is not None:
-        monkeypatch.setenv("BOOLEY_DIR", str(target) if override == "<own>" else override)
-    if entry == "file":
-        target.write_text("not a directory", encoding="utf-8")
-    elif entry == "symlink":
-        (tmp_path / "project-data").mkdir()
-        symlink_or_skip(target, tmp_path / "project-data", target_is_directory=True)
-    elif entry == "dir":
-        target.mkdir()
-        host.image = None  # the preview fails: no Sandbox Image to pin
-    elif entry == "unreadable":
-        real_lstat, real_is_symlink = Path.lstat, Path.is_symlink
-        monkeypatch.setattr(
-            Path, "lstat", lambda path: _deny(path) if path == target else real_lstat(path)
-        )
-        # Python before 3.13 lets the denial out of is_symlink; 3.13 and later swallow it.
-        monkeypatch.setattr(
-            Path, "is_symlink", lambda path: path != target and real_is_symlink(path)
-        )
-
-    result = _sandbox(
-        project,
-        check_only=True,
-        nangate_pdk_root=tmp_path / "pdk",
-        init_will_create_booley_dir=creates,
-    )
-
-    pending = (result.status, result.detail) == ("warn", "Booley Directory would be created first")
-    assert pending is owned
-    assert entry != "dir" or result.status == "err"
-
-
-def _deny(_path: Path) -> os.stat_result:
-    raise PermissionError("denied")
+    assert dict(host.containers) == containers
+    assert _mutations(host.calls) == []
 
 
 def _current_image(project: Path) -> init_cmd.LifecycleResult:
+    from booley.config.sandbox import project_image_name
+
     return init_cmd.LifecycleResult(
-        selected_reference=init_cmd.pi.project_image_name(project),
+        selected_reference=project_image_name(project),
         selected_id=SANDBOX_IMAGE_ID,
         status=init_cmd.ImageLifecycleStatus.CURRENT,
     )
@@ -469,7 +495,7 @@ def test_init_on_a_fresh_checkout_writes_nothing(
     if image is not None:
         stub_host_images(monkeypatch, _current_image(project) if image else None)
 
-    assert seed_init(project, seed=seed, check_only=not seed, provider="codex") == rc
+    assert seed_init(project, seed=seed, check_only=not seed) == rc
 
     assert [path.name for path in project.iterdir()] == [".git"]
     out = capsys.readouterr().out
@@ -478,37 +504,50 @@ def test_init_on_a_fresh_checkout_writes_nothing(
         assert f"Checked initialization: {verdict}" in out
 
 
+@pytest.mark.parametrize("check_only", [False, True], ids=["init", "check-only"])
+def test_init_skips_sandbox_probes_when_image_step_fails(
+    tmp_path, monkeypatch, capsys, check_only
+):
+    empty_host(tmp_path, monkeypatch)
+    err = "docker: Error response from daemon: No such image\n\nRun 'docker run --help'\n"
+    docker = install_fake_docker(tmp_path / "docker", monkeypatch, {"run": (125, err)})
+    project = repository(tmp_path / "project")
+    (project / ".booley" / "config").mkdir(parents=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(b'[sandbox]\nmemory = "8g"\n')
+    stub_host_images(monkeypatch, None)
+
+    assert seed_init(project, seed=False, check_only=check_only, skip_credentials=True) == 2
+
+    out = capsys.readouterr().out
+    assert docker.calls == []
+    assert "Sandbox not seeded because the Sandbox Image is unavailable" in out
+    assert "interactive — Sandbox Image unavailable" in out
+    assert "No such image" not in out and "docker run --help" not in out
+    assert check_only or (project / ".booley" / "config" / "tests.toml").is_file()
+
+
 @pytest.mark.parametrize("check_only", [False, True])
 @pytest.mark.parametrize("explicit_override", [False, True])
 def test_seed_without_project_data_fails_closed(
     host, tmp_path, monkeypatch, capsys, explicit_override, check_only
 ):
     project = repository(tmp_path / "project")
-    booley_dir = init_cmd.booley_dir_for_init(project)
+    booley_dir = BooleyPaths.for_init(project).checkout_dir
     if explicit_override:
         monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     monkeypatch.setattr(init_cmd.nangate_pdk, "is_ready", lambda: True)
     monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: tmp_path / "pdk")
     stub_host_images(monkeypatch, _current_image(project))
 
-    assert seed_init(project, check_only=check_only, provider="codex") == 2
+    assert seed_init(project, check_only=check_only, auth="api_key") == 2
     failed = "interactive — " if check_only else "agent_config — Booley Directory missing"
     assert f"✗  {failed}" in capsys.readouterr().out
     assert not booley_dir.exists()
-    assert not devcontainer.devcontainer_path(project).exists()
+    assert not devcontainer_path(project).exists()
 
 
-@pytest.mark.parametrize("provider", [None, "codex"])
-def test_sandbox_app_is_the_declared_provider_never_an_installed_cli(
-    project, tmp_path, monkeypatch, provider
-):
-    for cli in ("claude", "codex"):
-        PathToolFake.install(tmp_path / "bin", cli, monkeypatch)
-    if provider is not None:
-        (project / ".booley" / "booley.toml").write_text(
-            f'[agent]\nprovider = "{provider}"\nauth = "subscription"\n',
-            encoding="utf-8",
-            newline="\n",
-        )
+def test_an_unnamed_sandbox_app_is_claude_never_an_installed_cli(project, tmp_path, monkeypatch):
+    """booley.toml names no Agent CLI (ADR 0110): an unnamed app is Claude, whatever is installed."""
+    PathToolFake.install(tmp_path / "bin", "codex", monkeypatch)
 
-    assert _sandbox(project).detail == f"app={provider or 'none'}"
+    assert _sandbox(project).detail == "app=claude"

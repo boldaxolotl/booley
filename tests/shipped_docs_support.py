@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from booley.runtime.packaged_docs import (
+from booley.runtime.images.packaged_docs import (
     SHIPPED_DOCS,
     read_shipped_source,
     render_packaged_doc,

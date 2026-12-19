@@ -24,35 +24,30 @@ from booley.flows.base import SubprocessResult
 from booley.flows.sim.adapter_transport import AdapterResult, AdapterTestResult
 from booley.flows.sim.build import classify_build_outcome
 from booley.flows.sim.execution import SimulationOptions
-from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.execution.engine import SimulationExecution
-from booley.flows.sim.record.codec import (
-    MAX_DETAIL_BYTES,
-    canonical_json_bytes,
-)
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.codec import MAX_DETAIL_BYTES, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
-from booley.flows.sim.record.store import SimulationRecordStore
-from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import TerminalProgress
-from booley.fusesoc.fusesoc_registry import ResolvedFile
+from booley.fusesoc.target_setup import ResolvedFile
 from booley.mcp.base import EXIT_ERROR
 from booley.targets.catalog import TargetCatalog
+from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.flows.failing_compiler import put_failing_iverilog_on_path
 from tests.flows.sim.prepared_group import run_prepared_group
 from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
-    _FailedCoverageBuild,
     _named_manifest,
     _plan,
-    _run_coverage_simulation_record,
+    recovery_of,
 )
 from tests.flows.sim.simulation_record_test_support import _handle as _shared_handle
 from tests.flows.sim.test_execution_engine import (
@@ -67,6 +62,7 @@ from tests.flows.sim.test_execution_engine import (
 )
 from tests.flows.sim.test_verilator_coverage_execution import (
     _build_coverage,
+    _built_coverage,
     _execution_fixture,
     _run_request,
 )
@@ -97,9 +93,7 @@ def _long_output() -> str:
 
 def _timed_out_result(stdout: str | None = None) -> SubprocessResult:
     return SubprocessResult(
-        returncode=-9,
-        stdout=_long_output() if stdout is None else stdout,
-        timed_out=True,
+        returncode=-9, stdout=_long_output() if stdout is None else stdout, timed_out=True
     )
 
 
@@ -192,7 +186,7 @@ _SORRY = ("{core}:4: sorry: Constant user functions are not supported.",)
 @pytest.mark.parametrize(
     ("trace", "lines"),
     [(False, _DESIGN), (True, _DESIGN), (False, _SORRY)],
-    ids=["design", "trace-overlay", "infrastructure"],
+    ids=["design", "traced", "infrastructure"],
 )
 def test_build_failure_names_project_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trace: bool, lines: tuple[str, ...]
@@ -201,8 +195,9 @@ def test_build_failure_names_project_paths(
     pytest.importorskip("edalize")
     project = tmp_path / "project"
     state = _write_runtime_input_project(project)
-    (state / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
-    core = f"src/acme_lib_runtime_input{'-booleytrace' if trace else ''}_1/tb.sv"
+    (state / "config").mkdir(parents=True, exist_ok=True)
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
+    core = "src/acme_lib_runtime_input_1/tb.sv"
     printed = [line.format(core=core) for line in lines]
     put_failing_iverilog_on_path(tmp_path, monkeypatch, printed)
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
@@ -227,7 +222,8 @@ def test_runtime_failure_names_project_paths(tmp_path: Path, monkeypatch: pytest
     pytest.importorskip("edalize")
     project = tmp_path / "project"
     state = _write_runtime_input_project(project)
-    (state / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
+    (state / "config").mkdir(parents=True, exist_ok=True)
+    (state / "config" / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
     raw = "src/acme_lib_runtime_input_1/tb.sv"
     fake_bin = _write_fake_icarus_tools(tmp_path)
     _write_vvp(fake_bin, raw)  # a vvp that fails naming the build-tree file
@@ -247,6 +243,7 @@ def test_runtime_failure_names_project_paths(tmp_path: Path, monkeypatch: pytest
     assert "Unable to open tb.sv for reading" in sink.stream.getvalue()
     assert raw not in sink.stream.getvalue()
     assert raw in sink.log_path.read_text(encoding="utf-8")
+    assert_booley_dir_classified(project / ".booley")
 
 
 def test_project_text_leaves_longer_unmapped_filenames_alone() -> None:
@@ -312,18 +309,18 @@ class _InfrastructureGroup:
         return self._outcome
 
 
-def _first_build_result(store: SimulationRecordStore) -> dict[str, object]:
+def _first_build_result(store: SimulatorBundleStore) -> dict[str, object]:
     (path,) = store.root.glob("**/build-result.json")
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _shared_executor(root: Path, outcome) -> OrdinaryHdlSerialExecutor:
+def _shared_executor(root: Path, outcome) -> SimulationRecordExecutor:
     class Execution:
         @contextmanager
         def ordinary_group(self, _handle, _names, _test_runs=None):
             yield _InfrastructureGroup(root, outcome)
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: Execution(),  # type: ignore[arg-type,return-value]
     )
@@ -337,7 +334,7 @@ def _run_shared_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     handle = _shared_handle(project)
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
     root = tmp_path / "engine-build"
@@ -357,9 +354,9 @@ def _published_build_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, out
     simulation_record = SimulationRecord(executor).run(request)
     assert simulation_record.complete is True
     assert simulation_record.aggregate_grade == "error"
-    store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
-    assert store.scan().interrupted == ()
-    result = _first_build_result(store)
+    store = SimulatorBundleStore(invocation / "targets" / "sim" / "record")
+    assert recovery_of(store).interrupted == ()
+    result = _first_build_result(SimulatorBundleStore(store.root))
     assert result["state"] == "infrastructure_error"
     return simulation_record, result
 
@@ -409,7 +406,7 @@ def _failed_coverage_build(
     execution._options = SimulationOptions(build_timeout_ms=600_000)
     original = execution._invoke
 
-    def invoke(command, *, timeout):
+    def invoke(command, *, timeout, cwd=None):
         if "BOOLEY_BUILD_STAGE" in command[-1]:
             return build_stage(command[-1])
         return original(command, timeout=timeout)
@@ -418,19 +415,13 @@ def _failed_coverage_build(
     return _build_coverage(execution, target)
 
 
-def _timed_out_coverage_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: str):
-    return _failed_coverage_build(tmp_path, monkeypatch, lambda _script: _timed_out_result(stdout))
-
-
 def test_coverage_build_failure_names_project_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    prefix = "src/acme_demo_counter-booleycoverage_1"
+    prefix = "src/acme_demo_counter_1"
     files = (
         ResolvedFile(
-            f"{prefix}/rtl/counter.sv",
-            "systemVerilogSource",
-            core="acme:demo:counter-booleycoverage:1",
+            f"{prefix}/rtl/counter.sv", "systemVerilogSource", core="acme:demo:counter:1"
         ),
     )
 
@@ -459,8 +450,8 @@ def test_coverage_build_failure_names_project_paths(
 def test_coverage_relay_and_run_output_name_project_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    raw = "src/acme_demo_counter-booleycoverage_1/rtl/counter.sv"
-    files = (ResolvedFile(raw, "systemVerilogSource", core="acme:demo:counter-booleycoverage:1"),)
+    raw = "src/acme_demo_counter_1/rtl/counter.sv"
+    files = (ResolvedFile(raw, "systemVerilogSource", core="acme:demo:counter:1"),)
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch, files=files)
     detail = f"{raw}:1:8: mismatch"
     captured["result"] = AdapterResult(
@@ -484,7 +475,7 @@ def test_coverage_relay_and_run_output_name_project_paths(
     original = execution._invoke
     sink = TerminalProgress("sim", "t", tmp_path / "progress", stream=io.StringIO())
 
-    def invoke(command, *, timeout):
+    def invoke(command, *, timeout, cwd=None):
         if "BOOLEY_BUILD_STAGE" in command[-1]:
             sink.begin_command()
             sink.observe("stdout", f"{detail}\n".encode())
@@ -492,52 +483,14 @@ def test_coverage_relay_and_run_output_name_project_paths(
         return original(command, timeout=timeout)
 
     execution._invoke = invoke
-    with sink.installed():
-        assert _build_coverage(execution, target).success
+    with sink.installed(), _built_coverage(execution, target) as built:
+        assert built.success
         result = execution.run(_run_request(target, raw_path))
 
     assert "rtl/counter.sv:1:8: mismatch" in result.output
     assert raw not in result.output
     assert "rtl/counter.sv:1:8: mismatch" in sink.stream.getvalue()
     assert raw not in sink.stream.getvalue()
-
-
-def test_coverage_build_timeout_is_infrastructure_with_reason_first(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    build = _timed_out_coverage_build(tmp_path, monkeypatch, "z" * 2_000 + f"\n{LAST_LINE}\n")
-
-    assert build.success is False
-    assert build.infrastructure_error is True
-    assert build.reason == TIMEOUT_REASON
-    assert build.output.splitlines()[0] == TIMEOUT_REASON
-    assert len(build.output) < 1_000
-
-
-@pytest.mark.parametrize(
-    ("reason", "output", "message"),
-    [
-        (TIMEOUT_REASON, f"{TIMEOUT_REASON}\n--- output tail ---\n{LAST_LINE}", TIMEOUT_REASON),
-        (None, "coverage Verilator identity mismatch", "coverage Verilator identity mismatch"),
-    ],
-    ids=["reason", "reasonless"],
-)
-def test_coverage_simulation_record_build_failure_message_is_reason(
-    tmp_path: Path, reason: str | None, output: str, message: str
-) -> None:
-    failing = _FailedCoverageBuild(infrastructure=True)
-    failing.build = lambda _request: SimulationBuildResult(  # type: ignore[method-assign]
-        False, output, infrastructure_error=True, reason=reason
-    )
-    simulation_record, _invocation = _run_coverage_simulation_record(tmp_path, failing)
-    assert simulation_record.complete is True
-    assert simulation_record.aggregate_grade == "error"
-
-    store = SimulationRecordStore(tmp_path / "reports/1/targets/sim_0/record")
-    observation = _first_build_result(store)["observation"]
-    assert observation["message"] == message
-    assert output.splitlines()[-1] in observation["detail"]["text"]
-    assert store.scan().interrupted == ()
 
 
 def test_prepared_build_failure_reports_missing_executable(tmp_path: Path) -> None:
@@ -604,12 +557,68 @@ def test_build_owned_loader_startup_is_infrastructure(executable):
     assert "libx.so" in outcome.reason
 
 
-@pytest.mark.parametrize("access", ["legacy-per-test", "immutable"])
-def test_large_batch_build_failure_publishes_bounded_terminal_result(
-    tmp_path, monkeypatch, access
+def test_cocotb_multi_test_shared_build_design_failure_binds_every_test_run(
+    tmp_path: Path,
 ) -> None:
+    """Real engine Cocotb build design failure maps one observation per selected Test Run."""
+    import re
+
+    names = ("count", "reset")
+    plan = _plan(tmp_path, kind="cocotb_batch", cocotb=True, names=names)
+    engine_root = tmp_path / "engine"
+    engine_root.mkdir()
+    handle = _handle(engine_root)
+    prepared = _prepared(handle, cocotb=True)
+
+    def fail_design_build(command: list[str], timeout: float) -> SubprocessResult:
+        del timeout
+        match = re.search(r"BOOLEY_BUILD_STAGE token=(\S+)", command[-1])
+        assert match is not None
+        token = match.group(1)
+        return SubprocessResult(
+            returncode=1,
+            stdout=f"%Error: rtl/top.sv:4:3: syntax error\nBOOLEY_BUILD_STAGE token={token} rc=1\n",
+        )
+
+    engine_outcome = _run_execution(
+        handle,
+        prepared,
+        fail_design_build,
+        names,
+        cocotb=True,
+        canned_at="build",
+        options=SimulationOptions(build_timeout_ms=600_000),
+    )
+    assert engine_outcome.infrastructure_failure is None
+    assert [test.name for test in engine_outcome.tests] == [handle.selector]
+
+    failed_root = tmp_path / "failed-build"
+    failed_root.mkdir()
+    executor = _shared_executor(failed_root, engine_outcome)
+    invocation = tmp_path / "reports/1"
+    invocation.mkdir(parents=True)
+    simulation_record = SimulationRecord(executor).run(
+        NewSimulationRecordRunRequest(
+            plan, tmp_path, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
+        )
+    )
+    assert simulation_record.complete
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    result = recovery_of(store).items[0].result
+    assert result is not None
+    assert result["state"] == "blocked_by_build"
+    assert [
+        (obs["test"], obs["test_run"], obs["execution"], obs["failure_class"])
+        for obs in result["observations"]
+    ] == [
+        ("count", "count", "blocked_by_build", "design"),
+        ("reset", "reset", "blocked_by_build", "design"),
+    ]
+
+
+def test_large_batch_build_failure_publishes_bounded_terminal_result(tmp_path) -> None:
     names = tuple(f"test_{index}" for index in range(1000))
-    plan = _plan(tmp_path, kind="cocotb_batch", cocotb=True, names=names, access=access)
+    plan = _plan(tmp_path, kind="cocotb_batch", cocotb=True, names=names)
     outcome = _engine_timeout_outcome(tmp_path / "engine")
     assert outcome.infrastructure_failure is not None
     outcome = replace(
@@ -617,16 +626,6 @@ def test_large_batch_build_failure_publishes_bounded_terminal_result(
         infrastructure_failure=replace(outcome.infrastructure_failure, detail="界" * 4000),
         builds=(replace(outcome.builds[0], reason="compiler failed: " + "界" * 200),),
     )
-    if access == "legacy-per-test":
-        outcome = replace(
-            outcome,
-            tests=tuple(
-                SimulationTestOutcome(
-                    name, "elab_error", False, reason="x" * 500 + "tail sentinel"
-                )
-                for name in names
-            ),
-        )
     root = tmp_path / "failed-build"
     root.mkdir()
 
@@ -639,15 +638,15 @@ def test_large_batch_build_failure_publishes_bounded_terminal_result(
         )
     )
     assert simulation_record.complete
-    store = SimulationRecordStore(invocation / "targets/sim/record")
-    result = store.scan().items[0].result
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    result = recovery_of(store).items[0].result
     assert result is not None
-    assert result.document["grade"] == "error"
-    assert [item["test"] for item in result.document["observations"]] == list(names)
-    assert _first_build_result(store)["observation"]["detail"]["build_stage"]["timed_out"]
+    assert result["grade"] == "error"
+    assert [item["test"] for item in result["observations"]] == list(names)
+    assert _first_build_result(SimulatorBundleStore(store.root))["observation"]["detail"][
+        "build_stage"
+    ]["timed_out"]
     assert "compiler failed:" in simulation_record.observations[0]["detail"]["reason"]
-    if access == "legacy-per-test":
-        assert "tail sentinel" in simulation_record.observations[0]["detail"]["reason"]
 
 
 def test_escaped_build_metadata_stays_within_canonical_detail_budget(

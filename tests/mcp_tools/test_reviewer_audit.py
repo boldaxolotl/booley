@@ -263,8 +263,8 @@ def test_configured_tb_policy_does_not_discard_valid_current_finding(
 ) -> None:
     (project / "tb").mkdir()
     (project / "tb/dut_tb.sv").write_text("module dut_tb; endmodule\n", encoding="utf-8")
-    (project / ".booley").mkdir()
-    (project / ".booley/booley.toml").write_text(
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley/config/booley.toml").write_text(
         '[flows.sim]\npass_sentinels = ["CUSTOM PASS"]\ntrace_files = ["custom.vcd"]\n',
         encoding="utf-8",
     )
@@ -306,23 +306,18 @@ def test_actual_reviewer_evidence_keeps_versioned_project_clean(
     payload: dict[str, Any],
     code: int,
 ) -> None:
-    from booley.runtime import booley_dir
     from tests.project_runtime_git_support import assert_clean, initialize_repository
 
     data = project / ".booley"
-    data.mkdir()
-    (data / "booley.toml").write_text('[project]\nname = "fixture"\n', encoding="utf-8")
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text('[project]\nname = "fixture"\n', encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     initialize_repository(project, data, monkeypatch)
-    booley_dir.reset_cache()
-    try:
-        agent.answer(payload)
-        result, _ = run_review(argv(project))
-        assert result.exit_code == code
-        path = Path(result.detail["audit_evidence"])
-        assert path.parent == data / "reviewer-evidence"
-        assert path.is_file()
-        assert evidence(result) == result.detail
-        assert_clean(project)
-    finally:
-        booley_dir.reset_cache()
+    agent.answer(payload)
+    result, _ = run_review(argv(project))
+    assert result.exit_code == code
+    path = Path(result.detail["audit_evidence"])
+    assert path.parent == data / "common" / "reviewer-evidence"
+    assert path.is_file()
+    assert evidence(result) == result.detail
+    assert_clean(project)

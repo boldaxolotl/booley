@@ -58,24 +58,6 @@ An Elaboration Check compiles, elaborates, and links a simulation build without
 running its tests. It checks that the design can be built, not that it behaves
 correctly.
 
-## Stealth Mode
-Aliases: stealth, stealth mode
-Stealth mode keeps Booley out of the RTL repo's history by rejecting commit
-messages that name protected terms and, when Booley authors hidden cores, projecting
-ignored copies where FuseSoC can find them. Interactive setup enables it when
-you choose to keep Booley out of your git history.
-
-## Hidden-core projection
-Booley keeps an authored build description under `.booley/cores/` and
-makes an ignored copy at the Project Root for FuseSoC to discover. The hidden
-copy remains authoritative, so you do not edit the projected copy.
-
-## Commit-message scrub
-The commit-message scrub keeps configured protected words, such as AI and
-Booley names, out of commit messages: the repo's commit-msg hook rejects a
-message that contains one and leaves the message unchanged for the author to
-reword. It checks new commit messages, not the RTL or existing commits.
-
 ## Parity Check
 Aliases: parity check
 A parity check compares Booley's verdict with your existing build script after
@@ -104,12 +86,15 @@ belong in your own cores rather than edits to that upstream code.
 Aliases: `.booley/`
 The Booley Directory holds Booley's configuration, evidence, logs, and worktrees
 for your Project. It sits at the Project Root
-by default and is named `.booley/`; Stealth keeps it out of the RTL repository's
-tracked files, while open setup commits its durable configuration.
+by default and is named `.booley/`. Setup commits its durable configuration
+with your RTL; its `.gitignore` keeps runs, logs, and caches out.
 
 ## Target Metrics
 Aliases: metrics
-The checks a Target declares in `.booley/metrics.toml`, such as "no Test fails". Each is either enforced (a bound the result must meet) or only tracked (reported, never blocking). `booley measure` checks a commit against them. Adoption is optional: a Project with no metrics table is unaffected.
+The checks a Target declares in `.booley/config/metrics.toml`, such as "no Test
+fails". Each is either enforced (a bound the result must meet) or only tracked
+(reported, never blocking). `booley measure` checks a commit against them.
+Adoption is optional: a Project with no metrics table is unaffected.
 
 ## `.core`
 Aliases: FuseSoC core

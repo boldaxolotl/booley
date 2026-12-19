@@ -1,4 +1,7 @@
-"""Shared fixtures for sim unit tests."""
+"""Shared fixtures for sim unit tests.
+
+Stand-ins: the simulator launch, its programs on the search path, and the deadline timer.
+"""
 
 from __future__ import annotations
 
@@ -46,10 +49,12 @@ def instant_timer(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _set_booley_dir(tmp_path, monkeypatch):
-    """Prevent resolve_booley_dir() from failing in sim tests."""
+    """Prevent Booley Directory selection from failing in sim tests."""
     proj_dir = tmp_path / ".booley"
-    proj_dir.mkdir()
-    (proj_dir / "booley.toml").write_text('[flows.sim]\nsandbox = "sandboxed"\n', encoding="utf-8")
+    (proj_dir / "config").mkdir(parents=True, exist_ok=True)
+    (proj_dir / "config" / "booley.toml").write_text(
+        '[flows.sim]\nsandbox = "sandboxed"\n', encoding="utf-8"
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BOOLEY_DIR", str(proj_dir))
 

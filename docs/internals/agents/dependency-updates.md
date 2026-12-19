@@ -36,6 +36,10 @@ What a security update cannot do:
   version gets no PR: security updates use `rangeStrategy` `update-lockfile`,
   and `pyproject.toml` has no lock file. Shipped images install the `==` pins
   in the requirement files, and those do get PRs.
+- A fix for a package that only `.github/ci/requirements-build.lock` pins
+  (a dependency of twine, say) gets no PR: Renovate manages the lock's input,
+  not the lock. Regenerate the lock as
+  [the CI policy](../../../.github/ci/README.md#dependency-constraints) says.
 - SHA-pinned GitHub Actions raise no alerts; their fixes arrive through the
   weekly ci-tooling group.
 - Renovate applies the security settings with `force`, over every matching
@@ -57,9 +61,12 @@ What a security update cannot do:
    keep every behavior the
    [Sandbox Image contract](../../../.github/contracts/session-runtime.toml) requires.
 4. Never dispatch `docker-base-publish.yml`, `docker-publish.yml`, or
-   `riscv-tooling-publish.yml` on a Renovate branch. They write to the shared
-   registry: a `docker-base-publish.yml` dispatch from any branch repoints the
-   shared `booley-sandbox-base:main` tag.
+   `riscv-tooling-publish.yml` on a Renovate branch. `docker-publish.yml`
+   pushes candidate and substrate images to the shared registry from any
+   branch; `docker-base-publish.yml` and `riscv-tooling-publish.yml` publish
+   only from `main`, and dispatching `docker-base-publish.yml` from another
+   branch still cancels an in-flight `main` publish via its workflow
+   concurrency group.
 5. Queue the PR per [merge-queue.md](merge-queue.md). The `queued` label is
    Renovate's `stopUpdatingLabel`, so Renovate leaves the branch alone while
    it is queued. Mergify validates through its own draft PRs and does not push
@@ -87,8 +94,7 @@ release. An OpenROAD PR therefore carries `ready-for-human`. Its
   submodule manifest).
 - Update `THIRD_PARTY_NOTICES.md`.
 - Update the OpenROAD row of `docs/user/SUPPORTED-EDA-TOOLS.md`; its commit
-  and self-reported version cannot be derived from the release label. Then
-  regenerate the packaged copy with `python -m booley.dev_support.reference_docs`.
+  and self-reported version cannot be derived from the release label.
 - Update the source-archive path in `.github/contracts/session-runtime.toml`.
 - Verify that the builder-image digests in the `LABEL` lines of
   `Dockerfile.base` still match its `FROM` lines.

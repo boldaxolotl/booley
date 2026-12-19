@@ -17,17 +17,13 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child, run_nested_pytest
 from tests.time_budget import hang_guard_s, scaled
 
 REPOSITORY_ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT / ".github/scripts"))
 
-from ci_changes import (  # pyright: ignore[reportMissingImports]
-    CATEGORIES,
-    build_test_matrix,
-    required_jobs,
-)
+from ci_changes import CATEGORIES, build_test_matrix, required_jobs  # pyright: ignore[reportMissingImports]
 
 
 def _workflow(filename: str) -> dict:
@@ -47,6 +43,12 @@ def _named_step(job: dict, name: str) -> dict:
     return next(step for step in job["steps"] if step.get("name") == name)
 
 
+def test_local_image_build_frontend_stays_in_runtime_dependencies() -> None:
+    project = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+    assert "build>=1.0" in project["project"]["dependencies"]
+
+
 def _suite_config(pytestconfig: pytest.Config):
     config_path = Path(__file__).with_name("conftest.py")
     return next(
@@ -54,18 +56,6 @@ def _suite_config(pytestconfig: pytest.Config):
         for plugin in pytestconfig.pluginmanager.get_plugins()
         if Path(getattr(plugin, "__file__", "")) == config_path
     )
-
-
-def test_claude_sdk_floor_owns_windows_launcher_safety() -> None:
-    project = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-
-    assert "claude-agent-sdk>=0.2.140" in project["project"]["dependencies"]
-
-
-def test_development_wheel_can_build_without_repository_extras() -> None:
-    project = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-
-    assert "build>=1.0" in project["project"]["dependencies"]
 
 
 def test_windows_worker_temp_shares_workspace_drive(monkeypatch, pytestconfig) -> None:
@@ -83,6 +73,9 @@ def test_windows_worker_temp_shares_workspace_drive(monkeypatch, pytestconfig) -
 
 
 _EXPECTED_NATIVE_BWAVE_NODES = {
+    "tests/bwave/test_contract.py::test_native_list_crosses_trace_info_python_decoder",
+    "tests/bwave/test_contract.py::test_native_window_answers_the_dashboard_window_command",
+    "tests/bwave/test_contract.py::test_native_point_returns_exact_value_inside_a_thinned_column",
     "tests/bwave/test_waveform_store_streaming.py::test_streaming_conversion_produces_queryable_store",
     "tests/bwave/test_waveform_store_streaming.py::test_trace_session_streams_into_its_own_cache_destination",
     "tests/bwave/test_waveform_store_streaming.py::test_declared_stream_builds_queryable_store",
@@ -108,11 +101,9 @@ _EXPECTED_NATIVE_BWAVE_NODES = {
     "tests/bwave/test_contract.py::test_env_errors_stay_exit_env",
     "tests/bwave/test_contract.py::test_native_open_ended_range_includes_tail_clock_events",
     "tests/bwave/test_contract.py::test_reset_object_validates_against_published_schema",
-    "tests/bwave/test_sessions.py::test_query_uses_default_session",
-    "tests/bwave/test_sessions.py::test_query_uses_named_alias",
-    "tests/bwave/test_sessions.py::test_query_explicit_overrides_session",
-    "tests/bwave/test_sessions.py::test_stale_session_warning",
-    "tests/bwave/test_sessions.py::test_fresh_trace_with_old_registration_does_not_warn",
+    "tests/bwave/test_sessions.py::test_query_resolves_named_and_explicit_traces[default]",
+    "tests/bwave/test_sessions.py::test_query_resolves_named_and_explicit_traces[alias]",
+    "tests/bwave/test_sessions.py::test_query_resolves_named_and_explicit_traces[explicit]",
     "tests/bwave/test_sessions.py::test_register_reports_trace_identity_and_age",
     "tests/bwave/test_scope_relative_globs.py::test_relative_glob_selects_the_list_tree[list]",
     "tests/bwave/test_scope_relative_globs.py::test_relative_glob_selects_the_list_tree[value]",
@@ -151,24 +142,14 @@ _EXPECTED_NATIVE_BWAVE_NODES = {
 
 def test_native_bwave_marker_selects_only_real_binary_tests() -> None:
     """The native integration job owns every test that executes B-Wave."""
-    result = run_bounded_child(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--collect-only",
-            "-q",
-            "-m",
-            "native_bwave",
-            "tests/bwave",
-        ],
+    result = run_nested_pytest(
+        ["--collect-only", "-q", "-m", "native_bwave", "tests/bwave"],
         cwd=REPOSITORY_ROOT,
         env={
             name: value
             for name, value in os.environ.items()
             if not name.startswith("PYTEST_XDIST_")
         },
-        timeout=SUBPROCESS_TIMEOUT_S,
     )
 
     assert result.returncode == 0, result.stderr
@@ -193,7 +174,8 @@ def test_bwave_integration_prebuilds_and_runs_native_tests_without_skips() -> No
 
 def test_ci_mark_expressions_never_deselect_sandbox_only_tests() -> None:
     """Sandbox-only tests skip on Windows only; no `-m` expression may drop them anywhere."""
-    from tests.sandbox_only import SANDBOX_ONLY_PATHS, is_sandbox_only
+    from tests.os_specific import is_os_specific
+    from tests.sandbox_only import is_sandbox_only
 
     workflows = (REPOSITORY_ROOT / ".github" / "workflows").glob("*.yml")
     mentions = [path.name for path in workflows if "sandbox_only" in path.read_text("utf-8")]
@@ -203,43 +185,10 @@ def test_ci_mark_expressions_never_deselect_sandbox_only_tests() -> None:
     )
     paths = [word for word in shlex.split(compatibility["run"]) if word.startswith("tests/")]
     assert paths
-    # A compatibility leg whose paths are all skipped on Windows would pass while testing nothing.
-    # A test file is judged by the registry (its Windows exceptions included); a directory
-    # overlaps when any registry entry sits inside it or contains it.
-    skipped = [
-        path
-        for path in paths
-        if (
-            is_sandbox_only(path)
-            if path.endswith(".py")
-            else any(
-                path.startswith(entry) or entry.startswith(path.rstrip("/") + "/")
-                for entry in SANDBOX_ONLY_PATHS
-            )
-        )
-    ]
-    assert not skipped, f"Windows compatibility paths overlap the Sandbox-only registry: {skipped}"
-
-
-def test_windows_shards_are_exactly_verified() -> None:
-    jobs = _test_workflow()["jobs"]
-    test_verify_steps = jobs["test-verify"]["steps"]
-    test_verify_download = next(
-        step for step in test_verify_steps if "pattern" in step.get("with", {})
-    )
-    test_verifier = "\n".join(str(step) for step in test_verify_steps).replace("\n", " ")
-
-    assert test_verify_download["with"]["pattern"] == "shard-windows-*"
-    assert '--group windows --shard-count "${WINDOWS_SHARD_COUNT}"' in test_verifier
-    assert "--group coverage" not in test_verifier
-    verify_step = next(
-        step
-        for step in test_verify_steps
-        if step.get("name") == "Prove every sharded test ran exactly once"
-    )
-    assert verify_step["env"]["WINDOWS_SHARD_COUNT"] == (
-        "${{ inputs.windows_shard_count || '4' }}"
-    )
+    # A leg whose paths are all skipped on Windows would pass while testing nothing, and an
+    # unregistered path (a directory included) would run tests with no OS-dependent result.
+    wrong = [path for path in paths if not is_os_specific(path) or is_sandbox_only(path)]
+    assert not wrong, f"Windows compatibility paths must be registered and run there: {wrong}"
 
 
 def test_coverage_job_exactly_verifies_before_combining() -> None:
@@ -293,7 +242,7 @@ def test_actionlint_download_retries_and_still_verifies_its_checksum() -> None:
     )
     script = " ".join(install["run"].replace("\\\n", " ").split())
 
-    assert "--retry 5 --retry-all-errors --retry-delay 5" in script
+    assert "--retry 8 --retry-all-errors --retry-delay 30" in script
     assert "sha256sum --check --strict" in script
     assert script.index("curl ") < script.index("sha256sum") < script.index("tar ")
 
@@ -315,7 +264,6 @@ def test_image_validations_cannot_pass_without_running() -> None:
     assert "--min-tests 1 --max-skips 0" in coverage["run"]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="exercises the Linux CI process-group wrapper")
 def test_image_validation_wrapper_preserves_failure_and_cleans_containers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -348,10 +296,7 @@ def test_image_validation_wrapper_preserves_failure_and_cleans_containers(
 
     assert result.returncode == 7
     calls = docker_log.read_text(encoding="utf-8").splitlines()
-    assert calls == [
-        "ps -aq --filter name=^/booley-ci-123-1-fifo",
-        "rm -f container-id",
-    ]
+    assert calls == ["ps -aq --filter name=^/booley-ci-123-1-fifo", "rm -f container-id"]
 
 
 def _wait_for_child_pid(path: Path) -> int:
@@ -368,7 +313,6 @@ def _wait_for_child_pid(path: Path) -> int:
     pytest.fail("wrapped child did not publish a complete positive PID")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="exercises POSIX signals and process groups")
 @pytest.mark.parametrize("publish_delay", [0, 0.1])
 def test_image_validation_wrapper_cleans_promptly_on_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publish_delay: float
@@ -410,10 +354,7 @@ def test_image_validation_wrapper_cleans_promptly_on_cancellation(
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
     calls = docker_log.read_text(encoding="utf-8").splitlines()
-    assert calls[-2:] == [
-        "ps -aq --filter name=^/booley-ci-123-1-fifo",
-        "rm -f container-id",
-    ]
+    assert calls[-2:] == ["ps -aq --filter name=^/booley-ci-123-1-fifo", "rm -f container-id"]
 
 
 def test_change_aware_jobs_feed_an_always_running_aggregate() -> None:
@@ -430,12 +371,7 @@ def test_change_aware_jobs_feed_an_always_running_aggregate() -> None:
 
     aggregate = jobs["ci-required"]
     assert aggregate["if"] == "always() && needs.changes.result != 'skipped'"
-    assert set(aggregate["needs"]) == {
-        "changes",
-        "release-semantic",
-        "test-ratio",
-        *conditional,
-    }
+    assert set(aggregate["needs"]) == {"changes", "release-semantic", "test-ratio", *conditional}
     rendered_aggregate = "\n".join(str(step) for step in aggregate["steps"])
     assert ".github/scripts/ci_required.py" in rendered_aggregate
     assert "toJSON(needs)" in rendered_aggregate
@@ -450,12 +386,19 @@ def _apply_suite_warning_filters() -> None:
         warnings.filterwarnings(*parse_warning_filter(spec, escape=False))
 
 
-def test_tool_owned_sqlite_finalizer_warning_is_ignored() -> None:
-    """A late-finalized coverage.py SQLite connection must not fail a green shard."""
-    observed = (
+@pytest.mark.parametrize(
+    "observed",
+    [
         "Exception ignored in: <sqlite3.Connection object at 0x7f6240eee890>\n"
-        "Enable tracemalloc to get traceback where the object was allocated."
-    )
+        "Enable tracemalloc to get traceback where the object was allocated.",
+        # CPython 3.14 names the event in its unraisable message.
+        "Exception ignored while finalizing database connection "
+        "<sqlite3.Connection object at 0x7cfa75a10b80>: None",
+    ],
+    ids=["ignored-in", "while-finalizing"],
+)
+def test_tool_owned_sqlite_finalizer_warning_is_ignored(observed: str) -> None:
+    """A late-finalized coverage.py SQLite connection must not fail a green shard."""
     with warnings.catch_warnings():
         _apply_suite_warning_filters()
         warnings.warn(pytest.PytestUnraisableExceptionWarning(observed), stacklevel=1)
@@ -474,139 +417,31 @@ def test_other_unraisable_exceptions_still_fail_the_suite() -> None:
             )
 
 
+_SQLITE_ALLOWED_FILES = frozenset(
+    {
+        "src/booley/flows/sim/coverage_sqlite.py",
+        "src/booley/runtime/admission_db.py",
+        "tests/flows/sim/test_coverage_sqlite.py",
+    }
+)
+
+
 def test_booley_never_uses_sqlite() -> None:
-    """The SQLite unraisable ignore is safe only while Booley owns no connections."""
-    offenders = [
-        str(path.relative_to(REPOSITORY_ROOT))
+    """Only allowlisted modules may import ``sqlite3``; each closes connections explicitly."""
+    importers = {
+        path.relative_to(REPOSITORY_ROOT).as_posix()
         for root in ("src", "tests")
         for path in (REPOSITORY_ROOT / root).rglob("*.py")
         if not path.is_relative_to(REPOSITORY_ROOT / "tests/goals")  # not run in CI (#3329)
         if re.search(r"^\s*(import|from)\s+sqlite3\b", path.read_text(encoding="utf-8"), re.M)
-    ]
-
-    assert offenders == []
-
-
-@pytest.mark.parametrize(
-    ("options", "environment_timeout", "expected"),
-    [
-        ([], None, "120s"),
-        (["--timeout=0"], None, "0.0s"),
-        (["--timeout=600"], None, "600.0s"),
-        (["-o", "timeout=0"], None, "0.0s"),
-        (["-o", "timeout=900"], None, "900.0s"),
-        ([], "0", "0.0s"),
-        ([], "600", "600.0s"),
-        (["--timeout=60", "-o", "timeout=900"], "600", "60.0s"),
-    ],
-)
-def test_suite_default_timeout_preserves_explicit_settings(
-    options: list[str], environment_timeout: str | None, expected: str
-) -> None:
-    """The 120 s fallback must preserve explicit CLI, environment, and ini settings."""
-    environment = {
-        name: value
-        for name, value in os.environ.items()
-        if not name.startswith("PYTEST_") and name != "BOOLEY_TEST_TIME_SCALE"
     }
-    if environment_timeout is not None:
-        environment["PYTEST_TIMEOUT"] = environment_timeout
-    result = run_bounded_child(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--collect-only",
-            "-p",
-            "no:cacheprovider",
-            "tests/test_timeout_headroom.py::test_guard_is_off_without_the_option",
-            *options,
-        ],
-        cwd=REPOSITORY_ROOT,
-        env=environment,
-        timeout=SUBPROCESS_TIMEOUT_S,
-    )
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    if expected == "0.0s":
-        assert "\ntimeout:" not in result.stdout
-    else:
-        assert f"\ntimeout: {expected}\n" in result.stdout
-
-
-def _collect_with_time_scale(scale: str, *options: str) -> subprocess.CompletedProcess[str]:
-    """Start a nested collect-only session under *scale*, ignoring the outer environment."""
-    environment = {
-        name: value
-        for name, value in os.environ.items()
-        if not name.startswith("PYTEST_") and name != "BOOLEY_TEST_TIME_SCALE"
-    }
-    environment["BOOLEY_TEST_TIME_SCALE"] = scale
-    return run_bounded_child(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--collect-only",
-            "-p",
-            "no:cacheprovider",
-            "tests/test_timeout_headroom.py::test_guard_is_off_without_the_option",
-            *options,
-        ],
-        cwd=REPOSITORY_ROOT,
-        env=environment,
-        timeout=SUBPROCESS_TIMEOUT_S,
-    )
-
-
-@pytest.mark.parametrize(
-    ("scale", "options", "returncode", "expected"),
-    [
-        pytest.param(
-            "abc",
-            [],
-            4,
-            "BOOLEY_TEST_TIME_SCALE='abc' is not a positive finite number",
-            id="invalid-scale",
-        ),
-        pytest.param(
-            "2",
-            ["--timeout=60"],
-            4,
-            "--timeout=60 is below twice the hang guard (60 s",
-            id="timeout-below-hang-guard",
-        ),
-        pytest.param(
-            "0.01",
-            ["--timeout=30"],
-            4,
-            "--timeout=30 is below",
-            id="fractional-scale-keeps-60s-floor",
-        ),
-        pytest.param(
-            "2", ["--help", "--timeout=60"], 0, "--timeout-headroom", id="help-is-never-refused"
-        ),
-    ],
-)
-def test_session_refuses_an_unsafe_time_budget(
-    scale: str, options: list[str], returncode: int, expected: str
-) -> None:
-    """A session whose per-test limit cannot outlast the hang guard fails at startup."""
-    result = _collect_with_time_scale(scale, *options)
-
-    assert result.returncode == returncode, result.stdout + result.stderr
-    assert expected in result.stdout + result.stderr
-
-
-def test_scaled_session_default_timeout() -> None:
-    """The default per-test limit rises to the minimum instead of refusing itself."""
-    result = _collect_with_time_scale("3")
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "\ntimeout: 180s\n" in result.stdout
+    assert importers == _SQLITE_ALLOWED_FILES
 
 
 def test_test_verify_proves_each_linux_group_when_sharded() -> None:
+    from ci_changes import DEFAULT_LINUX_SHARD_COUNT  # pyright: ignore[reportMissingImports]
+
     workflow = _test_workflow()
     verify = workflow["jobs"]["test-verify"]
     steps = verify["steps"]
@@ -617,7 +452,7 @@ def test_test_verify_proves_each_linux_group_when_sharded() -> None:
     groups = sorted(
         {
             str(entry["group"])
-            for entry in build_test_matrix(10, linux_shard_count=2)["include"]
+            for entry in build_test_matrix(10)["include"]
             if entry["os"] == "ubuntu-latest"
         }
     )
@@ -640,63 +475,11 @@ def test_test_verify_proves_each_linux_group_when_sharded() -> None:
     for category in CATEGORIES:
         jobs = required_jobs({category})
         assert ("test" in jobs) == ("test-verify" in jobs)
-
-
-def test_suite_resolves_failed_tmp_path_retention(pytestconfig: pytest.Config) -> None:
-    """The running session keeps `tmp_path` only for failing tests.
-
-    Catches a higher-precedence ini file (`pytest.ini`, `tox.ini`) shadowing the
-    `pyproject.toml` setting, which a TOML-only assertion would miss.
-    """
-    assert pytestconfig.getini("tmp_path_retention_policy") == "failed"
-
-
-def test_explicit_basetemp_keeps_only_failing_tmp_path(tmp_path: Path) -> None:
-    """With an explicit `--basetemp`, a passing test's directory is removed."""
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "test_inner.py").write_bytes(
-        b"def test_passes(tmp_path):\n"
-        b"    (tmp_path / 'out.txt').write_text('x')\n"
-        b"\n"
-        b"def test_fails(tmp_path):\n"
-        b"    (tmp_path / 'out.txt').write_text('x')\n"
-        b"    assert False\n"
-    )
-    basetemp = tmp_path / "inner-basetemp"
-    environment = {
-        name: value
-        for name, value in os.environ.items()
-        if name != "PYTEST_ADDOPTS" and not name.startswith("PYTEST_XDIST_")
-    }
-    result = run_bounded_child(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-c",
-            str(REPOSITORY_ROOT / "pyproject.toml"),
-            "--rootdir",
-            str(project),
-            "-p",
-            "no:cacheprovider",
-            "-p",
-            "no:xdist",
-            f"--basetemp={basetemp}",
-            "test_inner.py",
-        ],
-        cwd=project,
-        env=environment,
-        timeout=SUBPROCESS_TIMEOUT_S,
-    )
-    output = result.stdout + result.stderr
-    assert result.returncode == 1, output
-    assert "1 failed, 1 passed" in output, output
-    # pytest's `*current` convenience links are platform-dependent; ignore them.
-    kept = sorted(entry.name for entry in basetemp.iterdir() if not entry.is_symlink())
-    assert kept == ["test_fails0"], output
-    assert (basetemp / "test_fails0" / "out.txt").exists()
+    fallback = f"${{{{ inputs.linux_shard_count || '{DEFAULT_LINUX_SHARD_COUNT}' }}}}"
+    assert fallback in _named_step(workflow["jobs"]["changes"], "Classify changed paths")["run"]
+    dispatch = workflow[True]["workflow_dispatch"]["inputs"]["linux_shard_count"]
+    assert dispatch["default"] == str(DEFAULT_LINUX_SHARD_COUNT)
+    assert dispatch["default"] in dispatch["options"]
 
 
 def _scoped_git_value(key: str, cwd: Path) -> str:
@@ -706,9 +489,7 @@ def _scoped_git_value(key: str, cwd: Path) -> str:
     tell a command-scope value from the same value in a host global config.
     """
     result = run_bounded_child(
-        ["git", "config", "--show-scope", "--get", key],
-        cwd=cwd,
-        timeout=SUBPROCESS_TIMEOUT_S,
+        ["git", "config", "--show-scope", "--get", key], cwd=cwd, timeout=SUBPROCESS_TIMEOUT_S
     )
     return result.stdout.strip()
 
@@ -739,14 +520,6 @@ def test_isolated_git_excludes_keeps_auto_maintenance_off_and_strips_other_comma
     _assert_auto_maintenance_off(tmp_path)
     assert _scoped_git_value("core.abbrev", tmp_path) == ""
     assert _scoped_git_value("core.bigfilethreshold", tmp_path) == ""
-
-
-def test_issuance_journal_store_resolves_under_the_test_tmp_path(tmp_path: Path) -> None:
-    from booley.runtime import issuance_invalidation
-
-    journal = issuance_invalidation.journal_store().path(str((tmp_path / "project").resolve()))
-    assert journal.is_relative_to(tmp_path)
-    assert not journal.is_relative_to(Path.home() / ".config")
 
 
 def test_requested_fixture_xdg_config_home_overrides_the_default(

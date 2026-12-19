@@ -13,22 +13,20 @@ from booley.agent_workspace.isolation import (
     hide_opposite_sources,
     remove_shadow_package,
 )
-from booley.fusesoc.fusesoc_registry import FuseSocError, classified_sources
+from booley.fusesoc.target_sources import classified_sources
+from booley.targets.domain import FuseSocError
 
 
 def _write_core(
-    work_dir: Path,
-    *,
-    rtl_dirs: list[str] | None = None,
-    tb_dirs: list[str] | None = None,
+    work_dir: Path, *, rtl_dirs: list[str] | None = None, tb_dirs: list[str] | None = None
 ) -> Path:
     """Author a flat ``.core`` under *work_dir* whose filesets place RTL sources
     under *rtl_dirs* and tb-tagged sources under *tb_dirs*.
 
-    ADR 0026 follow-through: the ``.core`` ``tags:[tb]`` partition (read by
-    ``source_dirs_from_core``) replaces ``[sources.*]`` in ``booley.toml`` as the
-    category-dir source of truth. Each entry is a subdir file, so the derived dir
-    is its parent directory.
+    The ``.core`` ``tags:[tb]`` partition (read by ``source_dirs_from_core``)
+    replaces ``[sources.*]`` in ``booley.toml`` as the category-dir source of
+    truth. Each entry is a subdir file, so the derived dir is its parent
+    directory.
     """
     rtl = rtl_dirs or ["rtl"]
     tb = tb_dirs or ["tb"]
@@ -132,6 +130,21 @@ def test_strict_inventory_allows_metadata_core_without_filesets(tmp_path):
     assert "rtl/dut.sv" in classified_sources(tmp_path, strict=True).rtl_source_files
 
 
+def test_strict_inventory_allows_vendored_core_with_bare_depend(tmp_path):
+    _write_core(tmp_path)
+    (tmp_path / "vendored.core").write_text(
+        "CAPI=2:\n"
+        "name: ::vendored:0\n"
+        "filesets:\n"
+        "  rtl:\n"
+        "    files:\n"
+        "      - vendored.v: {file_type: verilogSource}\n"
+        "    depend:\n",
+        encoding="utf-8",
+    )
+    assert "vendored.v" in classified_sources(tmp_path, strict=True).rtl_source_files
+
+
 @pytest.mark.parametrize("category", ["rtl", "tb"])
 @pytest.mark.parametrize(
     ("name", "visible"),
@@ -153,3 +166,25 @@ def test_undeclared_files_stay_visible_unless_hdl_named(tmp_path, category, name
     )
     assert (copy / name).is_file() is visible
     assert (live / name).is_file()
+
+
+def test_owned_copy_roots_keep_every_disposable_booley_directory_copy(tmp_path, monkeypatch):
+    """``build/`` and both runtime containers stay whole; old Build paths stay disposable."""
+    from booley.agent_workspace.isolation import owned_copy_roots
+
+    (tmp_path / ".git").mkdir()
+    booley = tmp_path / ".booley"
+    (booley / "config").mkdir(parents=True)
+    (booley / "config" / "booley.toml").write_text('[project]\nname = "p"\n', encoding="utf-8")
+    for name in ("BOOLEY_DIR", "BOOLEY_RUNTIME_DIR", "BOOLEY_LOGS_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    names = ("build", "common/.runtime", "common/runtime", "config/selftest", "common/worktrees")
+    names += ("t3-worktrees", "common/logs", "common/job_logs")
+    # Old Common paths an earlier layout left (ADR 0111) stay disposable too.
+    names += ("worktrees", "logs", "job_logs", "selftest")
+    # Old Build paths an earlier layout left (ADR 0111), such as a copied testbench.
+    names += ("flow-reports", "mcp-tool-reports", "tmp/doctor", "tmp/setup")
+    roots = set(owned_copy_roots(tmp_path))
+    assert {booley / name for name in names} <= roots
+    assert (booley / "booley.toml") not in roots
+    assert (booley / "hooks") not in roots

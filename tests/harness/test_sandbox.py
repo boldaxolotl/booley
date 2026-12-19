@@ -41,7 +41,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for key in (*_AGENT_ENV_KEYS, *auth_token.CREDENTIAL_ENV_KEYS):
         monkeypatch.delenv(key, raising=False)
     root = tmp_path / "project"
-    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "config").mkdir(parents=True)
     return root
 
 
@@ -68,7 +68,7 @@ def test_docker_mount_path_keeps_a_unc_share() -> None:
 
 
 def test_shell_argv_runs_a_hardened_throwaway_container(project: Path) -> None:
-    (project / ".booley" / "booley.toml").write_text(
+    (project / ".booley" / "config" / "booley.toml").write_text(
         '[project]\nname = "configured-project"\n', encoding="utf-8"
     )
     runner = _runner(project)
@@ -129,8 +129,8 @@ def test_networked_shell_uses_an_authenticated_proxy_and_releases_it(
     # Private: the proxy binds 0.0.0.0 and no public entry takes a stand-in for it.
     monkeypatch.setattr(sandbox, "_load_egress_proxy_class", lambda: FakeProxy)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
-    (project / ".booley" / "booley.toml").write_text(
-        '[agent]\nclis = ["claude"]\nauth = "api_key"\n', encoding="utf-8"
+    (project / ".booley" / "config" / "booley.toml").write_text(
+        '[agent.auth]\nclaude = "api_key"\n', encoding="utf-8"
     )
     runner = _runner(project, needs_network=True)
 
@@ -185,42 +185,64 @@ _CREDENTIAL_CASES = {
             "BOOLEY_PRIMARY_AUTH": "subscription",
             "ANTHROPIC_API_KEY": "SYNTHETIC_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_OAUTH",
+            "ANTHROPIC_WORKSPACE_ID": "wrkspc_SYNTHETIC",
         },
-        env_file=["ANTHROPIC_API_KEY=SYNTHETIC_KEY"],
+        env_file=[
+            "ANTHROPIC_API_KEY=SYNTHETIC_KEY",
+            "ANTHROPIC_CUSTOM_HEADERS=anthropic-workspace-id: wrkspc_SYNTHETIC",
+        ],
         absent=[".credentials.json", "SYNTHETIC"],
         absent_env=["CLAUDE_CODE_OAUTH_TOKEN"],
     ),
-    "listed-clis-only": SimpleNamespace(
-        toml='[agent]\nclis = ["claude"]\nauth = "api_key"\n',
+    # Every Sandbox offers both Agent CLIs: Codex's key arrives with no [models] pin.
+    "codex-api-key-unpinned": SimpleNamespace(
+        toml='[agent]\nauth = "api_key"\n',
         env={"OPENAI_API_KEY": "SYNTHETIC_OPENAI", "ANTHROPIC_API_KEY": "SYNTHETIC_KEY"},
-        env_file=["ANTHROPIC_API_KEY=SYNTHETIC_KEY"],
-        absent=[".codex", "SYNTHETIC_OPENAI"],
-        absent_env=["OPENAI_API_KEY"],
+        env_file=["ANTHROPIC_API_KEY=SYNTHETIC_KEY", "OPENAI_API_KEY=SYNTHETIC_OPENAI"],
+        absent=[".credentials.json", ".codex"],
     ),
     # The gateway reaches a Sandbox only through a Booley-issued spec.
     "codex-gateway": SimpleNamespace(
-        toml='[agent]\nclis = ["claude", "codex"]\n[agent.auth]\ncodex = "gateway"\n',
+        toml='[agent.auth]\ncodex = "gateway"\n',
         env=dict.fromkeys(_GATEWAY_KEYS, "SYNTHETIC_GATEWAY_VALUE"),
         absent=[*_GATEWAY_KEYS, "SYNTHETIC_GATEWAY_VALUE"],
         absent_env=[*_GATEWAY_KEYS, "SYNTHETIC_GATEWAY_VALUE"],
     ),
-    "default-not-listed": SimpleNamespace(
-        toml='[agent]\ndefault = "codex"\nclis = ["claude"]\n',
-        env={"ANTHROPIC_API_KEY": "SYNTHETIC_KEY"},
-        absent=[".credentials.json", ".codex", "--env-file"],
+    # A retired [agent] default no longer narrows what the shell forwards.
+    "retired-codex-default": SimpleNamespace(
+        toml='[agent]\ndefault = "codex"\nauth = "api_key"\n',
+        env={"OPENAI_API_KEY": "SYNTHETIC_OPENAI", "ANTHROPIC_API_KEY": "SYNTHETIC_KEY"},
+        env_file=["ANTHROPIC_API_KEY=SYNTHETIC_KEY", "OPENAI_API_KEY=SYNTHETIC_OPENAI"],
+        absent=[".credentials.json", ".codex"],
+    ),
+    # One CLI's unforwardable credential starts the shell without any, not a traceback.
+    "unforwardable-credential": SimpleNamespace(
+        toml='[agent]\nauth = "api_key"\n',
+        env={"ANTHROPIC_API_KEY": "SYNTHETIC_KEY", "OPENAI_API_KEY": "SYNTHETIC OPENAI"},
+        absent=[".credentials.json", ".codex", "--env-file", "SYNTHETIC"],
         warns=True,
     ),
-    "unlisted-auth-key": SimpleNamespace(
-        toml='[agent]\nclis = ["claude"]\n[agent.auth]\ncodex = "subscription"\n',
-        env={"ANTHROPIC_API_KEY": "SYNTHETIC_KEY"},
+    "subscription": SimpleNamespace(
+        toml="",
+        env={},
         absent=[".credentials.json", ".codex", "--env-file"],
-        warns=True,
+        absent_env=["CLAUDE_CODE_OAUTH_TOKEN"],
     ),
-    # An unresolvable BOOLEY_AGENT_APP falls back instead of stopping the shell (acc1f7bad).
-    "ambiguous-agent-app": SimpleNamespace(
-        toml='[agent]\nclis = ["claude", "codex"]\n',
-        env={"BOOLEY_AGENT_APP": "auto"},
-        mounts=["/home/agent/.claude/.credentials.json:ro", "/home/agent/.codex/auth.json:ro"],
+    "subscription-exported-token": SimpleNamespace(
+        toml="",
+        env={"CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_EXPORT"},
+        env_file=["CLAUDE_CODE_OAUTH_TOKEN=SYNTHETIC_EXPORT"],
+        absent=[".credentials.json", ".codex"],
+    ),
+    "api-key": SimpleNamespace(
+        toml='[agent]\nauth = "api_key"\n',
+        env={"ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC"},
+        stored={"codex": "SYNTHETIC_STORED_CODEX"},
+        env_file=[
+            "ANTHROPIC_API_KEY=SYNTHETIC_ANTHROPIC",
+            "OPENAI_API_KEY=SYNTHETIC_STORED_CODEX",
+        ],
+        absent=[".credentials.json", ".codex"],
     ),
 }
 
@@ -232,8 +254,12 @@ def test_shell_forwards_only_the_credentials_the_project_permits(
     spec = _CREDENTIAL_CASES[case]
     for key, value in spec.env.items():
         monkeypatch.setenv(key, value)
+    for app, token in getattr(spec, "stored", {}).items():
+        auth_token.store_token(token, app)
     _write_logins()
-    (project / ".booley" / "booley.toml").write_text(spec.toml, encoding="utf-8")
+    (project / ".booley" / "config" / "booley.toml").write_text(
+        spec.toml, encoding="utf-8", newline="\n"
+    )
     runner = _runner(project)
 
     argv = runner.ephemeral_argv(["true"], tty=False)

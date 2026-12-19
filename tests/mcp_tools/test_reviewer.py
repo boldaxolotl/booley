@@ -14,6 +14,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
+from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.reviewer import (
     REVIEW_GUIDES,
     RTL_FOCUS_CATEGORIES,
@@ -29,6 +30,7 @@ from booley.specialists.reviewer import (
     report_findings_to_mirror,
     validate_scope_category,
 )
+from tests.adapter_call_support import adapter_call
 from tests.mcp_tools.reviewer_support import (
     ScriptedAgent,
     guide_of,
@@ -36,6 +38,7 @@ from tests.mcp_tools.reviewer_support import (
     issue,
     run_review,
 )
+from tests.sandbox_venue_fake import place
 
 # ---------------------------------------------------------------------------
 # Fixtures and helpers
@@ -170,9 +173,7 @@ class _Wrapper(NamedTuple):
     "case",
     [
         _Wrapper(
-            json.dumps({"issues": [issue(severity="CRITICAL"), issue(severity="MINOR")]}),
-            2,
-            True,
+            json.dumps({"issues": [issue(severity="CRITICAL"), issue(severity="MINOR")]}), 2, True
         ),
         _Wrapper(
             "Here is my review:\n```json\n"
@@ -276,7 +277,7 @@ def test_parse_review_output_drops_malformed_entries() -> None:
                 {"severity": "MAJOR"},  # missing required fields
                 issue(severity="MINOR"),
                 bad_severity,
-            ],
+            ]
         }
     )
 
@@ -544,9 +545,7 @@ _VERDICTS: dict[str, Verdict] = {
         0,
     ),
     "confirmed_finding_rated_minor_agrees": Verdict(
-        _canonical(finding(severity="MINOR")),
-        [[_mirror(42, "x", verdict="CONFIRMED")]],
-        0,
+        _canonical(finding(severity="MINOR")), [[_mirror(42, "x", verdict="CONFIRMED")]], 0
     ),
     "split_report_that_resends_a_finding_agrees": Verdict(
         _canonical(
@@ -560,15 +559,11 @@ _VERDICTS: dict[str, Verdict] = {
         0,
     ),
     "mirror_severity_above_canonical_still_fails": Verdict(
-        _canonical(finding(severity="MAJOR")),
-        [[_mirror(42, "x", severity="CRITICAL")]],
-        2,
+        _canonical(finding(severity="MAJOR")), [[_mirror(42, "x", severity="CRITICAL")]], 2
     ),
     # A severe canonical issue elsewhere in the file must not hide an omitted finding.
     "mirror_finding_missing_beside_a_more_severe_canonical_issue_fails": Verdict(
-        _canonical(finding(severity="CRITICAL")),
-        [[_mirror(7, "x", verdict="PLAUSIBLE")]],
-        2,
+        _canonical(finding(severity="CRITICAL")), [[_mirror(7, "x", verdict="PLAUSIBLE")]], 2
     ),
 }
 
@@ -602,8 +597,7 @@ def test_tied_channels_preserve_canonical_ticket_metadata(agent: ScriptedAgent) 
     canonical = finding(summary="latch")
     agent.answer(
         agent.reported(
-            {"findings": [_mirror(42, "latch", verdict="CONFIRMED")]},
-            output=_canonical(canonical),
+            {"findings": [_mirror(42, "latch", verdict="CONFIRMED")]}, output=_canonical(canonical)
         )
     )
 
@@ -794,12 +788,7 @@ _GUIDE_CASES = [
 
 @pytest.mark.parametrize(("category", "focus", "scope", "names"), _GUIDE_CASES)
 def test_each_focus_loads_its_declared_guides(
-    agent: ScriptedAgent,
-    ticket_md: Path,
-    category: str,
-    focus: str,
-    scope: str,
-    names: list[str],
+    agent: ScriptedAgent, ticket_md: Path, category: str, focus: str, scope: str, names: list[str]
 ) -> None:
     system, _ = prompts(agent, _argv(category, focus, scope, "--spec", str(ticket_md)))
 
@@ -1012,7 +1001,7 @@ def test_project_style_overlay_is_inlined(
     agent: ScriptedAgent, tmp_path: Path, category: str, scope: str, label: str, focus: str
 ) -> None:
     """A project-authored overlay is appended after the packaged guide."""
-    overlay = tmp_path / ".booley" / f"{category}_style_guide.md"
+    overlay = tmp_path / ".booley" / "config" / f"{category}_style_guide.md"
     overlay.parent.mkdir(parents=True, exist_ok=True)
     overlay.write_text("Signal names MUST carry a `u_` prefix.\n", encoding="utf-8")
 
@@ -1028,22 +1017,6 @@ def test_project_style_overlay_is_inlined(
     )
 
 
-def test_style_overlay_reads_relocated_booley_dir(agent: ScriptedAgent, tmp_path: Path) -> None:
-    """A relative ``[project].dir`` moves the overlay with the Booley Directory."""
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    relocated = tmp_path / "state" / "rtl_style_guide.md"
-    relocated.parent.mkdir()
-    relocated.write_text("Relocated overlay rule.\n", encoding="utf-8")
-    stale = tmp_path / ".booley" / "rtl_style_guide.md"
-    stale.parent.mkdir()
-    stale.write_text("Default-location rule.\n", encoding="utf-8")
-
-    system, _ = prompts(agent, _argv("rtl", "code_style", None, "--work-dir", str(tmp_path)))
-
-    assert "Relocated overlay rule." in system
-    assert "Default-location rule." not in system
-
-
 @pytest.mark.parametrize(
     ("category", "focus", "overlay_authored"),
     [("rtl", "code_style", False), ("tb", "quality", False), ("rtl", "bugs", True)],
@@ -1054,8 +1027,8 @@ def test_style_overlay_is_omitted(
 ) -> None:
     """No overlay authored is the normal case; overlays ride along with style guides only."""
     if overlay_authored:
-        overlay = tmp_path / ".booley" / f"{category}_style_guide.md"
-        overlay.parent.mkdir()
+        overlay = tmp_path / ".booley" / "config" / f"{category}_style_guide.md"
+        overlay.parent.mkdir(parents=True)
         overlay.write_text("Signal names MUST carry a `u_` prefix.\n", encoding="utf-8")
 
     system, _ = prompts(agent, _argv(category, focus, None, "--work-dir", str(tmp_path)))
@@ -1557,17 +1530,16 @@ def test_unbound_done_findings_do_not_claim_goal_approval(
     agent: ScriptedAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: bool
 ) -> None:
     from booley.flows.cli_selection import CliInvocation
-    from booley.runtime import runtime_context
-    from booley.runtime.booley_dir import reset_cache
 
     directory = tmp_path / ".booley"
-    directory.mkdir()
-    (directory / "booley.toml").write_text("[project]\n", encoding="utf-8")
+    (directory / "config").mkdir(parents=True, exist_ok=True)
+    (directory / "config" / "booley.toml").write_text("[project]\n", encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(directory))
-    reset_cache()
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # an issued spec names its app
     agent.answer({"issues": [finding(severity="CRITICAL")]})
-    argv = ["--work-dir", str(tmp_path), *BUGS]
+    monkeypatch.chdir(tmp_path)
+    argv = [*BUGS]
     for _ in range(2):
         endpoint = ReviewerSpecialist()
         # Private seam: the transport origin is set only by the MCP server process, and
@@ -1672,8 +1644,8 @@ def test_cpp_opposite_role_refuses_before_provider(
 def test_cpp_guidance_preview_and_project_overlay(
     agent: ScriptedAgent, tmp_path: Path, scope: str, labels: list[str]
 ) -> None:
-    overlay = tmp_path / ".booley" / "tb_style_guide.md"
-    overlay.parent.mkdir()
+    overlay = tmp_path / ".booley" / "config" / "tb_style_guide.md"
+    overlay.parent.mkdir(parents=True)
     overlay.write_text("Project C lifecycle rule", encoding="utf-8")
     argv = _argv("tb", "quality", scope, "--work-dir", str(tmp_path))
 
@@ -1741,7 +1713,7 @@ def test_protocol_cdc_hunt_guide_names_scenarios_and_scope() -> None:
 
 
 def _parsed(*argv: str) -> ReviewerSpecialist:
-    endpoint = ReviewerSpecialist()
+    endpoint = adapter_call(ReviewerSpecialist())
     endpoint.parse_args(list(argv))
     return endpoint
 

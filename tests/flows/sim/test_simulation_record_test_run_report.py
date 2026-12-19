@@ -12,6 +12,7 @@ import pytest
 from booley.config.project_config import normalize_tests_toml
 from booley.flows.builtin_cli import parse_request
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.model import SimulationRecordManifest
 from booley.flows.sim.record.test_run_report import (
     simulation_record_test_run_lines,
     simulation_record_test_run_rows,
@@ -44,7 +45,7 @@ def _grade_members(*, passed: bool) -> dict:
 
 
 def _outcome(tmp_path: Path, runs: tuple[TestRun, ...], passed: tuple[bool, ...], required=None):
-    """A record outcome whose manifest is on disk and whose runs ended as *passed*."""
+    """A record outcome holding its manifest, whose runs ended as *passed*."""
     recorded = _recorded_simulation_record(
         tmp_path, runs, ("reset", "count") if required is None else required
     )
@@ -52,7 +53,7 @@ def _outcome(tmp_path: Path, runs: tuple[TestRun, ...], passed: tuple[bool, ...]
         recorded.fact(run, test=run.test, **_grade_members(passed=ok))
         for run, ok in zip(runs, passed, strict=True)
     )
-    return SimpleNamespace(manifest_path=recorded.manifest_path, observations=observations)
+    return SimpleNamespace(manifest=recorded.manifest, observations=observations)
 
 
 def test_rows_join_each_observation_to_its_recorded_test_run(tmp_path: Path):
@@ -133,24 +134,13 @@ def test_structured_detail_carries_bounded_rows(tmp_path: Path):
     }
 
 
-def _gone_manifest(tmp_path: Path, outcome):
-    """The outcome with its manifest deleted."""
-    return SimpleNamespace(manifest_path=tmp_path / "gone.json", observations=outcome.observations)
-
-
-def _hand_edited_fingerprint(tmp_path: Path, outcome):
-    """The outcome whose manifest carries a Test Run fingerprint that no longer matches."""
-    document = json.loads(outcome.manifest_path.read_text())
-    document["work_items"][0]["test_runs"][0]["fingerprint"] = "sha256:" + "0" * 64
-    # Canonical bytes, so the codec accepts the document and only the fingerprint is wrong.
-    outcome.manifest_path.write_bytes(canonical_json(document))
-    return outcome
-
-
-@pytest.mark.parametrize("damage", [_gone_manifest, _hand_edited_fingerprint])
-def test_a_damaged_simulation_record_has_no_rows(tmp_path: Path, damage):
+def test_a_damaged_simulation_record_has_no_rows(tmp_path: Path):
     outcome = _outcome(tmp_path, (_SOAK,), (False,))
-    assert simulation_record_test_run_rows(damage(tmp_path, outcome)) == []
+    document = json.loads(canonical_json(outcome.manifest.document))
+    document["work_items"][0]["test_runs"][0]["fingerprint"] = "sha256:" + "0" * 64
+    # The codec accepts the document and only the fingerprint is wrong.
+    outcome.manifest = SimulationRecordManifest(document)
+    assert simulation_record_test_run_rows(outcome) == []
 
 
 _TESTS = {
@@ -221,7 +211,7 @@ def _batch_outcome(tmp_path: Path, seed: int | None, *graded: tuple[str | None, 
     observations = tuple(
         recorded.fact(unnamed, discovered=name, **_grade_members(passed=ok)) for name, ok in graded
     )
-    return SimpleNamespace(manifest_path=recorded.manifest_path, observations=observations)
+    return SimpleNamespace(manifest=recorded.manifest, observations=observations)
 
 
 def test_tests_an_unfiltered_cocotb_batch_discovered_get_rows(tmp_path: Path):
@@ -264,3 +254,40 @@ def test_unseeded_batch_rerun_command_has_no_seed_flag(tmp_path: Path):
     outcome = _batch_outcome(tmp_path, None, ("found_b", False))
     lines = simulation_record_test_run_lines("sim", outcome, default_seed=1)
     assert lines[-1] == "    booley flow sim --target sim"
+
+
+def test_coverage_rerun_preserves_flag_and_blocked_build_omits_reruns(tmp_path: Path):
+    """Blocked builds omit rerun commands while keeping FAIL; coverage reruns keep --coverage."""
+    runs = (build_test_run("reset", seed=1), build_test_run("count", seed=1))
+    recorded = _recorded_simulation_record(tmp_path, runs, ("reset", "count"))
+    blocked = {
+        "execution": "blocked_by_build",
+        "failure_class": "design",
+        "functional": "not_observed",
+        "assertions": "not_observed",
+        "assertion_count": 0,
+        "cycle_count": None,
+        "detail": {"reason": "build failed"},
+    }
+    observations = tuple(recorded.fact(run, test=run.test, **blocked) for run in runs)
+    outcome = SimpleNamespace(manifest=recorded.manifest, observations=observations)
+    assert simulation_record_test_run_lines("sim", outcome, default_seed=1) == [
+        "  Test Runs: 2 (2 failed)",
+        "    FAIL         reset@1",
+        "    FAIL         count@1",
+    ]
+
+    row = {**test_run_document(_SOAK), "grade": "fail"}
+    cov_lines = test_run_report_lines("sim", [row], coverage=True)
+    argv = shlex.split(cov_lines[-1].strip())
+    assert argv == [
+        "booley",
+        "flow",
+        "sim",
+        "--target",
+        "sim",
+        "--test=count+soak@42",
+        "--coverage",
+    ]
+    request = parse_request(SimulateFlow(), argv[3:])
+    assert request.coverage is True

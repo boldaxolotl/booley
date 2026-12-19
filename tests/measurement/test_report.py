@@ -9,11 +9,20 @@ from typing import Any
 
 import pytest
 
+from booley.flows.metric_declarations import Better, FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
+from booley.measurement import run_store
+from booley.measurement.report import (
+    agent_summary,
+    markdown_report,
+    terminal_report,
+    write_markdown_report,
+)
 from booley.measurement.run_document import RunStatus, Verdict
 from booley.measurement.run_store import FlowReport, MeasurementStore, StoredRun
 from booley.presentation import colors
+from tests.measurement.metrics_project_support import AREA, SYNTH
 from tests.measurement.test_base_run import Entry, Table, build_run, values
-from tests.measurement.test_rules_diff import AREA, SYNTH
 from tests.measurement.test_run_store import (
     fingerprint,
     in_tree_repository,
@@ -21,33 +30,8 @@ from tests.measurement.test_run_store import (
     make_run,
     no_ambient_booley_dir,  # noqa: F401  autouse: no ambient Booley Directory in these tests
 )
-from tests.measurement.test_run_view import (
-    feature_repo,
-    stored_in_versioned_case,
-    synth_entries,
-    tree_of,
-    view_of,
-)
+from tests.measurement.test_run_view import feature_repo, synth_entries, tree_of, view_of
 from tests.runtime.test_commit_export import add_gitlink, commit_all, git, write
-
-
-# Imported on use: red/green evidence needs the failure in a test body, not a collection error.
-def markdown_report(view: dict[str, Any]) -> str:
-    from booley.measurement.report import markdown_report as render
-
-    return render(view)
-
-
-def terminal_report(view: dict[str, Any], *, width: int | None = None) -> str:
-    from booley.measurement.report import terminal_report as render
-
-    return render(view, width=width)
-
-
-def write_markdown_report(view: dict[str, Any]) -> Path:
-    from booley.measurement.report import write_markdown_report as write_report
-
-    return write_report(view)
 
 
 def section(markdown: str, title: str) -> str:
@@ -108,6 +92,22 @@ def test_unmet_and_error_rows_lead_with_excerpt_and_rerun_commands(
     repo, store, stored, head, _ = failing_world(tmp_path)
     view = view_of(repo, store, stored, head)
 
+    assert view["view"]["counts"] == {
+        "met": 1,
+        "unmet": 1,
+        "error": 1,
+        "tracked": 1,
+        "not_evaluated": 1,
+        "enforced": 4,
+        "enforced_error": 1,
+        "tracked_error": 0,
+        "enforced_not_evaluated": 1,
+        "tracked_not_evaluated": 0,
+    }
+    assert [(e["key"], e["verdict"], e["excerpt"]) for e in view["view"]["excerpts"]] == [
+        ("area_um2_max", "unmet", "too big"),
+        ("area_kge_max", "error", "boom"),
+    ]
     markdown = markdown_report(view)
 
     assert markdown.splitlines()[2:5] == [
@@ -134,49 +134,52 @@ def test_unmet_and_error_rows_lead_with_excerpt_and_rerun_commands(
     assert "Red:" not in terminal
 
 
-def test_verdict_line_counts_tracked_errors_apart_from_enforced_bounds(tmp_path: Path) -> None:
-    repo, _, head = feature_repo(tmp_path)
-    store = MeasurementStore(repo / ".booley")
-    reason = "lite: synthesis execution timeout"
-    entries = (
-        Entry("cell_count_max", "cell_count", 90, bound=100),
-        Entry("area_kge_max", "area_kge", 4, bound=5),
-        Entry("area_um2", "area_um2", None, verdict=Verdict.ERROR, detail=reason),
-        Entry("wns_ns", "wns_ns", None, verdict=Verdict.ERROR, detail=reason),
-    )
-    stored = store.write(build_run(key_of(repo, head), "r1", (Table("synth", entries),)), [])
-    view = view_of(repo, store, stored, head)
-
-    counts = view["view"]["counts"]
-    assert (counts["error"], counts["enforced_error"], counts["tracked_error"]) == (2, 0, 2)
-    assert "**2 of 2 enforced met; 2 tracked errors**" in markdown_report(view)
-    assert "2 of 2 enforced met; 2 tracked errors" in terminal_report(view)
+_TIMEOUT = "lite: synthesis execution timeout"
 
 
-def test_verdict_line_counts_tracked_not_evaluated_apart_from_enforced_bounds(
+@pytest.mark.parametrize(
+    ("entries", "status", "counts", "line"),
+    [
+        pytest.param(
+            (
+                Entry("cell_count_max", "cell_count", 90, bound=100),
+                Entry("area_kge_max", "area_kge", 4, bound=5),
+                Entry("area_um2", "area_um2", None, verdict=Verdict.ERROR, detail=_TIMEOUT),
+                Entry("wns_ns", "wns_ns", None, verdict=Verdict.ERROR, detail=_TIMEOUT),
+            ),
+            RunStatus.COMPLETED,
+            {"error": 2, "enforced_error": 0, "tracked_error": 2},
+            "2 of 2 enforced met; 2 tracked errors",
+            id="errors",
+        ),
+        pytest.param(
+            (
+                Entry("cell_count_max", "cell_count", 90, bound=100),
+                Entry("area_um2", "area_um2", None, verdict=Verdict.NOT_EVALUATED),
+                Entry("wns_ns", "wns_ns", None, verdict=Verdict.NOT_EVALUATED),
+            ),
+            RunStatus.CANCELLED,
+            {"enforced_not_evaluated": 0, "tracked_not_evaluated": 2},
+            "1 of 1 enforced met; 2 tracked not evaluated",
+            id="not-evaluated",
+        ),
+    ],
+)
+def test_verdict_line_counts_tracked_problems_apart_from_enforced_bounds(
     tmp_path: Path,
+    entries: tuple[Entry, ...],
+    status: RunStatus,
+    counts: dict[str, int],
+    line: str,
 ) -> None:
     repo, _, head = feature_repo(tmp_path)
     store = MeasurementStore(repo / ".booley")
-    entries = (
-        Entry("cell_count_max", "cell_count", 90, bound=100),
-        Entry("area_um2", "area_um2", None, verdict=Verdict.NOT_EVALUATED),
-        Entry("wns_ns", "wns_ns", None, verdict=Verdict.NOT_EVALUATED),
-    )
-    run = build_run(
-        key_of(repo, head), "r1", (Table("synth", entries),), status=RunStatus.CANCELLED
-    )
+    run = build_run(key_of(repo, head), "r1", (Table("synth", entries),), status=status)
     view = view_of(repo, store, store.write(run, []), head)
 
-    line = "1 of 1 enforced met; 2 tracked not evaluated"
+    assert {name: view["view"]["counts"][name] for name in counts} == counts
     assert f"**{line}**" in markdown_report(view)
     assert line in terminal_report(view)
-
-
-def agent_summary(view: dict[str, Any]) -> str:
-    from booley.measurement.report import agent_summary as summarize
-
-    return summarize(view)
 
 
 def test_agent_summary_is_bounded_and_keeps_verdict_and_paths(tmp_path: Path) -> None:
@@ -205,62 +208,67 @@ def test_agent_summary_is_bounded_and_keeps_verdict_and_paths(tmp_path: Path) ->
     assert "booley measure" not in "\n".join(long)
 
 
-def test_agent_summary_shows_an_all_met_but_amber_header(tmp_path: Path) -> None:
-    repo, _ = in_tree_repository(tmp_path / "repo")
-    write(repo / ".booley" / "metrics.toml", SYNTH + "area_kge_max = 60\n")
-    commit_all(repo, "rules")
-    git(repo, "checkout", "-q", "-b", "feature")
-    write(
-        repo / ".booley" / "metrics.toml",
-        SYNTH + 'area_kge_max = 80\nnotes = { area_kge_max = "after DSP sharing" }\n',
-    )
-    head = commit_all(repo, "loosen")
-    store = MeasurementStore(repo / ".booley")
-    table = Table("synth", (Entry("area_kge_max", "area_kge", 70, bound=80),), target="synth_core")
-    stored = store.write(build_run(key_of(repo, head), "r1", (table,)), [])
-
-    lines = agent_summary(view_of(repo, store, stored, head)).splitlines()
-
-    assert lines[:2] == ["1 of 1 enforced met", "Run r1: rules loosened"]
-
-
 def test_identical_tree_commit_reports_measured_as_and_its_own_base(tmp_path: Path) -> None:
     repo, _ = in_tree_repository(tmp_path / "repo")
-    write(repo / ".booley" / "metrics.toml", SYNTH + AREA)
+    write(repo / ".booley" / "config" / "metrics.toml", SYNTH + AREA)
     base_a = commit_all(repo, "rules")
     git(repo, "checkout", "-q", "-b", "feature")
     write(repo / "rtl.v", "module b; endmodule\n")
-    write(repo / ".booley" / "metrics.toml", SYNTH + "area_kge_max = 80\n")
+    write(repo / ".booley" / "config" / "metrics.toml", SYNTH + "area_kge_max = 80\n")
     first = commit_all(repo, "first")
     git(repo, "checkout", "-q", "main")
     write(repo / "rtl.v", "module b; endmodule\n")
-    write(repo / ".booley" / "metrics.toml", SYNTH + "area_kge_max = 70\n")
+    write(repo / ".booley" / "config" / "metrics.toml", SYNTH + "area_kge_max = 70\n")
     new_base = commit_all(repo, "main moved on")
     second = git(repo, "commit-tree", tree_of(repo, first), "-p", new_base, "-m", "same tree")
     store = MeasurementStore(repo / ".booley")
     stored = store.write(make_run(key_of(repo, first), "r1", flow="synth"), [])
 
-    other = markdown_report(view_of(repo, store, stored, second))
-    own = markdown_report(view_of(repo, store, stored, first))
+    other_view = view_of(repo, store, stored, second)
+    own_view = view_of(repo, store, stored, first)
+    other, own = markdown_report(other_view), markdown_report(own_view)
+
+    seen, mine = other_view["view"], own_view["view"]
+    assert seen["commit"]["measured_as"] == first
+    assert (seen["commit"]["sha"], seen["commit"]["tree"]) == (second, tree_of(repo, first))
+    assert seen["base"]["commit"] == new_base
+    assert [f["path"] for f in seen["changed"]["files"]] == [".booley/config/metrics.toml"]
+    assert seen["amber"] == ["metrics.toml changed"]
+    assert mine["commit"]["measured_as"] is None
+    assert mine["base"]["commit"] == base_a
+    assert sorted(f["path"] for f in mine["changed"]["files"]) == [
+        ".booley/config/metrics.toml",
+        "rtl.v",
+    ]
+    assert mine["amber"] == ["metrics.toml changed"]
 
     assert f"measured as `{first}`, identical tree" in other
     assert f"Base `{new_base}`" in other
     assert "1 file changed (1 modified), 0 submodules" in other
-    assert "- M .booley/metrics.toml" in other
+    assert "- M .booley/config/metrics.toml (protected)" in other
     assert "- M rtl.v" not in other
-    assert "synth_core synth area_kge_max: maximum raised (loosened), 70 → 80" in other
     assert "measured as" not in own
     assert f"Base `{base_a}`" in own
     assert "- M rtl.v" in own
-    assert "maximum raised (loosened), 60 → 80" in own
 
 
 def test_two_bases_give_two_base_sections_and_the_same_verdicts(tmp_path: Path) -> None:
     repo, store, stored, head, first = failing_world(tmp_path)
     main = git(repo, "rev-parse", "main")
 
-    default = markdown_report(view_of(repo, store, stored, head))
-    chosen = markdown_report(view_of(repo, store, stored, head, base=first))
+    default_view = view_of(repo, store, stored, head)
+    chosen_view = view_of(repo, store, stored, head, base=first)
+    default, chosen = markdown_report(default_view), markdown_report(chosen_view)
+
+    assert chosen_view["view"]["base"] == {
+        "commit": first,
+        "choice": "--base, used as given",
+        "requested": first,
+        "no_base": None,
+    }
+    for same_key in ("counts", "excerpts"):
+        assert default_view["view"][same_key] == chosen_view["view"][same_key]
+    assert default_view["tables"] == chosen_view["tables"]
 
     assert f"Base `{main}`" in default
     assert f"Base `{first}` (--base, used as given)" in chosen
@@ -277,13 +285,13 @@ def test_loosened_rule_turns_header_amber_and_lists_its_note(
 ) -> None:
     repo, _ = in_tree_repository(tmp_path / "repo")
     write(
-        repo / ".booley" / "metrics.toml",
+        repo / ".booley" / "config" / "metrics.toml",
         SYNTH + "area_kge_max = 60\ncell_count_max = 100\n",
     )
     commit_all(repo, "rules")
     git(repo, "checkout", "-q", "-b", "feature")
     write(
-        repo / ".booley" / "metrics.toml",
+        repo / ".booley" / "config" / "metrics.toml",
         SYNTH
         + 'cell_count_max = 90\narea_kge_max = 80\nnotes = { area_kge_max = "after DSP sharing" }\n',
     )
@@ -299,20 +307,16 @@ def test_loosened_rule_turns_header_amber_and_lists_its_note(
 
     markdown = markdown_report(view)
 
-    assert "Run r1: rules loosened" in markdown
-    assert markdown.splitlines()[2] == "**Amber: needs review (rules loosened)**"
-    rules = section(markdown, "Rules changes")
-    assert (
-        "synth_core synth area_kge_max: maximum raised (loosened), 60 → 80 — after DSP sharing"
-        in rules
-    )
-    assert "maximum lowered (tightened), 100 → 90" in rules
-    assert rules.index("maximum raised") < rules.index("maximum lowered")  # loosened first
-    assert "- rules loosened" in section(markdown, "Warnings")
+    summary = agent_summary(view).splitlines()
+    assert summary[:2] == ["2 of 2 enforced met", "Run r1: metrics.toml changed"]
+    assert "Run r1: metrics.toml changed" in markdown
+    assert markdown.splitlines()[2] == "**Amber: needs review (metrics.toml changed)**"
+    assert "- metrics.toml changed" in section(markdown, "Warnings")
+    assert "- protected edits: .booley/config/metrics.toml" in section(markdown, "Changed files")
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
     terminal = terminal_report(view)
-    assert colors.amber("Run r1: rules loosened") in terminal
-    assert colors.green("Run r1: rules loosened") not in terminal
+    assert colors.amber("Run r1: metrics.toml changed") in terminal
+    assert colors.green("Run r1: metrics.toml changed") not in terminal
     assert "Amber:" not in terminal
     assert colors.green("2 of 2 enforced met") not in terminal  # not an all-green verdict
     assert colors.amber("2 of 2 enforced met") in terminal
@@ -323,12 +327,10 @@ def test_thirty_changed_files_show_twenty_and_a_remainder(tmp_path: Path) -> Non
     for index in range(27):
         write(repo / f"f{index:02d}.v", "module m; endmodule\n")
     write(repo / "z.sdc", "create_clock\n")
-    write(repo / "zz_protected.v", "module p; endmodule\n")
+    write(repo / ".booley" / "config" / "metrics.toml", SYNTH + AREA)
     head = commit_all(repo, "many")
     store = MeasurementStore(repo / ".booley")
-    run = replace(
-        make_run(key_of(repo, head), "r1", flow="synth"), protected_paths=("zz_protected.v",)
-    )
+    run = make_run(key_of(repo, head), "r1", flow="synth")
     stored = store.write(run, [])
 
     changed = section(markdown_report(view_of(repo, store, stored, head)), "Changed files")
@@ -340,8 +342,7 @@ def test_thirty_changed_files_show_twenty_and_a_remainder(tmp_path: Path) -> Non
     )
     assert "- ... and 10 more" in lines
     assert "- constraint edits: z.sdc" in lines
-    assert "- protected edits: zz_protected.v" in lines
-    assert "zz_protected.v (protected)" not in changed  # past the cap, so only the edits line
+    assert "- protected edits: .booley/config/metrics.toml" in lines
 
 
 def test_delta_reads_no_base_run_then_no_base_value(tmp_path: Path) -> None:
@@ -354,19 +355,31 @@ def test_delta_reads_no_base_run_then_no_base_value(tmp_path: Path) -> None:
         Entry("area_kge", "area_kge", 12.3),
     )
     table = Table("synth", entries, values(plain={"cell_count": 90, "tests_total": 5}))
-    stored = store.write(build_run(key_of(repo, head), "head", (table,)), [])
+    ipc = (CustomSimMetric("ipc", Better.HIGHER, "instr/cycle"),)
+    sim = Table(
+        "sim",
+        (Entry("smoke.ipc", "ipc", 1.1, prefix="smoke", test_run="smoke@1"),),
+        values(per_test={"ipc": {"smoke@1": 1.1}}),
+        custom=ipc,
+    )
+    stored = store.write(build_run(key_of(repo, head), "head", (table, sim)), [])
+    document = json.loads(stored.path.read_text(encoding="utf-8"))
+    assert document["rules"][1]["custom_metrics"] == [
+        {"name": "ipc", "better": "higher", "unit": "instr/cycle", "sentinel": None}
+    ]
 
     without = markdown_report(view_of(repo, store, stored, head))
 
-    assert section(without, "Metrics").count("no base run") == 3
+    assert section(without, "Metrics").count("no base run") == 4
     assert f"no base run; create it with `booley measure --all {base}`" in without
 
     base_values = values(plain={"cell_count": 80, "area_kge": 12.0, "tests_total": 5})
+    base_sim = Table("sim", values=values(per_test={"ipc": {"smoke@1": 1.3}}), custom=ipc)
     store.write(
         build_run(
             key_of(repo, base),
             "base",
-            (Table("synth", values=base_values),),
+            (Table("synth", values=base_values), base_sim),
             toolchain=fingerprint("sha256:b"),
         ),
         [],
@@ -379,13 +392,17 @@ def test_delta_reads_no_base_run_then_no_base_value(tmp_path: Path) -> None:
     assert "base run `base`" in compared
     assert "toolchain differs from the base run: booley" in compared
     assert "worse than base: core synth cell_count_max 80 → 90" in compared
+    assert metric_row(compared, "ipc (instr/cycle)")[6] == "-0.2"
+    assert "worse than base: core sim smoke.ipc 1.3 → 1.1" in compared
 
     # The commit on ``main`` is its own base: no Base, no Δ, nothing compared.
     own = store.write(make_run(key_of(repo, base), "own", flow="synth"), [])
-    alone = markdown_report(view_of(repo, store, own, base))
+    own_view = view_of(repo, store, own, base)
+    assert own_view["view"]["changed"] is None
+    alone = markdown_report(own_view)
     assert metric_row(alone, "cell_count")[6] == "no base"
     assert "- no base: the measured commit" in alone
-    assert "- rules not compared: the measured commit" in alone
+    assert "create it with" not in alone
 
 
 def test_tests_total_drop_is_warned_once(tmp_path: Path) -> None:
@@ -456,8 +473,6 @@ def test_stopped_and_cancelled_runs_say_so_in_the_header(
 def test_markdown_needs_no_path_to_understand_a_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.measurement import run_store
-
     repo, _, head = feature_repo(tmp_path)
     store = MeasurementStore(repo / ".booley")
     monkeypatch.setattr(run_store, "REPORT_CAP_BYTES", 10)
@@ -483,13 +498,13 @@ def test_targets_without_metrics_are_named_on_one_line(tmp_path: Path) -> None:
     repo, _, head = feature_repo(tmp_path)
     store = MeasurementStore(repo / ".booley")
     table = Table("synth", (Entry("cell_count_max", "cell_count", 90, bound=100),))
-    targets = ("acme:b:1.0#x", "acme:core:1.0#top", "acme:a:1.0#y")
+    targets = ("acme:b:1.0#x", "acme:core:1.0#top", "acme:other:1.0#top", "acme:a:1.0#x")
     run = replace(build_run(key_of(repo, head), "r1", (table,)), targets=targets)
     stored = store.write(run, [])
 
     view = view_of(repo, store, stored, head)
 
-    line = "Targets with no metrics: acme:b:1.0#x, acme:a:1.0#y"
+    line = "Targets with no metrics: acme:b:1.0#x, acme:other:1.0#top, acme:a:1.0#x"
     assert markdown_report(view).splitlines()[2] == "**Green: accepted**"
     for text in (markdown_report(view), terminal_report(view)):
         assert text.count("Targets with no metrics") == 1
@@ -500,47 +515,40 @@ def test_targets_without_metrics_are_named_on_one_line(tmp_path: Path) -> None:
     assert "Targets with no metrics" not in terminal_report(every)
 
 
-def test_versioned_booley_directory_header_and_edits(tmp_path: Path) -> None:
-    checkout, booley, store, stored = stored_in_versioned_case(tmp_path / "a")
-    head = git(checkout, "rev-parse", "HEAD")
-    view = view_of(checkout, store, stored, head)
+def test_a_stored_view_from_an_older_release_still_renders(tmp_path: Path) -> None:
+    """A stored 0.5.x ``measure`` Job report can name a separate Booley Directory."""
+    repo, _, head = feature_repo(tmp_path)
+    store = MeasurementStore(repo / ".booley")
+    stored = store.write(make_run(key_of(repo, head), "r1", flow="synth"), [])
+    full = view_of(repo, store, stored, head)
+    view = full["view"]
+    view["commit"].update(booley_tree="a" * 40, booley_commit="b" * 40)
+    view["rules_base"] = {"commit": "c" * 40, "choice": "merge-base with local main"}
+    view["protected_edits"]["booley_directory"] = ["booley.toml", "metrics.toml"]
 
-    markdown = markdown_report(view)
+    markdown = markdown_report(full)
 
-    commit = view["view"]["commit"]
     header = section(markdown, "Run")
-    assert (
-        f"Booley Directory tree `{commit['booley_tree']}` (commit `{commit['booley_commit']}`)"
-        in header
-    )
-    assert f"rules Base `{git(booley, 'rev-parse', 'main')}` (" in header
-    assert "Run r1: rules loosened" in header
-    assert "protected edits in the Booley Directory: .booley/metrics.toml" in markdown
-    assert (
-        "synth_core synth area_kge_max: maximum raised (loosened), 60 → 80 — (no note)" in markdown
-    )
-
-    # The paired Base cannot be chosen: say why instead of an empty rules diff.
-    checkout, booley, store, stored = stored_in_versioned_case(tmp_path / "b")
-    git(booley, "branch", "-m", "feature", "trunk")
-    git(booley, "branch", "-D", "main")
-    bare = markdown_report(view_of(checkout, store, stored, git(checkout, "rev-parse", "HEAD")))
-    assert "- rules: no base: neither origin/HEAD nor local main exists" in bare
-    assert "- rules not compared: neither origin/HEAD nor local main exists" in bare
+    assert f"Booley Directory tree `{'a' * 40}` (commit `{'b' * 40}`)" in header
+    assert f"rules Base `{'c' * 40}` (merge-base with local main)" in header
+    assert "protected edits in the Booley Directory: booley.toml, metrics.toml" in markdown
+    view["rules_base"] = {"commit": None, "no_base": "neither origin/HEAD nor local main exists"}
+    assert "- rules: no base: neither origin/HEAD nor local main exists" in markdown_report(full)
 
 
 def busy_view(tmp_path: Path) -> dict[str, Any]:
     """A view with submodule bumps, a tests diff, a failing and a never-started table."""
     repo, _ = in_tree_repository(tmp_path / "repo")
-    write(repo / ".booley" / "tests.toml", "a = 1\n")
-    git(repo, "add", "-f", ".booley/tests.toml")
+    write(repo / ".booley" / "config" / "tests.toml", "a = 1\n")
+    git(repo, "add", "-f", ".booley/config/tests.toml")
     add_gitlink(repo, "ip/sub", "a" * 40)
     add_gitlink(repo, "ip/gone", "d" * 40)
     commit_all(repo, "base", staged_only=True)
     git(repo, "checkout", "-q", "-b", "feature")
-    write(repo / ".booley" / "tests.toml", "a = 2\n")
-    write(repo / ".booley" / "metrics.toml", "[broken\n")
-    git(repo, "add", "-f", ".booley/tests.toml", ".booley/metrics.toml")
+    write(repo / ".booley" / "config" / "tests.toml", "a = 2\n")
+    write(repo / ".booley" / "config" / "metrics.toml", "[broken\n")
+    write(repo / "top.sdc", "create_clock\n")
+    git(repo, "add", "-f", ".booley/config/tests.toml", ".booley/config/metrics.toml", "top.sdc")
     add_gitlink(repo, "ip/sub", "b" * 40)
     add_gitlink(repo, "ip/new", "c" * 40)
     git(repo, "update-index", "--force-remove", "ip/gone")
@@ -567,7 +575,7 @@ def busy_view(tmp_path: Path) -> dict[str, Any]:
     toolchain = replace(fingerprint(), image="sha256:img", booley_note="dev install")
     run = build_run(keyed, "r1", (sim, synth), toolchain=toolchain)
     run = replace(run, tables=(run.tables[0], replace(run.tables[1], wall_time_s=None)))
-    run = replace(run, protected_paths=("ip/sub",))
+    run = replace(run, protected_paths=(".booley/config/tests.toml", "ip/sub"))
     stored = store.write(run, [])
     (stored.path.parent / "rX.json").write_bytes(b"{not json")
     return view_of(repo, store, stored, head)
@@ -580,15 +588,28 @@ def test_submodules_tests_diff_and_failing_tests_render(tmp_path: Path) -> None:
     terminal = terminal_report(view, width=120)
 
     changed = section(markdown, "Changed files")
-    assert f"- submodule ip/sub {'a' * 7}..{'b' * 7} (protected)" in changed
+    assert f"- submodule ip/sub {'a' * 7}..{'b' * 7}" in changed
     assert f"- submodule ip/new added {'c' * 7}" in changed
     assert f"- submodule ip/gone removed {'d' * 7}" in changed
-    assert "- protected edits: ip/sub" in changed
-    assert "- 2 files changed (1 added, 1 modified), 3 submodules" in changed
-    rules = section(markdown, "Rules changes")
-    assert "- rules file unreadable:" in rules
-    assert "- tests changed" in rules
-    assert "a = 2" in rules
+    assert "- protected edits: .booley/config/metrics.toml, .booley/config/tests.toml" in changed
+    assert "- constraint edits: top.sdc" in changed
+    assert "- 3 files changed (2 added, 1 modified), 3 submodules" in changed
+    data = view["view"]["changed"]
+    rows = [(f["path"], f["status"], f["protected"], f["constraint"]) for f in data["files"]]
+    assert rows == [
+        (".booley/config/metrics.toml", "A", True, False),
+        (".booley/config/tests.toml", "M", True, False),
+        ("top.sdc", "A", False, True),
+    ]
+    (bumped,) = [s for s in data["submodules"] if s["path"] == "ip/sub"]
+    assert (bumped["old"], bumped["new"]) == ("a" * 40, "b" * 40)
+    assert (bumped["files"], bumped["protected"]) == (None, False)
+    assert (data["file_count"], data["submodule_count"]) == (3, 3)
+    assert view["view"]["protected_edits"]["repository"] == [
+        ".booley/config/metrics.toml",
+        ".booley/config/tests.toml",
+    ]
+    assert view["view"]["amber"] == ["metrics.toml changed", "tests.toml changed"]
     assert "````\n" in markdown  # the body's fence is shorter than the one around it
     assert "body with a fence" in section(markdown, "Run")
     assert "- core sim: 2 failed of 9 tests" in section(markdown, "Failing tests")
@@ -600,14 +621,13 @@ def test_submodules_tests_diff_and_failing_tests_render(tmp_path: Path) -> None:
     assert "rX.json" in header
     assert "image sha256:img" in header
     assert "dev install" in header
-    assert "    +a = 2" in terminal
+    assert "metrics.toml changed" in terminal
+    assert "tests.toml changed" in terminal
     assert "ip/sub" in terminal
     assert "not started" in terminal
 
 
 def test_failing_tests_list_test_runs_first_lines_and_the_report(tmp_path: Path) -> None:
-    from booley.flows.metric_declarations import FlowMetricValues
-
     repo, _, head = feature_repo(tmp_path)
     store = MeasurementStore(repo / ".booley")
     reason = "booley: git rev-parse HEAD: the measurement checkout is not a git repository"
@@ -648,8 +668,6 @@ def test_failing_tests_list_test_runs_first_lines_and_the_report(tmp_path: Path)
 
 
 def test_unmet_lint_and_mutation_tables_list_their_items_and_report(tmp_path: Path) -> None:
-    from booley.flows.metric_declarations import FlowMetricValues
-
     repo, _, head = feature_repo(tmp_path)
     store = MeasurementStore(repo / ".booley")
     errors = [f"rtl/x.v:{line}: bad {line}" for line in range(1, 21)]
@@ -744,20 +762,6 @@ def test_wordings_numbers_and_markdown_escaping_of_user_text(tmp_path: Path) -> 
     unmet["value"] = 1234567  # 7 digits
     (bound,) = [b for b in view["rules"][0]["bounds"] if b["key"] == "area_um2_max"]
     bound["value"] = 1234566
-    template = {"target": "core", "flow": "synth", "key": "k", "old": None, "new": None}
-    view["view"]["rules_diff"]["changes"] = [
-        {**template, "kind": "bound added", "direction": "tightened", "new": 5, "note": None},
-        {**template, "kind": "bound removed", "direction": "loosened", "old": 7, "note": None},
-        {**template, "kind": "table removed", "direction": "loosened", "key": None, "note": None},
-        {
-            **template,
-            "kind": "note edited",
-            "direction": "neutral",
-            "old": 80,
-            "new": 80,
-            "note": "why <b>",
-        },
-    ]
 
     markdown = markdown_report(view)
 
@@ -766,23 +770,29 @@ def test_wordings_numbers_and_markdown_escaping_of_user_text(tmp_path: Path) -> 
     assert "- Commit message: \\<!-- hide \\* the rest" in section(markdown, "Run")
     assert "A tests/\\_\\_init\\_\\_.py" in section(markdown, "Changed files")
     assert "1234567 vs ≤ 1234566, unmet" in section(markdown, "Failing")
-    rules = section(markdown, "Rules changes")
-    assert "core synth k: bound added (tightened), new 5" in rules
-    assert "core synth k: bound removed (loosened), was 7" in rules
-    assert "core synth: table removed (loosened)" in rules
-    assert "core synth k: note edited (neutral) — why \\<b\\>" in rules
-    assert "→ 80" not in rules
 
 
 def test_a_target_run_is_never_reported_as_measured(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, _, head = feature_repo(tmp_path)
+    (tmp_path / "job").mkdir()
     store = MeasurementStore(tmp_path / "job")
     table = Table("synth", (Entry("cell_count_max", "cell_count", 90, bound=100),))
     stored = store.write(build_run(key_of(repo, head), "scoped", (table,)), [])
     project_store = MeasurementStore(repo / ".booley")
+    base = git(repo, "rev-parse", "main")
+    project_store.write(make_run(key_of(repo, base), "base", flow="synth"), [])
     view = view_of(repo, project_store, stored, head, target="acme:ip:core:1#core")
+    in_project = project_store.write(make_run(key_of(repo, head), "full", flow="synth"), [])
+    full = view_of(repo, project_store, in_project, head)["view"]
+
+    seen = view["view"]
+    assert (seen["history"], seen["target"]) == (None, "acme:ip:core:1#core")
+    assert seen["base_run"]["base_run_id"] == "base"
+    assert seen["paths"]["json"] == str(stored.path)
+    assert str(tmp_path / "job") in seen["paths"]["markdown"]
+    assert full["target"] is None and full["history"] is not None
 
     markdown = markdown_report(view)
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)

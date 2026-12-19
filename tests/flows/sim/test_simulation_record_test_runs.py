@@ -9,29 +9,27 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 from booley.flows.sim.record.codec import (
     MAX_OBSERVATIONS,
     MAX_WORK_ITEMS,
     SimulationRecordIntegrityError,
-    decode_simulation_record_manifest,
-    encode_simulation_record_manifest,
+    canonical_json_bytes,
 )
 from booley.flows.sim.record.flow_planning import (
     plan_coarse_simulation_record,
     plan_ordinary_hdl_simulation_record,
 )
+from booley.flows.sim.record.model import SimulationRecordManifest
+from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 from booley.flows.sim.record.test_run_binding import work_item_test_runs
 from booley.flows.sim.request import SimRequest
-from booley.flows.test_runs import (
-    TestRun,
-    TestRunLimitError,
-    build_test_run,
-    test_run_document,
-)
+from booley.flows.test_runs import TestRun, TestRunLimitError, build_test_run, test_run_document
 from tests.flows.sim import test_simulation_record_resume_diagnostics as resume_support
+from tests.flows.sim.simulation_record_test_support import recovery_of
 from tests.flows.sim.test_simulation_record_flow_planning import _planning_fixture
 
-_V4 = "booley.simulation-record-manifest/v1"
+_V4 = SIMULATION_CHECKPOINT_SCHEMA
 
 
 def _hdl_plan(
@@ -44,10 +42,7 @@ def _hdl_plan(
         tuple(run.test for run in group if run.test is not None) for group in run_groups
     )
     preview = replace(
-        preview,
-        groups=groups,
-        run_groups=run_groups,
-        commands=tuple(("run",) for _ in run_groups),
+        preview, groups=groups, run_groups=run_groups, commands=tuple(("run",) for _ in run_groups)
     )
     return plan_ordinary_hdl_simulation_record(
         handle=handle,
@@ -126,10 +121,9 @@ def test_hdl_test_runs_that_differ_each_get_their_own_work_item(tmp_path: Path):
 
 def test_work_item_test_runs_round_trip_to_the_same_values(tmp_path: Path):
     plan = _hdl_plan(tmp_path, ((_SOAK,), (_FAULT,)))
-    raw = encode_simulation_record_manifest(plan.manifest)
-    manifest = decode_simulation_record_manifest(raw)
+    manifest = SimulationRecordManifest(json.loads(canonical_json_bytes(plan.manifest.document)))
     assert work_item_test_runs(manifest.document["work_items"][1]) == (_FAULT,)
-    assert encode_simulation_record_manifest(manifest) == raw
+    assert manifest == plan.manifest
 
 
 def test_unnamed_invocation_records_its_seed(tmp_path: Path):
@@ -193,7 +187,8 @@ def test_interrupted_simulation_record_resumes_with_byte_identical_test_runs(
 ):
     """Resume re-plans from the manifest's own Test Runs: no seed is drawn again."""
     reports, manifest, executions = _interrupted(tmp_path, monkeypatch, fields)
-    published = json.loads(manifest.read_bytes())
+    record_bytes = _recorded_manifest_bytes(manifest)
+    published = json.loads(manifest.read_bytes())["checkpoint"]
     recorded = [item["test_runs"] for item in published["work_items"]]
     seeds = [run["seed"] for runs in recorded for run in runs]
     assert all(isinstance(seed, int) and seed >= 1 for seed in seeds)
@@ -208,7 +203,15 @@ def test_interrupted_simulation_record_resumes_with_byte_identical_test_runs(
     # The resume compares its re-planned manifest with the recorded one before it executes:
     # a Test Run drawn again would be refused as a mismatch, with no second execution.
     assert len(executions) == 2, "resume must reach execution, not a mismatch refusal"
-    assert json.loads(manifest.read_bytes()) == published
+    assert _recorded_manifest_bytes(manifest) == record_bytes
+    assert [
+        item["test_runs"] for item in json.loads(manifest.read_bytes())["checkpoint"]["work_items"]
+    ] == recorded
+
+
+def _recorded_manifest_bytes(simulation_json: Path) -> bytes:
+    recovery = recover_simulation_checkpoint(simulation_json)
+    return canonical_json_bytes(recovery.plan.document)
 
 
 def _interrupted(root, monkeypatch, fields):
@@ -285,13 +288,13 @@ def test_an_observation_without_a_test_run_in_its_work_item_is_refused():
 
 def _stored_result(tmp_path: Path):
     """Run a Cocotb batch record through the real result writer."""
+    from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
     from booley.flows.sim.record import (
         NewSimulationRecordRunRequest,
         SimulationRecord,
         SimulationRecordPolicy,
     )
-    from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
-    from booley.flows.sim.record.store import SimulationRecordStore
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
     from tests.flows.sim.simulation_record_test_support import _admission, _plan
     from tests.flows.sim.test_simulation_record_characterization import (
         _AdapterAbortExecution,
@@ -302,7 +305,7 @@ def _stored_result(tmp_path: Path):
     execution = _without_verdict(_AdapterAbortExecution, "界" * 4000)(
         eda_tool="verilator", cocotb=True
     )
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None, execution_factory=lambda _options: execution
     )
     invocation = tmp_path / "reports/1"
@@ -312,13 +315,13 @@ def _stored_result(tmp_path: Path):
             plan, tmp_path, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
         )
     )
-    store = SimulationRecordStore(invocation / "targets/sim/record")
-    return outcome, [item.result for item in store.scan().items]
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    return outcome, [item.result for item in recovery_of(store).items]
 
 
 def test_written_results_are_v3_and_name_their_test_run(tmp_path: Path):
     outcome, results = _stored_result(tmp_path)
-    observations = results[0].document["observations"]
+    observations = results[0]["observations"]
     assert [(item["test"], item["test_run"]) for item in observations] == [
         ("count", "count"),
         ("reset", "reset"),
@@ -328,10 +331,3 @@ def test_written_results_are_v3_and_name_their_test_run(tmp_path: Path):
         "count",
         "reset",
     ]
-
-
-def _result_document(tmp_path: Path) -> dict:
-    from booley.flows.sim.record.codec import encode_simulation_result
-
-    _outcome, results = _stored_result(tmp_path)
-    return json.loads(encode_simulation_result(results[0]))

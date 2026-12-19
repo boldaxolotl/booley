@@ -1,6 +1,7 @@
 """Invocation-scoped human observation, installed only by the built-in CLI.
 
-Completed flow-console directories may be deleted manually. Active directories
+Completed flow-console directories are deleted by the Flow-start cleanup
+(``booley.flows.state_retention``) once old. Active directories
 contain an ``active`` marker and must be left alone. Observation is advisory;
 its failures never change execution evidence or verdicts.
 """
@@ -27,11 +28,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, NamedTuple, TextIO
 
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import make_directories
+from booley.core.timefmt import format_age, format_duration, utc_now_rfc3339
 from booley.presentation.colors import accent, amber, dim
 from booley.presentation.job_log_stream import JobLogStream
-from booley.runtime.booley_dir import runtime_dir
-from booley.runtime.filesystem_utils import make_directories
-from booley.runtime.timefmt import format_age, format_duration, utc_now_rfc3339
 
 if TYPE_CHECKING:
     from booley.flows.source_paths import ProjectSourcePaths
@@ -490,7 +492,9 @@ class TerminalProgress:
         if self.log is not None or self.log_failed:
             return
         try:
-            root = runtime_dir(self.work_dir) / "flow-console"
+            root = BooleyPaths.from_ambient(self.work_dir).build_path(
+                booley_dir_parts.FLOW_CONSOLE
+            )
             make_directories(root)
             self.directory = Path(tempfile.mkdtemp(prefix="invocation-", dir=root))
             (self.directory / "active").touch()
@@ -626,12 +630,8 @@ class TerminalProgress:
         if lane is not None and snapshot is not None:
             self._lane_line(lane, snapshot, source, clean)
             return
-        # Synth make prints failure-tail copies of the authoritative stage logs.
-        if (
-            self.flow in {"synth", "fpga"}
-            and self.files
-            and source.split(":", 1)[0] in {"stdout", "stderr"}
-        ):
+        # FPGA make prints failure-tail copies of the authoritative stage logs.
+        if self.flow == "fpga" and self.files and source.split(":", 1)[0] in {"stdout", "stderr"}:
             return
         if self.flow == "fpga" and source.endswith("runme.log"):
             normalized_source = source.replace("\\", "/")
@@ -824,8 +824,7 @@ class TerminalProgress:
         output_cells = max((_cells(output) for output in outputs if output), default=0)
         fixed = len(_LANE_INDENT) + 3 + stage_cells + (3 + output_cells if output_cells else 0)
         name_cells = min(
-            max((_cells(name) for name in names), default=0),
-            max(_MIN_NAME_CELLS, budget - fixed),
+            max((_cells(name) for name in names), default=0), max(_MIN_NAME_CELLS, budget - fixed)
         )
         rows: list[str] = []
         for lane, full_name, stage, output in zip(lanes, names, stages, outputs, strict=True):

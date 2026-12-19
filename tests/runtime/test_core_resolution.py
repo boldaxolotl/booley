@@ -4,8 +4,8 @@ Every assertion reads the returned ``CoreResolutionResult``: severity, message,
 fix, always-shown details and the selectors that produced a verdict. The owner
 module is imported inside a helper so this file collects, and each test fails on
 its own, before the owner exists. ``.core`` files are real and ``TargetCatalog``
-is real; the Sandbox command builder is a test function and ``subprocess.run`` is
-replaced on the owner module's own binding.
+is real; the resolver runs in place, and the shared ``subprocess.run`` fake answers
+its ``python3`` command with a canned verdict.
 """
 
 from __future__ import annotations
@@ -14,10 +14,11 @@ import importlib
 import json
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
+
+import pytest
+from tests.git_command_fake import GitCommandFake
 
 from booley.audit.diagnostic_results import Severity
-from booley.runtime import session_runtime
 
 _CORE = """\
 CAPI=2:
@@ -45,38 +46,40 @@ def _write_core(
 
 
 class _Sandbox:
-    """A fake Sandbox: records the argv it is asked to build and each run."""
+    """Answers the resolver's ``python3`` command and records each argv.
 
-    def __init__(self, monkeypatch, verdicts):
-        self.built: list[list[str]] = []
-        self.runs: list[tuple[list[str], dict]] = []
-        self._verdicts = verdicts
-        monkeypatch.setattr(
-            _owner(),
-            "subprocess",
-            SimpleNamespace(run=self._run, SubprocessError=subprocess.SubprocessError),
-        )
+    *reply* maps the dispatched payload to the command's exit code and stdout. The
+    command fails unless the owner starts it in the Project Root *root*.
+    """
 
-    def command(self, inner: list[str]) -> list[str]:
-        self.built.append(inner)
-        return ["sandbox", *inner]
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, root: Path, reply):
+        self.root = root
+        self.reply = reply
+        self.fake = GitCommandFake.install(monkeypatch)
+        self.fake.others = self._run
+
+    @property
+    def built(self) -> list[list[str]]:
+        return self.fake.commands
 
     def _run(self, argv, **kwargs):
-        self.runs.append((argv, kwargs))
-        payload = json.loads(argv[-1])
-        return self._verdicts(argv, payload)
+        if Path(kwargs["cwd"]).resolve() != self.root.resolve():
+            return subprocess.CompletedProcess(argv, 1, "", "wrong working directory")
+        code, stdout = self.reply(json.loads(argv[-1]))
+        return subprocess.CompletedProcess(argv, code, stdout, "")
 
 
-def _ok_for_all(argv, payload):
-    out = [{"selector": item["selector"], "ok": True} for item in payload]
-    return subprocess.CompletedProcess(argv, 0, "[[CORE_RESOLVE_JSON]]" + json.dumps(out), "")
+def _verdicts(out) -> tuple[int, str]:
+    return 0, "[[CORE_RESOLVE_JSON]]" + json.dumps(out)
 
 
-def _inspect(root: Path, selectors, sandbox, *, available=True):
+def _ok_for_all(payload):
+    return _verdicts([{"selector": item["selector"], "ok": True} for item in payload])
+
+
+def _inspect(root: Path, selectors):
     owner = _owner()
-    return owner.inspect_core_resolution(
-        owner.CoreResolutionRequest(root, tuple(selectors), available, sandbox.command)
-    )
+    return owner.inspect_core_resolution(owner.CoreResolutionRequest(root, tuple(selectors)))
 
 
 def _rows(result):
@@ -87,9 +90,9 @@ def test_resolving_target_passes_and_sends_canonical_payload(tmp_path, monkeypat
     """Two cores sharing a Target name resolve; only the selected Targets are sent."""
     _write_core(tmp_path, "first", ("smoke", "unselected"))
     _write_core(tmp_path, "second", ("smoke",))
-    sandbox = _Sandbox(monkeypatch, _ok_for_all)
+    sandbox = _Sandbox(monkeypatch, tmp_path, _ok_for_all)
 
-    result = _inspect(tmp_path, ("second#smoke", "first#smoke"), sandbox)
+    result = _inspect(tmp_path, ("second#smoke", "first#smoke"))
 
     assert _rows(result) == [
         (Severity.PASS, ".core Target 'first#smoke' resolves", ""),
@@ -113,10 +116,6 @@ def test_resolving_target_passes_and_sends_canonical_payload(tmp_path, monkeypat
     assert sandbox.built[0][3] == json.dumps(expected, separators=(",", ":"))
     assert sandbox.built[0][:2] == ["python3", "-c"]
     assert "[[CORE_RESOLVE_JSON]]" in sandbox.built[0][2]
-    argv, kwargs = sandbox.runs[0]
-    assert argv == ["sandbox", *sandbox.built[0]]
-    assert kwargs["cwd"] == tmp_path
-    assert kwargs["timeout"] == 600
 
 
 def test_failing_target_fails_with_an_always_shown_excerpt(tmp_path, monkeypatch):
@@ -124,16 +123,18 @@ def test_failing_target_fails_with_an_always_shown_excerpt(tmp_path, monkeypatch
     _write_core(tmp_path, "unit", ("sim_ok", "sim_bad"))
     err = "Parse error. Ignoring file unit.core:\nfilesets.tb.depend must be array\nlast line"
 
-    def verdicts(argv, payload):
-        out = [
-            {"selector": p["selector"], "ok": True}
-            if p["selector"] == "sim_ok"
-            else {"selector": p["selector"], "ok": False, "err": err}
-            for p in payload
-        ]
-        return subprocess.CompletedProcess(argv, 0, "[[CORE_RESOLVE_JSON]]" + json.dumps(out), "")
+    def reply(payload):
+        return _verdicts(
+            [
+                {"selector": p["selector"], "ok": True}
+                if p["selector"] == "sim_ok"
+                else {"selector": p["selector"], "ok": False, "err": err}
+                for p in payload
+            ]
+        )
 
-    result = _inspect(tmp_path, ("sim_ok", "sim_bad"), _Sandbox(monkeypatch, verdicts))
+    _Sandbox(monkeypatch, tmp_path, reply)
+    result = _inspect(tmp_path, ("sim_ok", "sim_bad"))
 
     assert _rows(result) == [
         (
@@ -143,6 +144,10 @@ def test_failing_target_fails_with_an_always_shown_excerpt(tmp_path, monkeypatch
         ),
         (Severity.PASS, ".core Target 'sim_ok' resolves", ""),
     ]
+    assert (result.report.findings[0].check_id, result.report.findings[0].subject) == (
+        "core.resolve",
+        "sim_bad",
+    )
     assert [(d.after_finding, d.message, d.verbose_only) for d in result.report.details] == [
         (1, "    Parse error. Ignoring file unit.core:", False),
         (1, "    filesets.tb.depend must be array", False),
@@ -155,93 +160,70 @@ _FUSESOC_EXCERPT = "ERROR: Could not find core\nvendor_lib_name == 1.0-0"
 
 
 def _failing_with(err: str):
-    def verdicts(argv, payload):
-        out = [{"selector": p["selector"], "ok": False, "err": err} for p in payload]
-        return subprocess.CompletedProcess(argv, 0, "[[CORE_RESOLVE_JSON]]" + json.dumps(out), "")
+    def reply(payload):
+        return _verdicts([{"selector": p["selector"], "ok": False, "err": err} for p in payload])
 
-    return verdicts
-
-
-def _excerpt(result):
-    return [d.message for d in result.report.details]
+    return reply
 
 
-def test_unprovided_dependency_fails_with_hint_naming_it(tmp_path, monkeypatch):
-    """A Target depending on a core no Project core provides names it and both fixes."""
-    _write_core(tmp_path, "unit", ("sim",), depend=(">=::vlog_tb_utils:1.1",))
-    hint = (
-        "no Project .core provides '>=::vlog_tb_utils:1.1': the Sandbox has no FuseSoC "
+def _unprovided_hint(dependency: str) -> str:
+    return (
+        f"no Project .core provides '{dependency}': the Sandbox has no FuseSoC "
         "libraries and cannot fetch them; copy it into the repository as a .core, or drop "
         "the depend: (check first whether the testbench guards its use with an `ifdef` "
         "or defines the module itself)"
     )
-    err = f"{_FUSESOC_EXCERPT}\n{hint}"
 
-    result = _inspect(tmp_path, ("sim",), _Sandbox(monkeypatch, _failing_with(err)))
 
-    assert _rows(result) == [(Severity.FAIL, ".core Target 'sim' fails to resolve", hint)]
-    assert _excerpt(result) == [
+_GENERIC_FIX = "fix unit.core (declares Target 'sim') or its depends graph"
+
+
+@pytest.mark.parametrize("case", ["unprovided", "transitive", "provided", "edited"])
+def test_failed_target_fix_names_unprovided_dependency_or_core(tmp_path, monkeypatch, case):
+    """The fix names a ``depend:`` no Project core provides, else the failing ``.core``."""
+    depend = {
+        "unprovided": ">=::vlog_tb_utils:1.1",
+        "transitive": "::mid:0",
+        "provided": "::mid:0",
+        "edited": "::missing:0",
+    }[case]
+    _write_core(tmp_path, "unit", ("sim",), depend=(depend,))
+    if case == "transitive":
+        # Only the dependency no Project core provides is named, through a Project core.
+        (tmp_path / "mid.core").write_bytes(
+            b"CAPI=2:\nname: ::mid:0\nfilesets:\n  rtl:\n    depend: ['::wiredelay:0']\n"
+        )
+    elif case == "provided":
+        (tmp_path / "mid.core").write_bytes(b"CAPI=2:\nname: ::mid:0\n")
+    fix = {
+        "unprovided": _unprovided_hint(">=::vlog_tb_utils:1.1"),
+        "transitive": _unprovided_hint("::wiredelay:0"),
+    }.get(case, _GENERIC_FIX)
+    err = "ERROR: Could not find core\nvendor_lib_name == 1.0-0"
+    if case == "unprovided":
+        err = f"{err}\n{fix}"  # the Sandbox message ends with the hint; the excerpt drops it
+
+    def reply(payload):
+        if case == "edited":  # a .core edited while the Sandbox runs must not abort the report
+            (tmp_path / "unit.core").write_bytes(b"CAPI=2:\nname: ::unit:0\n# edited\n")
+        return _failing_with(err)(payload)
+
+    _Sandbox(monkeypatch, tmp_path, reply)
+    result = _inspect(tmp_path, ("sim",))
+
+    assert _rows(result) == [(Severity.FAIL, ".core Target 'sim' fails to resolve", fix)]
+    assert [d.message for d in result.report.details] == [
         "    ERROR: Could not find core",
         "    vendor_lib_name == 1.0-0",
-    ]
-
-
-def test_transitive_unprovided_dependency_is_named(tmp_path, monkeypatch):
-    """Only the dependency no Project core provides is named, through a Project core."""
-    _write_core(tmp_path, "unit", ("sim",), depend=("::mid:0",))
-    (tmp_path / "mid.core").write_bytes(
-        b"CAPI=2:\nname: ::mid:0\nfilesets:\n  rtl:\n    depend: ['::wiredelay:0']\n"
-    )
-
-    result = _inspect(tmp_path, ("sim",), _Sandbox(monkeypatch, _failing_with(_FUSESOC_EXCERPT)))
-
-    [(severity, _message, fix)] = _rows(result)
-    assert severity == Severity.FAIL
-    assert fix.startswith("no Project .core provides '::wiredelay:0': the Sandbox has no")
-    assert "::mid:0" not in fix
-
-
-def test_provided_dependency_failure_names_the_core(tmp_path, monkeypatch):
-    """A Target whose depend: a Project core provides keeps the .core-naming hint."""
-    _write_core(tmp_path, "unit", ("sim",), depend=("::mid:0",))
-    (tmp_path / "mid.core").write_bytes(b"CAPI=2:\nname: ::mid:0\n")
-
-    result = _inspect(tmp_path, ("sim",), _Sandbox(monkeypatch, _failing_with(_FUSESOC_EXCERPT)))
-
-    assert _rows(result) == [
-        (
-            Severity.FAIL,
-            ".core Target 'sim' fails to resolve",
-            "fix unit.core (declares Target 'sim') or its depends graph",
-        )
-    ]
-
-
-def test_core_edited_during_resolution_keeps_the_generic_hint(tmp_path, monkeypatch):
-    """A .core edited while the Sandbox runs must not abort the failure report."""
-    _write_core(tmp_path, "unit", ("sim",), depend=("::missing:0",))
-
-    def verdicts(argv, payload):
-        (tmp_path / "unit.core").write_bytes(b"CAPI=2:\nname: ::unit:0\n# edited\n")
-        return _failing_with(_FUSESOC_EXCERPT)(argv, payload)
-
-    result = _inspect(tmp_path, ("sim",), _Sandbox(monkeypatch, verdicts))
-
-    assert _rows(result) == [
-        (
-            Severity.FAIL,
-            ".core Target 'sim' fails to resolve",
-            "fix unit.core (declares Target 'sim') or its depends graph",
-        )
     ]
 
 
 def test_unselectable_target_fails_before_dispatch(tmp_path, monkeypatch):
     """A selector the catalog rejects FAILs with its reason and is never dispatched."""
     _write_core(tmp_path, "unit", ("sim_ok",))
-    sandbox = _Sandbox(monkeypatch, _ok_for_all)
+    sandbox = _Sandbox(monkeypatch, tmp_path, _ok_for_all)
 
-    result = _inspect(tmp_path, ("removed_target", "sim_ok"), sandbox)
+    result = _inspect(tmp_path, ("removed_target", "sim_ok"))
 
     rows = _rows(result)
     assert rows[0] == (
@@ -249,19 +231,36 @@ def test_unselectable_target_fails_before_dispatch(tmp_path, monkeypatch):
         ".core Target 'removed_target' fails to resolve",
         "fix the .core / depends graph",
     )
+    assert (result.report.findings[0].check_id, result.report.findings[0].subject) == (
+        "core.resolve",
+        "removed_target",
+    )
     assert rows[1] == (Severity.PASS, ".core Target 'sim_ok' resolves", "")
     assert result.report.details, "the selection error is shown as an excerpt"
     assert all(not d.verbose_only and d.after_finding == 1 for d in result.report.details)
     assert [item["selector"] for item in json.loads(sandbox.built[0][3])] == ["sim_ok"]
     assert result.completed == ("sim_ok",)
 
-    alone = _Sandbox(monkeypatch, _ok_for_all)
-    only = _inspect(tmp_path, ("removed_target",), alone)
+    alone = _Sandbox(monkeypatch, tmp_path, _ok_for_all)
+    only = _inspect(tmp_path, ("removed_target",))
     assert [row[:2] for row in _rows(only)] == [
         (Severity.FAIL, ".core Target 'removed_target' fails to resolve")
     ]
-    assert alone.built == [] and alone.runs == []
+    assert alone.built == []
     assert only.completed == ()
+
+    for blank in ("", "   "):
+        blank_sandbox = _Sandbox(monkeypatch, tmp_path, _ok_for_all)
+        blank_result = _inspect(tmp_path, (blank,))
+        assert [row[:2] for row in _rows(blank_result)] == [
+            (Severity.FAIL, f".core Target '{blank}' fails to resolve")
+        ]
+        assert (
+            blank_result.report.findings[0].check_id,
+            blank_result.report.findings[0].subject,
+        ) == ("core.resolve", None)
+        assert blank_sandbox.built == []
+        assert blank_result.completed == ()
 
 
 def test_missing_incomplete_or_duplicate_verdicts_fail_closed(tmp_path, monkeypatch):
@@ -283,72 +282,44 @@ def test_missing_incomplete_or_duplicate_verdicts_fail_closed(tmp_path, monkeypa
         "malformed json": (0, marker + "[{"),
     }
     for label, (code, stdout) in cases.items():
-        sandbox = _Sandbox(
-            monkeypatch,
-            lambda argv, _payload, code=code, stdout=stdout: subprocess.CompletedProcess(
-                argv, code, stdout, ""
-            ),
-        )
-        result = _inspect(tmp_path, ("sim_ok", "sim_bad"), sandbox)
+        _Sandbox(monkeypatch, tmp_path, lambda _payload, reply=(code, stdout): reply)
+        result = _inspect(tmp_path, ("sim_ok", "sim_bad"))
         assert _rows(result)[-1] == (
             Severity.FAIL,
             ".core resolvability produced incomplete Sandbox evidence",
             "check the Sandbox / FuseSoC",
         ), label
+        assert (result.report.findings[-1].check_id, result.report.findings[-1].subject) == (
+            "core.resolve",
+            None,
+        ), label
         assert result.completed == (), label
 
 
-def test_sandbox_start_failure_fails(tmp_path, monkeypatch):
-    """A Sandbox that cannot start, spawn or finish is one FAIL naming the cause."""
+@pytest.mark.parametrize(
+    ("failure", "cause"), [("missing executable", "python3"), ("timeout", "timed out")]
+)
+def test_resolver_that_cannot_start_or_finish_fails(tmp_path, monkeypatch, failure, cause):
+    """A resolver that cannot start or finish is one FAIL naming the cause."""
     _write_core(tmp_path, "unit", ("sim_ok",))
-    timeout = subprocess.TimeoutExpired(["sandbox"], 600)
-    failures = (
-        session_runtime.SessionError("bad issuance"),
-        OSError("no such executable"),
-        timeout,
+    sandbox = _Sandbox(monkeypatch, tmp_path, _ok_for_all)
+
+    def run(argv, **kwargs):
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        raise FileNotFoundError(2, "No such file or directory", "python3")
+
+    sandbox.fake.others = run
+
+    result = _inspect(tmp_path, ("sim_ok",))
+
+    [(severity, message, fix)] = _rows(result)
+    assert (severity, fix) == (Severity.FAIL, "check the Sandbox")
+    assert (result.report.findings[0].check_id, result.report.findings[0].subject) == (
+        "core.resolve",
+        None,
     )
-    for failure in failures:
-        sandbox = _Sandbox(monkeypatch, lambda *_args: None)
-        if isinstance(failure, session_runtime.SessionError):
-
-            def refuse(_inner, failure=failure):
-                raise failure
-
-            sandbox.command = refuse
-        else:
-
-            def broken(_argv, _payload, failure=failure):
-                raise failure
-
-            sandbox._verdicts = broken
-        result = _inspect(tmp_path, ("sim_ok",), sandbox)
-        assert _rows(result) == [
-            (
-                Severity.FAIL,
-                f".core resolvability could not complete in the Sandbox: {failure}",
-                "check the Sandbox",
-            )
-        ], failure
-        assert result.completed == (), failure
-
-
-def test_pending_recovery_skips(tmp_path, monkeypatch):
-    _write_core(tmp_path, "unit", ("sim_ok",))
-    sandbox = _Sandbox(monkeypatch, _ok_for_all)
-    sandbox.command = lambda _inner: (_ for _ in ()).throw(session_runtime.RecoveryPendingError())
-    result = _inspect(tmp_path, ("sim_ok",), sandbox)
-    assert [f.severity for f in result.report.findings] == [Severity.SKIP]
-    assert result.report.findings[0].message.endswith("recovery is pending on this host")
-
-
-def test_unavailable_runtime_skips(tmp_path, monkeypatch):
-    """With no Sandbox runtime the owner SKIPs and touches neither catalog nor Sandbox."""
-    sandbox = _Sandbox(monkeypatch, _ok_for_all)
-
-    result = _inspect(tmp_path, ("sim_ok",), sandbox, available=False)
-
-    assert _rows(result) == [
-        (Severity.SKIP, ".core resolvability skipped - Sandbox runtime unavailable", "")
-    ]
-    assert sandbox.built == [] and sandbox.runs == []
+    assert message.startswith(".core resolvability could not complete in the Sandbox: ")
+    assert cause in message
     assert result.completed == ()
+    assert [options["timeout"] for options in sandbox.fake.options] == [600]

@@ -15,14 +15,7 @@ import yaml
 
 MUTATION_ROOT = Path(__file__).resolve().parents[2] / "qa" / "shared" / "mutation"
 PROJECT = MUTATION_ROOT / "project"
-OPERATORS = (
-    "relational",
-    "arithmetic-logical",
-    "condition",
-    "constant",
-    "bit-select",
-    "deletion",
-)
+OPERATORS = ("relational", "arithmetic-logical", "condition", "constant", "bit-select", "deletion")
 # Replacements the user doc names for each operator whose set is closed.
 RELATIONAL_SWAPS = {"<=", "!="}
 ARITHMETIC_SWAPS = {"-", "|", ">>"}
@@ -69,13 +62,19 @@ def test_oracle_candidates_anchor_to_fixture_text() -> None:
         key = _key(candidate)
         assert candidate["file"] in oracle["default_scope"], key
         site, replacement = candidate["site"], candidate["replacement"]
-        # The report shows the minimal site: its text occurs once on its line.
-        assert _line(candidate["file"], candidate["line"]).count(site) == 1, key
+        # The report shows the minimal site: its text occurs once on its line
+        # (for an identifier site such as an operand drop, once as a whole word).
+        line = _line(candidate["file"], candidate["line"])
+        if site.isidentifier():
+            assert len(re.findall(rf"\b{re.escape(site)}\b", line)) == 1, key
+        else:
+            assert line.count(site) == 1, key
         assert candidate["rule"], key
         if operator == "relational":
             assert replacement in RELATIONAL_SWAPS, key
         elif operator == "arithmetic-logical":
-            assert replacement in ARITHMETIC_SWAPS, key
+            allowed = ARITHMETIC_SWAPS | {f"(({site}) | ~({site}))", f"(({site}) & ~({site}))"}
+            assert replacement in allowed, key
         elif operator == "condition":
             assert replacement in {f"!({site})", "1'b1", "1'b0"}, key
         elif operator == "constant":

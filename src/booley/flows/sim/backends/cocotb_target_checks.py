@@ -1,6 +1,6 @@
 """Cocotb Target diagnostics: the rules Doctor renders, owned next to the backend.
 
-ADR 0034 / F1. A Target that declares ``flow_options.cocotb_module`` is checked
+A Target that declares ``flow_options.cocotb_module`` is checked
 for a tests.toml ``select`` template contradiction, for its module file in a
 ``tb``-tagged fileset, and for tests.toml test names against the module's
 source. The module source is parsed with :mod:`ast` and never imported or
@@ -21,7 +21,7 @@ from typing import Any
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.project_config import lookup_target_section
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import core_discovery, target_sources
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 from booley.targets.selection import TargetSectionConflictError
@@ -38,20 +38,20 @@ class CocotbTargetRequest:
 
 
 def project_has_cocotb_target(project_root: Path) -> bool:
-    """True when any selectable Target declares a ``cocotb_module`` (ADR 0034).
+    """True when any selectable Target declares a ``cocotb_module``.
 
     Cheap ``.core`` YAML read; gates the conditional cocotb checks so a
     plain-SV project is never faulted for a capability it doesn't use.
     """
     try:
-        handles = TargetCatalog.build(project_root).list()
+        handles = TargetCatalog.build(project_root).list(include_rejected=True)
     except FuseSocError:
         return False
     return any(handle.cocotb_module for handle in handles)
 
 
 def inspect_cocotb_targets(request: CocotbTargetRequest) -> DiagnosticReport:
-    """Conditional Cocotb Target checks (ADR 0034 / F1).
+    """Conditional Cocotb Target checks.
 
     Fires only for Targets that declare ``flow_options.cocotb_module``:
 
@@ -61,7 +61,7 @@ def inspect_cocotb_targets(request: CocotbTargetRequest) -> DiagnosticReport:
       be tagged ``tb`` (Source Isolation) — advisory WARN;
     * plain test functions support advisory static name checks. Generating
       modules defer every registered name, including generating base names,
-      to results.xml at run time (decision 7).
+      to results.xml at run time.
     """
     findings = Findings()
     cocotb_targets = sorted(
@@ -73,11 +73,7 @@ def inspect_cocotb_targets(request: CocotbTargetRequest) -> DiagnosticReport:
     return findings.report()
 
 
-def _inspect_target(
-    target: TargetHandle,
-    sections: Mapping[str, Any],
-    findings: Findings,
-) -> None:
+def _inspect_target(target: TargetHandle, sections: Mapping[str, Any], findings: Findings) -> None:
     """Record one cocotb Target's findings."""
     name = target.name
     module = target.cocotb_module or ""
@@ -130,7 +126,7 @@ def _module_file(target: TargetHandle, module: str) -> tuple[Path, bool] | None:
     ``<module>.py``. Returns ``(source path, fileset tb-tagged)`` or ``None``.
     """
     try:
-        doc = fusesoc_registry.read_core(target.core_file)
+        doc = core_discovery.read_core(target.core_file)
     except FuseSocError:
         return None
     targets = doc.get("targets") or {}
@@ -139,7 +135,7 @@ def _module_file(target: TargetHandle, module: str) -> tuple[Path, bool] | None:
         return None
     filesets = doc.get("filesets") or {}
     want = f"{module}.py"
-    for fs_name in fusesoc_registry.target_fileset_names(target_def):
+    for fs_name in target_sources.target_fileset_names(target_def):
         fileset = filesets.get(fs_name)
         if not isinstance(fileset, dict):
             continue
@@ -221,11 +217,7 @@ def _source_names(tree: ast.Module) -> tuple[set[str], set[str], bool]:
 
 
 def _check_test_names(
-    source: Path,
-    module: str,
-    target: str,
-    declared: list[str],
-    findings: Findings,
+    source: Path, module: str, target: str, declared: list[str], findings: Findings
 ) -> None:
     """Report only the name claims static source can support."""
     try:

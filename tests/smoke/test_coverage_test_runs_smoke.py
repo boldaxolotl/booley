@@ -28,8 +28,7 @@ from booley.targets.catalog import TargetCatalog
 
 _MISSING = [tool for tool in ("verilator", "verilator_coverage") if shutil.which(tool) is None]
 pytestmark = pytest.mark.skipif(
-    bool(_MISSING),
-    reason=f"needs {', '.join(_MISSING)} on PATH (the pinned Booley Sandbox Image)",
+    bool(_MISSING), reason=f"needs {', '.join(_MISSING)} on PATH (the pinned Booley Sandbox Image)"
 )
 
 _TESTS_TOML = (
@@ -61,8 +60,8 @@ def _write_target(root: Path) -> None:
     )
     _write_core(root, "tb/counter_tb.sv", "counter_tb", "[--timing, --main, --exe]", "")
     data = root / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text(_TESTS_TOML, encoding="utf-8")
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text(_TESTS_TOML, encoding="utf-8")
 
 
 def test_real_coverage_merges_two_variants_and_two_seeds_of_one_test(tmp_path: Path) -> None:

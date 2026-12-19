@@ -17,9 +17,7 @@ from booley.flows.endpoint_admission import (
 )
 from booley.flows.sim.config import parse_run_cwd_template
 from booley.flows.sim.mode import SimulationMode
-
-# Private seam: the freeze rule has no public caller that feeds it a non-JSON-shaped value.
-from booley.flows.sim.record.model import _freeze_json
+from booley.flows.sim.record.model import freeze_json
 from booley.flows.sim.request import SimRequest
 from booley.runtime.endpoint_execution import ExecutionResult, execute_endpoint
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV, ExecutionId
@@ -39,13 +37,7 @@ def _context(**overrides):
     return AdmissionContext(**values)
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"mode": "invalid"},
-        {"mode": "managed"},
-    ],
-)
+@pytest.mark.parametrize("overrides", [{"mode": "invalid"}, {"mode": "managed"}])
 def test_admission_context_rejects_incoherent_claims(overrides) -> None:
     with pytest.raises(ValueError):
         _context(**overrides)
@@ -110,7 +102,7 @@ def test_malformed_runtime_identity_rejects_before_slot_acquisition(
     monkeypatch.setenv(RUNTIME_EXECUTION_ENV, "sim-20260925T153819Z-1")
     acquisitions = 0
 
-    def acquire(_endpoint, _prepared, requeued=False):
+    def acquire(_endpoint, _prepared):
         nonlocal acquisitions
         acquisitions += 1
         return _Claim(object(), object()) if managed else _Claim(None, None)  # type: ignore[arg-type]
@@ -158,23 +150,15 @@ def test_simulation_admission_reports_malformed_runtime_identity(
         def _get_head_sha() -> str:
             return "head"
 
-        def admission(self, prepared, *, requeued: bool = False):
-            return admission(self, prepared, requeued=requeued)
-
-        @staticmethod
-        def may_requeue_after_oom(_prepared, _admission) -> bool:
-            return False
-
-        @staticmethod
-        def begin_requeued_attempt() -> None:
-            pass
+        def admission(self, prepared):
+            return admission(self, prepared)
 
         @staticmethod
         def record_acceptance(_prepared, _outcome) -> None:
             pass
 
         @staticmethod
-        def finish_execution(_prepared, outcome, *, started) -> ExecutionResult:
+        def finish_execution(_prepared, outcome) -> ExecutionResult:
             return ExecutionResult(outcome.exit_code, outcome)
 
     prepared = SimpleNamespace(non_persisting_dry_run=False)
@@ -225,12 +209,6 @@ def test_run_cwd_template_deduplicates_placeholders_in_first_seen_order() -> Non
 
 def test_simulation_record_model_only_freezes_json_shaped_values() -> None:
     with pytest.raises(TypeError, match="keys"):
-        _freeze_json({1: "value"})
+        freeze_json({1: "value"})
     with pytest.raises(TypeError, match="non-JSON"):
-        _freeze_json(object())
-
-
-@pytest.mark.parametrize("value", [None, "true", 0, 1, [], {}])
-def test_verbose_requires_strict_boolean_at_request_boundary(value):
-    with pytest.raises(ValueError, match="verbose must be a boolean"):
-        SimRequest(target="sim", verbose=value)
+        freeze_json(object())

@@ -9,7 +9,9 @@ from booley.config.host_config import HostConfigError, load_host_policy
 ROOT = Path(__file__).resolve().parents[2] / "qa/missions/uart/fixtures/host-policy"
 
 
-@pytest.mark.parametrize("variant", ["scheme", "path", "port", "ip", "wildcard", "key"])
+@pytest.mark.parametrize(
+    "variant", ["scheme", "path", "port", "ip", "wildcard", "key", "unproxied-allowlist"]
+)
 def test_policy_fault_rejects_without_mutation_then_recovers(tmp_path, variant):
     path = tmp_path / "config.toml"
     original = (ROOT / f"invalid-{variant}.toml").read_bytes()
@@ -33,17 +35,10 @@ def test_policy_positive_controls_have_distinct_documented_values():
 
 @pytest.mark.parametrize(
     "name, cap, timeout, egress",
-    [
-        ("legacy", 2, 600, ("qa-allowed.example.invalid",)),
-        ("both-tables", 1, 7200, ()),
-    ],
+    [("legacy", 2, 600, ("qa-allowed.example.invalid",)), ("both-tables", 1, 7200, ())],
 )
 def test_authored_migration_cases_have_expected_policy_and_warning(
-    tmp_path: Path,
-    name: str,
-    cap: int,
-    timeout: int,
-    egress: tuple[str, ...],
+    tmp_path: Path, name: str, cap: int, timeout: int, egress: tuple[str, ...]
 ) -> None:
     path = tmp_path / "config.toml"
     original = (ROOT / f"{name}.toml").read_bytes()

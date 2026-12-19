@@ -14,11 +14,7 @@ from ci_changes import classify
 
 _REGRESSION_PATHS = {
     ".github/scripts/image_size_report.py": {"release_sensitive", "standard_image", "riscv_image"},
-    ".github/contracts/picorv32-demo.toml": {
-        "release_sensitive",
-        "standard_image",
-        "riscv_image",
-    },
+    ".github/contracts/picorv32-demo.toml": {"release_sensitive", "standard_image", "riscv_image"},
     "src/booley/flows/sim/flow.py": {"release_sensitive", "standard_image"},
     "src/booley/harness/doctor.py": {"release_sensitive", "standard_image"},
     ".github/contracts/image-size-limits.toml": {
@@ -83,6 +79,33 @@ def _strings(value: object) -> tuple[str, ...]:
     return ()
 
 
+def _numeric_timeout(mapping: dict[str, Any]) -> int | float | None:
+    raw = mapping.get("timeout-minutes")
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return None
+    return raw
+
+
+def _job_timeout_errors(jobs: dict[str, Any]) -> list[str]:
+    """Reject any job whose timeout-minutes is not longer than every step's."""
+    errors: list[str] = []
+    for name, raw_job in jobs.items():
+        if not isinstance(raw_job, dict):
+            continue
+        job_timeout = _numeric_timeout(raw_job)
+        if job_timeout is None:
+            continue
+        step_timeouts = [
+            timeout for step in _steps(raw_job) if (timeout := _numeric_timeout(step)) is not None
+        ]
+        if step_timeouts and job_timeout <= max(step_timeouts):
+            errors.append(
+                f"{name} timeout-minutes ({job_timeout}) must exceed its longest step timeout"
+                f" ({max(step_timeouts)})"
+            )
+    return errors
+
+
 def validate_pr_topology(workflow: dict[str, Any]) -> tuple[str, ...]:
     jobs = _mapping(workflow.get("jobs"), "test workflow jobs")
     semantic = _mapping(jobs.get("release-semantic"), "release-semantic job")
@@ -94,6 +117,7 @@ def validate_pr_topology(workflow: dict[str, Any]) -> tuple[str, ...]:
         errors.append("ci-required must depend on release-semantic")
     if not any("--budget-seconds 60" in command for command in _commands(semantic)):
         errors.append("release-semantic must enforce a 60-second duration budget")
+    errors.extend(_job_timeout_errors(jobs))
     return tuple(errors)
 
 
@@ -143,14 +167,12 @@ def validate_publication_topology(
     if not any(
         "embedded_official_release() is True" in command
         and "embedded_image_build_contracts()" in command
-        and "not embedded_development_context_path().exists()" in command
         for command in _commands(test_wheel)
     ):
         errors.append("test-wheel must verify the official release attestation")
     if not any(
         "embedded_official_release() is True" in command
         and "embedded_image_build_contracts()" in command
-        and "not embedded_development_context_path().exists()" in command
         for command in _commands(test_sdist)
     ):
         errors.append("test-sdist must verify the official release attestation")
@@ -215,6 +237,47 @@ def _provenance_errors(jobs: dict[str, Any]) -> list[str]:
     return errors
 
 
+def _has_sandbox_venue_marker(job: dict[str, Any], commands: str) -> bool:
+    if job.get("container") is not None:
+        return True
+    if "BOOLEY_IN_SANDBOX=1" in commands or "BOOLEY_CONTAINER=1" in commands:
+        return True
+    if any(
+        "release_validation/host_doctor.py" in cmd and "docker run" in cmd
+        for cmd in _commands(job)
+    ):
+        return True
+    env_maps = [job.get("env"), *(step.get("env") for step in _steps(job))]
+    for raw_env in env_maps:
+        if not isinstance(raw_env, dict):
+            continue
+        if "BOOLEY_IN_SANDBOX" in raw_env or str(raw_env.get("BOOLEY_CONTAINER", "")) == "1":
+            return True
+    return False
+
+
+def _doctor_venue_errors(jobs: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    host_job = _mapping(jobs["host-doctor-runtime"], "host-doctor-runtime")
+    host_commands = "\n".join(_commands(host_job))
+    if "release_validation/host_doctor.py" not in host_commands:
+        errors.append("host-doctor-runtime must run release_validation/host_doctor.py")
+    if _has_sandbox_venue_marker(host_job, host_commands):
+        errors.append("host-doctor-runtime must not run inside a Sandbox venue")
+    sandbox_job = _mapping(jobs["simulation-selftest-overlay"], "simulation-selftest-overlay")
+    if not any(
+        "docker run" in cmd
+        and "BOOLEY_IN_SANDBOX=1" in cmd
+        and "release_validation.simulation_selftest" in cmd
+        for cmd in _commands(sandbox_job)
+    ):
+        errors.append(
+            "simulation-selftest-overlay must run release_validation.simulation_selftest"
+            " inside docker run with BOOLEY_IN_SANDBOX=1"
+        )
+    return errors
+
+
 def validate_release_topology(workflow: dict[str, Any]) -> tuple[str, ...]:
     jobs = _mapping(workflow.get("jobs"), "release workflow jobs")
     expected = _STANDARD_RELEASE_JOBS | _RISCV_RELEASE_JOBS
@@ -235,6 +298,7 @@ def validate_release_topology(workflow: dict[str, Any]) -> tuple[str, ...]:
     errors.extend(_evidence_errors(jobs, expected))
     errors.extend(_picorv32_errors(jobs))
     errors.extend(_provenance_errors(jobs))
+    errors.extend(_doctor_venue_errors(jobs))
     promote = _mapping(jobs.get("promote"), "promote job")
     required = expected | {"build-and-push", "build-and-push-riscv"}
     if _needs(promote) != required:
@@ -264,10 +328,7 @@ def _candidate_sha(repo: Path) -> str:
     if configured:
         return configured
     result = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
-        capture_output=True,
-        check=True,
-        text=True,
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, check=True, text=True
     )
     return result.stdout.strip()
 
@@ -279,10 +340,7 @@ def validate_repository(repo: Path, *, candidate_sha: str | None = None) -> dict
     checks = [
         _check("classifier.release-sensitive", _classifier_errors()),
         _check("workflow.pr-topology", validate_pr_topology(pr)),
-        _check(
-            "workflow.publication-topology",
-            validate_publication_topology(publication, pr),
-        ),
+        _check("workflow.publication-topology", validate_publication_topology(publication, pr)),
         _check("workflow.release-topology", validate_release_topology(release)),
     ]
     errors = [error for check in checks for error in check["errors"]]

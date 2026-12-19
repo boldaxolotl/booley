@@ -12,15 +12,13 @@ import pytest
 from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.sim import build_parallelism
 from booley.flows.sim.build_parallelism import verilator_backend_arguments
+from booley.runtime import cpu_budget
 from booley.runtime.cpu_budget import available_cpu_count
 from booley.targets.domain import TargetHandle, TargetInspection
 
 
 def _inspection(
-    *,
-    eda_tool: str = "verilator",
-    modern: tuple[str, ...] = (),
-    legacy: tuple[str, ...] = (),
+    *, eda_tool: str = "verilator", modern: tuple[str, ...] = (), legacy: tuple[str, ...] = ()
 ) -> TargetInspection:
     handle = cast(TargetHandle, SimpleNamespace())
     flow_options = {"make_options": modern} if modern else {}
@@ -55,12 +53,11 @@ def test_cgroup_reader_ignores_absent_files_but_surfaces_access_failures(
 def _cores(monkeypatch: pytest.MonkeyPatch, affinity: int, files: dict[str, str]) -> None:
     """The container's cores: the affinity set, bounded by the cgroup files *files*.
 
-    Private seam: verilator_backend_arguments passes these build_parallelism names to
-    available_cpu_count, so only they reach the build's -j (endpoint admission's
-    eight_cores fixture patches the same names).
+    Private seam: available_cpu_count reads host affinity and cgroup files through
+    these cpu_budget helpers, so patching them controls the build's -j.
     """
-    monkeypatch.setattr(build_parallelism, "_affinity_cpu_count", lambda: affinity)
-    monkeypatch.setattr(build_parallelism, "_read_text", lambda path: files.get(path.as_posix()))
+    monkeypatch.setattr(cpu_budget, "_affinity_cpu_count", lambda: affinity)
+    monkeypatch.setattr(cpu_budget, "_read_text", lambda path: files.get(path.as_posix()))
 
 
 def _make_jobs(monkeypatch: pytest.MonkeyPatch) -> tuple[str, ...]:
@@ -74,11 +71,7 @@ def _probe_fails(_pid: int) -> set[int]:
 
 @pytest.mark.parametrize(
     ("affinity", "host_cpus", "expected"),
-    (
-        (lambda _pid: {0, 1, 2}, 32, 3),
-        (None, 7, 7),
-        (_probe_fails, None, 1),
-    ),
+    ((lambda _pid: {0, 1, 2}, 32, 3), (None, 7, 7), (_probe_fails, None, 1)),
     ids=("affinity-below-host", "no-affinity-api", "probe-fails"),
 )
 def test_affinity_bounds_the_cpu_count(
@@ -140,10 +133,7 @@ def test_unreserved_lane_stays_serial_and_does_not_probe_shared_resources(
     )
 
 
-@pytest.mark.parametrize(
-    "option",
-    ("-j", "-j8", "--jobs", "--jobs=8", "-kj4", "-j 8", "--jobs 8"),
-)
+@pytest.mark.parametrize("option", ("-j", "-j8", "--jobs", "--jobs=8", "-kj4", "-j 8", "--jobs 8"))
 @pytest.mark.parametrize("api", ("modern", "legacy"))
 def test_authored_jobs_options_are_preserved_without_injection(option: str, api: str) -> None:
     kwargs = {api: (option,)}
@@ -151,12 +141,10 @@ def test_authored_jobs_options_are_preserved_without_injection(option: str, api:
 
 
 @pytest.mark.parametrize(
-    "option",
-    ("-junk", "--job=8", "OPT_FAST=-O3", "-I/x/proj", "-fobj", "-Wno-j", "-I/usr/j2"),
+    "option", ("-junk", "--job=8", "OPT_FAST=-O3", "-I/x/proj", "-fobj", "-Wno-j", "-I/usr/j2")
 )
 def test_jobs_option_lookalikes_do_not_disable_parallel_policy(
-    monkeypatch: pytest.MonkeyPatch,
-    option: str,
+    monkeypatch: pytest.MonkeyPatch, option: str
 ) -> None:
     monkeypatch.setenv(JOB_THREADS_ENV, "3")
 

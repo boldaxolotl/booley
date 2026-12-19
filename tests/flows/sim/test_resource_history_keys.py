@@ -6,8 +6,8 @@ of the build-reuse tests and reads the history file the Flow wrote.
 
 from __future__ import annotations
 
-import itertools
 import os
+import sys
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -26,18 +26,18 @@ from booley.flows.sim.mode import SimulationMode
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SelectedCoverageRun, SimulationCommandRequest
 from booley.flows.target_test_plan_loading import load_target_test_plan
+from booley.fusesoc import launcher
 from booley.runtime import resource_history
 from tests.canned_process_support import measured_flow
 from tests.flows.sim.test_verilator_build_reuse_engine import _select
-from tests.flows.sim.test_verilator_build_reuse_record import (  # noqa: F401 -- fixture
-    flow_project,
-)
+from tests.flows.sim.test_verilator_build_reuse_record import flow_project  # noqa: F401 -- fixture
 from tests.flows.sim.test_verilator_coverage_execution import (
-    _build_coverage,
+    _built_coverage,
     _declare_variants,
     _execution_fixture,
     _run_request,
 )
+from tests.oom_events_support import rising_oom_events
 from tests.time_budget import hang_guard_s
 
 # The imported fake-Verilator Project is POSIX-only, like its home module.
@@ -83,7 +83,7 @@ def test_sim_history_keys_name_variants_not_seeds(
 ) -> None:
     booley_dir = flow_project / ".booley"
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    (booley_dir / "tests.toml").write_text(_TESTS_TOML, encoding="utf-8")
+    (booley_dir / "config" / "tests.toml").write_text(_TESTS_TOML, encoding="utf-8")
     reports = tmp_path / "reports"
     initial_bytes = _source_bytes(flow_project)
 
@@ -129,7 +129,7 @@ def test_request_maps_to_recorded_keys(
     selectors = ("first+slow@1", "first+fast")
     selection: dict[str, Any] = {"mode": SimulationMode.ELAB_ONLY}
     if not elab_only:
-        (booley_dir / "tests.toml").write_text(_TESTS_TOML, encoding="utf-8")
+        (booley_dir / "config" / "tests.toml").write_text(_TESTS_TOML, encoding="utf-8")
         selection = {"test": selectors}
 
     result = SimulateFlow().execute(
@@ -167,30 +167,30 @@ def _fusesoc_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: bytes) 
     stub_dir = tmp_path / "oom-bin"
     stub_dir.mkdir()
     stub = stub_dir / "fusesoc"
-    stub.write_bytes(b"#!/bin/sh\n" + body)
+    stub.write_bytes(f"#!{sys.executable}\n".encode() + body)
     stub.chmod(0o755)
     monkeypatch.setenv("PATH", os.pathsep.join((str(stub_dir), os.environ["PATH"])))
+    monkeypatch.setattr(launcher, "LAUNCHER", stub)  # boundary: the FuseSoC launcher process
 
 
 def _fusesoc_killed_by_sigkill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Put a ``fusesoc`` first on PATH that dies by SIGKILL, as the OOM killer would."""
-    _fusesoc_stub(tmp_path, monkeypatch, b"kill -9 $$\n")
+    _fusesoc_stub(tmp_path, monkeypatch, b"import os\nos.kill(os.getpid(), 9)\n")
 
 
-def test_oom_killed_fusesoc_setup_requeues_the_job(
+def test_oom_killed_fusesoc_setup_is_blamed(
     flow_project: Path,  # noqa: F811 -- shared fixture keeps its required name
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An OOM kill of FuseSoC setup is blamed, recorded and ends the attempt for requeue (#3787).
+    """An OOM kill of FuseSoC setup is blamed, recorded and ends the build preparation (#3787).
 
     Drives the engine with the Flow's measured runner, as ``SimulateFlow`` does,
-    inside the attempt scope that arms a requeue (``tests/runtime`` covers the
-    requeue itself: an own OOM kill plus a failed result).
+    inside a Job attempt.
     """
     # Private seam: ``SimulateFlow.execute`` prepares the Target twice, so the public run
-    # records two ``sim_prepare`` kills; the single-attempt stop on the first OOM kill is only
-    # observable by driving the engine with the Flow's own measured boundary.
+    # records two ``sim_prepare`` kills; one is observable only by driving the engine with the
+    # Flow's own measured boundary.
     from booley.flows.sim.build import SimulationBuildPreparationError
     from booley.flows.sim.execution.contract import SimulationOptions
     from booley.flows.sim.execution.engine import SimulationExecution
@@ -202,21 +202,13 @@ def test_oom_killed_fusesoc_setup_requeues_the_job(
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     _fusesoc_killed_by_sigkill(tmp_path, monkeypatch)
     # The container's OOM counter rises over every command, so each kill is blamed.
-    counter = itertools.count()
-    monkeypatch.setattr(
-        job_resources,
-        "cgroup_memory_events",
-        lambda: job_resources.MemoryEvents(*[next(counter)] * 2),
-    )
+    rising_oom_events(monkeypatch, limit_reached=True)
     flow = measured_flow(flow_project)
     execution = SimulationExecution(
         invoke=flow._execute_boundary, options=SimulationOptions(timeout_ms=hang_guard_s() * 1000)
     )
 
-    with (
-        job_attempt(stop_on_oom=True) as attempt,
-        pytest.raises(SimulationBuildPreparationError) as raised,
-    ):
+    with job_attempt() as attempt, pytest.raises(SimulationBuildPreparationError) as raised:
         run_prepared_group(execution, _select(flow_project), ("first",))
 
     assert "OOM kill" in str(raised.value)
@@ -237,19 +229,19 @@ def test_coverage_request_maps_to_recorded_keys(tmp_path: Path, monkeypatch) -> 
     labels: list[job_resources.ResourceLabel | None] = []
     invoke = execution._invoke
 
-    def spy(command, *, timeout):
+    def spy(command, *, timeout, cwd=None):
         labels.append(job_resources.current_label())
         return invoke(command, timeout=timeout)
 
     execution._invoke = spy
     job_resources.clear_label()
-    _build_coverage(execution, target)
-    execution.run(
-        replace(_run_request(target, raw_path), test=SelectedCoverageRun("wrap", runs[0]))
-    )
-    execution.command(
-        SimulationCommandRequest(("verilator_coverage", "--version"), tmp_path, raw_path)
-    )
+    with _built_coverage(execution, target):
+        execution.run(
+            replace(_run_request(target, raw_path), test=SelectedCoverageRun("wrap", runs[0]))
+        )
+        execution.command(
+            SimulationCommandRequest(("verilator_coverage", "--version"), tmp_path, raw_path)
+        )
     job_resources.clear_label()
 
     result = SimpleNamespace(returncode=0, timed_out=False, duration_s=1.0, oom_killed=False)
@@ -257,9 +249,7 @@ def test_coverage_request_maps_to_recorded_keys(tmp_path: Path, monkeypatch) -> 
     recorded: list = []
     for label in labels:
         assert label is not None
-        (record,) = job_resources.history_records(
-            "simulate", label, ("coverage",), measurement, result
-        )
+        (record,) = job_resources.history_records("sim", label, ("coverage",), measurement, result)
         if history_key(record) not in recorded:
             recorded.append(history_key(record))
     request = sim_job_request(plan, runs, flags=("coverage",))
@@ -276,8 +266,8 @@ def test_cocotb_requests_batch_runs_except_under_coverage(tmp_path: Path) -> Non
     """Cocotb batches Test Runs of one seed per process; coverage runs each alone."""
     from booley.flows.job_estimates import phase_keys, sim_job_request
 
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "tests.toml").write_text(
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "tests.toml").write_text(
         '[sim]\ntests = ["alpha", "beta"]\n', encoding="utf-8", newline="\n"
     )
     plan = load_target_test_plan(tmp_path, "sim", identity="sim", adapter="cocotb")
@@ -299,7 +289,7 @@ def test_setup_without_edam_records_a_failure(
     """A FuseSoC setup that exits zero but writes no EDAM is recorded as failed (#4964)."""
     booley_dir = flow_project / ".booley"
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    _fusesoc_stub(tmp_path, monkeypatch, b"exit 0\n")
+    _fusesoc_stub(tmp_path, monkeypatch, b"raise SystemExit(0)\n")
     flow = measured_flow(flow_project)
     execution = SimulationExecution(
         invoke=flow._execute_boundary, options=SimulationOptions(timeout_ms=hang_guard_s() * 1000)
@@ -332,7 +322,7 @@ def test_rejected_repeat_setup_is_recorded_beside_the_planning_setup(
     )
     with execution.ordinary_group(_select(flow_project), ("first",), planning=True):
         pass
-    _fusesoc_stub(tmp_path, monkeypatch, b"exit 0\n")
+    _fusesoc_stub(tmp_path, monkeypatch, b"raise SystemExit(0)\n")
 
     with (
         pytest.raises(SimulationBuildPreparationError),

@@ -3,19 +3,17 @@
 import ast
 import email.utils
 import importlib.metadata
-import subprocess
 import urllib.error
 import urllib.request
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from tests.command_runner_fake import CannedRunner, FixedLookup, refusing_runner
 
 import booley
 from booley.audit import host_environment
+from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,92 +22,9 @@ def test_python_version_audit_preserves_pass_and_actionable_failure() -> None:
     healthy = host_environment.audit_python_version((3, 14), (3, 11))
     stale = host_environment.audit_python_version((3, 10), (3, 11))
 
-    assert healthy == host_environment.EnvironmentFinding(
-        host_environment.EnvironmentSeverity.PASS,
-        "Python 3.14",
-    )
-    assert stale.severity is host_environment.EnvironmentSeverity.FAIL
+    assert healthy == DiagnosticFinding(Severity.PASS, "Python 3.14")
+    assert stale.severity is Severity.FAIL
     assert stale.fix == "install python3.11+"
-
-
-def test_container_runtime_skips_inside_session_without_discovery() -> None:
-    lookup = FixedLookup("/usr/bin/docker")
-    audit = host_environment.probe_container_runtime(
-        "docker",
-        inside_session_runtime=True,
-        which=lookup,
-        run=refusing_runner,
-    )
-
-    assert audit.executable is None
-    assert audit.finding.severity is host_environment.EnvironmentSeverity.SKIP
-    assert lookup.names == []
-
-
-@pytest.mark.parametrize(
-    ("found", "runner", "executable", "severity", "message"),
-    [
-        pytest.param(
-            None,
-            refusing_runner,
-            None,
-            host_environment.EnvironmentSeverity.FAIL,
-            "container runtime not on PATH",
-            id="missing",
-        ),
-        pytest.param(
-            "/usr/bin/docker",
-            CannedRunner(),
-            "/usr/bin/docker",
-            host_environment.EnvironmentSeverity.PASS,
-            None,
-            id="running",
-        ),
-        pytest.param(
-            "docker",
-            CannedRunner(1, "permission denied"),
-            None,
-            host_environment.EnvironmentSeverity.FAIL,
-            "container runtime permission denied",
-            id="permission",
-        ),
-        pytest.param(
-            "docker",
-            CannedRunner(1, "unavailable"),
-            None,
-            host_environment.EnvironmentSeverity.FAIL,
-            "container runtime not running",
-            id="stopped",
-        ),
-        pytest.param(
-            "docker",
-            CannedRunner(raises=subprocess.TimeoutExpired("docker", 10)),
-            None,
-            host_environment.EnvironmentSeverity.FAIL,
-            "container runtime probe timed out",
-            id="timeout",
-        ),
-    ],
-)
-def test_container_runtime_reports_each_host_state(
-    found: str | None,
-    runner: Callable[..., subprocess.CompletedProcess[str]],
-    executable: str | None,
-    severity: host_environment.EnvironmentSeverity,
-    message: str | None,
-) -> None:
-    audit = host_environment.probe_container_runtime(
-        "docker",
-        inside_session_runtime=False,
-        which=FixedLookup(found),
-        run=runner,
-    )
-
-    assert audit.executable == executable
-    assert audit.finding.severity is severity
-    if message is not None:
-        assert audit.finding.message == message
-        assert audit.finding.fix
 
 
 class _DateResponse:
@@ -126,35 +41,17 @@ class _DateResponse:
 @pytest.mark.parametrize(
     ("offset_hours", "online", "severity", "words"),
     [
-        pytest.param(
-            None,
-            True,
-            host_environment.EnvironmentSeverity.PASS,
-            ["agrees with true UTC"],
-            id="aligned",
-        ),
-        pytest.param(
-            4,
-            True,
-            host_environment.EnvironmentSeverity.WARN,
-            ["ahead of", "w32tm /resync"],
-            id="ahead",
-        ),
-        pytest.param(-4, True, host_environment.EnvironmentSeverity.WARN, ["behind"], id="behind"),
-        pytest.param(
-            None,
-            False,
-            host_environment.EnvironmentSeverity.SKIP,
-            ["no reference time reachable"],
-            id="offline",
-        ),
+        pytest.param(None, True, Severity.PASS, ["agrees with true UTC"], id="aligned"),
+        pytest.param(4, True, Severity.WARN, ["ahead of", "w32tm /resync"], id="ahead"),
+        pytest.param(-4, True, Severity.WARN, ["behind"], id="behind"),
+        pytest.param(None, False, Severity.SKIP, ["no reference time reachable"], id="offline"),
     ],
 )
 def test_host_clock_compares_with_an_http_date(
     monkeypatch: pytest.MonkeyPatch,
     offset_hours: int | None,
     online: bool,
-    severity: host_environment.EnvironmentSeverity,
+    severity: Severity,
     words: list[str],
 ) -> None:
     def urlopen(_request: object, timeout: float = 0) -> _DateResponse:
@@ -226,6 +123,6 @@ def test_legacy_audit_describes_active_source_checkout_truthfully(monkeypatch) -
 
     finding = host_environment.audit_legacy_distribution()
 
-    assert finding.severity is host_environment.EnvironmentSeverity.FAIL
+    assert finding.severity is Severity.FAIL
     assert "active import resolves to the source checkout" in finding.message
     assert "is the one supplying `import booley`" not in finding.message

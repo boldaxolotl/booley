@@ -4,23 +4,28 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import subprocess
 import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from booley.commit_policy import validate_message
 from booley.core import scope_matching
-from booley.core.booley_dir import BOOLEY_DIR_NAME, own_booley_dir_repo_path
 from booley.runtime import platform_paths
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.git_facts import run_remembered
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
 
-from .agent_errors import BlockingError
-
 logger = logging.getLogger(__name__)
+
+
+class BlockingError(Exception):
+    """A workflow step cannot proceed without corrective action."""
+
+    def __init__(self, reason: str, questions: list[str] | None = None) -> None:
+        self.reason = reason
+        self.questions = questions
+        super().__init__(reason)
+
 
 # Header that groups Booley-generated entries inside ``.git/info/exclude``.
 BOOLEY_EXCLUDE_HEADER = "# Booley (generated; local, uncommitted)"
@@ -83,7 +88,7 @@ def _git_dir_for_worktree(wt: Path) -> Path | None:
         return git_dir
 
 
-def _git_common_dir(wt: Path) -> Path | None:
+def find_git_common_dir(wt: Path) -> Path | None:
     """Resolve the *shared* git dir, where the honored ``info/exclude`` lives.
 
     Git treats ``info/`` as a path shared across all worktrees: it reads
@@ -122,7 +127,7 @@ def _git_common_dir(wt: Path) -> Path | None:
 
 def git_common_dir(wt: Path) -> Path:
     """Return the shared Git metadata directory for a checkout or worktree."""
-    common = _git_common_dir(Path(wt).resolve())
+    common = find_git_common_dir(Path(wt).resolve())
     if common is None:
         raise RuntimeError(f"cannot resolve Git's shared metadata directory for {wt}")
     return common
@@ -171,13 +176,10 @@ def _git_common_dir_fs(wt: Path) -> Path | None:  # noqa: PLR0911 — ordered re
 
 
 def _git_exclude_update(
-    wt: Path,
-    names: Iterable[str],
-    *,
-    header: str,
+    wt: Path, names: Iterable[str], *, header: str
 ) -> tuple[Path | None, list[str] | None]:
     """Prepare the exact shared-info exclude update, if one is needed."""
-    common = _git_common_dir(wt)
+    common = find_git_common_dir(wt)
     if common is None:
         logger.debug("no git common dir for %s; skipping exclude update", wt)
         return None, None
@@ -208,41 +210,15 @@ def _git_exclude_update(
 
 
 def git_excludes_pending(
-    wt: Path,
-    names: Iterable[str],
-    *,
-    header: str = BOOLEY_EXCLUDE_HEADER,
+    wt: Path, names: Iterable[str], *, header: str = BOOLEY_EXCLUDE_HEADER
 ) -> bool:
     """Return whether the honored Git exclude needs reconciliation, without writing."""
     _path, lines = _git_exclude_update(wt, names, header=header)
     return lines is not None
 
 
-# Characters that make a literal path spell something else in a gitignore pattern.
-_UNSAFE_EXCLUDE_NAME = re.compile(r"[\x00-\x1f\x7f*?\[\]\\]|\s$")
-
-
-def stealth_exclude_names(root: Path) -> tuple[str, ...]:
-    """Return the Booley Directory names a Stealth Project hides via ``info/exclude``.
-
-    Always the default ``.booley`` (full ``booley init`` works there), plus the
-    checkout's own relocated ``[project].dir`` when it differs. Default
-    projects therefore yield exactly ``(".booley",)``.
-    """
-    own = own_booley_dir_repo_path(root).as_posix()
-    # `[project].dir` is Project-authored text and lands verbatim in a Git ignore
-    # file: a glob, escape, newline or trailing space would hide other files or
-    # add rules. Such a name is simply not excluded.
-    if _UNSAFE_EXCLUDE_NAME.search(own):
-        own = BOOLEY_DIR_NAME
-    return tuple(dict.fromkeys((BOOLEY_DIR_NAME, own)))
-
-
 def add_git_excludes(
-    wt: Path,
-    names: Iterable[str],
-    *,
-    header: str = BOOLEY_EXCLUDE_HEADER,
+    wt: Path, names: Iterable[str], *, header: str = BOOLEY_EXCLUDE_HEADER
 ) -> bool:
     """Idempotently add ``/<name>`` entries to the repo's honored ``info/exclude``.
 
@@ -269,7 +245,7 @@ def add_git_excludes(
 
 def git_exclude_entries(wt: Path, names: Iterable[str]) -> tuple[str, ...]:
     """Return the ``/<name>`` lines of *names* present in the honored ``info/exclude``."""
-    common = _git_common_dir(wt)
+    common = find_git_common_dir(wt)
     if common is None:
         return ()
     exclude = common / "info" / "exclude"
@@ -290,7 +266,7 @@ def remove_git_excludes(wt: Path, entries: Iterable[str]) -> None:
     leave the caller's promise (the path is no longer excluded) unmet. The
     header and every other entry stay untouched.
     """
-    common = _git_common_dir(wt)
+    common = find_git_common_dir(wt)
     if common is None:
         return
     exclude = common / "info" / "exclude"
@@ -474,13 +450,7 @@ def scope_matches_dirty_file(scope: list[str], filepath: str, status: str) -> bo
     return False
 
 
-def commit_scope(
-    wt: Path,
-    scope: list[str],
-    message: str,
-    *,
-    literal: bool = False,
-) -> None:
+def commit_scope(wt: Path, scope: list[str], message: str, *, literal: bool = False) -> None:
     """Stage scope files and commit. Uses explicit paths, never git add -A.
 
     Raises ValueError if scope is empty -- callers must provide explicit paths.
@@ -504,12 +474,6 @@ def commit_scope(
     scope = list(scope) if literal else expand_scope_globs(wt, list(scope))
     _stage_scope_files(wt, scope, literal=literal)
     _isolate_scope_staging(wt, scope, literal=literal)
-
-    errors = validate_message(message, project_root=wt)
-    if errors:
-        raise BlockingError(
-            f"Commit message validation failed: {'; '.join(errors)} — message={message!r}"
-        )
 
     _run_commit(wt, scope, message)
 
@@ -567,8 +531,7 @@ def _isolate_scope_staging(wt: Path, scope: list[str], *, literal: bool = False)
         if not out_of_scope:
             return
         reset_result = git_run(
-            wt,
-            ["--literal-pathspecs", "reset", "--quiet", "HEAD", "--", *out_of_scope],
+            wt, ["--literal-pathspecs", "reset", "--quiet", "HEAD", "--", *out_of_scope]
         )
         if reset_result.returncode != 0:
             raise BlockingError(

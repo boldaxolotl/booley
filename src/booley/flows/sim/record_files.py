@@ -9,13 +9,14 @@ Callers name the domain error type each refusal raises.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import stat
 from pathlib import Path
 
+from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.boundary import BoundaryError, require_dict
+from booley.core.file_hash import file_sha256_and_size
 from booley.flows.sim.coverage_json import REFERENCE_JSON, SHA256_PREFIX, content_digest
 from booley.flows.sim.record_reports import is_report_link
 from booley.runtime.regular_file import open_regular_nofollow
@@ -45,47 +46,51 @@ def stream_digest(path: Path) -> tuple[int, str]:
 
     The caller decides beforehand what kind of file *path* may be.
     """
-    digest = hashlib.sha256()
-    size = 0
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(_CHUNK_BYTES), b""):
-            size += len(chunk)
-            digest.update(chunk)
-    return size, SHA256_PREFIX + digest.hexdigest()
+    digest, size = file_sha256_and_size(path)
+    return size, SHA256_PREFIX + digest
 
 
-def _identity(
-    info: os.stat_result, *, single_link: bool, path: Path, error: type[Exception]
-) -> tuple[int, int, int, int, int]:
-    if single_link and info.st_nlink != 1:
-        raise error(f"file has multiple filesystem links: {path}")
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+def create_immutable(path: Path, raw: bytes, *, mode: int = 0o600) -> None:
+    """Atomically create *path* with *mode* without replacing an existing entry."""
+    if os.path.lexists(path):
+        raise FileExistsError(path)
+    if os.name == "nt" and not (mode & stat.S_IWRITE):
+        atomic_replace_bytes(path, raw, mode=0o600, durability=Durability.NONE)
+        path.chmod(mode)
+        return
+    atomic_replace_bytes(path, raw, mode=mode, durability=Durability.NONE)
 
 
-def read_bounded(
-    path: Path,
-    *,
-    limit: int,
-    error: type[Exception],
-    booley_dir: Path | None = None,
-    single_link: bool = False,
-) -> bytes:
+def record_reference(
+    path: Path, root: Path, raw: bytes | None, kind: str, owner: str
+) -> dict[str, object]:
+    """Reference the record at *path* by digest, size and owner.
+
+    When *raw* is ``None``, stream *path* from disk instead of loading it into memory.
+    """
+    size, digest = stream_digest(path) if raw is None else (len(raw), content_digest(raw))
+    return {
+        "path": path.relative_to(root).as_posix(),
+        "bytes": size,
+        "sha256": digest,
+        "kind": kind,
+        "owner": owner,
+    }
+
+
+def read_bounded(path: Path, *, limit: int, error: type[Exception]) -> bytes:
     """Read a regular file of at most *limit* bytes reached without links.
 
-    Only the *booley_dir* entry may be a followed link.  A file that is replaced or
-    extended while it is read, or that grows past *limit*, is refused.  *single_link*
-    also refuses a file with other hard links.  Every refusal raises *error*.
+    A file that grows past *limit* while it is read is refused.  Every refusal
+    raises *error*.
     """
     descriptor: int | None = None
-    current_descriptor: int | None = None
     try:
         # Refuse a link or FIFO before opening: open would follow or block.
         if is_report_link(path) or not stat.S_ISREG(path.lstat().st_mode):
             raise error(f"not a regular file reached without links: {path}")
-        descriptor = open_regular_nofollow(path, booley_dir=booley_dir)
-        info = os.fstat(descriptor)
-        initial = _identity(info, single_link=single_link, path=path, error=error)
-        if info.st_size > limit:
+        descriptor = open_regular_nofollow(path)
+        if os.fstat(descriptor).st_size > limit:
             raise error(f"file exceeds size limit: {path}")
         raw = bytearray()
         while len(raw) <= limit:
@@ -95,19 +100,10 @@ def read_bounded(
             raw.extend(chunk)
         if len(raw) > limit:
             raise error(f"file exceeds size limit: {path}")
-        final = _identity(os.fstat(descriptor), single_link=single_link, path=path, error=error)
-        current_descriptor = open_regular_nofollow(path, booley_dir=booley_dir)
-        current = _identity(
-            os.fstat(current_descriptor), single_link=single_link, path=path, error=error
-        )
-        if initial != final or final != current or len(raw) != final[2]:
-            raise error(f"file changed during read: {path}")
         return bytes(raw)
     except OSError as exc:
         raise error(f"not a regular file reached without links: {path}: {exc}") from exc
     finally:
-        if current_descriptor is not None:
-            os.close(current_descriptor)
         if descriptor is not None:
             os.close(descriptor)
 
@@ -130,17 +126,7 @@ def parse_json_object(
     return document
 
 
-def read_json_object(
-    path: Path,
-    *,
-    limit: int,
-    error: type[Exception],
-    booley_dir: Path | None = None,
-    single_link: bool = False,
-    canonical: bool = False,
-) -> dict[str, object]:
+def read_json_object(path: Path, *, limit: int, error: type[Exception]) -> dict[str, object]:
     """Read a bounded file with ``read_bounded`` and parse it as one JSON object."""
-    raw = read_bounded(
-        path, limit=limit, error=error, booley_dir=booley_dir, single_link=single_link
-    )
-    return parse_json_object(raw, error=error, canonical=canonical)
+    raw = read_bounded(path, limit=limit, error=error)
+    return parse_json_object(raw, error=error)

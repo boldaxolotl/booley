@@ -6,6 +6,7 @@ integer settings a Flow declares (a ``mutation`` table's ``count`` and ``seed``)
 ``[defaults.<flow>]`` adds bounds and settings to every table of that Flow. A key is split on
 its last dot; the prefix is a clock for a per-clock metric and a test selector
 for a per-test metric, as the Flow declares (ADR 0092, issue #3045).
+``[sim_metrics.<name>]`` declares a custom per-test metric for ``sim`` tables.
 
 :func:`load_metrics_rules` reads the file of any checkout, collects *every*
 load error, and raises them together so ``booley measure --validate`` can list
@@ -26,12 +27,15 @@ import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import is_str_list, require_finite_number_value, require_int
 from booley.flows.metric_declarations import FlowSetting, MetricDeclaration, MetricKind
+from booley.flows.sim.config import resolve_cycle_sentinels
+from booley.flows.sim.custom_metrics import CustomSimMetric, parse_sim_metrics_section
 from booley.flows.target_test_plan import TargetTestPlan
 from booley.flows.target_test_plan_loading import load_checkout_target_test_plan
 from booley.flows.test_runs import SeedCount, parse_test_selector
@@ -39,11 +43,13 @@ from booley.measurement.flow_metrics import (
     flow_settings,
     flows_with_metric_declarations,
     metric_declarations,
+    table_metric_declarations,
 )
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
 
-METRICS_FILE = "metrics.toml"
+METRICS_FILE = PurePosixPath(booley_dir_parts.METRICS_TOML.pattern).name
+SIM_METRICS = "sim_metrics"  # the top-level key that declares custom simulation metrics
 TABLE_FLOWS = flows_with_metric_declarations()
 
 Limit = Literal["max", "min"]
@@ -65,6 +71,15 @@ _RELATIVE_LIMIT: dict[tuple[str, str], Limit] = {
 }
 _FAILING_LINE = re.compile(r"at line (\d+)")
 _UNQUOTED_ASSIGNMENT = re.compile(r"\s*(?P<key>[^\"'=\s\[]+)\s*=\s*(?P<value>.+?)\s*")
+_NESTED_TABLE_MSG = (
+    "a table holds bounds at its top level, and an unquoted dotted key is a nested "
+    "table; quote the key"
+)
+# TOML forbids raw DEL (0x7f) in basic strings, and MetricsLoadError.render uses
+# splitlines(), which splits on Unicode line separators (NEL, LS, PS).
+_TOML_KEY_ESCAPES = str.maketrans(
+    {"\x7f": "\\u007f", "\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
+)
 
 
 @dataclass(frozen=True)
@@ -101,6 +116,9 @@ class TableRules:
     tracked: tuple[TrackedMetric, ...]
     # The effective integer settings (``count``, ``seed``) the Flow child gets; ``{}`` if none.
     settings: Mapping[str, int] = field(default_factory=dict[str, int])
+    # The custom simulation metrics this table bounds or tracks, in declaration order.
+    # Stored with the run, so it renders and compares without the file.
+    custom_metrics: tuple[CustomSimMetric, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -180,9 +198,21 @@ class _Body:
     settings: dict[str, int] = field(default_factory=dict[str, int])
 
 
+@dataclass
+class _TableKeys:
+    """Keys and resolved addresses already occupied in one table."""
+
+    bounds: dict[_Address, str]
+    keys: set[str]
+    tracked: dict[tuple[str, str | None], str]
+
+
 def toml_key(part: str) -> str:
     """*part* as a TOML key: bare when it can be, else quoted."""
-    return part if _BARE_KEY.fullmatch(part) else json.dumps(part)
+    if _BARE_KEY.fullmatch(part):
+        return part
+    # Unescaped: TOML rejects the surrogate pairs of an ASCII-only JSON string.
+    return json.dumps(part, ensure_ascii=False).translate(_TOML_KEY_ESCAPES)
 
 
 def table_header(*parts: str) -> str:
@@ -199,6 +229,14 @@ def _toml_value(value: object) -> str:
     if isinstance(value, str):
         return json.dumps(value)
     return "<value>"
+
+
+def _toml_note(note: object) -> str:
+    """A note's value written as TOML."""
+    if not isinstance(note, str):
+        return _toml_value(note)
+    # Unescaped: TOML rejects the surrogate pairs of an ASCII-only JSON string.
+    return json.dumps(note, ensure_ascii=False)
 
 
 def _flatten(path: str, value: object) -> list[tuple[str, object]]:
@@ -245,6 +283,7 @@ class _Loader:
         self.checkout = checkout
         self.errors: list[MetricsLoadError] = []
         self.switched_off: dict[tuple[str, str], frozenset[_Address]] = {}
+        self.custom: tuple[CustomSimMetric, ...] = ()
         self._catalog: TargetCatalog | None = None
         self._catalog_failed = False
         self._plans: dict[str, TargetTestPlan | str] = {}
@@ -259,11 +298,12 @@ class _Loader:
 
     def load(self, data: dict[str, Any]) -> tuple[TableRules, ...]:
         """Every table of the parsed file, in file order; errors accumulate in ``self``."""
+        self._load_custom(data.get(SIM_METRICS))
         defaults = self._load_defaults(data.get("defaults", {}))
         tables: list[TableRules] = []
         identities: dict[tuple[str, str], str] = {}
         for target, sections in data.items():
-            if target == "defaults":
+            if target in ("defaults", SIM_METRICS):
                 continue
             if not isinstance(sections, dict):
                 self.error("", target, self._holds_only(target))
@@ -278,6 +318,17 @@ class _Loader:
                 if table is not None:
                     tables.append(table)
         return tuple(tables)
+
+    def _load_custom(self, section: object) -> None:
+        """Read ``[sim_metrics]``; an invalid declaration is reported and left out."""
+        if section is None:
+            return
+        # Without a checkout there is no ``booley.toml`` to name more cycle sentinels.
+        cycle = resolve_cycle_sentinels(self.checkout) if self.checkout is not None else ()
+        self.custom, errors = parse_sim_metrics_section(section, cycle_sentinels=cycle)
+        for error in errors:
+            table = table_header(*error.table.split(".", 1)) if error.table else ""
+            self.error(table, error.key, error.message)
 
     @staticmethod
     def _holds_only(name: str) -> str:
@@ -305,6 +356,7 @@ class _Loader:
                 self.error(table_header("defaults"), flow, self._holds_only("defaults"))
                 continue
             defaults[flow] = self._parse_body(header, flow, cast(dict[str, Any], body), None)
+            self._coverage_only(header, table_header("defaults", "sim"), flow, defaults[flow])
         return defaults
 
     def _load_table(
@@ -328,6 +380,7 @@ class _Loader:
         identities[(identity, flow)] = header
         before = len(self.errors)
         parsed = self._parse_body(header, flow, body, identity)
+        self._coverage_only(header, table_header(target, "sim"), flow, parsed)
         if len(self.errors) != before:
             return None
         default_body = defaults.get(flow, _Body([], [], [], []))
@@ -341,7 +394,9 @@ class _Loader:
             for setting in flow_settings(flow)
         }
         self.switched_off[(target, flow)] = frozenset(ref.address for ref in parsed.off)
-        return TableRules(target, identity, flow, rules[0], rules[1], settings)
+        named = {entry.metric for entry in (*rules[0], *rules[1])} if flow == "sim" else set[str]()
+        custom = tuple(metric for metric in self.custom if metric.name in named)
+        return TableRules(target, identity, flow, rules[0], rules[1], settings, custom)
 
     def _resolve_target(self, header: str, target: str) -> str | None:
         """The identity (``vlnv#name``) a Target key selects, or ``None`` after an error."""
@@ -370,6 +425,8 @@ class _Loader:
     ) -> _Body:
         """Parse the keys of one table (*identity* ``None``: a defaults table)."""
         parsed = _Body([], [], [], [])
+        nested: list[tuple[str, object]] = []
+        seen_bounds: dict[_Address, str] = {}
         for key, value in body.items():
             if key in _RESERVED_KEYS:
                 if identity is None:
@@ -381,25 +438,74 @@ class _Loader:
                 else:
                     self._parse_reserved(header, flow, identity, key, value, parsed)
             elif isinstance(value, dict):
-                self._nested_error(header, key, value)
+                nested.append((key, value))
             elif setting := next((item for item in flow_settings(flow) if item.name == key), None):
                 self._parse_setting(header, setting, value, parsed)
-            else:
-                self._parse_bound(header, flow, identity, key, value, parsed)
+            elif (
+                ref := self._parse_bound(header, flow, identity, key, value, parsed)
+            ) is not None:
+                seen_bounds.setdefault(ref.address, ref.key)
+        if nested:
+            seen = _TableKeys(
+                bounds=seen_bounds,
+                keys={k for k, v in body.items() if not isinstance(v, dict)},
+                tracked={(t.metric, _where(t)): t.key for t in parsed.tracked},
+            )
+            for key, value in nested:
+                self._nested_error(header, flow, identity, key, value, seen)
         return parsed
 
-    def _nested_error(self, header: str, key: str, value: object) -> None:
+    def _nested_conflict(self, header: str, path: str, ref: _Ref, seen: _TableKeys) -> bool:
+        """Record an error when a nested leaf collides with an existing table entry."""
+        if path in seen.keys:
+            self.error(header, path, f"same address as `{path}`")
+            return True
+        if self.checkout is not None and ref.address in seen.bounds:
+            self.error(header, path, f"same address as `{seen.bounds[ref.address]}`")
+            return True
+        if self.checkout is not None and (slot := (ref.metric, ref.address[2])) in seen.tracked:
+            self.error(header, path, f"also tracked as `{seen.tracked[slot]}`")
+            return True
+        return False
+
+    def _nested_error(
+        self,
+        header: str,
+        flow: str,
+        identity: str | None,
+        key: str,
+        value: object,
+        seen: _TableKeys,
+    ) -> None:
         """A table nested under the Flow table: an unquoted dotted key parses to one."""
-        corrected = [
-            f"{json.dumps(path)} = {_toml_value(leaf)}" for path, leaf in _flatten(key, value)
-        ]
-        self.error(
-            header,
-            key,
-            "a table holds bounds at its top level, and an unquoted dotted key is a nested "
-            "table; quote the key",
-            "\n".join(corrected) or None,
-        )
+        leaves = _flatten(key, value)
+        if not leaves:
+            self.error(header, key, _NESTED_TABLE_MSG)
+            return
+        corrected: list[str] = []
+        for path, leaf in leaves:
+            before = len(self.errors)
+            ref = self._parse_ref(header, flow, identity, path, bound=True)
+            if ref is None:
+                self.errors[before:] = [
+                    replace(err, corrected_line=None) for err in self.errors[before:]
+                ]
+                continue
+            if not self._nameable(flow, ref.metric):
+                self.error(header, path, "a `coverage` table declares coverage metrics only")
+                continue
+            if self._nested_conflict(header, path, ref, seen):
+                continue
+            self._parse_bound_value(header, flow, ref, leaf, _Body([], [], [], []))
+            if len(self.errors) == before:
+                seen.bounds[ref.address] = path
+                seen.keys.add(path)
+                corrected.append(f"{toml_key(path)} = {_toml_value(leaf)}")
+            elif any(err.corrected_line is not None for err in self.errors[before:]):
+                seen.bounds[ref.address] = path
+                seen.keys.add(path)
+        if corrected:
+            self.error(header, key, _NESTED_TABLE_MSG, "\n".join(corrected))
 
     def _parse_setting(self, header: str, setting: FlowSetting, value: object, out: _Body) -> None:
         """Parse a Flow setting: an integer of at least the setting's minimum."""
@@ -419,12 +525,26 @@ class _Loader:
 
     def _parse_bound(
         self, header: str, flow: str, identity: str | None, key: str, value: object, out: _Body
-    ) -> None:
+    ) -> _Ref | None:
         ref = self._parse_ref(header, flow, identity, key, bound=True)
         if ref is None:
-            return
+            return None
+        assert ref.limit is not None  # a bound key always ends in _max or _min
+        if not self._nameable(flow, ref.metric):
+            # Kept unchecked for `_coverage_only`, whose error stops the load.
+            written = cast(float, value)
+            out.bounds.append(Bound(key, ref.metric, ref.limit, written, None, None, None))
+            return ref
+        self._parse_bound_value(header, flow, ref, value, out)
+        return ref
+
+    def _parse_bound_value(
+        self, header: str, flow: str, ref: _Ref, value: object, out: _Body
+    ) -> None:
+        """Validate *value* for *ref* and append the resulting bound to *out*."""
+        assert ref.limit is not None  # a bound key always ends in _max or _min
         try:
-            number = require_finite_number_value(value, field=key)
+            number = require_finite_number_value(value, field=ref.key)
         except ValueError as exc:
             message = str(exc)
             if isinstance(value, str) and _PERCENTAGE.fullmatch(value):
@@ -432,14 +552,14 @@ class _Loader:
                     "; a bound is an absolute number, not a percentage, and a relative"
                     " bound key such as `<metric>_increase_at_most` is rejected too"
                 )
-            self.error(header, key, message)
+            self.error(header, ref.key, message)
             return
-        declaration = next(d for d in metric_declarations(flow) if d.name == ref.metric)
-        if self._range_error(header, key, declaration, number):
+        declared = metric_declarations(flow, self.custom)
+        declaration = next(d for d in declared if d.name == ref.metric)
+        if self._range_error(header, ref.key, declaration, number):
             return
-        assert ref.limit is not None  # a bound key always ends in _max or _min
         out.bounds.append(
-            Bound(key, ref.metric, ref.limit, number, ref.prefix, ref.test_run, None)
+            Bound(ref.key, ref.metric, ref.limit, number, ref.prefix, ref.test_run, None)
         )
 
     def _range_error(
@@ -488,8 +608,8 @@ class _Loader:
             ref = self._parse_ref(header, flow, identity, bound_key, bound=True)
             if ref is None:
                 continue
-            if isinstance(note, str):
-                out.notes.append((ref, note))
+            if isinstance(note, str) or not self._nameable(flow, ref.metric):
+                out.notes.append((ref, cast(str, note)))
             else:
                 self.error(header, bound_key, f"the note must be a string, got {note!r}")
 
@@ -501,7 +621,11 @@ class _Loader:
         prefix_text = prefix or None
         if not bound:
             return (name, None, prefix_text)
-        if relative := _RELATIVE_BOUND.fullmatch(name):
+        # A declared name may itself read as relative syntax (``tail_increase_at_most``).
+        absolute = name.endswith(("_max", "_min")) and any(
+            item.name == name[:-4] for item in metric_declarations(flow, self.custom)
+        )
+        if not absolute and (relative := _RELATIVE_BOUND.fullmatch(name)):
             self._relative_error(header, key, prefix_text, relative)
             return None
         if not name.endswith(("_max", "_min")):
@@ -519,11 +643,11 @@ class _Loader:
         if split is None:
             return None
         metric, limit, prefix = split
-        declared = {item.name: item for item in metric_declarations(flow)}
+        # Keep flow declarations so `coverage` test counts still reach `_coverage_only`.
+        declared = {item.name: item for item in metric_declarations(flow, self.custom)}
         if metric not in declared:
-            self.error(
-                header, key, f"unknown metric {metric!r}; {flow} declares: {', '.join(declared)}"
-            )
+            names = ", ".join(item.name for item in table_metric_declarations(flow, self.custom))
+            self.error(header, key, f"unknown metric {metric!r}; {flow} declares: {names}")
             return None
         kind = declared[metric].kind
         if kind is MetricKind.PLAIN and prefix is not None:
@@ -552,6 +676,37 @@ class _Loader:
             "only absolute bounds exist (`_max` is at most, `_min` is at least)",
             f"{corrected} = <absolute number>",
         )
+
+    def _coverage_only(self, header: str, sim_header: str, flow: str, parsed: _Body) -> None:
+        """Record an error for each entry naming a metric this *flow* table may not name.
+
+        Only a ``coverage`` table has one; the hint moves the entry to *sim_header*.
+        """
+        entries = [
+            *(
+                (b.metric, b.key, f"{toml_key(b.key)} = {_toml_value(b.value)}")
+                for b in parsed.bounds
+            ),
+            *((t.metric, t.key, f"track = [{json.dumps(t.key)}]") for t in parsed.tracked),
+            *((r.metric, r.key, f"off = [{json.dumps(r.key)}]") for r in parsed.off),
+            *(
+                (r.metric, r.key, f"notes = {{ {toml_key(r.key)} = {_toml_note(note)} }}")
+                for r, note in parsed.notes
+            ),
+        ]
+        for metric, key, line in entries:
+            if not self._nameable(flow, metric):
+                self.error(
+                    header,
+                    key,
+                    "a `coverage` table declares coverage metrics only",
+                    f"{sim_header}\n{line}",
+                )
+
+    def _nameable(self, flow: str, metric: str) -> bool:
+        """Whether a table of *flow* may name *metric*."""
+        declared = table_metric_declarations(flow, self.custom)
+        return any(item.name == metric for item in declared)
 
     # --- test prefixes ----------------------------------------------------------------
 
@@ -734,7 +889,7 @@ def load_metrics_rules(checkout: Path) -> MetricsRules:
     A missing file declares nothing. Raises :class:`MetricsFileError` holding
     every load error, and ``OSError`` when the file exists but cannot be read.
     """
-    path = resolve_checkout_booley_dir(checkout) / METRICS_FILE
+    path = BooleyPaths.for_checkout(checkout).path(booley_dir_parts.METRICS_TOML)
     try:
         raw = path.read_bytes()
     except FileNotFoundError:

@@ -9,13 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from tests.runtime.test_commit_export import (
-    commit_all,
-    git,
-    make_versioned_booley_directory,
-    new_repository,
-    write,
-)
+from tests.runtime.test_commit_export import commit_all, git, new_repository, write
 
 if TYPE_CHECKING:
     from booley.review.review_resolution import DeclaredReview
@@ -47,13 +41,13 @@ FILES = ("rtl/a.sv", "rtl/b.sv", "rtl/gen/c.sv", "tb/tb.sv", "docs/spec.md", "fw
 def write_project(root: Path, reviews: str | bytes | None) -> Path:
     """A Project with Targets ``sim_core`` and ``sim_fifo`` and two files in no fileset."""
     root.mkdir(parents=True, exist_ok=True)
-    write(root / ".booley" / "booley.toml", "[project]\n")
+    write(root / ".booley" / "config" / "booley.toml", "[project]\n")
     write(root / "sim.core", SIM_CORE)
     for name in FILES:
         write(root / name, "module m; endmodule\n")
     if reviews is not None:
         data = reviews if isinstance(reviews, bytes) else reviews.encode()
-        (root / ".booley" / "reviews.toml").write_bytes(data)
+        (root / ".booley" / "config" / "reviews.toml").write_bytes(data)
     return root
 
 
@@ -107,12 +101,10 @@ resolve = "critical"
         "minor",
     )
     assert table.inherited == {"tb", "resolve"}
-    assert declared.path == root / ".booley" / "reviews.toml"
+    assert declared.path == root / ".booley" / "config" / "reviews.toml"
 
 
-def test_unwritten_keys_take_built_in_defaults_and_entries_carry_their_own(
-    tmp_path: Path,
-) -> None:
+def test_unwritten_keys_take_built_in_defaults_and_entries_carry_their_own(tmp_path: Path) -> None:
     from booley.review.review_resolution import load_declared_reviews
 
     root = write_project(
@@ -237,7 +229,7 @@ ERRORS = {
         FOCUS + 'exclude = ["**"]\n',
         [
             "[sim_core.review] exclude: glob '**' matches files outside the Target: "
-            ".booley/booley.toml, .booley/reviews.toml, docs/spec.md and 2 more"
+            ".booley/config/booley.toml, .booley/config/reviews.toml, docs/spec.md and 2 more"
         ],
     ),
     "glob-matches-only-the-other-role": (
@@ -293,10 +285,7 @@ ERRORS = {
             "[sim_core.review] exclude: must be a list of strings",
         ],
     ),
-    "review-is-not-a-table": (
-        "[sim_core]\nreview = 1\n",
-        ["[sim_core.review] must be a table"],
-    ),
+    "review-is-not-a-table": ("[sim_core]\nreview = 1\n", ["[sim_core.review] must be a table"]),
     "paths-is-not-an-array-of-tables": (
         FOCUS + "paths = 1\n",
         ["[sim_core.review] paths: must be an array of tables"],
@@ -357,34 +346,29 @@ def test_load_error_names_table_and_key(tmp_path: Path, name: str) -> None:
     assert str(raised.value).startswith("reviews.toml has ")
 
 
-def commit_reviews(layout: str, tmp_path: Path, committed: str, live: str) -> tuple[Path, str]:
+def commit_reviews(
+    tmp_path: Path, committed: str, live: str, config_dir: str = ".booley"
+) -> tuple[Path, str]:
     """A repository whose HEAD holds *committed* ``reviews.toml`` and whose files hold *live*."""
-    if layout == "in-tree":
-        repo = new_repository(tmp_path / "repo")
-        write(repo / ".booley" / "booley.toml", "[project]\n")
-        write(repo / "rtl.v", "rtl\n")
-        write(repo / ".booley" / "reviews.toml", committed)
-        head = commit_all(repo, "head")
-        write(repo / ".booley" / "reviews.toml", live)
-        return repo, head
-    repo, booley = make_versioned_booley_directory(tmp_path, layout)
-    write(booley / "reviews.toml", committed)
-    commit_all(booley, "reviews")
-    write(booley / "reviews.toml", live)
-    return repo, git(repo, "rev-parse", "HEAD")
+    repo = new_repository(tmp_path / "repo")
+    write(repo / config_dir / "booley.toml", "[project]\n")
+    write(repo / "rtl.v", "rtl\n")
+    write(repo / config_dir / "reviews.toml", committed)
+    head = commit_all(repo, "head")
+    write(repo / config_dir / "reviews.toml", live)
+    return repo, head
 
 
-@pytest.mark.parametrize("layout", ["in-tree", "standalone", "paired-checkout"])
-def test_effective_reviews_of_a_commit_read_from_git(tmp_path: Path, layout: str) -> None:
-    from booley.measurement.run_key import resolve_measurement_key
+@pytest.mark.parametrize("config_dir", [".booley", ".booley/config"])
+def test_effective_reviews_of_a_commit_read_from_git(tmp_path: Path, config_dir: str) -> None:
     from booley.review.declared_reviews import TargetReviews, declared_reviews_at
 
     committed = '[defaults.review]\nresolve = "minor"\n[sim_core.review]\nrtl = ["bugs"]\n'
     repo, head = commit_reviews(
-        layout, tmp_path, committed, '[sim_core.review]\ntb = ["quality"]\n'
+        tmp_path, committed, '[sim_core.review]\ntb = ["quality"]\n', config_dir
     )
 
-    declared = declared_reviews_at(repo, resolve_measurement_key(repo, head))
+    declared = declared_reviews_at(repo, head)
 
     assert declared == (
         TargetReviews("sim_core", ("bugs",), (), None, "minor", (), (), frozenset({"resolve"})),
@@ -392,27 +376,13 @@ def test_effective_reviews_of_a_commit_read_from_git(tmp_path: Path, layout: str
 
 
 def test_a_commit_without_reviews_toml_declares_nothing(tmp_path: Path) -> None:
-    from booley.measurement.run_key import resolve_measurement_key
     from booley.review.declared_reviews import declared_reviews_at
 
     repo = new_repository(tmp_path / "repo")
-    write(repo / ".booley" / "booley.toml", "[project]\n")
+    write(repo / ".booley" / "config" / "booley.toml", "[project]\n")
     head = commit_all(repo, "head")
 
-    assert declared_reviews_at(repo, resolve_measurement_key(repo, head)) == ()
-
-
-def test_a_versioned_commit_needs_a_versioned_booley_directory(tmp_path: Path) -> None:
-    from dataclasses import replace
-
-    from booley.measurement.run_key import resolve_measurement_key
-    from booley.review.declared_reviews import declared_reviews_at
-
-    repo, head = commit_reviews("in-tree", tmp_path, FOCUS, FOCUS)
-    keyed = replace(resolve_measurement_key(repo, head), booley_commit=head)
-
-    with pytest.raises(ValueError, match="come from a Versioned Booley Directory"):
-        declared_reviews_at(repo, keyed)
+    assert declared_reviews_at(repo, head) == ()
 
 
 def test_reviewer_doc_example_loads(tmp_path: Path) -> None:
@@ -429,8 +399,7 @@ def test_reviewer_doc_example_loads(tmp_path: Path) -> None:
 
 
 IN_TREE_REVIEWS = '[sim_core.review]\nrtl = ["bugs"]\nspec = "docs/spec.md"\n'
-PAIRED_REVIEWS = IN_TREE_REVIEWS.replace("docs/spec.md", ".booley/spec.md")
-REVIEWS_PATH = ".booley/reviews.toml"
+REVIEWS_PATH = ".booley/config/reviews.toml"
 IN_TREE_CASES = {
     "unchanged": ({}, (), ()),
     "reviews-edited": (
@@ -441,23 +410,25 @@ IN_TREE_CASES = {
     "spec-edited": ({"docs/spec.md": "two\n"}, (), ("docs/spec.md",)),
     "spec-target-edited": ({"docs/real.md": "two\n"}, ("docs/real.md",), ("docs/spec.md",)),
     "unreadable-at-base": ({}, ("broken",), ("reviews.toml",)),
+    "config-moved": ({}, ("moved",), ()),
 }
 
 
 @pytest.mark.parametrize("case", IN_TREE_CASES)
 def test_review_rules_changes_since_the_base(tmp_path: Path, case: str) -> None:
     """AC3: a changed reviews.toml or declared spec (even through a symlink) is reported."""
-    from booley.measurement.run_key import resolve_measurement_key
     from booley.review.declared_reviews import review_rules_changes
 
     edits, flags, expected = IN_TREE_CASES[case]
     if "docs/real.md" in flags and sys.platform == "win32":
         pytest.skip("needs symlinks")
     repo = new_repository(tmp_path / "repo")
-    write(repo / ".booley" / "booley.toml", "[project]\n")
+    base_config = repo / ".booley" if "moved" in flags else repo / ".booley" / "config"
+    write(base_config / "booley.toml", "[project]\n")
     write(repo / "rtl.v", "rtl\n")
     reviews = "[sim_core\n" if "broken" in flags else IN_TREE_REVIEWS
-    write(repo / REVIEWS_PATH, reviews)
+    base_reviews = base_config / "reviews.toml"
+    write(base_reviews, reviews)
     write(
         repo / "docs" / "spec.md" if "docs/real.md" not in flags else repo / "docs" / "real.md",
         "one\n",
@@ -465,47 +436,16 @@ def test_review_rules_changes_since_the_base(tmp_path: Path, case: str) -> None:
     if "docs/real.md" in flags:
         (repo / "docs" / "spec.md").symlink_to("real.md")
     base = commit_all(repo, "base")
-    write(repo / REVIEWS_PATH, IN_TREE_REVIEWS)
+    write(base_reviews, IN_TREE_REVIEWS)
     for path, text in edits.items():
         write(repo / path, text)
+    if "moved" in flags:
+        (repo / ".booley" / "config").mkdir()
+        for name in ("booley.toml", "reviews.toml"):
+            git(repo, "mv", f".booley/{name}", f".booley/config/{name}")
     head = commit_all(repo, "head")
 
-    changed = review_rules_changes(repo, resolve_measurement_key(repo, head), base)
-
-    assert changed == expected
-
-
-@pytest.mark.parametrize(
-    ("case", "edit", "expected"),
-    [
-        (
-            "reviews-edited",
-            {"reviews.toml": PAIRED_REVIEWS + 'resolve = "minor"\n'},
-            ("reviews.toml",),
-        ),
-        ("spec-edited", {"spec.md": "two\n"}, (".booley/spec.md",)),
-    ],
-)
-def test_review_rules_changes_compare_a_versioned_booley_directory_with_its_rules_base(
-    tmp_path: Path, case: str, edit: dict[str, str], expected: tuple[str, ...]
-) -> None:
-    """AC3: rules in a Versioned Booley Directory are compared there, not in the RTL repository."""
-    from booley.measurement.run_key import resolve_measurement_key
-    from booley.review.declared_reviews import review_rules_changes
-
-    checkout, booley = make_versioned_booley_directory(tmp_path, "paired-checkout")
-    original = tmp_path / "main" / ".booley"
-    write(original / "reviews.toml", PAIRED_REVIEWS)
-    write(original / "spec.md", "one\n")
-    commit_all(original, "rules base")
-    git(booley, "merge", "-q", "--no-edit", "main")
-    for name, text in edit.items():
-        write(booley / name, text)
-        git(booley, "add", name)
-    commit_all(booley, case, staged_only=True)
-    head = git(checkout, "rev-parse", "HEAD")
-
-    changed = review_rules_changes(checkout, resolve_measurement_key(checkout, head), head)
+    changed = review_rules_changes(repo, head, base)
 
     assert changed == expected
 
@@ -515,7 +455,6 @@ def test_review_rules_changes_read_symlinks_and_submodules_as_the_reviewer_does(
     tmp_path: Path, spec: str
 ) -> None:
     """AC3: a symlinked reviews.toml parses, a retargeted link and a moved submodule pin count."""
-    from booley.measurement.run_key import resolve_measurement_key
     from booley.review.declared_reviews import review_rules_changes
 
     if sys.platform == "win32":
@@ -526,10 +465,10 @@ def test_review_rules_changes_read_symlinks_and_submodules_as_the_reviewer_does(
     write(sub / "spec.md", "two\n")
     sub_two = commit_all(sub, "two")
     repo = new_repository(tmp_path / "repo")
-    write(repo / ".booley" / "booley.toml", "[project]\n")
+    write(repo / ".booley" / "config" / "booley.toml", "[project]\n")
     write(repo / "rtl.v", "rtl\n")
     write(repo / "config" / "reviews.toml", IN_TREE_REVIEWS.replace("docs/spec.md", spec))
-    (repo / REVIEWS_PATH).symlink_to("../config/reviews.toml")
+    (repo / REVIEWS_PATH).symlink_to("../../config/reviews.toml")
     write(repo / "docs" / "old.md", "old\n")
     write(repo / "docs" / "new.md", "new\n")
     (repo / "docs" / "alias.md").symlink_to("old.md")
@@ -542,6 +481,6 @@ def test_review_rules_changes_read_symlinks_and_submodules_as_the_reviewer_does(
     git(repo / "vendor", "checkout", "-q", sub_two)
     head = commit_all(repo, "head")
 
-    changed = review_rules_changes(repo, resolve_measurement_key(repo, head), base)
+    changed = review_rules_changes(repo, head, base)
 
     assert changed == (spec,)

@@ -24,10 +24,7 @@ from booley.flows.sim.execution import (
     SimulationExecution,
     SimulationOptions,
 )
-from booley.flows.sim.execution.engine import (
-    launch_environment,
-    target_test_plan,
-)
+from booley.flows.sim.execution.engine import launch_environment, target_test_plan
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.launched_work import launched_work
 
@@ -42,9 +39,9 @@ fault = { args = ["+err_rate=5"], env = { FAULT_MODE = "1" } }
 
 def _project(root: Path, tests_toml: str) -> Path:
     project = root / ".booley"
-    project.mkdir(parents=True)
-    (project / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-    (project / "tests.toml").write_text(tests_toml, encoding="utf-8")
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (project / "config" / "tests.toml").write_text(tests_toml, encoding="utf-8")
     return root
 
 
@@ -80,7 +77,7 @@ def _preview(root: Path, inspection: SimpleNamespace, selection):
     with (
         patch("booley.flows.sim.execution.engine.TargetCatalog.build", return_value=inspection),
         patch(
-            "booley.flows.sim.execution.engine.fusesoc_registry.setup_command_for_handle",
+            "booley.flows.sim.execution.engine.target_setup.setup_command_for_handle",
             return_value=["setup"],
         ),
     ):
@@ -200,8 +197,7 @@ class TestIcarus:
 class TestVariantEnvironment:
     def test_variant_environment_reaches_the_launch_only(self, tmp_path: Path):
         root = _project(
-            tmp_path,
-            '[sim]\ntests = ["stress"]\nenv = { FLAVOR = "a" }\n' + _VARIANTS,
+            tmp_path, '[sim]\ntests = ["stress"]\nenv = { FLAVOR = "a" }\n' + _VARIANTS
         )
         inspection = _inspection("verilator")
         plan = target_test_plan(_handle(root), "verilator", {})
@@ -270,6 +266,38 @@ class TestCocotb:
         assert work.cocotb_seed == 9
         assert work.environment == (("SPEED", "slow"),)
 
+    def test_verilator_variant_plusargs_follow_target_plusargs(self, tmp_path: Path):
+        root = _project(
+            tmp_path,
+            '[sim]\ntests = ["test_a", "test_b"]\n'
+            '[sim.variants.test_a]\ndefault = "rand"\nrand = ["+verilator+rand+reset+2"]\n'
+            '[sim.variants.test_b]\ndefault = "rand"\nrand = ["+verilator+rand+reset+2"]\n',
+        )
+        parameters = {"depth": {"paramtype": "plusarg", "default": 4}}
+        inspection = _inspection("verilator", cocotb=True, parameters=parameters)
+        plan = target_test_plan(_handle(root), "cocotb", parameters, eda_tool="verilator")
+        for runs in (
+            (plan.run("test_a", "rand"),),
+            (plan.run("test_a", "rand"), plan.run("test_b", "rand")),
+        ):
+            work = launched_work(_preview(root, inspection, SelectedTestRuns(runs)).commands[0])
+            assert work.plusargs == ("depth=4", "verilator+rand+reset+2")
+            assert work.cocotb_seed == 1
+
+    def test_default_selection_groups_arg_bearing_default_variants(self, tmp_path: Path):
+        root = _project(
+            tmp_path,
+            '[sim]\ntests = ["test_a", "test_b", "test_c"]\n'
+            '[sim.variants.test_b]\ndefault = "rand"\nrand = ["+verilator+rand+reset+2"]\n'
+            '[sim.variants.test_c]\ndefault = "rand"\nrand = ["+verilator+rand+reset+2"]\n',
+        )
+        preview = _preview(root, _inspection("verilator", cocotb=True), DefaultSelection())
+        assert preview.groups == (("test_a",), ("test_b", "test_c"))
+        assert [launched_work(c).plusargs for c in preview.commands] == [
+            (),
+            ("verilator+rand+reset+2",),
+        ]
+
 
 class TestDeclarationsTheTargetCannotApply:
     def test_cocotb_variant_arguments_stop_the_launch(self, tmp_path: Path):
@@ -290,8 +318,7 @@ class TestPreviewMatchesLaunch:
     ):
         """Regression: the previewed command ran the Test Variant without its env."""
         root = _project(
-            tmp_path,
-            '[sim]\ntests = ["stress"]\nenv = { FLAVOR = "a" }\n' + _VARIANTS,
+            tmp_path, '[sim]\ntests = ["stress"]\nenv = { FLAVOR = "a" }\n' + _VARIANTS
         )
         inspection = _inspection("verilator")
         plan = target_test_plan(_handle(root), "verilator", {})
@@ -372,3 +399,16 @@ class TestEvidenceGroups:
         assert len(set(groups())) == 4
         # Deterministic: the same batch is always the same directory.
         assert groups() == groups()
+
+    def test_arg_bearing_default_cocotb_batches_do_not_collide(self, tmp_path: Path):
+        root = _project(
+            tmp_path,
+            '[sim]\ntests = ["test_a", "test_b", "test_c"]\n'
+            '[sim.variants.test_b]\ndefault = "r1"\nr1 = ["+verilator+rand+reset+1"]\n'
+            '[sim.variants.test_c]\ndefault = "r2"\nr2 = ["+verilator+rand+reset+2"]\n',
+        )
+        preview = _preview(root, _inspection("verilator", cocotb=True), DefaultSelection())
+        groups = [launched_work(command).artifact_group for command in preview.commands]
+        assert groups[0] == "batch"
+        assert len(set(groups)) == 3
+        assert all(re.fullmatch(r"batch-[0-9a-f]{12}", group) for group in groups[1:])

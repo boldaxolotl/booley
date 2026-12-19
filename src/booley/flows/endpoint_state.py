@@ -14,43 +14,27 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import IO, TYPE_CHECKING, Any, ClassVar
 
-from booley.flows import (
-    endpoint_admission,
-    endpoint_reporting,
-    endpoint_session,
-    execution,
-)
+from booley.config.flow_enablement import flow_enabled
+from booley.flows import endpoint_admission, endpoint_reporting, endpoint_session
 from booley.flows.cli_help import CliHelp, SurfaceHelp
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.job_estimates import JobRequest
 from booley.flows.memory_admission import MemoryAdmissionPlan, measure_memory_claim
-from booley.flows.prepared_invocation import OrdinaryRunInvocation, PreparedInvocation
-from booley.flows.progress_lifecycle import retire_progress_of_requeued_attempt
+from booley.flows.prepared_invocation import (
+    OrdinaryRunInvocation,
+    PreparedExecution,
+    PreparedInvocation,
+)
 from booley.runtime import job_slots
 from booley.runtime.display_identity import DisplayIdentity
-from booley.runtime.endpoint_execution import (
-    OOM_REQUEUE_MARKER,
-    EndpointOutcome,
-    ExecutionResult,
-    execute_endpoint,
-)
+from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult, execute_endpoint
 
 if TYPE_CHECKING:
+    from booley.flows.state_retention import HeldRun
     from booley.flows.terminal_progress import TerminalProgress
 
 logger = logging.getLogger(__name__)
-
-
-def _booley_dir_or_none() -> Path | None:
-    """The Booley Directory entry the report roots may sit behind, or ``None`` without one."""
-    from booley.runtime.booley_dir import resolve_booley_dir
-
-    try:
-        return resolve_booley_dir()
-    except (OSError, RuntimeError, ValueError):
-        return None
 
 
 class EndpointState(ABC):
@@ -60,6 +44,8 @@ class EndpointState(ABC):
     # The ``$schema`` the report document declares. Project-local endpoints
     # declare none; each shipped endpoint kind (and the Simulation Flow) names its own.
     report_schema: ClassVar[str | None] = None
+    # True when the endpoint manages its own CLI console logging presentation.
+    owns_cli_logging: ClassVar[bool] = False
 
     # --- Class-level metadata (override in subclasses) ---
     name: str = ""
@@ -68,8 +54,6 @@ class EndpointState(ABC):
     cli_help: ClassVar[CliHelp | None] = None
     # Does this endpoint modify code? If True, the report carries the run's change statistics.
     code_modifying: bool = False
-    # Does this endpoint operate per Target? False suppresses the Target in display headers.
-    config_aware: bool = True
     # Target-aware deterministic Flows override this so both argparse and the
     # generated MCP schema require an explicit selection.
     target_required: bool = False
@@ -97,20 +81,12 @@ class EndpointState(ABC):
     def _flow_enabled(self) -> bool:
         """Return whether this Flow is enabled in the scoped config."""
         work_dir = Path(getattr(self.args, "work_dir", ".")) if self.args else None
-        return execution.flow_enabled(self.name, work_dir)
+        return flow_enabled(self.name, work_dir)
 
     @property
     def _selected_target(self) -> str:
-        """The selected Target name used by shared report/display plumbing."""
+        """The selected Target name used by shared report plumbing."""
         return getattr(self.args, "target", "") or ""
-
-    @property
-    def display_tag(self) -> str | None:
-        """Optional tag shown in the endpoint box header (e.g. "rtl", "tb").
-
-        Overrides config_aware when set. Available after arg parsing.
-        """
-        return None
 
     def __init__(self) -> None:
         self._args: Any = None
@@ -125,10 +101,14 @@ class EndpointState(ABC):
         self._display_identity = DisplayIdentity.current(invocation_id)
         self._invocation_id = self._display_identity.invocation_id
         self._reserved_invocation_dir: Path | None = None
+        # The run lock held on the reserved run folder of a Flow the coordinator runs.
+        self._holds_report_run = False
+        self._report_run_hold: IO[bytes] | None = None
+        self._report_build_booley_dir: Path | None = None
         # The checkout and existing Booley Directory a run must not recreate.
         self._run_roots: tuple[Path, Path | None] | None = None
-        # Failures retiring a killed attempt's progress; the final result reports them.
-        self._requeue_cleanup_errors: list[Exception] = []
+        # The first of them found removed during the run.
+        self._removed_run_root: Path | None = None
         self._skip_report_detail_refresh = False
         # The live terminal observer; only a CLI-attached Flow sets one.
         self.terminal_progress: TerminalProgress | None = None
@@ -138,9 +118,6 @@ class EndpointState(ABC):
         # Transport adapters opt in to automatic stdout/stderr verdict
         # publication. Typed in-process execution stays side-effect free.
         self._console_publication_requested = False
-        # Set for the duration of _run(); console publication reads it to avoid
-        # echoing a verdict block the endpoint already printed itself (F-28).
-        self._stdout_witness: endpoint_reporting._StdoutWitness | None = None
         # The underlying EDA tool that actually ran (e.g. "verilator",
         # "verible", "yosys", "vivado"). Endpoints set this at target-resolution
         # time; write_report() emits it as ``eda_tool`` so reports say which
@@ -160,9 +137,20 @@ class EndpointState(ABC):
         targets = target.split(",") if isinstance(target, str) else target
         self.set_report_targets([item.strip() for item in targets if item.strip()])
 
-    def refresh_report_detail(self, result: EndpointOutcome) -> None:
+    def report_run_kept(self, run: HeldRun) -> bool:  # noqa: ARG002 — hook; Simulation keeps unfinished runs
+        """Whether the Flow-start cleanup must keep this Flow's old run folder *run*."""
+        return False
+
+    def own_build_trees(self) -> frozenset[Path] | None:
+        """The build trees this Flow leases, which the Flow-start cleanup must keep.
+
+        ``None`` when the Flow leases trees it cannot name yet: the cleanup then keeps
+        every build tree for this start.
+        """
+        return frozenset()
+
+    def refresh_report_detail(self, result: EndpointOutcome) -> None:  # noqa: B027 — optional hook with a no-op default
         """Refresh derived report detail before it is written; most endpoints have none."""
-        return
 
     def transcript_path(self) -> Path | None:
         """Path of this invocation's agent transcript, or ``None`` when it keeps none."""
@@ -202,7 +190,7 @@ class EndpointState(ABC):
             raise RuntimeError("execution input has not been prepared")
         return self._args
 
-    def set_criterion(
+    def set_criterion(  # noqa: B027 — optional hook with a no-op default
         self,
         key: str,
         met: bool,
@@ -211,7 +199,6 @@ class EndpointState(ABC):
         source_target: str | None = None,
     ) -> None:
         """Accept a Criterion verdict from a Project endpoint and record nothing."""
-        return
 
     def emit_progress(self, line: str) -> None:
         return endpoint_reporting.emit_progress(self, line)
@@ -222,21 +209,24 @@ class EndpointState(ABC):
     # --- Report ---
 
     def _next_invocation_dir(self, report_dir: Path) -> Path:
-        return endpoint_reporting._next_invocation_dir(self, report_dir)
+        return endpoint_reporting.next_invocation_dir(self, report_dir)
 
     def reserve_invocation_dir(self) -> Path | None:
         return endpoint_reporting.reserve_invocation_dir(self)
+
+    def make_report_dir(self, directory: Path) -> None:
+        endpoint_reporting.make_report_dir(self, directory)
 
     def write_report(self, result: EndpointOutcome) -> Path | None:
         return endpoint_reporting.write_report(self, result)
 
     def _warn_no_report_artifact(self) -> None:
-        return endpoint_reporting._warn_no_report_artifact(self)
+        return endpoint_reporting.warn_no_report_artifact(self)
 
     # --- Git helpers ---
 
     def _get_head_sha(self) -> str | None:
-        return endpoint_reporting._get_head_sha(self)
+        return endpoint_reporting.get_head_sha(self)
 
     # --- Pre-run guardrails ---
 
@@ -247,10 +237,7 @@ class EndpointState(ABC):
             if target:
                 from booley.flows.flow_config import tb_top_for_target
 
-                tb_top = tb_top_for_target(
-                    target,
-                    getattr(self.args, "work_dir", None),
-                )
+                tb_top = tb_top_for_target(target, getattr(self.args, "work_dir", None))
                 if tb_top:
                     self.args.tb_top = tb_top
 
@@ -274,104 +261,40 @@ class EndpointState(ABC):
         """Execute the endpoint's core logic. Implemented by subclasses."""
 
     def _finalize_result(self, result: EndpointOutcome) -> None:
-        return endpoint_reporting._finalize_result(self, result)
+        return endpoint_reporting.finalize_result(self, result)
 
     def _stamp_git_diff_stats(self, result: EndpointOutcome) -> None:
-        return endpoint_reporting._stamp_git_diff_stats(self, result)
+        return endpoint_reporting.stamp_git_diff_stats(self, result)
 
     def _pre_state_gate(self) -> EndpointOutcome | None:
         """Reject before the Target is prepared and the run admitted; subclasses may override."""
         return None
 
     def _apply_pre_state_gate(self) -> EndpointOutcome | None:
-        return endpoint_session._apply_pre_state_gate(self)
+        return endpoint_session.apply_pre_state_gate(self)
 
     def admission(
-        self, prepared: PreparedExecution, *, requeued: bool = False
+        self, prepared: PreparedExecution
     ) -> AbstractContextManager[endpoint_admission.AdmissionContext | None]:
-        return endpoint_admission.admission(self, prepared, requeued=requeued)
-
-    def may_requeue_after_oom(self, prepared: PreparedExecution, admission: object | None) -> bool:
-        """Whether an own OOM kill of this admitted Job's first attempt requeues it (ADR 0087).
-
-        Only a Flow Job holding its own Memory Reservation: not a dry run, not a
-        child under its parent's claim, not a Specialist or a tool. A companion
-        claim is never requeued.
-        """
-        if self.endpoint_kind != "flow" or not isinstance(
-            admission, endpoint_admission.AdmissionContext
-        ):
-            return False
-        token = admission.outer_token
-        if not isinstance(token, job_slots.SlotToken) or token.job_class != job_slots.CLASS_MEMORY:
-            return False
-        # a companion coordinator that came back run-alone would never run beside Specialists
-        return token.memory is None or not token.memory.companion
-
-    def begin_requeued_attempt(self) -> None:
-        """Mark the stdout the killed attempt wrote and start the next attempt's report afresh.
-
-        The second attempt reports into its own numbered directory; the killed
-        attempt's directory keeps its partial artifacts and no report, and its
-        progress document is retired so no caller reads it for this Job. A failed
-        retirement does not stop the requeue: the final result reports it.
-        """
-        print(OOM_REQUEUE_MARKER, flush=True)
-        killed_dir = self._reserved_invocation_dir
-        if killed_dir is not None:
-            try:
-                retire_progress_of_requeued_attempt(
-                    killed_dir / "progress.json",
-                    endpoint=self.name,
-                    run_id=os.environ.get("BOOLEY_RUN_ID", ""),
-                    booley_dir=_booley_dir_or_none(),
-                )
-            except (OSError, ValueError) as exc:
-                self._requeue_cleanup_errors.append(exc)
-        self._reserved_invocation_dir = None
+        return endpoint_admission.admission(self, prepared)
 
     def invoke_endpoint(
-        self,
-        prepared: PreparedExecution,
-        *,
-        admission: object | None,
-        started: float,
+        self, prepared: PreparedExecution, *, admission: object | None
     ) -> EndpointOutcome:
-        return endpoint_session.invoke_endpoint(
-            self, prepared, admission=admission, started=started
-        )
+        return endpoint_session.invoke_endpoint(self, prepared, admission=admission)
 
     def finish_execution(
-        self,
-        prepared: PreparedExecution,
-        outcome: EndpointOutcome,
-        *,
-        started: float | None,
+        self, prepared: PreparedExecution, outcome: EndpointOutcome
     ) -> ExecutionResult:
-        return endpoint_session.finish_execution(self, prepared, outcome, started=started)
+        return endpoint_session.finish_execution(self, prepared, outcome)
 
-    def _finish_main(
-        self,
-        result: EndpointOutcome,
-        display_target: str | None,
-        display_label: str | None,
-        started: float | None,
-        *,
-        dry_run: bool,
-        persist_report: bool,
-    ) -> int:
-        return endpoint_reporting._finish_main(
-            self,
-            result,
-            display_target,
-            display_label,
-            started,
-            dry_run=dry_run,
-            persist_report=persist_report,
-        )
+    def _finish_main(self, result: EndpointOutcome, *, persist_report: bool) -> int:
+        return endpoint_reporting.finish_main(self, result, persist_report=persist_report)
 
     # Admission class for this endpoint. None = quick endpoint, no admission.
     JOB_CLASS: ClassVar[str | None] = None
+    # Whether memory admission reads Resource History (False for Specialists and 0 MiB coordinators).
+    uses_resource_history: ClassVar[bool] = True
 
     def _resolve_job_class(self) -> str | None:
         """The Job Class this call belongs to, or None for unclassed endpoints."""
@@ -397,18 +320,13 @@ class EndpointState(ABC):
     ) -> MemoryAdmissionPlan:
         """The claim this memory-admitted Job makes: sized from its requests by default.
 
-        Specialists and the Mutation Flow override it with a companion claim.
+        Specialists override it with a fixed per-call ordinary claim and the
+        Mutation Flow overrides it with a 0 MiB ordinary claim.
         """
         return measure_memory_claim(project, requests)
 
-    def _resolve_display_config(self) -> str | None:
-        return endpoint_reporting._resolve_display_config(self)
-
-    def _resolve_display_label(self) -> str | None:
-        return endpoint_reporting._resolve_display_label(self)
-
     def _publish_console_report(self, result: EndpointOutcome) -> None:
-        return endpoint_reporting._publish_console_report(self, result)
+        return endpoint_reporting.publish_console_report(self, result)
 
     def execute_prepared(self) -> ExecutionResult:
         """Run configured input through the same gates and coordinator as CLI."""

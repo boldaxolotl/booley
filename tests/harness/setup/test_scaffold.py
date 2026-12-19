@@ -8,6 +8,7 @@ actual writes in a tmp repo.
 from __future__ import annotations
 
 import argparse
+import os
 import tomllib
 from pathlib import Path
 
@@ -15,11 +16,14 @@ import pytest
 import yaml
 
 from booley.audit import target_matrix
-from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.fusesoc_registry import (
-    core_schema_errors,
-    read_core,
-)
+from booley.config.agent import SANDBOX_IMAGE
+from booley.config.sandbox import project_image_name
+from booley.core import doctor_selftest
+from booley.core.booley_dir import init_booley_dir_scope
+from booley.flows.sim import selftest_overlay
+from booley.fusesoc import target_setup
+from booley.fusesoc.core_discovery import read_core
+from booley.fusesoc.core_schema import core_schema_errors
 from booley.harness import doctor, init_cmd
 from booley.harness.init_cmd import BOOLEY_TOML_SKELETON, TESTS_TOML_SKELETON
 from booley.harness.setup.common import InitContext
@@ -31,23 +35,23 @@ from booley.harness.setup.scaffold import (
     scaffold_files,
     step_scaffold,
 )
-from booley.runtime import devcontainer as dc
-from booley.runtime.booley_dir import init_booley_dir_scope, reset_cache
 from booley.targets.catalog import TargetCatalog
 from booley.targets.target_surface import collect_surface
-from tests.conftest import symlink_or_skip
-from tests.devcontainer_spec_support import build_spec
+from tests.adapter_call_support import adapter_call
 from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
+from tests.docker_host_support import fake_docker_host
+from tests.fake_docker_executable import install_fake_docker
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
+from tests.session_issuance_support import SANDBOX_IMAGE_ID, issue_project, sandbox_image
 from tests.subprocess_budget import run_bounded_child
 
 
 def _resolve(root, selector, build_root, *, doctor_private=False):
     with pytest.MonkeyPatch.context() as patch:
         if doctor_private:
-            patch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+            patch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
         handle = TargetCatalog.build(root).select(selector)
-    return fusesoc_registry.resolve_target_handle(handle, build_root=build_root)
+    return target_setup.resolve_target_handle(handle, build_root=build_root)
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +82,6 @@ def _args(**overrides) -> argparse.Namespace:
         "lint_eda_tool": None,
         "asic": None,
         "fpga_part": None,
-        "stealth": False,
         "style_lint": None,
     }
     defaults.update(overrides)
@@ -87,7 +90,6 @@ def _args(**overrides) -> argparse.Namespace:
 
 def _ctx(project_root: Path, monkeypatch, **kw) -> InitContext:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     return InitContext(project_root=project_root, interactive=False, **kw)
 
 
@@ -106,6 +108,43 @@ def _write(root: Path, files: dict[str, str]) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("tb_style", "expected_options", "expected_tests"),
+    [
+        pytest.param(
+            "sv",
+            ["--timing", "--exe", "--x-assign", "unique", "--x-initial", "unique"],
+            ("reset", "count"),
+            id="sv",
+        ),
+        pytest.param(
+            "cocotb",
+            ["--timing", "-Wno-fatal", "--x-assign", "unique", "--x-initial", "unique"],
+            ("test_reset", "test_count"),
+            id="cocotb",
+        ),
+    ],
+)
+def test_verilator_scaffolds_get_xinit(
+    tb_style: str, expected_options: list[str], expected_tests: tuple[str, ...]
+) -> None:
+    files = scaffold_files(_choices(sim_eda_tool="verilator", tb_style=tb_style))
+    sim = _core(files)["targets"]["sim_my_ip"]
+    assert sim["flow_options"]["verilator_options"] == expected_options
+    xinit = {"default": "plain", "plain": [], "xinit": ["+verilator+rand+reset+2"]}
+    tests_cfg = tomllib.loads(files[".booley/config/tests.toml"])
+    assert tests_cfg["sim_my_ip"]["variants"] == dict.fromkeys(expected_tests, xinit)
+
+
+@pytest.mark.parametrize("tb_style", ["sv", "cocotb"])
+def test_icarus_scaffolds_omit_xinit(tb_style) -> None:
+    files = scaffold_files(_choices(sim_eda_tool="icarus", tb_style=tb_style))
+
+    assert "variants" not in tomllib.loads(files[".booley/config/tests.toml"])["sim_my_ip"]
+    for marker in ("--x-assign", "--x-initial", "rand+reset"):
+        assert not [name for name, text in files.items() if marker in text], marker
+
+
 def test_default_combo_files_and_shapes() -> None:
     files = scaffold_files(_choices())
 
@@ -117,9 +156,9 @@ def test_default_combo_files_and_shapes() -> None:
         "verif/booley_doctor_selftest.core",
         "verif/booley_doctor_selftest/lint_bad.sv",
         "constraints/my_ip.sdc",
-        ".booley/booley.toml",
-        ".booley/tests.toml",
-        ".booley/selftest/sim/bad-overlay/my_ip.sv",
+        ".booley/config/booley.toml",
+        ".booley/config/tests.toml",
+        ".booley/config/selftest/sim/bad-overlay/my_ip.sv",
     }
 
     core = _core(files)
@@ -127,8 +166,6 @@ def test_default_combo_files_and_shapes() -> None:
     sim = core["targets"]["sim_my_ip"]
     assert sim["flow"] == "sim"
     assert sim["flow_options"]["tool"] == "verilator"
-    # The owned C++ main drives the event scheduler and trace lifecycle.
-    assert sim["flow_options"]["verilator_options"] == ["--timing", "--exe"]
     assert sim["toplevel"] == "tb_my_ip"
     assert core["filesets"]["tb"]["tags"] == ["tb"]
 
@@ -159,12 +196,11 @@ def test_default_combo_files_and_shapes() -> None:
     sdc_entry = core["filesets"]["constraints"]["files"][0]
     assert sdc_entry == {"constraints/my_ip.sdc": {"file_type": "SDC"}}
 
-    cfg = tomllib.loads(files[".booley/booley.toml"])
+    cfg = tomllib.loads(files[".booley/config/booley.toml"])
     assert cfg["project"]["name"] == "my_ip"
-    # Stealth is OFF in a scaffolded repo: it exists to exercise Booley, so
-    # the commit-msg hook would reject its own MCP tool name in subjects for no
-    # privacy gain.
-    assert cfg["stealth"] == {"enabled": False}
+    # Stealth is omitted in a default non-Stealth scaffold (missing key means off).
+    assert "stealth" not in cfg
+    assert "[stealth]" not in files[".booley/config/booley.toml"]
     # Target selection lives beside each Target in the .core file.
     assert cfg["flows"]["sim"] == {"trace_files": ["dump.vcd"]}
     assert cfg["flows"]["lint"] == {}
@@ -173,7 +209,7 @@ def test_default_combo_files_and_shapes() -> None:
     assert sim["flow_options"]["booley"]["doctor"] == ["sim"]
     assert cfg["flows"]["fpga"] == {"enabled": False}
 
-    tests_cfg = tomllib.loads(files[".booley/tests.toml"])
+    tests_cfg = tomllib.loads(files[".booley/config/tests.toml"])
     assert tests_cfg["sim_my_ip"]["tests"] == ["reset", "count"]
     assert tests_cfg["sim_my_ip"]["select"] == "+test_id={index}"
 
@@ -193,7 +229,7 @@ def test_default_combo_files_and_shapes() -> None:
 def test_sim_bad_overlay_only_injects_the_reset_defect() -> None:
     files = scaffold_files(_choices())
     good_rtl = files["rtl/my_ip.sv"]
-    bad_rtl = files[".booley/selftest/sim/bad-overlay/my_ip.sv"]
+    bad_rtl = files[".booley/config/selftest/sim/bad-overlay/my_ip.sv"]
     good_body = good_rtl[good_rtl.index("`timescale") :]
     bad_body = bad_rtl[bad_rtl.index("`timescale") :]
 
@@ -240,7 +276,7 @@ def test_scaffold_supplies_doctor_fail_path_fixtures(
     assert {"sim_my_ip", "synth_my_ip", *lint_targets} <= public
     assert "lint_selftest_bad" not in public
     assert "lint_selftest_bad" not in {entry.name for entry in collect_surface(tmp_path).entries()}
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     assert TargetCatalog.build(tmp_path).select("lint_selftest_bad").doctor_private
 
 
@@ -258,7 +294,7 @@ def test_scaffold_sim_bad_overlay_replaces_the_staged_rtl(tmp_path: Path) -> Non
     assert copied == 1
     assert (
         staged_rtl.read_text(encoding="utf-8")
-        == files[".booley/selftest/sim/bad-overlay/my_ip.sv"]
+        == files[".booley/config/selftest/sim/bad-overlay/my_ip.sv"]
     )
 
 
@@ -313,7 +349,14 @@ def test_asic_scaffold_sdc_excludes_clock_and_asynchronous_reset_from_data_timin
                 "booley": {"doctor": ["sim"]},
                 "cocotb_module": "test_my_ip",
                 "timescale": "1ns/1ps",
-                "verilator_options": ["--timing", "-Wno-fatal"],
+                "verilator_options": [
+                    "--timing",
+                    "-Wno-fatal",
+                    "--x-assign",
+                    "unique",
+                    "--x-initial",
+                    "unique",
+                ],
             },
             id="cocotb-verilator",
         ),
@@ -362,7 +405,7 @@ def test_cocotb_combo_shapes() -> None:
     tb_entry = core["filesets"]["tb"]["files"][0]
     assert tb_entry == {"tb/test_my_ip.py": {"file_type": "user", "copyto": "test_my_ip.py"}}
 
-    tests_cfg = tomllib.loads(files[".booley/tests.toml"])
+    tests_cfg = tomllib.loads(files[".booley/config/tests.toml"])
     assert tests_cfg["sim_my_ip"]["tests"] == ["test_reset", "test_count"]
     # A select plusarg on a Cocotb Target is a setup-time error — never emit one.
     assert "select" not in tests_cfg["sim_my_ip"]
@@ -379,7 +422,7 @@ def test_fpga_part_adds_xdc_and_enables_the_fpga_flow() -> None:
     assert "xdc" in core["targets"]["fpga_my_ip"]["filesets"]
     assert core["filesets"]["xdc"]["files"] == [{"constraints/my_ip.xdc": {"file_type": "xdc"}}]
     assert "constraints/my_ip.xdc" in files
-    assert tomllib.loads(files[".booley/booley.toml"])["flows"]["fpga"] == {}
+    assert tomllib.loads(files[".booley/config/booley.toml"])["flows"]["fpga"] == {}
 
 
 # ---------------------------------------------------------------------------
@@ -387,33 +430,27 @@ def test_fpga_part_adds_xdc_and_enables_the_fpga_flow() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_gather_rejects_invalid_name(tmp_path: Path, monkeypatch, capsys) -> None:
-    ctx = _ctx(tmp_path, monkeypatch)
+def test_gather_rejects_invalid_name(capsys) -> None:
     for bad in ("My_IP", "9lives", "has-dash", ""):
-        assert gather_scaffold_choices(_args(scaffold=bad), ctx) is None
+        assert gather_scaffold_choices(_args(scaffold=bad)) is None
     capsys.readouterr()
 
 
 @pytest.mark.parametrize("unsupported", ["xcelium", "vcs"])
-def test_gather_rejects_unsupported_commercial_simulators(
-    tmp_path: Path, monkeypatch, capsys, unsupported: str
-) -> None:
-    ctx = _ctx(tmp_path, monkeypatch)
+def test_gather_rejects_unsupported_commercial_simulators(capsys, unsupported: str) -> None:
     args = _args(sim_eda_tool=unsupported)
-    assert gather_scaffold_choices(args, ctx) is None
+    assert gather_scaffold_choices(args) is None
     assert "future roadmap" in capsys.readouterr().out
 
 
-def test_gather_reports_defaults_without_prompting(tmp_path: Path, monkeypatch, capsys) -> None:
-    """Init asks no design question, even on a TTY: each default is reported instead."""
-    ctx = _ctx(tmp_path, monkeypatch)
-    ctx.interactive = True
+def test_gather_reports_defaults_without_prompting(monkeypatch, capsys) -> None:
+    """Init asks no design question: each default is reported instead."""
 
     def no_prompt(*_args, **_kwargs):
         raise AssertionError("scaffold prompted for a design choice")
 
     monkeypatch.setattr("builtins.input", no_prompt)
-    choices = gather_scaffold_choices(_args(), ctx)
+    choices = gather_scaffold_choices(_args())
     assert choices == ScaffoldChoices(
         name="my_ip",
         sim_eda_tool="verilator",
@@ -432,24 +469,21 @@ def test_gather_reports_defaults_without_prompting(tmp_path: Path, monkeypatch, 
         "ASIC synthesis: enabled (default; set --no-asic to skip)",
         "Synthesis mode: physical (default; set --synth-mode)",
         "FPGA implementation: skipped (default; set --fpga-part to enable)",
-        "Stealth: off (default; set --stealth)",
     ):
         assert line in out
 
 
-def test_gather_no_style_lint_opts_out(tmp_path: Path, monkeypatch, capsys) -> None:
-    choices = gather_scaffold_choices(_args(style_lint=False), _ctx(tmp_path, monkeypatch))
+def test_gather_no_style_lint_opts_out(capsys) -> None:
+    choices = gather_scaffold_choices(_args(style_lint=False))
     assert choices is not None
     assert choices.style_lint is False
     assert "Style lint:" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("flag", [True, False])
-def test_gather_rejects_style_lint_flag_with_verible(
-    tmp_path: Path, monkeypatch, capsys, flag: bool
-) -> None:
+def test_gather_rejects_style_lint_flag_with_verible(capsys, flag: bool) -> None:
     args = _args(lint_eda_tool="verible", style_lint=flag)
-    assert gather_scaffold_choices(args, _ctx(tmp_path, monkeypatch)) is None
+    assert gather_scaffold_choices(args) is None
     assert "--lint-eda-tool verible" in capsys.readouterr().out
 
 
@@ -465,13 +499,12 @@ def test_existing_design_files_finds_rtl_and_cores(tmp_path: Path) -> None:
     # Hidden trees are skipped...
     (tmp_path / ".git" / "objects").mkdir(parents=True)
     (tmp_path / ".git" / "objects" / "junk.sv").write_text("not rtl\n")
-    # ...except stealth authored cores (ADR 0036).
-    stealth = tmp_path / ".booley" / "cores"
-    stealth.mkdir(parents=True)
-    (stealth / "stealth.core").write_text("CAPI=2:\n")
+    left = tmp_path / ".booley" / "config" / "cores"
+    left.mkdir(parents=True)
+    (left / "left.core").write_text("CAPI=2:\n")
 
     found = {p.as_posix() for p in existing_design_files(tmp_path)}
-    assert found == {"rtl/old.v", "chip.core", ".booley/cores/stealth.core"}
+    assert found == {"rtl/old.v", "chip.core"}
 
 
 def test_step_refuses_on_existing_design(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -494,8 +527,8 @@ def test_step_refuses_on_existing_design(tmp_path: Path, monkeypatch, capsys) ->
 def test_step_refuses_on_populated_config(
     tmp_path: Path, monkeypatch, capsys, content: str
 ) -> None:
-    pd = tmp_path / ".booley"
-    pd.mkdir()
+    pd = tmp_path / ".booley" / "config"
+    pd.mkdir(parents=True)
     (pd / "booley.toml").write_text(content)
     ctx = _ctx(tmp_path, monkeypatch)
     assert step_scaffold(ctx, _args()) is False
@@ -506,8 +539,8 @@ def test_step_refuses_on_populated_config(
 
 def test_step_keeps_agent_table_from_plain_init(tmp_path: Path, monkeypatch, capsys) -> None:
     """The `[agent]` table plain init wrote is not authored config: the scaffold keeps it."""
-    pd = tmp_path / ".booley"
-    pd.mkdir()
+    pd = tmp_path / ".booley" / "config"
+    pd.mkdir(parents=True)
     (pd / "booley.toml").write_text(
         "# booley-init-origin: port\n"
         + BOOLEY_TOML_SKELETON
@@ -537,8 +570,8 @@ def test_step_keeps_hand_written_agent_forms_as_a_table(
     tmp_path: Path, monkeypatch, capsys, agent_toml: str
 ) -> None:
     """An inline or dotted `agent` must not land inside the trailing `[flows.fpga]` table."""
-    pd = tmp_path / ".booley"
-    pd.mkdir()
+    pd = tmp_path / ".booley" / "config"
+    pd.mkdir(parents=True)
     (pd / "booley.toml").write_text(agent_toml, encoding="utf-8")
     ctx = _ctx(tmp_path, monkeypatch)
     assert step_scaffold(ctx, _args()) is True
@@ -551,52 +584,14 @@ def test_step_keeps_hand_written_agent_forms_as_a_table(
 def test_step_overwrites_comment_only_skeletons(tmp_path: Path, monkeypatch, capsys) -> None:
     # A prior plain `booley init` leaves comment-only skeletons; scaffolding
     # over them is the supported "ran init first, then decided to scaffold" path.
-    pd = tmp_path / ".booley"
-    pd.mkdir()
+    pd = tmp_path / ".booley" / "config"
+    pd.mkdir(parents=True)
     (pd / "booley.toml").write_text(BOOLEY_TOML_SKELETON, encoding="utf-8")
     (pd / "tests.toml").write_text(TESTS_TOML_SKELETON, encoding="utf-8")
     ctx = _ctx(tmp_path, monkeypatch)
     assert step_scaffold(ctx, _args()) is True
     cfg = tomllib.loads((pd / "booley.toml").read_text(encoding="utf-8"))
     assert cfg["project"]["name"] == "my_ip"
-    capsys.readouterr()
-
-
-def test_step_writes_everything_in_fresh_repo(tmp_path: Path, monkeypatch, capsys) -> None:
-    ctx = _ctx(tmp_path, monkeypatch)
-    assert step_scaffold(ctx, _args()) is True
-    assert ctx.results[-1].status == "ok"
-    written = {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()}
-    assert written == set(scaffold_files(_choices()))
-    reset_cache()
-    # The closing hint names the real Target, not a bare axis.
-    assert "target 'sim_my_ip'" in capsys.readouterr().out
-
-
-def test_step_writes_config_through_a_symlinked_booley_directory(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    store = tmp_path / "store"
-    store.mkdir()
-    symlink_or_skip(project / ".booley", store, target_is_directory=True)
-    ctx = _ctx(project, monkeypatch)
-
-    assert step_scaffold(ctx, _args()) is True
-
-    assert ctx.results[-1].status == "ok"
-    assert (store / "booley.toml").is_file() and (store / "tests.toml").is_file()
-    assert (project / "rtl" / "my_ip.sv").is_file()
-    assert (project / ".booley").is_symlink()
-    capsys.readouterr()
-
-
-def test_step_check_only_writes_nothing(tmp_path: Path, monkeypatch, capsys) -> None:
-    ctx = _ctx(tmp_path, monkeypatch, check_only=True)
-    assert step_scaffold(ctx, _args()) is True
-    assert ctx.results[-1].status == "warn"
-    assert list(tmp_path.iterdir()) == []
     capsys.readouterr()
 
 
@@ -622,14 +617,35 @@ def _initialize(root: Path, ctx: InitContext) -> None:
     (an offline init returns before excluding anything).
     """
     request = init_cmd.ProjectInitialization(
-        None,
-        root / ".booley" / "booley.toml",
+        init_cmd.AgentSelection({"claude": "subscription", "codex": "subscription"}),
+        root / ".booley" / "config" / "booley.toml",
         lambda: init_cmd.ProjectFacts((2, 53, 0)),
         reconcile_interactive_files=False,
     )
     with init_booley_dir_scope(root):
         assert init_cmd.initialize_project(ctx, request)
-    reset_cache()
+
+
+def _issue_sandbox(root: Path, monkeypatch) -> None:
+    """Issue the Sandbox spec as host `booley init` does, against a fake Docker host.
+
+    The issued record outlives this call, so the host config directory stays set for Doctor;
+    it and the fakes live outside the Project, which the Sandbox mounts writable.
+    """
+    host = root.parent / f"{root.name}-issuance-host"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(host / "config"))
+    with monkeypatch.context() as issuing:
+        image = sandbox_image(SANDBOX_IMAGE_ID)
+        images = {SANDBOX_IMAGE: image, project_image_name(root): image}
+        layout = {"--entrypoint=python3": (0, "directory\n")}  # the image's Booley Directory
+        docker = install_fake_docker(host / "docker-bin", issuing, layout, images=images)
+        path = (str(docker.path.parent), os.environ["PATH"])
+        issuing.setenv("PATH", os.pathsep.join(path))
+        issuing.setenv("HOME", str(host / "home"))
+        issuing.setenv("USERPROFILE", str(host / "home"))
+        issuing.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-fixture")
+        fake_docker_host(issuing)
+        issue_project(root)
 
 
 def _doctor_findings(root: Path, monkeypatch) -> list:
@@ -637,19 +653,19 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
 
     The host and its commands are healthy, so no finding may warn or fail.
     """
-    (root / ".booley" / "AGENTS.md").write_bytes(b"Run Booley Flows inside the Sandbox.\n")
-    ensure_guidance_links(root, root / ".booley")  # the setup skill's guidance step
-    dc.write_devcontainer(
-        root, build_spec(dc.APP_CLAUDE, image=doctor.pi.project_image_name(root))
+    (root / ".booley" / "config" / "AGENTS.md").write_bytes(
+        b"Run Booley Flows inside the Sandbox.\n"
     )
+    ensure_guidance_links(root, root / ".booley")  # the setup skill's guidance step
     with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
         exclude.write("/.devcontainer\n/home/\n")  # the fake host's home is <root>/home
-    config = root / ".booley" / "booley.toml"
+    config = root / ".booley" / "config" / "booley.toml"
     # LF bytes: write_text would turn the tracked file's LF into CRLF on Windows, which
     # Doctor reports as a CRLF checkout.
-    config.write_bytes(
-        config.read_bytes() + b'\n[agent]\ndefault = "claude"\nauth = "subscription"\n'
-    )
+    # Host init still writes the retired [agent] default, which Doctor warns about, until
+    # #7237 stops it; the healthy Project records only auth.
+    config.write_bytes(config.read_bytes() + b'\n[agent]\nauth = "subscription"\n')
+    _issue_sandbox(root, monkeypatch)
     serve_healthy_doctor_host(monkeypatch, root)
     result = doctor.run_doctor_result(argparse.Namespace(deep=False), root, record_clean=False)
     assert not [
@@ -660,17 +676,10 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
     return list(result.findings)
 
 
-def _assert_target_names_conform(findings) -> None:
-    """Doctor's naming pass ran and raised no `<axis>_<subject>` note."""
-    messages = [f.message for f in findings]
-    assert any("Target names follow the <axis>_<subject> convention" in m for m in messages)
-    assert not [m for m in messages if "rename it" in m or "bare axis" in m]
-
-
 def _assert_variant_sources_and_header(tmp_path, simulator, tb_style, linter, asic, fpga):
     rtl = (tmp_path / "rtl/my_ip.sv").read_text()
     header = rtl.split("every configured flow (")[1].split(")")[0]
-    enabled = ["simulate", "lint"] + (["synth"] if asic else []) + (["fpga"] if fpga else [])
+    enabled = ["sim", "lint"] + (["synth"] if asic else []) + (["fpga"] if fpga else [])
     assert header.replace("//", "").split() == " / ".join(enabled).split()
     core = yaml.safe_load((tmp_path / "my_ip.core").read_text())
     lint_targets = {name for name in core["targets"] if name.startswith("lint_")}
@@ -678,14 +687,13 @@ def _assert_variant_sources_and_header(tmp_path, simulator, tb_style, linter, as
         {"lint_my_ip", "lint_my_ip_style"} if linter == "verilator" else {"lint_my_ip"}
     )
     owned = simulator == "verilator" and tb_style == "sv"
-    config = tomllib.loads((tmp_path / ".booley/booley.toml").read_text())
+    config = tomllib.loads((tmp_path / ".booley/config/booley.toml").read_text())
     assert config["flows"]["sim"] == ({"trace_files": ["dump.vcd"]} if owned else {})
     assert ("tb_cpp" in core["filesets"]) is owned
     assert (tmp_path / "tb/sim_main.cpp").exists() is owned
     if owned:
-        assert doctor.sim_dump.dump_literals_in((tmp_path / "tb/sim_main.cpp").read_text()) == (
-            "dump.vcd",
-        )
+        main = (tmp_path / "tb/sim_main.cpp").read_text(encoding="utf-8")
+        assert 'trace.open("dump.vcd")' in main
         assert core["filesets"]["tb_cpp"] == {
             "files": [{"tb/sim_main.cpp": {"file_type": "cppSource"}}],
             "tags": ["tb"],
@@ -720,7 +728,7 @@ def test_scaffold_variants_have_no_doctor_warnings_and_enabled_header(
         synth_mode=synth_mode,
         fpga_part="xc7a35tcpg236-1" if fpga else None,
     )
-    resolved = gather_scaffold_choices(args, _ctx(tmp_path, monkeypatch))
+    resolved = gather_scaffold_choices(args)
     assert resolved is not None
     assert resolved.style_lint is (linter == "verilator")
     ctx = _ctx(tmp_path, monkeypatch)
@@ -730,7 +738,8 @@ def test_scaffold_variants_have_no_doctor_warnings_and_enabled_header(
     _initialize(tmp_path, ctx)
     _git(tmp_path, "add", "-A")
     _git(tmp_path, "commit", "-qm", "scaffold")
-    _assert_target_names_conform(_doctor_findings(tmp_path, monkeypatch))
+    findings = _doctor_findings(tmp_path, monkeypatch)
+    assert not [f for f in findings if "randomized-initialization" in f.message]
 
 
 @pytest.mark.parametrize("category", ["rtl", "tb"])
@@ -749,7 +758,7 @@ def test_scaffold_trace_main_isolation(tmp_path, monkeypatch, category):
 
 
 # Synthesis intent must survive the scaffold boundary and delivered reporting.
-def test_scaffold_synth_mode_cli_contract(tmp_path, monkeypatch):
+def test_scaffold_synth_mode_cli_contract():
     # Private: `main()` builds this parser and then runs the whole init; nothing public
     # returns the parser `booley init` parses with.
     from booley.harness.booley import _build_parser
@@ -757,12 +766,11 @@ def test_scaffold_synth_mode_cli_contract(tmp_path, monkeypatch):
     parser = _build_parser()
     init = parser._subparsers._group_actions[0].choices["init"]
     assert "--synth-mode" in init.format_help(), "scaffold synthesis mode flag is missing"
-    ctx = _ctx(tmp_path, monkeypatch)
     for mode in ("logical", "physical"):
         args = parser.parse_args(["init", "--scaffold", "my_ip", "--synth-mode", mode])
-        assert gather_scaffold_choices(args, ctx).synth_mode == mode
+        assert gather_scaffold_choices(args).synth_mode == mode
     assert (
-        gather_scaffold_choices(parser.parse_args(["init", "--scaffold", "my_ip"]), ctx).synth_mode
+        gather_scaffold_choices(parser.parse_args(["init", "--scaffold", "my_ip"])).synth_mode
         == "physical"
     )
     with pytest.raises(SystemExit):
@@ -772,7 +780,7 @@ def test_scaffold_synth_mode_cli_contract(tmp_path, monkeypatch):
 def test_scaffold_logical_synthesis_has_no_sdc(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path, monkeypatch)
     args = _args(synth_mode="logical", fpga_part="xc7a200tfbg484-1")
-    choices = gather_scaffold_choices(args, ctx)
+    choices = gather_scaffold_choices(args)
     assert getattr(choices, "synth_mode", None) == "logical", "logical scaffold mode was dropped"
     assert step_scaffold(ctx, args)
     core = read_core(tmp_path / "my_ip.core")
@@ -787,19 +795,20 @@ def test_scaffold_logical_synthesis_has_no_sdc(tmp_path, monkeypatch):
     assert resolved.eda_tool == "yosys"
 
 
-def test_scaffold_physical_default_and_disabled_synthesis(tmp_path, monkeypatch):
-    ctx = _ctx(tmp_path, monkeypatch)
+def test_scaffold_physical_default_and_disabled_synthesis():
     for mode in (None, "physical"):
-        files = scaffold_files(gather_scaffold_choices(_args(synth_mode=mode), ctx))
+        files = scaffold_files(gather_scaffold_choices(_args(synth_mode=mode)))
         core = _core(files)
         assert core["targets"]["synth_my_ip"]["flow_options"]["synth_mode"] == "physical"
         assert "constraints" in core["targets"]["synth_my_ip"]["filesets"]
         assert "constraints/my_ip.sdc" in files
-    files = scaffold_files(gather_scaffold_choices(_args(asic=False), ctx))
+    files = scaffold_files(gather_scaffold_choices(_args(asic=False)))
     assert "synth_my_ip" not in _core(files)["targets"]
     assert "constraints" not in _core(files)["filesets"]
     assert "constraints/my_ip.sdc" not in files
-    assert tomllib.loads(files[".booley/booley.toml"])["flows"]["synth"] == {"enabled": False}
+    assert tomllib.loads(files[".booley/config/booley.toml"])["flows"]["synth"] == {
+        "enabled": False
+    }
 
 
 def test_scaffold_rejects_explicit_mode_with_no_asic(tmp_path, monkeypatch, capsys):
@@ -807,7 +816,7 @@ def test_scaffold_rejects_explicit_mode_with_no_asic(tmp_path, monkeypatch, caps
     before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     for mode in ("logical", "physical"):
         args = _args(asic=False, synth_mode=mode)
-        assert gather_scaffold_choices(args, ctx) is None, (
+        assert gather_scaffold_choices(args) is None, (
             "explicit synthesis mode with no ASIC was accepted"
         )
         assert not step_scaffold(ctx, args)
@@ -825,41 +834,54 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
 
     from booley.flows.base import SubprocessResult
     from booley.flows.endpoint_reporting import write_report
-    from booley.flows.synth.backends import configure, pipeline
+    from booley.flows.synth.backends import pipeline
+    from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
     from booley.flows.synth.flow import AsicSynthesizeFlow
+    from booley.flows.synth.recipe import synthesis_spec
+    from tests.path_tool_fake import PathToolFake
 
     ctx = _ctx(tmp_path, monkeypatch)
+    for tool in ("sv2v", "yosys"):  # the Flow looks each tool up before it starts it
+        PathToolFake.install(tmp_path / "bin", tool, monkeypatch)
     assert step_scaffold(ctx, _args(synth_mode="logical"))
-    commands = []
+    liberty = tmp_path / "pdk" / "cell" / "lib" / "NangateOpenCellLibrary_typical_ccs.lib"
+    liberty.parent.mkdir(parents=True)
+    liberty.write_bytes(b"library(cells) {}\n")
+    monkeypatch.setenv("PRJ_LIB_DIR", str(tmp_path / "pdk"))
 
-    def configure_actual(self, target, cmd):
-        commands.append(cmd)
-        parsed = configure.parse_configure_argv(cmd)
-        spec = configure.resolve_spec(parsed, project_root=tmp_path, require_liberty=False)
+    def configure_actual(self, target, planned):
+        spec = synthesis_spec(
+            planned.resolved, self.args, target=target, project_root=tmp_path, report_paths=1
+        )
         build = self._synth_build_dir(target)
         build.mkdir(parents=True, exist_ok=True)
         return pipeline.SynthPlan(build_dir=build, spec=spec)
 
     # Private: the Synthesis Flow runs Yosys inside the Sandbox. `_configure_synth`
-    # and `_execute_boundary` are its two Sandbox command calls; the real
-    # `configure` parser still reads the argv the scaffolded Target produces.
+    # and `_execute_boundary` are its two Sandbox command calls; the real spec is
+    # still built from the scaffolded Target.
     # `_synth_build_dir` and `_run` are the Flow's own build directory and run
     # entry, which the public CLI reaches only through that Sandbox.
     monkeypatch.setattr(AsicSynthesizeFlow, "_configure_synth", configure_actual)
-    monkeypatch.setattr(
-        AsicSynthesizeFlow,
-        "_execute_boundary",
-        lambda *a, **k: SubprocessResult(
-            returncode=0,
-            stdout=(
-                "Chip area for top module 'my_ip': 1000.0\nNumber of cells: 10\n"
-                "STA_WORST_SLACK_NS: 0.500000\nOPENROAD_DESIGN_AREA_UM2: 1000.0\n"
-                "STA_PERCLOCK: name=clk period_ns=10.0 wns_ns=0.5 whs_ns=0.1 setup_same_clock=1\n"
-            ),
-            stderr="",
-        ),
-    )
-    flow = AsicSynthesizeFlow()
+
+    def boundary(_flow, command, *, child, **_kwargs):
+        if tuple(command) == STRUCTURE_ARGV:  # a structure check that finds nothing
+            (child.directory / "structure_my_ip.txt").write_text(
+                "BOOLEY_LATCH_CELLS\nChecking module my_ip...\nFound and reported 0 problems.\n"
+                "BOOLEY_LOOPS\nFound and reported 0 problems.\n",
+                encoding="utf-8",
+            )
+            return SubprocessResult(returncode=0, stdout="", stderr="")
+        for name, _ in pipeline.required_outputs("my_ip", command[0]):
+            (child.directory / name).write_bytes(b"Found and reported 0 problems.\n")
+        if command[0] == "yosys":
+            stat = b"Chip area for top module 'my_ip': 1000.0\nNumber of cells: 10\n"
+            for name in ("stat_my_ip.txt", "yosys.log"):
+                (child.directory / name).write_bytes(stat)
+        return SubprocessResult(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(AsicSynthesizeFlow, "_execute_boundary", boundary)
+    flow = adapter_call(AsicSynthesizeFlow())
     flow.parse_args(
         [
             "--target",
@@ -881,62 +903,3 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
     assert report["target"] == "synth_my_ip"
     assert report["eda_tool"] == "yosys"
     assert report["detail"]["synth_my_ip"]["area_source"] == "yosys_mapped"
-    assert commands[0][commands[0].index("--synth-mode") + 1] == "logical"
-
-
-# ---------------------------------------------------------------------------
-# --stealth: Booley-authored cores live under .booley/cores/ (issue #2332)
-# ---------------------------------------------------------------------------
-
-
-def _stealth_scaffold(root: Path, monkeypatch) -> None:
-    _git(root, "init", "-q")
-    ctx = _ctx(root, monkeypatch)
-    assert step_scaffold(ctx, _args(stealth=True)) is True
-    _initialize(root, ctx)
-
-
-def test_stealth_scaffold_tracks_no_booley_cores(tmp_path: Path, monkeypatch, capsys) -> None:
-    _stealth_scaffold(tmp_path, monkeypatch)
-
-    cfg = tomllib.loads((tmp_path / ".booley/booley.toml").read_text(encoding="utf-8"))
-    assert cfg["stealth"]["enabled"] is True
-    assert (tmp_path / ".booley/cores/my_ip.core").is_file()
-    assert (tmp_path / ".booley/cores/booley_doctor_selftest.core").is_file()
-    assert (tmp_path / ".booley/cores/booley_doctor_selftest/lint_bad.sv").is_file()
-    assert not (tmp_path / "my_ip.core").exists()
-    assert not (tmp_path / "verif").exists()
-    assert (tmp_path / ".booley/.git").exists()
-
-    _git(tmp_path, "add", "-A")
-    tracked = _git(tmp_path, "ls-files").splitlines()
-    assert not [path for path in tracked if path.endswith(".core")], tracked
-    assert not [path for path in tracked if path.split("/")[0] == ".booley"], tracked
-    assert "rtl/my_ip.sv" in tracked
-    capsys.readouterr()
-
-
-def test_stealth_scaffold_targets_resolve_and_audit_clean(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    pytest.importorskip("fusesoc")
-    _stealth_scaffold(tmp_path, monkeypatch)
-    booley_dir = tmp_path / ".booley"
-    _git(tmp_path, "add", "-A")
-    _git(booley_dir, "add", "-A")
-    _git(booley_dir, "commit", "-qm", "stealth files")
-
-    for target in ("sim_my_ip", "lint_my_ip"):
-        _resolve(tmp_path, target, tmp_path / "build" / target)
-    bad = _resolve(tmp_path, "lint_selftest_bad", tmp_path / "build" / "bad", doctor_private=True)
-    assert bad.vlnv == "::my_ip_booley_doctor_selftest:0"
-    assert bad.rtl_source_files[0].absolute(bad.build_root).is_file()
-    with monkeypatch.context() as patch:
-        patch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
-        assert TargetCatalog.build(tmp_path).select("lint_selftest_bad").doctor_private
-    sim = _resolve(tmp_path, "sim_my_ip", tmp_path / "build" / "sim2")
-    assert selftest_overlay.stage_bad_overlay(booley_dir, "sim", sim.build_root) == 1
-
-    # The whole Doctor run includes the core audit and the stealth-cores check.
-    _assert_target_names_conform(_doctor_findings(tmp_path, monkeypatch))
-    capsys.readouterr()

@@ -37,12 +37,12 @@ _RESOLVE_CHILD = (
 @pytest.fixture
 def checkout_store(tmp_path: Path) -> Path:
     """The session store of the run's checkout (``tmp_path`` is the Project Root)."""
-    return tmp_path / ".booley" / ".runtime" / "bwave" / "bwave_sessions.json"
+    return tmp_path / ".booley" / "build" / "bwave" / "bwave_sessions.json"
 
 
 def _sessions(tmp_path: Path) -> dict[str, dict[str, str]]:
     """The checkout store's entries with each trace joined to the checkout when relative."""
-    store = tmp_path / ".booley" / ".runtime" / "bwave" / "bwave_sessions.json"
+    store = tmp_path / ".booley" / "build" / "bwave" / "bwave_sessions.json"
     sessions = json.loads(store.read_text("utf-8"))
     for entry in sessions.values():
         entry["trace"] = str(tmp_path / entry["trace"])
@@ -54,7 +54,7 @@ def _simulate(launch: Launch, *, failing: frozenset[str], traced: bool) -> Subpr
     failed = bool(failing & set(launch.tests))
     output = f"[SIM_RESULT] {'FAILED' if failed else 'PASSED'}\n"
     if traced:
-        dump = launch.cwd / f"{'+'.join(launch.tests)}.fst"
+        dump = (launch.cwd / launch.work.run_cwd) / f"{'+'.join(launch.tests)}.fst"
         dump.write_bytes(b"waveform")
         output += f"TRACE_OK: {dump}\n"
     return SubprocessResult(returncode=int(failed), stdout=output, duration_s=0.1)
@@ -187,7 +187,7 @@ def test_registration_failure_keeps_the_verdict(
 ):
     for case, failing, exit_code in (("passing", (), 0), ("failing", ("smoke",), 1)):
         checkout = tmp_path / case
-        blocker = checkout / ".booley" / ".runtime" / "bwave"
+        blocker = checkout / ".booley" / "build" / "bwave"
         blocker.parent.mkdir(parents=True)
         blocker.write_text("a file where the store's directory should be", encoding="utf-8")
         caplog.clear()

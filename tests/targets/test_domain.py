@@ -91,14 +91,16 @@ def test_lint_missing_provenance_on_canonical_handle(tmp_path, missing):
 
 
 @pytest.mark.parametrize(
-    "flow,name,eda_tool,requested",
+    "flow,name,eda_tool,requested,retired",
     [
-        ("lint", "synth_vehicle", "yosys", "asic_synthesize"),
-        ("lint", "implementation", "vivado", "fpga_impl"),
-        ("lint", "fpga_top", "verible", "fpga_impl"),
-        ("sim", "sim_control", "verilator", "simulate"),
+        ("lint", "synth_vehicle", "yosys", "synth", "asic_synthesize"),
+        ("lint", "implementation", "vivado", "fpga", "fpga_impl"),
+        ("lint", "fpga_top", "verible", "fpga", "fpga_impl"),
+        ("sim", "sim_control", "verilator", "sim", "simulate"),
     ],
 )
-def test_lint_provenance_does_not_change_other_flow_aliases(flow, name, eda_tool, requested):
+def test_lint_provenance_does_not_change_other_flows(flow, name, eda_tool, requested, retired):
     ref = _ref(flow, eda_tool, name, lint_flow_eda_tool_missing=True)
     assert flow_can_drive(requested, ref)
+    with pytest.raises(ValueError, match="not a target-aware"):
+        flow_can_drive(retired, ref)

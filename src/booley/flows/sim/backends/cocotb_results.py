@@ -1,4 +1,4 @@
-"""Parse cocotb's ``results.xml`` into per-test verdicts (ADR 0034 decision 6).
+"""Parse cocotb's ``results.xml`` into per-test verdicts.
 
 A Cocotb Target has no Simulation Sentinel: the canonical verdict source is the
 JUnit-shaped ``results.xml`` cocotb writes at the path Booley pins via
@@ -34,7 +34,7 @@ Empirical XML states this parser is frozen against (spike S4, cocotb 2.0.1 and 2
 * empty — no ``<testcase>``; cocotb 2.1 omits excluded tests, so a filter
   matching nothing writes ``<testsuites name="cocotb tests" />`` at rc=0;
 * absent — a ``tests.toml`` ID not reported by cocotb never appears in the XML
-  (including a generating function's base name; reactive validation, decision 7);
+  (including a generating function's base name; reactive validation);
 * no file — SIGKILL/segfault, ``ModuleNotFoundError`` (also rc=0!), or any
   crash before cocotb's shutdown handler ran.
 """
@@ -116,8 +116,7 @@ _RENDERED_ID_RULE = (
 # one-line diagnosis (F-6, taxi port). cocotb 2.x prints no such line: see
 # _discovery_import_failure.
 _IMPORT_FAILURE_RE = re.compile(
-    r"Failed to import module\s+(?P<module>[\w.]+)\s*:\s*(?P<error>.+?)\s*$",
-    re.MULTILINE,
+    r"Failed to import module\s+(?P<module>[\w.]+)\s*:\s*(?P<error>.+?)\s*$", re.MULTILINE
 )
 
 # cocotb 2.x lets the exception out of its test discovery, so the console holds a
@@ -258,27 +257,20 @@ def parse_results_xml(path: Path | str) -> CocotbResults:
 
     Missing file, truncated/unparseable XML and an empty testsuite each return
     their explicit non-OK state — the caller maps those to inconclusive
-    (decision 6: the exit code alone decides nothing).
+    (the exit code alone decides nothing).
     """
     path = Path(path)
     if not path.is_file():
-        return CocotbResults(
-            state=STATE_MISSING,
-            detail=f"results.xml not found at {path}",
-        )
+        return CocotbResults(state=STATE_MISSING, detail=f"results.xml not found at {path}")
     try:
         root = ElementTree.parse(path).getroot()
     except ElementTree.ParseError as exc:
         return CocotbResults(
-            state=STATE_UNPARSEABLE,
-            detail=f"results.xml is truncated or malformed: {exc}",
+            state=STATE_UNPARSEABLE, detail=f"results.xml is truncated or malformed: {exc}"
         )
     tests = tuple(_parse_testcase(el) for el in root.iter("testcase"))
     if not tests:
-        return CocotbResults(
-            state=STATE_EMPTY,
-            detail="results.xml contains no testcase entries",
-        )
+        return CocotbResults(state=STATE_EMPTY, detail="results.xml contains no testcase entries")
     return CocotbResults(state=STATE_OK, tests=tests)
 
 
@@ -297,9 +289,7 @@ def _bare_progress_name(logged: str) -> str:
 
 
 def recover_timeout_progress(
-    output: str,
-    selected: list[str],
-    parsed: CocotbResults | None = None,
+    output: str, selected: list[str], parsed: CocotbResults | None = None
 ) -> CocotbResults:
     """Recover completed, active, and not-run tests from cocotb progress lines."""
     # Cocotb 2.x logs <module>.<test>, while XML and selected tests use bare
@@ -351,10 +341,7 @@ def recover_timeout_progress(
         elif name == active:
             tests.append(
                 CocotbTest(
-                    name=name,
-                    module="",
-                    status=VERDICT_FAIL,
-                    failure_text=TIMEOUT_ACTIVE_DETAIL,
+                    name=name, module="", status=VERDICT_FAIL, failure_text=TIMEOUT_ACTIVE_DETAIL
                 )
             )
         elif name in failed:
@@ -416,12 +403,7 @@ def _parse_testcase(el: ElementTree.Element) -> CocotbTest:
         )
     if el.find("skipped") is not None:
         return CocotbTest(name=name, module=module, status="skipped")
-    return CocotbTest(
-        name=name,
-        module=module,
-        status=VERDICT_PASS,
-        elapsed_s=elapsed_s,
-    )
+    return CocotbTest(name=name, module=module, status=VERDICT_PASS, elapsed_s=elapsed_s)
 
 
 def _skip_log_entry(lines: Sequence[str], test: CocotbTest) -> tuple[str, str] | None:
@@ -571,13 +553,12 @@ def _absent_test_detail(name: str, results: CocotbResults) -> str:
 
 
 def reconcile(
-    selected: list[str],
-    results: CocotbResults,
+    selected: list[str], results: CocotbResults
 ) -> list[tuple[str, ReconciledVerdict, str]]:
     """Map every *selected* tests.toml name to ``(name, verdict, detail)``.
 
-    The selected-set reconciliation of ADR 0034 decision 7: every name Booley
-    asked for must come back as a real pass/fail from the XML —
+    Selected-set reconciliation: every name Booley asked for must come back as
+    a real pass/fail from the XML —
 
     * empty file (cocotb 2.1 ran no test the filter matched) → every test
       inconclusive, naming the no-match cause and the rendered-ID rule;

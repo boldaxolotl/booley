@@ -294,10 +294,13 @@ def test_invalid_candidate_preserves_state(tmp_path, running, existing, field) -
     with pytest.raises(HostInstallationError) as caught:
         host_install.register_host_installation(_SOURCE, path=state, update=True)
 
-    assert ("schema" if field == "schema_version" else field) in str(caught.value)
-    assert ("complete source checkout" if field == "revision" else "valid build") in str(
-        caught.value
-    )
+    remedy = "CONTRIBUTING.md#building-a-candidate-wheel"
+    inspection = host_install.inspect_host_installation(_SOURCE)
+    for message in (str(caught.value), inspection.error or ""):
+        assert ("schema" if field == "schema_version" else field) in message
+        assert ("complete source checkout" if field == "revision" else "valid build") in message
+        assert (remedy in message) is (field == "revision")
+        assert ("revision" in message) is (field == "revision")
     if existing:
         assert state.read_bytes() == before
     else:
@@ -416,6 +419,8 @@ def test_read_only_inspection_distinguishes_registration_work(monkeypatch, runni
         assert host_install.host_install_error(source) is not None
     if condition == "conflict":
         assert "--update" in result.error
+    if condition == "invalid":
+        assert "CONTRIBUTING.md#building-a-candidate-wheel" in result.error
     if condition == "inaccessible":
         assert str(source) in result.error
         assert "restore package read access" in result.error
@@ -488,12 +493,7 @@ def test_mismatch_message_unchanged_with_one_distinct_install(
 @_POSIX_ONLY
 @pytest.mark.parametrize(
     "answer",
-    [
-        {"returncode": 3},
-        {"hang_s": 60},
-        {"stdout": "other 1.0\n"},
-        {"stdout": "booley\n"},
-    ],
+    [{"returncode": 3}, {"hang_s": 60}, {"stdout": "other 1.0\n"}, {"stdout": "booley\n"}],
     ids=["failing", "hanging", "other tool", "bare name"],
 )
 def test_mismatch_lists_unreadable_version_as_unknown(

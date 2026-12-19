@@ -71,6 +71,13 @@ def test_report_starting_with_an_indented_table_header_is_deduplicated():
     assert echoed.count("RESULT: FAIL") == 2, "an indented echo is not the verdict"
 
 
+def test_truncated_mid_line_match_does_not_deduplicate_report_text(monkeypatch):
+    monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", "8")
+    text = ReportEncoder().text_result(1, "prefixBLOCKED\n", "", {"report_text": "BLOCKED"})
+    assert "report_text: BLOCKED" in text
+    assert text.count("BLOCKED") == 2
+
+
 def test_unicode_text_retains_historical_character_tail(monkeypatch):
     monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", "3")
     text = ReportEncoder().text_result(0, "αβγδ", "")
@@ -85,27 +92,186 @@ def test_invalid_stream_limits_use_existing_defaults(monkeypatch, value):
     assert "showing last 12000 bytes" in text
 
 
-def test_oversized_implementation_preserves_verdict_metrics_and_recovery_paths():
-    implementation = {
-        "identity": {"flow": "synth", "target": "dut"},
-        "status": {"grade": "fail", "passed": False, "diagnostic_excerpt": "x" * 70000},
-        "metrics": {"area_kge": 12.5, "per_clock": {"clk": {"details": "x" * 70000}}},
-        "conditions": {"comb_loops": 2},
-        "recipe": {"snapshot": "x" * 70000},
-        "artifacts": {"log": "reports/synth/1/run.log"},
-    }
-    report = {"flow": "synth", "passed": False, "implementation": implementation}
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        pytest.param(
+            {
+                "flow": "synth",
+                "target": "dut",
+                "exit_code": 1,
+                "passed": False,
+                "implementation": {
+                    "identity": {"flow": "synth", "target": "dut"},
+                    "status": {
+                        "grade": "fail",
+                        "passed": False,
+                        "diagnostic_excerpt": "x" * 70000,
+                    },
+                    "metrics": {"area_kge": 12.5, "per_clock": {"clk": {"details": "x" * 70000}}},
+                    "conditions": {
+                        "comb_loops": 2,
+                        "warning_summary": {
+                            "total_warnings": 1,
+                            "representatives": [{"message": "w" * 1000}],
+                        },
+                    },
+                    "recipe": {"snapshot": "x" * 70000},
+                    "artifacts": {
+                        "report": "reports/synth/1/targets/dut.json",
+                        "log": "reports/synth/1/run.log",
+                    },
+                },
+            },
+            {
+                "reports": [],
+                "truncated": True,
+                "flow": "synth",
+                "target": "dut",
+                "exit_code": 1,
+                "passed": False,
+                "artifacts": {
+                    "report": "reports/synth/1/targets/dut.json",
+                    "log": "reports/synth/1/run.log",
+                },
+            },
+            id="direct",
+        ),
+        pytest.param(
+            {
+                "flow": "synth",
+                "target": "dut",
+                "exit_code": 1,
+                "passed": False,
+                "detail": {
+                    "implementation": {
+                        "status": {"diagnostic_excerpt": "x" * 70000},
+                        "artifacts": {
+                            "report": "reports/synth/1/targets/dut.json",
+                            "log": "reports/synth/1/run.log",
+                        },
+                    }
+                },
+            },
+            {
+                "reports": [],
+                "truncated": True,
+                "flow": "synth",
+                "target": "dut",
+                "exit_code": 1,
+                "passed": False,
+                "artifacts": {
+                    "report": "reports/synth/1/targets/dut.json",
+                    "log": "reports/synth/1/run.log",
+                },
+            },
+            id="detail-direct",
+        ),
+        pytest.param(
+            {
+                "flow": "synth",
+                "exit_code": 1,
+                "passed": False,
+                "detail": {
+                    "dut": {
+                        "artifacts": {
+                            "log": "reports/synth/1/legacy.log",
+                            "live_dirs": {"work": "runs/synth/dut"},
+                        }
+                    },
+                    "implementation": {
+                        "schema_version": 1,
+                        "targets": ["dut"],
+                        "results": {
+                            "dut": {
+                                "status": {
+                                    "grade": "fail",
+                                    "passed": False,
+                                    "diagnostic_excerpt": "x" * 70000,
+                                },
+                                "metrics": {"area_kge": 12.5},
+                                "artifacts": {
+                                    "report": "reports/synth/1/targets/dut.json",
+                                    "log": "reports/synth/1/targets/dut.log",
+                                    "live_dirs": {"work": "runs/synth/dut"},
+                                },
+                            }
+                        },
+                    },
+                },
+            },
+            {
+                "reports": [],
+                "truncated": True,
+                "flow": "synth",
+                "exit_code": 1,
+                "passed": False,
+                "artifacts": {
+                    "dut": {
+                        "report": "reports/synth/1/targets/dut.json",
+                        "log": "reports/synth/1/targets/dut.log",
+                        "live_dirs": {"work": "runs/synth/dut"},
+                    }
+                },
+            },
+            id="synth-aggregate",
+        ),
+        pytest.param(
+            {
+                "flow": "fpga",
+                "exit_code": 1,
+                "passed": False,
+                "detail": {
+                    "artifacts": {
+                        "board": {
+                            "log": "reports/fpga/1/targets/board/run.log",
+                            "live_dirs": {"work": "runs/fpga/board"},
+                        }
+                    },
+                    "implementation": {
+                        "schema_version": 1,
+                        "targets": ["board"],
+                        "results": {
+                            "board": {
+                                "status": {
+                                    "grade": "fail",
+                                    "passed": False,
+                                    "diagnostic_excerpt": "x" * 70000,
+                                },
+                                "metrics": {"lut_count": 123},
+                                "artifacts": {
+                                    "report": "reports/fpga/1/targets/board.json",
+                                    "live_dirs": {"work": "runs/fpga/board"},
+                                },
+                            }
+                        },
+                    },
+                },
+            },
+            {
+                "reports": [],
+                "truncated": True,
+                "flow": "fpga",
+                "exit_code": 1,
+                "passed": False,
+                "artifacts": {
+                    "board": {
+                        "log": "reports/fpga/1/targets/board/run.log",
+                        "live_dirs": {"work": "runs/fpga/board"},
+                        "report": "reports/fpga/1/targets/board.json",
+                    }
+                },
+            },
+            id="fpga-aggregate",
+        ),
+    ],
+)
+def test_oversized_implementation_falls_back_to_verdict_and_artifacts(report, expected):
     before = copy.deepcopy(report)
 
     payload = ReportEncoder().structured_report(report)
 
-    assert payload["passed"] is False
-    assert payload["truncated"] is True
-    assert payload["artifacts"]["log"] == "reports/synth/1/run.log"
-    assert payload["implementation"]["metrics"]["area_kge"] == 12.5
-    assert payload["implementation"]["conditions"]["comb_loops"] == 2
-    assert "per_clock" not in payload["implementation"]["metrics"]
-    assert len(json.dumps(payload).encode()) <= STRUCTURED_LIMIT
+    assert payload == expected
     assert report == before
 
 
@@ -151,7 +317,11 @@ def test_sim_projection_drops_the_per_test_run_metrics_of_each_record():
         "flow": "sim",
         "detail": {
             "records": {
-                "dut": {"grade": "pass", "metrics": {"per_test": {"cycle_count": {"t": 1}}}}
+                "dut": {
+                    "grade": "pass",
+                    "metrics": {"per_test": {"cycle_count": {"t": 1}}},
+                    "sim_metrics": {"per_test": {"cycle_count": {"t": 1}}},
+                }
             }
         },
     }

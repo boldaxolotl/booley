@@ -6,11 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from booley.eda.config import (
-    EdaConfig,
-    EdaConfigError,
+from booley.config.eda import EdaConfig, EdaConfigError, parse_eda_config
+from booley.eda.provisioning.configuration import (
     load_eda_config,
-    parse_eda_config,
     validate_host_provisioning_platform,
 )
 
@@ -44,9 +42,10 @@ def test_windows_accepts_only_image_provisioning(provisioning: str, match: str |
     "raw,match",
     [
         ({"quartus": {}}, "unsupported EDA kind"),
-        (
+        pytest.param(
             {"vivado": {"provisioning": "host", "installation": "vivado_2025_2"}},
-            "installation is retired",
+            r"unknown key\(s\): installation",
+            id="installation",
         ),
     ],
 )
@@ -61,10 +60,9 @@ def test_load_eda_config_uses_external_project_data_dir(
     project = tmp_path / "rtl"
     data = tmp_path / "private-project-data"
     project.mkdir()
-    data.mkdir()
-    (data / "booley.toml").write_text(
-        '[eda.vivado]\nprovisioning = "host"\n',
-        encoding="utf-8",
+    (data / "config").mkdir(parents=True)
+    (data / "config" / "booley.toml").write_text(
+        '[eda.vivado]\nprovisioning = "host"\n', encoding="utf-8"
     )
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     monkeypatch.setattr("booley.eda.provisioning.configuration.sys.platform", "linux")

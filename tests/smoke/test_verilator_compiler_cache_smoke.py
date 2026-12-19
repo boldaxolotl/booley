@@ -28,7 +28,6 @@ from booley.flows.sim.compiler_cache import (
     resolve_policy,
 )
 from booley.flows.sim.execution import SimulationExecution, SimulationOptions
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.compiler_cache import COMPILER_CACHE_RELATIVE, COMPILER_CACHE_ROOT_ENV
 from booley.targets.catalog import TargetCatalog
 
@@ -42,9 +41,9 @@ _TOOL_TIMEOUT_S = 10 * hang_guard_s()
 def _write_project(root: Path, revision: int) -> Path:
     """Write a one-Target Verilator Project whose RTL drives *revision*."""
     data = root / ".booley"
-    data.mkdir(parents=True, exist_ok=True)
-    (data / "booley.toml").write_text('[project]\nname="compiler-cache-smoke"\n')
-    (data / "tests.toml").write_text('[sim]\ntests=["check"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text('[project]\nname="compiler-cache-smoke"\n')
+    (data / "config" / "tests.toml").write_text('[sim]\ntests=["check"]\n')
     _write_rtl(root, revision)
     (root / "top.sv").write_text(
         "module top;\n"
@@ -108,9 +107,7 @@ def _simulate(root: Path) -> str:
 
     def invoke(command: list[str], *, timeout: int, cwd: Path | None = None) -> SubprocessResult:
         result = run_bounded_child(
-            command,
-            cwd=cwd or root,
-            timeout=min(timeout + 4 * hang_guard_s(), _TOOL_TIMEOUT_S),
+            command, cwd=cwd or root, timeout=min(timeout + 4 * hang_guard_s(), _TOOL_TIMEOUT_S)
         )
         outputs.append(result.stdout + result.stderr)
         return SubprocessResult(
@@ -134,7 +131,6 @@ def test_rtl_edit_is_reflected_while_unchanged_objects_hit_cache(tmp_path, monke
     root = tmp_path / "project"
     data = _write_project(root, revision=1)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     cache_dir = data / COMPILER_CACHE_RELATIVE
     monkeypatch.setenv(COMPILER_CACHE_ROOT_ENV, str(cache_dir))
 
@@ -162,10 +158,7 @@ def _cached_build(root: Path, revision: int, cache_dir: Path) -> str:
     build_root = root / "obj_dir"
     policy = resolve_policy(root, {COMPILER_CACHE_ROOT_ENV: str(cache_dir)})
     managed = compose_environment(policy, {}, ambient=os.environ, build_root=build_root)
-    environment = {
-        **os.environ,
-        **execution_environment(policy, managed, ambient=os.environ),
-    }
+    environment = {**os.environ, **execution_environment(policy, managed, ambient=os.environ)}
     assert environment["OBJCACHE"] == "ccache"
     run_bounded_child(
         [

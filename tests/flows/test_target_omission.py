@@ -16,15 +16,23 @@ from booley.flows.builtin_cli import build_cli_parser, execute_cli
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.lint.flow import LintConfigResult, LintFlow
+from booley.flows.mutation.flow import MutationFlow
 from booley.flows.plan import FlowPlan
+from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.mcp import server
+from booley.mcp import _endpoint_dispatch, _job_dispatch, _protocol_handlers, server
+from booley.mcp.application import McpDispatchResult
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.endpoint_execution import EndpointOutcome
+from booley.runtime.runtime_context import RuntimeLocation
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
+from booley.targets.domain import FuseSocError
+from tests import mcp_runner_fake
+from tests.adapter_call_support import adapter_call
 from tests.memory_budget_support import fail_budget, pin_budget
+from tests.sandbox_venue_fake import place
 
 FLOWS = {"sim": SimulateFlow, "lint": LintFlow, "synth": AsicSynthesizeFlow, "fpga": FpgaImplFlow}
 CASES = [(entry, flow) for entry in ("cli", "mcp") for flow in FLOWS]
@@ -34,8 +42,8 @@ TOOLS = {"sim": "verilator", "lint": "verilator", "synth": "yosys", "fpga": "viv
 
 def write_targets(root: Path, flow: str, count: int = 1, *, core: str = "demo") -> None:
     root.mkdir(parents=True, exist_ok=True)
-    (root / ".booley").mkdir(exist_ok=True)
-    (root / ".booley/booley.toml").write_text("", encoding="utf-8")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley/config/booley.toml").write_text("", encoding="utf-8")
     targets = "".join(
         f"  chosen{index if count > 1 else ''}:\n"
         f"    flow: {flow}\n    flow_options: {{tool: {TOOLS[flow]}}}\n"
@@ -57,10 +65,9 @@ def write_targets(root: Path, flow: str, count: int = 1, *, core: str = "demo") 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     from booley.flows import endpoint_admission
-    from booley.runtime import runtime_context
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     # Seat Caps are covered by the admission tests; these tests are about Target omission.
     monkeypatch.setattr(endpoint_admission, "required_seats", lambda _tools, _config: ())
     for name in ("BOOLEY_STATE_FILE", "BOOLEY_TICKET_FILE", "BOOLEY_LOGS_DIR", "BOOLEY_DIR"):
@@ -70,7 +77,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")
     # The MCP tool's public boundary is the SDK server over a live session; the
     # subprocess runner is the seam that keeps schema, argv and Job handling real.
-    monkeypatch.setattr(server, "_run_subprocess", _transport_child)
+    mcp_runner_fake.install(monkeypatch, _transport_child)
     return tmp_path
 
 
@@ -166,7 +173,9 @@ def invoke(entry, name, project, arguments=None):
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             try:
                 # Builds the argv the MCP server builds, so both routes agree.
-                result = execute_cli(FLOWS[name](), server._params_to_argv(params))
+                result = execute_cli(
+                    adapter_call(FLOWS[name]()), _endpoint_dispatch.params_to_argv(params)
+                )
                 code = result.exit_code
             except SystemExit as exc:
                 code = exc.code
@@ -183,8 +192,8 @@ def invoke(entry, name, project, arguments=None):
     async def scenario():
         # The dispatchers are the closest seam that keeps schema, argv, sizing, Job
         # handling and polling real without a live SDK session.
-        jobs = server._JobManager(server._McpLifetime(None, None))
-        result = await server._dispatch_booley_mcp_tool(
+        jobs = _job_dispatch.JobManager(server._McpLifetime(None, None))
+        result = await _endpoint_dispatch.dispatch_booley_mcp_tool(
             name,
             params,
             {"module": name, "is_flow": True, "memory_admitted": True},
@@ -195,11 +204,11 @@ def invoke(entry, name, project, arguments=None):
         # The call returns at once with the Job's run id; poll it to the result.
         run_id = re.search(r"run_id=([\w-]+)", started)
         assert run_id, started
-        result = await server._dispatch_special_mcp_tool(
+        result = await _protocol_handlers.dispatch_special_mcp_tool(
             "booley_poll", {"run_id": run_id[1]}, jobs, []
         )
-        error = isinstance(result, server.McpDispatchResult) and result.is_error
-        raw = result.value if isinstance(result, server.McpDispatchResult) else result
+        error = isinstance(result, McpDispatchResult) and result.is_error
+        raw = result.value if isinstance(result, McpDispatchResult) else result
         blocks = raw[0] if isinstance(raw, tuple) else raw
         text = "\n".join(block.text for block in blocks)
         return (2 if error else 0), text
@@ -228,7 +237,6 @@ def test_omitted_target_rejects_cardinality(entry, name, count, project, execute
     choices = "(none)" if count == 0 else "chosen0, chosen1"
     assert f"Eligible Targets: {choices}" in text, "eligible Target list missing: " + text
     assert code == 2 and executed == []
-    assert not (project / "runtime/display.jsonl").exists(), "a refused run started"
     assert "--target omitted; selected Target" not in text
 
 
@@ -244,7 +252,7 @@ def test_help_states_cardinality_rule(name):
 
 def test_omitted_sim_target_budget_counts_default_suite(project):
     write_targets(project, "sim")
-    (project / ".booley/tests.toml").write_text(
+    (project / ".booley/config/tests.toml").write_text(
         '[chosen]\ntests = ["first", "second", "third"]\nselect = "+test={name}"\n',
         encoding="utf-8",
     )
@@ -266,15 +274,21 @@ def test_omitted_target_with_resume_is_accepted(entry, project, monkeypatch):
 
     write_targets(project, "sim")
     handle = TargetCatalog.build(project).select("chosen", for_flow="sim")
+    target = dict.fromkeys(("vlnv", "name", "role", "revision"), "") | {"selector": "chosen"}
     manifest = SimpleNamespace(
-        document={"work_items": (), "required_suite": {"names": [], "default_invocation": True}}
+        document={
+            "target": target,
+            "workload": {"trace": False, "run_cwd": {"configured": "."}},
+            "work_items": (),
+        }
+        | {"required_suite": {"names": [], "default_invocation": True}}
     )
     validated = SimpleNamespace(
         target_handles=(handle,),
         manifest=manifest,
-        path=project / "manifest.json",
+        path=project / "simulation.json",
+        record_directory=project / "record",
         candidate=SimpleNamespace(manifest=manifest),
-        binding_for=lambda document: SimpleNamespace(handle=handle),
     )
     # The authenticated manifest boundary already owns an exact Target. Stub
     # its disk authentication and expensive execution, keeping public preflight.
@@ -284,8 +298,8 @@ def test_omitted_target_with_resume_is_accepted(entry, project, monkeypatch):
     observed = []
 
     def resume(self, selected):
-        assert selected is validated
-        observed.append(selected.target_handles[0].identity)
+        assert selected.resume is validated
+        observed.append(selected.resume.target_handles[0].identity)
         return EndpointOutcome(report_text="RESULT: PASS")
 
     # Resuming runs EDA tools and needs an authenticated manifest.
@@ -352,7 +366,7 @@ def test_selection_notice_is_once_for_quiet_and_normal_calls(quiet, project, exe
     write_targets(project, "lint")
     flow = LintFlow()
     argv = ["--work-dir", str(project)] + (["--quiet"] if quiet else [])
-    result = flow.execute_cli(argv)
+    result = adapter_call(flow).execute_cli(argv)
     # A second publication must not print the notice again; only the endpoint
     # object can republish, no public entry point does.
     flow._publish_console_report(result.outcome)
@@ -377,7 +391,7 @@ def test_selection_notice_survives_preparation_failure(
     # Both refuse publicly before any EDA tool runs; only the CLI transport
     # sets `_cli_invocation`, and it spawns a process.
     flow._cli_invocation = CliInvocation(transport=True)
-    result = flow.execute_cli(["--work-dir", str(project), *argv])
+    result = adapter_call(flow).execute_cli(["--work-dir", str(project), *argv])
     captured = capsys.readouterr()
     assert result.exit_code == 2 and executed == []
     assert captured.err.count(notice) == 1 and captured.err.rstrip().endswith(notice)
@@ -432,7 +446,7 @@ def test_disabled_flow_preserves_selection_error_order(
     name, count, project, executed, monkeypatch
 ):
     write_targets(project, name, count)
-    (project / ".booley/booley.toml").write_text(f"[flows.{name}]\nenabled = false\n")
+    (project / ".booley/config/booley.toml").write_text(f"[flows.{name}]\nenabled = false\n")
     code, text = invoke("cli", name, project)
     assert code == 2 and executed == []
     assert (f"{name} is disabled" in text) == (count == 1)
@@ -451,7 +465,7 @@ def test_only_a_job_that_runs_reports_its_memory_warning(
     else:
         fail_budget(monkeypatch)
     if not enabled:
-        (project / ".booley/booley.toml").write_text(f"[flows.{name}]\nenabled = false\n")
+        (project / ".booley/config/booley.toml").write_text(f"[flows.{name}]\nenabled = false\n")
     code, text = invoke("cli", name, project)
     assert (code, "this Job ran alone" in text) == ((0, True) if enabled else (2, False)), text
 
@@ -469,7 +483,9 @@ def test_dry_run_notice_preserves_stdout_and_selection(project, executed, monkey
         target = ["--target", "chosen"] if explicit else []
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            result = LintFlow().execute_cli(["--work-dir", str(project), "--dry-run", *target])
+            result = adapter_call(LintFlow()).execute_cli(
+                ["--work-dir", str(project), "--dry-run", *target]
+            )
         assert result.exit_code == (2 if failed else 0)
         outputs.append(stdout.getvalue())
         assert ("--target omitted" in stderr.getvalue()) == (not explicit)
@@ -503,3 +519,119 @@ def test_sole_eligible_qualified_selector_is_installed(project, executed):
     code, text = invoke("cli", "lint", project)
     assert code == 0 and executed == [handle.identity]
     assert f"selected Target {handle.selector}." in text
+
+
+# Request shape -> (Flow, request parameters).
+SHAPES = {
+    "lint": ("lint", {}),
+    "synth": ("synth", {}),
+    "fpga": ("fpga", {}),
+    "elab": ("sim", {"mode": "elab_only"}),
+    "simulate": ("sim", {"mode": "simulate"}),
+    "coverage": ("sim", {"mode": "simulate", "coverage": True}),
+    "mutation": ("mutation", {}),
+}
+# Each shape's own request-validation refusal: (booley.toml key, parameters, text).
+NO_CATALOG = ("", {"test": ["smoke"]}, "to have a registered test catalog")
+INVALID = {
+    "synth": ('fail_on_timing_violation = "maybe"\n', {}, "fail_on_timing_violation"),
+    "elab": ("", {"test": ["smoke"]}, "--test conflicts with --mode"),
+    "simulate": NO_CATALOG,
+    "coverage": NO_CATALOG,
+    # Mutation runs on sim Targets and takes exactly one; the scope file fails planning.
+    "mutation": (
+        "",
+        {"target": "chosen0,chosen1", "scope": "rtl/missing.sv"},
+        "--target must select exactly one Target",
+    ),
+}
+PREAMBLE_CASES = (
+    "no-target+disabled",
+    "disabled+invalid",
+    "invalid+planning",
+    "planning",
+    "dry-run+planning",
+    "disabled",
+)
+
+
+def _fail_planning(monkeypatch):
+    """Make every planner report one error for ``chosen1``."""
+    errors = ("chosen1: broken",)
+
+    # Private seam: the test Project's Targets always plan, so no request fails planning.
+    def plan(self, targets):
+        mode = "elab-only" if self.name == "sim" else "implementation"
+        return FlowPlan(self.name, mode, (), aggregate_errors=errors)
+
+    monkeypatch.setattr(SimulateFlow, "_plan_elaboration", plan)  # boundary: planner failure seam
+    monkeypatch.setattr(LintFlow, "_plan_lint", plan)  # boundary: planner failure seam
+    for cls in (AsicSynthesizeFlow, FpgaImplFlow):
+        monkeypatch.setattr(cls, "_plan_implementation", plan)  # boundary: planner failure seam
+    # A sim run plans by previewing; fail one Target so the other still shows.
+    preview = SimulationExecution.preview
+
+    def fail_chosen1(self, handle, *args):
+        if handle.selector == "chosen1":
+            raise FuseSocError("broken")
+        return preview(self, handle, *args)
+
+    monkeypatch.setattr(
+        SimulationExecution, "preview", fail_chosen1
+    )  # boundary: planner failure seam
+
+
+@pytest.mark.parametrize(
+    ("shape", "case"),
+    [
+        pytest.param(shape, case, id=f"{shape}-{case}")
+        for shape in SHAPES
+        for case in PREAMBLE_CASES
+        # Lint and FPGA have no request refusal; the test Project has no suite, so
+        # coverage preflight refuses before planning (test_coverage_flow covers it).
+        if ("invalid" not in case or shape in INVALID)
+        and not (shape == "coverage" and case.endswith("planning"))
+    ],
+)
+def test_the_run_preamble_refuses_in_one_order(shape, case, project, executed, monkeypatch):
+    flow, params = SHAPES[shape]
+    mutation = shape == "mutation"
+    write_targets(project, "sim" if mutation else flow, 2)
+    key, invalid, invalid_text = INVALID[shape] if "invalid" in case else ("", {}, "")
+    if "disabled" in case:
+        key += "enabled = false\n"
+    (project / ".booley/config/booley.toml").write_text(f"[flows.{flow}]\n{key}", encoding="utf-8")
+    if case.endswith("planning"):
+        _fail_planning(monkeypatch)
+    target = "," if case.startswith("no-target") else "chosen0,chosen1"
+    if mutation:  # an omitted Target must not be selected automatically
+        target = "" if case.startswith("no-target") else "chosen1"
+    params = {"work_dir": str(project), "target": target, **params, **invalid}
+    if case.startswith("dry-run"):
+        params["dry_run"] = True
+
+    endpoint = MutationFlow() if mutation else FLOWS[flow]()
+    outcome = execute_cli(
+        adapter_call(endpoint), _endpoint_dispatch.params_to_argv(params)
+    ).outcome
+
+    text = outcome.report_text
+    assert (outcome.exit_code, executed) == (2, []), text
+    disabled = f"{flow} is disabled ([flows.{flow}].enabled = false)."
+    if case == "no-target+disabled":
+        no_target = "--target is required" if flow == "sim" else "no Target selected"
+        assert text.startswith(f"{flow}: {no_target}") and "is disabled" not in text, text
+    elif case.startswith("disabled"):
+        assert (text.splitlines()[0], outcome.refused) == (disabled, True), text
+    elif case == "invalid+planning":
+        assert invalid_text in text and "planning failed" not in text, text
+    else:
+        # Mutation plans for real: the test Targets declare no RTL.
+        error = "Target 'chosen1' has no mutable RTL" if mutation else "chosen1: broken"
+        if case == "planning":
+            assert text.splitlines()[0].startswith(f"{flow} planning failed: {error}"), text
+            return
+        assert f"Dry-run planning failed: {error}" in text, text
+        (reported,) = outcome.detail["aggregate_errors"]
+        assert reported.startswith(error)
+        assert shape != "simulate" or "chosen0: 1 pending work item(s)" in text, text

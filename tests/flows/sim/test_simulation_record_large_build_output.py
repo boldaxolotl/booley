@@ -19,13 +19,13 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import RECORD_MAX_BYTES, canonical_json_bytes
-from booley.flows.sim.record.serial_execution import (
+from booley.flows.sim.record.store_records import (
     BUILD_EXECUTION_TEXT_HEAD_CHARS,
     BUILD_EXECUTION_TEXT_TAIL_CHARS,
     bounded_build_execution_document,
 )
-from booley.flows.sim.record.store import _validate_build_execution_document
 from booley.flows.sim.request import SimRequest
 from tests.flows.sim.simulation_record_test_support import _build_execution
 from tests.flows.sim.test_verilator_build_reuse_record import _configure, flow_project
@@ -40,9 +40,9 @@ _NOISE_BYTES = RECORD_MAX_BYTES + 512 * 1024
 
 # Prints a recognizable head, a large middle, and a recognizable tail on both
 # streams before handing over to the real fake Verilator. Identity probes
-# (``--getenv``) stay silent so only the compile step is noisy.
+# (``--getenv`` and ``--version``) stay silent so only the compile step is noisy.
 _NOISY_VERILATOR = f"""#!/bin/sh
-if [ "$1" != "--getenv" ]; then
+if [ "$1" != "--getenv" ] && [ "$1" != "--version" ]; then
   python3 - <<'EOF'
 import sys
 for stream in (sys.stdout, sys.stderr):
@@ -88,14 +88,11 @@ _posix_only = pytest.mark.skipif(
 
 
 @_posix_only
-@pytest.mark.parametrize(
-    "access", [(), ('pre_sim_build_access = "legacy-per-test"',)], ids=["shared", "legacy"]
-)
 def test_flow_sim_with_build_output_over_record_ceiling_passes(
-    flow_project: Path, tmp_path: Path, access: tuple[str, ...]
+    flow_project: Path, tmp_path: Path
 ) -> None:
     """The compile record stays readable; the full output survives in run.log."""
-    _configure(flow_project, *access)
+    _configure(flow_project)
     _make_verilator_noisy(flow_project)
     run = _run_flow_sim(flow_project, tmp_path / "reports")
 
@@ -118,6 +115,12 @@ def test_flow_sim_with_build_output_over_record_ceiling_passes(
     logs = [path for path in run.rglob("run.log") if "NOISE-MIDDLE" in path.read_text("utf-8")]
     assert logs, "no run.log kept the full compiler output"
     assert all(path.stat().st_size > 2 * _NOISE_BYTES for path in logs)
+
+    attempt = json.loads((record_path.parents[1] / "build-attempt.json").read_bytes())
+    recovered = SimulatorBundleStore(run / "targets/sim/record").recover_shared_build(
+        attempt["build_variant_id"], attempt["producer_invocation_id"]
+    )
+    assert recovered is not None and recovered.build_execution == document
 
 
 def _record_with(text: str) -> dict[str, object]:
@@ -163,5 +166,3 @@ def test_worst_case_escaping_stays_under_the_record_ceiling() -> None:
     bounded = bounded_build_execution_document(_record_with("\x01" * (4 * RECORD_MAX_BYTES)))
     raw = canonical_json_bytes(bounded)
     assert len(raw) < RECORD_MAX_BYTES
-    # Private seam: readers validate it only while loading a published shared build.
-    _validate_build_execution_document(json.loads(raw))

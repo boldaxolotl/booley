@@ -10,16 +10,22 @@ on:
       - ".dockerignore"
       - ".github/actions/free-runner-disk/**"
       - ".github/actions/prepare-picorv32-demo/**"
-      - ".github/ci/requirements-build.txt"
+      - ".github/actions/packaging-tools/**"
+      - ".github/ci/requirements-build.lock"
       - ".github/ci/constraints.txt"
       - ".github/contracts/picorv32-demo.toml"
       - ".github/contracts/session-runtime.toml"
+      - ".github/scripts/demo_contract_codec.py"
       - ".github/scripts/docker_base_contract.py"
+      - ".github/scripts/dockerfile_syntax.py"
       - ".github/scripts/export_demo_contract.py"
       - ".github/scripts/picorv32_ci_inputs.py"
       - ".github/scripts/picorv32_demo_contract.py"
       - ".github/scripts/riscv_candidate.sh"
+      - ".github/scripts/retry.sh"
       - ".github/scripts/riscv_tooling.py"
+      - ".github/scripts/select_runtime_base.sh"
+      - ".github/scripts/toolchain_provenance.py"
       - ".github/scripts/validate_installed_artifact.py"
       - ".github/scripts/verify_picorv32_demo.sh"
       - ".github/scripts/run_picorv32_ci_demo.sh"
@@ -32,21 +38,13 @@ on:
       - "src/booley/agent_workspace/**"
       - "src/booley/audit/**"
       - "src/booley/config/**"
-      - "src/booley/commit_policy/**"
       - "src/booley/core/**"
       - "src/booley/data/docker/**"
       - "src/booley/data/edalize/**"
       - "src/booley/data/__init__.py"
-      - "src/booley/dev_support/__init__.py"
-      - "src/booley/dev_support/commit_msg_utils.py"
-      - "src/booley/dev_support/demo_contract.py"
-      - "src/booley/dev_support/demo_contract_codec.py"
-      - "src/booley/dev_support/toolchain_provenance.py"
-      - "src/booley/dev_support/validate_commit_msg.py"
       - "src/booley/eda/**"
       - "src/booley/evidence/**"
       - "src/booley/review/**"
-      - "src/booley/feedback/**"
       - "src/booley/flows/**"
       - "src/booley/fusesoc/**"
       - "src/booley/harness/**"
@@ -74,6 +72,8 @@ concurrency:
 
 env:
   CONTRACT: .github/contracts/picorv32-demo.toml
+  # Network retries for package downloads (#4420): pip backs off about 4 minutes.
+  PIP_RETRIES: "10"
 
 jobs:
   # Decide where the demo's stable base comes from, with the contract test the
@@ -90,12 +90,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      build: ${{ steps.decide.outputs.publish }}
-      image: ${{ steps.published.outputs.image }}
+      build: ${{ steps.select.outputs.build }}
+      image: ${{ steps.select.outputs.image }}
 
     steps:
       - name: Check out Booley
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -105,23 +107,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Decide whether the published base already has this contract
-        id: decide
-        run: |
-          python .github/scripts/docker_base_contract.py --repo . \
-            --publish-decision ghcr.io/boldaxolotl/booley-sandbox-base:main \
-            --github-output "${GITHUB_OUTPUT}"
-
-      # Pin the exact base the decision saw: a publisher promoting a new
-      # `main` meanwhile cannot change what the demo job builds on.
-      - name: Resolve the published stable base
-        id: published
-        if: steps.decide.outputs.publish != 'true'
-        run: |
-          python .github/scripts/docker_base_contract.py --repo . \
-            --resolver remote \
-            --resolve-image ghcr.io/boldaxolotl/booley-sandbox-base:main \
-            --github-output "${GITHUB_OUTPUT}"
+      # One lookup pins the exact base the decision saw: a publisher promoting
+      # a new `main` meanwhile cannot change what the demo job builds on.
+      - name: Select compatible stable runtime base
+        id: select
+        env:
+          PUBLISHED_BASE: ghcr.io/boldaxolotl/booley-sandbox-base:main
+        run: bash .github/scripts/select_runtime_base.sh "${PUBLISHED_BASE}"
 
   # The demo runs the commit's source in a RISC-V Sandbox image built from the
   # same commit (#3590), never in the last released image: that image lags
@@ -148,11 +140,13 @@ jobs:
 
       - name: Check out Booley
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Free unused runner disk
-        uses: ./.github/actions/free-runner-disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 # zizmor: ignore[cache-poisoning] read-only validation job; no release artifact is built from its cache
         id: setup-python
         with:
           python-version: "3.13"
@@ -160,7 +154,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             .github/ci/constraints.txt
-            .github/ci/requirements-build.txt
+            .github/ci/requirements-build.lock
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -170,7 +164,7 @@ jobs:
 
       - name: Prepare exact reviewed demo contract
         id: demo
-        uses: ./.github/actions/prepare-picorv32-demo
+        uses: ./.github/actions/prepare-picorv32-demo # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           contract: ${{ env.CONTRACT }}
 
@@ -183,14 +177,20 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # The candidate carries this commit's wheel, as the Tests workflow's
-      # build-dist job builds it. The stamp files are removed again so none
+      # build-dist job builds it. The stamp file is removed again so it never
       # leaks into the /booley-source checkout the demo mounts.
-      - name: Build development wheel
+      - name: Install hash-verified packaging tools
+        id: packaging
+        uses: ./.github/actions/packaging-tools # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      - name: Build candidate wheel
+        env:
+          PACKAGING_PYTHON: ${{ steps.packaging.outputs.python }}
+          PACKAGING_WHEELS: ${{ steps.packaging.outputs.wheels }}
         run: |
-          pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.DEVELOPMENT_WHEEL)'
-          trap 'rm -rf build src/*.egg-info; rm -f src/booley/_build_commit.py src/booley/data/development-build-context.tar.gz' EXIT
-          python -m build --wheel
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
+          trap 'rm -rf build src/*.egg-info; rm -f src/booley/_build_commit.py' EXIT
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="${PACKAGING_WHEELS}" "${PACKAGING_PYTHON}" -m build --wheel
 
       # ADR 0070: the published RISC-V tooling stage, or a local build.
       - name: Resolve RISC-V tooling source
@@ -206,7 +206,11 @@ jobs:
         run: |
           python .github/scripts/docker_base_contract.py \
             --repo . --github-output "${GITHUB_OUTPUT}"
-          echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+          image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+          {
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "image_input_hash=${image_input_hash}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Select compatible stable runtime base
         id: runtime-base
@@ -214,16 +218,7 @@ jobs:
         env:
           BUILD_STABLE_BASE: ${{ needs.base-plan.outputs.build == 'true' }}
           PUBLISHED_BASE: ${{ needs.base-plan.outputs.image }}
-        run: |
-          if [[ "${BUILD_STABLE_BASE}" == "true" ]]; then
-            echo "build=true" >> "${GITHUB_OUTPUT}"
-            echo "image=booley-runtime-base:ci" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          python .github/scripts/docker_base_contract.py --repo . \
-            --resolver remote --resolve-image "${PUBLISHED_BASE}" \
-            --github-output "${GITHUB_OUTPUT}"
-          echo "build=false" >> "${GITHUB_OUTPUT}"
+        run: bash .github/scripts/select_runtime_base.sh "${PUBLISHED_BASE}"
 
       - name: Build changed stable runtime base locally
         if: steps.runtime-base.outputs.build == 'true'
@@ -237,16 +232,34 @@ jobs:
             BOOLEY_BASE_SOURCE_REVISION=${{ github.sha }}
             BOOLEY_BASE_CONTRACT=${{ steps.base-contract.outputs.contract }}
             BOOLEY_BASE_BUILT_AT=${{ steps.base-contract.outputs.built_at }}
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.base-contract.outputs.image_input_hash }}
           cache-from: type=gha,scope=sandbox-runtime-base
 
       - name: Build candidate from changed stable base
         if: steps.runtime-base.outputs.build == 'true'
         shell: bash
         run: |
+          parent_id="$(docker image inspect booley-runtime-base:ci --format '{{.Id}}')"
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${parent_id}")"
           docker buildx build --builder default --load \
+            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
             --file src/booley/data/docker/Dockerfile.substrate \
             --tag booley-standard-substrate:ci \
             --build-context booley-runtime-base=docker-image://booley-runtime-base:ci .
+
+      - name: Compute standard substrate schema-1 input hash
+        id: substrate-contract
+        if: steps.runtime-base.outputs.build != 'true'
+        shell: bash
+        env:
+          RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
+        run: |
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+            --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
+          echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
 
       # Restores the trusted main-branch cache; this job never writes it.
       - name: Build candidate from published stable base
@@ -257,6 +270,10 @@ jobs:
           file: src/booley/data/docker/Dockerfile.substrate
           build-contexts: |
             booley-runtime-base=docker-image://${{ steps.runtime-base.outputs.image }}
+          build-args: |
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.substrate-contract.outputs.input_hash }}
+            BOOLEY_IMAGE_PARENT_ID=${{ steps.runtime-base.outputs.image }}
           load: true
           tags: booley-standard-substrate:ci
           cache-from: type=gha,scope=sandbox-substrate

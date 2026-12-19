@@ -88,10 +88,7 @@ def test_authenticated_build_publishes_execution_before_blocking_invoker(tmp_pat
             ),
         )
         outcome = run_prepared_group(
-            execution,
-            handle,
-            attempt_root=handle.project_root / "attempt",
-            copy_build_root=True,
+            execution, handle, attempt_root=handle.project_root / "attempt", copy_build_root=True
         )
     assert outcome.passed
     assert len(observations) == 2
@@ -133,9 +130,9 @@ def test_concurrent_attempts_retain_results_and_close_before_late_event(tmp_path
 
     original = live_progress.write_progress_json
 
-    def publish(*args, **kwargs):
-        writes.append(kwargs.get("lock_timeout_s"))
-        original(*args, **kwargs)
+    def publish(path, document):
+        writes.append("active" in document)
+        original(path, document)
 
     monkeypatch.setattr(live_progress, "write_progress_json", publish)
 
@@ -198,20 +195,22 @@ def test_terminal_retry_remains_possible_after_event_admission_closes(tmp_path, 
     assert "active" not in json.loads(path.read_text())
 
 
-def test_advisory_lock_failures_retry_without_changing_checkpoint_authority(tmp_path, monkeypatch):
+def test_advisory_write_failures_retry_without_changing_checkpoint_authority(
+    tmp_path, monkeypatch
+):
     from booley.flows.sim import live_progress
 
     path = tmp_path / "progress.json"
     sink = LiveProgressSink(path, tmp_path, "current-run")
     original = live_progress.write_progress_json
-    errors = iter([TimeoutError("contended"), ValueError("nonregular lock"), OSError("full")])
+    errors = iter([TimeoutError("timed out"), ValueError("invalid progress"), OSError("full")])
 
-    def publish(path, document, **kwargs):
-        if kwargs.get("lock_timeout_s") == 0.05:
+    def publish(path, document):
+        if "active" in document:
             error = next(errors, None)
             if error is not None:
                 raise error
-        original(path, document, **kwargs)
+        original(path, document)
 
     monkeypatch.setattr(live_progress, "write_progress_json", publish)
     with install_progress(sink):
@@ -290,52 +289,9 @@ def test_ephemeral_baseline_is_removed_before_cleanup_and_never_completes_candid
         assert "active" not in json.loads(path.read_text())
 
 
-def test_nonregular_progress_lock_is_observational_and_recovers(tmp_path, monkeypatch):
-    path = tmp_path / "progress.json"
-    sink = LiveProgressSink(path, tmp_path, "current-run")
-    with install_progress(sink):
-        _checkpoint(path)
-        lock = tmp_path / ".progress.lock"
-        lock.unlink()
-        lock.mkdir()
-        observe_stage("sim", "executing")
-        assert sink.error is not None
-        assert json.loads(path.read_text())["phase"] == "starting"
-        lock.rmdir()
-        observe_stage("sim", "postprocessing")
-        assert json.loads(path.read_text())["phase"] == "running"
-
-
-def test_active_writer_uses_short_lock_timeout_and_mandatory_keeps_default(tmp_path, monkeypatch):
-    from booley.flows import progress_lifecycle
-
-    timeouts = []
-
-    def wait(handle, *, timeout_s):
-        del handle
-        timeouts.append(timeout_s)
-        if timeout_s == 0.05:
-            raise TimeoutError("busy")
-
-    monkeypatch.setattr(progress_lifecycle, "wait_for_file_lock", wait)
-    monkeypatch.setattr(progress_lifecycle, "release_file_lock", lambda _: None)
-    path = tmp_path / "progress.json"
-    sink = LiveProgressSink(path, tmp_path, "current-run")
-    with install_progress(sink):
-        _checkpoint(path)
-        observe_stage("sim", "executing")
-        _checkpoint(path, phase="aborted")
-    assert timeouts == [5, 0.05, 5]
-    assert json.loads(path.read_text())["phase"] == "aborted"
-
-
 @pytest.mark.parametrize("origin_phase", ["running", "starting"])
-def test_reap_and_coverage_supersede_remove_active_pointers(tmp_path, origin_phase):
-    from booley.flows.progress_lifecycle import (
-        repair_progress_after_reap,
-        supersede_progress,
-        write_progress_json,
-    )
+def test_reap_removes_active_pointers(tmp_path, origin_phase):
+    from booley.flows.progress_lifecycle import repair_progress_after_reap, write_progress_json
 
     root = tmp_path / "reports"
     path = root / "sim/1/progress.json"
@@ -356,17 +312,12 @@ def test_reap_and_coverage_supersede_remove_active_pointers(tmp_path, origin_pha
     assert repair_progress_after_reap([root], "sim", "killed")
     repaired = json.loads(path.read_text())
     assert repaired["phase"] == "aborted" and "active" not in repaired
-    write_progress_json(path, document)
-    assert supersede_progress(path, new_invocation=2, new_run_id="new")
-    superseded = json.loads(path.read_text())
-    assert superseded["coverage"] is True and "active" not in superseded
-    assert superseded["phase"] == "superseded"
 
 
 def test_coverage_build_and_launch_stages_survive_observation_failure(tmp_path, monkeypatch):
     from booley.flows.sim import live_progress
     from tests.flows.sim.test_verilator_coverage_execution import (
-        _build_coverage,
+        _built_coverage,
         _execution_fixture,
         _run_request,
     )
@@ -377,7 +328,7 @@ def test_coverage_build_and_launch_stages_survive_observation_failure(tmp_path, 
     original_invoke = execution._invoke
     seen = []
 
-    def invoke(command, *, timeout):
+    def invoke(command, *, timeout, cwd=None):
         if command != ["verilator", "--version"]:
             document = json.loads(path.read_text())
             active = document["active"][0]
@@ -390,18 +341,18 @@ def test_coverage_build_and_launch_stages_survive_observation_failure(tmp_path, 
     sink = LiveProgressSink(path, tmp_path, "current-run")
     with install_progress(sink), attempt_scope("sim", identity=target.identity):
         _checkpoint(path, coverage=True)
-        build = _build_coverage(execution, target)
-        run = execution.run(_run_request(target, raw))
-        original_write = live_progress.write_progress_json
+        with _built_coverage(execution, target) as build:
+            run = execution.run(_run_request(target, raw))
+            original_write = live_progress.write_progress_json
 
-        def failing_write(path, document, **kwargs):
-            if kwargs.get("lock_timeout_s") == 0.05:
-                raise ValueError("nonregular observational lock")
-            original_write(path, document, **kwargs)
+            def failing_write(path, document):
+                if "active" in document:
+                    raise ValueError("advisory progress write failed")
+                original_write(path, document)
 
-        monkeypatch.setattr(live_progress, "write_progress_json", failing_write)
-        execution._invoke = original_invoke
-        retry = execution.run(_run_request(target, raw))
+            monkeypatch.setattr(live_progress, "write_progress_json", failing_write)
+            execution._invoke = original_invoke
+            retry = execution.run(_run_request(target, raw))
         _checkpoint(path, phase="complete", coverage=True)
     assert build.success is True
     assert run == retry
@@ -418,10 +369,10 @@ def test_failed_mandatory_checkpoint_does_not_become_worker_base(tmp_path, monke
     with install_progress(LiveProgressSink(path, tmp_path, "current-run")):
         _checkpoint(path)
 
-        def publish(path, document, **kwargs):
-            if not kwargs:
+        def publish(path, document):
+            if "active" not in document:
                 raise OSError("required checkpoint unavailable")
-            original(path, document, **kwargs)
+            original(path, document)
 
         monkeypatch.setattr(live_progress, "write_progress_json", publish)
         with pytest.raises(OSError):
@@ -532,8 +483,7 @@ def test_symlinked_project_uses_canonical_owned_evidence_root(tmp_path, monkeypa
 
 
 def test_baseline_under_symlinked_temporary_root_uses_exact_canonical_pointer(
-    tmp_path,
-    monkeypatch,
+    tmp_path, monkeypatch
 ):
 
     project = tmp_path / "project"

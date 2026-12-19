@@ -12,17 +12,24 @@ from unittest.mock import AsyncMock, MagicMock
 import anyio
 import pytest
 
+from booley.config import agent as config_agent
+from booley.config import agent_app
 from booley.config.agent import AgentSettings, set_agent_settings
 from booley.config.settings import BackendConfigError
 from booley.core.models import AgentCallParams
-from booley.runtime.agent_backend import ClaudeSDKBackend, CodexBackend
-from booley.runtime.agent_config import (
+from booley.runtime.agents import (
+    AgentProviderError,
     BackendConfig,
+    TransientAPIError,
+    UsageLimitError,
     get_backend_config,
     load_backend_config,
     set_backend_config,
 )
-from booley.runtime.agent_errors import AgentProviderError, TransientAPIError, UsageLimitError
+from booley.runtime.agents._claude_backend import ClaudeSDKBackend
+from booley.runtime.agents._codex_backend import CodexBackend
+from booley.runtime.agents._retry import MAX_API_RETRIES
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.claude_cli_fake import record_sdk_options, replay_sdk_stream, sdk_message, sdk_result
 from tests.codex_cli_fake import (
     codex_report,
@@ -31,6 +38,7 @@ from tests.codex_cli_fake import (
     write_codex_login,
 )
 from tests.conftest import require_symlinks
+from tests.sandbox_venue_fake import place, point_mounts
 from tests.time_budget import scaled
 
 _MODEL = "claude-opus-4-8"
@@ -139,13 +147,12 @@ async def test_sdk_options_map_call_params(monkeypatch, tmp_path, params, expect
 async def test_backend_swaps_keep_options_independent_and_parent_env_unchanged(
     monkeypatch, tmp_path
 ):
-    from booley.runtime import auth_token
-
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
-    auth_token.store_token("SYNTHETIC_OAUTH", "claude")
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_SYNTHETIC")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_OAUTH")
     monkeypatch.delenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", raising=False)
     captured_options = record_sdk_options(monkeypatch)
@@ -161,6 +168,9 @@ async def test_backend_swaps_keep_options_independent_and_parent_env_unchanged(
     assert getattr(api_key, "cli_path", None) is None
     assert subscription.env["ANTHROPIC_API_KEY"] == ""
     assert "ANTHROPIC_API_KEY" not in api_key.env
+    assert api_key.env["ANTHROPIC_CUSTOM_HEADERS"] == "anthropic-workspace-id: wrkspc_SYNTHETIC"
+    assert subscription.env["ANTHROPIC_WORKSPACE_ID"] == ""
+    assert "ANTHROPIC_CUSTOM_HEADERS" not in subscription.env
     assert "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK" not in os.environ
     assert "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" not in os.environ
 
@@ -424,6 +434,31 @@ async def test_claude_model_refusal_is_terminal_and_actionable(
     sleep.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_claude_unscoped_api_key_names_the_workspace_variable(tmp_path, monkeypatch):
+    attempts = replay_sdk_stream(
+        monkeypatch,
+        _refusal_error(
+            'API Error: 400 {"type":"error","error":{"type":"invalid_request_error",'
+            '"message":"This API key is not scoped to a workspace, so this request '
+            'must include the anthropic-workspace-id header"}}'
+        ),
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr(anyio, "sleep", sleep)
+
+    with pytest.raises(AgentProviderError) as raised:
+        await ClaudeSDKBackend(auth_mode="visitor").call(
+            AgentCallParams(prompt="work", model=_MODEL, cwd=tmp_path)
+        )
+
+    assert raised.value.provider == "claude"
+    assert "ANTHROPIC_WORKSPACE_ID" in str(raised.value)
+    assert "booley session refresh" in str(raised.value)
+    assert len(attempts) == 1
+    sleep.assert_not_awaited()
+
+
 # ===========================================================================
 # Codex backend: a replayed run per classification case
 # ===========================================================================
@@ -457,7 +492,7 @@ def _codex_events(*, source: str, detail: str, partial_output: bool = False) -> 
 async def test_codex_usage_limit_propagates_without_retry(
     tmp_path, monkeypatch, label, partial_output, source, detail
 ):
-    from booley.runtime.agent_execution import configure_agent_call
+    from booley.runtime.agents import configure_agent_call
 
     stderr = detail if source.startswith("stderr") else ""
     if source == "stderr-preamble":
@@ -499,8 +534,29 @@ async def test_codex_agent_text_cannot_identify_a_usage_limit(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["stderr", "stdout", "turn.failed"])
-async def test_codex_no_output_provider_failure_is_terminal(tmp_path, monkeypatch, source):
-    detail = "Codex could not start: configuration was rejected."
+@pytest.mark.parametrize(
+    ("detail", "retried"),
+    [
+        pytest.param("Codex could not start: configuration was rejected.", False, id="rejected"),
+        pytest.param("Request too large: 1500 bytes", False, id="1500-bytes"),
+        pytest.param("max_tokens 2500 exceeds the model limit", False, id="max-tokens-2500"),
+        pytest.param("request req_015003 failed validation", False, id="request-id-500"),
+        pytest.param("Invalid max_tokens: 500.5; expected an integer", False, id="decimal-500"),
+        pytest.param("Invalid connection string in config", False, id="connection-string"),
+        pytest.param('unexpected status 503: {"error":"upstream"}', True, id="status-only-503"),
+        pytest.param("API Error: 500 internal server error", True, id="api-500"),
+        pytest.param("502 Bad Gateway", True, id="bad-gateway"),
+        pytest.param("503 Service Unavailable", True, id="service-unavailable"),
+        pytest.param("529 overloaded", True, id="overloaded"),
+        pytest.param("ECONNRESET", True, id="econnreset"),
+        pytest.param("ETIMEDOUT", True, id="etimedout"),
+        pytest.param("connection reset by peer", True, id="connection-reset"),
+        pytest.param("stream disconnected before completion", True, id="stream-disconnected"),
+    ],
+)
+async def test_codex_no_output_provider_failure_retries_only_transient_text(
+    tmp_path, monkeypatch, source, detail, retried
+):
     launches = replay_codex_run(
         monkeypatch,
         events=_codex_events(source=source, detail=detail),
@@ -508,12 +564,17 @@ async def test_codex_no_output_provider_failure_is_terminal(tmp_path, monkeypatc
         stderr=detail if source == "stderr" else "",
         returncode=1,
     )
+    sleep = AsyncMock()
+    monkeypatch.setattr(anyio, "sleep", sleep)
 
-    with pytest.raises(AgentProviderError, match="configuration was rejected") as raised:
+    with pytest.raises(TransientAPIError if retried else AgentProviderError) as raised:
         await CodexBackend().call(AgentCallParams(prompt="work", model="test", cwd=tmp_path))
 
-    assert raised.value.provider == "codex"
-    assert len(launches) == 1
+    assert detail in str(raised.value)
+    assert len(launches) == (MAX_API_RETRIES if retried else 1)
+    assert sleep.await_count == len(launches) - 1
+    if not retried:
+        assert raised.value.provider == "codex"
 
 
 @pytest.mark.asyncio
@@ -707,7 +768,7 @@ async def test_subscription_codex_pins_relative_cli_home_before_changing_cwd(
     # `codex` is a POSIX script, so no public entry point reaches the spawn there.
     import asyncio
 
-    from booley.runtime import _codex_backend
+    from booley.runtime.agents import _codex_backend
 
     parent = tmp_path / "parent"
     child = tmp_path / "child"
@@ -719,7 +780,7 @@ async def test_subscription_codex_pins_relative_cli_home_before_changing_cwd(
         (directory / "alternate" / "auth.json").write_text(content)
     monkeypatch.chdir(parent)
     monkeypatch.setenv("CODEX_HOME", "alternate")
-    monkeypatch.setattr(_codex_backend, "_inside_container", lambda: False)
+    place(monkeypatch, RuntimeLocation.HOST)
     captured = {}
 
     async def spawn(*args, **kwargs):
@@ -740,31 +801,112 @@ async def test_subscription_codex_pins_relative_cli_home_before_changing_cwd(
 
 @pytest.fixture
 def sandbox(monkeypatch):
-    """Choose the host or Sandbox side of the config, with no hand-off variables set."""
+    """Choose the host or Sandbox side of the config, with no hand-off variables set.
+
+    No Agent CLI counts as signed in, so host sign-ins never decide a launch-picked
+    default; a test that needs a sign-in patches again.
+    """
+    from booley.runtime import auth_token
+
     for name in ("BOOLEY_PRIMARY_PROVIDER", "BOOLEY_PRIMARY_AUTH", "BOOLEY_AGENT_APP"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: False
+    )
     set_backend_config(None)
 
     def choose(*, inside: bool) -> None:
-        # The container marker is the host/Sandbox boundary; config tests choose the side.
-        monkeypatch.setattr("booley.config.agent._inside_container", lambda: inside)
+        place(
+            monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX if inside else RuntimeLocation.HOST
+        )
 
     choose(inside=False)
     yield choose
     set_backend_config(None)
 
 
+def _container_host(monkeypatch):
+    place(monkeypatch, RuntimeLocation.HOST, container_host=True)
+
+
+def _unmarked_sandbox(monkeypatch):
+    """A Sandbox its spec declares, in an image that left no marker file."""
+    place(monkeypatch, RuntimeLocation.HOST)
+    point_mounts(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+
+
+_VENUES = [
+    pytest.param(_container_host, False, id="container-host"),
+    pytest.param(_unmarked_sandbox, True, id="sandbox-without-marker"),
+]
+
+
+@pytest.mark.parametrize(("venue", "in_sandbox"), _VENUES)
+def test_agent_configuration_follows_the_sandbox_classification(
+    sandbox, monkeypatch, venue, in_sandbox
+):
+    venue(monkeypatch)
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
+
+    assert config_agent.gateway_handoff_active() is in_sandbox
+    assert config_agent.visitor_mode_honoured() is in_sandbox
+    settings = config_agent.settings_from_data({}, lazy=True)
+    assert (settings.auth_for("codex") == "gateway") is in_sandbox
+
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "auto")
+    if in_sandbox:
+        assert agent_app.auto_requested() is True
+    else:
+        with pytest.raises(agent_app.AgentAppError, match="honored only inside a Sandbox"):
+            agent_app.auto_requested()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("venue", "in_sandbox"), _VENUES)
+async def test_codex_bypasses_its_os_sandbox_in_any_container(
+    tmp_path, monkeypatch, venue, in_sandbox
+):
+    # Both venues are containers, so the expectation does not depend on ``in_sandbox``.
+    launches = replay_codex_run(monkeypatch)
+    venue(monkeypatch)
+
+    await CodexBackend().call(
+        AgentCallParams(
+            prompt="work", model="test", cwd=tmp_path, allowed_agent_capabilities=["Read"]
+        )
+    )
+
+    (launch,) = launches
+    assert launch["cmd"][-len(_BYPASS) :] == _BYPASS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("venue", "in_sandbox"), _VENUES)
+async def test_nested_codex_home_only_in_a_sandbox(tmp_path, monkeypatch, venue, in_sandbox):
+    require_symlinks(tmp_path)
+    install_fake_codex(tmp_path, monkeypatch)
+    venue(monkeypatch)
+    selected = write_codex_login(tmp_path).parent
+    (selected / "config.toml").write_bytes(b"")
+    monkeypatch.setenv("CODEX_HOME", str(selected))
+
+    report = await codex_report(tmp_path, nested_mcp_tools=["lint"])
+
+    assert (Path(report["home"]) != selected) is in_sandbox
+
+
 def _write_toml(directory: Path, name: str, text: str) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / name).write_bytes(textwrap.dedent(text).encode("utf-8"))
+    config = directory / "config"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / name).write_bytes(textwrap.dedent(text).encode("utf-8"))
 
 
 def test_backend_for_builds_other_cli_once_with_its_auth():
-    """The default CLI uses the active backend; another listed CLI gets its own, cached."""
+    """The default CLI uses the active backend; the other CLI gets its own, cached."""
     active = MagicMock()
-    settings = AgentSettings(
-        default_cli="claude", clis=("claude", "codex"), auth={"codex": "api_key"}
-    )
+    settings = AgentSettings(default_cli="claude", auth={"codex": "api_key"})
     cfg = BackendConfig(settings=settings, active_backend=active)
 
     codex = cfg.backend_for("codex")
@@ -776,7 +918,8 @@ def test_backend_for_builds_other_cli_once_with_its_auth():
     assert cfg.backend_for("codex") is codex
 
 
-_NO_TOML = ("claude", ("claude",), "subscription")
+# No CLI is named: the launch picks Claude, the placeholder.
+_NO_TOML = ("claude", "subscription")
 
 
 @pytest.mark.parametrize(
@@ -787,7 +930,9 @@ _NO_TOML = ("claude", ("claude",), "subscription")
             {"pipeline.toml": "this is not valid toml {{{"}, _NO_TOML, id="malformed-toml"
         ),
         pytest.param(
-            {"booley.toml": '[agent]\nprovider = "claude"\n'}, _NO_TOML, id="claude-provider"
+            {"booley.toml": '[agent]\nprovider = "claude"\n'},
+            _NO_TOML,
+            id="retired-claude-provider",
         ),
         pytest.param(
             {"booley.toml": '[agent]\nprimary = "codex"\nsecondary = false\n'},
@@ -795,9 +940,7 @@ _NO_TOML = ("claude", ("claude",), "subscription")
             id="retired-primary-alias",
         ),
         pytest.param(
-            {"booley.toml": '[agent]\nauth = "api_key"\n'},
-            ("claude", ("claude",), "api_key"),
-            id="auth",
+            {"booley.toml": '[agent]\nauth = "api_key"\n'}, ("claude", "api_key"), id="auth"
         ),
         pytest.param(
             {"pipeline.toml": '[agent]\nprimary_auth = "api_key"\n'},
@@ -809,7 +952,7 @@ _NO_TOML = ("claude", ("claude",), "subscription")
                 "pipeline.toml": '[agent]\nauth = "subscription"\n',
                 "booley.toml": '[agent]\nauth = "api_key"\n',
             },
-            ("claude", ("claude",), "api_key"),
+            ("claude", "api_key"),
             id="booley-toml-before-pipeline-toml",
         ),
     ],
@@ -823,7 +966,7 @@ def test_project_toml_selects_cli_and_auth(sandbox, tmp_path, files, expected):
     cfg = get_backend_config()
     assert isinstance(cfg.active_backend, ClaudeSDKBackend)
     settings = cfg.settings
-    assert (settings.default_cli, settings.clis, settings.auth_for("claude")) == expected
+    assert (settings.default_cli, settings.auth_for("claude")) == expected
 
 
 def test_invalid_provider_raises(sandbox, tmp_path):
@@ -835,14 +978,11 @@ def test_invalid_provider_raises(sandbox, tmp_path):
 
 
 def test_models_pin_on_second_cli(sandbox, tmp_path):
-    """A [models] pin on a listed non-default CLI selects that CLI for the Specialist."""
+    """A [models] pin on the non-default CLI selects that CLI for the Specialist."""
     _write_toml(
         tmp_path / ".booley",
         "booley.toml",
         """\
-        [agent]
-        clis = ["claude", "codex"]
-
         [agent.auth]
         codex = "api_key"
 
@@ -860,12 +1000,93 @@ def test_models_pin_on_second_cli(sandbox, tmp_path):
     assert (settings.auth_for("claude"), settings.auth_for("codex")) == ("subscription", "api_key")
 
 
-def test_direct_settings_reload_refreshes_runtime_backend(sandbox, tmp_path):
+@pytest.mark.parametrize(
+    ("logged_in", "cli", "backend", "internal"),
+    [
+        pytest.param(
+            {"claude", "codex"}, "claude", ClaudeSDKBackend, "claude-sonnet-5-5", id="both"
+        ),
+        pytest.param({"codex"}, "codex", CodexBackend, "gpt-6-luna", id="codex-only"),
+    ],
+)
+def test_unnamed_default_cli_is_the_first_usable(
+    sandbox, monkeypatch, tmp_path, logged_in, cli, backend, internal
+):
+    """With no CLI named, Booley's internal calls run on the first signed-in CLI, Claude first."""
+    from booley.runtime import auth_token
+
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda app, *_a, **_kw: app in logged_in
+    )
+    _write_toml(tmp_path / ".booley", "booley.toml", "")
+
+    load_backend_config(tmp_path)
+    cfg = get_backend_config()
+
+    assert cfg.settings.default_cli == cli
+    assert cfg.settings.internal_model() == internal
+    assert isinstance(cfg.active_backend, backend)
+    # Chosen once: the installed settings are the ones the backend was built for.
+    assert config_agent.get_agent_settings() is cfg.settings
+
+
+def test_hand_written_auth_handoff_bills_whichever_cli_the_launch_picks(sandbox, monkeypatch):
+    """A hand-written spec's hand-off covers every CLI, whatever a retired key names."""
+    sandbox(inside=True)
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+
+    settings = config_agent.settings_from_data({"agent": {"default": "claude"}}, lazy=True)
+
+    assert (settings.auth_for("claude"), settings.auth_for("codex")) == ("api_key", "api_key")
+
+
+_BOTH_RECORDED = config_agent.encode_cli_policies(
+    {"claude": "subscription", "codex": "subscription"}
+)
+
+
+@pytest.mark.parametrize(
+    ("venue", "record", "offered"),
+    [
+        pytest.param(RuntimeLocation.HOST, None, ("claude", "codex"), id="host"),
+        pytest.param(
+            RuntimeLocation.ISSUED_SANDBOX, _BOTH_RECORDED, ("claude", "codex"), id="issued"
+        ),
+        pytest.param(RuntimeLocation.HAND_WRITTEN_SANDBOX, None, ("codex",), id="hand-written"),
+    ],
+)
+def test_launch_picks_from_the_offered_clis_claude_first(
+    sandbox, monkeypatch, venue, record, offered
+):
+    """The pick walks the CLIs the venue offers, Claude first even when the app is Codex."""
+    from booley.runtime import auth_token
+
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins
+        auth_token, "cli_logged_in", lambda *_a, **_kw: True
+    )
+    place(monkeypatch, venue)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    if record is not None:
+        monkeypatch.setenv("BOOLEY_AGENT_CLIS", record)
+
+    assert config_agent.offered_agent_clis() == offered
+    set_agent_settings(config_agent.settings_from_data({}, lazy=True))
+    assert get_backend_config().settings.default_cli == offered[0]
+
+
+def test_direct_settings_reload_refreshes_runtime_backend(sandbox, monkeypatch, tmp_path):
     """Runtime notices a Config reload performed by a config-only caller."""
     from booley.config.agent import load_agent_settings
+    from booley.runtime import auth_token
 
     assert isinstance(get_backend_config().active_backend, ClaudeSDKBackend)
-    _write_toml(tmp_path / ".booley", "booley.toml", '[agent]\nprovider = "codex"\n')
+    monkeypatch.setattr(  # boundary: the host's Agent CLI sign-ins; only Codex now
+        auth_token, "cli_logged_in", lambda app, *_a, **_kw: app == "codex"
+    )
+    _write_toml(tmp_path / ".booley", "booley.toml", '[agent]\nauth = "subscription"\n')
 
     load_agent_settings(tmp_path)
 
@@ -875,39 +1096,16 @@ def test_direct_settings_reload_refreshes_runtime_backend(sandbox, tmp_path):
 
 
 _CLAUDE = ("claude", None)
-_FIX = "BOOLEY_PRIMARY_PROVIDER=claude"
 
 
 @pytest.mark.parametrize(
     ("inside", "env", "toml", "expected"),
     [
         pytest.param(False, {}, None, _CLAUDE, id="host-nothing"),
-        pytest.param(
-            False,
-            {},
-            '[agent]\nprovider = "codex"\nauth = "api_key"\n',
-            ("codex", "api_key"),
-            id="project-toml",
-        ),
-        pytest.param(
-            False,
-            {"BOOLEY_PRIMARY_PROVIDER": "codex"},
-            '[agent]\nprovider = "claude"\nauth = "api_key"\n',
-            ("codex", "api_key"),
-            id="handoff-keeps-project-auth",
-        ),
-        pytest.param(
-            False,
-            {"BOOLEY_PRIMARY_PROVIDER": "claude", "BOOLEY_AGENT_APP": "codex"},
-            None,
-            _CLAUDE,
-            id="provider-env-beats-agent-app",
-        ),
-        pytest.param(True, {}, None, "unresolved inside container", id="container-nothing"),
+        # Nothing names a CLI and none is signed in: the placeholder, the first offered CLI.
+        pytest.param(True, {}, None, _CLAUDE, id="container-nothing"),
         pytest.param(True, {"BOOLEY_AGENT_APP": "codex"}, None, ("codex", None), id="agent-app"),
-        pytest.param(
-            True, {"BOOLEY_AGENT_APP": "none"}, None, "unresolved inside container", id="app-none"
-        ),
+        pytest.param(True, {"BOOLEY_AGENT_APP": "none"}, None, _CLAUDE, id="app-none"),
     ],
 )
 def test_lazy_backend_resolution(sandbox, monkeypatch, tmp_path, inside, env, toml, expected):
@@ -918,13 +1116,6 @@ def test_lazy_backend_resolution(sandbox, monkeypatch, tmp_path, inside, env, to
     if toml is not None:
         _write_toml(tmp_path, "booley.toml", toml)
 
-    if isinstance(expected, str):
-        with pytest.raises(BackendConfigError, match=expected) as raised:
-            get_backend_config()
-        # The message tells a standalone user how to pin a provider.
-        assert _FIX in str(raised.value)
-        assert "[agent] default" in str(raised.value)
-        return
     cli, codex_auth = expected
     cfg = get_backend_config()
     assert isinstance(cfg.active_backend, {"claude": ClaudeSDKBackend, "codex": CodexBackend}[cli])

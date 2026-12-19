@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
-from booley.runtime import project_image as pi
+from booley.runtime.images import project_image as pi
 
 
 def _write(root: Path, rel: str, text: str) -> None:
@@ -23,9 +23,9 @@ def _write(root: Path, rel: str, text: str) -> None:
 def _inspect(
     root: Path, sources: tuple[str, ...], dockerfile_text: str | None = None
 ) -> DiagnosticReport:
-    dockerfile = root / ".booley" / "docker" / "Dockerfile"
+    dockerfile = root / ".booley" / "common" / "docker" / "Dockerfile"
     if dockerfile_text is not None:
-        _write(root, ".booley/docker/Dockerfile", dockerfile_text)
+        _write(root, ".booley/common/docker/Dockerfile", dockerfile_text)
     return pi.inspect_native_dependencies(pi.NativeDependencyRequest(root, sources, dockerfile))
 
 
@@ -38,7 +38,7 @@ def _missing_message(package: str, users: str) -> str:
         f"C/C++ sources need the native package '{package}' ({users}), "
         "which the base sandbox image does not carry. Baking Python "
         "requirements cannot pull in native deps — add it to "
-        ".booley/docker/Dockerfile and rebuild, or the simulation "
+        ".booley/common/docker/Dockerfile and rebuild, or the simulation "
         "build will fail on a missing header/library"
     )
 

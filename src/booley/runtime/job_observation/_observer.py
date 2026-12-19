@@ -3,20 +3,19 @@
 from __future__ import annotations
 
 import re
-import time
 from collections.abc import Callable, Sequence
 from itertools import islice
 from pathlib import Path
 from time import time_ns
 from typing import Any
 
+from booley.core.timefmt import parse_timestamp
 from booley.runtime import job_records, job_slots
 from booley.runtime.artifact_paths import available_paths
 from booley.runtime.job_observation._artifacts import JobArtifactCache
 from booley.runtime.job_observation._model import JobObservation, ObservationSnapshot
 from booley.runtime.job_observation._unfinished import UnfinishedIndex
 from booley.runtime.pid import ProcessIdentity, ProcessState, observe_process
-from booley.runtime.timefmt import parse_timestamp
 
 MAX_JOBS = 4096
 # Examine at most four times the projected record capacity before selecting newest records.
@@ -92,7 +91,10 @@ class JobObserver:
         memory: tuple[list[job_slots.SlotToken], list[job_slots.SlotToken]] = ([], [])
         if self._slots_root is not None:
             store = job_slots.SlotStore(self._slots_root)
-            holders, waiters = store.observe(job_slots.CLASS_MEMORY)
+            try:
+                holders, waiters = store.observe(job_slots.CLASS_MEMORY)
+            except (OSError, ValueError):
+                holders, waiters = [], []
             tokens.extend((*holders, *waiters))
             memory = (holders, waiters)
         return tokens, memory
@@ -141,9 +143,9 @@ def _job_claims(
     (a Simulation Record lane, a campaign tool run) carries its Job's label marked
     as a work item. The label, not the owner kind, tells them apart: a CLI Job's
     own claim is execution-owned because ``booley session enter`` exports the
-    execution ID. A Job holding a
-    companion claim (a mutation coordinator) is ``queued`` while a work item's claim
-    in its process waits, so that item's claim is returned instead.
+    execution ID. A Job holding a 0 MiB coordinator claim (a mutation
+    coordinator) with no holding work item is ``queued`` while a work item's
+    claim in its process waits, so that item's claim is returned instead.
     """
     mine = [token for token in slots if token.owner_identity == identity]
     own = [
@@ -155,7 +157,8 @@ def _job_claims(
         len(own) == 1
         and own[0].is_holder
         and own[0].memory is not None
-        and own[0].memory.companion
+        and not own[0].memory.reserves
+        and not any(token is not own[0] and token.is_holder for token in mine)
     ):
         waiting = [token for token in mine if token is not own[0] and not token.is_holder]
         if waiting:
@@ -298,6 +301,19 @@ def _parse_job(path: Path) -> job_records.JobRecord | None:
     return rec
 
 
+def _measure_result_fallback(
+    cache: JobArtifactCache, root: Path, rec: job_records.JobRecord
+) -> dict[str, Any] | None:
+    if rec.endpoint != "measure" or rec.status == job_records.STATUS_CANCELLED:
+        return None
+    artifact = cache.find_job_result(root, rec.run_id)
+    data = None if artifact is None else artifact[0]
+    if data is None or data.get("run_id") != rec.run_id:
+        return None
+    summary = data.get("summary")
+    return data if isinstance(summary, str) and summary.strip() else None
+
+
 def _project_job(
     root: Path,
     rec: job_records.JobRecord,
@@ -317,17 +333,21 @@ def _project_job(
             state, claim = _state(current, tokens, proc_root)
     reports_parent = None if rec.report_root is None else Path(rec.report_root)
     artifact = cache.find(root, rec.endpoint, rec.run_id, "report", reports_parent=reports_parent)
+    # A cancel can land after a Job wrote its own report; a cancelled Job links none.
+    if artifact is None and rec.status != job_records.STATUS_CANCELLED:
+        artifact = cache.find_job_report(root, rec.run_id)
     report, report_path = (None, None) if artifact is None else artifact
+    if report is None:
+        report = _measure_result_fallback(cache, root, rec)
     progress = cache.find(
         root, rec.endpoint, rec.run_id, "progress", reports_parent=reports_parent
     )
     stage = _reported_stage(None if progress is None else progress[0])
     artifacts = available_paths(
-        report or {},
-        (reports_parent or root.parent, Path(rec.work_dir) if rec.work_dir else root),
+        report or {}, (reports_parent or root.parent, Path(rec.work_dir) if rec.work_dir else root)
     )
     holders, waiters = memory
-    wait = None if claim is None else job_slots.memory_wait(claim, holders, waiters, time.time())
+    wait = None if claim is None else job_slots.memory_wait(claim, holders, waiters)
     return JobObservation(
         root,
         rec,

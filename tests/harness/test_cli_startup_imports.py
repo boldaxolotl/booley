@@ -25,7 +25,11 @@ from tests.subprocess_budget import run_bounded_child
 FORBIDDEN_AT_STARTUP = (
     "booley.harness.doctor",
     "booley.audit.design_size",
-    "booley.fusesoc.fusesoc_registry",
+    "booley.fusesoc.core_discovery",
+    "booley.fusesoc.core_schema",
+    "booley.fusesoc.target_enumeration",
+    "booley.fusesoc.target_sources",
+    "booley.fusesoc.target_setup",
     "fusesoc",
     "pyparsing",
     "pydantic",
@@ -93,6 +97,7 @@ def _is_table_assignment(node: ast.stmt) -> bool:
         return False
     for target in targets:
         root = target.value if isinstance(target, ast.Subscript) else target
+        # This rule reads the dispatch table's source; no running command exposes the table.
         if isinstance(root, ast.Name) and root.id == "_EARLY_COMMANDS":
             return True
     return False
@@ -248,7 +253,6 @@ def test_help_loads_no_dispatch_handler_module(tmp_path):
 
 
 LAZY_HANDLERS = (
-    ("chat", "booley.harness.chat_cmd", "run"),
     ("doctor", "booley.harness.doctor", "run_doctor"),
     ("init", "booley.harness.init_cmd", "run_init"),
     ("auth", "booley.harness.auth_cmd", "run_auth"),
@@ -267,8 +271,10 @@ def test_lazy_dispatch_reaches_real_handler(monkeypatch, tmp_path):
             return 37
 
         monkeypatch.setattr(module, attribute, recorder)
-        args = cli.argparse.Namespace(command=command, agent_args=[], session_name=None, cli=None)
+        args = cli.argparse.Namespace(command=command)
 
+        # The lazy wrapper is the unit: `main()` would also need a Project, the venue and
+        # the host-install gate.
         code = cli._EARLY_COMMANDS[command](args, tmp_path)
 
         assert code == 37, command

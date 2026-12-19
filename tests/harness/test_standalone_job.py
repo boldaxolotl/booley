@@ -18,12 +18,11 @@ from booley.harness.standalone_job import StandaloneJob, checkout_report_root
 from booley.runtime import job_records
 from booley.runtime.handles import job_handle_expired
 from booley.runtime.pid import DEAD, ProcessIdentity, ProcessObservation
-from tests.conftest import symlink_or_skip
 from tests.time_budget import hang_guard_s
 
 # Where the Dashboard already scans for Job records: the common Booley Directory's standalone log
 # root, with machine-owned records under ``.runtime/jobs`` and each run's output beside them.
-STANDALONE_ROOT = Path("job_logs") / "standalone"
+STANDALONE_ROOT = Path("common") / "job_logs" / "standalone"
 JOBS_ROOT = STANDALONE_ROOT / ".runtime" / "jobs"
 
 # Generous bound for a child process or a marker file; only a hang ever reaches it.
@@ -52,7 +51,10 @@ def run(argv):
     Path(os.environ["STUB_SEEN"]).write_text(os.environ.get("BOOLEY_RUN_ID", ""), encoding="utf-8")
     outcome = argv[argv.index("--outcome") + 1] if "--outcome" in argv else "0"
     if outcome == "block":
-        time.sleep(float(os.environ["STUB_BLOCK_S"]))
+        # Short sleeps: a signal that lands just before a sleep starts does not
+        # interrupt it, so its Python handler runs only when that sleep ends.
+        for _ in range(int(float(os.environ["STUB_BLOCK_S"]) / 0.05)):
+            time.sleep(0.05)
         return 0
     if outcome in OUTCOMES:
         raise OUTCOMES[outcome]
@@ -81,7 +83,7 @@ KINDS = {
 
 def write_project(root: Path, booley_dir: Path) -> None:
     """Fill *booley_dir* with one Flow and one Specialist endpoint, mark *root* a Project, enter it."""
-    tools = booley_dir / "mcp_tools"
+    tools = booley_dir / "config" / "mcp_tools"
     tools.mkdir(parents=True)
     for kind, (module, base, abstract) in KINDS.items():
         source = STUB.format(module=module, base=base, abstract=abstract)
@@ -139,7 +141,7 @@ def test_shell_run_writes_standalone_job(monkeypatch, project, kind):
     done, failed = sorted(records(project), key=lambda rec: rec.exit_code)
     for rec, outcome, status in ((done, 0, "done"), (failed, 3, "failed")):
         assert (rec.status, rec.exit_code) == (status, outcome)
-        assert rec.session_key is None
+        assert rec.client is None
         assert rec.endpoint == "stub"
         assert rec.argv == ["booley", kind, "stub", "--outcome", str(outcome)]
         assert rec.work_dir == str(project)
@@ -213,7 +215,7 @@ def test_run_outside_standalone_scope_is_unrecorded(monkeypatch, project, case):
         monkeypatch.setenv("BOOLEY_RUN_ID", "sim-outer-1")
     assert booley(monkeypatch, "flow", "stub", "--outcome", "3") == 3
     assert records(project) == []
-    assert not (project / ".booley" / "job_logs").exists()
+    assert not (project / ".booley" / "common" / "job_logs").exists()
 
 
 def test_a_project_without_a_booley_directory_is_not_a_job(project, tmp_path):
@@ -223,7 +225,8 @@ def test_a_project_without_a_booley_directory_is_not_a_job(project, tmp_path):
 
 
 def test_unwritable_record_warns_and_runs_unrecorded(monkeypatch, project, capfd):
-    (project / ".booley" / "job_logs").write_bytes(b"in the way")
+    (project / ".booley" / "common").mkdir(exist_ok=True)
+    (project / ".booley" / "common" / "job_logs").write_bytes(b"in the way")
     assert booley(monkeypatch, "flow", "stub", "--outcome", "3") == 3
     err = capfd.readouterr().err
     assert "WARN: Standalone Job record unavailable:" in err
@@ -260,7 +263,10 @@ def block():
     with ProgressLifecycle(publish):
         publish("running")
         Path(sys.argv[2]).write_text("ready")  # the handler is installed before the run starts
-        time.sleep({timeout})
+        # Short sleeps: a signal that lands just before a sleep starts does not
+        # interrupt it, so its Python handler runs only when that sleep ends.
+        for _ in range(int({timeout} / 0.05)):
+            time.sleep(0.05)
     return 0
 
 job = StandaloneJob.prepare(
@@ -358,6 +364,59 @@ def test_signal_leaves_terminal_record(project, tmp_path, name):
     assert job_handle_expired(repaired, time.time() + 10 * 365 * 24 * 3600)
 
 
+REENTRANT_CHILD = """
+import os, signal, sys, time
+from pathlib import Path
+from booley.flows.progress_lifecycle import (
+    ProgressLifecycle,
+    progress_document,
+    write_progress_json,
+)
+from booley.harness.standalone_job import StandaloneJob, checkout_report_root
+
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+def publish(phase):
+    if phase == "aborted":
+        # Deliver a second handled signal mid-abort; _on_signal ignores re-entry
+        # so this aborted publication still finishes and the process dies by SIGTERM.
+        os.kill(os.getpid(), signal.SIGHUP)
+    write_progress_json(Path(sys.argv[3]), progress_document(
+        flow="stub", run_id=os.environ["BOOLEY_RUN_ID"], phase=phase, targets=["t1"],
+        completed_targets=[], detail=dict(),
+    ))
+
+def block():
+    with ProgressLifecycle(publish):
+        publish("running")
+        Path(sys.argv[2]).write_text("ready")
+        for _ in range(int({timeout} / 0.05)):
+            time.sleep(0.05)
+    return 0
+
+job = StandaloneJob.prepare(
+    Path(sys.argv[1]), "stub", ["booley", "flow", "stub", "--target", "t1"], report_root=checkout_report_root(Path(sys.argv[1]))
+)
+sys.exit(job.run(block))
+"""
+
+
+@posix_only
+def test_second_signal_during_abort_cleanup_is_ignored(project, tmp_path):
+    progress_path = tmp_path / "reports" / "stub" / "1" / "progress.json"
+    returncode, _stderr = run_child_until_signalled(
+        REENTRANT_CHILD,
+        (project, tmp_path / "ready", progress_path),
+        tmp_path / "ready",
+        signal.SIGTERM,
+    )
+    assert returncode == -signal.SIGTERM
+    (rec,) = records(project)
+    assert (rec.status, rec.exit_code) == ("cancelled", 128 + signal.SIGTERM)
+    progress = json.loads(progress_path.read_text(encoding="utf-8"))
+    assert (progress["phase"], progress["complete"]) == ("aborted", True)
+
+
 def test_cleanup_keeps_a_record_that_finished_after_it_was_listed(monkeypatch, project):
     """A run that ends between the cleanup's listing and its rewrite keeps its own outcome."""
     from booley.harness import standalone_job
@@ -402,19 +461,6 @@ def test_closed_standard_streams_do_not_fail_the_run(monkeypatch, project):
         job.discard()
     (rec,) = records(project)
     assert rec.status == "done"
-
-
-def test_report_root_is_the_resolved_booley_directory(monkeypatch, project, tmp_path):
-    """A symlinked ``.booley`` is recorded by its target: that is where the Dashboard looks."""
-    real = tmp_path / "elsewhere" / "booley-dir"
-    real.mkdir(parents=True)
-    root = tmp_path / "linked"
-    root.mkdir()
-    symlink_or_skip(root / ".booley", real, target_is_directory=True)
-    write_project(root, real)
-    assert booley(monkeypatch, "flow", "stub") == 0
-    (rec,) = job_records.list_records(real / JOBS_ROOT)
-    assert rec.report_root == str(real.resolve())
 
 
 @posix_only
@@ -477,3 +523,28 @@ def test_progress_is_recorded_while_the_job_runs_and_never_after_it_ends(project
     assert seen == [{"finished": 1, "total": 3}]
     (rec,) = records(project)
     assert (rec.status, rec.progress) == ("done", {"finished": 1, "total": 3})
+
+
+def test_a_standalone_jobs_default_report_is_observed_below_build(monkeypatch, project):
+    """A shell run's report under the default report root is found below ``build/`` (ADR 0111)."""
+    from booley.flows.endpoint_session import default_report_root
+
+    monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
+    invocation = default_report_root("flow", project) / "stub" / "1"
+
+    def write_report() -> int:
+        invocation.mkdir(parents=True)
+        report = {"run_id": os.environ["BOOLEY_RUN_ID"], "flow": "stub"}
+        (invocation / "report.json").write_bytes(json.dumps(report).encode("utf-8"))
+        return 0
+
+    job = prepare(project)
+    assert job is not None
+    assert job.run(write_report) == 0
+
+    (view,) = JobReader(project / ".booley").read().jobs
+    build = (project / ".booley" / "build").resolve()
+    assert view.record.report_root == str(build)
+    assert view.report_path is not None
+    assert view.report_path.resolve() == build / "flow-reports" / "stub" / "1" / "report.json"

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 /// Pinned `$schema` URL. Bump alongside the git tag at release-cut time.
 pub const SCHEMA_URL: &str =
-    "https://raw.githubusercontent.com/boldaxolotl/booley/v0.5.1/crates/bwave/schema/bwave.json";
+    "https://raw.githubusercontent.com/boldaxolotl/booley/v0.6.0/crates/bwave/schema/bwave.json";
 
 /// B-Wave JSON envelope revision 2, emitted by `--format json` on list, value,
 /// find, stats, signal, wave, distance and overview; sample, diff and stuck are
@@ -176,6 +176,9 @@ pub struct ListData {
     /// Trace-level, not filtered by the pattern; here so an open-ended time
     /// range does not cost a full stats walk.
     pub total_ticks: u64,
+    /// One tick of the trace, such as `1ns` or `10ps`: the unit of
+    /// `total_ticks`. Null when the trace records no time unit.
+    pub time_unit: Option<String>,
     pub signals: Vec<SignalEntry>,
 }
 
@@ -379,4 +382,32 @@ pub struct DistanceData {
     pub summary: Option<String>,
     pub stopped_cycles: u128,
     pub truncated: bool,
+}
+
+/// One scope's direct children, as the hidden `list --children` prints them.
+/// Not part of the published schema while that mode is hidden.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct ScopeListing {
+    /// The listed scope's full path; `None` for the top level.
+    pub scope: Option<String>,
+    pub scopes: Vec<ChildScope>,
+    pub signals: Vec<ScopeSignal>,
+}
+
+/// A child scope of a listed scope.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct ChildScope {
+    pub name: String,
+    /// The full path to pass back as `--scope`.
+    pub path: String,
+    /// True when the scope holds a child scope or a signal.
+    pub has_children: bool,
+}
+
+/// A signal declared directly in a listed scope.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct ScopeSignal {
+    /// The stored full name, as `-s` selects it exactly.
+    pub name: String,
+    pub width: u32,
 }

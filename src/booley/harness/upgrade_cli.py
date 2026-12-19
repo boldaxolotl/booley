@@ -8,8 +8,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core.booley_dir import BooleyPaths
 from booley.harness import upgrade_review
-from booley.runtime.booley_dir import resolve_common_booley_dir
 from booley.runtime.sandbox_apply import in_sandbox_steps
 
 
@@ -25,18 +25,13 @@ class StatusPresentation:
 def add_subparser(subparsers: argparse._SubParsersAction) -> None:
     """Register ``booley upgrade`` and its status/acknowledge commands."""
     parser = subparsers.add_parser(
-        "upgrade",
-        help="Inspect or acknowledge version-upgrade review state",
+        "upgrade", help="Inspect or acknowledge version-upgrade review state"
     )
-    commands = parser.add_subparsers(
-        dest="upgrade_command",
-        metavar="{status,acknowledge}",
-    )
+    commands = parser.add_subparsers(dest="upgrade_command", metavar="{status,acknowledge}")
     status = commands.add_parser("status", help="Report pending version review state")
     status.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     acknowledge = commands.add_parser(
-        "acknowledge",
-        help="Acknowledge the exact reviewed target after successful verification",
+        "acknowledge", help="Acknowledge the exact reviewed target after successful verification"
     )
     acknowledge.add_argument("--expected-target", required=True)
     acknowledge.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -84,7 +79,7 @@ def render_status(status: upgrade_review.ReviewStatus) -> str:
 def run(args: argparse.Namespace, project_root: Path) -> int:
     """Execute one upgrade review subcommand."""
     # The review is Common Booley State: one record per Project, whichever checkout runs this.
-    booley_dir = resolve_common_booley_dir(project_root)
+    booley_dir = BooleyPaths.from_ambient(project_root).common_dir
     command = getattr(args, "upgrade_command", None) or "status"
     is_status = command == "status"
     if is_status:

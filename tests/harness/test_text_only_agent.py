@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.models import AgentCallParams
-from booley.runtime.text_only_agent import prepare_codex_text_only
+from booley.runtime.agents import prepare_codex_text_only
 
 
 def test_text_only_catalog_removes_model_supplied_tools_and_ambient_servers(tmp_path):
@@ -115,7 +115,7 @@ def test_text_only_duplicate_model_in_cache_still_fails_loud(tmp_path):
 async def test_claude_text_only_model_receives_no_tools_mcp_or_project_settings(
     tmp_path, monkeypatch
 ):
-    from booley.runtime.agent_backend import ClaudeSDKBackend
+    from booley.runtime.agents._claude_backend import ClaudeSDKBackend
     from tests.claude_cli_fake import record_sdk_options
 
     options = record_sdk_options(monkeypatch)

@@ -21,10 +21,13 @@ lint or mutation bound lists the first findings or survived Mutants behind it af
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.measurement.run_document import is_measured
+from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.timefmt import format_duration
+from booley.measurement.run_document import is_measured, stored_custom_metrics
 from booley.presentation.colors import bold
 from booley.presentation.report_blocks import (
     Block,
@@ -37,8 +40,6 @@ from booley.presentation.report_blocks import (
     paint,
     terminal_sections,
 )
-from booley.runtime.atomic_files import atomic_replace_bytes
-from booley.runtime.timefmt import format_duration
 
 _LIST_CAP = 20
 _MISSING = "—"
@@ -63,15 +64,23 @@ class _Names:
     def __init__(self, document: Mapping[str, Any]) -> None:
         self.target: dict[_Address, str] = {}
         self.entry: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+        self.unit: dict[tuple[str, str, str], str] = {}  # custom metrics, by metric name
         for rules in document["rules"]:
             address = (rules["identity"], rules["flow"])
             self.target[address] = rules["target"]
             for entry in (*rules["bounds"], *rules["tracked"]):
                 self.entry[(*address, entry["key"])] = entry
+            for custom in stored_custom_metrics(rules):
+                self.unit[(*address, custom.name)] = custom.unit
 
     def label(self, identity: str, flow: str) -> str:
         """The Target key as written, then the Flow."""
         return f"{self.target[(identity, flow)]} {flow}"
+
+    def metric(self, identity: str, flow: str, name: str) -> str:
+        """*name*, with the declared unit of a custom metric that has one."""
+        unit = self.unit.get((identity, flow, name))
+        return f"{name} ({unit})" if unit else name
 
     def bound(self, identity: str, flow: str, key: str) -> str:
         entry = self.entry[(identity, flow, key)]
@@ -258,7 +267,7 @@ def _metrics(document: Mapping[str, Any], names: _Names) -> Section:
                 names.target[key[:2]],
                 table["flow"],
                 entry["test_run"] or entry["prefix"] or "",
-                entry["metric"],
+                names.metric(*key[:2], entry["metric"]),
                 _num(result["value"]),
                 names.bound(*key),
                 shown,
@@ -275,33 +284,10 @@ def _times(document: Mapping[str, Any], names: _Names) -> Section:
     for table in document["tables"]:
         seconds = table["wall_time_s"]
         shown = "not started" if seconds is None else format_duration(seconds)
+        if source := table.get("evaluated_from"):
+            shown += f" (evaluated from the {source} run)"
         lines.append(Text(f"{names.label(table['identity'], table['flow'])}: {shown}"))
     return ("Wall time", [*lines, Text(f"total: {format_duration(document['wall_time_s'])}")])
-
-
-def _change_line(change: Mapping[str, Any]) -> Text:
-    old, new, kind = change["old"], change["new"], f"{change['kind']} ({change['direction']})"
-    if old is not None and new is not None:
-        detail = kind if old == new else f"{kind}, {_num(old)} → {_num(new)}"
-    else:  # a bound or table added or removed, or a tracked entry edited
-        detail = ", ".join([kind, *([f"new {_num(new)}"] if new is not None else [])])
-        detail += f", was {_num(old)}" if old is not None else ""
-    where = " ".join(part for part in (change["target"], change["flow"], change["key"]) if part)
-    note = f" — {change['note']}" if change["note"] else ""
-    return Text(f"{where}: {detail}{note}", "warn" if change["direction"] == "loosened" else None)
-
-
-def _rules_diff(view: Mapping[str, Any]) -> Section:
-    diff = view["rules_diff"]
-    ordered = sorted(diff["changes"], key=lambda change: change["direction"] != "loosened")
-    blocks: list[Block] = [_change_line(change) for change in ordered]
-    if diff["not_compared"] is not None:
-        blocks.append(Text(f"rules not compared: {diff['not_compared']}"))
-    if diff["unreadable"] is not None:
-        blocks.append(Text(f"rules file unreadable: {diff['unreadable']}", "warn"))
-    if diff["tests_diff"]:
-        blocks.extend([Text("tests changed", "warn"), Code(diff["tests_diff"])])
-    return ("Rules changes", blocks or [Text("no rules changes")])
 
 
 def _warnings(document: Mapping[str, Any], names: _Names) -> Section:
@@ -472,7 +458,6 @@ def _sections(document: Mapping[str, Any]) -> list[Section]:
         _failing(document, names),
         _metrics(document, names),
         _times(document, names),
-        _rules_diff(view),
         _warnings(document, names),
         ("Targets", targets),
         _changed(view),
@@ -484,14 +469,29 @@ def _sections(document: Mapping[str, Any]) -> list[Section]:
     return [section for section in sections if section[1]]
 
 
+@dataclass(frozen=True)
+class MeasurementReportSections:
+    """Canonical Measurement Report state, verdict, and sections from view JSON."""
+
+    state: Text
+    verdict: Text
+    sections: tuple[Section, ...]
+
+
+def report_sections(document: Mapping[str, Any]) -> MeasurementReportSections:
+    """Build the canonical Measurement Report state, verdict, and sections from *document*."""
+    return MeasurementReportSections(
+        state=Text(_state_line(document), _tone(document)),
+        verdict=_verdict_line(document),
+        sections=tuple(_sections(document)),
+    )
+
+
 def markdown_report(document: Mapping[str, Any]) -> str:
     """The Markdown Measurement Report of a view JSON (``run_view`` output)."""
-    parts = [
-        "# Measurement Report",
-        f"**{_state_line(document)}**",
-        f"**{_verdict_line(document).text}**",
-    ]
-    parts.extend(markdown_sections(_sections(document)))
+    built = report_sections(document)
+    parts = ["# Measurement Report", f"**{built.state.text}**", f"**{built.verdict.text}**"]
+    parts.extend(markdown_sections(built.sections))
     return "\n\n".join(parts) + "\n"
 
 
@@ -504,9 +504,9 @@ def write_markdown_report(document: Mapping[str, Any]) -> Path:
 
 def terminal_report(document: Mapping[str, Any], *, width: int | None = None) -> str:
     """The terminal Measurement Report of a view JSON; plain text when colour is off."""
-    verdict = _verdict_line(document)
-    lines = [bold("Measurement Report"), paint(verdict.tone)(verdict.text)]
-    lines.extend(terminal_sections(_sections(document), width))
+    built = report_sections(document)
+    lines = [bold("Measurement Report"), paint(built.verdict.tone)(built.verdict.text)]
+    lines.extend(terminal_sections(built.sections, width))
     return "\n".join(lines) + "\n"
 
 

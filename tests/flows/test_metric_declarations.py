@@ -31,6 +31,7 @@ _EXPECTED_DECLARATIONS: dict[str, dict[str, tuple[str, str, str, int | None, int
         "area_um2": ("μm²", "lower", "plain", 0, None),
         "area_kge": ("kGE", "lower", "plain", 0, None),
         "cell_count": ("cells", "lower", "plain", 0, None),
+        "reg2reg_fmax_mhz": ("MHz", "higher", "plain", 0, None),
         "fmax_mhz": ("MHz", "higher", "per_clock", 0, None),
         "critical_path_ps": ("ps", "lower", "per_clock", 0, None),
         "wns_ns": ("ns", "higher", "per_clock", None, None),
@@ -92,20 +93,35 @@ clk2   -0.100   0.500    3                      200                  0.050    0.
 """
 
 
-_SYNTH_OUTPUT = (
-    "Chip area for top module '\\t': 52480.0\n"
-    "Number of cells: 12345\n"
+_SYNTH_STAT = "Chip area for top module '\\t': 52480.0\nNumber of cells: 12345\n"
+_OPENROAD_LOG = (
+    "Design area 52480 um^2 50% utilization.\n"
+    "STA_REG2REG_SLACK_NS: 0.000000\n"
+    "STA_REG2REG_CLOCKS: same_clock=1 capture_period_ns=2.436054\n"
     "STA_PERCLOCK: name=clk_core period_ns=2.000000 wns_ns=0.750000 whs_ns=0.100000 setup_same_clock=1\n"
     "STA_PERCLOCK: name=clk_io period_ns=5.000000 wns_ns=-1.000000 whs_ns=0.200000 setup_same_clock=1\n"
 )
 
 
-def _synth_metrics(output: str = _SYNTH_OUTPUT) -> Any:
-    """Synth metrics parsed from canned Yosys/STA output."""
-    # A public run needs Yosys; this parser sits between the tool output and the stored report.
+def _synth_metrics(stat: str = _SYNTH_STAT, openroad_log: str | None = _OPENROAD_LOG) -> Any:
+    """Synth metrics built from canned Yosys stat and OpenROAD log files."""
+    # A public run needs Yosys; this builder sits between the stage files and the stored report.
     from booley.flows.synth import flow as synth_flow
+    from booley.flows.synth.backends import pipeline
+    from booley.flows.synth.backends.openroad import reporting
+    from booley.flows.synth.backends.yosys import parsing
+    from booley.flows.synth.mode import SynthMode
 
-    return synth_flow._parse_synth_output(output, 1.0)
+    openroad, mode = None, SynthMode.LOGICAL
+    if openroad_log is not None:
+        openroad, mode = reporting.parse_openroad_results(openroad_log, None), SynthMode.PHYSICAL
+    results = pipeline.StageResults(
+        stat=parsing.parse_stage_stat(stat, None),
+        latch_mentions=0,
+        abc_delay_ps=None,
+        openroad=openroad,
+    )
+    return synth_flow._stage_metrics(results, 1.0, mode)
 
 
 def _synth_detail(metrics: Any) -> Any:
@@ -139,7 +155,7 @@ def _coverage_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Coverage values of a real ``sim --coverage`` run."""
     from booley.flows.sim.metrics import simulation_flow_metrics
 
-    outcome = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution())
+    outcome, _ = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution(cycles=40))
     return simulation_flow_metrics(outcome)
 
 
@@ -210,6 +226,10 @@ def test_synth_output_parses_to_cell_count_and_per_clock_timing() -> None:
     values = metrics.flow_metrics()
 
     assert values.plain["cell_count"] == 12345 == metrics.qor_detail()["cell_count"]
+    assert values.plain["reg2reg_fmax_mhz"] == pytest.approx(410.5)
+    assert (
+        "reg2reg_fmax_mhz" not in _synth_metrics("Number of cells: 1\n", None).flow_metrics().plain
+    )
     assert values.per_clock["fmax_mhz"] == pytest.approx(
         {"clk_core": 800.0, "clk_io": 166.667}, rel=1e-4
     )
@@ -233,7 +253,7 @@ def test_synth_report_yields_declared_metric_values() -> None:
 
     # ``jtag`` reports a period but no slack (NA), so no fmax can be derived for it.
     metrics = _synth_metrics(
-        _SYNTH_OUTPUT
+        openroad_log=_OPENROAD_LOG
         + "STA_PERCLOCK: name=jtag period_ns=10.000000 wns_ns=NA whs_ns=NA setup_same_clock=1\n"
     )
     metrics.area_kge = 65.8
@@ -243,7 +263,8 @@ def test_synth_report_yields_declared_metric_values() -> None:
 
     assert set(values) == {"asic"}
     assert "cells" not in detail["asic"] and detail["asic"]["cell_count"] == 12345
-    assert values["asic"].plain == {"area_um2": 52480.0, "area_kge": 65.8, "cell_count": 12345}
+    want = {"area_um2": 52480.0, "area_kge": 65.8, "cell_count": 12345, "reg2reg_fmax_mhz": 410.5}
+    assert values["asic"].plain == want
     assert values["asic"].clocks == ("clk_core", "clk_io", "jtag")
     assert values["asic"].per_clock["wns_ns"] == pytest.approx({"clk_core": 0.75, "clk_io": -1.0})
 

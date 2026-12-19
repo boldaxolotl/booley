@@ -93,7 +93,7 @@ def _repository_target(target: Path, destination: str) -> Path:
 def _site_doc_path(site_path: str) -> Path | None:
     """Map a project-site URL path under ``docs/`` to its source in the repository."""
     if not site_path.startswith(SITE_DOCS_PREFIX):
-        return None  # home page, videos, and other site-only pages
+        return None  # home page, blog, and other site-only pages
     page = unquote(site_path.removeprefix(SITE_DOCS_PREFIX))
     if page.startswith("assets/"):
         return REPO_ROOT / "docs/user" / page
@@ -211,7 +211,7 @@ def test_repository_paths_cannot_escape(destination: str) -> None:
         (f"{SITE_URL}docs/setup/#the-booley-setup-skill", "docs/user/SETUP.md"),
         (f"{SITE_URL}docs/assets/booley-screenshot.png", "docs/user/assets/booley-screenshot.png"),
         (f"{SITE_URL}docs/architecture/", "docs/internals/ARCHITECTURE.md"),
-        (f"{SITE_URL}videos/", None),
+        (f"{SITE_URL}blog/", None),
     ],
 )
 def test_site_urls_resolve_to_user_doc_sources(destination: str, target: str | None) -> None:
@@ -297,30 +297,32 @@ def test_agent_instruction_document_paths_resolve() -> None:
 
 # The site moved from GitHub's project-site host to its own domain. GitHub
 # redirects the old URLs, but new text must name SITE_URL so that links do not
-# depend on that redirect. These files name the old host on purpose.
-_RETIRED_SITE_HOST = "boldaxolotl.github.io"
-_RETIRED_HOST_ALLOWED = {
-    "CHANGELOG.md",  # release history records the move
-    "src/booley/data/refs/CHANGELOG.md",  # packaged copy of the release history
+# depend on that redirect. The Codespaces demo and the site's demo pages are
+# removed (#4776), so no file links them. These files keep such links on purpose.
+_RETIRED_SITE_LINKS = (
+    r"boldaxolotl\.github\.io|codespaces\.new|booley\.dev/demo|demos?\.md|\.\./demos?/"
+)
+_RETIRED_LINKS_ALLOWED = {
+    "CHANGELOG.md",  # release history
     "docs/adr/0081-publish-user-docs-on-the-project-site.md",  # amendment records the move
     ".github/workflows/pages.yml",  # documents the redirect setting
     "tests/docs/test_links.py",  # this guard
 }
 
 
-def test_tracked_files_name_the_site_by_its_current_domain() -> None:
-    """Old-host links pass the link check above (another host), so catch them here."""
+def test_tracked_files_link_no_retired_site_location() -> None:
+    """Old-host and demo links pass the link check above (another host), so catch them here."""
     # Exit 1 means no match, checked below.
-    result = run_bounded_child(
-        ["git", "grep", "-l", "--fixed-strings", _RETIRED_SITE_HOST], cwd=REPO_ROOT
-    )
+    result = run_bounded_child(["git", "grep", "-l", "-E", _RETIRED_SITE_LINKS], cwd=REPO_ROOT)
     assert result.returncode in (0, 1), result.stderr
     stale = sorted(
         path
-        for path in set(result.stdout.splitlines()) - _RETIRED_HOST_ALLOWED
+        for path in set(result.stdout.splitlines()) - _RETIRED_LINKS_ALLOWED
         if not path.startswith("changelog.d/")  # entries become CHANGELOG.md text
     )
-    assert not stale, f"replace {_RETIRED_SITE_HOST} links with {SITE_URL} in: {stale}"
+    assert not stale, (
+        f"retired site links (use {SITE_URL} for the old host; drop demo links) in: {stale}"
+    )
 
 
 @pytest.fixture(scope="module")

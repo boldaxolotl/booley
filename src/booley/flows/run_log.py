@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir_links import is_booley_dir_entry
-from booley.runtime.filesystem_utils import (
-    is_transient_read_error,
-    open_with_sharing_retry,
-    replace_file,
-)
+from booley.core.atomic_files import Durability, atomic_replace_bytes
+from booley.core.directories import make_directories
+from booley.core.sharing_retry import is_transient_read_error, open_with_sharing_retry
+from booley.core.timefmt import utc_now_rfc3339
+from booley.flows import artifacts
 from booley.runtime.regular_file import open_regular_nofollow
-from booley.runtime.timefmt import utc_now_rfc3339
+
+logger = logging.getLogger(__name__)
 
 RUN_LOG_NAME = "run.log"
 RUN_LOG_HEADER_PREFIX = "[BOOLEY RUN_LOG]"
@@ -37,14 +38,12 @@ def begin_run_log(
     target: str,
     run: str | None = None,
     owner: Path | None = None,
-    booley_dir: Path | None = None,
 ) -> Path:
     """Open a fresh run log with ownership and in-progress markers."""
     path = Path(work_dir, RUN_LOG_NAME)
     absolute = Path(os.path.abspath(path))  # noqa: PTH100 — preserve links
     for ancestor in (absolute, *absolute.parents):
-        # The exact Booley Directory entry may be a link (#2191); any other stays refused.
-        if ancestor.is_symlink() and not is_booley_dir_entry(ancestor, booley_dir):
+        if ancestor.is_symlink():
             raise OSError("run log path contains a symbolic link")
         if owner is None or ancestor == owner:
             break
@@ -68,27 +67,18 @@ class RunLogIdentity:
     run: str
     attempt: str
     fingerprint: tuple[int, ...]
-    booley_dir: Path | None = None
 
     @classmethod
     def create(
-        cls,
-        root: Path,
-        target: str,
-        attempt: str,
-        allowed: tuple[Path, ...],
-        *,
-        booley_dir: Path | None = None,
+        cls, root: Path, target: str, attempt: str, allowed: tuple[Path, ...]
     ) -> RunLogIdentity:
         path = Path(os.path.abspath(root / RUN_LOG_NAME))  # noqa: PTH100 — preserve links
         owner = next((parent for parent in allowed if path.is_relative_to(parent)), None)
         if owner is None:
             raise OSError("run log lies outside the owned evidence roots")
         run = current_run_token()
-        path = begin_run_log(
-            root, flow="sim", target=target, run=run, owner=owner, booley_dir=booley_dir
-        )
-        return cls(path, target, run, attempt, cls._fingerprint(path), booley_dir)
+        path = begin_run_log(root, flow="sim", target=target, run=run, owner=owner)
+        return cls(path, target, run, attempt, cls._fingerprint(path))
 
     @staticmethod
     def _fingerprint(path: Path) -> tuple[int, ...]:
@@ -104,10 +94,7 @@ class RunLogIdentity:
             fingerprint = self._fingerprint(self.path)
             if fingerprint != self.fingerprint:
                 with os.fdopen(
-                    open_with_sharing_retry(
-                        lambda: open_regular_nofollow(self.path, booley_dir=self.booley_dir),
-                        self.path,
-                    ),
+                    open_with_sharing_retry(lambda: open_regular_nofollow(self.path), self.path),
                     "r",
                     encoding="utf-8",
                 ) as stream:
@@ -183,17 +170,6 @@ def cap_log_bytes(data: bytes, max_bytes: int) -> bytes:
     return marker + tail
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
-    """Atomically replace a log so concurrent readers never see torn output."""
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    try:
-        temporary.write_bytes(data)
-        replace_file(temporary, path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
 def write_run_log_progress(
     work_dir: str | Path,
     tail_text: str,
@@ -216,18 +192,37 @@ def write_run_log_progress(
     ).encode()
     body = tail_text.encode("utf-8", errors="replace")
     data = header + status + cap_log_bytes(body, max(0, max_bytes - len(status)))
-    _atomic_write(path, data)
+    atomic_replace_bytes(path, data, mode=None, durability=Durability.NONE)
     return path
 
 
-def write_run_log(
-    work_dir: str | Path,
-    text: str,
-    max_bytes: int | None = 10_000_000,
-) -> Path:
+def write_run_log(work_dir: str | Path, text: str, max_bytes: int | None = 10_000_000) -> Path:
     """Atomically persist Flow output, preserving an existing ownership header."""
     path = Path(work_dir, RUN_LOG_NAME)
-    first, _ = _read_run_log_head(path)
+    _write_log_file(path, text, max_bytes)
+    return path
+
+
+def persist_run_log(
+    path: Path, text: str, *, root: Path | str, max_bytes: int | None = 10_000_000
+) -> str:
+    """Best-effort: write *text* to the log *path*, never failing the run.
+
+    Creates the folder, caps and writes atomically like ``write_run_log``.
+    Returns *path* relative to *root*, or "" when the filesystem refused.
+    """
+    try:
+        make_directories(path.parent)
+        _write_log_file(path, text, max_bytes)
+    except OSError:
+        logger.debug("could not persist run log %s", path, exc_info=True)
+        return ""
+    return artifacts.relative(path, root) or ""
+
+
+def _write_log_file(path: Path, text: str, max_bytes: int | None) -> None:
+    """Cap and atomically write *text*; only ``run.log`` keeps an ownership header."""
+    first = _read_run_log_head(path)[0] if path.name == RUN_LOG_NAME else b""
     is_header = first.startswith(RUN_LOG_HEADER_PREFIX.encode()) and first.endswith(b"\n")
     header = first if is_header else b""
     body = text.encode("utf-8", errors="replace")
@@ -236,8 +231,7 @@ def write_run_log(
         if max_bytes is None
         else header + cap_log_bytes(body, max(0, max_bytes - len(header)))
     )
-    _atomic_write(path, data)
-    return path
+    atomic_replace_bytes(path, data, mode=None, durability=Durability.NONE)
 
 
 __all__ = [
@@ -251,6 +245,7 @@ __all__ = [
     "current_run_token",
     "format_run_log_header",
     "parse_run_log_header",
+    "persist_run_log",
     "write_run_log",
     "write_run_log_progress",
 ]

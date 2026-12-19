@@ -16,12 +16,12 @@ from pathlib import Path
 
 import pytest
 import yaml
+from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
 from booley.flows.mutation.flow import MutationFlow
 from booley.flows.mutation.generator import generate_mutants
 from booley.flows.mutation.request import MutationRequest
-from booley.runtime.booley_dir import reset_cache
 
 pytestmark = [
     pytest.mark.skipif(
@@ -87,9 +87,11 @@ _COUNT = 8
 def _write_project(root: Path) -> None:
     """A one-Target Verilator Project whose single test checks `dut` exhaustively."""
     data = root / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text('[project]\nname = "mutation-equivalence-smoke"\n')
-    (data / "tests.toml").write_text('[sim]\ntests = ["check"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text(
+        '[project]\nname = "mutation-equivalence-smoke"\n'
+    )
+    (data / "config" / "tests.toml").write_text('[sim]\ntests = ["check"]\n')
     (root / "rtl").mkdir()
     (root / "rtl" / "dut.sv").write_bytes(_DUT.encode())
     (root / "top.sv").write_bytes(_TESTBENCH.encode())
@@ -113,6 +115,8 @@ def _write_project(root: Path) -> None:
         },
     }
     (root / "smoke.core").write_text("CAPI=2:\n" + yaml.safe_dump(core))
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
 
 
 def _seed_with_a_default_mutant_in_the_selection(root: Path) -> int:
@@ -126,7 +130,6 @@ def _seed_with_a_default_mutant_in_the_selection(root: Path) -> int:
 
 def test_real_verilator_build_drops_the_mutant_that_changes_nothing(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
-    reset_cache()
     _write_project(tmp_path)
     seed = _seed_with_a_default_mutant_in_the_selection(tmp_path)
     candidates = generate_mutants(tmp_path, ["rtl/dut.sv"], 10_000, seed).mutants

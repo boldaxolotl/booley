@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shlex
 import sys
-import threading
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -17,91 +15,56 @@ from typing import Any
 import pytest
 
 from booley.flows.base import DEFAULT_TIMEOUT_S
-from booley.flows.endpoint_admission import AdmissionGate
+from booley.flows.sim.execution import record_executor
 from booley.flows.sim.execution.contract import (
     PreSimEvidence,
     PreSimScopeStoppedError,
     SimulationOptions,
 )
-from booley.flows.sim.record import collect_pre_sim_firings, serial_execution
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record import collect_pre_sim_firings
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
-from booley.flows.sim.record.codec import (
-    RECORD_MAX_BYTES,
-    SimulationRecordIntegrityError,
-    canonical_json_bytes,
-)
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
-    ResumeSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordPolicy,
     WorkExecutionRequest,
 )
-from booley.flows.sim.record.coverage_execution import (
-    _CoverageAggregateError,
-)
-from booley.flows.sim.record.model import (
-    SimulationAttempt,
-    SimulationResult,
-    create_simulation_record_plan,
-)
-from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
+from booley.flows.sim.record.coverage_execution import CoverageAggregateError
+from booley.flows.sim.record.model import SimulationResult, create_simulation_record_plan
+from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.run_directory import (
     RunDirectory,
     claimed_run_directory,
     cleanup_interrupted_run_directory,
 )
-from booley.flows.sim.record.scheduler import (
-    BoundedSimulationRecordScheduler,
-)
-from booley.flows.sim.record.serial_execution import (
-    OrdinaryHdlSerialExecutor,
-)
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationRunResult
-from booley.runtime.execution_records import (
-    ExecutionId,
-    atomic_write_json,
-    execution_paths,
-    read_json,
-)
-from booley.runtime.job_slots import (
-    CLASS_MEMORY,
-    ClaimAbortedError,
-    ClaimLostError,
-    SlotStore,
-)
+from booley.runtime.execution_records import ExecutionId, execution_paths, read_json
 from booley.runtime.supervised_execution import (
     SupervisedExecutionScope,
     supervised_execution_scope,
 )
-from tests.conftest import symlink_or_skip
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+from tests.conftest import require_symlinks, symlink_or_skip
 from tests.execution_test_support import run_with_recovery_between_read_and_write
 from tests.flows.sim.simulation_record_test_support import (
-    _BAD_DIGEST,
-    _PARALLEL_SYNC_TIMEOUT_S,
     _admission,
-    _completed,
     _Execution,
     _executor,
     _handle,
     _hook_publication_request,
-    _item_capacity,
-    _legacy_disclosures,
-    _managed,
     _manifest_for,
     _NoEdaExecutor,
-    _outer_claim,
-    _own_attempt_run_directory,
     _publish_request_hook,
-    _read,
     _request,
     _run_coverage_simulation_record,
     _run_identity,
-    _scheduled_attempt,
     _two_item_manifest,
-    _wait_until,
-    _write,
+    announced_attempts,
+    publish_record,
+    recovery_of,
 )
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_endpoint_record_lifecycle import _pre_sim_plan
@@ -124,8 +87,8 @@ def _published_request(tmp_path: Path, manifest: Any, **request_options: Any) ->
     A project directory that already exists under ``tmp_path`` is reused.
     """
     project, build_root = _project_with_build(tmp_path)
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(store.root, manifest, tmp_path)
     request = _request(
         store,
         manifest,
@@ -137,17 +100,10 @@ def _published_request(tmp_path: Path, manifest: Any, **request_options: Any) ->
     return store, project, build_root, request
 
 
-@pytest.mark.parametrize("access", ["immutable", "legacy-per-test"])
 def test_simulation_record_policy_carries_build_budget_into_execution_options(
-    tmp_path: Path, access: str
+    tmp_path: Path,
 ) -> None:
-    disclosures = {"alpha": _legacy_disclosures()["alpha"]} if access == "legacy-per-test" else {}
-    manifest = _manifest_for(("alpha",), access=access)
-    if disclosures:
-        document = json.loads(canonical_json_bytes(manifest.document))
-        document.pop("fingerprints")
-        document["planning_disclosures"] = list(disclosures.values())
-        manifest = finalize_manifest(document)
+    manifest = _manifest_for(("alpha",), access="immutable")
     _store, _project, build_root, request = _published_request(
         tmp_path,
         manifest,
@@ -158,9 +114,9 @@ def test_simulation_record_policy_carries_build_budget_into_execution_options(
 
     def factory(options: SimulationOptions) -> _Execution:
         captured.append(options)
-        return _Execution(build_root, counters, disclosures=disclosures)
+        return _Execution(build_root, counters)
 
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=factory,  # type: ignore[arg-type,return-value]
     )
@@ -194,19 +150,14 @@ def _packaged_source_disclosure(raw: bytes) -> dict[str, object]:
                 "kind": "generated_input",
             }
         ],
-        "tool_provenance": {
-            "kind": "fusesoc",
-            "version": "2.4.6",
-            "contract_version": "1",
-        },
+        "tool_provenance": {"kind": "fusesoc", "version": "2.4.6", "contract_version": "1"},
         "cleanup": {"removed": True},
     }
 
 
 @pytest.mark.parametrize("mapped", [False, True])
 def test_changed_packaged_source_fails_disclosure_equality_before_compile(
-    tmp_path: Path,
-    mapped: bool,
+    tmp_path: Path, mapped: bool
 ) -> None:
     planned = _packaged_source_disclosure(b"planned wheel bytes")
     execution = _packaged_source_disclosure(b"different execution wheel bytes")
@@ -231,6 +182,45 @@ def test_changed_packaged_source_fails_disclosure_equality_before_compile(
     assert counters["compile"] == 0
 
 
+def test_planning_disclosure_short_circuits_on_empty_or_truncated_manifest(tmp_path: Path) -> None:
+    from booley.flows.sim.record.store_records import authenticate_planning_disclosure
+
+    calls = 0
+
+    def _fail_if_called() -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("planning_disclosure() should not be called")
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    empty_manifest = _manifest_for(("alpha",))
+    _store, _project, _build_root, empty_request = _published_request(empty_dir, empty_manifest)
+    authenticate_planning_disclosure(empty_request, _fail_if_called)
+    assert calls == 0
+
+    truncated_dir = tmp_path / "truncated"
+    truncated_dir.mkdir()
+    base_manifest = _manifest_for(("alpha", "beta"))
+    document = json.loads(canonical_json_bytes(base_manifest.document))
+    document.pop("fingerprints")
+    document["planning_disclosures"] = [_packaged_source_disclosure(b"only-first-item")]
+    truncated_manifest = finalize_manifest(document)
+    _store2, _project2, _build_root2, first_request = _published_request(
+        truncated_dir, truncated_manifest
+    )
+    from dataclasses import replace
+
+    second_item = truncated_manifest.document["work_items"][1]  # type: ignore[index]
+    second_request = replace(first_request, work_item=second_item, attempt_id="attempt-ordinal-1")
+    with pytest.raises(
+        SimulationRecordIntegrityError,
+        match="prepared generator source closure disagrees with record plan",
+    ):
+        authenticate_planning_disclosure(second_request, _fail_if_called)
+    assert calls == 0
+
+
 def test_immutable_hook_compile_surface_mutation_stops_before_snapshot_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -239,9 +229,9 @@ def test_immutable_hook_compile_surface_mutation_stops_before_snapshot_launch(
     project, build_root = _project_with_build(tmp_path)
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
     surfaces = iter(("before", "after"))
-    monkeypatch.setattr(serial_execution, "project_compile_surface", lambda _root: next(surfaces))
+    monkeypatch.setattr(record_executor, "project_compile_surface", lambda _root: next(surfaces))
     monkeypatch.setattr(
-        serial_execution.TargetCatalog,
+        record_executor.TargetCatalog,
         "build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: _handle(project)),
     )
@@ -262,26 +252,28 @@ def test_immutable_hook_compile_surface_mutation_stops_before_snapshot_launch(
 
     assert counters["compile"] == 1
     assert counters["launch"] == 0
-    store = SimulationRecordStore(invocation / "targets/sim/record")
-    assert len(store.scan().interrupted) == 1
-    assert not tuple(store.root.glob("work-items/*/result.json"))
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    assert len(recovery_of(store).interrupted) == 1
 
 
 def test_scope_stop_after_real_hook_retains_firing_without_simulator_launch(tmp_path, monkeypatch):
     plan, disclosures = _pre_sim_plan("immutable", ("echo actual-hook",), None)
     # A 1s run timeout must not shorten the Pre-Sim Commands' own timeout (#696).
     store, project, build, request = _published_request(
-        tmp_path, plan.manifest, policy=SimulationRecordPolicy(timeout_seconds=1)
+        tmp_path,
+        plan.manifest,
+        policy=SimulationRecordPolicy(timeout_seconds=1),
+        checkpointed=True,
     )
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
     executor = _executor(build, counters, disclosures=disclosures)
     monkeypatch.setattr(
-        serial_execution.TargetCatalog,
+        record_executor.TargetCatalog,
         "build",
         lambda _root: SimpleNamespace(select=lambda *_a, **_k: _handle(project)),
     )
-    monkeypatch.setattr(serial_execution, "simulation_target_environment", lambda _handle: {})
-    original_hook = serial_execution.run_pre_sim_commands
+    monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _handle: {})
+    original_hook = record_executor.run_pre_sim_commands
     timeouts: list[int] = []
     stopped = False
 
@@ -292,17 +284,17 @@ def test_scope_stop_after_real_hook_retains_firing_without_simulator_launch(tmp_
         stopped = True
         return evidence
 
-    monkeypatch.setattr(serial_execution, "run_pre_sim_commands", stop_after_hook)
+    monkeypatch.setattr(record_executor, "run_pre_sim_commands", stop_after_hook)
     scope = SupervisedExecutionScope(None, project / ".booley", lambda: stopped)
     with supervised_execution_scope(scope), pytest.raises(PreSimScopeStoppedError):
         executor.execute(request)
     assert counters["launch"] == 0
     assert timeouts == [DEFAULT_TIMEOUT_S]
-    firings = collect_pre_sim_firings(store.manifest_path)
+    firings = collect_pre_sim_firings(store.root.parent / "simulation.json")
     assert len(firings) == 1
     assert firings[0].document["returncode"] == 0
     assert firings[0].document["stdout_tail"] == "actual-hook\n"
-    assert not (request.attempt_directory.parent.parent / "result.json").exists()
+    assert recovery_of(store).completed == ()
 
 
 def test_request_replacement_reauthenticates_manifest_and_attempt(tmp_path, monkeypatch):
@@ -321,7 +313,7 @@ def test_request_replacement_reauthenticates_manifest_and_attempt(tmp_path, monk
     copied = replace(first, pre_sim_firing_published=lambda _key: None)
     changed = replace(
         first,
-        store=second.store,
+        bundle_store=second.bundle_store,
         manifest=second.manifest,
         work_item=second.work_item,
         attempt_id=second.attempt_id,
@@ -335,53 +327,9 @@ def test_request_replacement_reauthenticates_manifest_and_attempt(tmp_path, monk
     _publish_request_hook(first)
     _publish_request_hook(changed, "gamma")
     assert len(calls) == 4
-    records = collect_pre_sim_firings(changed.store.manifest_path)
+    records = collect_pre_sim_firings(changed.bundle_store.root.parent / "simulation.json")
     assert records[0].document["manifest_sha256"] == changed.pre_sim_decoder.manifest_sha256
     assert records[0].document["producer_invocation_id"] == 2
-    with pytest.raises(SimulationRecordIntegrityError):
-        _publish_request_hook(replace(first, producer_invocation_id=2), "beta", 2)
-    assert not (first.attempt_directory / "pre-sim/0002.json").exists()
-
-
-@pytest.mark.parametrize(
-    "corruption",
-    ["manifest", "producer", "selection", "ordinal", "status", "item"],
-)
-def test_request_publication_rejects_changed_attempt_after_success(tmp_path, corruption):
-    request = _hook_publication_request(tmp_path)
-    published = []
-    request = replace(request, pre_sim_firing_published=published.append)
-    _publish_request_hook(request)
-    first_bytes = (request.attempt_directory / "pre-sim/0001.json").read_bytes()
-    first_publication = published.copy()
-    if corruption == "item":
-        other = _hook_publication_request(tmp_path / "other", ("gamma",))
-        request = replace(request, work_item=other.work_item)
-    if corruption in {"manifest", "producer"}:
-        path = request.attempt_directory / "attempt.json"
-        document = json.loads(path.read_bytes())
-        key = "manifest_sha256" if corruption == "manifest" else "producer_invocation_id"
-        document[key] = "sha256:" + "0" * 64 if corruption == "manifest" else 2
-        path.write_bytes(canonical_json_bytes(document))
-    name = "outside" if corruption == "selection" else "beta"
-    ordinal = 0 if corruption == "ordinal" else 2
-    status = "timed_out" if corruption == "status" else "passed"
-    expected = {
-        "manifest": "hook attempt does not bind its frozen workload",
-        "item": "hook attempt does not bind its frozen workload",
-        "producer": "Pre-Sim Commands evidence owner disagrees",
-        "selection": "selection is outside workload",
-        "ordinal": "invalid ordinal",
-        "status": "timed out hook cannot supply an exit code",
-    }
-    with pytest.raises(SimulationRecordIntegrityError, match=expected[corruption]):
-        _publish_request_hook(request, name, ordinal, status)
-    assert published == first_publication
-    assert len(published) == 1
-    assert (request.attempt_directory / "pre-sim/0001.json").read_bytes() == first_bytes
-    assert sorted(p.name for p in (request.attempt_directory / "pre-sim").iterdir()) == [
-        "0001.json"
-    ]
 
 
 def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configured: str):
@@ -389,21 +337,29 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
     project.mkdir()
     (project / "hook.py").write_text(
         "import json, os\n"
+        "run = os.environ['BOOLEY_RUN_CWD']\n"
+        "existed = os.path.isdir(run)\n"
+        "os.makedirs(run, exist_ok=True)\n"
         "print(json.dumps(dict(cwd=os.getcwd(), root=os.environ['BOOLEY_PROJECT_ROOT'], "
-        "run=os.environ['BOOLEY_RUN_CWD'])))\n",
+        "run=run, existed=existed, link=os.path.islink(os.path.join(run, 'hook.py')))))\n",
         encoding="utf-8",
     )
     command = shlex.quote(sys.executable) + " hook.py"
     config = project / ".booley"
-    config.mkdir()
-    (config / "booley.toml").write_text(
-        "[flows.sim]\nrun_cwd = "
-        + json.dumps(configured)
+    (config / "config").mkdir(parents=True, exist_ok=True)
+    own = configured == "own"
+    (config / "config" / "booley.toml").write_text(
+        "[flows.sim]\n"
+        + ("" if own else "run_cwd = " + json.dumps(configured))
         + "\npre_run_commands = "
         + json.dumps([command])
         + "\n",
         encoding="utf-8",
     )
+    if own:
+        init_repo(project)
+        commit_all(project)
+        configured = ".booley/build/sim-runs/{record}/{test}/{attempt}"
     templated = "{" in configured
     if not templated:
         (project / configured).mkdir(parents=True)
@@ -411,31 +367,35 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
     def configure(document):
         document["workload"]["run_cwd"] = {
             "configured": configured,
-            "kind": "templated" if templated else "literal",
-            "placeholders": ["test", "attempt"] if templated else [],
+            "kind": "own" if own else "templated" if templated else "literal",
+            "placeholders": [n for n in ("record", "test", "attempt") if "{" + n in configured],
         }
         document["work_items"][0]["run_directory"] = {
             "configured": configured,
-            "kind": "templated" if templated else "literal",
+            "kind": "own" if own else "templated" if templated else "literal",
             "collision_template": "runs/test/attempt" if templated else configured,
         }
 
-    access = "legacy-per-test" if route == "legacy-per-test" else "immutable"
-    plan, disclosures = _pre_sim_plan(access, (command,), configure)
+    plan, disclosures = _pre_sim_plan("immutable", (command,), configure)
     return project, plan, disclosures
 
 
-@pytest.mark.parametrize("route", ["shared", "legacy-per-test"])
-@pytest.mark.parametrize("configured", ["runs/literal", "runs/{test}/{attempt}"])
+@pytest.mark.parametrize("configured", ["runs/literal", "runs/{test}/{attempt}", "own"])
 def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, configured: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: str
 ) -> None:
+    if configured == "own":
+        require_symlinks(tmp_path)
+    isolate_git(tmp_path, monkeypatch)
     project, plan, disclosures = _project_relative_hook_simulation_record(
-        tmp_path, route, configured
+        tmp_path, "shared", configured
     )
-    store, _project, build, request = _published_request(tmp_path, plan.manifest)
+    announced = announced_attempts(monkeypatch)
+    store, _project, build, request = _published_request(
+        tmp_path, plan.manifest, checkpointed=True
+    )
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
-    monkeypatch.setattr(serial_execution, "simulation_target_environment", lambda _handle: {})
+    monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _handle: {})
     result = _executor(build, counters, disclosures=disclosures).execute(request)
     firings = store.pre_sim_references(request.attempt_directory)
     firing = json.loads((request.attempt_directory / firings[0]["path"]).read_text())
@@ -444,95 +404,45 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     assert Path(captured["cwd"]).resolve() == project.resolve()
     assert Path(captured["root"]).resolve() == project.resolve()
     run = Path(captured["run"])
-    if route != "legacy-per-test":
-        attempt = json.loads((request.attempt_directory / "attempt.json").read_text())
-        assert run.resolve() == Path(attempt["run_directory"]["resolved"]).resolve()
-        assert run.resolve() != project.resolve()
-    elif "{" not in configured:
-        assert run.resolve() == (project / configured).resolve()
-    else:
-        assert run.is_absolute() and run.resolve().is_relative_to(project.resolve())
+    assert captured["existed"] is True
+    assert [p for p in project.rglob("*") if "{" in p.name or "}" in p.name] == []
+    own = configured == "own"
+    assert captured["link"] is own  # the hook sees the Project's file through its own directory
+    (attempt,) = announced
+    assert run.resolve() == Path(attempt["run_directory"]["resolved"]).resolve()
+    assert run.resolve() != project.resolve()
     assert result.document["grade"] == "pass"
     assert counters["launch"] == 1
     if "{" in configured:
         # Booley-created parents of the templated attempt directory are cleaned up.
         assert list((project / "runs").iterdir()) == []
+    if own:
+        assert run.is_dir()  # the coordinator, not this executor, keeps or discards it
     builds = list(store.root.rglob("build-result.json"))
     assert len(builds) == 1
-    assert result.document["build_result"]["sharing"] == (
-        "shared_variant" if route == "shared" else "private_work_item"
-    )
+    assert result.document["build_result"]["sharing"] == "shared_variant"
 
 
 @pytest.mark.parametrize("linked", ["entry", "below"])
-def test_store_follows_only_the_booley_dir_entry(tmp_path, linked):
-    """#2191: a Simulation Record store crosses the Booley Directory link, never a link below it."""
+def test_store_refuses_any_symlink(tmp_path, linked):
     project = tmp_path / "project"
     project.mkdir()
     entry = project / ".booley"
-    symlinked_booley_dir(project, tmp_path / "external")
-    if linked == "below":
-        # A link below the entry (flow-reports) stays refused.
+    if linked == "entry":
+        symlinked_booley_dir(project, tmp_path / "external")
+        (entry / "flow-reports").mkdir()
+    else:
+        entry.mkdir()
         outside = tmp_path / "outside"
         outside.mkdir()
         symlink_or_skip(entry / "flow-reports", outside, target_is_directory=True)
-    else:
-        (entry / "flow-reports").mkdir()
-    store = SimulationRecordStore(
-        entry / "flow-reports" / "sim" / "1" / "targets" / "sim" / "record", booley_dir=entry
+    store = SimulatorBundleStore(
+        entry / "flow-reports" / "sim" / "1" / "targets" / "sim" / "record"
     )
     manifest = _manifest_for(("smoke",))
 
-    if linked == "below":
-        with pytest.raises(SimulationRecordIntegrityError, match="contains a link"):
-            store.publish_manifest(manifest)
-        return
-    digest = store.publish_manifest(manifest)
-    assert store.load_manifest().document == manifest.document
-    assert store.manifest_sha256() == digest
-    store.regenerate_summary()
-    assert json.loads(store.summary_path.read_text())["complete"] is False
-    with store.mutation_lock():
-        assert (store.root / ".lock").exists()
-
-
-@pytest.mark.parametrize(
-    "defect",
-    ["manifest", "workload", "work_item", "attempt", "replace", "symlink", "hardlink", "resize"],
-)
-def test_scan_fails_closed_on_a_defective_complete_result(tmp_path: Path, defect: str) -> None:
-    """The scan binds a complete result to its manifest, item and final attempt, and to one file."""
-    (tmp_path / ".booley").mkdir()
-    completed = _completed(tmp_path)
-    path = completed.store.work_item_directory(completed.item_id) / "result.json"
-    message: str | None = "result identity disagrees"
-    if defect in {"manifest", "workload", "work_item", "attempt"}:
-        result = _read(path)
-        if defect in {"manifest", "workload"}:
-            # Not a production name: the document key is built as "<defect>_sha256".
-            result[f"{defect}_sha256"] = _BAD_DIGEST
-        elif defect == "work_item":
-            result["work_item_id"] = "item:9999:" + "e" * 16
-        else:
-            result["attempt_id"] = str(uuid.uuid4())
-            message = "result"
-        _write(path, result)
-    else:
-        original = path.with_name("original-result.json")
-        path.rename(original)
-        if defect == "replace":
-            replacement = json.loads(original.read_bytes())
-            replacement["attempt_id"] = "0" * 32
-            path.write_bytes(canonical_json_bytes(replacement))
-        elif defect == "symlink":
-            path.symlink_to(original.name)
-        elif defect == "hardlink":
-            os.link(original, path)
-        else:
-            path.write_bytes(b"x" * (RECORD_MAX_BYTES + 1))
-        message = None
-    with pytest.raises(SimulationRecordIntegrityError, match=message):
-        completed.store.scan()
+    with pytest.raises(SimulationRecordIntegrityError, match="contains a link"):
+        publish_record(store.root, manifest, tmp_path)
 
 
 @pytest.mark.parametrize("marker", ["owned", "missing", "mismatched"])
@@ -572,104 +482,6 @@ def test_stale_run_cleanup_only_removes_a_tree_the_exact_owner_marked(
     assert (tmp_path / "kept/preserve.log").read_text(encoding="utf-8") == "mine"
 
 
-def test_attempt_is_published_before_real_child_waiter_and_cancel_retires_the_lane(
-    tmp_path: Path,
-) -> None:
-    manifest = _two_item_manifest()
-    simulation_record_store = SimulationRecordStore(tmp_path / "record")
-    simulation_record_store.publish_manifest(manifest)
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    registry = ChildExecutionRegistry(manifest, project)
-    slots = SlotStore(tmp_path / "slots")
-    outer = _outer_claim(slots)
-    cancelled = threading.Event()
-    admission = replace(
-        _managed(slots, outer, holders=1),
-        timeout_seconds=_PARALLEL_SYNC_TIMEOUT_S,
-        cancellation=cancelled.is_set,
-    )
-    capacity = _item_capacity(admission, manifest, registry.project_data, lanes=2)
-    attempts: list[Path] = []
-
-    def prepare(attempt, child_id, *_entry_digest) -> None:
-        attempts.append(attempt.directory / "attempt.json")
-        published = SimulationAttempt(
-            {
-                "$schema": "booley.simulation-attempt/v2",
-                "simulation_record_id": manifest.document["simulation_record_id"],
-                "manifest_sha256": manifest_digest(manifest),
-                "workload_sha256": "sha256:" + "0" * 64,
-                "work_item_id": attempt.item["work_item_id"],
-                "attempt_id": attempt.attempt_id,
-                "attempt_ordinal": attempt.ordinal,
-                "producer_invocation_id": 1,
-                "build_variant_id": "variant:" + "0" * 64,
-                "run_directory": {
-                    "kind": "literal",
-                    "configured": "run",
-                    "resolved": "run",
-                    "collision_key": "run",
-                    "owned": True,
-                },
-                "child_execution_id": child_id,
-                "child_entry_sha256": None,
-                "pre_sim_build_access": "immutable",
-                "policy": {"timeout_seconds": None, "no_kill": False, "diagnostic": False},
-                "started_at": "2026-09-22T14:00:00Z",
-            }
-        )
-        (attempt.directory / "attempt.json").write_bytes(published.canonical_bytes())
-
-    errors: list[BaseException] = []
-    scheduler = BoundedSimulationRecordScheduler(
-        capacity,
-        allocate=lambda item: _scheduled_attempt(simulation_record_store, item),
-        prepare_child=prepare,
-        execute=lambda *_args: cancelled.wait(_PARALLEL_SYNC_TIMEOUT_S),
-    )
-    worker = threading.Thread(
-        target=lambda: _capture_error(errors, scheduler.run, manifest.document["work_items"])
-    )
-    worker.start()
-    try:
-        _cancel_child_and_assert(
-            slots, attempts, registry, simulation_record_store, cancelled, worker
-        )
-        # Cancelling while the second item waits for its claim legitimately
-        # aborts that claim; anything else (e.g. a spurious bounded-shutdown
-        # SimulationRecordSchedulingError, #977) is a failure.
-        assert all(isinstance(e, (ClaimAbortedError, ClaimLostError)) for e in errors), errors
-    finally:
-        slots.release(outer)
-
-
-def _cancel_child_and_assert(
-    slots, attempts, registry, simulation_record_store, cancelled, worker
-) -> None:
-    _wait_until(lambda: len(slots.snapshot(CLASS_MEMORY)[1]) == 1)
-    assert attempts and attempts[0].is_file()
-    # The attempt names its lane execution, which already has a context and a waiting record.
-    attempt = json.loads(attempts[0].read_bytes())
-    lane = execution_paths(
-        ExecutionId(attempt["child_execution_id"]), booley_dir=registry.project_data
-    )
-    assert lane.context.is_file() and read_json(lane.record)["state"] == "waiting"
-    cancelled.set()
-    worker.join(timeout=_PARALLEL_SYNC_TIMEOUT_S)
-    assert not worker.is_alive()
-    assert registry.is_terminal(ExecutionId(attempt["child_execution_id"]))
-    assert slots.snapshot(CLASS_MEMORY)[1] == []
-
-
-def _capture_error(errors: list[BaseException], call, *args) -> None:
-    try:
-        call(*args)
-    except BaseException as exc:  # noqa: BLE001 -- thread ferry for assertion
-        errors.append(exc)
-
-
 def _pre_sim_adapter(
     command: str, status: str, detail: str, returncode: int | None, *, infrastructure: bool = False
 ) -> NativeExecution:
@@ -681,6 +493,7 @@ def _pre_sim_adapter(
             evidence = PreSimEvidence(
                 (command,), (request.test.name,), status, 0.2, detail, returncode=returncode
             )
+            self.pre_sim_sink(evidence)
             return SimulationRunResult(
                 "elab_error", evidence.detail, evidence, infrastructure_error=infrastructure
             )
@@ -699,27 +512,34 @@ def test_coverage_aggregate_preserves_pre_sim_failure_observation(tmp_path: Path
     )
 
     assert outcome.complete is True
-    result = store.scan().items[0].result
-    assert result is not None
-    observations = result.document["observations"]
-    assert observations[0]["execution"] == "completed"
-    assert observations[0]["detail"]["reason"] == (
-        "Pre-Sim Commands failed (failed): vector generator rejected input"
-    )
+    items = recovery_of(store).items
+    for item in items[:2]:
+        assert item.result is not None
+        observations = item.result["observations"]
+        assert len(observations) == 1
+        assert observations[0]["execution"] == "completed"
+        assert observations[0]["detail"]["reason"] == (
+            "Pre-Sim Commands failed (failed): vector generator rejected input"
+        )
+        assert [
+            reference["path"]
+            for reference in item.result["evidence"]
+            if reference["kind"] == "pre_sim_commands"
+        ] == ["pre-sim/0001.json"]
 
-    firings = collect_pre_sim_firings(store.manifest_path)
-    assert [f.document["ordinal"] for f in firings] == [1, 2]
+    firings = collect_pre_sim_firings(store.root.parent / "simulation.json")
+    assert [f.document["ordinal"] for f in firings] == [1, 1]
     assert [f.document["test_names"] for f in firings] == [("reset",), ("wrap",)]
     assert all(f.document["status"] == "failed" for f in firings)
     assert all(f.document["command_count"] == 1 for f in firings)
     assert all(f.document["returncode"] == 1 for f in firings)
     assert all(f.document["producer_invocation_id"] == 1 for f in firings)
-    assert all(f.terminal and f.reference in result.document["evidence"] for f in firings)
+    assert all(f.terminal for f in firings)
 
 
 def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Path) -> None:
-    # Private: `detail["evaluation"]` is only on this exception type, which no public path re-exports.
-    with pytest.raises(_CoverageAggregateError, match="missing-vector-generator") as raised:
+    # `detail["evaluation"]` is only on this exception type.
+    with pytest.raises(CoverageAggregateError, match="missing-vector-generator") as raised:
         _run_coverage_simulation_record(
             tmp_path,
             _pre_sim_adapter(
@@ -733,120 +553,76 @@ def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Pa
         )
 
     assert raised.value.detail["evaluation"] == "not_requested"
-    nested = next(
-        (tmp_path / "reports/1/targets/sim_0").glob(
-            "record/work-items/*/attempts/*/coverage-record/coverage.json"
+    assert (
+        list(
+            (tmp_path / "reports/1/targets/sim_0").glob(
+                "record/work-items/*/attempts/*/coverage-record/coverage.json"
+            )
         )
+        == []
     )
-    document = json.loads(nested.read_text(encoding="utf-8"))
-    assert document["collection"]["status"] == "collector_error"
-    never_run = document["tests"]["runs"][1]
+    never_run = raised.value.detail["tests"][1]
     assert never_run["execution"] == "not_run"
     assert never_run["failure_kind"] == "infrastructure"
     assert "termination" not in never_run
 
     # This injected external adapter has no observed process exit status.
-    store = SimulationRecordStore(tmp_path / "reports/1/targets/sim_0/record")
-    (firing,) = collect_pre_sim_firings(store.manifest_path)
+    store = SimulatorBundleStore(tmp_path / "reports/1/targets/sim_0/record")
+    (firing,) = collect_pre_sim_firings(store.root.parent / "simulation.json")
     assert firing.document["status"] == "spawn_error"
     assert firing.document["returncode"] is None
+    assert firing.terminal is False
     assert firing.document["command_count"] == 1
     assert firing.document["test_names"] == ("reset",)
     assert firing.document["producer_invocation_id"] == 1
     assert firing.terminal is False
 
 
-def test_coverage_rejects_fabricated_hook_with_empty_frozen_commands(tmp_path: Path) -> None:
-    class FabricatedHook(NativeExecution):
-        def run(self, request):
-            evidence = PreSimEvidence(
-                ("undeclared-hook",), (request.test.name,), "failed", 0.2, returncode=1
-            )
-            return SimulationRunResult("elab_error", "injected adapter evidence", evidence)
-
-    with pytest.raises(SimulationRecordIntegrityError, match="command count disagrees"):
-        _run_coverage_simulation_record(tmp_path, FabricatedHook())
-    simulation_record = tmp_path / "reports/1/targets/sim_0/record"
-    assert list(simulation_record.glob("work-items/*/attempts/*/attempt.json"))
-    assert not list(simulation_record.glob("work-items/*/attempts/*/pre-sim/*.json"))
-
-
-def test_resume_keeps_run_directories_of_an_unrecoverable_lane(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Resume recovers every lane first: one that cannot be proven terminal keeps all runs."""
-    from tests.flows.sim.simulation_record_test_support import (
-        _interrupted_simulation_record,
-        _SimulationRecordAdmissionEndpoint,
-    )
-
-    case = _interrupted_simulation_record(tmp_path, monkeypatch, None)
-    project_data = case.project / ".booley"
-    attempts = {
-        item_id: json.loads(
-            next(
-                (case.store.work_item_directory(item_id) / "attempts").glob("*/attempt.json")
-            ).read_bytes()
-        )
-        for item_id in case.store.scan().complete
-    }
-    # The outer lane's item comes first in manifest order, ahead of the child lanes' items.
-    interrupted = [
-        item_id for item_id, doc in attempts.items() if doc["child_execution_id"] is None
-    ]
-    interrupted += [item_id for item_id, doc in attempts.items() if doc["child_execution_id"]][:1]
-    runs = []
-    for item_id in interrupted:
-        (case.store.work_item_directory(item_id) / "result.json").unlink()
-        lane = attempts[item_id]["child_execution_id"]
-        run, _document = _own_attempt_run_directory(tmp_path, case.store, item_id, lane)
-        runs.append(run)
-        if lane is not None:
-            # The crash left this lane's execution unfinished.
-            lane_record = execution_paths(ExecutionId(lane), booley_dir=project_data).record
-            atomic_write_json(lane_record, {"state": "waiting", "tree_terminal": False})
-    assert case.store.scan().interrupted == tuple(interrupted)
-
-    case.fault_enabled[0] = False
-    monkeypatch.setattr(ChildExecutionRegistry, "cancel", lambda _self, _id: False)
-    with (
-        AdmissionGate(_SimulationRecordAdmissionEndpoint(case.slots, None)).enter() as admission,
-        pytest.raises(SimulationRecordIntegrityError, match="recovery is incomplete"),
-    ):
-        case.simulation_record.run(
-            ResumeSimulationRecordRunRequest(
-                case.validated,
-                case.plan,
-                case.project,
-                case.invocation.parent,
-                SimulationRecordPolicy(),
-                case.invocation,
-                admission,
-            )
-        )
-
-    assert all(run.exists() for run in runs)
-
-
 def test_foreign_attempt_result_fails_closed_at_the_read_boundary(tmp_path: Path) -> None:
-    class _ForeignAttemptExecutor(_NoEdaExecutor):
-        def execute(self, request: WorkExecutionRequest) -> SimulationResult:
-            result = super().execute(request)
-            return SimulationResult({**result.document, "attempt_id": str(uuid.uuid4())})
+    from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 
-    project = tmp_path / "project"
-    (project / ".booley").mkdir(parents=True)
-    request = NewSimulationRecordRunRequest(
-        plan=create_simulation_record_plan(_manifest_for(("smoke",))),
-        project_root=project,
-        report_root=None,
-        policy=SimulationRecordPolicy(),
-        invocation_directory=tmp_path / "reports" / "sim" / "1",
-        admission=_admission(),
+    cases: tuple[tuple[str, object, str], ...] = (
+        ("attempt_id", str(uuid.uuid4()), "final published attempt"),
+        ("attempt_ordinal", 2, "final published attempt"),
+        ("attempt_ordinal", True, "final published attempt"),
+        ("work_item_id", "item:0000:" + "f" * 16, "result identity disagrees"),
+        ("manifest_sha256", "sha256:" + "0" * 64, "result identity disagrees"),
+        ("workload_sha256", "sha256:" + "1" * 64, "result identity disagrees"),
+        ("simulation_record_id", str(uuid.uuid4()), "result identity disagrees"),
     )
+    for index, (field, bad_value, expected_match) in enumerate(cases):
 
-    with pytest.raises(SimulationRecordIntegrityError, match="final published attempt"):
-        SimulationRecord(_ForeignAttemptExecutor()).run(request)
+        class _ForeignAttemptExecutor(_NoEdaExecutor):
+            def execute(
+                self,
+                request: WorkExecutionRequest,
+                *,
+                _field: str = field,
+                _bad: object = bad_value,
+            ) -> SimulationResult:
+                result = super().execute(request)
+                return SimulationResult({**result.document, _field: _bad})
+
+        case_root = tmp_path / f"case_{index}_{field}"
+        project = case_root / "project"
+        (project / ".booley").mkdir(parents=True)
+        invocation = case_root / "reports" / "sim" / "1"
+        request = NewSimulationRecordRunRequest(
+            plan=create_simulation_record_plan(_manifest_for(("smoke",))),
+            project_root=project,
+            report_root=None,
+            policy=SimulationRecordPolicy(),
+            invocation_directory=invocation,
+            admission=_admission(),
+        )
+
+        with pytest.raises(SimulationRecordIntegrityError, match=expected_match):
+            SimulationRecord(_ForeignAttemptExecutor()).run(request)
+
+        checkpoint = recover_simulation_checkpoint(
+            invocation / "targets" / "sim" / "simulation.json"
+        )
+        assert checkpoint.completed == (), f"forged {field} must not be recorded in checkpoint"
 
 
 def test_mark_terminal_never_replaces_the_terminal_record_recovery_writes_mid_update(

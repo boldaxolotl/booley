@@ -10,27 +10,25 @@ from typing import Any
 
 import pytest
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows import memory_admission as admission
+from booley.flows.base import TargetSelectionInvocation
 from booley.flows.job_estimates import JobRequest
-from booley.flows.prepared_invocation import OrdinaryRunInvocation, TargetSelectionInvocation
+from booley.flows.prepared_invocation import OrdinaryRunInvocation
 from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulateFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.runtime import job_slots
+from booley.runtime import job_slots, resource_history
 from booley.runtime.job_slots import HOLDING, QUEUED, TokenState
-from booley.runtime.resource_history import SCHEMA
+from booley.runtime.resource_history import SCHEMA, history_path
 from booley.targets.catalog import TargetCatalog
+from tests.memory_budget_support import fail_budget, pin_budget
 from tests.test_job_slots import FakeWorld, make_store, spawn
 
 BUDGET_MIB = 1200.0
 
 
 def _record(
-    target: str,
-    phase: str,
-    peak_mib: float,
-    *,
-    test_run: str = "",
-    wall_s: float | None = 1.0,
+    target: str, phase: str, peak_mib: float, *, test_run: str = "", wall_s: float | None = 1.0
 ) -> dict[str, Any]:
     """A history record with only the fields the estimator reads."""
     return {
@@ -59,10 +57,10 @@ def slots(tmp_path: Path) -> tuple[FakeWorld, Any]:
     return world, make_store(tmp_path / "slots", world)
 
 
-def _join(store, world: FakeWorld, pid: int, plan):
-    """Start simulated process *pid* and submit the claim of *plan*."""
+def _join(store, world: FakeWorld, pid: int, plan, *, role: str = job_slots.ROLE_INTERACTIVE):
+    """Start simulated process *pid* and submit the claim of *plan* under *role*."""
     spawn(world, pid)
-    return store.submit(job_slots.CLASS_MEMORY, pid=pid, memory=plan.claim)
+    return store.submit(job_slots.CLASS_MEMORY, pid=pid, memory=plan.claim, role=role)
 
 
 def test_job_threads_at_start_skips_only_the_items_own_flow_token(
@@ -107,27 +105,55 @@ def test_unknown_job_waits_for_an_empty_budget_runs_alone_and_blocks(
     assert store.refresh(small).state == HOLDING
 
 
-def test_only_a_job_with_its_own_wall_clock_history_jumps_ahead(tmp_path: Path) -> None:
-    # (wall-clock in the jumper's history record, claim wall_s, state)
-    cases = {"own": (48.0, 60.0, HOLDING), "borrowed": (None, None, QUEUED)}
-    for name, (jumper_wall_s, expected_wall_s, state) in cases.items():
+def test_a_job_with_wall_clock_history_never_jumps_ahead(tmp_path: Path) -> None:
+    # Wall-clock in the later Job's history: its own, or none (borrowed).
+    for name, later_wall_s in {"own": 48.0, "borrowed": None}.items():
         world = FakeWorld()
         store = make_store(tmp_path / name, world)
-        # Estimates: holder 1,000 MiB for 600 s, front 500 MiB (blocked), jumper 100 MiB.
+        # Estimates: holder 1,000 MiB, front 500 MiB (blocked), later 100 MiB (fits now).
         records = [
             _record("holder", "synth", 800, wall_s=480.0),
             _record("front", "synth", 400, wall_s=480.0),
-            _record("jumper", "synth", 80, wall_s=jumper_wall_s),
+            _record("later", "synth", 80, wall_s=later_wall_s),
         ]
-        plans = [_plan(_synth(target), records) for target in ("holder", "front", "jumper")]
-        assert plans[2].claim.wall_s == expected_wall_s, name
-        holder, front, jumper = (
+        plans = [_plan(_synth(target), records) for target in ("holder", "front", "later")]
+        holder, front, later = (
             _join(store, world, 101 + index, plan) for index, plan in enumerate(plans)
         )
 
         assert store.refresh(holder).state == HOLDING, name
         assert store.refresh(front).state == QUEUED, name
-        assert store.refresh(jumper).state == state, name
+        assert store.refresh(later) == TokenState(QUEUED, position=1), name
+        store.release(holder)
+        assert store.refresh(later) == TokenState(QUEUED, position=0), name
+        assert store.refresh(front).state == HOLDING, name
+        assert store.refresh(later).state == HOLDING, name
+        assert "wall_s" not in plans[2].claim.to_payload(), name
+
+
+def test_queued_interactive_job_starts_before_an_earlier_background_job(
+    slots: tuple[FakeWorld, Any],
+) -> None:
+    world, store = slots
+    records = [
+        _record("holder", "synth", 800, wall_s=480.0),
+        _record("big", "synth", 400, wall_s=480.0),
+        _record("small", "synth", 80, wall_s=48.0),
+    ]
+    holder = _join(store, world, 101, _plan(_synth("holder"), records))
+    assert store.refresh(holder).state == HOLDING
+    background = _join(
+        store, world, 102, _plan(_synth("small"), records), role=job_slots.ROLE_BACKGROUND
+    )
+    interactive = _join(store, world, 103, _plan(_synth("big"), records))
+
+    assert store.refresh(background) == TokenState(QUEUED, position=1)
+    assert store.refresh(interactive) == TokenState(QUEUED, position=0)
+    assert store.refresh(holder).state == HOLDING  # never displaced
+    store.release(holder)
+    assert store.refresh(background) == TokenState(QUEUED, position=0)
+    assert store.refresh(interactive).state == HOLDING
+    assert store.refresh(background).state == HOLDING
 
 
 _OVER = "Memory estimate 2500 MiB exceeds the Memory Budget of 1000 MiB; this Job ran alone."
@@ -214,7 +240,7 @@ def _booley_dir(tmp_path: Path) -> Path:
 
 
 def _write_history(booley_dir: Path, document: object) -> None:
-    path = booley_dir / "runtime" / "resources" / "history.json"
+    path = history_path(booley_dir)
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(document), encoding="utf-8")
 
@@ -235,23 +261,71 @@ def test_measure_reads_the_history_and_the_pinned_budget(
     assert (plan.claim.reservation_mb, plan.claim.budget_mb) == (500.0, 1200.0)
 
 
+def test_doctor_run_unmeasured_notice_omits_future_sizing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin_memory_budget: Callable[[int], None]
+) -> None:
+    pin_memory_budget(1000)
+    booley_dir = _booley_dir(tmp_path)
+    _write_history(booley_dir, {"$schema": SCHEMA, "records": _history(("big", 2000))})
+
+    monkeypatch.setenv(resource_history.DOCTOR_RUN_ENV, "1")
+    unmeasured = _measure(booley_dir, _synth("chip"))
+    assert unmeasured.claim.run_alone
+    assert unmeasured.claim.unmeasured == "synth on Target chip"
+    doctor_note = "No memory measurement yet for synth on Target chip; this Job ran alone."
+    assert unmeasured.warning == doctor_note
+    assert _measure(booley_dir, _synth("big", "chip")).warning == f"{_OVER}\n{doctor_note}"
+    sizing = admission.MemorySizing(booley_dir)
+    sizing.plan_work_item(JobRequest("synth", "chip"), build=True)
+    assert sizing.warnings == [doctor_note]
+
+    for value in (None, ""):
+        if value is None:
+            monkeypatch.delenv(resource_history.DOCTOR_RUN_ENV, raising=False)
+        else:
+            monkeypatch.setenv(resource_history.DOCTOR_RUN_ENV, value)
+        assert _measure(booley_dir, _synth("chip")).warning == _NOTE.format("synth on Target chip")
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_error"),
+    [
+        pytest.param("foreign-legacy-json", ValueError, id="foreign-legacy-json"),
+        pytest.param("corrupt-sqlite", ValueError, id="corrupt-sqlite"),
+        pytest.param("unreadable-sqlite", OSError, id="unreadable-sqlite"),
+    ],
+)
 def test_unreadable_history_reads_as_empty_and_the_job_runs_alone(
-    tmp_path: Path, pin_memory_budget: Callable[[int], None]
+    tmp_path: Path,
+    pin_memory_budget: Callable[[int], None],
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+    expected_error: type[Exception],
 ) -> None:
     pin_memory_budget(1200)
     booley_dir = _booley_dir(tmp_path)
-    _write_history(booley_dir, {"$schema": "foreign", "records": []})
+    db_path = booley_dir / "common" / "runtime" / "jobs" / "slots" / "admission.db"
+    if case == "foreign-legacy-json":
+        _write_history(booley_dir, {"$schema": "foreign", "records": []})
+    else:
+        # Seed a valid legacy JSON too: SQLite errors must not silently fall back to it.
+        _write_history(booley_dir, {"$schema": SCHEMA, "records": _history(("a", 400))})
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if case == "corrupt-sqlite":
+            db_path.write_bytes(b"not sqlite")
+        else:
+            db_path.mkdir()
 
+    with pytest.raises(expected_error):
+        resource_history.load_records(booley_dir)
     assert _measure(booley_dir, _synth("a")).claim.run_alone
+    assert "Resource History unreadable; sizing Jobs as unknown" in caplog.text
     # No Booley Directory has no history at all.
     assert _measure(None, _synth("a")).claim.run_alone
 
 
 def test_unreadable_memory_runs_alone_with_a_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unreadable(**_: object) -> object:
-        raise OSError("MemTotal unreadable")
-
-    monkeypatch.setattr(admission, "compute_memory_budget", unreadable)
+    fail_budget(monkeypatch)
 
     plan = _measure(None, _synth("a"))
 
@@ -412,30 +486,30 @@ def test_work_item_claim_reserves_its_build_only_when_it_builds() -> None:
             request, build=build, records=records, budget_mb=budget, budget_error=error
         )
 
-    settled, _ = size(request, build=False)
-    building, _ = size(request, build=True)
+    settled = size(request, build=False).claim
+    building = size(request, build=True).claim
     assert (settled.reservation_mb, settled.run_alone) == (125.0, False)
     assert (building.reservation_mb, building.run_alone) == (500.0, False)
     # An item whose Target does not resolve, or whose run has no estimate, runs alone.
-    unknown, no_warning = size(None, build=False)
-    assert (unknown, no_warning) == (
+    unknown = size(None, build=False)
+    assert (unknown.claim, unknown.warning) == (
         job_slots.MemoryClaim(budget_mb=BUDGET_MIB, run_alone=True),
         None,
     )
-    unestimated, _ = size(
+    unestimated = size(
         request,
         build=False,
         records=[_record("top", "sim_prepare", 50), _record("top", "sim_build", 400)],
     )
-    assert unestimated.run_alone
+    assert unestimated.claim.run_alone and unestimated.unsized
     # Over the budget it runs alone, with the warning a Job gets; without a budget too.
     huge = [_record("top", "sim_prepare", 50), _record("top", "sim_run", 2000, test_run="smoke")]
-    over, warning = size(request, build=False, records=huge)
-    assert over.run_alone
-    assert warning == (
+    over = size(request, build=False, records=huge)
+    assert over.claim.run_alone and not over.unsized
+    assert over.warning == (
         "Memory estimate 2500 MiB exceeds the Memory Budget of 1200 MiB; this Job ran alone."
     )
-    _, unavailable = size(request, build=False, budget=None, error="no MemTotal")
+    unavailable = size(request, build=False, budget=None, error="no MemTotal").warning
     assert unavailable == "Memory Budget unavailable (no MemTotal); this Job ran alone."
 
 
@@ -444,10 +518,10 @@ def test_settled_work_item_reserves_sim_prepare_with_its_run() -> None:
     request = JobRequest("sim", "top", test_runs=("smoke",))
 
     def size(records):
-        claim, _ = admission.plan_work_item_claim(
+        plan = admission.plan_work_item_claim(
             request, build=False, records=records, budget_mb=BUDGET_MIB, budget_error=None
         )
-        return claim
+        return plan.claim
 
     with_setup = size(
         [
@@ -465,9 +539,7 @@ def test_settled_work_item_reserves_sim_prepare_with_its_run() -> None:
     assert without_setup.run_alone
 
 
-def test_work_item_request_resolves_each_target_plan_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_work_item_request_resolves_each_target_plan_once(monkeypatch: pytest.MonkeyPatch) -> None:
     flow = _sim_flow()
     flow.begin_invocation()
     plans: list[str] = []
@@ -517,102 +589,59 @@ def test_job_thread_count_prefers_the_admission_then_the_inherited_environment(
         admission.job_thread_count()
 
 
-def _specialist_record(name: str, peak_mib: float | None) -> dict[str, Any]:
-    """A Specialist's history record: the Target key fields plus the Specialist's name."""
-    record = _record("", f"specialist:{name}", 0.0)
-    record["key"]["specialist"] = name
-    record["peak_memory_mb"] = peak_mib
-    return record
+def test_specialist_claim_reserves_fixed_constant_per_concurrent_call() -> None:
+    """Specialists reserve fixed 512 MiB per concurrent call; over/missing budget runs alone (AC2)."""
+    single = admission.plan_specialist_claim(1, 2048.0)
+    assert single.claim == job_slots.MemoryClaim(budget_mb=2048.0, reservation_mb=512.0)
+    assert not hasattr(single.claim, "companion")
+    assert single.warning is None and single.phases == () and not single.unsized
 
+    multi = admission.plan_specialist_claim(2, 2048.0)
+    assert multi.claim == job_slots.MemoryClaim(budget_mb=2048.0, reservation_mb=1024.0)
+    assert multi.warning is None
 
-def test_specialist_claim_reserves_its_own_history() -> None:
-    records = [
-        _specialist_record("reviewer", 300),
-        _specialist_record("reviewer", 346),
-        _specialist_record("reviewer", None),  # an unmeasured run says nothing
-        _specialist_record("coverage_analyst", 900),
-        _record("a", "synth", 2000),
-    ]
+    over = admission.plan_specialist_claim(2, 1000.0)
+    assert over.claim == job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True)
+    assert over.warning is not None and "1024 MiB" in over.warning and "1000 MiB" in over.warning
+    assert not over.unsized
 
-    plan = admission.plan_specialist_claim("reviewer", records, BUDGET_MIB)
+    missing = admission.plan_specialist_claim(1, None, "no cgroup")
+    assert missing.claim == job_slots.MemoryClaim(budget_mb=0.0, run_alone=True)
+    assert missing.warning is not None and "no cgroup" in missing.warning
+    assert not missing.unsized
 
-    # 346 MiB x the estimator's 1.25 margin.
-    assert plan.claim == job_slots.MemoryClaim(
-        budget_mb=BUDGET_MIB, reservation_mb=432.5, companion=True
-    )
-    assert plan.warning is None and plan.phases == ()
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="concurrent_calls"):
+            admission.plan_specialist_claim(bad, 2048.0)
 
-
-def test_specialist_claim_without_history_reserves_the_default() -> None:
-    # The largest peak measured in #4067 (362 MiB), with the estimate margin.
-    records = [_specialist_record("reviewer", None), _record("a", "synth", 900)]
-    for name, history in (("reviewer", records), ("coverage_analyst", [])):
-        plan = admission.plan_specialist_claim(name, history, 4000.0)
-        assert plan.claim == job_slots.MemoryClaim(
-            budget_mb=4000.0, reservation_mb=452.5, companion=True
+    for budget_mib in (None, 0.0, 1000.0):
+        coordinator = admission.plan_coordinator_claim(budget_mib).claim
+        assert coordinator == job_slots.MemoryClaim(
+            budget_mb=budget_mib or 0.0, reservation_mb=0.0
         )
 
 
 @pytest.mark.parametrize(
-    ("swap_bytes", "synth_mib", "specialist_mib"),
-    [
-        pytest.param(4 * 1024**3, 1100.0, 440.0, id="swap"),
-        pytest.param(0, 1250.0, 500.0, id="no-swap"),
-    ],
+    ("swap_mib", "synth_mib"),
+    [pytest.param(4096, 1100.0, id="swap"), pytest.param(0, 1250.0, id="no-swap")],
 )
 def test_estimate_margin_follows_the_sandbox_swap_allowance(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    swap_bytes: int,
-    synth_mib: float,
-    specialist_mib: float,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap_mib: int, synth_mib: float
 ) -> None:
-    from tests.memory_budget_support import budget_of
-
-    monkeypatch.setattr(
-        admission,
-        "compute_memory_budget",
-        lambda **_: budget_of(8000 * 1024**2, swap_bytes=swap_bytes),
-    )
+    pin_budget(monkeypatch, 8000, swap_mib=swap_mib)
     booley_dir = _booley_dir(tmp_path)
-    specialist = _specialist_record("reviewer", 346)
-    specialist["peak_memory_with_swap_mb"] = 400.0  # swapped 54 MiB out
-    records = [*_history(("a", 1000)), _record("", "sim_build", 1000), specialist]
+    records = [*_history(("a", 1000)), _record("", "sim_build", 1000)]
     _write_history(booley_dir, {"$schema": SCHEMA, "records": records})
 
     assert _measure(booley_dir, _synth("a")).claim.reservation_mb == pytest.approx(synth_mib)
     sized = admission.MemorySizing(booley_dir).plan_work_item(JobRequest("synth", "a"), build=True)
-    assert sized.reservation_mb == pytest.approx(synth_mib)
-    specialist_claim = admission.measure_specialist_claim(booley_dir, "reviewer").claim
-    assert specialist_claim.reservation_mb == pytest.approx(specialist_mib)
+    assert sized.claim.reservation_mb == pytest.approx(synth_mib)
+    # Specialists use a fixed per-call reservation, unaffected by swap margin or history.
+    specialist_claim = admission.measure_specialist_claim().claim
+    assert specialist_claim.reservation_mb == pytest.approx(512.0)
 
 
-def test_specialist_and_coordinator_claims_stay_bounded() -> None:
-    huge = [_specialist_record("reviewer", 4000)]
-    # (records, budget MiB, claim budget, reservation)
-    cases: list[tuple[list[dict[str, Any]], float | None, float, float]] = [
-        ([], None, 452.5, 452.5),  # budget unreadable
-        (huge, None, 452.5, 452.5),  # unreadable budget ignores history
-        (huge, 4000.0, 4000.0, 452.5),  # estimate over budget
-        ([], 452.5, 452.5, 226.25),  # budget equal to the default
-        ([], 300.0, 300.0, 150.0),  # budget below the default
-        ([_specialist_record("reviewer", 200)], 300.0, 300.0, 150.0),  # history capped
-        ([], 0.0, 0.0, 0.0),  # budget zero
-    ]
-    for records, budget_mib, claim_budget, reservation in cases:
-        claim = admission.plan_specialist_claim("reviewer", records, budget_mib).claim
-
-        assert (claim.budget_mb, claim.reservation_mb) == (claim_budget, reservation)
-        assert claim.companion and not claim.run_alone
-        if budget_mib:
-            assert claim.reservation_mb is not None and claim.reservation_mb < budget_mib
-        coordinator = admission.plan_coordinator_claim(budget_mib).claim
-        assert coordinator == job_slots.MemoryClaim(
-            budget_mb=budget_mib or 0.0, reservation_mb=0.0, companion=True
-        )
-
-
-def test_job_threads_leave_companion_holders_out(slots: tuple[FakeWorld, Any]) -> None:
+def test_job_threads_leave_zero_mib_coordinator_holders_out(slots: tuple[FakeWorld, Any]) -> None:
     world, store = slots
     records = _history(("a", 40), ("b", 40))
     tokens = [
@@ -621,9 +650,128 @@ def test_job_threads_leave_companion_holders_out(slots: tuple[FakeWorld, Any]) -
     ]
     for index in range(2):
         spawn(world, 201 + index)
-        claim = admission.plan_specialist_claim("reviewer", [], BUDGET_MIB).claim
+        claim = admission.plan_coordinator_claim(BUDGET_MIB).claim
         tokens.append(store.submit(job_slots.CLASS_MEMORY, pid=201 + index, memory=claim))
     assert [store.refresh(token).state for token in tokens] == [HOLDING] * 4
 
-    # Two Flow claims and two Specialists over 8 cores: only the Flows divide them.
+    # Two reserving Flow claims and two 0 MiB coordinators over 8 cores: only reserving holders divide them.
     assert admission.job_threads_at_start(store, 8) == 4
+
+    # A reserving Specialist counts uniformly as an ordinary reserving holder.
+    spawn(world, 203)
+    spec_claim = admission.plan_specialist_claim(1, BUDGET_MIB).claim
+    spec_token = store.submit(job_slots.CLASS_MEMORY, pid=203, memory=spec_claim)
+    assert store.refresh(spec_token).state == HOLDING
+    assert admission.job_threads_at_start(store, 9) == 3
+
+    # A Flow claim that shrinks to 0 MiB keeps the share it was admitted with.
+    assert store.shrink_reservation(tokens[0], 0)
+    assert not tokens[0].memory.reserves
+    assert admission.job_threads_at_start(store, 9) == 3
+
+
+def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_budget(monkeypatch, 1200)
+    booley_dir = _booley_dir(tmp_path)
+    request = JobRequest("synth", "a")
+    sizing = admission.MemorySizing(booley_dir)
+    db_path = booley_dir / "common" / "runtime" / "jobs" / "slots" / "admission.db"
+
+    def append(target: str, peak: float) -> None:
+        resource_history.append_records(
+            booley_dir, [{**_record(target, "synth", peak), "finished_at": utc_now_rfc3339()}]
+        )
+
+    append("other", 100)
+    assert db_path.is_file()
+
+    item = sizing.plan_work_item(request, build=True)
+    assert item.claim.run_alone and "No memory measurement yet" in sizing.warnings[0]
+
+    # The same committed revision: nothing is read again.
+    assert item.replan(item.claim) is item.claim
+
+    from booley.runtime import admission_db
+
+    # Pin a read snapshot so SQLite keeps the WAL uncheckpointed while the commit lands.
+    wal_path = Path(f"{db_path}-wal")
+    with admission_db.open_read(db_path) as conn:
+        assert admission_db.read_store_meta(conn, db_path) is not None
+        before_stat = db_path.stat()
+        before_wal = wal_path.stat().st_size if wal_path.exists() else 0
+        append("a", 400)
+        after_stat = db_path.stat()
+        assert (after_stat.st_mtime_ns, after_stat.st_size) == (
+            before_stat.st_mtime_ns,
+            before_stat.st_size,
+        )
+        assert wal_path.stat().st_size > before_wal
+        assert item.replan(item.claim).reservation_mb == 500.0
+        assert sizing.warnings == []
+    # A sized claim is final.
+    append("a", 800)
+    assert item.replan(item.claim).reservation_mb == 500.0
+
+
+def test_an_unsized_item_over_the_budget_warns_once_the_history_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_budget(monkeypatch, 1200)
+    booley_dir = _booley_dir(tmp_path)
+    sizing = admission.MemorySizing(booley_dir)
+    item = sizing.plan_work_item(JobRequest("synth", "a"), build=True)
+    resource_history.append_records(
+        booley_dir, [{**_record("a", "synth", 2000), "finished_at": utc_now_rfc3339()}]
+    )
+
+    assert item.replan(item.claim).run_alone
+    assert len(sizing.warnings) == 1
+    assert "No memory measurement yet" not in sizing.warnings[0]
+
+
+def test_read_sandbox_limit_and_next_reservation_cover_fallback_and_held_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime.resource_history import HistoryKey
+    from tests.memory_budget_support import fail_budget
+
+    fail_budget(monkeypatch)
+    assert admission.read_sandbox_limit_and_margin() == (None, 0, admission.ESTIMATE_MARGIN)
+
+    big_key = HistoryKey("top", "sim_build", (), "")
+    small_key = HistoryKey("top", "sim_run", (), "smoke")
+    records = [_record("top", "sim_build", 800), _record("top", "sim_run", 100, test_run="smoke")]
+    with admission.held_claim(None, keys=(big_key, small_key)):
+        assert admission.next_reservation_mb(records, 1.25, (small_key,)) == 1000.0
+    assert admission.next_reservation_mb([], 1.25, ()) is None
+
+    # Split-phase synthesis uses held JobRequest split phases, not the larger overall "synth" bound.
+    split_records = [
+        {**_record("soc", "yosys", 600), "oom_lower_bound_mb": 900.0},
+        {**_record("soc", "synth", 1000), "oom_lower_bound_mb": 1500.0},
+    ]
+    split_request = JobRequest("synth", "soc", split_phases=("yosys",))
+    with admission.held_claim(None, requests=(split_request,)):
+        assert (
+            admission.next_reservation_mb(
+                split_records,
+                1.25,
+                (HistoryKey("soc", "synth", (), ""), HistoryKey("soc", "yosys", (), "")),
+            )
+            == 900.0
+        )
+
+    # plan_work_item populates keys respecting build=True vs build=False.
+    pin_budget(monkeypatch, 4096)
+    sizing = admission.MemorySizing(_booley_dir(tmp_path))
+    sim_request = JobRequest("sim", "top", test_runs=("smoke",))
+    with_build = sizing.plan_work_item(sim_request, build=True)
+    without_build = sizing.plan_work_item(sim_request, build=False)
+    assert with_build.keys is not None and big_key in with_build.keys
+    assert without_build.keys is not None and big_key not in without_build.keys
+    with admission.held_claim(None, keys=with_build.keys):
+        assert admission.next_reservation_mb(records, 1.25, (small_key,)) == 1000.0
+    with admission.held_claim(None, keys=without_build.keys):
+        assert admission.next_reservation_mb(records, 1.25, (small_key,)) == 125.0

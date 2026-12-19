@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
-from tests.sharing_error_support import hold_opens, no_retry_delay, sharing_error
+from tests.sharing_error_support import hold_opens, hold_unlinks, no_retry_delay, sharing_error
 
+from booley.core.atomic_files import atomic_write_json
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
     ExecutionId,
-    atomic_write_json,
     child_context_matches,
     execution_paths,
     gc_terminal_executions,
@@ -32,37 +33,8 @@ from booley.runtime.pid import (
     ZOMBIE,
     ProcessIdentity,
     ProcessObservation,
+    ProcessState,
 )
-
-
-def test_atomic_write_json_fsyncs_file_then_rename_then_parent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    events: list[str] = []
-    real_fsync = os.fsync
-    real_replace = Path.replace
-
-    def observe_fsync(descriptor: int) -> None:
-        events.append(
-            "parent_fsync" if stat.S_ISDIR(os.fstat(descriptor).st_mode) else "file_fsync"
-        )
-        real_fsync(descriptor)
-
-    def observe_replace(self: Path, target: Path) -> Path:
-        events.append("replace")
-        return real_replace(self, target)
-
-    monkeypatch.setattr(os, "fsync", observe_fsync)
-    monkeypatch.setattr(Path, "replace", observe_replace)
-
-    path = tmp_path / "record.json"
-    atomic_write_json(path, {"state": "terminal"})
-
-    expected = ["file_fsync", "replace"]
-    if os.name != "nt":
-        expected.append("parent_fsync")
-    assert events == expected
-    assert json.loads(path.read_text()) == {"state": "terminal"}
 
 
 def test_execution_id_owns_validation() -> None:
@@ -85,220 +57,124 @@ def _active_execution_record(supervisor: ProcessIdentity | None) -> dict:
     }
 
 
-@pytest.mark.parametrize(("owner_pid", "ancestor_result"), [(20, True), (10, False)])
-def test_verified_inherited_execution_accepts_descendant_and_supervisor_itself(
-    tmp_path: Path, owner_pid: int, ancestor_result: bool
-) -> None:
-    execution_id = "d" * 32
-    supervisor = ProcessIdentity(10, "fake", 1)
-    atomic_write_json(
-        execution_paths(execution_id, booley_dir=tmp_path).record,
-        _active_execution_record(supervisor),
+_SUPERVISOR = ProcessIdentity(10, "fake", 1)
+_INHERITED_ID = "d" * 32
+
+
+def _publish(**changes: object) -> Callable[[Path], None]:
+    """Publish a live supervised record, with *changes*, in the given Booley Directory."""
+
+    def publish(booley_dir: Path) -> None:
+        record = _active_execution_record(_SUPERVISOR) | changes
+        atomic_write_json(execution_paths(_INHERITED_ID, booley_dir=booley_dir).record, record)
+
+    return publish
+
+
+def _publish_malformed(booley_dir: Path) -> None:
+    paths = execution_paths(_INHERITED_ID, booley_dir=booley_dir)
+    paths.root.mkdir(parents=True)
+    paths.record.write_text("not-json", encoding="utf-8")
+
+
+def _publish_elsewhere(booley_dir: Path) -> None:
+    foreign = booley_dir.parent / "foreign"
+    foreign.mkdir()
+    _publish()(foreign)
+
+
+def _descends(pid: int, ancestor: int) -> bool:
+    return (pid, ancestor) == (20, 10)
+
+
+class _Inherited(NamedTuple):
+    publish: Callable[[Path], None] | None
+    accepted: bool = False
+    owner_pid: int = 20
+    state: ProcessState = RUNNING
+    ancestor: Callable[[int, int], bool] = lambda _pid, _ancestor: True
+
+
+_INHERITED_CASES = {
+    "descendant": _Inherited(_publish(), accepted=True, ancestor=_descends),
+    "supervisor-itself": _Inherited(
+        _publish(), accepted=True, owner_pid=10, ancestor=lambda _pid, _ancestor: False
+    ),
+    "another-project": _Inherited(_publish_elsewhere, ancestor=_descends),
+    "not-an-ancestor": _Inherited(_publish(), ancestor=lambda _pid, _ancestor: False),
+    "missing": _Inherited(None),
+    "malformed": _Inherited(_publish_malformed),
+    "terminal": _Inherited(_publish(state="terminal", tree_terminal=True, exit_code=0)),
+    "future-schema": _Inherited(_publish(schema_version=PROTOCOL_VERSION + 1)),
+    "supervisor-dead": _Inherited(_publish(), state=DEAD),
+    "supervisor-reused": _Inherited(_publish(), state=REUSED),
+    "supervisor-zombie": _Inherited(_publish(), state=ZOMBIE),
+    "supervisor-unknown": _Inherited(_publish(), state=UNKNOWN),
+    "leader-without-supervisor": _Inherited(
+        _publish(supervisor=None, runtime_identity=None, leader=_SUPERVISOR.to_payload())
+    ),
+}
+
+
+@pytest.mark.parametrize("case", _INHERITED_CASES.values(), ids=_INHERITED_CASES)
+def test_verified_inherited_execution(tmp_path: Path, case: _Inherited) -> None:
+    booley_dir = tmp_path / "current"
+    booley_dir.mkdir()
+    if case.publish is not None:
+        case.publish(booley_dir)
+
+    verified = verify_inherited_execution_id(
+        _INHERITED_ID,
+        booley_dir=booley_dir,
+        owner_pid=case.owner_pid,
+        observe_identity=lambda _identity: ProcessObservation(case.state),
+        ancestor_check=case.ancestor,
     )
 
-    assert verify_inherited_execution_id(
-        execution_id,
-        booley_dir=tmp_path,
-        owner_pid=owner_pid,
-        observe_identity=lambda _identity: ProcessObservation(RUNNING),
-        ancestor_check=lambda pid, ancestor: ancestor_result and (pid, ancestor) == (20, 10),
-    ) == ExecutionId(execution_id)
-
-
-def test_verified_inherited_execution_rejects_record_from_another_project(
-    tmp_path: Path,
-) -> None:
-    execution_id = "e" * 32
-    foreign = tmp_path / "foreign"
-    current = tmp_path / "current"
-    supervisor = ProcessIdentity(10, "fake", 1)
-    atomic_write_json(
-        execution_paths(execution_id, booley_dir=foreign).record,
-        _active_execution_record(supervisor),
-    )
-
-    assert (
-        verify_inherited_execution_id(
-            execution_id,
-            booley_dir=current,
-            owner_pid=20,
-            observe_identity=lambda _identity: ProcessObservation(RUNNING),
-            ancestor_check=lambda pid, ancestor: (pid, ancestor) == (20, 10),
-        )
-        is None
-    )
-
-
-def test_verified_inherited_execution_rejects_non_ancestor(tmp_path: Path) -> None:
-    execution_id = "f" * 32
-    supervisor = ProcessIdentity(10, "fake", 1)
-    atomic_write_json(
-        execution_paths(execution_id, booley_dir=tmp_path).record,
-        _active_execution_record(supervisor),
-    )
-
-    assert (
-        verify_inherited_execution_id(
-            execution_id,
-            booley_dir=tmp_path,
-            owner_pid=20,
-            observe_identity=lambda _identity: ProcessObservation(RUNNING),
-            ancestor_check=lambda _pid, _ancestor: False,
-        )
-        is None
-    )
+    assert verified == (ExecutionId(_INHERITED_ID) if case.accepted else None)
 
 
 def test_verified_inherited_execution_rejects_invalid_id(tmp_path: Path) -> None:
     assert (
-        verify_inherited_execution_id(
-            "not-an-execution",
-            booley_dir=tmp_path,
-            owner_pid=20,
-        )
+        verify_inherited_execution_id("not-an-execution", booley_dir=tmp_path, owner_pid=20)
         is None
     )
 
 
-@pytest.mark.parametrize("record_kind", ["missing", "malformed", "terminal", "future"])
-def test_verified_inherited_execution_rejects_unusable_records(
-    tmp_path: Path, record_kind: str
-) -> None:
-    execution_id = "1" * 32
-    paths = execution_paths(execution_id, booley_dir=tmp_path)
-    supervisor = ProcessIdentity(10, "fake", 1)
-    if record_kind == "malformed":
-        paths.root.mkdir(parents=True)
-        paths.record.write_text("not-json", encoding="utf-8")
-    elif record_kind != "missing":
-        record = _active_execution_record(supervisor)
-        if record_kind == "terminal":
-            record.update(state="terminal", tree_terminal=True, exit_code=0)
-        else:
-            record["schema_version"] = PROTOCOL_VERSION + 1
-        atomic_write_json(paths.record, record)
-
-    assert (
-        verify_inherited_execution_id(
-            execution_id,
-            booley_dir=tmp_path,
-            owner_pid=20,
-            observe_identity=lambda _identity: ProcessObservation(RUNNING),
-            ancestor_check=lambda _pid, _ancestor: True,
-        )
-        is None
-    )
-
-
-@pytest.mark.parametrize("state", [DEAD, REUSED, ZOMBIE, UNKNOWN])
-def test_verified_inherited_execution_requires_live_durable_supervisor(
-    tmp_path: Path, state
-) -> None:
-    execution_id = "2" * 32
-    supervisor = ProcessIdentity(10, "fake", 1)
-    atomic_write_json(
-        execution_paths(execution_id, booley_dir=tmp_path).record,
-        _active_execution_record(supervisor),
-    )
-
-    assert (
-        verify_inherited_execution_id(
-            execution_id,
-            booley_dir=tmp_path,
-            owner_pid=20,
-            observe_identity=lambda _identity: ProcessObservation(state),
-            ancestor_check=lambda _pid, _ancestor: True,
-        )
-        is None
-    )
-
-
-def test_verified_inherited_execution_rejects_live_leader_without_supervisor(
-    tmp_path: Path,
-) -> None:
-    execution_id = "3" * 32
-    leader = ProcessIdentity(10, "fake", 1)
-    record = _active_execution_record(None)
-    record["leader"] = leader.to_payload()
-    atomic_write_json(execution_paths(execution_id, booley_dir=tmp_path).record, record)
-
-    assert (
-        verify_inherited_execution_id(
-            execution_id,
-            booley_dir=tmp_path,
-            owner_pid=20,
-            observe_identity=lambda _identity: ProcessObservation(RUNNING),
-            ancestor_check=lambda _pid, _ancestor: True,
-        )
-        is None
-    )
-
-
-def _old_terminal(booley_dir: Path, execution_id: str) -> None:
+def _old_terminal(booley_dir: Path, execution_id: str, state: str = "terminal") -> None:
     paths = execution_paths(execution_id, booley_dir=booley_dir)
     paths.root.mkdir(parents=True)
-    paths.record.write_text(
-        json.dumps({"schema_version": 1, "state": "terminal", "tree_terminal": True}),
-        encoding="utf-8",
-    )
+    record = {"schema_version": 1, "state": state, "tree_terminal": state == "terminal"}
+    paths.record.write_text(json.dumps(record), encoding="utf-8")
     os.utime(paths.record, (1, 1))
 
 
-def test_heartbeat_rename_permission_error_does_not_crash(tmp_path: Path, monkeypatch) -> None:
-    """Windows [WinError 5] on replace() must not crash the auth flow."""
-    paths = execution_paths("a" * 32, booley_dir=tmp_path)
-    write_attachment_heartbeat(paths, generation=1)
-    assert read_attachment_heartbeat(paths) == 1
-
-    original_replace = Path.replace
-
-    def fail_replace(self, target):
-        if "heartbeat" in str(target):
-            raise PermissionError("[WinError 5] Access is denied")
-        return original_replace(self, target)
-
-    monkeypatch.setattr(Path, "replace", fail_replace)
-    write_attachment_heartbeat(paths, generation=2)
-    assert read_attachment_heartbeat(paths) == 1
-
-
 def test_gc_keeps_slot_referenced_and_nonterminal_execution_records(tmp_path: Path) -> None:
+    from booley.runtime import admission_db, job_slots
+
     unreferenced = "a" * 32
     referenced = "b" * 32
     running = "c" * 32
     _old_terminal(tmp_path, unreferenced)
     _old_terminal(tmp_path, referenced)
-    running_paths = execution_paths(running, booley_dir=tmp_path)
-    running_paths.root.mkdir(parents=True)
-    running_paths.record.write_text(
-        json.dumps({"schema_version": 1, "state": "running", "tree_terminal": False}),
-        encoding="utf-8",
+    _old_terminal(tmp_path, running, state="running")
+    slots_root = tmp_path / "common" / "runtime" / "jobs" / "slots"
+    store = job_slots.SlotStore(slots_root)
+    store.submit(
+        job_slots.CLASS_MEMORY,
+        pid=os.getpid(),
+        execution_id=referenced,
+        memory=job_slots.MemoryClaim(1000.0, reservation_mb=100.0),
     )
-    os.utime(running_paths.record, (1, 1))
-    slot = tmp_path / "runtime" / "jobs" / "slots" / "memory" / "holder.json"
-    slot.parent.mkdir(parents=True)
-    slot.write_text(json.dumps({"execution_id": referenced}), encoding="utf-8")
+    assert admission_db.admission_db_path(tmp_path).is_file()
+    assert list(slots_root.rglob("*.json")) == []
 
     removed = gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10)
 
     assert removed == [unreferenced]
     assert not execution_paths(unreferenced, booley_dir=tmp_path).root.exists()
     assert execution_paths(referenced, booley_dir=tmp_path).root.exists()
-    assert running_paths.root.exists()
-
-
-def test_gc_collects_record_lock_and_staged_leftovers(tmp_path: Path) -> None:
-    execution_id = "a" * 32
-    _old_terminal(tmp_path, execution_id)
-    paths = execution_paths(execution_id, booley_dir=tmp_path)
-    (paths.root / "record.lock").write_bytes(b"")
-    (paths.root / "release-tokens").write_bytes(b"\n" + b"b" * 32 + b"\n")
-    (paths.root / ".context.json.x.booley-staged").write_bytes(b"{")
-
-    removed = gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10)
-
-    assert removed == [execution_id]
-    assert not paths.root.exists()
+    assert execution_paths(running, booley_dir=tmp_path).root.exists()
 
 
 def test_update_execution_record_never_recreates_a_collected_execution(tmp_path: Path) -> None:
@@ -313,30 +189,40 @@ def test_update_execution_record_never_recreates_a_collected_execution(tmp_path:
     assert not paths.root.exists()
 
 
-def _unreadable_slot(tmp_path: Path, monkeypatch, execution_id: str) -> Path:
-    """A slot entry that exists but cannot be opened (Windows scanner, sharing error)."""
-    slot = tmp_path / "runtime" / "jobs" / "slots" / "memory" / "holder.json"
-    slot.parent.mkdir(parents=True)
-    slot.write_text(json.dumps({"execution_id": execution_id}), encoding="utf-8")
-    original_open = Path.open
+def test_gc_keeps_records_pinned_by_unreadable_slot_entry(tmp_path: Path) -> None:
+    # A corrupt or unreadable admission.db may pin any record, so GC fails closed (#1905).
+    from booley.runtime import admission_db
 
-    def locked_open(path, *args, **kwargs):
-        if path == slot:
-            raise PermissionError(13, "held by a scanner")
-        return original_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", locked_open)
-    return slot
-
-
-def test_gc_keeps_records_pinned_by_unreadable_slot_entry(tmp_path: Path, monkeypatch) -> None:
-    # An unreadable entry may pin any record, so the pass removes nothing (#1905).
     pinned = "a" * 32
     _old_terminal(tmp_path, pinned)
-    _unreadable_slot(tmp_path, monkeypatch, pinned)
+    db_path = admission_db.admission_db_path(tmp_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b"corrupt-admission-db")
 
     assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == []
     assert execution_paths(pinned, booley_dir=tmp_path).root.exists()
+
+
+def test_gc_treats_resource_history_only_db_without_claims_as_empty(tmp_path: Path) -> None:
+    from booley.runtime import admission_db, resource_history
+
+    unreferenced = "a" * 32
+    _old_terminal(tmp_path, unreferenced)
+    resource_history.append_records(
+        tmp_path,
+        [
+            {
+                "key": {"target": "core", "phase": "sim", "flags": [], "test_run": ""},
+                "peak_memory_mb": 64.0,
+                "wall_s": 1.0,
+                "finished_at": "2026-10-08T10:00:00Z",
+            }
+        ],
+    )
+    db_path = admission_db.admission_db_path(tmp_path)
+    assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == [unreferenced]
+    with admission_db.open_read(db_path) as conn:
+        assert "claims" not in admission_db.list_user_tables(conn)
 
 
 # --- Windows sharing errors on protocol reads (#2187) -------------------------------
@@ -394,6 +280,19 @@ def test_terminal_gc_ignores_a_leftover_unretired_child_entry(tmp_path: Path) ->
     assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == [stale]
 
 
+def test_terminal_gc_retries_transient_unlink_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale = "b" * 32
+    _old_terminal(tmp_path, stale)
+    record = execution_paths(stale, booley_dir=tmp_path).record
+    attempts = hold_unlinks(monkeypatch, {record: 1})
+
+    assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == [stale]
+    assert attempts[record] == 2
+    assert not record.exists()
+
+
 def _heartbeat(tmp_path: Path):
     paths = _protocol_paths(tmp_path)
     write_attachment_heartbeat(paths, generation=7)
@@ -406,85 +305,86 @@ def _record(tmp_path: Path):
     return paths
 
 
-def test_record_read_survives_transient_sharing_error(tmp_path: Path, monkeypatch) -> None:
-    paths = _record(tmp_path)
-    hold_opens(monkeypatch, {paths.record: 1})
-    assert read_json(paths.record) == {"state": "running"}
+@pytest.mark.parametrize(
+    ("publish", "name", "read", "expected"),
+    [
+        pytest.param(
+            _record,
+            "record",
+            lambda paths: read_json(paths.record),
+            {"state": "running"},
+            id="record",
+        ),
+        pytest.param(
+            _child_context,
+            "context",
+            lambda paths: child_context_matches(paths, _EXEC_ID),
+            True,
+            id="context",
+        ),
+        pytest.param(_heartbeat, "heartbeat", read_attachment_heartbeat, 7, id="heartbeat"),
+    ],
+)
+@pytest.mark.parametrize("held_opens", [1, 5], ids=["transient", "lasting"])
+def test_protocol_read_retries_a_sharing_error_within_its_budget(
+    tmp_path: Path, monkeypatch, publish, name: str, read, expected: object, held_opens: int
+) -> None:
+    paths = publish(tmp_path)
+    held = getattr(paths, name)
+    attempts = hold_opens(monkeypatch, {held: held_opens})
+
+    if held_opens == 1:
+        assert read(paths) == expected
+        return
+    with pytest.raises(PermissionError):
+        read(paths)
+    assert attempts[held] > 1
 
 
-def test_context_read_survives_transient_sharing_error(tmp_path: Path, monkeypatch) -> None:
-    paths = _child_context(tmp_path)
-    hold_opens(monkeypatch, {paths.context: 1})
-    assert child_context_matches(paths, _EXEC_ID) is True
+_DENIED = PermissionError("[WinError 5] Access is denied")
 
 
-def test_heartbeat_read_survives_transient_sharing_error(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("op", "error", "failures", "published"),
+    [
+        pytest.param("replace", sharing_error(), 1, 8, id="sharing-error-retried"),
+        pytest.param("replace", sharing_error(), 99, 7, id="lasting-sharing-error"),
+        pytest.param("replace", _DENIED, 99, 7, id="access-denied"),
+        pytest.param("write_text", _DENIED, 1, 7, id="staging-write-denied"),
+    ],
+)
+def test_heartbeat_write_survives_a_refused_rename(
+    tmp_path: Path, monkeypatch, caplog, op: str, error, failures: int, published: int
+) -> None:
     paths = _heartbeat(tmp_path)
-    hold_opens(monkeypatch, {paths.heartbeat: 1})
-    assert read_attachment_heartbeat(paths) == 7
-
-
-def test_record_read_raises_lasting_sharing_error(tmp_path: Path, monkeypatch) -> None:
-    paths = _record(tmp_path)
-    attempts = hold_opens(monkeypatch, {paths.record: 5})
-    with pytest.raises(PermissionError):
-        read_json(paths.record)
-    assert attempts[paths.record] > 1
-
-
-def test_context_read_raises_lasting_sharing_error(tmp_path: Path, monkeypatch) -> None:
-    paths = _child_context(tmp_path)
-    hold_opens(monkeypatch, {paths.context: 5})
-    with pytest.raises(PermissionError):
-        child_context_matches(paths, _EXEC_ID)
-
-
-def test_heartbeat_read_raises_lasting_sharing_error(tmp_path: Path, monkeypatch) -> None:
-    paths = _heartbeat(tmp_path)
-    hold_opens(monkeypatch, {paths.heartbeat: 5})
-    with pytest.raises(PermissionError):
-        read_attachment_heartbeat(paths)
-
-
-def _hold_heartbeat_replace(monkeypatch, failures: int) -> None:
     no_retry_delay(monkeypatch)
-    real_replace = Path.replace
-    remaining = [failures]
+    real_op, remaining = getattr(Path, op), [failures]
 
-    def replace_with_holds(self, target):
+    def failing_op(self, *args, **kwargs):
+        target = args[0] if op == "replace" else self
         if "attachment-heartbeat" in str(target) and remaining[0] > 0:
             remaining[0] -= 1
-            raise sharing_error()
-        return real_replace(self, target)
+            raise error
+        return real_op(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "replace", replace_with_holds)
-
-
-def test_heartbeat_write_retries_transient_sharing_error(tmp_path: Path, monkeypatch) -> None:
-    paths = _heartbeat(tmp_path)
-    _hold_heartbeat_replace(monkeypatch, 1)
-    write_attachment_heartbeat(paths, generation=8)
-    assert read_attachment_heartbeat(paths) == 8
-
-
-def test_heartbeat_write_survives_lasting_sharing_error(tmp_path: Path, monkeypatch) -> None:
-    paths = _heartbeat(tmp_path)
-    _hold_heartbeat_replace(monkeypatch, 99)
-    write_attachment_heartbeat(paths, generation=8)  # exhausted retries do not fail the run
-    assert read_attachment_heartbeat(paths) == 7
+    monkeypatch.setattr(Path, op, failing_op)
+    write_attachment_heartbeat(paths, generation=8)  # a refused write or rename does not fail
+    assert read_attachment_heartbeat(paths) == published
     assert [p.name for p in paths.root.iterdir()] == ["attachment-heartbeat"]
+    assert ("Cannot publish attachment heartbeat" in caplog.text) is (published == 7)
+    if published == 7:
+        assert str(paths.heartbeat) in caplog.text and "generation 8" in caplog.text
+    if op == "write_text":
+        write_attachment_heartbeat(paths, generation=9)
+        assert read_attachment_heartbeat(paths) == 9
 
 
-def test_missing_protocol_files_read_as_absent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("corrupt", [False, True], ids=["missing", "corrupt"])
+def test_missing_or_corrupt_protocol_files_read_as_absent(tmp_path: Path, corrupt: bool) -> None:
     paths = _protocol_paths(tmp_path)
-    assert read_json(paths.record) is None
-    assert read_attachment_heartbeat(paths) is None
-
-
-def test_corrupt_protocol_files_read_as_absent(tmp_path: Path) -> None:
-    paths = _protocol_paths(tmp_path)
-    paths.record.write_bytes(b"\xff{not json")
-    paths.heartbeat.write_bytes(b"abc")
+    if corrupt:
+        paths.record.write_bytes(b"\xff{not json")
+        paths.heartbeat.write_bytes(b"abc")
     assert read_json(paths.record) is None
     assert read_attachment_heartbeat(paths) is None
 
@@ -521,3 +421,46 @@ def test_cancellation_request_is_rewritten_when_the_cancel_read_stays_held(
     hold_opens(monkeypatch, {paths.cancel: 2})  # the whole retry budget
     request_cancellation(paths, reason="again")  # a held read must not abort the loop
     assert json.loads(paths.cancel.read_bytes())["reason"] == "again"
+
+
+def test_execution_paths_and_runtime_callers_in_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.booley_checkouts_support import LAYOUTS, linked_worktree
+    from tests.subprocess_budget import run_bounded_child
+
+    from booley.agent_workspace import isolation
+    from booley.runtime.worktrees import worktree_state_dir
+
+    main, worktree = linked_worktree(tmp_path, monkeypatch, layout=LAYOUTS[0], runtime="host")
+    (worktree / ".booley" / "config" / "booley.toml").write_bytes(
+        b'[project]\nname = "worktree"\n'
+    )
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(worktree)
+
+    paths = execution_paths("a" * 32)
+    assert (
+        paths.root.resolve()
+        == (main / ".booley" / "common" / ".runtime" / "executions" / ("a" * 32)).resolve()
+    )
+    assert not (main / ".booley" / ".runtime").exists()
+    assert worktree_state_dir(worktree).resolve() == (main / ".booley").resolve()
+    sub = worktree / "sub"
+    sub.mkdir()
+    worktree_runtime = (worktree / ".booley" / "common" / ".runtime").resolve()
+    worktree_build = (worktree / ".booley" / "build").resolve()
+    for target in (worktree, sub):
+        roots = {p.resolve() for p in isolation.owned_copy_roots(target)}
+        assert {worktree_runtime, worktree_build} <= roots
+
+    script = (
+        "import os, sys\n"
+        "from booley.runtime.shared_infra import load_rtl_config\n"
+        "os.environ.pop('BOOLEY_DIR', None)\n"
+        "os.chdir(sys.argv[1])\n"
+        "assert load_rtl_config()['project']['name'] == 'worktree'\n"
+    )
+    result = run_bounded_child([sys.executable, "-c", script, str(worktree)])
+    assert result.returncode == 0, result.stderr

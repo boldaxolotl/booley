@@ -23,7 +23,7 @@ from booley.core.checkout_role import SourceCheckoutProjectError
 )
 def test_config_directory_identity(tmp_path: Path, config: str, leaf: str) -> None:
     assert work_root_for(tmp_path, "sim", config) == (
-        tmp_path / ".booley" / ".runtime" / "edalize" / "sim" / leaf
+        tmp_path / ".booley" / "build" / "edalize" / "sim" / leaf
     )
     assert not (tmp_path / ".booley").exists()
 
@@ -47,33 +47,18 @@ def test_canonical_checkout_ignores_ambient_project_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     checkout = tmp_path / "checkout"
-    checkout.mkdir()
-    (checkout / "booley.toml").write_text('[project]\ndir = "custom-state"\n')
-    (checkout / "custom-state").mkdir()
+    (checkout / ".booley").mkdir(parents=True)
     ambient = tmp_path / "ambient-state"
     ambient.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(ambient))
     monkeypatch.chdir(tmp_path)
-    expected = checkout / "custom-state" / ".runtime" / "edalize" / "sim" / "cfg"
+    expected = checkout / ".booley" / "build" / "edalize" / "sim" / "cfg"
     assert work_root_for("checkout", "sim", "cfg") == expected
     alias = tmp_path / "alias"
     symlink_or_skip(alias, checkout, target_is_directory=True)
     assert work_root_for(alias, "sim", "cfg") == expected
     assert work_root_for(tmp_path / "another-checkout", "sim", "cfg") != expected
     assert not expected.exists()
-
-
-def test_booley_dir_outside_checkout_keeps_checkout_local_builds(tmp_path: Path) -> None:
-    checkout = tmp_path / "checkout"
-    checkout.mkdir()
-    outside = tmp_path / "outside-state"
-    outside.mkdir()
-    (checkout / "booley.toml").write_text(
-        f'[project]\ndir = "{outside.as_posix()}"\n', encoding="utf-8"
-    )
-    assert work_root_for(checkout, "sim", "cfg") == (
-        checkout / ".booley" / ".runtime" / "edalize" / "sim" / "cfg"
-    )
 
 
 @pytest.mark.parametrize("selection", ["root", "nested", "symlink", "linked-worktree"])
@@ -101,5 +86,5 @@ def test_nested_independent_checkout_keeps_its_own_builds(tmp_path: Path) -> Non
     nested = tmp_path / "independent"
     (nested / ".git").mkdir(parents=True)
     assert work_root_for(nested, "sim", "cfg") == (
-        nested / ".booley" / ".runtime" / "edalize" / "sim" / "cfg"
+        nested / ".booley" / "build" / "edalize" / "sim" / "cfg"
     )

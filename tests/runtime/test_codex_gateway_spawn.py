@@ -18,8 +18,9 @@ from tests.codex_cli_fake import STALE_TOKEN, codex_report, install_fake_codex, 
 from tests.gateway_command_support import count_runs, write_token_command
 
 from booley.config import agent as agent_config
-from booley.runtime import _codex_backend as cb
-from booley.runtime import agent_errors, gateway_token
+from booley.runtime import agents as agent_errors
+from booley.runtime import gateway_token
+from booley.runtime.agents import _codex_backend as cb
 from booley.specialists.coverage_analysis_schema import coverage_analysis_model_schema
 
 _URL = "https://gateway.example/v1"
@@ -128,7 +129,7 @@ async def test_fake_codex_text_only_specialist_reaches_gateway_with_pinned_model
     gateway_sandbox, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
-    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "codex")
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
     monkeypatch.setenv("BOOLEY_GATEWAY_MODEL", "gw-text-model")
     monkeypatch.setenv("BOOLEY_GATEWAY_EFFORT", "low")
     command, _, _ = _use_token_command(monkeypatch, tmp_path, [_FRESH_TOKEN])
@@ -266,3 +267,26 @@ async def test_gateway_stale_token_is_an_auth_failure_only_for_a_token_command(
     assert count_runs(launches) == (2 if source == "command" else 1)
     if source == "command":
         assert count_runs(command_runs) == 2
+
+
+@pytest.mark.asyncio
+async def test_codex_subscription_specialist_passes_configured_effort_flag(
+    gateway_sandbox, tmp_path, monkeypatch
+):
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(
+        b'[models]\nreviewer = "gpt-6.1-sol"\ncodex_effort = "medium"\n'
+    )
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
+    monkeypatch.delenv("BOOLEY_AGENT_APP", raising=False)
+    monkeypatch.delenv("BOOLEY_GATEWAY_EFFORT", raising=False)
+    settings = agent_config.get_agent_settings()
+    assert settings.auth_for("codex") == "subscription"
+    report = await codex_report(
+        tmp_path,
+        auth_mode=settings.auth_for("codex"),
+        model=settings.model_for_specialist("reviewer"),
+        reasoning_effort=settings.effort_for("codex"),
+    )
+    assert 'model_reasoning_effort="medium"' in report["argv"]

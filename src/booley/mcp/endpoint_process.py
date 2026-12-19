@@ -1,7 +1,6 @@
 """Internal SDK-independent endpoint process supervision.
 
-Owns output draining, queue-aware timeout accounting, process-group termination,
-and synthetic end events when a child cannot close its own presentation state.
+Owns output draining, queue-aware timeout accounting and process-group termination.
 """
 
 from __future__ import annotations
@@ -12,17 +11,16 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from booley.flows.endpoint_events import _write_display_event
+from booley.core.booley_dir import BooleyPaths, create_build_folder
+from booley.core.booley_dir_parts import BUILD
 from booley.mcp.call_context import CallContext
-from booley.mcp.report_encoding import _max_stderr_bytes, _max_stdout_bytes
-from booley.measurement.mcp_job import MEASURE_ENDPOINT
-from booley.runtime.booley_dir import resolve_booley_dir
-from booley.runtime.display_identity import DisplayIdentity
+from booley.mcp.report_encoding import max_stderr_bytes, max_stdout_bytes
+from booley.measurement.mcp_job import MEASURE_ENDPOINT, REVIEW_ENDPOINT
 from booley.runtime.process_group import (
     ProcessGroup,
     capture_process_group,
@@ -34,10 +32,9 @@ from booley.runtime.process_group import (
 )
 from booley.runtime.python_artifacts import relocate_python_artifacts
 from booley.runtime.session_paths import logs_runtime_dir
-from booley.runtime.timefmt import utc_now_rfc3339
 
 _STREAM_CAP_MULTIPLIER = 4
-_WATCHDOG_TICK_SECONDS = 5.0
+WATCHDOG_TICK_SECONDS = 5.0
 CANCEL_GRACE_SECONDS = 5.0
 # ``booley measure`` stops its children within 30 s (``checkout_flow.STOP_GRACE_S``) and then
 # stores the cancelled run; a test keeps this number above that window.
@@ -48,9 +45,10 @@ def stop_grace_seconds(endpoint: str) -> float | None:
     """How long *endpoint* needs to stop on SIGTERM; None when the default applies.
 
     The grace both bounds a cancel and makes a timeout terminate before it kills, so the
-    children a ``measure`` Job leads in their own process groups are stopped, not orphaned.
+    children a ``measure`` Job and the post-setup hook of a ``review`` Job lead in their own
+    process groups are stopped, not orphaned.
     """
-    return MEASURE_STOP_GRACE_SECONDS if endpoint == MEASURE_ENDPOINT else None
+    return MEASURE_STOP_GRACE_SECONDS if endpoint in (MEASURE_ENDPOINT, REVIEW_ENDPOINT) else None
 
 
 def cancel_grace_seconds(endpoint: str) -> float:
@@ -61,12 +59,12 @@ def cancel_grace_seconds(endpoint: str) -> float:
 
 def _stdout_cap_bytes() -> int:
     """Peak-memory cap for the buffered stdout of a endpoint subprocess."""
-    return _max_stdout_bytes() * _STREAM_CAP_MULTIPLIER
+    return max_stdout_bytes() * _STREAM_CAP_MULTIPLIER
 
 
 def _stderr_cap_bytes() -> int:
     """Peak-memory cap for the buffered stderr of a endpoint subprocess."""
-    return _max_stderr_bytes() * _STREAM_CAP_MULTIPLIER
+    return max_stderr_bytes() * _STREAM_CAP_MULTIPLIER
 
 
 class _JobLog:
@@ -95,7 +93,7 @@ class _JobLog:
             return
         try:
             # Buffered handle: ``write`` finishes partial writes; flush so a tailing
-            # reader (the Dashboard link) sees output while the Job runs.
+            # reader sees output while the Job runs.
             self._file.write(chunk)
             self._file.flush()
         except OSError as exc:
@@ -137,13 +135,12 @@ async def _read_tail(
 
 
 async def _wait_with_queue_credit(
-    proc: asyncio.subprocess.Process,
+    proc: asyncio.subprocess.Process | _RunningProcess,
     timeout: float,
     is_queued: Callable[[], bool],
     on_first_active: Callable[[], None] | None,
     *,
-    tick_seconds: float = _WATCHDOG_TICK_SECONDS,
-    is_requeued: Callable[[], bool] | None = None,
+    tick_seconds: float = WATCHDOG_TICK_SECONDS,
     clock: Callable[[], float] = time.monotonic,
 ) -> bool:
     """Wait for *proc*, charging only non-queued time against *timeout*.
@@ -157,20 +154,12 @@ async def _wait_with_queue_credit(
     the first non-queued observation — the run-start stamp for the durable
     record. Returns True when the process exited, False on (active-time)
     timeout. State is sampled at tick granularity; a queued→active flip
-    mid-tick miscounts at most one tick.
-
-    A Job requeued after an OOM kill starts over with its full budget: the
-    first sample at which ``is_requeued`` is true clears the time the killed
-    attempt used. The claim carries that signal for the attempt's whole life,
-    so a run-alone claim granted at once is still seen.
+    mid-tick miscounts at most one tick. With a ``_RunningProcess``, "exited"
+    also means that its output ended.
     """
     active_used = 0.0
     seen_active = False
-    seen_requeued = False
     while True:
-        if is_requeued is not None and not seen_requeued and is_requeued():
-            seen_requeued = True
-            active_used = 0.0
         # This probe performs only a handful of bounded local file reads.  A
         # thread hop is more dangerous than those reads: repeatedly submitting
         # through the default asyncio executor has hung on some runtimes during
@@ -195,7 +184,31 @@ async def _wait_with_queue_credit(
                 active_used += clock() - started
 
 
-def _endpoint_subprocess_env(
+def _checkout_build_root(*, create: bool) -> Path:
+    """Return the ambient checkout's ``build/``; *create* makes it with its ``.gitignore``."""
+    checkout_dir = BooleyPaths.from_ambient().checkout_dir
+    return create_build_folder(checkout_dir) if create else BUILD.under(checkout_dir)
+
+
+def effective_runtime_root(env: Mapping[str, str], *, create: bool = False) -> Path:
+    """Resolve the runtime root for endpoint subprocesses and handoff report roots.
+
+    Without a session root this falls back to the checkout's ``build/`` folder,
+    which *create* prepares for a child that writes there.
+    """
+    runtime = env.get("BOOLEY_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime)
+    logs_dir = env.get("BOOLEY_LOGS_DIR", "")
+    if logs_dir:
+        return logs_runtime_dir(logs_dir)
+    try:
+        return _checkout_build_root(create=create)
+    except (OSError, RuntimeError, ValueError):
+        return Path(tempfile.gettempdir()) / "booley-runtime"
+
+
+def endpoint_subprocess_env(
     context: CallContext, *, pytest_scope: str = "endpoint", **overrides: str
 ) -> dict[str, str]:
     """Return the child environment after MCP composes runtime persistence.
@@ -207,22 +220,10 @@ def _endpoint_subprocess_env(
 
     env = {**os.environ, **context.subprocess_env_overrides, **overrides}
     env[INVOCATION_ORIGIN_ENV] = "transport"
-    logs_dir = env.get("BOOLEY_LOGS_DIR", "")
-    if logs_dir and not env.get("BOOLEY_RUNTIME_DIR"):
-        env["BOOLEY_RUNTIME_DIR"] = str(logs_runtime_dir(logs_dir))
-    runtime = env.get("BOOLEY_RUNTIME_DIR")
-    if runtime:
-        runtime_root = Path(runtime)
-    else:
-        try:
-            runtime_root = resolve_booley_dir() / ".runtime"
-        except (OSError, RuntimeError, ValueError):
-            runtime_root = Path(tempfile.gettempdir()) / "booley-runtime"
-        env["BOOLEY_RUNTIME_DIR"] = str(runtime_root)
+    runtime_root = effective_runtime_root(env, create=True)
+    env["BOOLEY_RUNTIME_DIR"] = str(runtime_root)
     return relocate_python_artifacts(
-        env,
-        runtime_root / "python-artifacts",
-        pytest_scope=pytest_scope,
+        env, runtime_root / "python-artifacts", pytest_scope=pytest_scope
     )
 
 
@@ -233,8 +234,48 @@ class _RunningProcess:
     stdout: asyncio.Task[bytes]
     stderr: asyncio.Task[bytes]
 
+    async def wait(self) -> None:
+        """Wait for the child to exit and for its output to end.
 
-async def _run_subprocess(
+        ``Process.wait`` called after the exit returns while a descendant holds the pipes.
+        """
+        await self.process.wait()
+        await asyncio.wait({self.stdout, self.stderr})
+
+
+async def _spawn_process(
+    cmd: list[str], *, env: dict[str, str] | None, cwd: Path | None
+) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+        cwd=cwd,
+        **_async_process_group_kwargs(),
+    )
+
+
+def _attach_running_process(
+    proc: asyncio.subprocess.Process, log_path: Path | None, on_spawn: Callable[[int], None] | None
+) -> tuple[_RunningProcess, _JobLog]:
+    group = capture_process_group(proc)
+    if on_spawn is not None:
+        # PID publication remains best-effort, as in the historical supervisor.
+        with contextlib.suppress(Exception):
+            on_spawn(proc.pid)
+    assert proc.stdout is not None and proc.stderr is not None
+    log = _JobLog(log_path)
+    child = _RunningProcess(
+        proc,
+        group,
+        asyncio.create_task(_read_tail(proc.stdout, _stdout_cap_bytes(), log.write)),
+        asyncio.create_task(_read_tail(proc.stderr, _stderr_cap_bytes(), log.write)),
+    )
+    return child, log
+
+
+async def run_subprocess(
     cmd: list[str],
     *,
     timeout: int = 600,
@@ -242,8 +283,7 @@ async def _run_subprocess(
     env: dict[str, str] | None = None,
     is_queued: Callable[[], bool] | None = None,
     on_first_active: Callable[[], None] | None = None,
-    is_requeued: Callable[[], bool] | None = None,
-    watchdog_tick: float = _WATCHDOG_TICK_SECONDS,
+    watchdog_tick: float = WATCHDOG_TICK_SECONDS,
     cancel_grace: float = CANCEL_GRACE_SECONDS,
     stop_grace: float | None = None,
     log_path: Path | None = None,
@@ -260,38 +300,18 @@ async def _run_subprocess(
     stderr line.
     """
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            cwd=cwd,
-            **_async_process_group_kwargs(),
-        )
+        proc = await _spawn_process(cmd, env=env, cwd=cwd)
     except OSError as exc:
         return 2, "", f"Subprocess launch failed for {cmd[0]!r}: {exc}", False
-    group = capture_process_group(proc)
     if stop_grace is not None:
         cancel_grace = stop_grace
-    if on_spawn is not None:
-        # PID publication remains best-effort, as in the historical supervisor.
-        with contextlib.suppress(Exception):
-            on_spawn(proc.pid)
-    assert proc.stdout is not None and proc.stderr is not None
-    log = _JobLog(log_path)
-    child = _RunningProcess(
-        proc,
-        group,
-        asyncio.create_task(_read_tail(proc.stdout, _stdout_cap_bytes(), log.write)),
-        asyncio.create_task(_read_tail(proc.stderr, _stderr_cap_bytes(), log.write)),
-    )
+    child, log = _attach_running_process(proc, log_path, on_spawn)
     try:
         exit_code, stdout, stderr, timed_out = await _supervise_output(
             child,
             timeout,
             is_queued=is_queued,
             on_first_active=on_first_active,
-            is_requeued=is_requeued,
             watchdog_tick=watchdog_tick,
             cancel_grace=cancel_grace,
             terminate_on_timeout=stop_grace is not None,
@@ -309,7 +329,6 @@ async def _supervise_output(
     *,
     is_queued: Callable[[], bool] | None,
     on_first_active: Callable[[], None] | None,
-    is_requeued: Callable[[], bool] | None,
     watchdog_tick: float,
     cancel_grace: float,
     terminate_on_timeout: bool = False,
@@ -317,11 +336,10 @@ async def _supervise_output(
     try:
         try:
             await _await_supervised_process(
-                child.process,
+                child,
                 timeout,
                 is_queued=is_queued,
                 on_first_active=on_first_active,
-                is_requeued=is_requeued,
                 watchdog_tick=watchdog_tick,
             )
         except TimeoutError:
@@ -353,7 +371,8 @@ async def _supervise_output(
 
 def _force_unfinished_process(child: _RunningProcess) -> None:
     """Signal-only fallback when awaiting cleanup is unsafe during unwinding."""
-    if child.process.returncode is None:
+    # asyncio sets returncode at the leader's exit; a descendant may still hold the pipes.
+    if child.process.returncode is None or not (child.stdout.done() and child.stderr.done()):
         _signal_kill_process_group(child.process, child.group)
         for task in (child.stdout, child.stderr):
             if not task.done():
@@ -361,25 +380,19 @@ def _force_unfinished_process(child: _RunningProcess) -> None:
 
 
 async def _await_supervised_process(
-    proc: asyncio.subprocess.Process,
+    proc: _RunningProcess,
     timeout: int,
     *,
     is_queued: Callable[[], bool] | None,
     on_first_active: Callable[[], None] | None,
-    is_requeued: Callable[[], bool] | None = None,
-    watchdog_tick: float = _WATCHDOG_TICK_SECONDS,
+    watchdog_tick: float = WATCHDOG_TICK_SECONDS,
 ) -> None:
     """Wait for a child, charging either wall-clock or active-only time."""
     if is_queued is None:
         await asyncio.wait_for(proc.wait(), timeout=timeout)
         return
     if not await _wait_with_queue_credit(
-        proc,
-        timeout,
-        is_queued,
-        on_first_active,
-        tick_seconds=watchdog_tick,
-        is_requeued=is_requeued,
+        proc, timeout, is_queued, on_first_active, tick_seconds=watchdog_tick
     ):
         raise TimeoutError
 
@@ -471,10 +484,7 @@ async def _async_process_snapshot(pid: int) -> str:
     return "\n".join(selected[:80])
 
 
-def _signal_kill_process_group(
-    proc: asyncio.subprocess.Process,
-    group: ProcessGroup,
-) -> None:
+def _signal_kill_process_group(proc: asyncio.subprocess.Process, group: ProcessGroup) -> None:
     """Best-effort SIGKILL of the child's process group, no awaits.
 
     Safe to call while this coroutine is being cancelled (unlike
@@ -487,10 +497,7 @@ def _signal_kill_process_group(
     force_async_process_group_now(proc, group)
 
 
-async def _kill_async_process_tree(
-    proc: asyncio.subprocess.Process,
-    group: ProcessGroup,
-) -> None:
+async def _kill_async_process_tree(proc: asyncio.subprocess.Process, group: ProcessGroup) -> None:
     """Terminate an asyncio subprocess and its process group."""
     await force_async_process_group(proc, group)
 
@@ -505,36 +512,8 @@ async def _cancel_async_process_tree(
     await terminate_async_process_group(proc, group, grace_seconds=grace_seconds)
 
 
-def write_synthetic_endpoint_end(
-    mcp_tool_name: str,
-    duration_s: int,
-    *,
-    identity: DisplayIdentity,
-    outcome: str = "timed_out",
-) -> None:
-    """Close presentation state when a killed child cannot publish its own end."""
-    exit_code = 130 if outcome == "cancelled" else 2
-    report_text = {
-        "cancelled": "Cancelled by request",
-        "aborted": "Endpoint supervisor stopped before completion",
-    }.get(outcome, f"Killed by MCP server after {duration_s}s timeout")
-    event: dict[str, Any] = {
-        "type": "endpoint_end",
-        "endpoint": mcp_tool_name,
-        "exit_code": exit_code,
-        "duration_s": duration_s,
-        "outcome": outcome,
-        "report_text": report_text,
-        "timestamp": utc_now_rfc3339(),
-    }
-    _write_display_event(identity.apply(event))
-
-
-async def _cancel_adopted_process_group(
+async def cancel_adopted_process_group(
     pid: int, grace_seconds: float = CANCEL_GRACE_SECONDS
 ) -> None:
     """Cancel a disk-only job by its session-leader PID."""
-    await terminate_adopted_process_group(
-        ProcessGroup(pid),
-        grace_seconds=grace_seconds,
-    )
+    await terminate_adopted_process_group(ProcessGroup(pid), grace_seconds=grace_seconds)

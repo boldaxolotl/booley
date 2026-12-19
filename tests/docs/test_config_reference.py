@@ -21,7 +21,9 @@ def _config_pages_text() -> str:
 # Project [interactive] recognizes migration inputs only: policy and app are
 # rejected, and no field supplies a current setting. Recognition stays intact;
 # tests/harness/test_doctor.py proves each field's user-visible replacement.
-MIGRATION_ONLY_TABLES = {"interactive"}
+# [feedback] and [worktree] are recognized so a leftover key gets one warning;
+# neither has a current setting.
+MIGRATION_ONLY_TABLES = {"feedback", "interactive", "worktree"}
 
 
 @pytest.mark.parametrize("table", sorted(KNOWN_BOOLEY_TOML_TABLES - MIGRATION_ONLY_TABLES))
@@ -35,12 +37,26 @@ def test_config_reference_documents_known_booley_toml_table(table: str) -> None:
 
 
 def test_config_reference_lists_specialist_model_keys_exactly() -> None:
-    """CONFIG.md names exactly the Specialists a `[models]` key may pin."""
+    """CONFIG.md names every recognized `[models]` key."""
     reference = " ".join(CONFIG_REFERENCE.read_text(encoding="utf-8").split())
     sentence = re.search(r"The `\[models\]` keys are (.+?)\.", reference)
     assert sentence, "CONFIG.md must say 'The `[models]` keys are ...'"
     documented = re.findall(r"`([a-z_]+)`", sentence.group(1))
-    assert sorted(documented) == sorted(bc.SPECIALISTS)
+    assert sorted(documented) == sorted(bc.MODEL_KEYS)
+
+
+def test_config_reference_documents_codex_effort_default_and_levels() -> None:
+    """CONFIG.md documents codex_effort, its built-in default, and every supported level."""
+    from booley.config.gateway import CODEX_EFFORT_LEVELS
+
+    text = CONFIG_REFERENCE.read_text(encoding="utf-8")
+    normalized = " ".join(text.split())
+    default = AgentSettings(default_cli="codex").effort_for("codex")
+    assert default is not None
+    assert "`codex_effort`" in text
+    assert f"default to `{default}` reasoning effort" in normalized
+    for level in CODEX_EFFORT_LEVELS:
+        assert f"`{level}`" in text, level
 
 
 def test_default_model_table_matches_builtin_defaults() -> None:
@@ -54,11 +70,3 @@ def test_default_model_table_matches_builtin_defaults() -> None:
     for cli, model in documented.items():
         settings = AgentSettings(default_cli=cli)
         assert {settings.model_for_specialist(name) for name in bc.SPECIALISTS} == {model}, cli
-
-
-def test_worktrees_section_documents_every_worktree_key() -> None:
-    text = CONFIG_REFERENCE.read_text(encoding="utf-8")
-    section = text.split("\n## Worktrees\n", 1)[1].split("\n## ", 1)[0]
-
-    assert "[worktree]\nchat = " in section
-    assert "gc_older_than = " in section

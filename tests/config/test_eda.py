@@ -10,20 +10,19 @@ import pytest
 from tests.subprocess_budget import run_bounded_child
 
 from booley.config import eda, project_config, settings
-from booley.core.booley_dir import reset_cache
+from booley.runtime import shared_infra
 
 
 @pytest.fixture
-def document(tmp_path, monkeypatch):
+def document(tmp_path, monkeypatch, pin_project_root):
+    del pin_project_root
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     monkeypatch.chdir(tmp_path)
     # private: no public function empties the memoized Project configuration
     monkeypatch.setattr(project_config, "_CONFIG_CACHE", None)
-    reset_cache()
-    yield booley_dir / "booley.toml"
-    reset_cache()
+    yield booley_dir / "config" / "booley.toml"
 
 
 @pytest.mark.parametrize(
@@ -48,15 +47,15 @@ def test_unhashable_provisioning_preserves_existing_exception(value):
 
 
 def test_eda_loader_absent_and_malformed_documents(document):
-    assert eda.load_eda_config(document.parents[1]) == {}
+    assert eda.load_eda_config(document.parents[2]) == {}
     document.write_text("[broken")
     with pytest.raises(eda.EdaConfigError, match="cannot read"):
-        eda.load_eda_config(document.parents[1])
+        eda.load_eda_config(document.parents[2])
 
 
 def test_readers_preserve_different_malformed_document_behavior(document, caplog):
     document.write_text("[broken")
-    assert settings.load_submodule_config(document.parents[1]) == settings.SubmoduleConfig()
+    assert settings.load_submodule_config(document.parents[2]) == settings.SubmoduleConfig()
     assert "Failed to load" in caplog.text
     with pytest.raises(tomllib.TOMLDecodeError):
         project_config.project_name()
@@ -73,16 +72,13 @@ def test_readers_preserve_different_malformed_document_behavior(document, caplog
 )
 @pytest.mark.parametrize(
     ("text", "match"),
-    [
-        ('[flows.sim]\nbackend = "none"\n[eda.unknown]\n', "enabled = false"),
-        ("[eda.unknown]\n", "unsupported EDA kind"),
-    ],
+    [("[flows.elab]\n[eda.unknown]\n", "elab-only"), ("[eda.unknown]\n", "unsupported EDA kind")],
     ids=["retired-key-first", "invalid-eda"],
 )
 def test_migration_diagnostic_precedes_invalid_eda(document, reader, text, match):
     document.write_text(text)
     with pytest.raises(eda.EdaConfigError, match=match):
-        reader(document.parents[1])
+        reader(document.parents[2])
 
 
 def test_project_config_is_read_once_and_cached(document):
@@ -133,7 +129,13 @@ def test_host_policy_is_only_applied_by_eda_loaders(document, monkeypatch):
     [
         (b"[a]\n[a]\n", 2, "cannot read"),
         (b"x = [1,\n", 2 if sys.version_info >= (3, 14) else None, "cannot read"),
-        (b'[flows.lint]\nbackend = "x"\n', None, "retired"),
+        (b"[flows.elab]\n", None, "retired"),
+        pytest.param(
+            b'[eda.vivado]\ninstallation = "x"\n',
+            None,
+            r"unknown key\(s\): installation",
+            id="installation",
+        ),
     ],
 )
 def test_refused_document_reports_its_path_and_parser_line(document, text, line, match):
@@ -151,3 +153,96 @@ def test_toml_error_line_reads_only_the_trailing_location_suffix():
     quoted = Old("Cannot declare ('at line 9, column 9',) twice (at line 4, column 2)")
     assert eda.toml_error_line(quoted) == 4
     assert eda.toml_error_line(Old("Unclosed array (at end of document)")) is None
+
+
+def test_config_readers_read_the_target_project(
+    document: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.config import feature_flags, flow_enablement, retired, sandbox
+
+    del document
+    target = tmp_path / "target"
+    nested = target / "nested"
+    (target / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    nested.mkdir()
+    (target / ".booley" / "config" / "booley.toml").write_bytes(
+        b'[project]\nname = "target"\n'
+        b'[eda.vivado]\nprovisioning = "image"\n[flows.sim]\nenabled = true\n'
+        b'[sandbox]\nimage = "target-img"\n'
+    )
+    (target / ".booley" / "config" / "tests.toml").write_bytes(b'[t1]\ntests = ["smoke"]\n')
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(target)
+
+    assert eda.load_eda_config(target) == {"vivado": eda.EdaConfig("vivado", "image")}
+    retired.refuse_retired_config(target)
+    assert flow_enablement.flow_enabled("sim", None) is True
+    assert project_config.project_name() == "target"
+    assert sandbox.project_sandbox_image(nested) == "target-img"
+    assert "t1" in project_config.load_test_configuration(nested)
+    assert feature_flags.enabled_features(nested) == frozenset()
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        eda.load_eda_config,
+        settings.load_submodule_config,
+        lambda _root: project_config.project_name(),
+        project_config.project_name,
+        shared_infra.load_rtl_config,
+        lambda _root: shared_infra.load_rtl_config(),
+    ],
+    ids=[
+        "eda",
+        "settings",
+        "project-ambient",
+        "project-checkout",
+        "shared-infra",
+        "shared-infra-ambient",
+    ],
+)
+@pytest.mark.parametrize(
+    "toml",
+    [
+        '[project]\nname = "demo"\nprotected_inputs = []\n',
+        '[project]\nname = "demo"\nprotected_inputs = ["Makefile"]\n',
+    ],
+    ids=["empty-list", "non-empty-list"],
+)
+def test_retired_protected_inputs_is_refused_by_project_loaders(
+    document: Path, reader, toml: str
+) -> None:
+    document.write_bytes(toml.encode("utf-8"))
+    with pytest.raises(ValueError) as raised:
+        reader(document.parents[2])
+    message = str(raised.value)
+    assert "[project].protected_inputs" in message
+    assert "retired" in message
+    assert "delete" in message
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        eda.load_eda_config,
+        settings.load_submodule_config,
+        lambda _root: project_config.project_name(),
+        project_config.project_name,
+        shared_infra.load_rtl_config,
+        lambda _root: shared_infra.load_rtl_config(),
+    ],
+    ids=[
+        "eda",
+        "settings",
+        "project-ambient",
+        "project-checkout",
+        "shared-infra",
+        "shared-infra-ambient",
+    ],
+)
+def test_non_table_project_is_refused_by_project_loaders(document: Path, reader) -> None:
+    document.write_bytes(b'project = "oops"\n')
+    with pytest.raises(ValueError, match=r"\[project\]"):
+        reader(document.parents[2])

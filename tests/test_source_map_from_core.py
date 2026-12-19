@@ -1,6 +1,6 @@
-"""Tests for the .core -> RTL/TB source-map primitives (ADR 0026 follow-through).
+"""Tests for the .core -> RTL/TB source-map primitives.
 
-Covers ``fusesoc_registry.classified_sources`` and ``source_dirs_from_core`` -
+Covers ``target_sources.classified_sources`` and ``source_dirs_from_core`` -
 the subprocess-free partition of design sources by the ``tags:[tb]`` marker that
 replaced the retired ``[sources.*]`` config as the single source of truth.
 """
@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from booley.fusesoc.fusesoc_registry import FuseSocError, classified_sources, source_dirs_from_core
+from booley.fusesoc.target_sources import classified_sources, source_dirs_from_core
+from booley.targets.domain import FuseSocError
 from tests.conftest import symlink_or_skip
 
 
@@ -22,8 +23,8 @@ def _write_core(path: Path, body: str) -> None:
     path.write_text(textwrap.dedent(body), encoding="utf-8")
 
 
-# A flat single-file repo (ADR 0026): the .core sits at the Project Root and its
-# fileset paths are root-relative, so a root file classifies by verbatim path.
+# A flat single-file Project: the .core sits at the Project Root and its fileset
+# paths are root-relative, so a root file classifies by verbatim path.
 _FLAT_CORE = """\
     CAPI=2:
     name: ::picorv32
@@ -127,6 +128,23 @@ _TB_INCLUDE_CORE = """\
 """
 
 
+# Fileset ``files_append`` merges with ``files`` via FuseSoC's CAPI2 Fileset model.
+_FILES_APPEND_CORE = """\
+    CAPI=2:
+    name: ::d
+    filesets:
+      rtl:
+        files: [rtl/a.sv]
+        files_append: [rtl/b.sv]
+      tb:
+        files: [tb/tb_a.sv]
+        files_append: [tb/tb_b.sv]
+        tags: [tb]
+    targets:
+      sim: {filesets: [rtl, tb], toplevel: tb_a}
+"""
+
+
 @pytest.mark.parametrize(
     ("core_path", "body", "rtl", "tb"),
     [
@@ -137,8 +155,17 @@ _TB_INCLUDE_CORE = """\
         ("d.core", _INCLUDE_HEADER_CORE, ("rtl/defs.svh", "rtl/dut.sv"), ("tb/tb_dut.sv",)),
         # classified_sources re-expresses subdir paths project-root-relative.
         ("ip/block.core", _SUBDIR_CORE, ("ip/rtl/block.sv",), ("ip/tb/tb_block.sv",)),
+        ("d.core", _FILES_APPEND_CORE, ("rtl/a.sv", "rtl/b.sv"), ("tb/tb_a.sv", "tb/tb_b.sv")),
     ],
-    ids=["flat", "structured", "fileset-tag", "per-file-tag", "include-header", "subdir-core"],
+    ids=[
+        "flat",
+        "structured",
+        "fileset-tag",
+        "per-file-tag",
+        "include-header",
+        "subdir-core",
+        "files-append",
+    ],
 )
 def test_classified_sources_partition(
     tmp_path: Path, core_path: str, body: str, rtl: tuple[str, ...], tb: tuple[str, ...]
@@ -161,7 +188,7 @@ def test_no_core_returns_empty(tmp_path: Path):
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
-        # ADR 0026 flat repo: a root-level file appears as its own verbatim path, not ".".
+        # Flat Project: a root-level file appears as its own verbatim path, not ".".
         (_FLAT_CORE, (["picorv32.v"], ["testbench.v"], [])),
         (_STRUCTURED_CORE, (["rtl"], ["tb"], [])),
         (_TB_INCLUDE_CORE, (["rtl"], ["checks", "verif"], ["checks"])),
@@ -175,11 +202,11 @@ def test_source_dirs_from_core(tmp_path: Path, body: str, expected: tuple[list[s
 
 
 def test_core_source_symlink_normalizes_to_tracked_repo_path(tmp_path: Path):
-    """A core in the Booley Directory may expose repository sources through a symlink."""
+    """A nested core may expose repository sources through a symlink."""
     (tmp_path / "src" / "rtl").mkdir(parents=True)
     (tmp_path / "src" / "rtl" / "dut.sv").write_text("module dut; endmodule\n")
-    core_dir = tmp_path / ".booley" / "cores"
-    core_dir.mkdir(parents=True)
+    core_dir = tmp_path / "hw"
+    core_dir.mkdir()
     symlink_or_skip(core_dir / "src", tmp_path / "src", target_is_directory=True)
     _write_core(
         core_dir / "dut.core",
@@ -199,8 +226,8 @@ def test_core_source_symlink_normalizes_to_tracked_repo_path(tmp_path: Path):
 
 
 def test_no_core_raises(tmp_path: Path):
-    # ADR 0039: never guess the partition - a silently wrong one fed the
-    # Specialist Source Isolation boundary.
+    # Never guess the partition - a silently wrong one fed the Specialist Source
+    # Isolation boundary.
     with pytest.raises(
         FuseSocError, match=r"category isolation requires a usable \.core; run booley setup"
     ):

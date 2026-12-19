@@ -1,4 +1,4 @@
-"""Unit tests for the Edalize invocation layer (booley.flows.edam, ADR 0019).
+"""Unit tests for the Edalize invocation layer (booley.flows.edam).
 
 Two tiers:
   * pure EDAM construction + security (no Edalize import) — always run;
@@ -183,32 +183,22 @@ class TestSecurity:
         with pytest.raises(EdamSecurityError, match="outside the workspace"):
             _edam(ws, files=[_sv(outside)])
 
-    def test_file_behind_symlinked_booley_dir_entry_accepted(self, ws: Path, tmp_path: Path):
-        """A Codespace links ``/work/.booley``; links below the entry stay refused."""
-        # The fixture workspace is tmp_path itself, so both link targets live beside it.
-        data = tmp_path.parent / f"{tmp_path.name}-linked-data"
-        elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere"
-        (data / "build").mkdir(parents=True)
-        elsewhere.mkdir()
-        symlink_or_skip(ws / ".booley", data)
-        symlink_or_skip(data / "linked", elsewhere)
-        staged = data / "build" / "src" / "top.sv"
-        staged.parent.mkdir()
-        staged.write_text("module top; endmodule\n")
-        (elsewhere / "top.sv").write_text("module top; endmodule\n")
-
-        edam = _edam(ws, files=[_sv(ws / ".booley" / "build" / "src" / "top.sv")])
-        assert edam["files"][0]["name"] == str(staged.resolve())
+    @pytest.mark.parametrize("case", ["rtl_file", "booley_dir"])
+    def test_symlink_escape_rejected(self, ws: Path, tmp_path: Path, case: str):
+        if case == "rtl_file":
+            secret = tmp_path.parent / "secret.sv"
+            secret.write_text("module secret; endmodule\n", encoding="utf-8")
+            target = ws / "rtl" / "link.sv"
+            symlink_or_skip(target, secret)
+        else:
+            data = tmp_path.parent / f"{tmp_path.name}-linked-data"
+            staged = data / "build" / "src" / "top.sv"
+            staged.parent.mkdir(parents=True)
+            staged.write_text("module top; endmodule\n", encoding="utf-8")
+            symlink_or_skip(ws / ".booley", data, target_is_directory=True)
+            target = ws / ".booley" / "build" / "src" / "top.sv"
         with pytest.raises(EdamSecurityError, match="outside the workspace"):
-            _edam(ws, files=[_sv(ws / ".booley" / "linked" / "top.sv")])
-
-    def test_symlink_escape_rejected(self, ws: Path, tmp_path: Path):
-        secret = tmp_path.parent / "secret.sv"
-        secret.write_text("module secret; endmodule\n")
-        link = ws / "rtl" / "link.sv"
-        symlink_or_skip(link, secret)
-        with pytest.raises(EdamSecurityError, match="outside the workspace"):
-            _edam(ws, files=[_sv(link)])
+            _edam(ws, files=[_sv(target)])
 
     def test_non_whitelisted_flow_option_rejected(self, ws: Path):
         with pytest.raises(EdamSecurityError, match="not permitted"):
@@ -238,8 +228,7 @@ class TestRelativePaths:
         source = tmp_path / "source"
         source.mkdir()
         (source / "pyproject.toml").write_text(
-            "[tool.booley]\nsource_checkout = true\n",
-            encoding="utf-8",
+            "[tool.booley]\nsource_checkout = true\n", encoding="utf-8"
         )
 
         with pytest.raises(RuntimeError, match="cannot be initialized or used as a Project"):
@@ -271,9 +260,7 @@ class TestRelativePaths:
 
 class TestWorkRootLease:
     def test_open_failure_is_an_infrastructure_error(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         def fail_open(*_args, **_kwargs):
             raise OSError("cannot open lock")
@@ -287,9 +274,7 @@ class TestWorkRootLease:
             pytest.fail("unreachable")
 
     def test_acquisition_failure_is_an_infrastructure_error(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         def fail_acquire(_handle):
             raise OSError("cannot acquire lock")
@@ -320,9 +305,7 @@ class TestWorkRootLease:
 
         with work_root_lease(work_root, timeout_s=hang_guard_s()):
             result = run_bounded_child(
-                [sys.executable, "-c", probe, str(work_root)],
-                check=True,
-                env=env,
+                [sys.executable, "-c", probe, str(work_root)], check=True, env=env
             )
 
         assert result.stdout.strip() == "busy"
@@ -356,12 +339,10 @@ class TestWorkRootLease:
         waiter_acquired = ctx.Event()
         work_root = str(tmp_path / "synth" / "toy")
         holder = ctx.Process(
-            target=_hold_work_root,
-            args=(work_root, holder_acquired, release_holder),
+            target=_hold_work_root, args=(work_root, holder_acquired, release_holder)
         )
         waiter = ctx.Process(
-            target=_wait_for_work_root,
-            args=(work_root, waiter_blocked, waiter_acquired),
+            target=_wait_for_work_root, args=(work_root, waiter_blocked, waiter_acquired)
         )
         holder.start()
         try:
@@ -391,8 +372,7 @@ class TestWorkRootLease:
         never_release = ctx.Event()
         work_root = tmp_path / "synth" / "toy"
         holder = ctx.Process(
-            target=_hold_work_root,
-            args=(str(work_root), acquired, never_release),
+            target=_hold_work_root, args=(str(work_root), acquired, never_release)
         )
         holder.start()
         assert acquired.wait(hang_guard_s())

@@ -43,7 +43,7 @@ the baseline build too:
 |---|---|---|
 | `synth_mode` | none | `physical` (default) runs placement and timing; `logical` stops after mapping. See [Fast logical estimates](#fast-logical-estimates). |
 | `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
-| `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. |
+| `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. See [Finding where the area is](#finding-where-the-area-is). |
 | `frontend` | `--frontend <sv2v\|slang>` | How SystemVerilog is read. Default: `sv2v`; switch only when it fails. See [RTL frontend](#rtl-frontend-sv2v-vs-slang). |
 | `slang_options` | none | Options passed unchanged to the `slang` frontend. Add `--single-unit` when the RTL relies on macros from a header included only once at the top of the file list. |
 | `advanced_settings_yosys`, `advanced_settings_openroad` | the expert options | Override single settings of the profile. See [Optimization profiles](#optimization-profiles). |
@@ -57,19 +57,19 @@ The run prints one row per Target. Example (Yosys and OpenROAD), with
 
 ```text
 baseline: main
-  Target       Area       Δ       Crit path   Δ       Fmax      Setup slack   Time    Status
-  ──────────   ────────   ─────   ─────────   ─────   ───────   ───────────   ─────   ──────
-  synth_core   45.2 kGE   +2.7%   2,380 ps    +3.5%   420 MHz   +0.120 ns     61.0s   PASS
+  Target       Area                      Δ       Crit path   Δ       Fmax          Setup slack   Time    Status
+  ──────────   ───────────────────────   ─────   ─────────   ─────   ───────────   ───────────   ─────   ──────
+  synth_core   45.2 kGE (36,069.6 µm²)   +2.7%   2,380 ps    +3.5%   420.168 MHz   +0.120 ns     61.0s   PASS
 
-  synth_core: 12,345 cells, hold slack +0.020 ns, reg2reg Fmax 420 MHz
-  synth_core: log: .booley/flow-reports/synth/3/artifacts/synth_synth_core/run.log
+  synth_core: 12,345 cells, hold slack +0.020 ns, reg2reg Fmax 420.168 MHz
+  synth_core: log: .booley/build/flow-reports/synth/3/artifacts/synth_synth_core/run.log
 
 RESULT: PASS
 ```
 
 | Column | Meaning |
 |---|---|
-| Area | Cell area in kGE: thousands of NAND2 gates of the same area. |
+| Area | Cell area in kGE (thousands of NAND2 gates of the same area) and µm². |
 | Crit path | Delay of the worst path on the slowest clock that has one, in ps. |
 | Fmax | Highest frequency that clock's worst path would meet; the clock is named when there are several. |
 | Setup slack | Worst setup slack across clocks; negative means the constraints are not met. |
@@ -99,25 +99,27 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 
 | File | What it holds |
 |---|---|
-| `targets/<target>.json` | The Target's results. `area_kge` and `cell_count`, each with its source (`area_source`, `cell_count_source`: `openroad_post_optimization` for the placed netlist after timing repair, `yosys_mapped` for the mapped netlist); `per_clock`, one entry per clock with its `period_ns`, setup slack `wns_ns`, hold slack `whs_ns`, `critical_path_ps` and `fmax_mhz` (both `null` when the clock's worst path starts on another clock); `reg2reg_fmax_mhz` (`null` when the worst register-to-register path crosses clocks); `conditions` with the latch, combinational-loop and multi-driven counts; `total_warnings` and `warning_summary`, the warnings grouped with a few sample messages. With `--baseline`: `baseline` (the same metrics at that revision), and `delta_pct` (area) and `timing_delta_pct` (critical path) in percent. In physical mode, `unconstrained` gives the count and a sample of names for `endpoints`, `inputs_without_delay` and `outputs_without_delay`. A logical-mode run has `estimated_fmax_mhz` instead of clock timing. The implementation report's `wire_count` is the mapped netlist's count in both modes. |
+| `targets/<target>.json` | The Target's results. `area_kge` and `cell_count`, each with its source (`area_source`, `cell_count_source`: `openroad_post_optimization` for the placed netlist after timing repair, `yosys_mapped` for the mapped netlist); `per_clock`, one entry per clock with its `period_ns`, setup slack `wns_ns`, hold slack `whs_ns`, `critical_path_ps` and `fmax_mhz` (both `null` when the clock's worst path starts on another clock); `reg2reg_fmax_mhz` (`null` when the worst register-to-register path crosses clocks); `conditions` with the latch, combinational-loop and multi-driven counts; `total_warnings` and `warning_summary`, the warnings grouped with a few sample messages. With `--baseline`: `baseline` (the same metrics at that revision, plus `reused` and `measurement_run_id`), and `delta_pct` (area) and `timing_delta_pct` (critical path) in percent. In physical mode, `unconstrained` gives the count and a sample of names for `endpoints`, `inputs_without_delay` and `outputs_without_delay`. A logical-mode run has `estimated_fmax_mhz` instead of clock timing. The implementation report's `wire_count` is the mapped netlist's count in both modes. |
 | `artifacts/synth_<target>/run.log` | The full Yosys and OpenROAD output: every warning and error. |
 | `artifacts/synth_<target>/timing/` | The STA reports, physical mode only (see [`timing_report_paths`](#configuration-flowssynth)). |
-| `artifacts/synth_<target>/baseline_timing/` | With `--baseline`: the baseline run's STA reports. |
+| `artifacts/synth_<target>/baseline_timing/` | With `--baseline` (fresh baseline run): the baseline run's STA reports. Absent when the baseline was reused from a stored Measurement Run. |
 
 For the rest of the EDA tools' output, such as the netlist and OpenROAD's
 intermediate files, go to the build directory in your checkout,
-`.booley/.runtime/edalize/synth/<target>/`. The next run of the same Target
-overwrites it.
+`.booley/build/edalize/synth/<target>/synth/`. The next run of the same
+Target overwrites it, and when a Flow starts, Booley deletes it once no run
+has used it for 14 days (`[retention] build_trees_days`; see
+[Cleaning up build folders](FLOW_REFERENCE.md#cleaning-up-build-folders)).
 
-`flow-reports/synth_<target>.json`, next to `synth/`, is a copy of the latest
-run's `targets/<target>.json`. A VLNV-qualified Target selector becomes a
-sanitized file name with a hash suffix.
+`build/flow-reports/synth_<target>.json`, next to `synth/`, is a copy of the
+latest run's `targets/<target>.json`. A VLNV-qualified Target selector becomes
+a sanitized file name with a hash suffix.
 
 | Verdict | Meaning | Exit |
 |---|---|---:|
 | `PASS` | Synthesis finished, the netlist is clean, timing is met. | `0` |
-| `WARN` | Timing is violated, the EDA tools reported actionable warnings, or the baseline turned out to be the same source. | `0` |
-| `FAIL` | The design cannot be synthesized, or the final netlist has latches beyond `expected_latches`, combinational loops beyond `expected_comb_loops`, multi-driven nets, or logic that never became cells; or timing is violated while `fail_on_timing_violation = true`. | `1` |
+| `WARN` | Timing is violated or the EDA tools reported actionable warnings. | `0` |
+| `FAIL` | The design cannot be synthesized; it has a latch or combinational loop that no [Synth Waiver](#synth-waivers) accepts, or a multi-driven net; the final netlist has logic that never became cells, or a tristate port with no tristate buffer in the cell library; or timing is violated while `fail_on_timing_violation = true`. | `1` |
 | `ERROR` | No verdict: missing constraints, bad configuration, timeout, out of memory, or a crash. | `2` |
 
 A timing violation is `WARN` by default, unlike an
@@ -126,18 +128,84 @@ timing is an estimate, and early constraints are often placeholders. Set
 [`fail_on_timing_violation`](#configuration-flowssynth) to make it `FAIL`.
 
 Warnings known to be harmless, and warnings Yosys reports against your own
-source lines, are counted but don't cause `WARN`. A loop or multi-driven
-warning is still checked and can fail the run. A loop within
-`expected_comb_loops` doesn't fail the run, but Yosys still prints its
-warning, so the run ends `WARN` rather than `PASS`.
+source lines, are counted but don't cause `WARN`. Loop and multi-driven
+warnings don't cause `WARN` either: the structure check fails each
+multi-driven net and each latch or loop no [Synth Waiver](#synth-waivers)
+accepts.
 
-Optimization can remove a combinational loop or a multi-driven net before the
-final netlist. Its warning still ends the run `WARN`: the tool dropped the
-logic, and nobody has checked that the RTL means what was kept. Review the RTL
-the warning names and fix it. For a removed loop you accept, declare its
-warnings with
-[`expected_comb_loops`](#configuration-flowssynth): they are then listed as
-notes and don't cause `WARN`.
+### Tristate buses
+
+A tristate bus is not a multi-driven net. Write each driver as
+`en ? data : 'z`: a `case` or `if` that assigns `'z` in only one branch can
+silently become an always-driven signal.
+
+- A bus that stays inside the design becomes ordinary logic.
+- A tristate that drives a top-level `inout` or `output` port maps to the cell
+  library's tristate buffer, and its area is counted.
+- If the cell library has no tristate buffer, the run fails and names the
+  ports. Drive those ports without high impedance.
+- With flatten off (`--no-flatten`), drivers in different submodule instances
+  on one net still fail as multi-driven. Keep flatten on (the default).
+
+### Finding where the area is
+
+Ask the agent to synthesize with `--no-flatten`, then check the
+`design hierarchy` section of `run.log` for mapped area by module. Keeping
+hierarchy with `slang` is experimental.
+
+### Measuring the logic that feeds critical endpoints
+
+After a physical synthesis run, ask the Developer Agent to use OpenROAD and the
+run's register-to-register timing report to trace the logic feeding the most
+timing-critical endpoints. Ask for the cell count and area of each fan-in cone,
+and keep hierarchy if you want to identify the modules involved.
+
+## Synth Waivers
+
+A latch or a combinational loop fails the run unless a Synth Waiver accepts
+it. Most are mistakes, such as a signal an `always_comb` block assigns in
+only some branches. A few are on purpose, such as the latch in a clock gate
+or the loop of a ring oscillator. A Synth Waiver lets one module hold them,
+with the reason, in `.booley/config/booley.toml`; it is reviewed and merged
+like any other change:
+
+```toml
+[[synth_waivers]]
+module = "icg_wrap"   # the module name in the RTL, not an instance name
+kind = "latch"        # latch or comb_loop
+reason = "Clock gate: the latch holds the enable while the clock is high"
+
+[[synth_waivers]]
+module = "ring_osc"
+kind = "comb_loop"
+reason = "Ring oscillator for the entropy source"
+```
+
+A waiver accepts every latch, or every loop, in every instance of its module,
+in every Target, in synthesis and in
+[FPGA builds](FLOW-FPGA.md#synth-waivers-in-fpga-builds). It never accepts:
+
+- A loop whose cells are not all in one instance of a waived module, such as
+  a loop through two instances, even when both modules are waived.
+- A latch or loop Booley cannot trace to a module.
+- A multi-driven net. Fix its drivers.
+
+Put each intentional latch or loop in a small wrapper module that holds
+nothing else, and waive that module. A waiver also accepts a second,
+accidental latch or loop in the same module; a module that holds nothing
+else is small enough to check by eye.
+
+Synthesis judges the RTL as you wrote it, before optimization: a latch or
+loop that optimization later removes still fails unless a waiver accepts it.
+
+Under the Target's row, the run lists what the waivers decided:
+
+- `WAIVED`: an accepted latch or loop, with the waiver's reason.
+- `CRITICAL`: a latch, loop or multi-driven net that fails. When a waiver
+  could accept it, a ready-to-paste `[[synth_waivers]]` entry follows. Add it
+  only if the structure is intended, and replace its `TODO` reason.
+- `NOTE`: a waiver that matched nothing in this Target. It does not change
+  the result.
 
 ## Synthesis Target
 
@@ -276,8 +344,10 @@ are that run's, and the result counts like a fresh one.
 SDC files that use Tcl beyond plain constraint commands (variables, `set`,
 `expr`, `source`, `;`) always run OpenROAD, as do runs outside the Sandbox,
 a library that includes other files, and a preloaded library (`LD_PRELOAD`). The stored results survive
-cleaning the Target's build directory. Pass `--no-cache`, or ask the agent
-for a fresh run, to run OpenROAD anyway and replace them.
+cleaning the Target's build directory, but Booley also deletes them once no run
+has used the Target for 14 days. Pass `--no-cache`, or ask the agent
+for a fresh run, to run OpenROAD anyway, run `--baseline` fresh instead of
+reusing a stored Measurement Run, and replace the stored OpenROAD results.
 
 ## Fast logical estimates
 
@@ -376,39 +446,30 @@ the synthesis Target anyway; it keeps the frontend's work small.
 ## Configuration (`[flows.synth]`)
 
 Besides the shared `enabled` and `timeout_ms` (default `1800000`, 30 minutes
-per Target), synthesis has four settings:
+per Target), synthesis has two settings:
 
 ```toml
 [flows.synth]
 timeout_ms = 5400000
-expected_latches = 0               # intentional latches allowed before FAIL
-expected_comb_loops = 0            # intentional combinational loops allowed before FAIL
 fail_on_timing_violation = false   # true: timing violations are FAIL (exit 1)
-timing_report_paths = 10           # worst setup paths listed per timing report
+timing_report_paths = 10           # worst paths listed per timing report
 ```
 
-`expected_latches` and `expected_comb_loops` (integers, default `0`) declare
-structures the design contains on purpose, such as the latch inside a
-standard-cell clock gater. The run reports the actual count and fails only on
-the excess, so one more than declared still fails. A negative, boolean, or
-non-integer value counts as `0`. Multi-driven nets have no allowance.
-
-`expected_comb_loops` also covers the warnings for loops that optimization
-removed. When the final netlist has no loop, the run compares the number of
-those warnings, which the report prints (`this run N`), with the declared
-count: within it they are notes, and one more ends the run `WARN` again.
+List intentional latches and loops as [Synth Waivers](#synth-waivers).
 
 Keep `fail_on_timing_violation = false` while the constraints are
 placeholders. Turn it on once they are real, so a CI step that reads only the
 exit code doesn't treat a design missing timing as success.
 
 `timing_report_paths` (integer, at least 1; a smaller value stops the run
-with a configuration error) sets how many setup paths the timing reports in
-`artifacts/synth_<target>/timing/` list: `overall.rpt`, `overall.csv.rpt`, the `pre_repair`
-pair (written only when timing repair runs), and `reg2reg.rpt` (only when the
-design has registers). Each lists the worst path to each of the N worst
-endpoints, worst first; a design with fewer paths lists those it has. Worst slack, critical path, Fmax, and the verdict
-still come from the single worst path.
+with a configuration error) sets how many paths the timing reports in
+`artifacts/synth_<target>/timing/` list: `overall.rpt` and `overall.csv.rpt`
+(setup), `hold.rpt` (hold / min-delay), the `pre_repair` setup pair (written
+only when timing repair runs), and `reg2reg.rpt` (setup between registers,
+only when the design has registers). Each lists the worst path to each of
+the N worst endpoints, worst first; a design with fewer paths lists those it
+has. Worst setup and hold slack, critical path, Fmax, and the verdict still
+come from the single worst path.
 
 Everything about how the design is built lives on the Target in the `.core`
 file, not in `booley.toml`: see the [Target settings](#running-synthesis) and

@@ -1,8 +1,8 @@
 """Specialist — McpTool subclass for LLM-powered operations.
 
 Handles Agent CLI and model selection from booley.toml ([models] pins), prompt
-construction, and transcript capture. Reuses the existing agent.py / _claude_backend.py /
-_codex_backend.py infrastructure.
+construction, and transcript capture. Reuses the ``booley.runtime.agents``
+infrastructure.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import contextlib
 import dataclasses
 import logging
 import os
+import sys
 import threading
 from abc import abstractmethod
 from collections.abc import Sequence
@@ -19,35 +20,74 @@ from pathlib import Path
 from typing import Any
 
 from booley.agent_workspace.isolation import remove_shadow_package
+from booley.config.agent import AgentSettings, BackendConfigError
+from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir_parts import SPECIALIST_SESSIONS
 from booley.core.boundary import parse_positive_int_arg
+from booley.core.directories import make_directories
 from booley.core.models import AgentCallParams
-from booley.flows import job_resources
 from booley.flows.cli_arguments import HumanParser, add_timeout_args
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.job_estimates import JobRequest
 from booley.flows.memory_admission import MemoryAdmissionPlan, measure_specialist_claim
-from booley.flows.prepared_invocation import OrdinaryRunInvocation, PreparedInvocation
+from booley.flows.prepared_invocation import PreparedInvocation
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS, McpTool, McpToolResult
 from booley.runtime import job_slots
-from booley.runtime.agent_execution import configure_agent_call
+from booley.runtime.agents import (
+    ModelRun,
+    call_with_fallback,
+    configure_agent_call,
+    entry_skip_reason,
+    get_backend_config,
+)
 from booley.runtime.exception_diagnostics import (
     exception_report_text,
     log_exception,
     write_exception_diagnostic,
 )
-from booley.runtime.filesystem_utils import make_directories
-from booley.runtime.model_fallback import ModelRun, call_with_fallback
 from booley.runtime.nested_mcp_capabilities import nested_mcp_tools_for
 from booley.runtime.owned_scratch import sweep_stale_scratch
 from booley.runtime.process_tree import descendant_pids as _descendant_pids
 
 from .specialist_workspace import (
+    MergeBaseSnapshot,
     WorkspaceAccess,
     isolated_agent_workspace,
     restore_result_paths,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _format_timeout_ms(milliseconds: int) -> str:
+    """Format a timeout in milliseconds for CLI help and clamp notices."""
+    if milliseconds % 1000 != 0:
+        return f"{milliseconds}ms"
+    seconds = milliseconds // 1000
+    if seconds >= 3600 and seconds % 3600 == 0:
+        return f"{seconds // 3600}h ({seconds}s)"
+    if seconds >= 60 and seconds % 60 == 0:
+        return f"{seconds // 60}m ({seconds}s)"
+    return f"{seconds}s"
+
+
+class UnsupportedAgentOptionError(ValueError):
+    """Raised when an explicitly passed Specialist option is unsupported on the active Agent CLI."""
+
+
+class _MaxTurnsAction(argparse.Action):
+    """Store ``--max-turns`` and record that the caller passed it explicitly."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        del parser, option_string
+        setattr(namespace, self.dest, values)
+        namespace._max_turns_explicit = True
 
 
 class Specialist(McpTool):
@@ -65,14 +105,23 @@ class Specialist(McpTool):
     endpoint_kind = "specialist"
     report_schema = "booley.specialist-report/v1"
 
-    # A Specialist is admitted by memory (ADR 0087): a companion claim that
-    # reserves its own history's peak, or a default.
+    # A Specialist is admitted by memory (ADR 0087): an ordinary fixed
+    # reservation per concurrent Agent CLI call, never reading Resource History.
     JOB_CLASS = job_slots.CLASS_MEMORY
+    uses_resource_history = False
+
+    def _concurrent_agent_calls(self) -> int:
+        """Maximum concurrent Agent CLI calls this invocation may run."""
+        return 1
 
     def _memory_admission_plan(
-        self, project: Path | None, requests: Sequence[JobRequest] | None
+        self,
+        project: Path | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
+        requests: Sequence[JobRequest] | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
     ) -> MemoryAdmissionPlan:
-        return measure_specialist_claim(project, self.name)
+        fanout = self._concurrent_agent_calls()
+        self._admitted_concurrency = fanout
+        return measure_specialist_claim(fanout)
 
     # Default max conversation turns
     default_max_turns: int | None = None
@@ -103,8 +152,18 @@ class Specialist(McpTool):
         # Concurrent agent calls (one per Reviewer guide kind) share the totals above.
         self._usage_lock = threading.Lock()
         self._thread_model_run = threading.local()
-        # The agent CLI call windows of this run, measured for the resource history.
-        self._agent_calls: list[job_resources.AgentCallUsage] = []
+        self._admitted_concurrency: int | None = None
+
+    def reset_report_metadata(self) -> None:
+        super().reset_report_metadata()
+        self._admitted_concurrency = None
+
+    def _timeout_help_text(self) -> str:
+        base = "Specialist model-call timeout in positive milliseconds"
+        if self.min_timeout <= 0:
+            return base
+        floor = _format_timeout_ms(self.min_timeout * 1000)
+        return f"{base}; minimum {floor}, shorter values are raised to the minimum"
 
     def _add_args(self, parser: argparse.ArgumentParser) -> None:
         """Add agent-specific arguments."""
@@ -121,17 +180,74 @@ class Specialist(McpTool):
         )
         parser.add_argument(
             "--max-turns",
+            action=_MaxTurnsAction,
             type=parse_positive_int_arg,
             default=self.default_max_turns,
-            help="Maximum Specialist conversation turns",
+            help="Maximum Specialist conversation turns (Claude Code only; not supported on Codex)",
         )
         add_timeout_args(
             parser,
             human=isinstance(parser, HumanParser),
             default=self.default_timeout * 1000,
-            help_text="Specialist model-call timeout in positive milliseconds",
+            help_text=self._timeout_help_text(),
         )
         self._add_agent_args(parser)
+
+    def _max_turns_explicit(self) -> bool:
+        return bool(getattr(self._args, "_max_turns_explicit", False))
+
+    def _codex_max_turns_refusal(self) -> str:
+        return (
+            f"{self.name}: --max-turns is not supported on the codex Agent CLI; "
+            "omit --max-turns or use --timeout to bound each model call."
+        )
+
+    def _max_turns_unsupported_result(self) -> McpToolResult | None:
+        if not self._max_turns_explicit():
+            return None
+        try:
+            settings = self._settings()
+        except BackendConfigError as exc:
+            return McpToolResult(exit_code=EXIT_ERROR, report_text=f"{self.name} failed: {exc}")
+        candidates = settings.model_candidates(self.name)
+        if candidates is None:
+            is_codex = self._resolve_cli() == "codex"
+        else:
+            first_usable = next(
+                (
+                    settings.cli_for_model_id(m)
+                    for m in candidates
+                    if entry_skip_reason(settings, m) is None
+                ),
+                None,
+            )
+            is_codex = first_usable == "codex" or (
+                bool(candidates)
+                and all(settings.cli_for_model_id(m) == "codex" for m in candidates)
+            )
+        if is_codex:
+            return McpToolResult(exit_code=EXIT_ERROR, report_text=self._codex_max_turns_refusal())
+        return None
+
+    def _clamp_timeout_with_notice(self) -> None:
+        asked_ms = self.args.timeout_ms
+        effective_ms = self.model_call_timeout_ms(asked_ms)
+        if effective_ms == asked_ms:
+            return
+        self.args.timeout_ms = effective_ms
+        print(
+            f"WARN: {self.name}: requested --timeout {_format_timeout_ms(asked_ms)} "
+            f"is below the Specialist minimum; using {_format_timeout_ms(effective_ms)}.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def prepare_endpoint_invocation(self) -> PreparedInvocation | McpToolResult:
+        refusal = self._max_turns_unsupported_result()
+        if refusal is not None:
+            return refusal
+        self._clamp_timeout_with_notice()
+        return super().prepare_endpoint_invocation()
 
     def _pre_state_gate(self) -> McpToolResult | None:
         """Refuse host or disabled execution before loading state or admission."""
@@ -195,23 +311,21 @@ class Specialist(McpTool):
         """Build the common successful, non-acceptance dry-run result."""
         payload = {"mode": "dry_run", **detail}
         return McpToolResult(
-            exit_code=EXIT_SUCCESS,
-            report_text=summary,
-            display_lines=[summary],
-            detail=payload,
+            exit_code=EXIT_SUCCESS, report_text=summary, display_lines=[summary], detail=payload
         )
+
+    @staticmethod
+    def _settings() -> AgentSettings:
+        """The settings this launch runs on, its launch-picked default CLI resolved."""
+        return get_backend_config().settings
 
     def _resolve_model(self) -> str:
         """The model this Specialist runs on: its ``[models]`` pin, else the built-in default."""
-        from booley.config.settings import get_agent_settings
-
-        return get_agent_settings().model_for_specialist(self.name)
+        return self._settings().model_for_specialist(self.name)
 
     def _resolve_cli(self) -> str:
         """The Agent CLI this Specialist runs on: the one its model implies."""
-        from booley.config.settings import get_agent_settings
-
-        return get_agent_settings().cli_for_specialist(self.name)
+        return self._settings().cli_for_specialist(self.name)
 
     def _resolve_effort(self) -> str | None:
         """Reasoning effort for the Agent CLI this Specialist runs on."""
@@ -219,9 +333,7 @@ class Specialist(McpTool):
 
     def _reasoning_effort(self, cli: str) -> str | None:
         """Reasoning effort for a call on *cli*; Specialists with their own rule override."""
-        from booley.config.settings import get_agent_settings
-
-        return get_agent_settings().effort_for(cli)
+        return self._settings().effort_for(cli)
 
     def transcript_path(self) -> Path | None:
         """Resolve transcript file path."""
@@ -273,6 +385,10 @@ class Specialist(McpTool):
             if part.strip()
         )
 
+    def _workspace_merge_base(self) -> MergeBaseSnapshot | None:
+        """Optional read-only merge-base copies to materialize in a read-only snapshot."""
+        return None
+
     @abstractmethod
     def _build_prompt(self) -> str:
         """Build the agent prompt. Implemented by subclasses."""
@@ -281,11 +397,7 @@ class Specialist(McpTool):
     def _interpret_output(self, output: str, structured: dict | None) -> McpToolResult:
         """Interpret agent output into a McpToolResult. Implemented by subclasses."""
 
-    def _invoke_agent(
-        self,
-        params: AgentCallParams,
-        on_event: Any = None,
-    ) -> Any:
+    def _invoke_agent(self, params: AgentCallParams, on_event: Any = None) -> Any:
         """Call an isolated agent on the model this Specialist's ``[models]`` value selects.
 
         A string pin (or none) calls once with *params* untouched, so a provider refusal
@@ -294,9 +406,7 @@ class Specialist(McpTool):
         replaces the model, Agent CLI and reasoning effort; a session resumes only on the
         model that made it. The model that ran is kept in ``self._model_run``.
         """
-        from booley.config.settings import get_agent_settings
-
-        settings = get_agent_settings()
+        settings = self._settings()
         is_list = settings.model_candidates(self.name) is not None
         first_cli = params.agent_cli or self._resolve_cli()
         # A resumed session belongs to the model that made it: the one an earlier call of
@@ -308,10 +418,7 @@ class Specialist(McpTool):
             if not is_list:
                 return self._invoke_agent_once(params, on_event)
             call_params = dataclasses.replace(
-                params,
-                model=model,
-                agent_cli=cli,
-                reasoning_effort=self._reasoning_effort(cli),
+                params, model=model, agent_cli=cli, reasoning_effort=self._reasoning_effort(cli)
             )
             if (model, cli) != session_pair:
                 # A session never transfers across models or Agent CLIs.
@@ -332,28 +439,23 @@ class Specialist(McpTool):
         """The model the calling thread's latest ``_invoke_agent`` ran on."""
         return getattr(self._thread_model_run, "value", None)
 
-    def _invoke_agent_once(
-        self,
-        params: AgentCallParams,
-        on_event: Any = None,
-    ) -> Any:
+    def _on_agent_workspace(self, workspace_cwd: Path) -> None:
+        """Hook invoked inside an isolated snapshot right before the agent call runs."""
+
+    def _invoke_agent_once(self, params: AgentCallParams, on_event: Any = None) -> Any:
         """One isolated agent call with *params*, accumulating token/cost usage.
 
-        Missing callbacks stream specialist_thinking events to display.jsonl.
         Missing per-Specialist nested MCP-tool allowlists come from
         booley.runtime.nested_mcp_capabilities, the shared authority.
         A parent-death watchdog bounds this expensive call to the client's
         lifetime (SETUP-F-36).
         """
-        if on_event is None:
-            on_event = self._make_streaming_callback()
         if params.agent_cli is None:
             params = dataclasses.replace(params, agent_cli=self._resolve_cli())
+        if self._max_turns_explicit() and params.agent_cli == "codex":
+            raise UnsupportedAgentOptionError(self._codex_max_turns_refusal())
         if params.nested_mcp_tools is None:
-            params = dataclasses.replace(
-                params,
-                nested_mcp_tools=nested_mcp_tools_for(self.name),
-            )
+            params = dataclasses.replace(params, nested_mcp_tools=nested_mcp_tools_for(self.name))
         # Reclaim scratch left by runs that were killed before they could clean up.
         sweep_stale_scratch()
         with isolated_agent_workspace(
@@ -366,14 +468,11 @@ class Specialist(McpTool):
                 if getattr(self.args, "report_dir", None)
                 else ()
             ),
-        ) as (
-            call_params,
-            snapshot,
-        ):
-            with (
-                parent_death_watchdog(self.name),
-                job_resources.measure_agent_call(self._agent_calls),
-            ):
+            merge_base=self._workspace_merge_base(),
+        ) as (call_params, snapshot):
+            if snapshot is not None:
+                self._on_agent_workspace(Path(call_params.cwd))
+            with parent_death_watchdog(self.name):
                 result = _call_agent_sync(call_params, on_event=on_event)
             if snapshot is not None:
                 result = restore_result_paths(result, snapshot)
@@ -397,18 +496,17 @@ class Specialist(McpTool):
         """Return the path for a session_id persistence file, or ``None``.
 
         ``BOOLEY_LOGS_DIR`` is the first choice when it names an existing
-        directory. Otherwise, use the Project's persistent runtime sessions
-        directory, shared with mutation-lock session tracking. Return ``None``
-        when no Project is discoverable.
+        directory. Otherwise, keep the record once per Project, in Common Booley
+        State. Return ``None`` when no Project is discoverable.
         """
         logs_dir = os.environ.get("BOOLEY_LOGS_DIR")
         if logs_dir and Path(logs_dir).is_dir():
             return Path(logs_dir) / f"{key}.session_id"
         try:
-            from booley.runtime.booley_dir import runtime_dir
-
-            return runtime_dir() / "sessions" / f"{key}.session_id"
-        except (FileNotFoundError, ImportError, OSError):
+            return (
+                BooleyPaths.from_ambient().common_path(SPECIALIST_SESSIONS) / f"{key}.session_id"
+            )
+        except (FileNotFoundError, OSError):
             logger.debug("No project runtime dir for session persistence (key=%s)", key)
             return None
 
@@ -424,18 +522,6 @@ class Specialist(McpTool):
             path.write_text(self._last_session_id, encoding="utf-8")
         except OSError:
             logger.warning("Failed to persist session_id to %s", path)
-
-    def _make_streaming_callback(self) -> Any:
-        """Create an on_event callback that streams agent text to display.jsonl."""
-        from booley.flows.endpoint_events import _specialist_thinking_event, _write_display_event
-
-        def _on_event(event: dict) -> None:
-            if event.get("type") == "agent_thinking":
-                text = event.get("text", "")
-                if text:
-                    _write_display_event(_specialist_thinking_event(text))
-
-        return _on_event
 
     def _validate_call_args(self) -> McpToolResult | None:
         """Developer Agent session argument validation hook.
@@ -471,43 +557,11 @@ class Specialist(McpTool):
             report_text=exception_report_text(self.name, exc, diagnostic_path),
         )
 
-    def prepare_endpoint_invocation(self) -> PreparedInvocation | McpToolResult:
-        """The ordinary run, wrapped to record its agent calls in the resource history."""
-        return OrdinaryRunInvocation(self._measured_run)
-
-    def _measured_run(self) -> McpToolResult:
-        """Run the Specialist, then append its agent calls' record; the result is unchanged.
-
-        A run that made no agent call (a dry run, a refused argument) records
-        nothing. A run that raises is recorded as an error and raises again.
-        """
-        self._agent_calls.clear()
-        try:
-            result = self._run()
-        except Exception:
-            self._record_agent_calls(None)
-            raise
-        self._record_agent_calls(result.exit_code)
-        return result
-
-    def _record_agent_calls(self, returncode: int | None) -> None:
-        if self._agent_calls:
-            job_resources.record_specialist(self.name, self._agent_calls, returncode)
-
     def _run(self) -> McpToolResult:
         """Invoke the agent and interpret results."""
         validation_err = self._validate_call_args()
         if validation_err is not None:
             return validation_err
-
-        if self.args.timeout_ms < self.min_timeout * 1000:
-            logger.warning(
-                "%s: --timeout-ms %dms below minimum %ds, clamping",
-                self.name,
-                self.args.timeout_ms,
-                self.min_timeout,
-            )
-            self.args.timeout_ms = self.min_timeout * 1000
 
         params = self._agent_call_params()
         logger.info(
@@ -526,6 +580,8 @@ class Specialist(McpTool):
 
         try:
             result = self._invoke_agent(params)
+        except UnsupportedAgentOptionError as exc:
+            return McpToolResult(exit_code=EXIT_ERROR, report_text=str(exc))
         except Exception as exc:  # noqa: BLE001 — normalize the agent-provider boundary
             return self._agent_failure_result(exc, params.transcript_path)
         finally:
@@ -550,7 +606,9 @@ class Specialist(McpTool):
         if self._model_run is not None:
             self._stamp_model_note(result.detail)
             if self._model_run.fell_back:
-                result.report_text = f"{result.report_text}\n{self._model_run.summary()}".strip()
+                result.report_text = "\n".join(
+                    filter(None, (result.report_text, self._model_run.summary()))
+                )
         result.input_tokens = self._total_input_tokens
         result.output_tokens = self._total_output_tokens
         result.cached_tokens = self._total_cached_tokens
@@ -585,7 +643,7 @@ def _abort_orphaned_run(label: str, initial_ppid: int) -> None:
     source isolation never moves files out of the live worktree.
 
     The agent CLI is the expensive half and it is spawned as a plain child
-    (``_codex_backend._codex_spawn`` passes no ``start_new_session``), so it
+    (``booley.runtime.agents._codex_backend._codex_spawn`` passes no ``start_new_session``), so it
     only shares our process group when we happen to lead one. That is true
     under MCP dispatch and potentially false for a direct shell launch, where
     the fallback used to signal *only ourselves* and leave the agent
@@ -617,10 +675,7 @@ def _abort_orphaned_run(label: str, initial_ppid: int) -> None:
 
 
 @contextlib.contextmanager
-def parent_death_watchdog(
-    label: str,
-    interval: float = _PARENT_WATCHDOG_INTERVAL_S,
-) -> Any:
+def parent_death_watchdog(label: str, interval: float = _PARENT_WATCHDOG_INTERVAL_S) -> Any:
     """Abort the run if the process that launched it disappears.
 
     No-op when disabled by env, on Windows (no reparenting to observe), or
@@ -655,17 +710,14 @@ def parent_death_watchdog(
         stop.set()
 
 
-def _call_agent_sync(
-    params: AgentCallParams,
-    on_event: Any = None,
-) -> Any:
-    """Synchronous wrapper around runtime.agent.call_agent().
+def _call_agent_sync(params: AgentCallParams, on_event: Any = None) -> Any:
+    """Synchronous wrapper around booley.runtime.agents.call_agent().
 
     Runs the async call_agent in an event loop. Returns AgentResult.
     """
     import asyncio
 
-    from booley.runtime.agent import call_agent
+    from booley.runtime.agents import call_agent
 
     async def _invoke() -> Any:
         return await call_agent(configure_agent_call(params), on_event=on_event)

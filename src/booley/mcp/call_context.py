@@ -21,8 +21,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from booley.core.checkout_role import SourceCheckoutProjectError
-from booley.runtime.booley_dir import resolve_booley_dir
 from booley.runtime.session_paths import session_jobs_dir
 
 
@@ -44,7 +42,6 @@ class CallContext:
     logs_dir: Path | None
     runtime_dir: Path | None
     subprocess_env_overrides: Mapping[str, str]
-    session_key: str | None = None
 
     @property
     def work_dir(self) -> Path:
@@ -97,11 +94,3 @@ def resolve_call_context(arguments: Mapping[str, Any]) -> CallContext:
         runtime_dir=_env_path("BOOLEY_RUNTIME_DIR"),
         subprocess_env_overrides=MappingProxyType({}),
     )
-
-
-def project_booley_dir() -> Path | None:
-    """Resolve the session's Booley Directory, or ``None`` for calls without a Project."""
-    try:
-        return resolve_booley_dir()
-    except (FileNotFoundError, SourceCheckoutProjectError):
-        return None

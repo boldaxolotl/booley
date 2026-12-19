@@ -19,9 +19,10 @@ once with no Test selected, so the testbench runs whatever it runs by default.
 
 ## `tests.toml` reference
 
-`tests.toml` lives in the Booley Directory (`.booley/` by default). Each
-section is named after a sim Target; the optional `[test_lists]` table holds
-named lists that several Targets can share.
+`tests.toml` lives at `config/tests.toml` in the Booley Directory
+(`.booley/config/tests.toml` at the top of your repository). Each section is
+named after a sim Target; the optional `[test_lists]` table holds named lists
+that several Targets can share.
 
 ```toml
 [test_lists]
@@ -143,8 +144,19 @@ Test and Variant of any such conflict.
 <details markdown>
 <summary>With a cocotb testbench</summary>
 
-On a [Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches) a Variant
-carries environment variables only.
+On a Verilator
+[Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches), a Variant may
+carry runtime plusargs (`+...`) and environment variables; `-`-prefixed
+switches are refused. On an Icarus Cocotb Target, a Variant carries
+environment variables only.
+
+</details>
+
+<details markdown>
+<summary>With Verilator</summary>
+
+For a Variant that starts unreset state at random values, see
+[Reset and X checking](FLOW-SIM.md#reset-and-x-checking).
 
 </details>
 
@@ -164,7 +176,7 @@ How the seed reaches the simulation depends on the Target:
 |---|---|
 | Verilator, HDL testbench | `+verilator+seed+<seed>`, plus the `seed` template when the Target declares one |
 | Icarus, HDL testbench | the `seed` template; without one the Target is **unseeded** |
-| Cocotb Target | cocotb's seed variable: `COCOTB_RANDOM_SEED` on cocotb 2.x, `RANDOM_SEED` on 1.x |
+| Cocotb Target | cocotb's seed variable (`COCOTB_RANDOM_SEED` on cocotb 2.x, `RANDOM_SEED` on 1.x), plus `+verilator+seed+<seed>` on Verilator |
 
 ```toml
 [sim_soc]
@@ -198,6 +210,15 @@ A [Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches) cannot declare
 
 `booley doctor` prints one line per sim Target saying how its Test Runs are
 seeded and with which Default Seed, or that they are unseeded and why.
+
+<details markdown>
+<summary>With Verilator</summary>
+
+Doctor also notes a Verilator Target (HDL or cocotb testbench) that is not set
+up to start its initial values and explicit `X` values at random or at all
+ones, and says what to add.
+
+</details>
 
 ## Per-Target environment (`env`)
 

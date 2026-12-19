@@ -54,8 +54,8 @@ to the baseline build too:
 | `part` | none | The FPGA part. Required. |
 | `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
 | `out_of_context` | none | `true` builds the block without I/O buffers. Default: `false`. See [Out-of-context builds](#out-of-context-builds). |
-| none | `--baseline <git-ref>` | Also build the Target at that revision and add the change in percent. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
-| none | `--no-cache` | Build again even when [an earlier build could be reused](#reusing-earlier-runs). |
+| none | `--baseline <git-ref>` | Compare the Target against that revision and add the change in percent. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
+| none | `--no-cache` | Build again even when [an earlier build could be reused](#reusing-earlier-runs) and run `--baseline` fresh instead of reusing a stored [Measurement Run](METRIC-DRIVEN-DEVELOPMENT.md#measure-a-commit). |
 
 ## Reading results
 
@@ -67,7 +67,7 @@ Example (Vivado):
   ────────   ──────   ─────   ────   ───   ────────   ────────   ───────────────────   ───────   ──────
   fpga_soc   12,034   8,100   4      2     0.312 ns   0.045 ns   114.1 MHz [clk_sys]   1843.2s   PASS
 
-  fpga_soc: log: .booley/flow-reports/fpga/3/artifacts/fpga_fpga_soc/run.log
+  fpga_soc: log: .booley/build/flow-reports/fpga/3/artifacts/fpga_fpga_soc/run.log
 
 RESULT: PASS
 ```
@@ -76,39 +76,72 @@ WNS and WHS are the worst setup and hold slack over all clocks. Fmax is that
 of the slowest clock, derived from the clock period in your XDC and its setup
 slack; with several clocks, the row names that clock. Time reads `cached` when
 the build was [reused](#reusing-earlier-runs); a reused build prints no log.
-With `--baseline`, a `baseline: <commit>` line comes first and a second row
-under each Target shows the LUT, FF, BRAM and DSP changes, such as `Δ -3.7%`.
-A failing Target also gets notes under the table: the latch, combinational-loop
-and multi-driven counts, or the end of Vivado's output.
+With `--baseline`, a `baseline: <commit> (reused from Measurement Run <id>)` or
+`baseline: <commit> (fresh)` line comes first and a second row under each Target
+shows the LUT, FF, BRAM and DSP changes, such as `Δ -3.7%`.
+Notes under the table list what the
+[Synth Waivers](FLOW-SYNTH.md#synth-waivers) decided (`WAIVED`, `CRITICAL`
+and `NOTE` rows), for a passing Target too; when Vivado fails, they also hold
+the end of its output.
 
-The run's files are under `flow-reports/` in the Booley Directory (or
+The run's files are under `build/flow-reports/` in the Booley Directory (or
 `--report-dir`), in the numbered run directory (`fpga/3/` above):
 
 | File | What it holds |
 |---|---|
-| `fpga/<N>/targets/<target>.json` | Per Target: `passed`, and under `metrics` the `lut_count`, `ff_count`, `bram_count` and `dsp_count`; `per_clock`, each clock's `period_ns`, `wns_ns`, `whs_ns`, `critical_path_ps` and `fmax_mhz`; and `latches`, `comb_loops` and `multi_driven`. On an `ERROR`, `infra_error` says why and `metrics.failure_output` holds Vivado's last output. With `--baseline`, `baseline_metrics` has the baseline's numbers. A copy of the newest run's file is kept as `fpga_<target>.json` at the top of `flow-reports/`. |
+| `fpga/<N>/targets/<target>.json` | Per Target: `passed`, and under `metrics` the `lut_count`, `ff_count`, `bram_count` and `dsp_count`; `per_clock`, each clock's `period_ns`, `wns_ns`, `whs_ns`, `critical_path_ps` and `fmax_mhz`; and `latches`, `comb_loops` and `multi_driven`. On an `ERROR`, `infra_error` says why and `metrics.failure_output` holds Vivado's last output. With `--baseline`, `baseline_reused` and `baseline_measurement_run_id` record whether a stored Measurement Run was reused, `baseline_metrics` has the baseline's numbers, and on a fresh baseline run `baseline_metrics.log_path` points to the baseline run log at `.booley/build/edalize/fpga/<target>-baseline/run.log`. A copy of the newest run's file is kept as `fpga_<target>.json` beside `fpga/`. |
 | `fpga/<N>/artifacts/fpga_<target>/run.log` | The build's output, followed by Vivado's placed utilization report and its routed timing-summary and DRC reports. |
 
 For the rest of Vivado's output, such as the full timing paths or
 checkpoints to open in the Vivado GUI, go to the build directory in your
-checkout, `.booley/.runtime/edalize/fpga/<target>/`. It holds the Vivado
+checkout, `.booley/build/edalize/fpga/<target>/`. It holds the Vivado
 project, with each stage's reports, logs and checkpoints under
 `fpga_<target>.runs/synth_1/` and `fpga_<target>.runs/impl_1/`; the JSON
 report lists these directories under `metrics.artifacts.live_dirs`. The next
 build of the same Target overwrites them, and a `--baseline` build's are
-deleted when the run ends.
+deleted when the run ends. When a Flow starts, Booley deletes the directory
+once no run has used it for 14 days (`[retention] build_trees_days`; see
+[Cleaning up build folders](FLOW_REFERENCE.md#cleaning-up-build-folders)).
 
 | Verdict | Meaning | Exit |
 |---|---|---:|
-| `PASS` | Routing completed, LUT and FF counts were found, setup and hold slack are both ≥ 0 on every clock, and there are no latches or combinational loops beyond `expected_latches` and `expected_comb_loops`, and no multi-driven nets. | `0` |
-| `FAIL` | Vivado rejected the RTL (a syntax or port error), setup or hold slack is negative (`timing not met`), or the design has latches or combinational loops beyond those allowances, or multi-driven nets (`critical conditions`). | `1` |
+| `PASS` | Routing completed, LUT and FF counts were found, setup and hold slack are both ≥ 0 on every clock, a [Synth Waiver](#synth-waivers-in-fpga-builds) accepts every latch and combinational loop, and there are no multi-driven nets. | `0` |
+| `FAIL` | Vivado rejected the RTL (a syntax or port error), setup or hold slack is negative (`timing not met`), or the design has a latch or combinational loop that no Synth Waiver accepts, or a multi-driven net (`critical conditions`). | `1` |
 | `ERROR` | No verdict: Vivado missing, crashed, or timed out; routing did not complete or reported no resource or timing numbers; a Target error such as a missing part or XDC; or a baseline that could not be compared. | `2` |
 
 A timing violation is `FAIL`, unlike [ASIC synthesis](FLOW-SYNTH.md#reading-results),
 where it is `WARN` by default: routed timing on a real part is the result
-itself, not an estimate. FPGA builds allow no latches or combinational loops
-unless you declare them with `expected_latches` and `expected_comb_loops`
-under [Configuration](#configuration-flowsfpga).
+itself, not an estimate. A latch or combinational loop that no
+[Synth Waiver](#synth-waivers-in-fpga-builds) accepts fails the build.
+
+### Synth Waivers in FPGA builds
+
+FPGA builds read the same `[[synth_waivers]]` list as
+[synthesis](FLOW-SYNTH.md#synth-waivers), with the same rules: a waiver
+names a module and accepts its latches or its loops, a loop passes only when
+all its cells sit in one instance of a waived module, and a multi-driven net
+always fails. Keep each intentional latch or loop in a wrapper module that
+holds nothing else.
+
+An FPGA build judges the netlist Vivado synthesizes, not the RTL as written:
+
+- Booley keeps each waived module as its own block through synthesis, so
+  Vivado does not optimize across its boundary.
+- Vivado can flatten unwaived modules into the top module, so a combinational
+  loop in a leaf module may be reported against the top module. For a loop
+  reported against the top module, Booley omits the ready-to-paste
+  `[[synth_waivers]]` entry so you do not waive loops across the top module;
+  waive the wrapper module instead (or ask the agent to run synthesis to see
+  which module holds it).
+- A loop that an `ALLOW_COMBINATORIAL_LOOPS` constraint allows still needs a
+  waiver.
+- A latch or loop that Vivado removes is not seen, so it cannot fail the
+  build.
+
+A waiver does not set `ALLOW_COMBINATORIAL_LOOPS`. Vivado's
+`write_bitstream` refuses a combinational loop unless a net on the loop
+carries that property, so set it on each intentional loop in the Target's
+XDC; a bitstream built outside Booley needs it too.
 
 ## FPGA Target
 
@@ -193,21 +226,9 @@ pinout. Such a build produces no bitstream.
 ## Configuration (`[flows.fpga]`)
 
 Besides the shared `enabled` and `timeout_ms` (default `7200000`, two hours
-per Target build), FPGA implementation has two settings in `booley.toml`:
-
-```toml
-[flows.fpga]
-timeout_ms = 7200000
-expected_latches = 0       # intentional latches allowed before FAIL
-expected_comb_loops = 0    # intentional combinational loops allowed before FAIL
-```
-
-`expected_latches` and `expected_comb_loops` (integers, default `0`) declare
-structures the design contains on purpose. The build reports the actual count
-and fails only on the excess, so one more than declared still fails. A
-negative, boolean, or non-integer value counts as `0`. Multi-driven nets have
-no allowance. The reasoning is the same as for
-[synthesis](FLOW-SYNTH.md#configuration-flowssynth).
+per Target build), FPGA implementation has no setting of its own in
+`booley.toml`. List intentional latches and loops as
+[Synth Waivers](#synth-waivers-in-fpga-builds).
 
 Everything about how the design is built lives on the Target in the `.core`
 file, not in `booley.toml`: see the [Target settings](#running-an-fpga-build)

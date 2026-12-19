@@ -44,12 +44,7 @@ from booley.config.tests_toml_rules import (
     validate_seed,
     validate_test_or_variant_name,
 )
-from booley.core.boundary import (
-    BoundaryError,
-    as_dict,
-    is_str_list,
-    require_str_value,
-)
+from booley.core.boundary import BoundaryError, as_dict, is_str_list, require_str_value
 
 __all__ = [
     "DEFAULT_SEED",
@@ -186,6 +181,14 @@ class TestRun:
             text += f"{SEED_SEPARATOR}{self.seed}"
         return text
 
+    @staticmethod
+    def seed_in_name(name: str) -> int | None:
+        """The seed a resolved :attr:`name` carries; ``None`` when it has none."""
+        _, separator, seed = name.rpartition(SEED_SEPARATOR)
+        if not separator:
+            return None
+        return _parse_bounded_number(seed, what="seed", selector=name)
+
 
 def _parse_bounded_number(text: str, *, what: str, selector: str) -> int:
     """Parse a canonical positive decimal: digits only, no sign, no leading zero."""
@@ -289,11 +292,7 @@ def declared_inputs_fingerprint(args: tuple[str, ...], env: Mapping[str, str]) -
     """
     document = {"args": list(args), "env": dict(env)}
     encoded = json.dumps(
-        document,
-        ensure_ascii=False,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
+        document, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
     )
     return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -459,10 +458,7 @@ test_run_from_document.__test__ = False  # type: ignore[attr-defined]
 
 
 def draw_seeds(
-    count: int,
-    *,
-    exclude: Collection[int] = (),
-    rng: random.Random | None = None,
+    count: int, *, exclude: Collection[int] = (), rng: random.Random | None = None
 ) -> tuple[int, ...]:
     """Draw *count* distinct seeds in ``1..MAX_SEED``, none of them in *exclude*.
 
@@ -494,12 +490,13 @@ def draw_seeds(
     return tuple(drawn)
 
 
-def rerun_command(target: str, run: TestRun) -> str:
+def rerun_command(target: str, run: TestRun, *, coverage: bool = False) -> str:
     """The shell command that runs *run* again on *target* with the same seed.
 
     A named run is selected by its resolved name. The unnamed invocation
     cannot be named by ``--test``, so its seed goes through ``--seed``; an
-    unseeded run carries neither ``@seed`` nor ``--seed``.
+    unseeded run carries neither ``@seed`` nor ``--seed``. When *coverage* is
+    true, ``--coverage`` is preserved.
     """
     argv = ["booley", "flow", "sim", "--target", target]
     if run.test is not None:
@@ -507,4 +504,6 @@ def rerun_command(target: str, run: TestRun) -> str:
         argv.append(f"--test={run.name}")
     elif run.seed is not None:
         argv += ["--seed", str(run.seed)]
+    if coverage:
+        argv.append("--coverage")
     return shlex.join(argv)

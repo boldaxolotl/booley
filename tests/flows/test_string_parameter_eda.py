@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.flows.job_resources import judged_commands
 from booley.flows.lint.flow import LintFlow
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.synth.backends import pipeline
@@ -81,8 +82,8 @@ def test_real_typed_receiver(tmp_path, value, frontend):
 
 def test_same_unchanged_core_simulation_and_synthesis_flows(tmp_path, monkeypatch):
     """One `.core` with a plain `default: MAC` builds in Simulation, Lint and Synthesis."""
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_text(
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_text(
         "[flows.sim]\nenabled=true\n[flows.lint]\nenabled=true\n"
     )
     check = 'module dut #(parameter string NAME="X") (output ok); assign ok=(NAME=="MAC");'
@@ -143,11 +144,10 @@ targets:
     _run(lint._prepare_lint_command(lint_handle).command, tmp_path)
     synth = AsicSynthesizeFlow()
     synth.parse_args(["--project", str(tmp_path), "--target", "synth"])
-    plan = synth._configure_synth("synth", synth._build_synth_cmd("synth"))
-    with pipeline.yosys_tmpdir() as yosys_tmp:
-        _run(
-            [*synth._synth_boundary_cmd(plan), pipeline.yosys_tmpdir_assignment(yosys_tmp)],
-            tmp_path,
-        )
+    plan = synth._configure_synth("synth", synth._resolve_synth_recipe("synth"))
+    synth.begin_invocation()
+    with judged_commands() as commands:
+        run = synth._run_synth_stages("synth", plan, None, commands)
+    assert run.failure is None and run.result.returncode == 0, run
     _run(["yosys", "-Q", "-p", "read_verilog synth_dut.v; write_json s.json"], plan.build_dir)
     assert _ok_bit(plan.build_dir / "s.json", "dut") == ["1"]

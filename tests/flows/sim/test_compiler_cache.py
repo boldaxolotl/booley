@@ -16,6 +16,7 @@ from booley.flows.sim.compiler_cache import (
     execution_environment,
     resolve_policy,
 )
+from booley.fusesoc.launcher import launcher_command
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from tests.subprocess_budget import run_bounded_child
@@ -28,7 +29,7 @@ def project(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
     root.mkdir()
     data = root / ".booley"
-    data.mkdir()
+    (data / "config").mkdir(parents=True)
     monkeypatch.delenv(COMPILER_CACHE_ROOT_ENV, raising=False)
     return root, data
 
@@ -65,7 +66,7 @@ def test_defaults_use_issued_root_without_creating_storage(project, tmp_path):
     assert policy == CompilerCachePolicy(True, cache, "5G")
     assert policy.environment().keys() == MANAGED
     assert not cache.parent.exists()
-    (data / "booley.toml").write_text('[flows.sim.compiler_cache]\nmax_size="1Gi"\n')
+    (data / "config" / "booley.toml").write_text('[flows.sim.compiler_cache]\nmax_size="1Gi"\n')
     assert resolve_policy(root, {COMPILER_CACHE_ROOT_ENV: str(cache)}).max_size == "1Gi"
 
 
@@ -81,7 +82,7 @@ INVALID_SETTINGS = (
 def test_invalid_settings_fail(project):
     root, data = project
     for content in INVALID_SETTINGS:
-        (data / "booley.toml").write_text(content)
+        (data / "config" / "booley.toml").write_text(content)
         with pytest.raises(CompilerCacheConfigurationError):
             resolve_policy(root, {})
 
@@ -93,9 +94,7 @@ def test_missing_ccache_builds_uncached_without_storage(project, tmp_path, monke
     policy = resolve_policy(root, {COMPILER_CACHE_ROOT_ENV: str(cache)})
     monkeypatch.setattr("booley.flows.sim.compiler_cache.shutil.which", lambda *a, **kw: None)
     prepared = prepared_build(root, policy, 'test -z "$OBJCACHE"')
-    result = run_bounded_child(
-        ["sh", "-c", simulation_build_script(prepared, "b" * 32)],
-    )
+    result = run_bounded_child(["sh", "-c", simulation_build_script(prepared, "b" * 32)])
     assert result.returncode == 0
     assert not cache.exists()
     assert "ccache is missing from the build PATH" in caplog.text
@@ -124,9 +123,29 @@ def test_storage_error_builds_uncached(project, tmp_path, caplog):
     assert "cannot create cache storage" in caplog.text
 
 
+def test_cache_below_the_mounted_common_folder_makes_it_self_ignoring(
+    project, tmp_path, monkeypatch
+):
+    """ccache would create ``common/`` bare; the Sandbox makes it first, holding its ignore file."""
+    root, _data = project
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    monkeypatch.setattr(  # boundary: the Sandbox mounts the Booley Directory at a fixed path
+        "booley.flows.sim.compiler_cache.PROJECT_DATA_MOUNT_PATH", str(mount)
+    )
+    cache = mount / "common" / ".runtime" / "compiler-cache" / "ccache"
+    policy = resolve_policy(root, {COMPILER_CACHE_ROOT_ENV: str(cache)})
+    environment = {**policy.environment(), "PATH": str(fake_ccache(tmp_path / "tools"))}
+
+    assert execution_environment(policy, environment, ambient={})["OBJCACHE"] != ""
+
+    assert cache.is_dir()
+    assert (mount / "common" / ".gitignore").read_bytes() == b"*\n"
+
+
 def test_disabled_exports_no_cache_location_and_keeps_entries(project, tmp_path):
     root, data = project
-    (data / "booley.toml").write_text("[flows.sim.compiler_cache]\nenabled=false\n")
+    (data / "config" / "booley.toml").write_text("[flows.sim.compiler_cache]\nenabled=false\n")
     cache = tmp_path / "cache"
     cache.mkdir()
     (cache / "entry").write_text("keep")
@@ -174,9 +193,7 @@ def test_build_exports_do_not_leak_to_run(project, tmp_path, monkeypatch):
     )
     script = simulation_build_script(prepared, "a" * 32)
     script += '\ntest -z "$OBJCACHE" && test -z "$CCACHE_MAXSIZE"'
-    result = run_bounded_child(
-        ["sh", "-c", script],
-    )
+    result = run_bounded_child(["sh", "-c", script])
     assert result.returncode == 0, result.stdout + result.stderr
     assert "rc=0" in result.stdout
     assert cache.is_dir()
@@ -184,13 +201,12 @@ def test_build_exports_do_not_leak_to_run(project, tmp_path, monkeypatch):
 
 def _prepare_real_verilator_target(root: Path, options: dict, *, legacy: bool = False):
     """Prepare a one-file Verilator Target through real FuseSoC/Edalize resolution."""
-    import sys
     from unittest.mock import patch
 
     import yaml
 
     from booley.flows.sim.build import prepare_simulation_build
-    from booley.fusesoc import fusesoc_registry
+    from booley.fusesoc import target_setup
     from booley.targets.catalog import TargetCatalog
 
     (root / "top.sv").write_text("module top; endmodule\n")
@@ -206,14 +222,12 @@ def _prepare_real_verilator_target(root: Path, options: dict, *, legacy: bool = 
     }
     (root / "test.core").write_text("CAPI=2:\n" + yaml.safe_dump(core))
     handle = TargetCatalog.build(root).select("sim", for_flow="sim")
-    real_resolve = fusesoc_registry.resolve_target_handle
+    real_resolve = target_setup.resolve_target_handle
     with patch.object(
-        fusesoc_registry,
+        target_setup,
         "resolve_target_handle",
         side_effect=lambda *args, **kwargs: real_resolve(
-            *args,
-            **kwargs,
-            fusesoc_cmd=[sys.executable, "-c", "from fusesoc.main import main; main()"],
+            *args, **kwargs, fusesoc_cmd=launcher_command()
         ),
     ):
         return prepare_simulation_build(handle)

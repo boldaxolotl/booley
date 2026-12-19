@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
 
 logger = logging.getLogger(__name__)
 
@@ -32,9 +33,9 @@ def validate_custom_endpoints(project_root: Path) -> list[SkippedEndpoint]:
     """
     from booley.mcp.registry import discover_mcp_tools
 
-    # --- Load endpoint config ---
-    specialist_config, flow_config = _load_endpoint_config(project_root)
-    custom_mcp_tools_dir = resolve_checkout_booley_dir(project_root) / "mcp_tools"
+    checkout_dir = BooleyPaths.for_checkout(project_root).checkout_dir
+    specialist_config, flow_config = _load_endpoint_config(checkout_dir)
+    custom_mcp_tools_dir = booley_dir_parts.MCP_TOOLS.under(checkout_dir)
     # --- Per-endpoint validation (warn + skip on error) ---
     if not custom_mcp_tools_dir.is_dir():
         return []
@@ -53,10 +54,7 @@ def validate_custom_endpoints(project_root: Path) -> list[SkippedEndpoint]:
     return skipped
 
 
-def _warn_retired_sandbox_attr(
-    py_file: Path,
-    tree: ast.Module,
-) -> None:
+def _warn_retired_sandbox_attr(py_file: Path, tree: ast.Module) -> None:
     """Warn when a custom MCP endpoint retains retired ``sandbox`` metadata."""
     sandbox_val = _extract_sandbox_attr(tree)
     if sandbox_val is None:
@@ -117,12 +115,13 @@ def _validate_single_endpoint(
     return None
 
 
-def _load_endpoint_config(project_root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def _load_endpoint_config(checkout_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     """Load the ``[specialists]`` and ``[flows]`` sections from booley.toml."""
     from booley.mcp.endpoint_config import read_endpoint_config
 
-    toml_path = resolve_checkout_booley_dir(project_root) / "booley.toml"
-    return read_endpoint_config(toml_path)
+    return read_endpoint_config(
+        booley_dir_parts.BOOLEY_TOML.under(checkout_dir), booley_dir=checkout_dir
+    )
 
 
 def _extract_sandbox_attr(tree: ast.Module) -> str | None:
@@ -136,10 +135,13 @@ def _extract_sandbox_attr(tree: ast.Module) -> str | None:
             if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
                 attr_name = item.target.id
                 val = item.value
-            elif isinstance(item, ast.Assign) and len(item.targets) == 1:
-                if isinstance(item.targets[0], ast.Name):
-                    attr_name = item.targets[0].id
-                    val = item.value
+            elif (
+                isinstance(item, ast.Assign)
+                and len(item.targets) == 1
+                and isinstance(item.targets[0], ast.Name)
+            ):
+                attr_name = item.targets[0].id
+                val = item.value
             if (
                 attr_name == "sandbox"
                 and isinstance(val, ast.Constant)

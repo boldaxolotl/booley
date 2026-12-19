@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 
+from booley.core import sandbox_detection
+from booley.core.host_shell import quote_arg
 from booley.runtime import runtime_context
+from tests.booley_checkouts_support import isolate_git, main_project, snapshot
+from tests.sandbox_venue_fake import place
 
 # ---------------------------------------------------------------------------
 # Runtime simulation helpers. Tests run on a host machine today, but the suite
@@ -54,11 +58,10 @@ def container_env(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         (None, None, False),
         ("1", None, True),
-        ("0", None, False),  # the marker must be exactly 1
         (None, "/.dockerenv", True),  # images built before the env var existed
         (None, "/run/.containerenv", True),  # Podman/OCI runtimes
     ],
-    ids=["host", "env-marker", "env-marker-0", "dockerenv", "containerenv"],
+    ids=["host", "env-marker", "dockerenv", "containerenv"],
 )
 def test_inside_session_runtime_reads_the_marker_then_the_probe_files(
     monkeypatch: pytest.MonkeyPatch, env: str | None, marker_file: str | None, inside: bool
@@ -177,9 +180,20 @@ class TestAgentSessionApp:
             runtime_context.container_only_error,
             "1",
             None,
-            ("Reopen in Container", "booley session enter -- bwave"),
+            (
+                "booley session up",
+                "pairing link",
+                "T3 Code thread's terminal",
+                "booley session enter -- bwave",
+                "`booley session --help`",
+            ),
         ),
-        (runtime_context.host_only_error, None, "1", ("HOST terminal",)),
+        (
+            runtime_context.host_only_error,
+            None,
+            "1",
+            ("HOST terminal", "outside the Sandbox", "BOOLEY_CONTAINER=0"),
+        ),
     ],
     ids=["container-only", "host-only"],
 )
@@ -200,6 +214,7 @@ def test_venue_guard_refuses_only_on_the_wrong_side(
     for fix in fixes:
         assert fix in message
     assert "`booley --help`" in message
+    assert "VS Code" not in message
     # The refusal points at the command-location source instead of listing commands (#1236);
     # the heading line names the guarded command, so only the instructions are checked.
     instructions = "\n".join(message.splitlines()[1:])
@@ -226,20 +241,61 @@ def _use_mountinfo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str | 
     if text is not None:
         mountinfo.write_bytes(text.encode())
     # private: /proc/self/mountinfo is the kernel's mount table; no public input moves the probe.
-    monkeypatch.setattr(runtime_context, "_MOUNTINFO", mountinfo)
+    monkeypatch.setattr(sandbox_detection, "_MOUNTINFO", mountinfo)
 
 
+MOUNTINFO_FIXTURES = Path(__file__).parent / "fixtures" / "mountinfo"
 ISSUED = runtime_context.RuntimeLocation.ISSUED_SANDBOX
 HAND_WRITTEN = runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX
+
+
+def _mount_line(mount_point: str, filesystem: str) -> str:
+    return f"36 35 98:0 /src {mount_point} rw shared:1 - {filesystem} /dev/x rw\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a POSIX mount table names POSIX paths")
+@pytest.mark.parametrize(
+    ("mounts", "path", "remapped"),
+    [
+        ([("/", "overlay"), ("/w/.booley", "fakeowner")], "/w/.booley", True),
+        ([("/w/.booley", "fakeowner"), ("/", "overlay")], "/w/.booley/slots", True),
+        ([("/", "overlay"), ("/w", "virtiofs"), ("/w", "ext4")], "/w/.booley", False),
+        ([("/", "overlay"), ("/w/a\\134b\\040c", "9p")], "/w/a\\b c/.booley", True),
+        ([("/", "overlay"), ("/w", "drvfs")], "/w/.booley", True),
+        ([("/", "overlay"), ("/w", "grpcfuse")], "/w/.booley", True),
+        ([("/w", "fakeowner")], "/other/.booley", None),
+        (None, "/w/.booley", None),
+    ],
+    ids=[
+        "deepest",
+        "deepest-first",
+        "overmounted",
+        "escaped",
+        "drvfs",
+        "grpcfuse",
+        "no-mount",
+        "unreadable",
+    ],
+)
+def test_remaps_ownership_reads_the_mount_holding_the_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mounts: list[tuple[str, str]] | None,
+    path: str,
+    remapped: bool | None,
+) -> None:
+    text = None if mounts is None else "".join(_mount_line(*mount) for mount in mounts)
+    _use_mountinfo(monkeypatch, tmp_path, text)
+    # The paths need not exist: realpath of an absent POSIX path is the path itself.
+    assert runtime_context.remaps_ownership(Path(path)) is remapped
 
 
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        (_mountinfo("/", "/work", "/work/.devcontainer"), ISSUED),
-        (_mountinfo("/", "/booley"), ISSUED),
+        (_mountinfo("/", "/work", "/work/.devcontainer"), HAND_WRITTEN),
         (_mountinfo("/", "/work/.booley"), ISSUED),
-        (_mountinfo("/", "/booley/masked"), ISSUED),
+        (_mountinfo("/", "/work/.booley/masked"), ISSUED),
         (_mountinfo("/", "/work", "/workspaces/repo", "/work/.booleyx"), HAND_WRITTEN),
         ("", HAND_WRITTEN),
         # Short records are skipped.
@@ -249,7 +305,6 @@ HAND_WRITTEN = runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX
     ],
     ids=[
         "devcontainer",
-        "booley",
         "work-booley",
         "under-booley",
         "lookalike",
@@ -273,16 +328,16 @@ def test_runtime_location_on_host_never_reads_mountinfo(
     host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # A host whose mountinfo happens to list an issued target is still the host.
-    _use_mountinfo(monkeypatch, tmp_path, _mountinfo("/work/.devcontainer"))
+    _use_mountinfo(monkeypatch, tmp_path, _mountinfo("/work/.booley"))
     assert runtime_context.runtime_location() is runtime_context.RuntimeLocation.HOST
 
 
 @pytest.mark.parametrize(
     ("env", "mounts", "plain", "code"),
     [
-        (None, ("/work/.devcontainer",), "booley init", "`booley init`"),
+        (None, ("/work/.booley",), "booley init", "`booley init`"),
         ("1", ("/",), "booley init in this Sandbox", "`booley init` in this Sandbox"),
-        ("1", ("/", "/booley"), "booley init on the host", "`booley init` on the host"),
+        ("1", ("/", "/work/.booley"), "booley init on the host", "`booley init` on the host"),
     ],
     ids=["host", "hand-written-sandbox", "issued-sandbox"],
 )
@@ -298,3 +353,75 @@ def test_booley_init_hint_names_the_location(
     _use_mountinfo(monkeypatch, tmp_path, _mountinfo(*mounts))
     assert runtime_context.booley_init_hint() == plain
     assert runtime_context.booley_init_hint(code=True) == code
+
+
+@pytest.mark.parametrize(
+    ("env", "marker_file", "mounts", "location"),
+    [
+        ("0", "/.dockerenv", ("/",), runtime_context.RuntimeLocation.HOST),
+        ("0", "/.dockerenv", None, runtime_context.RuntimeLocation.HOST),
+        ("0", None, ("/",), runtime_context.RuntimeLocation.HOST),
+        (None, "/.dockerenv", ("/",), HAND_WRITTEN),
+        ("0", "/.dockerenv", ("/", "/work/.booley"), ISSUED),
+        ("0", None, "issued", ISSUED),
+        ("0", "/.dockerenv", "devcontainer-only", runtime_context.RuntimeLocation.HOST),
+    ],
+    ids=[
+        "override",
+        "override-unreadable-mounts",
+        "override-no-marker",
+        "no-override",
+        "override-in-issued-sandbox",
+        "override-in-issued-sandbox-no-marker",
+        "override-devcontainer-mount-only",
+    ],
+)
+def test_container_host_override(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    env: str | None,
+    marker_file: str | None,
+    mounts: tuple[str, ...] | str | None,
+    location: runtime_context.RuntimeLocation,
+) -> None:
+    _pin_runtime(monkeypatch, env=env, marker_file=marker_file)
+    if isinstance(mounts, str):  # a mount table under tests/fixtures/mountinfo
+        text = (MOUNTINFO_FIXTURES / mounts).read_text(encoding="utf-8")
+    else:
+        text = None if mounts is None else _mountinfo(*mounts)
+    _use_mountinfo(monkeypatch, tmp_path, text)
+    is_host = location is runtime_context.RuntimeLocation.HOST
+    assert runtime_context.runtime_location() is location
+    assert runtime_context.inside_session_runtime() is not is_host
+    assert (runtime_context.host_only_error("booley session") is None) is is_host
+    assert (runtime_context.container_only_error("booley flow sim") is None) is not is_host
+
+
+@pytest.mark.parametrize("checkout", ["main", "linked"])
+@pytest.mark.parametrize(
+    ("location", "suffix"),
+    [
+        (runtime_context.RuntimeLocation.HOST, ""),
+        (HAND_WRITTEN, " in this Sandbox"),
+        (ISSUED, " on the host"),
+    ],
+    ids=["host", "hand-written", "issued"],
+)
+def test_booley_init_command_names_the_main_checkout_only_from_a_host_linked_worktree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    checkout: str,
+    location: runtime_context.RuntimeLocation,
+    suffix: str,
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    main = main_project(tmp_path)
+    root = main if checkout == "main" else snapshot(main)
+    place(monkeypatch, location)
+    named = checkout == "linked" and location is runtime_context.RuntimeLocation.HOST
+    scope = f" --project {quote_arg(str(main.resolve()))}" if named else ""
+
+    assert runtime_context.booley_init_command(root) == f"booley init{scope}"
+    seeded = runtime_context.booley_init_command(root, seed=True, code=True)
+    assert seeded == f"`booley init --seed{scope}`"
+    assert runtime_context.booley_init_hint(checkout=root) == f"booley init{scope}{suffix}"

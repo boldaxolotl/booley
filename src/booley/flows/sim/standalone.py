@@ -14,20 +14,24 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
-from booley.core.build_paths import work_root_for
+from booley.core.build_paths import (
+    BuildTreeLeaseError,
+    prepare_work_roots,
+    shared_work_root_lease,
+    work_root_for,
+)
 from booley.core.hdl import declared_module_names, strip_comments
-from booley.flows.eda_parsers import extract_error_gist
+from booley.core.timefmt import format_duration
+from booley.flows.eda_parsers import ICARUS_UNDEFINED_MACRO_RE, extract_error_gist
 from booley.flows.sim.live_progress import attempt_scope, observe_stage
-from booley.fusesoc import fusesoc_registry
-from booley.runtime.timefmt import format_duration
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetInspection
+from booley.targets.domain import FuseSocError, TargetInspection
 
 from .. import output_budget
 from .mode import SimulationMode
 
 if TYPE_CHECKING:
-    from booley.flows.base import SubprocessResult
+    from booley.flows.base import ChildIo, SubprocessResult
     from booley.flows.sim.request import SimRequest
     from booley.targets.domain import TargetHandle
 
@@ -118,10 +122,7 @@ _FRONTEND_OPTIONS_KEY = {
 # Dialect flags a fallback probe runs with: the Target's own flags do not apply
 # to a compiler the Target does not use. Icarus needs SystemVerilog enabled to
 # parse the sources at all; Verilator's default already accepts them.
-_FALLBACK_FLAGS = {
-    _FRONTEND_IVERILOG: ("-g2012",),
-    _FRONTEND_VERILATOR: (),
-}
+_FALLBACK_FLAGS = {_FRONTEND_IVERILOG: ("-g2012",), _FRONTEND_VERILATOR: ()}
 
 # Verilator options that select the language generation, each followed by its
 # value token (``--default-language 1364-2005``).
@@ -247,7 +248,7 @@ def _target_dialect(inspection: TargetInspection) -> _ProbeDialect | None:
 
 
 @dataclass
-class _StandaloneOutcome:
+class StandaloneOutcome:
     """Result of one standalone-elaboration sweep, ready to merge into _run."""
 
     lines: list[str] = field(default_factory=list)
@@ -275,7 +276,7 @@ class _StandaloneProbe:
 
 
 @dataclass(frozen=True)
-class _StandalonePlanRecipe:
+class StandalonePlanRecipe:
     """Resolved standalone sweep shared by planning and execution."""
 
     probes: tuple[_StandaloneProbe, ...]
@@ -302,7 +303,7 @@ class StandaloneMixin:
     """Standalone module sweep mixed into :class:`SimulateFlow`."""
 
     # Planned at work-unit time, reused by the run; restarts with each invocation.
-    _standalone_plan_recipe: _StandalonePlanRecipe | None
+    _standalone_plan_recipe: StandalonePlanRecipe | None
 
     if TYPE_CHECKING:
         # Host members SimulateFlow provides; Pyright checks them against the host.
@@ -316,7 +317,12 @@ class StandaloneMixin:
         def _effective_timeout_ms(self) -> int: ...
         def _get_timeout(self) -> int: ...
         def _execute(
-            self, cmd: list[str], *, timeout: int | None = None, cwd: Path | None = None
+            self,
+            cmd: list[str],
+            *,
+            timeout: int | None = None,
+            cwd: Path | None = None,
+            child: ChildIo | None = None,
         ) -> SubprocessResult: ...
         def _open_run_log(self, target: str, log_dir: Path) -> None: ...
         def _persist_elab_only_log(self, target: str, output: str) -> str: ...
@@ -354,10 +360,7 @@ class StandaloneMixin:
             if Path(rel).suffix.lower() in _HDL_SUFFIXES
         }
 
-    def _scan_standalone_scope(
-        self,
-        scope: list[str],
-    ) -> tuple[list[tuple[str, str]], list[str]]:
+    def _scan_standalone_scope(self, scope: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
         """Scan *scope* files → ((module, declaring file) pairs, shared files).
 
         Shared files are those declaring a ``package`` or ``interface``; they
@@ -444,12 +447,7 @@ class StandaloneMixin:
         return probes
 
     def _standalone_compile_command(
-        self,
-        module: str,
-        rel: str,
-        shared: list[str],
-        frontend: str,
-        flags: tuple[str, ...],
+        self, module: str, rel: str, shared: list[str], frontend: str, flags: tuple[str, ...]
     ) -> list[str]:
         """The per-module probe: elaborate *module* from its declaring file only.
 
@@ -484,10 +482,7 @@ class StandaloneMixin:
         return ["iverilog", *flags, "-o", os.devnull, "-s", module, *prereqs, rel]
 
     def _run_standalone_probes(
-        self,
-        probes: tuple[_StandaloneProbe, ...],
-        *,
-        primary_ok: bool,
+        self, probes: tuple[_StandaloneProbe, ...], *, primary_ok: bool
     ) -> tuple[list[_ProbeRecord], list[_ProbeRecord], list[str], str]:
         """Probe every planned compile under one deadline and classify its outcome.
 
@@ -510,8 +505,7 @@ class StandaloneMixin:
                     f"{label} standalone sweep timed out after {self._get_timeout()}s",
                 )
             record, log_chunk, eda_tool_error = self._run_standalone_probe(
-                probe,
-                timeout_s=max(1, math.ceil(remaining_s)),
+                probe, timeout_s=max(1, math.ceil(remaining_s))
             )
             role = " (fallback)" if probe.fallback else ""
             via = _probe_label(probe.frontend, probe.flags)
@@ -530,10 +524,7 @@ class StandaloneMixin:
         return failures, unparsed, log_chunks, ""
 
     def _run_standalone_probe(
-        self,
-        probe: _StandaloneProbe,
-        *,
-        timeout_s: int,
+        self, probe: _StandaloneProbe, *, timeout_s: int
     ) -> tuple[_ProbeRecord | None, str, str]:
         """Run one bounded probe and return its finding, log, and tool error."""
         module, rel, frontend = probe.module, probe.file, probe.frontend
@@ -543,9 +534,15 @@ class StandaloneMixin:
             )
             observe_stage(module, "building")
             proc = self._execute(command, timeout=timeout_s)
-        combined = (proc.stdout + proc.stderr).strip()
+        combined = "\n".join(
+            chunk.strip("\r\n") for chunk in (proc.stdout, proc.stderr) if chunk.strip()
+        )
         log_chunk = f"$ {shlex.join(command)}\n{combined}\n"
         if proc.returncode == 0:
+            # Icarus warns and expands undefined macros to null; when that still
+            # parses, ``iverilog`` exits 0 despite the Target-only macro dependency.
+            if frontend == _FRONTEND_IVERILOG and ICARUS_UNDEFINED_MACRO_RE.search(combined):
+                return {"module": module, "file": rel, "error": combined}, log_chunk, ""
             return None, log_chunk, ""
         if proc.returncode >= 0:
             return {"module": module, "file": rel, "error": combined}, log_chunk, ""
@@ -559,50 +556,51 @@ class StandaloneMixin:
         return None, log_chunk, message
 
     def _run_standalone_check(
-        self,
-        targets: list[str],
-        *,
-        primary_ok: bool = True,
-    ) -> _StandaloneOutcome:
+        self, targets: list[str], *, primary_ok: bool = True
+    ) -> StandaloneOutcome:
         """Run the optional per-module sweep."""
         t0 = monotonic()
+        sweep_root = work_root_for(self.args.work_dir, "sim", "standalone", variant="sweep")
+        try:
+            prepare_work_roots(self.args.work_dir)
+        except OSError as exc:
+            return self._standalone_error(str(exc))
+        try:
+            with shared_work_root_lease(sweep_root, timeout_s=self._effective_timeout_ms() / 1000):
+                return self._execute_standalone_check(targets, t0, primary_ok=primary_ok)
+        except BuildTreeLeaseError as exc:
+            return self._standalone_error(str(exc))
+
+    def _execute_standalone_check(
+        self, targets: list[str], started: float, *, primary_ok: bool
+    ) -> StandaloneOutcome:
+        """Execute the standalone sweep while the sweep tree's shared lease is held."""
         recipe = self._prepare_standalone_check(targets)
-        if isinstance(recipe, _StandaloneOutcome):
+        if isinstance(recipe, StandaloneOutcome):
             return recipe
         # Only a one-frontend sweep names a run-level tool; a mixed sweep leaves
         # the scalar unset rather than inventing one.
         if self._eda_tool is None and len(recipe.frontends) == 1:
             self._eda_tool = recipe.frontends[0]
         failures, unparsed, log_chunks, eda_tool_error = self._run_standalone_probes(
-            recipe.probes,
-            primary_ok=primary_ok,
+            recipe.probes, primary_ok=primary_ok
         )
         log_pointer = self._persist_standalone_log("".join(log_chunks))
         error = self._standalone_probe_error(
-            recipe,
-            failures,
-            unparsed,
-            eda_tool_error,
-            log_pointer,
+            recipe, failures, unparsed, eda_tool_error, log_pointer
         )
         if error is not None:
             return error
         return self._standalone_verdict(
-            recipe,
-            failures,
-            unparsed,
-            log_pointer,
-            monotonic() - t0,
+            recipe, failures, unparsed, log_pointer, monotonic() - started
         )
 
     def _prepare_standalone_check(
-        self,
-        targets: list[str],
-    ) -> _StandalonePlanRecipe | _StandaloneOutcome:
+        self, targets: list[str]
+    ) -> StandalonePlanRecipe | StandaloneOutcome:
         """Return the planned (or freshly planned) recipe, or the error outcome."""
         self._open_run_log(
-            "standalone",
-            work_root_for(self.args.work_dir, "sim", "standalone", variant="sweep"),
+            "standalone", work_root_for(self.args.work_dir, "sim", "standalone", variant="sweep")
         )
         planned = self._standalone_plan_recipe
         if planned is not None:
@@ -612,11 +610,11 @@ class StandaloneMixin:
         except ValueError as exc:
             return self._standalone_error(str(exc))
 
-    def _plan_standalone_check(self, targets: list[str]) -> _StandalonePlanRecipe:
+    def _plan_standalone_check(self, targets: list[str]) -> StandalonePlanRecipe:
         """Resolve the complete standalone scope without opening logs or running tools."""
         try:
             coverage = self._standalone_rtl_scope(targets)
-        except (fusesoc_registry.FuseSocError, OSError) as exc:
+        except (FuseSocError, OSError) as exc:
             logger.debug("standalone: RTL scope resolution failed", exc_info=True)
             raise ValueError(f"could not resolve RTL source scope: {exc}") from exc
         modules, shared = self._scan_standalone_scope(list(coverage))
@@ -626,7 +624,7 @@ class StandaloneMixin:
             raise ValueError(
                 f"no module declarations found in the RTL source scope "
                 f"({len(coverage)} files) — the criterion would be vacuous. "
-                "Check the Targets' RTL filesets.",
+                "Check the Targets' RTL filesets."
             )
         probes = self._standalone_probes(modules, shared, coverage)
         commands = tuple(
@@ -637,20 +635,16 @@ class StandaloneMixin:
             )
             for probe in probes
         )
-        return _StandalonePlanRecipe(
-            probes=tuple(probes),
-            shared=tuple(shared),
-            commands=commands,
-        )
+        return StandalonePlanRecipe(probes=tuple(probes), shared=tuple(shared), commands=commands)
 
     def _standalone_probe_error(
         self,
-        recipe: _StandalonePlanRecipe,
+        recipe: StandalonePlanRecipe,
         failures: list[_ProbeRecord],
         unparsed: list[_ProbeRecord],
         eda_tool_error: str,
         log_pointer: str | None,
-    ) -> _StandaloneOutcome | None:
+    ) -> StandaloneOutcome | None:
         """Return the no-verdict outcome for probe infrastructure/gaps."""
         if eda_tool_error:
             return self._standalone_error(eda_tool_error, log_pointer=log_pointer)
@@ -667,12 +661,12 @@ class StandaloneMixin:
 
     def _standalone_verdict(
         self,
-        recipe: _StandalonePlanRecipe,
+        recipe: StandalonePlanRecipe,
         failures: list[_ProbeRecord],
         unparsed: list[_ProbeRecord],
         log_pointer: str | None,
         elapsed: float,
-    ) -> _StandaloneOutcome:
+    ) -> StandaloneOutcome:
         """Compose one completed standalone sweep verdict."""
         passed = not failures
         module_count = len(recipe.modules)
@@ -701,7 +695,7 @@ class StandaloneMixin:
             if passed
             else f"standalone: {failed_modules}/{module_count} modules FAIL{ungraded}"
         )
-        return _StandaloneOutcome(
+        return StandaloneOutcome(
             lines=lines,
             passed=passed,
             eda_tool_failed=False,
@@ -711,7 +705,7 @@ class StandaloneMixin:
 
     @staticmethod
     def _standalone_detail(
-        recipe: _StandalonePlanRecipe,
+        recipe: StandalonePlanRecipe,
         failures: list[_ProbeRecord],
         unparsed: list[_ProbeRecord],
         log_pointer: str | None,
@@ -760,9 +754,7 @@ class StandaloneMixin:
         return pointer or None
 
     def _standalone_failure_lines(
-        self,
-        failures: list[_ProbeRecord],
-        log_pointer: str | None,
+        self, failures: list[_ProbeRecord], log_pointer: str | None
     ) -> list[str]:
         """Per-failure console lines: module, declaring file, probe dialect, compiler stderr.
 
@@ -776,9 +768,13 @@ class StandaloneMixin:
             lines.append(f"[sim:elab-only]   {f['module']} ({f['file']}) via {via}:")
             err = f["error"] or "(no compiler output)"
             if len(err) > tail_chars:
+                gist = _extract_error_gist(err)
+                tail = err[-tail_chars:]
+                if gist and gist not in tail:
+                    lines.append(gist)
                 where = f", full log: {log_pointer}" if log_pointer else ""
                 lines.append(f"... (truncated to last {tail_chars} chars{where})")
-                err = err[-tail_chars:]
+                err = tail
             lines.append(err)
         if len(failures) > _MAX_ECHOED_STANDALONE_FAILURES:
             more = len(failures) - _MAX_ECHOED_STANDALONE_FAILURES
@@ -788,8 +784,7 @@ class StandaloneMixin:
 
     @staticmethod
     def _standalone_ungraded_lines(
-        unparsed: list[_ProbeRecord],
-        log_pointer: str | None,
+        unparsed: list[_ProbeRecord], log_pointer: str | None
     ) -> list[str]:
         """Name the modules the probe could not grade, next to the real failures.
 
@@ -816,10 +811,7 @@ class StandaloneMixin:
         return lines
 
     @staticmethod
-    def _parse_gap_message(
-        unparsed: list[_ProbeRecord],
-        total: int,
-    ) -> str:
+    def _parse_gap_message(unparsed: list[_ProbeRecord], total: int) -> str:
         """Explain a fallback-probe capability gap and name the way out.
 
         Deliberately not phrased as a design failure: the per-Target elaborate
@@ -844,14 +836,14 @@ class StandaloneMixin:
         *,
         log_pointer: str | None = None,
         extra_detail: dict[str, Any] | None = None,
-    ) -> _StandaloneOutcome:
+    ) -> StandaloneOutcome:
         """Return a no-verdict standalone Flow ERROR without changing Criteria."""
         detail: dict[str, Any] = {"error": message}
         if extra_detail:
             detail.update(extra_detail)
         if log_pointer:
             detail["log"] = log_pointer
-        return _StandaloneOutcome(
+        return StandaloneOutcome(
             lines=[f"[sim:elab-only] standalone ERROR: {message}"],
             passed=False,
             eda_tool_failed=True,

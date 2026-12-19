@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime.agent_errors import BlockingError
 from booley.runtime.git import (
     BOOLEY_EXCLUDE_HEADER,
+    BlockingError,
     add_git_excludes,
     commit_scope,
     git_common_dir,
@@ -23,7 +23,7 @@ from booley.runtime.git import (
     remove_git_excludes,
 )
 from tests.conftest import symlink_or_skip
-from tests.git_support import hostile
+from tests.git_support import hostile, no_live_git_processes
 from tests.harness.git_support import fake_powershell, git_stdout
 from tests.pipe_holding_tree import (
     heartbeat_tree,
@@ -139,10 +139,7 @@ def test_literal_scope_with_pathspec_metacharacters(wt: Path) -> None:
 
 @pytest.mark.parametrize(
     ("stage", "left"),
-    [
-        (["add", "outside.sv"], "?? outside.sv"),
-        (["rm", "--quiet", "init.txt"], " D init.txt"),
-    ],
+    [(["add", "outside.sv"], "?? outside.sv"), (["rm", "--quiet", "init.txt"], " D init.txt")],
     ids=["added", "deleted"],
 )
 def test_pre_staged_outsider_is_left_uncommitted(wt: Path, stage: list[str], left: str) -> None:
@@ -256,7 +253,7 @@ class TestAddGitExcludes:
         assert body.count("/.devcontainer") == 1 and "/.booley" in body
         # The entries must actually be honored by git.
         assert _is_ignored(repo, ".devcontainer/devcontainer.json")
-        assert _is_ignored(repo, ".booley/booley.toml")
+        assert _is_ignored(repo, ".booley/config/booley.toml")
 
     def test_later_entries_reuse_one_generated_block(self, tmp_path):
         repo = _init_repo(tmp_path / "repo")
@@ -267,12 +264,7 @@ class TestAddGitExcludes:
         body = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
         assert body.count(BOOLEY_EXCLUDE_HEADER) == 1
         block = body.split(BOOLEY_EXCLUDE_HEADER, 1)[1].strip().splitlines()
-        assert block == [
-            "/.devcontainer",
-            "/.booley",
-            "/.claude",
-            "/.booley-projected-*.core",
-        ]
+        assert block == ["/.devcontainer", "/.booley", "/.claude", "/.booley-projected-*.core"]
 
     def test_repairs_duplicate_generated_headers(self, tmp_path):
         repo = _init_repo(tmp_path / "repo")
@@ -304,6 +296,7 @@ def test_git_helpers_keep_the_intended_linked_worktree_under_foreign_selectors(
     tmp_path, monkeypatch
 ):
     """Inherited GIT_DIR-style variables never redirect a helper to another repository."""
+    no_live_git_processes(monkeypatch)
     main = _init_repo(tmp_path / "main")
     linked = _make_worktree(main, tmp_path / "linked")
     foreign = _init_repo(tmp_path / "foreign")

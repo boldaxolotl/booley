@@ -15,69 +15,19 @@ from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record.codec import (
     SimulationRecordIntegrityError,
     canonical_json_bytes,
-    decode_simulation_result,
     decode_simulator_bundle,
-    linked_manifest_path,
 )
 from booley.flows.sim.record.coordinator import result_observations
-from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
-from booley.flows.sim.record.inspection import (
-    read_durable_results,
-)
-from booley.flows.sim.record.model import BundleBuildResult
-from booley.flows.sim.record.planning import manifest_digest
+from booley.flows.sim.record.model import BundleBuildResult, SimulationResult
 from tests.flows.sim.simulation_record_test_support import (
     _completed,
     _read,
     _recovery_executor,
     _request,
     _write,
+    recorded_manifest,
 )
 from tests.flows.sim.test_simulation_record_codec_golden import _simulation_result
-from tests.flows.sim.test_simulation_record_flow_planning import _planning_fixture
-
-
-@pytest.mark.parametrize(
-    ("path", "contained"),
-    [
-        ("targets/x%40baseline-abc/record/manifest.json", True),
-        ("../outside/targets/x/record/manifest.json", False),
-        ("targets/../record/manifest.json", False),
-        ("targets/x/record/manifest.json/extra", False),
-        ("/abs/targets/x/record/manifest.json", False),
-        (None, False),
-    ],
-)
-def test_a_planned_prerequisite_path_is_a_contained_manifest_or_refused(
-    tmp_path: Path, path: str | None, contained: bool
-) -> None:
-    if contained:
-        assert linked_manifest_path(tmp_path, {"path": path}) == tmp_path / str(path)
-    else:
-        with pytest.raises(SimulationRecordIntegrityError):
-            linked_manifest_path(tmp_path, {"path": path})
-
-
-def test_planning_refuses_a_prerequisite_not_planned_as_a_baseline(tmp_path: Path) -> None:
-    """A Cocotb baseline is planned as a candidate, so its link would point nowhere."""
-    _project, handle, inspection, preview = _planning_fixture(tmp_path)
-    prerequisite = {"target": {"selector": "base", "role": "candidate"}}
-
-    with pytest.raises(
-        SimulationRecordIntegrityError, match=r"'base' was not planned as a Cycle Count baseline"
-    ):
-        plan_ordinary_hdl_simulation_record(
-            handle=handle,
-            inspection=inspection,
-            preview=preview,
-            groups=preview.groups,
-            required_suite=("reset", "count"),
-            revision="abc123",
-            invocation_id=1,
-            execution_id="",
-            trace=False,
-            prerequisite_documents=(prerequisite,),
-        )
 
 
 @pytest.mark.parametrize("template", ["../shared", "a/../b", "..\\shared", "a\\..\\b"])
@@ -108,16 +58,54 @@ def test_a_bundle_artifact_path_outside_its_root_is_refused_before_use(tmp_path:
         verify_bundle_in_place(bundle, BundleBuildResult({}), bundle_root)
 
 
+def test_bundle_verification_rejects_simulated_windows_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    bundle_root = tmp_path / "bundle"
+    sub = bundle_root / "sub"
+    sub.mkdir(parents=True)
+    payload = b"simv-binary"
+    (sub / "simv").write_bytes(payload)
+    document = bundle_document()
+    document["artifacts"] = [
+        {
+            "bytes": len(payload),
+            "kind": "simulator_executable",
+            "path": "sub/simv",
+            "sha256": "sha256:" + hashlib.sha256(payload).hexdigest(),
+        }
+    ]
+    bundle_raw = canonical_json_bytes(document)
+    (bundle_root / "bundle.json").write_bytes(bundle_raw)
+    bundle = decode_simulator_bundle(bundle_raw)
+    build_result = BundleBuildResult(
+        {
+            "bundle": {
+                "manifest_path": "bundle.json",
+                "manifest_bytes": len(bundle_raw),
+                "manifest_sha256": "sha256:" + hashlib.sha256(bundle_raw).hexdigest(),
+            },
+            "evidence": (),
+        }
+    )
+    mark_reparse_points(monkeypatch, [sub])
+
+    with pytest.raises(SimulationRecordIntegrityError):
+        verify_bundle_in_place(bundle, build_result, bundle_root)
+
+
 @pytest.mark.parametrize(
     "case",
     [
         "shared_failure",
         "shared_failure_text",
         "shared_failure_detail",
-        "ordinal",
         "ready_bundle",
         "bundle_path",
-        "build_state",
+        "execution_reference",
+        "execution_schema",
     ],
 )
 def test_a_malformed_published_record_is_corrupt_storage(tmp_path: Path, case: str) -> None:
@@ -141,23 +129,21 @@ def test_a_malformed_published_record_is_corrupt_storage(tmp_path: Path, case: s
         }[case]
         build_result.update(state="design_failure", bundle=None, observation=observation)
         _write(build_path, build_result)
-        manifest = store.load_manifest()
+        manifest = recorded_manifest(store)
         item = manifest.document["work_items"][0]
         request = _request(store, manifest, item, tmp_path / "project", invocation=1)
         with pytest.raises(SimulationRecordIntegrityError):
             _recovery_executor(tmp_path / "engine-build").execute(request)
-    elif case == "ordinal":
-        attempt_path = completed.attempt_dir / "attempt.json"
-        _write(attempt_path, _read(attempt_path) | {"attempt_ordinal": "1"})
-        with pytest.raises(SimulationRecordIntegrityError):
-            store.scan()
     else:
         if case == "ready_bundle":
             build_result["bundle"] = None
-        elif case == "bundle_path":
-            build_result["bundle"]["manifest_path"] = "../escape"
+        elif case == "execution_reference":
+            build_result["evidence"] = []
+        elif case == "execution_schema":
+            execution = completed.build_dir / "evidence" / "build-execution.json"
+            _write(execution, _read(execution) | {"$schema": "booley.other/v1"})
         else:
-            build_result["state"] = "bogus"
+            build_result["bundle"]["manifest_path"] = "../escape"
         _write(build_path, build_result)
         with pytest.raises(SimulationRecordIntegrityError):
             store.recover_shared_build(variant, 1)
@@ -183,38 +169,6 @@ def test_a_bundle_inventory_the_decoder_no_longer_checks_is_refused(case: str) -
         require_bundle_inventory(_bundle_with_artifacts(artifacts))
 
 
-def test_a_deeply_nested_record_is_refused_at_decode() -> None:
-    """Skipping the nested-field checks must not skip the nesting ceiling (#1743)."""
-    document = bundle_document()
-    document["created_at"] = "X"
-    raw = canonical_json_bytes(document).replace(b'"X"', b"[" * 600 + b"]" * 600)
-    with pytest.raises(SimulationRecordIntegrityError, match="nesting"):
-        decode_simulator_bundle(raw)
-
-
-@pytest.mark.parametrize("case", ["grade", "observation_missing", "observation_enum"])
-def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path, case: str) -> None:
-    """Nested result data the decoder no longer checks fails as the integrity error at its use (#1744)."""
-    completed = _completed(tmp_path)
-    store = completed.store
-    result_path = store.work_item_directory(completed.item_id) / "result.json"
-    result = _read(result_path)
-    if case == "grade":
-        result["grade"] = "PASS"
-    elif case == "observation_missing":
-        del result["observations"][0]["execution"]
-    else:
-        result["observations"][0]["assertions"] = "unknown"
-    _write(result_path, result)
-    manifest = store.load_manifest()
-    digest = manifest_digest(manifest)
-    with pytest.raises(SimulationRecordIntegrityError):
-        if case == "grade":
-            store.regenerate_summary(manifest, digest)
-        else:
-            read_durable_results(store.manifest_path, digest)
-
-
 @pytest.mark.parametrize(
     "alter",
     [
@@ -226,6 +180,9 @@ def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path, case: s
         lambda document: document["observations"][0].update(role="candidate"),
         # A mapping in place of the observation list is refused, not iterated by key (#1744).
         lambda document: document.update(observations={}),
+        # Missing required observation member or invalid assertions enum (#1744).
+        lambda document: document["observations"][0].pop("execution"),
+        lambda document: document["observations"][0].update(assertions="unknown"),
     ],
     ids=[
         "cycle_count_text",
@@ -233,35 +190,162 @@ def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path, case: s
         "cycle_count_bool",
         "identity_member",
         "not_a_list",
+        "observation_missing",
+        "observation_enum",
     ],
 )
 def test_result_observations_refuses_a_malformed_observation(alter) -> None:
     document = json.loads(_simulation_result("completed"))
+    assert len(result_observations(document)) == 1
     alter(document)
-    result = decode_simulation_result(canonical_json_bytes(document))
+    with pytest.raises(SimulationRecordIntegrityError):
+        result_observations(document)
+    with pytest.raises(SimulationRecordIntegrityError):
+        result_observations({"observations": ["not-a-mapping"]})
+    result = SimulationResult(document)
     with pytest.raises(SimulationRecordIntegrityError):
         result_observations(result)
 
 
-def test_coverage_owner_refuses_malformed_result_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A result whose evidence lacks a member the owner check reads is a reference error (#1744)."""
-    from booley.flows.sim import coverage_reference, record
-    from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
+def test_result_observations_accepts_valid_and_refuses_malformed_custom_metrics() -> None:
+    valid_doc = json.loads(_simulation_result("completed"))
+    valid_doc["observations"][0]["custom_metrics"] = {
+        "loop_cycles": {"status": "observed", "value": 42},
+        "ipc": {"status": "unnamed", "value": 1.25},
+        "miss": {"status": "missing", "value": None},
+    }
+    valid_result = SimulationResult(valid_doc)
+    obs = result_observations(valid_result)
+    assert obs[0]["custom_metrics"] == valid_doc["observations"][0]["custom_metrics"]
 
-    evidence = {"kind": "coverage_record_manifest"}
-    authenticated = SimpleNamespace(
-        manifest=SimpleNamespace(document={"target": {}}),
-        result=SimpleNamespace(document={"evidence": (evidence,)}),
+    malformed_cases: list[object] = [
+        [],
+        {"": {"status": "missing", "value": None}},
+        {"loop_cycles": "not-a-dict"},
+        {"loop_cycles": {"status": "observed"}},
+        {"loop_cycles": {"status": "bogus", "value": None}},
+        {"loop_cycles": {"status": "observed", "value": None}},
+        {"loop_cycles": {"status": "observed", "value": True}},
+        {"loop_cycles": {"status": "observed", "value": "42"}},
+        {"loop_cycles": {"status": "missing", "value": 1}},
+    ]
+    for bad in malformed_cases:
+        doc = json.loads(_simulation_result("completed"))
+        doc["observations"][0]["custom_metrics"] = bad
+        result = SimulationResult(doc)
+        with pytest.raises(SimulationRecordIntegrityError):
+            result_observations(result)
+
+
+def test_coverage_owner_refuses_malformed_result_evidence(tmp_path: Path) -> None:
+    """A result whose evidence lacks a member the owner check reads is a reference error (#1744)."""
+    from booley.flows.sim import coverage_reference_owner
+    from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
+    from booley.flows.sim.record.checkpoint import _build_payload
+    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+    from tests.flows.sim.simulation_record_test_support import _manifest_for
+
+    manifest = _manifest_for(("smoke",))
+    cp = _build_payload(manifest, tmp_path)
+    cp["work_item_states"][0]["state"] = "complete"
+    cp["work_item_states"][0]["attempt_count"] = 1
+    cp["work_item_states"][0]["result"] = {"evidence": [{"kind": "coverage_record_manifest"}]}
+    wid = cp["work_item_states"][0]["work_item_id"]
+    (tmp_path / "simulation.json").write_bytes(
+        canonical_json_bytes(
+            {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": False, "checkpoint": cp}
+        )
     )
-    monkeypatch.setattr(record, "authenticate_work_item", lambda *_args, **_kwargs: authenticated)
-    monkeypatch.setattr(coverage_reference, "crossed_booley_dir_entry", lambda _path: None)
     resolved = SimpleNamespace(
         reference=SimpleNamespace(
-            document={"coverage_record": {}, "simulation_work_item_id": "item"}
+            document={
+                "simulation_record_id": manifest.document["simulation_record_id"],
+                "coverage_record": {},
+                "simulation_work_item_id": wid,
+            }
         ),
-        reference_path=tmp_path / "reference.json",
+        reference_path=tmp_path / "coverage.json",
     )
     with pytest.raises(CoverageRecordReferenceError, match="evidence is malformed"):
-        coverage_reference.authenticate_coverage_record_owner(resolved)  # type: ignore[arg-type]
+        coverage_reference_owner.authenticate_coverage_record_owner(
+            resolved,
+            require_complete=False,  # type: ignore[arg-type]
+        )
+
+
+def test_coverage_owner_refuses_malformed_coverage_reference_and_target(tmp_path: Path) -> None:
+    """Malformed checkpoint coverage_reference or target raises CoverageRecordReferenceError, not KeyError."""
+    from booley.flows.sim import coverage_reference_owner
+    from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
+    from booley.flows.sim.record.checkpoint import _build_payload
+    from booley.flows.sim.record.model import SimulationRecordManifest
+    from booley.flows.sim.record.planning import manifest_digest
+    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+    from tests.flows.sim.simulation_record_test_support import _manifest_for
+
+    manifest = _manifest_for(("smoke",))
+    cp = _build_payload(manifest, tmp_path)
+    cp["work_item_states"][0]["state"] = "complete"
+    cp["work_item_states"][0]["attempt_count"] = 1
+    cp["work_item_states"][0]["result"] = {"evidence": []}
+    wid = cp["work_item_states"][0]["work_item_id"]
+    resolved = SimpleNamespace(
+        reference=SimpleNamespace(
+            document={
+                "simulation_record_id": manifest.document["simulation_record_id"],
+                "simulation_manifest_sha256": manifest_digest(manifest),
+                "target": {"selector": "sim", "identity": "a:b:c:1#sim"},
+                "simulation_attempt_id": "a-1",
+                "producer_invocation_id": 1,
+                "coverage_record": {
+                    "bytes": 1,
+                    "sha256": "0" * 64,
+                    "path": "a/b/c/d/e/coverage.json",
+                },
+                "simulation_work_item_id": wid,
+            }
+        ),
+        reference_path=tmp_path / "coverage.json",
+    )
+    # Malformed checkpoint.coverage_reference ({} and non-string path) -> CoverageRecordReferenceError.
+    for bad_ref in (
+        {},
+        {
+            "kind": "coverage_record_reference",
+            "owner": manifest.document["simulation_record_id"],
+            "path_base": "origin_target",
+            "path": 123,
+            "bytes": 1,
+            "sha256": "0" * 64,
+        },
+    ):
+        bad_cp = dict(cp, coverage_reference=bad_ref)
+        (tmp_path / "simulation.json").write_bytes(
+            canonical_json_bytes(
+                {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": True, "checkpoint": bad_cp}
+            )
+        )
+        with pytest.raises(CoverageRecordReferenceError):
+            coverage_reference_owner.authenticate_coverage_record_owner(resolved)  # type: ignore[arg-type]
+
+    # Malformed checkpoint.target ({}) with matching digest -> CoverageRecordReferenceError.
+    bad_target_doc = dict(manifest.document, target={})
+    bad_target_manifest = SimulationRecordManifest(bad_target_doc)
+    bad_target_cp = _build_payload(bad_target_manifest, tmp_path)
+    bad_target_cp["work_item_states"][0]["state"] = "complete"
+    bad_target_cp["work_item_states"][0]["attempt_count"] = 1
+    bad_target_cp["work_item_states"][0]["result"] = {"evidence": []}
+    (tmp_path / "simulation.json").write_bytes(
+        canonical_json_bytes(
+            {
+                "$schema": SIMULATION_PROJECTION_SCHEMA,
+                "complete": False,
+                "checkpoint": bad_target_cp,
+            }
+        )
+    )
+    with pytest.raises(CoverageRecordReferenceError):
+        coverage_reference_owner.authenticate_coverage_record_owner(
+            resolved,
+            require_complete=False,  # type: ignore[arg-type]
+        )

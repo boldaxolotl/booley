@@ -1,6 +1,6 @@
-"""The process boundary of the Dashboard's Run wizard: list, form, check, quote and submit a Flow or Specialist.
+"""The process boundary of the Dashboard's Run form: list, form, check, quote and start a Flow or Specialist.
 
-No Textual here. The wizard calls a :class:`Launcher`; the argument check runs
+The form calls a :class:`Launcher`; the argument check runs
 the shell's own parse of a built-in Flow or Specialist in a child process (``main`` below), so
 nothing it prints or sets reaches the Dashboard, and relative paths resolve in
 the chosen worktree.
@@ -8,6 +8,7 @@ the chosen worktree.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import json
 import shlex
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from booley.harness.dashboard.review import RunFacts, SpecialistFacts, model_line
 from booley.mcp.registry import McpToolInfo, discover_mcp_inventory, flow_blurb
 from booley.runtime import detached_job
 
@@ -38,13 +40,9 @@ _LONG_TIMEOUT_MS = 30 * 60_000
 _Endpoint = TypeVar("_Endpoint", bound="EndpointState")
 
 
-class ArgumentsError(ValueError):
-    """The arguments text cannot be split into shell words."""
-
-
 @dataclass(frozen=True)
 class FlowChoice:
-    """One built-in Flow the wizard offers, with the first sentence of its description."""
+    """One built-in Flow the Run form offers, with the first sentence of its description."""
 
     name: str
     blurb: str
@@ -71,6 +69,26 @@ def _builtin_infos(kind: str) -> list[McpToolInfo]:
     return sorted(
         (info for info in discover_mcp_inventory() if info.kind == kind),
         key=lambda info: info.name,
+    )
+
+
+@functools.cache
+def builtin_flow_class(name: str) -> type[BuiltinFlow[Any]] | None:
+    """The built-in Flow class named *name*, or ``None`` for Specialists and unknown names."""
+    info = next((e for e in _builtin_infos("flow") if e.name == name), None)
+    if info is None:
+        return None
+    from booley.flows.base import BuiltinFlow
+
+    mod_name = "booley." + Path(info.path).with_suffix("").as_posix().replace("/", ".")
+    module = importlib.import_module(mod_name)
+    return next(
+        (
+            v
+            for v in vars(module).values()
+            if isinstance(v, type) and issubclass(v, BuiltinFlow) and v.name == name
+        ),
+        None,
     )
 
 
@@ -103,60 +121,9 @@ def builtin_specialists(worktree: Path) -> SpecialistListing:
     )
 
 
-def split_arguments(text: str) -> tuple[str, ...]:
-    """Split the arguments text the way a shell would."""
-    try:
-        return tuple(shlex.split(text))
-    except ValueError as exc:
-        raise ArgumentsError(f"unbalanced quotes: {exc}") from exc
-
-
 def shell_command(worktree: Path, kind: str, name: str, argv: tuple[str, ...]) -> str:
     """The shell command equal to the submitted Job: type it in *worktree*."""
     return f"cd {shlex.quote(str(worktree))} && {shlex.join(['booley', kind, name, *argv])}"
-
-
-@dataclass(frozen=True)
-class SpecialistFacts:
-    """What the check child resolved for a Specialist run, for the review screen.
-
-    ``model``, ``cli`` and ``policy`` are empty when the settings could not be read
-    (``refusal`` then says why). ``timeout_ms`` is what each model call will use and
-    ``asked_ms`` what the form asked for. ``refusal`` is a failed auth check or an error
-    the check could not evaluate (empty: the run may launch); ``warning`` is the sign-in
-    fix shown when the visitor mode (shown as ``auto``) found no credential (empty: none).
-    """
-
-    model: str
-    cli: str
-    policy: str
-    timeout_ms: int
-    asked_ms: int
-    refusal: str = ""
-    warning: str = ""
-
-
-@dataclass(frozen=True)
-class RunFacts:
-    """What the child's parse says about the run, for the review screen.
-
-    ``job_class`` is the admission class (``None``: no slot); ``timeout_ms`` is
-    set only for Flows with a long default budget, and ``timeout_problem`` says
-    why the configured value cannot be resolved; ``timeout_whole_run`` says the budget
-    covers the whole run, not each work unit. ``specialist`` is set for a Specialist.
-    """
-
-    job_class: str | None
-    dry_run: bool
-    timeout_ms: int | None = None
-    timeout_problem: str = ""
-    specialist: SpecialistFacts | None = None
-    timeout_whole_run: bool = False
-
-    @property
-    def takes_slot(self) -> bool:
-        """True when admission would queue this run: a classed Flow that is not a dry run."""
-        return self.job_class is not None and not self.dry_run
 
 
 @dataclass(frozen=True)
@@ -276,7 +243,7 @@ def check(worktree: Path, kind: str, name: str, argv: tuple[str, ...]) -> CheckR
 
 
 class Launcher:
-    """What the Run wizard needs from the outside world; one per Dashboard."""
+    """What the Run form needs from the outside world; one per Dashboard server."""
 
     def __init__(self, booley_dir: Path) -> None:
         self._booley_dir = booley_dir
@@ -312,22 +279,49 @@ class Launcher:
         return check(worktree, kind, name, argv)
 
     def uncommitted(self, worktree: Path) -> int:
-        """Uncommitted changes in *worktree*, counted as ``booley worktree list`` counts them.
+        """Uncommitted changes in *worktree*.
 
-        Raises ``WorktreeListError`` when Git fails and ``BooleyLayoutError`` for a retired layout.
+        Raises ``WorktreeGitError`` when Git fails and ``BooleyLayoutError`` for a retired layout.
         """
-        from booley.core.booley_dir import own_booley_dir_repo_path
-        from booley.harness.worktree_list import count_uncommitted
+        from booley.core.booley_layout import BOOLEY_DIR_NAME
+        from booley.harness.dashboard.git_worktrees import count_uncommitted
 
-        return count_uncommitted(worktree, own_booley_dir_repo_path(worktree).as_posix())
+        return count_uncommitted(worktree, BOOLEY_DIR_NAME)
 
-    def submit(self, worktree: Path, kind: str, name: str, argv: tuple[str, ...]) -> str:
-        """Start the Standalone Job; return its Jobs window row key. ``OSError`` if it cannot be recorded."""
-        from booley.harness.standalone_job import standalone_jobs_dir
-        from booley.harness.standalone_worker import StandaloneRequest, submit
+    def start(self, worktree: Path, kind: str, name: str, argv: tuple[str, ...]) -> str:
+        """Start the Standalone Job; return its run ID. ``OSError`` if it cannot be recorded."""
+        from booley.harness.standalone_job import StandaloneRequest, submit
 
-        run_id = submit(self._booley_dir, StandaloneRequest(worktree, kind, name, argv))
-        return json.dumps([str(standalone_jobs_dir(self._booley_dir)), run_id])
+        return submit(self._booley_dir, StandaloneRequest(worktree, kind, name, argv))
+
+
+@dataclass(frozen=True)
+class ReviewCheck:
+    """The argument check and the reads the review shows: the shell's rejection or the run's facts.
+
+    ``uncommitted`` is a string when the changes cannot be counted.
+    """
+
+    error: str = ""
+    facts: RunFacts | None = None
+    uncommitted: int | str = 0
+
+
+def review_check(
+    launcher: Launcher, worktree: Path, kind: str, name: str, argv: tuple[str, ...]
+) -> ReviewCheck:
+    """The argument check, then (when it passes) the uncommitted count the review shows."""
+    from booley.core.booley_layout import BooleyLayoutError
+    from booley.harness.dashboard.git_worktrees import WorktreeGitError
+
+    result = launcher.check(worktree, kind, name, argv)
+    if result.facts is None:
+        return ReviewCheck(result.error or NO_FACTS)
+    try:
+        uncommitted: int | str = launcher.uncommitted(worktree)
+    except (WorktreeGitError, BooleyLayoutError) as exc:
+        uncommitted = str(exc)
+    return ReviewCheck("", result.facts, uncommitted)
 
 
 def _load_endpoint(base: type[_Endpoint], name: str) -> _Endpoint:
@@ -380,7 +374,7 @@ def main(argv: list[str]) -> int:
     parser = build_cli_parser(flow, CliInvocation())
     # The worktree chooses the Project: a selector would send the Job elsewhere.
     if tail_project_selections(parser, typed):
-        parser.error("the worktree chooses the Project; remove -C/--project/--work-dir")
+        parser.error("the worktree chooses the Project; remove -C/--project")
     try:
         request, _quiet = prepare_request(flow, typed, CliInvocation())
     except SystemExit as exit_request:
@@ -403,7 +397,7 @@ def run_choice(settings: AgentSettings, name: str) -> tuple[str, str]:
     ``[models]`` fallback list: its first entry the launch's no-model-call skip rule accepts.
     ``ValueError`` (with every entry's reason) when no entry is usable.
     """
-    from booley.runtime.model_fallback import entry_skip_reason
+    from booley.runtime.agents import entry_skip_reason
 
     candidates = settings.model_candidates(name)
     if candidates is None:
@@ -420,15 +414,16 @@ def run_choice(settings: AgentSettings, name: str) -> tuple[str, str]:
 def agent_note(worktree: Path, name: str) -> str:
     """The form's note: the model and Agent CLI *name* runs on in *worktree*, or why that cannot be read.
 
-    Read in this process from the worktree's settings. It is a preview: the review screen's
-    lines come from the check child, which has the worker's environment.
+    Read in this process from the worktree's settings, with the launch's pick of an unnamed
+    default CLI. It is a preview: the review screen's lines come from the check child,
+    which has the worker's environment.
     """
     from booley.config.agent import worktree_agent_settings
-    from booley.harness.dashboard.review import model_line
     from booley.harness.dashboard.targets import first_line
+    from booley.runtime.agents import launch_settings
 
     try:
-        return model_line(*run_choice(worktree_agent_settings(worktree), name))
+        return model_line(*run_choice(launch_settings(worktree_agent_settings(worktree)), name))
     except (OSError, ValueError, RuntimeError) as exc:
         return f"Cannot read the agent settings: {type(exc).__name__}: {first_line(exc)}"
 
@@ -443,7 +438,7 @@ def _agent_facts(name: str, asked_ms: int, timeout_ms: int) -> dict[str, Any]:
     from booley.config.agent import set_agent_settings, wire_auth, worktree_agent_settings
     from booley.harness.dashboard.targets import first_line
     from booley.runtime import auth_token
-    from booley.runtime.agent_config import get_backend_config
+    from booley.runtime.agents import get_backend_config
 
     facts: dict[str, Any] = {
         "model": "",
@@ -455,8 +450,9 @@ def _agent_facts(name: str, asked_ms: int, timeout_ms: int) -> dict[str, Any]:
         "warning": "",
     }
     try:
-        settings = worktree_agent_settings(Path.cwd())
-        set_agent_settings(settings)
+        set_agent_settings(worktree_agent_settings(Path.cwd()))
+        # The backend config resolves a launch-picked default CLI as the worker will.
+        settings = get_backend_config().settings
         model, cli = run_choice(settings, name)
         policy = settings.auth_for(cli)
         # ``visitor`` shows as ``auto``, the ``BOOLEY_PRIMARY_AUTH`` spelling a hand-written spec uses.
@@ -480,7 +476,7 @@ def _agent_facts(name: str, asked_ms: int, timeout_ms: int) -> dict[str, Any]:
 def _check_specialist(name: str, typed: list[str]) -> int:
     """Parse *typed* as ``booley specialist <name>`` would and print how the Job is admitted.
 
-    The wizard writes these words from a form that never offers a Project selector, help
+    The Run form writes these words and never offers a Project selector, help
     or ``--dry-run``, so the parse is the whole argument check; the Agent CLI's auth check
     and the timeout the run will use follow it (see :class:`SpecialistFacts`).
     """

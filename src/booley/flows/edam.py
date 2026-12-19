@@ -1,4 +1,4 @@
-"""Edalize invocation layer for built-in Booley Flows (ADR 0019).
+"""Edalize invocation layer for built-in Booley Flows.
 
 Booley stops hand-writing per-EDA-tool invocation (raw ``verilator``/``yosys``
 command lines, ``.tcl``/``.ys`` templates) and instead resolves each run into
@@ -7,13 +7,12 @@ turns into the EDA-tool-specific command. Edalize owns *how an EDA tool is
 invoked*;
 Booley keeps everything around it:
 
-  * EDAM generation — built here, from a resolved Booley config (0019 dec. 3).
-    Phase 2 (ADR 0022) supersedes this with ``fusesoc run --setup``; the
-    flow-invocation half (``configure`` + command builders) stays.
-  * command execution — via ``BooleyFlow._execute`` inside the Sandbox
-    (0019 dec. 5).
+  * EDAM generation — built here from a resolved Booley config, superseded by
+    ``fusesoc run --setup`` for FuseSoC-backed Flows while the flow-invocation
+    half (``configure`` + command builders) stays.
+  * command execution — via ``BooleyFlow._execute`` inside the Sandbox.
   * result interpretation — sentinel scraping / metric extraction stays in each
-    Flow (0019 dec. 4). This module is invocation only.
+    Flow. This module is invocation only.
 
 Flow-API model (edalize 0.6.8, empirically confirmed):
     edam = {
@@ -27,7 +26,7 @@ Flow-API model (edalize 0.6.8, empirically confirmed):
     # configure() writes <dir>/{Makefile, <name>.vc} — pure file generation,
     # in-process, inside the trust zone. Booley then runs `make` in <dir>.
 
-Security (0019 dec. 6):
+Security:
   * every file entry must resolve **under the workspace root** —
     ``EdamSecurityError`` otherwise;
   * free-form Edalize option fields (``verilator_options`` etc.) pass straight
@@ -43,16 +42,19 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Any, NamedTuple
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
-from booley.flows.target_parameters import ParameterValue
-from booley.runtime.file_lock import (
+from booley.core.build_paths import (
+    WORK_ROOT_STAMP_SUFFIX,
+    work_root_lock_path,
+    write_build_tree_stamp,
+)
+from booley.core.directories import make_directories
+from booley.core.file_lock import (
     LockContentionError,
     acquire_file_lock,
     release_file_lock,
     wait_for_file_lock,
 )
-from booley.runtime.filesystem_utils import make_directories
+from booley.flows.target_parameters import ParameterValue
 from booley.runtime.platform_paths import posix_relpath
 
 logger = logging.getLogger(__name__)
@@ -111,16 +113,7 @@ _ALLOWED_FLOW_OPTIONS: dict[str, frozenset[str]] = {
         }
     ),
     "lint": frozenset({"tool", "verilator_options"}),
-    "vivado": frozenset(
-        {
-            "tool",
-            "part",
-            "pnr",
-            "synth",
-            "jobs",
-            "vivado-settings",
-        }
-    ),
+    "vivado": frozenset({"tool", "part", "pnr", "synth", "jobs", "vivado-settings"}),
     # Yosys ASIC-synth has no dedicated flow in edalize 0.6.8 → generic flow
     # with a custom node graph (Phase-0 residual). Kept permissive but bounded.
     "generic": frozenset(
@@ -151,11 +144,7 @@ def _validate_flow_options(flow: str, flow_options: dict[str, Any]) -> dict[str,
     return dict(flow_options)
 
 
-def _confined_path(
-    path: Path,
-    workspace_root: Path,
-    relative_to: Path | None,
-) -> str:
+def _confined_path(path: Path, workspace_root: Path, relative_to: Path | None) -> str:
     """Confine *path* to *workspace_root* and return its Edalize ``name``.
 
     The path is always ``resolve()``-d and required to live under the
@@ -169,9 +158,7 @@ def _confined_path(
     """
     resolved = Path(path).resolve()
     root = Path(workspace_root).resolve()
-    # A file behind a symlinked Booley Directory entry (a Codespace's /work/.booley)
-    # counts as inside when named through the entry; any other link out is refused.
-    if not lexical_booley_path(root / BOOLEY_DIR_NAME, resolved).is_relative_to(root):
+    if not resolved.is_relative_to(root):
         raise EdamSecurityError(f"file {resolved} is outside the workspace root {root}")
     if relative_to is not None:
         # This relative name lands in a .vc/Makefile consumed inside the Linux
@@ -208,16 +195,8 @@ def _define_param(define: str) -> tuple[str, dict[str, Any]]:
     if "=" in define:
         name, value = define.split("=", 1)
         datatype, val = _infer_datatype(value)
-        return name.strip(), {
-            "datatype": datatype,
-            "paramtype": "vlogdefine",
-            "default": val,
-        }
-    return define.strip(), {
-        "datatype": "bool",
-        "paramtype": "vlogdefine",
-        "default": True,
-    }
+        return name.strip(), {"datatype": datatype, "paramtype": "vlogdefine", "default": val}
+    return define.strip(), {"datatype": "bool", "paramtype": "vlogdefine", "default": True}
 
 
 def _vlogparam(value: Any) -> dict[str, Any]:
@@ -313,12 +292,7 @@ def build_edam(
 
     file_entries: list[dict[str, Any]] = []
     for f in files:
-        file_entries.append(
-            {
-                "name": _confined_path(f.path, root, rel),
-                "file_type": f.file_type,
-            }
-        )
+        file_entries.append({"name": _confined_path(f.path, root, rel), "file_type": f.file_type})
     for inc in include_dirs or []:
         inc_name = _confined_path(Path(inc), root, rel)
         file_entries.append(
@@ -406,19 +380,13 @@ def configure(flow: str, edam: dict[str, Any], work_root: Path | str) -> Path:
     return root
 
 
-def _work_root_lock_path(work_root: Path) -> Path:
-    root = work_root.resolve()
-    return root.parent / ".locks" / f"{root.name}.lock"
-
-
 @contextmanager
 def _work_root_lease_context(
-    work_root: Path | str,
-    acquire: Callable[[IO[Any]], bool],
+    work_root: Path | str, acquire: Callable[[IO[Any]], bool]
 ) -> Iterator[Path | None]:
     """Apply one acquisition policy to a safely managed work-root lock."""
     root = Path(work_root).resolve()
-    lock_path = _work_root_lock_path(root)
+    lock_path = work_root_lock_path(root)
     try:
         make_directories(lock_path.parent)
         handle = lock_path.open("a+", encoding="utf-8")
@@ -432,6 +400,7 @@ def _work_root_lease_context(
         if not acquired:
             yield None
             return
+        write_build_tree_stamp(lock_path.with_name(f"{root.name}{WORK_ROOT_STAMP_SUFFIX}"))
         try:
             yield root
         finally:
@@ -458,10 +427,7 @@ def try_work_root_lease(work_root: Path | str) -> Iterator[Path | None]:
 
 @contextmanager
 def work_root_lease(
-    work_root: Path | str,
-    *,
-    timeout_s: float,
-    on_wait: Callable[[], None] | None = None,
+    work_root: Path | str, *, timeout_s: float, on_wait: Callable[[], None] | None = None
 ) -> Iterator[Path]:
     """Own one mutable Edalize work root for the protected operation."""
 

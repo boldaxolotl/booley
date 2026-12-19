@@ -1,0 +1,150 @@
+{
+ "https://api.github.com/repos/boldaxolotl/booley/git/ref/tags/v1.2.10": {
+  "body": {
+   "object": {
+    "type": "tag",
+    "sha": "ffffffffffffffffffffffffffffffffffffffff"
+   }
+  }
+ },
+ "https://api.github.com/repos/boldaxolotl/booley/git/tags/ffffffffffffffffffffffffffffffffffffffff": {
+  "body": {
+   "object": {
+    "type": "commit",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  }
+ },
+ "https://raw.githubusercontent.com/boldaxolotl/booley/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/CHANGELOG.md": {
+  "body": "# Changelog\n\n## Unreleased\n\n## 1.2.10 - 30 NOV 2026\n\n### Bug fixes\n\n- Fixed the tagged thing.\n\n## 1.2.9 - 23 NOV 2026\n\n- An earlier fix.\n"
+ },
+ "https://raw.githubusercontent.com/boldaxolotl/booley/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/VERSION": {
+  "body": "1.2.10\n"
+ },
+ "https://api.github.com/repos/boldaxolotl/booley/actions/workflows/publish.yml/runs?branch=v1.2.10&event=push&per_page=1": {
+  "body": {
+   "total_count": 1,
+   "workflow_runs": [
+    {
+     "id": 21,
+     "event": "push",
+     "head_branch": "v1.2.10",
+     "path": ".github/workflows/publish.yml",
+     "status": "completed",
+     "conclusion": "success",
+     "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "created_at": "2026-11-30T10:00:00Z",
+     "run_started_at": "2026-11-30T10:00:00Z"
+    }
+   ]
+  }
+ },
+ "https://api.github.com/repos/boldaxolotl/booley/actions/workflows/docker-publish.yml/runs?branch=v1.2.10&event=push&per_page=1": {
+  "body": {
+   "total_count": 1,
+   "workflow_runs": [
+    {
+     "id": 22,
+     "event": "push",
+     "head_branch": "v1.2.10",
+     "path": ".github/workflows/docker-publish.yml",
+     "status": "completed",
+     "conclusion": "success",
+     "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "created_at": "2026-11-30T10:00:00Z",
+     "run_started_at": "2026-11-30T10:00:00Z"
+    }
+   ]
+  }
+ },
+ "https://api.github.com/repos/boldaxolotl/booley/actions/runs/22/jobs?filter=latest&per_page=100": {
+  "body": {
+   "total_count": 3,
+   "jobs": [
+    {
+     "name": "Build",
+     "status": "completed",
+     "conclusion": "success"
+    },
+    {
+     "name": "PicoRV32 demo flows",
+     "status": "completed",
+     "conclusion": "success"
+    },
+    {
+     "name": "Promote",
+     "status": "completed",
+     "conclusion": "failure"
+    }
+   ]
+  }
+ },
+ "https://pypi.org/simple/booley-rtl/": {
+  "body": {
+   "versions": [
+    "1.2.9",
+    "1.2.10"
+   ]
+  }
+ },
+ "https://api.github.com/repos/boldaxolotl/booley/releases?per_page=100&page=1": {
+  "body": [
+   {
+    "tag_name": "v1.2.11",
+    "draft": false,
+    "body": "A newer release.\n",
+    "assets": []
+   },
+   {
+    "tag_name": "v1.2.10",
+    "draft": false,
+    "body": "\n### Bug fixes\n\n- Fixed the tagged thing.\n\n",
+    "assets": [
+     {
+      "name": "booley_rtl-1.2.10-py3-none-any.whl",
+      "state": "uploaded"
+     },
+     {
+      "name": "booley_rtl-1.2.10.tar.gz",
+      "state": "uploaded"
+     },
+     {
+      "name": "bwave-v1.2.10-linux-x86_64.tar.gz",
+      "state": "uploaded"
+     },
+     {
+      "name": "SHA256SUMS",
+      "state": "uploaded"
+     },
+     {
+      "name": "THIRD_PARTY_NOTICES.md",
+      "state": "uploaded"
+     }
+    ]
+   }
+  ]
+ },
+ "https://github.com/boldaxolotl/booley/releases/download/v1.2.10/SHA256SUMS": {
+  "body": "93069ca46a16a8803c8ffec727d4d4948affbb9c2bd05bcdb406cee58d6ac61b  bwave-v1.2.10-linux-x86_64.tar.gz\n"
+ },
+ "https://ghcr.io/token?scope=repository:boldaxolotl/booley-sandbox:pull&service=ghcr.io": {
+  "body": {
+   "token": "registry-token"
+  }
+ },
+ "https://ghcr.io/v2/boldaxolotl/booley-sandbox/manifests/1.2.10": {
+  "body": {
+   "schemaVersion": 2
+  }
+ },
+ "https://ghcr.io/token?scope=repository:boldaxolotl/booley-sandbox-riscv:pull&service=ghcr.io": {
+  "body": {
+   "token": "registry-token"
+  }
+ },
+ "https://ghcr.io/v2/boldaxolotl/booley-sandbox-riscv/manifests/1.2.10": {
+  "body": {
+   "schemaVersion": 2
+  }
+ }
+}

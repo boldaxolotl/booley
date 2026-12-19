@@ -8,13 +8,13 @@ what a resolvable Target is: each selector is selected through the Project's
 runs inside the Sandbox for every selectable Target, and exactly one bounded
 verdict per selected Target is required back (missing, incomplete, duplicate or
 malformed evidence fails). A failing Target carries an always-shown excerpt of
-its error. An unavailable Sandbox runtime skips.
+its error.
 
 Permitted effects: reads ``.core`` files through ``TargetCatalog``; runs one
-``python3 -c`` resolver through the request's Sandbox command builder
-(600-second timeout), which may start the Project's Sandbox; the resolver writes
-FuseSoC build trees under the checkout's Booley Directory at
-``runtime/doctor/core-resolve/<key>``.
+``python3 -c`` resolver in place in the current Sandbox (600-second timeout) and
+never starts a Sandbox; creates the checkout's ``build/`` holding its
+``.gitignore``; the resolver writes FuseSoC build trees under the checkout's
+Booley Directory at ``build/core-resolve/<key>``.
 """
 
 from __future__ import annotations
@@ -22,12 +22,13 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.audit.output_excerpt import output_excerpt_lines
+from booley.core.booley_dir_parts import DOCTOR_CORE_RESOLVE
 from booley.core.boundary import (
     BoundaryError,
     require_bool,
@@ -35,10 +36,10 @@ from booley.core.boundary import (
     require_list,
     require_str,
 )
-from booley.fusesoc.fusesoc_registry import FuseSocError, unprovided_dependency_hint
-from booley.runtime import session_runtime
+from booley.core.build_paths import prepare_work_roots
+from booley.fusesoc.target_sources import unprovided_dependency_hint
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 
 __all__ = ["CoreResolutionRequest", "CoreResolutionResult", "inspect_core_resolution"]
 
@@ -55,8 +56,6 @@ class CoreResolutionRequest:
 
     project_root: Path  # the Project Root whose .core files declare the Targets
     selectors: tuple[str, ...]  # Doctor's seed Target selectors, in matrix order
-    runtime_available: bool  # whether the Sandbox runtime can be entered
-    sandbox_command: Callable[[list[str]], list[str]]  # lazy Sandbox entry for one argv
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,9 +74,6 @@ def inspect_core_resolution(request: CoreResolutionRequest) -> CoreResolutionRes
     are not configured merely to produce advisory notes.
     """
     findings = Findings()
-    if not request.runtime_available:
-        findings.skip(".core resolvability skipped - Sandbox runtime unavailable")
-        return CoreResolutionResult(findings.report(), ())
     catalog = TargetCatalog.build(request.project_root)
     refs: dict[str, TargetHandle] = {}
     for selector in request.selectors:
@@ -102,12 +98,20 @@ def _resolution_hint(catalog: TargetCatalog, handle: TargetHandle) -> str:
     return f"fix {handle.core_file.name} (declares Target '{handle.name}') or its depends graph"
 
 
+_CORE_RESOLVE_CHECK_ID = "core.resolve"
+
+
 def _report_target(findings: Findings, name: str, ok: bool, err: str, hint: str = "") -> None:
     """Grade one Doctor-selected Target resolution; *hint* is the FAIL's fix."""
     if ok:
         findings.pass_(f".core Target '{name}' resolves")
         return
-    findings.fail(f".core Target '{name}' fails to resolve", hint)
+    findings.fail(
+        f".core Target '{name}' fails to resolve",
+        hint,
+        check_id=_CORE_RESOLVE_CHECK_ID,
+        subject=name if name.strip() else None,
+    )
     # A failure's excerpt is the evidence the reader needs: shown always. The
     # Sandbox resolver's message already ends with the hint the FAIL shows.
     for line in output_excerpt_lines(err.removesuffix(f"\n{hint}")):
@@ -123,21 +127,21 @@ def _execute(
     """Run the resolver once in the Sandbox and grade what it printed."""
     payload = json.dumps(_payload(refs), separators=(",", ":"))
     try:
-        command = request.sandbox_command(["python3", "-c", _CORE_RESOLVE_SNIPPET, payload])
+        # The snippet's FuseSoC trees go below ``build/``: create it holding its ``.gitignore``.
+        prepare_work_roots(request.project_root)
         proc = subprocess.run(
-            command,
+            ["python3", "-c", _CORE_RESOLVE_SNIPPET, payload],
             cwd=request.project_root,
             capture_output=True,
             text=True,
             timeout=_CORE_RESOLVE_TIMEOUT_S,
             check=False,
         )
-    except session_runtime.RecoveryPendingError as exc:
-        findings.skip(f".core resolvability skipped - {exc}")
-        return ()
-    except (OSError, subprocess.SubprocessError, session_runtime.SessionError) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         findings.fail(
-            f".core resolvability could not complete in the Sandbox: {exc}", "check the Sandbox"
+            f".core resolvability could not complete in the Sandbox: {exc}",
+            "check the Sandbox",
+            check_id=_CORE_RESOLVE_CHECK_ID,
         )
         return ()
     return _grade(proc, refs, findings, catalog)
@@ -177,30 +181,37 @@ def _grade(
         findings.fail(
             ".core resolvability produced incomplete Sandbox evidence",
             "check the Sandbox / FuseSoC",
+            check_id=_CORE_RESOLVE_CHECK_ID,
         )
         return ()
 
 
-# Sandbox-side resolver: resolve the host-selected Targets in one command and
+# Sandbox-side resolver: resolve the Doctor-selected Targets in one command and
 # emit a machine-readable JSON verdict line the owner parses back into checks.
-# Kept as a module constant so the quoting is auditable in one place.
+# Kept as a module constant so the quoting is auditable in one place. The row's
+# relative path is formatted in, so the snippet imports no row that an older
+# Booley installed for ``python3`` lacks.
+_CORE_RESOLVE_RELATIVE = DOCTOR_CORE_RESOLVE.under(PurePosixPath()).as_posix()
 _CORE_RESOLVE_SNIPPET = (
     "import json, os, sys\n"
     "from pathlib import Path\n"
-    "from booley.runtime.booley_dir import resolve_checkout_booley_dir\n"
-    "from booley.fusesoc import fusesoc_registry as fr\n"
+    "from booley.core.booley_dir import BooleyPaths\n"
+    "from booley.fusesoc import target_setup\n"
     "from booley.targets.catalog import TargetCatalog\n"
+    "from booley.targets.domain import FuseSocError\n"
     "root = os.getcwd()\n"
     "catalog = TargetCatalog.build(root)\n"
     "targets = json.loads(sys.argv[1])\n"
     "out = []\n"
     "for target in targets:\n"
     "    selector = target['selector']\n"
-    "    br = resolve_checkout_booley_dir(Path(root)) / 'runtime/doctor/core-resolve' / target['build_key']\n"
+    "    br = BooleyPaths.for_checkout(Path(root)).checkout_dir / "
+    + repr(_CORE_RESOLVE_RELATIVE)
+    + " / target['build_key']\n"
     "    try:\n"
-    "        fr.resolve_target_handle(catalog.select(selector), build_root=br)\n"
+    "        target_setup.resolve_target_handle(catalog.select(selector), build_root=br)\n"
     "        out.append({'selector': selector, 'ok': True})\n"
-    "    except fr.FuseSocError as exc:\n"
+    "    except FuseSocError as exc:\n"
     "        out.append({'selector': selector, 'ok': False, 'err': str(exc)})\n"
     "print('[[CORE_RESOLVE_JSON]]' + json.dumps(out))\n"
 )

@@ -1,7 +1,10 @@
 """Warning identities are required before findings reach a rendering caller."""
 
+import importlib.util
+
 import pytest
 
+from booley.audit import eda_environment, host_environment
 from booley.audit.diagnostic_results import (
     DiagnosticDetail,
     DiagnosticFinding,
@@ -47,10 +50,68 @@ def test_detail_is_verbose_only_unless_marked() -> None:
     findings = Findings()
     findings.pass_("first")
     findings.detail("hidden unless verbose")
-    findings.fail("second", "fix it")
+    findings.fail("second", "fix it", check_id="core.resolve", subject="sim_fast")
     findings.detail("always shown", verbose_only=False)
 
-    assert findings.report().details == (
+    report = findings.report()
+    assert (report.findings[1].check_id, report.findings[1].subject) == (
+        "core.resolve",
+        "sim_fast",
+    )
+    assert report.details == (
         DiagnosticDetail(1, "hidden unless verbose", True),
         DiagnosticDetail(2, "always shown", False),
     )
+
+
+def test_merge_reports_shifts_detail_offsets():
+    """DiagnosticReport.merge shifts positive detail offsets without misattaching zero-offset details."""
+    first = Findings()
+    first.pass_("first pass", check_id="sandbox.runtime-marker")
+    first.detail("after first")
+    second = Findings()
+    second.detail("leading detail")
+    second.pass_("second pass")
+    second.detail("after second")
+
+    merged = DiagnosticReport.merge(first.report(), second.report())
+    assert [f.message for f in merged.findings] == ["first pass", "second pass"]
+    assert [(d.after_finding, d.message) for d in merged.details] == [
+        (1, "after first"),
+        (0, "leading detail"),
+        (2, "after second"),
+    ]
+
+
+def test_findings_add_extend_and_failure_report() -> None:
+    failure = DiagnosticReport.failure("broken config", "repair config")
+    assert failure == DiagnosticReport(
+        (DiagnosticFinding(Severity.FAIL, "broken config", "repair config"),)
+    )
+
+    first = Findings()
+    first.add(DiagnosticFinding(Severity.PASS, "first pass"))
+    first.detail("after first")
+
+    second = Findings()
+    second.detail("leading detail")
+    second.warn("risky", "fix risky", check_id="config.ignored-key", subject="a.b")
+    second.detail("after second")
+
+    first.extend(second.report())
+    first.extend(failure)
+    combined = first.report()
+    assert [f.message for f in combined.findings] == ["first pass", "risky", "broken config"]
+    assert [(d.after_finding, d.message) for d in combined.details] == [
+        (1, "after first"),
+        (0, "leading detail"),
+        (2, "after second"),
+    ]
+
+
+def test_duplicate_audit_finding_hierarchies_are_retired() -> None:
+    assert importlib.util.find_spec("booley.audit.config_common") is None
+    for name in ("EnvironmentSeverity", "EnvironmentFinding"):
+        assert not hasattr(host_environment, name)
+    for name in ("EdaFindingSeverity", "EdaEnvironmentFinding"):
+        assert not hasattr(eda_environment, name)

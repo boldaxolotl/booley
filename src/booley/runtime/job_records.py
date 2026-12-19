@@ -35,6 +35,7 @@ from pathlib import Path
 from time import time as wall_clock
 from typing import Any
 
+from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.boundary import (
     BoundaryError,
     require_dict,
@@ -42,10 +43,10 @@ from booley.core.boundary import (
     require_list,
     require_str,
 )
+from booley.core.exit_codes import EXIT_CANCELLED
+from booley.core.sharing_retry import read_file_bytes, replace_file, unlink_file
+from booley.core.timefmt import parse_timestamp
 from booley.runtime.display_identity import DisplayScope
-from booley.runtime.filesystem_utils import read_file_bytes, replace_file
-from booley.runtime.mount_history import translate_stored_path
-from booley.runtime.timefmt import parse_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -81,8 +82,7 @@ class JobRecordError(RuntimeError):
 class JobRecord:
     """On-disk record of one detached endpoint run.
 
-    ``pid`` is the child subprocess PID — the same PID the child stamps into its
-    ``endpoint_start`` display event, so it is authoritative for liveness and lets a
+    ``pid`` is the child subprocess PID, so it is authoritative for liveness and lets a
     restarted server tell "still running" from "crashed" without the in-memory
     task.  It is ``None`` only in the sliver between record creation and process
     spawn (the record is written twice: once at submit, once the PID is known).
@@ -107,13 +107,16 @@ class JobRecord:
     run_started_at: str | None = None
     schema: int = 2
     work_dir: str | None = None
-    session_key: str | None = None
     process_identity: dict[str, Any] | None = None
     ended_at: str | None = None
     # The agent that started the Job (see ``booley.mcp.job_ownership``) and when
     # that owner first read the final result; None for records that predate them.
     owner: str | None = None
     read_at: str | None = None
+    # The agent client that started the Job and its thread (Claude: the T3 Code thread);
+    # None for records that predate them or a caller without a thread.
+    client: str | None = None
+    thread: str | None = None
     # Directory holding this Job's ``flow-reports/`` and ``mcp-tool-reports/`` when it is
     # not the records root's parent (a Standalone Job's records live elsewhere).
     report_root: str | None = None
@@ -134,11 +137,6 @@ class JobRecord:
         known: dict[str, Any] = {f: d.get(f) for f in cls.__dataclass_fields__}
         if known.get("display_scope") is not None:
             known["display_scope"] = DisplayScope.parse(known["display_scope"])
-        for key in ("work_dir", "report_root"):
-            if isinstance(known.get(key), str):
-                known[key] = translate_stored_path(
-                    known[key], record=f"Job record {known.get('run_id')}"
-                )
         return cls(**{k: v for k, v in known.items() if v is not None})
 
 
@@ -147,7 +145,7 @@ def _validate_envelope(data: dict[str, Any]) -> None:
     schema = data.get("schema", 1)
     if require_int(schema, field="Job schema") <= 0:
         raise BoundaryError("Job schema must be positive")
-    for key in ("work_dir", "session_key", "report_root"):
+    for key in ("work_dir", "report_root", "client", "thread"):
         if data.get(key) is not None:
             require_str(data, key)
 
@@ -164,7 +162,13 @@ def target_arg(argv: list[str]) -> str | None:
 
 def terminal_status(exit_code: int, timed_out: bool) -> str:
     """Map a finished subprocess outcome to a terminal job status."""
-    return STATUS_DONE if (exit_code == 0 and not timed_out) else STATUS_FAILED
+    if timed_out:
+        return STATUS_FAILED
+    if exit_code == 0:
+        return STATUS_DONE
+    if exit_code == EXIT_CANCELLED:
+        return STATUS_CANCELLED
+    return STATUS_FAILED
 
 
 def make_run_id(endpoint: str, started_compact: str, counter: int) -> str:
@@ -187,6 +191,23 @@ def job_log_path(run_id: str, root: Path | None) -> Path | None:
     reader of the jobs root ignores. ``None`` without a root, like a record.
     """
     return (root / run_id / "job.log") if root is not None else None
+
+
+def job_report_path(run_id: str, root: Path) -> Path:
+    """Location of the report a Job without a Flow report directory keeps beside its record."""
+    return root / run_id / "report.json"
+
+
+def publish_job_report(run_id: str, root: Path, document: dict[str, Any]) -> None:
+    """Keep *document*, as ``--json`` prints it, as the Job's report; best effort.
+
+    ``OSError`` is suppressed: without the file the Job only has no Report link.
+    """
+    path = job_report_path(run_id, root)
+    content = (json.dumps(document, indent=2) + "\n").encode("utf-8")
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_replace_bytes(path, content, mode=None)
 
 
 def write_record_strict(rec: JobRecord, root: Path | None) -> None:
@@ -236,11 +257,23 @@ def read_record(run_id: str, root: Path | None) -> JobRecord | None:
     except FileNotFoundError:
         return None
     try:
-        data = require_dict(json.loads(raw.decode("utf-8")), field="Job record")
-        return JobRecord.from_dict(data)
+        return _decode_record(raw)
     except (json.JSONDecodeError, TypeError, ValueError):
         logger.warning("Malformed job record at %s", path, exc_info=True)
         return None
+
+
+def parse_record(raw: bytes) -> JobRecord | None:
+    """Parse one record file's bytes; ``None`` when they are not a well-formed record."""
+    try:
+        return _decode_record(raw)
+    except (json.JSONDecodeError, JobRecordError, TypeError, ValueError):
+        return None
+
+
+def _decode_record(raw: bytes) -> JobRecord:
+    data = require_dict(json.loads(raw.decode("utf-8")), field="Job record")
+    return JobRecord.from_dict(data)
 
 
 def delete_record(run_id: str, root: Path | None) -> None:
@@ -249,7 +282,7 @@ def delete_record(run_id: str, root: Path | None) -> None:
     if path is None:
         return
     try:
-        path.unlink(missing_ok=True)
+        unlink_file(path, missing_ok=True)
     except OSError:
         logger.debug("Failed to remove job record %s", run_id, exc_info=True)
 
@@ -333,29 +366,7 @@ def validate_record(record: JobRecord, *, now: float | None = None) -> None:
             raise BoundaryError("Job run_started_at precedes started_at")
 
 
-def strict_records(root: Path | None) -> list[JobRecord]:
-    """Read every record or fail closed when any durable entry is malformed."""
-    if root is None or not root.is_dir():
-        return []
-    records: list[JobRecord] = []
-    malformed: list[str] = []
-    for path in root.glob("*.json"):
-        try:
-            record = read_record(path.stem, root)
-            if record is None:
-                raise BoundaryError("record is unreadable")
-            validate_record(record)
-        except (BoundaryError, JobRecordError, OSError, TypeError, ValueError) as exc:
-            malformed.append(f"{path.name}: {exc}")
-        else:
-            records.append(record)
-    if malformed:
-        detail = "; ".join(sorted(malformed))
-        raise JobRecordError(f"malformed Job records require repair or removal: {detail}")
-    return records
-
-
-def _proc_cmdline(pid: int) -> list[str] | None:
+def proc_cmdline(pid: int) -> list[str] | None:
     """argv of a live process from /proc, or None when unavailable.
 
     None (non-Linux, permission, or a raced exit) means "cannot judge" — the
@@ -375,7 +386,7 @@ def derive_status(
     is_pid_alive: Callable[[int], bool],
     *,
     now: float | None = None,
-    read_cmdline: Callable[[int], list[str] | None] = _proc_cmdline,
+    read_cmdline: Callable[[int], list[str] | None] = proc_cmdline,
 ) -> str:
     """Best-effort status for a record whose in-memory task is gone.
 
@@ -428,10 +439,7 @@ def derive_status(
 
 
 def is_active(
-    rec: JobRecord,
-    is_pid_alive: Callable[[int], bool],
-    *,
-    now: float | None = None,
+    rec: JobRecord, is_pid_alive: Callable[[int], bool], *, now: float | None = None
 ) -> bool:
     """Return whether a record still represents running or spawning work."""
     if rec.status != STATUS_RUNNING:

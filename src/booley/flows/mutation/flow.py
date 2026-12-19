@@ -29,26 +29,29 @@ import json
 import logging
 import math
 import os
+import re
+import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Literal
 from urllib.parse import quote
 
-from booley.config.project_config import load_test_configuration_field, lookup_target_section
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.config.project_config import load_test_configuration_field
+from booley.core.atomic_files import Durability, atomic_write_text
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError
+from booley.core.directories import make_directories
+from booley.core.sharing_retry import replace_file
 from booley.flows import artifacts as _artifacts
 from booley.flows import tool_runs
-from booley.flows.base import BuiltinFlow
+from booley.flows.base import BuiltinFlow, SubprocessResult
 from booley.flows.cli_help import CliHelp, SurfaceHelp
-from booley.flows.eda_failures import new_attempt_token
 from booley.flows.flow_config import tb_top_for_target
 from booley.flows.job_estimates import JobRequest, sim_job_request
 from booley.flows.job_resources import ResourceLabel, judged_commands
@@ -70,58 +73,36 @@ from booley.flows.mutation.generator import (
 )
 from booley.flows.mutation.memory_claims import CampaignClaims, MutationInvocation
 from booley.flows.mutation.metrics import mutation_metrics_detail
-from booley.flows.mutation.operators import (
-    MutantGeneratorError,
-    SourceParseError,
-)
+from booley.flows.mutation.operators import MutantGeneratorError, SourceParseError
 from booley.flows.mutation.request import MutationRequest
 from booley.flows.mutation.score import default_min_detected
 from booley.flows.mutation.snippet import detection_snippet, tail, tail_snippet
 from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
+from booley.flows.plan import FlowPlan, WorkUnitPlan, normalize_plan_path, stable_unit_id
 from booley.flows.prepared_invocation import PreparedInvocation
-from booley.flows.sim.adapter_contract import AdapterKind, PreparedSimulationWork
-from booley.flows.sim.adapter_transport import (
-    AdapterTransportError,
-    AdapterTransportIdentity,
-    partial_result_identity,
-    read_adapter_result,
-    work_transport_identity,
-)
-from booley.flows.sim.backends.cocotb_results import (
+from booley.flows.run_log import persist_run_log
+from booley.flows.sim.execution import (
+    SIM_INFRA_ERROR_PREFIX,
     STATE_OK,
     TIMEOUT_ACTIVE_DETAIL,
     VERDICT_FAIL,
     VERDICT_PASS,
     CocotbResults,
-    parse_results_line,
-)
-from booley.flows.sim.build import (
     PreparedSimulationBuild,
-    prepare_simulation_build,
-    simulation_build_environment,
-)
-from booley.flows.sim.config import (
-    literal_run_cwd_problem,
-    resolve_run_cwd,
-    resolve_sim_sentinels,
-    resolve_trace_files,
-)
-from booley.flows.sim.execution.composition import prepare_adapter_invocation
-from booley.flows.sim.execution.engine import (
-    launch_environment,
-    simulation_plusargs,
-    target_test_plan,
-)
-from booley.flows.sim.result import (
-    SIM_INFRA_ERROR_PREFIX,
+    ProcessInvoker,
+    SimulationBuildHandle,
+    SimulationBuildPreparationError,
+    SimulationExecution,
+    SimulationLaunch,
+    SimulationOptions,
     has_infra_error,
     has_simulation_timeout,
-)
-from booley.flows.sim.run_guard import DEFAULT_SIM_TIME_GRACE_S, unstaged_runtime_input_diagnostic
-from booley.flows.sim.runtime_inputs import (
-    RuntimeInputError,
-    declared_runtime_inputs,
-    materialize_runtime_inputs,
+    literal_run_cwd_problem,
+    parse_results_line,
+    resolve_pre_sim_build_access,
+    simulation_target_slots,
+    target_test_plan,
+    unstaged_runtime_input_diagnostic,
 )
 from booley.flows.simulator_family import matching_eda_tool, normalize_eda_tool
 from booley.flows.source_paths import ProjectSourcePaths
@@ -132,14 +113,14 @@ from booley.flows.target_campaign import (
     resolve_target_campaign,
 )
 from booley.flows.target_parameters import sv_byte_string_literal, vlogparam_specs
-from booley.flows.target_test_plan import TargetTestPlan, TestRunLaunch, batch_test_runs
+from booley.flows.target_test_plan import TargetTestPlan, batch_test_runs
 from booley.flows.target_test_suite import (
     NoRunnableTestsError,
     TargetTestSuite,
     require_runnable_target_test_suite,
 )
-from booley.flows.tool_runs import oom_kill_of, setup_runner
-from booley.fusesoc import fusesoc_registry
+from booley.flows.tool_runs import oom_context_of, oom_kill_of
+from booley.fusesoc import target_setup, target_sources
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
@@ -147,19 +128,11 @@ from booley.runtime.endpoint_execution import (
     EXIT_SUCCESS,
     EndpointOutcome,
 )
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.platform_paths import posix_relpath
 from booley.runtime.python_artifacts import python_artifact_root, relocate_python_artifacts
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle, TargetInspection
+from booley.targets.domain import FuseSocError, TargetHandle, TargetInspection
 from booley.targets.selection import TargetSectionConflictError
-
-
-def _target_environment(work_dir: Path, identity: str) -> dict[str, str]:
-    """The ``tests.toml`` env table of Target *identity* in the checkout at *work_dir*."""
-    sections = load_test_configuration_field(work_dir, "env")
-    return dict(lookup_target_section(sections, identity) or {})
-
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +146,13 @@ run_tool = functools.partial(tool_runs.run_tool, flow="mutation")
 _MUTATION_SUFFIXES = frozenset({".v", ".vh", ".sv", ".svh"})
 #: ``file_type`` prefixes of Verilog and SystemVerilog sources.
 _HDL_FILE_TYPES = ("verilogSource", "systemVerilogSource")
+#: ``--count`` of a run that names none.
+_DEFAULT_COUNT = 10
+#: What a Mutation plan cannot show before the run.
+_PLANNING_DISCLOSURES = (
+    "Each Mutant's build and simulation are generated when the run executes; "
+    "the plan lists no commands.",
+)
 #: Macros a simulator defines itself, by its lower-case ``eda_tool`` name: the elaboration
 #: of the Target takes the same ``ifdef`` branches as its build.
 _SIMULATOR_DEFINES = {
@@ -180,6 +160,14 @@ _SIMULATOR_DEFINES = {
     "icarus": {"__ICARUS__": "1"},
     "iverilog": {"__ICARUS__": "1"},
 }
+#: Built-in default timescales when a simulator compiles unannotated design elements.
+_SIMULATOR_DEFAULT_TIMESCALES = {"verilator": "1ps/1ps", "icarus": "1s/1s", "iverilog": "1s/1s"}
+_VERILATOR_TIMESCALE_FLAGS = frozenset({"timescale", "timescale-override"})
+_VERILATOR_OPTION_FILE_FLAGS = frozenset({"-f", "-F", "--file"})
+_VC_COMMENT = re.compile(r"(?:^|\s)//.*|^\s*#.*|/\*.*?\*/")
+_TIMESCALE_VALUE = re.compile(r"^(1|10|100)(s|ms|us|ns|ps|fs)$")
+_TIMESCALE_MAGNITUDE = {"1": 0, "10": 1, "100": 2}
+_TIMESCALE_UNIT_EXP = {"s": 0, "ms": -3, "us": -6, "ns": -9, "ps": -12, "fs": -15}
 #: Tags (besides the testbench role) that take a Target input out of the default scope.
 _UNMUTATED_FILE_TAGS = frozenset({"vendored", "generated"})
 
@@ -195,6 +183,8 @@ _MUTANT_TIMEOUT_CAP_S = 300
 #: Seconds the outer hard kill waits past the simulator's own limit, so the adapter
 #: stops a hang first and prints its TIMEOUT line.
 _MUTANT_HARD_KILL_MARGIN_S = 5
+#: Seconds one build (FuseSoC setup excluded) may compile before it ends the campaign.
+_BUILD_TIMEOUT_S = 900
 
 
 #: Per-mutant sim-log cap. Deliberately small: this file is written once per
@@ -212,43 +202,6 @@ _SIGNAL_EXIT_BASE = 128
 _SIGKILL = 9
 
 
-def _killing_signal(
-    proc: subprocess.CompletedProcess, identity: AdapterTransportIdentity | None
-) -> str:
-    """The signal that killed a run from outside Booley, as its name; ``""`` for none.
-
-    The adapter's own death by a signal counts, and so does its simulator's SIGKILL (the
-    out-of-memory killer's mark) when the adapter's authenticated result says the run
-    ended ``completed``, whatever verdict the adapter printed: a deadline, guard or
-    timeout kill is Booley's own verdict, and a simulator that aborts itself (SIGABRT
-    from ``$fatal``) is a detection. An unreadable result is no evidence. The result
-    files are removed once read.
-    """
-    number = _adapter_signal(proc.returncode)
-    if not number and identity is not None:
-        try:
-            result = read_adapter_result(identity)
-        except AdapterTransportError:
-            pass
-        else:
-            if result.termination == "completed" and result.simulator_returncode == -_SIGKILL:
-                number = _SIGKILL
-    _discard_adapter_results(identity)
-    if not number:
-        return ""
-    try:
-        return signal.Signals(number).name
-    except ValueError:
-        return str(number)
-
-
-def _discard_adapter_results(identity: AdapterTransportIdentity | None) -> None:
-    """Remove the adapter's result files, which are not kept once a run is read."""
-    if identity is not None:
-        identity.result_path.unlink(missing_ok=True)
-        partial_result_identity(identity).result_path.unlink(missing_ok=True)
-
-
 def _adapter_signal(returncode: int) -> int:
     """The signal an adapter's exit status reports, or 0: killed, or SIGKILL/SIGTERM by shell."""
     if returncode < 0:
@@ -259,7 +212,35 @@ def _adapter_signal(returncode: int) -> int:
     return 0
 
 
-def _infra_failure_reason(proc: subprocess.CompletedProcess) -> str:
+def _killing_signal(process: SubprocessResult, launch: SimulationLaunch) -> str:
+    """The signal that killed a run from outside Booley, as its name; ``""`` for none.
+
+    The adapter's own death by a signal counts, and so does its simulator's SIGKILL (the
+    out-of-memory killer's mark) when the adapter's authenticated result says the run
+    ended ``completed``, whatever verdict the adapter printed: a deadline, guard or
+    timeout kill is Booley's own verdict, and a simulator that aborts itself (SIGABRT
+    from ``$fatal``) is a detection. A run Booley's hard kill stopped has no signal.
+    """
+    if process.timed_out:
+        return ""
+    number = _adapter_signal(process.returncode)
+    adapter = launch.adapter
+    if (
+        not number
+        and adapter is not None
+        and adapter.termination == "completed"
+        and adapter.simulator_returncode == -_SIGKILL
+    ):
+        number = _SIGKILL
+    if not number:
+        return ""
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return str(number)
+
+
+def _infra_failure_reason(proc: SubprocessResult) -> str:
     """The run-half's infra-failure reason, or ``""`` when the sim really ran.
 
     A run-half that never started the simulator (no built binary, missing
@@ -268,7 +249,7 @@ def _infra_failure_reason(proc: subprocess.CompletedProcess) -> str:
     baseline run and the kill/survive sweep — must ask this
     first and treat a non-empty answer as "no observation" (SETUP-F-41).
     """
-    combined = (proc.stdout or "") + (proc.stderr or "")
+    combined = proc.stdout + proc.stderr
     if not has_infra_error(combined):
         # A declared copyto input the TB could not open is the same "no
         # observation" the Simulation Flow classifies as infrastructure.
@@ -280,60 +261,92 @@ def _infra_failure_reason(proc: subprocess.CompletedProcess) -> str:
 
 
 # Marker files (under the build dir) record the edalize binary dir relative to
-# the Project Root and its resolved EDA-tool family. _run_elab writes them; the
-# per-mutant run-many loop reads them so it never has to re-resolve the Target.
+# the Project Root and its resolved EDA-tool family. _run_elab writes them; later
+# steps (the Verilator comparison, EDA-tool lookup) read them instead of
+# re-resolving the Target.
 _EDALIZE_BINDIR_MARKER = ".booley_edalize_bindir"
 _EDALIZE_EDA_TOOL_MARKER = ".booley_edalize_eda_tool"
-# JSON list of the Target's declared ``copyto`` runtime inputs (build-relative).
-_RUNTIME_INPUTS_MARKER = ".booley_runtime_inputs"
 # First line of ``verilator --version``, probed in the baseline build's own environment.
 _VERILATOR_VERSION_MARKER = ".booley_verilator_version"
 
 
-@dataclass(frozen=True)
-class _PinnedBuild:
-    """What a prebuilt simulation needs to launch: its dir and declared inputs."""
-
-    rel: str
-    runtime_inputs: tuple[str, ...]
-
-
-def _mutant_work(
-    adapter: AdapterKind,
-    pinned: _PinnedBuild,
-    work_dir: Path,
-    timeout: int,
-    plusargs: Sequence[str],
-) -> PreparedSimulationWork:
-    """The fields every mutant launch carries; callers add the adapter's own."""
-    return PreparedSimulationWork(
-        adapter=adapter,
-        build_dir=pinned.rel,
-        run_cwd=resolve_run_cwd(work_dir),
-        trace_files=tuple(resolve_trace_files(work_dir)),
-        booley_dir=str(resolve_checkout_booley_dir(work_dir)),
-        timeout_s=timeout,
-        plusargs=tuple(plusargs),
-        runtime_inputs=pinned.runtime_inputs,
-    )
-
-
 def _record_build_markers(
     build_path: Path, prepared: PreparedSimulationBuild, work_dir: Path
-) -> str:
-    """Write the bin-dir, EDA-tool and runtime-input markers; return the bin-dir."""
-    rel = posix_relpath(prepared.build_root, work_dir)
-    (build_path / _EDALIZE_BINDIR_MARKER).write_text(rel, encoding="utf-8")
-    (build_path / _EDALIZE_EDA_TOOL_MARKER).write_text(prepared.eda_tool, encoding="utf-8")
-    (build_path / _RUNTIME_INPUTS_MARKER).write_text(
-        json.dumps(declared_runtime_inputs(prepared.resolved, work_dir)), encoding="utf-8"
+) -> None:
+    """Write the bin-dir and EDA-tool markers of one build."""
+    (build_path / _EDALIZE_BINDIR_MARKER).write_text(
+        posix_relpath(prepared.build_root, work_dir), encoding="utf-8"
     )
-    return rel
+    (build_path / _EDALIZE_EDA_TOOL_MARKER).write_text(prepared.eda_tool, encoding="utf-8")
+
+
+def _unit_names(unit: CampaignUnit, batched: bool) -> tuple[str, ...]:
+    """The Test names one unit's process runs; empty for the unnamed invocation."""
+    if batched:
+        return unit.selected_tests
+    return () if unit.test_name is None else (unit.test_name,)
+
+
+def _unit_run(test_name: str, launch: SimulationLaunch, batched: bool) -> MutationTestRun:
+    """The campaign's evidence of one launch, which its own classification judges."""
+    process = launch.process
+    if process is None:
+        failure = launch.outcome.infrastructure_failure
+        assert failure is not None, "a launch that started nothing reports why"
+        why = f"Simulation runtime input setup failed: {failure.message}"
+        return MutationTestRun(test_name=test_name, error=why, requires_cocotb_results=batched)
+    return MutationTestRun(
+        test_name=test_name,
+        process=process,
+        timed_out=process.timed_out,
+        output=process.stdout + process.stderr,
+        requires_cocotb_results=batched,
+        killed_by=_killing_signal(process, launch),
+    )
+
+
+def _not_run_unit(unit: CampaignUnit, *, batched: bool) -> MutationTestRun:
+    """Record a remaining campaign unit skipped after an earlier unit detected the Mutant."""
+    detail = f"not_run: {', '.join(unit.selected_tests)}" if unit.selected_tests else "not_run"
+    return MutationTestRun(
+        test_name=unit.display_name, output=detail, requires_cocotb_results=batched, not_run=True
+    )
+
+
+def _run_until_detected(
+    units: Sequence[CampaignUnit],
+    run_unit: Callable[[CampaignUnit], MutationTestRun],
+    *,
+    batched: bool,
+) -> list[MutationTestRun]:
+    """Run campaign units in order, stopping once a unit conclusively detects the Mutant."""
+    runs: list[MutationTestRun] = []
+    for index, unit in enumerate(units):
+        run = run_unit(unit)
+        runs.append(run)
+        if MutationFlow._classify_mutation_run(run, timeout_is_inconclusive=False).detected:
+            runs.extend(_not_run_unit(rem, batched=batched) for rem in units[index + 1 :])
+            break
+    return runs
 
 
 # ---------------------------------------------------------------------------
 # Data classes
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Elaboration:
+    """What one build of the Target (pristine or with a replacement) settled on."""
+
+    passed: bool
+    output: str
+    #: The last tool the build ran, for the out-of-memory probe; ``None`` when none ran.
+    process: SubprocessResult | None
+
+
+class _SourcePreparationError(Exception):
+    """Preparing the sources of one build failed before its compile."""
 
 
 @dataclass
@@ -347,6 +360,14 @@ class MutationSpec:
     original_code: str
     mutated_code: str
     mutant_id: str = ""  # the generator's stable ID of this Mutant
+    site_original: str = ""
+    site_mutated: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.site_original:
+            self.site_original = self.original_code
+        if not self.site_mutated:
+            self.site_mutated = self.mutated_code
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -355,8 +376,8 @@ class MutationSpec:
             "category": self.category,
             "file": self.file,
             "line": self.line,
-            "original_code": self.original_code,
-            "mutated_code": self.mutated_code,
+            "original_code": self.site_original,
+            "mutated_code": self.site_mutated,
         }
 
 
@@ -382,6 +403,8 @@ class MutationResult:
     #: The Mutant was detected because a test ran past its time limit, not
     #: because a test failed.
     timed_out: bool = False
+    #: Whether the Mutant finished building; ``False`` when an OOM kill aborted the build.
+    built: bool = True
 
 
 @dataclass
@@ -389,7 +412,7 @@ class MutationTestRun:
     """Outcome of one test within a Target-wide mutation campaign."""
 
     test_name: str
-    process: subprocess.CompletedProcess[str] | None = None
+    process: SubprocessResult | None = None
     timed_out: bool = False
     error: str = ""
     output: str = ""
@@ -399,8 +422,10 @@ class MutationTestRun:
     #: The signal that killed the run when nobody in Booley sent it (the out-of-memory
     #: killer's SIGKILL); such a run says nothing about the Mutant. ``""`` for none.
     killed_by: str = ""
-    #: Why the out-of-memory kill that ended the final run is not retried; ``""`` for none.
+    #: Why the out-of-memory kill that ended the run says nothing about the Mutant; ``""`` for none.
     oom_kill: str = ""
+    #: Unit was not launched because an earlier unit already conclusively detected the Mutant.
+    not_run: bool = False
 
 
 @dataclass(frozen=True)
@@ -556,16 +581,71 @@ def generate_specs_markdown(specs: list[MutationSpec]) -> str:
         lines.append(
             f"| {s.index} | {s.mutant_id} | {s.category} | "
             f"{s.file}:{s.line} | "
-            f"`{_markdown_table_cell(s.original_code)}` | "
-            f"`{_markdown_table_cell(s.mutated_code)}` |"
+            f"`{_markdown_table_cell(s.site_original)}` | "
+            f"`{_markdown_table_cell(s.site_mutated)}` |"
         )
     return "\n".join(lines) + "\n"
 
 
-def _mutation_source_link(
-    spec: MutationSpec,
-    variant_paths: dict[int, str],
-) -> str:
+def _generate_failed_specs_markdown(failures: Sequence[_FailedBuild]) -> str:
+    """Markdown table mapping failed candidate Mutant IDs to their changes and build logs."""
+    lines = [
+        "# Failed Candidate Build Specifications",
+        "",
+        "| ID | Operator | File:Line | Original | Mutated | Build Log |",
+        "|----|----------|-----------|----------|---------|-----------|",
+    ]
+    for failure in failures:
+        spec = failure.spec
+        log_cell = (
+            f"[{failure.log_name}]({quote(failure.log_name, safe='/:._-')})"
+            if failure.log_name
+            else ""
+        )
+        lines.append(
+            f"| {spec.mutant_id} | {spec.category} | "
+            f"{spec.file}:{spec.line} | "
+            f"`{_markdown_table_cell(spec.site_original)}` | "
+            f"`{_markdown_table_cell(spec.site_mutated)}` | "
+            f"{log_cell} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _empty_sweep_diagnosis(plan: MutationRunPlan, sweep: VariantSweep) -> tuple[str, str]:
+    """Choose the empty-sweep ERROR reason and hint from the actual drop collections."""
+    scope = ", ".join(plan.scope_files)
+    failed = len(sweep.invalid_dropped)
+    equivalent = len(sweep.equivalent_dropped)
+    if failed and equivalent:
+        reason = (
+            f"no scorable Mutant remained ({failed} failed to build, "
+            f"{equivalent} equivalent to baseline)"
+        )
+        hint = (
+            f"candidates of {scope} for Target '{plan.target}' either failed to build "
+            f"({failed}) or matched the baseline build ({equivalent}); inspect the failed "
+            f"candidate specs and build logs or choose files whose modules "
+            f"'{plan.tb_top}' elaborates"
+        )
+    elif failed:
+        reason = f"no candidate Mutant built ({failed} failed to build)"
+        hint = (
+            f"candidate Mutants of {scope} failed to build for Target '{plan.target}'; "
+            f"inspect the failed candidate specs and build logs"
+        )
+    else:
+        reason = "no candidate Mutant changes what the Target builds"
+        hint = (
+            f"none of the Mutants of {scope} changes what Target '{plan.target}' builds; "
+            f"choose files whose modules '{plan.tb_top}' elaborates"
+        )
+    if plan.scope_defaulted:
+        hint += f"; {_PASS_SCOPE_HINT}"
+    return reason, hint
+
+
+def _mutation_source_link(spec: MutationSpec, variant_paths: dict[int, str]) -> str:
     label = f"{spec.file}:{spec.line}"
     path = variant_paths.get(spec.index)
     return f"[{label}]({quote(path, safe='/:._-')})" if path else label
@@ -582,14 +662,56 @@ def _status_label(row: dict[str, Any]) -> str:
     return str(row["status"]).replace("_", " ")
 
 
-def _replaced_builds_line(count: int) -> str | None:
-    """The report line naming the candidates that did not build and were replaced, if any."""
-    if not count:
+def _table_snippet(row: Mapping[str, Any]) -> str:
+    """Format a classified Mutant's snippet for the 60-char ``Snippet`` table cell."""
+    snippet = str(row["sim_output_snippet"])
+    if row["status"] == "not_detected":
+        non_empty = [" ".join(line.split()) for line in snippet.splitlines() if line.strip()]
+        snippet = non_empty[-1] if non_empty else ""
+    return _markdown_table_cell(snippet[:60])
+
+
+_AttemptOutcome = Literal["kept", "unbuilt", "build_failure", "other"]
+
+
+def _replaced_build_failures(outcomes: Sequence[_AttemptOutcome], requested: int) -> int:
+    """How many build failures were replaced by a later built Mutant."""
+    initial = outcomes[:requested]
+    bf_pending: deque[int] = deque(1 for outcome in initial if outcome == "build_failure")
+    other_pending = sum(outcome == "other" for outcome in initial)
+    replaced = 0
+    for outcome in outcomes[requested:]:
+        if outcome == "kept":
+            if other_pending:
+                other_pending -= 1
+            else:
+                replaced += bf_pending.popleft()
+        elif outcome == "unbuilt":
+            if bf_pending:
+                bf_pending.popleft()
+            else:
+                other_pending -= 1
+        elif outcome == "build_failure":
+            if bf_pending:
+                bf_pending[0] += 1
+            else:
+                other_pending -= 1
+                bf_pending.append(1)
+    return replaced
+
+
+def _build_failures_line(failed: int, replaced: int) -> str | None:
+    """The report line summarizing candidates that did not build and how many were replaced."""
+    if not failed:
         return None
     noun, verb = (
-        ("candidate Mutant did", "was") if count == 1 else ("candidate Mutants did", "were")
+        ("candidate Mutant did", "was") if failed == 1 else ("candidate Mutants did", "were")
     )
-    return f"[mutation_test] {count} {noun} not build and {verb} replaced"
+    if replaced == failed:
+        return f"[mutation_test] {failed} {noun} not build and {verb} replaced"
+    if replaced:
+        return f"[mutation_test] {failed} {noun} not build ({replaced} replaced)"
+    return f"[mutation_test] {failed} {noun} not build and {verb} dropped"
 
 
 def _time_limit_lines(time_limits: Mapping[str, MutantTimeLimit]) -> list[str]:
@@ -673,7 +795,7 @@ def generate_results_markdown(
             where = f" — sim log: {log}" if log else ""
             lines.append(
                 f"- **{_mutation_source_link(s, variant_paths)}** ({s.category}): "
-                f"`{s.original_code}` -> `{s.mutated_code}`{where}"
+                f"`{s.site_original}` -> `{s.site_mutated}`{where}"
             )
         lines += ["", EQUIVALENT_MUTANT_NOTE, ""]
     lines += [
@@ -684,12 +806,12 @@ def generate_results_markdown(
         spec = specs_by_index[c["index"]]
         lines.append(
             f"| {c['index']} | {_markdown_table_cell(c['category'])}: "
-            f"`{_markdown_table_cell(spec.original_code)}` → "
-            f"`{_markdown_table_cell(spec.mutated_code)}` | "
+            f"`{_markdown_table_cell(spec.site_original)}` → "
+            f"`{_markdown_table_cell(spec.site_mutated)}` | "
             f"{_mutation_source_link(spec, variant_paths)} | "
             f"{_status_label(c)} | "
             f"{_markdown_table_cell(c['first_killing_test'] or '')} | "
-            f"{_markdown_table_cell(c['sim_output_snippet'][:60])} |"
+            f"{_table_snippet(c)} |"
         )
     lines.append("")
     lines += _time_limit_lines(time_limits or {})
@@ -715,7 +837,7 @@ class UnsupportedSimTargetError(RuntimeError):
 
 @dataclass(frozen=True)
 class CocotbSimTarget:
-    """The cocotb identity of a sim Target (ADR 0034).
+    """The cocotb identity of a sim Target.
 
     ``module`` is the Target's declared ``cocotb_module``; ``eda_tool`` is the
     normalized run-half family (``icarus``/``verilator``). Absence of this
@@ -731,7 +853,7 @@ class CocotbSimTarget:
 class MutationRunPlan:
     """Resolved run configuration.
 
-    Bundles the scope + budget cluster computed once in ``_run`` and threaded
+    Bundles the scope + budget cluster computed once during planning and threaded
     unchanged down to result assembly, instead of re-listing the fields at
     every hop.
     """
@@ -803,13 +925,17 @@ class RunResultInputs:
     #: IDs of the Mutants dropped for building the baseline's C++, in drop order.
     #: The Record's detail lists them; the report never does.
     equivalent_dropped: list[str] = field(default_factory=list)
-    #: IDs of the candidates whose build failed and were replaced, in drop order.
+    #: IDs of the candidates whose build failed, in drop order.
     invalid_dropped: list[str] = field(default_factory=list)
+    #: How many failed candidate builds were replaced by a later built Mutant.
+    invalid_replaced: int = 0
     #: ``{"id", "duplicates"}`` of each candidate dropped for building the C++ of the kept
     #: Mutant ``duplicates``, in drop order.
     duplicate_dropped: list[dict[str, str]] = field(default_factory=list)
     #: Each test run's baseline duration and Mutant time limit, for the run artifacts.
     time_limits: Mapping[str, MutantTimeLimit] = field(default_factory=dict)
+    #: Directory holding failed candidate specs and build logs, when any candidate failed to build.
+    failed_builds_dir: Path | None = None
 
     def dropped_detail(self) -> dict[str, Any]:
         """The result detail's lists of dropped candidates."""
@@ -856,7 +982,15 @@ class Baseline:
 
 
 #: Why ``_run_one_variant`` dropped a candidate instead of scoring it.
-_Dropped = Literal["equivalent", "build_failure"]
+_Dropped = Literal["equivalent"]
+
+
+@dataclass(frozen=True)
+class _FailedBuild:
+    """A candidate dropped because its build failed, with its persisted build log filename."""
+
+    spec: MutationSpec
+    log_name: str
 
 
 @dataclass(frozen=True)
@@ -864,6 +998,14 @@ class _Duplicate:
     """A candidate dropped because its generated C++ equals a kept Mutant's."""
 
     of: str  # the kept Mutant's ID
+
+
+@dataclass(frozen=True)
+class _ScopeEntry:
+    """One ``--scope`` entry: the user-typed text paired with its canonical path."""
+
+    raw: str
+    canonical: str
 
 
 @dataclass(frozen=True)
@@ -877,21 +1019,13 @@ class VariantSweep:
     duplicate_dropped: list[dict[str, str]]  # each Mutant whose build equals a kept Mutant's
     elapsed: float
     inconclusive: str  # why a Mutant's outcome cannot be trusted; empty when all can
+    invalid_replaced: int = 0
+    failed_builds_dir: Path | None = None
 
 
 # ---------------------------------------------------------------------------
 # Flow implementation
 # ---------------------------------------------------------------------------
-
-
-def _staged_runtime_inputs(work_dir: Path, pinned: _PinnedBuild) -> AbstractContextManager[None]:
-    """Expose the pinned build's runtime inputs in the run directory, recorded for recovery."""
-    return materialize_runtime_inputs(
-        work_dir / pinned.rel,
-        work_dir / resolve_run_cwd(work_dir),
-        pinned.runtime_inputs,
-        booley_dir=resolve_checkout_booley_dir(work_dir),
-    )
 
 
 class MutationFlow(BuiltinFlow[MutationRequest]):
@@ -908,6 +1042,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     code_modifying: bool = False
 
     target_required: bool = True
+    target_selection_flow: ClassVar[str | None] = "sim"
     target_metavar: str = "TARGET"
     target_help: str = SurfaceHelp(
         "Exactly one Simulation Target. The CLI accepts one --target value; "
@@ -929,14 +1064,30 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         ),
         example="booley flow mutation --target sim_soc --count 10 --seed 0",
     )
-    # The coordinating Job holds a zero companion claim; its builds and simulations
+    # The coordinating Job holds a zero-MiB ordinary claim; its builds and simulations
     # reserve their own memory (see ``memory_claims``).
     JOB_CLASS: ClassVar[str | None] = job_slots.CLASS_MEMORY
+    uses_resource_history: ClassVar[bool] = False
     default_timeout: ClassVar[int] = 1800
     timeout_covers_whole_run: ClassVar[bool] = True
 
+    def own_build_trees(self) -> frozenset[Path] | None:
+        """Every build slot the selected Target can lease; the Flow-start cleanup keeps them."""
+        return self._selected_build_trees(simulation_target_slots)
+
+    @classmethod
+    def job_time_budget_s(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:
+        """The run's time budget in whole seconds.
+
+        The budget also sizes ``--count auto``, so a caller who raises ``timeout_ms``
+        must not be cut off at the default wait.
+        """
+        return -(-cls._call_timeout_ms(arguments, work_dir) // 1000)
+
     def _memory_admission_plan(
-        self, project: Path | None, requests: Sequence[JobRequest] | None
+        self,
+        project: Path | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
+        requests: Sequence[JobRequest] | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
     ) -> MemoryAdmissionPlan:
         return measure_coordinator_claim()
 
@@ -944,96 +1095,86 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     _scope_defaulted: bool = False
     #: What admits each build and simulation; unmanaged (no claims) outside a managed run.
     _claims: CampaignClaims = CampaignClaims()
+    #: Each prepared build of this run, by build directory, as launches take it.
+    _builds: dict[Path, SimulationBuildHandle]
     #: The Target handle and resolved Target of the baseline build this run prepared.
-    _baseline_sources: tuple[TargetHandle, fusesoc_registry.ResolvedTarget] | None = None
+    _baseline_sources: tuple[TargetHandle, target_setup.ResolvedTarget] | None = None
 
     # ------------------------------------------------------------------
     # Scope / DUT helpers
     # ------------------------------------------------------------------
 
-    def _scope_files(self) -> list[str]:
-        """The scope's canonical paths, each once, at its first position."""
+    def _scope_entries(self) -> list[_ScopeEntry]:
+        """The scope's entries, deduplicated by canonical path at first position."""
         scope = self.args.scope
         assert scope is not None, "_apply_campaign_defaults sets the scope first"
-        return list(
-            dict.fromkeys(
-                fusesoc_registry.canonical_project_path(self.args.work_dir, raw)
-                for value in scope.split(",")
-                if (raw := value.strip())
-            )
-        )
+        entries: dict[str, _ScopeEntry] = {}
+        for value in scope.split(","):
+            if raw := value.strip():
+                canonical = target_sources.canonical_project_path(self.args.work_dir, raw)
+                entries.setdefault(canonical, _ScopeEntry(raw=raw, canonical=canonical))
+        return list(entries.values())
 
-    def _resolve_campaign(self, scope: str) -> TargetCampaign | EndpointOutcome:
-        """Resolve this Target's campaign for *scope*."""
+    def _resolve_campaign(self, scope: str) -> TargetCampaign | str:
+        """Resolve this Target's campaign for *scope*, or say why it cannot."""
         try:
             return resolve_target_campaign(
-                self.args.target,
-                scope,
-                **self._registered_tests(self.args.target),
+                self.args.target, scope, **self._registered_tests(self.args.target)
             )
-        except UnsupportedSimTargetError as exc:
-            return _error_outcome("target", str(exc), report_text=str(exc))
-        except (NoRunnableTestsError, TargetSectionConflictError) as exc:
-            return _error_outcome("target", str(exc), report_text=f"mutation: {exc}")
+        except (
+            UnsupportedSimTargetError,
+            NoRunnableTestsError,
+            TargetSectionConflictError,
+        ) as exc:
+            return str(exc)
 
-    def _apply_campaign_defaults(self) -> EndpointOutcome | None:
+    def _apply_campaign_defaults(self) -> str | None:
         """Default the mutation controls: ``--count`` 10, and a Target's own RTL as the scope.
 
         With no ``--scope``, the scope is the Target's own RTL.
         """
-        if self.args.scope is not None and not any(
-            entry.strip() for entry in self.args.scope.split(",")
-        ):
-            message = (
-                "--scope is empty; name at least one RTL file, "
-                "or omit --scope to mutate the Target's own RTL"
-            )
-            return _error_outcome("scope", message, report_text=f"mutation: {message}")
         self._scope_defaulted = self.args.scope is None
         scope = self.args.scope
         if scope is None:
             default_scope = self._default_scope()
-            if isinstance(default_scope, EndpointOutcome):
+            if isinstance(default_scope, str):
                 return default_scope
             if not default_scope:
-                message = (
+                return (
                     f"Target {self.args.target!r} has no mutable RTL "
                     "(only testbench, vendored, generated or non-Verilog inputs); "
                     "pass --scope."
                 )
-                return _error_outcome("scope", message, report_text=f"mutation: {message}")
             scope = ",".join(default_scope)
         campaign = self._resolve_campaign(scope)
-        if isinstance(campaign, EndpointOutcome):
+        if isinstance(campaign, str):
             return campaign
         self._target_campaign = campaign
         self.args.scope = campaign.scope_arg
         if self.args.count is None:
-            self.args.count = 10
+            self.args.count = _DEFAULT_COUNT
         return None
 
-    def _default_scope(self) -> list[str] | EndpointOutcome:
+    def _default_scope(self) -> list[str] | str:
         """The Project's own mutable RTL in the Target's closure, in Target order.
 
         "Own RTL" spans the ``depend`` closure, not only the root core's
         filesets: in a layered Project the root fileset owns the harness while
         the DUT arrives through a dependency (see :meth:`_dut_files`).  Testbench,
         vendored and generated files, include headers, inputs outside the Project
-        and non-Verilog inputs are not mutable.  A list, or a Target that
-        cannot be selected or inspected, is refused with its own error.
+        and non-Verilog inputs are not mutable.  A Target that cannot be selected
+        or inspected returns its own error text instead.
         """
-        if list_error := self._target_list_error(self.args.target):
-            return list_error
         try:
             catalog = TargetCatalog.build(self.args.work_dir)
             inspection = catalog.inspect(catalog.select(self.args.target, for_flow="sim"))
-        except fusesoc_registry.FuseSocError as exc:
-            return _error_outcome("target", f"mutation: {exc}", report_text=f"mutation: {exc}")
+        except FuseSocError as exc:
+            return str(exc)
         inputs = inspection.inputs
-        unmutable = fusesoc_registry.files_tagged(self.args.work_dir, _UNMUTATED_FILE_TAGS)
+        unmutable = target_sources.files_tagged(self.args.work_dir, _UNMUTATED_FILE_TAGS)
         scope: dict[str, None] = {}  # ordered set
         for item in inputs:
-            path = fusesoc_registry.canonical_project_path(self.args.work_dir, item.path)
+            path = target_sources.canonical_project_path(self.args.work_dir, item.path)
             if (
                 item.file_type.startswith(_HDL_FILE_TYPES)
                 and not item.is_include
@@ -1045,12 +1186,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 scope[path] = None
         return list(scope)
 
-    def _validate_scope_against_target(self, scope_files: list[str]) -> EndpointOutcome | None:
+    def _validate_scope_against_target(self, scope_entries: Sequence[_ScopeEntry]) -> str | None:
         """Fail fast when a ``--scope`` entry isn't a source file of ``--target``.
 
-        A plausible-but-wrong scope (classically the stealth-cores mirror
-        ``.booley/cores/rtl/foo.sv`` instead of the repo-relative
-        ``rtl/foo.sv``) would otherwise be discovered only after Mutant
+        A plausible-but-wrong scope (``rtl/foo.sv`` instead of the repo-relative
+        ``src/rtl/foo.sv``) would otherwise be discovered only after Mutant
         generation. Resolving the scope against the Target's fileset up front (a
         subprocess-free ``.core`` read, <1s) turns that into an instant,
         self-correcting error with a "did you mean" hint.
@@ -1059,44 +1199,35 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         was generated and no test ran.  Inspection failures and empty source sets
         refuse before build work.
         """
-        for entry in scope_files:
-            if problem := self._scope_entry_problem(entry):
-                message = f"--scope entry '{entry}' {problem}"
-                return _error_outcome("scope", message, report_text=f"mutation: {message}")
-        target = getattr(self.args, "target", "") or ""
-        if not target:
-            return _error_outcome(
-                "scope",
-                "scope validation requires a Target",
-                report_text="mutation: scope validation requires a Target",
-            )
+        for entry in scope_entries:
+            if problem := self._scope_entry_problem(entry.canonical):
+                return f"--scope entry '{entry.raw}' {problem}"
+        target = self.args.target
+        raw_scope = [entry.raw for entry in scope_entries]
         try:
             catalog = TargetCatalog.build(self.args.work_dir)
             inspection = catalog.inspect(catalog.select(target))
             resolved = list(inspection.rtl_files)
             resolved_set = {
-                fusesoc_registry.canonical_project_path(self.args.work_dir, path)
+                target_sources.canonical_project_path(self.args.work_dir, path)
                 for path in resolved
             }
             testbench_set = {
-                fusesoc_registry.canonical_project_path(self.args.work_dir, item.path)
+                target_sources.canonical_project_path(self.args.work_dir, item.path)
                 for item in inspection.inputs
                 if "tb" in item.tags
             }
         except Exception as exc:  # noqa: BLE001 — boundary diagnostic refuses before model/build
-            message = f"cannot inspect Target '{target}' for scope {scope_files}: {exc}"
-            return _error_outcome("scope", message, report_text=f"mutation: {message}")
+            return f"cannot inspect Target '{target}' for scope {raw_scope}: {exc}"
         if not resolved:
-            message = f"Target '{target}' has no RTL sources for scope {scope_files}"
-            return _error_outcome("scope", message, report_text=f"mutation: {message}")
+            return f"Target '{target}' has no RTL sources for scope {raw_scope}"
         by_base = {Path(r).name: r for r in resolved}
-        for entry in scope_files:
+        for entry in scope_entries:
             problem = self._target_entry_problem(
-                entry, target, resolved, resolved_set, testbench_set, by_base
+                entry.canonical, target, resolved, resolved_set, testbench_set, by_base
             )
             if problem:
-                message = f"--scope entry '{entry}' {problem}"
-                return _error_outcome("scope", message, report_text=f"mutation: {message}")
+                return f"--scope entry '{entry.raw}' {problem}"
         return None
 
     def _target_entry_problem(
@@ -1108,10 +1239,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         testbench_set: set[str],
         by_base: dict[str, str],
     ) -> str | None:
-        """Why *entry* is not a mutable source of *target*, or ``None``.
+        """Why canonical *entry* is not a mutable source of *target*, or ``None``.
 
-        A file the Target lists but that is gone from disk is refused here too, so a
-        dry run fails exactly where the real run's generator would.
+        The text completes ``--scope entry '<raw>' ...``. A file the Target lists
+        but that is gone from disk is refused here too, so a dry run fails exactly
+        where the real run's generator would.
         """
         suggestion = by_base.get(Path(entry).name)
         hint = f" Did you mean '{suggestion}'?" if suggestion and suggestion != entry else ""
@@ -1127,9 +1259,9 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         )
 
     def _scope_entry_problem(self, entry: str) -> str | None:
-        """Why *entry* cannot be mutated whatever the Target is, or ``None``.
+        """Why canonical *entry* cannot be mutated whatever the Target is, or ``None``.
 
-        The text completes ``--scope entry '<entry>' ...``.
+        The text completes ``--scope entry '<raw>' ...``.
         """
         if Path(entry).is_absolute():  # canonicalization leaves only outside paths absolute
             return "is outside the Project"
@@ -1140,7 +1272,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         return None
 
     def _dut_files(self) -> list[str]:
-        """Resolve the Target RTL closure, reported by the dry-run preview.
+        """Resolve the Target RTL closure, recorded in the plan's recipe.
 
         The read spans the ``depend`` closure, not just the root core's own
         filesets. In a layered repo the sim Target's root fileset owns the
@@ -1163,9 +1295,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     # ------------------------------------------------------------------
 
     def _resolve_count(
-        self,
-        scope_files: list[str],
-        work_dir: Path,
+        self, scope_files: list[str], work_dir: Path
     ) -> tuple[int, dict | None, int, bool]:
         """Resolve the mutation count (int | "auto").
 
@@ -1190,11 +1320,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
         if auto_mode:
             self.emit_progress(
-                f"auto-scaled: {count} Mutants "
-                f"(source-size formula {formula_count}, budget cap {budget_cap})",
+                f"auto-scaled: {_plural(count, 'Mutant')} "
+                f"(source-size formula {formula_count}, budget cap {budget_cap})"
             )
         else:
-            self.emit_progress(f"target: {count} Mutants")
+            self.emit_progress(f"target: {_plural(count, 'Mutant')}")
         return count, source_size_budget, formula_count, auto_mode
 
     def prepare_endpoint_invocation(self) -> PreparedInvocation | EndpointOutcome:
@@ -1220,40 +1350,125 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             self._claims = CampaignClaims()
 
     def _run(self) -> EndpointOutcome:
-        if campaign_error := self._apply_campaign_defaults():
-            return campaign_error
-        prepared = self._prepare_run_plan()
-        if isinstance(prepared, EndpointOutcome):
-            return prepared
-        result = self._run_campaign(prepared)
-        self._add_residue_warning(result, prepared.scope_hashes, prepared.work_dir)
+        handles = self._refuse_before_planning()
+        if isinstance(handles, EndpointOutcome):
+            return handles
+        flow_plan, run_plan = self._plan_campaign(handles[0])
+        refusal = self._finish_planning(
+            flow_plan.aggregate_errors,
+            lambda: self._dry_run_result(flow_plan),
+            {"plan": flow_plan.as_dict()},
+        )
+        if refusal is not None:
+            return refusal
+        assert run_plan is not None, "a plan without errors carries the run"
+        self.args.count = run_plan.count
+        result = self._run_campaign(run_plan)
+        self._add_residue_warning(result, run_plan.scope_hashes, run_plan.work_dir)
         return result
 
-    def _prepare_run_plan(self) -> MutationRunPlan | EndpointOutcome:
+    def _refuse_request(self, handles: tuple[TargetHandle, ...]) -> EndpointOutcome | None:
+        """Refuse options no Target could make usable."""
+        if len(handles) != 1:
+            message = "--target must select exactly one Target"
+            return _error_outcome("options", message, report_text=f"mutation: {message}")
+        try:
+            resolve_pre_sim_build_access(self.args.work_dir)
+        except BoundaryError as exc:
+            return _error_outcome("config", str(exc), report_text=f"mutation: {exc}")
+        scope = self.args.scope
+        if scope is not None and not any(entry.strip() for entry in scope.split(",")):
+            message = (
+                "--scope is empty; name at least one RTL file, "
+                "or omit --scope to mutate the Target's own RTL"
+            )
+            return _error_outcome("scope", message, report_text=f"mutation: {message}")
+        count = _DEFAULT_COUNT if self.args.count is None else self.args.count
+        min_detected = self.args.min_detected
+        explicit_count = count if isinstance(count, int) else None
+        if explicit_count is not None and explicit_count <= 0:
+            message = "--count must be positive"
+        elif self.args.seed < 0:
+            message = "--seed must be a non-negative integer"
+        elif min_detected is not None and (
+            min_detected < 0 or (explicit_count is not None and min_detected > explicit_count)
+        ):
+            message = "--min-detected must be between 0 and --count"
+        else:
+            return None
+        return _error_outcome("options", message, report_text=message)
+
+    def _plan_campaign(self, handle: TargetHandle) -> tuple[FlowPlan, MutationRunPlan | None]:
+        """Plan the campaign; the run configuration is ``None`` when planning failed."""
+        run_plan = self._resolve_run_plan()
+        if isinstance(run_plan, str):
+            failed = FlowPlan(
+                "mutation",
+                "mutation",
+                (),
+                aggregate_errors=(run_plan.removeprefix("mutation: "),),
+                planning_disclosures=_PLANNING_DISCLOSURES,
+            )
+            return failed, None
+        unit = self._work_unit(handle, run_plan)
+        plan = FlowPlan(
+            "mutation", "mutation", (unit,), planning_disclosures=_PLANNING_DISCLOSURES
+        )
+        return plan, run_plan
+
+    def _work_unit(self, handle: TargetHandle, plan: MutationRunPlan) -> WorkUnitPlan:
+        """The whole campaign as one unit of work, under the run's one timeout."""
+        return WorkUnitPlan(
+            unit_id=stable_unit_id("mutation", handle.selector, tuple(plan.scope_files)),
+            role="ordinary",
+            revision=None,
+            selector=handle.selector,
+            target_identity=handle.identity,
+            test_or_module_scope=tuple(
+                unit.display_name for unit in self._target_campaign.execution_units()
+            ),
+            eda_tool=self.target_eda_tool(plan.target, plan.work_dir),
+            timeout_ms=self._timeout_ms(),
+            sources=tuple(normalize_plan_path(path, plan.work_dir) for path in plan.scope_files),
+            recipe={
+                "count": plan.count,
+                "auto_mode": plan.auto_mode,
+                "formula_count": plan.formula_count,
+                "min_detected": plan.min_detected,
+                "explicit_min_detected": plan.explicit_min_detected,
+                "seed": plan.seed,
+                "tb_top": plan.tb_top,
+                "rtl_closure": self._dut_files(),
+                "source_size_budget": plan.source_size_budget,
+            },
+        )
+
+    def _resolve_run_plan(self) -> MutationRunPlan | str:
+        """The run configuration, or the first reason the campaign cannot be planned."""
+        if problem := self._apply_campaign_defaults():
+            return problem
         work_dir = self.args.work_dir
         target = self.args.target
-        scope_files = self._scope_files()
-        if validation_error := self._validate_run_inputs(target, work_dir, scope_files):
-            return validation_error
+        scope_entries = self._scope_entries()
+        if problem := self._validate_run_inputs(target, work_dir, scope_entries):
+            return problem
+        scope_files = [entry.canonical for entry in scope_entries]
         try:
             tb_top = tb_top_for_target(target, work_dir)
-        except (OSError, fusesoc_registry.FuseSocError) as exc:
-            message = f"could not derive Target toplevel: {exc}"
-            return _error_outcome("target", message, report_text=f"mutation: {message}")
+        except (OSError, FuseSocError) as exc:
+            return f"could not derive Target toplevel: {exc}"
         if not tb_top:
-            message = "selected Target does not declare a toplevel"
-            return _error_outcome("target", message, report_text=f"mutation: {message}")
+            return "selected Target does not declare a toplevel"
         count, source_size_budget, formula_count, auto_mode = self._resolve_count(
-            scope_files,
-            work_dir,
+            scope_files, work_dir
         )
         min_detected = self.args.min_detected
         explicit_min_detected = min_detected is not None
         if min_detected is None:
             min_detected = default_min_detected(count)
-        if count_error := self._validate_count(count, min_detected, self.args.seed):
-            return count_error
-        plan = MutationRunPlan(
+        if min_detected > count:
+            return "--min-detected must be between 0 and --count"
+        return MutationRunPlan(
             scope_files=scope_files,
             scope_hashes=workspace.compute_scope_hashes(scope_files, work_dir),
             work_dir=work_dir,
@@ -1269,113 +1484,18 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             explicit_min_detected=explicit_min_detected,
             scope_defaulted=self._scope_defaulted,
         )
-        if getattr(self.args, "dry_run", False):
-            return self._dry_run_preview(plan)
-        self.args.count = count
-        return plan
-
-    def _dry_run_preview(self, plan: MutationRunPlan) -> EndpointOutcome:
-        """Describe the validated mutation campaign without executing it."""
-        budget = plan.source_size_budget or compute_source_size_budget(
-            plan.scope_files,
-            plan.work_dir,
-        )
-        summary = (
-            f"mutation dry-run: target={plan.target}; "
-            f"scope={len(plan.scope_files)} file(s); top={plan.tb_top}; "
-            f"count={plan.count}; min_detected={plan.min_detected}; seed={plan.seed}"
-        )
-        lines = (
-            self._auto_count_explanation(plan, budget)
-            if plan.auto_mode
-            else [f"count source: fixed; count={plan.count} (not auto-derived)"]
-        )
-        if not plan.explicit_min_detected:
-            lines.append(
-                "min_detected: default 80% of --count; if fewer Mutants are scored "
-                "than --count, it follows the number scored",
-            )
-        lines.append(summary)
-        result = self._dry_run_outcome(
-            summary="\n".join(lines),
-            detail={
-                "target": plan.target,
-                "scope": plan.scope_files,
-                "tb_top": plan.tb_top,
-                "rtl_closure": self._dut_files(),
-                "tests": [unit.display_name for unit in self._target_campaign.execution_units()],
-                "count": plan.count,
-                "min_detected": plan.min_detected,
-                "seed": plan.seed,
-                "source_size_budget": budget,
-            },
-        )
-        result.display_lines = lines
-        result.summary = summary
-        return result
-
-    @staticmethod
-    def _dry_run_outcome(*, summary: str, detail: dict[str, Any]) -> EndpointOutcome:
-        """Build the successful, non-acceptance dry-run result."""
-        return EndpointOutcome(
-            exit_code=EXIT_SUCCESS,
-            report_text=summary,
-            display_lines=[summary],
-            detail={"mode": "dry_run", **detail},
-        )
-
-    def _auto_count_explanation(self, plan: MutationRunPlan, budget: dict) -> list[str]:
-        """Render the source formula and time cap that resolved this preview's count."""
-        total = budget["source_lines"]
-        files = [
-            f"  {f['path']}: {f['source_lines']} lines ({f['source_bytes']} bytes)"
-            for f in budget["files"]
-        ]
-        return [
-            "source-size breakdown (source lines drive the count):",
-            *files,
-            f"total: {total} lines -> clamp(round(sqrt({total} or 1)), 3, 25) = {plan.formula_count}",
-            f"time cap: max(3, {budget['timeout_seconds']}s // 150) = {budget['budget_cap']}",
-            f"count (auto): min({plan.formula_count}, {budget['budget_cap']}) = {plan.count}",
-        ]
-
-    @staticmethod
-    def _validate_count(count: int, min_detected: int, seed: int) -> EndpointOutcome | None:
-        message = None
-        if count <= 0:
-            message = "--count must be positive"
-        elif seed < 0:
-            message = "--seed must be a non-negative integer"
-        elif min_detected < 0 or min_detected > count:
-            message = "--min-detected must be between 0 and --count"
-        if message is None:
-            return None
-        return _error_outcome("options", message, report_text=message)
-
-    @staticmethod
-    def _target_list_error(target: str) -> EndpointOutcome | None:
-        """Refuse a ``--target`` that does not name exactly one Target."""
-        if len([part for part in target.split(",") if part.strip()]) != 1:
-            message = "--target must select exactly one Target"
-            return _error_outcome("options", message, report_text=f"mutation: {message}")
-        return None
 
     def _validate_run_inputs(
-        self,
-        target: str,
-        work_dir: Path,
-        scope_files: list[str],
-    ) -> EndpointOutcome | None:
-        if list_error := self._target_list_error(target):
-            return list_error
-        if scope_error := self._validate_scope_against_target(scope_files):
-            return scope_error
+        self, target: str, work_dir: Path, scope_entries: Sequence[_ScopeEntry]
+    ) -> str | None:
+        if problem := self._validate_scope_against_target(scope_entries):
+            return problem
         try:
             self._validate_target_runner(target, work_dir)
             self.cocotb_target(target, work_dir)
             self._target_test_suite(target)
         except UnsupportedSimTargetError as exc:
-            return _error_outcome("target", str(exc), report_text=str(exc))
+            return str(exc)
         return None
 
     # ------------------------------------------------------------------
@@ -1384,11 +1504,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
     def _run_campaign(self, plan: MutationRunPlan) -> EndpointOutcome:
         """Generate the Mutants, build and run the baseline, then sweep every Mutant."""
-        # The retired Specialist kept its scratch tree under its own name; nothing reads it.
-        shutil.rmtree(workspace.legacy_runtime_dir(), ignore_errors=True)
         # A smaller --count than the last run must not leave its extra builds behind.
         shutil.rmtree(workspace.builds_dir(), ignore_errors=True)
+        self._builds = {}
         shutil.rmtree(workspace.variants_dir(), ignore_errors=True)
+        shutil.rmtree(workspace.failed_builds_dir(), ignore_errors=True)
         generated = self._generate(plan)
         if isinstance(generated, EndpointOutcome):
             return generated
@@ -1419,8 +1539,10 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             evidence=self._variant_evidence(variants),
             equivalent_dropped=sweep.equivalent_dropped,
             invalid_dropped=sweep.invalid_dropped,
+            invalid_replaced=sweep.invalid_replaced,
             duplicate_dropped=sweep.duplicate_dropped,
             time_limits=baseline.time_limits,
+            failed_builds_dir=sweep.failed_builds_dir,
         )
         if sweep.inconclusive:
             return self._variant_infra_error(plan, inputs, sweep.inconclusive)
@@ -1435,7 +1557,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         try:
             catalog = TargetCatalog.build(self.args.work_dir)
             return catalog.inspect(catalog.select(self.args.target))
-        except fusesoc_registry.FuseSocError:
+        except FuseSocError:
             return None
 
     def _generator_inputs(self) -> tuple[dict[str, str], list[str], TargetDesign | None]:
@@ -1476,7 +1598,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         for item in inspection.inputs:
             if not item.is_include or testbench not in (None, "tb" in item.tags):
                 continue
-            path = fusesoc_registry.canonical_project_path(self.args.work_dir, item.path)
+            path = target_sources.canonical_project_path(self.args.work_dir, item.path)
             if not Path(path).is_absolute():
                 directories.append(PurePosixPath(path).parent.as_posix())
         return directories
@@ -1491,19 +1613,23 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         files: dict[str, None] = {}  # ordered set
         for item in inspection.inputs:
             if item.file_type.startswith(_HDL_FILE_TYPES) and not item.is_include:
-                files[fusesoc_registry.canonical_project_path(self.args.work_dir, item.path)] = (
-                    None
-                )
+                files[target_sources.canonical_project_path(self.args.work_dir, item.path)] = None
         parameters = {
             name: sv_byte_string_literal(value.value) if value.is_string else value.value
             for name, value in vlogparam_specs(inspection.parameters).items()
         }
+        default_timescale, timescale_override, timescale_error = _target_timescales(
+            inspection, self.args.work_dir
+        )
         return TargetDesign(
             tuple(inspection.toplevel.split()),
             tuple(files),
             parameters,
             tuple(dict.fromkeys(include_dirs)),
             _SIMULATOR_DEFINES.get(str(inspection.eda_tool).lower(), {}),
+            default_timescale=default_timescale,
+            timescale_override=timescale_override,
+            timescale_error=timescale_error,
         )
 
     def _generate(self, plan: MutationRunPlan) -> GeneratedMutants | EndpointOutcome:
@@ -1542,11 +1668,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             variants = MutationVariantPlan.resolve(specs, plan.work_dir, plan.scope_files)
         except SourceParseError as exc:
             files = ", ".join(name for name, _ in exc.failures)
-            hint = (
-                f"check that {files} parse with the defines "
-                f"({_names_or_none([f'{k}={v}' if v else k for k, v in defines.items()])}) and "
-                f"include directories ({_names_or_none(include_dirs)}) the Target gives them"
-            )
+            hint = _parse_failure_hint(len(exc.failures), files, defines, include_dirs)
             return self._generation_failure(
                 plan, "parse", str(exc), hint, verdict=f"cannot parse {files}"
             )
@@ -1585,10 +1707,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             verdict or reason,
             report_text=f"mutation: cannot generate Mutants: {shown}",
             detail=_failure_detail(
-                phase="mutant_generation",
-                reason=shown,
-                specs=[],
-                work_dir=plan.work_dir,
+                phase="mutant_generation", reason=shown, specs=[], work_dir=plan.work_dir
             ),
         )
 
@@ -1603,18 +1722,18 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         build_path = workspace.baseline_build_dir()
         self._baseline_sources = None
         elab, oom_kill = self._run_elab(plan.target, plan.work_dir, build_path)
-        if elab.returncode != 0:
+        if not elab.passed:
             return self._baseline_build_error(plan, elab, oom_kill)
 
         cpp, version = self._baseline_verilator_build(plan.work_dir, build_path)
-        runs = self._run_target_test_suite(
-            plan.target,
-            plan.work_dir,
-            build_path,
-            plan.tb_top,
-        )
+        runs = self._run_target_test_suite(plan.target, plan.work_dir, build_path)
         output = self._suite_output(runs)
-        self._persist_baseline_log(output)
+        persist_run_log(
+            workspace.baseline_log_path(),
+            output,
+            root=self.args.work_dir,
+            max_bytes=_MUTANT_LOG_MAX_BYTES,
+        )
         paths = self._baseline_project_paths()
         output = paths.project_text(output)
         inconclusive = self._suite_inconclusive_reason(runs)
@@ -1676,10 +1795,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         return generated_cpp(generated, build_path, work_dir), version
 
     def _variant_infra_error(
-        self,
-        plan: MutationRunPlan,
-        inputs: RunResultInputs,
-        reason: str,
+        self, plan: MutationRunPlan, inputs: RunResultInputs, reason: str
     ) -> EndpointOutcome:
         """The run has no trustworthy verdict: ``inputs`` holds only the Mutants it kept."""
         detail = _failure_detail(
@@ -1695,39 +1811,40 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         detail.update(plan.auto_count_fields(inputs.count))
         self._attach_campaign_artifacts(plan, inputs, detail)
         report_text = f"mutation campaign produced no trustworthy verdict: {reason}"
-        if replaced_line := _replaced_builds_line(len(inputs.invalid_dropped)):
-            report_text = f"{replaced_line}\n{report_text}"
+        if line := _build_failures_line(len(inputs.invalid_dropped), inputs.invalid_replaced):
+            report_text = f"{line}\n{report_text}"
         report_text = "\n".join([report_text, *_elaboration_fallback_lines(inputs.identity)])
         artifact_lines = self._artifact_display_lines(detail)
         if artifact_lines:
             report_text += "\n\nArtifacts:\n" + "\n".join(f"  {line}" for line in artifact_lines)
         return _error_outcome(
-            "sweep",
-            reason,
-            report_text=report_text,
-            detail=detail,
-            display_lines=artifact_lines,
+            "sweep", reason, report_text=report_text, detail=detail, display_lines=artifact_lines
         )
 
     def _no_scorable_mutants(self, plan: MutationRunPlan, sweep: VariantSweep) -> EndpointOutcome:
         """Every candidate built the baseline's C++ or did not build: nothing to report."""
-        reason = "no candidate Mutant changes what the Target builds"
+        reason, hint = _empty_sweep_diagnosis(plan, sweep)
         detail = _failure_detail(
             phase="mutant_selection", reason=reason, specs=[], work_dir=plan.work_dir
         )
         detail["equivalent_dropped"] = sweep.equivalent_dropped
         detail["invalid_dropped"] = sweep.invalid_dropped
         detail["metrics"] = mutation_metrics_detail(plan.target, 0, ())
-        hint = (
-            f"none of the Mutants of {', '.join(plan.scope_files)} changes what Target "
-            f"'{plan.target}' builds; scope files whose modules '{plan.tb_top}' elaborates"
-        )
-        if plan.scope_defaulted:
-            hint += f"; {_PASS_SCOPE_HINT}"
+        self._attach_failed_build_artifacts(plan, sweep.failed_builds_dir, detail)
         lines = [f"mutation: {reason}", hint]
-        if replaced_line := _replaced_builds_line(len(sweep.invalid_dropped)):
-            lines.append(replaced_line)
-        return _error_outcome("selection", reason, report_text="\n".join(lines), detail=detail)
+        if line := _build_failures_line(len(sweep.invalid_dropped), sweep.invalid_replaced):
+            lines.append(line)
+        report_text = "\n".join(lines)
+        artifact_lines = self._artifact_display_lines(detail)
+        if artifact_lines:
+            report_text += "\n\nArtifacts:\n" + "\n".join(f"  {line}" for line in artifact_lines)
+        return _error_outcome(
+            "selection",
+            reason,
+            report_text=report_text,
+            detail=detail,
+            display_lines=artifact_lines,
+        )
 
     @staticmethod
     def _variant_evidence(variants: MutationVariantPlan) -> dict[str, Any]:
@@ -1758,33 +1875,28 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         work_dir: Path,
         build_path: Path,
         mutation: tuple[MutationVariantPlan, int] | None = None,
-    ) -> tuple[subprocess.CompletedProcess, str]:
-        """Build pristine source or one replacement in a fresh *build_path*; why a kill is final too.
+    ) -> tuple[_Elaboration, str]:
+        """Build pristine source or one replacement in a fresh *build_path*; why a kill ended it.
 
         The build holds a Memory Reservation sized from the Target's history.
-        An OOM kill at the Sandbox's limit builds once more, alone, from scratch.
         """
 
-        def build(alone: bool) -> subprocess.CompletedProcess:
+        def build() -> _Elaboration:
             shutil.rmtree(build_path, ignore_errors=True)
             make_directories(build_path)
             with self._claims.hold(
-                lambda: self._build_job_request(target, work_dir),
-                build=True,
-                target=target,
-                alone=alone,
+                lambda: self._build_job_request(target, work_dir), build=True, target=target
             ):
                 return self._build_elab(target, work_dir, build_path, mutation)
 
-        name = f"{target} build" if mutation is None else f"{target} Mutant {mutation[1]} build"
-        return self._claims.run_retrying_oom(build, oom_kill_of, name=name)
+        return self._claims.run_once(build, lambda elab: elab.process)
 
     @staticmethod
     def _build_job_request(target: str, work_dir: Path) -> JobRequest | None:
         """What one build runs (FuseSoC setup and ``make``); ``None`` when the Target is unknown."""
         try:
             handle = TargetCatalog.build(work_dir).select(target, for_flow="sim")
-        except (fusesoc_registry.FuseSocError, OSError, ValueError):
+        except (FuseSocError, OSError, ValueError):
             return None
         return JobRequest("sim", handle.selector, test_runs=())
 
@@ -1799,15 +1911,18 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         return ProjectSourcePaths.for_target(*self._baseline_sources)
 
     def _baseline_build_error(
-        self, plan: MutationRunPlan, elab: subprocess.CompletedProcess, oom_kill: str
+        self, plan: MutationRunPlan, elab: _Elaboration, oom_kill: str
     ) -> EndpointOutcome:
         """The error that ends the run when the pristine source's build failed or was OOM-killed.
 
         The tail names each source by Project path; the raw output is kept in a log.
         """
-        output = (elab.stdout or "") + (elab.stderr or "")
-        log = self._persist_capped_log(
-            workspace.baseline_build_log_path(), output, "baseline build"
+        output = elab.output
+        log = persist_run_log(
+            workspace.baseline_build_log_path(),
+            output,
+            root=self.args.work_dir,
+            max_bytes=_MUTANT_LOG_MAX_BYTES,
         )
         log_tail = tail(self._baseline_project_paths().project_text(output), 50)
         if oom_kill:
@@ -1836,87 +1951,78 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         work_dir: Path,
         build_path: Path,
         mutation: tuple[MutationVariantPlan, int] | None,
-    ) -> subprocess.CompletedProcess:
+    ) -> _Elaboration:
+        """Build *target* into *build_path* through the Simulation execution build operation."""
         try:
-            handle, prepared = self._resolve_elab_target(target, work_dir, build_path, mutation)
-        except (
-            Exception  # noqa: BLE001 — isolate resolve failure; surface as return code 1
-        ) as exc:
-            return subprocess.CompletedProcess(
-                args=["fusesoc", "run", "--setup", "--target", target],
-                returncode=1,
-                stdout="",
-                stderr=f"FuseSoC target resolution failed: {exc}",
-            )
-        if mutation is None:
-            self._baseline_sources = (handle, prepared.resolved)
-        configured_tool = prepared.eda_tool
-        self.record_eda_tool(target, configured_tool)
-        _record_build_markers(build_path, prepared, work_dir)
-        # Mutants compile through the same managed Project compiler cache as
-        # ordinary Simulation; unchanged generated C++ hits across variants.
-        build_environment = {**os.environ, **simulation_build_environment(prepared)}
-        if mutation is None and configured_tool == "verilator":
-            # Only the baseline's version is recorded: a Mutant builds with the same tool.
-            (build_path / _VERILATOR_VERSION_MARKER).write_text(
-                verilator_version(build_environment), encoding="utf-8"
-            )
-        return run_tool(
-            list(prepared.make_argv),
-            label=ResourceLabel(prepared.target, "sim_build"),
-            cwd=work_dir,
-            env=relocate_python_artifacts(
-                build_environment,
-                python_artifact_root(build_environment, build_path / "python-artifacts"),
-                pytest_scope=f"mutation-build:{build_path.resolve()}",
-            ),
-            timeout=900,
+            catalog = TargetCatalog.build(work_dir)
+            handle = catalog.select(target, for_flow="sim")
+            if mutation is not None:
+                validate_mutation_closure(catalog.core_closure((handle,)) or frozenset())
+        except Exception as exc:  # noqa: BLE001 — a resolution failure is a failed build
+            return _Elaboration(False, f"FuseSoC target resolution failed: {exc}", None)
+        runs: list[SubprocessResult] = []
+        label = ResourceLabel(handle.selector, "sim_build")
+        execution = SimulationExecution(
+            invoke=self._tool_invoker(work_dir, build_path, label, phase="build", runs=runs),
+            options=SimulationOptions(build_timeout_ms=_BUILD_TIMEOUT_S * 1000),
         )
+        try:
+            result = execution.build(
+                handle,
+                build_root=build_path,
+                prepare_sources=functools.partial(
+                    self._prepare_build_sources, target, handle, work_dir, build_path, mutation
+                ),
+            )
+        except _SourcePreparationError as exc:
+            return _Elaboration(False, f"FuseSoC target resolution failed: {exc}", None)
+        if result.handle is not None:
+            self._builds[build_path] = result.handle
+        build = result.build
+        return _Elaboration(build.passed, build.output or build.reason, runs[-1] if runs else None)
 
-    @staticmethod
-    def _resolve_elab_target(
+    def _prepare_build_sources(
+        self,
         target: str,
+        handle: TargetHandle,
         work_dir: Path,
         build_path: Path,
-        mutation: tuple[MutationVariantPlan, int] | None = None,
-    ) -> tuple[Any, PreparedSimulationBuild]:
-        """Resolve one mutation Target without swallowing tool-authority errors."""
-        catalog = TargetCatalog.build(work_dir)
-        handle = catalog.select(target, for_flow="sim")
-        mirror_root: Path | None = None
-        core_library: fusesoc_registry.CoreLibraryPlan | None = None
-        if mutation is not None:
-            validate_mutation_closure(catalog.core_closure((handle,)) or frozenset())
-            # The shared isolated registry names every source absolutely, so a
-            # mutant would have no private copy: give this variant its own.
-            # (The pristine baseline gets its mirror from the simulation build.)
-            mirror_plan = fusesoc_registry.build_library_plan(handle.project_root, build_path)
-            if mirror_plan is not None:
-                core_library = mirror_plan
-                mirror_root = build_path / "core-mirror"
-        prepared = prepare_simulation_build(
-            handle,
-            build_root=build_path,
-            lane_kind="unreserved",
-            core_library=core_library,
-            # The Target's env table is a build input of the Simulation Flow;
-            # a mutant must build and run under the same one.
-            environment=_target_environment(work_dir, handle.identity),
-            setup_runner=setup_runner("mutation", handle.selector, "sim_prepare"),
-        )
-        if mutation is not None:
-            materialize_build_mutation(
-                mutation[0], mutation[1], work_dir, prepared.resolved, mirror_root=mirror_root
-            )
-        return handle, prepared
+        mutation: tuple[MutationVariantPlan, int] | None,
+        prepared: PreparedSimulationBuild,
+    ) -> None:
+        """Record the build's markers, then apply the replacement to its private sources."""
+        try:
+            if mutation is None:
+                self._baseline_sources = (handle, prepared.resolved)
+            self.record_eda_tool(target, prepared.eda_tool)
+            _record_build_markers(build_path, prepared, work_dir)
+            if mutation is None:
+                if prepared.eda_tool == "verilator":
+                    # Only the baseline's version is recorded: a Mutant builds with the same tool.
+                    (build_path / _VERILATOR_VERSION_MARKER).write_text(
+                        verilator_version({**os.environ, **prepared.environment}), encoding="utf-8"
+                    )
+            else:
+                self._materialize_mutant(mutation, work_dir, prepared)
+        except Exception as exc:
+            raise _SourcePreparationError(str(exc)) from exc
+
+    @staticmethod
+    def _materialize_mutant(
+        mutation: tuple[MutationVariantPlan, int],
+        work_dir: Path,
+        prepared: PreparedSimulationBuild,
+    ) -> None:
+        """Apply one replacement to the private copies of the sources *prepared* names."""
+        materialize_build_mutation(mutation[0], mutation[1], work_dir, prepared.resolved)
 
     def cocotb_target(self, target: str, work_dir: Path) -> CocotbSimTarget | None:
         """Resolve *target*'s cocotb identity, or ``None`` for a classic Target.
 
-        ADR 0034 decision 2: cocotb-ness lives in the Target's ``.core`` flow
-        options, so this is a subprocess-free YAML read — cheap enough to run
-        before any build, which is exactly where the mutation loop needs
-        it (a Cocotb Target must never reach the ``V<top>`` run-half).
+        Cocotb-ness lives in the Target's ``.core`` flow options, so this is a
+        subprocess-free YAML read — cheap enough to run before any build, which
+        is exactly where the mutation loop needs it (a Cocotb Target must never
+        reach the ``V<top>`` run-half).
 
         Raises :class:`UnsupportedSimTargetError` for a Cocotb Target the mutation
         loop cannot drive, so the caller fails fast with the reason named
@@ -1924,7 +2030,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         """
         try:
             handle = TargetCatalog.build(work_dir).select(target, for_flow="sim")
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             raise UnsupportedSimTargetError(
                 f"mutation: cannot select Simulation Target {target!r}: {exc}"
             ) from exc
@@ -1941,12 +2047,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             )
         return CocotbSimTarget(module=module, eda_tool=eda_tool)
 
-    def target_eda_tool(
-        self,
-        target: str,
-        work_dir: Path,
-        build_path: Path | None = None,
-    ) -> str:
+    def target_eda_tool(self, target: str, work_dir: Path, build_path: Path | None = None) -> str:
         """Return the run-half family for *target*, preferring resolved build metadata."""
         declared = self._declared_sim_tool(target, work_dir)
         marker = build_path / _EDALIZE_EDA_TOOL_MARKER if build_path is not None else None
@@ -1966,19 +2067,14 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         """Return the selected Target's supported declared simulator."""
         try:
             declared = TargetCatalog.build(work_dir).select(target, for_flow="sim").eda_tool
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             raise UnsupportedSimTargetError(
                 f"mutation: cannot select Simulation Target {target!r}: {exc}"
             ) from exc
         return self._supported_sim_tool(declared, target)
 
     @classmethod
-    def _matching_sim_tool(
-        cls,
-        declared: str | None,
-        configured: str | None,
-        target: str,
-    ) -> str:
+    def _matching_sim_tool(cls, declared: str | None, configured: str | None, target: str) -> str:
         """Authenticate configured simulator metadata against the Target declaration."""
         try:
             family = matching_eda_tool(declared, configured, target=target)
@@ -2012,35 +2108,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 "point --target at an icarus or verilator Target."
             )
 
-    def _pinned_build(self, target: str, work_dir: Path, build_path: Path) -> _PinnedBuild:
-        """The prebuilt sim's dir (relative to *work_dir*) and declared runtime inputs."""
-        bindir = build_path / _EDALIZE_BINDIR_MARKER
-        inputs = build_path / _RUNTIME_INPUTS_MARKER
-        if bindir.exists() and inputs.exists():
-            return _PinnedBuild(
-                bindir.read_text(encoding="utf-8").strip(),
-                tuple(json.loads(inputs.read_text(encoding="utf-8"))),
-            )
-        if build_path.name.startswith("mutant_"):
-            raise UnsupportedSimTargetError(
-                "private mutation build marker missing; rerun the mutation sweep"
-            )
-        if fusesoc_registry.native_cores_ignored(work_dir):
-            # Re-resolving would clear the built image under *build_path*
-            # (the private mirror is rendered into it) and mark it built.
-            raise UnsupportedSimTargetError(
-                "baseline build marker missing; rerun the mutation sweep"
-            )
-        # Defensive: baseline marker lost — re-resolve.
-        _handle, prepared = self._resolve_elab_target(target, work_dir, build_path)
-        rel = _record_build_markers(build_path, prepared, work_dir)
-        return _PinnedBuild(rel, declared_runtime_inputs(prepared.resolved, work_dir))
-
     def _target_identity(self, target: str) -> str:
         """The identity (``vlnv#name``) of *target* in the checkout this run mutates."""
         try:
             return TargetCatalog.build(self.args.work_dir).select(target, for_flow="sim").identity
-        except fusesoc_registry.FuseSocError as exc:
+        except FuseSocError as exc:
             raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
 
     def _registered_tests(self, target: str) -> dict[str, Any]:
@@ -2075,31 +2147,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         try:
             catalog = TargetCatalog.build(work_dir)
             handle = catalog.select(target, for_flow="sim")
-            parameters = catalog.inspect(handle).parameters
-            return target_test_plan(handle, adapter, parameters), parameters
-        except (fusesoc_registry.FuseSocError, ValueError) as exc:
-            raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
-
-    def _default_test_run_launch(
-        self,
-        target: str,
-        work_dir: Path,
-        adapter: str,
-        test_names: tuple[str, ...],
-    ) -> tuple[TestRunLaunch, list[str]]:
-        """Launch inputs and simulator arguments of *test_names* as default Test Runs.
-
-        A mutation run grades the Target's declared suite, so it applies
-        exactly what a plain Simulation Flow run of the same Tests applies
-        (ADR 0072): the Target's plusargs, ``select``, the default Test
-        Variant's arguments and environment, and the seed, rendered by the
-        Simulation Flow's own functions.
-        """
-        plan, parameters = self._default_test_plan(target, work_dir, adapter)
-        try:
-            launch = plan.launch(plan.default_runs_for(test_names))
-            return launch, simulation_plusargs(launch, parameters)
-        except ValueError as exc:
+            inspection = catalog.inspect(handle)
+            parameters = inspection.parameters
+            return target_test_plan(
+                handle, adapter, parameters, eda_tool=inspection.eda_tool
+            ), parameters
+        except (FuseSocError, ValueError) as exc:
             raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
 
     def _cocotb_suite_batches(
@@ -2125,141 +2178,109 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             )
         return eda_tool
 
-    def _pinned_sim_command(
+    def _launch_unit(
         self,
         target: str,
         work_dir: Path,
         build_path: Path,
-        tb_top: str,
-        *,
-        pinned: _PinnedBuild,
-        timeout: int = 300,
-        test_name: str | None = None,
-        cocotb_tests: tuple[str, ...] = (),
-    ) -> tuple[list[str], TestRunLaunch, AdapterTransportIdentity | None]:
-        """The pinned adapter command of one mutant, its launch inputs and result identity.
-
-        The command carries a prepared work document of the fields a mutant
-        launch has always passed. Declared ``copyto`` inputs are part of it, so
-        the adapter classifies a missing ``$readmemh`` file as the Flow
-        does. Paths stay relative to *work_dir* (the run cwd); the adapter
-        resolves them absolute before switching to its run cwd. The adapter
-        times out a hair before the hard subprocess kill so a clean TIMEOUT
-        marker lands in the captured output for the sweep's hang detection.
-        One Cocotb invocation runs one batch: Tests that share an environment
-        and a seed (ADR 0072); ``tests.toml`` ``select`` plusarg templates do
-        not apply to Cocotb Targets (ADR 0034 decision 2). The adapter publishes its
-        authenticated result under *build_path*; its identity is the third item.
-        """
-        transport = {
-            "attempt_token": (token := new_attempt_token()),
-            "adapter_result_path": str((build_path / f"adapter-{token}.json").resolve()),
-            "target_identity": self._target_identity(target),
-        }
-        cocotb = self.cocotb_target(target, work_dir)
-        if cocotb is not None:
-            launch, plusargs = self._default_test_run_launch(
-                target, work_dir, "cocotb", cocotb_tests
-            )
-            work = replace(
-                _mutant_work("cocotb", pinned, work_dir, timeout, plusargs),
-                eda_tool=cocotb.eda_tool,
-                cocotb_module=cocotb.module,
-                tests=cocotb_tests,
-                cocotb_seed=launch.seed,
-                sim_time_grace_s=DEFAULT_SIM_TIME_GRACE_S,
-                **transport,
-            )
-            command = prepare_adapter_invocation(work, python=sys.executable)
-            return command, launch, work_transport_identity(work)
-        eda_tool = self._classic_eda_tool(target, work_dir, build_path)
-        names = (test_name,) if test_name is not None else ()
-        launch, plusargs = self._default_test_run_launch(target, work_dir, eda_tool, names)
-        pass_sentinels, fail_sentinels = resolve_sim_sentinels(work_dir)
-        adapter: AdapterKind = "icarus" if eda_tool == "icarus" else "verilator"
-        work = replace(
-            _mutant_work(adapter, pinned, work_dir, timeout, plusargs),
-            top=tb_top if eda_tool == "verilator" else "",
-            pass_sentinels=tuple(pass_sentinels),
-            fail_sentinels=tuple(fail_sentinels),
-            **transport,
-        )
-        command = prepare_adapter_invocation(work, python=sys.executable)
-        return command, launch, work_transport_identity(work)
-
-    def _run_sim_pinned(
-        self,
-        target: str,
-        work_dir: Path,
-        build_path: Path,
-        tb_top: str,
-        *,
+        unit: CampaignUnit,
         label: ResourceLabel,
-        timeout: int = 300,
-        test_name: str | None = None,
-        cocotb_tests: tuple[str, ...] = (),
-    ) -> tuple[subprocess.CompletedProcess, str]:
-        """Run the simulation image built in *build_path*; the name of its killing signal too.
+        *,
+        timeout: int,
+        batched: bool,
+    ) -> MutationTestRun:
+        """Launch one campaign unit on the image built in *build_path*.
 
-        The name is ``""`` unless something outside Booley killed the run with a signal.
-
-        The Target's declared ``copyto`` inputs are exposed in ``run_cwd`` for
-        the run and removed afterwards, as the Simulation Flow does. *timeout*
-        is the simulator's own limit; the hard kill comes
+        *timeout* is the simulator's own limit; the hard kill comes
         ``_MUTANT_HARD_KILL_MARGIN_S`` later.
         """
-        pinned = self._pinned_build(target, work_dir, build_path)
-        cmd, launch, identity = self._pinned_sim_command(
-            target,
-            work_dir,
-            build_path,
-            tb_top,
-            pinned=pinned,
-            timeout=timeout,
-            test_name=test_name,
-            cocotb_tests=cocotb_tests,
+        adapter = "cocotb" if batched else self._classic_eda_tool(target, work_dir, build_path)
+        plan, _parameters = self._default_test_plan(target, work_dir, adapter)
+        execution = SimulationExecution(
+            invoke=self._tool_invoker(work_dir, build_path, label, phase="run"),
+            options=SimulationOptions(timeout_ms=timeout * 1000),
         )
-        marker = build_path / _EDALIZE_EDA_TOOL_MARKER
-        if marker.is_file():
-            self.record_eda_tool(target, marker.read_text(encoding="utf-8").strip())
-        with _staged_runtime_inputs(work_dir, pinned):
+        try:
+            runs = plan.default_runs_for(_unit_names(unit, batched))
+            launch = execution.launch(self._builds[build_path], runs)
+        except (SimulationBuildPreparationError, ValueError) as exc:
+            # A Test Variant the Target cannot apply: nothing may launch.
+            raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
+        return _unit_run(unit.display_name, launch, batched)
+
+    @staticmethod
+    def _tool_invoker(
+        work_dir: Path,
+        build_path: Path,
+        label: ResourceLabel,
+        *,
+        phase: Literal["build", "run"],
+        runs: list[SubprocessResult] | None = None,
+    ) -> ProcessInvoker:
+        """Start a build or launch as a measured Mutation tool run.
+
+        A launch is hard-killed ``_MUTANT_HARD_KILL_MARGIN_S`` past its own limit, and a
+        timeout is its result. A build's timeout is raised: it ends the campaign. Each
+        settled run is appended to *runs*.
+        """
+        launch = phase == "run"
+        environment = dict(os.environ)
+        if not launch:
+            # The FuseSoC setup reads this checkout's inputs, not the ambient checkout's (ADR 0082).
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                environment["BOOLEY_DIR"] = str(BooleyPaths.for_checkout(work_dir).checkout_dir)
+
+        def invoke(
+            command: list[str], *, timeout: int, cwd: Path | None = None
+        ) -> SubprocessResult:
             try:
-                proc = run_tool(
-                    cmd,
+                run = run_tool(
+                    command,
                     label=label,
-                    cwd=work_dir,
+                    phase_label=not launch,
+                    cwd=work_dir if cwd is None else cwd,
                     env=relocate_python_artifacts(
-                        {
-                            **os.environ,
-                            **launch_environment(
-                                _target_environment(work_dir, self._target_identity(target)),
-                                launch.environment,
-                            ),
-                        },
-                        python_artifact_root(os.environ, build_path / "python-artifacts"),
-                        pytest_scope=f"mutation-run:{build_path.resolve()}",
+                        environment,
+                        python_artifact_root(environment, build_path / "python-artifacts"),
+                        pytest_scope=f"mutation-{phase}:{build_path.resolve()}",
                     ),
-                    timeout=timeout + _MUTANT_HARD_KILL_MARGIN_S,
-                    timed_out=has_simulation_timeout,
+                    timeout=timeout + (_MUTANT_HARD_KILL_MARGIN_S if launch else 0),
+                    timed_out=has_simulation_timeout if launch else None,
                 )
-            except subprocess.TimeoutExpired:
-                _discard_adapter_results(identity)
-                raise
-        return proc, _killing_signal(proc, identity)
+            except subprocess.TimeoutExpired as exc:
+                if not launch:
+                    raise
+                return SubprocessResult(stdout=_timeout_output(exc), timed_out=True)
+            oom_kill = oom_kill_of(run)
+            result = SubprocessResult(
+                returncode=run.returncode,
+                stdout=run.stdout or "",
+                stderr=run.stderr or "",
+                oom_killed=oom_kill is not None,
+                host_oom_kill=oom_kill == "host",
+                oom_context=oom_context_of(run),
+            )
+            if runs is not None:
+                runs.append(result)
+            return result
+
+        return invoke
 
     def _run_target_test_suite(
         self,
         target: str,
         work_dir: Path,
         build_path: Path,
-        tb_top: str,
         *,
         timeouts: Mapping[str, int] | None = None,
+        stop_on_detection: bool = False,
     ) -> list[MutationTestRun]:
         """Run one built source variant against the Target's complete test suite.
 
         ``timeouts`` maps a test's display name to its wall-clock limit in
         seconds; the baseline passes none and gets the cap for every test.
+        When ``stop_on_detection`` is true, remaining units are recorded as
+        ``not_run`` once an earlier unit conclusively detects the Mutant.
         """
         campaign = self._target_campaign
         batched = self.cocotb_target(target, work_dir) is not None
@@ -2267,47 +2288,30 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
         def _launch(unit: CampaignUnit, label: ResourceLabel) -> MutationTestRun:
             try:
-                proc, killed_by = self._run_sim_pinned(
+                return self._launch_unit(
                     target,
                     work_dir,
                     build_path,
-                    tb_top,
-                    label=label,
+                    unit,
+                    label,
                     timeout=(timeouts or {}).get(unit.display_name, _MUTANT_TIMEOUT_CAP_S),
-                    test_name=unit.test_name,
-                    cocotb_tests=unit.selected_tests,
-                )
-                return MutationTestRun(
-                    test_name=unit.display_name,
-                    process=proc,
-                    output=(proc.stdout or "") + (proc.stderr or ""),
-                    requires_cocotb_results=batched,
-                    killed_by=killed_by,
-                )
-            except subprocess.TimeoutExpired as exc:
-                return MutationTestRun(
-                    test_name=unit.display_name,
-                    timed_out=True,
-                    output=_timeout_output(exc),
-                    requires_cocotb_results=batched,
-                )
-            except RuntimeInputError as exc:
-                return MutationTestRun(
-                    test_name=unit.display_name,
-                    error=f"Simulation runtime input setup failed: {exc}",
-                    requires_cocotb_results=batched,
+                    batched=batched,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 return MutationTestRun(
-                    test_name=unit.display_name,
-                    error=str(exc),
-                    requires_cocotb_results=batched,
+                    test_name=unit.display_name, error=str(exc), requires_cocotb_results=batched
                 )
 
         def _run_unit(unit: CampaignUnit) -> MutationTestRun:
             request = self._unit_job_request(target, work_dir, build_path, unit, batched)
             return self._run_claimed_unit(target, unit, request, _launch)
 
+        if stop_on_detection:
+            return _run_until_detected(
+                campaign.execution_units(batched=batched, batches=batches),
+                _run_unit,
+                batched=batched,
+            )
         return list(campaign.execute(_run_unit, batched=batched, batches=batches).values)
 
     def _run_claimed_unit(
@@ -2317,21 +2321,17 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         request: JobRequest | None,
         launch: Callable[[CampaignUnit, ResourceLabel], MutationTestRun],
     ) -> MutationTestRun:
-        """Run one campaign unit on its own claim, once more alone after a kill at the Sandbox's limit."""
+        """Run one campaign unit on its own claim; a kill ends it, naming the kill."""
 
-        def attempt(alone: bool) -> MutationTestRun:
+        def attempt() -> MutationTestRun:
             # The wait for memory comes first, so it never counts in a duration or time limit.
-            with self._claims.hold(
-                lambda: request, build=False, target=target, tests=unit.tests, alone=alone
-            ):
+            with self._claims.hold(lambda: request, build=False, target=target, tests=unit.tests):
                 started = _monotonic()
                 run = launch(unit, _sim_run_label(target, request))
                 run.duration_s = _monotonic() - started
                 return run
 
-        run, oom_kill = self._claims.run_retrying_oom(
-            attempt, lambda run: oom_kill_of(run.process), name=f"{target} {unit.display_name}"
-        )
+        run, oom_kill = self._claims.run_once(attempt, lambda run: run.process)
         return replace(run, oom_kill=oom_kill)
 
     def _unit_job_request(
@@ -2341,12 +2341,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         try:
             adapter = "cocotb" if batched else self._classic_eda_tool(target, work_dir, build_path)
             plan, _parameters = self._default_test_plan(target, work_dir, adapter)
-            names = (
-                unit.selected_tests
-                if batched
-                else (() if unit.test_name is None else (unit.test_name,))
-            )
-            return sim_job_request(plan, plan.default_runs_for(names))
+            return sim_job_request(plan, plan.default_runs_for(_unit_names(unit, batched)))
         except (UnsupportedSimTargetError, OSError, ValueError):
             return None
 
@@ -2359,23 +2354,17 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     def _suite_inconclusive_reason(runs: list[MutationTestRun]) -> str:
         """Reject outcomes that cannot establish pass or fail for every test."""
         for run in runs:
-            verdict = MutationFlow._classify_mutation_run(
-                run,
-                timeout_is_inconclusive=True,
-            )
+            verdict = MutationFlow._classify_mutation_run(run, timeout_is_inconclusive=True)
             if verdict.inconclusive_reason:
                 return verdict.inconclusive_reason
         return ""
 
     @staticmethod
     def _classify_mutation_run(
-        run: MutationTestRun,
-        *,
-        timeout_is_inconclusive: bool,
+        run: MutationTestRun, *, timeout_is_inconclusive: bool
     ) -> VariantSuiteVerdict:
         early = MutationFlow._preclassify_mutation_run(
-            run,
-            timeout_is_inconclusive=timeout_is_inconclusive,
+            run, timeout_is_inconclusive=timeout_is_inconclusive
         )
         if early is not None:
             return early
@@ -2407,20 +2396,22 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
     @staticmethod
     def _preclassify_mutation_run(
-        run: MutationTestRun,
-        *,
-        timeout_is_inconclusive: bool,
+        run: MutationTestRun, *, timeout_is_inconclusive: bool
     ) -> VariantSuiteVerdict | None:
         prefix = f"{run.test_name}: "
+        if run.not_run and not timeout_is_inconclusive:
+            return VariantSuiteVerdict()
         if run.error:
             return VariantSuiteVerdict(inconclusive_reason=prefix + run.error)
         if run.timed_out or has_simulation_timeout(run.output):
-            if timeout_is_inconclusive:
-                return VariantSuiteVerdict(inconclusive_reason=prefix + "simulation timed out")
-            return VariantSuiteVerdict(
-                detected=True,
-                first_killing_test=MutationFlow._timed_out_test_name(run),
-                timed_out=True,
+            return (
+                VariantSuiteVerdict(inconclusive_reason=prefix + "simulation timed out")
+                if timeout_is_inconclusive
+                else VariantSuiteVerdict(
+                    detected=True,
+                    first_killing_test=MutationFlow._timed_out_test_name(run),
+                    timed_out=True,
+                )
             )
         if run.process is None:
             return VariantSuiteVerdict(
@@ -2433,9 +2424,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
     @staticmethod
     def _classify_cocotb_run(
-        test_name: str,
-        returncode: int,
-        parsed: CocotbResults,
+        test_name: str, returncode: int, parsed: CocotbResults
     ) -> VariantSuiteVerdict:
         prefix = f"{test_name}: "
         if parsed.state != STATE_OK:
@@ -2449,10 +2438,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             return VariantSuiteVerdict(
                 inconclusive_reason=prefix + f"no verdict for {', '.join(unresolved)}"
             )
-        failed = next(
-            (test.name for test in parsed.tests if test.status == VERDICT_FAIL),
-            "",
-        )
+        failed = next((test.name for test in parsed.tests if test.status == VERDICT_FAIL), "")
         if failed:
             return VariantSuiteVerdict(detected=True, first_killing_test=failed)
         if returncode != 0:
@@ -2465,11 +2451,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     def _classify_variant_suite(runs: list[MutationTestRun]) -> VariantSuiteVerdict:
         """Classify one mutant once so status and first-kill evidence cannot drift."""
         verdicts = [
-            MutationFlow._classify_mutation_run(
-                run,
-                timeout_is_inconclusive=False,
-            )
-            for run in runs
+            MutationFlow._classify_mutation_run(run, timeout_is_inconclusive=False) for run in runs
         ]
         reasons = [
             verdict.inconclusive_reason for verdict in verdicts if verdict.inconclusive_reason
@@ -2481,7 +2463,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         ]
         if not detected:
             return VariantSuiteVerdict()
-        # A test that failed outright outranks one that merely timed out.
+        # Among the units that ran, a test that failed outright outranks one that merely timed out.
         verdict, run = min(detected, key=lambda pair: pair[0].timed_out)
         return replace(verdict, detecting_run=run)
 
@@ -2528,32 +2510,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
     def _persist_mutant_log(self, index: int, output: str) -> str:
         """Write one isolated variant's simulator output."""
-        return self._persist_capped_log(
+        return persist_run_log(
             workspace.mutant_logs_dir() / f"mutant_{index}.log",
             output,
-            f"mutation {index}",
+            root=self.args.work_dir,
+            max_bytes=_MUTANT_LOG_MAX_BYTES,
         )
-
-    def _persist_baseline_log(self, output: str) -> str:
-        """Persist this invocation's pristine-baseline output."""
-        return self._persist_capped_log(workspace.baseline_log_path(), output, "baseline")
-
-    def _persist_capped_log(self, path: Path, output: str, label: str) -> str:
-        """Best-effort capped transcript persistence shared by all variants."""
-        from booley.flows.run_log import cap_log_bytes
-
-        try:
-            make_directories(path.parent)
-            path.write_bytes(
-                cap_log_bytes(
-                    output.encode("utf-8", errors="replace"),
-                    _MUTANT_LOG_MAX_BYTES,
-                )
-            )
-        except OSError:
-            logger.debug("could not persist %s log", label, exc_info=True)
-            return ""
-        return _artifacts.relative(path, self.args.work_dir) or ""
 
     def _reset_mutant_logs(self) -> None:
         """Drop the previous sweep's mutant logs before this one writes any.
@@ -2569,11 +2531,54 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         with contextlib.suppress(OSError):
             shutil.rmtree(workspace.mutant_logs_dir(), ignore_errors=True)
 
+    def _failed_builds_dir(self, plan: MutationRunPlan) -> Path:
+        """Directory holding failed candidate specs and compiler error logs."""
+        invocation_dir = self.reserve_invocation_dir() if plan.report_dir else None
+        return (
+            invocation_dir / "failed-builds"
+            if invocation_dir is not None
+            else workspace.failed_builds_dir()
+        )
+
+    def _persist_failed_build_log(self, plan: MutationRunPlan, mutant_id: str, output: str) -> str:
+        """Persist one failed candidate's compiler output and return its log filename."""
+        log_name = f"{_artifacts.path_component(mutant_id)}.log"
+        log_path = self._failed_builds_dir(plan) / log_name
+        persist_run_log(log_path, output, root=plan.work_dir, max_bytes=_MUTANT_LOG_MAX_BYTES)
+        return log_name if log_path.is_file() else ""
+
+    def _write_failed_build_specs(
+        self, plan: MutationRunPlan, failed_builds: Sequence[_FailedBuild]
+    ) -> None:
+        """Atomically publish the failed-candidate spec table alongside their build logs."""
+        specs_path = self._failed_builds_dir(plan) / "failed-specs.md"
+        try:
+            atomic_write_text(
+                specs_path,
+                _generate_failed_specs_markdown(failed_builds),
+                mode=None,
+                durability=Durability.NONE,
+            )
+        except OSError:
+            logger.debug("failed to write failed candidate specs to %s", specs_path, exc_info=True)
+
+    def _attach_failed_build_artifacts(
+        self, plan: MutationRunPlan, failed_dir: Path | None, detail: dict[str, Any]
+    ) -> None:
+        """Attach failed-build specs and log directory pointers when any candidate failed to build."""
+        if failed_dir is None:
+            return
+        _artifacts.merge_artifacts(
+            detail,
+            _artifacts.artifacts_block(
+                plan.work_dir,
+                dirs={"failed_builds": failed_dir},
+                failed_build_specs=failed_dir / "failed-specs.md",
+            ),
+        )
+
     def _run_variant_sweep(
-        self,
-        plan: MutationRunPlan,
-        generated: GeneratedMutants,
-        baseline: Baseline,
+        self, plan: MutationRunPlan, generated: GeneratedMutants, baseline: Baseline
     ) -> VariantSweep:
         """Build and run candidates in pick order until ``plan.count`` Mutants are kept.
 
@@ -2589,40 +2594,46 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         specs: list[MutationSpec] = []
         results: list[MutationResult] = []
         equivalent_dropped: list[str] = []
-        invalid_dropped: list[str] = []
+        failed_builds: list[_FailedBuild] = []
         duplicate_dropped: list[dict[str, str]] = []
+        outcomes: list[_AttemptOutcome] = []
         kept_cpp: list[tuple[Mapping[str, str], str]] = []
         inconclusive: list[str] = []
-        # Progress counts to the Mutants that can run: a generator shortfall has
-        # fewer candidates than the requested count.
         planned = min(plan.count, len(generated.ranked))
         for mutant in generated.ranked:
-            if len(specs) == plan.count or len(invalid_dropped) == plan.count:
+            if len(specs) == plan.count or len(failed_builds) == plan.count:
                 break
             spec = _spec_of(len(specs) + 1, mutant)
             self.emit_progress(f"build and test Mutant {spec.index}/{planned}")
-            variants = generated.variants.with_proposals([spec])
-            result = self._run_one_variant(plan, spec, variants, baseline, kept_cpp)
+            result = self._run_one_variant(
+                plan, spec, generated.variants.with_proposals([spec]), baseline, kept_cpp
+            )
             if isinstance(result, _Duplicate):
                 duplicate_dropped.append({"id": spec.mutant_id, "duplicates": result.of})
-                continue
-            if isinstance(result, str):
-                dropped = equivalent_dropped if result == "equivalent" else invalid_dropped
-                dropped.append(spec.mutant_id)
-                continue
-            specs.append(spec)
-            results.append(result)
-            if result.inconclusive_reason:
-                inconclusive.append(f"mutation #{spec.index}: {result.inconclusive_reason}")
-        elapsed = time.monotonic() - start
+                outcomes.append("other")
+            elif isinstance(result, _FailedBuild):
+                failed_builds.append(result)
+                self._write_failed_build_specs(plan, failed_builds)
+                outcomes.append("build_failure")
+            elif isinstance(result, str):
+                equivalent_dropped.append(spec.mutant_id)
+                outcomes.append("other")
+            else:
+                specs.append(spec)
+                results.append(result)
+                outcomes.append("kept" if result.built else "unbuilt")
+                if result.inconclusive_reason:
+                    inconclusive.append(f"mutation #{spec.index}: {result.inconclusive_reason}")
         return VariantSweep(
             specs,
             results,
             equivalent_dropped,
-            invalid_dropped,
+            [failure.spec.mutant_id for failure in failed_builds],
             duplicate_dropped,
-            elapsed,
+            time.monotonic() - start,
             "; ".join(inconclusive),
+            _replaced_build_failures(outcomes, plan.count),
+            self._failed_builds_dir(plan) if failed_builds else None,
         )
 
     def _run_one_variant(
@@ -2632,13 +2643,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         variants: MutationVariantPlan,
         baseline: Baseline,
         kept_cpp: list[tuple[Mapping[str, str], str]],
-    ) -> MutationResult | _Dropped | _Duplicate:
+    ) -> MutationResult | _Dropped | _Duplicate | _FailedBuild:
         """Build and test one Mutant, or say why the candidate is dropped.
 
         ``"equivalent"``: the Mutant builds the baseline's C++.  A ``_Duplicate``: it builds
-        the C++ of a Mutant already kept.  ``"build_failure"``: it does not build.  Each
-        drop removes the build directory and leaves no log, since the next candidate reuses
-        the number.
+        the C++ of a Mutant already kept.  A ``_FailedBuild``: it does not build (its build
+        error output is persisted before the reusable build directory is deleted).
         """
         build_path = workspace.variant_build_dir(spec.index)
         elab, oom_kill = self._run_elab(
@@ -2647,16 +2657,17 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         if oom_kill:
             # A killed build says nothing about whether the Mutant builds.
             shutil.rmtree(build_path, ignore_errors=True)
-            output = (elab.stdout or "") + (elab.stderr or "")
             return MutationResult(
                 index=spec.index,
                 inconclusive_reason=f"build: {oom_kill}",
                 sim_output_snippet=f"sim outcome inconclusive: build: {oom_kill}",
-                log_path=self._persist_mutant_log(spec.index, output),
+                log_path=self._persist_mutant_log(spec.index, elab.output),
+                built=False,
             )
-        if elab.returncode != 0:
+        if not elab.passed:
+            log_name = self._persist_failed_build_log(plan, spec.mutant_id, elab.output)
             shutil.rmtree(build_path, ignore_errors=True)
-            return "build_failure"
+            return _FailedBuild(spec, log_name)
         mutant_id = spec.mutant_id
         if drop := self._compare_build(plan.work_dir, build_path, baseline, mutant_id, kept_cpp):
             shutil.rmtree(build_path, ignore_errors=True)
@@ -2665,8 +2676,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             plan.target,
             plan.work_dir,
             build_path,
-            plan.tb_top,
             timeouts={name: limit.limit_s for name, limit in baseline.time_limits.items()},
+            stop_on_detection=True,
         )
         combined = self._suite_output(runs)
         verdict = self._classify_variant_suite(runs)
@@ -2741,10 +2752,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         return sorted(rel for rel, digest in baseline.items() if current[rel] != digest)
 
     def _add_residue_warning(
-        self,
-        result: EndpointOutcome,
-        baseline: Mapping[str, str],
-        work_dir: Path,
+        self, result: EndpointOutcome, baseline: Mapping[str, str], work_dir: Path
     ) -> None:
         """Warn, naming the files, when the run left scope content changed."""
         residue = self._scope_residue(baseline, work_dir)
@@ -2768,11 +2776,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     # Result assembly
     # ------------------------------------------------------------------
 
-    def _build_run_result(
-        self,
-        plan: MutationRunPlan,
-        inputs: RunResultInputs,
-    ) -> EndpointOutcome:
+    def _build_run_result(self, plan: MutationRunPlan, inputs: RunResultInputs) -> EndpointOutcome:
         # Unpack the plan config + run outcome the assembly below reads.
         min_detected, target = plan.min_detected, plan.target
         auto_mode, source_size_budget = plan.auto_mode, plan.source_size_budget
@@ -2827,22 +2831,16 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         )
 
     def _attach_campaign_artifacts(
-        self,
-        plan: MutationRunPlan,
-        inputs: RunResultInputs,
-        detail: dict[str, Any],
+        self, plan: MutationRunPlan, inputs: RunResultInputs, detail: dict[str, Any]
     ) -> None:
         invocation_dir = self.reserve_invocation_dir() if plan.report_dir else None
         if invocation_dir is None:
             variant_root = workspace.variants_dir()
             shutil.rmtree(variant_root, ignore_errors=True)
             variants = inputs.variants.write_variants(variant_root)
-            detail["variant_files"] = self._variant_detail(
-                variants,
-                variant_root,
-                variant_root,
-            )
+            detail["variant_files"] = self._variant_detail(variants, variant_root, variant_root)
             self._attach_campaign_directories(detail, None)
+            self._attach_failed_build_artifacts(plan, inputs.failed_builds_dir, detail)
             return
 
         staging_dir = invocation_dir / ".campaign.tmp"
@@ -2853,7 +2851,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         specs_path.write_text(generate_specs_markdown(inputs.summary.specs), encoding="utf-8")
         files = self._stage_campaign_files(plan, inputs, staging_dir, campaign_dir, variants)
         self._write_campaign_manifest(plan, inputs, staging_dir, **files)
-        staging_dir.replace(campaign_dir)
+        replace_file(staging_dir, campaign_dir)
         detail["variant_files"] = self._variant_detail(variants, staging_dir, campaign_dir)
         detail["classified"] = inputs.summary.classify()
         self._attach_campaign_directories(detail, campaign_dir)
@@ -2866,6 +2864,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 results=campaign_dir / "mutation-results.md",
             ),
         )
+        self._attach_failed_build_artifacts(plan, inputs.failed_builds_dir, detail)
 
     def _stage_campaign_files(
         self,
@@ -2902,10 +2901,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
     @staticmethod
     def _retarget_log_paths(
-        summary: MutationSummary,
-        log_dir: Path | None,
-        campaign_dir: Path,
-        work_dir: Path,
+        summary: MutationSummary, log_dir: Path | None, campaign_dir: Path, work_dir: Path
     ) -> None:
         if log_dir is None:
             return
@@ -2926,7 +2922,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         manifest = self._campaign_manifest(plan, inputs, **files)
         temporary = staging_dir / ".manifest.json.tmp"
         temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        temporary.replace(staging_dir / "manifest.json")
+        replace_file(temporary, staging_dir / "manifest.json")
 
     @staticmethod
     def _copy_campaign_file(source: Path, destination: Path) -> Path | None:
@@ -2990,28 +2986,19 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         }
 
     def _attach_campaign_directories(
-        self,
-        detail: dict[str, Any],
-        artifact_dir: Path | None,
+        self, detail: dict[str, Any], artifact_dir: Path | None
     ) -> None:
         variants_dir = artifact_dir / "variants" if artifact_dir else workspace.variants_dir()
         mutant_logs = artifact_dir / "mutant-logs" if artifact_dir else workspace.mutant_logs_dir()
         _artifacts.merge_artifacts(
             detail,
             _artifacts.artifacts_block(
-                self.args.work_dir,
-                dirs={
-                    "variants": variants_dir,
-                    "mutant_logs": mutant_logs,
-                },
+                self.args.work_dir, dirs={"variants": variants_dir, "mutant_logs": mutant_logs}
             ),
         )
 
     def _variant_detail(
-        self,
-        variants: dict[int, Path],
-        staging_dir: Path,
-        campaign_dir: Path,
+        self, variants: dict[int, Path], staging_dir: Path, campaign_dir: Path
     ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for index, path in variants.items():
@@ -3029,15 +3016,18 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             if isinstance(row, dict) and isinstance(row.get("path"), str)
         ]
         artifacts = detail.get("artifacts")
-        if isinstance(artifacts, dict) and isinstance(artifacts.get("results"), str):
-            lines.append(f"mutation report: {artifacts['results']}")
+        if isinstance(artifacts, dict):
+            if isinstance(artifacts.get("results"), str):
+                lines.append(f"mutation report: {artifacts['results']}")
+            if isinstance(artifacts.get("failed_build_specs"), str):
+                lines.append(f"failed candidate specs: {artifacts['failed_build_specs']}")
+            dirs = artifacts.get("dirs")
+            if isinstance(dirs, dict) and isinstance(dirs.get("failed_builds"), str):
+                lines.append(f"failed build logs: {dirs['failed_builds']}")
         return lines
 
     @staticmethod
-    def _format_display_line(
-        plan: MutationRunPlan,
-        inputs: RunResultInputs,
-    ) -> str:
+    def _format_display_line(plan: MutationRunPlan, inputs: RunResultInputs) -> str:
         summary = inputs.summary
         valid_count = summary.detected_count + summary.not_detected_count
         base = f"{summary.detected_count}/{valid_count} detected (need {plan.min_detected})"
@@ -3054,17 +3044,13 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         identity = inputs.identity
         verilator = f", {identity['verilator_version']}" if "verilator_version" in identity else ""
         return (
-            f"[mutation_test] {len(inputs.summary.specs)} Mutants "
+            f"[mutation_test] {_plural(len(inputs.summary.specs), 'Mutant')} "
             f"(seed {identity['seed']}, count {plan.count_label()}, "
             f"generator {identity['generator_version']}, pyslang {identity['pyslang_version']}"
             f"{verilator})"
         )
 
-    def _format_report_text(
-        self,
-        plan: MutationRunPlan,
-        inputs: RunResultInputs,
-    ) -> str:
+    def _format_report_text(self, plan: MutationRunPlan, inputs: RunResultInputs) -> str:
         summary = inputs.summary
         min_detected = plan.min_detected
         valid_count = summary.detected_count + summary.not_detected_count
@@ -3075,19 +3061,19 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         lines += _elaboration_fallback_lines(inputs.identity)
         if inputs.shortfall:
             lines.append(f"[mutation_test] {inputs.shortfall}")
-        if replaced_line := _replaced_builds_line(len(inputs.invalid_dropped)):
-            lines.append(replaced_line)
+        if line := _build_failures_line(len(inputs.invalid_dropped), inputs.invalid_replaced):
+            lines.append(line)
         lines.append(
             f"[mutation_test] sim sweep: {len(summary.results)}/{len(summary.specs)} "
-            f"tested              {inputs.tester_elapsed / 60:.0f}m",
+            f"tested              {inputs.tester_elapsed / 60:.0f}m"
         )
         lines.append(
             f"  {summary.detected_count} detected ({summary.detected_timeout_count} timeout), "
-            f"{summary.not_detected_count} not detected",
+            f"{summary.not_detected_count} not detected"
         )
         lines.append(
             f"  detected: {summary.detected_count}/{valid_count} "
-            f"(required: {min_detected}, {source})",
+            f"(required: {min_detected}, {source})"
         )
         if inputs.coverage_gap:
             # Name the diagnosis instead of leaving a bare 0/N to be misread as
@@ -3102,13 +3088,13 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                     "Either extend the Target's stimulus to exercise the scope, "
                     "run --scope against a Target whose tests drive it, or lower "
                     "--min-detected if a partial score is acceptable.",
-                ],
+                ]
             )
         # Name every survivor (file:line + the code change): the one datum the
         # run exists to produce (QA_REPORT C2.4).
         for spec in summary.surviving_specs():
-            orig = " ".join(spec.original_code.split())
-            mut = " ".join(spec.mutated_code.split())
+            orig = " ".join(spec.site_original.split())
+            mut = " ".join(spec.site_mutated.split())
             lines.append(
                 f"  NOT DETECTED [{spec.category}] {spec.file}:{spec.line}: {orig!r} -> {mut!r}"
             )
@@ -3128,13 +3114,30 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 # ---------------------------------------------------------------------------
 
 
+def _plural(count: int, noun: str) -> str:
+    """Return ``"<count> <noun>"`` for 1 and ``"<count> <noun>s"`` otherwise."""
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _parse_failure_hint(
+    file_count: int, files: str, defines: Mapping[str, str], include_dirs: Sequence[str]
+) -> str:
+    """Suggest checking the Target's defines and include directories for failing files."""
+    verb, pronoun = ("parses", "it") if file_count == 1 else ("parse", "them")
+    define_list = _names_or_none([f"{k}={v}" if v else k for k, v in defines.items()])
+    return (
+        f"check that {files} {verb} with the defines ({define_list}) and "
+        f"include directories ({_names_or_none(include_dirs)}) the Target gives {pronoun}"
+    )
+
+
 def _describe_evidence(evidence: dict[str, Any]) -> str:
     """One-line summary of exact-replacement evidence."""
     if not evidence:
         return "no variant evidence collected"
     resolved = evidence.get("resolved") or []
     fingerprint = evidence.get("source_fingerprint", "unknown source")
-    return f"{len(resolved)} isolated exact replacement(s) from {fingerprint}"
+    return f"{_plural(len(resolved), 'isolated exact replacement')} from {fingerprint}"
 
 
 def _no_site_hint(plan: MutationRunPlan) -> str:
@@ -3248,6 +3251,8 @@ def _spec_of(index: int, mutant: Mutant) -> MutationSpec:
         mutant.original_code,
         mutant.mutated_code,
         mutant.id,
+        mutant.site_original,
+        mutant.site_mutated,
     )
 
 
@@ -3266,8 +3271,8 @@ def _survivor_line(spec: MutationSpec) -> str:
     prefix = f"{spec.mutant_id} " if spec.mutant_id else ""
     head = f"{prefix}{spec.category} {spec.file}:{spec.line}: "
     room = max((COUNTED_ITEM_CHARS - len(head) - len("'' -> ''")) // 2, _MIN_SNIPPET_CHARS)
-    orig = _snippet(spec.original_code, room)
-    mut = _snippet(spec.mutated_code, room)
+    orig = _snippet(spec.site_original, room)
+    mut = _snippet(spec.site_mutated, room)
     return f"{head}{orig!r} -> {mut!r}"
 
 
@@ -3278,9 +3283,7 @@ def _snippet(code: str, room: int) -> str:
 
 
 def _mutation_detail(
-    summary: MutationSummary,
-    min_detected: int,
-    requested: int,
+    summary: MutationSummary, min_detected: int, requested: int
 ) -> dict[str, Any]:
     """The tally fields.
 
@@ -3305,7 +3308,7 @@ def _shortfall_message(scored: int, requested: int) -> str | None:
     """
     if scored >= requested:
         return None
-    return f"only {scored} Mutants could be scored ({requested} requested)"
+    return f"only {_plural(scored, 'Mutant')} could be scored ({requested} requested)"
 
 
 def _mutant_timeout(baseline_s: float) -> int:
@@ -3339,6 +3342,190 @@ def _timeout_output(exc: subprocess.TimeoutExpired) -> str:
             continue
         parts.append(stream.decode("utf-8", "replace") if isinstance(stream, bytes) else stream)
     return "".join(parts)
+
+
+def _active_options(inspection: TargetInspection) -> Mapping[str, object]:
+    """Return the option mapping the Target's Edalize API actually reads."""
+    flow = getattr(inspection, "flow", None)
+    flow_options: Mapping[str, object] = getattr(inspection, "flow_options", None) or {}
+    tool_options: Mapping[str, object] = getattr(inspection, "tool_options", None) or {}
+    if flow:
+        return flow_options
+    return tool_options or flow_options
+
+
+def _tokenize_vc_entries(entries: Sequence[object]) -> list[str]:
+    """Strip Verilator ``.vc`` comments and shell-split each entry."""
+    words: list[str] = []
+    for entry in entries:
+        text = _VC_COMMENT.sub(" ", str(entry)).strip()
+        if not text:
+            continue
+        try:
+            words.extend(shlex.split(text))
+        except ValueError:
+            words.append(text)
+    return words
+
+
+def _expand_verilator_option_files(
+    words: Sequence[str], base_dir: Path, work_dir: Path, seen: set[Path]
+) -> tuple[list[str], str | None]:
+    """Expand Verilator ``-f`` / ``-F`` option files in simulator order."""
+    expanded: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        flag, has_eq, arg = word.partition("=")
+        if flag not in _VERILATOR_OPTION_FILE_FLAGS:
+            expanded.append(word)
+            continue
+        if not has_eq:
+            if index >= len(words):
+                return [], f"missing path for Verilator option file flag {flag!r}"
+            arg = words[index]
+            index += 1
+        anchor = base_dir if flag == "-F" else work_dir
+        candidate = Path(arg) if Path(arg).is_absolute() else anchor / arg
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            return [], f"cannot read Verilator option file {arg!r}: {exc.strerror or exc}"
+        nested, error = _expand_verilator_option_files(
+            _tokenize_vc_entries(lines), resolved.parent, work_dir, seen
+        )
+        if error is not None:
+            return [], error
+        expanded.extend(nested)
+    return expanded, None
+
+
+def _verilator_option_words(
+    inspection: TargetInspection, work_dir: Path
+) -> tuple[list[str], str | None]:
+    """Tokenize and expand ``verilator_options`` from the Target's active option mapping."""
+    raw = _active_options(inspection).get("verilator_options")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return [], None
+    return _expand_verilator_option_files(_tokenize_vc_entries(raw), work_dir, work_dir, set())
+
+
+def _timescale_exp(value: str) -> int | None:
+    """Return the log10-seconds exponent of a SystemVerilog timescale value, or ``None``."""
+    match = _TIMESCALE_VALUE.match(value)
+    if match is None:
+        return None
+    return _TIMESCALE_MAGNITUDE[match.group(1)] + _TIMESCALE_UNIT_EXP[match.group(2)]
+
+
+def _split_timescale_parts(value: str) -> tuple[str | None, str | None]:
+    """Split ``<unit>/<prec>``, ``/<prec>``, ``<unit>/``, or ``<unit>`` into stripped halves."""
+    unit, _, prec = value.strip().partition("/")
+    return (unit.strip() or None, prec.strip() or None)
+
+
+def _complete_verilator_default(raw: str) -> tuple[str, str] | None:
+    """Complete a valid full or partial Verilator ``--timescale`` with ``1ps`` defaults."""
+    unit_text, _, prec_text = raw.strip().partition("/")
+    unit_str, prec_str = unit_text.strip(), prec_text.strip()
+    if "/" in prec_text or (not unit_str and not prec_str):
+        return None
+    if (unit_str and _timescale_exp(unit_str) is None) or (
+        prec_str and _timescale_exp(prec_str) is None
+    ):
+        return None
+    return unit_str or "1ps", prec_str or "1ps"
+
+
+def _scan_verilator_timescale_flags(
+    words: Sequence[str],
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Extract the last ``--timescale`` and accumulated ``--timescale-override`` values."""
+    default_raw: str | None = None
+    override_raw: str | None = None
+    override_unit: str | None = None
+    override_prec: str | None = None
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        flag, has_eq, value = word.lstrip("-").partition("=")
+        if not word.startswith("-") or flag not in _VERILATOR_TIMESCALE_FLAGS:
+            continue
+        if not has_eq:
+            value = words[index] if index < len(words) else ""
+            index += 1
+        cleaned = value.strip()
+        if flag == "timescale":
+            default_raw = cleaned
+        else:
+            override_raw = cleaned
+            unit, prec = _split_timescale_parts(cleaned)
+            override_unit = unit or override_unit
+            override_prec = prec or override_prec
+    return default_raw, override_raw, override_unit, override_prec
+
+
+def _verilator_timescales(
+    inspection: TargetInspection, work_dir: Path
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve Verilator's ``(default_timescale, timescale_override, error)``."""
+    words, error = _verilator_option_words(inspection, work_dir)
+    if error is not None:
+        return None, None, error
+    default_raw, override_raw, override_unit, override_prec = _scan_verilator_timescale_flags(
+        words
+    )
+    completed_default = (
+        ("1ps", "1ps") if default_raw is None else _complete_verilator_default(default_raw)
+    )
+    if override_raw is None:
+        if completed_default is None:
+            return default_raw, None, None
+        return f"{completed_default[0]}/{completed_default[1]}", None, None
+    override_str = (
+        f"{override_unit}/{override_prec}"
+        if override_unit and override_prec
+        else f"{override_unit}/"
+        if override_unit
+        else f"/{override_prec}"
+        if override_prec
+        else override_raw
+    )
+    if completed_default is None:
+        return default_raw, override_str, None
+    unit = override_unit or completed_default[0]
+    prec = override_prec or completed_default[1]
+    unit_exp, prec_exp = _timescale_exp(unit), _timescale_exp(prec)
+    if (
+        default_raw is None
+        and override_unit is None
+        and unit_exp is not None
+        and prec_exp is not None
+        and unit_exp < prec_exp
+    ):
+        # Synthesized 1ps/<coarser> is invalid for unannotated units, but annotated units remain valid.
+        return None, override_str, None
+    return f"{unit}/{prec}", override_str, None
+
+
+def _target_timescales(
+    inspection: TargetInspection, work_dir: Path
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve ``(default_timescale, timescale_override, error)`` matching the Target's simulator."""
+    eda_tool = str(inspection.eda_tool).lower() if inspection.eda_tool else ""
+    if eda_tool == "verilator":
+        # Edalize omits flow_options.timescale for Verilator; only verilator_options reach it.
+        return _verilator_timescales(inspection, work_dir)
+    raw = _active_options(inspection).get("timescale")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip(), None, None
+    return _SIMULATOR_DEFAULT_TIMESCALES.get(eda_tool), None, None
 
 
 if __name__ == "__main__":

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, ClassVar
 
-from booley.core.booley_dir import own_booley_dir
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.core.doctor_selftest import bad_selftest_requested
+from booley.fusesoc import core_discovery, core_schema, target_enumeration, target_sources
 from booley.fusesoc.target_inspection import (
     # Intentional private adapter seam: TargetCatalog is the only production
     # owner allowed to drive source inspection.
@@ -30,6 +32,7 @@ from booley.targets.domain import (
     TargetInspection,
     TargetRef,
     TargetResolutionError,
+    UnknownTargetError,
     flow_can_drive,
     immutable_mapping,
 )
@@ -51,24 +54,37 @@ def selector_is_alias(authored: str, displayed: str) -> bool:
     )
 
 
+logger = logging.getLogger(__name__)
+
+
 def _doctor_private_authority() -> bool:
-    return os.environ.get(selftest_overlay.INTERNAL_KIND_ENV) == selftest_overlay.BAD_KIND
+    return bad_selftest_requested(os.environ)
+
+
+def _rejected_cores(root: Path) -> Mapping[Path, str]:
+    rejected: dict[Path, str] = {}
+    for core_file in core_discovery.discover_cores(root):
+        resolved = core_file.resolve()
+        rejection = core_schema.fusesoc_core_rejection(resolved)
+        if rejection is not None:
+            rejected[resolved] = " ".join(rejection.message.split())
+    return MappingProxyType(rejected)
 
 
 @dataclass
 class _OperationalState:
+    authored_cores: core_discovery.CoreDocuments
+    documents: dict[Path, dict[str, Any]]
+    rejected_cores: Mapping[Path, str]
     inspector: _TargetSourceInspector | None = None
-    documents: dict[Path, dict[str, Any]] = field(default_factory=lambda: {})
 
 
 @dataclass(frozen=True)
 class TargetCompileSurface:
-    """A resolved Target's immutable authored and prepared compile paths."""
+    """A resolved Target's immutable authored compile paths."""
 
     project_root: Path
     authored_paths: tuple[Path, ...]
-    operational_paths: tuple[Path, ...]
-    optional_paths: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -118,8 +134,9 @@ class TargetCatalog:
     project_root: Path
     snapshot_id: str
     _declarations: tuple[tuple[str, tuple[TargetRef, ...]], ...] = field(repr=False)
+    _raw_declarations: tuple[tuple[str, tuple[TargetRef, ...]], ...] = field(repr=False)
     _doctor_private: bool = field(repr=False)
-    _state: _OperationalState = field(default_factory=_OperationalState, repr=False, compare=False)
+    _state: _OperationalState = field(repr=False, compare=False)
     _cache: ClassVar[dict[tuple[Path, bool], TargetCatalog]] = {}
     _cache_lock: ClassVar[threading.Lock] = threading.Lock()
 
@@ -129,32 +146,38 @@ class TargetCatalog:
         root = Path(project_root).resolve()
         doctor_private = _doctor_private_authority()
         cache_key = (root, doctor_private)
-        snapshot_id = fusesoc_registry.target_snapshot_id(root)
+        snapshot_id = core_discovery.target_snapshot_id(root)
         with cls._cache_lock:
             cached = cls._cache.get(cache_key)
             if cached is not None and cached.snapshot_id == snapshot_id:
                 return cached
+        authored_cores = core_discovery.read_core_documents(root)
+        for failure in authored_cores.failures:
+            logger.warning("skipping unreadable core during Target enumeration: %s", failure)
+        documents = {path.resolve(): doc for path, doc in authored_cores.documents.items()}
+        rejected_cores = _rejected_cores(root)
+        runnable_documents = {
+            path: doc for path, doc in documents.items() if path not in rejected_cores
+        }
         # Intentional private adapter seam: discovery stays behind this catalog.
-        declarations = fusesoc_registry._target_declarations(  # pyright: ignore[reportPrivateUsage]
-            root
-        )
-        documents: dict[Path, dict[str, Any]] = {}
-        for core_file in fusesoc_registry.discover_cores(root):
-            try:
-                documents[core_file.resolve()] = fusesoc_registry.read_core(core_file.resolve())
-            except fusesoc_registry.FuseSocError:
-                continue
-        if fusesoc_registry.target_snapshot_id(root) != snapshot_id:
+        enumerate_declarations = target_enumeration._target_declarations  # pyright: ignore[reportPrivateUsage]
+        declarations = enumerate_declarations(root, documents=runnable_documents)
+        raw_declarations = enumerate_declarations(root, documents=documents)
+        if core_discovery.target_snapshot_id(root) != snapshot_id:
             raise StaleTargetCatalogError(
                 f"Target inputs for {root} changed while the catalog was being built"
             )
         frozen = tuple((name, tuple(refs)) for name, refs in sorted(declarations.items()))
+        frozen_raw = tuple((name, tuple(refs)) for name, refs in sorted(raw_declarations.items()))
         catalog = cls(
             root,
             snapshot_id,
             frozen,
+            frozen_raw,
             doctor_private,
-            _OperationalState(documents=documents),
+            _OperationalState(
+                authored_cores=authored_cores, documents=documents, rejected_cores=rejected_cores
+            ),
         )
         with cls._cache_lock:
             existing = cls._cache.get(cache_key)
@@ -163,12 +186,20 @@ class TargetCatalog:
             cls._cache[cache_key] = catalog
         return catalog
 
-    def list(self, *, for_flow: str | None = None) -> tuple[TargetHandle, ...]:
+    def rejected_cores(self) -> Mapping[Path, str]:
+        """Map resolved FuseSoC-rejected ``.core`` paths to their single-line parse error."""
+        self._require_fresh()
+        return self._state.rejected_cores
+
+    def list(
+        self, *, for_flow: str | None = None, include_rejected: bool = False
+    ) -> tuple[TargetHandle, ...]:
         """List visible Targets from this snapshot, optionally by compatible Flow."""
         self._require_fresh()
-        for_flow = _canonical_flow(for_flow)
+        for_flow = _target_aware_flow(for_flow)
+        source = self._raw_declarations if include_rejected else self._declarations
         handles: list[TargetHandle] = []
-        for _name, refs in self._declarations:
+        for _name, refs in source:
             visible = self._visible(refs)
             for ref in visible:
                 handle = self._handle(ref, visible)
@@ -176,12 +207,13 @@ class TargetCatalog:
                     handles.append(handle)
         return tuple(sorted(handles, key=lambda item: (item.vlnv, item.name)))
 
-    def select(self, token: str, *, for_flow: str | None = None) -> TargetHandle:
+    def select(
+        self, token: str, *, for_flow: str | None = None, include_rejected: bool = False
+    ) -> TargetHandle:
         """Resolve one authored token once and return its canonical handle."""
         self._require_fresh()
-        for_flow = _canonical_flow(for_flow)
-        declarations = self._visible_declarations()
-        ref = resolve(declarations, token)
+        for_flow = _target_aware_flow(for_flow)
+        ref, declarations = self._resolve_ref(token, include_rejected=include_rejected)
         if for_flow is not None and not flow_can_drive(for_flow, ref):
             guidance = f"Choose a compatible Target with `booley targets --for {for_flow}`."
             if for_flow == "sim":
@@ -220,10 +252,7 @@ class TargetCatalog:
         return self._handle(ref, declarations[ref.name])
 
     def select_many(
-        self,
-        target_arg: str | None,
-        *,
-        for_flow: str | None = None,
+        self, target_arg: str | None, *, for_flow: str | None = None
     ) -> tuple[TargetHandle, ...]:
         """Resolve a comma-separated endpoint Target argument."""
         tokens = [token.strip() for token in (target_arg or "").split(",") if token.strip()]
@@ -242,33 +271,42 @@ class TargetCatalog:
     def declaration_count(self, name: str, *, include_private: bool = False) -> int:
         """Count declarations without granting handles to hidden Doctor Targets."""
         self._require_fresh()
-        refs = next((refs for target_name, refs in self._declarations if target_name == name), ())
+        refs = next(
+            (refs for target_name, refs in self._raw_declarations if target_name == name), ()
+        )
         return len(refs if include_private else self._visible(refs))
 
     def inspect(self, handle: TargetHandle) -> TargetInspection:
         """Inspect a handle through this snapshot's shared FuseSoC library view."""
         self._require_handle(handle)
         self._require_fresh()
-        if self._state.inspector is None:
-            self._state.inspector = _TargetSourceInspector(self.project_root)
-        return self._state.inspector.inspect_catalog_handle(handle)
+        if self._state.inspector is not None:
+            return self._state.inspector.inspect_catalog_handle(handle)
+        self._state.inspector = _TargetSourceInspector(
+            self.project_root, self._state.authored_cores
+        )
+        try:
+            return self._state.inspector.inspect_catalog_handle(handle)
+        finally:
+            # FuseSoC scanned the live cores; this snapshot's documents classify them.
+            self._require_fresh()
 
-    def core_closure(
-        self,
-        handles: Collection[TargetHandle],
-    ) -> frozenset[Path] | None:
+    def core_closure(self, handles: Collection[TargetHandle]) -> frozenset[Path] | None:
         """Return dependency cores reachable from selected handles."""
         self._require_fresh()
         if not handles:
             return None
         for handle in handles:
             self._require_handle(handle)
+        manager = (
+            self._state.inspector.prepared_core_manager
+            if self._state.inspector is not None
+            else None
+        )
         # Intentional private adapter seam: handles are authorized above and the
         # walker receives only this catalog's frozen declaration documents.
-        closure = fusesoc_registry._selectable_core_closure_for_refs(  # pyright: ignore[reportPrivateUsage]
-            self.project_root,
-            handles,
-            documents=self._state.documents,
+        closure = target_sources._selectable_core_closure_for_refs(  # pyright: ignore[reportPrivateUsage]
+            self.project_root, handles, documents=self._state.documents, core_manager=manager
         )
         self._require_fresh()
         return closure
@@ -281,17 +319,20 @@ class TargetCatalog:
             raise RuntimeError(
                 f"Target catalog snapshot omitted declaration document {handle.core_file}"
             )
-        return immutable_mapping(fusesoc_registry.core_target_flow_options(document, handle.name))
+        return immutable_mapping(core_discovery.core_target_flow_options(document, handle.name))
 
     def unprovided_dependencies(self, handle: TargetHandle) -> tuple[str, ...]:
         """Return ``depend:`` entries in the handle's closure that no Project core provides."""
         self._require_handle(handle)
         self._require_fresh()
+        manager = (
+            self._state.inspector.prepared_core_manager
+            if self._state.inspector is not None
+            else None
+        )
         # Intentional private adapter seam, as in :meth:`core_closure`.
-        missing = fusesoc_registry._unprovided_dependencies(  # pyright: ignore[reportPrivateUsage]
-            self.project_root,
-            (handle,),
-            documents=self._state.documents,
+        missing = target_sources._unprovided_dependencies(  # pyright: ignore[reportPrivateUsage]
+            self.project_root, (handle,), documents=self._state.documents, core_manager=manager
         )
         self._require_fresh()
         return missing
@@ -302,9 +343,6 @@ class TargetCatalog:
         self._require_fresh()
         inspection = self.inspect(handle)
         closure = self.core_closure((handle,)) or frozenset()
-        inspector = self._state.inspector
-        assert inspector is not None, "inspection must prepare the shared library view"
-        operational = inspector.operational_cores(closure)
         selected = tuple(
             sorted(
                 {
@@ -314,21 +352,9 @@ class TargetCatalog:
                 }
             )
         )
-        projection_config = own_booley_dir(self.project_root) / "booley.toml"
         self._require_fresh()
         return TargetCompileSurface(
-            project_root=self.project_root,
-            authored_paths=tuple(sorted({*selected, *closure})),
-            operational_paths=tuple(
-                sorted(
-                    {
-                        operational_path
-                        for authored_path, operational_path in operational
-                        if operational_path != authored_path
-                    }
-                )
-            ),
-            optional_paths=(projection_config,),
+            project_root=self.project_root, authored_paths=tuple(sorted({*selected, *closure}))
         )
 
     def _visible(self, refs: tuple[TargetRef, ...]) -> tuple[TargetRef, ...]:
@@ -336,10 +362,28 @@ class TargetCatalog:
             return refs
         return tuple(ref for ref in refs if not ref.doctor_selftest)
 
-    def _visible_declarations(self) -> dict[str, tuple[TargetRef, ...]]:
-        return {
-            name: visible for name, refs in self._declarations if (visible := self._visible(refs))
-        }
+    def _visible_declarations(
+        self, source: tuple[tuple[str, tuple[TargetRef, ...]], ...]
+    ) -> dict[str, tuple[TargetRef, ...]]:
+        return {name: visible for name, refs in source if (visible := self._visible(refs))}
+
+    def _resolve_ref(
+        self, token: str, *, include_rejected: bool = False
+    ) -> tuple[TargetRef, dict[str, tuple[TargetRef, ...]]]:
+        if include_rejected:
+            raw_declarations = self._visible_declarations(self._raw_declarations)
+            return resolve(raw_declarations, token), raw_declarations
+        declarations = self._visible_declarations(self._declarations)
+        try:
+            return resolve(declarations, token), declarations
+        except UnknownTargetError as runnable_err:
+            if not self._state.rejected_cores:
+                raise
+            raw_declarations = self._visible_declarations(self._raw_declarations)
+            try:
+                return resolve(raw_declarations, token), raw_declarations
+            except UnknownTargetError:
+                raise runnable_err from None
 
     def _handle(self, ref: TargetRef, bucket: tuple[TargetRef, ...]) -> TargetHandle:
         core_file = ref.core_file.resolve()
@@ -360,7 +404,7 @@ class TargetCatalog:
             doctor_private=ref.doctor_selftest,
             cocotb_module=ref.cocotb_module,
             doctor_flows=ref.doctor_flows,
-            declared_toplevel=fusesoc_registry.core_target_toplevel(document, ref.name),
+            declared_toplevel=core_discovery.core_target_toplevel(document, ref.name),
             snapshot_id=self.snapshot_id,
             _factory_key=_HANDLE_FACTORY_KEY,
         )
@@ -377,25 +421,22 @@ class TargetCatalog:
             )
 
     def _require_fresh(self) -> None:
-        current = fusesoc_registry.target_snapshot_id(self.project_root)
+        current = core_discovery.target_snapshot_id(self.project_root)
         if current != self.snapshot_id:
             raise StaleTargetCatalogError(
                 f"Target catalog for {self.project_root} is stale; build a new catalog"
             )
 
 
-def _canonical_flow(flow: str | None) -> str | None:
+def _target_aware_flow(flow: str | None) -> str | None:
     if flow is None:
         return None
-    from booley.targets.flow_names import canonical
-
-    result = canonical(flow)
-    if result not in TARGET_AWARE_FLOWS:
+    if flow not in TARGET_AWARE_FLOWS:
         raise ValueError(
-            f"{result!r} is not a target-aware Booley Flow; "
+            f"{flow!r} is not a target-aware Booley Flow; "
             f"choose one of: {', '.join(TARGET_AWARE_FLOWS)}"
         )
-    return result
+    return flow
 
 
 __all__ = ["TargetCatalog", "TargetCompileSurface", "selector_is_alias", "selector_names_match"]

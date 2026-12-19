@@ -16,8 +16,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
-from booley.flows.sim.config import resolve_run_cwd
+from booley.flows.sim.config import configured_run_cwd
 from booley.flows.sim.execution import SimulationExecution, SimulationTargetOutcome
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.runtime_inputs import materialize_simulation_record_runtime_inputs
@@ -36,8 +35,8 @@ def _capture_bundle(
 
     A real build authorizes its artifact paths; copy those plus the declared
     runtime inputs, keeping their paths relative to ``build_root``. The
-    ``canned_build_session`` fakes authorize nothing (``authorize_fresh_image``
-    is stubbed to return ``()``), so only a caller that uses them opts in to
+    ``canned_build_session`` fakes authorize nothing by default (without
+    ``artifacts``), so only a caller that uses them that way opts in to
     copying the whole build root. Anywhere else an empty set is an error, as in
     a record.
     """
@@ -68,7 +67,7 @@ def run_prepared_group(
     ``attempt_root``, which must be fresh per call. By default it is a new
     directory beside the project, so copied ``.core`` files never reach core
     discovery. Pass ``copy_build_root=True`` only with ``canned_build_session``
-    fakes, which authorize no artifact paths. ``on_compiled`` is called with
+    fakes, which by default authorize no paths. ``on_compiled`` is called with
     the build root while the Target slot is still leased, the only time a
     non-reusable generation still exists.
     """
@@ -93,7 +92,7 @@ def run_prepared_group(
         )
     # Like a record, launch from the configured source cwd, not group.work.run_cwd:
     # under a Doctor fail-path run the latter already names the attempt's view.
-    cwd = (handle.project_root / resolve_run_cwd(handle.project_root)).resolve()
+    cwd = (handle.project_root / (configured_run_cwd(handle.project_root) or ".")).resolve()
     # Simulation Record planning declares each copyto destination as its own source path.
     declarations = [
         {"declaration_id": name, "source_artifact_path": name, "destination": name}
@@ -108,7 +107,6 @@ def run_prepared_group(
             run_cwd=Path(view),
             declarations=declarations,
             owned_run_directory=False,
-            booley_dir=resolve_checkout_booley_dir(handle.project_root),
         ),
     ):
         return group.launch_bundle(

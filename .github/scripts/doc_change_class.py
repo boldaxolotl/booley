@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -113,9 +114,11 @@ def load_rules(path: Path) -> Rules:
     return Rules(doc_paths, str(default_class), tuple(kinds))
 
 
-def git(*args: str) -> str:
+def git(*args: str, cwd: Path | None = None, env: Mapping[str, str] | None = None) -> str:
     try:
-        result = subprocess.run(["git", *args], capture_output=True, check=False, timeout=60)
+        result = subprocess.run(
+            ["git", *args], cwd=cwd, env=env, capture_output=True, check=False, timeout=60
+        )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ClassifierError(f"git {args[0]} failed: {error}") from error
     if result.returncode != 0:
@@ -124,10 +127,14 @@ def git(*args: str) -> str:
     return result.stdout.decode("utf-8", errors="replace")
 
 
-def changes(base: str, head: str) -> tuple[list[Change], str]:
+def changes(
+    base: str, head: str, *, cwd: Path | None = None, env: Mapping[str, str] | None = None
+) -> tuple[list[Change], str]:
     """Return the changes since the merge base and the merge base itself."""
-    merge_base = git("merge-base", base, head).strip()
-    raw = git("diff", "--name-status", "-z", "-M", "--no-ext-diff", f"{base}...{head}")
+    merge_base = git("merge-base", base, head, cwd=cwd, env=env).strip()
+    raw = git(
+        "diff", "--name-status", "-z", "-M", "--no-ext-diff", f"{base}...{head}", cwd=cwd, env=env
+    )
     fields = raw.split("\0")
     found: list[Change] = []
     i = 0
@@ -145,9 +152,11 @@ def changes(base: str, head: str) -> tuple[list[Change], str]:
     return found, merge_base
 
 
-def _blob(rev: str, path: str) -> str:
+def _blob(
+    rev: str, path: str, *, cwd: Path | None = None, env: Mapping[str, str] | None = None
+) -> str:
     try:
-        return git("show", f"{rev}:{path}")
+        return git("show", f"{rev}:{path}", cwd=cwd, env=env)
     except ClassifierError:
         return ""
 
@@ -265,13 +274,25 @@ def _config_entries(text: str) -> set[str]:
     return entries
 
 
-def _check(check: str, change: Change, base_rev: str, head_rev: str) -> bool:
+def _check(
+    check: str,
+    change: Change,
+    base_rev: str,
+    head_rev: str,
+    *,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
     if check == "changed":
         return True
     if check == "page-set":
         return change.status in {"added", "deleted", "renamed"}
-    old = "" if change.status == "added" else _blob(base_rev, change.old_path or change.path)
-    new = "" if change.status == "deleted" else _blob(head_rev, change.path)
+    old = (
+        ""
+        if change.status == "added"
+        else _blob(base_rev, change.old_path or change.path, cwd=cwd, env=env)
+    )
+    new = "" if change.status == "deleted" else _blob(head_rev, change.path, cwd=cwd, env=env)
     if check == "headings":
         return headings(old) != headings(new)
     entries = _cli_entries if check == "cli-entries" else _config_entries
@@ -284,8 +305,15 @@ def _matches(patterns: tuple[str, ...], change: Change, *, every_path: bool = Fa
     return all(hits) if every_path else any(hits)
 
 
-def classify(rules: Rules, base: str, head: str) -> dict[str, object]:
-    found, merge_base = changes(base, head)
+def classify(
+    rules: Rules,
+    base: str,
+    head: str,
+    *,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    found, merge_base = changes(base, head, cwd=cwd, env=env)
     files: list[dict[str, str]] = []
     for change in found:
         if not _matches(rules.doc_paths, change):
@@ -294,7 +322,7 @@ def classify(rules: Rules, base: str, head: str) -> dict[str, object]:
             kind
             for kind in rules.kinds
             if _matches(kind.paths, change, every_path=kind.cls == "none")
-            and _check(kind.check, change, merge_base, head)
+            and _check(kind.check, change, merge_base, head, cwd=cwd, env=env)
         ]
         cls = max([k.cls for k in hits] or [rules.default_class], key=CLASSES.index)
         rule = next((k.name for k in hits if k.cls == cls), "default")

@@ -8,15 +8,12 @@ from pathlib import Path
 
 import pytest
 from tests.conftest import reset_git_command_config
-from tests.subprocess_budget import run_bounded_child
+from tests.git_support import git
+from tests.sandbox_venue_fake import place
 
+from booley.core.host_shell import quote_arg
 from booley.runtime import project_trackability as pt
-from booley.runtime import runtime_context
-from booley.runtime.booley_dir import reset_cache
-
-
-def git(root: Path, *args: str) -> str:
-    return run_bounded_child(["git", *args], cwd=root, check=True).stdout.strip()
+from booley.runtime.runtime_context import RuntimeLocation
 
 
 @pytest.fixture
@@ -33,14 +30,10 @@ def project(tmp_path, monkeypatch):
     root = tmp_path / "rtl"
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
-    git(root, "config", "user.name", "Trackability Fixture")
-    git(root, "config", "user.email", "fixture@example.invalid")
     selected = root / ".booley"
-    selected.mkdir()
-    (selected / "booley.toml").write_text("[stealth]\nenabled = false\n")
-    reset_cache()
+    (selected / "config").mkdir(parents=True, exist_ok=True)
+    (selected / "config" / "booley.toml").write_text("[project]\nname = 'demo'\n")
     yield root, selected
-    reset_cache()
 
 
 @pytest.mark.parametrize("source_kind", ["root", "nested", "info", "explicit", "xdg", "home"])
@@ -65,7 +58,11 @@ def test_effective_exclusion_sources(project, source_kind, monkeypatch):
     assert not result.errors
     assert len(result.ignored) == 1
     group = result.ignored[0]
-    assert (group.line, group.pattern, group.paths) == (2, "booley.toml", (".booley/booley.toml",))
+    assert (group.line, group.pattern, group.paths) == (
+        2,
+        "booley.toml",
+        (".booley/config/booley.toml",),
+    )
     assert Path(group.source) == (
         source
         if source.is_relative_to(root.parent / "home") or source_kind == "explicit"
@@ -76,28 +73,35 @@ def test_effective_exclusion_sources(project, source_kind, monkeypatch):
 
 def test_negations_and_tracked_inputs(project):
     root, selected = project
-    git(root, "add", ".booley/booley.toml")
+    git(root, "add", ".booley/config/booley.toml")
     (root / ".gitignore").write_text("booley.toml\n!booley.toml\n")
     assert not pt.inspect_project_trackability(root, selected).ignored
     (root / ".gitignore").write_text("booley.toml\n")
     result = pt.inspect_project_trackability(root, selected)
-    assert result.ignored[0].paths == (".booley/booley.toml",)
+    assert result.ignored[0].paths == (".booley/config/booley.toml",)
     assert "new/untracked" in result.ignored[0].message
+
+
+def test_ignored_configs_toml_is_not_an_audited_input(project):
+    root, selected = project
+    (selected / "config" / "configs.toml").write_text("ignored by Booley")
+    (root / ".gitignore").write_text("configs.toml\n")
+    assert not pt.inspect_project_trackability(root, selected).ignored
 
 
 def test_ignored_ancestor_grouping_and_bounded_preview(project):
     root, selected = project
-    inputs = selected / "cores"
+    inputs = selected / "config" / "cores"
     inputs.mkdir()
     separator = ":" if os.name == "posix" else "-"
     for number in range(10):
         (inputs / f"input {number}{separator}name.core").write_text("input")
     (root / ".gitignore").write_text(".booley/\n")
     result = pt.inspect_project_trackability(root, selected)
-    group = next(g for g in result.ignored if not g.history)
-    assert len(group.paths) == 14
-    assert f".booley/cores/input 0{separator}name.core" in group.paths
-    assert "+9 more" in group.message
+    group = result.ignored[0]
+    assert len(group.paths) == 13
+    assert f".booley/config/cores/input 0{separator}name.core" in group.paths
+    assert "+8 more" in group.message
 
 
 def test_audited_inputs_and_transient_pruning(project, monkeypatch):
@@ -107,26 +111,27 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
         "handoffs/note.md",
         "output/report.txt",
         "cores/worktrees/huge/a",
-        "cores/__pycache__/cache.pyc",
+        "config/cores/__pycache__/cache.pyc",
+        "config/cores/compiled.pyc",
         "cores/tmp/scratch",
         ".git/objects/a",
+        # Common Booley State: ignored, never a durable input.
+        "docker/requirements.txt",
+        "SETUP-PLAN.md",
     ):
         path = selected / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("local")
     for name in (
-        "cores/a.core",
-        "docker/requirements.txt",
-        "hooks/check.py",
-        "generators/gen.py",
-        "mcp_tools/check.py",
-        "selftest/check.py",
-        "configs.toml",
-        "pipeline.toml",
+        "config/cores/a.core",
+        "config/hooks/check.py",
+        "config/generators/gen.py",
+        "config/mcp_tools/check.py",
+        "config/selftest/check.py",
+        "config/pipeline.toml",
         "criteria.toml",
-        "doctor-waivers.toml",
-        "AGENTS.md",
-        "SETUP-PLAN.md",
+        "config/doctor-waivers.toml",
+        "config/AGENTS.md",
         "tickets/history/t.md",
     ):
         path = selected / name
@@ -143,79 +148,88 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
     result = pt.inspect_project_trackability(root, selected)
     paths = [p for g in result.ignored for p in g.paths]
     assert not result.errors
-    assert ".booley/docker/requirements.txt" in paths
-    assert ".booley/cores/a.core" in paths
+    assert ".booley/config/cores/a.core" in paths
+    assert ".booley/config/cores/compiled.pyc" not in paths
+    assert ".booley/common/docker/requirements.txt" not in paths
+    assert ".booley/common/SETUP-PLAN.md" not in paths
+    assert ".booley/tickets/history/t.md" not in paths
     assert not any(
         part in p for p in paths for part in ("plans/", "handoffs/", "output/", "huge/")
     )
 
 
 @pytest.mark.parametrize("linked", [False, True])
-def test_independent_owner_inputs_and_histories(project, linked):
+def test_a_booley_directory_with_its_own_git_is_inspected_in_the_rtl_repository(project, linked):
     root, selected = project
     selected.rename(root.parent / "seed")
     owner = root.parent / "data" if linked else selected
     owner.mkdir()
     git(owner, "init", "-q", "-b", "main")
-    git(owner, "config", "user.name", "Fixture")
-    git(owner, "config", "user.email", "fixture@example.invalid")
-    (owner / "booley.toml").write_text("[stealth]\nenabled = false\n")
+    (owner / "booley.toml").write_text("[project]\nname = 'demo'\n")
     git(owner, "add", "booley.toml")
     git(owner, "commit", "-qm", "seed")
     if linked:
         git(owner, "worktree", "add", "-q", "--detach", str(selected))
     (root / ".gitignore").write_text(".booley/\n")
-    assert not pt.inspect_project_trackability(root, selected).ignored
-    (selected / "cores").mkdir(parents=True)
-    (selected / "cores/a.core").write_text("input")
-    (selected / ".gitignore").write_text("booley.toml\ncores/\n")
+    (selected / "config" / "cores").mkdir(parents=True)
+    (selected / "config" / "cores/a.core").write_text("input")
+
     result = pt.inspect_project_trackability(root, selected)
+
     assert not result.errors
-    assert {p for g in result.ignored for p in g.paths} == {
-        "booley.toml",
-        "cores/a.core",
-    }
-    assert all(not g.history and g.owner == selected for g in result.ignored)
+    assert all(g.owner == root.resolve() for g in result.ignored)
+    found = {p for g in result.ignored for p in g.paths}
+    assert {".booley/config/booley.toml", ".booley/config/cores/a.core"} <= found
+    assert pt.fix(root).startswith("once .booley/ is no longer its own repository, edit ")
 
 
-def test_custom_and_external_selection_and_symlink_root(project, monkeypatch):
+def test_custom_booley_dir_selection(project, monkeypatch):
     root, selected = project
     custom = root / "control"
     selected.rename(custom)
     monkeypatch.setenv("BOOLEY_DIR", str(custom))
-    (root / ".gitignore").write_text("control/booley.toml\n")
-    assert pt.inspect_project_trackability(root).ignored[0].paths == ("control/booley.toml",)
-    external = root.parent / "external"
-    custom.rename(external)
-    git(external, "init", "-q")
-    (external / ".gitignore").write_text("booley.toml\n")
-    custom.symlink_to(external, target_is_directory=True)
-    result = pt.inspect_project_trackability(root, custom)
-    assert not result.errors
-    assert result.ignored[0].owner == external
-    assert result.ignored[0].paths == ("booley.toml",)
+    (root / ".gitignore").write_text("control/config/booley.toml\n")
+    assert pt.inspect_project_trackability(root).ignored[0].paths == (
+        "control/config/booley.toml",
+    )
 
 
 def test_symlink_leaves_are_not_followed(project):
     root, selected = project
-    tree = selected / "cores"
+    tree = selected / "config" / "cores"
     tree.mkdir()
     outside = root.parent / "outside"
     outside.mkdir()
     (outside / "secret.core").write_text("private")
     (tree / "alias").symlink_to(outside, target_is_directory=True)
     (tree / "leaf").symlink_to(outside / "secret.core")
-    (root / ".gitignore").write_text(".booley/cores/*\n")
+    (root / ".gitignore").write_text(".booley/config/cores/*\n")
     result = pt.inspect_project_trackability(root, selected)
     assert {p for g in result.ignored for p in g.paths} == {
-        ".booley/cores/alias",
-        ".booley/cores/leaf",
+        ".booley/config/cores/alias",
+        ".booley/config/cores/leaf",
     }
+
+
+def test_simulated_windows_junction_is_not_followed(project, monkeypatch) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    root, selected = project
+    junction_dir = selected / "config" / "cores" / "junction_dir"
+    junction_dir.mkdir(parents=True)
+    (junction_dir / "nested.core").write_text("private", encoding="utf-8")
+    mark_reparse_points(monkeypatch, [junction_dir])
+    (root / ".gitignore").write_text(".booley/config/cores/*\n", encoding="utf-8")
+
+    result = pt.inspect_project_trackability(root, selected)
+
+    assert not result.errors
+    assert {p for g in result.ignored for p in g.paths} == {".booley/config/cores/junction_dir"}
 
 
 def test_inspection_failures_are_location_specific(project, monkeypatch):
     root, selected = project
-    (selected / "cores").mkdir()
+    (selected / "config" / "cores").mkdir()
     original = pt.os.scandir
 
     def unreadable(path):
@@ -225,9 +239,52 @@ def test_inspection_failures_are_location_specific(project, monkeypatch):
 
     monkeypatch.setattr(pt.os, "scandir", unreadable)
     result = pt.inspect_project_trackability(root, selected)
-    assert any(str(selected / "cores") in e and "unreadable" in e for e in result.errors)
-    monkeypatch.setattr(pt, "_git", lambda *args: (_ for _ in ()).throw(OSError("Git failed")))
-    assert any("Git failed" in e for e in pt.inspect_project_trackability(root, selected).errors)
+    assert any(
+        str(selected / "config" / "cores") in e and "unreadable" in e for e in result.errors
+    )
+    (root / ".git" / "index").write_bytes(b"corrupt")
+    assert any("index file" in e for e in pt.inspect_project_trackability(root, selected).errors)
+
+
+def test_denied_entry_stat_after_scandir_is_reported_as_incomplete_inspection(
+    project, monkeypatch
+) -> None:
+    root, selected = project
+    cores = selected / "config" / "cores"
+    cores.mkdir()
+    (cores / "a.core").write_text("input", encoding="utf-8")
+    real_scandir = os.scandir
+
+    class _DeniedEntry:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self.name = entry.name
+            self.path = entry.path
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            raise PermissionError("stat denied")
+
+    class _DeniedScan:
+        def __init__(self, scan) -> None:
+            self._scan = scan
+
+        def __enter__(self):
+            self._scan.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._scan.__exit__(*args)
+
+        def __iter__(self):
+            for entry in self._scan:
+                yield _DeniedEntry(entry)
+
+    def wrapped_scandir(path):
+        scan = real_scandir(path)
+        return _DeniedScan(scan) if Path(path) == cores else scan
+
+    monkeypatch.setattr(os, "scandir", wrapped_scandir)
+    result = pt.inspect_project_trackability(root, selected)
+    assert any(str(cores) in e and "stat denied" in e for e in result.errors)
 
 
 @pytest.mark.parametrize("failure", ["malformed", "returncode", "timeout", "exception"])
@@ -250,14 +307,6 @@ def test_git_failures_are_inspection_warnings(project, monkeypatch, failure):
     assert pt.inspect_project_trackability(root, selected).errors
 
 
-def test_no_owner_is_incomplete(project):
-    root, _ = project
-    external = root.parent / "unversioned"
-    external.mkdir()
-    result = pt.inspect_project_trackability(root, external)
-    assert any(str(external) in e and "no owning Git" in e for e in result.errors)
-
-
 def test_rule_subject_survives_home_relocation_and_line_insertion(project):
     root, selected = project
     groups = []
@@ -277,8 +326,6 @@ def test_registered_submodule_is_inspected_in_its_own_repository(project):
     source = root.parent / "core-source"
     source.mkdir()
     git(source, "init", "-q")
-    git(source, "config", "user.name", "Fixture")
-    git(source, "config", "user.email", "fixture@example.invalid")
     (source / "a.core").write_text("input")
     git(source, "add", "a.core")
     git(source, "commit", "-qm", "seed")
@@ -290,15 +337,15 @@ def test_registered_submodule_is_inspected_in_its_own_repository(project):
         "add",
         "-q",
         str(source),
-        ".booley/cores/ip",
+        ".booley/config/cores/ip",
     )
-    nested = selected / "cores/ip"
+    nested = selected / "config" / "cores/ip"
     (nested / ".gitignore").write_text("a.core\n")
     (root / ".gitignore").write_text("booley.toml\n")
     result = pt.inspect_project_trackability(root, selected)
     assert not result.errors
     assert {(g.owner, p) for g in result.ignored for p in g.paths} == {
-        (root, ".booley/booley.toml"),
+        (root, ".booley/config/booley.toml"),
         (nested, "a.core"),
     }
 
@@ -314,55 +361,71 @@ def test_unavailable_indexed_input_owner_does_not_hide_other_inputs(project):
     root, selected = project
     git(root, "commit", "--allow-empty", "-qm", "seed")
     commit = git(root, "rev-parse", "HEAD")
-    git(root, "update-index", "--add", "--cacheinfo", f"160000,{commit},.booley/cores/ip")
-    unavailable = selected / "cores/ip"
+    git(root, "update-index", "--add", "--cacheinfo", f"160000,{commit},.booley/config/cores/ip")
+    unavailable = selected / "config" / "cores/ip"
     unavailable.mkdir(parents=True)
     (root / ".gitignore").write_text("booley.toml\n")
     result = pt.inspect_project_trackability(root, selected)
     assert any(str(unavailable) in error for error in result.errors)
-    assert result.ignored[0].paths == (".booley/booley.toml",)
+    assert result.ignored[0].paths == (".booley/config/booley.toml",)
 
 
-def test_embedded_symlink_probe_does_not_hide_physical_inputs(project):
-    root, selected = project
-    physical = root / "control"
-    selected.rename(physical)
-    selected.symlink_to(physical, target_is_directory=True)
-    (root / ".gitignore").write_text("control/booley.toml\n")
-    result = pt.inspect_project_trackability(root, selected)
-    assert any(group.paths == ("control/booley.toml",) for group in result.ignored)
-    # The target is inside the RTL checkout: its inputs are reported there, probe included.
-    assert not result.errors
+def _doctor_findings(root, selected):
+    """Run only Doctor's trackability check.
+
+    A full Doctor run also needs Docker, the Sandbox and agent backends, and this
+    check's mapping of inspection results to check ids is not reachable alone.
+    """
+    from booley.harness import doctor, doctor_shared
+
+    reporter = doctor_shared.Reporter.create()
+    doctor._check_project_trackability(root, selected, reporter.warn_)
+    return reporter.findings or []
+
+
+def test_doctor_trackability_fixes_name_the_main_checkout_from_a_linked_worktree(
+    project, monkeypatch
+):
+    main, _selected = project
+    place(monkeypatch, RuntimeLocation.HOST)
+    git(main, "commit", "--allow-empty", "-qm", "seed")
+    worktree = main.parent / "thread"
+    git(main, "worktree", "add", "-q", "--detach", str(worktree))
+    selected = worktree / ".booley"
+    (selected / "config").mkdir(parents=True, exist_ok=True)
+    (selected / "config" / "booley.toml").write_text("# init skeleton\n", encoding="utf-8")
+    exclude = main / ".git/info/exclude"
+    exclude.write_text("/.booley\nbooley.toml\n", encoding="utf-8")
+
+    fixes = {f.check_id: f.fix for f in _doctor_findings(worktree, selected)}
+
+    init = f"booley init --project {quote_arg(str(main.resolve()))}"
+    assert fixes["project.inputs-ignored"].endswith(f"then rerun {init}")
 
 
 @pytest.mark.parametrize("layout", ["embedded", "separate", "unversioned"])
 def test_doctor_inspects_symlinked_booley_dir_in_target_owner(project, tmp_path, layout):
     """Doctor follows the linked entry and reports against the checkout owning its target."""
-    from booley.harness import doctor
-
     root, selected = project
     if layout == "embedded":
         target = root / "control"
-        (root / ".gitignore").write_text("control/cores/\n")
+        (root / ".gitignore").write_text("control/config/cores/\n")
     else:
         target = tmp_path / "booley-repo"
     selected.rename(target)
     selected.symlink_to(target, target_is_directory=True)
     if layout == "separate":
         git(target, "init", "-q", "-b", "main")
-        (target / ".gitignore").write_text("cores/\n")
-    (target / "cores").mkdir(parents=True)
-    (target / "cores/old.core").write_text("input")
-    reset_cache()
+        (target / ".gitignore").write_text("config/cores/\n")
+    (target / "config" / "cores").mkdir(parents=True)
+    (target / "config" / "cores/old.core").write_text("input")
 
-    reporter = doctor._Reporter.create()
-    doctor._check_project_trackability(root, selected, reporter.warn_)
-    findings = reporter.findings or []
+    findings = _doctor_findings(root, selected)
     ids = [finding.check_id for finding in findings]
 
     if layout == "embedded":
         assert ids == ["project.inputs-ignored"]
-        assert "control/cores/old.core" in findings[0].message
+        assert "control/config/cores/old.core" in findings[0].message
     elif layout == "separate":
         assert ids == ["project.inputs-ignored"]
         assert "Booley repository" in findings[0].message
@@ -372,68 +435,42 @@ def test_doctor_inspects_symlinked_booley_dir_in_target_owner(project, tmp_path,
 
 
 @pytest.mark.parametrize(
-    ("config", "expected"),
-    [("# init skeleton\n", ["stealth.enabled-unset"]), ("[stealth]\nenabled = false\n", [])],
+    ("broken_dir", "healthy", "pattern"),
+    [
+        ("config/cores/a-broken", "config/cores/z-good.core", "*.core"),
+        ("config/cores", "config/hooks/check.py", "*.py"),
+    ],
+    ids=["nested", "input-tree"],
 )
-def test_doctor_names_unrecorded_stealth_choice_for_hidden_booley_dir(project, config, expected):
-    """A once-default Stealth Project (hidden `.booley`, no `enabled` key) learns it is off."""
-    from booley.harness import doctor
-
+def test_broken_owner_does_not_hide_other_inputs(project, broken_dir, healthy, pattern):
     root, selected = project
-    (selected / "booley.toml").write_text(config, encoding="utf-8")
-    exclude = root / ".git/info/exclude"
-    exclude.write_text(exclude.read_text(encoding="utf-8") + "/.booley\n", encoding="utf-8")
-
-    reporter = doctor._Reporter.create()
-    doctor._check_project_trackability(root, selected, reporter.warn_)
-
-    unset = [f for f in reporter.findings or [] if f.check_id == "stealth.enabled-unset"]
-    assert [f.check_id for f in unset] == expected
-    assert all("/.booley" in f.message for f in unset)
-
-
-def test_embedded_ticket_history_is_reported(project):
-    from booley.harness import doctor
-
-    root, selected = project
-    history = selected / "tickets/history/old.md"
-    history.parent.mkdir(parents=True)
-    history.write_text("summary")
-    (root / ".gitignore").write_text("*.md\n")
-    reporter = doctor._Reporter.create()
-    doctor._check_project_trackability(root, selected, reporter.warn_)
-    assert any("tickets/history/old.md" in finding.message for finding in reporter.findings)
-
-
-def test_broken_nested_owner_does_not_hide_sibling_or_root_inputs(project):
-    root, selected = project
-    broken = selected / "cores/a-broken"
+    broken = selected / broken_dir
     broken.mkdir(parents=True)
     (broken / ".git").write_text("gitdir: missing-administration\n")
-    sibling = selected / "cores/z-good.core"
-    sibling.write_text("input")
-    (root / ".gitignore").write_text("booley.toml\n*.core\n")
+    (selected / healthy).parent.mkdir(parents=True, exist_ok=True)
+    (selected / healthy).write_text("input")
+    (root / ".gitignore").write_text(f"booley.toml\n{pattern}\n")
     result = pt.inspect_project_trackability(root, selected)
     assert any(str(broken) in error for error in result.errors)
     assert {path for group in result.ignored for path in group.paths} == {
-        ".booley/booley.toml",
-        ".booley/cores/z-good.core",
+        ".booley/config/booley.toml",
+        f".booley/{healthy}",
     }
 
 
 @pytest.mark.parametrize("name", ["tmp", "runtime", "worktrees"])
 def test_files_named_like_transient_directories_are_inputs(project, name):
     root, selected = project
-    (selected / "hooks").mkdir()
-    (selected / "hooks" / name).write_text("authored input")
-    (root / ".gitignore").write_text(f".booley/hooks/{name}\n")
+    (selected / "config" / "hooks").mkdir()
+    (selected / "config" / "hooks" / name).write_text("authored input")
+    (root / ".gitignore").write_text(f".booley/config/hooks/{name}\n")
     result = pt.inspect_project_trackability(root, selected)
-    assert any(group.paths == (f".booley/hooks/{name}",) for group in result.ignored)
+    assert any(group.paths == (f".booley/config/hooks/{name}",) for group in result.ignored)
 
 
 def test_linked_worktree_info_exclude_has_distinct_source_identity(project):
     root, _selected = project
-    git(root, "add", ".booley/booley.toml")
+    git(root, "add", ".booley/config/booley.toml")
     git(root, "commit", "-qm", "seed")
     checkout = root.parent / "linked"
     git(root, "worktree", "add", "-q", "--detach", str(checkout))
@@ -442,26 +479,10 @@ def test_linked_worktree_info_exclude_has_distinct_source_identity(project):
     assert group.subject == "RTL repository:.git/info/exclude:booley.toml"
 
 
-def test_broken_input_tree_owner_does_not_hide_other_trees(project):
-    root, selected = project
-    broken = selected / "cores"
-    broken.mkdir()
-    (broken / ".git").write_text("gitdir: missing-administration\n")
-    (selected / "hooks").mkdir()
-    (selected / "hooks/check.py").write_text("input")
-    (root / ".gitignore").write_text("booley.toml\n*.py\n")
-    result = pt.inspect_project_trackability(root, selected)
-    assert any(str(broken) in error for error in result.errors)
-    assert {path for group in result.ignored for path in group.paths} == {
-        ".booley/booley.toml",
-        ".booley/hooks/check.py",
-    }
-
-
 @pytest.mark.parametrize(
     ("location", "rerun"),
     [
-        ("HOST", "then rerun booley init or booley doctor"),
+        ("HOST", "then rerun booley init"),
         ("HAND_WRITTEN_SANDBOX", "then rerun booley doctor"),
         ("ISSUED_SANDBOX", "then rerun booley init on the host or booley doctor"),
     ],
@@ -470,7 +491,6 @@ def test_fix_names_where_to_rerun(
     monkeypatch: pytest.MonkeyPatch, location: str, rerun: str
 ) -> None:
     """Sandbox `booley init` skips this check, so only Doctor is offered there."""
-    kind = runtime_context.RuntimeLocation[location]
-    monkeypatch.setattr(runtime_context, "runtime_location", lambda: kind)
+    place(monkeypatch, RuntimeLocation[location])
 
     assert pt.fix().endswith(rerun)

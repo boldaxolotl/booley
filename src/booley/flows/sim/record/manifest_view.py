@@ -20,7 +20,8 @@ from .model import SimulationRecordManifest
 if TYPE_CHECKING:
     from .coordinator import SimulationRecordRecoveryStatus
 
-_COVERAGE_KIND = "coverage_aggregate"
+# Keep "coverage_aggregate" so pre-cutover single-work-item records are recognized and refused on --resume-from.
+_COVERAGE_KINDS = frozenset({"coverage_aggregate", "coverage_test_run"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,18 @@ class ManifestTarget:
     def identity(self) -> str:
         """The ``vlnv#name`` form of the Target's identity."""
         return f"{self.vlnv}#{self.name}"
+
+    @classmethod
+    def from_document(cls, document: Mapping[str, object]) -> ManifestTarget:
+        """The typed form of a decoded ``target`` document; extra members are ignored."""
+        target = cast(Mapping[str, str], document)
+        return cls(
+            selector=target["selector"],
+            vlnv=target["vlnv"],
+            name=target["name"],
+            role=target["role"],
+            revision=target["revision"],
+        )
 
 
 def _mapping(value: object) -> Mapping[str, object]:
@@ -70,19 +83,21 @@ class SimulationRecordManifestView:
 
     @property
     def target(self) -> ManifestTarget:
-        target = cast(Mapping[str, str], self.manifest.document["target"])
-        return ManifestTarget(
-            selector=target["selector"],
-            vlnv=target["vlnv"],
-            name=target["name"],
-            role=target["role"],
-            revision=target["revision"],
-        )
+        return ManifestTarget.from_document(_mapping(self.manifest.document["target"]))
 
     @property
     def work_item_ids(self) -> tuple[str, ...]:
         """The work-item ids in manifest order."""
         return tuple(cast(str, item["work_item_id"]) for item in self._items)
+
+    @property
+    def coverage_merge_work_item_ids(self) -> tuple[str, ...]:
+        """The ``coverage_merge`` work-item ids in manifest order."""
+        return tuple(
+            cast(str, item["work_item_id"])
+            for item in self._items
+            if item["kind"] == "coverage_merge"
+        )
 
     @property
     def work_item_kind(self) -> str | None:
@@ -92,8 +107,8 @@ class SimulationRecordManifestView:
 
     @property
     def is_coverage(self) -> bool:
-        """The one coverage rule: the first work item is a coverage aggregate."""
-        return self.work_item_kind == _COVERAGE_KIND
+        """The one coverage rule: the first work item collects coverage."""
+        return self.work_item_kind in _COVERAGE_KINDS
 
     @property
     def selected_name_groups(self) -> tuple[tuple[str, ...], ...]:
@@ -130,6 +145,11 @@ class SimulationRecordManifestView:
         return cast(bool, self._workload["trace"])
 
     @property
+    def run_cwd(self) -> Mapping[str, object]:
+        """The workload's frozen ``run_cwd`` setting: ``configured`` and its ``kind``."""
+        return _mapping(self._workload["run_cwd"])
+
+    @property
     def no_waivers(self) -> bool:
         """Whether the workload asked for raw coverage; absent means waivers apply."""
         value = self._workload.get("no_waivers", False)
@@ -140,11 +160,6 @@ class SimulationRecordManifestView:
     @property
     def eda_tool_kind(self) -> str:
         return cast(str, _mapping(self._workload["eda"])["kind"])
-
-    @property
-    def prerequisites(self) -> tuple[Mapping[str, object], ...]:
-        """The raw prerequisite entries, handed back to the planner."""
-        return cast(tuple[Mapping[str, object], ...], self.manifest.document["prerequisites"])
 
     def unfinished_work_item_ids(self, status: SimulationRecordRecoveryStatus) -> tuple[str, ...]:
         """Pending and interrupted ids in manifest order; ``()`` unless a coverage record."""

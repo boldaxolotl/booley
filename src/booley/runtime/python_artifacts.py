@@ -5,15 +5,25 @@ from __future__ import annotations
 import hashlib
 import shlex
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
+
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import create_build_folder
 
 
 def python_artifact_root(environment: Mapping[str, str], fallback: Path) -> Path:
-    """Return a stable Booley-owned root from an already-composed environment."""
+    """Return a stable Booley-owned root from an already-composed environment.
+
+    Under ``BOOLEY_DIR`` the root lies in ``build/``, which this creates holding
+    its ``.gitignore``; a ``BOOLEY_DIR`` that is gone is left to the writer.
+    """
     if runtime := environment.get("BOOLEY_RUNTIME_DIR"):
         return Path(runtime) / "python-artifacts"
     if project := environment.get("BOOLEY_DIR"):
-        return Path(project) / ".runtime" / "python-artifacts"
+        with suppress(FileNotFoundError):
+            create_build_folder(Path(project))
+        return booley_dir_parts.PYTHON_ARTIFACTS.under(Path(project))
     return fallback
 
 

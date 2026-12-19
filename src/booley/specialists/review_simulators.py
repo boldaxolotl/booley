@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.fusesoc.fusesoc_registry import canonical_project_path
+from booley.fusesoc.target_sources import canonical_project_path
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, flow_can_drive
 

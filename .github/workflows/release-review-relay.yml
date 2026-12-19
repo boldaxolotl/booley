@@ -1,0 +1,21 @@
+name: Release PR review signal
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: >-
+      ${{ github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.user.login == 'booley-release[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'release/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Signal review event
+        run: ":"

@@ -1,11 +1,10 @@
 # Configuration reference
 
-`.booley/booley.toml` holds your Project's Booley settings. This page covers the
-Project-wide ones: Project identity, extra Protected Inputs, turning Flows and
-Specialists off, Job limits, the Agent CLIs and their billing, models, the
-Dashboard, worktree settings (where `booley chat` starts,
-cleanup of idle worktrees, and Git submodules), and feedback redaction. Settings for one Flow, the Sandbox, or
-Stealth Mode live on their own pages; the table below says where.
+`.booley/config/booley.toml` holds your Project's Booley settings. This page
+covers the Project-wide ones: Project identity, turning Flows and Specialists
+off, Job limits, the Agent CLIs and their billing, models, Git submodules and
+worktree hooks, and how long old Flow output is kept. Settings for one Flow or
+the Sandbox live on their own pages; the table below says where.
 
 You rarely edit this file by hand. The `booley-setup` skill writes it during
 [setup](SETUP.md), and afterwards you ask the Developer Agent to change a
@@ -16,67 +15,28 @@ here to look up what a setting means and what its default is.
 
 | Setting | Documented in |
 |---|---|
-| `[project]`, `enabled`, `[jobs]`, `[agent]`, `[models]`, `[worktree]`, `[submodules]`, `[sandbox].dashboard`, `[feedback]` | this page |
+| `[project]`, `enabled`, `[jobs]`, `[agent]`, `[models]`, `[submodules]`, `[retention]` | this page |
 | `[flows.sim]` | [Simulation](FLOW-SIM.md#configuration-flowssim) |
 | `[coverage.waivers]` and per-Target coverage settings | [Coverage](COVERAGE.md#configuration) |
 | `[flows.lint]` | [Lint](FLOW-LINT.md#configuration-flowslint) |
 | `[flows.synth]` | [ASIC synthesis](FLOW-SYNTH.md#configuration-flowssynth) |
 | `[flows.fpga]` | [FPGA implementation](FLOW-FPGA.md#configuration-flowsfpga) |
+| `[[synth_waivers]]` | [Synth Waivers](FLOW-SYNTH.md#synth-waivers) |
 | `[flows.mutation]` | [Mutation testing](FLOW-MUTATION.md#configuration-flowsmutation) |
 | `[sandbox]`, host `config.toml`, custom images | [SANDBOX.md](SANDBOX.md) |
 | `[eda.<tool>]` | [Commercial EDA provisioning](SANDBOX.md#commercial-eda-provisioning) |
-| `[stealth]` | [STEALTH.md](STEALTH.md) |
 | `.core` files | [TARGETS.md](TARGETS.md) |
 | Cocotb Targets | [Cocotb Targets](FLOW-SIM.md#cocotb-targets-python-testbenches) |
 | `tests.toml` | [TESTS.md](TESTS.md) |
 | `metrics.toml` | [Metric-Driven Development](METRIC-DRIVEN-DEVELOPMENT.md#write-metricstoml) |
 | `reviews.toml` | [Reviewer](REVIEWER.md#declare-reviews-in-reviewstoml) |
-| `.booley/doctor-waivers.toml` | [Doctor waivers](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
+| `.booley/config/doctor-waivers.toml` | [Doctor waivers](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
 
 ## booley.toml
 
-The file sits in the Booley Directory, `.booley/` at the top of your repository.
-`[project].name` is the Project's name. `booley init` shows it in its output,
-and [`/booley-feedback`](#feedback-feedback) replaces it with a placeholder in
-the copy it writes for you to share.
-
-`.booley` can be a symlink to a Booley Directory kept elsewhere, for example in
-a separate repository. Booley follows the link on the host and mounts its
-target into the Sandbox separately. `booley init` remembers where the link
-points. If you move the link on purpose, run `booley init --repin-booley-dir`;
-otherwise point it back. Until the two agree, `booley doctor` fails with `project.booley-dir-pin`.
-A running Sandbox keeps using the location it started with until you
-[recreate it](SANDBOX.md#applying-sandbox-changes).
-
-### Additional Protected Inputs: `[project].protected_inputs`
-
-Booley's own configuration and `.booley/hooks/` are always protected. List your
-own files here when they also shape the result, such as a Makefile a hook runs,
-firmware sources, or
-reference vectors. Booley can't find them from your scripts, so list each one:
-
-```toml
-[project]
-name = "example"
-protected_inputs = ["Makefile", "firmware/**/*.c", "vectors/"]
-```
-
-Leaving the key out or the list empty adds nothing. Paths are relative to the
-Project Root and use `/` on every host.
-
-| Form | Example | Matches |
-|---|---|---|
-| File | `Makefile` | that file |
-| Glob | `firmware/**/*.c` | `*` and `?` stay within one folder; `**` alone spans any number of folders, including none; dotfiles match |
-| Directory | `vectors/` | every file below it; the trailing `/` is required |
-
-Booley rejects an entry that is absolute, contains `..`, a backslash, `[]`,
-`{}`, or `**` joined to other characters (`**.c`), or names a directory without
-the trailing `/`. A Measurement reports edits to the files these entries match.
-
-Keep build outputs out of the patterns. A build that writes into a protected
-folder counts as an edit, so prefer `firmware/**/*.c` to `firmware/` when
-compilation writes there.
+The file sits at `config/booley.toml` in the Booley Directory
+(`.booley/config/booley.toml` at the top of your repository).
+`[project].name` is the Project's name; `booley init` shows it in its output.
 
 ## Flow and Specialist availability: `enabled`
 
@@ -96,16 +56,34 @@ Specialist also disappears from `booley specialist` and from agent sessions. The
 value must be `true` or `false`, and Doctor rejects Specialist names it doesn't
 know. Custom Flows and Specialists your Project adds use the same switch.
 
+After changing `[flows.<name>].enabled` or `[specialists.<name>].enabled`, run
+`booley session down` then `booley session up` on the host so the Developer
+Agent sees the updated list of Flows and Specialists. See
+[Applying Sandbox changes](SANDBOX.md#after-changing-flows-specialists-or-custom-mcp-tools).
+
+<details markdown>
+<summary>With host-installed licensed tools</summary>
+
+When a Project is configured to use a Vivado Grant, toggling the FPGA Flow's
+`enabled` setting changes the Sandbox's Vivado mount or license setup: apply
+it with [the Sandbox settings steps](SANDBOX.md#after-changing-sandbox-settings)
+instead. See
+[Commercial EDA provisioning](SANDBOX.md#commercial-eda-provisioning).
+
+</details>
+
 To choose a Specialist's model, see [`[models]`](#model-selection-models).
 
 ## Jobs & concurrency (`[jobs]`)
 
 Every Flow or Specialist run is a **Job**. Every Job is admitted against a
-**Memory Budget**: a Job starts when its estimated memory fits in what the
-budget has left, and otherwise waits in a queue instead of failing. The queue
-has no limit: a Job waits until it runs or you cancel it. Specialists and mutation
-campaigns are admitted by memory too, and a Specialist waits when the budget is
-full. Running Jobs are never interrupted. For example:
+**Memory Budget**. Jobs start first come, first served, each once its memory
+reservation fits in what the budget has left; until then it waits instead of
+failing. The first Job that cannot start holds back every Job that arrives
+after it. So a small Job can wait behind a larger earlier one even when memory
+looks free; in exchange, a large Job is never held back forever by smaller
+ones. There is no limit on waiting Jobs: a Job waits until it runs or you
+cancel it. Running Jobs are never interrupted. For example:
 
 ```toml
 [sandbox]
@@ -116,39 +94,44 @@ memory = "32g"           # the Sandbox's memory limit; the Memory Budget comes f
 ```
 
 The Memory Budget comes from the Sandbox's memory limit, `[sandbox].memory`,
-less what the running agents, the MCP server, and the Dashboard use. Without
+less what the running agents and Booley's own services use. Without
 swap the budget is smaller, so fewer Jobs run at once: give the Sandbox
 [swap](SANDBOX.md#project-settings-sandbox). Without `[sandbox].memory` the
 Sandbox has no limit, so Booley starts from the machine's installed memory;
 `booley doctor` warns while it is unset.
 
-Booley reserves what the Job used on earlier runs
+Booley Flow Jobs reserve what they used on earlier runs
 ([resource history](#job-resource-history)), memory and swap together, plus a
-margin. With no record of its own, the Job borrows from the same step on the
-same Target, then anywhere in the Project. ASIC synthesis and FPGA
+margin. Specialists reserve a fixed amount, and a Mutation Flow reserves memory
+for each build and simulation. With no record of its own, a Flow Job borrows
+from the same step on the same Target, then anywhere in the Project. ASIC
+synthesis and FPGA
 implementation borrow only from the same Target, because their memory grows
 with the design: the first run of such a Target runs alone, and Booley says
 it has no measurement yet. A step with no record at all also runs alone. A
-Simulation Record runs independent tests in parallel while their reservations
-fit. A physical-mode ASIC synthesis Job lowers its reservation to what OpenROAD
-needs once Yosys finishes. A Target's
+Simulation Record gives each Test Run its own
+[Run View](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) by default, so
+its tests run in parallel while their reservations fit; they run one at a time
+under `--coverage` or when attempts share a run directory. A physical-mode ASIC
+synthesis Job lowers its reservation to what OpenROAD needs once Yosys
+finishes. A Target's
 [Pre-Sim Commands](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands)
 reserve as much as that Target's build until Booley has measured them.
 
 If the kernel kills a Job for running out of memory because the Sandbox has
 used `[sandbox].memory` plus its
-[swap](SANDBOX.md#project-settings-sandbox), Booley runs it again once,
-alone. A second kill fails the Job. When one test of a Simulation (with its
-Pre-Sim Commands) is killed after the shared build, or one build or simulation
-of a Mutation run is killed, only that part runs again.
+[swap](SANDBOX.md#project-settings-sandbox), the Job fails and its result
+names the kill, the limit and the memory the next run reserves. Raise
+`[sandbox].memory`, or run less in parallel. When one test of a Simulation
+(with its Pre-Sim Commands) is killed after the shared build, only that test
+fails and the others keep running. A Mutant whose build or simulation is
+killed counts as inconclusive.
 
 If the host itself runs out of memory while the Sandbox stays below that
-limit, running alone does not help, so Booley does not retry the Job. The
-result says the host ran out of memory: free memory on the host, or lower
-`[sandbox].memory` and recreate the Sandbox, then run the Job again. A Mutant
-whose build or simulation is killed on the host, or killed again when run
-alone, counts as inconclusive. A kill Booley cannot see (inside a FuseSoC
-generator, for example) is a plain failure.
+limit, the result says so: free memory on the host, or lower
+`[sandbox].memory` and recreate the Sandbox, then run the Job again. A kill
+Booley cannot see (inside a FuseSoC generator, for example) is a plain
+failure.
 
 Limits apply to one Project.
 
@@ -166,48 +149,40 @@ Seat Caps don't share commercial license seats between Projects. See
 
 ### Job resource history
 
-Booley measures every Job's peak memory, peak swap, CPU time, and wall-clock
-time, and keeps the newest 20 runs per Target and Job phase, with no overall
-cap. Each Specialist run that calls its Agent CLI is measured too (the Agent
-CLI's processes, not Booley's own, and not their temporary files) and kept 20
-per Specialist; Specialist runs do not change the figures of any Target. An
-entry with no run in the last 90 days is deleted the next time any Job records.
-Peak memory counts the Job's temporary files only when `TMPDIR` is on tmpfs;
-runs recorded before that rule keep their earlier peak. `booley resources`
-prints the run count, which counts each Job once, and the minimum, median, and
-maximum peak memory and wall-clock time for each, and the peak swap of an entry
-that swapped, with one line per Specialist after the Targets (`--json` for
-scripts). Use it to choose `[sandbox].memory`. Each Test Variant of a simulation
-has its own entry (`tests=first+slow`; the default Variant keeps the bare Test
-name), and the seeds of one Variant share it. A synthesis run also has an
-entry for each tool (`sv2v`, `yosys`, `openroad`). Flow runs that `booley doctor`
-starts are not recorded. If the history is not valid JSON or was written by
-another Booley version, the next Job keeps it as
-`.booley/runtime/resources/history.json.unreadable-<time>` and starts a new
-one.
+Booley measures every Flow Job's peak memory, peak swap, CPU time, and
+wall-clock time, and keeps the newest 20 runs per Target and Job phase, with no
+overall cap. An entry with no run in the last 90 days is deleted the next time
+any Job records. Peak memory counts the Job's temporary files only when `TMPDIR`
+is on tmpfs. `booley resources` prints the run count, which counts each Job
+once, and the minimum, median, and maximum peak memory and wall-clock time for
+each, and the peak swap of an entry that swapped (`--json` for scripts). Use it
+to choose `[sandbox].memory`. Each Test
+Variant of a simulation has its own entry (`tests=first+slow`; the default
+Variant keeps the bare Test name), and the seeds of one Variant share it. A
+synthesis run also has an entry for each tool (`sv2v`, `yosys`, `openroad`).
+Flow runs that `booley doctor` starts are not recorded. Booley stores the
+history in `.booley/common/runtime/jobs/slots/admission.db` (a SQLite
+write-ahead log database in the main checkout's `.booley` directory). When the
+first Job records into that database, an existing `.booley/common/runtime/resources/history.json`
+is imported once, or kept as
+`.booley/common/runtime/resources/history.json.unreadable-<time>` if it is not
+valid JSON or was written by another Booley version. If the history is
+unreadable, `booley resources` exits with an error and Flow Jobs treat the
+history as unknown and run alone.
 
 ## Agent CLIs (`[agent]`)
 
 Booley runs the Developer Agent and the Specialists on an **Agent CLI**:
-Claude Code (`claude`) or Codex (`codex`).
+Claude Code (`claude`) or Codex (`codex`). Every Sandbox offers both; see
+[Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
 
-```toml
-[agent]
-clis = ["claude", "codex"]   # every Agent CLI this Project may use
-default = "claude"           # the one used unless you pick another
-```
+A Specialist without a [`[models]`](#model-selection-models) entry runs on the
+first Agent CLI that is signed in (or has its API key, under
+`auth = "api_key"`), Claude Code before Codex. With none signed in, the
+Specialist fails and names what each CLI needs. To run a Specialist on a
+particular CLI, give it a `[models]` entry.
 
-- **`default`** is what `booley chat` opens. It also runs Specialists unless a
-  [`[models]`](#model-selection-models) entry needs the other CLI. Without it, the first entry of `clis` is the default.
-- **`clis`**: listing a second CLI lets you open it with
-  `booley chat --cli codex`, lets a `[models]` entry run a Specialist on it, and
-  gives the Sandbox its login (see
-  [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox)).
-  Without `clis`, the Project uses only `default`.
-
-`booley init` asks for the default CLI (Enter picks `claude`) and keeps your
-answer on re-runs. `booley init --provider codex` skips the prompt. `provider`
-is the older name for `default` and still works.
+`[agent]` sets what bills each CLI and who commits in the Sandbox.
 
 ### Pinning what bills (`[agent] auth`)
 
@@ -216,7 +191,6 @@ pays:
 
 ```toml
 [agent]
-default = "claude"
 auth = "subscription"   # "subscription" or "api_key"
 ```
 
@@ -225,37 +199,31 @@ auth = "subscription"   # "subscription" or "api_key"
 - **`api_key`**: the API key pays.
 
 Leave `auth` out and the subscription pays, whatever API key is exported.
-`booley doctor` still fails on a missing `auth`, so the choice is on record.
 
-A single value applies to every CLI in `clis`. To bill each CLI differently,
-use a table with one entry per CLI; `booley doctor` fails for a CLI you leave
-out:
+A single value applies to both CLIs. To bill each CLI differently, use a
+table with one entry per CLI:
 
 ```toml
-[agent]
-clis = ["claude", "codex"]
-
 [agent.auth]
 claude = "subscription"
 codex = "api_key"
 ```
 
-A table may name only CLIs listed in `clis`.
+`booley doctor` checks each Agent CLI the Sandbox offers, and each CLI a
+`[models]` entry runs a Specialist on. A CLI is usable when it has the
+credential its `auth` accepts: a sign-in, a token, an API key, or the gateway.
 
-`booley doctor` checks that the credential you picked exists, so Booley never
-quietly bills the other one:
+- **No usable CLI**: Doctor fails when no offered CLI is usable.
+- **A `[models]` entry's CLI** that is not usable fails, naming the entry.
+- **Any other CLI** that is not usable warns, naming how to sign in or which
+  key to export.
 
-- **Any CLI in `clis`** whose `auth` is missing or `"auto"`: fails, naming the
-  value `booley init` would record (`subscription` with a login, `api_key` with
-  only a key). Set it under `[agent]` or `[agent.auth]`, or re-run `booley init`.
-- **Default CLI**, with `subscription` or `api_key`: a missing credential fails.
-- **Another CLI in `clis`**: a missing credential warns. If a `[models]` entry
-  runs a Specialist on that CLI, it fails whatever `auth` says.
+On the host, `booley host doctor` leaves `subscription` sign-in to the
+Sandbox. It fails an `api_key` CLI without its key only when a `[models]`
+entry runs on that CLI, and warns otherwise.
 
-`booley init` records the policy it detects for each CLI in `clis`: one string
-when they agree, an `[agent.auth]` table when they differ. It keeps an explicit
-value; `booley init --auth api-key` (with a hyphen) records
-`api_key` without detection. Why to pick one:
+`booley init --auth api-key` (with a hyphen) records `api_key` for every Agent
+CLI. Why to pick one:
 [Sign-in and billing](SETUP.md#sign-in-and-billing).
 
 ### Git identity (`[agent.git]`)
@@ -279,25 +247,30 @@ in the Sandbox warns when Git would use another identity, and names the fix.
 
 Each Specialist has its own `[models]` key. The model you name decides which
 Agent CLI runs that Specialist: `claude-*` models run on Claude Code and
-`gpt-*` models on Codex. That CLI must be listed in [`[agent] clis`](#agent-clis-agent):
+`gpt-*` models on Codex:
 
 ```toml
-[agent]
-clis = ["claude", "codex"]
-default = "claude"
-
 [models]
 reviewer = "gpt-6-astra"   # runs on Codex
+codex_effort = "medium"    # reasoning effort for Codex Specialists (default: "high")
 ```
 
-The `[models]` keys are `reviewer` and `coverage_analyst`. Any other key, a
-model that is neither `claude-*` nor `gpt-*`, or a model whose CLI isn't in
-`clis` stops Booley from loading the config, and `booley doctor` names the
-entry. The Developer Agent itself uses your Agent CLI's own model setting, not
-this table.
+The `[models]` keys are `reviewer`, `coverage_analyst`, and `codex_effort`. Any
+other key, a model that is neither `claude-*` nor `gpt-*`, or an invalid
+`codex_effort` value stops Booley from loading the config, and `booley doctor`
+names the entry. A Specialist whose `[models]` CLI isn't signed in fails, naming
+the entry. `[models]` configures Specialists only: you choose a thread's model
+and reasoning effort in Booley UI, and a Developer Agent outside it uses your
+Agent CLI's own settings.
 
-A Specialist without an entry uses the default CLI's built-in model, so most
-Projects need no `[models]` at all:
+Codex Specialists default to `high` reasoning effort. Set `codex_effort` to one
+of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or
+`persistent` to change it. `codex_effort` applies to Codex Specialists only;
+Claude Code Specialists ignore it.
+
+A Specialist without an entry runs on the
+[first usable Agent CLI](#agent-clis-agent) with that CLI's built-in model, so
+most Projects need no `[models]` at all:
 
 | Used by | Claude Code | Codex |
 |---|---|---|
@@ -307,70 +280,29 @@ Booley passes the model to the Agent CLI as written and never swaps it: if your
 account can't run it, the Specialist fails and the error names the `[models]`
 entry to change. `booley doctor --deep` checks every model ahead of time.
 
-`[models]` has no model tiers. A config with `heavy`, `standard`, or `light`
-keys or a `[models.roles]` table doesn't load; the error shows the `[models]`
-entries to use instead.
-
-## Dashboard (`[sandbox].dashboard`)
-
-```toml
-[sandbox]
-dashboard = true     # open the Dashboard when VS Code attaches to the Sandbox
-```
-
-With `dashboard = false` the [Dashboard](USAGE.md#the-dashboard) does not
-open on its own; `booley dashboard` in a container terminal still opens it, and
-so does **Booley: Open Dashboard** (it needs a trusted Sandbox window with one
-Git folder).
-
 ## Worktrees
 
-### Worktree settings (`[worktree]`)
+### Worktree setup hooks (`.booley/config/hooks/`)
 
-```toml
-[worktree]
-chat = "auto"          # "auto" (default), "always", or "never"
-gc_older_than = "7d"   # d, h, m, s components such as "36h" or "1d12h"
-```
-
-`chat` decides where `booley chat` starts when you run it from the main
-checkout:
-
-- `auto`: in the main checkout when no other Booley session is using it,
-  otherwise in a new worktree `s<N>` on branch `booley/s<N>` (`wt/s<N>` in
-  Stealth Mode).
-- `always`: always in a new worktree; if the main checkout was free, the launch
-  holds it until its session ends, so a later `auto` launch starts in a
-  worktree too.
-- `never`: always in the main checkout.
-
-`booley chat --new-worktree` and `--here` override it for one launch. Any other
-value stops `booley chat` with exit 2 and fails Doctor. Run from inside a
-linked worktree, `booley chat` starts there whatever this says. See
-[Several agents at once](USAGE.md#several-agents-at-once).
-
-`booley worktree gc` removes worktrees whose last use is older than
-`gc_older_than`, keeping any that `booley worktree rm` would refuse (default
-`"7d"`). Every `booley chat` launch runs the same cleanup with this age.
-`gc_older_than` is read from the main checkout's `.booley/booley.toml`; a
-worktree's own copy is ignored. `booley worktree gc --older-than AGE` overrides
-it. See [Cleaning up idle worktrees](WORKTREES.md#cleaning-up-idle-worktrees).
-
-### Worktree setup hooks (`.booley/hooks/`)
-
-Keep Project setup scripts, such as a `.booley/hooks/post-setup.sh` that builds a
-toolchain or fetches vectors, under `.booley/hooks/`. `booley worktree new` runs
-`post-setup` (`.sh`, `.py`, or no suffix) in the new worktree after it fills the
-Git submodules, with `BOOLEY_WORKTREE` set to the worktree. The output is shown
-and logged, and a failure removes the worktree again. Keep generated build
+Keep Project setup scripts, such as a `.booley/config/hooks/post-setup.sh` that
+builds a toolchain or fetches vectors, under `.booley/config/hooks/`.
+`booley worktree prepare` runs `post-setup` (`.sh`, `.py`, or no suffix) in the
+worktree, with `BOOLEY_WORKTREE` set to the worktree. The output is shown and
+logged, and a failure removes what the run created. Keep generated build
 outputs ignored by Git. `booley measure` runs the same hook in its checkout of
 the commit; see [Limits](METRIC-DRIVEN-DEVELOPMENT.md#limits).
 
-### Git submodules (`[submodules]`)
+When `booley session up` starts the Sandbox, it also runs the hook in the main
+checkout, before Doctor's [automatic check](DOCTOR.md#automatic-checks). The
+output is shown and logged to
+`.booley/common/worktrees/.logs/main-checkout.log`. If the hook fails there, a
+warning names the hook and its log, and the Sandbox still starts.
 
-Baseline comparisons run in separate git worktrees. Booley
-fills each worktree's submodules from your local copy at the same path, at the
-commit the branch pins, without cloning anything, so private SSH URLs are
+## Git submodules (`[submodules]`)
+
+Baseline comparisons and `booley measure` export the target commit and its
+pinned submodules. Booley reads each submodule's objects from your local
+checkout at the same path without cloning anything, so private SSH URLs are
 fine. Recursive submodules work the same way.
 
 Run this once on the host:
@@ -379,33 +311,13 @@ Run this once on the host:
 git submodule update --init --recursive
 ```
 
-<details markdown>
-<summary>In stealth mode</summary>
+Each selected submodule must be initialized locally and hold the objects for
+the commit the target revision pins. Otherwise the run stops with
+`submodule objects missing for <path>` and tells you to run
+`git submodule update --init`. Booley always exports the pinned commit, even
+when your live submodule checkout is on a different commit.
 
-`.booley` is its own Git repository, so initialize its submodules too:
-
-```bash
-git -C .booley submodule update --init --recursive
-```
-
-See [Stealth Mode](STEALTH.md).
-
-</details>
-
-Each submodule must be present, clean, and have its full history (not a
-shallow clone) before a baseline run starts. Otherwise the run stops
-with one of:
-
-- `submodule <path> not found in source Project; initialize it first`
-- `submodule <path> is dirty`
-- `submodule <path> is shallow; fetch its complete history first`
-- `local objects for submodule <path> are incomplete`
-
-The last one means your local copy lacks objects for the commit the branch
-pins; fetch in that submodule. Booley always uses the pinned commit, even when your checkout
-has a newer one.
-
-To copy only some submodules (skip a large docs or board submodule nothing
+To export only some submodules (skip a large docs or board submodule nothing
 builds from), list the ones you want in `booley.toml`:
 
 ```toml
@@ -413,58 +325,36 @@ builds from), list the ones you want in `booley.toml`:
 paths = ["deps/bus_pkg", "deps/axi_verif"]
 ```
 
-Without `paths`, every top-level submodule is copied; `paths = []` copies
-none. Unlisted submodules appear as empty directories in the worktree.
-Submodules nested inside a listed one are always copied.
+Without `paths`, every top-level submodule is exported; `paths = []` exports
+none. Unlisted submodules are left out of the export.
+Submodules nested inside a listed one are always exported.
 
-<details markdown>
-<summary>In stealth mode</summary>
+## Old Flow output (`[retention]`)
 
-The list applies to the RTL repository only: every submodule of the `.booley`
-repository is always copied. See [Stealth Mode](STEALTH.md).
-
-</details>
-
-## Feedback (`[feedback]`)
-
-`/booley-feedback` records bugs, confusion, and opinions in a local report,
-`.booley/FEEDBACK-REPORT.md`. Booley never sends feedback anywhere. When you ask the skill for a copy
-to share, it writes `.booley/BOOLEY-FEEDBACK.md` with your Project's details
-replaced; read it before you send it. How to report: [When Booley itself
-misbehaves](USAGE.md#when-booley-itself-misbehaves).
-
-| Replaced | Becomes |
-|---|---|
-| Project Root, in every checkout | `<repo>` |
-| Home directory and any `/home/<user>`, `/Users/<user>`, or `C:\Users\<user>` path | `<home>` |
-| Git remote URLs, and the remote's `org/repo` | `<remote>`, `<org>/<repo>` |
-| Your Git name and email; any other email | `<author>`, `<author-email>`; `<email>` |
-| Design names: Project name, checkout folders, and `.core` Target names, VLNV parts, and toplevels | `<module-1>`, `<module-2>`, … |
-| `redact_extra` terms and `[stealth]` banned words and substrings | `<redacted>` |
-
-Each design name keeps its number throughout, so the report still reads. Names
-under four characters and generic ones such as `top` are never replaced. EDA
-tool names and versions, error text, tracebacks, and timing and area numbers
-are kept, because a report without them can't be acted on. A design name
-inside a quoted log line can slip through, so read attached log tails too.
-Redaction is best effort, not a guarantee.
+When a Flow starts, Booley deletes that Flow's old report run folders, every
+old finished Flow console transcript, and the Simulation, FPGA, Synthesis, Lint
+and `booley targets <name>` build folders no run has used for a while, in the
+checkout it runs in. It also deletes old session folders under `common/job_logs/`
+in the Main Booley Directory, where the Developer Agent and your CLI Specialist
+and `measure` runs write their output:
 
 ```toml
-[feedback]
-# redact_extra = ["codename"]   # extra terms to replace
-# redact_identifiers = false    # keep design names (default: replace them)
+[retention]
+flow_reports_days = 30
+build_trees_days = 14
+job_logs_days = 30
 ```
 
-For an open-source design whose names are already public,
-`redact_identifiers = false` gives the maintainer a more useful report.
-
-<details markdown>
-<summary>With host-installed licensed tools</summary>
-
-Kept tool names reveal which commercial EDA tools you license. See
-[Commercial EDA provisioning](SANDBOX.md#commercial-eda-provisioning).
-
-</details>
+`flow_reports_days` is the age in days, a whole number, `30` by default; `0`
+keeps every report and transcript.
+[Cleaning up reports](FLOW_REFERENCE.md#cleaning-up-reports) says what is
+always kept. `build_trees_days` is how many days a build folder may go unused,
+a whole number, `14` by default; `0` keeps every build folder.
+[Cleaning up build folders](FLOW_REFERENCE.md#cleaning-up-build-folders)
+says what is always kept. `job_logs_days` is the age in days of a `common/job_logs/`
+session folder, a whole number, `30` by default; `0` keeps every session. All
+three keys are read from the `booley.toml` of the checkout the Flow runs in. An
+invalid value turns the whole cleanup off, and `booley doctor` names it.
 
 ## Advanced setups
 
@@ -482,10 +372,16 @@ The EDA tools Booley supports are listed in
 
 ### Custom MCP tools
 
-A Project can add its own tools for the Developer Agent as Python files in
-`.booley/mcp_tools/`. The agent discovers them and calls them like the built-in
-ones; ask it to write one. To switch one off, prefix its filename with `_`, for
-example `_project_check.py`. How they work: [MCP-TOOLS.md](../internals/MCP-TOOLS.md).
+A Project can add its own MCP (Model Context Protocol) tools for the Developer
+Agent as Python files in `.booley/config/mcp_tools/`. The Sandbox discovers them
+when it starts, and the agent calls them like the built-in ones; ask it to write
+one. To switch one off, prefix its filename with `_`, for example
+`_project_check.py`.
+
+After adding, editing, or switching off a custom MCP tool, run
+`booley session down` then `booley session up` on the host so the Developer
+Agent sees the updated list of custom MCP tools. See
+[Applying Sandbox changes](SANDBOX.md#after-changing-flows-specialists-or-custom-mcp-tools).
 
 ## Something wrong here?
 

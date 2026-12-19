@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -21,15 +20,14 @@ from booley.flows.sim.execution.telemetry import (
     parse_run_seconds,
     parse_sim_cpu_seconds,
 )
-from booley.flows.sim.flow import (
-    SimulateFlow as ProductionSimulateFlow,
-)
+from booley.flows.sim.flow import SimulateFlow as ProductionSimulateFlow
 from booley.flows.sim.mode import SimulationMode
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime import runtime_context
 from booley.runtime.endpoint_execution import ExecutionResult
+from tests.adapter_call_support import adapter_call
 from tests.flows.sim.leased_session import canned_build_session
 from tests.flows.sim.simulation_record_boundary import (
     FAIL_PROCESS,
@@ -53,62 +51,6 @@ def _canned_build_session():
         yield
 
 
-def _start_label(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, targets, **kwargs) -> str | None:
-    """The display label of the first ``endpoint_start`` event of a record-path run."""
-    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
-    run_simulation_record_sim(tmp_path, monkeypatch, targets, PASS_PROCESS, **kwargs)
-    lines = (tmp_path / "runtime/display.jsonl").read_text(encoding="utf-8").splitlines()
-    events = [json.loads(line) for line in lines]
-    return next(event["display_label"] for event in events if event["type"] == "endpoint_start")
-
-
-@pytest.mark.parametrize(
-    ("targets", "request_args", "expected"),
-    [
-        pytest.param(
-            {"sim_mul": ["smoke", "edge"]},
-            {"target": "sim_mul", "test": ("smoke",)},
-            "target sim_mul · test smoke",
-            id="one-requested-test",
-        ),
-        pytest.param(
-            {"sim_mul": ["mul_base", "mul_edge"]},
-            {"target": "sim_mul", "test": ("mul_base", "mul_edge")},
-            "target sim_mul · 2 tests",
-            id="distinct-exact-tests",
-        ),
-        pytest.param(
-            {"sim_mul": ["smoke", "edge"]},
-            {"target": "sim_mul", "skip": {"sim_mul": ["edge"]}},
-            "target sim_mul · test smoke",
-            id="configured-skip-applied",
-        ),
-        pytest.param(
-            {"sim_a": ["smoke"], "sim_b": ["smoke"]},
-            {"target": "sim_a,sim_b", "test": ("smoke",)},
-            "2 targets · test smoke",
-            id="same-test-across-targets",
-        ),
-        pytest.param(
-            {"sim_a": ["smoke"], "sim_b": []},
-            {"target": "sim_a,sim_b"},
-            "2 targets · tests",
-            id="undeclared-target",
-        ),
-        pytest.param(
-            {"sim_core": []},
-            {"target": "sim_core", "mode": "elab_only", "dry_run": True},
-            "target sim_core · elaboration",
-            id="elaboration-mode",
-        ),
-    ],
-)
-def test_display_label_names_the_requested_scope(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, targets, request_args, expected: str
-):
-    assert _start_label(tmp_path, monkeypatch, targets, **request_args) == expected
-
-
 def test_a_request_outside_the_sandbox_is_refused(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
     if runtime_context.inside_session_runtime():
@@ -122,62 +64,25 @@ def test_a_request_outside_the_sandbox_is_refused(tmp_path: Path, monkeypatch):
     assert "runs inside the Booley Sandbox" in result.outcome.report_text
 
 
-@pytest.mark.parametrize(
-    ("target", "names", "skips", "expected"),
-    [
-        ("::demo:core:0#sim_mul", RuntimeError("boom"), {}, "target sim_mul · tests"),
-        (
-            "sim_mul",
-            {"sim_mul": ["smoke", "edge"]},
-            {"sim_mul": ["edge"]},
-            "target sim_mul · test smoke",
-        ),
-        ("sim_a,sim_b", {"sim_a": ["smoke"]}, {}, "2 targets · tests"),
-    ],
-    ids=["discovery-failure", "skips-applied", "undeclared-target"],
-)
-def test_display_label_of_a_target_no_core_declares(
-    tmp_path: Path, target: str, names: Any, skips: dict[str, list[str]], expected: str
-):
-    flow = SimulateFlow()
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", target])
-
-    # Private seam: the endpoint refuses a Target no core declares before it emits the label, so only
-    # a stubbed discovery reaches the label's registry-only fallback.
-    failure = {"side_effect": names} if isinstance(names, Exception) else {"return_value": names}
-    with (
-        patch("booley.flows.sim.flow._get_test_names", **failure),
-        patch("booley.flows.sim.test_selection._get_test_skips", return_value=skips),
-    ):
-        assert flow._resolve_display_label() == expected
-
-
 def test_simulation_record_work_units_are_summed_over_every_target(tmp_path: Path):
-    # Private seam: the Target catalog and skip list need a real FuseSoC resolve.
+    # Patch rationale: the Target catalog and skip list need a real FuseSoC resolve.
     with (
         patch(
-            "booley.flows.sim.watchdog_sizing._get_test_names",
+            "booley.flows.sim.watchdog_sizing.get_test_names",
             return_value={"one": ["smoke", "stress", "known_hang"], "two": ["smoke"]},
         ),
         patch(
-            "booley.flows.sim.watchdog_sizing._get_test_skips",
-            return_value={"one": ["known_hang"]},
+            "booley.flows.sim.watchdog_sizing.get_test_skips", return_value={"one": ["known_hang"]}
         ),
     ):
         assert resolve_simulation_record_work_units(tmp_path, "one,two") == 3
 
 
 @pytest.mark.parametrize(
-    ("mode", "expected"),
-    [
-        (SimulationMode.ELAB_ONLY, 2),
-        (SimulationMode.ELAB_ONLY_STANDALONE, 3),
-    ],
+    ("mode", "expected"), [(SimulationMode.ELAB_ONLY, 2), (SimulationMode.ELAB_ONLY_STANDALONE, 3)]
 )
 def test_simulation_record_work_units_count_elaboration_modes(
-    tmp_path: Path,
-    mode: SimulationMode,
-    expected: int,
+    tmp_path: Path, mode: SimulationMode, expected: int
 ) -> None:
     assert resolve_simulation_record_work_units(tmp_path, "one,two", mode=mode) == expected
 
@@ -210,22 +115,17 @@ def test_job_class_is_memory():
 
 
 def _preview(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    targets: dict[str, list[str]],
-    **request: Any,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, targets: dict[str, list[str]], **request: Any
 ) -> ExecutionResult:
     """Dry-run ``SimulateFlow.execute`` over one ``.core`` per Target in *targets*.
 
     *targets* maps each selector to its configured Tests (empty: none configured).
     """
     from booley.flows.sim.request import SimRequest
-    from booley.runtime.booley_dir import reset_cache
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     data = write_sim_preview_project(tmp_path, targets)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     return SimulateFlow().execute(
         SimRequest(dry_run=True, work_dir=tmp_path, report_dir=tmp_path / "reports", **request)
     )
@@ -407,13 +307,7 @@ def _lite_passes_full_fails(launch: Launch) -> SubprocessResult:
             EXIT_FAILURE,
             {"lite": "inconclusive"},
         ),
-        (
-            {"lite": ["smoke", "stress"]},
-            PASS_PROCESS,
-            "lite",
-            EXIT_SUCCESS,
-            {"lite": "pass"},
-        ),
+        ({"lite": ["smoke", "stress"]}, PASS_PROCESS, "lite", EXIT_SUCCESS, {"lite": "pass"}),
         (
             {"lite": ["smoke"], "full": ["smoke"]},
             _lite_passes_full_fails,
@@ -503,7 +397,6 @@ def test_simulation_run_leaves_declared_criteria_untouched(tmp_path: Path, monke
     assert state_path.read_bytes() == before
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX unreadable-directory regression")
 @pytest.mark.parametrize("relative", ["unreadable", ".booley/unreadable"])
 def test_unreadable_unrelated_directory_does_not_block_plain_simulation(
     tmp_path: Path, monkeypatch, relative: str
@@ -536,8 +429,8 @@ def test_simulation_record_projection_reports_tests_and_label(tmp_path: Path, mo
 
 def test_configured_cycle_sentinel_reaches_report_and_projection(tmp_path: Path, monkeypatch):
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
         '[flows.sim]\ncycle_sentinels = ["CoreMark completed in:"]\n', encoding="utf-8"
     )
     process = SubprocessResult(
@@ -660,7 +553,7 @@ def test_default_report_root_uses_project_data(tmp_path: Path, monkeypatch):
         project_data=project_data,
     )
     assert run.result.exit_code == EXIT_SUCCESS, run.result.outcome.report_text
-    invocation = project_data / "flow-reports/sim/1"
+    invocation = project_data / "build/flow-reports/sim/1"
     assert (invocation / "progress.json").is_file()
     assert (invocation / "targets/lite/simulation.json").is_file()
     assert not (rtl / "flow-reports").exists()
@@ -668,7 +561,7 @@ def test_default_report_root_uses_project_data(tmp_path: Path, monkeypatch):
 
 class TestTimeout:
     def test_mcp_default_timeout_allows_trace_retry(self, tmp_path: Path):
-        flow = SimulateFlow()
+        flow = adapter_call(SimulateFlow())
         flow.parse_args(["--work-dir", str(tmp_path), "--target", "lite"])
         # Private seam: the wrapper timeout is read only by the MCP watchdog, not by a result.
         default_run_s = flow._get_timeout()  # pyright: ignore[reportPrivateUsage]
@@ -677,7 +570,7 @@ class TestTimeout:
         assert SimulateFlow.default_timeout >= retry_allowance
 
     def test_custom_timeout(self, tmp_path: Path):
-        flow = SimulateFlow()
+        flow = adapter_call(SimulateFlow())
         flow.parse_args(
             ["--work-dir", str(tmp_path), "--target", "lite", "--timeout-ms", "120000"]
         )
@@ -686,10 +579,7 @@ class TestTimeout:
     def test_timeout_results_in_fail(self, tmp_path: Path, monkeypatch):
         # The wrapper killed the launch: no adapter result, only the timed-out process.
         process = SubprocessResult(
-            returncode=-1,
-            stdout="partial output",
-            timed_out=True,
-            duration_s=600.0,
+            returncode=-1, stdout="partial output", timed_out=True, duration_s=600.0
         )
         run = run_simulation_record_sim(
             tmp_path, monkeypatch, {"lite": ["smoke"]}, process, target="lite"
@@ -699,7 +589,7 @@ class TestTimeout:
         test = _projection(tmp_path)["tests"][0]
         assert test["timed_out"] is True
         assert test["execution"] == "timeout"
-        hint = "raise --timeout-ms or [flows.sim].timeout_ms if the test legitimately needs longer"
+        hint = "raise --timeout or [flows.sim].timeout_ms if the test legitimately needs longer"
         assert "TIMEOUT: simulation exceeded" in test["error_tail"]
         assert hint in test["error_tail"]
         assert hint in run.result.outcome.report_text
@@ -799,3 +689,93 @@ class TestMissingExecutableIsEdaToolError:
         )
         assert run.result.exit_code == EXIT_FAILURE
         assert "eda_tool_error" not in run.result.outcome.detail
+
+
+def test_booley_flow_sim_fails_fast_on_malformed_sim_metrics_or_toml_syntax(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cases = (
+        ("malformed", '[sim_metrics.bad]\nbetter = "sideways"\n', "sim_metrics.bad"),
+        ("syntax", "[sim_metrics.broken\n", "metrics.toml"),
+    )
+    for subdir, content, expected_fragment in cases:
+        work = tmp_path / subdir
+        booley_dir = work / ".booley"
+        (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+        (booley_dir / "config" / "metrics.toml").write_text(
+            content, encoding="utf-8", newline="\n"
+        )
+        run = run_simulation_record_sim(
+            work, monkeypatch, {"lite": ["smoke"]}, PASS_PROCESS, target="lite"
+        )
+        assert run.result.exit_code == EXIT_ERROR
+        assert run.launched == []
+        assert expected_fragment in run.result.outcome.report_text
+
+
+def test_custom_sim_metrics_reach_record_verdict_card_report_and_do_not_alter_verdicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    booley_dir = tmp_path / ".booley"
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "metrics.toml").write_text(
+        "[sim_metrics.loop_cycles]\n"
+        'better = "lower"\n'
+        'unit = "cycles"\n'
+        "[sim_metrics.ipc]\n"
+        'better = "higher"\n'
+        'sentinel = "IPC:"\n'
+        "[sim_metrics.stall_rate]\n"
+        'better = "lower"\n'
+        "[sim_metrics.dup_metric]\n"
+        'better = "lower"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    def process(launch: Launch) -> SubprocessResult:
+        if launch.tests == ("smoke",):
+            stdout = (
+                "[SIM_RESULT] PASSED\n"
+                "[SIM_CYCLES] smoke 120\n"
+                "[SIM_METRIC] smoke loop_cycles 42\n"
+                "IPC: smoke 1.25\n"
+                "[SIM_METRIC] smoke stall_rate NaN\n"
+                "[SIM_METRIC] smoke dup_metric 1\n"
+                "[SIM_METRIC] smoke dup_metric 2\n"
+                "[SIM_METRIC] smoke ignored_undeclared 7\n"
+                '[SIM_SUMMARY] {"passed":true,"sva_errors":0}\n'
+            )
+        else:
+            stdout = (
+                '[SIM_RESULT] PASSED\nIPC: 0.5\n[SIM_SUMMARY] {"passed":true,"sva_errors":0}\n'
+            )
+        return SubprocessResult(returncode=0, stdout=stdout, duration_s=0.1)
+
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"lite": ["smoke", "stress"]}, process, target="lite"
+    )
+    assert run.result.exit_code == EXIT_SUCCESS
+    report_text = run.result.outcome.report_text
+    assert "smoke: cycles=120, loop_cycles=42, ipc=1.25" in report_text
+    assert "stress: ipc=0.5" in report_text
+
+    record_detail = run.result.outcome.detail["records"]["lite"]
+    by_test = {obs["test"]: obs for obs in record_detail["observations"]}
+    assert by_test["smoke"]["custom_metrics"] == {
+        "loop_cycles": {"status": "observed", "value": 42},
+        "ipc": {"status": "observed", "value": 1.25},
+        "stall_rate": {"status": "malformed", "value": None},
+        "dup_metric": {"status": "duplicate", "value": None},
+    }
+    assert by_test["stress"]["custom_metrics"] == {
+        "loop_cycles": {"status": "missing", "value": None},
+        "ipc": {"status": "unnamed", "value": 0.5},
+        "stall_rate": {"status": "missing", "value": None},
+        "dup_metric": {"status": "missing", "value": None},
+    }
+    assert record_detail["metrics"]["per_test"] == {
+        "cycle_count": {"smoke@1": 120},
+        "loop_cycles": {"smoke@1": 42},
+        "ipc": {"smoke@1": 1.25, "stress@1": 0.5},
+    }

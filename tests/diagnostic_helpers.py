@@ -2,18 +2,15 @@
 
 They observe public result values; no production diagnostic implementation is
 recreated here. Existing message assertions remain useful during the migration.
+
+The private helpers fake the Runtime files and version probe the diagnostics read.
 """
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
-from booley import __version__
-from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.audit.doctor_waivers import DoctorWarning, warning
-from booley.config.eda import parse_eda_config
-from booley.runtime import inspection
 
 
 def _record_report(report, *, passed=None, warned=None, skipped=None, failed=None, noted=None):
@@ -33,31 +30,8 @@ def _record_report(report, *, passed=None, warned=None, skipped=None, failed=Non
             sink(message)
 
 
-def _record_environment(finding, **sinks):
-    _record_report(
-        DiagnosticReport(
-            (
-                DiagnosticFinding(
-                    Severity(finding.severity), finding.message, finding.fix, finding.check_id
-                ),
-            )
-        ),
-        **sinks,
-    )
-
-
-def _inspection_request(project, docker_exe):
-    return inspection.RuntimeInspectionRequest(
-        project.project_root,
-        "booley-sandbox",
-        docker_exe,
-        eda=parse_eda_config(project.booley_toml.get("eda")),
-        fpga_enabled=project.booley_toml.get("flows", {}).get("fpga", {}).get("enabled", True),
-    )
-
-
 def _require_doctor_warning(message: str) -> None:
-    """Reject plain-string warnings exactly as ``doctor._Reporter.warn_`` does."""
+    """Reject plain-string warnings exactly as ``doctor_shared.Reporter.warn_`` does."""
     if not isinstance(message, DoctorWarning):
         raise TypeError("Doctor warnings must carry a stable check ID via warning()")
 
@@ -65,7 +39,7 @@ def _require_doctor_warning(message: str) -> None:
 class _Rec:
     """Collects doctor check outcomes as (level, message) tuples.
 
-    The signatures mirror ``_Reporter``'s exactly — ``warn_``/``fail_`` take an
+    The signatures mirror ``Reporter``'s exactly — ``warn_``/``fail_`` take an
     optional fix hint. A stub that accepted fewer args than the real reporter is
     what let the ``warn_(msg, fix)`` TypeError reach a user's `doctor` run: the
     checks that pass fix hints to ``_warn`` had no host-side coverage, so the
@@ -92,7 +66,10 @@ class _Rec:
     def s(self, m: str) -> None:
         self.events.append(("skip", m))
 
-    def f(self, m: str, fix: str = "") -> None:
+    def f(
+        self, m: str, fix: str = "", *, check_id: str | None = None, subject: str | None = None
+    ) -> None:
+        del check_id, subject
         self.events.append(("fail", m))
         if fix:
             self.fix_hints.append(fix)
@@ -110,20 +87,8 @@ class _Rec:
         return {lvl for lvl, _ in self.events}
 
 
-def _runtime_probe_subprocess(other_stdout: str):
-    def run(argv, **_kwargs):
-        stdout = (
-            f"{__version__}\n"
-            if "import booley; print(booley.__version__)" in argv
-            else other_stdout
-        )
-        return subprocess.CompletedProcess(argv, 0, stdout, "")
-
-    return run
-
-
 def _issued_runtime_state(tmp_path: Path):
-    from booley.runtime import session_issuance as runtime_spec
+    from booley.runtime.session import session_issuance as runtime_spec
 
     image = "sha256:" + "a" * 64
     issuance = runtime_spec.Issuance(
@@ -132,14 +97,11 @@ def _issued_runtime_state(tmp_path: Path):
         spec_sha256="b" * 64,
         image=image,
         image_id=image,
-        keeper_image=runtime_spec.keeper_image(tmp_path),
         policy_revision=1,
         installation=None,
         license_profile=None,
         wrapper_sha256=None,
         relay_image_id=None,
-        validator_sha256="d" * 64,
-        file_sha256="c" * 64,
         project_data_source=str(tmp_path / ".booley"),
     )
     spec = {
@@ -172,6 +134,7 @@ def _issued_runtime_state(tmp_path: Path):
             "Labels": labels,
         },
         "HostConfig": {
+            "Init": True,
             "CapAdd": None,
             "CapDrop": ["ALL"],
             "Privileged": False,
@@ -187,21 +150,15 @@ def _issued_runtime_state(tmp_path: Path):
             "Memory": 0,
         },
         "NetworkSettings": {"Networks": {"booley-egress": {}}},
-        "Mounts": [
-            {
-                "Destination": "/work",
-                "Source": str(tmp_path),
-                "Type": "bind",
-                "RW": True,
-            }
-        ],
+        "Mounts": [{"Destination": "/work", "Source": str(tmp_path), "Type": "bind", "RW": True}],
     }
     return issuance, spec, labels, state
 
 
-def _isolate_runtime_files(monkeypatch):
-    monkeypatch.setenv("BOOLEY_DIR", "/booley")
-    is_dir = Path.is_dir
+def _isolate_runtime_files(monkeypatch, project_root: Path):
+    """Hide host-authority surfaces and give *project_root* the Sandbox's Booley Directory."""
+    (project_root / ".booley").mkdir(exist_ok=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(project_root / ".booley"))
     exists = Path.exists
     lstat = Path.lstat
     hidden = {
@@ -215,7 +172,6 @@ def _isolate_runtime_files(monkeypatch):
             "/home/agent/.config/booley/eda",
         )
     }
-    monkeypatch.setattr(Path, "is_dir", lambda p: True if p == Path("/booley") else is_dir(p))
     monkeypatch.setattr(Path, "exists", lambda p: False if p in hidden else exists(p))
 
     ssh_dirs = {Path("/root/.ssh"), Path("/home/agent/.ssh")}

@@ -1,9 +1,8 @@
 """``BOOLEY_AGENT_APP=auto``: the registrar picks the app and every consumer agrees (#2425).
 
 Every test runs as a Sandbox start: the registrar hook runs, then the Specialist,
-MCP-server, ``booley chat``, ``booley auth``, ``booley shell`` and Doctor consumers
-read what the start decided. Nothing here depends on host credentials or on
-``claude``/``codex`` being on PATH.
+MCP-server, ``booley auth``, ``booley shell`` and Doctor consumers read what the start
+decided. Nothing here depends on host credentials or on ``claude``/``codex`` being on PATH.
 """
 
 from __future__ import annotations
@@ -16,18 +15,25 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.devcontainer_spec_support import build_spec
+from tests.sandbox_spec_support import write_hand_written_devcontainer
+from tests.sandbox_venue_fake import place
+from tests.t3code_fake import serve_t3_code
 
 from booley.config import agent as config_agent
 from booley.config import agent_app
-from booley.config.agent import BackendConfigError, get_agent_settings, load_agent_settings
+from booley.config.agent import (
+    SANDBOX_IMAGE,
+    BackendConfigError,
+    get_agent_settings,
+    load_agent_settings,
+)
 from booley.config.settings import set_agent_settings
-from booley.harness import auth_cmd, chat_cmd, doctor
+from booley.harness import auth_cmd, doctor_agent_credentials, doctor_shared
 from booley.harness import booley as booley_cli
 from booley.harness import incontainer_register as entry
-from booley.runtime import devcontainer as dc
-from booley.runtime import incontainer_setup as reg
-from booley.runtime import inspection
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import incontainer_setup as reg
+from booley.runtime.session import inspection
 
 _GATEWAY_URL = "https://gateway.example/v1"
 _CREDENTIAL_ENV = (
@@ -48,9 +54,7 @@ _CREDENTIAL_ENV = (
 
 
 def _pin_venue(monkeypatch, *, inside: bool) -> None:
-    # private: the container marker is /.dockerenv on the real filesystem; no public
-    # seam points the Sandbox probe at a fixture.
-    monkeypatch.setattr(config_agent, "_inside_container", lambda: inside)
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX if inside else RuntimeLocation.HOST)
 
 
 def _use_home(monkeypatch, home: Path) -> Path:
@@ -70,6 +74,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_AGENT_APP", "auto")
     _pin_venue(monkeypatch, inside=True)
     monkeypatch.setattr(reg, "ensure_http_server", lambda: "started")
+    serve_t3_code(monkeypatch, foreign=True)
     monkeypatch.setattr(entry, "observe_upgrade", lambda: "current")
     monkeypatch.setattr(entry, "launch_auto_doctor", lambda: "started")
     monkeypatch.setattr(shutil, "which", lambda name, mode=None: None)
@@ -136,19 +141,21 @@ def _refusal(action) -> str:
 def _record_auth(sandbox, monkeypatch, toml: bytes = b'[agent]\nauth = "visitor"\n') -> None:
     """Write the Project's booley.toml and point BOOLEY_DIR at it (lazy and eager loaders)."""
     booley_dir = sandbox.project / ".booley"
-    booley_dir.mkdir(exist_ok=True)
-    (booley_dir / "booley.toml").write_bytes(toml)
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_bytes(toml)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
 
 
-_VISITOR_PROJECT = SimpleNamespace(booley_toml={"agent": {"auth": "visitor"}})
+_VISITOR_PROJECT = SimpleNamespace(
+    project_root=Path("/work"),
+    booley_dir=Path("/work/.booley"),
+    booley_toml={"agent": {"auth": "visitor"}},
+)
 
 
 def _doctor_findings(project) -> list:
-    # private: run_doctor_result runs every host, Docker and Flow probe first; this
-    # is its agent credential section alone.
-    reporter = doctor._Reporter.create()
-    doctor._run_agent_credential_checks(project, reporter)
+    reporter = doctor_shared.Reporter.create()
+    doctor_agent_credentials.run_agent_credential_checks(project, reporter)
     return reporter.findings
 
 
@@ -201,13 +208,12 @@ def test_auto_choice_reaches_every_consumer(sandbox, monkeypatch, capsys, kind):
         settings = get_agent_settings()
         assert (settings.default_cli, settings.auth_for(app)) == (app, policy)
     findings = _doctor_findings(_VISITOR_PROJECT)
-    assert [f.message for f in findings if f.severity.value == "fail"] == []
+    # Doctor grades the start's choice; with no credential, no offered CLI is usable.
+    fails = [f.subject for f in findings if f.severity.value == "fail"]
+    assert fails == (["claude"] if kind == "nothing" else [])
     assert [f.subject for f in findings if f.check_id == "agent.credential-policy"] == []
     assert _audited_clis(findings) == set(clis)
     assert _graded_on_the_gateway(findings) == (policy == "gateway")
-    monkeypatch.setattr(chat_cmd, "resolve_checkout_booley_dir", lambda root: root)
-    assert chat_cmd.run(argparse.Namespace(agent_args=[]), sandbox.project) == 2
-    assert f"configured agent CLI '{app}'" in capsys.readouterr().err
 
 
 def test_consumers_keep_the_start_choice_when_a_credential_appears_later(
@@ -239,15 +245,13 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
     """
     from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
     from booley.runtime import health
-    from booley.runtime.booley_dir import reset_cache
 
     booley_dir = sandbox.project / ".booley"
-    booley_dir.mkdir(exist_ok=True)
-    (booley_dir / "booley.toml").write_text(
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text(
         '[project]\nname="auto-health"\n[agent]\nauth = "visitor"\n'
     )
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
 
     def publish_token_warning(started_at: str) -> None:
         finding = DiagnosticFinding(
@@ -280,7 +284,6 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
 
     publish_token_warning(health.run_start_stamp())  # a run started after the sign-in
     assert health.due_reason(sandbox.project) is None
-    reset_cache()
 
 
 @pytest.mark.parametrize(
@@ -397,14 +400,20 @@ def test_doctor_reports_the_auto_choice_and_accepts_an_unpinned_auto_spec(
     _start(capsys)
     app, _policy, _clis = _CASES[kind]
 
-    findings = _doctor_findings(SimpleNamespace(booley_toml={"agent": {}}))
+    findings = _doctor_findings(
+        SimpleNamespace(
+            project_root=sandbox.project,
+            booley_dir=sandbox.project / ".booley",
+            booley_toml={"agent": {}},
+        )
+    )
 
     chosen = [f.message for f in findings if "BOOLEY_AGENT_APP=auto" in f.message]
     assert len(chosen) == 1
     assert ("Claude Code" if app == "claude" else "Codex") in chosen[0]
     assert ("Claude Code (default), Codex" in chosen[0]) == (kind == "both")
     assert ("Claude is the default" in chosen[0]) == (kind == "both")
-    configuration = _auto_spec_report(sandbox, monkeypatch, declared_provider=None)
+    configuration = _auto_spec_report(sandbox, monkeypatch)
     # An unpinned auto spec is accepted: no WARN or FAIL, only the note that it is
     # hand-written and so not compared with what `booley init` would write.
     assert [(f.severity.value, "hand-written" in f.message) for f in configuration.findings] == [
@@ -412,39 +421,32 @@ def test_doctor_reports_the_auto_choice_and_accepts_an_unpinned_auto_spec(
     ]
 
 
-def test_doctor_fails_only_the_default_cli_without_a_recorded_auth(sandbox, monkeypatch, capsys):
+def test_doctor_fails_each_offered_cli_without_a_recorded_auth(sandbox, monkeypatch, capsys):
     _give("both", sandbox.home, monkeypatch)
     _start(capsys)
 
     for booley_toml in ({}, {"agent": {"auth": "auto"}}):  # missing; a retired value
-        findings = _doctor_findings(SimpleNamespace(booley_toml=booley_toml))
+        findings = _doctor_findings(
+            SimpleNamespace(
+                project_root=sandbox.project,
+                booley_dir=sandbox.project / ".booley",
+                booley_toml=booley_toml,
+            )
+        )
         assert [f.subject for f in findings if f.check_id == "agent.credential-policy"] == [
-            "claude"
+            "claude",
+            "codex",
         ]
 
 
-def _auto_spec_report(sandbox, monkeypatch, *, declared_provider):
+def _auto_spec_report(sandbox, monkeypatch):
     """The ``.configuration`` report for a generated spec whose app is ``auto``."""
     monkeypatch.setattr(inspection.idk, "image_id", lambda image: image)
-    spec = build_spec("claude")
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto"
-    dc.write_devcontainer(sandbox.project, spec)
-    request = inspection.RuntimeInspectionRequest(
-        sandbox.project, dc.SANDBOX_IMAGE, None, declared_provider=declared_provider
+    write_hand_written_devcontainer(
+        sandbox.project, {"image": SANDBOX_IMAGE, "remoteEnv": {"BOOLEY_AGENT_APP": "auto"}}
     )
+    request = inspection.RuntimeInspectionRequest(sandbox.project, SANDBOX_IMAGE, None)
     return inspection.inspect_runtime(request).configuration
-
-
-def test_auto_spec_with_a_provider_pin_warns_instead_of_failing(sandbox, monkeypatch):
-    report = _auto_spec_report(sandbox, monkeypatch, declared_provider="codex")
-
-    findings = report.findings
-    assert "fail" not in {f.severity.value for f in findings}
-    assert [
-        f
-        for f in findings
-        if f.severity.value == "warn" and "BOOLEY_AGENT_APP 'auto'" in f.message
-    ]
 
 
 @pytest.mark.parametrize(
@@ -545,19 +547,10 @@ def test_failed_resolution_leaves_no_stale_choice(sandbox, monkeypatch, capsys):
 @pytest.mark.parametrize(
     ("agent_toml", "env", "policy"),
     [
-        ('clis = ["claude"]\nauth = "visitor"\n', {}, "visitor"),
-        (
-            'clis = ["codex", "claude"]\ndefault = "codex"\n'
-            '[agent.auth]\ncodex = "subscription"\nclaude = "visitor"\n',
-            {},
-            "visitor",
-        ),
-        ('clis = ["claude"]\n', {}, "subscription"),
-        (
-            'clis = ["claude"]\nauth = "visitor"\n',
-            {"BOOLEY_AGENT_CLIS": "claude=subscription"},
-            "subscription",
-        ),
+        ('auth = "visitor"\n', {}, "visitor"),
+        ('[agent.auth]\ncodex = "subscription"\nclaude = "visitor"\n', {}, "visitor"),
+        ("", {}, "subscription"),
+        ('auth = "visitor"\n', {"BOOLEY_AGENT_CLIS": "claude=subscription"}, "subscription"),
     ],
     ids=["default-visitor", "other-visitor", "missing", "issued-record"],
 )
@@ -646,8 +639,8 @@ def test_auto_choice_follows_the_recorded_policy(
     from booley.runtime import auth_token
 
     recorded = tmp_path / "recorded"  # outside the Project Root, read through BOOLEY_DIR
-    recorded.mkdir()
-    (recorded / "booley.toml").write_bytes(f"[agent]\n{agent_toml}".encode())
+    (recorded / "config").mkdir(parents=True)
+    (recorded / "config" / "booley.toml").write_bytes(f"[agent]\n{agent_toml}".encode())
     monkeypatch.setenv("BOOLEY_DIR", str(recorded))
     _give(kind.removeprefix("both-"), sandbox.home, monkeypatch)
     if kind == "both-gateway":
@@ -723,7 +716,10 @@ def test_a_vanished_codex_key_is_not_mistaken_for_a_login(sandbox, monkeypatch, 
     assert 'model_provider = "booley_gateway"' in _codex_config(sandbox.home)
 
 
-def test_auth_status_follows_the_start_choice_without_a_pin(sandbox, monkeypatch, capsys):
+def test_auth_status_after_a_gateway_start_reports_the_gateway_codex_only(
+    sandbox, monkeypatch, capsys
+):
+    """The start offers only Codex on the gateway, so the report names no Claude (ADR 0110)."""
     _give("gateway", sandbox.home, monkeypatch)
     _start(capsys)
     capsys.readouterr()
@@ -731,29 +727,29 @@ def test_auth_status_follows_the_start_choice_without_a_pin(sandbox, monkeypatch
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), sandbox.project)
 
     output = capsys.readouterr()
+    text = output.out + output.err
     assert code == 0
-    assert "claude" not in output.out + output.err
+    assert "claude:" not in text
+    assert "routes Codex only" not in text
+    assert "codex: agents run on the gateway at" in text
 
 
-def test_auth_status_in_a_project_reports_every_listed_cli_under_auto(
+def test_auth_status_in_a_project_reports_the_start_choice_under_auto(
     sandbox, monkeypatch, capsys
 ):
-    """The start choice only names an undeclared set; a declared `clis` is reported whole."""
+    """The start's choice is the set the Sandbox offers: a Codex-only start reports Codex."""
     _give("codex-api-key", sandbox.home, monkeypatch)
     _start(capsys)
     capsys.readouterr()
-    _record_auth(
-        sandbox,
-        monkeypatch,
-        b'[agent]\nclis = ["claude", "codex"]\ndefault = "codex"\nauth = "visitor"\n',
-    )
+    _record_auth(sandbox, monkeypatch, b'[agent]\nauth = "visitor"\n')
 
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), sandbox.project)
 
     output = capsys.readouterr()
     text = output.out + output.err
     assert code == 0
-    assert text.index("codex: auth policy") < text.index("claude: auth policy")
+    assert "claude:" not in text
+    assert "codex: auth policy 'visitor'" in text
 
 
 def test_no_credential_value_reaches_the_record_or_the_status_line(sandbox, monkeypatch, capsys):

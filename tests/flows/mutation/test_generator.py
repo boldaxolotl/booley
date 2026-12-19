@@ -119,8 +119,7 @@ def test_importing_generator_does_not_import_pyslang() -> None:
     )
     package_root = str(Path(booley.__file__).parents[1])  # the source tree under test
     result = run_bounded_child(
-        [sys.executable, "-c", code],
-        env={**os.environ, "PYTHONPATH": package_root},
+        [sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": package_root}
     )
     assert result.returncode == 0, result.stderr
 
@@ -582,14 +581,7 @@ def _elaboration_error_count(text: str) -> int:
 
 # Text that only a mutation of generator version 3 can produce, per new fixture.
 _NEW_KIND_MARKERS = {
-    "polarity.v": (
-        "((b) != 0)",
-        "(|(a))",
-        "((a) | ~(a))",
-        "((a) & ~(a))",
-        "$unsigned",
-        "q, p",
-    ),
+    "polarity.v": ("((b) != 0)", "(|(a))", "((a) | ~(a))", "((a) & ~(a))", "$unsigned", "q, p"),
     "polarity.sv": ("pk::DONE", "unsigned", "((r) != 0)", "b, a"),
 }
 
@@ -757,10 +749,7 @@ def test_operand_drop_skips_impure_operands(tmp_path: Path) -> None:
     ]
 
     # Only `p` is replaced: the increment and the assignment would not run.
-    assert drops == [
-        "  always_comb y = (k++ > 0) && 1'b1;",
-        "  always_comb z = (k = 1) || 1'b0;",
-    ]
+    assert drops == ["  always_comb y = (k++ > 0) && 1'b1;", "  always_comb z = (k = 1) || 1'b0;"]
 
 
 def test_shift_signedness_follows_operand_sign(tmp_path: Path) -> None:
@@ -1263,10 +1252,7 @@ def test_constant_condition_yields_only_variants_that_change_it(tmp_path: Path) 
     # Forcing a constant true (or false) would be a no-op the applier rejects.
     assert sorted(
         (m.line, m.mutated_code) for m in selection.mutants if m.operator == "condition"
-    ) == [
-        (2, "!(1'b1)"),
-        (2, "1'b0"),
-    ]
+    ) == [(2, "!(1'b1)"), (2, "1'b0")]
     _apply_all(tmp_path, [name], selection.mutants)  # the applier accepts every one
 
 
@@ -1279,10 +1265,56 @@ def test_repeated_text_on_one_line_is_anchored_uniquely(tmp_path: Path) -> None:
         if m.operator == "relational"
     }
 
-    assert variants == {
-        "  assign y = (a <= b) | (a < b);",
-        "  assign y = (a < b) | (a <= b);",
+    assert variants == {"  assign y = (a <= b) | (a < b);", "  assign y = (a < b) | (a <= b);"}
+    widened = [
+        m for m in selection.mutants if m.original_code == "  assign y = (a < b) | (a < b);"
+    ]
+    assert sorted((m.operator, m.site_original, m.site_mutated) for m in widened) == [
+        ("arithmetic-logical", "(a < b)", "(((a < b)) & ~((a < b)))"),
+        ("arithmetic-logical", "(a < b)", "(((a < b)) & ~((a < b)))"),
+        ("relational", "<", "<="),
+        ("relational", "<", "<="),
+    ]
+
+
+def test_widened_anchor_keeps_minimal_site_text_and_stable_id(tmp_path: Path) -> None:
+    src = (
+        "module wide(\n  input logic [3:0] d,\n  input logic [1:0] op,\n"
+        "  input logic a, b, en, sum,\n  output logic y0, y1, y2, y3, y4, y5\n);\n"
+        "  assign y0 = (a < b) | (a < b);\n  assign y1 = op[0] ? (a & b) : sum;\n"
+        "  assign y2 = en ? a : b; // en\n  assign y3 = d[1] + 1;\n"
+        "  assign y4 = d[0] ^ d[0];\n  assign y5 = b; // assign y5 = b;\nendmodule\n"
+    )
+    lines = src.splitlines()
+    name = _write(tmp_path, "wide.sv", src)
+    selection = generate_mutants(tmp_path, [name], _ALL, 0)
+    written = _apply_all(tmp_path, [name], selection.mutants)
+    by_id = {m.id: (i, m) for i, m in enumerate(selection.mutants, start=1)}
+    # Pinned ADR 0088 Mutant IDs from pre-change base across all 6 operators + sibling `b`.
+    cases = [
+        ("bf670843bd8d77a8b059", "relational", 7, "<", "<=", True),
+        ("4feb61e6ec56f256a725", "arithmetic-logical", 8, "a", "((a) | ~(a))", True),
+        ("1eb6ccd9d0090162f80d", "arithmetic-logical", 8, "b", "((b) | ~(b))", False),
+        ("4ee8201e8e47f46aefed", "condition", 9, "en", "!(en)", True),
+        ("278bb85110dd065c9d6a", "constant", 10, "1", "0", True),
+        ("536453a8b30f0ec6aec5", "bit-select", 11, "0", "1", True),
+        ("70fd47c158999c873641", "deletion", 12, "assign y5 = b;", "/* deleted */", True),
+    ]
+    applied = {
+        "bf670843bd8d77a8b059": "  assign y0 = (a <= b) | (a < b);",
+        "4feb61e6ec56f256a725": "  assign y1 = op[0] ? (((a) | ~(a)) & b) : sum;",
+        "1eb6ccd9d0090162f80d": "  assign y1 = op[0] ? (a & ((b) | ~(b))) : sum;",
+        "4ee8201e8e47f46aefed": "  assign y2 = !(en) ? a : b; // en",
+        "278bb85110dd065c9d6a": "  assign y3 = d[1] + 0;",
+        "536453a8b30f0ec6aec5": "  assign y4 = d[1] ^ d[0];",
+        "70fd47c158999c873641": "  /* deleted */ // assign y5 = b;",
     }
+    for mid, op, line, s_orig, s_mut, is_widened in cases:
+        idx, m = by_id[mid]
+        assert (m.operator, m.line) == (op, line)
+        assert m.original_code == (lines[line - 1] if is_widened else s_orig)
+        assert (m.site_original, m.site_mutated) == (s_orig, s_mut)
+        assert written[idx].read_text(encoding="utf-8").splitlines()[line - 1] == applied[mid]
 
 
 def test_latin1_comment_keeps_offsets(tmp_path: Path) -> None:
@@ -1664,16 +1696,23 @@ def _design(
     parameters: dict[str, str] | None = None,
     include_dirs: tuple[str, ...] = (),
     builtin_defines: dict[str, str] | None = None,
+    default_timescale: str | None = None,
+    timescale_override: str | None = None,
 ) -> Any:
     """A ``TargetDesign`` of ``files`` in Target order."""
     design = importlib.import_module(_GENERATOR).TargetDesign
-    return design(
-        top=top,
-        files=files,
-        parameters=parameters or {},
-        include_dirs=include_dirs,
-        builtin_defines=builtin_defines or {},
-    )
+    kwargs: dict[str, Any] = {
+        "top": top,
+        "files": files,
+        "parameters": parameters or {},
+        "include_dirs": include_dirs,
+        "builtin_defines": builtin_defines or {},
+    }
+    if default_timescale is not None:
+        kwargs["default_timescale"] = default_timescale
+    if timescale_override is not None:
+        kwargs["timescale_override"] = timescale_override
+    return design(**kwargs)
 
 
 def _leaf_selection(
@@ -1918,11 +1957,7 @@ def test_target_elaboration_takes_the_simulators_builtin_macros(tmp_path: Path) 
 
     plain = generate_mutants(tmp_path, ["leaf.sv"], _ALL, 1, design=_design(*names))
     verilated = generate_mutants(
-        tmp_path,
-        ["leaf.sv"],
-        _ALL,
-        1,
-        design=_design(*names, builtin_defines={"VERILATOR": "1"}),
+        tmp_path, ["leaf.sv"], _ALL, 1, design=_design(*names, builtin_defines={"VERILATOR": "1"})
     )
 
     assert _leaf_facts(plain) == (False, False)
@@ -1974,3 +2009,96 @@ def test_target_elaboration_matches_a_unit_that_a_macro_starts(tmp_path: Path) -
 
     assert selection.fallback is None
     assert not any(m.original_code == "+" for m in selection.mutants)  # equal at 4 bits
+
+
+def test_target_elaboration_applies_default_timescale_to_mixed_design(tmp_path: Path) -> None:
+    """Mixed-timescale Targets elaborate when ``default_timescale`` is valid and fall back cleanly."""
+    _write(tmp_path, "leaf.sv", _LEAF.format(default=1))
+    top_sv = (
+        "`timescale 1ns/1ps\nmodule top #(parameter int N = 1) ();\n"
+        "  logic [N-1:0] a, b, s, c;\n  leaf #(.W(N)) u (a, b, s, c);\nendmodule\n"
+    )
+    _write(tmp_path, "top.sv", top_sv)
+
+    def run(default_timescale: str | None = None) -> MutantSelection:
+        design = _design(
+            "leaf.sv", "top.sv", parameters={"N": "8"}, default_timescale=default_timescale
+        )
+        return generate_mutants(tmp_path, ["leaf.sv"], _ALL, 1, design=design)
+
+    plain = run()
+    assert plain.fallback is not None and "\n" not in plain.fallback
+    assert "time scale" in plain.fallback and "timescale option" in plain.fallback
+    assert _leaf_facts(plain) == (True, False)
+
+    configured = run("1ns/1ps")
+    assert configured.fallback is None
+    assert _leaf_facts(configured) == (True, True)
+
+    bad = run("bogus")
+    assert bad.fallback is not None and "time scale" in bad.fallback and "bogus" in bad.fallback
+
+    _write(tmp_path, "leaf.sv", "`timescale 1ns/1ps\n" + _LEAF.format(default=1))
+    bad_annotated = run("bogus")
+    assert bad_annotated.fallback is not None and "bogus" in bad_annotated.fallback
+
+    _write(tmp_path, "leaf.sv", _LEAF.format(default=1))
+    _write(tmp_path, "top.sv", top_sv.replace("`timescale 1ns/1ps", "`timescale 1ps/1ns"))
+    bad_hdl = run("1ns/1ps")
+    assert bad_hdl.fallback is not None and "fix the `timescale" in bad_hdl.fallback
+
+    _write(tmp_path, "top.sv", top_sv.replace("endmodule", "  vendor_pll pll();\nendmodule"))
+    broken = run("1ns/1ps")
+    assert broken.fallback is not None and "vendor_pll" in broken.fallback
+
+
+def test_target_elaboration_timescale_override_and_time_literal_parameter(tmp_path: Path) -> None:
+    """Default timescale governs time-literal Parameters; conflicting overrides fall back."""
+    _write(
+        tmp_path,
+        "leaf.sv",
+        "module leaf (output logic [7:0] out);\n  localparam int W = int'(1ns) > 1 ? 8 : 1;\n"
+        "  logic [W-1:0] c;\n  assign c = 1;\n  assign out = 8'(c);\nendmodule\n",
+    )
+    top_tpl = "`timescale {ts}\nmodule top (); logic [7:0] out; leaf u (out); endmodule\n"
+    _write(tmp_path, "top.sv", top_tpl.format(ts="10ns/1ns"))
+
+    def run(default_timescale: str | None, override: str | None = None) -> MutantSelection:
+        design = _design(
+            "leaf.sv", "top.sv", default_timescale=default_timescale, timescale_override=override
+        )
+        return generate_mutants(tmp_path, ["leaf.sv"], _ALL, 1, design=design)
+
+    fine = run("1ps/1ps")
+    assert fine.fallback is None and _leaf_facts(fine)[1]
+
+    coarse = run("1ns/1ps")
+    assert coarse.fallback is None and not _leaf_facts(coarse)[1]
+
+    bad_override = run("1ns/1ps", "bad")
+    assert (
+        bad_override.fallback is not None
+        and "unparseable timescale override" in bad_override.fallback
+    )
+
+    bad_combined = run("1ps/1ns", "/1ns")
+    assert bad_combined.fallback is not None and "from timescale override" in bad_combined.fallback
+
+    conflict = run("10ns/1ps", "/1ps")
+    assert conflict.fallback is not None
+    assert "timescale override" in conflict.fallback and "top" in conflict.fallback
+
+    _write(tmp_path, "top.sv", top_tpl.format(ts="10ns/1ps"))
+    matching = run("10ns/1ps", "/1ps")
+    assert matching.fallback is None and not _leaf_facts(matching)[1]
+
+    _write(
+        tmp_path,
+        "leaf.sv",
+        "`timescale 10ns/1ns\nmodule leaf (output logic [7:0] out);\n"
+        "  localparam int W = int'(1ns) > 1 ? 8 : 1;\n  logic [W-1:0] c;\n"
+        "  assign c = 1;\n  assign out = 8'(c);\nendmodule\n",
+    )
+    _write(tmp_path, "top.sv", top_tpl.format(ts="10ns/1ns"))
+    prec_only = run(None, "/1ns")
+    assert prec_only.fallback is None and not _leaf_facts(prec_only)[1]

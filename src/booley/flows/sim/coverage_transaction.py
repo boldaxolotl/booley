@@ -5,25 +5,27 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from booley.runtime.filesystem_utils import make_directories
-from booley.runtime.timefmt import utc_now_rfc3339
+from booley.core.directories import make_directories
+from booley.core.timefmt import utc_now_rfc3339
 
+from . import faults
 from .coverage_acceptance import coverage_test_run_rows
 from .coverage_invocation import CoverageTargetPlan
-from .coverage_json import FrozenJson, freeze_coverage_mapping
+from .coverage_json import FrozenJson, coverage_mapping_document, freeze_coverage_mapping
 from .coverage_policy import coverage_metrics, evaluate_coverage_record, threshold_number
 from .coverage_provenance import coverage_digest, validate_coverage_sources
 from .coverage_record import (
     CoverageCollector,
+    CoverageFinding,
     CoverageRecord,
     CoverageRecordValidationError,
     CoverageRun,
     CoverageTarget,
     derive_coverage_rollups,
 )
-from .coverage_record_store import POINT_STORE_NAME, publish_coverage_record
 from .coverage_source_gaps import source_gap_findings
-from .coverage_waivers import CoverageWaiverValidationError, load_approved_waiver_set
+from .coverage_sqlite import SQLITE_POINT_STORE_NAME, publish_coverage_record
+from .coverage_waivers import CoverageWaiverValidationError, WaiverSet, load_approved_waiver_set
 from .execution.contract import PreSimStatus, pre_sim_failure_message
 from .verilator_coverage import CoverageCollectionResult, SimulationExecutionPort, collect
 
@@ -37,7 +39,28 @@ class CoverageTargetOutcome:
     abort_remaining: bool = False
 
 
-def _coverage_record(plan: CoverageTargetPlan, result: CoverageCollectionResult) -> CoverageRecord:
+def _runs_with_provenance(
+    runs: tuple[CoverageRun, ...], run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None
+) -> tuple[CoverageRun, ...]:
+    if run_provenance is None:
+        return runs
+    return tuple(
+        replace(
+            run,
+            attributes=freeze_coverage_mapping({**run.attributes, **run_provenance[run.test_run]}),
+        )
+        if run.test_run in run_provenance
+        else run
+        for run in runs
+    )
+
+
+def _coverage_record(
+    plan: CoverageTargetPlan,
+    result: CoverageCollectionResult,
+    *,
+    run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None = None,
+) -> CoverageRecord:
     assert plan.invocation_dir is not None
     build = _build_metadata(plan, result)
     incompatible = result.native_format.compatibility == "incompatible"
@@ -61,7 +84,7 @@ def _coverage_record(plan: CoverageTargetPlan, result: CoverageCollectionResult)
         source_closure=plan.source_closure,
         declared_tests=plan.declared_tests,
         selected_tests=plan.selected_tests,
-        runs=result.runs,
+        runs=_runs_with_provenance(result.runs, run_provenance),
         artifacts=result.artifacts,
         normalization=_normalization(result),
         points=points,
@@ -139,7 +162,7 @@ def run_coverage_target(
     execution: SimulationExecutionPort,
     *,
     embedded_root: Path,
-    publication_checkpoint: Callable[[str], None] | None = None,
+    run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None = None,
 ) -> CoverageTargetOutcome:
     """Collect, evaluate and publish one Target's Coverage Record under the attempt-owned root.
 
@@ -152,7 +175,7 @@ def run_coverage_target(
     """
     assert plan.invocation_dir is not None and plan.collection_request is not None
     return _execute_coverage_transaction(
-        plan, execution, embedded_root, publication_checkpoint=publication_checkpoint
+        plan, execution, embedded_root, run_provenance=run_provenance
     )
 
 
@@ -161,7 +184,7 @@ def _execute_coverage_transaction(
     execution: SimulationExecutionPort,
     root: Path,
     *,
-    publication_checkpoint: Callable[[str], None] | None,
+    run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None = None,
 ) -> CoverageTargetOutcome:
     result = None
     coverage_record = None
@@ -178,13 +201,14 @@ def _execute_coverage_transaction(
         _start_target(root)
         result = collect(replace(request, artifact_root=root), execution)
         validate_coverage_sources(plan)
-        coverage_record = _evaluate(plan, _coverage_record(plan, result))
+        coverage_record = _evaluate(
+            plan, _coverage_record(plan, result, run_provenance=run_provenance)
+        )
         outcome = _publish(
             plan,
             result,
             root,
             coverage_record,
-            publication_checkpoint=publication_checkpoint,
             coverage_record_published=record_coverage_record_publication,
         )
     except (OSError, ValueError) as exc:
@@ -200,7 +224,9 @@ def _execute_coverage_transaction(
 
 
 def _start_target(root: Path) -> None:
-    if any((root / name).exists() for name in ("coverage.json", POINT_STORE_NAME, "native")):
+    if any(
+        (root / name).exists() for name in ("coverage.json", SQLITE_POINT_STORE_NAME, "native")
+    ):
         raise ValueError("Coverage attempts cannot resume; allocate a new invocation")
     make_directories(root)
     # Exclusive creation also rejects an interrupted build with no native output.
@@ -214,15 +240,13 @@ def _publish(
     root: Path,
     coverage_record: CoverageRecord,
     *,
-    publication_checkpoint: Callable[[str], None] | None,
     coverage_record_published: Callable[[], None],
 ) -> CoverageTargetOutcome:
     coverage_record_path = root / "coverage.json"
-    checkpoint = publication_checkpoint or (lambda _boundary: None)
-    checkpoint("before:coverage_record")
+    faults.fault_point("before:coverage_record")
     publish_coverage_record(root, coverage_record)
     coverage_record_published()
-    checkpoint("after:coverage_record")
+    faults.fault_point("after:coverage_record")
     observed = _has_completed_run(result)
     passed = all(run.simulation_verdict == "pass" for run in result.runs) if observed else None
     detail = _simulation_projection(plan, coverage_record, result, passed)
@@ -238,12 +262,50 @@ def _publish(
     return outcome
 
 
-def _evaluate(plan: CoverageTargetPlan, coverage_record: CoverageRecord) -> CoverageRecord:
-    """Evaluate the Coverage Record; approved waivers load in every run unless ``--no-waivers``."""
+def _load_waivers_snapshot(plan: CoverageTargetPlan) -> WaiverSet | tuple[CoverageFinding, ...]:
+    if plan.frozen_waivers is not None:
+        return plan.frozen_waivers
     assert plan.roots is not None
     try:
-        waivers = load_approved_waiver_set(plan.waiver_config, plan.roots, plan.known_targets)
+        return load_approved_waiver_set(plan.waiver_config, plan.roots, plan.known_targets)
     except CoverageWaiverValidationError as exc:
+        return exc.findings
+
+
+def freeze_coverage_evaluation(plan: CoverageTargetPlan) -> CoverageTargetPlan:
+    """Bind one immutable Waiver Set snapshot to *plan* before planning and evaluation."""
+    return replace(plan, frozen_waivers=_load_waivers_snapshot(plan))
+
+
+def coverage_evaluation_digest(plan: CoverageTargetPlan) -> str:
+    """Hash frozen evaluation inputs (Waiver Set and Coverage Criterion) for resume."""
+    snapshot = _load_waivers_snapshot(plan)
+    if isinstance(snapshot, WaiverSet):
+        waivers_payload: object = {
+            "digest": snapshot.digest,
+            "advisories": [(f.code, f.pointer, f.message) for f in snapshot.advisories],
+        }
+    else:
+        waivers_payload = {"error": [(f.code, f.pointer, f.message) for f in snapshot]}
+    criterion = (
+        None
+        if plan.criterion is None
+        else {
+            "target": str(plan.criterion.target),
+            "thresholds": sorted(
+                (item.metric, threshold_number(item.minimum_percent))
+                for item in plan.criterion.thresholds
+            ),
+            "tests": None if plan.criterion.tests is None else sorted(plan.criterion.tests),
+        }
+    )
+    return coverage_digest({"waivers": waivers_payload, "criterion": criterion})
+
+
+def _evaluate(plan: CoverageTargetPlan, coverage_record: CoverageRecord) -> CoverageRecord:
+    """Evaluate the Coverage Record; Waiver Set loads unless ``--no-waivers``."""
+    snapshot = _load_waivers_snapshot(plan)
+    if not isinstance(snapshot, WaiverSet):
         evaluation: dict[str, object] = dict(coverage_record.evaluation)
         evaluation.update(
             status="blocked",
@@ -255,16 +317,16 @@ def _evaluate(plan: CoverageTargetPlan, coverage_record: CoverageRecord) -> Cove
             else {},
             diagnostics=[
                 {"code": finding.code, "pointer": finding.pointer, "message": finding.message}
-                for finding in exc.findings
+                for finding in snapshot
             ],
         )
         return replace(
             coverage_record,
             evaluation=freeze_coverage_mapping(evaluation),
-            findings=(*coverage_record.findings, *exc.findings),
+            findings=(*coverage_record.findings, *snapshot),
         )
-    evaluated = evaluate_coverage_record(coverage_record, plan.criterion, waivers)
-    return replace(evaluated, findings=(*evaluated.findings, *waivers.advisories))
+    evaluated = evaluate_coverage_record(coverage_record, plan.criterion, snapshot)
+    return replace(evaluated, findings=(*evaluated.findings, *snapshot.advisories))
 
 
 def _transaction_error(
@@ -289,7 +351,7 @@ def _transaction_error(
             passed=(
                 all(run.simulation_verdict == "pass" for run in result.runs) if observed else None
             ),
-            tests=[_coverage_test_projection(run) for run in result.runs],
+            tests=[coverage_test_projection(run) for run in result.runs],
             simulation=_simulation_status(result) if observed else "not_run",
         )
         if (
@@ -303,17 +365,14 @@ def _transaction_error(
     if coverage_record_published and coverage_record is not None:
         detail["coverage_metrics"] = coverage_metrics(coverage_record)
     return CoverageTargetOutcome(
-        plan.handle.selector,
-        2,
-        root / "coverage.json",
-        freeze_coverage_mapping(detail),
-        True,
+        plan.handle.selector, 2, root / "coverage.json", freeze_coverage_mapping(detail), True
     )
 
 
 def _has_completed_run(result: CoverageCollectionResult) -> bool:
     return any(
-        run.attributes.get("execution") not in {"not_completed", "not_run"} for run in result.runs
+        run.attributes.get("execution") not in {"not_completed", "not_run", "blocked_by_build"}
+        for run in result.runs
     )
 
 
@@ -362,13 +421,33 @@ def _ungated_evaluation() -> Mapping[str, FrozenJson]:
     )
 
 
+def project_coverage_abort(
+    plan: CoverageTargetPlan, result: CoverageCollectionResult
+) -> CoverageTargetOutcome:
+    """Project an aborted collection in memory without publishing ``coverage.json``."""
+    assert plan.invocation_dir is not None
+    coverage_record = _evaluate(plan, _coverage_record(plan, result))
+    observed = _has_completed_run(result)
+    passed = all(run.simulation_verdict == "pass" for run in result.runs) if observed else None
+    detail = _simulation_projection(plan, coverage_record, result, passed, published=False)
+    return CoverageTargetOutcome(
+        plan.handle.selector,
+        2,
+        plan.invocation_dir / "coverage.json",
+        freeze_coverage_mapping(detail),
+        abort_remaining=True,
+    )
+
+
 def _simulation_projection(
     plan: CoverageTargetPlan,
     coverage_record: CoverageRecord,
     result: CoverageCollectionResult,
     passed: bool | None,
+    *,
+    published: bool = True,
 ) -> dict[str, object]:
-    tests = [_coverage_test_projection(run) for run in result.runs]
+    tests = [coverage_test_projection(run) for run in result.runs]
     document: dict[str, object] = {
         "flow": "sim",
         "mode": "simulate",
@@ -385,9 +464,10 @@ def _simulation_projection(
         "test_runs": coverage_test_run_rows(plan.test_runs, result.runs),
         "collection": _public_collection_status(coverage_record, result),
         "evaluation": coverage_record.evaluation["status"],
-        "coverage_record": "coverage.json",
         "coverage_metrics": coverage_metrics(coverage_record),
     }
+    if published:
+        document["coverage_record"] = "coverage.json"
     infrastructure_error = next(
         (finding.message for finding in result.findings if finding.severity == "error"), ""
     )
@@ -407,7 +487,7 @@ def _public_collection_status(
     return coverage_record.collection["status"]
 
 
-def _coverage_test_projection(run: CoverageRun) -> dict[str, object]:
+def coverage_test_projection(run: CoverageRun) -> dict[str, object]:
     """One per-run row: the bare Test, its Test Run, Test Variant, seed and verdict."""
     entry: dict[str, object] = {
         "name": run.test,
@@ -425,12 +505,16 @@ def _coverage_test_projection(run: CoverageRun) -> dict[str, object]:
         "failure_kind",
         "error_tail",
         "simulator_returncode",
+        "cycle_count",
     ):
         value = run.attributes.get(field)
         if (isinstance(value, str) and value) or (
-            field == "simulator_returncode" and isinstance(value, int)
+            field in {"simulator_returncode", "cycle_count"} and isinstance(value, int)
         ):
             entry[field] = value
+    custom_metrics = run.attributes.get("custom_metrics")
+    if isinstance(custom_metrics, Mapping) and custom_metrics:
+        entry["custom_metrics"] = coverage_mapping_document(custom_metrics)
     pre_sim = run.attributes.get("pre_sim")
     if isinstance(pre_sim, Mapping):
         projected = {

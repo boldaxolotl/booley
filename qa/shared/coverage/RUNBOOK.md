@@ -15,19 +15,19 @@ Booley checkout under test.
 Use the installed candidate and its issued Linux Sandbox on an Ubuntu or
 Windows host. Record the package, source, docs and image identities; the
 Verilator version and commit (`VERILATOR_VERSION` and `VERILATOR_REF` in
-`src/booley/data/docker/Dockerfile.base`); and the Yosys, gcc, Python,
+`src/booley/data/docker/Dockerfile.base`); and the gcc, Python,
 provider CLI/SDK and Specialist model identities. Run Codex and Claude
 separately. Native compilation happens only in the Sandbox. Sandbox commands
 issued from the host go through `booley session enter -- booley ...`.
 
 Create a fresh disposable Project. Copy `<asset>/project/` as its source,
 initialize it through the public Booley route, and install
-`project/project-data/tests.toml` in the Booley Directory that the Project
-configuration resolves; never assume `.booley`. Keep initialization's other
-configuration. The detached-data waiver case uses a separately initialized
-Booley Directory's repository and its resolved root. Commit the fixture and initialized
-Project files before creating a worktree. Keep mutable report and fault
-roots separate from saved evidence.
+`project/project-data/tests.toml` as `config/tests.toml` in the Booley
+Directory that the Project configuration resolves; never assume `.booley`. Keep
+initialization's other configuration. The detached-data waiver case uses a
+separately initialized Booley Directory's repository and its resolved root.
+Commit the fixture and initialized Project files before creating a worktree.
+Keep mutable report and fault roots separate from saved evidence.
 
 Two registries exist. `project/project-data/tests.toml` is the diagnostic
 registry every area uses, including the default-skipped `full`, `fail` and
@@ -87,7 +87,7 @@ Target/test/bound values in machine-readable form; the mission calls a row
 | `native` | Ungated `booley flow sim --target sim_toggle --test half --coverage`: simulation pass, collection complete, `not_requested`, 4/8 toggle points. |
 | `policy` | Measure `[sim_properties3.coverage] cover_property_coverage_min = 66` (the bound in `baselines.json`) with the registry limited to `[half]`: exactly 2/3, met. Invalid-bound probes use separate disposable commits. |
 | `analysis` | Ungated `sim_hdl --test gap --coverage`: completed Coverage Record and Simulation, verified RTL and tagged TB source closure, eligible and unscored points. Run the real configured Analyst once on the returned exact path. Also collect `sim_properties4` test `half` for property and source controls; keep both exact pointers distinct. |
-| `waiver` | Ungated `sim_waiver` test `run`, then the formal proof and two-point approval binding in "Approved fixture waivers and proof". Recollect with the approved set and keep a Coverage Record with two waived bit-zero points. Also keep the separate excluded-value example on `sim_properties4` `half`, with its two fixed approvals and `cover_property` 100. |
+| `waiver` | Ungated `sim_waiver` test `run`, then the two-point per-point waiver binding in "Fixture waivers". Recollect with the waiver set and keep a Coverage Record with two waived bit-zero points. Also keep the separate excluded-value example on `sim_properties4` `half`, with its two fixed waivers and `cover_property` 100. |
 | `retention` | Two fresh, independent invocation numbers: `sim_toggle` test `half`, and `sim_properties4` test `half`. Also one multi-Target invocation selecting those two Targets with their complete registry suites. Record each Target pointer separately; their suites differ and are not one common test list. |
 | `custom` | Ungated `sim_custom` test `gap` with working start and write hooks. Recovery for custom-window and native-data faults reruns this exact harness. |
 | `multi` | Ungated `sim_multi` test `run`: two `coverage_dut` instances from one RTL source and `waiver_counter` from another, plus a tagged TB. Group all four metric inventories by source path yourself. |
@@ -116,7 +116,7 @@ python3 -c 'import json,sys,pathlib; r=pathlib.Path(sys.argv[1]); print(r.parent
 `path_base` is `origin_target`: the path resolves against the Target directory
 that wrote the reference. The result is
 `.../record/work-items/<item>/attempts/<attempt>/coverage-record/coverage.json`.
-That Coverage Record directory holds `coverage-points.jsonl.gz`, `native/raw/`,
+That Coverage Record directory holds `coverage.sqlite`, `native/raw/`,
 `native/merged/` and `hooks/`. Run IDs are the manifest's `tests.runs[].id`: the
 run ordinal plus the [Test Run](../../../docs/GLOSSARY.md) name, not the bare
 test name. Every Verilator Target here uses Default Seed 1, so test `half` is
@@ -176,8 +176,9 @@ emits.
 
 For the verdict combinations, use `sim_custom` with the registry limited to
 `[gap]` or `[fail]` (both produce 2/3 cover properties), a bound of 66 or 100,
-and the default `tests_failed_max = 0`. `gap` is a simulation pass; `fail`
-emits the failure sentinel after a valid write and returns nonzero. Expected:
+and a `[sim_custom.sim]` table with `tests_failed_max = 0`. `gap` is a
+simulation pass; `fail` emits the failure sentinel after a valid write and
+returns nonzero. Expected:
 gap/66 exit 0; gap/100 exit 1; fail/66 and fail/100 exit 1. Restoration
 returns to the fixed valid registry; it never lowers the failing case's bound.
 Multi-Target precedence uses the Targets `sim_pass`, `sim_miss` and
@@ -214,44 +215,62 @@ validates the same selected list); the `full` test must then fail loading it.
 Restore the script and configuration bytes and rerun both tests. A pre-sim
 schema error does not show missing-vector handling.
 
-## Approved fixture waivers and proof
+## Fixture waivers
 
-`approval-inputs.json` is the literal approval: the exact Target and source,
-two selector identities, reason, justification, approver, timestamp and
-approval reference. It does not let an operator or the Analyst choose another
-exclusion. `excluded` selects `sim_properties4` source lines 4 and 5 (values 2
-and 3); `unreachable` selects only the `sim_waiver` bit-zero rising and
-falling points. If either point is absent, covered, duplicated or optimized
-away, the fixture is not ready; never replace it with a different point.
+`approval-inputs.json` holds the fixed waiver selectors: exact Target, source,
+selector identities, reason, and justification. It does not let an operator or
+the Analyst choose another exclusion. `excluded` selects `sim_properties4`
+source lines 4 and 5 (values 2 and 3); `unreachable` selects only the
+`sim_waiver` bit-zero rising and falling points. If either point is absent,
+covered, duplicated or optimized away, the fixture is not ready; never replace
+it with a different point.
 
-Run `yosys -s <asset>/proof/parity.ys` from the fixture Project Root and save
-full stdout and stderr, the exit status and the tool identity. The script
-proves `value[0] == 0` by temporal induction from zero initialization under
-the parity-preserving +2 transition; it must exit zero and prove induction.
-Copy its log to the owned approval directory's `proof/parity.log` **before**
-binding:
+Bind the retained point IDs and source-line digests:
 
 ```bash
 python3 <asset>/faults/approvals.py unreachable <nested>/coverage.json \
-  --project <project> --directory <approval-dir> --inputs <asset>/approval-inputs.json
+  --project <project> --directory <waiver-dir> --inputs <asset>/approval-inputs.json
 ```
 
-The binder only fills in the exact retained point IDs and byte digests, and
-refuses to replace existing output files. Keep the proof log next to the TOML
-it produces. Repeat the binding for `excluded` with the separate
-`sim_properties4` Coverage Record.
+The binder only fills in the exact retained point IDs and source-line digests,
+and refuses to replace existing output files. Repeat the binding for `excluded`
+with the separate `sim_properties4` Coverage Record.
 
 The directory anchors are exactly `rtl_repository` or
-`project_data_repository`, and the relative directory is
-`qa-approved-waivers`. Collection loads the whole set. Invalid-set cases
-start from both valid `unreachable` approvals on `sim_waiver` and change one
-named field, keeping the second valid approval to prove that no subset is
-applied. Make every corruption in a separate owned copy of the directory. The
-excluded-with-proof case changes one reason to `excluded` while keeping the
-proof. For the `--no-waivers` bypass, use a non-readable owned approval
-directory holding a malformed file, and confirm its contents and permissions
-are the same before and after. A plain ungated run over it must block with
-rc 2.
+`project_data_repository`, and the relative directory is `qa-coverage-waivers`.
+File-level error cases corrupt one file in a separate owned copy of the
+directory and confirm exit 2 with no entry applied. Stale-entry cases keep one
+valid entry and stale the other, confirming the valid sibling still applies
+while the stale entry warns. For the `--no-waivers` bypass, use a non-readable
+owned waiver directory holding a malformed file, and confirm its contents and
+permissions are the same before and after. A plain ungated run over it must
+block with rc 2.
+
+For `booley coverage convert-waivers`, create a disposable waiver directory and
+point `[coverage.waivers]` at it before running conversion. Each
+`booley.coverage-waivers/v1` file lives at `<source>.toml` and requires
+top-level keys `schema = "booley.coverage-waivers/v1"`, `source`,
+`source_sha256` (`sha256:<64 lowercase hex>` of the RTL file), and one or more
+`[[approval]]` tables, each with non-empty strings `id`, `target`, `point_id`,
+`reason` (`excluded` or `unreachable`), `justification`, `approved_by`,
+`approved_at`, and `approval_ref` (optional `proof`). Populate four files:
+
+- `rtl/waiver_counter.sv.toml`: matching `source_sha256` of
+  `rtl/waiver_counter.sv`, the two valid `sim_waiver` bit-zero `[[approval]]`
+  entries (reusing the bound `target` identity and `point_id` values), plus one
+  invalid-point `[[approval]]` sibling (cross-file, out-of-range, or
+  undecodable `point_id`).
+- `rtl/properties4.sv.toml`: a syntactically valid 64-hex-digit `source_sha256`
+  mismatched against `rtl/properties4.sv`, with one `[[approval]]` entry.
+- `rtl/missing.sv.toml`: `source = "rtl/missing.sv"` (absent from the RTL
+  tree) with a syntactically valid 64-hex-digit `source_sha256` and one
+  `[[approval]]` entry.
+- `proofs/waiver-note.md`: a non-TOML file whose exact bytes are recorded
+  before conversion and checked unchanged afterward.
+
+After `booley coverage convert-waivers` exits 0 and `sim_waiver` `run` with
+`--coverage` applies the converted v2 waivers cleanly, restore
+`[coverage.waivers]` in `booley.toml` and remove the disposable directory.
 
 ## Filesystem publication faults: precise interception and reversal
 
@@ -261,14 +280,17 @@ process group with `boundary.so` preloaded:
 ```bash
 python3 <asset>/faults/filesystem.py --owned <owned-root> --control <new-control-dir> \
   --library <owned>/boundary.so --operation {link,rename,unlink} --suffix <exact-suffix> \
-  [--gate {any,complete,interrupt}] \
+  [--gate {any,complete,interrupt}] [--after-completed <count>] \
   [--timeout <seconds>] -- <command...>
 ```
 
 The library intercepts `link`, `linkat`, `rename`, `renameat`, `renameat2`,
 `unlink`, `unlinkat` and `rmdir` (reported as `unlink`); `*at` paths resolve
-through their directory descriptors. `--gate` defaults to `any`, and
-`--control` must not exist yet. It matches the owned root, the operation and the exact suffix,
+through their directory descriptors. `--gate` defaults to `any`,
+`--after-completed` (default `0`; unsupported with `unlink`) passes checkpoint
+events through until the staged JSON reports at least `<count>` completed work
+items, and `--control` must not exist yet. It matches the owned root, the
+operation and the exact suffix,
 writes and fsyncs an event naming the operation, source and destination, then
 waits at most 20 seconds for the controller's answer. An exclusive shared
 `consumed` marker allows exactly one EIO across all descendants. The
@@ -299,8 +321,9 @@ without the injection environment; restore only copied fixture inputs, confirm
 their bytes and original permissions, then run the matching valid public
 operation:
 
-- A publication retry for an incomplete collection is a **new invocation
-  number**; never resume a partial Coverage Record.
+- A fresh-run publication retry (`booley flow sim --coverage ...`, without
+  `--resume-from`) gets a **new invocation number** without reusing the
+  interrupted invocation.
 Never delete a lock to get past active production, and never restore
 by writing state files: the valid public Flow produces new
 authoritative evidence. Keep every failed transaction for inspection.
@@ -383,10 +406,10 @@ numbered invocation into a new owned reports root, keeping the
 python3 <asset>/faults/record.py <mode> <copied-target>/coverage.json --owned <copy-root>
 ```
 
-Modes: `missing-points`, `truncated-gzip`, `trailing-data`,
-`duplicate-point`, `invalid-final-record`, `resource-ceiling`, `v1`, `v2`,
-`v3`, `v4`, `v5`, `older-layout`, `symlink` and `wrong-evaluation` (the last
-needs a blocked or not-requested evaluation). `v1` to `v5` are the
+Modes: `missing-points`, `truncated-sqlite`, `trailing-data`, `wal-sidecar`,
+`legacy-gzip`, `v1`, `v2`, `v3`, `v4`, `v5`, `older-layout`, `symlink` and
+`wrong-evaluation` (the last needs a blocked or not-requested evaluation).
+`v1` to `v5` are the
 `booley.coverage-campaign/` schemas Booley 0.4.0 and earlier wrote.
 `older-layout` renames the Target's `record/` directory to 0.4.0's
 `campaign/` and repoints the Target reference, leaving the manifest bytes
@@ -404,7 +427,7 @@ from the original, and analyzing the valid pair successfully.
 
 Analyst path faults use the exact invalid form in their name: missing-argument
 omits `--record`; target-name passes `sim_hdl`; latest passes the literal
-`latest`; point-store and waveform pass the actual owned gzip and VCD paths;
+`latest`; point-store and waveform pass the actual owned SQLite and VCD paths;
 legacy-flat-report passes a real run-owned JSON file named
 `coverage_report.json` that is not a Coverage Record reference. Wrong-Target and
 wrong-invocation cases move the valid
@@ -466,18 +489,14 @@ Candidate cases request the matching disposition:
 
 - Non-RTL and unscored use tagged TB points from the `analysis` baseline;
   waived uses the `waiver` baseline.
-- Observed-hit uses a covered eligible point and the same nonempty proof
-  reference as the positive unreachable control.
+- Observed-hit uses a covered eligible point and screens `investigate`.
 - Unreachable and missing-proof use an unhit eligible point; both screen
-  `ready_for_human_review` and stay `not_approved` (ADR 0066: a candidate
-  needs no proof reference). Missing-source first applies the source-stale
-  fixture.
+  `ready_for_human_review` with `source_lines_sha256` when verified sources are
+  available. Missing-source first applies the source-stale fixture.
 - Missing-evidence uses an empty evidence string; invalid-reason uses the
   literal `invalid`; duplicate repeats the exact same delivered candidate.
 - Unknown or invented reference uses `point:999999999`, which must not have
   been delivered.
-- Ready-for-human-review unreachable requests cite `proof/parity.log` but
-  never confer approval.
 
 Query cases use overview, `metric=branch`, `source=rtl/coverage_dut.sv`,
 `covered` true and false, and disposition `eligible`, `waived` and `unscored`

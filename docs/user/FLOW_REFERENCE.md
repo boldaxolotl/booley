@@ -40,8 +40,9 @@ for the whole suite:
 
 The agent replies with the verdict and the paths to the report and logs.
 
-To run a Flow yourself, use a container terminal (VS Code's terminal after
-**Reopen in Container**, or `booley session enter`):
+To run a Flow yourself, type these in a
+[container terminal](USAGE.md#read-this-first): a Booley UI thread's terminal,
+or `booley session enter` on the host.
 
 ```bash
 booley flow                                   # list the Flows
@@ -60,17 +61,17 @@ it keeps running as a background Job and the call returns a `run_id`. With
 several Jobs running, call `booley_poll` with no `run_id`: it returns the
 result of whichever Job you started finishes first and says which others are
 still running, or that there is nothing to wait for. Pass a `run_id` to wait for
-one specific Job. Jobs started by another agent session or by a nested
-Specialist are not included. Every Booley MCP tool response ends with one line
-for each finished Job you started but have not polled yet (up to ten, then a
-count of the rest; input prompts carry none), and the Dashboard's
-Job details show how long each result waited before it was read.
+one specific Job. Jobs started by another Booley UI thread, another Codex
+conversation, or a nested Specialist are not included. Every Booley MCP tool
+response ends with one line for each finished Job you started but have not
+polled yet (up to ten, then a count of the rest; input prompts carry none).
 
 ### Resource use
 
-Booley measures every Job's peak memory and time. `booley resources` shows the
-recent range for each Target. Booley sizes each Job's memory reservation from
-it, and the range helps you choose `[sandbox].memory`.
+Booley measures every Flow Job's peak memory and time. `booley resources` shows
+the recent range for each Target. Booley sizes each Flow Job's memory
+reservation from it, and the range helps you choose `[sandbox].memory`.
+Specialists reserve a fixed amount instead.
 See [Job resource history](CONFIG.md#job-resource-history).
 
 ### Choosing Targets
@@ -114,19 +115,19 @@ Without `--timeout`, a Flow uses `[flows.<name>].timeout_ms` from
 `[flows.sim].build_timeout_ms`; see
 [Simulation timeouts](FLOW-SIM.md#timeouts).
 
-`synth` and `fpga` also take `--baseline <git-ref>`: they run the Flow a
-second time at that commit and report the difference, so you can see what a
-change cost in area or timing.
-
-<details markdown>
-<summary>In stealth mode</summary>
-
-Your Booley Directory is a Git repository of its own, so the baseline run also
-uses the Target definitions from where your worktree branched off, and both
-runs build the same design. The progress output names the commit it chose. See
-[STEALTH.md](STEALTH.md).
-
-</details>
+`synth` and `fpga` also take `--baseline <git-ref>`: they compare your current
+run against that commit and report the difference, so you can see what a change
+cost in area or timing. When `<git-ref>` already has a matching stored
+[Measurement Run](METRIC-DRIVEN-DEVELOPMENT.md#measure-a-commit) whose toolchain
+and inputs match what a fresh baseline run would use, and you did not pass
+`--no-cache` or an option that overrides Target settings (such as
+`--ppa-profile`), Booley reuses its results instead of running the Flow at that
+commit again; otherwise the baseline runs fresh from an exported copy of that
+commit with no `.git` directory (so generators or post-setup hooks that call
+`git` fail there). The `baseline:` header states whether the baseline was reused
+(naming the Measurement Run ID) or run fresh. Repositories whose committed
+`.gitattributes` uses Git LFS, another Git filter, or `working-tree-encoding`
+are refused before any build runs.
 
 ### Live progress and logs
 
@@ -149,9 +150,12 @@ from the agent's shell, Booley prints plain timestamped `[booley-progress]`
 lines instead: one per new step, plus one every five seconds with any new
 output.
 
-When Simulation runs several tests in parallel (their memory reservations fit
-the Memory Budget; see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)), each running test
-gets its own progress row and output lines, labelled `lane=<test>/<attempt>`.
+Simulation runs each Test Run in its own
+[Run View](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) by default, so
+tests run in parallel while their memory reservations fit the
+[Memory Budget](CONFIG.md#jobs--concurrency-jobs). When several tests run at
+once, each gets its own progress row and output lines, labeled
+`lane=<test>/<attempt>`.
 
 On a terminal, Booley prints the log paths once, on one line, after the verdict.
 In redirected output it prints them before the run starts and again after the
@@ -160,22 +164,25 @@ verdict:
 - `tool-output.log`: the complete transcript of the EDA tool's output.
 - `run.log`: a capped snapshot of the latest output.
 
-The paths are inside the Sandbox. To follow a run from a second terminal:
+The paths are inside the Sandbox. To follow a run from a second container
+terminal, such as another terminal in the Booley UI thread:
 
 ```bash
-booley session enter -- tail -f <printed tool-output.log path>
+tail -f <printed tool-output.log path>
 ```
 
 A terminal run prints the path only at the end, so while it runs, follow the
-`tool-output.log` in the `.runtime/flow-console/invocation-*` directory that
+`tool-output.log` in the `build/flow-console/invocation-*` directory that
 holds an `active` file.
 
 Use `tail -F` for `run.log`, because Booley replaces it as it updates.
 
-Transcripts collect under `.runtime/flow-console/` in the Booley Directory and
-are never cleaned up automatically. Delete finished ones when you need the space,
-but leave any directory that contains an `active` file: that run is still
-going. Quiet runs, dry runs, and `--help` create no transcript.
+Transcripts collect under `build/flow-console/` in the Booley Directory. When
+any Flow starts, Booley deletes the finished ones older than
+`[retention] flow_reports_days`, the same age as reports (see
+[Cleaning up reports](#cleaning-up-reports)). A directory that contains an
+`active` file belongs to a run that is still going and is kept. Quiet runs,
+dry runs, and `--help` create no transcript.
 
 ## Reading results
 
@@ -193,18 +200,18 @@ printed its pass message. A simulation that runs out of time exits `1`, but a bu
 out of time exits `2`. [Simulation results](FLOW-SIM.md#reading-results)
 has the details.
 
-**Reports.** Each run writes a JSON report and full logs under `flow-reports/`
-in the Booley Directory, or under
+**Reports.** Each run writes a JSON report and full logs under
+`build/flow-reports/` in the Booley Directory, or under
 `--report-dir`. Each run gets the next number under its Flow's directory, such
-as `flow-reports/sim/12/`, with the run's `report.json` at the top. Each
+as `sim/12/`, with the run's `report.json` at the top. Each
 Flow's page says which files in it to open.
 
 **Dry runs.** `--dry-run` prints a JSON plan of each unit of work: Target,
 sources, constraints, parameters, and the exact commands. It exits `0` when
 everything can be planned and `2` otherwise, still showing the parts that
-could be planned. An ordinary or coverage `sim` dry run lists each Target's
-pending Simulation Record work items instead, and an ordinary or coverage
-`sim` planning failure names every error without a partial plan.
+could be planned. A `mutation` dry run plans one unit for the whole run and
+lists no commands. An ordinary or coverage `sim` dry run instead prints how
+many work items each Target has pending.
 
 When a Flow fails for a reason you can't explain, run `booley doctor` (see
 [Doctor](DOCTOR.md)). If Booley itself seems wrong, report it
@@ -217,21 +224,52 @@ deletes them:
 
 | Run started by | Reports | Cleaned up |
 |---|---|---|
-| The Developer Agent | `job_logs/<session>/` in the main checkout's Booley Directory, from any checkout | Not automatically; see below. |
-| You, from the CLI | `flow-reports/` in the Booley Directory of the checkout you run in, or `--report-dir` | With the worktree, for a run in a linked worktree. |
+| The Developer Agent | `common/job_logs/<session>/` in the Main Booley Directory, from any checkout | When any Flow starts in any checkout, once the session is old (see below). |
+| You, from the CLI | `build/flow-reports/` in the Booley Directory of the checkout you run in, or `--report-dir` | When the same Flow starts again in that checkout, once old (see below); and with the worktree, for a run in a linked worktree. A `--report-dir` is never cleaned. |
 
-In the main checkout nothing removes them, and coverage runs in particular
-grow to gigabytes. Delete the run folders under `flow-reports/` and the
-sessions under `job_logs/` you don't need, when no run is active. Keep a run
-you may still [resume](FLOW-SIM.md#resuming-an-interrupted-run), and the run a
-resumed run continued from.
+When a Flow starts, Booley deletes that Flow's run folders under
+`build/flow-reports/` in the checkout it runs in once they are older than
+`[retention] flow_reports_days` days: 30 unless you set it (see
+[Old Flow output](CONFIG.md#old-flow-output-retention)). Set it to `0` to keep
+everything. Booley always keeps:
 
-### Cleaning up Simulation builds
+- a run that is still going;
+- a Simulation run you can still
+  [resume](FLOW-SIM.md#resuming-an-interrupted-run), and the run a resumed run
+  continued from;
+- the latest report copies at the top of `build/flow-reports/`, such as
+  `sim.json` or `synth_<target>.json`.
+
+Each Flow deletes only its own run folders, so a Flow you no longer run keeps
+its old ones until you delete them.
+
+When any Flow starts, Booley also deletes the `common/job_logs/<session>/`
+folders whose newest file is older than `[retention] job_logs_days` days: 30
+unless you set it. Set it to `0` to keep every session. A session with a running
+or queued Job is kept. `common/job_logs/standalone/`, which holds the output of
+your CLI Specialist and `measure` runs, is one such folder: it goes once
+everything in it is old, unless it holds a `measure --target` run, which is
+never deleted.
+
+### Cleaning up build folders
 
 Simulation keeps each Target's latest reusable build under
-`.booley/.runtime/edalize/sim/` in the checkout, so an unchanged rerun skips
-the build. Booley deletes a build once a newer one replaces it or nothing can
-reuse it.
+`.booley/build/edalize/sim/` in the checkout for
+[build reuse](FLOW-SIM.md#build-reuse). Within a Target's folder, Booley
+deletes a build once a newer one replaces it or nothing can reuse it.
 
-You can delete the whole directory when no simulation is running. The next
-run rebuilds.
+When a Flow starts, Booley also deletes the Simulation, FPGA, Synthesis, Lint
+and `booley targets <name>` build folders under `.booley/build/edalize/` in the
+checkout it runs in that no run has used for `[retention] build_trees_days`
+days: 14 unless you set it (see
+[Old Flow output](CONFIG.md#old-flow-output-retention)). Set it to `0` to keep
+them. On Windows, Booley keeps the Lint and `booley targets <name>` folders.
+Booley always keeps:
+
+- a folder a run is using;
+- the folders of the Targets the starting Flow is about to run;
+- a folder it has not seen used before, which counts from the first Flow start
+  that finds it.
+
+You can delete the whole `.booley/build/edalize/sim/` directory when no
+simulation is running. The next run rebuilds.

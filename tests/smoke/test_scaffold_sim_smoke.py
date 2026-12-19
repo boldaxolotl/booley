@@ -8,16 +8,15 @@ import shutil
 from pathlib import Path
 
 import pytest
+from test_profiles import native_test_binary, native_test_problem
 from tests.bwave.native_binary import require_exact_binary
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.dev_support.test_profiles import native_test_binary, native_test_problem
 from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
-from booley.runtime.booley_dir import reset_cache
 
 _TOOLS = ("verilator", "verilator_coverage", "make", "g++", "fusesoc")
 pytestmark = [
@@ -39,10 +38,10 @@ def scaffold_native_binary(monkeypatch):
     monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(binary))
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setattr(
-        "booley.runtime.paths.native_bwave_binary", lambda: require_exact_binary(binary)
+        "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
     )
     monkeypatch.setattr(
-        "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
+        "booley.runtime.paths.native_bwave_binary", lambda: require_exact_binary(binary)
     )
     return binary
 
@@ -106,7 +105,6 @@ def test_real_scaffold_simulation_modes(
     if trace and os.name != "posix":
         pytest.skip("real scaffold trace smoke requires POSIX FIFOs")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     _write_project(tmp_path)
     reports = tmp_path / "reports"
     result = SimulateFlow().execute(
@@ -138,30 +136,33 @@ def _assert_trace(tmp_path, reports, scaffold_native_binary):
     assert stores, "current invocation must retain a queryable Trace Artifact"
     for store in stores:
         query = run_bounded_child(
-            [str(scaffold_native_binary), "list", str(store), "--format", "json"],
-            check=True,
+            [str(scaffold_native_binary), "list", str(store), "--format", "json"], check=True
         )
         assert json.loads(query.stdout)["data"]["signal_count"] > 0
 
 
-def test_real_stealth_scaffold_simulation(tmp_path, monkeypatch, scaffold_native_binary):
-    """The relocated cores under .booley/cores/ are found and simulated."""
+def test_real_scaffold_xinit_test_runs(tmp_path, monkeypatch, scaffold_native_binary):
+    """Both scaffold Tests pass plain and with unreset state started at random values."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    _write_project(tmp_path, stealth=True)
-    tracked = run_bounded_child(["git", "ls-files"], cwd=tmp_path, check=True).stdout.split()
-    assert not [path for path in tracked if path.endswith(".core")]
+    _write_project(tmp_path)
     reports = tmp_path / "reports"
     result = SimulateFlow().execute(
         SimRequest(
             target="sim_wave_counter",
             work_dir=tmp_path,
-            trace=True,
+            test=(
+                "reset",
+                "count",
+                *(
+                    f"{name}+xinit@{seed}"
+                    for name in ("reset", "count")
+                    for seed in (11, 22, 33, 44)
+                ),
+            ),
             timeout_ms=2 * hang_guard_s() * 1000,
             report_dir=reports,
         )
     )
     assert result.exit_code == 0, result.outcome
     logs = "\n".join(path.read_text() for path in reports.rglob("*run.log"))
-    for index in (0, 1):
-        assert f"tb_wave_counter: test_id={index} finished with 0 error(s)" in logs
+    assert logs.count("[SIM_RESULT] PASSED") == 10

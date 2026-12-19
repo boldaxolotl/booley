@@ -8,9 +8,9 @@ This test pins that each audited call site uses it and keeps its caller-visible 
 ``tests/test_platform_paths.py`` proves the helper kills a hung tree.
 
 Some sites drive a ``_private`` function. The public route to each one (``booley init``,
-the capacity preflight, a Bootstrap base upgrade, image upkeep, runtime inspection, layout
-verification, the VaporView check) runs other Docker commands and checks around that call,
-so it cannot show this one call's helper, timeout and per-outcome result.
+the capacity preflight, image upkeep, runtime inspection, layout
+verification) runs other Docker commands and checks around that call, so it cannot
+show this one call's helper, timeout and per-outcome result.
 """
 
 from __future__ import annotations
@@ -25,16 +25,9 @@ from typing import Any
 
 import pytest
 
-from booley.runtime import (
-    booley_dir_migration,
-    docker_capacity,
-    host_base_acquisition,
-    image_lifecycle,
-    inspection,
-    project_image,
-    session_issuance,
-    vaporview,
-)
+from booley.runtime.images import _capacity as docker_capacity
+from booley.runtime.images import image_lifecycle, project_image
+from booley.runtime.session import inspection, session_issuance
 
 _IMAGE_ID = "sha256:" + "a" * 64
 _OUTCOMES = ("ok", "nonzero", "missing", "timeout")
@@ -69,32 +62,7 @@ def _sites() -> list[_Site]:
     # Private drive: no public route builds the Docker CLI wrapper without running Docker.
     cli = image_lifecycle._DockerCli()
     return [
-        # Private drive: booley init migration also checks layout and containers around this call, so the public route cannot show this call alone.
-        _Site(
-            "booley_dir_migration docker ps",
-            booley_dir_migration,
-            ["docker", "ps"],
-            30,
-            lambda _root: booley_dir_migration._running_sandboxes(),
-            "",
-            {"ok": "returned:[]"}
-            | _same("BooleyLayoutError")
-            | {"missing": "FileNotFoundError"}
-            | {"timeout": "TimeoutExpired"},
-        ),
-        # Private drive: booley init migration runs `docker ps` first and migrates after, so the public route cannot show this call alone.
-        _Site(
-            "booley_dir_migration docker inspect",
-            booley_dir_migration,
-            ["docker", "inspect"],
-            30,
-            lambda _root: booley_dir_migration._running_sandboxes(),
-            "not json",
-            {"ok": "BooleyLayoutError", "nonzero": "BooleyLayoutError"}
-            | {"missing": "FileNotFoundError", "timeout": "TimeoutExpired"},
-            prior_stdout="abc\n",
-        ),
-        # Private drive: the capacity preflight runs three probes and disk checks around one, so the public route cannot show this call alone.
+        # Private drive: the capacity preflight runs a probe and disk check, so the public route cannot show this call alone.
         _Site(
             "docker_capacity probe",
             docker_capacity,
@@ -105,26 +73,6 @@ def _sites() -> list[_Site]:
             {"ok": "returned:0", "nonzero": "returned:1"}
             | {"missing": "DockerCapacityError", "timeout": "DockerCapacityError"},
         ),
-        # Private drive: a Bootstrap base upgrade pulls and builds before and after this tag, so the public route cannot show this call alone.
-        _Site(
-            "host_base_acquisition tag",
-            host_base_acquisition,
-            ["docker", "tag"],
-            30,
-            lambda _root: host_base_acquisition._tag("src", "dst"),
-            "",
-            {"ok": "returned:None"} | _same("RuntimeError"),
-        ),
-        # Private drive: a Bootstrap base upgrade reaches this cleanup only after other failures, so the public route cannot show this call alone.
-        _Site(
-            "host_base_acquisition image rm",
-            host_base_acquisition,
-            ["docker", "image", "rm"],
-            30,
-            lambda _root: host_base_acquisition._cleanup_migration(("img",), None),
-            "",
-            {"ok": "returned:None"} | _same("RuntimeError"),
-        ),
         _Site(
             "image_lifecycle repo_digests",
             image_lifecycle,
@@ -133,15 +81,6 @@ def _sites() -> list[_Site]:
             lambda _root: cli.repo_digests("img"),
             "[]",
             {"ok": "returned:()"} | _same("ImageLifecycleError"),
-        ),
-        _Site(
-            "image_lifecycle image_ids",
-            image_lifecycle,
-            ["docker", "image", "ls", "--all"],
-            30,
-            lambda _root: cli.image_ids(),
-            "",
-            {"ok": "returned:frozenset()"} | _same("ImageLifecycleError"),
         ),
         _Site(
             "image_lifecycle image_references",
@@ -168,7 +107,7 @@ def _sites() -> list[_Site]:
             ["docker", "container", "inspect"],
             15,
             lambda _root: image_lifecycle._inspect_container_image_ids(["c1"]),
-            _IMAGE_ID,
+            f'"{_IMAGE_ID}"',
             {"ok": f"returned:frozenset({{'{_IMAGE_ID}'}})"} | _same("ImageLifecycleError"),
         ),
         # Private drive: runtime inspection queries sessions and images around this list, so the public route cannot show this call alone.
@@ -191,61 +130,7 @@ def _sites() -> list[_Site]:
             "Foo==1.0\n",
             {"ok": "returned:{'foo': '1.0'}"} | _same("returned:{}"),
         ),
-        _Site(
-            "project_image project_data_alias_capable",
-            project_image,
-            ["docker", "run", "--rm", "--pull=never", "--network=none", "--user=0:0"],
-            30,
-            lambda _root: project_image.project_data_alias_capable(_IMAGE_ID),
-            "canonical-alias",
-            {"ok": "returned:True"} | _same("DockerImageError"),
-        ),
-        _Site(
-            "project_image inspect_layout_image",
-            project_image,
-            ["docker", "image", "inspect"],
-            30,
-            lambda _root: project_image.inspect_layout_image("img"),
-            '[{"Id": "x"}]',
-            {"ok": "returned:{'Id': 'x'}"} | _same("RuntimeError"),
-        ),
-        # Private drive: layout verification inspects and probes the image around this run, so the public route cannot show this call alone.
-        _Site(
-            "project_image probe layout directory",
-            project_image,
-            ["docker", "run", "--rm", "--pull=never", "--network=none", "--entrypoint=sh"],
-            30,
-            lambda _root: project_image._probe_layout_directory(_IMAGE_ID),
-            "",
-            {"ok": "returned:None"} | _same("RuntimeError"),
-        ),
-        # Private drive: layout verification reads image history among other checks, so the public route cannot show this call alone.
-        _Site(
-            "project_image image history",
-            project_image,
-            ["docker", "history"],
-            30,
-            lambda _root: project_image._image_history(_IMAGE_ID, "docker"),
-            "one\ntwo\n",
-            {"ok": "returned:['one', 'two']"} | _same("RuntimeError"),
-        ),
-        # Private drive: the VaporView check runs several probes around this one, so the public route cannot show this call alone.
-        _Site(
-            "vaporview probe",
-            vaporview,
-            ["docker", "exec", "c", "python3", "-c"],
-            20,
-            lambda _root: _probe_returncode(),
-            "",
-            {"ok": "returned:0", "nonzero": "returned:1"}
-            | {"missing": "returned:None", "timeout": "returned:None"},
-        ),
     ]
-
-
-def _probe_returncode() -> int | None:
-    result = vaporview._run_probe(["docker", "exec", "c"], "pass")
-    return None if result is None else result.returncode
 
 
 def _observe(drive: Callable[[], Any]) -> str:
@@ -287,7 +172,6 @@ def _check_site(
         patch.setattr(subprocess, "run", unbounded)
         patch.setattr(shutil, "which", lambda name: name)
         patch.setattr(session_issuance, "labels", lambda _issuance: ("booley.project-id=x",))
-        project_image.project_data_alias_capable.cache_clear()
         shown = _observe(lambda: site.drive(tmp_path))
     if shown != site.expected[outcome]:
         problems.append(

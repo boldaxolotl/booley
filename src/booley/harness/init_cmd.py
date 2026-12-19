@@ -1,7 +1,7 @@
 """booley init / booley doctor — project setup and health checks.
 
 Replaces bootstrap.py with package-aware logic. Uses booley.runtime.paths for all
-package data resolution and booley.runtime.booley_dir for Booley Directory discovery.
+package data resolution and booley.core.booley_dir for Booley Directory discovery.
 
 Idempotent — safe to re-run. Each step checks preconditions and skips if
 already satisfied. A first init defaults to Claude with automatic credential
@@ -9,7 +9,7 @@ selection; flags, existing configuration, or terminal answers override those
 defaults.
 
 Project Initialization is the location-neutral part: :func:`initialize_project`
-reconciles every Project file (Booley Directory, ``[agent]``, core projections,
+reconciles every Project file (Booley Directory, ``[agent]``,
 Git integration, line endings, guidance links) with no Docker, host
 credentials or Sandbox Issuance (ADR 0085). Host ``booley init`` runs it and then
 the host-only steps; ``booley session refresh`` runs it through
@@ -19,7 +19,7 @@ Steps, in the order :func:`run_init` runs them. The number the user sees is
 allocated at print time by :meth:`InitContext.step_banner`, so it is always
 contiguous; identity lives in the ``record`` key, not the number.
 
-    - Host bootstrap preflight (git, Docker, VS Code); unavailable Docker aborts
+    - Host bootstrap preflight (git, Docker); unavailable Docker aborts
     - Scaffold a new IP from scratch (``--scaffold`` only)
     - Booley Directory (.booley/ with config skeletons)
     - Agent authentication setup
@@ -27,9 +27,9 @@ contiguous; identity lives in the ``record`` key, not the number.
     - Pinned Nangate45 download into the per-user cache
     - Docker image build
     - Project sandbox image (bakes repo Python deps) — ADR 0018
-    - Git hooks: repo hooks, project commit-msg, worktree prune guard,
+    - Git hooks: retired Project hooks, worktree prune guard,
       line endings, guidance links
-    - Sandbox: untracked devcontainer + egress/reaper objects — ADR 0018
+    - Sandbox: issued Sandbox spec + egress/reaper objects — ADR 0018
     - Post-setup advisories
 
 Historical steps, since handled by ``pip install`` or eliminated: venv
@@ -40,13 +40,10 @@ system-level).
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import tomllib
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
@@ -56,42 +53,37 @@ from pathlib import Path
 import tomlkit
 
 from booley import __version__
-from booley.audit.resource_policy import memory_swap_limit
-from booley.commit_policy import stealth_enabled
 from booley.config import agent_app
 from booley.config.agent import (
     AGENT_CLIS,
     DEFAULT_AUTH,
     RETIRED_AUTH,
     VISITOR_AUTH,
+    BackendConfigError,
     DeclaredAgent,
-    SandboxConfig,
     encode_cli_policies,
     parse_agent_section,
     required_agent_clis,
+    retired_cli_keys,
     visitor_mode_honoured,
 )
-from booley.config.gateway import GATEWAY_AUTH, GatewayConfigError, gateway_forwarded_keys
 from booley.config.host_config import retired_project_policy_message
-from booley.core.booley_dir_pin import BooleyDirPinError, EntryPin
-from booley.core.boundary import as_dict, as_str, as_str_list, require_dict
-from booley.core.config_paths import resolve_toml
-from booley.core.host_shell import quote_arg
-from booley.fusesoc.core_projection import (
-    PROJECTED_CORE_GLOB,
-    CoreProjectionError,
-    authoritative_cores,
-    projection_enabled,
-    projection_issues,
-    reconcile_projected_cores,
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
+    BooleyPaths,
+    create_common_folder,
+    create_t3_worktrees_folder,
+    init_booley_dir_scope,
+    require_supported_layout,
 )
-
-# --- Re-exported for backward compatibility (Single Responsibility split) ---
-# These symbols were relocated into sibling init_* modules so this file is just
-# the top-level `init` coordinator + a thin facade. They are re-exported here so
-# existing importers (booley.harness.doctor, tests) and this module's own steps
-# keep resolving them by their original ``init_cmd`` names. F401 is suppressed
-# for this file (see pyproject) because a facade re-exports names it may not use.
+from booley.core.boundary import as_dict, as_str, require_dict
+from booley.core.host_shell import quote_arg
+from booley.fusesoc.projected_core_cleanup import (
+    PROJECTED_CORE_GLOB,
+    leftover_paths,
+    sweep_leftovers,
+)
 from booley.harness import image_lifecycle, nangate_pdk
 from booley.harness.bootstrap import (
     BootstrapResult,
@@ -99,7 +91,7 @@ from booley.harness.bootstrap import (
     parse_git_version,
     reconcile_bootstrap,
 )
-from booley.harness.setup import git_hooks
+from booley.harness.setup import git_repo_policy
 from booley.harness.setup import interactive as interactive_init
 from booley.harness.setup.common import (
     InitContext,
@@ -116,27 +108,7 @@ from booley.harness.setup.common import (
     skip,
     warn,
 )
-from booley.harness.setup.docker_image import (
-    DOCKER_IMAGE,
-    FLAVOR_IMAGES,
-    GHCR_IMAGE,
-    LABEL_FINGERPRINT,
-    _docker_build_image,
-    _docker_build_wheel,
-    _docker_check_only,
-    _docker_image_exists,
-    _docker_local_build,
-    _image_build_fingerprint,
-    _image_is_stale,
-    _image_label,
-    _iter_fingerprint_files,
-    _read_version,
-    _step_docker_image,
-    _try_pull_image,
-    source_fingerprint_mismatch,
-)
-from booley.harness.setup.git_hooks import (
-    _step_git_hooks,
+from booley.harness.setup.git_repo_policy import (
     _step_line_endings,
     _step_worktree_link_policy,
     _step_worktree_prune_guard,
@@ -151,76 +123,42 @@ from booley.harness.setup.line_endings import (
     pending_normalization_paths,
     sample_worktree_cleanliness,
 )
-from booley.harness.setup.plan import InitPlan, InitPlanBlockedError, InitPreconditionError
 from booley.harness.setup.project_git_hook_reconcile import (
     step_project_git_hooks as _step_project_git_hooks,
 )
 from booley.harness.setup.project_origin import read_project_origin
 from booley.harness.setup.scaffold import existing_design_files, step_scaffold
-from booley.harness.setup.skills import _deploy_skills
 from booley.harness.terminal_status import LineStatus, section_header, status_line
 from booley.presentation.colors import bold_amber, green, red, yellow
 from booley.projects.inventory import ProjectInventoryError, remember_project
-from booley.runtime import (
-    auth_token,
-    dashboard_tasks,
-    doctor_stamp,
-    project_repositories,
-    runtime_context,
-)
-from booley.runtime import devcontainer as dc
+from booley.runtime import auth_token, doctor_stamp, runtime_context, sandbox_spec, session
 from booley.runtime import host_docker as idk
-from booley.runtime import project_image as pi
-from booley.runtime.booley_dir import (
-    booley_dir_for_init,
-    init_booley_dir_scope,
-    own_booley_dir,
-    reset_cache,
-    resolve_booley_dir,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-)
-from booley.runtime.checkout_role import is_booley_qa_skill_path
-from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.docs_links import docs_url, sandbox_doc_path
-from booley.runtime.git import add_git_excludes, stealth_exclude_names
+from booley.runtime.git import add_git_excludes
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
-from booley.runtime.image_lifecycle import (
+from booley.runtime.images import (
+    DockerCapacityError,
     ImageLifecycleError,
     ImageRole,
-    InstalledImageContractError,
     LifecycleResult,
     PlanAction,
-    PreparedConvergence,
     ProjectImageScope,
     baked_project_requirements,
+    base_image_packages,
+    curated_overrides,
 )
-from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
-from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
-from booley.runtime.paths import skills_dir
-from booley.runtime.platform_paths import IS_WINDOWS, docker_mount_path
-from booley.runtime.project_gitignore import (
-    PROJECT_GITIGNORE,
-    PROJECT_GITIGNORE_PATTERNS,
-    missing_gitignore_patterns,
-)
-from booley.runtime.session_issuance import (
-    RuntimeSpecError,
-    SessionSpecInputs,
-    authorized_project_data_source,
-)
-from booley.runtime.timefmt import detect_host_timezone
+from booley.runtime.images import Intent as ImageLifecycleIntent
+from booley.runtime.images import Status as ImageLifecycleStatus
+from booley.runtime.init_plan import InitPlan, InitPreconditionError
+from booley.runtime.platform_paths import IS_WINDOWS
+from booley.runtime.session import RuntimeSpecError
 
 # ---------------------------------------------------------------------------
 # Layout constants
 # ---------------------------------------------------------------------------
 
 MIN_PY = (3, 11)
-
-# Output helpers (info/ok/skip/warn/err/banner), StepResult and InitContext now
-# live in booley.harness.setup.common and are re-exported at the top of this
-# module. DOCKER_IMAGE / GHCR_IMAGE / LABEL_FINGERPRINT moved to
-# booley.harness.setup.docker_image (likewise re-exported).
+NANGATE_PDK_NOT_REQUESTED = object()
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +189,7 @@ BOOLEY_TOML_SKELETON = f"""\
 # annotated TESTS_TEMPLATE.toml verbatim, which left the *example* test names
 # (`reset`, `basic`, `stress`) under a `[sim]` key in a real project. Doctor's
 # "tests.toml valid" check passes on that, so a half-finished setup read as
-# healthier than it was, and a simulate run would pin a test that never existed
+# healthier than it was, and a sim run would pin a test that never existed
 # (F-5). Scaffold nothing to declare instead; the template stays package data
 # for the booley-setup skill to read.
 TESTS_TOML_SKELETON = """\
@@ -268,13 +206,10 @@ METRICS_TOML_SKELETON = """\
 # metrics.toml - the Target Metrics that `booley measure` checks.
 #
 # Written by `booley init` with the default bounds only: they apply to a
-# `[<target>.sim]` or `[<target>.coverage]` table, and there is none yet, so
-# nothing is measured. `booley cheat --metrics` explains the file.
+# `[<target>.sim]` table, and there is none yet, so nothing is measured.
+# `booley cheat --metrics` explains the file.
 
 [defaults.sim]
-tests_failed_max = 0
-
-[defaults.coverage]
 tests_failed_max = 0
 """
 
@@ -288,16 +223,18 @@ def _backfill_config_skeletons(
     booley_dir: Path, ctx: InitContext, content: str = BOOLEY_TOML_SKELETON
 ) -> None:
     """Create missing config skeletons without guessing project-specific values."""
+    if not ctx.check_only:
+        booley_dir_parts.CONFIG_FOLDER.under(booley_dir).mkdir(parents=True, exist_ok=True)
     # Create-only configuration preserves Project-authored content.
     skeletons = {
-        "booley.toml": content,
-        "tests.toml": TESTS_TOML_SKELETON,
-        "metrics.toml": METRICS_TOML_SKELETON,
+        booley_dir_parts.BOOLEY_TOML: content,
+        booley_dir_parts.TESTS_TOML: TESTS_TOML_SKELETON,
+        booley_dir_parts.METRICS_TOML: METRICS_TOML_SKELETON,
     }
     added = [
-        name
-        for name, body in skeletons.items()
-        if guarded_write(booley_dir / name, body, dry_run=ctx.check_only, newline="\n")
+        entry.pattern
+        for entry, body in skeletons.items()
+        if guarded_write(entry.under(booley_dir), body, dry_run=ctx.check_only, newline="\n")
         is WriteOutcome.WRITTEN
     ]
     if not added:
@@ -309,83 +246,26 @@ def _backfill_config_skeletons(
     ok(f"added {len(added)} config skeleton file(s) under {booley_dir}")
 
 
-def _backfill_project_gitignore(booley_dir: Path, ctx: InitContext) -> None:
-    """Ensure ``.booley/.gitignore`` covers every required ignore pattern.
-
-    Pre-existing projects predate later ignore lines (``job_logs/``,
-    ``.runtime/``, ``worktrees/``).  Rather than only creating the file when it's
-    absent, we *self-heal*: any required pattern that isn't already present is
-    appended.  This is non-destructive — existing (possibly user-customised)
-    lines are never removed or reordered — but it means running ``booley init``
-    on an old project repairs a stale ignore list instead of silently leaving a
-    multi-GB ``.runtime/`` tree stage-able.
-    """
-    gitignore = booley_dir / ".gitignore"
-
-    if gitignore.is_symlink():
-        warn(f"refusing symlinked {gitignore}; ignore patterns not reconciled")
-        ctx.record("booley_dir", "warn", "refuse symlinked .gitignore")
-        return
-
-    if not gitignore.exists():
-        if ctx.check_only:
-            warn(f"would add {gitignore.name} (covers {', '.join(PROJECT_GITIGNORE_PATTERNS)})")
-            ctx.record("booley_dir", "warn", "would add .gitignore")
-            return
-        guarded_write(gitignore, PROJECT_GITIGNORE, newline="\n")
-        ok(f"added {gitignore} (ignores {', '.join(PROJECT_GITIGNORE_PATTERNS)})")
-        return
-
-    # File present — append only the patterns it's missing.  Compare against
-    # normalized lines so trailing whitespace, a missing final newline, or an
-    # anchored spelling doesn't cause a spurious duplicate.
-    existing = gitignore.read_text(encoding="utf-8")
-    missing = missing_gitignore_patterns(existing)
-    if not missing:
-        return
-
-    if ctx.check_only or ctx.preserve_tracked_content:  # the file may be tracked
-        warn(
-            f"would add {len(missing)} missing ignore pattern(s) to {gitignore.name}: {', '.join(missing)}"
-        )
-        ctx.record("booley_dir", "warn", "missing .gitignore patterns: " + ", ".join(missing))
-        return
-
-    prefix = "" if existing.endswith("\n") or not existing else "\n"
-    addition = (
-        prefix
-        + "\n# Added by booley init — transient Booley state.\n"
-        + "".join(f"{p}\n" for p in missing)
-    )
-    replace_regular_file(gitignore, (existing + addition).encode("utf-8"))
-    ok(f"added {len(missing)} missing ignore pattern(s) to {gitignore}: {', '.join(missing)}")
-
-
 FUSESOC_IGNORE_BODY = (
     "# Marker: FuseSoC's library scanner (and Booley's discover_cores) skip any\n"
     "# directory carrying this file. .booley/ holds transient git\n"
     "# worktrees whose .core copies share the project's VLNV — without this\n"
     "# marker FuseSoC's recursive --cores-root scan would let a stale worktree\n"
     "# core shadow the source at the Project Root and silently build the wrong RTL.\n"
-    "#\n"
-    "# One subtree is exempt BY DESIGN: cores/ (stealth authored cores).\n"
-    "# Booley scans it as a second root, so this marker never applies\n"
-    "# to it — do not drop a FUSESOC_IGNORE inside cores/ unless you mean to\n"
-    "# hide those cores from Booley too.\n"
 )
 
 
 def _backfill_fusesoc_ignore(booley_dir: Path, ctx: InitContext) -> None:
     """Ensure ``.booley/FUSESOC_IGNORE`` exists.
 
-    The load-bearing half of the worktree-shadowing fix: Booley's own
-    :func:`~booley.fusesoc.fusesoc_registry.discover_cores` skips ``.booley/``
-    structurally, but FuseSoC's ``--cores-root`` recursive scan is out of
-    Booley's code control — only this on-disk marker reaches it. Idempotent and
+    Protects FuseSoC runs started by hand from worktree ``.core`` copies: Booley's own
+    :func:`~booley.fusesoc.core_discovery.discover_cores` skips ``.booley/``
+    structurally and its setup hands the ignored directories to the launcher, but
+    a hand-started FuseSoC reads only this on-disk marker. Idempotent and
     self-healing so re-running ``booley init`` repairs a project that predates
     the fix (or one whose marker a user deleted).
     """
-    marker = booley_dir / "FUSESOC_IGNORE"
+    marker = booley_dir_parts.FUSESOC_IGNORE.under(booley_dir)
     outcome = guarded_write(marker, FUSESOC_IGNORE_BODY, dry_run=ctx.check_only, newline="\n")
     if outcome is WriteOutcome.REFUSED:
         # Without the marker FuseSoC would scan worktree .core copies and could build stale RTL.
@@ -401,39 +281,58 @@ def _backfill_fusesoc_ignore(booley_dir: Path, ctx: InitContext) -> None:
     ok(f"added {marker} (worktree cores stay out of FuseSoC's --cores-root scan)")
 
 
+def _secure_booley_dir(ctx: InitContext, target: Path) -> bool | None:
+    """Secure *target* to 0700 (check-only: report it); ``None`` when it cannot be inspected."""
+    if os.name == "nt" or stat.S_IMODE(target.stat().st_mode) == 0o700:
+        return False
+    if not ctx.check_only:
+        target.chmod(0o700)
+        ok(f"secured Booley Directory permissions on {target} to 0700")
+        return False
+    warn(f"would secure Booley Directory permissions on {target} to 0700")
+    if os.access(target, os.R_OK | os.X_OK):
+        return True
+    warn(
+        f"backfill report is incomplete: cannot inspect {target} "
+        "without changing directory permissions"
+    )
+    return None
+
+
+def _make_common_folder(ctx: InitContext, target: Path) -> None:
+    """Make ``common/`` holding its ``.gitignore`` in the Main Booley Directory.
+
+    State a skill writes there before any Booley writer runs then stays out of Git.
+    Also ensure any pre-existing ``t3-worktrees/`` folder holds its own ``.gitignore``
+    so retiring ``.booley/.gitignore`` never exposes existing worktrees to Git.
+    """
+    if not ctx.check_only and BooleyPaths.for_init(ctx.project_root).common_dir == target:
+        create_common_folder(target)
+        if booley_dir_parts.T3_WORKTREES.under(target).is_dir():
+            create_t3_worktrees_folder(target)
+
+
 def _step_booley_dir(ctx: InitContext) -> None:
     ctx.step_banner("Booley Directory")
     info(f"{'checking' if ctx.check_only else 'initializing'} project at {ctx.project_root}")
 
     # Init only ever creates/backfills .booley/ at the top-level repo dir
-    # it was pointed at — a DIRECT check, never a walk-up. resolve_booley_dir()
+    # it was pointed at — a DIRECT check, never a walk-up. BooleyPaths.from_ambient()
     # deliberately walks up to ancestors (so runtime lookups from inside worktrees
     # resolve), but that behavior is wrong for init's *creation* decision: a
     # sibling project's .booley/ one level up must not suppress scaffolding
     # for the repo the user actually ran init on.
-    target = booley_dir_for_init(ctx.project_root)
+    target = BooleyPaths.for_init(ctx.project_root).checkout_dir
 
     if target.is_dir():
-        permissions_pending = False
-        if os.name != "nt" and stat.S_IMODE(target.stat().st_mode) != 0o700:
-            if ctx.check_only:
-                warn(f"would secure Booley Directory permissions on {target} to 0700")
-                permissions_pending = True
-                if not os.access(target, os.R_OK | os.X_OK):
-                    warn(
-                        f"backfill report is incomplete: cannot inspect {target} "
-                        "without changing directory permissions"
-                    )
-                    ctx.record("booley_dir", "warn", "permissions need 0700")
-                    return
-            else:
-                target.chmod(0o700)
-                ok(f"secured Booley Directory permissions on {target} to 0700")
+        permissions_pending = _secure_booley_dir(ctx, target)
+        if permissions_pending is None:
+            ctx.record("booley_dir", "warn", "permissions need 0700")
+            return
         current(f"Booley Directory found at {target}")
         _backfill_config_skeletons(target, ctx)
-        _backfill_project_gitignore(target, ctx)
         _backfill_fusesoc_ignore(target, ctx)
-        _init_project_git_repo(target, ctx)  # self-heal an older stealth setup
+        _make_common_folder(ctx, target)
         if permissions_pending:
             ctx.record("booley_dir", "warn", "permissions need 0700")
         elif not any(r.name == "booley_dir" and r.status == "warn" for r in ctx.results):
@@ -449,15 +348,11 @@ def _step_booley_dir(ctx: InitContext) -> None:
     if os.name != "nt":
         target.chmod(0o700)
 
-    gitignore = target / ".gitignore"
-    guarded_write(gitignore, PROJECT_GITIGNORE, newline="\n")
-
     # booley.toml + tests.toml + metrics.toml skeletons (idempotent, never overwrites).
     _backfill_config_skeletons(target, ctx, "# booley-init-origin: port\n" + BOOLEY_TOML_SKELETON)
     _backfill_fusesoc_ignore(target, ctx)
-    _init_project_git_repo(target, ctx)
+    _make_common_folder(ctx, target)
 
-    reset_cache()
     ok(f"Booley Directory created at {target}")
     info(
         "  config skeletons created; run the booley-setup skill starting at "
@@ -466,104 +361,36 @@ def _step_booley_dir(ctx: InitContext) -> None:
     ctx.record("booley_dir", "ok", "created with config skeletons")
 
 
-def _init_project_git_repo(target: Path, ctx: InitContext) -> None:
-    """Give a stealth ``.booley/`` its own git repo (F-5, ADR 0036).
-
-    A stealth Booley Directory is excluded from the host repo via
-    ``.git/info/exclude``, so ADR 0036's "versioned by the Booley Directory's own
-    git repo" only holds if that repo exists — but init never created it, so a
-    fresh stealth setup was versioned *nowhere* until the user ran `git init` by
-    hand. Do it for them, guarded:
-
-    - only in stealth mode (explicit ``[stealth] enabled = true``: the setup
-      skill's hidden answer or ``--scaffold --stealth``; a fresh init skeleton
-      has no key, so a rerun after setup records the choice creates the repo), and
-    - only when ``target`` is not already its own git work tree (idempotent,
-      never touches an existing repo).
-
-    Staging/committing is left to the user or the booley-setup skill — an
-    auto-commit would need the stealth author-identity machinery and is not
-    what F-5 asked for.
-    """
-    if not stealth_enabled(ctx.project_root):
-        return
-    if project_repositories.is_git_worktree_root(target):
-        return  # already its own repo — leave it be
-    branch = project_repositories.inspect_symbolic_branch(ctx.project_root)
-    if branch.branch is None:
-        detail = branch.detail or "detached HEAD"
-        warn(
-            f"could not initialize inner git repo at {target}: outer Project "
-            f"branch is unavailable ({detail}); attach the outer checkout to a branch "
-            "and rerun `booley init`"
-        )
-        ctx.record("booley_dir", "warn", f"inner git branch unavailable: {detail}")
-        return
-    if ctx.check_only:
-        ctx.record("booley_dir", "warn", "would initialize inner git repository")
-        warn(f"would `git init -b {branch.branch}` {target} (stealth persistence)")
-        return
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(target), "init", "-q", "-b", branch.branch],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        warn(f"could not `git init` {target} on {branch.branch}: {exc}")
-        return
-    if result.returncode == 0:
-        ok(
-            f"initialized inner git repo at {target} on {branch.branch} "
-            "(versions stealth config/cores)"
-        )
-    else:
-        warn(f"could not `git init` {target}: {result.stderr.strip()}")
-
-
-def _step_core_projections(ctx: InitContext) -> None:
-    """Reconcile stealth core projections at the repository root."""
-    ctx.step_banner("stealth core projections")
-    enabled = projection_enabled(ctx.project_root)
-    cores = authoritative_cores(ctx.project_root)
+def _step_stealth_excludes(ctx: InitContext) -> None:
+    """Hide Booley's files from Git status and delete what older versions left."""
+    ctx.step_banner("Booley Git excludes")
     if ctx.check_only:
         try:
-            issues = projection_issues(ctx.project_root)
-        except (CoreProjectionError, OSError) as exc:
-            err(f"could not inspect stealth core projections: {exc}")
-            ctx.record("core_projections", "err", str(exc))
+            leftovers = leftover_paths(ctx.project_root)
+        except OSError as exc:
+            err(f"could not inspect files older Booley versions left: {exc}")
+            ctx.record("stealth_excludes", "err", str(exc))
             return
-        if issues:
-            warn(f"would reconcile projected cores: {', '.join(map(str, issues))}")
-            ctx.record("core_projections", "warn", f"{len(issues)} change(s)")
+        if leftovers:
+            warn(f"would remove {len(leftovers)} item(s) older Booley versions left")
+            ctx.record("stealth_excludes", "warn", f"{len(leftovers)} change(s)")
         else:
-            current("stealth core projections already reconciled")
-            ctx.record("core_projections", "current", "current")
+            current("no files left by older Booley versions")
+            ctx.record("stealth_excludes", "current", "current")
         return
 
-    # Explicit Stealth also hides the Booley Directory itself, so the hidden
-    # footprint holds even when the Interactive step returns early (offline).
-    add_git_excludes(
-        ctx.project_root,
-        [PROJECTED_CORE_GLOB, *stealth_exclude_names(ctx.project_root)]
-        if enabled
-        else [PROJECTED_CORE_GLOB],
-    )
+    add_git_excludes(ctx.project_root, [PROJECTED_CORE_GLOB])
     try:
-        result = reconcile_projected_cores(ctx.project_root)
-    except (CoreProjectionError, OSError) as exc:
-        err(f"could not reconcile stealth core projections: {exc}")
-        ctx.record("core_projections", "err", str(exc))
+        removed = sweep_leftovers(ctx.project_root)
+    except OSError as exc:
+        err(f"could not remove files older Booley versions left: {exc}")
+        ctx.record("stealth_excludes", "err", str(exc))
         return
-    changed = len(result.written) + len(result.removed)
-    if not enabled or not cores:
-        note = "stealth disabled" if not enabled else "no authored stealth cores"
-        skip(f"core projection inactive ({note})")
+    if removed:
+        ok(f"removed {len(removed)} item(s) older Booley versions left")
     else:
-        ok(f"projected {len(cores)} stealth core(s) into the repository root")
-    ctx.record("core_projections", "ok", f"{changed} change(s)")
+        current("no files left by older Booley versions")
+    ctx.record("stealth_excludes", "ok", f"{len(removed)} change(s)")
 
 
 # ---------------------------------------------------------------------------
@@ -573,29 +400,26 @@ def _step_core_projections(ctx: InitContext) -> None:
 
 @dataclass(frozen=True)
 class AgentSelection:
-    """The provider and billing policy that initialization must persist."""
+    """The billing policy initialization reports and, when it changes, persists."""
 
-    provider: str
-    #: The default Agent CLI's policy; ``auth_record`` below is the value to write.
-    auth: str
-    write_default: bool = False
-    #: One policy for every CLI, an ``[agent.auth]`` table, or ``None`` to leave it as recorded.
+    #: Every Agent CLI's policy in force after init, in ``AGENT_CLIS`` order; a CLI with
+    #: no recorded entry carries ``DEFAULT_AUTH`` here and nothing in ``auth_record``.
+    policies: Mapping[str, str]
+    #: One policy for every CLI, an ``[agent.auth]`` table, or ``None`` to write nothing.
     auth_record: str | dict[str, str] | None = None
-    #: The other allowed Agent CLIs with their policies, in ``[agent] clis`` order.
-    others: tuple[tuple[str, str], ...] = ()
-    #: The raw ``[models]`` table; its Specialist pins make another CLI required.
+    #: The raw ``[models]`` table; its Specialist pins make a CLI required.
     models: object = None
 
 
 def _agent_config_path(project_root: Path, *, seed: bool) -> Path:
     """Select the config path for full initialization or checkout-aware seeding."""
     if not seed:
-        return booley_dir_for_init(project_root) / "booley.toml"
+        return BooleyPaths.for_init(project_root).path(booley_dir_parts.BOOLEY_TOML)
     try:
-        booley_dir = resolve_checkout_booley_dir(project_root)
+        booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     except FileNotFoundError:
-        booley_dir = booley_dir_for_init(project_root)
-    return booley_dir / "booley.toml"
+        booley_dir = BooleyPaths.for_init(project_root).checkout_dir
+    return booley_dir_parts.BOOLEY_TOML.under(booley_dir)
 
 
 def _read_agent_selection(path: Path) -> tuple[DeclaredAgent, object]:
@@ -606,15 +430,12 @@ def _read_agent_selection(path: Path) -> tuple[DeclaredAgent, object]:
         data = tomllib.load(config_file)
     agent = require_dict(data.get("agent", {}), field="booley.toml [agent]")
     # A retired ``auth = "auto"`` is read, not refused: init replaces it.
-    return parse_agent_section(agent, keep_retired_auth=True), data.get("models")
+    declared = parse_agent_section(agent, keep_retired_auth=True)
+    retired_cli_keys(data)
+    return declared, data.get("models")
 
 
-def _prompt_agent_choice(
-    label: str,
-    choices: tuple[str, ...],
-    *,
-    default: str,
-) -> str | None:
+def _prompt_agent_choice(label: str, choices: tuple[str, ...], *, default: str) -> str | None:
     """Prompt for one choice; an empty answer takes the documented default."""
     options = "/".join(choice.replace("_", "-") for choice in choices)
     for _attempt in range(3):
@@ -633,35 +454,6 @@ def _prompt_agent_choice(
         info(f"choose one of: {options.replace('/', ', ')}")
     err(f"agent {label} selection aborted after 3 invalid answers")
     return None
-
-
-def _resolve_selection_value(
-    ctx: InitContext,
-    *,
-    name: str,
-    key: str,
-    configured: str | None,
-    requested: str | None,
-    choices: tuple[str, ...],
-    default: str,
-) -> tuple[str | None, bool]:
-    """Resolve one field and whether it must be added to booley.toml.
-
-    ``name`` is the flag and prompt label; ``key`` is the ``[agent]`` config key.
-    """
-    if configured is not None:
-        if requested is not None and requested != configured:
-            err(
-                f"--{name}={requested} conflicts with booley.toml [agent] "
-                f"{key}={configured!r}; edit the project config to change it"
-            )
-            return None, False
-        return configured, False
-    if requested is not None:
-        return requested, True
-    if ctx.interactive:
-        return _prompt_agent_choice(name, choices, default=default), True
-    return default, True
 
 
 def _detected_auth(cli: str) -> tuple[bool, bool]:
@@ -707,32 +499,32 @@ def _choose_auth(ctx: InitContext, cli: str) -> str | None:
     return detected_auth_policy(cli)
 
 
-def _recorded_auth(
-    declared: str | Mapping[str, str] | None, clis: tuple[str, ...]
-) -> dict[str, str]:
-    """The ``{cli: policy}`` entries ``[agent] auth`` records for *clis*."""
+def _recorded_auth(declared: str | Mapping[str, str] | None) -> dict[str, str]:
+    """The ``{cli: policy}`` entries ``[agent] auth`` records for each Agent CLI."""
     if isinstance(declared, str):
-        return dict.fromkeys(clis, declared)
-    return {cli: declared[cli] for cli in clis if declared and cli in declared}
+        return dict.fromkeys(AGENT_CLIS, declared)
+    return {cli: declared[cli] for cli in AGENT_CLIS if declared and cli in declared}
 
 
 def _resolve_auth(
     ctx: InitContext,
-    clis: tuple[str, ...],
     declared: str | Mapping[str, str] | None,
     requested: str | None,
     *,
     keep_visitor: bool,
+    fill: tuple[str, ...] = (),
 ) -> tuple[dict[str, str], str | dict[str, str] | None] | None:
     """Resolve each CLI's policy and the ``[agent] auth`` value to write, if any.
 
     A recorded value is kept, except the retired ``auto`` and, unless *keep_visitor* (a
-    Sandbox set up by hand), ``visitor``; those and a missing entry take the
-    ``--auth`` flag, else the policy detected from the CLI's credentials. The record is
-    one string when every CLI agrees, else an ``[agent.auth]`` table in ``clis`` order;
-    it is ``None`` when nothing changes. ``None`` overall: a conflict or aborted prompt.
+    Sandbox set up by hand), ``visitor``; those take the ``--auth`` flag, else the
+    policy detected from the CLI's credentials. A CLI with no entry takes ``--auth
+    api-key``, else (only for the CLIs in *fill*) its detected policy, else stays
+    missing, which bills the subscription. The record is ``None`` when nothing was
+    written, one string when it applies to every CLI, else an ``[agent.auth]`` table of
+    the written entries. ``None`` overall: a conflict or aborted prompt.
     """
-    recorded = _recorded_auth(declared, clis)
+    recorded = _recorded_auth(declared)
     dropped = (RETIRED_AUTH,) if keep_visitor else (RETIRED_AUTH, VISITOR_AUTH)
     kept = {cli: policy for cli, policy in recorded.items() if policy not in dropped}
     if requested is not None and any(policy != requested for policy in kept.values()):
@@ -741,62 +533,49 @@ def _resolve_auth(
             f"auth={declared!r}; edit the project config to change it"
         )
         return None
-    policies = dict(kept)
-    for cli in clis:
-        if cli not in policies:
+    written: dict[str, str] = {}
+    for cli in AGENT_CLIS:
+        if cli in kept:
+            continue
+        if cli in recorded:
             chosen = requested or _choose_auth(ctx, cli)
-            if chosen is None:
-                return None
-            policies[cli] = chosen
-    policies = {cli: policies[cli] for cli in clis}
-    if policies == recorded:
+        elif requested == "api_key":
+            chosen = requested
+        elif cli in fill:
+            chosen = _choose_auth(ctx, cli)
+        else:
+            continue
+        if chosen is None:
+            return None
+        written[cli] = chosen
+    policies = {cli: written.get(cli) or kept.get(cli, DEFAULT_AUTH) for cli in AGENT_CLIS}
+    if not written:
         return policies, None
-    values = set(policies.values())
-    return policies, next(iter(values)) if len(values) == 1 else policies
+    values = set(written.values())
+    if isinstance(declared, Mapping) or len(values) != 1:
+        return policies, written
+    return policies, next(iter(values))
 
 
 def _resolve_agent_selection(
-    ctx: InitContext,
-    args: argparse.Namespace,
-    config_path: Path,
+    ctx: InitContext, args: argparse.Namespace, config_path: Path
 ) -> AgentSelection | None:
-    """Resolve flags, config, prompts, detected credentials, and documented defaults.
+    """Resolve the ``--auth`` flag, the recorded policy, prompts and detected credentials.
 
-    On the host a recorded ``visitor`` is replaced like a missing ``auth``.
+    On the host a recorded ``visitor`` is replaced like a retired ``auto``.
     """
     try:
         declared, models = _read_agent_selection(config_path)
-    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, ValueError, tomllib.TOMLDecodeError, BackendConfigError) as exc:
         err(f"cannot select an agent from {config_path}: {exc}")
         ctx.record("agent_config", "err", "invalid booley.toml")
         return None
-    provider, write_default = _resolve_selection_value(
-        ctx,
-        name="provider",
-        key="default",
-        configured=declared.default,
-        requested=getattr(args, "provider", None),
-        choices=("claude", "codex"),
-        default="claude",
-    )
-    if provider is None:
-        ctx.record("agent_config", "err", "agent selection aborted")
-        return None
-    resolved = _resolve_auth(
-        ctx,
-        declared.clis or (provider,),
-        declared.auth,
-        getattr(args, "auth", None),
-        keep_visitor=False,
-    )
+    resolved = _resolve_auth(ctx, declared.auth, getattr(args, "auth", None), keep_visitor=False)
     if resolved is None:
         ctx.record("agent_config", "err", "agent selection aborted")
         return None
     policies, record = resolved
-    others = tuple((cli, policy) for cli, policy in policies.items() if cli != provider)
-    return AgentSelection(
-        provider, policies.get(provider, DEFAULT_AUTH), write_default, record, others, models
-    )
+    return AgentSelection(policies, record, models)
 
 
 def _insert_agent_fields(content: str, fields: Mapping[str, str | dict[str, str]]) -> str:
@@ -832,25 +611,15 @@ def _insert_agent_fields(content: str, fields: Mapping[str, str | dict[str, str]
     return document.as_string()
 
 
-def _auth_label(selection: AgentSelection) -> str:
-    """The ``provider/auth`` text for results; a per-CLI table lists every CLI's policy."""
-    auth = selection.auth_record
-    return f"{selection.provider}/{encode_cli_policies(auth) if isinstance(auth, dict) else selection.auth}"
-
-
 def _step_agent_config(ctx: InitContext, selection: AgentSelection, path: Path) -> bool:
-    """Persist a complete [agent] choice before auth checks and Session seeding."""
-    ctx.step_banner("agent provider and authentication policy")
-    label = _auth_label(selection)
-    fields: dict[str, str | dict[str, str]] = {}
-    if selection.write_default:
-        fields["default"] = selection.provider
-    if selection.auth_record is not None:
-        fields["auth"] = selection.auth_record
-    if not fields:
-        skip(f"using existing [agent] {label}")
+    """Persist a changed [agent] auth policy before auth checks and Session seeding."""
+    ctx.step_banner("agent authentication policy")
+    label = encode_cli_policies(selection.policies)
+    if selection.auth_record is None:
+        skip(f"no [agent] auth to record; billing {label}")
         ctx.record("agent_config", "skip", label)
         return True
+    fields: dict[str, str | dict[str, str]] = {"auth": selection.auth_record}
     if path.is_symlink():
         # Same verdict for a dry run and a real run: a link is never written through.
         err(f"cannot persist agent selection: refusing symlinked {path}")
@@ -860,10 +629,13 @@ def _step_agent_config(ctx: InitContext, selection: AgentSelection, path: Path) 
         warn(f"would record [agent] {label} in {path}")
         ctx.record("agent_config", "warn", label)
         return True
-    if not path.parent.is_dir():
-        err(f"cannot persist agent selection: Booley Directory is missing at {path.parent}")
+    config_folder_name = booley_dir_parts.CONFIG_FOLDER.pattern.rstrip("/")
+    booley_dir = path.parent.parent if path.parent.name == config_folder_name else path.parent
+    if not booley_dir.is_dir():
+        err(f"cannot persist agent selection: Booley Directory is missing at {booley_dir}")
         ctx.record("agent_config", "err", "Booley Directory missing")
         return False
+    path.parent.mkdir(parents=True, exist_ok=True)
     content = path.read_text(encoding="utf-8") if path.is_file() else ""
     updated = _insert_agent_fields(content, fields)
     try:
@@ -880,8 +652,7 @@ def _step_agent_config(ctx: InitContext, selection: AgentSelection, path: Path) 
 def _detect_auth_mode(provider: str, policy: str) -> str | None:
     """The auth mode *provider*'s agents would actually run (and bill) under.
 
-    Resolved with the agent CLI's own precedence (env API key first, then the
-    rotation-free token, then the refreshing login file — see
+    Resolved with the agent CLI's own precedence (see
     :func:`auth_token.effective_credential`), NOT by mere presence of the login
     file: with both an exported API key and a subscription login, the key is
     what bills, and reporting "subscription" here would misstate that.
@@ -903,22 +674,16 @@ def _check_provider_creds(provider: str, auth_mode: str, policy: str) -> None:
 
 
 def _step_auth(
-    ctx: InitContext,
-    selection: AgentSelection,
-    *,
-    skip_credentials: bool = False,
+    ctx: InitContext, selection: AgentSelection, *, skip_credentials: bool = False
 ) -> None:
     ctx.step_banner("agent authentication")
-    info(f"configured agent: {selection.provider}/{selection.auth}")
+    info(f"agent auth: {encode_cli_policies(selection.policies)}")
     if skip_credentials:
         skip("credential check skipped by --skip-credentials")
         ctx.record("auth", "skip", "credential check skipped")
         return
-    pieces = {
-        cli: _report_cli_auth(cli, policy)
-        for cli, policy in ((selection.provider, selection.auth), *selection.others)
-    }
-    required = required_agent_clis(selection.provider, selection.models)
+    pieces = {cli: _report_cli_auth(cli, policy) for cli, policy in selection.policies.items()}
+    required = required_agent_clis(selection.models)
     unavailable = any(
         piece.endswith(" unavailable") and (cli in required or not ctx.check_only)
         for cli, piece in pieces.items()
@@ -932,14 +697,21 @@ def _step_auth(
 
 def _report_cli_auth(cli: str, policy: str) -> str:
     """Report one allowed CLI's credential; the record piece for it."""
+    from booley.runtime import runtime_context
+
+    if policy == "subscription" and not runtime_context.inside_session_runtime():
+        info(
+            f"{cli}: subscription sign-in happens inside the Sandbox "
+            f"({auth_token.missing_credential_fix(cli, 'subscription')})"
+        )
+        return f"{cli}/subscription (in Sandbox)"
     mode = _detect_auth_mode(cli, policy)
     if mode:
         ok(f"detected {mode} auth for {cli}")
         _check_provider_creds(cli, mode, policy)
         return f"{cli}/{mode}"
-    key_var = "ANTHROPIC_API_KEY" if cli == "claude" else "OPENAI_API_KEY"
-    login = "claude login" if cli == "claude" else "codex login"
-    warn(f"no {policy} auth available for {cli} — set {key_var} or run '{login}' as appropriate")
+    fix = auth_token.missing_credential_fix(cli, policy)
+    warn(f"no {policy} auth available for {cli} — {fix}")
     return f"{cli}/{policy} unavailable"
 
 
@@ -949,18 +721,7 @@ def _report_cli_auth(cli: str, policy: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _load_sandbox_config(toml_path: Path) -> dict:
-    """Read the ``[sandbox]`` table from booley.toml, or {} if unreadable."""
-    if toml_path.is_file():
-        try:
-            with toml_path.open("rb") as f:
-                return tomllib.load(f).get("sandbox", {}) or {}
-        except (OSError, tomllib.TOMLDecodeError):
-            return {}
-    return {}
-
-
-def _report_project_requirements(project_root: Path, *, query_base_image: bool) -> None:
+def report_project_requirements(project_root: Path, *, query_base_image: bool) -> None:
     """Warn about ``pip_requirements`` lines the Project image leaves out (#2574).
 
     One warning per skipped or dropped line. With ``query_base_image``, also
@@ -998,10 +759,10 @@ def _report_curated_overrides(kept: list[str]) -> None:
     Advisory by contract: if the base image can't be queried (not built yet,
     docker unavailable) there is simply nothing to say.
     """
-    base_versions = pi.base_image_packages()
+    base_versions = base_image_packages()
     if not base_versions:
         return
-    for req, name, base_version in pi.curated_overrides(kept, base_versions):
+    for req, name, base_version in curated_overrides(kept, base_versions):
         info(f"pin '{req}' overrides the base image's {name}=={base_version} (project wins)")
 
 
@@ -1015,15 +776,11 @@ def _warn_on_live_session_on_old_image(ctx: InitContext, image: str) -> None:
     (the devcontainer-image-drift trap, one door over). Advisory only: killing a
     live session out from under the user is not init's call.
     """
-    # Deferred import: session_runtime is the container-lifecycle module and it
-    # imports back into init_cmd (project_sandbox_image), so keep it lazy.
-    from booley.runtime import session_runtime as sr
-
-    for name in sr.sessions_on_stale_image(ctx.project_root, image):
+    for name in session.sessions_on_stale_image(ctx.project_root, image):
         warn(
             f"the running Sandbox '{name}' was created from the previous "
             f"{image} image and keeps serving it — this rebuild is invisible inside "
-            f"it. To restart it on the image just built, {sr.stale_image_advice(ctx.project_root, name)}."
+            f"it. To restart it on the image just built, {session.stale_image_advice(ctx.project_root)}."
         )
 
 
@@ -1065,7 +822,7 @@ def _step_image_lifecycle(
     scope = ProjectImageScope(ctx.project_root)
     try:
         if report_requirements:
-            _report_project_requirements(
+            report_project_requirements(
                 ctx.project_root, query_base_image=intent is not ImageLifecycleIntent.CHECK
             )
         result = image_lifecycle.reconcile_planned(scope, intent, verbose=ctx.verbose)
@@ -1109,381 +866,54 @@ def inspect_refreshable_runtime_image(project_root: Path) -> None:
     """Reject a user-managed Sandbox Image before refresh causes downtime."""
     lifecycle_plan = image_lifecycle.plan(ProjectImageScope(project_root))
     if lifecycle_plan.nodes[0].role is ImageRole.EXTERNAL:
-        # Deferred import: session_runtime imports back into init_cmd.
-        from booley.runtime import session_runtime as sr
-
         raise RuntimeError(
             "the selected Sandbox Image cannot use managed refresh: it is externally managed; "
-            + sr.sandbox_remedy(project_root)
+            + session.sandbox_remedy(project_root)
         )
 
 
-def _dashboard_enabled(booley_dir: Path) -> bool:
-    from booley.runtime.dashboard_tasks import enabled
-
-    return enabled(booley_dir)
-
-
-def _project_sandbox_config(
-    project_root: Path, project_data_source: Path | None = None
-) -> SandboxConfig:
-    """Return the project's parsed ``[sandbox]`` table (defaults when absent).
-
-    Parsed through ``_parse_sandbox_config`` so legacy tier tables /
-    ``memory_tiers`` keys get their retirement warning here too.
-    """
-    from booley.config.agent import _parse_sandbox_config
-
-    toml_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
-    if not toml_path.is_file():
-        return SandboxConfig()
-    try:
-        with toml_path.open("rb") as f:
-            data = tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError):
-        return SandboxConfig()
-    return _parse_sandbox_config(data)
-
-
-def _project_mask_paths(project_root: Path, project_data_source: Path | None = None) -> list[str]:
-    """Validated ``[sandbox].mask_paths`` — workspace subtrees to hide.
-
-    Workspace-root-relative POSIX paths the Sandbox must NOT see
-    (oracle artifacts, competing lanes, private notes): each becomes a
-    read-only bind of an always-empty host dir over the path's container view
-    (both views, for a ``.booley/`` subtree — see
-    :func:`booley.runtime.devcontainer._mask_mounts`). An invalid knob is
-    reported and ignored AS A WHOLE. A partially applied mask list would leave
-    the user believing a path is
-    hidden when it is not, which is worse than masking nothing loudly.
-    """
-    toml_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
-    raw = _load_sandbox_config(toml_path).get("mask_paths")
-    error = dc.mask_paths_error(raw)
-    if error:
-        err(f"{error} — no paths will be masked from the container")
-        return []
-    return list(raw or [])
-
-
-def _mask_source_dir() -> Path:
-    """Host path of the always-empty dir ``mask_paths`` binds over targets.
-
-    Lives under Booley's per-user config dir (beside the ``booley auth``
-    store) so it is host-global, never inside a workspace, and can never
-    accumulate content of its own. Pure path math — ``_step_sandbox``
-    mkdirs it right before writing the spec, because docker's ``--mount``
-    (unlike ``-v``) refuses a missing bind source at container create.
-    """
-    return auth_token.config_dir() / "empty-mask"
-
-
-def _select_agent_app(project_root: Path, project_data_source: Path | None = None) -> str:
-    """Return the project's declared agent app, never one inferred from the host."""
-    config_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
-    if config_path.is_file():
-        import tomllib
-
-        # `_credential_plans` read this file first, so an unreadable or malformed one
-        # has already stopped the step.
-        with config_path.open("rb") as config_file:
-            config = tomllib.load(config_file)
-        agent = config.get("agent", {})
-        provider = parse_agent_section(agent if isinstance(agent, dict) else {}).default
-        if provider in AGENT_CLIS:
-            return provider
-    return dc.APP_NONE
-
-
-def _report_seeded_mounts(
-    auth_apps: list[str],
-    seeding_config: bool,
-    host_skills: list[tuple[str, str]],
-    mask_paths: list[str],
-) -> None:
+def _report_seeded_mounts(mounts: session.SandboxMounts) -> None:
     """Print the ``ok`` lines for what the seeded devcontainer spec mounts."""
-    for app in auth_apps:
-        ok(f"mounting {app} auth token read-only")
-    if seeding_config:
-        ok("seeding ~/.claude.json (carries feature-gate grants, e.g. Fable)")
-    if host_skills:
+    if mounts.host_skills:
         ok(
-            f"mounting {len(host_skills)} host skill(s) read-only "
-            f"({', '.join(name for name, _ in host_skills)})"
+            f"mounting {len(mounts.host_skills)} host skill(s) read-only "
+            f"({', '.join(mounts.host_skills)})"
         )
-    if mask_paths:
+    if mounts.mask_paths:
         ok(
-            f"masking {len(mask_paths)} path(s) from the container: "
-            f"{', '.join(mask_paths)} (read-only empty binds over /work — and "
-            f"over {dc.BOOLEY_DIR_TARGET} for .booley subtrees)"
+            f"masking {len(mounts.mask_paths)} path(s) from the container: "
+            f"{', '.join(mounts.mask_paths)} (read-only empty binds over /work)"
         )
 
 
-def _resolve_host_skills_sources(
-    project_root: Path, project_data_source: Path | None = None
-) -> list[tuple[str, str]]:
-    """Return ``(name, docker_source)`` pairs for the user's HOST agent skills.
+def report_mask_paths_warning(
+    mounts: session.SandboxMounts, ctx: InitContext | None = None
+) -> None:
+    """Report an ignored ``mask_paths`` knob."""
+    if mounts.mask_paths_warning:
+        err(mounts.mask_paths_warning)
+        if ctx is not None:
+            ctx.record("mask_paths", "err", mounts.mask_paths_warning)
 
-    Gated on ``[sandbox] mount_host_skills``. Scans the two host skill dirs an
-    agent app reads — ``~/.claude/skills`` (Claude) and ``~/.agents/skills``
-    (Codex) — and, for every entry that resolves to a real skill directory
-    (has a ``SKILL.md``), returns its REAL path for a read-only bind. Symlinks
-    are resolved on the host here precisely because the container never mounts
-    their targets: binding ``~/.claude/skills`` (all symlinks in a typical
-    install) verbatim would dangle every entry.
 
-    Booley's own built-ins are excluded two ways — by name and by resolved
-    path under the packaged skills dir — so the in-image copy is never shadowed
-    by a stale host symlink, and the container's built-ins always win. Entries
-    are de-duplicated by skill name (first dir scanned wins) and by real path.
+def current_interactive_spec(project_root: Path, image_id: str | None) -> sandbox_spec.SandboxSpec:
+    """The spec ``booley init`` would issue now, pinned to *image_id*.
+
+    It writes nothing: it builds through the same preparation as init and refresh, so
+    it may probe the image with a short-lived container. Every failure to build it
+    is reported as ``RuntimeSpecError``.
     """
-    raw = _load_sandbox_config(
-        resolve_toml(project_data_source or authorized_project_data_source(project_root))
-    )
-    if not bool(raw.get("mount_host_skills", False)):
-        return []
-
-    home = Path.home()
-    builtin_dir = skills_dir().resolve() if skills_dir().is_dir() else None
-    builtin_names = {d.name for d in skills_dir().iterdir()} if builtin_dir else set()
-
-    pairs: list[tuple[str, str]] = []
-    seen_names: set[str] = set(builtin_names)
-    seen_paths: set[Path] = set()
-    # Claude's dir first, then Codex's — a name in both resolves to Claude's copy.
-    for skills_dir_host in (home / ".claude" / "skills", home / ".agents" / "skills"):
-        if not skills_dir_host.is_dir():
-            continue
-        for entry in sorted(skills_dir_host.iterdir()):
-            if entry.name in seen_names:
-                continue
-            try:
-                real = entry.resolve(strict=True)  # follows symlinks; skips dangling
-            except (OSError, RuntimeError):
-                continue
-            if not real.is_dir() or not (real / "SKILL.md").is_file():
-                continue
-            # A host link into the packaged skills dir is a built-in already baked
-            # into the image — never re-mount it from the host.
-            if builtin_dir and (real == builtin_dir or builtin_dir in real.parents):
-                continue
-            if is_booley_qa_skill_path(real):
-                continue
-            if real in seen_paths:
-                continue
-            seen_names.add(entry.name)
-            seen_paths.add(real)
-            pairs.append((entry.name, docker_mount_path(real)))
-    return pairs
-
-
-def _devcontainer_is_tracked(project_root: Path) -> bool:
-    """True if ``.devcontainer/`` is tracked by git (must not be clobbered)."""
     try:
-        result = subprocess.run(
-            ["git", "-C", str(project_root), "ls-files", "--", ".devcontainer"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return False
-    return result.returncode == 0 and bool(result.stdout.strip())
-
-
-_NANGATE_PDK_NOT_REQUESTED = object()
-
-
-@dataclass(frozen=True, slots=True)
-class _SandboxSpecSources:
-    project_root: Path
-    app: str
-    nangate_pdk_root: Path | object
-    runtime_image_id: str | None
-    credential_plans: tuple[auth_token.CredentialPlan, ...]
-    host_skills: tuple[tuple[str, str], ...]
-    mask_paths: tuple[str, ...]
-    project_data_source: Path
-    memory: str
-    memory_swap: str
-    dashboard: bool
-    timezone: str
-    legacy_subscription_clis: frozenset[str] = frozenset()
-
-    def build(self, inputs: SessionSpecInputs) -> dict:
-        if inputs.project_data_source != self.project_data_source:
-            raise RuntimeError(
-                "authorized Booley Directory changed during specification preparation"
+        spec, _ = session.rebuild_sandbox_spec(
+            session.IssuanceRequest(
+                project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
             )
-        trusted_eda_mounts = list(inputs.trusted_eda_mounts)
-        if isinstance(self.nangate_pdk_root, Path):
-            trusted_eda_mounts.append(
-                (docker_mount_path(self.nangate_pdk_root), nangate_pdk.CONTAINER_ROOT)
-            )
-        return dc.build_devcontainer_spec(
-            self.app,
-            cli_seeds=[_cli_seeds(plan) for plan in self.credential_plans],
-            image=self.runtime_image_id or pi.project_sandbox_image(self.project_root),
-            booley_dir_source=docker_mount_path(inputs.project_data_source),
-            project_id=dc.canonical_project_id(self.project_root),
-            mcp_start_command=dc.mcp_post_start_command(),
-            memory=self.memory,
-            memory_swap=self.memory_swap,
-            dashboard=self.dashboard,
-            host_skills=list(self.host_skills),
-            trusted_eda_mounts=trusted_eda_mounts,
-            protected_devcontainer_source=docker_mount_path(
-                self.project_root.resolve() / ".devcontainer"
-            ),
-            fixed_container_env=dict(inputs.fixed_container_environment) or None,
-            mask_paths=list(self.mask_paths),
-            mask_source=docker_mount_path(_mask_source_dir()) if self.mask_paths else "",
-            local_timezone=self.timezone,
-            egress=inputs.egress,
-            legacy_clis=self.legacy_subscription_clis,
-        )
-
-
-def _legacy_subscription_clis(project_root: Path) -> frozenset[str]:
-    """The CLIs whose on-disk spec mounts the pre-shared ``-subscription`` state volume.
-
-    A missing, unreadable or non-JSON spec has none.
-    """
-    try:
-        spec = json.loads(dc.devcontainer_path(project_root).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return frozenset()
-    mounts = as_str_list((as_dict(spec, default={}) or {}).get("mounts"))
-    return dc.legacy_subscription_clis(mounts, dc.canonical_project_id(project_root))
-
-
-def _cli_seeds(plan: auth_token.CredentialPlan) -> dc.CliSeeds:
-    """The docker-path sources behind one Agent CLI's credential plan."""
-
-    def source(path: Path | None) -> str | None:
-        return docker_mount_path(path) if path else None
-
-    return dc.CliSeeds(
-        plan,
-        login_source=source(plan.subscription_seed),
-        token_source=source(plan.token_seed),
-        config_source=source(plan.config_seed),
-        gateway_env=_gateway_env_keys(plan),
-    )
-
-
-def _gateway_env_keys(plan: auth_token.CredentialPlan) -> tuple[str, ...]:
-    """The host gateway variables a Codex-on-the-gateway plan forwards; none otherwise."""
-    if plan.app != "codex" or plan.policy != GATEWAY_AUTH:
-        return ()
-    try:
-        return gateway_forwarded_keys(os.environ)
-    except GatewayConfigError as exc:
-        raise RuntimeSpecError(
-            f"Codex uses the gateway: {exc}; export the gateway settings before issuing the Sandbox"
-        ) from exc
-
-
-def _credential_plans(
-    app: str, project_root: Path, source: Path
-) -> tuple[auth_token.CredentialPlan, ...]:
-    """One plan per Agent CLI the Project allows, each under its own ``[agent.auth]`` policy.
-
-    ``none`` gets its single plan under the default policy, which only carries that
-    policy into the spec. A CLI whose host credentials conflict with its policy
-    (for example an ambiguous ``~/.claude.json``) fails the whole issuance, naming it.
-    """
-    from booley.config.agent import project_credential_policies
-
-    found = project_credential_policies(project_root, booley_dir=source, selected=app)
-    if app in auth_token.CREDENTIALS and app not in found.clis:
-        raise RuntimeSpecError(
-            f"{app} is not in [agent] clis {list(found.clis)}; add it there or choose a listed CLI"
-        )
-    # ``none`` seeds nothing, so its single plan only carries the default policy.
-    clis = found.clis if app in found.clis else (app,)
-    plans = []
-    for cli in clis:
-        policy = found.policies.get(cli, found.policies[found.default])
-        try:
-            plans.append(auth_token.credential_plan(cli, policy))
-        except ValueError as exc:
-            raise RuntimeSpecError(
-                f"{cli} credentials conflict with auth = '{policy}': {exc}; remove the conflict"
-            ) from exc
-    return tuple(plans)
-
-
-def _sandbox_spec_sources(
-    ctx: InitContext,
-    nangate_pdk_root: Path | object,
-    agent_app: str | None,
-    runtime_image_id: str | None,
-) -> _SandboxSpecSources:
-    source = authorized_project_data_source(ctx.project_root)
-    app = agent_app or _select_agent_app(ctx.project_root, source)
-    sandbox = _project_sandbox_config(ctx.project_root, source)
-    memory_swap = ""
-    if sandbox.memory:
-        try:
-            host = pi.probe_docker_host_memory(
-                runtime_image_id or pi.project_sandbox_image(ctx.project_root)
-            )
-        except pi.DockerImageError as exc:
-            raise RuntimeSpecError(str(exc)) from exc
-        memory_swap = memory_swap_limit(sandbox.memory, sandbox.swap, host.swap_bytes)
-    return _SandboxSpecSources(
-        credential_plans=_credential_plans(app, ctx.project_root, source),
-        project_root=ctx.project_root,
-        app=app,
-        nangate_pdk_root=nangate_pdk_root,
-        runtime_image_id=runtime_image_id,
-        host_skills=tuple(_resolve_host_skills_sources(ctx.project_root, source)),
-        mask_paths=tuple(_project_mask_paths(ctx.project_root, source)),
-        project_data_source=source,
-        memory=sandbox.memory,
-        memory_swap=memory_swap,
-        dashboard=_dashboard_enabled(source),
-        timezone=detect_host_timezone(),
-        legacy_subscription_clis=_legacy_subscription_clis(ctx.project_root),
-    )
-
-
-def _current_sandbox_spec_sources(project_root: Path, image_id: str | None) -> _SandboxSpecSources:
-    """The sources ``booley init`` and Sandbox refresh build the spec from today.
-
-    Nangate is mounted exactly when its cache is ready, and the agent app is the
-    ``[agent]`` default (``agent_app=None``), as in both callers.
-    """
-    root = nangate_pdk.cache_root() if nangate_pdk.is_ready() else _NANGATE_PDK_NOT_REQUESTED
-    return _sandbox_spec_sources(
-        InitContext(project_root=project_root, force=False, verbose=False),
-        root,
-        None,
-        image_id,
-    )
-
-
-def current_interactive_spec(project_root: Path, image_id: str | None) -> dict:
-    """The sealed spec ``booley init`` would write now, pinned to *image_id*.
-
-    It writes nothing: it builds through the same sources and ``preview`` as init and
-    refresh, so it may probe the image with a short-lived container. Every failure to
-    build it is reported as ``RuntimeSpecError``.
-    """
-    from booley.runtime import session_issuance
-
-    try:
-        sources = _current_sandbox_spec_sources(project_root, image_id)
-        prepared = session_issuance.preview(
-            project_root, sources.build, expected_image_id=image_id
         )
     except RuntimeSpecError:
         raise
     except (RuntimeError, OSError, ValueError) as exc:
         raise RuntimeSpecError(str(exc)) from exc
-    return prepared.spec
+    return spec
 
 
 def _report_sandbox_state(ctx: InitContext, plan: interactive_init.InteractiveInitPlan) -> None:
@@ -1497,30 +927,23 @@ def _report_sandbox_state(ctx: InitContext, plan: interactive_init.InteractiveIn
 
 
 def _report_sandbox_changes(
-    ctx: InitContext,
-    sources: _SandboxSpecSources,
-    changes: interactive_init.InteractiveInitChanges,
+    ctx: InitContext, changes: interactive_init.InteractiveInitChanges
 ) -> None:
     if not changes.changed:
         current("Sandbox specification, issuance, and exclusions are current")
         ctx.record("interactive", "current", "current")
         return
+    mounts = changes.mounts
     if changes.issued:
-        path = dc.devcontainer_path(ctx.project_root)
-        ok(f"wrote {path.relative_to(ctx.project_root)} (app={sources.app})")
-        _report_seeded_mounts(
-            [plan.app for plan in sources.credential_plans if plan.subscription_seed],
-            any(plan.config_seed for plan in sources.credential_plans),
-            list(sources.host_skills),
-            list(sources.mask_paths),
-        )
+        ok(f"issued Sandbox spec (app={mounts.agent_app})")
+        _report_seeded_mounts(mounts)
     if changes.relay_removed:
         ok("removed orphaned license relay from unlicensed Project")
     if changes.runtime_reconciled:
         ok("reconciled stopped Sandbox resources from their prior issuance")
     if changes.exclusions_changed:
         ok("reconciled Sandbox git exclusions (info/exclude); existing exclusions retained")
-    notes = [f"app={sources.app}"]
+    notes = [f"app={mounts.agent_app}"]
     if changes.issuance.license_profile is not None:
         notes.append("license-relay-image:present")
     ctx.record("interactive", "ok", ", ".join(notes))
@@ -1531,15 +954,11 @@ def _sandbox_precondition_failed(
     nangate_pdk_root: Path | object | None,
     *,
     init_will_create_booley_dir: bool = False,
+    sandbox_image_available: bool = True,
+    sandbox_image_pending: bool = False,
 ) -> bool:
-    if _devcontainer_is_tracked(ctx.project_root):
-        err(".devcontainer/ is tracked by git — refusing to clobber it")
-        info("  the Sandbox is unavailable for this repo until it is removed")
-        ctx.record("interactive", "err", "tracked .devcontainer")
-        return True
     if _init_owned_booley_dir_missing(
-        ctx,
-        init_will_create_booley_dir=init_will_create_booley_dir,
+        ctx, init_will_create_booley_dir=init_will_create_booley_dir
     ):
         warn("would seed the Sandbox after creating the private Booley Directory")
         ctx.record("interactive", "warn", "Booley Directory would be created first")
@@ -1548,18 +967,22 @@ def _sandbox_precondition_failed(
         err("Sandbox not seeded because the Nangate45 setup download failed")
         ctx.record("interactive", "err", "Nangate45 cache unavailable")
         return True
+    if not sandbox_image_available:
+        err("Sandbox not seeded because the Sandbox Image is unavailable")
+        ctx.record("interactive", "err", "Sandbox Image unavailable")
+        return True
+    if sandbox_image_pending:
+        warn("would seed the Sandbox after reconciling the Sandbox Image")
+        ctx.record("interactive", "warn", "Sandbox Image would be reconciled first")
+        return True
     return False
 
 
-def _init_owned_booley_dir_missing(
-    ctx: InitContext,
-    *,
-    init_will_create_booley_dir: bool,
-) -> bool:
+def _init_owned_booley_dir_missing(ctx: InitContext, *, init_will_create_booley_dir: bool) -> bool:
     """Return whether full init owns the one unavailable Booley Directory source."""
     if not ctx.check_only or not init_will_create_booley_dir:
         return False
-    target = booley_dir_for_init(ctx.project_root)
+    target = BooleyPaths.for_init(ctx.project_root).checkout_dir
     configured = os.environ.get("BOOLEY_DIR")
     candidate = Path(configured).expanduser() if configured else target
     if not candidate.is_absolute() or candidate != target:
@@ -1574,18 +997,17 @@ def _init_owned_booley_dir_missing(
 
 
 def _inspect_sandbox_plan(
-    ctx: InitContext,
-    request: interactive_init.InteractiveInitRequest,
+    ctx: InitContext, request: session.IssuanceRequest
 ) -> interactive_init.InteractiveInitPlan | None:
     from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
-    from booley.runtime import session_issuance, session_runtime
+    from booley.runtime import session
 
     try:
         return interactive_init.inspect(request)
-    except (session_issuance.RuntimeSpecError, RelayDockerError) as exc:
+    except (session.RuntimeSpecError, RelayDockerError) as exc:
         detail = str(exc)
-        err(f"commercial EDA authorization failed closed: {detail}")
-    except session_runtime.SessionError as exc:
+        err(f"Sandbox authorization failed closed: {detail}")
+    except session.SessionError as exc:
         detail = str(exc)
         err(f"could not reconcile the Sandbox: {detail}")
     ctx.record("interactive", "err", detail)
@@ -1593,17 +1015,16 @@ def _inspect_sandbox_plan(
 
 
 def _apply_sandbox_plan(
-    ctx: InitContext,
-    plan: interactive_init.InteractiveInitPlan,
+    ctx: InitContext, plan: interactive_init.InteractiveInitPlan
 ) -> interactive_init.InteractiveInitChanges | None:
-    from booley.runtime import session_issuance, session_runtime
+    from booley.runtime import session
 
     try:
         return interactive_init.apply(plan, force=ctx.force)
-    except session_issuance.RuntimeSpecError as exc:
+    except session.RuntimeSpecError as exc:
         detail = str(exc)
         err(f"could not issue Sandbox specification: {detail}")
-    except session_runtime.SessionError as exc:
+    except session.SessionError as exc:
         detail = str(exc)
         err(f"could not reconcile the Sandbox: {detail}")
     ctx.record("interactive", "err", detail)
@@ -1613,49 +1034,43 @@ def _apply_sandbox_plan(
 def _step_sandbox(
     ctx: InitContext,
     *,
-    nangate_pdk_root: Path | object | None = _NANGATE_PDK_NOT_REQUESTED,
-    agent_app: str | None = None,
+    nangate_pdk_root: Path | object | None = NANGATE_PDK_NOT_REQUESTED,
     runtime_image_id: str | None = None,
     init_will_create_booley_dir: bool = False,
+    sandbox_image_available: bool = True,
+    sandbox_image_pending: bool = False,
 ) -> None:
-    """Seed the untracked devcontainer spec + long-lived Docker objects (ADR 0018)."""
-    ctx.step_banner("Sandbox (Reopen in Container)")
+    """Issue the Sandbox spec and ensure the long-lived Docker objects (ADR 0018)."""
+    ctx.step_banner("Sandbox")
     if _sandbox_precondition_failed(
         ctx,
         nangate_pdk_root,
         init_will_create_booley_dir=init_will_create_booley_dir,
+        sandbox_image_available=sandbox_image_available,
+        sandbox_image_pending=sandbox_image_pending,
     ):
         return
 
-    try:
-        sources = _sandbox_spec_sources(ctx, nangate_pdk_root, agent_app, runtime_image_id)
-    except RuntimeSpecError as exc:
-        detail = str(exc)
-        err(f"Sandbox authorization failed closed: {detail}")
-        ctx.record("interactive", "err", detail)
-        return
-    request = interactive_init.InteractiveInitRequest(
-        project_root=ctx.project_root,
-        build_spec=sources.build,
-        expected_image_id=runtime_image_id,
-        mask_source=_mask_source_dir() if sources.mask_paths else None,
+    request = session.IssuanceRequest(
+        ctx.project_root,
+        runtime_image_id,
+        nangate_pdk_root=nangate_pdk_root if isinstance(nangate_pdk_root, Path) else None,
     )
     plan = _inspect_sandbox_plan(ctx, request)
     if plan is None:
         return
-    for notice in plan.dashboard_tasks.notices:
-        info(notice)
+    report_mask_paths_warning(plan.preview.mounts, ctx)
     if ctx.check_only or (not plan.pending_details and not ctx.force):
         _report_sandbox_state(ctx, plan)
         return
     changes = _apply_sandbox_plan(ctx, plan)
     if changes is None:
         return
-    _report_sandbox_changes(ctx, sources, changes)
+    _report_sandbox_changes(ctx, changes)
 
 
 def _step_sandbox_files(ctx: InitContext) -> None:
-    """Reconcile the Dashboard task and Interactive excludes without a Sandbox.
+    """Reconcile the Interactive excludes without a Sandbox.
 
     These are the Project-file parts of the Sandbox: no Docker, no Sandbox
     Issuance. Records nothing when everything is current, and nothing in check-only.
@@ -1664,21 +1079,13 @@ def _step_sandbox_files(ctx: InitContext) -> None:
         return
     root = ctx.project_root
     try:
-        excludes_changed = add_git_excludes(root, interactive_init.exclude_names(root))
-        transaction = dashboard_tasks.reconcile(root, authorized_project_data_source(root))
-    except (OSError, RuntimeError, RuntimeSpecError) as exc:
+        excludes_changed = add_git_excludes(root, interactive_init.EXCLUDE_NAMES)
+    except (OSError, RuntimeError) as exc:
         err(f"could not reconcile Sandbox files: {exc}")
         ctx.record("interactive_files", "err", str(exc))
         return
     if excludes_changed:
         ok("reconciled Sandbox git exclusions (info/exclude); existing exclusions retained")
-    for notice in transaction.plan.notices:
-        info(notice)
-    for diagnostic in transaction.plan.diagnostics:
-        warn(diagnostic)
-    if transaction.plan.diagnostics:
-        ctx.record("interactive_files", "warn", "; ".join(transaction.plan.diagnostics))
-    elif excludes_changed or transaction.applied:
         ctx.record("interactive_files", "ok", "reconciled")
 
 
@@ -1705,10 +1112,7 @@ def _build_setup_step_lines() -> tuple[tuple[str, str], ...]:
         "project": "records project name, sources, configs",
         "agents": "writes the project's AGENTS.md guide",
     }
-    heads = {
-        "project": "Step 2 (project config)",
-        "agents": "Step 3 (AGENTS.md)",
-    }
+    heads = {"project": "Step 2 (project config)", "agents": "Step 3 (AGENTS.md)"}
     for flow in SETUP_WIRED_FLOWS:
         heads[flow] = f"Step 2 ({flow.replace('_', ' ')})"
         what[flow] = f"configure [flows.{flow}] and its .core Target metadata"
@@ -1738,16 +1142,13 @@ def _setup_step_done(key: str, project_root: Path, data: dict) -> bool:
         name = project.get("name", "") if isinstance(project, dict) else ""
         return bool(str(name).strip())
     if key == "agents":
-        return (project_root / ".booley" / "AGENTS.md").is_file()
+        return booley_dir_parts.AGENTS_MD.under(project_root / BOOLEY_DIR_NAME).is_file()
     raw_flows = data.get("flows")
     flows = raw_flows if isinstance(raw_flows, dict) else {}
-    from booley.targets.flow_names import LEGACY_TO_CANONICAL, config_section
+    from booley.targets.flow_names import config_section
 
     section = config_section(flows, key)
-    section_present = key in flows or any(
-        old in flows and new == key for old, new in LEGACY_TO_CANONICAL.items()
-    )
-    if not section_present:
+    if key not in flows:
         return False
     if section.get("enabled") is False:
         return True
@@ -1770,7 +1171,9 @@ def _outstanding_setup_steps(project_root: Path) -> list[str]:
         for key, line in _SETUP_STEP_LINES
         if not (
             key == "agents"
-            and read_project_origin(booley_dir_for_init(project_root) / "booley.toml")
+            and read_project_origin(
+                BooleyPaths.for_init(project_root).path(booley_dir_parts.BOOLEY_TOML)
+            )
             == "scaffold"
         )
         and not _setup_step_done(key, project_root, data)
@@ -1785,9 +1188,15 @@ def _print_configured_advisory(ctx: InitContext) -> None:
     left is verification — and the doctor stamp already knows whether that has
     happened recently, so say which.
     """
-    if read_project_origin(booley_dir_for_init(ctx.project_root) / "booley.toml") == "scaffold":
+    if (
+        read_project_origin(
+            BooleyPaths.for_init(ctx.project_root).path(booley_dir_parts.BOOLEY_TOML)
+        )
+        == "scaffold"
+    ):
         info("This scaffold Project is already configured; every enabled Flow is wired.")
-        info("Optional guide: AGENTS.md. Verify with `booley doctor --deep` in the container.")
+        info("Optional guide: AGENTS.md. Verify with `booley doctor --deep` in a")
+        info("T3 Code thread's terminal on the main checkout.")
     else:
         info("This project is already configured — booley.toml is populated, AGENTS.md is")
         info(
@@ -1796,7 +1205,7 @@ def _print_configured_advisory(ctx: InitContext) -> None:
     print()
     try:
         advisory = doctor_stamp.check_stamp_advisory(
-            resolve_common_booley_dir(ctx.project_root), ctx.project_root
+            BooleyPaths.from_ambient(ctx.project_root).common_dir, ctx.project_root
         )
     except (FileNotFoundError, OSError):
         advisory = None  # advisory by contract — never let the stamp break init
@@ -1815,16 +1224,19 @@ def _print_configured_advisory(ctx: InitContext) -> None:
 _PUBLISHED_PROJECT_ORIGIN_PREFIX = "github.com/boldaxolotl/booley-prj-"
 
 #: Paths (relative to the Booley Directory) where a new untracked file changes
-#: the published setup — an added core is a new Target. Untracked files
+#: the published setup. Untracked files
 #: elsewhere are ignored on purpose: init writes its own (``.managed/``)
 #: and ordinary use leaves reports and notes behind, so counting
 #: them would flip the send-off on the first re-run.
-_PUBLISHED_PROJECT_SETUP_PATHS = ("tests.toml", "AGENTS.md", "cores")
+_PUBLISHED_PROJECT_SETUP_PATHS = (
+    booley_dir_parts.TESTS_TOML.pattern,
+    booley_dir_parts.AGENTS_MD.pattern,
+    booley_dir_parts.CORES.pattern.rstrip("/"),
+)
 
-#: Tracked files a pristine checkout may differ in, as git pathspecs: init
-#: appends its transient-state rules to ``.gitignore``, and ``booley.toml`` is
-#: compared by content instead (see ``_published_config_unchanged``).
-_PUBLISHED_PROJECT_INIT_OWNED = (":(exclude).gitignore", ":(exclude)booley.toml")
+#: Tracked files a pristine checkout may differ in, as git pathspecs:
+#: ``booley.toml`` is compared by content instead (see ``_published_config_unchanged``).
+_PUBLISHED_PROJECT_INIT_OWNED = (f":(exclude){booley_dir_parts.BOOLEY_TOML.pattern}",)
 
 
 def _normalize_git_origin(origin: str) -> str:
@@ -1894,15 +1306,17 @@ def _published_config_unchanged(booley_dir: Path) -> bool:
     """Whether booley.toml still says what the published commit says.
 
     Compared by parsed content with ``[agent]`` left out, not by bytes: init
-    records the user's provider and auth choice there when the published file
-    leaves them open, and that choice must not turn a pristine checkout into a
+    records the user's auth choice there when the published file
+    leaves it open, and that choice must not turn a pristine checkout into a
     "modified" one.
     """
-    published = _query_project_git(booley_dir, "show", "HEAD:./booley.toml")
+    published = _query_project_git(
+        booley_dir, "show", f"HEAD:./{booley_dir_parts.BOOLEY_TOML.pattern}"
+    )
     if published is None:
         return False
     try:
-        current = (booley_dir / "booley.toml").read_text(encoding="utf-8")
+        current = booley_dir_parts.BOOLEY_TOML.under(booley_dir).read_text(encoding="utf-8")
         return _without_agent_table(current) == _without_agent_table(published)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         # Unreadable config is the ordinary send-off's problem to report.
@@ -1941,8 +1355,10 @@ def _is_published_project(project_root: Path) -> bool:
     the origin lacks, and the published files are unchanged.
     """
     try:
-        booley_dir = resolve_booley_dir(project_root)
+        booley_dir = BooleyPaths.from_ambient(project_root).checkout_dir
     except FileNotFoundError:
+        return False
+    if not booley_dir.is_dir():
         return False
     if not _has_published_project_origin(booley_dir):
         return False
@@ -1966,15 +1382,10 @@ def _print_published_advisory(ctx: InitContext) -> None:
     subject = f"preconfigured {name} Project" if name else "preconfigured Project"
     info(f"This is the {subject} — the booley-setup skill does not apply.")
     print()
-    info(f"  * Open the {ctx.project_root.name} folder in VS Code")
-    info('  * In the popup notification, choose "Reopen in Container"')
-    info('    No popup? Press F1 (or Ctrl+Shift+P) and run "Dev Containers: Reopen in Container"')
-    # Only some published Projects ship a post-setup hook; naming a script
-    # that is not there would send the user to a "No such file" error.
-    booley_dir = resolve_booley_dir(ctx.project_root)
-    if (booley_dir / "hooks" / "post-setup.sh").is_file():
-        info("  * In the container, run `bash .booley/hooks/post-setup.sh`")
-    info("  * Then run `booley doctor --deep`; use booley-heal if it reports warnings")
+    info("  * Run `booley session up` here on the host and open the pairing link it prints")
+    info("  * In T3 Code, start a thread on the main checkout")
+    info("  * Then run `booley doctor --deep` in that thread's terminal; use")
+    info("    booley-heal if it reports warnings")
 
 
 def _failed_step_names(ctx: InitContext) -> list[str]:
@@ -2006,14 +1417,17 @@ def _print_success_advisory(ctx: InitContext, *, published: bool, scaffolded: bo
     if published:
         _print_published_advisory(ctx)
         return "published"
-    origin = read_project_origin(booley_dir_for_init(ctx.project_root) / "booley.toml")
+    origin = read_project_origin(
+        BooleyPaths.for_init(ctx.project_root).path(booley_dir_parts.BOOLEY_TOML)
+    )
     outstanding = _outstanding_setup_steps(ctx.project_root)
     if scaffolded or (origin == "scaffold" and outstanding):
         if scaffolded:
             info("Scaffolded starter project; finish greenfield setup with `/booley-setup new`.")
         info("Next: run `/booley-setup new` in your agent chat here on the host (or continue")
-        info("it, if it ran this scaffold); it tells you when to Reopen in Container and")
-        info("runs the Doctor gate there.")
+        info("it, if it ran this scaffold); it tells you when to run `booley session up`,")
+        info("open its pairing link and continue in a T3 Code thread, and runs the Doctor")
+        info("gate there.")
         info("AGENTS.md is optional; commit the scaffolded files before verification.")
         if outstanding:
             info("Check the current enabled Flow wiring and Project configuration.")
@@ -2040,7 +1454,8 @@ def _print_success_advisory(ctx: InitContext, *, published: bool, scaffolded: bo
 def _print_planned_scaffold_advisory() -> None:
     info("After applying the scaffold, the greenfield route would be:")
     info("  * Run `/booley-setup new` in your agent chat here on the host; it tells you when")
-    info("    to Reopen in Container and runs the Doctor gate there")
+    info("    to run `booley session up`, open its pairing link and continue in a T3 Code")
+    info("    thread, and runs the Doctor gate there")
     info("No scaffold files were written by this check.")
 
 
@@ -2073,29 +1488,17 @@ def _step_advisories(ctx: InitContext) -> None:
 
 def _step_project_trackability(ctx: InitContext) -> None:
     """Advise on effective exclusions after full Project reconciliation."""
-    from booley.runtime.project_trackability import (
-        STEALTH_UNSET,
-        STEALTH_UNSET_FIX,
-        fix,
-        inspect_project_trackability,
-        unrecorded_stealth_exclusions,
-    )
+    from booley.runtime.project_trackability import fix, inspect_project_trackability
 
-    selected = booley_dir_for_init(ctx.project_root)
-    if stealth_enabled(ctx.project_root, booley_dir=selected):
-        return
+    selected = BooleyPaths.for_init(ctx.project_root).checkout_dir
     ctx.step_banner("Project trackability")
-    unrecorded = unrecorded_stealth_exclusions(ctx.project_root, selected)
-    for name in unrecorded:
-        warn(STEALTH_UNSET.format(name=name))
-        hint(STEALTH_UNSET_FIX)
     inspection = inspect_project_trackability(ctx.project_root, selected)
     for group in inspection.ignored:
         warn(group.message)
-        hint(fix())
+        hint(fix(ctx.project_root))
     for error in inspection.errors:
         warn(error)
-    problems = len(unrecorded) + len(inspection.ignored) + len(inspection.errors)
+    problems = len(inspection.ignored) + len(inspection.errors)
     ctx.record(
         "project_trackability",
         "warn" if problems else "ok",
@@ -2147,6 +1550,12 @@ _SUMMARY_STATUS = {
 }
 
 
+_SESSION_UP_NEXT = (
+    "Next: run `booley session up`, open the pairing link it prints and start a\n"
+    "T3 Code thread on the main checkout."
+)
+
+
 def _print_summary(ctx: InitContext) -> int:
     banner("Summary")
     exit_code = 0
@@ -2184,12 +1593,7 @@ def _print_summary(ctx: InitContext) -> int:
         print(green("Booley base setup complete."))
     elif advisory.detail == "published":
         print(green("Booley setup complete — this preconfigured Project is ready."))
-        folder = ctx.project_root.name
-        print(green(f"Next: open the {folder} folder in VS Code and use its popup notification"))
-        print(
-            green('to choose "Reopen in Container". No popup? Press F1 (or Ctrl+Shift+P) and run')
-        )
-        print(green('"Dev Containers: Reopen in Container".'))
+        print(green(_SESSION_UP_NEXT))
     elif advisory.detail == "scaffold":
         print(green("Booley base setup complete. Next: `/booley-setup new` in your agent chat"))
         print(green("here on the host."))
@@ -2198,14 +1602,15 @@ def _print_summary(ctx: InitContext) -> int:
         print(green("chat here on the host (or `/booley-setup` to port an existing design)."))
     elif advisory.detail == "configured":
         print(green("Booley setup complete — this project is ready."))
-        print(green('Next: open this repo in VS Code and choose "Reopen in Container".'))
+        print(green(_SESSION_UP_NEXT))
     else:
         # Setup starts with the skill's plan phase, which runs on the HOST; the
         # skill itself says when to move into the container (only its execution
         # steps need the Sandbox toolchain).
         print(green("Booley base setup complete. Run the booley-setup skill from your agent"))
         print(green("chat here on the host — it plans setup with you first, then tells you"))
-        print(green('when to "Reopen in Container" for the remaining steps.'))
+        print(green("when to run `booley session up`, open its pairing link and continue in a"))
+        print(green("T3 Code thread."))
     return exit_code
 
 
@@ -2226,8 +1631,8 @@ BOOLEY_MASCOT = r"""
 def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> None:
     """Create/repair the root AGENTS.md & CLAUDE.md links, host-side (F-13).
 
-    The Booley Directory lives at ``/booley`` inside the Sandbox, so
-    a link written relative to that mount dangles on the host. A host-side
+    The Booley Directory is ``/work/.booley`` inside the Sandbox, so
+    a link written to that absolute path dangles on the host. A host-side
     editor or agent then reads no guidance at all. ``ensure_guidance_links``
     targets a repo-local path valid on both host and runtime and falls back to a
     hardlink/copy where Windows forbids symlinks.
@@ -2236,8 +1641,8 @@ def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> N
     """
     ctx.step_banner("guidance links")
 
-    booley_dir = booley_dir_for_init(ctx.project_root)
-    if not (booley_dir / "AGENTS.md").is_file():
+    booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
+    if not booley_dir_parts.AGENTS_MD.under(booley_dir).is_file():
         skip("no AGENTS.md yet — run the booley-setup skill (Step 3, guidance)")
         ctx.record("guidance_links", "skip", "no guidance file")
         return
@@ -2276,19 +1681,30 @@ def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> N
         ctx.record("guidance_links", "warn", "link failed")
         return
 
-    ok(f"root guidance links point at {booley_dir / 'AGENTS.md'}")
+    ok(f"root guidance links point at {booley_dir_parts.AGENTS_MD.under(booley_dir)}")
     for link in links:
         info(f"  {link.name}")
     ctx.record("guidance_links", "ok", f"{len(links)} link(s)")
 
 
-def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
-    """Seed only the Sandbox devcontainer for this folder/worktree.
+def _reject_seed_external_booley_dir(ctx: InitContext) -> bool:
+    """Refuse an external host ``BOOLEY_DIR`` before ``--seed`` does any image work."""
+    try:
+        session.reject_external_booley_dir(ctx.project_root)
+    except session.RuntimeSpecError as exc:
+        err(str(exc))
+        ctx.record("interactive", "err", str(exc))
+        return False
+    return True
+
+
+def _run_seed(ctx: InitContext) -> int:
+    """Seed only the Sandbox for this folder/worktree.
 
     Used for each worktree: the long-lived
     Docker objects are global (re-ensured idempotently here), but each session
-    folder needs its own untracked ``.devcontainer/`` and exclude entry, since a
-    folder without the seeded config will not offer "Reopen in Container".
+    folder needs its own issued record, since a folder without one has no
+    Sandbox spec.
     """
     observed = _step_image_lifecycle(ctx, intent=ImageLifecycleIntent.CHECK)
     if observed is None or observed.status is ImageLifecycleStatus.STALE:
@@ -2302,11 +1718,14 @@ def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
     if not ctx.check_only and sys.stdout.isatty():
         print(section_header(f"Seeding the Sandbox for {ctx.project_root}"))
         print()
-    if "BOOLEY_DIR" not in os.environ and not own_booley_dir(ctx.project_root).is_dir():
-        _step_sandbox(ctx, agent_app=selection.provider)
+    if (
+        "BOOLEY_DIR" not in os.environ
+        and not (Path(os.path.normpath(ctx.project_root.absolute())) / BOOLEY_DIR_NAME).is_dir()
+    ):
+        _step_sandbox(ctx)
         return _print_summary(ctx)
-    pdk_root = nangate_pdk.cache_root() if nangate_pdk.is_ready() else None
-    _step_sandbox(ctx, nangate_pdk_root=pdk_root, agent_app=selection.provider)
+    pdk_root = nangate_pdk.ready_cache_root()
+    _step_sandbox(ctx, nangate_pdk_root=pdk_root)
     return _print_summary(ctx)
 
 
@@ -2336,7 +1755,7 @@ def _init_context(args: argparse.Namespace, project_root: Path) -> InitContext:
 def _line_ending_booley_dir(project_root: Path) -> Path | None:
     """Resolve Booley Directory only when init has materialized or found it."""
     try:
-        return resolve_booley_dir(project_root)
+        return BooleyPaths.from_ambient(project_root).checkout_dir
     except FileNotFoundError:
         return None
 
@@ -2364,15 +1783,15 @@ def _release_guidance_for_line_endings(
     """
     if ctx.check_only or booley_dir is None:
         return _GuidanceRelease(False)
-    canon = booley_dir / "AGENTS.md"
+    canon = booley_dir_parts.AGENTS_MD.under(booley_dir)
     try:
         if not canon.is_file() or canon.stat().st_nlink < 2:
             return _GuidanceRelease(False)
         pending = pending_normalization_paths(ctx.project_root, booley_dir)
         if not any(path.is_file() and path.samefile(canon) for path in pending):
             return _GuidanceRelease(False)
-        detached = detach_guidance_hardlinks(ctx.project_root, canon.parent)
-        stuck = remaining_guidance_hardlinks(ctx.project_root, canon.parent)
+        detached = detach_guidance_hardlinks(ctx.project_root, booley_dir)
+        stuck = remaining_guidance_hardlinks(ctx.project_root, booley_dir)
     except OSError as exc:
         warn(f"could not release guidance hardlinks for line-ending repair: {exc}")
         return _GuidanceRelease(False)
@@ -2388,7 +1807,7 @@ def _sample_line_ending_baseline(ctx: InitContext) -> dict[Path, bool | None] | 
     """
     if ctx.check_only:
         return None
-    booley_dir = booley_dir_for_init(ctx.project_root)
+    booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
     return sample_worktree_cleanliness(
         ctx.project_root, booley_dir if booley_dir.is_dir() else None
     )
@@ -2428,8 +1847,8 @@ def _step_line_endings_and_guidance(
 
 def _plan_existing_guidance(ctx: InitContext) -> tuple[InitPlan | None, bool]:
     """Inspect existing guidance links and report whether init may proceed."""
-    booley_dir = booley_dir_for_init(ctx.project_root)
-    if not (booley_dir / "AGENTS.md").is_file():
+    booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
+    if not booley_dir_parts.AGENTS_MD.under(booley_dir).is_file():
         return None, True
     try:
         guidance_plan = plan_guidance_links(ctx.project_root, booley_dir)
@@ -2486,44 +1905,25 @@ def _reconcile_initialized_image(ctx: InitContext) -> LifecycleResult | None:
     return _step_image_lifecycle(ctx, report_requirements=True)
 
 
-def _step_retire_superseded_images(ctx: InitContext, result: LifecycleResult | None) -> None:
-    """Remove images this init superseded, now that the reissued keeper no longer pins them."""
-    if result is None or not result.superseded:
-        return
-    from booley.runtime.image_lifecycle import cleanup_owned_images
-
-    try:
-        retained = cleanup_owned_images(ctx.project_root)
-    except ImageLifecycleError as exc:
-        warn(f"superseded Sandbox Images kept: {exc}")
-        ctx.record("superseded_images", "warn", str(exc))
-        return
-    kept = [line for line in retained if line.startswith(result.superseded)]
-    for line in kept:
-        warn(f"superseded Sandbox Image {line}")
-    if kept:
-        ctx.record("superseded_images", "warn", "some superseded Sandbox Images were kept")
-    else:
-        ok("removed superseded Sandbox Images: " + ", ".join(result.superseded))
-        ctx.record("superseded_images", "ok", "removed superseded Sandbox Images")
-
-
 def _selected_runtime_image_id(result: LifecycleResult | None) -> str | None:
-    """Return the verified image identity suitable for Session issuance."""
+    """Return the resolved local image ID suitable for probing and Sandbox Issuance."""
     if result is None or result.status not in {
         ImageLifecycleStatus.CURRENT,
         ImageLifecycleStatus.CHANGED,
+        ImageLifecycleStatus.EXTERNAL,
     }:
         return None
     return result.selected_id
 
 
-def _sandbox_git_version(image_id: str | None) -> tuple[int, int, int] | None:
+def sandbox_git_version(image_id: str | None) -> tuple[int, int, int] | None:
     """Probe the selected Sandbox Image without treating failure as capability."""
     if image_id is None:
         return None
     try:
-        result = idk._run_docker(["run", "--rm", image_id, "git", "--version"], timeout=15)
+        result = idk.run_docker(
+            ["run", "--rm", "--pull=never", "--entrypoint=git", image_id, "--version"], timeout=15
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     return parse_git_version(result.stdout) if result.returncode == 0 else None
@@ -2531,7 +1931,7 @@ def _sandbox_git_version(image_id: str | None) -> tuple[int, int, int] | None:
 
 def _step_worktree_policies(ctx: InitContext, facts: ProjectFacts) -> None:
     """Reconcile pruning safety and the two-sided worktree-link policy."""
-    booley_dir = booley_dir_for_init(ctx.project_root)
+    booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
     _step_worktree_prune_guard(ctx, booley_dir=booley_dir)
     _step_worktree_link_policy(
         ctx,
@@ -2541,25 +1941,13 @@ def _step_worktree_policies(ctx: InitContext, facts: ProjectFacts) -> None:
     )
 
 
-def _step_agent_unset(ctx: InitContext) -> bool:
-    """Note that no source names a default Agent CLI; booley.toml stays untouched."""
-    ctx.step_banner("agent provider and authentication policy")
-    info("no default Agent CLI in booley.toml or BOOLEY_AGENT_APP; left unset")
-    ctx.record("agent_config", "skip", "default Agent CLI left unset")
-    return True
-
-
 def _initialize_project_configuration(
-    ctx: InitContext,
-    selection: AgentSelection | None,
-    agent_config_path: Path,
+    ctx: InitContext, selection: AgentSelection, agent_config_path: Path
 ) -> bool:
     """Prepare the Directory before allowing agent configuration writes."""
     _step_booley_dir(ctx)
     if any(result.name == "booley_dir" and result.status == "err" for result in ctx.results):
         return False
-    if selection is None:
-        return _step_agent_unset(ctx)
     return _step_agent_config(ctx, selection, agent_config_path)
 
 
@@ -2569,8 +1957,9 @@ class ProjectFacts:
 
     #: Git version inside the Sandbox Image; ``None`` when unknown.
     sandbox_git_version: tuple[int, int, int] | None
-    #: Check-only found the Sandbox Image stale, so ``sandbox_git_version`` is not
-    #: yet known: init would rebuild the image before probing it.
+    #: The Sandbox Image is unreconciled (stale, failed, or without a verified
+    #: image ID, outside user-managed external images), so ``sandbox_git_version``
+    #: is not yet known until the image is reconciled.
     sandbox_image_pending: bool = False
 
 
@@ -2578,13 +1967,12 @@ class ProjectFacts:
 class ProjectInitialization:
     """Inputs of one :func:`initialize_project` run, besides the step context."""
 
-    #: ``None`` records no default Agent CLI (a Sandbox with no declared or environment source).
-    agent: AgentSelection | None
+    agent: AgentSelection
     agent_config_path: Path
     #: Called once, after the Booley Directory content steps and before Git integration.
     host_facts: Callable[[], ProjectFacts]
-    #: Also reconcile the Dashboard task and Interactive excludes (host init leaves
-    #: them to its Sandbox Issuance step, which owns their preconditions).
+    #: Also reconcile the Interactive excludes (host init leaves them to its Sandbox
+    #: Issuance step, which owns their preconditions).
     reconcile_interactive_files: bool = True
     guidance_plan: InitPlan | None = None
     line_ending_baseline: Mapping[Path, bool | None] | None = None
@@ -2599,9 +1987,8 @@ def initialize_project(ctx: InitContext, request: ProjectInitialization) -> bool
     """
     if not _initialize_project_configuration(ctx, request.agent, request.agent_config_path):
         return False
-    _step_core_projections(ctx)
+    _step_stealth_excludes(ctx)
     facts = request.host_facts()
-    _step_git_hooks(ctx)
     _step_project_git_hooks(ctx)
     _step_worktree_policies(ctx, facts)
     _step_line_endings_and_guidance(ctx, request.guidance_plan, request.line_ending_baseline)
@@ -2645,19 +2032,26 @@ class _HostPreparation:
     image_result: LifecycleResult | None = None
     runtime_image_id: str | None = None
 
+    @property
+    def sandbox_image_pending(self) -> bool:
+        return (
+            self.ctx.check_only
+            and self.image_result is not None
+            and self.image_result.status is ImageLifecycleStatus.STALE
+        )
+
     def facts(self) -> ProjectFacts:
         """Authenticate, fetch the PDK and reconcile the image; return what Git needs."""
         _step_auth(self.ctx, self.selection, skip_credentials=self.skip_credentials)
         self.pdk_root = nangate_pdk.cache_root()
         self.image_result = _reconcile_initialized_image(self.ctx)
         self.runtime_image_id = _selected_runtime_image_id(self.image_result)
-        pending = (
-            self.ctx.check_only
-            and self.image_result is not None
-            and self.image_result.status is ImageLifecycleStatus.STALE
+        pending = self.image_result is None or (
+            self.image_result.status is not ImageLifecycleStatus.EXTERNAL
+            and self.runtime_image_id is None
         )
         return ProjectFacts(
-            _sandbox_git_version(self.runtime_image_id), sandbox_image_pending=pending
+            sandbox_git_version(self.runtime_image_id), sandbox_image_pending=pending
         )
 
 
@@ -2672,7 +2066,7 @@ def _run_project_init_steps(
     if getattr(args, "seed", False):
         if not _step_agent_config(ctx, selection, agent_config_path):
             return _print_summary(ctx)
-        return _run_seed(ctx, selection)
+        return _run_seed(ctx)
 
     line_ending_baseline = _sample_line_ending_baseline(ctx)  # before any Project write
 
@@ -2694,11 +2088,11 @@ def _run_project_init_steps(
     _step_sandbox(
         ctx,
         nangate_pdk_root=host.pdk_root,
-        agent_app=selection.provider,
         runtime_image_id=host.runtime_image_id,
         init_will_create_booley_dir=True,
+        sandbox_image_available=host.image_result is not None,
+        sandbox_image_pending=host.sandbox_image_pending,
     )
-    _step_retire_superseded_images(ctx, host.image_result)
     _step_project_inventory(ctx)
     _step_project_trackability(ctx)
     _step_advisories(ctx)
@@ -2707,8 +2101,7 @@ def _run_project_init_steps(
 
 
 def _reconcile_init_bootstrap(
-    ctx: InitContext,
-    args: argparse.Namespace,
+    ctx: InitContext, args: argparse.Namespace
 ) -> BootstrapResult | None:
     """Reconcile Host Bootstrap and report whether Project init may continue."""
     del args
@@ -2734,7 +2127,7 @@ def _reconcile_init_bootstrap(
 
 def _project_checkout_ready(ctx: InitContext) -> bool:
     """Reject Booley source before Host Bootstrap or Project mutation."""
-    from booley.runtime.checkout_role import SourceCheckoutProjectError, require_project_checkout
+    from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 
     try:
         require_project_checkout(ctx.project_root)
@@ -2745,109 +2138,19 @@ def _project_checkout_ready(ctx: InitContext) -> bool:
     return True
 
 
-def _confirm_repin(old_target: str, new_target: str) -> bool:
-    """Ask whether to accept a retargeted entry; no answer means no."""
-    from booley.harness.setup.scaffold import _ask_yes_no
-
-    return _ask_yes_no(
-        f"Booley Directory entry was pinned to {old_target}; now {new_target}. Re-pin?",
-        default=False,
-    )
-
-
-def _reconcile_booley_dir_pin(ctx: InitContext, args: argparse.Namespace) -> bool:
-    """Pin (or, on explicit consent, re-pin) a symlinked ``.booley`` entry.
-
-    Only full init writes a pin. ``--seed`` and ``--check-only`` refuse an
-    unpinned or mismatched entry, since every later step would follow the link.
-    Returns False when init must stop.
-    """
-    from booley.core.booley_dir_pin import current_target, entry_needs_pin, require_pinned_entry
-    from booley.core.booley_layout import BOOLEY_DIR_NAME
-
-    root = ctx.project_root
-    if not entry_needs_pin(root):
-        return True
-    try:
-        require_pinned_entry(root)
-        return True
-    except BooleyDirPinError as exc:
-        refusal = exc
-    try:
-        current = current_target(root / BOOLEY_DIR_NAME)
-    except (OSError, RuntimeError) as exc:
-        err(str(exc))
-        ctx.record("booley_dir_pin", "err", str(exc))
-        return False
-    if getattr(args, "seed", False) or ctx.check_only:
-        err(str(refusal))
-        ctx.record("booley_dir_pin", "err", refusal.remedy)
-        return False
-    return _write_pin_with_consent(ctx, args, current, refusal)
-
-
-def _write_pin_with_consent(
-    ctx: InitContext, args: argparse.Namespace, current: EntryPin, refusal: BooleyDirPinError
-) -> bool:
-    """Write the pin for *current*; replacing an existing or unreadable pin needs consent."""
-    from booley.core.booley_dir_pin import read_pin, write_pin
-    from booley.core.booley_layout import BOOLEY_DIR_NAME
-
-    root = ctx.project_root
-    # An unreadable pin counts as an existing pin: replacing it needs the same consent.
-    try:
-        pinned = read_pin(root)
-        old_target = pinned.target if pinned is not None else ""
-    except BooleyDirPinError:
-        old_target = "an unreadable pin"
-    has_pin = bool(old_target)
-    if has_pin and not (
-        getattr(args, "repin_booley_dir", False)
-        or (ctx.interactive and _confirm_repin(old_target, current.target))
-    ):
-        outcome = (
-            "re-pin declined"
-            if ctx.interactive
-            else "a non-interactive run needs --repin-booley-dir"
-        )
-        err(f"{refusal.detail}; {outcome}")
-        ctx.record("booley_dir_pin", "err", "pin unchanged; pass --repin-booley-dir to re-pin")
-        return False
-    try:
-        write_pin(root, current)
-    except (OSError, BooleyDirPinError) as exc:
-        err(str(exc))
-        ctx.record("booley_dir_pin", "err", str(exc))
-        return False
-    if not has_pin:
-        ok(f"pinned {BOOLEY_DIR_NAME} -> {current.target}")
-    else:
-        from booley.runtime import session_runtime as sr
-
-        ok(
-            f"re-pinned {BOOLEY_DIR_NAME}: {old_target} -> {current.target}; "
-            f"to recreate a running Sandbox, {sr.sandbox_remedy(root)}"
-        )
-    ctx.record("booley_dir_pin", "ok", current.target)
-    return True
-
-
-def _run_init_unlocked(
-    args: argparse.Namespace,
-    project_root: Path,
-) -> int:
+def _run_init_unlocked(args: argparse.Namespace, project_root: Path) -> int:
     """Run the project initialization wizard."""
     configure_progress_output()
     ctx = _init_context(args, project_root)
     _print_init_banner(ctx)
 
-    if not _project_checkout_ready(ctx) or not _reconcile_booley_dir_pin(ctx, args):
+    seed = getattr(args, "seed", False)
+    if not _project_checkout_ready(ctx) or (seed and not _reject_seed_external_booley_dir(ctx)):
         return _print_summary(ctx)
 
     if _reconcile_init_bootstrap(ctx, args) is None:
         return _print_summary(ctx)
 
-    seed = getattr(args, "seed", False)
     agent_config_path = _agent_config_path(ctx.project_root, seed=seed)
     migration_ready = _project_config_migration_preflight(ctx, agent_config_path)
     if not migration_ready and not ctx.check_only:
@@ -2862,72 +2165,31 @@ def _run_init_unlocked(
         return _print_summary(ctx)
     project_scope = nullcontext() if seed else init_booley_dir_scope(ctx.project_root)
     with project_scope:
-        return _run_project_init_steps(
-            ctx,
-            args,
-            selection,
-            agent_config_path,
-            guidance_plan,
-        )
+        return _run_project_init_steps(ctx, args, selection, agent_config_path, guidance_plan)
 
 
-def _check_init_layout(args: argparse.Namespace, project_root: Path):
-    """Observe layout and report migration independently of host Bootstrap/recovery."""
-    from booley.core.booley_layout import BooleyLayoutError, Layout, classify_layout
+def _check_init_layout(project_root: Path) -> None:
+    """Refuse a Source Checkout or unsupported layout before writes."""
     from booley.core.checkout_role import require_project_checkout
-    from booley.harness.setup.directory_migration import inspect_migration
 
-    project_root = require_project_checkout(project_root)
-    if classify_layout(project_root) is Layout.RETIRED:
-        if getattr(args, "seed", False):
-            raise BooleyLayoutError(
-                "Run full `booley init` from the primary Project Root before --seed"
-            )
-        if getattr(args, "check_only", False):
-            info(
-                "Would rename the Booley Directory; required preflight checks follow, no changes made"
-            )
-    migration = inspect_migration(project_root)
-    if migration is not None:
-        info(f"Pending Booley Directory migration at {project_root}; run `booley init`")
-        if getattr(args, "seed", False):
-            raise BooleyLayoutError(
-                "Run full `booley init` from the primary Project Root before --seed"
-            )
-    return migration
+    require_supported_layout(require_project_checkout(project_root))
 
 
-def _check_init_only(args: argparse.Namespace, project_root: Path, migration) -> int:
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+def _check_init_only(args: argparse.Namespace, project_root: Path) -> int:
+    from booley.runtime.session import shared_recovery_blocks_command
 
-    pending = shared_recovery_blocks_command(read_only=True)
-    if migration is not None:
-        info("Would rename the Booley Directory and repair linked worktrees; no changes made")
-    if pending:
-        err("interrupted Sandbox host state also requires recovery")
-    if pending or migration is not None:
+    if shared_recovery_blocks_command(read_only=True):
+        err("interrupted Sandbox host state requires recovery")
         ctx = InitContext(project_root=project_root, check_only=True)
-        if pending:
-            ctx.record("recovery", "err", "interrupted Sandbox host state requires recovery")
-        if migration is not None:
-            ctx.record("migration", "err", "Booley Directory migration required")
+        ctx.record("recovery", "err", "interrupted Sandbox host state requires recovery")
         _print_check_verdict(ctx)
         return 2
     return _run_init_unlocked(args, project_root)
 
 
-def _init_with_migration(args: argparse.Namespace, project_root: Path, migration) -> int:
-    from booley.runtime.booley_dir_migration import apply_migration
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+def _init_after_recovery(args: argparse.Namespace, project_root: Path) -> int:
+    from booley.runtime.session import shared_recovery_blocks_command
 
-    if migration is not None:
-        apply_migration(migration)
-        reset_cache()
-        info(
-            "Booley Directory migrated; review tracked renames in every checkout. "
-            "Create a branch before committing a retained detached worktree; "
-            "migrate each existing clone before pulling a tracked rename."
-        )
     if shared_recovery_blocks_command(read_only=False):
         err("recovered interrupted Sandbox host state; run `booley init` again")
         return 2
@@ -2938,44 +2200,36 @@ def _init_with_migration(args: argparse.Namespace, project_root: Path, migration
 _SANDBOX_REFUSED_OPTIONS = (
     ("seed", "--seed"),
     ("force", "--force"),
-    ("repin_booley_dir", "--repin-booley-dir"),
     ("scaffold", "--scaffold"),
-    ("provider", "--provider"),
     ("auth", "--auth"),
 )
 
 
-def _sandbox_agent_selection(ctx: InitContext, config_path: Path) -> AgentSelection | None:
-    """Pick the Agent CLI selection inside a Sandbox; ``None`` leaves ``[agent]`` unset.
+def _sandbox_agent_selection(ctx: InitContext, config_path: Path) -> AgentSelection:
+    """Pick the billing policy to report and record inside a Sandbox.
 
-    A default declared in ``booley.toml`` is kept and never written. Otherwise
-    ``BOOLEY_AGENT_APP`` of ``claude`` or ``codex`` is recorded as the default.
-    ``auto`` is not resolved here: the registrar publishes its choice per start,
-    after ``onCreateCommand``, and pinning one start's choice would defeat ``auto``.
-    A missing or retired ``auto`` ``auth`` is recorded from the credentials this Sandbox holds;
-    a recorded ``visitor`` is kept only where it runs (``visitor_mode_honoured``).
-    Raises what :func:`_read_agent_selection` raises for an unreadable ``[agent]``.
+    A recorded policy is kept; a recorded ``visitor`` only where it runs
+    (``visitor_mode_honoured``). In a Sandbox set up by hand whose spec hands off
+    ``BOOLEY_AGENT_APP`` of ``claude`` or ``codex``, a missing or retired ``auto``
+    ``auth`` is recorded from the credentials this Sandbox holds, as Doctor asks there.
+    ``auto`` is not resolved: the registrar publishes its choice per start, after
+    ``onCreateCommand``. Raises what :func:`_read_agent_selection` raises for an
+    unreadable ``[agent]``.
     """
-    declared, _models = _read_agent_selection(config_path)
-    provider = declared.default
-    if provider is None:
-        app = (os.environ.get(agent_app.AGENT_APP_ENV) or "").strip()
-        if app not in AGENT_CLIS:
-            return None
-        provider = app
+    declared, models = _read_agent_selection(config_path)
+    honoured = visitor_mode_honoured()
+    app = (os.environ.get(agent_app.AGENT_APP_ENV) or "").strip()
     resolved = _resolve_auth(
         ctx,
-        declared.clis or (provider,),
         declared.auth,
         None,
-        keep_visitor=visitor_mode_honoured(),
+        keep_visitor=honoured,
+        fill=(app,) if honoured and app in AGENT_CLIS else (),
     )
-    if resolved is None:
-        return None
+    # Without a flag or a prompt, nothing conflicts and nothing aborts.
+    assert resolved is not None
     policies, record = resolved
-    return AgentSelection(
-        provider, policies.get(provider, DEFAULT_AUTH), declared.default is None, record
-    )
+    return AgentSelection(policies, record, models)
 
 
 def _sandbox_init_refusal(args: argparse.Namespace) -> str | None:
@@ -2986,7 +2240,7 @@ def _sandbox_init_refusal(args: argparse.Namespace) -> str | None:
     if runtime_context.runtime_location() is runtime_context.RuntimeLocation.ISSUED_SANDBOX:
         return (
             "ERROR: `booley init` cannot run inside a Booley-issued Sandbox: the host "
-            "owns this Project's Sandbox and Dashboard task. Run `booley init` on the host."
+            "owns this Project's Sandbox. Run `booley init` on the host."
         )
     for attribute, flag in _SANDBOX_REFUSED_OPTIONS:
         if getattr(args, attribute, None):
@@ -2997,38 +2251,24 @@ def _sandbox_init_refusal(args: argparse.Namespace) -> str | None:
     return None
 
 
-def _sandbox_needs_host_migration(project_root: Path) -> bool:
-    """Observe (never change) whether a Booley Directory migration is pending."""
-    from booley.core.booley_layout import Layout, classify_layout
-    from booley.harness.setup.directory_migration import inspect_migration
-
-    return classify_layout(project_root) is Layout.RETIRED or (
-        inspect_migration(project_root) is not None
-    )
-
-
 def _initialize_sandbox_project(ctx: InitContext) -> int:
     """Run Project Initialization with the Sandbox's own Git and Agent CLI facts."""
     if not _project_checkout_ready(ctx):
         return _print_summary(ctx)
-    if _sandbox_needs_host_migration(ctx.project_root):
-        err("this Project needs a Booley Directory migration, which runs on the host")
-        hint("run `booley init` on the host")
-        ctx.record("migration", "err", "Booley Directory migration required")
-        return _print_summary(ctx)
+    _check_init_layout(ctx.project_root)
     config_path = _agent_config_path(ctx.project_root, seed=False)
     if not _project_config_migration_preflight(ctx, config_path):
         return _print_summary(ctx)
     try:
         selection = _sandbox_agent_selection(ctx, config_path)
-    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, ValueError, tomllib.TOMLDecodeError, BackendConfigError) as exc:
         err(f"cannot select an agent from {config_path}: {exc}")
         ctx.record("agent_config", "err", "invalid booley.toml")
         return _print_summary(ctx)
     guidance_plan, may_proceed = _plan_existing_guidance(ctx)
     if not may_proceed:
         return _print_summary(ctx)
-    local_git = git_hooks._host_git_version()
+    local_git = git_repo_policy._host_git_version()
     request = ProjectInitialization(
         selection,
         config_path,
@@ -3045,7 +2285,7 @@ def _initialize_sandbox_project(ctx: InitContext) -> int:
 def run_sandbox_init(args: argparse.Namespace, project_root: Path) -> int:
     """Project Initialization alone, for a hand-written Sandbox (issue 2751).
 
-    No Docker, Host Bootstrap, image work, Sandbox Issuance, pin, inventory or
+    No Docker, Host Bootstrap, image work, Sandbox Issuance, inventory or
     advisories. Idempotent, so a spec can call it from ``onCreateCommand``.
     Exits 2 only on a real failure or a refusal.
     """
@@ -3072,7 +2312,7 @@ def run_sandbox_init(args: argparse.Namespace, project_root: Path) -> int:
 
 
 def run_init(args: argparse.Namespace, project_root: Path) -> int:
-    """Refuse before writes, then migrate under host-wide lifecycle serialization.
+    """Refuse before writes, then initialize under host-wide lifecycle serialization.
 
     Inside a Sandbox only Project Initialization runs (:func:`run_sandbox_init`).
     """
@@ -3080,22 +2320,22 @@ def run_init(args: argparse.Namespace, project_root: Path) -> int:
         return run_sandbox_init(args, project_root)
     from booley.core.booley_layout import BooleyLayoutError
     from booley.core.checkout_role import SourceCheckoutProjectError
-    from booley.runtime import issuance_invalidation, session_runtime
+    from booley.runtime import session
     from booley.runtime.lifecycle_lock import host_lifecycle_lock
 
     try:
-        migration = _check_init_layout(args, project_root)
+        _check_init_layout(project_root)
         if getattr(args, "check_only", False):
-            return _check_init_only(args, project_root, migration)
+            return _check_init_only(args, project_root)
         with host_lifecycle_lock("project init"):
-            return _init_with_migration(args, project_root, migration)
+            return _init_after_recovery(args, project_root)
     except (
         BooleyLayoutError,
         SourceCheckoutProjectError,
         OSError,
         subprocess.SubprocessError,
-        issuance_invalidation.InvalidationError,
-        session_runtime.SessionError,
+        session.InvalidationError,
+        session.SessionError,
     ) as exc:
         err(f"{exc}; run `booley init` after resolving this condition")
         if getattr(args, "check_only", False):
@@ -3107,12 +2347,12 @@ def run_init(args: argparse.Namespace, project_root: Path) -> int:
 
 def preflight_auth_reseed(project_root: Path) -> None:
     """Validate existing Project/recovery storage before a credential mutation."""
-    from booley.runtime import session_issuance
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+    from booley.runtime import session
+    from booley.runtime.session import shared_recovery_blocks_command
 
-    _check_init_layout(argparse.Namespace(seed=True), project_root)
+    _check_init_layout(project_root)
     shared_recovery_blocks_command(read_only=True)
-    session_issuance.validate_auth_reseed_storage(project_root)
+    session.validate_auth_reseed_storage(project_root)
 
 
 def _auth_reseed_dependencies(project_root: Path) -> bool:
@@ -3125,11 +2365,7 @@ def _auth_reseed_dependencies(project_root: Path) -> bool:
             err(finding.detail)
             return False
     plan = image_lifecycle.plan(ProjectImageScope(project_root), intent=ImageLifecycleIntent.CHECK)
-    host_roles = {
-        ImageRole.RUNTIME_BASE,
-        ImageRole.STANDARD_SUBSTRATE,
-        ImageRole.RISCV_SUBSTRATE,
-    }
+    host_roles = {ImageRole.RUNTIME_BASE, ImageRole.STANDARD_SUBSTRATE, ImageRole.RISCV_SUBSTRATE}
     host_stale = any(
         step.role in host_roles and step.action is not PlanAction.REUSE for step in plan.steps
     )
@@ -3143,7 +2379,7 @@ def _auth_reseed_dependencies(project_root: Path) -> bool:
 
 
 def _reseed_auth_unlocked(project_root: Path) -> int:
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+    from booley.runtime.session import shared_recovery_blocks_command
 
     if shared_recovery_blocks_command(read_only=False):
         err("Recovered interrupted Sandbox host state; retry `booley init --seed`.")
@@ -3158,7 +2394,7 @@ def _reseed_auth_unlocked(project_root: Path) -> int:
     selection = _resolve_agent_selection(ctx, args, path)
     if selection is None or not _step_agent_config(ctx, selection, path):
         return _print_summary(ctx)
-    return _run_seed(ctx, selection)
+    return _run_seed(ctx)
 
 
 def reseed_auth_spec(project_root: Path) -> int:
@@ -3167,7 +2403,7 @@ def reseed_auth_spec(project_root: Path) -> int:
     from booley.core.booley_layout import BooleyLayoutError
     from booley.core.checkout_role import SourceCheckoutProjectError
     from booley.harness.host_sidecars import SidecarError
-    from booley.runtime import issuance_invalidation, session_runtime
+    from booley.runtime import session
     from booley.runtime.lifecycle_lock import host_lifecycle_lock
 
     try:
@@ -3179,8 +2415,8 @@ def reseed_auth_spec(project_root: Path) -> int:
         SourceCheckoutProjectError,
         OSError,
         subprocess.SubprocessError,
-        issuance_invalidation.InvalidationError,
-        session_runtime.SessionError,
+        session.InvalidationError,
+        session.SessionError,
         RuntimeSpecError,
         ImageLifecycleError,
         SidecarError,

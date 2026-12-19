@@ -24,16 +24,19 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from booley.flows.metric_declarations import FlowMetricValues
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.standalone_job import (
     STANDALONE_TIMEOUT_S,
     standalone_jobs_dir,
     standalone_log_path,
 )
-from booley.runtime import booley_dir, job_records, job_slots
+from booley.runtime import job_records, job_slots
 from booley.runtime.commit_export import export_commit
 from booley.runtime.resource_history import load_records
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.harness.process_fake import FakeProcess
+from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
 
@@ -46,8 +49,7 @@ if TYPE_CHECKING:
 
 # The runner is imported inside each test, so its absence fails that test, not collection.
 linux_only = pytest.mark.skipif(
-    sys.platform != "linux",
-    reason="checkout Flows are observed through /proc and POSIX sessions",
+    sys.platform != "linux", reason="checkout Flows are observed through /proc and POSIX sessions"
 )
 
 # Generous bound for a child process or a marker file; only a hang ever reaches it.
@@ -62,8 +64,8 @@ FLOW = "checkout_stub"
 # report, ``wait`` (or any target starting with ``wait``) waits (bounded) for the ``release``
 # marker, ``linger`` is a ``wait`` that takes 7 s to stop once interrupted, and ``env`` records
 # what it saw. Every run appends its target to ``order`` when it
-# starts, and a target starting with ``metrics`` returns a typed detail. Its control
-# directory is written into the source.
+# starts, a target starting with ``metrics`` returns a typed detail, and ``shared`` a
+# coverage run's ``sim`` table entries. Its control directory is written into the source.
 STUB_FLOW = """
 import json, os, signal, time
 from pathlib import Path
@@ -112,6 +114,10 @@ class CheckoutStub(BooleyFlow):
             os._exit(3)  # dies without writing a report or a terminal record
         if target.startswith("metrics"):
             return EndpointOutcome(detail={{"marker": 7}})
+        if target == "shared":
+            top = {{"sim_metrics": {{"plain": {{"tests_failed": 0}}}}}}
+            gone = {{"sim_metrics": {{"unavailable": "no verdict"}}}}
+            return EndpointOutcome(detail={{"records": {{"top": top, "gone": gone}}}})
         if target == "presim":
             # Pre-Sim Commands of core Target ``probe``, then the run evidence's Git lookup.
             from booley.flows.baseline_worktree import git_full_sha
@@ -121,7 +127,7 @@ class CheckoutStub(BooleyFlow):
             work = Path(self.args.work_dir)
             handle = TargetCatalog.build(work).select("probe")
             evidence = run_pre_sim_commands(
-                handle, test_names=("t",), build_root=work / "b", eda_tool="icarus", timeout_s={hang_s}, resource_flags=()
+                handle, test_names=("t",), build_root=work / "b", eda_tool="icarus", timeout_s={hang_s}, resource_flags=(), run_cwd=Path(".")
             )
             (CTL / "presim.json").write_text(
                 json.dumps(
@@ -134,7 +140,9 @@ class CheckoutStub(BooleyFlow):
                 ),
                 encoding="utf-8",
             )
-            return EndpointOutcome()
+            return EndpointOutcome(
+                detail={{"records": {{"presim": {{"sim_metrics": {{"plain": {{"tests_failed": 1}}}}}}}}}}
+            )
         if target == "linger":
             def stop(*_):  # a stop takes 7 s, longer than the MCP default cancel grace of 5 s
                 (CTL / "stopping").write_text("1", encoding="utf-8")
@@ -235,15 +243,11 @@ def make_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Worl
     ``{ctl}`` name the live tree and the control directory) are committed too, and
     ``config`` is appended to the committed and to Main's ``booley.toml``.
     """
-    from booley.runtime import runtime_context, sandbox_layout
+    from booley.core import sandbox_layout
 
     built: list[World] = []
     # The tests' verdict must not depend on the mounts of the host that runs them.
-    monkeypatch.setattr(
-        runtime_context,
-        "runtime_location",
-        lambda: runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX,
-    )
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
 
     def build(
         files: Mapping[str, str] | None = None,
@@ -260,10 +264,12 @@ def make_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Worl
         monkeypatch.setattr(sandbox_layout, "WORK_DIR", str(live))
         ctl = tmp_path / "ctl"
         ctl.mkdir()
-        tools = live / ".booley" / "mcp_tools"
+        tools = live / ".booley" / "config" / "mcp_tools"
         tools.mkdir(parents=True)
         settings = "[jobs]\nmax_tickets = SLOTS\n" + config.replace("{live}", str(live))
-        (live / ".booley" / "booley.toml").write_bytes(settings.replace("SLOTS", "4").encode())
+        (live / ".booley" / "config" / "booley.toml").write_bytes(
+            settings.replace("SLOTS", "4").encode()
+        )
         (tools / f"{FLOW}.py").write_bytes(
             STUB_FLOW.format(
                 ctl=str(ctl), hang_s=hang_guard_s(), outer_s=2 * hang_guard_s()
@@ -281,16 +287,16 @@ def make_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Worl
         git(live, "commit", "-q", "-m", "stub")
         commit = git(live, "rev-parse", "HEAD")
         # Main's settings now differ from the checkout's committed ones.
-        (live / ".booley" / "booley.toml").write_bytes(settings.replace("SLOTS", "1").encode())
+        (live / ".booley" / "config" / "booley.toml").write_bytes(
+            settings.replace("SLOTS", "1").encode()
+        )
         checkout = tmp_path / "scratch" / "checkout"
         export_commit(live, commit, checkout)
-        booley_dir.reset_cache()
         world = World(live, live / ".booley", checkout, tmp_path / "reports", ctl)
         built.append(world)
         return world
 
     yield build
-    booley_dir.reset_cache()
     # A failed assertion must not leave a Flow running into other tests.
     for world in built:
         for record in job_records.list_records(
@@ -328,10 +334,7 @@ def record_of(world: World, result: CheckoutFlowResult) -> job_records.JobRecord
 @linux_only
 @pytest.mark.parametrize(
     ("target", "status", "exit_code"),
-    [
-        pytest.param("pass", "passed", 0, id="pass"),
-        pytest.param("fail", "failed", 1, id="fail"),
-    ],
+    [pytest.param("pass", "passed", 0, id="pass"), pytest.param("fail", "failed", 1, id="fail")],
 )
 def test_checkout_flow_returns_outcome_and_reports(
     world: World, target: str, status: str, exit_code: int
@@ -355,6 +358,16 @@ def test_checkout_flow_returns_outcome_and_reports(
     assert record.report_root == str(world.report_dir.resolve())
     assert len(records_in(world.main)) == 1  # the CLI wrote no second record
     assert result.elapsed_s is not None and result.elapsed_s == document["elapsed_s"]
+
+
+@linux_only
+def test_a_coverage_run_returns_its_sim_table_values(world: World) -> None:
+    from booley.harness.checkout_flow import run_checkout_flow
+
+    result = run_checkout_flow(world.request("shared", coverage=True))
+
+    assert result.sim_metrics == {"top": FlowMetricValues(plain={"tests_failed": 0}, per_clock={})}
+    assert result.sim_unavailable == {"gone": "no verdict"}
 
 
 @linux_only
@@ -413,7 +426,7 @@ def refusal_requests(
     world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> dict[str, CheckoutFlowRequest]:
     """One request per refusal rule; each names the path it is refused for."""
-    from booley.runtime import runtime_context, sandbox_layout
+    from booley.core import sandbox_layout
 
     plain_main, env_dir = tmp_path / "main-bd", tmp_path / "env-bd"
     live_checkout = world.live / "exported"
@@ -427,11 +440,7 @@ def refusal_requests(
     # The Sandbox's ``/work`` mount: a live tree whose ``.git`` marker the walk cannot see.
     monkeypatch.setattr(sandbox_layout, "WORK_DIR", str(sandbox_work))
     # Only the issued Sandbox trusts ``/work`` without a ``.git`` marker.
-    monkeypatch.setattr(
-        runtime_context,
-        "runtime_location",
-        lambda: runtime_context.RuntimeLocation.ISSUED_SANDBOX,
-    )
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_DIR", str(env_dir))
     return {
         "work-dir": world.request("pass", checkout=exported(sandbox_work / "co")),
@@ -483,17 +492,7 @@ def test_checkout_flow_refuses_live_state_paths(
 
 
 @linux_only
-@pytest.mark.parametrize(
-    "case",
-    [
-        "no-own-dir",
-        "ancestor-selects",
-        "ancestor-selects-inside",
-        "own-root",
-        "own-selects-outside",
-        "unusable-config",
-    ],
-)
+@pytest.mark.parametrize("case", ["no-own-dir", "unusable-config"])
 def test_checkout_flow_refuses_booley_config_outside_the_checkout(
     world: World, tmp_path: Path, case: str
 ) -> None:
@@ -507,44 +506,19 @@ def test_checkout_flow_refuses_booley_config_outside_the_checkout(
         checkout.mkdir(parents=True)
         (checkout / "dut.sv").write_bytes(b"module dut; endmodule\n")
         offending = world.main
-    elif case == "ancestor-selects":
-        # An ancestor's ``[project].dir`` selects a directory outside the checkout.
-        offending = tmp_path / "selected"
-        offending.mkdir()
-        (checkout.parent / "booley.toml").write_bytes(
-            f'[project]\ndir = "{offending.as_posix()}"\n'.encode()
-        )
-    elif case == "ancestor-selects-inside":
-        # Even a directory inside the checkout is refused when an ancestor chose it.
-        offending = checkout / "steered"
-        offending.mkdir()
-        (checkout.parent / "booley.toml").write_bytes(
-            f'[project]\ndir = "{checkout.name}/steered"\n'.encode()
-        )
-    elif case == "own-root":
-        # The checkout's own ``booley.toml`` selects the checkout root itself.
-        offending = checkout
-        (checkout / "booley.toml").write_bytes(b'[project]\ndir = "."\n')
-    elif case == "unusable-config":
+    else:
         # A Booley Directory that is not a directory is the checkout's problem.
         offending = checkout
         shutil.rmtree(checkout / ".booley")
         (checkout / ".booley").write_bytes(b"not a directory\n")
-    else:
-        # The checkout's own ``booley.toml`` selects a directory above it.
-        offending = checkout.parent / "selected"
-        offending.mkdir()
-        (checkout / "booley.toml").write_bytes(b'[project]\ndir = "../selected"\n')
     request = world.request("pass", checkout=checkout)
 
     with pytest.raises(CheckoutFlowError) as refused:
         run_checkout_flow(request)
 
     assert str(offending.resolve()) in str(refused.value)
-    if case in ("own-root", "unusable-config"):
-        assert {"own-root": "selects its own root", "unusable-config": "unusable Booley"}[
-            case
-        ] in str(refused.value)
+    if case == "unusable-config":
+        assert "unusable Booley" in str(refused.value)
     # Refused before anything was created: no Job record, no environment directory.
     assert not standalone_jobs_dir(world.main).exists()
     assert not list(checkout.parent.glob(".*env-*"))
@@ -562,14 +536,12 @@ def test_checkout_flow_refuses_booley_config_outside_the_checkout(
         "several-targets",
         "nan-timeout",
         "outside-sandbox",
-        "runner-env",
         "unwritable-record",
     ],
 )
 def test_checkout_flow_refuses_an_unusable_request_or_runner(
     world: World, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    from booley.core.booley_layout import RETIRED_ENV
     from booley.harness import checkout_flow
     from booley.harness.checkout_flow import CheckoutFlowError, run_checkout_flow
 
@@ -577,11 +549,7 @@ def test_checkout_flow_refuses_an_unusable_request_or_runner(
         raise OSError(30, "read-only file system")
 
     if case == "outside-sandbox":
-        # Tells the host from the Sandbox: the boundary of the runner.
-        monkeypatch.setattr(checkout_flow.runtime_context, "inside_session_runtime", lambda: False)
-    if case == "runner-env":
-        # A retired selection variable in the runner's environment is not the checkout's fault.
-        monkeypatch.setenv(RETIRED_ENV, "")
+        place(monkeypatch, RuntimeLocation.HOST)
     if case == "unwritable-record":
         monkeypatch.setattr(checkout_flow.job_records, "write_record_strict", unwritable)
     request, message = {
@@ -592,7 +560,6 @@ def test_checkout_flow_refuses_an_unusable_request_or_runner(
         "several-targets": (world.request("a,b"), "exactly one Target"),
         "nan-timeout": (world.request("pass", timeout_s=float("nan")), "positive"),
         "outside-sandbox": (world.request("pass"), "only inside the Sandbox"),
-        "runner-env": (world.request("pass"), "runner's environment is unusable"),
         "unwritable-record": (world.request("pass"), "read-only file system"),
     }[case]
 
@@ -639,7 +606,7 @@ def test_checkout_flow_queues_behind_live_flow_in_main_slot_store(
     # The caller's own slot and store must not be inherited by the child.
     monkeypatch.setenv("BOOLEY_INHERITED_SLOT", "caller-slot")
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(world.live / "elsewhere"))
-    slots_root = world.main / "runtime" / "jobs" / "slots"
+    slots_root = world.main / "common" / "runtime" / "jobs" / "slots"
     store = job_slots.SlotStore(slots_root)
     # A Flow of the session's own checkout runs alone in Main's memory class.
     holder = store.acquire(
@@ -681,21 +648,25 @@ def test_checkout_flow_keeps_shared_state_in_main(
     # Main gained the Flow's Resource History record and its Job record.
     assert [row["flow"] for row in load_records(world.main)] == [FLOW]
     assert record_of(world, result).status == "done"
-    # The checkout gained nothing: no shared state, no build cache, no bytecode.
+    # The checkout gained nothing but the ignored build/ the persisting Flow run
+    # prepares before it runs (ADR 0111): no shared state, no build cache, no bytecode.
     added = {path.relative_to(world.checkout) for path in world.checkout.rglob("*")} - before
-    assert added == set()
+    build = Path(".booley", "build")
+    assert added == {build, build / ".gitignore"}
+    assert (world.checkout / build / ".gitignore").read_bytes() == b"*\n"
 
 
 @linux_only
-def test_checkout_flow_job_keeps_the_session_of_its_request(world: World) -> None:
-    """#5310: a measuring session's Flow Job stays its Job after the Flow rewrote the record."""
+def test_checkout_flow_job_keeps_the_agent_of_its_request(world: World) -> None:
+    """#5310: a measuring agent's Flow Job stays its Job after the Flow rewrote the record."""
     from booley.harness.checkout_flow import run_checkout_flow
 
     # No timeout: the Job records the standalone bound, and the preflight runs within it.
-    result = run_checkout_flow(world.request("pass", session_key="codex:t1", timeout_s=None))
+    request = world.request("pass", client="codex", thread="t1", timeout_s=None)
+    result = run_checkout_flow(request)
 
     record = record_of(world, result)
-    assert record.session_key == "codex:t1"
+    assert (record.client, record.thread) == ("codex", "t1")
     assert record.timeout_s == STANDALONE_TIMEOUT_S
 
 
@@ -790,7 +761,7 @@ def test_deleted_checkout_is_named_by_no_job_record(world: World, outcome: str) 
 def test_child_main_runs_the_adopted_record_with_the_checkout_selected(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.harness import checkout_flow
+    from booley.harness import checkout_flow_child
 
     run_id = "checkout_stub-20261107T000000Z-1-abcd1234"
     jobs_root = standalone_jobs_dir(world.main)
@@ -803,9 +774,8 @@ def test_child_main_runs_the_adopted_record_with_the_checkout_selected(
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
     monkeypatch.setenv("BOOLEY_RUN_ID", "outer-run")
     monkeypatch.setattr(sys, "argv", ["pytest"])
-    booley_dir.reset_cache()
 
-    code = checkout_flow.child_main(
+    code = checkout_flow_child.child_main(
         [str(world.main), run_id, FLOW, "--target", "pass", "--report-dir", str(world.report_dir)]
     )
 
@@ -820,9 +790,9 @@ def test_child_main_runs_the_adopted_record_with_the_checkout_selected(
 def test_child_main_without_a_record_reports_it(
     world: World, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from booley.harness import checkout_flow
+    from booley.harness import checkout_flow_child
 
-    assert checkout_flow.child_main([str(world.main), "missing-1", FLOW]) == 2
+    assert checkout_flow_child.child_main([str(world.main), "missing-1", FLOW]) == 2
     assert "record not found: missing-1" in capsys.readouterr().err
 
 
@@ -940,27 +910,11 @@ def test_settle_decides_the_outcome_from_the_record(
 
 
 @linux_only
-def test_legacy_flow_spelling_is_reported_under_its_canonical_name(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.harness.checkout_flow import CheckoutFlowStatus, run_checkout_flow
-    from booley.targets import flow_names
-
-    monkeypatch.setitem(flow_names.LEGACY_TO_CANONICAL, "checkout_legacy", FLOW)
-
-    result = run_checkout_flow(world.request("pass", flow="checkout_legacy"))
-
-    assert result.status is CheckoutFlowStatus.PASSED
-    (report,) = result.reports
-    assert report.parent.parent.name == FLOW
-
-
-@linux_only
 def test_child_selects_the_checkout_explicitly(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from booley.harness import booley as booley_cli
-    from booley.harness import checkout_flow
+    from booley.harness import checkout_flow_child
 
     seen: list[list[str]] = []
 
@@ -971,11 +925,10 @@ def test_child_selects_the_checkout_explicitly(
     monkeypatch.chdir(world.checkout)
     # private: the public boundary cannot show the selection: every layout where discovery and
     # ``--project`` disagree is refused by the parent first (dropping ``--project`` left
-    # ``child_main`` passing with an ancestor ``[project].dir`` and with RTL_PROJECT_ROOT
-    # set), so only the argv handed to the CLI does.
+    # ``child_main`` passing with RTL_PROJECT_ROOT set), so only the argv handed to the CLI does.
     monkeypatch.setattr(booley_cli, "main", main)
 
-    assert checkout_flow._run_flow_cli(FLOW, ["--target", "pass"]) == 0
+    assert checkout_flow_child._run_flow_cli(FLOW, ["--target", "pass"]) == 0
 
     # ``--project`` beats discovery, so no ancestor of the checkout can become the root.
     assert seen == [
@@ -1051,123 +1004,20 @@ def assert_refused_before_any_run(world: World) -> None:
 
 
 @linux_only
-@pytest.mark.parametrize(
-    "case",
-    ["core", "booley-toml", "symlink", "core-symlink", "config-symlink", "booley-dir-env"],
-)
-def test_checkout_flow_refuses_live_paths_in_inputs(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+def test_checkout_flow_refuses_when_no_live_tree_is_found(
+    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.harness.checkout_flow import CheckoutFlowError, run_checkout_flow
-
-    env_dir = tmp_path / "env-bd"
-    env_dir.mkdir()
-    inputs: dict[str, tuple[dict[str, Any], str, str]] = {
-        "core": (
-            {"files": {"ip.core": PROBE_CORE.format(files="{live}/rtl/top.v")}},
-            "ip.core",
-            "{live}/rtl/top.v",
-        ),
-        "booley-toml": (
-            {"config": '[flows.sim]\npre_run_commands = ["cat {live}/data.txt"]\n'},
-            ".booley/booley.toml",
-            "{live}/data.txt",
-        ),
-        "symlink": (
-            {"files": {"rtl/other.v": ""}, "symlinks": {"rtl/shared.v": "{live}/data/shared.v"}},
-            "rtl/shared.v",
-            "{live}/data/shared.v",
-        ),
-        # A link inside the checkout is read by the Flow, so its target is scanned too.
-        "core-symlink": (
-            {
-                "files": {"cores/ip.txt": PROBE_CORE.format(files="{live}/rtl/top.v")},
-                "symlinks": {"ip.core": "cores/ip.txt"},
-            },
-            "ip.core",
-            "{live}/rtl/top.v",
-        ),
-        "config-symlink": (
-            {
-                "files": {"cfg/tests.toml": 'tests = "{live}/data.txt"\n'},
-                "symlinks": {".booley/tests.toml": "../cfg/tests.toml"},
-            },
-            ".booley/tests.toml",
-            "{live}/data.txt",
-        ),
-        "booley-dir-env": (
-            {"files": {"ip.core": PROBE_CORE.format(files=f"{env_dir}/rtl/top.v")}},
-            "ip.core",
-            f"{env_dir}/rtl/top.v",
-        ),
-    }
-    build_arguments, offending, named_path = inputs[case]
-    world = make_world(**build_arguments)
-    root = f"live working tree {world.live}"
-    if case == "booley-dir-env":
-        monkeypatch.setenv("BOOLEY_DIR", str(env_dir))  # after ``make_world`` clears it
-        root = f"BOOLEY_DIR {env_dir.resolve()}"
-
-    with pytest.raises(CheckoutFlowError) as refused:
-        run_checkout_flow(world.request("pass"))
-
-    message = str(refused.value)
-    assert offending in message
-    assert named_path.replace("{live}", str(world.live)) in message
-    assert f"inside the {root}" in message
-    assert_refused_before_any_run(world)
-
-
-@linux_only
-@pytest.mark.parametrize(
-    "case", ["around-main", "around-cwd", "empty-work", "git-work", "main-repo", "nowhere"]
-)
-def test_checkout_flow_derives_the_live_tree(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
-) -> None:
+    from booley.core import sandbox_layout
     from booley.harness import checkout_flow
     from booley.harness.checkout_flow import CheckoutFlowError, run_checkout_flow
-    from booley.runtime import sandbox_layout
 
-    world = make_world(files={"ip.core": PROBE_CORE.format(files="{live}/rtl/top.v")})
-    if case != "git-work":  # that case keeps the world's ``/work``, a Git checkout
-        monkeypatch.setattr(sandbox_layout, "WORK_DIR", str(world.live / "missing"))
-    detached_main = tmp_path / "detached-main"  # outside every Git checkout
-    detached_main.mkdir()
-    request = world.request("pass")
-    if case == "around-main":
-        # Without a ``/work`` mount the live tree is the Git checkout around Main.
-        monkeypatch.chdir(world.checkout.parent)
-    elif case == "around-cwd":
-        # Only the caller's directory shows the tree.
-        monkeypatch.chdir(world.live)
-        request = replace(request, main_booley_dir=detached_main)
-    elif case == "empty-work":
-        # The image's ``WORKDIR /work`` exists in a hand-written Sandbox without being the tree.
-        (tmp_path / "empty-work").mkdir()
-        monkeypatch.setattr(sandbox_layout, "WORK_DIR", str(tmp_path / "empty-work"))
-    elif case == "git-work":
-        # Only a ``/work`` that is a Git checkout (``WORK_DIR`` is the live tree) shows it.
-        monkeypatch.chdir(tmp_path)
-        request = replace(request, main_booley_dir=detached_main)
-    elif case == "nowhere":
-        # Neither Main, the caller's directory nor ``/work`` is a Git checkout.
-        monkeypatch.setattr(checkout_flow, "has_git_worktree_marker", lambda _path: False)
-    else:
-        # A linked Booley Directory with its own repository is not the live tree around it.
-        git(world.main, "init", "-q")
-        monkeypatch.chdir(world.checkout.parent)
+    world = make_world()
+    monkeypatch.setattr(sandbox_layout, "WORK_DIR", str(world.live / "missing"))
+    monkeypatch.setattr(checkout_flow, "has_git_worktree_marker", lambda _path: False)
 
-    refusal = (
-        "no live working tree found"
-        if case == "nowhere"
-        else r"ip\.core names .*live working tree"
-    )
-    with pytest.raises(CheckoutFlowError, match=refusal):
-        run_checkout_flow(request)
-
-    if request.main_booley_dir == world.main:
-        assert_refused_before_any_run(world)
+    with pytest.raises(CheckoutFlowError, match="no live working tree found"):
+        run_checkout_flow(world.request("pass"))
+    assert_refused_before_any_run(world)
 
 
 @linux_only
@@ -1223,22 +1073,20 @@ def test_checkout_flow_refuses_a_pdk_root_in_a_live_root(
 
 
 @linux_only
-@pytest.mark.parametrize("case", ["live-path", "clean", "no-mount"])
+@pytest.mark.parametrize("case", ["clean", "no-mount"])
 def test_checkout_flow_in_the_issued_sandbox_trusts_the_work_mount_alone(
     make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    from booley.core import sandbox_layout
     from booley.harness import checkout_flow
     from booley.harness.checkout_flow import (
         CheckoutFlowError,
         CheckoutFlowStatus,
         run_checkout_flow,
     )
-    from booley.runtime import runtime_context, sandbox_layout
 
-    files = {"ip.core": PROBE_CORE.format(files="{live}/rtl/top.v")} if case == "live-path" else {}
-    world = make_world(files=files)
-    issued = runtime_context.RuntimeLocation.ISSUED_SANDBOX
-    monkeypatch.setattr(runtime_context, "runtime_location", lambda: issued)
+    world = make_world()
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     # The issued Sandbox's Main has an empty ``.git`` sentinel, not a repository around it.
     monkeypatch.setattr(checkout_flow, "has_git_worktree_marker", lambda _path: False)
     monkeypatch.chdir(world.checkout.parent)
@@ -1248,99 +1096,9 @@ def test_checkout_flow_in_the_issued_sandbox_trusts_the_work_mount_alone(
     if case == "clean":
         assert run_checkout_flow(world.request("pass")).status is CheckoutFlowStatus.PASSED
         return
-    message = r"ip\.core names .*live working tree" if case == "live-path" else "is not mounted"
-    with pytest.raises(CheckoutFlowError, match=message):
+    with pytest.raises(CheckoutFlowError, match="is not mounted"):
         run_checkout_flow(world.request("pass"))
     assert_refused_before_any_run(world)
-
-
-@linux_only
-@pytest.mark.parametrize("case", ["empty-work-path", "relative-spelling"])
-def test_checkout_flow_runs_when_no_input_reads_the_live_tree(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
-) -> None:
-    from booley.harness.checkout_flow import CheckoutFlowStatus, run_checkout_flow
-    from booley.runtime import sandbox_layout
-
-    if case == "empty-work-path":
-        # The image's ``WORKDIR /work`` exists in a hand-written Sandbox without being the
-        # tree: naming a path under it is not a read of uncommitted work.
-        empty_work = tmp_path / "empty-work"
-        empty_work.mkdir()
-        world = make_world(files={"ip.core": PROBE_CORE.format(files=f"{empty_work}/rtl/top.v")})
-        monkeypatch.setattr(sandbox_layout, "WORK_DIR", str(empty_work))
-    else:
-        # ``sim`` + the live path is one relative token, not an absolute path into the live tree.
-        world = make_world(config='[flows.sim]\npre_run_commands = ["make -C sim{live}"]\n')
-
-    assert run_checkout_flow(world.request("pass")).status is CheckoutFlowStatus.PASSED
-
-
-@linux_only
-@pytest.mark.parametrize("case", ["file", "include-path"])
-def test_checkout_flow_refuses_a_resolved_path_in_the_live_booley_dir(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    from booley.harness.checkout_flow import CheckoutFlowError, run_checkout_flow
-
-    use_fusesoc(monkeypatch)
-    # Relative, so the static scan passes; only the resolved EDAM shows where it points.
-    if case == "file":
-        files = {"probe.core": PROBE_CORE.format(files="../../live/.booley/shared.v")}
-        named = "shared.v"
-    else:
-        include = "{inc/defs.vh: {is_include_file: true, include_path: ../../live/.booley/inc}}"
-        files = {
-            "probe.core": PROBE_CORE.format(files=f"top.v, {include}"),
-            "top.v": "module top; endmodule\n",
-            "inc/defs.vh": "",
-        }
-        named = "inc"
-    world = make_world(files=files)
-    (world.main / "shared.v").write_bytes(b"module top; endmodule\n")
-
-    with pytest.raises(CheckoutFlowError) as refused:
-        run_checkout_flow(world.request("probe"))
-
-    message = str(refused.value)
-    assert "Target probe" in message and "Main Booley Directory" in message
-    assert str(world.main / named) in message
-    assert_refused_before_any_run(world)
-
-
-@linux_only
-def test_preflight_resolution_runs_in_the_measurement_environment(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.harness.checkout_flow import CheckoutFlowStatus, run_checkout_flow
-
-    use_fusesoc(monkeypatch)
-    world = make_world(
-        files={
-            "probe.core": GENERATOR_CORE,
-            "gen.py": GENERATOR.format(ctl="{ctl}", wait=0),
-            "top.v": "module top; endmodule\n",
-        }
-    )
-    # After ``make_world``, which clears the caller variables it knows of.
-    monkeypatch.setenv("CALLER_ONLY_VARIABLE", "x")
-
-    # The stub Flow resolves nothing, so the generator's record comes from the preflight.
-    result = run_checkout_flow(world.request("probe"))
-
-    assert result.status is CheckoutFlowStatus.PASSED
-    seen = json.loads((world.ctl / "generator.json").read_text(encoding="utf-8"))
-    assert "CALLER_ONLY_VARIABLE" not in seen["env"]
-    flow_env = world.seen()["env"]
-    assert isinstance(flow_env, dict)
-    assert "PRJ_LIB_DIR" not in flow_env
-    scratch = Path(flow_env["HOME"]).parent
-    assert Path(seen["env"]["HOME"]).parent == scratch  # the run's own HOME, as the Flow saw
-    assert scratch.parent == world.checkout.parent and scratch.name.startswith(".checkout.env-")
-    assert seen["rc"] == 128
-    assert seen["stderr"] == (
-        "booley: git rev-parse HEAD: the measurement checkout is not a git repository"
-    )
 
 
 @linux_only
@@ -1355,7 +1113,7 @@ def test_pre_sim_git_call_fails_with_the_checkout_message(
         config='[flows.sim]\npre_run_commands = ["git rev-parse HEAD"]\n',
     )
 
-    run_checkout_flow(world.request("presim"))
+    result = run_checkout_flow(world.request("presim", coverage=True))
 
     presim = json.loads((world.ctl / "presim.json").read_text(encoding="utf-8"))
     assert (presim["status"], presim["returncode"]) == ("failed", 128)
@@ -1364,167 +1122,47 @@ def test_pre_sim_git_call_fails_with_the_checkout_message(
     )
     # Run evidence reads "unversioned", as for any non-git Project.
     assert presim["revision"] is None
+    assert "presim" in result.unavailable, "git-refusal grading: expected presim unavailable"
+    assert result.metrics == {}
+    assert result.sim_metrics == {}
+    assert "git rev-parse HEAD" in result.unavailable["presim"]
+    assert "git rev-parse HEAD" in result.sim_unavailable["presim"]
 
 
-@linux_only
-def test_checkout_flow_refuses_when_the_preflight_cannot_resolve(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.harness.checkout_flow import CheckoutFlowError, run_checkout_flow
+def test_git_refusal_does_not_override_cancelled_result(tmp_path: Path) -> None:
+    from booley.harness.checkout_flow import CheckoutFlowRequest, CheckoutFlowStatus, _result_from
+    from booley.runtime import job_records
 
-    use_fusesoc(monkeypatch)
-    world = make_world(files={"probe.core": PROBE_CORE.format(files="missing.v")})
-
-    with pytest.raises(CheckoutFlowError, match=r"could not resolve Target probe") as refused:
-        run_checkout_flow(world.request("probe"))
-
-    assert "missing.v" in str(refused.value)
-    assert "only through the post-setup hook" in str(refused.value)
-    assert_refused_before_any_run(world)
-
-
-@linux_only
-@pytest.mark.parametrize("ending", ["timeout", "interrupt"])
-def test_checkout_flow_refuses_when_the_preflight_does_not_finish(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, ending: str
-) -> None:
-    from booley.harness import checkout_flow
-    from booley.harness.checkout_flow import CheckoutFlowError, run_checkout_flow
-
-    use_fusesoc(monkeypatch)
-    # private: the floor is 60 s of real clock and no request input lowers it.
-    monkeypatch.setattr(checkout_flow, "_PREFLIGHT_MIN_S", 0)
-    world = make_world(
-        files={
-            "probe.core": GENERATOR_CORE,
-            # Outlives the bound and the poll below: only a group kill ends it in time.
-            "gen.py": GENERATOR.format(ctl="{ctl}", wait=6 * PREFLIGHT_DEADLINE_S),
-            "top.v": "module top; endmodule\n",
-        }
+    request = CheckoutFlowRequest(
+        checkout=tmp_path,
+        main_booley_dir=tmp_path,
+        report_dir=tmp_path,
+        flow="sim",
+        target="presim",
+        coverage=True,
+    )
+    record = job_records.JobRecord(
+        run_id="run-1",
+        endpoint="sim",
+        started_at="2026-01-01T00:00:00Z",
+        timeout_s=60,
+        status=job_records.STATUS_CANCELLED,
+        exit_code=130,
     )
 
-    if ending == "interrupt":
-
-        def interrupt_once_started() -> None:
-            poll((world.ctl / "generator.pid").exists, "the generator to start")
-            _thread.interrupt_main()  # the caller's Ctrl-C
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            watcher = pool.submit(interrupt_once_started)
-            with pytest.raises(KeyboardInterrupt):
-                run_checkout_flow(world.request("probe", timeout_s=hang_guard_s()))
-            watcher.result(timeout=TIMEOUT_S)
-    else:
-        with pytest.raises(
-            CheckoutFlowError, match=rf"did not finish within {PREFLIGHT_DEADLINE_S:g} s"
-        ):
-            run_checkout_flow(world.request("probe", timeout_s=PREFLIGHT_DEADLINE_S))
-
-    assert_refused_before_any_run(world)
-    assert (world.ctl / "generator.pid").exists(), "the generator never started within the bound"
-    pid = int((world.ctl / "generator.pid").read_text(encoding="utf-8"))
-    poll(lambda: not Path(f"/proc/{pid}").exists(), "the generator to be gone")
-
-
-@linux_only
-def test_checkout_flow_refuses_when_the_preflight_cannot_start(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.harness import checkout_flow
-    from booley.harness.checkout_flow import CheckoutFlowError, run_checkout_flow
-
-    def refuse(*_args: object, **_kwargs: object) -> None:
-        raise OSError(2, "no interpreter")
-
-    monkeypatch.setattr(checkout_flow.subprocess, "Popen", refuse)
-
-    with pytest.raises(CheckoutFlowError, match=r"preflight of Target pass could not start"):
-        run_checkout_flow(world.request("pass"))
-
-    assert_refused_before_any_run(world)
-
-
-@linux_only
-def test_checkout_flow_refuses_a_generated_core_naming_a_live_path(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.harness.checkout_flow import CheckoutFlowError, run_checkout_flow
-
-    use_fusesoc(monkeypatch)
-    generator = GENERATOR.format(ctl="{ctl}", wait=0).replace(
-        'name: acme:ip:made:0.1\\n"', 'name: acme:ip:made:0.1\\n# {live}/data\\n"'
-    )
-    world = make_world(
-        files={
-            "probe.core": GENERATOR_CORE,
-            "gen.py": generator,
-            "top.v": "module top; endmodule\n",
-        }
+    result = _result_from(
+        request,
+        "run-1",
+        record,
+        tmp_path / "run.log",
+        tmp_path,
+        timed_out=False,
+        git_refusal="booley: git rev-parse HEAD: the measurement checkout is not a git repository",
     )
 
-    with pytest.raises(CheckoutFlowError) as refused:
-        run_checkout_flow(world.request("probe"))
-
-    assert "made.core names " + str(world.live) in str(refused.value)
-    assert_refused_before_any_run(world)
-
-
-@pytest.fixture
-def probe_checkout(make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch) -> World:
-    """A world with a FuseSoC core for Target ``probe``, the caller standing in its checkout."""
-    use_fusesoc(monkeypatch)
-    world = make_world(
-        files={"probe.core": PROBE_CORE.format(files="top.v"), "top.v": "module top; endmodule\n"}
-    )
-    monkeypatch.chdir(world.checkout)
-    return world
-
-
-@linux_only
-@pytest.mark.parametrize("target", ["probe", "pass"])
-def test_preflight_main_writes_the_paths_a_fusesoc_target_reads(
-    probe_checkout: World, tmp_path: Path, target: str
-) -> None:
-    from booley.harness.checkout_flow import preflight_main
-
-    world = probe_checkout
-    # In process, so the changed lines are measured: the Flow's child runs it in a subprocess.
-    result_file = tmp_path / "preflight.json"
-
-    assert preflight_main([target, str(tmp_path / "build"), str(result_file)]) == 0
-
-    document = json.loads(result_file.read_text(encoding="utf-8"))
-    if target == "pass":  # a Project Flow takes no FuseSoC Target
-        assert document == {"files": None, "cores": []}
-    else:
-        assert document["files"] == [str(world.checkout.resolve() / "top.v")]
-        assert document["cores"] == [str(world.checkout.resolve() / "probe.core")]
-
-
-@linux_only
-@pytest.mark.parametrize("failing", ["select", "resolve"])
-@pytest.mark.usefixtures("probe_checkout")
-def test_preflight_main_exits_with_the_start_failure_code_on_a_fusesoc_error(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    failing: str,
-) -> None:
-    from booley.fusesoc import fusesoc_registry
-    from booley.harness.checkout_flow import preflight_main
-    from booley.targets.catalog import TargetCatalog
-
-    def fail(*_args: object, **_kwargs: object) -> None:
-        raise fusesoc_registry.FuseSocError("boom")
-
-    if failing == "select":
-        monkeypatch.setattr(TargetCatalog, "select", fail)
-    else:
-        monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", fail)
-
-    assert preflight_main(["probe", str(tmp_path / "build"), str(tmp_path / "r.json")]) == 2
-    assert "boom" in capsys.readouterr().err
-    assert not (tmp_path / "r.json").exists()
+    assert result.status is CheckoutFlowStatus.CANCELLED
+    assert result.unavailable == {}
+    assert result.sim_unavailable == {}
 
 
 @linux_only

@@ -2,16 +2,10 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import pytest
-
-# Ensure package is importable (fallback when not installed via pip install -e .)
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "src"))
 
 
 @pytest.fixture(autouse=True)
 def _set_booley_dir(tmp_path, monkeypatch):
-    """Prevent resolve_booley_dir() from failing in docker tests."""
+    """Prevent Booley Directory selection from failing in docker tests."""
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))

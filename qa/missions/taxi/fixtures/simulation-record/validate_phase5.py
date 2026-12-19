@@ -1,12 +1,28 @@
-"""Validate retained Taxi Cocotb-batch and MCP Simulation Record evidence."""
+"""Validate retained Taxi Cocotb-batch and MCP Simulation Record evidence.
+
+Both validators read a Target's ``simulation.json`` v5, as Booley 0.6 writes it.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+import sys
 from collections import Counter
 from pathlib import Path, PurePosixPath
+from typing import cast
+
+# Direct script execution must find repository-owned QA helpers without installation.
+sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
+from qa.shared.campaign_artifacts import (
+    attempt_directory,
+    canonical,
+    frozen_manifest,
+    load_simulation_json,
+    manifest_digest,
+    work_items,
+)
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _OBSERVATION_PREVIEW_LIMIT = 32
@@ -25,13 +41,10 @@ _OBSERVATION_FIELDS = {
 }
 _ARTIFACT_FIELDS = {"path_base", "path", "bytes", "sha256", "kind", "owner"}
 # Simulation Record artifact name -> typed reference kind; ``coverage`` exists only for coverage runs.
-_REQUIRED_ARTIFACTS = {
-    "manifest": "simulation_record_manifest",
-    "simulation": "simulation_projection",
-}
+_REQUIRED_ARTIFACTS = {"simulation": "simulation_projection"}
 _OPTIONAL_ARTIFACTS = {"coverage": "coverage_record_reference"}
-_ATTEMPT_SCHEMA = "booley.simulation-attempt/v2"
-_RESULT_SCHEMA = "booley.simulation-result/v5"
+# Booley 0.5 also referenced the record manifest, which Booley 0.6 no longer writes.
+_OLDER_ARTIFACT = "manifest"
 
 
 def _load(path: Path) -> dict[str, object]:
@@ -54,11 +67,6 @@ def _file_digest(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
-def _manifest_digest(raw: bytes) -> str:
-    """Return the digest durable records bind: manifest bytes without the final newline."""
-    return _file_digest(raw.rstrip(b"\n"))
-
-
 def _is_digest(value: object) -> bool:
     return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
 
@@ -67,63 +75,52 @@ def _is_count(value: object) -> bool:
     return type(value) is int and value >= 0
 
 
-def _selected_tests(manifest: dict[str, object]) -> list[object]:
-    """Return every test the manifest selects, in work-item order."""
-    work_items = manifest.get("work_items")
-    _need(isinstance(work_items, list) and bool(work_items), "manifest work items are missing")
+def _selected_tests(items: list[dict[str, object]]) -> list[object]:
+    """Return every test the checkpoint selects, in work-item order."""
+    _need(bool(items), "checkpoint work items are missing")
     names: list[object] = []
-    for item in work_items:
-        _need(isinstance(item, dict), "manifest work item is invalid")
+    for item in items:
         selection = item.get("selection")
-        _need(isinstance(selection, dict), "manifest selection is missing")
-        selected = selection.get("names")
-        _need(isinstance(selected, list) and bool(selected), "manifest selection names no test")
-        names.extend(selected)
+        _need(isinstance(selection, dict), "checkpoint selection is missing")
+        selected = cast("dict[str, object]", selection).get("names")
+        _need(isinstance(selected, list) and bool(selected), "checkpoint selection names no test")
+        names.extend(cast("list[object]", selected))
     return names
 
 
-def validate_cocotb_batch(simulation_record_path: Path, interrupted_attempt_path: Path) -> None:
+def validate_cocotb_batch(simulation_path: Path, interrupted_copy_path: Path) -> None:
     """Require one interrupted batch attempt followed by one whole-batch retry.
 
-    ``simulation_record_path`` is the Simulation Record directory after the
-    resume.
-    ``interrupted_attempt_path`` is the copy of the first attempt's
-    ``attempt.json`` taken after the interruption and before the resume.
+    ``simulation_path`` is the Target's ``simulation.json`` after the resume.
+    ``interrupted_copy_path`` is the copy of that file taken after the
+    interruption and before the resume.
     """
-    manifest_raw = (simulation_record_path / "manifest.json").read_bytes()
-    manifest = _decode(manifest_raw, "manifest")
-    work_item = _batch_work_item(manifest)
-    identity = {
-        "simulation_record_id": manifest.get("simulation_record_id"),
-        "manifest_sha256": _manifest_digest(manifest_raw),
-        "workload_sha256": _workload_digest(manifest),
-        "work_item_id": work_item.get("work_item_id"),
+    _, checkpoint, _ = load_simulation_json(simulation_path)
+    _, copy_checkpoint, _ = load_simulation_json(interrupted_copy_path)
+    frozen = frozen_manifest(checkpoint)
+    # The frozen workload carries the Simulation Record identity and manifest digest.
+    _need(
+        canonical(frozen_manifest(copy_checkpoint)) == canonical(frozen),
+        "interrupted copy and resumed simulation.json do not bind the same frozen workload",
+    )
+    _need_sealed_workload(checkpoint)
+    work_item = _batch_work_item(frozen)
+    _need_workload_fingerprint(frozen)
+    interrupted = _interrupted_attempt(work_items(copy_checkpoint)[0])
+    result = _resumed_result(work_items(checkpoint)[0], interrupted)
+    expected = {
+        attempt_directory(simulation_path, work_item, attempt) for attempt in (interrupted, result)
     }
+    attempts = next(iter(expected)).parent
     _need(
-        isinstance(identity["simulation_record_id"], str)
-        and isinstance(identity["work_item_id"], str),
-        "manifest identity is missing",
+        attempts.parent.is_dir() and not attempts.parent.is_symlink(),
+        "work-item directory is missing",
     )
-    directory = _work_item_directory(simulation_record_path, work_item)
-    first, second = _attempt_pair(directory, identity)
+    present = set(attempts.iterdir()) if attempts.is_dir() else set()
     _need(
-        interrupted_attempt_path.read_bytes() == (first / "attempt.json").read_bytes(),
-        "interrupted attempt copy differs from the Simulation Record's first attempt",
+        present == expected and all(path.is_dir() and not path.is_symlink() for path in present),
+        "batch does not have one interrupted and one resumed attempt",
     )
-    # A work item publishes one terminal result, and it binds its final attempt.
-    result = _load(directory / "result.json")
-    resumed = _load(second / "attempt.json")
-    _need(result.get("$schema") == _RESULT_SCHEMA, "resumed result schema differs")
-    _need(
-        all(result.get(key) == value for key, value in identity.items()),
-        "resumed result does not bind the one batch work item",
-    )
-    _need(
-        result.get("attempt_id") == resumed["attempt_id"]
-        and result.get("attempt_ordinal") == resumed["attempt_ordinal"],
-        "terminal result does not bind the resumed attempt",
-    )
-    _need(result.get("state") == "completed", "resumed batch did not complete")
     _validate_batch_observations(result, work_item)
 
 
@@ -136,46 +133,55 @@ def _batch_work_item(manifest: dict[str, object]) -> dict[str, object]:
     return work_item
 
 
-def _workload_digest(manifest: dict[str, object]) -> object:
+def _need_sealed_workload(checkpoint: dict[str, object]) -> None:
+    _need(
+        manifest_digest(checkpoint) == checkpoint["manifest_sha256"],
+        "checkpoint manifest digest differs from its frozen workload",
+    )
+
+
+def _need_workload_fingerprint(manifest: dict[str, object]) -> None:
     fingerprints = manifest.get("fingerprints")
     _need(isinstance(fingerprints, dict), "manifest fingerprints are missing")
-    digest = fingerprints.get("workload_sha256")
-    _need(_is_digest(digest), "manifest workload fingerprint is missing")
-    return digest
+    _need(
+        _is_digest(cast("dict[str, object]", fingerprints).get("workload_sha256")),
+        "manifest workload fingerprint is missing",
+    )
 
 
-def _work_item_directory(simulation_record_path: Path, work_item: dict[str, object]) -> Path:
-    """Locate the work item where the Simulation Record layout places it."""
-    ordinal = work_item.get("ordinal")
-    _need(_is_count(ordinal), "work-item ordinal is invalid")
-    suffix = str(work_item["work_item_id"]).rsplit(":", 1)[-1]
-    directory = simulation_record_path / "work-items" / f"{ordinal + 1:04d}-{suffix}"
-    _need(directory.is_dir() and not directory.is_symlink(), "work-item directory is missing")
-    return directory
+def _interrupted_attempt(item: dict[str, object]) -> dict[str, object]:
+    """Return the first attempt the interruption left active in the pre-resume copy."""
+    active = item.get("active_attempt")
+    _need(
+        item.get("state") == "running"
+        and item.get("attempt_count") == 1
+        and item.get("result") is None
+        and isinstance(active, dict)
+        and cast("dict[str, object]", active).get("attempt_ordinal") == 1,
+        "interrupted copy has no interrupted first attempt",
+    )
+    return cast("dict[str, object]", active)
 
 
-def _attempt_pair(directory: Path, identity: dict[str, object]) -> tuple[Path, Path]:
-    """Return the interrupted and resumed attempt directories after binding both."""
-    attempts = sorted((directory / "attempts").iterdir(), key=lambda item: item.name)
-    _need(len(attempts) == 2, "batch does not have one interrupted and one resumed attempt")
-    attempt_ids = []
-    for ordinal, path in enumerate(attempts, start=1):
-        _need(path.is_dir() and not path.is_symlink(), "attempt directory is invalid")
-        attempt = _load(path / "attempt.json")
-        _need(attempt.get("$schema") == _ATTEMPT_SCHEMA, "attempt schema differs")
-        _need(
-            all(attempt.get(key) == value for key, value in identity.items()),
-            "attempts do not bind the one batch work item",
-        )
-        _need(attempt.get("attempt_ordinal") == ordinal, "attempt ordinals do not follow")
-        attempt_id = attempt.get("attempt_id")
-        _need(
-            isinstance(attempt_id, str) and path.name == f"{ordinal:04d}-{attempt_id}",
-            "attempt directory does not name its Simulation Attempt",
-        )
-        attempt_ids.append(attempt_id)
-    _need(attempt_ids[0] != attempt_ids[1], "batch retry reused an attempt")
-    return attempts[0], attempts[1]
+def _resumed_result(item: dict[str, object], interrupted: dict[str, object]) -> dict[str, object]:
+    """Return the terminal result, which binds the one attempt the resume started."""
+    result = item.get("result")
+    _need(
+        item.get("state") == "complete"
+        and item.get("active_attempt") is None
+        and isinstance(result, dict)
+        and cast("dict[str, object]", result).get("state") == "completed",
+        "resumed batch did not complete",
+    )
+    result = cast("dict[str, object]", result)
+    _need(
+        item.get("attempt_count") == 2 and result.get("attempt_ordinal") == 2,
+        "terminal result does not bind the resumed second attempt",
+    )
+    _need(
+        result.get("attempt_id") != interrupted.get("attempt_id"), "batch retry reused an attempt"
+    )
+    return result
 
 
 def _validate_batch_observations(result: dict[str, object], work_item: dict[str, object]) -> None:
@@ -258,17 +264,22 @@ def _validate_mcp_simulation_record(value: object, bases: dict[str, Path | None]
     _need(isinstance(value.get("complete"), bool), "MCP Simulation Record completion is missing")
     _validate_mcp_observations(value)
     retained = _read_mcp_artifacts(value, bases)
-    _validate_mcp_manifest_binding(value, retained)
+    _validate_mcp_checkpoint_binding(value, retained["simulation"])
 
 
 def _read_mcp_artifacts(
     simulation_record: dict[str, object], bases: dict[str, Path | None]
-) -> dict[str, bytes]:
-    """Authenticate every Simulation Record artifact reference and return the retained bytes."""
+) -> dict[str, Path]:
+    """Authenticate every Simulation Record artifact reference and return the retained files."""
     owner = simulation_record.get("simulation_record_id")
     _need(isinstance(owner, str) and owner, "MCP Simulation Record identity is missing")
     artifacts = simulation_record.get("artifacts")
     _need(isinstance(artifacts, dict), "MCP Simulation Record artifacts are missing")
+    _need(
+        _OLDER_ARTIFACT not in artifacts,
+        "MCP response carries a record manifest reference from an older Booley; "
+        "rerun the step with Booley 0.6 or later",
+    )
     known = _REQUIRED_ARTIFACTS | _OPTIONAL_ARTIFACTS
     _need(set(artifacts) <= set(known), "MCP Simulation Record artifacts are unexpected")
     for key in _REQUIRED_ARTIFACTS:
@@ -281,7 +292,7 @@ def _read_mcp_artifacts(
 
 def _read_artifact(
     label: str, reference: object, kind: str, owner: str, bases: dict[str, Path | None]
-) -> bytes:
+) -> Path:
     """Authenticate one typed artifact reference against its retained file."""
     _need(
         isinstance(reference, dict) and set(reference) == _ARTIFACT_FIELDS,
@@ -303,37 +314,32 @@ def _read_artifact(
     raw = retained.read_bytes()
     _need(len(raw) == reference["bytes"], f"{label} retained size differs")
     _need(_file_digest(raw) == reference["sha256"], f"{label} retained digest differs")
-    return raw
+    return retained
 
 
-def _validate_mcp_manifest_binding(
-    simulation_record: dict[str, object], retained: dict[str, bytes]
+def _validate_mcp_checkpoint_binding(
+    simulation_record: dict[str, object], simulation_path: Path
 ) -> None:
-    """Bind the response to the authenticated manifest's identity and selected tests."""
-    manifest = _decode(retained["manifest"], "MCP manifest artifact")
-    simulation_record_id = simulation_record["simulation_record_id"]
+    """Bind the response to the authenticated checkpoint's identity and selected tests."""
+    projection, checkpoint, _ = load_simulation_json(simulation_path)
     _need(
-        manifest.get("simulation_record_id") == simulation_record_id,
+        projection["simulation_record_id"] == simulation_record["simulation_record_id"],
         "MCP response names a foreign Simulation Record",
     )
+    _need_sealed_workload(checkpoint)
     _need(
-        simulation_record.get("manifest_sha256") == _manifest_digest(retained["manifest"]),
-        "MCP manifest digest differs from the retained manifest",
+        simulation_record.get("manifest_sha256") == checkpoint["manifest_sha256"],
+        "MCP manifest digest differs from the retained checkpoint",
     )
-    projection = _decode(retained["simulation"], "MCP simulation artifact")
-    _need(
-        projection.get("simulation_record_id") == simulation_record_id,
-        "MCP projection names a foreign Simulation Record",
-    )
-    selected = _selected_tests(manifest)
+    selected = _selected_tests(work_items(checkpoint))
     _need(
         simulation_record["observation_total"] == len(selected),
-        "MCP observation total differs from the manifest selection",
+        "MCP observation total differs from the checkpoint selection",
     )
     observed = [item["test"] for item in simulation_record["observations"]]
     _need(
         observed == selected[:_OBSERVATION_PREVIEW_LIMIT],
-        "MCP observations differ from the manifest selection",
+        "MCP observations differ from the checkpoint selection",
     )
 
 

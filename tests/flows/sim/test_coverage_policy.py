@@ -6,11 +6,13 @@ from types import MappingProxyType
 
 import pytest
 
+from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_policy import (
-    ApprovedWaiver,
-    ApprovedWaiverSet,
     CoverageCriterion,
     CoverageThreshold,
+    StoredEvaluationError,
+    WaiverSet,
+    criterion_from_evaluation,
     evaluate_coverage_record,
 )
 from booley.flows.sim.coverage_record import (
@@ -25,6 +27,7 @@ from booley.flows.sim.coverage_record import (
     CoverageTarget,
     DurableTargetIdentity,
 )
+from booley.flows.sim.coverage_waiver_entries import WaiverEntry, source_lines_sha256
 from tests.flows.sim.coverage_record_test_support import decode_document
 
 _TARGET = DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
@@ -43,6 +46,9 @@ def _point(point_id: str, hits: int, *, metric: str = "line") -> CoveragePoint:
         hits_by_run=MappingProxyType({"run:smoke": hits}) if hits else MappingProxyType({}),
         disposition=MappingProxyType({"kind": "eligible"}),
     )
+
+
+_RTL = b"module counter;\n  logic a;\nendmodule\n"
 
 
 def _coverage_record(*, simulation_verdict: str = "pass") -> CoverageRecord:
@@ -70,7 +76,13 @@ def _coverage_record(*, simulation_verdict: str = "pass") -> CoverageRecord:
         build=MappingProxyType({}),
         coverage_window=MappingProxyType({}),
         fingerprints=MappingProxyType({}),
-        source_closure=MappingProxyType({}),
+        source_closure=MappingProxyType(
+            {
+                "rtl": (
+                    MappingProxyType({"path": "rtl/counter.sv", "sha256": content_digest(_RTL)}),
+                )
+            }
+        ),
         declared_tests=("smoke",),
         selected_tests=("smoke",),
         runs=(
@@ -115,11 +127,11 @@ def _criterion(minimum: Fraction = Fraction(50)) -> CoverageCriterion:
     )
 
 
-def _empty_waivers() -> ApprovedWaiverSet:
-    return ApprovedWaiverSet(
+def _empty_waivers() -> WaiverSet:
+    return WaiverSet(
         configuration=MappingProxyType({"status": "disabled"}),
         digest="sha256:empty",
-        waivers=(),
+        sources=MappingProxyType({"rtl/counter.sv": _RTL}),
     )
 
 
@@ -156,9 +168,7 @@ def _two_metric_coverage_record() -> CoverageRecord:
 
 def test_exact_threshold_pass_preserves_failed_simulation_truth() -> None:
     evaluated = evaluate_coverage_record(
-        _coverage_record(simulation_verdict="fail"),
-        _criterion(),
-        _empty_waivers(),
+        _coverage_record(simulation_verdict="fail"), _criterion(), _empty_waivers()
     )
 
     assert evaluated.evaluation["status"] == "pass"
@@ -183,9 +193,7 @@ def test_exact_threshold_pass_preserves_failed_simulation_truth() -> None:
 
 def test_threshold_miss_uses_exact_rational_not_display_percentage() -> None:
     evaluated = evaluate_coverage_record(
-        _coverage_record(),
-        _criterion(Fraction(500001, 10000)),
-        _empty_waivers(),
+        _coverage_record(), _criterion(Fraction(500001, 10000)), _empty_waivers()
     )
 
     assert evaluated.evaluation["status"] == "fail"
@@ -211,9 +219,7 @@ def test_invalid_threshold_is_rejected_at_criterion_construction(
 
 
 @pytest.mark.parametrize(
-    "metrics",
-    [(), ("line", "line"), ("line", "mutation")],
-    ids=["empty", "duplicate", "unknown"],
+    "metrics", [(), ("line", "line"), ("line", "mutation")], ids=["empty", "duplicate", "unknown"]
 )
 def test_criterion_without_unique_v1_metrics_is_rejected_at_construction(
     metrics: tuple[str, ...],
@@ -223,22 +229,50 @@ def test_criterion_without_unique_v1_metrics_is_rejected_at_construction(
         CoverageCriterion(_TARGET, thresholds, None)
 
 
+@pytest.mark.parametrize("minimum", [Fraction(100), Fraction(3333, 100), Fraction(875, 10)])
+def test_criterion_round_trips_through_the_persisted_strict_evaluation(minimum: Fraction) -> None:
+    criterion = _criterion(minimum)
+    evaluated = evaluate_coverage_record(_coverage_record(), criterion, _empty_waivers())
+
+    assert criterion_from_evaluation(evaluated) == criterion
+
+
+def test_rebuild_rejects_a_malformed_stored_threshold() -> None:
+    evaluated = evaluate_coverage_record(_coverage_record(), _criterion(), _empty_waivers())
+    stored = {**evaluated.evaluation, "thresholds": {"line": 150}}
+    corrupt = replace(evaluated, evaluation=MappingProxyType(stored))
+
+    with pytest.raises(StoredEvaluationError, match=r"threshold is malformed.*finite numbers"):
+        criterion_from_evaluation(corrupt)
+
+
+def test_criterion_cannot_be_rebuilt_from_an_unscored_evaluation() -> None:
+    unscored = replace(_coverage_record(), evaluation=MappingProxyType({"status": "blocked"}))
+
+    with pytest.raises(StoredEvaluationError, match="no scored"):
+        criterion_from_evaluation(unscored)
+
+
 def test_scorer_never_passes_an_empty_threshold_set() -> None:
     from booley.flows.sim.coverage_policy import score_thresholds
 
     assert score_thresholds(_coverage_record().rollups, ()).status == "fail"
 
 
-def _approval(point_id: str, *, target: DurableTargetIdentity = _TARGET) -> ApprovedWaiver:
-    return ApprovedWaiver(
-        target=target,
+def _waiver_entry(point_id: str, *, target: DurableTargetIdentity = _TARGET) -> WaiverEntry:
+    digest = source_lines_sha256(_RTL, 1, 1)
+    assert digest is not None
+    return WaiverEntry(
         point_id=point_id,
-        source="rtl/counter.sv",
+        target=str(target),
         reason="excluded",
-        waiver_id=f"waiver:{point_id}",
-        waiver_file=f"rtl/counter.sv/{point_id}.toml",
+        justification="Reserved.",
+        source_lines_sha256=digest,
+        waiver_file="rtl/counter.sv.toml",
         waiver_fingerprint=f"sha256:{point_id}",
-        provenance=MappingProxyType({"approval": f"{point_id}.toml"}),
+        source="rtl/counter.sv",
+        start_line=1,
+        end_line=1,
     )
 
 
@@ -299,7 +333,7 @@ def test_blocked_evaluations_report_stable_diagnostics(
 
 def test_waiving_every_point_blocks_zero_eligible_denominator() -> None:
     waivers = replace(
-        _empty_waivers(), waivers=tuple(_approval(point) for point in ("point-0", "point-1"))
+        _empty_waivers(), entries=tuple(_waiver_entry(point) for point in ("point-0", "point-1"))
     )
 
     evaluated = evaluate_coverage_record(_coverage_record(), _criterion(), waivers)
@@ -309,10 +343,15 @@ def test_waiving_every_point_blocks_zero_eligible_denominator() -> None:
     assert evaluated.points[0].disposition == {
         "kind": "waived",
         "reason": "excluded",
-        "waiver_id": "waiver:point-0",
-        "waiver_file": "rtl/counter.sv/point-0.toml",
+        "waiver_file": "rtl/counter.sv.toml",
         "waiver_fingerprint": "sha256:point-0",
-        "provenance": {"approval": "point-0.toml"},
+        "provenance": {
+            "waiver_file": "rtl/counter.sv.toml",
+            "point_id": "point-0",
+            "target": str(_TARGET),
+            "reason": "excluded",
+            "justification": "Reserved.",
+        },
     }
     assert evaluated.rollups[0].eligible_points == 0
     assert evaluated.rollups[0].waived_points == 2
@@ -340,7 +379,7 @@ def test_ungated_coverage_record_is_not_requested_and_preserves_observations() -
 
 
 def test_ungated_coverage_record_applies_matched_waivers() -> None:
-    waivers = replace(_empty_waivers(), waivers=(_approval("point-1"),))
+    waivers = replace(_empty_waivers(), entries=(_waiver_entry("point-1"),))
 
     evaluated = evaluate_coverage_record(_coverage_record(), None, waivers)
 
@@ -350,34 +389,26 @@ def test_ungated_coverage_record_applies_matched_waivers() -> None:
     assert evaluated.points[1].disposition == {
         "kind": "waived",
         "reason": "excluded",
-        "waiver_id": "waiver:point-1",
-        "waiver_file": "rtl/counter.sv/point-1.toml",
+        "waiver_file": "rtl/counter.sv.toml",
         "waiver_fingerprint": "sha256:point-1",
-        "provenance": {"approval": "point-1.toml"},
+        "provenance": {
+            "waiver_file": "rtl/counter.sv.toml",
+            "point_id": "point-1",
+            "target": str(_TARGET),
+            "reason": "excluded",
+            "justification": "Reserved.",
+        },
     }
     assert evaluated.rollups[0].eligible_points == 1
     assert evaluated.rollups[0].waived_points == 1
 
 
-def test_ungated_coverage_record_blocks_on_unmatched_waiver() -> None:
-    waivers = replace(_empty_waivers(), waivers=(_approval("point-9"),))
-
-    evaluated = evaluate_coverage_record(_coverage_record(), None, waivers)
-
-    assert evaluated.evaluation["status"] == "blocked"
-    assert [item["code"] for item in evaluated.evaluation["diagnostics"]] == [
-        "COV_WAIVER_POINT_STALE"
-    ]
-    assert evaluated.evaluation["criterion_fingerprint"] is None
-    assert all(point.disposition["kind"] == "eligible" for point in evaluated.points)
-
-
 def test_ungated_partial_normalization_leaves_waivers_unmatched() -> None:
-    """The matcher skips approvals on partial point sets; ungated runs inherit that."""
+    """The matcher skips waivers on partial point sets; ungated runs inherit that."""
     coverage_record = replace(
         _coverage_record(), normalization=MappingProxyType({"status": "partial"})
     )
-    waivers = replace(_empty_waivers(), waivers=(_approval("point-1"),))
+    waivers = replace(_empty_waivers(), entries=(_waiver_entry("point-1"),))
 
     evaluated = evaluate_coverage_record(coverage_record, None, waivers)
 
@@ -388,10 +419,9 @@ def test_ungated_partial_normalization_leaves_waivers_unmatched() -> None:
 
 def test_blocked_gated_coverage_record_still_resolves_approved_dispositions() -> None:
     coverage_record = replace(
-        _coverage_record(),
-        collection=MappingProxyType({"status": "incomplete"}),
+        _coverage_record(), collection=MappingProxyType({"status": "incomplete"})
     )
-    waivers = replace(_empty_waivers(), waivers=(_approval("point-1"),))
+    waivers = replace(_empty_waivers(), entries=(_waiver_entry("point-1"),))
 
     evaluated = evaluate_coverage_record(coverage_record, _criterion(), waivers)
 
@@ -402,16 +432,13 @@ def test_blocked_gated_coverage_record_still_resolves_approved_dispositions() ->
 
 
 @pytest.mark.parametrize(
-    ("collection_status", "expected_status"),
-    [("complete", "pass"), ("incomplete", "blocked")],
+    ("collection_status", "expected_status"), [("complete", "pass"), ("incomplete", "blocked")]
 )
 def test_gated_evaluation_records_approved_waiver_set_digest(
-    collection_status: str,
-    expected_status: str,
+    collection_status: str, expected_status: str
 ) -> None:
     coverage_record = replace(
-        _coverage_record(),
-        collection=MappingProxyType({"status": collection_status}),
+        _coverage_record(), collection=MappingProxyType({"status": collection_status})
     )
     waivers = replace(_empty_waivers(), digest="sha256:reviewed-waivers")
 
@@ -436,14 +463,8 @@ def test_metrics_use_fixed_order_and_logical_and() -> None:
     )
 
     assert evaluated.evaluation["status"] == "fail"
-    assert [item["metric"] for item in evaluated.evaluation["metrics"]] == [
-        "line",
-        "branch",
-    ]
-    assert [item["verdict"] for item in evaluated.evaluation["metrics"]] == [
-        "pass",
-        "fail",
-    ]
+    assert [item["metric"] for item in evaluated.evaluation["metrics"]] == ["line", "branch"]
+    assert [item["verdict"] for item in evaluated.evaluation["metrics"]] == ["pass", "fail"]
 
 
 def test_fingerprint_ignores_metric_authoring_order_and_numeric_spelling() -> None:
@@ -476,10 +497,7 @@ def test_fingerprint_ignores_metric_authoring_order_and_numeric_spelling() -> No
 
 
 def test_fingerprint_is_independent_of_coverage_record_storage_version(tmp_path) -> None:
-    from booley.flows.sim.coverage_record_store import (
-        load_coverage_record,
-        publish_coverage_record,
-    )
+    from booley.flows.sim.coverage_sqlite import load_coverage_record, publish_coverage_record
     from tests.flows.sim.test_coverage_record import _valid_document
 
     document = _valid_document()

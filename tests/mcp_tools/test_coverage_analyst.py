@@ -7,10 +7,6 @@ from pathlib import Path
 import pytest
 from claude_agent_sdk import ClaudeSDKError
 
-from tests.runtime.test_sandbox_layout import project_alias
-
-__all__ = ["project_alias"]
-
 try:
     from claude_agent_sdk._errors import ResultError
 except ModuleNotFoundError:
@@ -19,9 +15,10 @@ except ModuleNotFoundError:
 
 
 from booley.core.models import AgentResult
-from booley.flows.sim.coverage_record import DurableTargetIdentity
-from booley.flows.sim.coverage_record_store import publish_coverage_record
-from booley.runtime.agent_errors import (
+from booley.flows.cli_selection import CliInvocation
+from booley.flows.sim.coverage_record import DurableTargetIdentity, encode_coverage_point_id
+from booley.flows.sim.coverage_sqlite import publish_coverage_record
+from booley.runtime.agents import (
     AgentProviderError,
     AgentTimeoutError,
     ModelUnavailableError,
@@ -31,7 +28,7 @@ from booley.runtime.agent_errors import (
 from booley.specialists.coverage_analysis import CoverageAnalysisError
 from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
 from tests.flows.sim.coverage_record_test_support import (
-    corrupt_coverage_record_with_duplicate_negative_point,
+    corrupt_coverage_record_with_invalid_thresholds,
     decode_document,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
@@ -44,8 +41,14 @@ def sandbox_execution(monkeypatch):
     )
 
 
-def persist_coverage_record(root: Path):
-    document = _valid_document()
+class AdapterAnalyst(CoverageAnalystSpecialist):
+    """The analyst as Booley's adapter drives it, where --work-dir applies."""
+
+    _cli_invocation = CliInvocation(transport=True)
+
+
+def persist_coverage_record(root: Path, document: dict | None = None):
+    document = _valid_document() if document is None else document
     coverage_record = decode_document(
         document, DurableTargetIdentity(document["target"]["identity"])
     )
@@ -80,30 +83,29 @@ class Model:
 
 def test_cli_reports_invalid_findings_before_calling_model(tmp_path: Path) -> None:
     path = persist_coverage_record(tmp_path)
-    corrupt_coverage_record_with_duplicate_negative_point(path)
+    corrupt_coverage_record_with_invalid_thresholds(path)
     model = Model()
 
-    outcome = CoverageAnalystSpecialist(model=model).execute_cli(
+    outcome = AdapterAnalyst(model=model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
     assert outcome.exit_code == 2
     assert model.calls == []
-    assert "COV_POINT_ID_DUPLICATE at /points/1/id" in outcome.outcome.report_text
+    assert "COV_FIELD_TYPE at /evaluation/thresholds/run:reset" in outcome.outcome.report_text
     assert (
-        "COV_POINT_HIT_NONPOSITIVE at /points/1/hits_by_run/run:reset"
-        in outcome.outcome.report_text
+        "COV_FIELD_TYPE at /evaluation/thresholds/extra_bad_metric" in outcome.outcome.report_text
     )
     assert outcome.outcome.detail == {}
 
 
 def test_cli_invalid_report_is_bounded_and_control_safe(tmp_path: Path) -> None:
     path = persist_coverage_record(tmp_path)
-    run_id = "run:bad\n\t\x1b[31m" + "x" * 2_000
-    corrupt_coverage_record_with_duplicate_negative_point(path, run_id=run_id)
+    threshold_key = "run:bad\n\t\x1b[31m" + "x" * 2_000
+    corrupt_coverage_record_with_invalid_thresholds(path, threshold_key=threshold_key)
     model = Model()
 
-    outcome = CoverageAnalystSpecialist(model=model).execute_cli(
+    outcome = AdapterAnalyst(model=model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -143,11 +145,8 @@ def _successful_claude_query(options_seen):
 
 
 def persist_large_current_coverage_record(root: Path, point_count: int = 2_000) -> Path:
-    from booley.flows.sim.coverage_record import (
-        DurableTargetIdentity,
-        encode_coverage_point_id,
-    )
-    from booley.flows.sim.coverage_record_store import publish_coverage_record
+    from booley.flows.sim.coverage_record import DurableTargetIdentity, encode_coverage_point_id
+    from booley.flows.sim.coverage_sqlite import publish_coverage_record
 
     document = _valid_document()
     template = document["points"][0]
@@ -163,9 +162,7 @@ def persist_large_current_coverage_record(root: Path, point_count: int = 2_000) 
         points.append(point)
     document["points"] = points
     document["rollups"][0].update(
-        total_points=point_count,
-        eligible_points=point_count,
-        covered_points=point_count,
+        total_points=point_count, eligible_points=point_count, covered_points=point_count
     )
     coverage_record = decode_document(
         document, DurableTargetIdentity(document["target"]["identity"])
@@ -204,7 +201,7 @@ def test_large_current_coverage_record_uses_scoped_evidence_tool_without_oversiz
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
 
-    result = CoverageAnalystSpecialist(model=bounded_model).execute_cli(
+    result = AdapterAnalyst(model=bounded_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -212,7 +209,8 @@ def test_large_current_coverage_record_uses_scoped_evidence_tool_without_oversiz
     assert len(calls[0].prompt) < 16_384
     assert calls[0].nested_mcp_tools == ["coverage_evidence"]
     assert calls[0].nested_mcp_env["BOOLEY_COVERAGE_RECORD"] == str(path)
-    assert "coverage-points.jsonl.gz" in calls[0].prompt
+    assert "coverage.sqlite" in calls[0].prompt
+    assert "coverage-points.jsonl.gz" not in calls[0].prompt
     assert "points" not in result.outcome.detail["observed_evidence"]
     assert result.outcome.detail["observed_evidence"]["point_store_sha256"].startswith("sha256:")
 
@@ -220,7 +218,9 @@ def test_large_current_coverage_record_uses_scoped_evidence_tool_without_oversiz
 def test_persisted_current_analysis_does_not_encode_the_complete_coverage_record(
     tmp_path, monkeypatch
 ):
+    from booley.flows.sim.coverage_sqlite import load_coverage_record
     from booley.specialists import coverage_analysis
+    from booley.specialists.coverage_analysis import CoverageAnalyzer
 
     path = persist_coverage_record(tmp_path)
 
@@ -229,11 +229,16 @@ def test_persisted_current_analysis_does_not_encode_the_complete_coverage_record
 
     monkeypatch.setattr(coverage_analysis, "encode_coverage_record", reject_full_encode)
 
-    result = CoverageAnalystSpecialist(model=Model()).execute_cli(
+    result = AdapterAnalyst(model=Model()).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
     assert result.exit_code == 0
+    loaded = load_coverage_record(path)
+    report = CoverageAnalyzer(
+        lambda _prompt: {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
+    ).analyze_coverage_record(loaded.coverage_record, None, "", summary=loaded.summary)
+    assert report.to_dict()["$schema"] == "booley.coverage-analysis/v4"
 
 
 def test_persisted_collector_error_rejects_before_provider_and_evidence_session(
@@ -250,7 +255,7 @@ def test_persisted_collector_error_rejects_before_provider_and_evidence_session(
     path = publish_coverage_record(target_dir, coverage_record).coverage_record
     model = Model()
 
-    result = CoverageAnalystSpecialist(model=model).execute_cli(
+    result = AdapterAnalyst(model=model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -274,7 +279,7 @@ def test_report_records_exact_evidence_scope(tmp_path, monkeypatch, fresh_eviden
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
 
-    analyst = CoverageAnalystSpecialist(model=querying_model)
+    analyst = AdapterAnalyst(model=querying_model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     report = analyst.coverage_analyst(path).to_dict()
 
@@ -283,16 +288,12 @@ def test_report_records_exact_evidence_scope(tmp_path, monkeypatch, fresh_eviden
     assert "point_references" not in report["analysis_scope"]
 
 
-@pytest.mark.parametrize("stealth", [False, True], ids=["default", "stealth"])
 def test_cli_resolves_short_references_and_prints_the_analysis(
-    tmp_path, monkeypatch, fresh_evidence_session, capsys, stealth
+    tmp_path, monkeypatch, fresh_evidence_session, capsys
 ):
     from booley.mcp import coverage_evidence
 
     path = persist_coverage_record(tmp_path)
-    if stealth:
-        (tmp_path / ".booley").mkdir(exist_ok=True)
-        (tmp_path / ".booley" / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
     canonical_id = _valid_document()["points"][0]["id"]
 
     def referencing_model(params):
@@ -314,7 +315,7 @@ def test_cli_resolves_short_references_and_prints_the_analysis(
         )
 
     report = (
-        CoverageAnalystSpecialist(model=referencing_model)
+        AdapterAnalyst(model=referencing_model)
         .execute_cli(
             [
                 "--work-dir",
@@ -343,6 +344,7 @@ def test_cli_resolves_short_references_and_prints_the_analysis(
         "  - Exercise the gap",
         "Limitations:",
         "  - Sources unavailable, unsafe, or stale; analysis uses normalized report evidence only.",
+        "Waiver candidates: none",
         f"Report: {report_path}",
     ]
     persisted = json.loads(report_path.read_text(encoding="utf-8"))
@@ -360,17 +362,12 @@ def test_unknown_model_short_references_report_all_json_pointers(tmp_path):
                 "hypotheses": [{"point_refs": ["point:404"], "explanation": "Unsupported"}],
                 "recommendations": [],
                 "waiver_candidates": [
-                    {
-                        "point_ref": "point:405",
-                        "reason": "excluded",
-                        "evidence": "Unsupported",
-                        "proof_reference": "",
-                    }
+                    {"point_ref": "point:405", "reason": "excluded", "evidence": "Unsupported"}
                 ],
             }
         )
 
-    result = CoverageAnalystSpecialist(model=invalid_model).execute_cli(
+    result = AdapterAnalyst(model=invalid_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -401,7 +398,7 @@ def test_delivered_legacy_exact_model_ids_remain_compatible(
             }
         )
 
-    result = CoverageAnalystSpecialist(model=legacy_model).execute_cli(
+    result = AdapterAnalyst(model=legacy_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -422,7 +419,7 @@ def test_undelivered_legacy_exact_model_id_is_rejected(tmp_path):
             }
         )
 
-    result = CoverageAnalystSpecialist(model=unsupported_legacy_model).execute_cli(
+    result = AdapterAnalyst(model=unsupported_legacy_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -433,7 +430,7 @@ def test_undelivered_legacy_exact_model_id_is_rejected(tmp_path):
 def test_exact_coverage_record_wrapper_analyzes_without_native_payload_or_project_state(tmp_path):
     path = persist_coverage_record(tmp_path)
     model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
+    analyst = AdapterAnalyst(model=model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     report = analyst.coverage_analyst(path, "Explain the gaps").to_dict()
@@ -467,21 +464,21 @@ def test_wrapper_rejects_noncanonical_or_unfinished_report_before_model(tmp_path
         document["complete" if defect == "nonterminal" else "target_identity"] = False
         projection.write_text(json.dumps(document))
     model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
+    analyst = AdapterAnalyst(model=model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     with pytest.raises(CoverageAnalysisError):
         analyst.coverage_analyst(path)
     assert model.calls == []
 
 
-def source_project(root):
+def source_project(root, rtl=b"module counter; endmodule\n"):
     from booley.flows.sim.coverage_json import content_digest
     from booley.flows.sim.coverage_provenance import coverage_digest
 
     path = persist_coverage_record(root)
     (root / "rtl").mkdir()
     (root / "tb").mkdir()
-    (root / "rtl/counter.sv").write_bytes(b"module counter; endmodule\n")
+    (root / "rtl/counter.sv").write_bytes(rtl)
     (root / "tb/counter_tb.sv").write_bytes(b"module counter_tb; endmodule\n")
     core = root / "counter.core"
     core.write_text(
@@ -504,7 +501,7 @@ def source_project(root):
 def test_verified_sources_are_available_only_through_scoped_tool(tmp_path):
     path = source_project(tmp_path)
     model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
+    analyst = AdapterAnalyst(model=model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     report = analyst.coverage_analyst(path).to_dict()
     assert report["source_access"] == "verified"
@@ -531,61 +528,6 @@ _REPORT_KEYS = {
 }
 
 
-@pytest.mark.parametrize("current", [True, False], ids=["current", "out-of-date"])
-@pytest.mark.parametrize("ignore_native", [False, True])
-def test_stealth_analysis_reads_sources_as_in_other_modes(
-    tmp_path, monkeypatch, fresh_evidence_session, ignore_native, current
-):
-    from booley.fusesoc import fusesoc_registry
-    from booley.fusesoc.core_projection import projection_issues, registry_issues
-    from booley.mcp import coverage_evidence
-    from booley.targets.catalog import TargetCatalog
-
-    path = source_project(tmp_path)
-    state = tmp_path / ".booley"
-    (state / "cores").mkdir(parents=True)
-    (tmp_path / "counter.core").rename(state / "cores/counter.core")
-    (state / "booley.toml").write_text(
-        f"[stealth]\nenabled = true\nignore_native_cores = {str(ignore_native).lower()}\n"
-    )
-    if current:
-        fusesoc_registry.prepare_core_library_plan(tmp_path)  # what a Simulation run leaves
-    model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
-    analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
-
-    report = analyst.coverage_analyst(path).to_dict()
-    monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", str(path))
-    monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", str(tmp_path))
-    overview = coverage_evidence.query_active_coverage_evidence({"view": "overview"})
-
-    assert report["source_access"] == "verified"
-    assert json.loads(model.calls[0].prompt)["source_access"] == "verified"
-    assert overview["source_access"] == "verified"
-    assert report["limitations"] == []
-    assert report["$schema"] == "booley.coverage-analysis/v4"
-    assert set(report) == _REPORT_KEYS
-    assert report["eligibility"] == "eligible"
-    catalog = TargetCatalog.build(tmp_path)
-    catalog.inspect(catalog.select("sim_counter"))  # the Simulation Flow's inspection
-    assert projection_issues(tmp_path) == registry_issues(tmp_path) == ()
-
-
-def test_undecodable_configuration_keeps_generic_report_only_limitation(tmp_path):
-    path = source_project(tmp_path)
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_bytes(b"\xff\xfe")
-    analyst = CoverageAnalystSpecialist(model=Model())
-    analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
-
-    report = analyst.coverage_analyst(path).to_dict()
-
-    assert report["source_access"] == "report_only"
-    assert report["limitations"] == [
-        "Sources unavailable, unsafe, or stale; analysis uses normalized report evidence only."
-    ]
-
-
 @pytest.mark.parametrize("defect", ["stale", "missing", "core", "closure", "symlink"])
 def test_source_mismatch_degrades_transactionally_to_report_only(tmp_path, defect):
     path = source_project(tmp_path)
@@ -606,7 +548,7 @@ def test_source_mismatch_degrades_transactionally_to_report_only(tmp_path, defec
         source.unlink()
         symlink_or_skip(source, tmp_path / "rtl/counter.sv")
     model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
+    analyst = AdapterAnalyst(model=model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     report = analyst.coverage_analyst(path).to_dict()
     assert report["source_access"] == "report_only"
@@ -640,27 +582,143 @@ def test_verified_candidate_is_ready_only_for_human_review(
                         "point_ref": result["points"][0]["point_ref"],
                         "reason": "excluded",
                         "evidence": "Project scope excludes this hardware",
-                        "proof_reference": "",
                     }
                 ],
             }
         )
 
-    analyst = CoverageAnalystSpecialist(model=model)
+    analyst = AdapterAnalyst(model=model)
     analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(path)])
     candidate = analyst.coverage_analyst(path).to_dict()["waiver_candidates"][0]
     assert candidate["screening"] == "ready_for_human_review"
     assert candidate["point_identity"] == point["identity"]
-    assert candidate["approval"] == "not_approved"
+    assert "source_lines_sha256" in candidate
+    assert "approval" not in candidate
+
+
+# The fixture point sits on line 10, "  // line 10".
+TEN_LINE_RTL = b"".join(b"  // line %d\n" % number for number in range(1, 13))
+LINE_10_SHA256 = "sha256:1839c8e0c78b4cb262b995d9076d6086f63510ab1bdf5a887af9a15814c67315"
+
+
+def test_candidate_is_advice_with_its_source_line_digest(
+    tmp_path, monkeypatch, fresh_evidence_session, capsys
+):
+    from booley.mcp import coverage_evidence
+
+    path = source_project(tmp_path, TEN_LINE_RTL)
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_bytes(b"")
+    seen = []
+
+    def model(params):
+        for key, value in params.nested_mcp_env.items():
+            monkeypatch.setenv(key, value)
+        point = coverage_evidence.query_active_coverage_evidence({"view": "points"})["points"][0]
+        seen.append((params, point))
+        candidate = {
+            "point_ref": point["point_ref"],
+            "reason": "excluded",
+            "evidence": "Project scope excludes this hardware",
+        }
+        return AgentResult(
+            structured={"hypotheses": [], "recommendations": [], "waiver_candidates": [candidate]}
+        )
+
+    result = AdapterAnalyst(model=model).execute_cli(
+        [
+            "--work-dir",
+            str(tmp_path),
+            "--record",
+            str(path),
+            "--report-dir",
+            str(tmp_path / "analysis-reports"),
+        ]
+    )
+
+    assert result.exit_code == 0, result.outcome.report_text
+    params, delivered = seen[0]
+    assert delivered["source_lines_sha256"] == LINE_10_SHA256
+    candidates = params.output_format["properties"]["waiver_candidates"]["items"]
+    assert candidates["required"] == ["point_ref", "reason", "evidence"]
+    assert "proof_reference" not in params.system_prompt
+    report = tmp_path / "analysis-reports/coverage_analyst/1/report.json"
+    persisted = json.loads(report.read_text(encoding="utf-8"))["detail"]
+    for document in (result.outcome.detail, persisted):
+        candidate = document["waiver_candidates"][0]
+        assert candidate["point_id"] == _valid_document()["points"][0]["id"]
+        assert candidate["source_lines_sha256"] == LINE_10_SHA256
+        assert candidate["screening"] == "ready_for_human_review"
+        assert candidate["screening_reason"] == (
+            "A person or the Developer Agent may write this waiver entry"
+        )
+        assert "approval" not in candidate and "proof_reference" not in candidate
+    stdout_lines = capsys.readouterr().out.splitlines()
+    assert "Waiver candidates:" in stdout_lines
+    assert stdout_lines[stdout_lines.index("Waiver candidates:") + 1] == (
+        f"  - point_id={_valid_document()['points'][0]['id']} "
+        f"· source_lines_sha256={LINE_10_SHA256} "
+        "· screening=ready_for_human_review · reason=excluded"
+    )
+
+
+def test_cli_sanitizes_waiver_candidate_output_and_handles_unavailable_digest(
+    tmp_path, monkeypatch, fresh_evidence_session, capsys
+):
+    from booley.mcp import coverage_evidence
+
+    document = _valid_document()
+    point = document["points"][0]
+    point["identity"]["hierarchy"] = "TOP." + "u" * 2000
+    canonical_id = encode_coverage_point_id(point["identity"])
+    point["id"] = canonical_id
+    assert len(canonical_id) > 2048
+    path = persist_coverage_record(tmp_path, document)
+
+    def model(params):
+        for key, value in params.nested_mcp_env.items():
+            monkeypatch.setenv(key, value)
+        point_ref = coverage_evidence.query_active_coverage_evidence({"view": "points"})["points"][
+            0
+        ]["point_ref"]
+        hypothesis = {"point_refs": [point_ref], "explanation": "\x1b[31mgap\n\tdetail\x1b[0m"}
+        candidate = {
+            "point_ref": point_ref,
+            "reason": "\x1b[31mcustom\n\treason\x1b[0m",
+            "evidence": "Model-proposed custom reason",
+        }
+        return AgentResult(
+            structured={
+                "hypotheses": [hypothesis],
+                "recommendations": [],
+                "waiver_candidates": [candidate],
+            }
+        )
+
+    args = ["--work-dir", str(tmp_path), "--record", str(path)]
+    result = AdapterAnalyst(model=model).execute_cli(
+        [*args, "--report-dir", str(tmp_path / "analysis-reports")]
+    )
+    assert result.exit_code == 0, result.outcome.report_text
+    stdout = capsys.readouterr().out
+    assert "\x1b" not in stdout and "\t" not in stdout
+    stdout_lines = stdout.splitlines()
+    assert stdout_lines[stdout_lines.index("Hypotheses:") + 1] == "  - gap detail"
+    assert "Waiver candidates:" in stdout_lines
+    assert stdout_lines[stdout_lines.index("Waiver candidates:") + 1] == (
+        f"  - point_id={canonical_id} "
+        "· source_lines_sha256=unavailable · screening=forbidden · reason=custom reason"
+    )
 
 
 def test_cli_analysis_never_loads_or_saves_harness_criteria(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     path = persist_coverage_record(tmp_path)
     state = tmp_path / "state.json"
     state.write_text("intentionally not a Harness state")
     monkeypatch.setenv("BOOLEY_STATE_FILE", str(state))
-    result = CoverageAnalystSpecialist(model=Model()).execute_cli(
+    result = AdapterAnalyst(model=Model()).execute_cli(
         [
             "--work-dir",
             str(tmp_path),
@@ -676,9 +734,10 @@ def test_cli_analysis_never_loads_or_saves_harness_criteria(tmp_path, monkeypatc
 
 def test_cli_analysis_writes_no_development_state(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     monkeypatch.delenv("BOOLEY_STATE_FILE", raising=False)
     path = persist_coverage_record(tmp_path)
-    result = CoverageAnalystSpecialist(model=Model()).execute_cli(
+    result = AdapterAnalyst(model=Model()).execute_cli(
         [
             "--work-dir",
             str(tmp_path),
@@ -697,7 +756,7 @@ def test_cli_analysis_writes_no_development_state(tmp_path, monkeypatch):
 @pytest.mark.parametrize("failure", ["timed_out", "max_turns_exhausted"])
 def test_cli_reports_unfinished_model_as_analysis_error(tmp_path, failure):
     path = persist_coverage_record(tmp_path)
-    analyst = CoverageAnalystSpecialist(model=lambda params: AgentResult(**{failure: True}))
+    analyst = AdapterAnalyst(model=lambda params: AgentResult(**{failure: True}))
     result = analyst.execute_cli(["--work-dir", str(tmp_path), "--record", str(path)])
     assert result.exit_code == 2
     assert "model did not finish" in result.outcome.report_text
@@ -714,9 +773,7 @@ def test_cli_distinguishes_empty_and_malformed_model_output(
     tmp_path, output, expected, unexpected
 ):
     path = persist_coverage_record(tmp_path)
-    analyst = CoverageAnalystSpecialist(
-        model=lambda _params: AgentResult(output=output, structured=None)
-    )
+    analyst = AdapterAnalyst(model=lambda _params: AgentResult(output=output, structured=None))
 
     result = analyst.execute_cli(["--work-dir", str(tmp_path), "--record", str(path)])
 
@@ -755,15 +812,8 @@ def test_cli_reports_terminal_provider_failures_without_mutating_state(
     def fail(_params):
         raise provider_error
 
-    result = CoverageAnalystSpecialist(model=fail).execute_cli(
-        [
-            "--work-dir",
-            str(tmp_path),
-            "--record",
-            str(path),
-            "--report-dir",
-            str(report_dir),
-        ]
+    result = AdapterAnalyst(model=fail).execute_cli(
+        ["--work-dir", str(tmp_path), "--record", str(path), "--report-dir", str(report_dir)]
     )
 
     assert result.exit_code == 2
@@ -789,7 +839,7 @@ def test_cli_reports_result_error_terminal_text(tmp_path):
     def fail(_params):
         raise provider_error
 
-    result = CoverageAnalystSpecialist(model=fail).execute_cli(
+    result = AdapterAnalyst(model=fail).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -805,7 +855,7 @@ def test_cli_does_not_misclassify_internal_runtime_error_as_provider_failure(tmp
     def fail(_params):
         raise RuntimeError("internal bug")
 
-    result = CoverageAnalystSpecialist(model=fail).execute_cli(
+    result = AdapterAnalyst(model=fail).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -817,7 +867,7 @@ def test_cli_does_not_misclassify_internal_runtime_error_as_provider_failure(tmp
 
 
 def test_cli_reports_backend_input_limit_as_actionable_error(tmp_path):
-    from booley.runtime.agent_errors import ContextExhaustedError
+    from booley.runtime.agents import ContextExhaustedError
 
     path = persist_coverage_record(tmp_path)
 
@@ -827,7 +877,7 @@ def test_cli_reports_backend_input_limit_as_actionable_error(tmp_path):
             provider="codex",
         )
 
-    result = CoverageAnalystSpecialist(model=oversized).execute_cli(
+    result = AdapterAnalyst(model=oversized).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -847,7 +897,7 @@ def test_cli_rejects_partial_report_after_evidence_budget_exhaustion(tmp_path):
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
 
-    result = CoverageAnalystSpecialist(model=exhausted_model).execute_cli(
+    result = AdapterAnalyst(model=exhausted_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -868,7 +918,7 @@ def test_cli_rejects_partial_report_after_terminal_evidence_error(tmp_path):
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
 
-    result = CoverageAnalystSpecialist(model=failed_evidence_model).execute_cli(
+    result = AdapterAnalyst(model=failed_evidence_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -896,7 +946,7 @@ def test_cli_rejects_malformed_persisted_evidence_audit(
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
 
-    result = CoverageAnalystSpecialist(model=corrupting_model).execute_cli(
+    result = AdapterAnalyst(model=corrupting_model).execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path)]
     )
 
@@ -906,7 +956,7 @@ def test_cli_rejects_malformed_persisted_evidence_audit(
 
 def test_relative_coverage_record_resolves_against_selected_work_dir(tmp_path):
     path = persist_coverage_record(tmp_path)
-    analyst = CoverageAnalystSpecialist(model=Model())
+    analyst = AdapterAnalyst(model=Model())
     result = analyst.execute_cli(
         ["--work-dir", str(tmp_path), "--record", str(path.relative_to(tmp_path))]
     )
@@ -915,9 +965,8 @@ def test_relative_coverage_record_resolves_against_selected_work_dir(tmp_path):
 
 def test_default_wrapper_keeps_role_usage_and_exposes_only_evidence_tool(tmp_path, monkeypatch):
     from booley.config.agent import AgentSettings
-    from booley.runtime import _claude_backend
-    from booley.runtime.agent_backend import ClaudeSDKBackend
-    from booley.runtime.agent_config import BackendConfig, set_backend_config
+    from booley.runtime.agents import BackendConfig, _claude_backend, set_backend_config
+    from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 
     path = persist_coverage_record(tmp_path)
     options_seen = []
@@ -926,14 +975,13 @@ def test_default_wrapper_keeps_role_usage_and_exposes_only_evidence_tool(tmp_pat
     set_backend_config(
         BackendConfig(
             settings=AgentSettings(
-                default_cli="claude",
-                specialist_models={"coverage_analyst": "claude-chosen-model"},
+                default_cli="claude", specialist_models={"coverage_analyst": "claude-chosen-model"}
             ),
             active_backend=ClaudeSDKBackend(auth_mode="visitor"),
         )
     )
     try:
-        result = CoverageAnalystSpecialist().execute_cli(
+        result = AdapterAnalyst().execute_cli(
             [
                 "--work-dir",
                 str(tmp_path),
@@ -958,6 +1006,52 @@ def test_default_wrapper_keeps_role_usage_and_exposes_only_evidence_tool(tmp_pat
     assert list((tmp_path / "transcripts").rglob("*.jsonl"))
 
 
+class _TrackedPointQuery:
+    def __init__(self, inner, index: int, events: list[tuple[str, int]]) -> None:
+        self._inner, self._index, self._events, self._closed = inner, index, events, False
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._events.append(("close", self._index))
+        self._inner.close()
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            self._inner.__exit__(exc_type, exc, tb)
+        finally:
+            if not self._closed:
+                self._closed = True
+                self._events.append(("close", self._index))
+
+
+def _track_point_query_lifecycle(monkeypatch) -> list[tuple[str, int]]:
+    from booley.specialists import coverage_analyst as coverage_analyst_mod
+
+    events: list[tuple[str, int]] = []
+    counter = 0
+    real_open = coverage_analyst_mod.open_coverage_point_query
+
+    def tracked_open(path: Path):
+        nonlocal counter
+        counter += 1
+        query = real_open(path)
+        events.append(("open", counter))
+        return _TrackedPointQuery(query, counter, events)
+
+    monkeypatch.setattr(  # boundary: observe CoveragePointQuery open/close lifecycle at storage seam
+        coverage_analyst_mod, "open_coverage_point_query", tracked_open
+    )
+    return events
+
+
 def test_in_memory_composition_stages_v2_evidence_for_the_scoped_tool(monkeypatch):
     from booley.flows.sim.coverage_record import DurableTargetIdentity
     from booley.specialists.coverage_analyst import analyze_coverage_record
@@ -966,12 +1060,13 @@ def test_in_memory_composition_stages_v2_evidence_for_the_scoped_tool(monkeypatc
         _valid_document(), DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
     )
     staged_paths = []
+    events = _track_point_query_lifecycle(monkeypatch)
 
     def invoke(_self, params):
         coverage_record_path = Path(params.nested_mcp_env["BOOLEY_COVERAGE_RECORD"])
         staged_paths.append(coverage_record_path)
         assert coverage_record_path.is_file()
-        assert coverage_record_path.with_name("coverage-points.jsonl.gz").is_file()
+        assert coverage_record_path.with_name("coverage.sqlite").is_file()
         return AgentResult(
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )
@@ -983,123 +1078,71 @@ def test_in_memory_composition_stages_v2_evidence_for_the_scoped_tool(monkeypatc
 
     assert report["$schema"] == "booley.coverage-analysis/v4"
     assert staged_paths and not staged_paths[0].exists()
+    assert events == [("open", 1), ("close", 1)]
 
 
-def test_image_alias_analyst_binds_canonical_coverage_record(project_alias):
-    alias, root = project_alias
-    path = persist_coverage_record(root)
-    model = Model()
-    specialist = CoverageAnalystSpecialist(model=model)
-    specialist.parse_args(["--work-dir", str(root), "--record", str(path)])
+def test_specialist_opens_and_closes_bounded_point_query(tmp_path: Path, monkeypatch) -> None:
+    import ast
 
-    specialist.coverage_analyst(alias / path.relative_to(root), "explain")
+    from booley.specialists import coverage_analyst as coverage_analyst_mod
 
-    # The scoped evidence tool is bound to the canonical path, not the image alias.
-    assert [call.nested_mcp_env["BOOLEY_COVERAGE_RECORD"] for call in model.calls] == [str(path)]
-    (root / "linked").symlink_to(root, target_is_directory=True)
-    with pytest.raises(ValueError, match=r"link|traversal"):
-        specialist.coverage_analyst(alias / "linked" / path.relative_to(root), "explain")
-    assert len(model.calls) == 1
+    tree = ast.parse(Path(coverage_analyst_mod.__file__).read_text(encoding="utf-8"))
+    referenced_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            referenced_names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Name):
+            referenced_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            referenced_names.add(node.attr)
+    assert "read_coverage_record" not in referenced_names
+    assert "LoadedCoverageRecord" not in referenced_names
 
+    path = persist_coverage_record(tmp_path)
+    events = _track_point_query_lifecycle(monkeypatch)
 
-def test_image_alias_analyst_traversal_uses_domain_error(project_alias) -> None:
-    from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError
-
-    alias, _data = project_alias
-    analyst = CoverageAnalystSpecialist()
-    with pytest.raises(CoverageAnalysisError, match="traversal"):
-        analyst.coverage_analyst(alias / "child/../coverage.json")
-
-
-@pytest.mark.parametrize("linked", ["worktree", "below"])
-def test_analysis_follows_only_the_booley_dir_entry(tmp_path, monkeypatch, linked):
-    """A Goal worktree below a symlinked ``.booley`` entry keeps verified sources (#2192)."""
-    from tests.conftest import symlink_or_skip
-    from tests.fusesoc_test_support import symlinked_booley_dir
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
-    worktrees = symlinked_booley_dir(project, tmp_path / "external-booley") / "worktrees"
-    if linked == "below":
-        (tmp_path / "elsewhere").mkdir()
-        symlink_or_skip(worktrees, tmp_path / "elsewhere", target_is_directory=True)
-        worktrees = tmp_path / "elsewhere"
-    # Build the Goal worktree through its physical spelling; analyze it lexically.
-    physical = worktrees / "goal-x"
-    (physical / ".booley").mkdir(parents=True)
-    path = project / ".booley/worktrees/goal-x" / source_project(physical).relative_to(physical)
-    worktree = project / ".booley/worktrees/goal-x"
-    model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
-    analyst.parse_args(["--project", str(worktree), "--record", str(path)])
-
-    if linked == "below":
-        with pytest.raises(CoverageAnalysisError, match="links or traversal"):
-            analyst.coverage_analyst(path)
-        return
-    assert analyst.coverage_analyst(path).to_dict()["source_access"] == "verified"
-
-
-@pytest.mark.parametrize("linked", ["entry", "below", "above"])
-def test_source_inspection_accepts_inputs_under_a_linked_entry(tmp_path, monkeypatch, linked):
-    """Stealth-disabled source inspection reads inputs behind a linked ``.booley`` (#2250).
-
-    Only the exact entry is followed: a link below it, or a link above the
-    Project Root, still degrades to report-only analysis.
-    """
-    from booley.flows.sim.coverage_analysis_input import coverage_sources, read_coverage_record
-    from booley.runtime.booley_dir import reset_cache
-    from tests.conftest import symlink_or_skip
-    from tests.fusesoc_test_support import symlinked_booley_dir
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
-    data = symlinked_booley_dir(project, tmp_path / "external-booley")
-    path = source_project(project)
-    # Move the testbench behind the entry and point the core and closure at it.
-    tb_home = data
-    if linked == "below":
-        tb_home = tmp_path / "elsewhere"
-        tb_home.mkdir()
-        symlink_or_skip(data / "tb", tb_home / "tb", target_is_directory=True)
-    (tb_home / "tb").mkdir(exist_ok=True)
-    (project / "tb/counter_tb.sv").rename(tb_home / "tb/counter_tb.sv")
-    core = project / "counter.core"
-    core.write_text(core.read_text().replace("[tb/counter_tb.sv]", "[.booley/tb/counter_tb.sv]"))
-    _rebind_source_digests(path, project)
-    reset_cache()
-    work_dir = project
-    if linked == "above":
-        work_dir = tmp_path / "alias"
-        symlink_or_skip(work_dir, project, target_is_directory=True)
-
-    sources = coverage_sources(read_coverage_record(path).coverage_record, work_dir)
-
-    if linked != "entry":
-        assert sources is None
-        return
-    assert sources is not None
-    assert sorted(sources.files) == [".booley/tb/counter_tb.sv", "rtl/counter.sv"]
-
-
-def _rebind_source_digests(path: Path, root: Path) -> None:
-    """Rewrite the Coverage Record closure for a testbench moved under ``.booley``."""
-    from booley.flows.sim.coverage_json import content_digest
-    from booley.flows.sim.coverage_provenance import coverage_digest
-
-    document = json.loads(path.read_text())
-    document["source_closure"]["testbench"] = [
-        {
-            "path": ".booley/tb/counter_tb.sv",
-            "sha256": content_digest((root / ".booley/tb/counter_tb.sv").read_bytes()),
-        }
-    ]
-    document["fingerprints"]["testbench_sources"] = coverage_digest(
-        document["source_closure"]["testbench"]
+    ok_result = AdapterAnalyst(model=Model()).execute_cli(
+        ["--work-dir", str(tmp_path), "--record", str(path)]
     )
-    document["fingerprints"]["target_definition"] = coverage_digest(
-        {"core": (root / "counter.core").read_text(), "identity": document["target"]["identity"]}
+    assert ok_result.exit_code == 0
+    assert events == [("open", 1), ("close", 1)]
+
+    def failing_model(_params):
+        return AgentResult(
+            structured={
+                "hypotheses": [{"point_ids": ["invented"], "explanation": "bad"}],
+                "recommendations": [],
+                "waiver_candidates": [],
+            }
+        )
+
+    fail_result = AdapterAnalyst(model=failing_model).execute_cli(
+        ["--work-dir", str(tmp_path), "--record", str(path)]
     )
-    path.write_text(json.dumps(document))
+    assert fail_result.exit_code == 2
+    assert events == [("open", 1), ("close", 1), ("open", 2), ("close", 2)]
+
+
+def test_codex_coverage_analyst_passes_configured_effort(tmp_path: Path, monkeypatch) -> None:
+    from booley.config.agent import set_agent_settings
+    from booley.runtime.agents import set_backend_config
+
+    path = persist_coverage_record(tmp_path)
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(
+        b'[models]\ncoverage_analyst = "gpt-6.1-sol"\ncodex_effort = "medium"\n'
+    )
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    monkeypatch.delenv("BOOLEY_GATEWAY_EFFORT", raising=False)
+    set_agent_settings(None)
+    set_backend_config(None)
+    try:
+        model = Model()
+        result = AdapterAnalyst(model=model).execute_cli(
+            ["--work-dir", str(tmp_path), "--record", str(path)]
+        )
+    finally:
+        set_agent_settings(None)
+        set_backend_config(None)
+    assert result.exit_code == 0, result.outcome.report_text
+    assert model.calls[0].reasoning_effort == "medium"

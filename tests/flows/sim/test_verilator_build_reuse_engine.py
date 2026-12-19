@@ -21,8 +21,10 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from booley.flows.base import SubprocessResult
+from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.sim import build_reuse
 from booley.flows.sim.build_session import simulation_build_slot
 from booley.flows.sim.execution import (
@@ -51,6 +53,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 args = sys.argv[1:]
 if args == ["--getenv", "VERILATOR_ROOT"]:
     print(ROOT)
+    sys.exit(0)
+if args == ["--version"]:
+    print("Verilator 5.028")
     sys.exit(0)
 
 
@@ -158,20 +163,12 @@ if "NODEP" not in args:
     obj.with_suffix(".d").write_text(f"{obj}: " + " \\\n ".join(prerequisites) + "\n")
 """
 
-# A C++ driver that answers the identity probes ``verilator_identity`` runs.
+# A minimal C++ driver that answers only ``--version``.
 _FAKE_CXX = """#!/bin/sh
-case "$1" in
-  --version) echo 'fakecxx 1.0'; exit 0 ;;
-  -dumpmachine) echo 'x86_64-linux-gnu'; exit 0 ;;
-  -print-search-dirs) echo 'install: @ROOT@/'; exit 0 ;;
-  -print-prog-name=*) echo "$0"; exit 0 ;;
-  -print-file-name=*) echo "${1#-print-file-name=}"; exit 0 ;;
-  -E)
-    echo '#include <...> search starts here:' >&2
-    echo ' @SYSINC@' >&2
-    echo 'End of search list.' >&2
-    exit 0 ;;
-esac
+if [ "$1" = "--version" ] && [ "$#" -eq 1 ]; then
+  echo 'fakecxx 1.0'
+  exit 0
+fi
 exit 1
 """
 
@@ -186,30 +183,27 @@ def _write_fake_verilator(root: Path) -> Path:
     vroot = root / "vroot"
     (vroot / "bin").mkdir(parents=True)
     (vroot / "include").mkdir()
-    sysinc = root / "sysinc"
-    sysinc.mkdir()
-    (sysinc / "cstdio").write_text("// system header\n", encoding="utf-8")
     _write_executable(vroot / "bin" / "verilator", _FAKE_VERILATOR)
     _write_executable(vroot / "bin" / "verilator_bin", "#!/bin/sh\nexit 0\n")
     _write_executable(vroot / "bin" / "fake_compile", _FAKE_COMPILE)
     (vroot / "include" / "verilated.h").write_text("// verilated\n", encoding="utf-8")
     (vroot / "include" / "verilated.mk").write_text(
-        "CXX = fakecxx\nLINK = fakecxx\nAR = ar\n", encoding="utf-8"
+        "CXX = fakecxx\nLINK = fakecxx\n", encoding="utf-8"
     )
     tools = root / "toolbin"
     tools.mkdir()
-    _write_executable(
-        tools / "fakecxx",
-        _FAKE_CXX.replace("@ROOT@", str(vroot)).replace("@SYSINC@", str(sysinc)),
-    )
+    _write_executable(tools / "fakecxx", _FAKE_CXX)
     return vroot / "bin"
 
 
 def _write_project(root: Path, *, options: str = "--timing") -> Path:
     """A Verilator Target with an include, an include dir, and a DPI source."""
+    from tests.booley_checkouts_support import init_repo
+
     project = root / "project"
-    (project / ".booley").mkdir(parents=True)
-    (project / ".booley" / "booley.toml").write_text("", encoding="utf-8")
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    init_repo(project)
+    (project / ".booley" / "config" / "booley.toml").write_text("", encoding="utf-8")
     for name, text in (
         ("rtl/tb.sv", '`include "defs.svh"\nmodule tb; // OLD\nendmodule\n'),
         ("inc/defs.svh", "// DEFS v1\n"),
@@ -221,7 +215,7 @@ def _write_project(root: Path, *, options: str = "--timing") -> Path:
     return project
 
 
-def _write_core(project: Path, *, options: str) -> None:
+def _write_core(project: Path, *, options: str, make_options: str = "") -> None:
     """Declare the Target through the Edalize flow API, as Booley setup does."""
     (project / "demo.core").write_text(
         "CAPI=2:\n"
@@ -238,21 +232,11 @@ def _write_core(project: Path, *, options: str) -> None:
         "    flow_options:\n"
         "      tool: verilator\n"
         f"      verilator_options: [{options}]\n"
-        "    filesets: [tb]\n"
+        + (f"      make_options: [{make_options}]\n" if make_options else "")
+        + "    filesets: [tb]\n"
         "    toplevel: tb\n",
         encoding="utf-8",
     )
-
-
-def _isolate_native_cores(project: Path, core: str = "demo.core") -> None:
-    """Move the Project's *core* into ``.booley/cores/`` and isolate native cores (plain layout)."""
-    booley = project / ".booley"
-    (booley / "booley.toml").write_text(
-        "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"
-    )
-    (booley / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
-    (booley / "cores").mkdir()
-    (project / core).rename(booley / "cores" / core)
 
 
 def _edit_keeping_mtime(path: Path, text: str) -> None:
@@ -300,6 +284,27 @@ class _Recorder:
         )
 
 
+_AMBIENT_TOOLCHAIN_ENV = (
+    "VERILATOR_ROOT",
+    "MAKEFLAGS",
+    "MFLAGS",
+    "EDALIZE_LAUNCHER",
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "LIBRARY_PATH",
+    "LD_LIBRARY_PATH",
+    "COMPILER_PATH",
+    "GCC_EXEC_PREFIX",
+)
+
+
+def _clear_ambient_toolchain_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Strip host toolchain/make variables so runner env cannot disable reuse."""
+    for name in _AMBIENT_TOOLCHAIN_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def verilator_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Put the fake toolchain on PATH and return the Project Root."""
@@ -308,8 +313,8 @@ def verilator_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     verilator_bin = _write_fake_verilator(tmp_path)
     path = os.pathsep.join((str(verilator_bin), str(tmp_path / "toolbin"), os.environ["PATH"]))
     monkeypatch.setenv("PATH", path)
-    for name in ("VERILATOR_ROOT", "MAKEFLAGS", "MFLAGS", "EDALIZE_LAUNCHER"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", "sha256:test-sandbox-image")
+    _clear_ambient_toolchain_env(monkeypatch)
     # The fake installation is written moments before the first build; the
     # production race guard would (correctly) refuse to trust its files.
     monkeypatch.setattr(build_reuse, "RACE_MARGIN_NS", 0)
@@ -346,13 +351,33 @@ def _current_manifest(project: Path) -> dict[str, object]:
     return json.loads((build_root / ".booley-build-manifest.json").read_text(encoding="utf-8"))
 
 
+def _slot_build_root(project: Path, variant: str = "") -> Path:
+    slot = simulation_build_slot(_select(project), variant)
+    pointer = json.loads((slot / "current.json").read_text(encoding="utf-8"))
+    return slot / "g" / pointer["generation"] / pointer["build_root"]
+
+
+def _edam_core_file(project: Path, variant: str = "") -> Path:
+    """Where the *variant* slot's EDAM places ``acme:lib:demo:1``'s core file."""
+    (edam,) = _slot_build_root(project, variant).rglob("*.eda.yml")
+    core = yaml.safe_load(edam.read_bytes())["cores"]["acme:lib:demo:1"]["core_file"]
+    return (edam.parent / core).resolve()
+
+
 def _flags_line(stdout: str) -> str:
     return next(line for line in stdout.splitlines() if "FLAGS=" in line)
 
 
-def test_unchanged_verilator_target_reuses_verified_image(verilator_env: Path) -> None:
+@pytest.mark.parametrize("authored", ["", "-j2"], ids=["booley-jobs", "authored-jobs"])
+def test_unchanged_verilator_target_reuses_verified_image(
+    verilator_env: Path, monkeypatch: pytest.MonkeyPatch, authored: str
+) -> None:
+    _write_core(verilator_env, options="--timing", make_options=authored)
     recorder = _Recorder(verilator_env)
+    # The Job's core share differs between runs; it must not change the reuse key.
+    monkeypatch.setenv(JOB_THREADS_ENV, "24")
     first = _run(verilator_env, recorder, test="first")
+    monkeypatch.setenv(JOB_THREADS_ENV, "8")
     second = _run(verilator_env, recorder, test="second")
     _assert_passed(first)
     _assert_passed(second)
@@ -441,6 +466,30 @@ def test_corrupt_retained_generation_forces_fresh_build(
     assert "STALE" not in recorder.launches[1]
 
 
+@pytest.mark.parametrize("record", ["pointer", "manifest", "escaping-pointer"])
+def test_unreadable_retained_record_is_missing_provenance_and_rebuilds(
+    verilator_env: Path, record: str
+) -> None:
+    recorder = _Recorder(verilator_env)
+    _assert_passed(_run(verilator_env, recorder))
+    slot = simulation_build_slot(_select(verilator_env))
+    pointer_path = slot / "current.json"
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    build_root = slot / "g" / pointer["generation"] / pointer["build_root"]
+    if record == "pointer":
+        pointer_path.write_text("{not json", encoding="utf-8")
+    elif record == "manifest":
+        (build_root / ".booley-build-manifest.json").write_text("{not json", encoding="utf-8")
+    else:
+        pointer["build_root"] = "../outside"
+        pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+    second = _run(verilator_env, recorder)
+    _assert_passed(second)
+    assert recorder.builds == 2
+    assert second.builds[0].ran is True
+    assert second.builds[0].cache_decision.startswith("missing provenance;")
+
+
 def test_object_without_dependency_record_is_never_reused(
     verilator_env: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -462,7 +511,7 @@ def test_object_without_dependency_record_is_never_reused(
 
 
 def test_trace_and_plain_each_reuse_their_own_generation(verilator_env: Path) -> None:
-    """The trace overlay is its own slot; neither variant evicts the other.
+    """The traced build is its own slot; neither variant evicts the other.
 
     No native B-Wave binary is needed to prove reuse: the traced runs launch
     their image (and then report the missing waveform), which is enough to see
@@ -487,7 +536,10 @@ def test_trace_and_plain_each_reuse_their_own_generation(verilator_env: Path) ->
         assert outcome.builds[0].cache_decision.startswith("hit;")
     assert len(recorder.launches) == 4
     plain_launches, trace_launches = recorder.launches[0::2], recorder.launches[1::2]
-    # Launches run a snapshot copy, so the generation path (booleytrace) is not visible.
+    # The traced build resolves the authored core and carries the options in its build files.
+    assert _edam_core_file(verilator_env, "trace") == (verilator_env / "demo.core").resolve()
+    (vc,) = _slot_build_root(verilator_env, "trace").rglob("*.vc")
+    assert {"--trace", "--trace-depth", "99"} <= set(vc.read_text(encoding="utf-8").split())
     assert all("+trace" not in stdout for stdout in plain_launches)
     assert all("+trace" in stdout for stdout in trace_launches)
     assert _flags_line(plain_launches[0]) == _flags_line(plain_launches[1])
@@ -535,3 +587,40 @@ def test_native_fst_trace_mode_survives_a_reuse_hit(verilator_env: Path) -> None
     assert all(
         launched_work(command).trace_mode == "native_fst" for command in recorder.launch_commands
     )
+
+
+def test_sandbox_image_id_controls_verilator_build_reuse(
+    verilator_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _Recorder(verilator_env)
+    first = _run(verilator_env, recorder)
+    second = _run(verilator_env, recorder)
+    _assert_passed(first)
+    _assert_passed(second)
+    assert recorder.builds == 1
+    assert second.builds[0].ran is False
+    assert second.builds[0].cache_decision.startswith("hit;")
+
+    slot = simulation_build_slot(_select(verilator_env))
+    pointer_before = (slot / "current.json").read_text(encoding="utf-8")
+
+    monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", "sha256:test-sandbox-image-v2")
+    rebuilt = _run(verilator_env, recorder)
+    _assert_passed(rebuilt)
+    assert recorder.builds == 2
+    assert rebuilt.builds[0].ran is True
+    assert rebuilt.builds[0].cache_decision.startswith("changed source, recipe, or tool;")
+    pointer_after = (slot / "current.json").read_text(encoding="utf-8")
+    assert pointer_after != pointer_before
+
+    for missing in (None, ""):
+        if missing is None:
+            monkeypatch.delenv("BOOLEY_SANDBOX_IMAGE_ID", raising=False)
+        else:
+            monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", missing)
+        declined = _run(verilator_env, recorder)
+        _assert_passed(declined)
+        assert declined.builds[0].ran is True
+        assert declined.builds[0].cache_decision.startswith("reuse unsupported;")
+        assert (slot / "current.json").read_text(encoding="utf-8") == pointer_after
+    assert recorder.builds == 4

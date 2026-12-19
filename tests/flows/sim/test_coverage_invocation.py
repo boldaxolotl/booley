@@ -13,9 +13,12 @@ from booley.flows.sim.coverage_invocation import (
 from booley.flows.sim.coverage_policy import CoverageCriterion, CoverageThreshold
 from booley.flows.sim.coverage_record import DurableTargetIdentity
 from booley.targets.catalog import PreparedTargetSelection
+from tests.subprocess_budget import run_bounded_child
 
 
 def project(root: Path, tools: tuple[str, ...] = ("verilator",)) -> CoverageProjectContext:
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
     (root / "rtl").mkdir()
     (root / "rtl/counter.sv").write_text("module counter; endmodule\n")
     targets = "".join(
@@ -43,8 +46,8 @@ def _criterion(tests: tuple[str, ...] | None) -> CoverageCriterion:
 
 
 def test_coverage_context_prefers_checkout_local_project_data(tmp_path, monkeypatch):
+    from booley.core.booley_dir import BooleyPaths
     from booley.flows.sim import coverage_flow_context
-    from booley.runtime.booley_dir import reset_cache, resolve_booley_dir
 
     checkout = tmp_path / "checkout"
     local_project_data = checkout / ".booley"
@@ -52,17 +55,12 @@ def test_coverage_context_prefers_checkout_local_project_data(tmp_path, monkeypa
     unrelated = tmp_path / "unrelated-project-data"
     unrelated.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(unrelated))
-    reset_cache()
-    assert resolve_booley_dir() == unrelated.resolve()
-    monkeypatch.setattr(
-        coverage_flow_context,
-        "load_test_configuration_field",
-        lambda *_args: {},
-    )
+    assert BooleyPaths.from_ambient().checkout_dir == unrelated.resolve()
+    monkeypatch.setattr(coverage_flow_context, "load_test_configuration_field", lambda *_args: {})
 
     context = coverage_flow_context.coverage_project_context(checkout)
 
-    assert context.project_data_repository == local_project_data
+    assert context.project_data_repository == local_project_data / "config"
 
 
 def test_preflight_resolves_full_suite_without_creating_artifacts(tmp_path: Path) -> None:
@@ -111,9 +109,7 @@ def test_prepared_selection_keeps_catalog_and_ordered_handles_together(tmp_path:
     selection = PreparedTargetSelection.resolve(tmp_path, "sim_1,sim_0", for_flow="sim")
 
     prepared = prepare_coverage_invocation(
-        CoverageInvocationRequest(("ignored",)),
-        context,
-        selection=selection,
+        CoverageInvocationRequest(("ignored",)), context, selection=selection
     )
 
     assert [target.handle.name for target in prepared.plan.targets] == ["sim_1", "sim_0"]
@@ -160,10 +156,10 @@ def test_suite_reads_the_qualified_section_of_its_core(tmp_path: Path) -> None:
 
 def test_suite_never_mixes_the_qualified_and_bare_sections(tmp_path: Path) -> None:
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text("[project]\n", encoding="utf-8")
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    (booley_dir / "config" / "booley.toml").write_text("[project]\n", encoding="utf-8")
     # The qualified section declares no ``tests``: the bare section's must not fill in.
-    (booley_dir / "tests.toml").write_text(
+    (booley_dir / "config" / "tests.toml").write_text(
         '["acme:demo:counter#sim_0"]\nenv = { A = "1" }\n[sim_0]\ntests = ["reset"]\n',
         encoding="utf-8",
     )

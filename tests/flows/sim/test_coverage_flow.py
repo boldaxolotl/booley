@@ -3,29 +3,34 @@ import os
 import shlex
 import shutil
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
+from booley.core.directories import safe_rmtree
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.coverage_progress import CoverageProgress
-from booley.flows.sim.coverage_record_store import load_coverage_record
-from booley.flows.sim.coverage_reference import (
-    REFERENCE_SCHEMA,
-    resolve_coverage_record_reference,
-)
+from booley.flows.sim.coverage_reference import REFERENCE_SCHEMA, resolve_coverage_record_reference
+from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import (
-    SimulationRecord,
-    collect_pre_sim_firings,
-    resolve_report_artifact_reference,
-)
+from booley.flows.sim.record import SimulationRecord, collect_pre_sim_firings
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.mcp.flow_adapter import flow_schema
-from booley.runtime.filesystem_utils import safe_rmtree
+from booley.targets.domain import FuseSocError
+from tests.adapter_call_support import adapter_call
+from tests.flows.sim.fault_point_support import inject_faults
+from tests.flows.sim.simulation_record_test_support import (
+    committed_results,
+    publish_record,
+    recorded_manifest,
+    recovery_of,
+)
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.memory_budget_support import fail_budget
@@ -42,8 +47,8 @@ def _coverage_project(
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(root, tools)
     data = root / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text(tests)
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text(tests)
     return data
 
 
@@ -60,25 +65,21 @@ def _coverage(
         request = {"target": "sim_0", "coverage": True, **request}
     request.setdefault("report_dir", work_dir / "reports")
     flow = SimulateFlow(
-        coverage_execution=factory or (lambda *_args: execution or NativeExecution()),
-        simulation_record_publication_checkpoint=checkpoint,
+        coverage_execution=factory or (lambda *_args: execution or NativeExecution())
     )
-    return flow.execute(SimRequest(work_dir=work_dir, **request))
+    with inject_faults(checkpoint):
+        return flow.execute(SimRequest(work_dir=work_dir, **request))
 
 
 def _pin_revision(monkeypatch: pytest.MonkeyPatch, revision: str) -> None:
     """Fix the checkout revision every Flow module reads, as resume requires."""
-    for module in ("flow", "flow_resume", "record.resume"):
+    for module in ("flow", "record.resume"):
         monkeypatch.setattr(f"booley.flows.sim.{module}.git_full_sha", lambda *_args: revision)
 
 
 class _SplitMetricsExecution(NativeExecution):
     def payload(self, _hits):
-        records = (
-            ("line", 1, "block", 1),
-            ("expr", 2, "true", 1),
-            ("branch", 3, "true", 0),
-        )
+        records = (("line", 1, "block", 1), ("expr", 2, "true", 1), ("branch", 3, "true", 0))
         body = "".join(
             "C '\x01f\x02rtl/counter.sv"
             f"\x01l\x02{line}\x01n\x021\x01h\x02TOP.counter"
@@ -144,19 +145,6 @@ def _prepare_console_scope_project(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
 
 
-def _lifecycle_labels(tmp_path: Path) -> list[object]:
-    """The `display_label` of each lifecycle event the Flow wrote to the display sink."""
-    events = [
-        json.loads(line)
-        for line in (tmp_path / "runtime" / "display.jsonl").read_text("utf-8").splitlines()
-    ]
-    return [
-        event["display_label"]
-        for event in events
-        if event["type"] in {"endpoint_start", "endpoint_end"}
-    ]
-
-
 def test_console_lifecycle_reports_executed_suite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -165,7 +153,6 @@ def test_console_lifecycle_reports_executed_suite(
     result = _coverage(tmp_path, target="sim_0,sim_1")
 
     assert result.exit_code == 0, result.outcome
-    assert _lifecycle_labels(tmp_path) == ["2 targets · 9 tests", "2 targets · 9 tests"]
     assert {
         observation["test"]
         for simulation_record in result.outcome.detail["records"].values()
@@ -189,7 +176,6 @@ def test_pre_outcome_coverage_failure_keeps_prepared_console_scope(
     result = _coverage(tmp_path, target="sim_0,sim_1")
 
     assert result.exit_code == 2
-    assert _lifecycle_labels(tmp_path) == ["2 targets · 9 tests", "2 targets · 9 tests"]
     assert result.outcome.detail["targets"]["sim_0"]["evaluation"] == "not_requested"
     assert result.outcome.detail["pending_targets"] == ["sim_0", "sim_1"]
 
@@ -203,7 +189,7 @@ COMPLETION_LABEL_CASES = (
 def test_simulation_record_completion_label_requires_complete_test_identity(
     tmp_path: Path,
 ) -> None:
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     flow.parse_args(["--work-dir", str(tmp_path), "--target", "sim_0,sim_1", "--coverage"])
 
     for observations, expected in COMPLETION_LABEL_CASES:
@@ -262,27 +248,27 @@ def _prepare_sim_custom_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     core = tmp_path / "counter.core"
     core.write_text(core.read_text().replace("sim_0", "sim_custom"))
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_custom]\ntests = ["gap"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_custom]\ntests = ["gap"]\n')
 
 
 def _assert_enclosing_result_is_authenticated(coverage_record_path, resolved) -> None:
     from booley.flows.sim.coverage_analysis_input import read_coverage_record
     from booley.flows.sim.record.codec import canonical_json_bytes
-    from booley.flows.sim.record.store import SimulationRecordStore
 
-    store = SimulationRecordStore(coverage_record_path.parent / "record")
-    work_item_id = resolved.reference.document["simulation_work_item_id"]
-    simulation_result = store.work_item_directory(work_item_id) / "result.json"
-    result_raw = simulation_result.read_bytes()
-    hostile = json.loads(result_raw)
-    hostile["evidence"][0]["sha256"] = "sha256:" + "0" * 64
-    simulation_result.chmod(0o600)
-    simulation_result.write_bytes(canonical_json_bytes(hostile))
+    # Public coverage.json authentication uses sibling simulation.json.
+    assert read_coverage_record(coverage_record_path).coverage_record.coverage_record_id
+
+    projection_path = coverage_record_path.with_name("simulation.json")
+    projection_raw = projection_path.read_bytes()
+    hostile = json.loads(projection_raw)
+    hostile["checkpoint"]["work_item_states"][-1]["result"]["evidence"][0]["sha256"] = (
+        "sha256:" + "0" * 64
+    )
+    projection_path.write_bytes(canonical_json_bytes(hostile))
     with pytest.raises(ValueError, match="enclosing Simulation Record"):
         read_coverage_record(coverage_record_path)
-    simulation_result.write_bytes(result_raw)
-    simulation_result.chmod(0o400)
+    projection_path.write_bytes(projection_raw)
 
 
 def _assert_simulation_record_report_schema(
@@ -299,8 +285,8 @@ def _assert_projection_tamper_rejected(coverage_record_path: Path) -> None:
     projection_path = coverage_record_path.with_name("simulation.json")
     projection_raw = projection_path.read_bytes()
     projection = json.loads(projection_raw)
-    projection["simulation_record_manifest"]["path"] = "other/manifest.json"
-    projection_path.write_text(json.dumps(projection))
+    projection["coverage_record"]["path"] = "other/coverage.json"
+    projection_path.write_text(json.dumps(projection), encoding="utf-8")
     with pytest.raises(ValueError, match="not a regular file"):
         read_coverage_record(coverage_record_path)
     projection_path.write_bytes(projection_raw)
@@ -324,9 +310,6 @@ def test_flow_produces_numbered_target_reports_with_public_coverage_input(tmp_pa
     _assert_ungated_report(result, tmp_path)
     simulation_record = result.outcome.detail["records"]["sim_0"]
     assert simulation_record["dependency"] == "local_record"
-    assert simulation_record["artifacts"]["manifest"]["path"] == (
-        "targets/sim_0/record/manifest.json"
-    )
     assert simulation_record["artifacts"]["simulation"]["path"] == (
         "targets/sim_0/simulation.json"
     )
@@ -354,19 +337,16 @@ def test_coverage_simulation_projection_error_tail_is_text(tmp_path, monkeypatch
         root.mkdir()
         project(root)
         data = root / ".booley"
-        data.mkdir()
-        (data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+        (data / "config").mkdir(parents=True, exist_ok=True)
+        (data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
 
         result = _coverage(root, NativeExecution(verdict=verdict))
 
         assert result.exit_code == exit_code
         projection = json.loads((root / "reports/sim/1/targets/sim_0/simulation.json").read_text())
         error_tail = projection["tests"][0]["error_tail"]
-        if verdict == "pass":
-            assert error_tail == ""
-        else:
-            assert error_tail == "coverage simulation fail"
-            assert "{" not in error_tail
+        # A failed Test Run with no recorded reason reads as a silent plain run's: empty.
+        assert error_tail == ""
 
 
 def _frozen_hook_execution(tmp_path, data, received):
@@ -376,19 +356,21 @@ def _frozen_hook_execution(tmp_path, data, received):
             from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
 
             evidence = run_pre_sim_commands(
-                SimpleNamespace(project_root=tmp_path, selector="sim_0"),
+                SimpleNamespace(project_root=tmp_path, selector="sim_0", identity="sim_0-id"),
                 test_names=(request.test.name,),
                 build_root=tmp_path / "build",
                 eda_tool="verilator",
                 timeout_s=SUBPROCESS_TIMEOUT_S,
                 resource_flags=(),
                 commands=received[-1][1],
+                run_cwd=Path("run"),
             )
+            self.pre_sim_sink(evidence)
             return SimulationRunResult(result.verdict, result.output, evidence)
 
-    def execution_factory(_handle, options, commands, access):
-        received.append((options, commands, access))
-        (data / "booley.toml").write_text(
+    def execution_factory(_handle, options, commands):
+        received.append((options, commands))
+        (data / "config" / "booley.toml").write_text(
             '[flows.sim]\npre_run_commands = ["echo live-hook; exit 7"]\n'
         )
         return PreSimPassingExecution()
@@ -398,12 +380,11 @@ def _frozen_hook_execution(tmp_path, data, received):
 
 def test_injected_coverage_execution_receives_frozen_pre_sim_policy(tmp_path, monkeypatch) -> None:
     data = _coverage_project(tmp_path, monkeypatch)
-    (data / "booley.toml").write_text(
+    (data / "config" / "booley.toml").write_text(
         "[flows.sim]\n"
         "build_timeout_ms = 7000\n"
         "timeout_ms = 5000\n"
         'pre_run_commands = ["echo frozen-hook"]\n'
-        'pre_sim_build_access = "legacy-per-test"\n'
     )
     received = []
 
@@ -413,24 +394,18 @@ def test_injected_coverage_execution_receives_frozen_pre_sim_policy(tmp_path, mo
 
     assert result.exit_code == 0
     assert received == [
-        (
-            SimulationOptions(timeout_ms=5000, build_timeout_ms=7000),
-            ("echo frozen-hook",),
-            "legacy-per-test",
-        )
+        (SimulationOptions(timeout_ms=5000, build_timeout_ms=7000), ("echo frozen-hook",))
     ]
     assert "pre_run_commands (1 line(s)) for sim_0/reset: rc=0 in " in result.outcome.report_text
 
-    firings = collect_pre_sim_firings(
-        tmp_path / "reports/sim/1/targets/sim_0/record/manifest.json"
-    )
+    firings = collect_pre_sim_firings(tmp_path / "reports/sim/1/targets/sim_0/simulation.json")
     assert len(firings) == 1
     assert firings[0].document["stdout_tail"] == "frozen-hook\n"
 
 
 def _publish_real_hook_series(request, handle, commands, count):
     from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
 
     for ordinal in range(1, count + 1):
         evidence = run_pre_sim_commands(
@@ -441,7 +416,7 @@ def _publish_real_hook_series(request, handle, commands, count):
             timeout_s=SUBPROCESS_TIMEOUT_S,
             resource_flags=(),
             commands=commands,
-            run_cwd=".",
+            run_cwd=Path(),
         )
         assert evidence is not None
         publish_pre_sim_firing(request, evidence, ordinal=ordinal)
@@ -450,24 +425,23 @@ def _publish_real_hook_series(request, handle, commands, count):
 def test_many_current_coverage_firings_keep_all_lines_and_bounded_preview(tmp_path, monkeypatch):
     import json
 
-    from booley.flows.sim.record.store import SimulationRecordStore
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
     from booley.runtime.endpoint_execution import EndpointOutcome
     from tests.flows.sim.simulation_record_test_support import _executor, _handle, _request
     from tests.flows.sim.test_endpoint_record_lifecycle import _pre_sim_plan
 
     def transform(document):
         document["workload"]["coverage"] = True
-        document["work_items"][0]["kind"] = "coverage_aggregate"
+        document["work_items"][0]["kind"] = "coverage_test_run"
 
     commands = ("echo hook-out; echo hook-err >&2",)
     plan, _disclosures = _pre_sim_plan("immutable", commands, transform)
     invocation = tmp_path / "reports/1"
-    store = SimulationRecordStore(invocation / "targets/sim/record")
-    store.publish_manifest(plan.manifest)
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    publish_record(store.root, plan.manifest, tmp_path)
     handle = _handle(tmp_path)
-    request = _request(
-        store, plan.manifest, plan.manifest.document["work_items"][0], tmp_path, invocation=1
-    )
+    item = plan.manifest.document["work_items"][0]
+    request = _request(store, plan.manifest, item, tmp_path, invocation=1, checkpointed=True)
     flow = SimulateFlow()
     flow._current_published_pre_sim_keys = set()
     # The preview's read counts (one Manifest read, at most 32 previews for 40 firings) show only in spies on its readers.
@@ -488,9 +462,8 @@ def test_many_current_coverage_firings_keep_all_lines_and_bounded_preview(tmp_pa
     assert len(json.dumps(result.detail["pre_sim_runs"]).encode()) <= 16 * 1024
     assert result.detail["pre_sim_preview_truncated"] is True
     assert reads["manifest"] == 1
-    assert reads["decoder_manifest"] == 1
     assert reads["preview"] <= 32
-    firings = collect_pre_sim_firings(store.manifest_path)
+    firings = collect_pre_sim_firings(store.root.parent / "simulation.json")
     assert len(firings) == 40
     assert all(
         firing.document["stdout_tail"] == "hook-out\n"
@@ -517,10 +490,7 @@ def test_many_current_coverage_firings_keep_all_lines_and_bounded_preview(tmp_pa
     ],
 )
 def test_coverage_recipe_schema_errors_are_atomic_preflight_failures(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    coverage_recipe: str,
-    message: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coverage_recipe: str, message: str
 ) -> None:
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(tmp_path)
@@ -532,8 +502,8 @@ def test_coverage_recipe_schema_errors_are_atomic_preflight_failures(
         )
     )
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
     before = {path.relative_to(tmp_path) for path in tmp_path.rglob("*")}
 
     result = _coverage(tmp_path)
@@ -551,8 +521,8 @@ def test_valid_custom_main_coverage_recipe_passes_preflight(
     project(tmp_path)
     _configure_custom_main_coverage(tmp_path)
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
 
     result = _coverage(tmp_path)
 
@@ -568,8 +538,8 @@ def test_custom_main_without_write_hook_fails_preflight_with_its_fix(
     project(tmp_path)
     _configure_custom_main_coverage(tmp_path, "reset_included: true")
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
 
     result = _coverage(tmp_path)
 
@@ -617,8 +587,8 @@ def test_custom_main_hook_failures_are_public_collector_errors(
     project(tmp_path)
     _configure_custom_main_coverage(tmp_path)
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
 
     result = _coverage(tmp_path, _CustomMainHookExecution(events, missing_raw=missing_raw))
 
@@ -636,11 +606,11 @@ def test_publication_failure_reports_collector_error_as_infrastructure_error(
     project(tmp_path)
     _configure_custom_main_coverage(tmp_path)
     project_data = tmp_path / ".booley"
-    project_data.mkdir()
-    (project_data / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
+    (project_data / "config").mkdir(parents=True, exist_ok=True)
+    (project_data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset"]\n')
 
     def fail_after_summary(boundary: str) -> None:
-        if boundary == "after:summary_replace":
+        if boundary == "before:coverage_reference":
             raise OSError("injected post-commit publication failure")
 
     result = _coverage(
@@ -689,7 +659,6 @@ def test_post_commit_collection_failure_reports_incomplete_collection(
     assert "coverage_record" not in detail
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX unreadable-directory regression")
 @pytest.mark.parametrize("relative", ["unreadable", ".booley/unreadable"])
 def test_unreadable_unrelated_directory_does_not_block_coverage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str
@@ -741,9 +710,11 @@ def test_multi_target_collector_error_preserves_completed_and_later_targets(tmp_
         "".join(f'[sim_{i}]\ntests = ["reset"]\n' for i in range(3)),
         tools=("verilator", "verilator", "verilator"),
     )
-    flow = SimulateFlow(
-        coverage_execution=lambda handle, options, _commands, _access: NativeExecution(
-            missing=handle.name == "sim_1"
+    flow = adapter_call(
+        SimulateFlow(
+            coverage_execution=lambda handle, options, _commands: NativeExecution(
+                missing=handle.name == "sim_1"
+            )
         )
     )
     request = flow.parse_args(
@@ -770,10 +741,7 @@ def test_multi_target_collector_error_preserves_completed_and_later_targets(tmp_
         (tmp_path / "reports/sim/1/targets/sim_1").rglob("coverage-record/coverage.json")
     )
     invalid_manifest = json.loads(coverage_record_path.read_text())
-    assert invalid_manifest["scoring"] == {
-        "status": "invalid",
-        "reason": "collector_error",
-    }
+    assert invalid_manifest["scoring"] == {"status": "invalid", "reason": "collector_error"}
     assert invalid_manifest["rollups"] == []
     failed_block = _target_block(result.outcome.report_text, "sim_1")
     assert not any(line.startswith("  coverage: ") for line in failed_block)
@@ -825,11 +793,10 @@ def test_unmatched_coverage_failure_lists_completed_simulation_records(tmp_path,
     from booley.flows.sim import record_presentation as sim_flow
 
     # `SimulateFlow` reaches the unmatched-failure card only for a failed request that matches no prepared plan; no Flow input does.
-    monkeypatch.setattr(sim_flow, "_simulation_record_structured_details", lambda *_args: {})
-    finished = SimpleNamespace(
-        manifest_path=tmp_path / "targets/sim_0/record/manifest.json",
-        coverage_reference=object(),
-    )
+    monkeypatch.setattr(
+        sim_flow, "simulation_record_detail", lambda *_args, **_kwargs: {}
+    )  # boundary: no Flow input reaches the unmatched card
+    finished = SimpleNamespace(target_root=tmp_path / "targets/sim_0", coverage_reference={})
 
     # `SimulateFlow` reaches the unmatched-failure card only for a failed request that matches no prepared plan; no Flow input does.
     result = sim_flow._unmatched_coverage_failure([finished], {}, RuntimeError("no such Target"))
@@ -856,7 +823,7 @@ def test_shared_execution_failure_terminalizes_without_losing_completed_reports(
             raise FileNotFoundError("Sandbox executable disappeared")
 
     flow = SimulateFlow(
-        coverage_execution=lambda handle, options, _commands, _access: (
+        coverage_execution=lambda handle, options, _commands: (
             Unavailable() if handle.name == "sim_1" else NativeExecution()
         )
     )
@@ -871,23 +838,20 @@ def test_shared_execution_failure_terminalizes_without_losing_completed_reports(
     assert result.exit_code == 2
     assert result.outcome.detail["targets"]["sim_0"]["collection"] == "complete"
     failed = result.outcome.detail["targets"]["sim_1"]
-    assert failed["abort_remaining"] is False
-    assert failed["passed"] is False
-    assert failed["simulation"] == "aborted"
-    assert failed["collection"] == "collector_error"
-    outer = result.outcome.detail["targets"]["sim_1"]["evaluation"]
+    assert failed["abort_remaining"] is True
+    assert failed["passed"] is None
+    assert failed["simulation"] == "not_run"
+    assert failed["collection"] == "infrastructure_error"
+    assert failed["evaluation"] == "not_requested"
     target_root = tmp_path / "reports/sim/1/targets/sim_1"
-    nested_path = next(
-        target_root.glob("record/work-items/*/attempts/*/coverage-record/coverage.json")
+    assert (
+        list(target_root.glob("record/work-items/*/attempts/*/coverage-record/coverage.json"))
+        == []
     )
-    nested = load_coverage_record(nested_path).coverage_record
-    assert outer == nested.evaluation["status"] == "not_requested"
-    assert set(result.outcome.detail["records"]) == {"sim_0", "sim_1", "sim_2"}
-    assert result.outcome.detail["records"]["sim_1"]["grade"] == "error"
-    assert result.outcome.detail["records"]["sim_2"]["grade"] == "pass"
-    assert result.outcome.detail["pending_targets"] == []
+    assert set(result.outcome.detail["records"]) == {"sim_0"}
+    assert result.outcome.detail["pending_targets"] == ["sim_1", "sim_2"]
     assert "completion_error" not in result.outcome.detail
-    assert list((target_root / "record").glob("work-items/*/result.json"))
+    assert recovery_of(SimulatorBundleStore(target_root / "record")).interrupted
 
 
 def test_nested_coverage_publication_failure_preserves_simulation_truth(tmp_path, monkeypatch):
@@ -922,11 +886,7 @@ def test_atomic_preflight_creates_no_report_or_build_path(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize(
     ("selected", "expected_runs", "exit_code"),
-    [
-        (("wrap",), ["wrap"], 1),
-        (("reset", "wrap"), ["reset", "wrap"], 1),
-        (None, ["reset"], 0),
-    ],
+    [(("wrap",), ["wrap"], 1), (("reset", "wrap"), ["reset", "wrap"], 1), (None, ["reset"], 0)],
 )
 def test_explicit_coverage_selection_executes_configured_skips(
     tmp_path, monkeypatch, selected, expected_runs, exit_code
@@ -969,7 +929,11 @@ def test_projection_publication_failure_returns_structured_report_with_target_fa
     assert "acceptance" not in result.outcome.detail
     report = json.loads((tmp_path / "reports/sim/1/report.json").read_text())
     assert report["detail"] == result.outcome.detail
-    assert not (tmp_path / "reports/sim/1/targets/sim_custom/simulation.json").exists()
+    sim_json = tmp_path / "reports/sim/1/targets/sim_custom/simulation.json"
+    assert sim_json.is_file()
+    sim_doc = json.loads(sim_json.read_text(encoding="utf-8"))
+    assert sim_doc["complete"] is False
+    assert "coverage_record" not in sim_doc
     assert "Traceback" not in capsys.readouterr().err
 
 
@@ -990,7 +954,7 @@ def test_plain_coverage_headline_reports_evaluation_not_requested(
 ):
     _prepare_sim_custom_project(tmp_path, monkeypatch)
     if tests_toml is not None:
-        (tmp_path / ".booley/tests.toml").write_text(tests_toml)
+        (tmp_path / ".booley/config/tests.toml").write_text(tests_toml)
     options = {"test": selected} if selected else {}
     result = _coverage(tmp_path, execution(), target="sim_custom", **options)
 
@@ -1019,9 +983,9 @@ def test_invalid_coverage_tables_return_preflight_error(tmp_path, monkeypatch, c
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
+    (data / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    (data / "booley.toml").write_text(config)
+    (data / "config" / "booley.toml").write_text(config)
     before = set(tmp_path.rglob("*"))
     result = SimulateFlow().execute(SimRequest(target="sim_0", work_dir=tmp_path, coverage=True))
     assert result.exit_code == 2
@@ -1037,9 +1001,11 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(tmp_path, ("verilator", "verilator"))
     data = tmp_path / ".booley"
-    data.mkdir()
+    (data / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    (data / "tests.toml").write_text('[sim_0]\ntests=["reset"]\n[sim_1]\ntests=["reset"]\n')
+    (data / "config" / "tests.toml").write_text(
+        '[sim_0]\ntests=["reset"]\n[sim_1]\ntests=["reset"]\n'
+    )
     built = []
 
     class Unavailable(NativeExecution):
@@ -1054,19 +1020,201 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
     result = _coverage(tmp_path, target="sim_0,sim_1", factory=lambda *_args: Unavailable())
     assert result.exit_code == 2
     assert "Verilator 5.050 is not the pinned coverage collector" in result.outcome.report_text
-    assert len(built) == 2
-    assert result.outcome.detail["pending_targets"] == []
+    assert len(built) == 1
+    assert result.outcome.detail["pending_targets"] == ["sim_0", "sim_1"]
     target = result.outcome.detail["targets"]["sim_0"]
-    assert target["passed"] is False
-    assert target["simulation"] == "aborted"
-    assert result.outcome.detail["records"]["sim_0"]["grade"] == "error"
+    assert target["passed"] is None
+    assert target["simulation"] == "not_run"
+    assert target["collection"] == "infrastructure_error"
     assert "completion_error" not in result.outcome.detail
-    assert "coverage_record" in target
+    assert "coverage_record" not in target
     progress = json.loads((tmp_path / "reports/sim/1/progress.json").read_text())
     assert progress["phase"] == "aborted"
     assert progress["complete"] is True
-    assert progress["completed_targets"] == ["sim_0", "sim_1"]
-    assert progress["pending_targets"] == []
+    assert progress["completed_targets"] == []
+    assert progress["pending_targets"] == ["sim_0", "sim_1"]
+
+
+def _pre_change_execution(old: str, infrastructure: bool, stage: str):
+    """An execution that records *old* and its class, as a pre-change build or launch did.
+
+    A launch then had its own adapter result file.
+    """
+    from booley.flows.sim.verilator_coverage import SimulationBuildResult
+
+    class Stored(NativeExecution):
+        def build(self, request):
+            if stage == "run":
+                return super().build(request)
+            return SimulationBuildResult(False, old, infrastructure_error=infrastructure)
+
+        def run(self, request):
+            stale = self.evidence_root / f".booley-coverage-adapter-{'a' * 32}.json"
+            stale.write_text("{}", encoding="utf-8")
+            return SimulationRunResult("inconclusive", old, infrastructure_error=True)
+
+    return Stored()
+
+
+@pytest.mark.parametrize(
+    ("old", "infrastructure", "stage"),
+    [
+        ("%Error: rtl/counter.sv:1:8: syntax error", False, "build"),
+        ("Project compile inputs changed during coverage preparation", True, "build"),
+        ("coverage build slot unavailable: slot lost", True, "run"),
+    ],
+    ids=["compile-error", "changed-input", "launch-slot"],
+)
+def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evaluates(
+    tmp_path, monkeypatch, old: str, infrastructure: bool, stage: str
+):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.coverage_policy import (
+        CoverageCriterion,
+        CoverageThreshold,
+        WaiverSet,
+        evaluate_coverage_record,
+    )
+    from booley.flows.sim.coverage_record import DurableTargetIdentity
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+
+    data = _coverage_project(tmp_path, monkeypatch)
+    result = _coverage(tmp_path, _pre_change_execution(old, infrastructure, stage))
+    invocation = data.parent / "reports/sim/1/targets/sim_0"
+    store = SimulatorBundleStore(invocation / "record")
+
+    assert result.exit_code == 2
+    assert old in result.outcome.report_text
+    if infrastructure:
+        assert recovery_of(store).interrupted
+        assert list((invocation / "record").rglob("coverage-record/coverage.json")) == []
+        (grade,) = [run["grade"] for run in result.outcome.detail["targets"]["sim_0"]["test_runs"]]
+        assert grade == "error"
+        return
+
+    assert not recovery_of(store).interrupted
+    record = read_coverage_record(invocation / "coverage.json").coverage_record
+    assert record.target.selector == "sim_0"
+    assert "COV_COVERAGE_BUILD_FAILED" in result.outcome.report_text
+    assert result.outcome.detail["records"]["sim_0"]["grade"] == "error"
+    assert "simulation ERROR" in result.outcome.report_text
+    assert (
+        "Test Runs: 1 (not run — coverage-instrumented build failed)" in result.outcome.report_text
+    )
+    assert "Rerun a failed Test Run" not in result.outcome.report_text
+    assert record.evaluation["status"] == "not_requested"
+    diagnostics = record.collection["diagnostics"]
+    assert diagnostics and all(item["message"].endswith(old) for item in diagnostics)
+    criterion = CoverageCriterion(
+        DurableTargetIdentity(record.target.identity),
+        (CoverageThreshold("line", Fraction(50)),),
+        None,
+    )
+    waivers = WaiverSet(MappingProxyType({"status": "disabled"}), "sha256:empty")
+    assert evaluate_coverage_record(record, criterion, waivers).evaluation["status"] == "blocked"
+
+
+@pytest.mark.parametrize(
+    ("output", "expect_hint", "expect_rule"),
+    [
+        (
+            "%Warning-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+            "%Error: Exiting due to 2 warning(s)\n"
+            "%Error: Command Failed /usr/local/bin/verilator_bin",
+            True,
+            "UNOPTFLAT",
+        ),
+        (
+            "%Warning-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+            "%Error: Exiting due to 2 warning(s)\n"
+            "%Error: Command Failed " + ("x" * 1200),
+            True,
+            "UNOPTFLAT",
+        ),
+        ("%Error: Exiting due to 2 warning(s)", True, None),
+        (
+            "%Error: rtl/counter.sv:1:8: syntax error\n%Error: Exiting due to 1 error(s)",
+            False,
+            None,
+        ),
+    ],
+    ids=[
+        "unoptflat-warning",
+        "long-command-failed-wrapper",
+        "warning-epilogue-only",
+        "hard-syntax-error",
+    ],
+)
+def test_coverage_build_failure_reports_error_no_reruns_and_warning_hint(
+    tmp_path, monkeypatch, output: str, expect_hint: bool, expect_rule: str | None
+):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+
+    data = _coverage_project(tmp_path, monkeypatch, '[sim_0]\ntests = ["reset", "wrap"]\n')
+    result = _coverage(tmp_path, _pre_change_execution(output, False, "build"))
+    invocation = data.parent / "reports/sim/1/targets/sim_0"
+
+    assert result.exit_code == 2
+    assert "simulation ERROR" in result.outcome.report_text
+    assert "simulation FAIL" not in result.outcome.report_text
+    assert (
+        "Test Runs: 2 (not run — coverage-instrumented build failed)" in result.outcome.report_text
+    )
+    assert "Rerun a failed Test Run" not in result.outcome.report_text
+    assert "booley flow sim --target sim_0 --test=" not in result.outcome.report_text
+    assert result.outcome.detail["records"]["sim_0"]["grade"] == "error"
+    assert [row["grade"] for row in result.outcome.detail["records"]["sim_0"]["test_runs"]] == [
+        "error",
+        "error",
+    ]
+    sim_json = json.loads((invocation / "simulation.json").read_text(encoding="utf-8"))
+    assert [row["grade"] for row in sim_json["test_runs"]] == ["error", "error"]
+
+    record = read_coverage_record(invocation / "coverage.json").coverage_record
+    message = record.collection["diagnostics"][0]["message"]
+    if expect_hint:
+        assert "Hint:" in result.outcome.report_text
+        assert "Hint:" in message
+        assert "flow_options.verilator_options" in message
+        assert "-Wno-fatal" in message
+        if expect_rule is not None:
+            assert f"-Wno-{expect_rule}" in message
+    else:
+        assert "Hint:" not in result.outcome.report_text
+        assert "Hint:" not in message
+
+
+def test_resumed_coverage_build_failure_recovers_persisted_warning_hint(tmp_path, monkeypatch):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+
+    reports = _prepare_coverage_origin(tmp_path, monkeypatch)
+    output = (
+        "%Warning-UNOPTFLAT: rtl/counter.sv:4:5: Signal unoptimizable\n"
+        "%Error: Exiting due to 2 warning(s)\n"
+        "%Error: Command Failed " + ("x" * 1200)
+    )
+
+    def checkpoint(actual):
+        if actual == "after:build_result":
+            raise KeyboardInterrupt("stop after persisted build failure")
+
+    with inject_faults(checkpoint), pytest.raises(KeyboardInterrupt):
+        _coverage(tmp_path, _pre_change_execution(output, False, "build"))
+
+    class _NoRebuildExecution(NativeExecution):
+        def build(self, request):
+            raise AssertionError("resume must recover persisted build failure without rebuilding")
+
+    resumed = _coverage(
+        tmp_path,
+        _NoRebuildExecution(),
+        resume_from=reports / "sim/1/targets/sim_0/simulation.json",
+    )
+    assert resumed.exit_code == 2
+    assert "simulation ERROR" in resumed.outcome.report_text
+    assert "-Wno-UNOPTFLAT" in resumed.outcome.report_text
+    record = read_coverage_record(reports / "sim/1/targets/sim_0/coverage.json").coverage_record
+    assert "-Wno-UNOPTFLAT" in record.collection["diagnostics"][0]["message"]
 
 
 def _prepare_coverage_origin(tmp_path, monkeypatch, *, skipped=()):
@@ -1121,11 +1269,9 @@ def _interrupt_coverage_collection(
         no_waivers=no_waivers,
         report_dir=reports,
     )
-    with pytest.raises(KeyboardInterrupt):
-        SimulateFlow(
-            coverage_execution=lambda handle, options, _commands, _access: Interrupted(),
-            simulation_record_publication_checkpoint=checkpoint if boundary else None,
-        ).execute(request)
+    flow = SimulateFlow(coverage_execution=lambda handle, options, _commands: Interrupted())
+    with inject_faults(checkpoint if boundary else None), pytest.raises(KeyboardInterrupt):
+        flow.execute(request)
     return reports, request
 
 
@@ -1143,228 +1289,43 @@ def test_signal_aborted_coverage_progress_stays_terminal(tmp_path, monkeypatch):
     assert (progress["phase"], progress["pending_targets"]) == ("aborted", ["sim_0"])
 
 
-def _interrupt_coverage_publication(tmp_path, monkeypatch, *, selected=None, skipped=()):
-    """Interrupt a coverage run after its collection result committed.
+def _interrupt_coverage_publication(tmp_path, monkeypatch):
+    """Interrupt a coverage run after its collection result committed; return its report root.
 
-    The aggregate work item is complete, so the origin is a legitimate
-    publication-only resume source.  Returns ``(reports, request, runs)``.
+    The aggregate work item is complete, so only publication is unfinished.
     """
-    reports = _prepare_coverage_origin(tmp_path, monkeypatch, skipped=skipped)
-    runs: list[str | None] = []
-
-    class Counted(NativeExecution):
-        def run(self, request):
-            runs.append(request.test)
-            return super().run(request)
+    reports = _prepare_coverage_origin(tmp_path, monkeypatch)
 
     def checkpoint(actual):
-        if actual == "before:summary_replace":
+        if actual == "before:coverage_reference":
             raise KeyboardInterrupt("simulated publication interruption")
 
-    request = SimRequest(
-        target="sim_0",
-        test=selected,
-        work_dir=tmp_path,
-        coverage=True,
-        report_dir=reports,
-    )
-    with pytest.raises(KeyboardInterrupt):
-        SimulateFlow(
-            coverage_execution=lambda handle, options, _commands, _access: Counted(),
-            simulation_record_publication_checkpoint=checkpoint,
-        ).execute(request)
-    return reports, request, runs
-
-
-def test_resume_continues_its_origin_and_writes_no_dependency_receipt(tmp_path, monkeypatch):
-    from booley.flows.sim.record.artifact_reference import (
-        resolve_report_artifact_reference,
-    )
-    from booley.flows.sim.record.codec import MANIFEST_MAX_BYTES
-
-    reports, request, _runs = _interrupt_coverage_publication(tmp_path, monkeypatch)
-    original_path = next(
-        (reports / "sim/1/targets/sim_0/record").glob(
-            "work-items/*/attempts/*/coverage-record/native/raw/001-reset@1.dat"
-        )
-    )
-    original = original_path.read_bytes()
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
-    resumed_reports = reports
-    result = _coverage(tmp_path, resume_from=manifest, report_dir=resumed_reports)
-    assert result.exit_code == 0
-    assert (reports / "sim/1/targets/sim_0/coverage.json").is_file()
-    assert original_path.read_bytes() == original
-    attempts = list((reports / "sim/1/targets/sim_0/record").glob("work-items/*/attempts/*"))
-    assert len(attempts) == 1
-    projection = reports / "sim/1/targets/sim_0/simulation.json"
-    document = json.loads(projection.read_text())
-    assert document["simulation_record_manifest"]["path"] == "record/manifest.json"
-    assert document["simulation_record_manifest"]["path_base"] == "origin_target"
-    assert document["coverage_record"]["path"] == "coverage.json"
-    assert document["coverage_record"]["path_base"] == "origin_target"
-    assert not (resumed_reports / "sim/2/targets/sim_0/simulation.json").exists()
-    resume_report = json.loads((resumed_reports / "sim/2/report.json").read_text())
-    resume_simulation_record = resume_report["detail"]["records"]["sim_0"]
-    assert resume_simulation_record["dependency"] == "external_origin_record"
-    assert resume_simulation_record["artifacts"]["manifest"]["path_base"] == "reports_root"
-    assert resume_simulation_record["artifacts"]["manifest"]["path"] == (
-        "sim/1/targets/sim_0/record/manifest.json"
-    )
-    assert not (manifest.parent / "dependency-receipts").exists()
-    resolved = resolve_report_artifact_reference(
-        resumed_reports / "sim/2/report.json",
-        resume_simulation_record["artifacts"]["manifest"],
-        expected_kind="simulation_record_manifest",
-        expected_owner=resume_simulation_record["simulation_record_id"],
-        maximum=MANIFEST_MAX_BYTES,
-    )
-    assert resolved.path == manifest
-    result = SimulateFlow(
-        coverage_execution=lambda handle, options, _commands, _access: NativeExecution()
-    ).execute(request)
-    assert result.exit_code == 0
-    assert (reports / "sim/3/targets/sim_0/coverage.json").is_file()
-
-
-def test_resume_leaves_an_old_dependency_receipt_untouched(tmp_path, monkeypatch):
-    reports, _request, _runs = _interrupt_coverage_publication(tmp_path, monkeypatch)
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
-    receipts = manifest.parent / "dependency-receipts"
-    receipts.mkdir()
-    old = receipts / f"{'0' * 64}.json"
-    old_bytes = json.dumps(
-        {
-            "$schema": "booley.simulation-record-dependency/v1",
-            "simulation_record_id": "00000000-0000-4000-8000-000000000000",
-            "manifest_sha256": "0" * 64,
-            "origin_invocation": str(reports / "sim/1"),
-            "origin_target": str(reports / "sim/1/targets/sim_0"),
-            "dependent_invocation": str(reports / "sim/9"),
-            "dependent_invocation_id": 9,
-        }
-    ).encode()
-    old.write_bytes(old_bytes)
-    result = _coverage(tmp_path, resume_from=manifest)
-    assert result.exit_code == 0
-    assert (reports / "sim/2/report.json").is_file()
-    assert list(receipts.iterdir()) == [old]
-    assert old.read_bytes() == old_bytes
+    request = SimRequest(target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports)
+    flow = SimulateFlow(coverage_execution=lambda *_args: NativeExecution())
+    with inject_faults(checkpoint), pytest.raises(KeyboardInterrupt):
+        flow.execute(request)
+    return reports
 
 
 def test_resume_reports_busy_origin_lock(tmp_path, monkeypatch):
-    from booley.flows.sim.record_reports import simulation_record_invocation_lock
+    from tests.flows.sim.test_simulation_record_resume_diagnostics import (
+        _interrupted_simulation_record,
+    )
+    from tests.lifecycle_lock_support import held_lifecycle_lock
 
-    reports, _request, _runs = _interrupt_coverage_publication(tmp_path, monkeypatch)
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
+    reports, manifest, _executions = _interrupted_simulation_record(tmp_path, monkeypatch)
     fail_budget(monkeypatch)
 
-    with simulation_record_invocation_lock(reports / "sim/1"):
+    # Another process holds the lock file of invocation 1.
+    with held_lifecycle_lock(reports / "sim/.invocation-1.lock"):
         result = _coverage(tmp_path, resume_from=manifest)
 
     assert result.exit_code == 2
-    assert "resume origin is busy" in result.outcome.report_text
-    assert "memory_admission_warning" not in result.outcome.detail
-
-
-def test_requeued_resume_attempt_keeps_the_origin_lock_it_already_holds(tmp_path, monkeypatch):
-    """The OOM requeue resumes the same origin again: this process must not refuse its own lock."""
-    from types import SimpleNamespace
-
-    origin = tmp_path / "sim/1"
-    validated = SimpleNamespace(
-        path=origin / "targets/sim_0/record/manifest.json",
-        booley_dir=None,
-    )
-    flow = SimulateFlow()
-    origin.mkdir(parents=True)
-
-    # The Job runner's OOM requeue repeats this call on the Flow object that already holds the
-    # origin lock; no Flow input repeats it within one attempt.
-    lock = flow._lock_simulation_record_resume_origin
-    first = lock(validated, None)
-    second = lock(validated, None)
-
-    assert (first, second) == (None, None)
-    flow.publication_resources.close()
-
-
-def test_resume_retains_explicit_configured_skipped_test(tmp_path, monkeypatch):
-    reports, _request, _runs = _interrupt_coverage_publication(
-        tmp_path, monkeypatch, selected=("wrap",), skipped=("wrap",)
-    )
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
-    execution = NativeExecution()
-
-    result = _coverage(tmp_path, execution, resume_from=manifest, report_dir=tmp_path / "resumed")
-
-    assert result.exit_code == 0
-    # The origin collected "wrap"; a publication-only resume never re-runs it.
-    assert execution.runs == []
-    report_path = tmp_path / "resumed/sim/1/report.json"
-    report = json.loads(report_path.read_text())
-    detail = report["detail"]
-    simulation_record = detail["records"]["sim_0"]
-    assert simulation_record["dependency"] == "external_origin_record"
-    assert set(simulation_record["artifacts"]) == {"manifest", "simulation", "coverage"}
-    assert {reference["path_base"] for reference in simulation_record["artifacts"].values()} == {
-        "external_origin_target"
-    }
-    assert (
-        detail["targets"]["sim_0"]["coverage_record"] == simulation_record["artifacts"]["coverage"]
-    )
-    assert result.outcome.report_text == (
-        "sim_0: simulation PASS · coverage collection COMPLETE · evaluation NOT_REQUESTED "
-        f"(Simulation Record {simulation_record['simulation_record_id']})\n"
-        f"  manifest: {manifest.resolve()}\n"
-        f"  report: {(tmp_path / 'resumed/sim/1/report.json').resolve()}\n"
-        "  coverage: line 100.0%\n"
-        f"  Coverage Record: {(manifest.parents[1] / 'coverage.json').resolve()}"
-    )
-    resolved = resolve_report_artifact_reference(
-        report_path,
-        simulation_record["artifacts"]["manifest"],
-        expected_kind="simulation_record_manifest",
-        expected_owner=simulation_record["simulation_record_id"],
-        maximum=1024 * 1024,
-        external_origin_target=manifest.parents[1],
-    )
-    assert resolved.path == manifest
-
-
-def test_coverage_resume_uses_manifest_when_origin_progress_is_missing(tmp_path, monkeypatch):
-    reports, _request, _runs = _interrupt_coverage_publication(tmp_path, monkeypatch)
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
-    (reports / "sim/1/progress.json").unlink()
-    resumed_reports = tmp_path / "resumed"
-
-    result = _coverage(tmp_path, resume_from=manifest, report_dir=resumed_reports)
-
-    assert result.exit_code == 0
-    progress = json.loads((resumed_reports / "sim/1/progress.json").read_text())
-    assert progress["phase"] == "complete"
-    assert progress["completed_targets"] == ["sim_0"]
-    assert progress["pending_targets"] == []
-
-
-def test_interrupted_coverage_resume_publishes_terminal_progress(tmp_path, monkeypatch):
-    reports, _request, _runs = _interrupt_coverage_publication(tmp_path, monkeypatch)
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
-    resumed_reports = tmp_path / "resumed"
-
-    def interrupt_again(boundary):
-        if boundary == "before:summary_replace":
-            raise KeyboardInterrupt("resume interrupted")
-
-    with pytest.raises(KeyboardInterrupt, match="resume interrupted"):
-        _coverage(
-            tmp_path, checkpoint=interrupt_again, resume_from=manifest, report_dir=resumed_reports
-        )
-
-    progress = json.loads((resumed_reports / "sim/1/progress.json").read_text())
-    assert progress["phase"] == "aborted"
-    assert progress["completed_targets"] == []
-    assert progress["pending_targets"] == ["sim_0"]
+    assert result.outcome.report_text.startswith("Simulation Record resume origin is busy: ")
+    detail = result.outcome.detail
+    assert {"manifest_sha256", "completed", "interrupted", "pending"} <= set(detail)
+    assert detail["interrupted"]
+    assert "memory_admission_warning" not in detail
 
 
 def _simulation_record_bytes(root):
@@ -1372,19 +1333,21 @@ def _simulation_record_bytes(root):
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
-@pytest.mark.parametrize("state", ["interrupted", "pending"])
-def test_resume_refuses_unfinished_coverage_collection(tmp_path, monkeypatch, state, dry_run):
-    from booley.flows.sim.record.store import SimulationRecordStore
+@pytest.mark.parametrize("state", ["interrupted", "pending", "completed"])
+def test_resume_refuses_every_coverage_record(tmp_path, monkeypatch, state, dry_run):
+    from tests.flows.sim.simulation_record_test_support import (
+        rewrite_as_pre_cutover_coverage_aggregate,
+    )
 
     reports, _request = _interrupt_coverage_collection(
-        tmp_path,
-        monkeypatch,
-        boundary="after:manifest_commit" if state == "pending" else None,
+        tmp_path, monkeypatch, boundary="after:manifest_commit"
     )
     simulation_record = reports / "sim/1/targets/sim_0/record"
-    manifest = simulation_record / "manifest.json"
-    observed = SimulationRecordStore(manifest.parent).scan()
-    assert len(getattr(observed, state)) == 1
+    sim_json = reports / "sim/1/targets/sim_0/simulation.json"
+    rewrite_as_pre_cutover_coverage_aggregate(sim_json, checkout_root=tmp_path, state=state)
+    observed = recovery_of(SimulatorBundleStore(simulation_record))
+    items = getattr(observed, state)
+    assert len(items) == 1
     tree_before = set(reports.rglob("*"))
     bytes_before = _simulation_record_bytes(simulation_record)
     factory_calls = []
@@ -1393,16 +1356,39 @@ def test_resume_refuses_unfinished_coverage_collection(tmp_path, monkeypatch, st
         factory_calls.append(_args)
         return NativeExecution()
 
-    result = _coverage(tmp_path, factory=factory, resume_from=manifest, dry_run=dry_run)
+    result = _coverage(tmp_path, factory=factory, resume_from=sim_json, dry_run=dry_run)
 
     assert result.exit_code == 2
     text = result.outcome.report_text
     assert "booley flow sim --target sim_0 --coverage" in text
-    assert "no recorded result" in text
+    assert "one whole-Target coverage work item" in text
+    assert "start a new run" in text
+    assert "never resumes" not in text
     assert factory_calls == []
     assert set(reports.rglob("*")) == tree_before
     assert _simulation_record_bytes(simulation_record) == bytes_before
-    assert result.outcome.detail[state] == list(getattr(observed, state))
+    assert result.outcome.detail[state] == list(items)
+
+
+def test_coverage_resume_with_legacy_build_access_names_the_migration(tmp_path, monkeypatch):
+    reports, _request = _interrupt_coverage_collection(tmp_path, monkeypatch)
+    (tmp_path / ".booley/config/booley.toml").write_text(
+        '[flows.sim]\npre_sim_build_access = "legacy-per-test"\n'
+    )
+    tree_before = set(reports.rglob("*"))
+    factory_calls = []
+
+    result = _coverage(
+        tmp_path,
+        factory=lambda *args: factory_calls.append(args),
+        resume_from=reports / "sim/1/targets/sim_0/simulation.json",
+    )
+
+    assert result.exit_code == 2
+    assert "[flows.sim].pre_sim_build_access" in result.outcome.report_text
+    assert "FuseSoC generators" in result.outcome.report_text
+    assert factory_calls == []
+    assert set(reports.rglob("*")) == tree_before
 
 
 @pytest.mark.parametrize(
@@ -1429,15 +1415,22 @@ def test_resume_refuses_unfinished_coverage_collection(tmp_path, monkeypatch, st
 def test_resume_refusal_command_repeats_the_record(
     tmp_path, monkeypatch, selected, no_waivers, root, expected
 ):
+    from tests.flows.sim.simulation_record_test_support import (
+        rewrite_as_pre_cutover_coverage_aggregate,
+    )
+
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
-    report_root = tmp_path / (root or ".booley/flow-reports")
+    report_root = tmp_path / (root or ".booley/build/flow-reports")
     if root == "RUNTIME":
         monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
         report_root = tmp_path / "runtime/flow-reports"
     reports, _request = _interrupt_coverage_collection(
         tmp_path, monkeypatch, selected=selected, no_waivers=no_waivers, report_dir=report_root
     )
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
+    manifest = reports / "sim/1/targets/sim_0/simulation.json"
+    rewrite_as_pre_cutover_coverage_aggregate(
+        manifest, checkout_root=tmp_path, state="interrupted"
+    )
     texts = {
         _coverage(tmp_path, resume_from=manifest, dry_run=dry_run).outcome.report_text
         for dry_run in (False, True)
@@ -1450,44 +1443,33 @@ def test_resume_refusal_command_repeats_the_record(
     assert shlex.split(line) == ["booley", "flow", "sim", "--target", "sim_0", *expected]
     assert "Add the original" not in text
     argv = shlex.split(line)[3:]
-    request = SimulateFlow().parse_args(["--work-dir", str(tmp_path), *argv])
+    request = adapter_call(SimulateFlow()).parse_args(["--work-dir", str(tmp_path), *argv])
     result = SimulateFlow(coverage_execution=lambda *_args: NativeExecution()).execute(request)
     assert result.exit_code == 0
 
     def frozen(root_dir, number):
-        path = root_dir / f"sim/{number}/targets/sim_0/record/manifest.json"
-        return json.loads(path.read_text())["work_items"][0]["test_runs"]
+        path = root_dir / f"sim/{number}/targets/sim_0/simulation.json"
+        cp = json.loads(path.read_text())["checkpoint"]
+        return [run for item in cp["work_items"] for run in item["test_runs"]]
 
     assert frozen(report_root, 2) == frozen(report_root, 1)
 
 
 def test_resume_refusal_preserves_corrupt_result_integrity_error(tmp_path, monkeypatch):
-    reports, _request, _runs = _interrupt_coverage_publication(tmp_path, monkeypatch)
-    simulation_record = reports / "sim/1/targets/sim_0/record"
-    result_path = next(simulation_record.glob("work-items/*/result.json"))
-    raw = result_path.read_bytes()
-    result_path.write_bytes(raw[: len(raw) // 2])
+    reports = _interrupt_coverage_publication(tmp_path, monkeypatch)
+    sim_json = reports / "sim/1/targets/sim_0/simulation.json"
+    raw = sim_json.read_bytes()
+    sim_json.write_bytes(raw[: len(raw) // 2])
 
-    result = _coverage(tmp_path, resume_from=simulation_record / "manifest.json")
+    result = _coverage(tmp_path, resume_from=sim_json)
 
     assert result.exit_code == 2
-    assert result.outcome.report_text.startswith("Simulation Record integrity failure:")
+    assert result.outcome.report_text.startswith("sim Simulation Record preflight failed:")
 
 
-def _crash_coverage_publication(tmp_path, monkeypatch, boundary, *, no_waivers=False):
+def _crash_coverage_publication(tmp_path, monkeypatch, boundary):
     _pin_revision(monkeypatch, "b" * 40)
     _coverage_project(tmp_path, monkeypatch, '[sim_0]\ntests = ["reset", "wrap"]\n')
-    reports = tmp_path / "reports"
-    runs = []
-
-    class CountedExecution(NativeExecution):
-        def run(self, request):
-            runs.append(request.test)
-            return super().run(request)
-
-    def execution_factory(_handle, _options, _commands, _access):
-        return CountedExecution()
-
     armed = True
 
     def checkpoint(actual):
@@ -1496,176 +1478,42 @@ def _crash_coverage_publication(tmp_path, monkeypatch, boundary, *, no_waivers=F
             armed = False
             raise OSError(f"injected crash at {boundary}")
 
-    interrupted = _coverage(
-        tmp_path, factory=execution_factory, checkpoint=checkpoint, no_waivers=no_waivers
-    )
+    interrupted = _coverage(tmp_path, checkpoint=checkpoint)
     assert interrupted.exit_code == 2
-    public = reports / "sim/1/targets/sim_0/coverage.json"
-    return reports, runs, public, execution_factory, interrupted
-
-
-@pytest.mark.parametrize(
-    ("boundary", "published"),
-    [
-        ("after:simulation_result", False),
-        ("before:summary_replace", False),
-        ("after:summary_replace", False),
-        ("before:coverage_reference", False),
-        ("after:coverage_reference", True),
-    ],
-)
-def test_coverage_publication_crash_resumes_at_the_aggregate_boundary(
-    tmp_path, monkeypatch, boundary, published
-):
-    """A finished collection with unfinished publication resumes without re-running."""
-    from booley.flows.sim.coverage_record_store import load_coverage_record
-
-    _reports, runs, public, execution_factory, interrupted = _crash_coverage_publication(
-        tmp_path, monkeypatch, boundary
-    )
-    assert public.exists() is published
-    failed = interrupted.outcome.detail["targets"]["sim_0"]
-    assert failed["passed"] is True
-    assert failed["simulation"] == "pass"
-    assert failed["collection"] == "complete"
-    assert failed["evaluation"] == "not_requested"
-    assert ("coverage_record" in failed) is (boundary == "after:coverage_reference")
-    completed_runs = tuple(runs)
-    manifest = public.parent / "record/manifest.json"
-
-    resumed = _coverage(tmp_path, factory=execution_factory, resume_from=manifest)
-
-    assert resumed.exit_code == 0
-    assert tuple(runs) == completed_runs
-    assert resolve_coverage_record_reference(public).coverage_record_path.is_file()
-    nested_coverage_records = list(
-        public.parent.glob("record/work-items/*/attempts/*/coverage-record/coverage.json")
-    )
-    assert len(nested_coverage_records) == 1
-    assert all(
-        load_coverage_record(path).coverage_record.coverage_record_id
-        for path in nested_coverage_records
-    )
-
-
-@pytest.mark.parametrize(
-    "boundary", ["before:coverage_record", "after:coverage_record", "before:simulation_result"]
-)
-def test_coverage_collection_crash_refuses_resume(tmp_path, monkeypatch, boundary):
-    """A collection without a recorded result is refused, never silently re-run."""
-    _reports, runs, public, execution_factory, _interrupted = _crash_coverage_publication(
-        tmp_path, monkeypatch, boundary
-    )
-    manifest = public.parent / "record/manifest.json"
-    completed_runs = tuple(runs)
-    nested_before = list(public.parent.glob("record/work-items/*/attempts/*/coverage-record"))
-
-    resumed = _coverage(tmp_path, factory=execution_factory, resume_from=manifest)
-
-    assert resumed.exit_code == 2
-    assert "booley flow sim --target sim_0 --coverage" in resumed.outcome.report_text
-    assert "no recorded result" in resumed.outcome.report_text
-    assert tuple(runs) == completed_runs
-    nested_after = list(public.parent.glob("record/work-items/*/attempts/*/coverage-record"))
-    assert nested_after == nested_before
-
-
-def test_resumed_coverage_publication_failure_preserves_current_attempt_truth(
-    tmp_path, monkeypatch
-):
-    _reports, _runs, public, execution_factory, _interrupted = _crash_coverage_publication(
-        tmp_path, monkeypatch, "after:simulation_result"
-    )
-    armed = True
-
-    def checkpoint(boundary):
-        nonlocal armed
-        if armed and boundary == "before:summary_replace":
-            armed = False
-            raise OSError("injected resumed summary failure")
-
-    resumed = _coverage(
-        tmp_path,
-        factory=execution_factory,
-        checkpoint=checkpoint,
-        resume_from=public.parent / "record/manifest.json",
-    )
-
-    assert resumed.exit_code == 2
-    detail = resumed.outcome.detail["targets"]["sim_0"]
-    assert detail["passed"] is True
-    assert detail["simulation"] == "pass"
-    assert detail["collection"] == "complete"
-    assert detail["evaluation"] == "not_requested"
-    assert "coverage_metrics" in detail
-    assert detail["coverage_metrics"]["line"] == {"percent": 100.0, "threshold": None, "met": None}
+    return tmp_path / "reports/sim/1/targets/sim_0/coverage.json", interrupted
 
 
 def test_failure_reference_encoding_cannot_mask_original_error(tmp_path, monkeypatch):
-    _reports, _runs, public, execution_factory, _interrupted = _crash_coverage_publication(
-        tmp_path, monkeypatch, "after:simulation_result"
-    )
-    armed = True
-
-    def checkpoint(boundary):
-        nonlocal armed
-        if armed and boundary == "after:coverage_reference":
-            armed = False
-            raise OSError("injected resumed reference failure")
-
     def fail_reference(*_args, **_kwargs):
         raise OSError("injected report reference failure")
 
     monkeypatch.setattr(
         # No input makes reference encoding fail after the coverage reference checkpoint.
-        "booley.flows.sim.record_presentation._report_artifact_reference",
+        "booley.flows.sim.record_presentation.report_artifact_reference",  # boundary: no input fails reference encoding
         fail_reference,
     )
-    resumed = _coverage(
-        tmp_path,
-        factory=execution_factory,
-        checkpoint=checkpoint,
-        resume_from=public.parent / "record/manifest.json",
+    _public, result = _crash_coverage_publication(
+        tmp_path, monkeypatch, "after:coverage_reference"
     )
 
-    assert resumed.exit_code == 2
-    detail = resumed.outcome.detail["targets"]["sim_0"]
+    detail = result.outcome.detail["targets"]["sim_0"]
     assert detail["passed"] is True
     assert detail["simulation"] == "pass"
-    assert detail["error"] == "injected resumed reference failure"
+    assert detail["error"] == "injected crash at after:coverage_reference"
     assert "coverage_record" not in detail
 
 
-@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
-def test_unreadable_publication_evidence_preserves_simulation_truth(
-    tmp_path, monkeypatch, resumed
-):
-    if resumed:
-        _reports, _runs, public, _factory, _interrupted = _crash_coverage_publication(
-            tmp_path, monkeypatch, "after:simulation_result"
-        )
-
+def test_unreadable_publication_evidence_preserves_simulation_truth(tmp_path, monkeypatch):
     def unreadable(*_args, **_kwargs):
         raise OSError("nested coverage evidence unreadable")
 
-    monkeypatch.setattr("booley.flows.sim.record_presentation.load_coverage_record", unreadable)
-    if resumed:
+    monkeypatch.setattr(
+        "booley.flows.sim.record_presentation.open_coverage_sqlite_query", unreadable
+    )
+    _public, result = _crash_coverage_publication(
+        tmp_path, monkeypatch, "before:coverage_reference"
+    )
 
-        def checkpoint(boundary):
-            if boundary == "before:summary_replace":
-                raise OSError("resumed publication failed")
-
-        result = _coverage(
-            tmp_path,
-            checkpoint=checkpoint,
-            resume_from=public.parent / "record/manifest.json",
-        )
-    else:
-        _reports, _runs, _public, _factory, result = _crash_coverage_publication(
-            tmp_path, monkeypatch, "after:simulation_result"
-        )
-
-    assert result.exit_code == 2
     assert "targets" in result.outcome.detail
     detail = result.outcome.detail["targets"]["sim_0"]
     assert detail["simulation"] == "pass"
@@ -1676,57 +1524,22 @@ def test_unreadable_publication_evidence_preserves_simulation_truth(
     assert "coverage_record" not in detail
 
 
-def _run_with_retention_reference_failure(monkeypatch, request, execution=None):
+def _run_with_retention_reference_failure(monkeypatch, request):
+    from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
+
     calls = []
 
     def fail_once(public):
         calls.append(public)
         if len(calls) == 1:
             raise OSError("injected retention reference failure")
-        return resolve_coverage_record_reference(public)
+        return open_coverage_record_reference_query(public)
 
     with monkeypatch.context() as patch:
         patch.setattr(
-            "booley.flows.sim.record_presentation.resolve_coverage_record_reference", fail_once
+            "booley.flows.sim.record_presentation.open_coverage_record_reference_query", fail_once
         )
-        return SimulateFlow(
-            coverage_execution=lambda *_args: execution or NativeExecution()
-        ).execute(request)
-
-
-def test_resumed_retention_failure_matches_fresh_failed_target(tmp_path, monkeypatch):
-    reports, _runs, public, _factory, _interrupted = _crash_coverage_publication(
-        tmp_path, monkeypatch, "after:simulation_result"
-    )
-    execution = NativeExecution()
-    fresh = _run_with_retention_reference_failure(
-        monkeypatch,
-        SimRequest(
-            target="sim_0", work_dir=tmp_path, coverage=True, report_dir=tmp_path / "fresh"
-        ),
-    )
-    resumed = _run_with_retention_reference_failure(
-        monkeypatch,
-        SimRequest(
-            resume_from=public.parent / "record/manifest.json",
-            work_dir=tmp_path,
-            report_dir=reports,
-        ),
-        execution,
-    )
-
-    assert fresh.exit_code == resumed.exit_code == 2
-    assert "targets" in resumed.outcome.detail
-    detail = resumed.outcome.detail["targets"]["sim_0"]
-    assert detail == fresh.outcome.detail["targets"]["sim_0"]
-    assert detail["simulation"] == "pass"
-    assert detail["passed"] is True
-    assert detail["collection"] == "infrastructure_error"
-    assert detail["evaluation"] == "not_requested"
-    assert detail["abort_remaining"] is True
-    assert "coverage_record" not in detail
-    assert [test["name"] for test in detail["tests"]] == ["reset", "wrap"]
-    assert execution.runs == []
+        return SimulateFlow(coverage_execution=lambda *_args: NativeExecution()).execute(request)
 
 
 def test_retention_failure_preserves_in_memory_simulation_record_truth(tmp_path, monkeypatch):
@@ -1748,14 +1561,18 @@ def test_retention_failure_preserves_in_memory_simulation_record_truth(tmp_path,
     assert detail["error"] == "injected retention reference failure"
     assert "coverage_record" not in detail
     assert [(test["name"], test["verdict"]) for test in detail["tests"]] == [("reset", "pass")]
-    assert not list(tmp_path.rglob("simulation.json"))  # no projection is published
+    sim_files = list(tmp_path.rglob("simulation.json"))
+    assert len(sim_files) == 1
+    sim_doc = json.loads(sim_files[0].read_text(encoding="utf-8"))
+    assert sim_doc["complete"] is False
+    assert "coverage_record" not in sim_doc
 
 
 def test_coverage_lock_covers_final_flow_report_publication(tmp_path, monkeypatch):
     from pathlib import Path
 
+    from booley.core.file_lock import LockContentionError
     from booley.flows.sim.record_reports import simulation_record_invocation_lock
-    from booley.runtime.file_lock import LockContentionError
 
     _coverage_project(tmp_path, monkeypatch)
     replace = Path.replace
@@ -1782,12 +1599,15 @@ def test_interactive_collection_then_exact_coverage_record_analysis(tmp_path, mo
     from tests.mcp_tools.test_coverage_analyst import Model
 
     _coverage_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # the Sandbox spec hand-off
     result = _coverage(tmp_path)
     assert result.exit_code == 0
     coverage_record = next(tmp_path.rglob("targets/sim_0/coverage.json"))
     model = Model()
     analyst = CoverageAnalystSpecialist(model=model)
-    analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(coverage_record)])
+    adapter_call(analyst).parse_args(
+        ["--work-dir", str(tmp_path), "--record", str(coverage_record)]
+    )
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     report = analyst.coverage_analyst(coverage_record).to_dict()
     assert report["$schema"] == "booley.coverage-analysis/v4"
@@ -1820,7 +1640,7 @@ def test_failed_test_exit_code_is_recorded_per_target_in_progress(tmp_path, monk
 
 
 def _configure_waiver_directory(root: Path, directory: str) -> None:
-    (root / ".booley" / "booley.toml").write_text(
+    (root / ".booley" / "config" / "booley.toml").write_text(
         f'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "{directory}"\n'
     )
 
@@ -1837,8 +1657,9 @@ def _finding_codes(outcome) -> list[str]:
 
 
 def _workload(reports: Path, selector: str) -> dict[str, object]:
-    manifest = next(reports.rglob(f"targets/{selector}/record/manifest.json"))
-    return json.loads(manifest.read_text())["workload"]
+    record = next(reports.rglob(f"targets/{selector}/record"))
+    manifest = recorded_manifest(SimulatorBundleStore(record))
+    return json.loads(canonical_json_bytes(manifest.document))["workload"]
 
 
 def test_no_waivers_reports_raw(tmp_path, monkeypatch):
@@ -1885,7 +1706,7 @@ def test_absent_waiver_directory_is_evaluated_and_an_invalid_one_blocks(tmp_path
     absent = run("absent")
     assert absent.exit_code == 0
     assert _coverage_evaluation_status(tmp_path / "absent", "sim_0") == "not_requested"
-    assert "No approvals found" in absent.outcome.report_text
+    assert "No waivers found" in absent.outcome.report_text
     assert "missing-waivers" in absent.outcome.report_text
 
     _configure_waiver_directory(tmp_path, "booley.toml")
@@ -1900,26 +1721,8 @@ def test_absent_waiver_directory_is_evaluated_and_an_invalid_one_blocks(tmp_path
     assert _coverage_evaluation_status(tmp_path / "raw", "sim_0") == "not_requested"
 
 
-def test_no_waivers_resume_of_ungated_manifest_does_not_rerun_tests(tmp_path, monkeypatch):
-    _reports, runs, public, execution_factory, _interrupted = _crash_coverage_publication(
-        tmp_path, monkeypatch, "after:simulation_result", no_waivers=True
-    )
-    completed_runs = tuple(runs)
-
-    resumed = _coverage(
-        tmp_path,
-        factory=execution_factory,
-        resume_from=public.parent / "record/manifest.json",
-    )
-
-    assert resumed.exit_code == 0, resumed.outcome
-    assert tuple(runs) == completed_runs
-
-
 @pytest.mark.parametrize("verdict", ["pass", "fail"])
-def test_public_coverage_simulation_record_headline_fresh_and_resume(
-    tmp_path, monkeypatch, verdict
-):
+def test_public_coverage_simulation_record_headline(tmp_path, monkeypatch, verdict):
     reports = _prepare_coverage_origin(tmp_path, monkeypatch)
     runs = []
 
@@ -1928,78 +1731,24 @@ def test_public_coverage_simulation_record_headline_fresh_and_resume(
             runs.append(request.test)
             return super().run(request)
 
-    def invoke(request):
-        return SimulateFlow(
-            coverage_execution=lambda *_args: Counted(hits=0, verdict=verdict)
-        ).execute(request)
+    result = SimulateFlow(
+        coverage_execution=lambda *_args: Counted(hits=0, verdict=verdict)
+    ).execute(SimRequest(target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports))
 
-    fresh = invoke(
-        SimRequest(target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports)
-    )
-    completed = tuple(runs)
-    assert tuple(item.name for item in completed) == ("reset", "wrap")
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
-    resumed = invoke(SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports))
-    assert tuple(runs) == completed
-    for result in (fresh, resumed):
-        assert result.outcome.detail["targets"]["sim_0"]["evaluation"] == "not_requested"
-        assert result.outcome.detail["targets"]["sim_0"]["simulation"] == verdict
-        assert result.exit_code == (1 if verdict == "fail" else 0), result.outcome
+    assert tuple(item.name for item in runs) == ("reset", "wrap")
+    assert result.outcome.detail["targets"]["sim_0"]["evaluation"] == "not_requested"
+    assert result.outcome.detail["targets"]["sim_0"]["simulation"] == verdict
+    assert result.exit_code == (1 if verdict == "fail" else 0), result.outcome
     assert not (tmp_path / "state.json").exists()
     report = json.loads((reports / "sim.json").read_text())
     assert "criterion_key" not in report and "criterion_met" not in report
 
 
-@pytest.mark.parametrize("dry_run", [False, True])
-def test_public_publication_resumable_coverage_mismatch_diagnostics(
-    tmp_path, monkeypatch, dry_run
-):
-    reports, _request, runs = _interrupt_coverage_publication(tmp_path, monkeypatch)
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
-    before = {
-        path.relative_to(manifest.parent).as_posix(): path.read_bytes()
-        for path in manifest.parent.rglob("*")
-        if path.is_file()
-    }
-    report_before = {
-        path.relative_to(reports).as_posix(): path.read_bytes()
-        for path in reports.rglob("*")
-        if path.is_file()
-    }
-    (tmp_path / "rtl/counter.sv").write_text("module counter; endmodule\n// changed\n")
-
-    def forbidden_execution(*_args):
-        pytest.fail("mismatch refusal must precede coverage build and collection")
-
-    result = _coverage(
-        tmp_path,
-        factory=forbidden_execution,
-        resume_from=manifest,
-        dry_run=dry_run,
-    )
-    assert result.exit_code == 2
-    assert "source changed: rtl/counter.sv" in result.outcome.report_text
-    assert "5 derived fingerprints differ" in result.outcome.report_text
-    assert result.outcome.detail["derived_fingerprint_count"] == 5
-    assert result.outcome.detail["mismatches"]
-    assert [test.name for test in runs] == ["reset", "wrap"]
-    after = {
-        path.relative_to(manifest.parent).as_posix(): path.read_bytes()
-        for path in manifest.parent.rglob("*")
-        if path.is_file()
-    }
-    assert after == before
-    if dry_run:
-        assert {
-            path.relative_to(reports).as_posix(): path.read_bytes()
-            for path in reports.rglob("*")
-            if path.is_file()
-        } == report_before
-
-
 def _coverage_hook_flow_fixture(tmp_path, monkeypatch):
     data = _coverage_project(tmp_path, monkeypatch)
-    (data / "booley.toml").write_text('[flows.sim]\npre_run_commands = ["echo frozen-hook"]\n')
+    (data / "config" / "booley.toml").write_text(
+        '[flows.sim]\npre_run_commands = ["echo frozen-hook"]\n'
+    )
     return SimulateFlow(coverage_execution=_frozen_hook_execution(tmp_path, data, []))
 
 
@@ -2007,57 +1756,52 @@ def _coverage_hook_flow_fixture(tmp_path, monkeypatch):
 def test_actual_coverage_hook_publication_crash_keeps_only_durable_evidence(
     tmp_path, monkeypatch, side
 ):
-    from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
     from tests.flows.sim.test_simulation_record_crash_matrix import (
         _CrashOnce,
         _InjectedProcessDeath,
     )
 
-    original = CoverageAggregateExecutor.__init__
     crash = _CrashOnce(f"{side}:pre_sim_evidence")
-
-    def with_checkpoint(executor, **kwargs):
-        original(executor, **{**kwargs, "publication_checkpoint": crash})
-
-    monkeypatch.setattr(CoverageAggregateExecutor, "__init__", with_checkpoint)
     flow = _coverage_hook_flow_fixture(tmp_path, monkeypatch)
-    with pytest.raises(_InjectedProcessDeath):
+    with inject_faults(crash), pytest.raises(_InjectedProcessDeath):
         flow.execute(
             SimRequest(
                 target="sim_0", work_dir=tmp_path, coverage=True, report_dir=tmp_path / "reports"
             )
         )
     assert crash.tripped
-    manifest = tmp_path / "reports/sim/1/targets/sim_0/record/manifest.json"
+    target = tmp_path / "reports/sim/1/targets/sim_0"
 
-    firings = collect_pre_sim_firings(manifest)
+    firings = collect_pre_sim_firings(target / "simulation.json")
     assert len(firings) == int(side == "after")
     assert all(f.document["stdout_tail"] == "frozen-hook\n" for f in firings)
-    assert not list(manifest.parent.glob("work-items/*/result.json"))
+    assert not committed_results(SimulatorBundleStore(target / "record"))
 
 
 def test_coverage_hook_publication_integrity_failure_keeps_error_category(tmp_path, monkeypatch):
     from booley.flows.sim import flow as flow_module
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
     from booley.flows.sim.record.codec import SimulationRecordIntegrityError
-    from booley.flows.sim.record.store import SimulationRecordStore
 
-    original = SimulationRecordStore.publish_pre_sim_evidence
+    original = SimulatorBundleStore.publish_pre_sim_evidence
     # The integrity error and its record carrier render the same text; only the type passed here tells them apart.
-    failure_outcome = flow_module._coverage_failure_outcome
+    failure_outcome = flow_module.coverage_failure_outcome
     categories = []
 
     def preserve_category(*args, **kwargs):
-        categories.append(type(args[3]))
+        categories.append(type(args[1]))
         return failure_outcome(*args, **kwargs)
 
     # The integrity error and its record carrier render the same text; only the type passed here tells them apart.
-    monkeypatch.setattr(flow_module, "_coverage_failure_outcome", preserve_category)
+    monkeypatch.setattr(
+        flow_module, "coverage_failure_outcome", preserve_category
+    )  # boundary: spy on the error type passed
 
     def fail_after_publication(store, directory, ordinal, raw, **kwargs):
         original(store, directory, ordinal, raw, **kwargs)
         raise SimulationRecordIntegrityError("hook publication integrity probe")
 
-    monkeypatch.setattr(SimulationRecordStore, "publish_pre_sim_evidence", fail_after_publication)
+    monkeypatch.setattr(SimulatorBundleStore, "publish_pre_sim_evidence", fail_after_publication)
     flow = _coverage_hook_flow_fixture(tmp_path, monkeypatch)
     result = flow.execute(
         SimRequest(
@@ -2069,50 +1813,43 @@ def test_coverage_hook_publication_integrity_failure_keeps_error_category(tmp_pa
     assert "collector_error" not in result.outcome.report_text
     assert categories == [SimulationRecordIntegrityError]
 
-    firings = collect_pre_sim_firings(
-        tmp_path / "reports/sim/1/targets/sim_0/record/manifest.json"
-    )
+    firings = collect_pre_sim_firings(tmp_path / "reports/sim/1/targets/sim_0/simulation.json")
     assert len(firings) == 1
     assert firings[0].document["stdout_tail"] == "frozen-hook\n"
     assert result.outcome.detail["pre_sim_current"] == 1
 
 
 def _observe_pre_sim_projection(monkeypatch):
-    from booley.flows.sim import record_presentation as flow_module
-    from booley.flows.sim.record import pre_sim_evidence
+    from booley.flows.sim import pre_sim_presentation as flow_module
 
-    reads = {"manifest": 0, "preview": 0, "decoder_manifest": 0}
-    digest = pre_sim_evidence.manifest_digest
+    reads = {"manifest": 0, "preview": 0}
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
-    artifact = flow_module._report_artifact_reference
+    artifact = flow_module.report_artifact_reference
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
     preview = flow_module._pre_sim_preview_record
 
     def reference(*args, **kwargs):
-        reads["manifest"] += int(kwargs["kind"] == "simulation_record_manifest")
+        reads["manifest"] += int(kwargs["kind"] == "simulation_projection")
         return artifact(*args, **kwargs)
 
     def record(*args):
         reads["preview"] += 1
         return preview(*args)
 
-    def manifest_digest(manifest):
-        reads["decoder_manifest"] += 1
-        return digest(manifest)
-
-    monkeypatch.setattr(pre_sim_evidence, "manifest_digest", manifest_digest)
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
-    monkeypatch.setattr(flow_module, "_report_artifact_reference", reference)
+    monkeypatch.setattr(
+        flow_module, "report_artifact_reference", reference
+    )  # boundary: spy on bounded readers
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
     monkeypatch.setattr(flow_module, "_pre_sim_preview_record", record)
     return reads
 
 
 def _owned_coverage_hook_request(tmp_path):
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
     from booley.flows.sim.record.codec import canonical_json_bytes
     from booley.flows.sim.record.planning import finalize_manifest
-    from booley.flows.sim.record.serial_execution import simulation_attempt
-    from booley.flows.sim.record.store import SimulationRecordStore
+    from booley.flows.sim.record.store_records import simulation_attempt
     from tests.flows.sim.simulation_record_test_support import (
         _maximum_hook_selection_plan,
         _request,
@@ -2126,10 +1863,12 @@ def _owned_coverage_hook_request(tmp_path):
     document["workload"]["source_recipe"]["pre_sim_commands"] = ["echo owned-hook"]
     _refresh_hook_workload_identity(document)
     manifest = finalize_manifest(document)
-    store = SimulationRecordStore(tmp_path / "reports/1/targets/sim/record")
-    store.publish_manifest(manifest)
-    request = _request(store, manifest, manifest.document["work_items"][0], tmp_path, invocation=1)
-    store.publish_attempt(request.attempt_directory, simulation_attempt(request)[0])
+    store = SimulatorBundleStore(tmp_path / "reports/1/targets/sim/record")
+    publish_record(store.root, manifest, tmp_path)
+    item = manifest.document["work_items"][0]
+    request = _request(store, manifest, item, tmp_path, invocation=1, checkpointed=True)
+    attempt = simulation_attempt(request)[0]
+    request.attempt_published(attempt)
     return request
 
 
@@ -2137,39 +1876,38 @@ def _owned_coverage_hook_request(tmp_path):
 def test_owned_coverage_sink_crash_preserves_actual_hook_before_adapter_launch(
     tmp_path, monkeypatch, side
 ):
-    from booley.flows.sim.record.coverage_execution import _publish_hook
+    from booley.flows.sim.record.coverage_execution import _pre_sim_sink
     from tests.flows.sim.test_simulation_record_crash_matrix import (
         _CrashOnce,
         _InjectedProcessDeath,
     )
     from tests.flows.sim.test_verilator_coverage_execution import (
-        _build_coverage,
+        _built_coverage,
         _execution_fixture,
         _run_request,
     )
 
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    request = _owned_coverage_hook_request(tmp_path)
-    assert target.identity == "acme:demo:counter:1#sim"
-    monkeypatch.setattr(
-        "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
-        lambda _root: ("echo owned-hook",),
-    )
-    crash = _CrashOnce(f"{side}:pre_sim_evidence")
-    execution.set_pre_sim_evidence_sink(
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        request = _owned_coverage_hook_request(tmp_path)
+        assert target.identity == "acme:demo:counter:1#sim"
+        monkeypatch.setattr(
+            "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
+            lambda _root: ("echo owned-hook",),
+        )
+        crash = _CrashOnce(f"{side}:pre_sim_evidence")
         # The crash boundary is inside the executor's hook sink, below the public execution.
-        lambda evidence: _publish_hook(request, evidence, 1, crash)
-    )
-    with pytest.raises(_InjectedProcessDeath):
-        execution.run(_run_request(target, raw_path))
-    assert crash.tripped
-    assert "run_script" not in captured
-    firings = collect_pre_sim_firings(request.store.manifest_path)
-    assert len(firings) == int(side == "after")
-    assert all(f.document["stdout_tail"] == "owned-hook\n" for f in firings)
-    assert all(f.document["returncode"] == 0 for f in firings)
-    assert not list(request.store.root.glob("work-items/*/result.json"))
+        execution.set_pre_sim_evidence_sink(_pre_sim_sink(request))
+        with inject_faults(crash), pytest.raises(_InjectedProcessDeath):
+            execution.run(_run_request(target, raw_path))
+        assert crash.tripped
+        assert "run_script" not in captured
+        firings = collect_pre_sim_firings(request.bundle_store.root.parent / "simulation.json")
+        assert len(firings) == int(side == "after")
+        assert all(f.document["stdout_tail"] == "owned-hook\n" for f in firings)
+        assert all(f.document["returncode"] == 0 for f in firings)
+        assert not committed_results(request.bundle_store)
 
 
 def test_coverage_next_stage_keeps_returned_target_and_coverage_flag(tmp_path: Path) -> None:
@@ -2196,32 +1934,6 @@ def test_coverage_next_stage_keeps_returned_target_and_coverage_flag(tmp_path: P
     final = json.loads(path.read_text())
     assert "active" not in final
     assert final["detail"]["first"]["grade"] == "pass"
-
-
-def test_image_alias_coverage_flow_publishes_authenticated_references(tmp_path, monkeypatch):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
-    from tests.conftest import require_symlinks, symlink_or_skip
-    from tests.runtime.test_sandbox_layout import configure_project_alias
-
-    require_symlinks(tmp_path)
-    data = _coverage_project(tmp_path, monkeypatch, '[sim_0]\ntests=["reset", "wrap"]\n')
-    alias = tmp_path / "booley"
-    symlink_or_skip(alias, data, target_is_directory=True)
-    configure_project_alias(monkeypatch, alias, data)
-    result = _coverage(tmp_path, report_dir=alias / "reports")
-    assert result.exit_code == 0, result.outcome.report_text
-    path = data / "reports/sim/1/targets/sim_0/coverage.json"
-    loaded = read_coverage_record(alias / path.relative_to(data))
-    assert loaded.coverage_record.target.selector == "sim_0"
-    projection = json.loads(path.with_name("simulation.json").read_text())
-    assert (
-        result.outcome.detail["targets"]["sim_0"]["coverage_record"]["path_base"]
-        == "report_invocation"
-    )
-    assert projection["simulation_record_manifest"]["path"]
-    (data / "linked").symlink_to(data / "reports", target_is_directory=True)
-    with pytest.raises(ValueError, match=r"link|traversal"):
-        read_coverage_record(alias / "linked/sim/1/targets/sim_0/coverage.json")
 
 
 def test_job_report_coverage_metrics_match_coverage_record(tmp_path, monkeypatch):
@@ -2260,57 +1972,6 @@ def test_job_report_coverage_metrics_match_coverage_record(tmp_path, monkeypatch
     assert report["detail"]["targets"]["sim_0"]["coverage_metrics"]["line"]["met"] is None
 
 
-def _linked_coverage_project(tmp_path, monkeypatch):
-    """A coverage Project whose ``.booley`` is a symlink outside the Project Root (#2192)."""
-    from tests.fusesoc_test_support import symlinked_booley_dir
-
-    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    _pin_revision(monkeypatch, "a" * 40)
-    root = tmp_path / "project"
-    (root / ".git").mkdir(parents=True)
-    project(root)
-    external = symlinked_booley_dir(root, tmp_path / "external-booley")
-    (external / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
-    return root, root / ".booley" / "flow-reports"
-
-
-def test_symlinked_booley_dir_publishes_and_analyses_coverage(tmp_path, monkeypatch):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
-
-    root, reports = _linked_coverage_project(tmp_path, monkeypatch)
-
-    result = _coverage(root, report_dir=reports)
-
-    assert result.exit_code == 0
-    coverage_record_path = reports / "sim/1/targets/sim_0/coverage.json"
-    assert json.loads(coverage_record_path.read_text())["$schema"] == REFERENCE_SCHEMA
-    resolved = resolve_coverage_record_reference(coverage_record_path)
-    assert (
-        read_coverage_record(coverage_record_path).coverage_record
-        == resolved.loaded.coverage_record
-    )
-
-
-def test_symlinked_booley_dir_coverage_resume_supersedes_origin_progress(tmp_path, monkeypatch):
-    root, reports = _linked_coverage_project(tmp_path, monkeypatch)
-
-    def checkpoint(actual):
-        if actual == "before:summary_replace":
-            raise KeyboardInterrupt("simulated publication interruption")
-
-    with pytest.raises(KeyboardInterrupt):
-        _coverage(root, checkpoint=checkpoint, report_dir=reports)
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
-
-    result = _coverage(root, resume_from=manifest, report_dir=reports)
-
-    assert result.exit_code == 0
-    progress = json.loads((reports / "sim/1/progress.json").read_text())
-    assert progress["phase"] == "superseded"
-    assert progress["superseded_by"]["invocation"] == 2
-
-
 def test_coverage_analysis_refuses_a_coverage_record_written_by_booley_0_3_0(tmp_path):
     from booley.flows.sim.coverage_analysis_input import (
         CoverageAnalysisError,
@@ -2344,10 +2005,11 @@ def _tree_snapshot(root: Path) -> dict[str, bytes | None]:
     }
 
 
+@pytest.mark.parametrize(("failing", "dry_run"), ((None, True), ("sim_1", True), ("sim_1", False)))
 def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, failing, dry_run
 ):
-    """AC1-AC3: a coverage dry run previews per Target and changes nothing."""
+    """AC1-AC3: a coverage dry run previews per Target; planning errors precede reservation."""
     data = _coverage_project(
         tmp_path,
         monkeypatch,
@@ -2361,9 +2023,20 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
         factory_calls.append(args)
         return NativeExecution()
 
+    preview = SimulationExecution.preview
+
+    # Private seam: both Targets of the test Project always plan.
+    def preview_or_fail(self, handle, *args):
+        if handle.selector == failing:
+            raise FuseSocError("broken")
+        return preview(self, handle, *args)
+
+    monkeypatch.setattr(  # boundary: the test Project's Targets always plan, so planning cannot fail otherwise
+        SimulationExecution, "preview", preview_or_fail
+    )
     before = _tree_snapshot(tmp_path)
 
-    result = SimulateFlow(coverage_execution=execution_factory).execute_cli(
+    result = adapter_call(SimulateFlow(coverage_execution=execution_factory)).execute_cli(
         [
             "--work-dir",
             str(tmp_path),
@@ -2372,11 +2045,25 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
             "--target",
             "sim_0,sim_1",
             "--coverage",
-            "--dry-run",
+            *(["--dry-run"] if dry_run else []),
         ]
     )
 
-    lines = ["sim_0: 1 pending work item(s)", "sim_1: 1 pending work item(s)"]
+    if not dry_run:
+        assert result.exit_code == 2, result.outcome.report_text
+        assert result.outcome.report_text.splitlines()[0] == "sim planning failed: sim_1: broken"
+        assert factory_calls == []
+        # The refusal publishes its report; no Simulation Record is started.
+        assert [path.name for path in (tmp_path / "reports/sim/1").iterdir()] == ["report.json"]
+        return
+    lines = ["sim_0: 2 pending work item(s)", "sim_1: 2 pending work item(s)"]
+    if failing:
+        lines[1] = "Dry-run planning failed: sim_1: broken"
+        assert result.exit_code == 2, result.outcome.report_text
+        assert result.outcome.report_text.splitlines() == lines
+        assert result.outcome.detail["aggregate_errors"] == ["sim_1: broken"]
+        assert _tree_snapshot(tmp_path) == before
+        return
     assert result.exit_code == 0, result.outcome.report_text
     assert result.outcome.report_text.splitlines() == lines
     printed = capsys.readouterr().out
@@ -2386,7 +2073,7 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
         "sim_0",
         "sim_1",
     ]
-    assert all(entry["work_items"] == 1 for entry in detail["record_preview"])
+    assert all(entry["work_items"] == 2 for entry in detail["record_preview"])
     assert all(entry["build_variants"] >= 1 for entry in detail["record_preview"])
     assert detail["mutated"] is False
     assert detail["coverage"] is True
@@ -2400,8 +2087,8 @@ def _tool_refusal_project(root: Path) -> None:
 
 def _table_refusal_project(root: Path) -> None:
     project(root)
-    (root / ".booley").mkdir()
-    (root / ".booley/booley.toml").write_text("[flows]\nsim = 1")
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".booley/config/booley.toml").write_text("[flows]\nsim = 1")
 
 
 @pytest.mark.parametrize(
@@ -2443,9 +2130,9 @@ def test_coverage_dry_run_reports_plan_failure_as_error(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(tmp_path, ("verilator", "verilator"))
     data = tmp_path / ".booley"
-    data.mkdir()
+    (data / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    (data / "tests.toml").write_text('[sim_0]\ntests=["reset"]\n')
+    (data / "config" / "tests.toml").write_text('[sim_0]\ntests=["reset"]\n')
 
     def fail_plan(*_args, **_kwargs):
         raise ValueError("plan went stale")

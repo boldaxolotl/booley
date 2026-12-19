@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import BoundaryError, is_str_list, require_dict
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.config_paths import resolve_toml
@@ -77,18 +78,36 @@ def enabled_features(project_root: Path | None = None) -> frozenset[str]:
     """
     try:
         directory = (
-            resolve_booley_dir(cache_result=False)
+            BooleyPaths.from_ambient()
             if project_root is None
-            else resolve_checkout_booley_dir(project_root)
-        )
+            else BooleyPaths.for_checkout(project_root)
+        ).checkout_dir
     except (FileNotFoundError, SourceCheckoutProjectError):
         return frozenset()
+    return directory_features(directory)
+
+
+def directory_features(directory: Path) -> frozenset[str]:
+    """The flags the ``booley.toml`` of Booley Directory *directory* enables; none without one."""
     try:
         with resolve_toml(directory).open("rb") as handle:
             data = tomllib.load(handle)
     except FileNotFoundError:
         return frozenset()
     return parse_enabled_features(data)
+
+
+def readable_features(project_root: Path | None = None) -> frozenset[str]:
+    """``enabled_features``, or none when the configuration cannot be read.
+
+    For a surface built before or beside configuration validation, which
+    dispatch, Doctor, and server startup report.
+    """
+    try:
+        return enabled_features(project_root)
+    # FeatureConfigError and tomllib.TOMLDecodeError are ValueErrors; a pin error is a layout error.
+    except (BooleyLayoutError, OSError, ValueError):
+        return frozenset()
 
 
 def feature_enabled(name: str, enabled: frozenset[str] | None = None) -> bool:

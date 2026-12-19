@@ -16,11 +16,13 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from booley.flows.metric_declarations import FlowMetricValues
+from booley.core.timefmt import rfc3339_from_datetime
+from booley.flows.implementation_report import validate_implementation_baseline
+from booley.flows.metric_declarations import Better, FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement.metrics_file import MetricsRules
 from booley.measurement.run_key import KeyedCommit
 from booley.measurement.toolchain import ToolchainFingerprint
-from booley.runtime.timefmt import rfc3339_from_datetime
 
 SCHEMA = 1
 
@@ -52,13 +54,17 @@ class MetricResult:
 
 @dataclass(frozen=True)
 class TableRun:
-    """One ``[<target>.<flow>]`` table: one child Flow."""
+    """One ``[<target>.<flow>]`` table's run."""
 
     identity: str  # ``vlnv#name``
     flow: str
     wall_time_s: float | None  # None when the Flow never started
     values: FlowMetricValues | None  # every metric the Flow returned, reported or not
     results: tuple[MetricResult, ...]
+    # The table whose child Flow run this table was evaluated from; None for its own child,
+    # or when no run ended to evaluate it from.
+    evaluated_from: str | None = None
+    implementation_baseline: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -71,7 +77,7 @@ class MeasurementRun:
     wall_time_s: float
     rules: MetricsRules  # effective rules; the file path is not stored
     toolchain: ToolchainFingerprint
-    protected_paths: tuple[str, ...]  # from #3504's helper; never read by ``is_measured``
+    protected_paths: tuple[str, ...]  # kept as () for stored schema-1 document compatibility
     tables: tuple[TableRun, ...]
     targets: tuple[str, ...]  # Target identities (``vlnv#name``) of the measured checkout
 
@@ -115,6 +121,27 @@ def tables_in_rules_order(run: MeasurementRun) -> list[tuple[TableRun, list[Metr
     return ordered
 
 
+def _table_document(table: TableRun, results: Sequence[MetricResult]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "identity": table.identity,
+        "flow": table.flow,
+        "wall_time_s": table.wall_time_s,
+        "values": None if table.values is None else asdict(table.values),
+        "results": [asdict(result) for result in results],
+    }
+    if table.evaluated_from is not None:
+        entry["evaluated_from"] = table.evaluated_from
+    if table.implementation_baseline is not None:
+        if any(result.verdict in (Verdict.ERROR, Verdict.NOT_EVALUATED) for result in results):
+            raise ValueError(
+                f"{table.identity} {table.flow} cannot persist implementation_baseline on an errored/unevaluated table"
+            )
+        entry["implementation_baseline"] = validate_implementation_baseline(
+            table.implementation_baseline, expected_flow=table.flow
+        )
+    return entry
+
+
 def run_document(
     run: MeasurementRun, kept: Sequence[Mapping[str, Any]], dropped: Sequence[Mapping[str, Any]]
 ) -> dict[str, Any]:
@@ -126,7 +153,7 @@ def run_document(
         "schema": SCHEMA,
         "run_id": run.run_id,
         "key": asdict(keyed.key),
-        "booley_commit": keyed.booley_commit,
+        "booley_commit": None,  # older releases require the field to read a run
         "commit": {"sha": keyed.commit, "message": keyed.message, "parents": keyed.parents},
         "status": run.status,
         "started_at": rfc3339_from_datetime(run.started_at, microseconds=True),
@@ -137,18 +164,19 @@ def run_document(
         "protected_paths": run.protected_paths,
         "targets": run.targets,
         "tables": [
-            {
-                "identity": table.identity,
-                "flow": table.flow,
-                "wall_time_s": table.wall_time_s,
-                "values": None if table.values is None else asdict(table.values),
-                "results": [asdict(result) for result in results],
-            }
-            for table, results in tables_in_rules_order(run)
+            _table_document(table, results) for table, results in tables_in_rules_order(run)
         ],
         "reports": list(kept),
         "dropped_reports": list(dropped),
     }
+
+
+def stored_custom_metrics(rules: Mapping[str, Any]) -> tuple[CustomSimMetric, ...]:
+    """The custom simulation metrics of one stored ``"rules"`` entry; older runs have none."""
+    return tuple(
+        CustomSimMetric(entry["name"], Better(entry["better"]), entry["unit"], entry["sentinel"])
+        for entry in rules.get("custom_metrics", ())
+    )
 
 
 def is_measured(document: Mapping[str, Any]) -> bool:

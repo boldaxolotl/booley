@@ -52,6 +52,17 @@ def test_pr_topology_requires_one_minute_semantic_budget() -> None:
     assert errors == ("release-semantic must enforce a 60-second duration budget",)
 
 
+def test_pr_topology_rejects_job_timeout_not_exceeding_step_timeout() -> None:
+    workflow = _test_workflow()
+    workflow["jobs"]["release-semantic"]["timeout-minutes"] = 3
+
+    errors = semantic.validate_pr_topology(workflow)
+
+    assert errors == (
+        "release-semantic timeout-minutes (3) must exceed its longest step timeout (3)",
+    )
+
+
 @pytest.mark.parametrize("scope", ["actions", "pull-requests"])
 def test_publication_topology_grants_reusable_workflow_permissions(scope: str) -> None:
     publication = yaml.safe_load(
@@ -115,9 +126,11 @@ def test_publication_topology_requires_clean_wheel_staging() -> None:
 
 
 def test_publication_topology_verifies_attestation_in_both_artifact_paths() -> None:
-    publication = yaml.safe_load(
-        (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
-    )
+    publish_text = (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
+    assert "embedded_development_context_path" not in publish_text
+    publication = yaml.safe_load(publish_text)
+    assert semantic.validate_publication_topology(publication, _test_workflow()) == ()
+
     direct = publication["jobs"]["test-wheel"]["steps"]
     direct[:] = [step for step in direct if step.get("name") != "Verify release attestation"]
     rebuilt = next(
@@ -126,27 +139,8 @@ def test_publication_topology_verifies_attestation_in_both_artifact_paths() -> N
         if step.get("name") == "Build and install from the exact source distribution"
     )
     rebuilt["run"] = rebuilt["run"].replace(
-        "assert embedded_official_release() is True",
-        "assert True",
+        "assert embedded_official_release() is True", "assert True"
     )
-
-    errors = semantic.validate_publication_topology(publication, _test_workflow())
-
-    assert "test-wheel must verify the official release attestation" in errors
-    assert "test-sdist must verify the official release attestation" in errors
-
-
-def test_publication_topology_verifies_development_context_is_absent() -> None:
-    publication = yaml.safe_load(
-        (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
-    )
-    for job_name in ("test-wheel", "test-sdist"):
-        for step in publication["jobs"][job_name]["steps"]:
-            if "embedded_development_context_path().exists()" in str(step.get("run", "")):
-                step["run"] = step["run"].replace(
-                    "embedded_development_context_path().exists()",
-                    "False",
-                )
 
     errors = semantic.validate_publication_topology(publication, _test_workflow())
 
@@ -261,3 +255,91 @@ def test_release_topology_requires_shared_provenance_validation() -> None:
     assert "standard-image-contract must validate shared provenance and SBOM evidence" in (
         semantic.validate_release_topology(workflow)
     )
+
+
+def test_release_topology_requires_venue_separated_doctor_proofs() -> None:
+    def errors_after(mutate) -> tuple[str, ...]:
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/docker-publish.yml").read_text(encoding="utf-8")
+        )
+        mutate(workflow["jobs"])
+        return semantic.validate_release_topology(workflow)
+
+    host_msg = "host-doctor-runtime must run release_validation/host_doctor.py"
+    host_venue_msg = "host-doctor-runtime must not run inside a Sandbox venue"
+    sandbox_msg = (
+        "simulation-selftest-overlay must run release_validation.simulation_selftest"
+        " inside docker run with BOOLEY_IN_SANDBOX=1"
+    )
+
+    def _replace_step(jobs: dict, job_name: str, step_name: str, old: str, new: str) -> None:
+        step = next(s for s in jobs[job_name]["steps"] if s.get("name") == step_name)
+        step["run"] = step["run"].replace(old, new)
+
+    assert host_msg in errors_after(
+        lambda j: _replace_step(
+            j, "host-doctor-runtime", "Run isolated host validation", "host_doctor.py", "other.py"
+        )
+    )
+    assert host_venue_msg in errors_after(
+        lambda j: j["host-doctor-runtime"]["steps"][-1].__setitem__("run", "BOOLEY_IN_SANDBOX=1")
+    )
+    assert host_venue_msg in errors_after(
+        lambda j: j["host-doctor-runtime"].__setitem__("env", {"BOOLEY_IN_SANDBOX": "1"})
+    )
+    assert host_venue_msg in errors_after(
+        lambda j: j["host-doctor-runtime"]["steps"][0].__setitem__(
+            "env", {"BOOLEY_CONTAINER": "1"}
+        )
+    )
+    assert host_venue_msg in errors_after(
+        lambda j: j["host-doctor-runtime"].__setitem__("container", "booley-sandbox")
+    )
+    assert host_venue_msg in errors_after(
+        lambda j: _replace_step(
+            j,
+            "host-doctor-runtime",
+            "Run isolated host validation",
+            "sudo /usr/bin/setpriv",
+            "docker run --rm booley-sandbox",
+        )
+    )
+    assert sandbox_msg in errors_after(
+        lambda j: _replace_step(
+            j,
+            "simulation-selftest-overlay",
+            "Run Simulation Doctor self-tests",
+            "BOOLEY_IN_SANDBOX=1",
+            "",
+        )
+    )
+    assert sandbox_msg in errors_after(
+        lambda j: _replace_step(
+            j,
+            "simulation-selftest-overlay",
+            "Run Simulation Doctor self-tests",
+            "docker run",
+            "env",
+        )
+    )
+    assert sandbox_msg in errors_after(
+        lambda j: _replace_step(
+            j,
+            "simulation-selftest-overlay",
+            "Run Simulation Doctor self-tests",
+            "release_validation.simulation_selftest",
+            "release_validation.other",
+        )
+    )
+
+    def _split_sandbox_marker(jobs: dict) -> None:
+        _replace_step(
+            jobs,
+            "simulation-selftest-overlay",
+            "Run Simulation Doctor self-tests",
+            "BOOLEY_IN_SANDBOX=1",
+            "",
+        )
+        jobs["simulation-selftest-overlay"]["steps"].append({"run": "echo BOOLEY_IN_SANDBOX=1"})
+
+    assert sandbox_msg in errors_after(_split_sandbox_marker)

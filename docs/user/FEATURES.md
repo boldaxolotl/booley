@@ -3,10 +3,11 @@
 Booley's core move is giving Developer Agents **one consistent interface to the
 EDA tools** through Booley Flows, the same for Claude Code and Codex and the
 same across the EDA tools each Flow supports, and wrapping the result in an
-agentic development environment (ADE): one VS Code window where you direct and
-supervise those agents. That makes Developer Agents more capable, but it also
-gives the engineer a faster, lower-friction RTL workflow. Every feature below
-builds on that foundation; the reasoning behind the load-bearing choices is in
+agentic development environment (ADE), where you direct and supervise those
+agents from your browser in Booley UI, the web interface the Sandbox serves.
+That makes Developer Agents more capable, but it also gives the engineer a
+faster, lower-friction RTL workflow. Every feature below builds on that
+foundation; the reasoning behind the load-bearing choices is in
 [ARCHITECTURE.md](../internals/ARCHITECTURE.md).
 
 New to Booley's vocabulary (Developer Agent, Specialist, Sandbox, Booley Flow,
@@ -33,7 +34,6 @@ glossary and its rejected synonyms.
     - [Waveform-Based Debug](#waveform-based-debug)
 - [Safety and Privacy](#safety-and-privacy)
     - [Docker Sandboxing](#docker-sandboxing)
-    - [Stealth Mode](#stealth-mode)
 - [Setup and Extension](#setup-and-extension)
     - [Guided Project Setup](#guided-project-setup)
     - [Extensible Toolkit](#extensible-toolkit)
@@ -77,27 +77,28 @@ and runs the EDA tools, and you set the direction, answer its questions, and
 judge the evidence.
 
 Booley is not only infrastructure for the Developer Agent. It is workflow
-infrastructure for the hardware engineer: Developer Agent sessions, editor, EDA
-tools, waveforms, run status, and review evidence share a single VS Code
-window.
+infrastructure for the hardware engineer: Developer Agent threads, their
+worktrees and each worktree's Jobs share one Booley UI window in your browser.
 
 - **Hands-on.** Work through conversation: ask for an edit, run Booley Flows,
-  debug a failure, open a scoped waveform view (`bwave gui`, see
-  [Waveform-Based Debug](#waveform-based-debug)). You can still read and edit
-  RTL yourself between agent turns.
-- **Parallel.** Leave sessions running in container terminals alongside, each
-  on its own branch and worktree ([Parallel Sessions](#parallel-sessions)).
-  The Booley Dashboard shows every session and Job; you step in when an agent
+  debug a failure. You can still read and edit RTL yourself between agent
+  turns.
+- **Parallel.** Run several threads at once, each on its own worktree and
+  branch ([Parallel Sessions](#parallel-sessions)), and step in when an agent
   needs a decision.
 
-Either way, Booley removes the manual transitions among editor, build commands,
-logs, waveform viewer, and review artifacts. Less time spent on that plumbing
-means faster iterations and more opportunities to verify, refine, and optimize
-the design.
+Either way, Booley removes the manual transitions among build commands, logs,
+waveforms, and review artifacts. Less time spent on that plumbing means faster
+iterations and more opportunities to verify, refine, and optimize the design.
 
-Today the shell is stock VS Code: agent sessions run in its terminals and the
-Booley Dashboard in its panel. Native agent-supervision UI (evidence status,
-Flow dashboards, one-click review) is on the
+Booley UI (built on open-source [T3 Code](https://github.com/pingdotgg/t3code))
+hosts agent sessions in threads, and its preview panel shows the Booley
+Dashboard — each worktree's Jobs, a **Run** button for launching enabled
+built-in Booley Flows or Specialists as Standalone Jobs, and scoped waveform
+views ([The dashboard](USAGE.md#the-dashboard),
+[Viewing waveforms](USAGE.md#viewing-waveforms)).
+Native agent-supervision UI (evidence status, Flow dashboards, one-click
+review) is on the
 [roadmap](../internals/ROADMAP.md#native-ade-surface), and the long-term
 direction is Booley as a **standalone ADE**.
 
@@ -105,17 +106,17 @@ direction is Booley as a **standalone ADE**.
 
 Teams settle on different Agent CLIs, and per-token API billing adds up in
 a token-hungry workflow like RTL development. Booley works with either
-Agent CLI: **Codex CLI** (OpenAI) or **Claude Code** (Anthropic).
-`booley.toml [agent] default` picks the one the Developer Agent runs on
-([details](CONFIG.md#agent-clis-agent)). Each platform brings its own agentic
-runtime, MCP tool integration, and execution model, which Booley drives
-through a unified interface.
+Agent CLI: **Codex CLI** (OpenAI) or **Claude Code** (Anthropic). Every
+Sandbox offers both, and you pick the one a thread runs on in Booley UI
+([setup](SETUP.md#open-the-project-in-booley-ui--host)). Each platform
+brings its own agentic runtime, MCP tool integration, and execution model,
+which Booley drives through a unified interface.
 
 Supporting both also lets one vendor's model check the other's work. A model
 reviewing code that the same model wrote tends to share its blind spots; a
 model from another vendor misses different things, so it catches more of what
-the author missed. List both CLIs in `[agent] clis` and name the other
-vendor's model for a Specialist in `[models]`: with the Developer Agent on
+the author missed. Name the other vendor's model for a Specialist in
+`[models]`: with the Developer Agent on
 Claude Code, one line runs the Reviewer on Codex
 ([details](CONFIG.md#model-selection-models)). Nothing else changes. You ask
 for a review the same way, and Booley starts the Reviewer on the other CLI.
@@ -171,9 +172,11 @@ one test. With no tests named it runs every Test of the Target; name tests to
 run a subset, or list them in a file. Run a test N times with different random
 seeds (`stress@x20`), or pin one seed to reproduce a failure. Test Variants
 give one test several named sets of run-time arguments, such as a `soak`
-variant with a longer run. Tests run in parallel, as many at once as [Job
-Admission](#job-admission) allows; add `--coverage` to merge coverage from all
-of them into one result.
+variant with a longer run. Each Test Run runs in its own
+[Run View](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) by default, so
+Tests run in parallel, as many at once as [Job Admission](#job-admission)
+allows. `--coverage` merges coverage from all of them into one result and runs
+them one at a time.
 
 The report gives one verdict for the whole run and names the seed of every
 failure, with the command that reruns it with that seed. A multi-hour run that
@@ -195,8 +198,8 @@ this, sandboxed or not.
 
 Booley guards against those kills by admitting work against a Memory Budget:
 the Sandbox's memory limit (`[sandbox].memory`) less a reserve for the agents.
-Every Booley Flow and Specialist run is a Job, and a Job starts when its
-estimated memory fits what the budget has left.
+Every Booley Flow and Specialist run is a Job. Jobs start first come, first
+served, each once its estimated memory fits what the budget has left.
 
 - **Measured, not guessed.** Booley reserves the peak memory the same Target
   used before, so nobody guesses what each EDA tool needs. That works because
@@ -204,18 +207,22 @@ estimated memory fits what the budget has left.
   same name means the same build, so its last peak predicts the next one. An ad
   hoc command line would have no history to go on. `booley resources` shows
   those peaks.
-- **Waits instead of failing.** A Job that doesn't fit waits until memory frees
-  up. A running Job is never interrupted to make room.
-- **One retry, alone.** When Booley sees the kernel kill an EDA tool run
-  because the Sandbox reached its memory limit (`[sandbox].memory` plus its
-  swap), it runs that work again once, alone. A kill caused by the host running
-  out of memory is not retried.
+- **Waits its turn instead of failing.** A Job that doesn't fit waits until
+  memory frees up, and every Job that arrives after it waits too. So a small
+  Job can wait behind a larger earlier one even when memory looks free; in
+  exchange, a large Job is never held back forever by smaller ones. A
+  running Job is never interrupted to make room.
+- **Fails with the cause.** When the kernel kills an EDA tool run because the
+  Sandbox reached its memory limit (`[sandbox].memory` plus its swap), the
+  result names the kill and the limit, and the next run of that work reserves
+  more memory. A kill by the host running out of memory says so instead.
 
 <details markdown>
 <summary>With host-installed licensed tools</summary>
 
 `[jobs.seats]` caps how many licensed seats of a commercial EDA tool, such as
-Vivado, Booley uses at once. See [Commercial
+Vivado, Booley uses at once. A Job waiting for a seat holds back later Jobs,
+like one waiting for memory. See [Commercial
 EDA](SANDBOX.md#commercial-eda-provisioning).
 
 </details>
@@ -226,9 +233,11 @@ Settings are in [Jobs](CONFIG.md#jobs--concurrency-jobs); the reasoning is in
 ### Parallel Sessions
 
 Several Developer Agents working in one checkout overwrite each other's edits
-and builds. Run each session in its own linked worktree and branch inside the
-Sandbox instead; the Dashboard shows the sessions and their Jobs,
-and [Job Admission](#job-admission) decides how many of their Jobs run at once.
+and builds. Start each session as a Booley UI thread on a new worktree instead:
+Booley creates the worktree and its branch and prepares it before the thread's
+first turn ([Worktrees](WORKTREES.md)). The Dashboard shows each worktree's
+Jobs, and [Job Admission](#job-admission) decides how many of their Jobs run at
+once.
 
 ### Code Coverage
 
@@ -239,10 +248,10 @@ Target, merged into one result. Only RTL counts toward the percentages;
 testbench code is reported but not scored.
 
 When coverage falls short, the Coverage Analyst Specialist explains where the
-gaps are, suggests tests to close them, and proposes waivers for points that
-can't or shouldn't be covered, such as unreachable code. Only you can approve a
-waiver, and an approved waiver counts only after a fresh coverage run.
-Coverage needs Verilator; Icarus Targets aren't supported. See
+gaps are, suggests tests to close them, and proposes Waiver Candidates for
+points that can't or shouldn't be covered, such as unreachable code. Waivers
+are plain per-point TOML entries reviewed in the diff and applied on the next
+coverage run. Coverage needs Verilator; Icarus Targets aren't supported. See
 [COVERAGE.md](COVERAGE.md).
 
 ## Checking the Agent's Work
@@ -338,11 +347,18 @@ simulation did. Booley lets it observe actual simulation behavior through
 specific time ranges, use one signal as a trigger for sampling another, and
 trace data through the design: systematic debugging instead of guesswork.
 
+**Built-in Waveform Viewer.** Ask the Developer Agent to show specific signals
+and a time window, or click **Waveform** on a finished traced simulation Job
+card in the Dashboard. Views open in Booley UI's preview panel and load only
+the visible time window, so multi-gigabyte traces stay interactive with zoom,
+pan, fit, and cursor value readout without loading the whole file into the
+browser. Add or remove signals from the trace's hierarchy in the viewer
+([Viewing waveforms](USAGE.md#viewing-waveforms)).
+
 **FST trace store.** Raw VCD files from complex designs can reach 10 GB+, so
 Booley's successful trace artifact is FST: the open, transition-based waveform
 format, typically 10-50x smaller than the source VCD and readable by any
-off-the-shelf viewer (GTKWave, VaporView). `bwave gui` puts a scoped view
-straight into the user's VS Code window. Booley reads a Target's authored
+off-the-shelf viewer (GTKWave, Surfer). Booley reads a Target's authored
 native FST directly. Otherwise Booley converts VCD to FST, during or after the
 run depending on the simulator (see [FLOW-SIM
 waveforms](FLOW-SIM.md#waveforms)). The reasoning is in
@@ -370,16 +386,6 @@ prompt-injection payload has nowhere else to reach. The Sandbox Image comes
 with the open-source EDA tools and both Claude Code and Codex preinstalled, and
 you can extend it with your own.
 
-### Stealth Mode
-
-Some teams can't add AI tooling files or AI attribution to their RTL
-repository. Stealth Mode keeps your AI-assisted workflow out of your repository
-and its history. Booley's configuration, and any FuseSoC cores it writes for
-your design, live in a `.booley/` folder that Git ignores, so your RTL repo
-gains no Booley files. A commit-message hook keeps AI attribution lines and
-words you ban out of commit messages, such as tool or internal project names.
-Setup asks whether you want it. See [STEALTH.md](STEALTH.md).
-
 ## Setup and Extension
 
 ### Guided Project Setup
@@ -400,6 +406,6 @@ config authoring gate-free from there. See [SETUP.md](SETUP.md).
 
 Many projects need steps no built-in Booley Flow covers: formal verification,
 logic equivalence checking, DFT insertion, custom lint rules, power analysis.
-Add them as project MCP tools in `.booley/mcp_tools/`; the Developer Agent
-discovers and calls them like the built-in ones. See [Custom MCP
+Add them as project MCP tools in `.booley/config/mcp_tools/`; the Developer
+Agent discovers and calls them like the built-in ones. See [Custom MCP
 tools](CONFIG.md#custom-mcp-tools).

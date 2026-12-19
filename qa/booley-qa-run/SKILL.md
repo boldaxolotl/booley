@@ -117,7 +117,11 @@ Write each finding the moment you observe it, before any workaround or retry.
    - test the installed build and record its identity in the header; or
    - install `origin/main` as the canonical host install and run
      `booley bootstrap --update` (plain Bootstrap refuses a changed install).
-   Record the choice in `log.md` before continuing.
+   Record the choice in `log.md` before continuing. When running `booley init`
+   or `booley session refresh` on an unpublished candidate wheel while
+   `[sandbox].pip_requirements` is set, pass
+   `BOOLEY_SOURCE_CHECKOUT=<clean checkout at candidate commit>` so Booley can
+   build the candidate wheel layer locally.
 3. **Smoke** (when requested). Walk `qa/SMOKE.md` from the derived source root and put its table in
    `log.md`.
 4. **Mission.** Read `qa/missions/<mission>/MISSION.md` and apply
@@ -129,9 +133,10 @@ Write each finding the moment you observe it, before any workaround or retry.
    test), then release every remaining `resources.md` row and mark it. Keep the
    run dir. A release you cannot complete is marked `failed` with a note, and
    is reported to the user. Before deleting a Project directory, copy the Main
-   Booley Directory's `measurements/` into `evidence/cleanup/`; triage needs it
-   to diagnose measurement findings. Last, list `/tmp/qa-*` and other run-named
-   paths outside the run dir; report any leftover without a row as a `qa-bug`.
+   Booley Directory's `common/measurements/` into `evidence/cleanup/`; triage
+   needs it to diagnose measurement findings. Last, list `/tmp/qa-*` and other
+   run-named paths outside the run dir; report any leftover without a row as a
+   `qa-bug`.
 6. **Triage.** Make sure `findings.md` and `log.md` are complete. Unless the
    user passed `no-triage`, read `booley-qa-triage/SKILL.md` under the derived
    `qa/` directory and run its automatic mode on this run directory,

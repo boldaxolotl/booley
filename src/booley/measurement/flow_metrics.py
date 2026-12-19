@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from booley.flows.fpga.backends.vivado.metrics import FPGA_METRIC_DECLARATIONS
@@ -16,8 +16,10 @@ from booley.flows.metric_declarations import (
     metrics_by_target,
 )
 from booley.flows.mutation.metrics import MUTATION_METRIC_DECLARATIONS, MUTATION_SETTINGS
+from booley.flows.sim.custom_metrics import CustomSimMetric, custom_metric_declarations
 from booley.flows.sim.metrics import (
     COVERAGE_METRIC_DECLARATIONS,
+    COVERAGE_METRIC_NAMES,
     SIM_METRIC_DECLARATIONS,
     simulation_report_metric_values,
 )
@@ -58,14 +60,33 @@ def flow_settings(flow: str) -> tuple[FlowSetting, ...]:
     return _SETTINGS_BY_FLOW.get(flow, ())
 
 
-def metric_declarations(flow: str) -> tuple[MetricDeclaration, ...]:
-    """Return the metrics *flow* declares; raise ``LookupError`` for any other Flow."""
+def metric_declarations(
+    flow: str, custom: Sequence[CustomSimMetric] = ()
+) -> tuple[MetricDeclaration, ...]:
+    """Return the metrics *flow* declares; raise ``LookupError`` for any other Flow.
+
+    *custom* are the Project's custom simulation metrics; only ``sim`` takes them.
+    """
     try:
-        return _DECLARATIONS_BY_FLOW[flow]
+        declared = _DECLARATIONS_BY_FLOW[flow]
     except KeyError:
         raise LookupError(
             f"Flow {flow!r} declares no metrics; Flows that do: {', '.join(_DECLARATIONS_BY_FLOW)}"
         ) from None
+    return (*declared, *custom_metric_declarations(custom)) if flow == "sim" else declared
+
+
+def table_metric_declarations(
+    flow: str, custom: Sequence[CustomSimMetric] = ()
+) -> tuple[MetricDeclaration, ...]:
+    """The metrics a ``metrics.toml`` table of *flow* may name.
+
+    A ``coverage`` table names coverage metrics only; its test counts belong to the ``sim`` table.
+    """
+    declared = metric_declarations(flow, custom)
+    if flow != "coverage":
+        return declared
+    return tuple(item for item in declared if item.name in COVERAGE_METRIC_NAMES.values())
 
 
 def report_metric_values(

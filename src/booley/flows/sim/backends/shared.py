@@ -18,22 +18,11 @@ RUN_LOG_PROGRESS_INTERVAL_S = 5.0
 TraceFileSnapshot = dict[Path, tuple[int, int, int]]
 ChildCpuSnapshot = tuple[float, float]
 RunTerminationKind = Literal[
-    "completed",
-    "timeout",
-    "disk_budget",
-    "fatal_init",
-    "sim_time_stall",
-    "trace_stall",
+    "completed", "timeout", "disk_budget", "fatal_init", "sim_time_stall", "trace_stall"
 ]
 RunFailureKind = Literal["", "timeout", "infrastructure", "missing_input"]
 SimulationFailureKind = Literal[
-    "",
-    "design",
-    "infrastructure",
-    "timeout",
-    "inconclusive",
-    "artifact",
-    "missing_input",
+    "", "design", "infrastructure", "timeout", "inconclusive", "artifact", "missing_input"
 ]
 
 _TERMINATION_FAILURE_KINDS: dict[RunTerminationKind, frozenset[SimulationFailureKind]] = {
@@ -89,10 +78,7 @@ def child_cpu_snapshot() -> ChildCpuSnapshot | None:
     return float(usage.ru_utime), float(usage.ru_stime)
 
 
-def child_cpu_marker(
-    started: ChildCpuSnapshot | None,
-    finished: ChildCpuSnapshot | None,
-) -> str:
+def child_cpu_marker(started: ChildCpuSnapshot | None, finished: ChildCpuSnapshot | None) -> str:
     """Format the stable simulator CPU marker for one supervised child run."""
     if started is None or finished is None:
         return ""
@@ -252,13 +238,12 @@ class CurrentRunTraces:
         patterns: tuple[str, ...] = (),
         roots: tuple[Path, ...] = (),
         stream_from: Path | None = None,
-        booley_dir: Path | None = None,
     ) -> CurrentRunTraces:
         """Clear Booley-owned outputs, snapshot declared files in every root, then stream.
 
-        With *stream_from* (the run directory) and *booley_dir* (whose ownership
-        record names each pipe) eligible declared VCDs become pipes, started
-        after the snapshot so freshness evidence is unchanged.
+        With *stream_from* (an owned run directory), eligible declared VCDs
+        become pipes, started after the snapshot so freshness evidence is
+        unchanged.
         """
         session.reset_for_run(raw_trace_paths)
         before: TraceFileSnapshot = {}
@@ -267,8 +252,8 @@ class CurrentRunTraces:
             if stamp is not None:
                 before[match.resolve()] = stamp
         streams = (
-            DeclaredTraceStreams.start(session, patterns, stream_from, booley_dir)
-            if stream_from is not None and booley_dir is not None
+            DeclaredTraceStreams.start(session, patterns, stream_from)
+            if stream_from is not None
             else None
         )
         return cls(session, patterns, roots, before, streams)

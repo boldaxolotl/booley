@@ -8,13 +8,14 @@ import stat
 import subprocess
 from pathlib import Path
 
+from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
+from booley.core.sharing_retry import replace_file
 from booley.runtime.incontainer_git_identity import (
     GitIdentity,
     GitIdentityError,
-    _worktree_config_path,
     load_git_identity,
+    worktree_config_path,
 )
-from booley.runtime.sandbox_layout import BOOLEY_DIR_TARGET
 
 
 def _config(checkout: Path, target: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -64,7 +65,7 @@ def _remove_pair(checkout: Path, staged: Path) -> None:
 
 def cleanup_git_identity(checkout: Path, identity: GitIdentity) -> None:
     """Atomically remove one complete recognized pair, preserving other Git settings."""
-    target = _worktree_config_path(checkout)
+    target = worktree_config_path(checkout)
     lock = target.with_name(target.name + ".lock")
     if not target.exists() and not target.is_symlink():
         return
@@ -87,7 +88,7 @@ def cleanup_git_identity(checkout: Path, identity: GitIdentity) -> None:
                 shutil.copyfileobj(source, stream)
             os.fchmod(stream.fileno(), stat.S_IMODE(mode))
         _remove_pair(checkout, lock)
-        lock.replace(target)
+        replace_file(lock, target)
         published = True
     except OSError as exc:
         raise GitIdentityError(f"cannot clean legacy worktree identity: {exc}") from exc
@@ -98,7 +99,7 @@ def cleanup_git_identity(checkout: Path, identity: GitIdentity) -> None:
 
 def main() -> None:
     """Clean the designated Interactive Project Root, never a Ticket apply path."""
-    booley_dir = Path(os.environ.get("BOOLEY_DIR", BOOLEY_DIR_TARGET))
+    booley_dir = Path(os.environ.get("BOOLEY_DIR", PROJECT_DATA_MOUNT_PATH))
     checkout = Path(os.environ.get("BOOLEY_GIT_CHECKOUT", Path.cwd()))
     cleanup_git_identity(checkout, load_git_identity(booley_dir))
 

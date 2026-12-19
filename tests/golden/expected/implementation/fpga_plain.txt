@@ -41,6 +41,8 @@
   "run_evidence": null,
   "cache_consumer_run_id": null,
   "baseline_ref": null,
+  "baseline_reused": null,
+  "baseline_measurement_run_id": null,
   "baseline_metrics": null,
   "baseline_recipe_fingerprint": null,
   "baseline_recipe_snapshot": null,
@@ -100,10 +102,8 @@
     "conditions": {
       "has_critical": false,
       "latches": 0,
-      "expected_latches": 0,
       "unexpected_latches": 0,
       "comb_loops": 0,
-      "expected_comb_loops": 0,
       "unexpected_comb_loops": 0,
       "multi_driven": 0
     },
@@ -148,8 +148,6 @@
         "comparison": null,
         "conditions": {
           "comb_loops": 0,
-          "expected_comb_loops": 0,
-          "expected_latches": 0,
           "has_critical": false,
           "latches": 0,
           "multi_driven": 0,

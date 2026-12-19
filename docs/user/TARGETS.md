@@ -8,10 +8,10 @@ result traces back to a configuration you can read and rerun.
 
 Targets live in [FuseSoC](https://github.com/olofk/fusesoc) `.core` files.
 A Project needs at least one `.core` file. Booley finds them anywhere in the
-repository, or in `.booley/cores/` in [Stealth Mode](STEALTH.md). The
-`booley-setup` skill writes them during [setup](SETUP.md). Read this page when
-you review what setup wrote, add a Target, or fix one that Doctor flags. What
-each Target should *verify* (its tests) lives in [`tests.toml`](TESTS.md).
+repository. The `booley-setup` skill writes them during [setup](SETUP.md). Read
+this page when you review what setup wrote, add a Target, or fix one that
+Doctor flags. What each Target should *verify* (its tests) lives in
+[`tests.toml`](TESTS.md).
 
 FuseSoC is mandatory. A `.core` is usually a plain restatement of the build
 you already have: a file list plus a top module. The one thing it can't
@@ -79,14 +79,9 @@ Points worth knowing in that example:
 - **`tags: [tb]`** is how Booley tells testbench files from RTL; reviews and
   change tracking rely on it, so tag every testbench fileset.
 - **`file_type: user` with `copyto:`** puts a data file (a `$readmemh` image,
-  a vectors file) at the path the testbench opens. Booley places it in the
-  simulation's working directory ([`run_cwd`](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd))
-  for the run and removes it afterwards. When a run is cancelled before it
-  removes the file, the next Simulation or Mutation Flow run removes it, also
-  when the Sandbox was stopped or restarted in between. If a *different* file
-  already sits at that path, the run fails rather than overwrite it, and
-  Doctor warns ahead of time: rename the `copyto` destination or remove the
-  checked-in copy.
+  a vectors file) at that path in the simulation's working directory
+  ([`run_cwd`](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd)) for the run
+  without modifying your checkout.
 
 ### Fileset file types
 
@@ -108,29 +103,20 @@ override it. Untyped files count as `user`. Spell the types exactly as shown:
 - Give headers (`.vh`, `.svh`) the same type as their sources and mark them
   `is_include_file: true`, so they act as include paths.
 - Keep `SDC` and `xdc` files out of `tags: [tb]` filesets.
-- Use the unversioned `verilogSource` and `systemVerilogSource`. Coverage and
-  build reuse don't recognize version-suffixed names.
+- Use the unversioned `verilogSource` and `systemVerilogSource`. Coverage
+  doesn't recognize version-suffixed names.
 - SystemC, UHDM, VHDL, and Tcl filesets have no supported path through the
   built-in Flows; see the [EDA-tool matrix](SUPPORTED-EDA-TOOLS.md).
 
 ### What Doctor rejects in a `.core`
 
-Doctor checks the `.core` files your Targets use for anything that would let
-the Developer Agent change how its own results are produced:
+Doctor rejects two constructs in the `.core` files your Targets use:
 
 - **No `hooks:` on an fpga Target.** Run an extra step from a `generators:`
   entry or outside the `.core`.
 - **Parameters hold literal values.** A parameter's `datatype` is `bool`,
   `file`, `int`, `real`, or `str`. Booley can't pass an HDL expression such
-  as `WIDTH*2` to the tool as a parameter, so write out its value.
-- **Scripts live outside the source directories.** A file that a `scripts:`
-  or `generators:` entry runs must sit outside the Project's RTL and
-  testbench directories, for example in `scripts/`, so the Developer
-  Agent does not edit it as part of its design work. While the agent's write
-  Scope covers the whole Project (`*`), every such script is flagged.
-
-The first two fail Doctor; the script rule is a warning. Each finding names
-the change to make.
+  as `WIDTH*2` to the EDA tool as a parameter, so write out its value.
 
 ### Target authoring
 
@@ -153,9 +139,6 @@ underscores.
 - **Order the subject from coarse to fine**: `sim_smoke`, then
   `sim_smoke_irq`. `booley targets` sorts each core's Targets by name, so they
   appear grouped by Flow, and related Targets sit together.
-- **Doctor flags names that break these rules** in the Targets it checks and
-  in Stealth Mode cores, and suggests one: `lint_soc` for a bare `lint` in a
-  core named `soc`.
 - **Vendored upstream cores keep their own names.**
 
 Add a `default:` Target only when another core depends on this one. Booley
@@ -196,15 +179,6 @@ With an enabled `[flows.fpga]` table, Doctor fails until some Target is marked
   cores may each have a Target called `lint` or `sim`; Booley asks you to
   pick only when a bare name is ambiguous, and you then name it as
   `vendor:library:name:version#target`.
-
-<details markdown>
-<summary>In stealth mode</summary>
-
-To leave a vendored repository untouched, set `ignore_native_cores = true` and
-keep your own cores in `.booley/cores/`: Booley then ignores every other
-`.core` file. See [STEALTH.md](STEALTH.md#what-changes).
-
-</details>
 
 ---
 

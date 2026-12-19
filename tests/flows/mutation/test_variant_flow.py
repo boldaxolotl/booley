@@ -18,7 +18,6 @@ import yaml
 
 from booley.flows.mutation.flow import (
     MutationFlow,
-    UnsupportedSimTargetError,
     VariantSuiteVerdict,
     compute_source_size_budget,
 )
@@ -26,6 +25,7 @@ from booley.flows.mutation.memory_claims import CampaignClaims
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
+    AdapterTestResult,
     work_transport_identity,
     write_adapter_result,
 )
@@ -65,12 +65,21 @@ def _test_name(work: PreparedSimulationWork) -> str:
     return next(arg.removeprefix("test=") for arg in work.plusargs if arg.startswith("test="))
 
 
+def _launched_tests(fake: Any, index: int | None) -> list[tuple[str, ...]]:
+    return [
+        work.tests or (_test_name(work),)
+        for run_index, (work, _env) in zip(fake.runs, fake.launches, strict=True)
+        if run_index == index
+    ]
+
+
 def _mutant_rows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mutants: list[Callable[[PreparedSimulationWork], subprocess.CompletedProcess[str]]],
     *,
     cocotb: bool = False,
+    eda_tool: str = "verilator",
     tests_toml: str = _TESTS_TOML,
 ) -> tuple[EndpointOutcome, list[dict[str, Any]], Any]:
     """Run one campaign of ``len(mutants)`` Mutants; Mutant ``i`` answers each launch by
@@ -87,7 +96,11 @@ def _mutant_rows(
         monkeypatch,
         count=len(mutants),
         min_detected=0,
-        simulation={"run_work": answer, "cocotb_module": "tb.test_x" if cocotb else None},
+        simulation={
+            "run_work": answer,
+            "cocotb_module": "tb.test_x" if cocotb else None,
+            "eda_tool": eda_tool,
+        },
     )
     return result, result.detail["classified"], fake
 
@@ -128,23 +141,33 @@ def _timeout_results_line(progress: str, selected: list[str]) -> str:
     return cr.format_results_line(cr.results_payload(results))
 
 
+def _write_failed_result(
+    work: PreparedSimulationWork, simulator_returncode: int, termination: Any = "completed"
+) -> None:
+    """Publish the authenticated result an adapter leaves for a failed run of *work*."""
+    identity = work_transport_identity(work)
+    assert identity is not None
+    write_adapter_result(
+        identity,
+        AdapterResult(
+            passed=False,
+            inconclusive=False,
+            sva_errors=0,
+            tests=identity.selected_tests,
+            test_results=tuple(
+                AdapterTestResult(name, "fail") for name in identity.selected_tests
+            ),
+            simulator_returncode=simulator_returncode,
+            termination=termination,
+        ),
+    )
+
+
 def _simulator_killed(
     work: PreparedSimulationWork, signal_number: int, adapter_status: int = 1
 ) -> subprocess.CompletedProcess[str]:
     """What an adapter leaves when its simulator was killed: its authenticated result."""
-    identity = work_transport_identity(work)
-    if identity is not None:  # without transport the run carries no evidence of the kill
-        write_adapter_result(
-            identity,
-            AdapterResult(
-                passed=False,
-                inconclusive=False,
-                sva_errors=0,
-                tests=identity.selected_tests,
-                simulator_returncode=-signal_number,
-                termination="completed",
-            ),
-        )
+    _write_failed_result(work, -signal_number)
     return _fake_proc(adapter_status, "ordinary failure output")
 
 
@@ -297,27 +320,6 @@ def test_cocotb_timeout_is_a_kill_that_names_the_running_test(
     assert row["first_killing_test"] == killing
 
 
-def test_variant_that_does_not_build_is_never_launched(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A Mutant build that leaves no marker cannot be run: its build is not restaged pristine."""
-    _prepare_scope_files(tmp_path, [_SCOPE])
-
-    def drop_marker(build_root: Path) -> None:
-        if build_root.name.startswith("mutant_"):
-            for marker in build_root.glob(".booley_*"):
-                marker.unlink()
-
-    fake = _patch_fake_simulation(monkeypatch, verilate=drop_marker)
-    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1, min_detected=0)
-
-    with pytest.raises(UnsupportedSimTargetError, match="mutation build marker missing"):
-        endpoint.run_with_claims(CampaignClaims())
-
-    assert fake.runs == [None]
-    assert fake.builds == [None, 1]
-
-
 class _CatalogWithClosure:
     """The fake catalog, but its ``core_closure`` names the Project's ``.core`` files."""
 
@@ -362,7 +364,7 @@ def test_generated_direct_source_rejected_before_fusesoc_setup(
     result = endpoint.run_with_claims(CampaignClaims())
 
     assert result.exit_code == EXIT_ERROR
-    assert "candidate Mutant did not build and was replaced" in result.report_text
+    assert "[mutation_test] 1 candidate Mutant did not build and was dropped" in result.report_text
     assert fake.builds == [None]  # no Mutant build reached `make`
     # Only the pristine baseline was prepared: FuseSoC never ran generators for a Mutant.
     assert [kwargs["build_root"].name.startswith("mutant_") for _, kwargs in prepares] == [False]
@@ -462,16 +464,51 @@ def test_cocotb_detected_snippet_comes_from_the_detecting_batch(
             return _fake_proc(1, header + failed_line + traceback + first_results)
         return _fake_proc(0, "batch two ran\n    30.00ns INFO test_done passed\n" + second_results)
 
-    result, (row), _ = _mutant_rows(
+    result, (row,), fake = _mutant_rows(
         tmp_path, monkeypatch, [batches], cocotb=True, tests_toml=toml
-    )  # fmt: skip
-    (row,) = row
+    )
 
+    assert _launched_tests(fake, None) == [("test_bad",), ("test_done",)]
+    assert _launched_tests(fake, 1) == [("test_bad",)]
     assert row["first_killing_test"] == "test_bad"
     expected = "60.00ns WARNING cocotb.regression mixed_cases.test_bad failed"
     assert row["sim_output_snippet"].startswith(expected)
     assert "batch two" not in row["sim_output_snippet"]
     assert f"| test_bad | {expected[:60]} |" in _results_markdown(tmp_path, result)
+    assert "===== <cocotb-suite 2/2> =====\nnot_run: test_done" in (
+        tmp_path / row["log"]
+    ).read_text(encoding="utf-8")
+
+
+def test_cocotb_survivor_snippet_excludes_protocol_sentinels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fail_json = COCOTB_RESULTS_PREFIX + (
+        '{"state":"ok","detail":"","tests":['
+        '{"name":"reset","module":"tb","status":"fail","failure":"boom","elapsed_s":0.1}]}'
+    )
+    surviving_out = (
+        f"{'*' * 120}\nBOOLEY_SIM_CPU_SECONDS: 0.42\n{_COCOTB_PASS}\n"
+        '[SIM_SUMMARY] {"status":"PASS","tests":1}\n\ncocotb sim PASSED (1 tests)\n'
+    )
+    failing_out = (
+        f"60.00ns WARNING cocotb.regression tb.reset failed\nAssertionError: boom\n"
+        f'{fail_json}\n[SIM_SUMMARY] {{"status":"FAIL"}}\ncocotb sim FAILED (1/1 tests)\n'
+    )
+    result, (survived, killed), _ = _mutant_rows(
+        tmp_path,
+        monkeypatch,
+        [lambda _w: _fake_proc(0, surviving_out), lambda _w: _fake_proc(1, failing_out)],
+        cocotb=True,
+        tests_toml='[lite]\ntests = ["reset"]\n',
+    )
+    markdown = _results_markdown(tmp_path, result)
+    assert survived["status"] == "not_detected"
+    assert survived["sim_output_snippet"].endswith("cocotb sim PASSED (1 tests)")
+    assert "[COCOTB_RESULTS]" not in survived["sim_output_snippet"]
+    assert killed["sim_output_snippet"].startswith("60.00ns WARNING cocotb.regression tb.reset")
+    assert "| cocotb sim PASSED (1 tests) |" in markdown
+    assert "[COCOTB_RESULTS]" not in markdown and "[SIM_SUMMARY]" not in markdown
 
 
 def test_timeout_detection_snippet_shows_the_timeout_message(
@@ -499,19 +536,49 @@ def test_timeout_detection_snippet_shows_the_timeout_message(
     assert "[sim] running full" in by_kill["sim_output_snippet"]
 
 
-def test_failing_run_outranks_a_timed_out_run_in_the_snippet(
+@pytest.mark.parametrize(
+    ("mutant", "timed_out"),
+    [
+        pytest.param(_by_test(full=_fake_proc(1, "FATAL: mismatch\n")), False, id="fail"),
+        pytest.param(_timed_out("[sim] running full\n"), True, id="timeout"),
+    ],
+)
+def test_mutant_stops_after_first_detecting_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutant: Any, timed_out: bool
+) -> None:
+    _, (row,), fake = _mutant_rows(tmp_path, monkeypatch, [mutant], eda_tool="icarus")
+
+    assert _launched_tests(fake, None) == [("full",), ("smoke",)]
+    assert _launched_tests(fake, 1) == [("full",)]
+    assert (row["status"], row["timed_out"]) == ("detected", timed_out)
+    assert row["first_killing_test"] == "full"
+    assert "===== smoke =====\nnot_run" in (tmp_path / row["log"]).read_text(encoding="utf-8")
+
+
+def test_mutant_infra_failure_surfaces_with_early_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def mutant(work: PreparedSimulationWork) -> subprocess.CompletedProcess:
-        if _test_name(work) == "full":
-            raise subprocess.TimeoutExpired(["sim"], 1, output="[sim] running full\n")
-        return _fake_proc(1, "FATAL: tb/smoke_tb.sv:7: mismatch\n")
+    toml = '[lite]\ntests = ["first", "second", "third"]\nselect = "+test={name}"\n'
+    infra_then_fail = _by_test(
+        first=_fake_proc(1, "[SIM_INFRA_ERROR] missing binary\n"),
+        second=_fake_proc(1, "FATAL: mismatch\n"),
+    )
 
-    _, (row,), _ = _mutant_rows(tmp_path, monkeypatch, [mutant])
+    def spawn_error(work: PreparedSimulationWork) -> subprocess.CompletedProcess[str]:
+        if _test_name(work) == "first":
+            raise OSError("spawn failed")
+        return _fake_proc(0, "[sim] ok\n")
 
-    assert row["status"] == "detected" and not row["timed_out"]
-    assert row["sim_output_snippet"].startswith("FATAL: tb/smoke_tb.sv:7: mismatch")
-    assert "ran past its time limit" not in row["sim_output_snippet"]
+    _, (row1, row2), fake = _mutant_rows(
+        tmp_path, monkeypatch, [infra_then_fail, spawn_error], tests_toml=toml, eda_tool="icarus"
+    )
+
+    assert _launched_tests(fake, None) == [("first",), ("second",), ("third",)]
+    assert _launched_tests(fake, 1) == [("first",), ("second",)]
+    assert _launched_tests(fake, 2) == [("first",), ("second",), ("third",)]
+    assert row1["status"] == "inconclusive" and "missing binary" in row1["sim_output_snippet"]
+    assert row2["status"] == "inconclusive" and "spawn failed" in row2["sim_output_snippet"]
+    assert "===== third =====\nnot_run" in (tmp_path / row1["log"]).read_text(encoding="utf-8")
 
 
 def test_cocotb_snippet_anchors_on_the_killing_test_not_an_earlier_test(
@@ -547,7 +614,6 @@ def _run_signal_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch: Callable[..., Any]
 ) -> tuple[EndpointOutcome, dict[str, Any]]:
     result, (row,), _ = _mutant_rows(tmp_path, monkeypatch, [launch], tests_toml=_ONE_TEST)
-    assert list(tmp_path.rglob("*adapter-*")) == []  # the result files are removed
     return result, row
 
 
@@ -579,25 +645,17 @@ def test_signal_killed_run_is_inconclusive_not_a_kill(
     assert (result.detail["detected"], result.detail["not_detected"]) == (0, 0)
 
 
-@pytest.mark.parametrize("evidence", ["missing", "guard-killed", "self-aborted"])
+@pytest.mark.parametrize("evidence", ["missing", "unreadable", "guard-killed", "self-aborted"])
 def test_a_failing_run_without_signal_evidence_still_detects_the_mutant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence: str
 ) -> None:
     def launch(work: PreparedSimulationWork) -> subprocess.CompletedProcess[str]:
-        if evidence != "missing":  # a timeout is Booley's own kill; SIGABRT is `$fatal` aborting
-            identity = work_transport_identity(work)
-            assert identity is not None
-            write_adapter_result(
-                identity,
-                AdapterResult(
-                    passed=False,
-                    inconclusive=False,
-                    sva_errors=0,
-                    tests=identity.selected_tests,
-                    simulator_returncode=-9 if evidence == "guard-killed" else -6,
-                    termination="timeout" if evidence == "guard-killed" else "completed",
-                ),
-            )
+        if evidence == "unreadable":
+            Path(work.adapter_result_path).write_bytes(b"not a result")
+        elif evidence == "guard-killed":  # a timeout is Booley's own kill
+            _write_failed_result(work, -9, "timeout")
+        elif evidence == "self-aborted":  # SIGABRT is `$fatal` aborting
+            _write_failed_result(work, -6)
         return _fake_proc(1, "test failed")
 
     result, row = _run_signal_case(tmp_path, monkeypatch, launch)
@@ -606,9 +664,7 @@ def test_a_failing_run_without_signal_evidence_still_detects_the_mutant(
     assert result.detail["detected"] == 1
 
 
-def test_a_timed_out_run_leaves_no_adapter_result_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_timed_out_run_is_a_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def launch(work: PreparedSimulationWork) -> subprocess.CompletedProcess[str]:
         _simulator_killed(work, 9)  # leaves the adapter's result behind
         raise subprocess.TimeoutExpired(["sim"], 1)

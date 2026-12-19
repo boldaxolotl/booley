@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import inspect
-import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,16 +11,15 @@ import pytest
 
 from booley.config.host_config import host_config_path
 from booley.harness import bootstrap, bootstrap_cli, init_cmd
-from booley.runtime import issuance_invalidation
-from booley.runtime.docker_capacity import DockerCapacityError
-from booley.runtime.image_lifecycle import (
+from booley.runtime.images import (
     Diagnostic,
+    DockerCapacityError,
     ImageLifecycleError,
     Intent,
     LifecycleResult,
     Status,
 )
-from tests.docker_cli_guard import forbid_docker_cli
+from booley.runtime.session import issuance_invalidation
 from tests.harness.init_agent_support import (
     empty_host,
     login,
@@ -39,7 +37,6 @@ def _args(**overrides: object) -> argparse.Namespace:
         "check_only": False,
         "force": False,
         "verbose": False,
-        "provider": None,
         "auth": None,
         "skip_credentials": True,
     }
@@ -48,8 +45,7 @@ def _args(**overrides: object) -> argparse.Namespace:
 
 
 def _finding(
-    state: init_cmd.BootstrapState,
-    resource: str = "resource",
+    state: init_cmd.BootstrapState, resource: str = "resource"
 ) -> bootstrap.BootstrapFinding:
     return bootstrap.BootstrapFinding(resource, state, state.value)
 
@@ -62,10 +58,7 @@ def test_init_coordinators_fit_on_a_screen(coordinator: str) -> None:
 
 
 def _host_setup_run(
-    operation: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    invoked: list[str],
+    operation: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invoked: list[str]
 ) -> Callable[[], int]:
     if operation == "init":
         # private: stands for everything after the lock, which needs Docker-backed
@@ -80,8 +73,7 @@ def _host_setup_run(
         bootstrap_cli,
         "register_host_installation",
         lambda *_args, **_kwargs: SimpleNamespace(
-            version="1.0",
-            payload_fingerprint="abcdef123456",
+            version="1.0", payload_fingerprint="abcdef123456"
         ),
     )
     monkeypatch.setattr(
@@ -109,10 +101,7 @@ def test_host_setup_waits_for_lifecycle_lock(
     )
     run = _host_setup_run(operation, tmp_path, monkeypatch, invoked)
 
-    with (
-        held_lifecycle_lock(lock_path) as holder,
-        ThreadPoolExecutor(max_workers=1) as executor,
-    ):
+    with held_lifecycle_lock(lock_path) as holder, ThreadPoolExecutor(max_workers=1) as executor:
         result = executor.submit(run)
         assert waiting.wait(hang_guard_s())
         assert not result.done()
@@ -123,7 +112,6 @@ def test_host_setup_waits_for_lifecycle_lock(
     assert "host Docker lifecycle is busy" in caplog.text
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX mode validation")
 @pytest.mark.parametrize("check_only", [True, False])
 def test_init_reports_unsafe_private_store_before_project_work(
     tmp_path: Path,
@@ -193,6 +181,38 @@ def test_source_checkout_refusal_precedes_bootstrap_and_project_write(
     assert not (tmp_path / ".devcontainer").exists()
 
 
+def _tree_snapshot(root: Path) -> dict[str, bytes | None]:
+    entries: dict[str, bytes | None] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        entries[rel] = path.read_bytes() if path.is_file() else None
+    return entries
+
+
+@pytest.mark.parametrize("check_only", [False, True])
+def test_unsupported_layout_refusal_precedes_bootstrap_and_project_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    check_only: bool,
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
+    before = _tree_snapshot(root)
+
+    def unexpected_bootstrap(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("layout refusal must precede Host Bootstrap")
+
+    # Guard Host Bootstrap directly so any leak past layout preflight fails loudly.
+    monkeypatch.setattr(init_cmd, "reconcile_bootstrap", unexpected_bootstrap)
+
+    assert init_cmd.run_init(_args(check_only=check_only), root) == 2
+    assert "[project].dir" in capsys.readouterr().out
+    assert _tree_snapshot(root) == before
+    assert not (root / ".booley").exists()
+
+
 @pytest.mark.parametrize("check_only", [False, True])
 def test_pending_bootstrap_stops_seed_but_not_its_check(
     tmp_path: Path,
@@ -221,10 +241,36 @@ def test_pending_bootstrap_stops_seed_but_not_its_check(
         assert reached == []
         return
     assert reached == [tmp_path]
-    assert "would record [agent] claude/subscription" in output
+    assert "no [agent] auth to record" in output
     # A pending finding is a warning row: an `err` row would turn the check into a failure.
     row = next(line for line in output.splitlines() if "bootstrap.resource" in line)
     assert "pending" in row and "!" in row and "✗" not in row
+
+
+# No resource name is exempt, the removed editor row included.
+@pytest.mark.parametrize("resource", ["vscode", "host-agent-cli"])
+def test_bootstrap_warning_is_pending_init_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    resource: str,
+) -> None:
+    login(empty_host(tmp_path, monkeypatch), "claude")
+    stub_host_images(monkeypatch)
+    finding = _finding(init_cmd.BootstrapState.WARNING, resource)
+    # Host Bootstrap inspects and builds Docker-backed host resources.
+    monkeypatch.setattr(
+        init_cmd,
+        "reconcile_bootstrap",
+        lambda intent, **_kwargs: init_cmd.BootstrapResult(intent, (finding,)),
+    )
+
+    seed_init(tmp_path, check_only=True)
+
+    output = capsys.readouterr().out
+    assert f"{resource}: warning" in output
+    verdict = output[output.index("Checked initialization:") :]
+    assert f"bootstrap.{resource}" in verdict
 
 
 @pytest.mark.parametrize("table", ["interactive", "sandbox"])
@@ -232,11 +278,10 @@ def test_retired_project_policy_fails_before_project_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], table: str
 ) -> None:
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    config = booley_dir / "booley.toml"
+    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
+    config = booley_dir / "config" / "booley.toml"
     config.write_text(
-        f"[{table}]\nidle_timeout_seconds = 600\nmax_sessions = 2\n",
-        encoding="utf-8",
+        f"[{table}]\nidle_timeout_seconds = 600\nmax_sessions = 2\n", encoding="utf-8"
     )
     monkeypatch.setattr(
         init_cmd,
@@ -253,8 +298,7 @@ def test_retired_project_policy_fails_before_project_mutation(
 
 
 @pytest.mark.parametrize(
-    ("force", "outcome"),
-    [(True, "current"), (False, "external"), (True, "capacity")],
+    ("force", "outcome"), [(True, "current"), (False, "external"), (True, "capacity")]
 )
 def test_init_image_step_records_each_reconciliation_outcome(
     tmp_path: Path,
@@ -314,7 +358,6 @@ def test_seed_refuses_uncurrent_images_without_repair_or_spec_write(
     repair: str,
 ) -> None:
     empty_host(tmp_path, monkeypatch)
-    forbid_docker_cli(monkeypatch)
     project_config(tmp_path, b'[agent]\ndefault = "claude"\n')
     spec = tmp_path / ".devcontainer" / "devcontainer.json"
     spec.parent.mkdir()
@@ -408,10 +451,12 @@ def test_auth_reseed_names_the_command_that_repairs_each_dependency(
     role: str | None,
 ) -> None:
     from booley.harness import host_sidecars, image_lifecycle
-    from booley.runtime.image_lifecycle import ImageRole, PlanAction
+    from booley.runtime.images import ImageRole, PlanAction
 
     empty_host(tmp_path, monkeypatch)
-    project_config(tmp_path, b'[agent]\ndefault = "claude"\n')
+    project = tmp_path / "project"
+    project.mkdir()
+    project_config(project, b'[agent]\ndefault = "claude"\n')
     full: list[bool] = []
     monkeypatch.setattr(init_cmd, "reconcile_bootstrap", lambda *a, **k: full.append(True))
     state = host_sidecars.SidecarState(sidecar) if sidecar else None
@@ -425,7 +470,7 @@ def test_auth_reseed_names_the_command_that_repairs_each_dependency(
     )
     monkeypatch.setattr(image_lifecycle, "plan", lambda *a, **k: SimpleNamespace(steps=steps))
 
-    assert init_cmd.reseed_auth_spec(tmp_path) == 2
+    assert init_cmd.reseed_auth_spec(project) == 2
 
     output = capsys.readouterr().out
     assert not full
@@ -446,26 +491,29 @@ def test_seed_accepts_absent_proxy_and_network_under_unproxied(
     from booley.config.host_config import SandboxHostPolicy
     from booley.harness import host_sidecars
     from tests.harness.test_bootstrap import _wire_current
-    from tests.harness.test_host_sidecars import _egress_docker
+    from tests.harness.test_host_sidecars import _add_sidecar, _egress_docker, _mutations
 
     reconcile_sidecars = host_sidecars.reconcile_sidecars
     _wire_current(monkeypatch)
     monkeypatch.setattr(host_sidecars, "reconcile_sidecars", reconcile_sidecars)
     policy = SandboxHostPolicy(egress="unproxied")
     monkeypatch.setattr(bootstrap, "load_host_policy", lambda **_kwargs: policy)
-    docker = _egress_docker(monkeypatch)
-    docker.add_sidecar(
+    docker = _egress_docker(tmp_path / "docker", monkeypatch)
+    _add_sidecar(
+        docker,
         host_sidecars.legacy.REAPER_CONTAINER,
         "reaper",
         host_sidecars.legacy.REAPER_IMAGE,
         policy,
     )
-    ctx = init_cmd.InitContext(project_root=tmp_path)
+    ctx = init_cmd.InitContext(project_root=tmp_path, verbose=True)
 
     # private: past Host Bootstrap, `run_init --seed` goes on to the Sandbox Image
     # chain, which the borrowed `_egress_docker` fake does not serve.
     result = init_cmd._reconcile_init_bootstrap(ctx, _args(seed=True))
 
     assert result is not None, "absent proxy and network are current under unproxied"
+    assert not [step.name for step in ctx.results if "vscode" in step.name]
+    assert not [finding for finding in result.findings if "vscode" in finding.resource]
     assert "run `booley bootstrap`" not in capsys.readouterr().out
-    assert docker.mutations() == []
+    assert _mutations(docker) == []

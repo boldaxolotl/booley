@@ -8,7 +8,6 @@ carries colour; the record is the same lines with every ANSI code stripped
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -47,10 +46,7 @@ def note_line(subject: str, label: str, text: str) -> str:
 
 
 def compose_result(
-    baseline_ref: str | None,
-    table: Sequence[str],
-    notes: Sequence[str],
-    result_line: str,
+    baseline_ref: str | None, table: Sequence[str], notes: Sequence[str], result_line: str
 ) -> ResultText:
     """Assemble the ``baseline:`` line, table, notes and ``RESULT:`` line."""
     lines = [
@@ -63,8 +59,3 @@ def compose_result(
     ]
     console = "\n".join(lines)
     return ResultText(console=console, record=colors.strip_ansi(console))
-
-
-def tty_text(result: ResultText) -> str:
-    """The console form on a terminal, the record everywhere else."""
-    return result.console if sys.stdout.isatty() else result.record

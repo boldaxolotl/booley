@@ -2,8 +2,9 @@
 
 The command composes the measurement building blocks: it exports the commit, reads the
 checkout's own ``metrics.toml``, runs the Project's post-setup hook there (an input the Project
-builds is not in the export), preflights and runs one child Flow per rules table inside
-the admission queue (:mod:`booley.harness.measure_children`), stores the Measurement Run in
+builds is not in the export), preflights and runs one child Flow per rules table (a
+Target's ``sim`` and ``coverage`` tables share one) inside the admission queue
+(:mod:`booley.harness.measure_children`), stores the Measurement Run in
 the Main Booley Directory, writes the Markdown report and prints the report. A commit that is
 already Measured is not measured again: its stored run is shown, unless ``--again`` or
 ``--target`` is given. The run is a Standalone Job of its own, so the Dashboard shows it like
@@ -12,6 +13,9 @@ any shell run.
 ``--target <name>`` measures only that Target's tables. Such a run is never stored in the
 Main Booley Directory, so it never makes the commit Measured: its document, Markdown report
 and Flow reports are kept in the ``measure`` Job's own directory, beside its ``job.log``.
+
+A Job that builds the report view of a new, shown or ``--target`` run keeps it as its
+``report.json``, which the Dashboard links; a cancelled run publishes none.
 
 Exit status: 0 when every enforced bound is met, 1 when one is unmet, 2 when a Flow errored,
 when nothing was in scope or when the measurement failed before or while storing (nothing
@@ -45,29 +49,21 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn, TypeVar
 
+from booley.core.booley_dir import BooleyPaths
+from booley.core.exit_codes import EXIT_CANCELLED
 from booley.harness.checkout_flow import CheckoutFlowError, run_post_setup_hook
 from booley.harness.measure_children import (
+    ChildPlan,
     ChildrenOutcome,
     PreparedChild,
     prepare_children,
     run_children,
 )
-from booley.harness.standalone_job import (
-    StandaloneJob,
-    checkout_report_root,
-    standalone_log_root,
-)
+from booley.harness.standalone_job import StandaloneJob, checkout_report_root, standalone_log_root
 from booley.measurement.base import BaseError, resolve_base
-from booley.measurement.mcp_job import McpMeasureJob
+from booley.measurement.mcp_job import MEASURE_ENDPOINT, McpCommandJob
 from booley.measurement.measuring_rules import exit_rule
-from booley.measurement.metrics_file import (
-    METRICS_FILE,
-    MetricsFileError,
-    MetricsRules,
-    TableRules,
-    load_metrics_rules,
-)
-from booley.measurement.protected_set import protected_set
+from booley.measurement.metrics_file import MetricsFileError, MetricsRules, load_metrics_rules
 from booley.measurement.report import agent_summary, terminal_report, write_markdown_report
 from booley.measurement.run_document import MeasurementRun, RunStatus
 from booley.measurement.run_key import (
@@ -85,12 +81,7 @@ from booley.measurement.run_store import (
 from booley.measurement.run_view import run_view
 from booley.measurement.toolchain import ToolchainFingerprint, collect_toolchain_fingerprint
 from booley.measurement.verdicts import measure_exit_code
-from booley.runtime.commit_export import (
-    CommitExportError,
-    SubmoduleDrift,
-    export_commit,
-    versioned_booley_dir,
-)
+from booley.runtime.commit_export import CommitExportError, SubmoduleDrift, export_commit
 from booley.runtime.pinned_history import FileCommitError, raw_git
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
@@ -98,6 +89,7 @@ from booley.targets.domain import FuseSocError
 NOTHING_IN_SCOPE = "nothing to measure, add a `[target.flow]` table"
 _EXIT_REFUSED = 2
 _CANCEL_NOTICE = "cancelling: stopping the running Flows (up to 30 s)"
+_CANCELLED_NOTHING_STORED = "cancelled before any Flow finished; nothing stored"
 _SHORT = 12  # hex digits of a commit shown in a notice
 _CANCEL_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
 
@@ -121,10 +113,13 @@ class _JobHooks:
 
     run_id: str
     progress: Callable[[int, int, tuple[str, ...]], None]
+    # Keeps the report view as the Job's report, which the Dashboard links.
+    report: Callable[[dict[str, Any]], None]
     # Gets the exit status and the summary of a finished measurement; an MCP Job only.
     publish: Callable[[int, str], None] | None = None
-    # The session whose MCP Job this is; its Flow Jobs are filed under it. An MCP Job only.
-    session_key: str | None = None
+    # The agent whose MCP Job this is; its Flow Jobs record it too. An MCP Job only.
+    client: str | None = None
+    thread: str | None = None
 
 
 class MeasureRefusedError(Exception):
@@ -181,10 +176,15 @@ def run_measure(project_root: Path, request: MeasureRequest) -> int:
     Under an MCP ``measure`` Job the process is that Job, and writes no record of its own.
     Otherwise the run is a Standalone Job of its own.
     """
-    mcp_job = McpMeasureJob.find()
+    mcp_job = McpCommandJob.find(MEASURE_ENDPOINT)
     if mcp_job is not None:
         hooks = _JobHooks(
-            mcp_job.run_id, mcp_job.record_progress, mcp_job.publish_result, mcp_job.session_key
+            mcp_job.run_id,
+            mcp_job.record_progress,
+            mcp_job.publish_report,
+            mcp_job.publish_result,
+            mcp_job.client,
+            mcp_job.thread,
         )
         return _guarded(project_root, request, hooks)
     job = StandaloneJob.prepare(
@@ -198,7 +198,9 @@ def run_measure(project_root: Path, request: MeasureRequest) -> int:
         print("ERROR: no Main Booley Directory to store the measurement in", file=sys.stderr)
         return _with_rule(_EXIT_REFUSED)
     hooks = _JobHooks(
-        job.run_id, lambda finished, total, _running: job.record_progress(finished, total)
+        job.run_id,
+        lambda finished, total, _running: job.record_progress(finished, total),
+        job.publish_report,
     )
     try:
         return job.run(lambda: _guarded(project_root, request, hooks))
@@ -215,7 +217,12 @@ def _guarded(project_root: Path, request: MeasureRequest, hooks: _JobHooks) -> i
     code = _EXIT_REFUSED
     try:
         with _cancel_signals() as signals:
-            code = _measure(project_root, request, hooks, signals)
+            try:
+                code = _measure(project_root, request, hooks, signals)
+            except KeyboardInterrupt:
+                if signals.interruptible and hooks.publish is not None:
+                    hooks.publish(EXIT_CANCELLED, _CANCELLED_NOTHING_STORED)
+                raise
     except MeasureRefusedError as refusal:
         print(f"ERROR: {refusal}", file=sys.stderr)
     except Exception as failure:  # noqa: BLE001 — the command boundary: infrastructure failures
@@ -250,10 +257,10 @@ def _resolve_commit(project_root: Path, request: MeasureRequest) -> str:
     return commit
 
 
-def _key_of(project_root: Path, commit: str, paired_commit: str | None = None) -> KeyedCommit:
-    """The Measurement Key of *commit*, from the Booley Directory commit it was exported with."""
+def _key_of(project_root: Path, commit: str) -> KeyedCommit:
+    """The Measurement Key of *commit*; a refusal explains why it has none."""
     try:
-        return resolve_measurement_key(project_root, commit, booley_commit=paired_commit)
+        return resolve_measurement_key(project_root, commit)
     except (RulesNotVersionedError, ValueError, FileCommitError) as exc:
         raise MeasureRefusedError(str(exc)) from exc
 
@@ -264,10 +271,9 @@ class _Preflight:
 
     rules: MetricsRules  # scoped to the Target when ``--target`` is given
     scope: str | None  # the identity of the ``--target`` Target
-    protected: tuple[str, ...]
     toolchain: ToolchainFingerprint
     targets: list[str]
-    prepared: list[tuple[TableRules, PreparedChild]]
+    prepared: list[tuple[ChildPlan, PreparedChild]]
 
 
 def _run_hook(checkout: Path, main: Path, run_id: str) -> None:
@@ -320,7 +326,6 @@ def _preflight(
         scope = None
         if target is not None:
             rules, scope = _scoped(catalog, rules, target)
-        protected = protected_set(checkout)
         toolchain = collect_toolchain_fingerprint()
         targets = [handle.identity for handle in catalog.list()] if scope is None else [scope]
         prepared = prepare_children(
@@ -330,23 +335,22 @@ def _preflight(
             # Beside the Job's own log, so no child record names a path the scratch deletes.
             report_dir=standalone_log_root(main) / hooks.run_id / "children",
             timeout_s=None,
-            session_key=hooks.session_key,
+            client=hooks.client,
+            thread=hooks.thread,
         )
-    except (ValueError, FuseSocError) as exc:  # includes CheckoutFlowError, unpinnable inputs
+    except (ValueError, FuseSocError) as exc:  # includes CheckoutFlowError
         raise MeasureRefusedError(str(exc)) from exc
-    return _Preflight(rules, scope, protected, toolchain, targets, prepared)
+    return _Preflight(rules, scope, toolchain, targets, prepared)
 
 
 def _measure(
     project_root: Path, request: MeasureRequest, hooks: _JobHooks, signals: _CancelSignals
 ) -> int:
-    from booley.core.booley_dir import main_booley_dir_of
-
     commit = _resolve_commit(project_root, request)
     keyed = _key_of(project_root, commit)  # a refusal now saves the export
     for notice in _uncommitted_notices(project_root, commit):
         print(notice, file=sys.stderr)
-    main = main_booley_dir_of(project_root)
+    main = BooleyPaths.for_checkout(project_root).common_dir
     store = MeasurementStore(main)
     if not request.again and request.target is None:
         stored = _measured_run(store, keyed.key)
@@ -378,10 +382,19 @@ def _show(
         "(--again measures it again)",
         file=sys.stderr,
     )
-    view = run_view(project_root, store, stored, commit, base=request.base)
+    view = _reported(hooks, run_view(project_root, store, stored, commit, base=request.base))
     _publish(hooks, 0, view)  # before the print: a server that is gone cannot lose it
     _print_report(view, request)
     return 0
+
+
+def _reported(hooks: _JobHooks, view: dict[str, Any]) -> dict[str, Any]:
+    """Keep *view* as the Job's report and return it.
+
+    Its run is stored already, so a later failure to write or print it keeps the link.
+    """
+    hooks.report(view)
+    return view
 
 
 def _publish(hooks: _JobHooks, exit_code: int, view: dict[str, Any]) -> None:
@@ -402,8 +415,8 @@ def _is_head(project_root: Path, commit: str) -> bool:
     return commit == head
 
 
-def _has_tracked_changes(repository: Path, *paths: str) -> bool:
-    """Whether *repository* (limited to *paths* when given) has an uncommitted tracked change."""
+def _has_tracked_changes(repository: Path) -> bool:
+    """Whether *repository* has an uncommitted tracked change."""
     try:
         changes = raw_git(
             repository,
@@ -412,7 +425,6 @@ def _has_tracked_changes(repository: Path, *paths: str) -> bool:
             "-z",
             "--untracked-files=no",
             "--ignore-submodules=all",
-            *(("--", *paths) if paths else ()),
         )
     except FileCommitError:
         return False  # a note must never refuse a measurement or hide a stored run
@@ -420,25 +432,13 @@ def _has_tracked_changes(repository: Path, *paths: str) -> bool:
 
 
 def _uncommitted_notices(project_root: Path, commit: str) -> list[str]:
-    """What the measurement of *commit* leaves out of the live repositories; only for ``HEAD``."""
-    if not _is_head(project_root, commit):
+    """What the measurement of *commit* leaves out of the live repository; only for ``HEAD``."""
+    if not _is_head(project_root, commit) or not _has_tracked_changes(project_root):
         return []
-    notices: list[str] = []
-    if _has_tracked_changes(project_root):
-        notices.append(
-            "note: uncommitted changes in the working tree are not measured; "
-            f"this measures commit {commit[:_SHORT]}"
-        )
-    versioned = versioned_booley_dir(project_root)
-    if versioned is not None and _has_tracked_changes(versioned):
-        named = (
-            ", metrics.toml among them," if _has_tracked_changes(versioned, METRICS_FILE) else ""
-        )
-        notices.append(
-            f"note: uncommitted changes in the Booley Directory's repository{named} "
-            "are not measured; this measures with its HEAD commit"
-        )
-    return notices
+    return [
+        "note: uncommitted changes in the working tree are not measured; "
+        f"this measures commit {commit[:_SHORT]}"
+    ]
 
 
 def _print_drift(project_root: Path, commit: str, drift: Sequence[SubmoduleDrift]) -> None:
@@ -478,7 +478,7 @@ def _measure_commit(
         except CommitExportError as exc:
             raise MeasureRefusedError(f"the commit cannot be exported: {exc}") from exc
         _print_drift(project_root, commit, export.drift)
-        keyed = _key_of(project_root, commit, export.paired_commit)
+        keyed = _key_of(project_root, commit)
         rules = _load_rules(checkout, main, run_id)
         preflight = _preflight(checkout, main, hooks, rules, request.target)
         rules = preflight.rules
@@ -497,8 +497,7 @@ def _measure_commit(
         flow_reports = _flow_reports(outcome)  # read before the status: a late signal counts
         status = RunStatus.CANCELLED if signals.is_set() else outcome.status
         if status is RunStatus.CANCELLED and not any(t.finished for t in outcome.tables):
-            print("cancelled before any Flow finished; nothing stored", file=sys.stderr)
-            raise KeyboardInterrupt
+            _abort_unstored(hooks)
         run = MeasurementRun(
             run_id,
             keyed,
@@ -508,7 +507,7 @@ def _measure_commit(
             time.monotonic() - started,
             rules,
             preflight.toolchain,
-            preflight.protected,
+            (),
             tuple(table.run for table in outcome.tables),
             tuple(preflight.targets),
         )
@@ -520,8 +519,8 @@ def _measure_commit(
     build_view = _view_builder(project_root, main, stored, commit, request, preflight.scope)
     # A signal while storing leaves a complete run: the exit must agree with what is stored.
     if status is RunStatus.CANCELLED:
-        _report_cancelled(stored.run_id, build_view, request)
-    view = build_view()
+        _report_cancelled(stored, build_view, request, hooks)
+    view = _reported(hooks, build_view())
     write_markdown_report(view)
     code = measure_exit_code(
         result.verdict for table in outcome.tables for result in table.run.results
@@ -554,24 +553,44 @@ def _view_builder(
     )
 
 
+def _abort_unstored(hooks: _JobHooks) -> NoReturn:
+    """Publish and print the unstored-cancellation outcome, then end as a Ctrl-C."""
+    if hooks.publish is not None:
+        hooks.publish(EXIT_CANCELLED, _CANCELLED_NOTHING_STORED)
+    print(_CANCELLED_NOTHING_STORED, file=sys.stderr)
+    raise KeyboardInterrupt
+
+
 def _report_cancelled(
-    run_id: str, build_view: Callable[[], dict[str, Any]], request: MeasureRequest
+    stored: StoredRun,
+    build_view: Callable[[], dict[str, Any]],
+    request: MeasureRequest,
+    hooks: _JobHooks,
 ) -> NoReturn:
     """Report a cancelled run that is already stored, then end as a Ctrl-C.
 
     No failure to report may change the exit: the run is stored as cancelled.
     """
+    run_id = stored.run_id
     view = _best_effort(f"the report of cancelled run {run_id} cannot be built", build_view)
     if view is not None:
-        _report_view(run_id, view, request)
+        _report_view(run_id, view, request, hooks)
+    elif hooks.publish is not None:
+        hooks.publish(EXIT_CANCELLED, f"Run {run_id}: cancelled\nJSON: {stored.path}")
     raise KeyboardInterrupt
 
 
-def _report_view(run_id: str, view: dict[str, Any], request: MeasureRequest) -> None:
-    """Write the Markdown report of a cancelled run, then print it; each failure is a note."""
+def _report_view(
+    run_id: str, view: dict[str, Any], request: MeasureRequest, hooks: _JobHooks
+) -> None:
+    """Write the Markdown report of a cancelled run, publish its MCP summary, then print it."""
     _best_effort(
         f"the Markdown report of cancelled run {run_id} cannot be written",
         lambda: write_markdown_report(view),
+    )
+    _best_effort(
+        f"the MCP summary of cancelled run {run_id} cannot be published",
+        lambda: _publish(hooks, EXIT_CANCELLED, view),
     )
     _best_effort(
         f"the report of cancelled run {run_id} cannot be printed",
@@ -607,8 +626,8 @@ def _flow_reports(outcome: ChildrenOutcome) -> list[FlowReport]:
 def _is_report_artifact(path: Path) -> bool:
     """Whether *path* is a regular file (never a symlink) that is a Flow report, not bookkeeping.
 
-    A Flow keeps its live progress (``progress.json``) and, as hidden files, the progress lock and
-    the temporaries of an interrupted atomic write beside its reports. Any other top-level
+    A Flow keeps its live progress (``progress.json``) and, as hidden files, the
+    temporaries of an interrupted atomic write beside its reports. Any other top-level
     bookkeeping file a Flow adds must be hidden too, or it is stored as a report.
     """
     return (

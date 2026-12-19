@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import make_directories
 from booley.core.file_lock import active_child_lease_fd
 from booley.flows.eda_failures import find_missing_executable
 from booley.flows.job_resources import (
@@ -17,25 +21,24 @@ from booley.flows.job_resources import (
     ResourceLabel,
     record_command,
 )
-from booley.flows.sim.config import resolve_pre_sim_commands, resolve_run_cwd
+from booley.flows.sim.config import resolve_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
 from booley.flows.test_runs import TestRun
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
-from booley.runtime.endpoint_execution import OOM_STOPPED_MESSAGE, job_stopped_after_oom
+from booley.runtime.commit_export import measurement_git_refusal_marker, write_git_refusal
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV
-from booley.runtime.platform_paths import (
-    bash_bin,
-    kill_process_tree,
-    popen_new_group_kwargs,
-)
+from booley.runtime.platform_paths import bash_bin, kill_process_tree, popen_new_group_kwargs
+from booley.runtime.process_group import own_process_group, release_process_group
 from booley.runtime.python_artifacts import relocate_python_artifacts
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.domain import TargetHandle
 
 from .contract import PreSimEvidence, PreSimScopeStoppedError
+from .pre_sim_turn import pre_sim_turn
 
 TAIL_MAX_BYTES = 8192
 _KILL_DRAIN_TIMEOUT_S = 5  # how long a killed hook's pipes may stay open
+_GIT_REFUSAL_LOG_MAX_BYTES = 4096
+_GIT_REFUSAL_LINE_MAX_CHARS = 500
 
 
 def bounded_pre_sim_text(value: str | bytes | None) -> str:
@@ -54,7 +57,7 @@ def run_pre_sim_commands(
     resource_flags: tuple[str, ...],
     simulator_environment: Mapping[str, str] | None = None,
     commands: tuple[str, ...] | None = None,
-    run_cwd: str | None = None,
+    run_cwd: Path,
     working_directory: Path | None = None,
     expose_build_root: bool = True,
     test_runs: tuple[TestRun, ...] = (),
@@ -84,14 +87,39 @@ def run_pre_sim_commands(
         expose_build_root=expose_build_root,
         test_runs=test_runs,
     )
-    return _invoke_pre_sim(
-        resolved_commands,
-        test_names,
-        working_directory or root,
-        environment,
-        timeout_s,
-        (ResourceLabel(handle.selector, "sim_pre_run"), resource_flags),
-    )
+    # The hook's time limit starts after the turn, so waiting does not count against it.
+    with pre_sim_turn(handle, test_names) as turn_fds:
+        return _invoke_pre_sim(
+            resolved_commands,
+            test_names,
+            working_directory or root,
+            environment,
+            timeout_s,
+            (ResourceLabel(handle.selector, "sim_pre_run"), resource_flags),
+            turn_fds,
+        )
+
+
+def run_immutable_pre_sim(
+    fire: Callable[..., PreSimEvidence | None],
+    *,
+    publish: Callable[[PreSimEvidence], object],
+    guard: Callable[[], Callable[[], None]],
+) -> PreSimEvidence | None:
+    """Fire Pre-Sim Commands once under immutable build access.
+
+    *fire* is the caller's :func:`run_pre_sim_commands` call, left to be told
+    that the build root is not exposed. *guard* snapshots the state the firing
+    must not change and returns the check, which raises when it did. *publish*
+    receives a firing that ran, before the check. The check also runs when
+    nothing fired, so it refuses protected state that is already bad.
+    """
+    check = guard()
+    evidence = fire(expose_build_root=False)
+    if evidence is not None:
+        publish(evidence)
+    check()
+    return evidence
 
 
 def _pre_sim_environment(
@@ -101,13 +129,13 @@ def _pre_sim_environment(
     build_root: Path,
     eda_tool: str,
     simulator_environment: Mapping[str, str] | None,
-    run_cwd: str | None,
+    run_cwd: Path,
     expose_build_root: bool,
     test_runs: tuple[TestRun, ...] = (),
 ) -> dict[str, str]:
     """Build the Project-scoped environment for one hook firing."""
     root = handle.project_root
-    resolved_run_cwd = (root / (run_cwd or resolve_run_cwd(root))).resolve()
+    resolved_run_cwd = (root / run_cwd).resolve()
     environment = os.environ.copy()
     environment.update(simulator_environment or {})
     environment.update(
@@ -132,12 +160,14 @@ def _pre_sim_environment(
     try:
         # The checkout's own directory, not the selected one: a linked worktree
         # inside the Sandbox must not be handed the Main Booley Directory.
-        own_booley_dir = resolve_checkout_booley_dir(root)
+        paths = BooleyPaths.for_checkout(root)
+        # Creates ``build/`` with its ``.gitignore`` before a Pre-Sim Command
+        # writes ``$BOOLEY_DIR/build/pre-sim``.
+        cache_root = paths.build_path(booley_dir_parts.PYTHON_ARTIFACTS)
     except (OSError, RuntimeError, ValueError):
         cache_root = build_root / "python-artifacts"
     else:
-        environment["BOOLEY_DIR"] = str(own_booley_dir)
-        cache_root = own_booley_dir / ".runtime" / "python-artifacts"
+        environment["BOOLEY_DIR"] = str(paths.checkout_dir)
     scope = f"pre-sim:{handle.selector}:{resolved_run_cwd}:{' '.join(test_names)}"
     return relocate_python_artifacts(environment, cache_root, pytest_scope=scope)
 
@@ -183,24 +213,23 @@ def _invoke_pre_sim(
     environment: Mapping[str, str],
     timeout_s: int,
     resource: tuple[ResourceLabel, tuple[str, ...]],
+    turn_fds: tuple[int, ...] = (),
 ) -> PreSimEvidence:
     """Execute one prepared hook and normalize its result."""
-    if job_stopped_after_oom():
-        # A failure, not a stopped scope: the Simulation Record must not end cancelled.
-        return PreSimEvidence(commands, test_names, "failed", 0.0, OOM_STOPPED_MESSAGE)
     started = time.monotonic()
     try:
         lease_fd = active_child_lease_fd()
-        child_kwargs = (
-            {"pass_fds": (lease_fd,)} if os.name != "nt" and lease_fd is not None else {}
-        )
-        command = [bash_bin(), "-c", "\n".join(("set -e", *commands))]
+        # The hook inherits its turn, so a killed Booley process keeps it while the hook runs.
+        inherited = turn_fds if lease_fd is None else (lease_fd, *turn_fds)
+        child_kwargs = {"pass_fds": inherited} if os.name != "nt" and inherited else {}
+        command = [bash_bin(), "-c", _pre_sim_script(commands, None)]
         result = _run_pre_sim_process(
             command,
             cwd=root,
             env=environment,
             timeout=timeout_s,
             resource=resource,
+            pre_sim_commands=commands,
             **child_kwargs,
         )
     except subprocess.TimeoutExpired as exc:
@@ -250,7 +279,49 @@ def _completed_pre_sim_evidence(
     )
 
 
-def _run_pre_sim_process(command, *, cwd, env, timeout, resource, **child_kwargs):
+def _prepare_measurement_git_probe(tmp_dir: Path, env: dict[str, str]) -> Path:
+    """Prepend a firing-private measurement ``git`` shim whose log survives env scrubbing."""
+    firing_bin = tmp_dir / "git-bin"
+    make_directories(firing_bin)
+    firing_log = tmp_dir / "git-refusal.log"
+    write_git_refusal(firing_bin, log_file=firing_log)
+    existing_path = env.get("PATH") or os.defpath
+    env["PATH"] = os.pathsep.join([str(firing_bin), existing_path])
+    return firing_log
+
+
+def _pre_sim_script(commands: tuple[str, ...], firing_log: Path | None) -> str:
+    """Build the ``bash -c`` script, resetting *firing_log* before each command entry."""
+    if firing_log is None:
+        return "\n".join(("set -e", *commands))
+    reset = f": >| {shlex.quote(str(firing_log))}"
+    lines = ["set -e"]
+    for command in commands:
+        lines.append(reset)
+        lines.append(command)
+    return "\n".join(lines)
+
+
+def _record_pre_sim_git_refusal(marker: Path, firing_log: Path) -> None:
+    """Append the first refused ``git`` call from *firing_log* to the child runtime *marker*."""
+    try:
+        with firing_log.open("rb") as handle:
+            raw = handle.read(_GIT_REFUSAL_LOG_MAX_BYTES)
+    except FileNotFoundError:
+        return
+    if not raw:
+        return
+    text = raw.decode("utf-8", errors="replace")
+    line = next((entry.strip() for entry in text.splitlines() if entry.strip()), "")
+    if not line:
+        return
+    with marker.open("a", encoding="utf-8") as handle:
+        handle.write(f"{line[:_GIT_REFUSAL_LINE_MAX_CHARS]}\n")
+
+
+def _run_pre_sim_process(
+    command, *, cwd, env, timeout, resource, pre_sim_commands=None, **child_kwargs
+):
     from booley.flows.terminal_progress import current_progress
 
     scope = current_supervised_execution()
@@ -262,6 +333,15 @@ def _run_pre_sim_process(command, *, cwd, env, timeout, resource, **child_kwargs
     supervised_env = {**env, **monitor.temp_env()}
     if scope is not None and scope.execution_id is not None:
         supervised_env[RUNTIME_EXECUTION_ENV] = str(scope.execution_id)
+    marker = measurement_git_refusal_marker(env) if pre_sim_commands is not None else None
+    firing_log = (
+        _prepare_measurement_git_probe(monitor.tmp_dir, supervised_env)
+        if marker is not None and monitor.tmp_dir is not None
+        else None
+    )
+    if pre_sim_commands is not None and firing_log is not None:
+        command = [bash_bin(), "-c", _pre_sim_script(pre_sim_commands, firing_log)]
+    process = None
     try:
         process = MeasuredPopen(
             command,
@@ -275,10 +355,16 @@ def _run_pre_sim_process(command, *, cwd, env, timeout, resource, **child_kwargs
             **popen_new_group_kwargs(),
             **child_kwargs,
         )
-        return _await_pre_sim(
+        own_process_group(process)
+        completed = _await_pre_sim(
             process, command, timeout, monitor, (scope, current_progress(), resource)
         )
+        if marker is not None and firing_log is not None and completed.returncode != 0:
+            _record_pre_sim_git_refusal(marker, firing_log)
+        return completed
     finally:
+        if process is not None:
+            release_process_group(process)
         monitor.finish()  # stops the sampling thread, also when the spawn failed
         if monitor.tmp_dir is not None:
             shutil.rmtree(monitor.tmp_dir, ignore_errors=True)
@@ -327,8 +413,11 @@ def _await_pre_sim(process, command, timeout, monitor, owners):
                 timed_out=timed_out,
                 duration_s=time.monotonic() - started,
             )
-            # The kill is the attempt's: a work item's requeues only that item (ADR 0087).
-            blame_own_oom_kill(measurement, result, scope)
+            # The kill is the attempt's: a work item's fails only that item (ADR 0087).
+            cmd_name = label.name_command("Pre-Sim Command")
+            blame_own_oom_kill(
+                measurement, result, scope, cmd_name, flow="sim", label=label, flags=flags
+            )
             record_command("sim", label, flags, measurement, result)
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
@@ -366,4 +455,4 @@ def _reap_pre_sim(process):
         return None, None
 
 
-__all__ = ["run_pre_sim_commands"]
+__all__ = ["run_immutable_pre_sim", "run_pre_sim_commands"]

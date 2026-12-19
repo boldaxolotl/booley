@@ -10,9 +10,7 @@ never edited here; a test that needs one at the current layout copies its bytes.
 
 from __future__ import annotations
 
-import gzip
 import json
-import types
 from pathlib import Path
 from typing import Any
 
@@ -20,33 +18,34 @@ import pytest
 
 from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError, read_coverage_record
 from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.coverage_record_store import (
-    CoverageRecordStoreError,
-    load_coverage_record,
-    load_coverage_record_bytes,
-)
+from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReferenceError,
-    authenticate_coverage_record_owner,
     decode_coverage_record_reference,
     resolve_coverage_record_reference,
 )
+from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
+from booley.flows.sim.coverage_sqlite import load_coverage_record, load_coverage_record_bytes
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import canonical_json_bytes
-from booley.harness import booley as cli
+from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.coverage_analysis import CoverageAnalysisError as AnalystError
 from booley.specialists.coverage_analysis import CoverageAnalyzer
 from tests.flows.sim.coverage_record_test_support import decode_document
-from tests.flows.sim.simulation_record_test_support import CoverageInvocation, coverage_invocation
+from tests.flows.sim.simulation_record_test_support import (
+    CoverageInvocation,
+    committed_results,
+    coverage_invocation,
+)
 from tests.flows.sim.test_coverage_record import _valid_document
 from tests.flows.sim.test_coverage_record_store import TARGET, _evaluated_coverage_record
 from tests.flows.sim.test_simulation_record_unsupported_formats import (
     _assert_refused,
     _assert_unsupported_type,
 )
-from tests.flows.sim.test_simulation_record_unsupported_formats import (
-    reports as _reports_fixture,
-)
+from tests.flows.sim.test_simulation_record_unsupported_formats import reports as _reports_fixture
 from tests.harness.test_coverage_cli import _booley
+from tests.sandbox_venue_fake import place
 
 # The report-root fixture of the Part 1 tests, collected here under the same name.
 reports = _reports_fixture
@@ -65,7 +64,7 @@ _OLD_RECORD = "booley.coverage-campaign/v5"
 _OLD_REFERENCE = "booley.coverage-campaign-reference/v1"
 _RECORD = "booley.coverage-record/v1"
 _REFERENCE = "booley.coverage-record-reference/v1"
-_POINTS = "booley.coverage-points/v2"
+_POINTS = "booley.coverage-sqlite/v1"
 _NO_FACTS = {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
 
 
@@ -74,7 +73,8 @@ def _json(path: Path) -> dict[str, Any]:
 
 
 def _rewrite(path: Path, raw: bytes) -> None:
-    path.chmod(0o600)
+    if path.exists():
+        path.chmod(0o600)
     path.write_bytes(raw)
 
 
@@ -113,7 +113,8 @@ def _install_0_4_0_record(run: CoverageInvocation) -> None:
     reference = _current_reference(run)
     reference["coverage_record"].update(bytes=len(manifest), sha256=content_digest(manifest))
     _rewrite(run.coverage_record_path, manifest)
-    _rewrite(run.coverage_record_path.with_name("coverage-points.jsonl.gz"), points)
+    run.coverage_record_path.with_name("coverage.sqlite").unlink(missing_ok=True)
+    run.coverage_record_path.with_name("coverage-points.jsonl.gz").write_bytes(points)
     _rewrite(run.public, canonical_json_bytes(reference))
 
 
@@ -137,7 +138,7 @@ def test_a_coverage_run_writes_coverage_record_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = coverage_invocation(tmp_path, monkeypatch)
-    simulation_record_id = _json(run.target / "record" / "manifest.json")["simulation_record_id"]
+    simulation_record_id = _json(run.target / "simulation.json")["simulation_record_id"]
 
     reference = _current_reference(run)
     assert reference["simulation_record_id"] == simulation_record_id
@@ -151,24 +152,31 @@ def test_a_coverage_run_writes_coverage_record_names(
 
     assert record["$schema"] == _RECORD
     assert record["point_store"]["$schema"] == _POINTS
+    assert record["point_store"]["path"] == "coverage.sqlite"
+    assert record["point_store"]["encoding"] == "sqlite3"
     assert "campaign_id" not in record
-    with gzip.open(run.coverage_record_path.with_name("coverage-points.jsonl.gz")) as stream:
-        header = json.loads(stream.readline())
-    assert header == {
-        "$schema": _POINTS,
-        "coverage_record_id": record["coverage_record_id"],
-        "target_identity": record["target"]["identity"],
-    }
+    sqlite_path = run.coverage_record_path.with_name("coverage.sqlite")
+    assert sqlite_path.is_file()
+    assert not run.coverage_record_path.with_name("coverage-points.jsonl.gz").exists()
+    assert record["point_store"]["bytes"] == sqlite_path.stat().st_size
+    assert record["point_store"]["sha256"] == content_digest(sqlite_path.read_bytes())
 
     # The Simulation result names the nested record under the Coverage Record evidence kind.
-    (result,) = run.target.glob("record/work-items/*/result.json")
-    kinds = {item["kind"] for item in _json(result)["evidence"]}
+    result = committed_results(SimulatorBundleStore(run.target / "record"))[
+        reference["simulation_work_item_id"]
+    ]
+    evidence = result["evidence"]
+    kinds = {item["kind"] for item in evidence}
     assert "coverage_record_manifest" in kinds
     assert "coverage_campaign_manifest" not in kinds
+    point_store_evidence = [item for item in evidence if item["kind"] == "coverage_point_store"]
+    assert len(point_store_evidence) == 1
+    assert point_store_evidence[0]["path"].endswith("coverage.sqlite")
+    assert point_store_evidence[0]["sha256"] == record["point_store"]["sha256"]
 
 
 def test_the_coverage_analysis_report_names_the_coverage_record(tmp_path: Path) -> None:
-    from booley.flows.sim.coverage_record_store import publish_coverage_record
+    from booley.flows.sim.coverage_sqlite import publish_coverage_record
 
     # A stored Coverage Record: the report carries its manifest and point store digest.
     paths = publish_coverage_record(tmp_path, _evaluated_coverage_record(1, 2, 50))
@@ -263,9 +271,7 @@ def test_a_0_4_0_coverage_record_is_refused_naming_its_invocation(reports: Path)
     assert "delete its Simulation invocation directory" in str(unlocated.value)
 
 
-def test_a_0_4_0_coverage_record_reference_is_refused_naming_its_invocation(
-    reports: Path,
-) -> None:
+def test_a_0_4_0_coverage_record_reference_is_refused_naming_its_invocation(reports: Path) -> None:
     raw = _0_4_0_reference()
 
     # The decoder sees bytes only, so it cannot name a directory.
@@ -321,7 +327,7 @@ def test_booley_coverage_reports_a_0_4_0_reference_as_older(
     _current_reference(run)
     _rewrite(run.public, _0_4_0_reference())
     # A host terminal: no Sandbox or Project is present.
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: False)
+    place(monkeypatch, RuntimeLocation.HOST)
 
     code, _out, err = _booley(monkeypatch, capsys, "coverage", "uncovered", str(run.public))
 
@@ -335,7 +341,6 @@ def test_booley_coverage_reports_a_0_4_0_reference_as_older(
 def _record_alias_refusals(run: CoverageInvocation) -> list[str]:
     """Refusals of a Coverage Record that keeps an old key or point store schema."""
     record_path = run.coverage_record_path
-    points_path = record_path.with_name("coverage-points.jsonl.gz")
     record = _json(record_path)
     assert record["$schema"] == _RECORD
     refusals: list[str] = []
@@ -347,43 +352,14 @@ def _record_alias_refusals(run: CoverageInvocation) -> list[str]:
         load_coverage_record_bytes(record_path, canonical_json_bytes(aliased))
     refusals.append(str(keyed.value))
 
-    # The old point store schema in the manifest.
-    stale_store = json.loads(json.dumps(record))
-    stale_store["point_store"]["$schema"] = "booley.coverage-points/v1"
-    with pytest.raises(CoverageRecordStoreError) as stale:
-        load_coverage_record_bytes(record_path, canonical_json_bytes(stale_store))
-    refusals.append(str(stale.value))
-
-    # The old identity key in the point store header.
-    genuine_points = points_path.read_bytes()
-    with gzip.open(points_path) as stream:
-        lines = stream.read().splitlines(keepends=True)
-    old_header = {
-        "$schema": _POINTS,
-        "campaign_id": record["coverage_record_id"],
-        "target_identity": record["target"]["identity"],
-    }
-    points_path.write_bytes(
-        gzip.compress(canonical_json_bytes(old_header) + b"".join(lines[1:]), mtime=0)
-    )
-    with pytest.raises(CoverageRecordStoreError) as header:
-        load_coverage_record_bytes(record_path, record_path.read_bytes())
-    refusals.append(str(header.value))
-    points_path.write_bytes(genuine_points)
-
-    # The old point store schema in the header, under the new identity key.
-    old_schema_header = {
-        "$schema": "booley.coverage-points/v1",
-        "coverage_record_id": record["coverage_record_id"],
-        "target_identity": record["target"]["identity"],
-    }
-    points_path.write_bytes(
-        gzip.compress(canonical_json_bytes(old_schema_header) + b"".join(lines[1:]), mtime=0)
-    )
-    with pytest.raises(CoverageRecordStoreError) as old_schema:
-        load_coverage_record_bytes(record_path, record_path.read_bytes())
-    refusals.append(str(old_schema.value))
-    points_path.write_bytes(genuine_points)
+    # Legacy gzip point store schemas in the manifest are refused as unsupported.
+    for legacy_schema in ("booley.coverage-points/v1", "booley.coverage-points/v2"):
+        stale_store = json.loads(json.dumps(record))
+        stale_store["point_store"]["$schema"] = legacy_schema
+        with pytest.raises(CoverageRecordStoreError) as stale:
+            load_coverage_record_bytes(record_path, canonical_json_bytes(stale_store))
+        assert stale.value.code == "COV_SCHEMA_VERSION_UNSUPPORTED"
+        refusals.append(str(stale.value))
     return refusals
 
 
@@ -404,30 +380,30 @@ def _reference_alias_refusals(reference: dict[str, Any]) -> list[str]:
     return refusals
 
 
-def _evidence_kind_refusal(run: CoverageInvocation, monkeypatch: pytest.MonkeyPatch) -> str:
+def _evidence_kind_refusal(run: CoverageInvocation) -> str:
     """The refusal when the enclosing result names the nested record by the old evidence kind."""
     resolved = resolve_coverage_record_reference(run.public)
     genuine = authenticate_coverage_record_owner(resolved)
-    evidence = genuine.result.document["evidence"]
+    evidence = genuine.result["evidence"]
+    assert isinstance(evidence, list)
     assert any(item["kind"] == "coverage_record_manifest" for item in evidence)
-    forged = types.SimpleNamespace(
-        manifest=genuine.manifest,
-        manifest_sha256=genuine.manifest_sha256,
-        result=types.SimpleNamespace(
-            document={
-                **genuine.result.document,
-                "evidence": [
-                    {**item, "kind": "coverage_campaign_manifest"}
-                    if item["kind"] == "coverage_record_manifest"
-                    else item
-                    for item in evidence
-                ],
-            }
-        ),
-    )
-    monkeypatch.setattr("booley.flows.sim.record.authenticate_work_item", lambda *_a, **_k: forged)
-    with pytest.raises(CoverageRecordReferenceError, match="disagrees with reference") as kind:
-        authenticate_coverage_record_owner(resolved)
+    sim_path = genuine.simulation_path
+    original = sim_path.read_bytes()
+    doc = json.loads(original)
+    for item in doc["checkpoint"]["work_item_states"]:
+        if item["work_item_id"] == genuine.work_item_id:
+            item["result"]["evidence"] = [
+                {**ev, "kind": "coverage_campaign_manifest"}
+                if ev["kind"] == "coverage_record_manifest"
+                else ev
+                for ev in item["result"]["evidence"]
+            ]
+    sim_path.write_text(json.dumps(doc), encoding="utf-8")
+    try:
+        with pytest.raises(CoverageRecordReferenceError, match="disagrees with reference") as kind:
+            authenticate_coverage_record_owner(resolved)
+    finally:
+        sim_path.write_bytes(original)
     return str(kind.value)
 
 
@@ -439,7 +415,7 @@ def test_old_coverage_record_names_are_not_aliases(
     refusals = [
         *_record_alias_refusals(run),
         *_reference_alias_refusals(reference),
-        _evidence_kind_refusal(run, monkeypatch),
+        _evidence_kind_refusal(run),
     ]
 
     assert refusals

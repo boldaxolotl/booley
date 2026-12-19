@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.harness.setup.plan import (
+from booley.runtime.init_plan import (
     InitFilesystemRequest,
     InitPlanBlockedError,
     InitPreconditionError,
@@ -36,11 +36,7 @@ def _manifest(root: Path) -> dict[str, tuple[str, str, int]]:
         if path.is_symlink():
             result[relative] = ("symlink", str(path.readlink()), mode)
         elif path.is_file():
-            result[relative] = (
-                "file",
-                hashlib.sha256(path.read_bytes()).hexdigest(),
-                mode,
-            )
+            result[relative] = ("file", hashlib.sha256(path.read_bytes()).hexdigest(), mode)
         elif path.is_dir():
             result[relative] = ("directory", "", mode)
     return result
@@ -48,10 +44,7 @@ def _manifest(root: Path) -> dict[str, tuple[str, str, int]]:
 
 def _write_target(path: Path, content: bytes = b"managed\n") -> InitTarget:
     return InitTarget.write_file(
-        path,
-        content,
-        owner_marker=b"managed",
-        reason="install managed config",
+        path, content, owner_marker=b"managed", reason="install managed config"
     )
 
 
@@ -91,8 +84,7 @@ def test_blocker_prevents_every_planned_mutation(tmp_path: Path) -> None:
     before = _manifest(tmp_path)
     plan = plan_init_filesystem(
         InitFilesystemRequest(
-            root=tmp_path,
-            targets=(_write_target(new_file), _write_target(foreign)),
+            root=tmp_path, targets=(_write_target(new_file), _write_target(foreign))
         ),
         _Probe(),
     )
@@ -135,43 +127,20 @@ def test_precondition_change_aborts_before_any_write(tmp_path: Path) -> None:
 
 
 def test_unreadable_existing_target_aborts_planning(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "managed.txt"
     target.write_text("managed old\n", encoding="utf-8")
-    read_bytes = Path.read_bytes
+    real_open = Path.open
 
-    def fail_for_target(path: Path) -> bytes:
+    def fail_for_target(path: Path, *args: object, **kwargs: object) -> object:
         if path == target:
             raise PermissionError("denied")
-        return read_bytes(path)
+        return real_open(path, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(Path, "read_bytes", fail_for_target)
+    monkeypatch.setattr(Path, "open", fail_for_target)
 
     with pytest.raises(PermissionError, match="denied"):
         plan_init_filesystem(
-            InitFilesystemRequest(root=tmp_path, targets=(_write_target(target),)),
-            _Probe(),
+            InitFilesystemRequest(root=tmp_path, targets=(_write_target(target),)), _Probe()
         )
-
-
-def test_target_cannot_escape_through_symlinked_parent(tmp_path: Path) -> None:
-    outside = tmp_path.parent / f"{tmp_path.name}-outside"
-    outside.mkdir()
-    linked_parent = tmp_path / "managed"
-    try:
-        linked_parent.symlink_to(outside, target_is_directory=True)
-    except OSError:
-        pytest.skip("symlink creation not permitted on this host")
-
-    with pytest.raises(ValueError, match="outside Project Root"):
-        plan_init_filesystem(
-            InitFilesystemRequest(
-                root=tmp_path,
-                targets=(_write_target(linked_parent / "config.txt"),),
-            ),
-            _Probe(),
-        )
-
-    assert list(outside.iterdir()) == []

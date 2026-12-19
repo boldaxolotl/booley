@@ -1,9 +1,12 @@
-"""Shared builders and fakes for the Simulation Record suites."""
+"""Shared builders and fakes for the Simulation Record suites: its executor, execution, sizing,
+admission endpoint and record publication.
+"""
 
 from __future__ import annotations
 
 import copy
 import hashlib
+import itertools
 import json
 import os
 import shutil
@@ -23,27 +26,32 @@ import pytest
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext, _Claim
 from booley.flows.sim.build_session import TargetCompileSurface
+from booley.flows.sim.config import own_run_cwd
 from booley.flows.sim.coverage_invocation import (
     CoverageInvocationRequest,
     prepare_coverage_invocation,
 )
 from booley.flows.sim.execution.contract import (
     SimulationArtifactEvidence,
-    SimulationInfrastructureFailure,
     SimulationPreview,
     SimulationTargetOutcome,
     SimulationTestOutcome,
 )
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record import (
+    CheckpointRecovery,
+    SimulationCheckpointWriter,
+    recover_simulation_checkpoint,
+)
 from booley.flows.sim.record import capacity as simulation_record_capacity
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
 from booley.flows.sim.record.codec import (
     RESULT_SCHEMA,
     canonical_json_bytes,
     decode_bundle_build_attempt,
     decode_bundle_build_result,
-    decode_simulation_attempt,
-    decode_simulation_result,
-    encode_simulation_record_manifest,
+    encode_simulation_record_document,
 )
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -53,45 +61,28 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordRecoveryStatus,
     WorkExecutionRequest,
 )
-from booley.flows.sim.record.coverage_execution import (
-    CoverageAggregateExecutor,
-)
+from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.facts import ACCEPTANCE_FACTS_SCHEMA, AcceptanceFacts
 from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import (
+    SimulationAttempt,
     SimulationRecordManifest,
     SimulationResult,
     create_simulation_record_plan,
 )
-from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
-from booley.flows.sim.record.resume import (
-    ValidatedManifestNode,
-    ValidatedResumeManifest,
-    ValidatedTargetBinding,
-)
-from booley.flows.sim.record.scheduler import (
-    ScheduledAttempt,
-)
-from booley.flows.sim.record.serial_execution import (
-    OrdinaryHdlSerialExecutor,
-)
-from booley.flows.sim.record.store import SimulationRecordStore
+from booley.flows.sim.record.planning import PLAN_FIELDS, finalize_manifest, manifest_digest
+from booley.flows.sim.record.scheduler import ScheduledAttempt
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.test_runs import TestRun, build_test_run, discovered_test_run
-from booley.runtime.execution_records import (
-    ExecutionId,
-)
-from booley.runtime.job_slots import (
-    CLASS_MEMORY,
-    MemoryClaim,
-    SlotStore,
-    SlotToken,
-)
+from booley.runtime.execution_records import ExecutionId
+from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore, SlotToken
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
+from tests.booley_checkouts_support import commit_all, init_repo
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import (
+    _TARGET_TESTS,
     _manifest,
     _selection_test_runs,
     _sha,
@@ -99,13 +90,73 @@ from tests.flows.sim.test_simulation_record_manifest_codec import (
 from tests.time_budget import hang_guard_s
 
 
+def publish_record(
+    directory: Path, manifest: SimulationRecordManifest, project_root: Path
+) -> SimulatorBundleStore:
+    """Publish a record as a run does: its root, then the checkpoint holding *manifest*."""
+    store = SimulatorBundleStore(directory)
+    store.ensure_root()
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, checkout_root=project_root
+    ).publish_initial()
+    return store
+
+
+def recovery_of(store: SimulatorBundleStore) -> CheckpointRecovery:
+    """What ``simulation.json`` says about each work item of *store*'s record."""
+    return recover_simulation_checkpoint(store.root.parent / "simulation.json")
+
+
+def committed_results(store: SimulatorBundleStore) -> dict[str, Mapping[str, Any]]:
+    """The results ``simulation.json`` holds for *store*'s record, by work item."""
+    return {
+        item.work_item_id: cast(Mapping[str, Any], item.result)
+        for item in recovery_of(store).items
+        if item.state == "complete" and item.result is not None
+    }
+
+
+def recorded_manifest(store: SimulatorBundleStore) -> SimulationRecordManifest:
+    """The manifest ``simulation.json`` holds for *store*'s record."""
+    return recovery_of(store).plan
+
+
+def handed_results(monkeypatch: pytest.MonkeyPatch) -> list[SimulationResult]:
+    """Collect each full result the coordinator hands the checkpoint.
+
+    The checkpoint omits ``build_result``, ``bundle_verification`` and ``runtime_inputs``,
+    so tests of those read the in-memory result.
+    """
+    handed: list[SimulationResult] = []
+    record_result = SimulationCheckpointWriter.record_result
+
+    def collect(writer: SimulationCheckpointWriter, work_item_id: str, result: SimulationResult):
+        record_result(writer, work_item_id, result)
+        handed.append(result)
+
+    monkeypatch.setattr(SimulationCheckpointWriter, "record_result", collect)
+    return handed
+
+
+def announced_attempts(monkeypatch: pytest.MonkeyPatch) -> list[Mapping[str, Any]]:
+    """Collect each attempt the executor announces to the checkpoint.
+
+    ``simulation.json`` keeps only the attempt of an unfinished work item.
+    """
+    announced: list[Mapping[str, Any]] = []
+    record_active_attempt = SimulationCheckpointWriter.record_active_attempt
+
+    def collect(writer: SimulationCheckpointWriter, attempt: SimulationAttempt) -> None:
+        record_active_attempt(writer, attempt)
+        announced.append(attempt.document)
+
+    monkeypatch.setattr(SimulationCheckpointWriter, "record_active_attempt", collect)
+    return announced
+
+
 def _recovery_status(tmp_path: Path) -> SimulationRecordRecoveryStatus:
     return SimulationRecordRecoveryStatus(
-        tmp_path / "manifest.json",
-        "sha256:" + "1" * 64,
-        (),
-        (),
-        (),
+        tmp_path / "manifest.json", "sha256:" + "1" * 64, (), (), ()
     )
 
 
@@ -167,7 +218,7 @@ def _recorded_simulation_record(
     directory = Path(tempfile.mkdtemp(prefix="recorded-record-", dir=root))
     manifest = _hdl_plan(directory, tuple((run,) for run in runs), required).manifest
     manifest_path = directory / "manifest.json"
-    manifest_path.write_bytes(encode_simulation_record_manifest(manifest))
+    manifest_path.write_bytes(canonical_json_bytes(manifest.document))
     return _RecordedSimulationRecord(manifest_path, manifest)
 
 
@@ -196,6 +247,22 @@ def _acceptance_facts(manifest_sha256: str) -> dict[str, object]:
         "observations": [],
         "coverage_reference": None,
     }
+
+
+def outcome_stub(selector: str, **fields: object) -> SimpleNamespace:
+    """An outcome the presentation reads through its typed view, for hand-built cases."""
+    facts = _acceptance_facts("")
+    target = {**cast(dict[str, object], facts["target"]), "selector": selector}
+    return SimpleNamespace(
+        **{
+            "target": target,
+            "target_root": None,
+            "acceptance_facts": SimpleNamespace(document=facts),
+            "coverage_reference": None,
+            "diagnostics": (),
+            **fields,
+        }
+    )
 
 
 def _observation(test: str | None) -> dict[str, object]:
@@ -267,8 +334,6 @@ def _simulation_outcome(
         )
     )
     return SimulationRecordOutcome(
-        recorded.manifest_path,
-        tmp_path / "summary.json",
         facts.document["target"],  # type: ignore[arg-type]
         tuple(facts.document["observations"]),  # type: ignore[arg-type]
         "pass" if passing else "fail",
@@ -277,6 +342,8 @@ def _simulation_outcome(
         facts,
         acceptance_ready,
         _recovery_status(tmp_path),
+        manifest=recorded.manifest,
+        target_root=recorded.manifest_path.parent,
     )
 
 
@@ -318,18 +385,21 @@ def _two_item_manifest() -> object:
     return _named_manifest(("alpha", "beta"))
 
 
-def _named_manifest(names: tuple[str, ...]) -> object:
+def _named_manifest(
+    names: tuple[str, ...], run_cwd: tuple[str, ...] = ("runs/{test}/{attempt}", "templated")
+) -> object:
+    configured, kind, *view = run_cwd  # an optional third value is the in-directory ``cwd``
     document = _manifest()
     document.pop("fingerprints")
     document["workload"]["run_cwd"] = {  # type: ignore[index]
-        "configured": "runs/{test}/{attempt}",
-        "kind": "templated",
-        "placeholders": ["test", "attempt"],
+        "configured": configured,
+        "kind": kind,
+        "placeholders": [
+            name for name in ("record", "test", "attempt") if "{" + name in configured
+        ],
+        **({"cwd": view[0]} if view else {}),
     }
-    runtime_identity = {
-        "source_artifact_path": "input.bin",
-        "destination": "inputs/input.bin",
-    }
+    runtime_identity = {"source_artifact_path": "input.bin", "destination": "inputs/input.bin"}
     document["workload"]["runtime_inputs"] = [  # type: ignore[index]
         {
             "declaration_id": "sha256:"
@@ -341,6 +411,7 @@ def _named_manifest(names: tuple[str, ...]) -> object:
     document["required_suite"] = {
         "names": list(names),
         "default_invocation": False,
+        "target_tests": _TARGET_TESTS,
         "source_path": "tests.toml",
         "source_bytes": len(suite_raw),
         "source_sha256": "sha256:" + hashlib.sha256(suite_raw).hexdigest(),
@@ -348,7 +419,7 @@ def _named_manifest(names: tuple[str, ...]) -> object:
     target = document["target"]
     variant = document["build_variants"][0]  # type: ignore[index]
     document["work_items"] = [
-        _work_item(ordinal, name, target, variant["build_variant_id"])
+        _work_item(ordinal, name, target, variant["build_variant_id"], run_cwd)
         for ordinal, name in enumerate(names)
     ]
     return finalize_manifest(document)
@@ -402,7 +473,13 @@ def _single_item_selection_manifest(kind: str, names: tuple[str, ...]) -> object
     return finalize_manifest(document)
 
 
-def _work_item(ordinal: int, name: str, target: object, variant_id: object) -> dict:
+def _work_item(
+    ordinal: int,
+    name: str,
+    target: object,
+    variant_id: object,
+    run_cwd: tuple[str, ...] = ("runs/{test}/{attempt}", "templated"),
+) -> dict:
     identity = {
         "ordinal": ordinal,
         "kind": "ordinary_hdl",
@@ -414,9 +491,10 @@ def _work_item(ordinal: int, name: str, target: object, variant_id: object) -> d
         "arguments": [name],
         "build_variant_id": variant_id,
         "run_directory": {
-            "configured": "runs/{test}/{attempt}",
-            "kind": "templated",
-            "collision_template": "runs/test/attempt",
+            "configured": run_cwd[0],
+            "kind": run_cwd[1],
+            "collision_template": run_cwd[0].replace("{", "").replace("}", ""),
+            **({"cwd": run_cwd[2]} if len(run_cwd) > 2 else {}),
         },
     }
     fingerprint = _sha(identity)
@@ -429,20 +507,13 @@ def _work_item(ordinal: int, name: str, target: object, variant_id: object) -> d
 
 def _handle(project: Path) -> SimpleNamespace:
     return SimpleNamespace(
-        identity="acme:lib:dut:1#sim",
-        project_root=project,
-        selector="sim",
-        eda_tool="icarus",
+        identity="acme:lib:dut:1#sim", project_root=project, selector="sim", eda_tool="icarus"
     )
 
 
 def _failed_shared_executor(
-    build_root: Path,
-    counters: dict[str, int],
-    on_compile: Callable[[], None] | None = None,
-    *,
-    infrastructure: bool = False,
-) -> OrdinaryHdlSerialExecutor:
+    build_root: Path, counters: dict[str, int]
+) -> SimulationRecordExecutor:
     build_root.mkdir()
 
     class FailedGroup:
@@ -456,20 +527,10 @@ def _failed_shared_executor(
 
         def compile(self):
             counters["compile"] += 1
-            if on_compile is not None:
-                on_compile()
             return SimpleNamespace(passed=False)
 
         def finish_build_failure(self):
-            outcome = _failed_shared_outcome()
-            if not infrastructure:
-                return outcome
-            return replace(
-                outcome,
-                infrastructure_failure=SimulationInfrastructureFailure(
-                    "spawn", "the compiler was killed"
-                ),
-            )
+            return _failed_shared_outcome()
 
         def launch_bundle(self, *_args, **_kwargs):
             counters["launch"] += 1
@@ -480,7 +541,7 @@ def _failed_shared_executor(
         def ordinary_group(self, _handle, _names, _test_runs=None):
             yield FailedGroup()
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: FailedExecution(),  # type: ignore[arg-type,return-value]
     )
@@ -507,11 +568,8 @@ def _failed_shared_outcome() -> SimulationTargetOutcome:
     )
 
 
-def _completed_result_documents(store: SimulationRecordStore) -> list[dict[str, object]]:
-    return [
-        json.loads((store.work_item_directory(item) / "result.json").read_text())
-        for item in store.scan().complete
-    ]
+def _completed_result_documents(store: SimulatorBundleStore) -> list[Mapping[str, Any]]:
+    return list(committed_results(store).values())
 
 
 def _derived(group, names):
@@ -528,10 +586,7 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
             self.build_root = build_root
             self.artifact_paths = (build_root / "simv",)
             self.compile_surface = SimpleNamespace(
-                project_root=build_root.parent.resolve(),
-                authored_paths=(),
-                operational_paths=(),
-                optional_paths=(),
+                project_root=build_root.parent.resolve(), authored_paths=()
             )
             self.reused = False
 
@@ -566,7 +621,7 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
         def ordinary_group(self, _handle, names, _test_runs=None):
             yield FakeGroup(names)
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: FakeExecution(),  # type: ignore[arg-type,return-value]
     )
@@ -593,7 +648,7 @@ _BAD_DIGEST = "sha256:" + "f" * 64
 
 @dataclass(frozen=True)
 class _Completed:
-    store: SimulationRecordStore
+    store: SimulatorBundleStore
     item_id: str
     attempt_dir: Path
     build_dir: Path
@@ -605,10 +660,7 @@ class _TestGroup:
         self.name = name
         self.artifact_paths = (build_root / "simv", build_root / "helper.so")
         self.compile_surface = SimpleNamespace(
-            project_root=build_root.parent.resolve(),
-            authored_paths=(),
-            operational_paths=(),
-            optional_paths=(),
+            project_root=build_root.parent.resolve(), authored_paths=()
         )
 
     def planning_disclosure(self) -> dict[str, object]:
@@ -685,8 +737,8 @@ class _TestExecution:
         yield _TestGroup(self._build_root, names[0])
 
 
-def _recovery_executor(build_root: Path) -> OrdinaryHdlSerialExecutor:
-    return OrdinaryHdlSerialExecutor(
+def _recovery_executor(build_root: Path) -> SimulationRecordExecutor:
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _TestExecution(build_root),  # type: ignore[arg-type,return-value]
     )
@@ -717,13 +769,13 @@ def _completed(tmp_path: Path) -> _Completed:
     project = tmp_path / "project"
     project.mkdir()
     build_root = _create_build_root(tmp_path / "engine-build")
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = publish_record(tmp_path / "record", manifest, project)
     item = manifest.document["work_items"][0]
-    request = _request(store, manifest, item, project, invocation=1)
+    request = _request(store, manifest, item, project, invocation=1, checkpointed=True)
     result = _recovery_executor(build_root).execute(request)
-    store.publish_result(item["work_item_id"], result)
-    assert store.scan().complete == (item["work_item_id"],)
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, checkout_root=project
+    ).record_result(item["work_item_id"], result)
     build_dir = next(store.root.glob("build-variants/*/attempts/*"))
     return _Completed(store, item["work_item_id"], request.attempt_directory, build_dir)
 
@@ -749,6 +801,7 @@ def _manifest_for(names: tuple[str, ...], *, access: str = "immutable"):
     document["required_suite"] = {
         "names": list(names),
         "default_invocation": False,
+        "target_tests": _TARGET_TESTS,
         "source_path": "tests.toml",
         "source_bytes": len(suite_raw),
         "source_sha256": "sha256:" + hashlib.sha256(suite_raw).hexdigest(),
@@ -810,7 +863,7 @@ class _Group:
     ) -> None:
         self.names = names
         self.build_root = build_root
-        self.compile_surface = TargetCompileSurface(build_root.parent, (), ())
+        self.compile_surface = TargetCompileSurface(build_root.parent, ())
         self.artifact_paths = (build_root / "simv",)
         self._counters = counters
         self._mutate_bundle = mutate_bundle
@@ -887,11 +940,9 @@ def _executor(
     *,
     mutate_bundle: str = "",
     disclosures: dict[str, object] | None = None,
-    checkpoint=None,
     launched_bundles: list[Path] | None = None,
-) -> OrdinaryHdlSerialExecutor:
-    return OrdinaryHdlSerialExecutor(
-        publication_checkpoint=checkpoint,
+) -> SimulationRecordExecutor:
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _Execution(
             build_root,
@@ -904,17 +955,25 @@ def _executor(
 
 
 def _request(
-    store: SimulationRecordStore,
+    store: SimulatorBundleStore,
     manifest,
     item: object,
     project: Path,
     *,
     invocation: int,
     policy: SimulationRecordPolicy | None = None,
+    checkpointed: bool = False,
 ) -> WorkExecutionRequest:
+    """One work item's request; *checkpointed* records its attempt in ``simulation.json``."""
     item_id = item["work_item_id"]  # type: ignore[index]
     attempt_id = str(uuid.uuid4())
     ordinal, directory = store.allocate_attempt_directory(item_id, attempt_id)
+    writer = None
+    if checkpointed:
+        writer = SimulationCheckpointWriter.open(
+            store.root.parent, manifest, checkout_root=project
+        )
+        writer.publish_initial()
     return WorkExecutionRequest(
         store,
         manifest,
@@ -927,20 +986,8 @@ def _request(
         _admission(),
         project,
         _handle(project),  # type: ignore[arg-type]
+        attempt_published=None if writer is None else writer.record_active_attempt,
     )
-
-
-def _legacy_disclosures():
-    return {
-        name: {
-            "planner": f"fake-{name}",
-            "scratch_inputs": [],
-            "generated_files": [],
-            "tool_provenance": {"kind": "fake", "version": "1", "contract_version": "1"},
-            "cleanup": {"removed": True},
-        }
-        for name in ("alpha", "beta")
-    }
 
 
 def _maximum_hook_selection_manifest(names):
@@ -951,7 +998,7 @@ def _maximum_hook_selection_manifest(names):
         workload["coverage"] = True
         item = document["work_items"][0]
         item.update(
-            kind="coverage_aggregate",
+            kind="coverage_test_run",
             selection={"kind": "named", "names": names},
             test_runs=_selection_test_runs(names),
             arguments=list(names),
@@ -976,14 +1023,14 @@ def _maximum_hook_selection_plan(names):
 
 def _hook_publication_request(root, names=("alpha", "beta"), invocation=1):
     plan, _ = _maximum_hook_selection_plan(names)
-    store = SimulationRecordStore(root / "record")
-    store.publish_manifest(plan.manifest)
+    store = publish_record(root / "record", plan.manifest, root)
     request = _request(
         store,
         plan.manifest,
         plan.manifest.document["work_items"][0],
         root,
         invocation=invocation,
+        checkpointed=True,
     )
     _executor(root / "build", {}).prepare_attempt(request)
     return request
@@ -991,7 +1038,7 @@ def _hook_publication_request(root, names=("alpha", "beta"), invocation=1):
 
 def _publish_request_hook(request, name="alpha", ordinal=1, status="passed", returncode=0):
     from booley.flows.sim.execution.contract import PreSimEvidence
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
 
     return publish_pre_sim_firing(
         request,
@@ -1000,41 +1047,29 @@ def _publish_request_hook(request, name="alpha", ordinal=1, status="passed", ret
     )
 
 
+def _forge_firing_identity(firing) -> None:
+    """Rewrite *firing*'s sidecar so it names another manifest than its checkpoint."""
+    document = json.loads(firing.path.read_bytes())
+    document["manifest_sha256"] = "sha256:" + "0" * 64
+    firing.path.chmod(0o600)
+    firing.path.write_bytes(canonical_json_bytes(document))
+
+
 def _observe_pre_sim_reads(monkeypatch):
     from collections import Counter
 
-    from booley.flows.sim.record.pre_sim_evidence import PreSimFiringDecoder
+    from booley.flows.sim.record import pre_sim_collection
 
-    accesses, decodes, results = Counter(), Counter(), Counter()
+    accesses = Counter()
+    read_sidecar = pre_sim_collection.read_bounded
 
-    def observe(method):
-        def read(store, path, **kwargs):
-            if path.parent.name == "pre-sim":
-                accesses[path] += 1
-            return method(store, path, **kwargs)
+    def count_sidecar(path, **kwargs):
+        accesses[path] += 1
+        return read_sidecar(path, **kwargs)
 
-        return read
-
-    read_bytes = SimulationRecordStore._read  # Private: counting reads has no public hook
-
-    def count_results(store, path, **kwargs):
-        if path.name == "result.json":
-            results[path] += 1
-        return read_bytes(store, path, **kwargs)
-
-    decode = PreSimFiringDecoder.decode
-
-    def count_decode(decoder, raw, item, attempt):
-        document = decode(decoder, raw, item, attempt)
-        decodes[(document["attempt_id"], document["ordinal"])] += 1
-        return document
-
-    monkeypatch.setattr(SimulationRecordStore, "_read", observe(count_results))
-    monkeypatch.setattr(
-        SimulationRecordStore, "_identity", observe(SimulationRecordStore._identity)
-    )
-    monkeypatch.setattr(PreSimFiringDecoder, "decode", count_decode)
-    return accesses, decodes, results
+    # No public result exposes how many times a recorded firing is read.
+    monkeypatch.setattr(pre_sim_collection, "read_bounded", count_sidecar)
+    return accesses
 
 
 _BUDGET_MIB = 1000.0
@@ -1055,6 +1090,13 @@ def _outer_claim(store: SlotStore) -> SlotToken:
     )
 
 
+def _planned(claim: MemoryClaim) -> Any:
+    """*claim* as an item takes it: planned once, never planned again."""
+    from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
+
+    return PlannedClaim(lambda: MemoryAdmissionPlan(claim), None)
+
+
 class _FixedSizing:
     """Stands in for ``MemorySizing``: every work item claims the same reservation."""
 
@@ -1062,8 +1104,8 @@ class _FixedSizing:
         self.claim = claim
         self.warnings: list[str] = []
 
-    def plan_work_item(self, _request: object, *, build: bool) -> MemoryClaim:
-        return self.claim
+    def plan_work_item(self, _request: object, *, build: bool) -> Any:
+        return _planned(self.claim)
 
 
 def _managed(store: SlotStore, outer, *, holders: int = 2, **overrides: Any) -> AdmissionContext:
@@ -1100,7 +1142,8 @@ def _item_capacity(
     """Capacity whose every work item takes the admission's claim for itself."""
     sizing = admission.memory_sizing
     claim = sizing.claim if isinstance(sizing, _FixedSizing) else _holder_claim(lanes)
-    return _pinned_lanes(admission, manifest, project_data, lambda _item: claim, lanes=lanes)
+    planned = _planned(claim)
+    return _pinned_lanes(admission, manifest, project_data, lambda _item: planned, lanes=lanes)
 
 
 def _capacity(
@@ -1119,9 +1162,7 @@ def _capacity(
 def _lane_registry(tmp_path: Path) -> ChildExecutionRegistry:
     """A registry over the Booley Directory ``_capacity`` uses, to read lane records."""
     project_data = tmp_path / "project" / ".booley"
-    return ChildExecutionRegistry.from_project_data(
-        _two_item_manifest(), project_data, booley_dir=project_data
-    )
+    return ChildExecutionRegistry.from_project_data(_two_item_manifest(), project_data)
 
 
 def _three_item_manifest(execution_id: str = ""):
@@ -1164,19 +1205,17 @@ def _wait_until(predicate, timeout: float = _PARALLEL_SYNC_TIMEOUT_S) -> None:
 
 
 def _remove_slot_entry(slots: SlotStore, token: SlotToken) -> None:
-    """Remove *token*'s entry the way a reaper does, one pass after another.
+    """Remove *token*'s row from the SQLite admission store as a reaper would."""
+    from booley.runtime import admission_db
 
-    Each pass takes the lease gate and removes through the store's own
-    bounded entry removal, so a concurrent reader's Windows sharing
-    violation is retried like a real reap (#3982). A pass that cannot take
-    the gate (a renewal holds it through its ~1.1 s read/replace retries)
-    or exhausts the removal bound is retried on the next pass, until
-    ``_PARALLEL_SYNC_TIMEOUT_S``.
-    """
+    db_path = admission_db.slots_db_path(slots.root)
 
     def removed() -> bool:
-        with slots._lease_gate(token) as acquired:  # Private: a real reap path, no public removal
-            return acquired and slots._unlink_entry(token.path)
+        if not db_path.is_file():
+            return True
+        with admission_db.open_write(db_path) as conn:
+            conn.execute("DELETE FROM claims WHERE lease_id = ?", (token.lease_id,))
+        return True
 
     _wait_until(removed, timeout=_PARALLEL_SYNC_TIMEOUT_S)
 
@@ -1188,25 +1227,23 @@ def _remove_child_lease(slots: SlotStore, child_id: str) -> None:
             _remove_slot_entry(slots, token)
 
 
-def _scheduled_attempt(store: SimulationRecordStore, item) -> ScheduledAttempt:
+def _scheduled_attempt(store: SimulatorBundleStore, item) -> ScheduledAttempt:
     attempt_id = os.urandom(16).hex()
     ordinal, directory = store.allocate_attempt_directory(str(item["work_item_id"]), attempt_id)
     return ScheduledAttempt(item, attempt_id, ordinal, directory, attempt_id)
 
 
 class _ParallelState:
-    def __init__(self, build_root, run_log, handle, first_finisher, schedule_seed):
+    def __init__(self, build_root, run_log, handle):
         self.build_root = build_root
         self.run_log = run_log
         self.handle = handle
-        self.first_finisher = first_finisher
-        self.schedule_seed = schedule_seed
-        self.barrier = threading.Barrier(2, timeout=_PARALLEL_SYNC_TIMEOUT_S)
-        self.first_finished = threading.Event()
+        self.clock: Callable[[], float] = itertools.count().__next__  # a tick per reading
         self.interval_gate = threading.Lock()
         self.intervals: list[tuple[str, float, float]] = []
         self.completion_order: list[str] = []
         self.compile_count = 0
+        self.on_launch: Callable[[Path], None] | None = None  # sees each launch's run_cwd
 
 
 class _ParallelGroup:
@@ -1216,10 +1253,7 @@ class _ParallelGroup:
         self.build_root = state.build_root
         self.artifact_paths = (state.build_root / "simv",)
         self.compile_surface = SimpleNamespace(
-            project_root=state.build_root.parent.resolve(),
-            authored_paths=(),
-            operational_paths=(),
-            optional_paths=(),
+            project_root=state.build_root.parent.resolve(), authored_paths=()
         )
 
     def planning_disclosure(self):
@@ -1239,11 +1273,12 @@ class _ParallelGroup:
         assert evidence == _build_execution()
 
     def launch_bundle(self, bundle_root: Path, evidence_root: Path, run_cwd: Path):
-        del bundle_root, evidence_root, run_cwd
+        del bundle_root, evidence_root
+        if self.state.on_launch is not None:
+            self.state.on_launch(run_cwd)
         name = self.names[0]
-        started = time.monotonic()
-        self._coordinate(name)
-        finished = time.monotonic()
+        started = self.state.clock()
+        finished = self.state.clock()
         with self.state.interval_gate:
             self.state.intervals.append((name, started, finished))
             self.state.completion_order.append(name)
@@ -1261,18 +1296,6 @@ class _ParallelGroup:
             0.1,
             (test,),
         )
-
-    def _coordinate(self, name: str) -> None:
-        # The first item builds under the Flow's claim, then the others are admitted beside
-        # it; only the last two meet here.
-        if name not in {"beta", "gamma"}:
-            return
-        self.state.barrier.wait()
-        time.sleep(0.001 * self.state.schedule_seed)
-        if name == self.state.first_finisher:
-            self.state.first_finished.set()
-        else:
-            assert self.state.first_finished.wait(timeout=_PARALLEL_SYNC_TIMEOUT_S)
 
 
 class _ParallelExecution:
@@ -1308,25 +1331,13 @@ class _SimulationRecordAdmissionEndpoint:
         return _Claim(self._slots, token)
 
 
-def _validated_simulation_record(store, manifest, project, handle) -> ValidatedResumeManifest:
-    node = ValidatedManifestNode(store.manifest_path, manifest, manifest_digest(manifest))
-    return ValidatedResumeManifest(
-        node,
-        (),
-        (handle,),
-        (ValidatedTargetBinding(node, project.resolve(), handle),),
-    )
-
-
 def _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id):
     manifest = _three_item_manifest(runtime_execution_id or "")
     plan = create_simulation_record_plan(manifest)
-    project, state = _parallel_environment(tmp_path, "beta", 0)
-    monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
-        lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: state.handle),
-    )
-    executor = OrdinaryHdlSerialExecutor(
+    project, state = _parallel_environment(tmp_path)
+    _write_cocotb_core(project)
+    state.handle = TargetCatalog.build(project).select("sim", for_flow="sim")
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _ParallelExecution(state),  # type: ignore[arg-type,return-value]
     )
@@ -1337,18 +1348,18 @@ def _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id):
     monkeypatch.setattr(
         endpoint_admission,
         "_acquire_memory_reservation",
-        lambda endpoint, _prepared, requeued=False: endpoint._claim_slot(),
+        lambda endpoint, _prepared: endpoint._claim_slot(),
     )
     _set_runtime_execution_id(monkeypatch, runtime_execution_id)
     monkeypatch.setenv("BOOLEY_RUN_ID", _SimulationRecordAdmissionEndpoint._invocation_id)
     fault_enabled, original_mark = [True], ChildExecutionRegistry.mark_terminal
-    work_items = invocation / "targets/sim/record/work-items"
+    checkpoint = invocation / "targets/sim/simulation.json"
 
     def interrupted_mark(registry, prepared, terminal_cause) -> None:
         if fault_enabled[0]:
             # Interrupt only after every item has published its result.
             _wait_until(
-                lambda: len(tuple(work_items.glob("*/result.json"))) == 3,
+                lambda: len(recover_simulation_checkpoint(checkpoint).completed) == 3,
                 timeout=_PARALLEL_SYNC_TIMEOUT_S,
             )
             raise RuntimeError("injected terminal-record interruption")
@@ -1379,8 +1390,7 @@ def _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id):
             )
     finally:
         slots.release(outer)
-    store = SimulationRecordStore(invocation / "targets/sim/record")
-    validated = _validated_simulation_record(store, manifest, project, state.handle)
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
     return SimpleNamespace(
         simulation_record=simulation_record,
         fault_enabled=fault_enabled,
@@ -1391,7 +1401,6 @@ def _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id):
         slots=slots,
         state=state,
         store=store,
-        validated=validated,
     )
 
 
@@ -1404,7 +1413,7 @@ def _set_runtime_execution_id(
         monkeypatch.setenv("BOOLEY_RUNTIME_EXECUTION_ID", runtime_execution_id)
 
 
-def _parallel_environment(tmp_path, first_finisher, schedule_seed):
+def _parallel_environment(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     (project / ".booley").mkdir()
@@ -1415,27 +1424,24 @@ def _parallel_environment(tmp_path, first_finisher, schedule_seed):
     run_log = build_root / "run.log"
     run_log.write_text("PASS\n", encoding="utf-8")
     handle = SimpleNamespace(
-        identity="acme:lib:dut:1#sim",
-        project_root=project,
-        selector="sim",
-        eda_tool="icarus",
+        identity="acme:lib:dut:1#sim", project_root=project, selector="sim", eda_tool="icarus"
     )
-    return project, _ParallelState(build_root, run_log, handle, first_finisher, schedule_seed)
+    return project, _ParallelState(build_root, run_log, handle)
 
 
 def _facts(
-    root: Path,
-    *,
-    cocotb: bool,
-    preview_names: tuple[str, ...] = ("count", "reset"),
-    access: str = "immutable",
+    root: Path, *, cocotb: bool, preview_names: tuple[str, ...] = ("count", "reset")
 ) -> tuple[TargetHandle, TargetInspection, SimulationPreview]:
     project = root / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text(
-        f"[flows.sim]\nrun_cwd = '.'\npre_sim_build_access = '{access}'\n", encoding="utf-8"
+    (project / "config").mkdir(parents=True)
+    if not (root / ".git").exists():
+        init_repo(root)
+    (project / "config" / "booley.toml").write_text(
+        "[flows.sim]\nrun_cwd = '.'\n", encoding="utf-8"
     )
-    (project / "tests.toml").write_text('[sim]\ntests = ["reset", "count"]\n', encoding="utf-8")
+    (project / "config" / "tests.toml").write_text(
+        '[sim]\ntests = ["reset", "count"]\n', encoding="utf-8"
+    )
     source = root / ("test_counter.py" if cocotb else "tb.sv")
     source.write_text("# cocotb\n" if cocotb else "module tb; endmodule\n", encoding="utf-8")
     if cocotb:
@@ -1503,9 +1509,8 @@ def _plan(
     names: tuple[str, ...] = ("count", "reset"),
     cocotb: bool,
     no_waivers: bool = False,
-    access: str = "immutable",
 ):
-    handle, inspection, preview = _facts(root, cocotb=cocotb, preview_names=names, access=access)
+    handle, inspection, preview = _facts(root, cocotb=cocotb, preview_names=names)
     return plan_coarse_simulation_record(
         handle=handle,
         inspection=inspection,
@@ -1548,18 +1553,29 @@ def _coverage_runtime_input(root: Path) -> None:
 
 
 def _coverage_simulation_record_plan(
-    root: Path, *, runtime_input: bool = False, pre_sim_commands: tuple[str, ...] = ()
+    root: Path,
+    *,
+    runtime_input: bool = False,
+    pre_sim_commands: tuple[str, ...] = (),
+    own: bool = False,
+    run_cwd: str | None = None,
+    kind: str = "coverage_test_run",
 ):
+    """Plan the coverage record; *own* commits a tracked ``data/stimulus.bin`` (below *run_cwd*)
+    of other bytes than the runtime input in a Git Project."""
     context = project(root)
     if runtime_input:
         _coverage_runtime_input(root)
     project_data = root / ".booley"
-    project_data.mkdir()
-    (project_data / "booley.toml").write_text(
-        "[flows.sim]\npre_run_commands = " + json.dumps(pre_sim_commands) + "\n",
+    (project_data / "config").mkdir(parents=True)
+    (project_data / "config" / "booley.toml").write_text(
+        "[flows.sim]\npre_run_commands = "
+        + json.dumps(pre_sim_commands)
+        + (f"\nrun_cwd = {json.dumps(run_cwd)}" if run_cwd else "")
+        + "\n",
         encoding="utf-8",
     )
-    (project_data / "tests.toml").write_text(
+    (project_data / "config" / "tests.toml").write_text(
         '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
     )
     prepared = prepare_coverage_invocation(CoverageInvocationRequest(("sim_0",)), context)
@@ -1587,8 +1603,16 @@ def _coverage_simulation_record_plan(
         invocation_id=1,
         execution_id="8" * 32,
         trace=False,
-        kind="coverage_aggregate",
+        kind=kind,
     )
+    if own:
+        (root / (run_cwd or ".") / "data").mkdir(parents=True)
+        (root / (run_cwd or ".") / "data/stimulus.bin").write_bytes(b"tracked")
+        init_repo(root)
+        commit_all(root)
+    elif own_run_cwd(root) is not None and not (root / ".git").exists():
+        init_repo(root)
+        commit_all(root)
     return plan, target
 
 
@@ -1598,27 +1622,29 @@ def _run_coverage_simulation_record(
     *,
     runtime_input: bool = False,
     pre_sim_commands: tuple[str, ...] = (),
-    publication_checkpoint=None,
+    own: bool = False,
+    run_cwd: str | None = None,
 ):
     plan, target = _coverage_simulation_record_plan(
-        root, runtime_input=runtime_input, pre_sim_commands=pre_sim_commands
+        root,
+        runtime_input=runtime_input,
+        pre_sim_commands=pre_sim_commands,
+        own=own,
+        run_cwd=run_cwd,
     )
     assert tuple(plan.manifest.document["workload"]["source_recipe"]["pre_sim_commands"]) == (
         pre_sim_commands
     )
-    assert tuple(plan.manifest.document["work_items"][0]["selection"]["names"]) == (
-        "reset",
-        "wrap",
-    )
+    assert [
+        tuple(item["selection"]["names"]) for item in plan.manifest.document["work_items"]
+    ] == [("reset",), ("wrap",), ()]
 
-    def execution_factory(_plan, _options, commands, _access):
+    def execution_factory(_plan, _options, commands):
         assert tuple(commands) == pre_sim_commands
         return native
 
     executor = CoverageAggregateExecutor(
-        plans={target.handle.identity: target},
-        execution_factory=execution_factory,
-        publication_checkpoint=publication_checkpoint,
+        plans={target.handle.identity: target}, execution_factory=execution_factory
     )
     invocation = root / "reports" / "1"
     invocation.mkdir(parents=True)
@@ -1626,7 +1652,7 @@ def _run_coverage_simulation_record(
         plan, root, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
     )
     outcome = SimulationRecord(executor).run(request)
-    return outcome, SimulationRecordStore(invocation / "targets/sim_0/record")
+    return outcome, SimulatorBundleStore(invocation / "targets/sim_0/record")
 
 
 _STAMP = "2026-09-22T00:00:00Z"
@@ -1638,6 +1664,12 @@ class _RawDocument:
 
     def canonical_bytes(self) -> bytes:
         return self._raw
+
+
+def _canonical(document: Any) -> bytes:
+    if isinstance(document, _RawDocument):
+        return document.canonical_bytes()
+    return encode_simulation_record_document(document)
 
 
 def _digest(raw: bytes) -> str:
@@ -1657,25 +1689,38 @@ class _NoEdaExecutor:
     def prepare_attempt(self, request: WorkExecutionRequest) -> None:
         raise AssertionError("unmanaged records must not prepare child attempts")
 
+    @staticmethod
+    def build_directory(request: WorkExecutionRequest) -> Path:
+        digest = cast(str, request.work_item["build_variant_id"]).removeprefix("variant:")
+        return (
+            request.bundle_store.root
+            / "build-variants"
+            / digest
+            / "attempts"
+            / f"0001-{request.attempt_id}"
+        )
+
     def execute(self, request: WorkExecutionRequest) -> SimulationResult:
         self.calls += 1
         attempt, build_attempt, build_result, result = self.documents(request)
-        request.store.publish_attempt(request.attempt_directory, attempt)
-        build_root = request.attempt_directory / "private-build"
-        build_root.mkdir()
-        request.store.publish_build_attempt(build_root, build_attempt)
-        request.store.publish_build_result(build_root, build_result)
+        if request.attempt_published is not None:
+            request.attempt_published(attempt)
+        build_root = self.build_directory(request)
+        build_root.mkdir(parents=True, exist_ok=True)
+        request.bundle_store.publish_build_attempt(build_root, build_attempt)
+        request.bundle_store.publish_build_result(build_root, build_result)
         return result
 
     def documents(self, request: WorkExecutionRequest, *, validate: bool = True):
         common = _common(request)
         attempt = self._attempt(request, common, validate=validate)
         build_attempt = self._build_attempt(request, common, validate=validate)
-        build_path = request.attempt_directory / "private-build/build-attempt.json"
+        build_root = self.build_directory(request)
+        build_path = build_root / "build-attempt.json"
         build_result = self._build_result(
             request, common, build_path, build_attempt, validate=validate
         )
-        result_path = request.attempt_directory / "private-build/build-result.json"
+        result_path = build_root / "build-result.json"
         result = self._result(request, common, result_path, build_result, validate=validate)
         return attempt, build_attempt, build_result, result
 
@@ -1704,7 +1749,7 @@ class _NoEdaExecutor:
             "started_at": _STAMP,
         }
         raw = canonical_json_bytes(document)
-        return decode_simulation_attempt(raw) if validate else _RawDocument(raw)
+        return SimulationAttempt(document) if validate else _RawDocument(raw)
 
     @staticmethod
     def _build_attempt(
@@ -1722,11 +1767,8 @@ class _NoEdaExecutor:
             "build_attempt_id": request.attempt_id,
             "build_attempt_ordinal": 1,
             "producer_invocation_id": request.producer_invocation_id,
-            "sharing": "private_work_item",
-            "owner": {
-                "work_item_id": request.work_item["work_item_id"],
-                "simulation_attempt_id": request.attempt_id,
-            },
+            "sharing": "shared_variant",
+            "owner": {"work_item_id": None, "simulation_attempt_id": None},
             "tool_provenance": {
                 "eda_kind": eda["kind"],
                 "eda_version": eda["version"],
@@ -1739,7 +1781,7 @@ class _NoEdaExecutor:
 
     @staticmethod
     def _build_result(request, common, attempt_path, attempt, *, validate):
-        raw = attempt.canonical_bytes()
+        raw = _canonical(attempt)
         document = {
             "$schema": "booley.bundle-build-result/v2",
             **{
@@ -1769,7 +1811,7 @@ class _NoEdaExecutor:
 
     @staticmethod
     def _result(request, common, result_path, build_result, *, validate):
-        raw = build_result.canonical_bytes()
+        raw = _canonical(build_result)
         selection = cast(Mapping[str, object], request.work_item["selection"])
         names = cast(tuple[str, ...], selection.get("names", ()))
         observation = {
@@ -1791,12 +1833,15 @@ class _NoEdaExecutor:
             "producer_invocation_id": request.producer_invocation_id,
             "state": "blocked_by_build",
             "build_result": _reference(
-                "private-build/" + result_path.name, raw, "bundle_build_result", request.attempt_id
+                result_path.relative_to(request.bundle_store.root).as_posix(),
+                raw,
+                "bundle_build_result",
+                request.attempt_id,
             )
             | {
                 "build_attempt_id": request.attempt_id,
                 "state": "design_failure",
-                "sharing": "private_work_item",
+                "sharing": "shared_variant",
             },
             "bundle_id": None,
             "finished_at": _STAMP,
@@ -1809,7 +1854,7 @@ class _NoEdaExecutor:
             "evidence": [],
         }
         raw = canonical_json_bytes(document)
-        return decode_simulation_result(raw) if validate else _RawDocument(raw)
+        return SimulationResult(document) if validate else _RawDocument(raw)
 
 
 def _common(request: WorkExecutionRequest) -> dict[str, object]:
@@ -1823,114 +1868,66 @@ def _common(request: WorkExecutionRequest) -> dict[str, object]:
 
 
 def _retained_invocation(
-    tmp_path: Path,
-    *,
-    reports: Path | None = None,
-    booley_dir: Path | None = None,
-) -> tuple[Path, Path, SimulationRecordStore]:
+    tmp_path: Path, *, reports: Path | None = None
+) -> tuple[Path, Path, SimulatorBundleStore]:
     source = tmp_path / "source"
     source.mkdir()
     (source / ".booley").mkdir()
     source_store = _completed(source).store
     project_data = tmp_path / "project-data"
-    reports = reports or project_data / ".runtime" / "flow-reports"
-    invocation = reports / "sim" / "1"
-    target = invocation / "targets" / "sim"
+    reports = reports or project_data / "build" / "flow-reports"
+    target = reports / "sim" / "1" / "targets" / "sim"
     target.mkdir(parents=True)
     shutil.move(str(source_store.root), target / "record")
-    # Reports under a symlinked Booley Directory entry need the store to follow it (#2191).
-    store = SimulationRecordStore(
-        target / "record", **({"booley_dir": booley_dir} if booley_dir else {})
-    )
-    store.regenerate_summary()
-    manifest = store.load_manifest().document
-    manifest_target = manifest["target"]
-    (target / "simulation.json").write_bytes(
-        canonical_json_bytes(
-            {
-                "flow": "sim",
-                "mode": "simulate",
-                "complete": True,
-                "target": "sim",
-                "target_identity": (f"{manifest_target['vlnv']}#{manifest_target['name']}"),
-                "passed": True,
-                "inconclusive": False,
-                "tests": [],
-                "record_manifest": str(store.manifest_path),
-                "record_summary": str(store.summary_path),
-            }
-        )
-    )
-    (invocation / "progress.json").write_text(
-        json.dumps(
-            {
-                "flow": "sim",
-                "complete": True,
-                "phase": "complete",
-                "targets": ["sim"],
-                "completed_targets": ["sim"],
-                "pending_targets": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    return reports, project_data, store
+    shutil.move(str(source_store.root.parent / "simulation.json"), target / "simulation.json")
+    return reports, project_data, SimulatorBundleStore(target / "record")
 
 
 def _own_attempt_run_directory(
-    tmp_path: Path, store: SimulationRecordStore, work_item_id: str, lane_id: str | None
+    tmp_path: Path, store: SimulatorBundleStore, work_item_id: str, lane_id: str | None
 ) -> tuple[Path, dict[str, object]]:
-    """Give one work item's attempt an owned run directory and the lane it ran on."""
+    """Give one work item's recorded attempt an owned run directory and the lane it ran on."""
     from booley.flows.sim.record.run_directory import expand_run_directory
 
-    attempt_path = next(
-        (store.work_item_directory(work_item_id) / "attempts").glob("*/attempt.json")
+    checkpoint = store.root.parent / "simulation.json"
+    envelope = json.loads(checkpoint.read_bytes())
+    record_id = envelope["checkpoint"]["simulation_record_id"]
+    (entry,) = (
+        item
+        for item in envelope["checkpoint"]["work_item_states"]
+        if item["work_item_id"] == work_item_id
     )
-    document = json.loads(attempt_path.read_bytes())
+    attempt = entry["active_attempt"]
     project_root = tmp_path / "checkout"
     project_root.mkdir(exist_ok=True)
     run = expand_run_directory(
         "work/{record}/{test}/{attempt}",
         project_root=project_root,
-        simulation_record_id=document["simulation_record_id"],
+        simulation_record_id=record_id,
         target_key="sim",
         work_item_key=store.work_item_directory(work_item_id).name,
-        attempt_key=attempt_path.parent.name,
+        attempt_key=f"{attempt['attempt_ordinal']:04d}-{attempt['attempt_id']}",
     )
-    document["run_directory"] = {
+    attempt["run_directory"] = {
         "kind": "templated",
         "configured": "work/{record}/{test}/{attempt}",
         "resolved": str(run.path),
         "collision_key": run.collision_key,
         "owned": True,
     }
-    document["child_execution_id"] = lane_id
-    document["child_entry_sha256"] = None
-    attempt_path.chmod(0o600)
-    attempt_path.write_bytes(canonical_json_bytes(document))
+    attempt["child_execution_id"] = lane_id
+    checkpoint.write_bytes(canonical_json_bytes(envelope))
     run.path.mkdir(parents=True)
     (run.path / ".booley-simulation-attempt.json").write_bytes(
         canonical_json_bytes(
             {
-                "simulation_record_id": document["simulation_record_id"],
+                "simulation_record_id": record_id,
                 "work_item_id": work_item_id,
-                "attempt_id": document["attempt_id"],
+                "attempt_id": attempt["attempt_id"],
             }
         )
     )
-    return run.path, document
-
-
-def _validated_resume(store, plan, target, root: Path) -> ValidatedResumeManifest:
-    node = ValidatedManifestNode(
-        store.manifest_path, plan.manifest, manifest_digest(plan.manifest)
-    )
-    return ValidatedResumeManifest(
-        node,
-        (),
-        (target.handle,),
-        (ValidatedTargetBinding(node, root.resolve(), target.handle),),
-    )
+    return run.path, {"simulation_record_id": record_id, **attempt}
 
 
 @dataclass(frozen=True)
@@ -1971,12 +1968,12 @@ def coverage_invocation(tmp_path, monkeypatch, *, prepare=None) -> CoverageInvoc
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     (prepare or project)(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8")
-    reports = tmp_path / "reports"
-    flow = SimulateFlow(
-        coverage_execution=lambda _handle, _options, _cmds, _access: NativeExecution()
+    (data / "config").mkdir(parents=True)
+    (data / "config" / "tests.toml").write_text(
+        '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
     )
+    reports = tmp_path / "reports"
+    flow = SimulateFlow(coverage_execution=lambda _handle, _options, _cmds: NativeExecution())
     request = SimRequest(target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports)
     assert flow.execute(request).exit_code == 0
     target = reports / "sim/1/targets/sim_0"
@@ -1989,9 +1986,9 @@ def coverage_invocation(tmp_path, monkeypatch, *, prepare=None) -> CoverageInvoc
 def prerequisite_documents(plan: Any, manifest_path: Path) -> list[Mapping[str, object]]:
     """The ``cycle_count_baseline`` prerequisite documents a record of *plan* would be given.
 
-    A record that kept baseline prerequisites still resumes; this builds that format.
+    Resume refuses a record with prerequisites; this builds that format.
     """
-    raw = encode_simulation_record_manifest(plan.manifest)
+    raw = canonical_json_bytes(plan.manifest.document)
     manifest_ref = {
         "path_base": "origin_invocation",
         "path": manifest_path.as_posix(),
@@ -2014,12 +2011,40 @@ def prerequisite_documents(plan: Any, manifest_path: Path) -> list[Mapping[str, 
     ]
 
 
-def as_if_the_sandbox_restarted(booley_dir: Path) -> None:
-    """Rewrite each staged-input record as one from an earlier Sandbox lifetime looks from the new one."""
-    for record in (booley_dir / ".runtime/staged-runtime-inputs").glob("*.json"):
-        document = json.loads(record.read_text(encoding="utf-8"))
-        # A namespace scope parses only with a Linux identity kind, which Windows owners lack.
-        document["owner"].update(
-            identity_kind="linux-procfs-start", identity_scope="pid:[earlier-lifetime]"
-        )
-        record.write_text(json.dumps(document), encoding="utf-8")
+def rewrite_as_pre_cutover_coverage_aggregate(
+    sim_json: Path, *, checkout_root: Path, state: str = "interrupted"
+) -> None:
+    """Rewrite *sim_json* as a sealed pre-cutover single-work-item coverage_aggregate checkpoint."""
+    cp = json.loads(sim_json.read_text(encoding="utf-8"))["checkpoint"]
+    old_items = cp["work_items"]
+    test_runs = [run for item in old_items for run in item["test_runs"]]
+    names: list[str] = []
+    for item in old_items:
+        for name in item["selection"]["names"]:
+            if name not in names:
+                names.append(name)
+    first = copy.deepcopy(old_items[0])
+    first["kind"] = "coverage_aggregate"
+    first["selection"] = {**first["selection"], "names": names}
+    first["test_runs"] = test_runs
+    plan_doc = {k: copy.deepcopy(cp[k]) for k in PLAN_FIELDS if k != "fingerprints"}
+    plan_doc["work_items"] = [first]
+    manifest = finalize_manifest(plan_doc)
+    sim_json.unlink()
+    SimulationCheckpointWriter.open(
+        sim_json.parent, manifest, checkout_root=checkout_root
+    ).publish_initial()
+    if state == "pending":
+        return
+    envelope = json.loads(sim_json.read_text(encoding="utf-8"))
+    item_state = envelope["checkpoint"]["work_item_states"][0]
+    if state == "interrupted":
+        item_state["attempt_count"] = 1
+    elif state == "completed":
+        item_state["state"] = "complete"
+        item_state["attempt_count"] = 1
+        item_state["result"] = {"status": "completed", "grade": "pass"}
+        envelope["complete"] = True
+    else:
+        raise ValueError(f"unsupported pre-cutover checkpoint state {state!r}")
+    sim_json.write_bytes(canonical_json_bytes(envelope))

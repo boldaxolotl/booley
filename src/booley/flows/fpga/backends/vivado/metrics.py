@@ -2,7 +2,7 @@
 
 Leaf utilities extracted from :mod:`booley.flows.fpga.flow` (SRP, principle 8):
 the normalized :class:`FpgaMetrics` record plus the metric-detail, delta,
-display, vlogdefine, source-split, and CSV helpers it depends on. No behavior
+display, source-split, and CSV helpers it depends on. No behavior
 change — a pure move + re-export.
 """
 
@@ -12,8 +12,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from booley.config import synth_waivers as waiver_config
 from booley.core.boundary import as_dict, as_float, as_int, as_str
 from booley.evidence.timing import ClockTiming, per_clock_from_json, per_clock_to_json
+from booley.flows import synth_waivers
 from booley.flows.edam import EdamFile
 from booley.flows.metric_declarations import (
     Better,
@@ -122,11 +124,6 @@ class FpgaMetrics:
     latches: int = 0
     comb_loops: int = 0
     multi_driven: int = 0
-    #: Latches / combinational loops the design is declared to contain on
-    #: purpose (``[flows.fpga].expected_latches`` / ``expected_comb_loops``).
-    #: Raw counts are always reported; only the excess is critical.
-    expected_latches: int = 0
-    expected_comb_loops: int = 0
     returncode: int = 0
     route_completed: bool = False
     timed_out: bool = False
@@ -135,8 +132,8 @@ class FpgaMetrics:
     # the report instead of hiding behind the concise infra_error reason.
     failure_output: str = ""
     # Project-relative path of the persisted full run log (route reports + make
-    # log/stderr), written on pass AND fail. Empty when no log was persisted
-    # (e.g. a baseline worktree run, whose log dir is destroyed).
+    # log/stderr), written on pass AND fail — including baseline runs, which
+    # persist under the Project's baseline work root before the export is removed.
     log_path: str = ""
     # Work-dir-relative directories holding this run's artifacts (``build``,
     # ``impl``, ``synth``). The report names directories, not a file inventory
@@ -149,6 +146,13 @@ class FpgaMetrics:
     run_evidence: dict[str, Any] = field(default_factory=dict)
     #: Current run consuming a prior producer's cached artifacts.
     cache_consumer_run_id: str = ""
+    #: Latch cells and loop or multiple-driver alerts traced to modules (ADR 0109).
+    #: ``None`` means no complete trace (synthesis wrote no fresh trace file);
+    #: ``()`` means a trace that found nothing.
+    structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
+    #: The checkout's Synth Waivers; None for metrics rebuilt from a stored baseline
+    #: (raw counts judge it) or for an infrastructure error.
+    synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
 
     def flow_metrics(self) -> FlowMetricValues:
         """Return this run's typed values for :data:`FPGA_METRIC_DECLARATIONS`.
@@ -182,36 +186,68 @@ class FpgaMetrics:
 
     @property
     def unexpected_latches(self) -> int:
-        """Latches beyond the declared intentional count (never negative)."""
-        return max(0, self.latches - self.expected_latches)
+        """Latches no Synth Waiver accepts; every latch of an unjudged stored baseline."""
+        return self._unexpected(synth_waivers.StructuralFindingKind.LATCH, self.latches)
 
     @property
     def unexpected_comb_loops(self) -> int:
-        """Combinational loops beyond the declared count (never negative)."""
-        return max(0, self.comb_loops - self.expected_comb_loops)
+        """Combinational loops no Synth Waiver accepts; every loop of an unjudged baseline."""
+        return self._unexpected(synth_waivers.StructuralFindingKind.COMB_LOOP, self.comb_loops)
+
+    def _unexpected(self, kind: synth_waivers.StructuralFindingKind, raw: int) -> int:
+        """A judged run counts its unwaived findings of *kind* (none without a trace)."""
+        if not self.judged:
+            return raw
+        match = self.synth_waiver_match
+        return 0 if match is None else sum(finding.kind is kind for finding in match.unwaived)
+
+    @property
+    def judged(self) -> bool:
+        """Whether Synth Waivers judge latches and loops; false for a stored baseline or an infrastructure error."""
+        return self.synth_waivers is not None
+
+    @property
+    def synth_waiver_match(self) -> synth_waivers.SynthWaiverMatch | None:
+        """The findings split by the Synth Waivers; None unless judged with a complete trace."""
+        if self.synth_waivers is None or self.structural_findings is None:
+            return None
+        return synth_waivers.match_synth_waivers(self.synth_waivers, self.structural_findings)
+
+    @property
+    def structural_trace_complete(self) -> bool:
+        """False only for a judged run whose synthesis left no complete trace."""
+        return not self.judged or self.structural_findings is not None
 
     @property
     def has_critical(self) -> bool:
+        if self.judged:
+            # Each unwaived finding fails, multi-driven ones included; the DRC count
+            # still fails a run whose trace named no multi-driven net.
+            match = self.synth_waiver_match
+            return (match is not None and bool(match.unwaived)) or self.multi_driven > 0
         return (
             self.unexpected_latches > 0 or self.unexpected_comb_loops > 0 or self.multi_driven > 0
         )
 
     def critical_summary(self) -> str:
-        """Name each critical structural count with its actual, expected, and excess."""
+        """Name each unwaived finding, or each critical count of an unjudged stored baseline."""
+        if self.judged:
+            return self._judged_critical_summary()
         parts = []
-        if self.unexpected_latches:
-            parts.append(
-                f"{self.latches} latches (actual={self.latches}, "
-                f"expected={self.expected_latches}, excess={self.unexpected_latches})"
-            )
-        if self.unexpected_comb_loops:
-            parts.append(
-                f"{self.comb_loops} comb loops (actual={self.comb_loops}, "
-                f"expected={self.expected_comb_loops}, excess={self.unexpected_comb_loops})"
-            )
+        if self.latches:
+            parts.append(f"{self.latches} latches")
+        if self.comb_loops:
+            parts.append(f"{self.comb_loops} comb loops")
         if self.multi_driven:
             parts.append(f"{self.multi_driven} multi-driven")
         return ", ".join(parts)
+
+    def _judged_critical_summary(self) -> str:
+        """The unwaived findings, or the DRC count when the trace named none."""
+        match = self.synth_waiver_match
+        if match is not None and match.unwaived:
+            return synth_waivers.unwaived_summary(match.unwaived)
+        return f"{self.multi_driven} multi-driven" if self.multi_driven else ""
 
     @property
     def passed(self) -> bool:
@@ -222,22 +258,23 @@ class FpgaMetrics:
             and self.has_primary_metrics
             and self.timing_met
             and not self.has_critical
+            and self.structural_trace_complete
         )
 
 
-def _metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str, Any]:
+def metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str, Any]:
     """Detail dict for one run's metrics; *baseline* suppresses the pointers.
 
-    A ``--baseline`` run happens inside a throwaway git worktree that is
+    A ``--baseline`` run happens inside a throwaway commit export that is
     deleted on context exit, and its report paths were relativized against
     THAT root — so the same relative string, read back against the real
     Project Root, lands on the CURRENT run's report files. Not a dangling
     path: a silently wrong one, which would make a baseline-vs-current
     comparison read two copies of the same numbers.
 
-    ``log_path`` is already blanked for baseline runs upstream for exactly
-    this reason; ``dirs`` is not, so the artifact block is suppressed here
-    instead of being filtered key by key.
+    ``log_path`` for baseline runs points at the log persisted under the
+    Project's baseline work root; ``dirs`` points inside the deleted export,
+    so the artifact block is suppressed here instead of being filtered key by key.
     """
     pointers: dict[str, Any] = (
         {}
@@ -272,13 +309,13 @@ def _metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str
     }
 
 
-def _delta_pct(current: int | float | None, baseline: int | float | None) -> float | None:
+def delta_pct(current: int | float | None, baseline: int | float | None) -> float | None:
     if current is None or baseline is None or baseline == 0:
         return None
     return ((current - baseline) / baseline) * 100.0
 
 
-def _first_valid_display(configs: list[str], results: dict[str, FpgaMetrics]) -> list[str]:
+def first_valid_display(configs: list[str], results: dict[str, FpgaMetrics]) -> list[str]:
     for cfg in configs:
         metrics = results[cfg]
         if metrics.lut_count is not None and metrics.wns_ns is not None:
@@ -286,28 +323,7 @@ def _first_valid_display(configs: list[str], results: dict[str, FpgaMetrics]) ->
     return []
 
 
-def _vlogdefine_args(parameters: Any) -> list[str]:
-    """Map a resolved Target's ``vlogdefine`` params to Verilog define strings.
-
-    A bool-true define becomes a bare ``NAME``; any other concrete value becomes
-    ``NAME=value``; a false/absent default is left undefined (matching Verilog
-    ``ifdef`` semantics — an undefined macro, not ``NAME=0``). These feed
-    :func:`fpga_edam.build_fpga_edam`'s ``defines`` (decision 8), replacing the
-    legacy ``get_config_defines`` lookup.
-    """
-    defines: list[str] = []
-    for name, spec in (parameters or {}).items():
-        if not isinstance(spec, dict) or spec.get("paramtype") != "vlogdefine":
-            continue
-        default = spec.get("default")
-        if default is True:
-            defines.append(str(name))
-        elif default not in (False, None, ""):
-            defines.append(f"{name}={default}")
-    return defines
-
-
-def _resolved_sources(resolved: Any) -> tuple[list[EdamFile], list[Path]]:
+def resolved_sources(resolved: Any) -> tuple[list[EdamFile], list[Path]]:
     """Return a resolved Target's HDL sources and include dirs for Vivado.
 
     Shared by the real Vivado run and the dry-run preview. Sources keep the
@@ -321,7 +337,7 @@ def _resolved_sources(resolved: Any) -> tuple[list[EdamFile], list[Path]]:
     return sources, list(resolved.rtl_include_dirs)
 
 
-def _unique_strings(values: list[Any]) -> list[str]:
+def unique_strings(values: list[Any]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for value in values:

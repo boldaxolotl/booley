@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
 
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.targets.parameter_integrity import (
     ParameterIntegrityError,
     enabled_vlogdefine_names,
     validate_top_parameter_intent,
 )
+from tests.subprocess_budget import run_bounded_child
 
 _DEFINE = {"ENABLE_ZBB": {"paramtype": "vlogdefine", "default": True}}
 _CHILD = "module child #(parameter ENABLE_ZBB = 0) (); endmodule\n"
@@ -23,26 +25,17 @@ def _resolved(
     parameters: dict = _DEFINE,
     *,
     include: str | None = None,
+    file_type: str = "systemVerilogSource",
     eda_tool: str | None = "verilator",
     configured_eda_tool: str | None = "verilator",
 ) -> ResolvedTarget:
     rtl = tmp_path / "dut.sv"
     rtl.write_text(source, encoding="utf-8")
-    files = [
-        ResolvedFile(
-            name="dut.sv",
-            file_type="systemVerilogSource",
-            tags=("tb",),
-        )
-    ]
+    files = [ResolvedFile(name="dut.sv", file_type=file_type, tags=("tb",))]
     if include is not None:
         (tmp_path / "defs.svh").write_text(include, encoding="utf-8")
         files.append(
-            ResolvedFile(
-                name="defs.svh",
-                file_type="systemVerilogSource",
-                is_include=True,
-            )
+            ResolvedFile(name="defs.svh", file_type="systemVerilogSource", is_include=True)
         )
     return ResolvedTarget(
         name="configured",
@@ -79,8 +72,27 @@ _CHILD_ZERO = r"ENABLE_ZBB \(child\)"
         (_guarded_override("ifndef ENABLE_ZBB"), _CHILD_ZERO),
         (_CHILD + "module dut (); child u_child(); endmodule\n", _CHILD_ZERO),
         (_CHILD + "module dut (); child #(.ENABLE_ZBB(1'b0)) u_child(); endmodule\n", _CHILD_ZERO),
+        (
+            _CHILD + "module dut (); generate if (1) begin : g child u_child(); end endgenerate"
+            " endmodule\n",
+            _CHILD_ZERO,
+        ),
+        (_CHILD + "module dut (); child #(0) u_child(); endmodule\n", _CHILD_ZERO),
+        (
+            _CHILD + "module dut ();\n  child #(\n`ifdef ENABLE_ZBB\n    .ENABLE_ZBB(0)\n"
+            "`elsif MODE\n    .ENABLE_ZBB(1)\n`endif\n  ) u_child();\nendmodule\n",
+            _CHILD_ZERO,
+        ),
     ],
-    ids=["top-literal-zero", "inactive-branch", "unoverridden-child", "zero-override"],
+    ids=[
+        "top-literal-zero",
+        "inactive-branch",
+        "unoverridden-child",
+        "zero-override",
+        "active-generate",
+        "positional-zero-override",
+        "dead-elsif-after-taken-ifdef",
+    ],
 )
 def test_enabled_define_cannot_silently_leave_a_parameter_zero(
     tmp_path: Path, source: str, match: str
@@ -116,6 +128,17 @@ def test_enabled_define_cannot_silently_leave_a_parameter_zero(
         _CHILD + "module dut (); generate if (0) begin : g child u_child(); end endgenerate"
         " endmodule\n",
         _CHILD + "module dut (); if (0) child u_child(); endmodule\n",
+        "module dut #(parameter OTHER = 0) (); parameter ENABLE_ZBB = 0; endmodule\n",
+        _CHILD + "module dut ();\n`ifndef MODE\n  child u_child();\n`endif\nendmodule\n",
+        _CHILD + "module dut ();\n  child #(\n`ifdef MODE\n    .ENABLE_ZBB(1)\n"
+        "`else\n    .ENABLE_ZBB(0)\n`endif\n  ) u_child();\nendmodule\n",
+        "module dut #(parameter ENABLE_ZBB = \n`ifdef MODE\n  1\n`else\n  0\n`endif\n) ();"
+        " endmodule\n",
+        _CHILD + "module dut (); child\n`ifdef MODE\n  #(.ENABLE_ZBB(1))\n`endif\n"
+        "  u_child(); endmodule\n",
+        _CHILD + "module dut (); generate if (\n`ifdef MODE\n  0\n`else\n  1\n`endif\n)"
+        " begin : g child u_child(); end endgenerate endmodule\n",
+        '`include "missing.svh"\nmodule dut #(parameter ENABLE_ZBB = 0) (); endmodule\n',
     ],
     ids=[
         "macro-default",
@@ -133,6 +156,13 @@ def test_enabled_define_cannot_silently_leave_a_parameter_zero(
         "display-text-parameter",
         "generate-if-0",
         "if-0",
+        "ansi-body-localparam",
+        "unknown-macro-guards-instance",
+        "unknown-macro-zero-or-one-override",
+        "unknown-macro-in-default",
+        "unknown-macro-wraps-override-list",
+        "unknown-macro-in-generate-condition",
+        "missing-include-fallback",
     ],
 )
 def test_proven_or_unproven_override_is_allowed(tmp_path: Path, source: str):
@@ -164,6 +194,32 @@ def test_disabled_define_and_vlogparam_are_not_guard_candidates(tmp_path: Path):
     validate_top_parameter_intent(_resolved(tmp_path, source, params), flow="fpga")
 
 
+def test_vlogparam_overrides_propagate_into_generate_elaboration(tmp_path: Path):
+    source = (
+        _CHILD
+        + 'module dut #(parameter bit USE_CHILD = 1, parameter string TAG = "a",'
+        + " parameter int WIDTH = 4) ();\n"
+        + '  generate if (USE_CHILD || TAG != "b\\"c\\\\d" || WIDTH != 8)'
+        + " begin : g child u_child(); end endgenerate\n"
+        + "endmodule\n"
+    )
+    params = {
+        **_DEFINE,
+        "USE_CHILD": {"paramtype": "vlogparam", "default": False},
+        "TAG": {"paramtype": "vlogparam", "datatype": "str", "default": 'b"c\\d'},
+        "WIDTH": {"paramtype": "vlogparam", "default": 8},
+    }
+    validate_top_parameter_intent(_resolved(tmp_path, source, params), flow="sim")
+
+
+def test_verilog_source_with_sv_keyword_identifier_is_checked(tmp_path: Path):
+    source = "module dut #(parameter ENABLE_ZBB = 0) (output wire do); endmodule\n"
+    with pytest.raises(ParameterIntegrityError, match=_TOP):
+        validate_top_parameter_intent(
+            _resolved(tmp_path, source, file_type="verilogSource"), flow="sim"
+        )
+
+
 def test_resolved_parameter_helpers_preserve_types():
     params = {
         "FEATURE": {"paramtype": "vlogdefine", "default": True},
@@ -172,3 +228,42 @@ def test_resolved_parameter_helpers_preserve_types():
         "FLAG": {"paramtype": "vlogparam", "default": False},
     }
     assert enabled_vlogdefine_names(params) == ("FEATURE",)
+
+
+def test_included_macro_enabling_instantiation_is_caught(tmp_path: Path):
+    source = (
+        '`include "defs.svh"\n'
+        + _CHILD
+        + "module dut ();\n`ifdef USE_CHILD\n  child u_child();\n`endif\nendmodule\n"
+    )
+    target = _resolved(tmp_path, source, include="`define USE_CHILD 1\n")
+    with pytest.raises(ParameterIntegrityError, match=_CHILD_ZERO):
+        validate_top_parameter_intent(target, flow="sim")
+
+
+def test_validate_requires_pyslang_when_defines_are_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = "module dut #(parameter ENABLE_ZBB = 0) (); endmodule\n"
+    monkeypatch.setitem(sys.modules, "pyslang", None)
+    with pytest.raises(ModuleNotFoundError, match=r"pyslang.*hdl-parser"):
+        validate_top_parameter_intent(_resolved(tmp_path, source), flow="sim")
+
+
+def test_host_define_helpers_remain_importable_without_pyslang():
+    code = (
+        "import sys\n"
+        "sys.modules['pyslang'] = None\n"
+        "from booley.targets.parameter_integrity import (\n"
+        "    enabled_define_names,\n"
+        "    enabled_vlogdefine_names,\n"
+        ")\n"
+        "from booley.flows.synth.backends.yosys import core as syn_core\n"
+        "assert enabled_define_names(['A=1', 'B=0', 'C']) == ('A', 'C')\n"
+        "assert syn_core.enabled_define_names(['A=1', 'B=0']) == ('A',)\n"
+        "assert enabled_vlogdefine_names(\n"
+        "    {'ENABLE_ZBB': {'paramtype': 'vlogdefine', 'default': True}}\n"
+        ") == ('ENABLE_ZBB',)\n"
+    )
+    result = run_bounded_child([sys.executable, "-c", code])
+    assert result.returncode == 0, result.stderr

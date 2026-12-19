@@ -1,26 +1,63 @@
-"""The Run wizard's review text: queue verdict, timeout budget and warnings.
+"""The Run form's review text: queue verdict, timeout budget and warnings.
 
-Pure text building, no Textual, so the wording of each line has one owner.
+Pure text building, so the wording of each line has one owner.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
-from booley.runtime.timefmt import format_duration
+from booley.core.timefmt import format_duration
 
-if TYPE_CHECKING:
-    from booley.harness.dashboard.launch import RunFacts, SpecialistFacts
+
+@dataclass(frozen=True)
+class SpecialistFacts:
+    """What the check child resolved for a Specialist run, for the review screen.
+
+    ``model``, ``cli`` and ``policy`` are empty when the settings could not be read
+    (``refusal`` then says why). ``timeout_ms`` is what each model call will use and
+    ``asked_ms`` what the form asked for. ``refusal`` is a failed auth check or an error
+    the check could not evaluate (empty: the run may launch); ``warning`` is the sign-in
+    fix shown when the visitor mode (shown as ``auto``) found no credential (empty: none).
+    """
+
+    model: str
+    cli: str
+    policy: str
+    timeout_ms: int
+    asked_ms: int
+    refusal: str = ""
+    warning: str = ""
+
+
+@dataclass(frozen=True)
+class RunFacts:
+    """What the child's parse says about the run, for the review screen.
+
+    ``job_class`` is the admission class (``None``: no slot); ``timeout_ms`` is
+    set only for Flows with a long default budget, and ``timeout_problem`` says
+    why the configured value cannot be resolved; ``timeout_whole_run`` says the budget
+    covers the whole run, not each work unit. ``specialist`` is set for a Specialist.
+    """
+
+    job_class: str | None
+    dry_run: bool
+    timeout_ms: int | None = None
+    timeout_problem: str = ""
+    specialist: SpecialistFacts | None = None
+    timeout_whole_run: bool = False
+
+    @property
+    def takes_slot(self) -> bool:
+        """True when admission would queue this run: a classed Flow that is not a dry run."""
+        return self.job_class is not None and not self.dry_run
 
 
 @dataclass(frozen=True)
 class Occupants:
-    """Who is in a worktree: connected-session labels and unfinished-Job handles, or why unknown."""
+    """Who is in a worktree: unfinished-Job handles."""
 
-    sessions: tuple[str, ...] = ()
     unfinished_jobs: tuple[str, ...] = ()
-    problem: str = ""
 
 
 def _plural(count: int, noun: str) -> str:
@@ -80,16 +117,11 @@ def agent_refusal(facts: SpecialistFacts) -> str:
 
 
 def warning_lines(occupants: Occupants, uncommitted: int | str) -> list[str]:
-    """Warnings, not blocks: sessions, unfinished Jobs and changes in the worktree.
+    """Warnings, not blocks: unfinished Jobs and changes in the worktree.
 
-    A string *uncommitted* is why the changes cannot be counted; ``occupants.problem``
-    is why sessions and Jobs cannot be told.
+    A string *uncommitted* is why the changes cannot be counted.
     """
     lines: list[str] = []
-    if occupants.problem:
-        lines.append(f"Cannot check sessions and unfinished Jobs: {occupants.problem}")
-    for label in occupants.sessions:
-        lines.append(f"Warning: session {label} is connected to this worktree")
     if occupants.unfinished_jobs:
         handles = ", ".join(occupants.unfinished_jobs)
         lines.append(
@@ -101,3 +133,12 @@ def warning_lines(occupants: Occupants, uncommitted: int | str) -> list[str]:
     elif uncommitted:
         lines.append(f"Warning: {_plural(uncommitted, 'uncommitted change')} in this worktree")
     return lines
+
+
+def review_lines(facts: RunFacts, occupants: Occupants, uncommitted: int | str) -> list[str]:
+    """The review screen's text, a line each: queue, timeout, Specialist, then the warnings."""
+    lines = [queue_line(facts), timeout_line(facts)]
+    if facts.specialist is not None:
+        lines += specialist_lines(facts.specialist)
+    lines += warning_lines(occupants, uncommitted)
+    return [line for line in lines if line]

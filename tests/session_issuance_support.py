@@ -1,198 +1,154 @@
-"""Test-only helpers that issue Runtime specs through ``preview``/``issue_prepared``."""
+"""Test-only helpers that issue Runtime specs through ``issue`` and edit their stamps.
+
+The Docker CLI is the shared fake of ``tests/fake_docker_executable.py``, which
+``sandbox_image`` describes a Sandbox Image to.
+"""
 
 from __future__ import annotations
 
-import copy
-import os
-import subprocess
+import json
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
-import pytest
+from booley.core import docker_cli
+from booley.core.private_store import PrivateStore, ProjectStore
+from booley.core.project_identity import project_label_id
+from booley.core.sandbox_layout import T3_POLICY_TARGET, devcontainer_path
+from booley.core.user_paths import config_dir
+from booley.eda.provisioning.policies.vivado import wrapper_path
+from booley.runtime import sandbox_spec
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session.private_store import session_store_repair
 
-from booley.runtime import auth_token, host_docker, project_image, session_runtime
-from booley.runtime import devcontainer as dc
-from booley.runtime import session_issuance as runtime_spec
-from tests.devcontainer_spec_support import build_spec
-
-
-def _docker_without_images(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-    """Docker CLI stand-in on which no image (so no keeper) exists."""
-    return subprocess.CompletedProcess(args, 1, "", "Error: No such image")
-
-
-def install_trusted_validator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Create a host-owned validator without relying on the runner's install layout."""
-    prefix = tmp_path / "trusted-prefix"
-    executable = prefix / "bin" / ("booley.exe" if os.name == "nt" else "booley")
-    executable.parent.mkdir(parents=True)
-    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    executable.chmod(0o755)
-    # private: the trusted install prefixes are host locations no test may write.
-    monkeypatch.setattr(
-        runtime_spec,
-        "_validator_prefix_anchors",
-        lambda: {executable.parent.resolve(): prefix.resolve()},
-    )
-    return executable
+SHIPPED_T3_POLICY = (
+    Path(sandbox_spec.__file__).parents[1] / "data/docker/t3code-policy.json"
+).read_bytes()
 
 
-def stub_keeper(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Replace the Docker keeper-tag calls that `issue_prepared` makes around persistence.
+def issue_project(
+    project: Path, *, sandbox_image_id: str | None = None, **options: Any
+) -> tuple[sandbox_spec.SandboxSpec, runtime_spec.Issuance]:
+    """Issue *project* as production does; return the issued spec and its stamp.
 
-    `_persist_prepared` snapshots the keeper before writing and restores it when a
-    guard refuses, so without these stubs a refusal is replaced by a Docker error.
-    Patching the test's own ``monkeypatch`` lets a test override a stub later.
+    *options* are the other `IssuanceRequest` fields (``agent_app``, ...).
     """
-    # private: the Docker CLI seam of `host_docker`, the shared fake of that boundary.
-    monkeypatch.setattr("booley.runtime.host_docker._run_docker", _docker_without_images)
-    monkeypatch.setattr("booley.runtime.host_docker.tag_image", lambda *_args: None)
-    monkeypatch.setattr("booley.runtime.host_docker.remove_image_tag", lambda _image: None)
+    request = runtime_spec.IssuanceRequest(project, sandbox_image_id, **options)
+    preview = runtime_spec.preview_issuance(request)
+    outcome = runtime_spec.issue(request, expected=preview)
+    return preview.spec, outcome.issuance
 
 
-def plain_builder(
-    project: Path, app: str = dc.APP_NONE, **spec_options: Any
-) -> runtime_spec.SpecBuilder:
-    """Return a builder for the unlicensed Sandbox spec most tests issue."""
-
-    def build(_inputs: runtime_spec.SessionSpecInputs) -> dict[str, Any]:
-        return build_spec(
-            app,
-            mcp_start_command=dc.mcp_post_start_command(),
-            protected_devcontainer_source=str(project / ".devcontainer"),
-            **spec_options,
-        )
-
-    return build
+def write_v5_spec_file(project: Path, mounts: list[str]) -> bytes:
+    """Write the version-5 spec file of *project*; its reader takes only *mounts*."""
+    path = devcontainer_path(project)
+    path.parent.mkdir(exist_ok=True)
+    content = (json.dumps({"mounts": mounts}) + "\n").encode("utf-8")
+    path.write_bytes(content)
+    return content
 
 
-def fixed(spec: dict[str, Any]) -> runtime_spec.SpecBuilder:
-    """Return a builder that hands out a deep copy of an already built spec."""
-    return lambda _inputs: copy.deepcopy(spec)
+_PREVIOUS_HOOK = "python -m booley.runtime.incontainer_live_preview"
+_PREVIOUS_CUSTOMIZATIONS: dict[str, Any] = {
+    "vscode": {
+        "extensions": [
+            "/usr/local/libexec/booley/veriloghdl-1.29.1.vsix",
+            "/usr/local/libexec/booley/live-server-0.4.20.vsix",
+        ],
+        "settings": {
+            "remote.restoreForwardedPorts": False,
+            "livePreview.portNumber": 61000,
+            "python-envs.terminal.autoActivationType": "off",
+            "python.terminal.activateEnvironment": False,
+        },
+    }
+}
+# The editor keys of a spec as the last Booley to bundle VS Code extensions issued them.
+PREVIOUS_EDITOR_KEYS: dict[str, Any] = {
+    "postAttachCommand": _PREVIOUS_HOOK,
+    "customizations": _PREVIOUS_CUSTOMIZATIONS,
+}
 
 
-def issue_built(
-    project: Path,
-    build: runtime_spec.SpecBuilder,
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[runtime_spec.PreparedSessionSpec, Path, runtime_spec.Issuance]:
-    """Preview *build* and issue it, as production does; return prepared, path and stamp."""
-    stub_keeper(monkeypatch)
-    prepared = runtime_spec.preview(project, build)
-    stamp = runtime_spec.issue_prepared(project, prepared, reconcile_dashboard=False)
-    return prepared, dc.devcontainer_path(project), stamp
+def rewrite_stamp(project: Path, mutate: Callable[[dict[str, Any]], None]) -> None:
+    """Rewrite the persisted stamp document in place, keeping its private mode."""
+    path = runtime_spec.stamp_path(project)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    mutate(document)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    path.chmod(0o600)
 
 
-def damaged(
-    prepared: runtime_spec.PreparedSessionSpec,
-    mutate: Callable[[dict[str, Any]], None],
-    **prospective_overrides: Any,
-) -> runtime_spec.PreparedSessionSpec:
-    """Return *prepared* with its spec tampered with after pinning.
+def store_issued_spec(
+    project: Path, spec: sandbox_spec.SandboxSpec, **fields: Any
+) -> runtime_spec.Issuance:
+    """Persist *spec* as the Project's issued record, sealed as issuance seals it.
 
-    The digest, the prospective issuance and its run-argument labels follow the damaged
-    spec, so revalidation accepts it and the guard under test is the one that fires at
-    issue time. Digest and label damage cannot be injected this way, and a mutation that
-    changes the project-data layout must pass the matching ``project_data_layout``
-    override. The label rebuild mirrors `_seal_with_requirements`.
+    *fields* override the `Issuance` fields.
     """
-    spec = copy.deepcopy(prepared.spec)
-    mutate(spec)
-    # private: the seal a tampered spec must carry; `preview` would refuse the tampering.
-    digest = runtime_spec._spec_digest(spec)
-    prospective = replace(
-        prepared.prospective_issuance, spec_sha256=digest, **prospective_overrides
+    root = str(project.resolve())
+    identity = {docker_cli.PROJECT_ID_LABEL: project_label_id(root)}
+    spec = replace(spec, labels={**spec.labels, **identity})
+    base = runtime_spec.Issuance(
+        version=runtime_spec.STAMP_VERSION,
+        project_root=root,
+        spec_sha256=sandbox_spec.spec_digest(spec),
+        image=spec.image,
+        image_id=SANDBOX_IMAGE_ID,
+        policy_revision=1,
+        installation=None,
+        license_profile=None,
+        wrapper_sha256=None,
+        relay_image_id=None,
+        project_data_source=str(project.resolve() / ".booley"),
     )
-    assert runtime_spec.spec_project_data_layout(spec) == prospective.project_data_layout, (
-        "pass the new project_data_layout: revalidation would refuse it before the guard under test"
+    issuance = replace(base, **fields)
+    sealed = replace(
+        spec,
+        env={**spec.env, sandbox_spec.SPEC_DIGEST_ENV: issuance.spec_sha256},
+        labels={
+            **spec.labels,
+            **dict(label.split("=", 1) for label in runtime_spec.labels(issuance)),
+        },
     )
-    spec["runArgs"] = runtime_spec.without_issuance_labels(spec)["runArgs"]
-    for label in runtime_spec.labels(prospective):
-        spec["runArgs"] += ["--label", label]
-    return replace(prepared, spec=spec, digest=digest, prospective_issuance=prospective)
+    document = {**asdict(issuance), "sandbox_spec": sealed.to_dict()}
+    runtime_spec.stamp_store().write(root, json.dumps(document, indent=2) + "\n")
+    return issuance
 
 
 SANDBOX_IMAGE_ID = "sha256:" + "a" * 64
 
 
-class HostDocker:
-    """The Docker CLI of a host that holds the Sandbox Image and no container or network.
+def sandbox_image(
+    image_id: str, t3_policy: bytes | None = SHIPPED_T3_POLICY, *, vivado: bool = False
+) -> dict[str, Any]:
+    """The shared fake's record of a Sandbox Image holding *t3_policy* (``None``: no file).
 
-    ``image`` is the ID every ``image inspect`` reports (``None``: no such image);
-    ``containers`` maps a container-name prefix to its ``inspect`` document and
-    ``networks`` holds network-name prefixes that exist; ``calls`` lists every argument
-    list, without the leading ``docker``. A container listing (``ps``) is empty.
+    *vivado* adds the files of the built-in Vivado compatibility contract.
     """
-
-    def __init__(self) -> None:
-        self.image: str | None = SANDBOX_IMAGE_ID
-        self.containers: dict[str, str] = {}
-        self.networks: set[str] = set()
-        self.calls: list[list[str]] = []
-
-    def answer(self, args: list[str]) -> subprocess.CompletedProcess[str]:
-        self.calls.append(args)
-        verb = " ".join(args[:2])
-        if verb == "image inspect":
-            found, out = self.image is not None, self.image or ""
-        elif args[0] == "run":  # the Sandbox Image's Booley Directory layout probe
-            found, out = True, "directory"
-        elif verb == "container inspect":
-            docs = [doc for name, doc in self.containers.items() if args[2].startswith(name)]
-            found, out = bool(docs), docs[0] if docs else ""
-        elif verb == "network inspect":
-            found, out = any(args[2].startswith(name) for name in self.networks), "[]"
-        elif args[0] == "ps" or verb in ("image tag", "image rm"):
-            found, out = True, ""
-        else:
-            return _answer(args, 1, "", "unexpected Docker call")
-        if found:
-            return _answer(args, 0, out)
-        return _answer(args, 1, "", f"Error: No such {args[0]}: {args[2]}")
-
-    @property
-    def mutations(self) -> list[list[str]]:
-        """Calls that would change Docker state: tags, removals, stops and new containers."""
-        changing = {"tag", "rm", "stop", "kill", "create", "start", "connect"}
-        return [
-            args
-            for args in self.calls
-            if changing & set(args[:2]) or (args[0] == "run" and "--rm" not in args)
-        ]
+    files = {} if t3_policy is None else {T3_POLICY_TARGET: t3_policy.decode("utf-8")}
+    if vivado:
+        files["/usr/local/bin/vivado"] = wrapper_path().read_bytes().decode("utf-8")
+        files["/usr/lib/x86_64-linux-gnu/libudev.so.1"] = "\x7fELFfixture"
+        files["/usr/lib/x86_64-linux-gnu/libpixman-1.so.0"] = "\x7fELFfixture"
+        files["/usr/lib/locale/locale-archive"] = "archive:en_US.utf8"
+    return {"Id": image_id, "Files": files}
 
 
-def _answer(
-    args: list[str], code: int, out: str, err: str = ""
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.CompletedProcess(["docker", *args], code, out, err)
-
-
-def serve_host_docker(home: Path, monkeypatch: pytest.MonkeyPatch) -> HostDocker:
-    """Run Sandbox Issuance on this host: Docker answered in process, ``booley`` installed.
-
-    The shared fake of the Docker CLI boundary for Sandbox Issuance and ``booley init``'s
-    Sandbox step: it replaces the three runners those Docker calls go through. A
-    ``docker`` program on ``PATH`` cannot stand in on Windows, where the runners cannot
-    start a ``.cmd``. The trusted ``booley`` launcher goes in *home*'s ``.local/bin``,
-    first on ``PATH``.
-    """
-    docker = HostDocker()
-    # Issuance stamps live in a private store: the host's config folder is private.
-    auth_token.config_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
-    auth_token.config_dir().chmod(0o700)
-    auth_token.config_dir().parent.chmod(0o700)
-    launcher = home / ".local" / "bin" / ("booley.exe" if os.name == "nt" else "booley")
-    launcher.parent.mkdir(parents=True, exist_ok=True)
-    launcher.write_bytes(b"#!/bin/sh\nexit 0\n")
-    launcher.chmod(0o755)
-    monkeypatch.setenv("PATH", os.pathsep.join((str(launcher.parent), os.environ["PATH"])))
-    # private: `host_docker`'s Docker CLI seam.
-    monkeypatch.setattr(host_docker, "_run_docker", lambda args, **_kw: docker.answer(args))
-    # private: the Docker runner of `session_runtime`, which `_run_docker` does not serve.
-    monkeypatch.setattr(session_runtime, "_run", lambda argv, **_kw: docker.answer(argv[1:]))
-    monkeypatch.setattr(
-        project_image, "run_captured_bounded", lambda argv, **_kw: docker.answer(argv[1:])
+def write_leftover_start_claim(project: Path) -> None:
+    """Write the editor start claim an earlier Booley version left for *project*."""
+    private = PrivateStore(
+        config_dir() / "runtime" / "session-start-claims",
+        config_dir().parent,
+        "Sandbox admission claim",
+        RuntimeError,
     )
-    return docker
+    root = str(project.resolve())
+    claim = {
+        "schema_version": 2,
+        "project_root": root,
+        "claimed_at": "2026-09-27T08:00:00.000000Z",
+        "baseline": {},
+    }
+    ProjectStore(private, session_store_repair).write(root, json.dumps(claim, sort_keys=True))

@@ -70,7 +70,6 @@ def test_rejects_non_linux_x86_64_with_future_support_message(
         vivado.inspect_installation(release)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable-bit policy")
 def test_wrapper_is_shell_owned_and_scopes_preload() -> None:
     content = vivado.wrapper_path().read_text(encoding="utf-8")
     assert "settings64.sh" not in content
@@ -80,8 +79,6 @@ def test_wrapper_is_shell_owned_and_scopes_preload() -> None:
 
 @pytest.fixture
 def wrapper_install(tmp_path: Path) -> tuple[Path, Path, Path]:
-    if os.name == "nt":
-        pytest.skip("POSIX shell wrapper")
     root = tmp_path / "installation with spaces" / "Vivado"
     (root / "bin").mkdir(parents=True)
     libraries = root / "lib" / "lnx64.o"

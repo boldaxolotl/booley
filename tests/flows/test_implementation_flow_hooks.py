@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from booley.flows.fpga.cli import FpgaArguments
@@ -23,7 +21,9 @@ def test_run_sequence_hooks_must_be_overridden() -> None:
     with pytest.raises(NotImplementedError):
         flow._plan_implementation(["t"])
     with pytest.raises(NotImplementedError):
-        flow._run_target("t", lambda _metrics: None)
+        flow._execute_target("t")
+    with pytest.raises(NotImplementedError):
+        flow._infra_error_metrics("boom")
     with pytest.raises(NotImplementedError):
         flow._format_config_line("t", _ProbeMetrics(), None, human=True)
     with pytest.raises(NotImplementedError):
@@ -34,8 +34,9 @@ def test_run_sequence_hooks_must_be_overridden() -> None:
         flow._display_lines(["t"], {})
 
 
-def test_optional_run_sequence_hooks_default_to_no_policy_and_no_setup(tmp_path: Path) -> None:
+def test_optional_run_sequence_hooks_default_to_no_policy_and_no_setup() -> None:
     flow = _Bare()
     assert flow._run_policy_error() is None
     assert flow._begin_run(["t"]) is None
-    assert flow._enter_baseline_worktree([], tmp_path, tmp_path) is None
+    assert flow._after_leased_baseline(_ProbeMetrics(), "t") is None
+    assert flow._finish_target_phases("t") is None

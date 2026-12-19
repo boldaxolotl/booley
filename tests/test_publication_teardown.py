@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
-from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.subprocess_budget import run_nested_pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,21 +69,7 @@ def test_cleanup():
 """
 
 
-_LOCK_PROBE_ONLY = pytest.mark.skipif(
-    sys.platform == "win32", reason="invocation lock probe uses fcntl"
-)
-
-
-@pytest.mark.parametrize(
-    "leak",
-    [
-        pytest.param("reservation", marks=_LOCK_PROBE_ONLY),
-        "callback",
-        pytest.param("lock", marks=_LOCK_PROBE_ONLY),
-        pytest.param("none", marks=_LOCK_PROBE_ONLY),
-        "owned_callback",
-    ],
-)
+@pytest.mark.parametrize("leak", ["reservation", "callback", "lock", "none", "owned_callback"])
 def test_publication_guard_detects_before_cleanup(tmp_path: Path, leak: str) -> None:
     """Leaks fail teardown, name their owner, and still release every resource."""
     marker = tmp_path / "cleaned"
@@ -107,14 +92,13 @@ def _run_child_pytest(tmp_path: Path, source: str) -> subprocess.CompletedProces
     )
     (tmp_path / "test_child.py").write_text(source, encoding="utf-8")
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = os.pathsep.join((str(REPO_ROOT / "src"), str(REPO_ROOT)))
+    environment["PYTHONPATH"] = os.pathsep.join(
+        (str(REPO_ROOT / "src"), str(REPO_ROOT / ".github/scripts"), str(REPO_ROOT))
+    )
     for name in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID"):
         environment.pop(name, None)
-    return run_bounded_child(
+    return run_nested_pytest(
         [
-            sys.executable,
-            "-m",
-            "pytest",
             "-q",
             # Run under the repository's real pytest configuration (retention
             # policy, warning filters) while rootdir and cache stay in tmp_path.
@@ -128,7 +112,6 @@ def _run_child_pytest(tmp_path: Path, source: str) -> subprocess.CompletedProces
         ],
         cwd=tmp_path,
         env=environment,
-        timeout=SUBPROCESS_TIMEOUT_S,
     )
 
 

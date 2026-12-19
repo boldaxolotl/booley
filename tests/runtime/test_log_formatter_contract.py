@@ -3,7 +3,7 @@
 import logging
 from datetime import UTC, datetime
 
-from booley.runtime.timefmt import UtcLogFormatter
+from booley.core.timefmt import UtcLogFormatter
 
 
 def test_log_formatters_use_record_instant_as_utc_rfc3339():

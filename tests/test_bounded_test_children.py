@@ -21,7 +21,6 @@ TESTS_DIR = Path(__file__).resolve().parent
 SIBLING_OWNED_PREFIXES: dict[str, str] = {
     "ci/": "#3416",
     "harness/": "#3415",
-    "dev_support/": "#3417",
     "architecture/": "#3417",
     "docs/": "#3417",
     "docker/": "#3419",

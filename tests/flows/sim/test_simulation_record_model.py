@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -11,12 +10,9 @@ from booley.flows.sim.record.codec import (
     SimulationRecordIntegrityError,
     canonical_json_bytes,
     decode_bundle_build_attempt,
-    decode_simulation_attempt,
     decode_simulator_bundle,
     encode_bundle_build_attempt,
     encode_bundle_build_result,
-    encode_simulation_attempt,
-    encode_simulation_result,
     encode_simulator_bundle,
     validate_relative_path,
 )
@@ -28,11 +24,11 @@ from booley.flows.sim.record.model import (
     FailureClass,
     FunctionalObservation,
     SimulationAttempt,
-    SimulationResult,
     SimulatorBundle,
     grade_observations,
     simulation_status_from_observations,
 )
+from tests.flows.sim.simulation_record_test_support import publish_record
 
 
 def _attempt() -> dict[str, object]:
@@ -73,8 +69,6 @@ def test_directly_constructed_documents_deep_freeze() -> None:
 @pytest.mark.parametrize(
     ("name", "decoder", "encoder"),
     [
-        ("attempt.json", decode_simulation_attempt, encode_simulation_attempt),
-        ("attempt-child.json", decode_simulation_attempt, encode_simulation_attempt),
         ("build-attempt-shared.json", decode_bundle_build_attempt, encode_bundle_build_attempt),
         ("build-attempt-private.json", decode_bundle_build_attempt, encode_bundle_build_attempt),
         ("bundle.json", decode_simulator_bundle, encode_simulator_bundle),
@@ -84,20 +78,17 @@ def test_document_encoders_round_trip_validated_values(name, decoder, encoder) -
     raw = (Path(__file__).parents[1] / "fixtures/simulation_record" / name).read_bytes()
     value = decoder(raw)
     assert encoder(value) == raw
-    assert value.canonical_bytes() == raw
 
 
 @pytest.mark.parametrize(
     ("value_type", "encoder", "ceiling"),
     [
-        pytest.param(SimulationAttempt, encode_simulation_attempt, RECORD_MAX_BYTES, id="attempt"),
         pytest.param(
             BundleBuildAttempt, encode_bundle_build_attempt, RECORD_MAX_BYTES, id="build-attempt"
         ),
         pytest.param(
             BundleBuildResult, encode_bundle_build_result, RECORD_MAX_BYTES, id="build-result"
         ),
-        pytest.param(SimulationResult, encode_simulation_result, RECORD_MAX_BYTES, id="result"),
         pytest.param(SimulatorBundle, encode_simulator_bundle, MANIFEST_MAX_BYTES, id="bundle"),
     ],
 )
@@ -111,26 +102,9 @@ def test_encoders_refuse_documents_over_their_size_ceiling(value_type, encoder, 
         encoder(over_ceiling)
 
 
-def test_codec_rejects_noncanonical_or_oversized_json() -> None:
-    raw = json.dumps(_attempt()).encode()
-    with pytest.raises(SimulationRecordIntegrityError, match="canonical"):
-        decode_simulation_attempt(raw)
+def test_codec_rejects_oversized_json() -> None:
     with pytest.raises(SimulationRecordIntegrityError, match="size ceiling"):
-        decode_simulation_attempt(b" " * (MANIFEST_MAX_BYTES + 1))
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        pytest.param(lambda document: document.pop("started_at"), id="missing-field"),
-        pytest.param(lambda document: document.update(extra_field=None), id="unknown-field"),
-    ],
-)
-def test_attempt_field_mutation_is_rejected(mutation) -> None:
-    mutated = _attempt()
-    mutation(mutated)
-    with pytest.raises(SimulationRecordIntegrityError):
-        decode_simulation_attempt(canonical_json_bytes(mutated))
+        decode_bundle_build_attempt(b" " * (MANIFEST_MAX_BYTES + 1))
 
 
 @pytest.mark.parametrize("path", ["", "/root", "../escape", "a/../b", "a//b", "C:/run", "a\\b"])
@@ -186,16 +160,101 @@ def test_simulation_status_uses_codec_execution_strength(executions, expected) -
     assert simulation_status_from_observations(observations) == expected
 
 
-def test_store_rejects_manifest_and_result_republication(tmp_path):
-    from booley.flows.sim.record.codec import decode_simulation_result
-    from tests.flows.sim.simulation_record_test_support import _completed
+def _record_fsync_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    import inspect
+    import os
 
-    completed = _completed(tmp_path)
-    store = completed.store
-    result_path = store.work_item_directory(completed.item_id) / "result.json"
-    before = (store.manifest_path.read_bytes(), result_path.read_bytes())
-    with pytest.raises(FileExistsError):
-        store.publish_manifest(store.load_manifest())
-    with pytest.raises(FileExistsError):
-        store.publish_result(completed.item_id, decode_simulation_result(before[1]))
-    assert (store.manifest_path.read_bytes(), result_path.read_bytes()) == before
+    record_fsyncs: list[str] = []
+    real_fsync = os.fsync
+    wrappers = ("booley/core/atomic_files.py", "booley/flows/artifact_durability.py")
+
+    def spy_fsync(fd: int) -> None:
+        for frame in inspect.stack()[1:]:
+            caller = Path(frame.filename).as_posix()
+            if any(caller.endswith(wrapper) for wrapper in wrappers):
+                continue
+            if "booley/flows/sim/record/" in caller:
+                record_fsyncs.append(f"{caller}:{frame.lineno}")
+            break
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    return record_fsyncs
+
+
+def test_record_persistence_and_child_protocol_publish_atomically_without_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+    from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
+    from booley.flows.sim.record.run_directory import (
+        claimed_run_directory,
+        expand_run_directory,
+        mark_run_directory_kept,
+    )
+    from booley.runtime.execution_records import ExecutionId
+    from tests.flows.sim.simulation_record_test_support import _executor, _manifest_for, _request
+
+    record_fsyncs = _record_fsync_spy(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    build_root = tmp_path / "engine-build"
+    build_root.mkdir()
+    (build_root / "simv").write_bytes(b"image")
+    manifest = _manifest_for(("alpha",), access="immutable")
+    store = SimulatorBundleStore(tmp_path / "record-shared")
+    publish_record(store.root, manifest, tmp_path)
+    item = manifest.document["work_items"][0]
+    _executor(build_root, {"compile": 0, "durable_reuse": 0, "launch": 0}).execute(
+        _request(store, manifest, item, project, invocation=1)
+    )
+    assert tuple(store.root.rglob("build-result.json"))
+
+    manifest = _manifest_for(("alpha",))
+    item_id = manifest.document["work_items"][0]["work_item_id"]
+    attempt_id = "550e8400-e29b-41d4-a716-446655440000"
+    (tmp_path / ".booley").mkdir()
+    prepared = ChildExecutionRegistry.from_project_data(manifest, tmp_path / ".booley").prepare(
+        ExecutionId("1" * 32),
+        work_item_id=item_id,
+        attempt_id=attempt_id,
+        attempt_ordinal=1,
+        attempt_directory=tmp_path / "attempt",
+        parent_execution_id=ExecutionId("2" * 32),
+    )
+    assert prepared.context_path.is_file()
+    run = expand_run_directory(
+        "runs/{target}/{test}/{attempt}",
+        project_root=project,
+        simulation_record_id=manifest.document["simulation_record_id"],
+        target_key="sim",
+        work_item_key="alpha",
+        attempt_key="0001",
+    )
+    identity = {
+        "simulation_record_id": manifest.document["simulation_record_id"],
+        "work_item_id": item_id,
+        "attempt_id": attempt_id,
+    }
+    with claimed_run_directory(run, identity=identity, keep=True):
+        pass
+    assert mark_run_directory_kept(
+        run, identity, target="sim", failed=False, invocation=tmp_path / "inv"
+    )
+    assert record_fsyncs == []
+
+
+def test_run_directory_retention_advances_ledger_without_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim.record.run_directory_retention import retire_kept_run_directories
+    from tests.flows.sim.simulation_record_test_support import _manifest_for
+
+    record_fsyncs = _record_fsync_spy(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = _manifest_for(("alpha",))
+    retire_kept_run_directories(manifest, project)
+    ledgers = tuple(project.rglob(".booley-latest-runs.json"))
+    assert len(ledgers) == 1
+    assert record_fsyncs == []

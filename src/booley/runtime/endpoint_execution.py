@@ -17,33 +17,29 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Protocol, TypeVar, cast
+from typing import Any, Protocol, TypeVar
 
 # Re-exported: callers import the verdict codes from here.
-from booley.core.exit_codes import (  # noqa: F401
-    EXIT_CANCELLED,
-    EXIT_ERROR,
-    EXIT_FAILURE,
-    EXIT_SUCCESS,
-)
+from booley.core.exit_codes import EXIT_CANCELLED, EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
+from booley.runtime.resource_history import is_doctor_run
 
 logger = logging.getLogger(__name__)
 _MAX_COMPLETION_MESSAGE_CHARS = 500
 
-#: Why a Job's second attempt waits for the memory to itself (ADR 0087).
-OOM_REQUEUE_REASON = "requeued after out-of-memory"
-#: Opens the note a requeued Job's final result ends with.
-OOM_REQUEUE_NOTE = "Requeued after out-of-memory"
-#: Opens each line a Job's final result adds for an OOM kill that is not retried.
+#: Opens each line a Job's final result adds for an OOM kill at the Sandbox's limit.
 OOM_KILL_NOTE = "Killed for out-of-memory"
 #: Opens the line a Job's final result leads with when the host, not the Sandbox's limit, killed it.
 HOST_OOM_KILL_NOTE = "Killed for host out-of-memory"
-#: Printed to stdout between the killed attempt's output and the final attempt's.
-OOM_REQUEUE_MARKER = f"[requeue] {OOM_REQUEUE_REASON}; the output above is from the killed attempt"
-#: What a command that was not started because the attempt's earlier command was OOM-killed reports.
-OOM_STOPPED_MESSAGE = (
-    "Not run: an earlier command of this Job was OOM-killed; the Job is requeued."
-)
+
+
+@dataclass(frozen=True, slots=True)
+class LimitOomContext:
+    """Numeric limit and next-run reservation facts for a Sandbox-limit OOM kill."""
+
+    limit_bytes: int | None = None
+    swap_bytes: int = 0
+    next_reservation_mb: float | None = None
+    record_history: bool = True
 
 
 @dataclass
@@ -53,6 +49,7 @@ class EndpointOutcome:
     exit_code: int = EXIT_SUCCESS
     detail: dict[str, Any] = field(default_factory=dict)
     report_text: str = ""
+    console_report_text: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cached_tokens: int = 0
@@ -139,63 +136,42 @@ class ExecutableEndpoint(Protocol[Prepared_contra]):
     different request representations while sharing the same execution order.
     """
 
-    def admission(
-        self, prepared: Prepared_contra, *, requeued: bool = False
-    ) -> AbstractContextManager[object | None]:
-        """Validate and yield the admission value held through finish.
-
-        *requeued* admits the Job's second attempt, after an OOM kill, to run alone.
-        """
-        ...
-
-    def may_requeue_after_oom(self, prepared: Prepared_contra, admission: object | None) -> bool:
-        """Whether an OOM kill of this admitted Job's first attempt requeues it."""
-        ...
-
-    def begin_requeued_attempt(self) -> None:
-        """Reset the state one attempt leaves behind, before the Job's second attempt."""
+    def admission(self, prepared: Prepared_contra) -> AbstractContextManager[object | None]:
+        """Validate and yield the admission value held through finish."""
         ...
 
     def invoke_endpoint(
-        self,
-        prepared: Prepared_contra,
-        *,
-        admission: object | None,
-        started: float,
+        self, prepared: Prepared_contra, *, admission: object | None
     ) -> EndpointOutcome:
         """Run the endpoint implementation and finalize its raw outcome."""
         ...
 
     def finish_execution(
-        self,
-        prepared: Prepared_contra,
-        outcome: EndpointOutcome,
-        *,
-        started: float | None,
+        self, prepared: Prepared_contra, outcome: EndpointOutcome
     ) -> ExecutionResult:
-        """Publish completion: the report refreshes its detail, then the display event ends."""
+        """Publish completion: refresh the report, then the console report."""
         ...
 
 
 @dataclass(eq=False)
 class _JobAttempt:
-    """One attempt of a Job or of a Simulation Record work item: whether its commands stop after an OOM kill.
+    """One attempt of a Job, or of a Simulation Record work item inside the Job's: its OOM kills.
 
     *parent* is the attempt it runs inside (a work item's attempt inside its
-    Flow's), so a kill marks only the innermost attempt while a kill of an
-    armed ancestor still stops the work inside it.
+    Flow's), so a kill marks only the innermost attempt.
     """
 
-    stop_on_oom: bool
     parent: _JobAttempt | None = None
     work_item: bool = False
     oom_killed: threading.Event = field(default_factory=threading.Event)
-    # A command was killed while the Sandbox stayed below its own limit: never retried.
+    # A command was killed while the Sandbox stayed below its own limit: more memory would not help.
     host_oom_killed: threading.Event = field(default_factory=threading.Event)
-    stopped: threading.Event = field(default_factory=threading.Event)
+    # The commands the OOM killer took at the Sandbox's limit, in kill order.
+    killed_commands: list[str] = field(default_factory=list[str])
     # Work items whose last attempt inside this one died of its own OOM kill (lanes append).
     final_item_kills: list[str] = field(default_factory=list[str])
     final_item_host_kills: list[str] = field(default_factory=list[str])
+    limit_oom_context: LimitOomContext | None = None
     _kills_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -213,12 +189,9 @@ def current_job() -> str | None:
 
 
 @contextmanager
-def job_attempt(*, stop_on_oom: bool, work_item: bool = False) -> Iterator[_JobAttempt]:
-    """Run one attempt of a Job; with *stop_on_oom* its commands stop after an OOM kill.
-
-    A *work_item* attempt is one Simulation Record work item's, run inside the Flow's.
-    """
-    attempt = _JobAttempt(stop_on_oom=stop_on_oom, parent=_JOB_ATTEMPT.get(), work_item=work_item)
+def job_attempt(*, work_item: bool = False) -> Iterator[_JobAttempt]:
+    """Run the Job's attempt, or with *work_item* one Simulation Record work item's, run inside the Flow's."""
+    attempt = _JobAttempt(parent=_JOB_ATTEMPT.get(), work_item=work_item)
     token = _JOB_ATTEMPT.set(attempt)
     try:
         yield attempt
@@ -226,122 +199,123 @@ def job_attempt(*, stop_on_oom: bool, work_item: bool = False) -> Iterator[_JobA
         _JOB_ATTEMPT.reset(token)
 
 
-def note_job_oom_kill(*, host: bool = False) -> None:
-    """Record that a command of the current attempt was OOM-killed; nothing outside a Job.
+def _format_mib(mib: float) -> str:
+    """Format a MiB value using IEC binary units (MiB below 1024, GiB at or above 1024)."""
+    rounded_mib = round(mib)
+    if rounded_mib < 1024:
+        return f"{max(1, rounded_mib)} MiB"
+    gib = round(mib / 1024, 1)
+    return f"{int(gib)} GiB" if gib.is_integer() else f"{gib:.1f} GiB"
 
-    A *host* kill (the Sandbox stayed below its limit) is recorded apart: it
-    never stops or requeues the attempt, because running alone does not help.
+
+def _format_bytes(byte_count: int) -> str:
+    return _format_mib(byte_count / (1024 * 1024))
+
+
+def _limit_phrase(context: LimitOomContext | None) -> str:
+    if context is None or context.limit_bytes is None or context.limit_bytes <= 0:
+        return "[sandbox].memory limit"
+    memory = _format_bytes(context.limit_bytes)
+    if context.swap_bytes > 0:
+        return f"{memory} + {_format_bytes(context.swap_bytes)} swap limit ([sandbox].memory)"
+    return f"{memory} limit ([sandbox].memory)"
+
+
+def _merge_limit_oom_context(
+    current: LimitOomContext | None, incoming: LimitOomContext | None
+) -> LimitOomContext | None:
+    if incoming is None:
+        return current
+    if current is None:
+        return incoming
+    limit_bytes, swap_bytes = (
+        (current.limit_bytes, current.swap_bytes)
+        if current.limit_bytes is not None and current.limit_bytes > 0
+        else (incoming.limit_bytes, incoming.swap_bytes)
+    )
+    record_history = current.record_history and incoming.record_history
+    next_reservation_mb: float | None = None
+    if record_history:
+        candidates = [
+            value
+            for value in (current.next_reservation_mb, incoming.next_reservation_mb)
+            if value is not None and value > 0
+        ]
+        next_reservation_mb = max(candidates) if candidates else None
+    return LimitOomContext(
+        limit_bytes=limit_bytes,
+        swap_bytes=swap_bytes,
+        next_reservation_mb=next_reservation_mb,
+        record_history=record_history,
+    )
+
+
+def note_job_oom_kill(
+    command: str, *, host: bool = False, context: LimitOomContext | None = None
+) -> None:
+    """Record that *command* of the current attempt was OOM-killed; nothing outside a Job.
+
+    A *host* kill (the Sandbox stayed below its limit) is recorded apart:
+    running with more memory would not help.
     """
     attempt = _JOB_ATTEMPT.get()
     if attempt is None:
         return
-    (attempt.host_oom_killed if host else attempt.oom_killed).set()
+    if host:
+        attempt.host_oom_killed.set()
+        return
+    with attempt._kills_lock:
+        attempt.killed_commands.append(command)
+        attempt.limit_oom_context = _merge_limit_oom_context(attempt.limit_oom_context, context)
+    attempt.oom_killed.set()
 
 
-def note_final_work_item_oom_kill(name: str, *, passed: bool, raised: bool = False) -> None:
-    """Record that work item *name*'s last attempt died of its own OOM kill, on its Job's attempt.
+def note_final_work_item_oom_kill(name: str, *, passed: bool) -> None:
+    """Record that work item *name*'s attempt died of its own OOM kill, on its Job's attempt.
 
-    Only an unarmed work item attempt that was killed and failed counts: an
-    armed one is requeued, and a passed one keeps its result, unless *raised*:
-    the attempt's execution failed after the kill, so nothing requeues it.
-    Nothing outside a work item attempt.
+    Only a failed work item attempt that was killed counts: a passed one keeps
+    its result. Nothing outside a work item attempt.
     """
     attempt = _JOB_ATTEMPT.get()
     if attempt is None or not attempt.work_item or passed or attempt.parent is None:
         return
-    # A host kill is never requeued, armed or not.
+    # A host kill vetoes: the item's limit kills say nothing more.
     if attempt.host_oom_killed.is_set():
-        with attempt.parent._kills_lock:
-            attempt.parent.final_item_host_kills.append(name)
-        return
-    if (attempt.stop_on_oom and not raised) or not attempt.oom_killed.is_set():
+        kills = attempt.parent.final_item_host_kills
+        limit_context: LimitOomContext | None = None
+    elif attempt.oom_killed.is_set():
+        kills = attempt.parent.final_item_kills
+        limit_context = attempt.limit_oom_context
+    else:
         return
     with attempt.parent._kills_lock:
-        attempt.parent.final_item_kills.append(name)
+        kills.append(name)
+        if limit_context is not None:
+            attempt.parent.limit_oom_context = _merge_limit_oom_context(
+                attempt.parent.limit_oom_context, limit_context
+            )
 
 
 def _limit_killed(attempt: _JobAttempt) -> bool:
-    """Whether *attempt* has a Sandbox-limit kill to requeue.
-
-    A host kill anywhere in the attempt vetoes it: the host's pressure stays,
-    so a rerun cannot help, whatever other command hit the limit.
-    """
+    """Whether *attempt* has a Sandbox-limit kill and no host kill, whose pressure stays whatever else hit the limit."""
     return attempt.oom_killed.is_set() and not attempt.host_oom_killed.is_set()
 
 
-def job_stopped_after_oom() -> bool:
-    """Whether the current attempt must start no more commands.
-
-    True once an attempt that will be requeued had a command OOM-killed: the
-    rest of its work is wasted, so it ends at its first kill (ADR 0087). A kill
-    of an enclosing Job attempt stops the work inside it too.
-    """
-    attempt = _JOB_ATTEMPT.get()
-    while attempt is not None:
-        if attempt.stop_on_oom and _limit_killed(attempt):
-            attempt.stopped.set()
-            return True
-        attempt = attempt.parent
-    return False
-
-
-def work_item_attempt_requeues(*, passed: bool) -> bool:
-    """Whether the current Simulation Record work item attempt ended with an own OOM kill to requeue.
-
-    Only an armed work item attempt that was killed itself counts, and only
-    when its result does not survive the kill: it failed, or it skipped a
-    command (the Job rule). An item running under its Flow's claim has no
-    attempt of its own: its kill marks the Flow's attempt.
-    """
-    attempt = _JOB_ATTEMPT.get()
-    if attempt is None or not attempt.work_item or not attempt.stop_on_oom:
-        return False
-    return _limit_killed(attempt) and (not passed or attempt.stopped.is_set())
-
-
-def _name_requeue(outcome: EndpointOutcome, *, started_again: bool) -> None:
-    """Tell the caller that this final result is the requeued Job's second attempt."""
-    outcome.detail = {
-        **outcome.detail,
-        "oom_requeue": {"reason": OOM_REQUEUE_REASON, "attempts": 2},
-    }
-    line = (
-        f"{OOM_REQUEUE_NOTE}: this result is from the Job's second attempt, which ran alone."
-        if started_again
-        else f"{OOM_REQUEUE_NOTE}: the Job did not start again."
+def limit_oom_kill_explanation(context: LimitOomContext | None = None) -> str:
+    """What follows a kill at the Sandbox's limit: raised estimate (if recorded) and remedy."""
+    if (context is not None and not context.record_history) or is_doctor_run():
+        return "raise [sandbox].memory, or run with less in parallel."
+    reservation = (
+        _format_mib(context.next_reservation_mb)
+        if context is not None
+        and context.next_reservation_mb is not None
+        and context.next_reservation_mb > 0
+        else "the raised memory estimate"
     )
-    outcome.report_text = "\n".join(filter(None, (outcome.report_text, line)))
-
-
-def _name_final_oom_kills(
-    outcome: EndpointOutcome, attempt: _JobAttempt, *, requeued: bool
-) -> None:
-    """Tell the caller which OOM kills ended this Job's final attempt, and that none is retried."""
-    if outcome.exit_code == EXIT_CANCELLED:
-        return
-    lines: list[str] = []
-    host = _host_killed(outcome, attempt)
-    if host:
-        outcome.report_text = "\n".join(filter(None, (_host_oom_line(host), outcome.report_text)))
-    if _killed_for_oom(outcome, attempt):
-        lines.append(
-            f"{OOM_KILL_NOTE}: the second attempt was OOM-killed too, so the Job is not retried again."
-            if requeued
-            else f"{OOM_KILL_NOTE}: this Job may not be requeued after an OOM kill, so it is not retried."
-        )
-    lines.extend(
-        f"{OOM_KILL_NOTE}: work item {name}'s last attempt was OOM-killed, so it is not retried again."
-        for name in attempt.final_item_kills
+    return (
+        f"the next run reserves {reservation}. "
+        "Raise [sandbox].memory, or run with less in parallel."
     )
-    outcome.report_text = "\n".join(filter(None, (outcome.report_text, *lines)))
-
-
-def _host_killed(outcome: EndpointOutcome, attempt: _JobAttempt) -> list[str]:
-    """What the host's OOM killer took from this final attempt: the Job, work items by name."""
-    names = list(attempt.final_item_host_kills)
-    if attempt.host_oom_killed.is_set() and outcome.exit_code != EXIT_SUCCESS:
-        names.insert(0, "the Job")
-    return names
 
 
 def host_oom_kill_explanation(subjects: str, verb: str = "is") -> str:
@@ -353,78 +327,101 @@ def host_oom_kill_explanation(subjects: str, verb: str = "is") -> str:
     )
 
 
+def oom_kill_reason(*, host: bool, context: LimitOomContext | None = None) -> str:
+    """Why one run the OOM killer took is inconclusive, and the remedy."""
+    if host:
+        return f"OOM-killed: {host_oom_kill_explanation('it')}"
+    return (
+        f"OOM-killed at the Sandbox's {_limit_phrase(context)}; "
+        f"{limit_oom_kill_explanation(context)}"
+    )
+
+
+def work_item_oom_kill_reason() -> str:
+    """Why the current Simulation Record work item attempt's result names a kill; ``""`` without one."""
+    attempt = _JOB_ATTEMPT.get()
+    if attempt is None or not attempt.work_item:
+        return ""
+    if attempt.host_oom_killed.is_set():
+        return oom_kill_reason(host=True)
+    if not attempt.oom_killed.is_set():
+        return ""
+    return oom_kill_reason(host=False, context=attempt.limit_oom_context)
+
+
+def work_item_limit_oom_killed() -> bool:
+    """Whether the current Simulation Record work item attempt hit the Sandbox's memory limit."""
+    attempt = _JOB_ATTEMPT.get()
+    return attempt is not None and attempt.work_item and _limit_killed(attempt)
+
+
+def _name_oom_kills(outcome: EndpointOutcome, attempt: _JobAttempt) -> None:
+    """Lead the Job's result with the OOM kills it suffered, the host's first; a limit kill fails it."""
+    if outcome.exit_code == EXIT_CANCELLED:
+        return
+    lines: list[str] = []
+    host = _host_killed(outcome, attempt)
+    if host:
+        lines.append(_host_oom_line(host))
+    subjects = _limit_killed_subjects(attempt)
+    if subjects:
+        lines.append(_limit_oom_line(subjects, attempt.limit_oom_context))
+    if _limit_killed(attempt) and outcome.exit_code == EXIT_SUCCESS:
+        outcome.exit_code = EXIT_FAILURE
+    outcome.report_text = "\n".join(filter(None, (*lines, outcome.report_text)))
+
+
+def _limit_killed_subjects(attempt: _JobAttempt) -> list[str]:
+    """What the Sandbox's limit killed: the Job's commands, then its work items by name."""
+    commands = list(dict.fromkeys(attempt.killed_commands)) if _limit_killed(attempt) else []
+    return [*commands, *(f"work item {name}" for name in attempt.final_item_kills)]
+
+
+def _limit_oom_line(subjects: list[str], context: LimitOomContext | None = None) -> str:
+    return (
+        f"{OOM_KILL_NOTE}: the Sandbox reached its {_limit_phrase(context)} and the OOM killer "
+        f"took {', '.join(subjects)}; {limit_oom_kill_explanation(context)}"
+    )
+
+
+def _host_killed(outcome: EndpointOutcome, attempt: _JobAttempt) -> list[str]:
+    """What the host's OOM killer took from this Job: the Job, work items by name."""
+    names = list(attempt.final_item_host_kills)
+    if attempt.host_oom_killed.is_set() and outcome.exit_code != EXIT_SUCCESS:
+        names.insert(0, "the Job")
+    return names
+
+
 def _host_oom_line(names: list[str]) -> str:
     subjects = ", ".join(name if name == "the Job" else f"work item {name}" for name in names)
     verb = "is" if len(names) == 1 else "are"
     return f"{HOST_OOM_KILL_NOTE}: {host_oom_kill_explanation(subjects, verb)}"
 
 
-def _killed_for_oom(outcome: EndpointOutcome, attempt: _JobAttempt) -> bool:
-    """Whether *attempt* ended with an own OOM kill that its result does not survive.
-
-    A cancelled Job is never requeued. A Job that succeeded is requeued only
-    when the kill made it skip a command, because its result then misses work.
-    """
-    if not _limit_killed(attempt) or outcome.exit_code == EXIT_CANCELLED:
-        return False
-    return outcome.exit_code != EXIT_SUCCESS or attempt.stopped.is_set()
-
-
-def _attempt_endpoint(
-    endpoint: ExecutableEndpoint[Prepared_contra],
-    request: Prepared_contra,
-    *,
-    requeued: bool,
-) -> ExecutionResult | None:
-    """Admit and run one attempt; ``None`` after releasing its claim to requeue the Job.
-
-    Once admitted, the claim stays held through reporting. A first attempt that is
-    requeued reports nothing: its report and display end never happen, its directory
-    keeps the records its finished Targets published with its other partial artifacts,
-    and its progress document is retired so no caller reads it for the Job.
-    """
-    admission = ExitStack()
-    try:
-        borrowed = admission.enter_context(endpoint.admission(request, requeued=requeued))
-    except EndpointRejectedError as exc:
-        if requeued:
-            _name_requeue(exc.outcome, started_again=False)
-        return endpoint.finish_execution(request, exc.outcome, started=None)
-    with admission:
-        started = time.monotonic()
-        # The requeued attempt is the last one: it is never armed.
-        armed = not requeued and endpoint.may_requeue_after_oom(request, borrowed)
-        with job_attempt(stop_on_oom=armed) as attempt:
-            outcome = endpoint.invoke_endpoint(request, admission=borrowed, started=started)
-        outcome.oom_killed = attempt.oom_killed.is_set() or attempt.host_oom_killed.is_set()
-        if armed and _killed_for_oom(outcome, attempt):
-            endpoint.begin_requeued_attempt()
-            return None
-        if requeued:
-            _name_requeue(outcome, started_again=True)
-        _name_final_oom_kills(outcome, attempt, requeued=requeued)
-        return endpoint.finish_execution(request, outcome, started=started)
-
-
 def execute_endpoint(
-    endpoint: ExecutableEndpoint[Prepared_contra],
-    request: Prepared_contra,
+    endpoint: ExecutableEndpoint[Prepared_contra], request: Prepared_contra
 ) -> ExecutionResult:
-    """Execute one endpoint with invariant lifecycle ordering.
+    """Execute one endpoint, once, with invariant lifecycle ordering.
 
     The transport adapter prepares *request* before calling this interface.
-    Admission includes pre-execution validation. A memory-admitted Job whose
-    first attempt was OOM-killed gets one more attempt, run alone, and its
-    result comes from that attempt only.
+    Admission includes pre-execution validation, and the claim it holds stays
+    held through reporting. A Job the OOM killer took runs no more: its result
+    leads with what was killed (ADR 0087).
     """
     # A fresh id, not BOOLEY_RUN_ID: an inherited one could merge separate invocations.
     # It starts with the time, so ids sort by Job start.
     token = _JOB_ID.set(f"{time.time_ns():020d}-{uuid.uuid4().hex[:8]}")
     try:
-        first = _attempt_endpoint(endpoint, request, requeued=False)
-        if first is not None:
-            return first
-        # The requeued attempt is never armed, so it always finishes.
-        return cast(ExecutionResult, _attempt_endpoint(endpoint, request, requeued=True))
+        admission = ExitStack()
+        try:
+            borrowed = admission.enter_context(endpoint.admission(request))
+        except EndpointRejectedError as exc:
+            return endpoint.finish_execution(request, exc.outcome)
+        with admission:
+            with job_attempt() as attempt:
+                outcome = endpoint.invoke_endpoint(request, admission=borrowed)
+            outcome.oom_killed = attempt.oom_killed.is_set() or attempt.host_oom_killed.is_set()
+            _name_oom_kills(outcome, attempt)
+            return endpoint.finish_execution(request, outcome)
     finally:
         _JOB_ID.reset(token)

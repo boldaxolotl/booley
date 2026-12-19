@@ -7,35 +7,21 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from booley.config.project_config import (
-    load_test_configuration_field,
-    lookup_target_section,
-)
-from booley.flows.target_test_plan import (
-    TargetTestPlan,
-)
+from booley.config.project_config import load_test_configuration_field, lookup_target_section
+from booley.flows.target_test_plan import TargetTestPlan
+from booley.flows.target_test_plan_loading import simulation_adapter_kind
 from booley.flows.target_test_suite import (
     NoRunnableTestsError,
     require_runnable_target_test_suite,
     resolve_target_test_suite,
 )
-from booley.flows.test_runs import (
-    TestRun,
-    parse_test_selector,
-)
-from booley.fusesoc import fusesoc_registry
-from booley.runtime.endpoint_execution import (
-    EXIT_ERROR,
-    EndpointOutcome,
-)
+from booley.flows.test_runs import TestRun, parse_test_selector
+from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.targets.catalog import TargetCatalog
+from booley.targets.domain import FuseSocError
 
-from .execution import (
-    DefaultSelection,
-    NamedTests,
-    SelectedTestRuns,
-)
-from .execution.engine import simulation_adapter_kind, target_test_plan
+from .execution import DefaultSelection, NamedTests, SelectedTestRuns
+from .execution.engine import target_test_plan
 
 if TYPE_CHECKING:
     from booley.flows.sim.request import SimRequest
@@ -43,17 +29,17 @@ if TYPE_CHECKING:
     from booley.targets.domain import TargetHandle
 
 
-def _get_test_names(work_dir: Path | str) -> dict[str, list[str]]:
+def get_test_names(work_dir: Path | str) -> dict[str, list[str]]:
     """Load the per-target test names (tests.toml ``tests``)."""
     return load_test_configuration_field(work_dir, "tests")
 
 
-def _get_test_skips(work_dir: Path | str) -> dict[str, list[str]]:
+def get_test_skips(work_dir: Path | str) -> dict[str, list[str]]:
     """Load per-target known-hang skip lists (tests.toml ``skip``)."""
     return load_test_configuration_field(work_dir, "skip")
 
 
-def _get_test_envs(work_dir: Path | str) -> dict[str, dict[str, str]]:
+def get_test_envs(work_dir: Path | str) -> dict[str, dict[str, str]]:
     """Load per-Target simulator environment (tests.toml ``env``)."""
     return load_test_configuration_field(work_dir, "env")
 
@@ -62,7 +48,7 @@ def _get_test_selects(work_dir: Path | str) -> dict[str, str]:
     """Load per-target explicit ``select`` templates (tests.toml ``select``).
 
     Only *explicitly declared* templates appear here (the rendering default,
-    ``DEFAULT_TEST_SELECT``, does not) — exactly the set A2 must reject on a
+    ``DEFAULT_TEST_SELECT``, does not) — exactly the set rejected on a
     Cocotb Target, where selection is the ``COCOTB_TEST_FILTER`` env var and a
     plusarg template is a config contradiction.
     """
@@ -105,15 +91,13 @@ class SimulationTestSelectionMixin:
         """Return Project-configured exact names excluded by default."""
         return set(
             lookup_target_section(
-                _get_test_skips(self.args.work_dir), self._target_identity(target)
+                get_test_skips(self.args.work_dir), self._target_identity(target)
             )
             or []
         )
 
     def _validate_test_selector(
-        self,
-        targets: list[str],
-        test_names_map: dict[str, list[str]],
+        self, targets: list[str], test_names_map: dict[str, list[str]]
     ) -> EndpointOutcome | None:
         """Reject a ``--test`` that names no registered Test before any sim runs.
 
@@ -154,12 +138,12 @@ class SimulationTestSelectionMixin:
         return None
 
     def _validate_cocotb_targets(self, targets: list[str]) -> EndpointOutcome | None:
-        """Reject a plusarg ``select`` template on a Cocotb Target (A2).
+        """Reject a plusarg ``select`` template on a Cocotb Target.
 
         On a Cocotb Target test selection is the ``COCOTB_TEST_FILTER`` env var
         Booley builds from the ``tests`` list — a plusarg ``select`` template is
-        a config contradiction, rejected up front (a setup-time error, ADR 0034
-        decision 5) rather than silently ignored. ``skip`` works unchanged.
+        a config contradiction, rejected up front as a setup-time error rather
+        than silently ignored. ``skip`` works unchanged.
         Returns an ``EXIT_ERROR`` EndpointOutcome on the first offending target,
         else ``None``.
         """
@@ -186,7 +170,9 @@ class SimulationTestSelectionMixin:
         handle = self._target_handle(target)
         inspection = TargetCatalog.build(handle.project_root).inspect(handle)
         adapter = simulation_adapter_kind(inspection.eda_tool, inspection.flow_options)
-        return target_test_plan(handle, adapter, inspection.parameters)
+        return target_test_plan(
+            handle, adapter, inspection.parameters, eda_tool=inspection.eda_tool
+        )
 
     def _validate_test_plans(
         self, targets: list[str], test_names_map: Mapping[str, list[str]] | None = None
@@ -199,11 +185,11 @@ class SimulationTestSelectionMixin:
         Cocotb Target, and ``default_seed`` on a Target that cannot be seeded.
         """
         if test_names_map is None:
-            test_names_map = _get_test_names(self.args.work_dir)
+            test_names_map = get_test_names(self.args.work_dir)
         for target in targets:
             try:
                 self._resolve_test_runs(target, test_names_map)
-            except fusesoc_registry.FuseSocError:
+            except FuseSocError:
                 # Target resolution reports its own error on the run path.
                 continue
             except ValueError as exc:
@@ -211,9 +197,7 @@ class SimulationTestSelectionMixin:
         return None
 
     def _validate_runnable_tests(
-        self,
-        targets: list[str],
-        test_names_map: dict[str, list[str]],
+        self, targets: list[str], test_names_map: dict[str, list[str]]
     ) -> EndpointOutcome | None:
         """Reject Targets whose skip policy excludes every declared test."""
         if self.args.test:
@@ -241,9 +225,7 @@ class SimulationTestSelectionMixin:
         return None
 
     def _resolve_tests_to_run(
-        self,
-        target: str,
-        test_names_map: dict[str, list[str]],
+        self, target: str, test_names_map: dict[str, list[str]]
     ) -> list[str | None]:
         """Resolve the list of tests to run for a target, minus skip list.
 
@@ -256,7 +238,7 @@ class SimulationTestSelectionMixin:
         """
         try:
             runs = self._resolve_test_runs(target, test_names_map)
-        except fusesoc_registry.FuseSocError:
+        except FuseSocError:
             # The Target does not resolve; the run path reports that. Name the
             # registered Tests so plans and labels still describe the request.
             return self._registered_tests_to_run(target, test_names_map)
@@ -271,17 +253,14 @@ class SimulationTestSelectionMixin:
             wanted = [parse_test_selector(text).test for text in self.args.test]
             return cast(list[str | None], _filter_tests(available, wanted))
         suite = resolve_target_test_suite(
-            target,
             identity=self._target_identity(target),
             test_names=test_names_map,
-            test_skips=_get_test_skips(self.args.work_dir),
+            test_skips=get_test_skips(self.args.work_dir),
         )
         return list(suite.tests)
 
     def _resolve_test_runs(
-        self,
-        target: str,
-        test_names_map: Mapping[str, list[str]],
+        self, target: str, test_names_map: Mapping[str, list[str]]
     ) -> tuple[TestRun, ...]:
         """The concrete Test Runs this invocation runs on *target* (ADR 0072).
 
@@ -295,10 +274,10 @@ class SimulationTestSelectionMixin:
         if key not in cache:
             plan = self._registered_test_plan(target, test_names_map)
             self._test_runs.default_seeds.setdefault(target, plan.default_seed)
-            cache[key] = self._plan_test_runs(plan, target)
+            cache[key] = self._plan_test_runs(plan)
         return cache[key]
 
-    def _plan_test_runs(self, plan: TargetTestPlan, target: str) -> tuple[TestRun, ...]:
+    def _plan_test_runs(self, plan: TargetTestPlan) -> tuple[TestRun, ...]:
         """Resolve this request on *plan* from the current ``tests.toml``."""
         selectors = tuple(self.args.test) if self.args.test else None
         return plan.resolve(selectors, seed=getattr(self.args, "seed", None))

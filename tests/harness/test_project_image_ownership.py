@@ -1,13 +1,17 @@
 """Project image transactions may only mutate their own descendants."""
 
+import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from booley.config.sandbox import project_image_name
-from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime.image_identity import ImageMetadata
+from booley.runtime.images import image_lifecycle as lifecycle
+from booley.runtime.images.image_contract import LABEL_IMAGE_INPUT_HASH
+from booley.runtime.images.image_identity import ImageMetadata
+from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.harness.test_image_lifecycle import (
     RISCV_ENVIRONMENT,
     FakeDocker,
@@ -20,13 +24,11 @@ from tests.harness.test_image_lifecycle import (
 )
 
 RELEASE_ID = "sha256:" + "e" * 64
+CHANGED_ID = "sha256:" + "c" * 64
 
 
 def _bootstrap_base(monkeypatch, docker):
     _wire(monkeypatch, docker)
-    monkeypatch.setattr(
-        lifecycle.project_image, "project_data_alias_capable", lambda _image: False
-    )
 
 
 def test_same_slug_projects_have_disjoint_writable_images(tmp_path: Path):
@@ -99,8 +101,8 @@ def test_matching_manual_recipe_stays_above_wheel_and_preserves_from(
     root = _project(tmp_path, "booley-sandbox-riscv")
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
-    recipe = root / ".booley/docker/Dockerfile"
-    recipe.parent.mkdir()
+    recipe = root / ".booley/common/docker/Dockerfile"
+    recipe.parent.mkdir(parents=True)
     body = f"FROM {parent}\nRUN echo custom\n"
     recipe.write_text(body)
     planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
@@ -122,8 +124,8 @@ def test_mismatched_or_false_manual_parent_is_ignored(tmp_path, monkeypatch, cap
     root = _project(tmp_path, "booley-sandbox-riscv")
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
-    recipe = root / ".booley/docker/Dockerfile"
-    recipe.parent.mkdir()
+    recipe = root / ".booley/common/docker/Dockerfile"
+    recipe.parent.mkdir(parents=True)
     recipe.write_text(body)
     planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     assert planned.nodes[-1].role is lifecycle.ImageRole.WHEEL_OVERLAY
@@ -141,8 +143,8 @@ def test_input_drift_aborts_commit_without_moving_managed_tags(tmp_path, monkeyp
 
     def change_runtime_base():
         old = docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE]
-        docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = ("sha256:changed", old[1])
-        managed[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = "sha256:changed"
+        docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = (CHANGED_ID, old[1])
+        managed[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = CHANGED_ID
 
     if drift == "before-prepare":
         change_runtime_base()
@@ -152,8 +154,8 @@ def test_input_drift_aborts_commit_without_moving_managed_tags(tmp_path, monkeyp
     docker.mutations.clear()
     with pytest.raises(lifecycle.ImageLifecycleError, match="changed while candidates") as caught:
         lifecycle.commit(prepared, docker=docker)
-    assert ".parent_compatibility_key" in str(caught.value)  # names the changed input
-    assert "sha256:changed" in str(caught.value)
+    assert lifecycle.STABLE_RUNTIME_BASE_IMAGE in str(caught.value)
+    assert CHANGED_ID in str(caught.value)
     assert {ref: docker.image_id(ref) for ref in managed} == managed
     assert not any(row[0] == "tag" and row[-1] in managed for row in docker.mutations)
     assert not any(ref.startswith("booley-lifecycle-") for ref in docker.images)
@@ -185,7 +187,7 @@ def test_other_project_compatible_artifact_is_reused_without_shared_retag(tmp_pa
 
 
 def test_manual_final_scratch_cannot_claim_parent_with_labels(tmp_path, monkeypatch):
-    from booley.harness import image_lifecycle as harness
+    from booley.runtime.images import build_execution
 
     # Private seam: the real adapter checks ancestry and build context only inside a
     # real `docker build`, so the manual-final-scratch check is called directly.
@@ -193,7 +195,7 @@ def test_manual_final_scratch_cannot_claim_parent_with_labels(tmp_path, monkeypa
     docker = SimpleNamespace(
         inspect=lambda ref: ImageMetadata(ref, f"sha256:{ref}", {}, {}, layers[ref])
     )
-    adapter = harness._IncrementalBuildAdapter(tmp_path, docker, verbose=False)
+    adapter = build_execution._IncrementalBuildAdapter(tmp_path, docker, verbose=False)
     with pytest.raises(lifecycle.ImageLifecycleError, match="does not descend"):
         adapter._verify_manual_ancestry("child", "parent")
 
@@ -213,7 +215,6 @@ def test_never_initialized_project_check_does_not_create_files(tmp_path, monkeyp
 def test_complete_release_adopts_two_private_outputs_without_runtime_base(
     tmp_path, monkeypatch, logical
 ):
-    monkeypatch.setattr(lifecycle.project_image, "project_data_alias_capable", lambda _id: False)
     docker = FakeDocker({})
     pin_image_inputs(monkeypatch)
     policy = lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
@@ -235,9 +236,7 @@ def test_complete_release_adopts_two_private_outputs_without_runtime_base(
     for directory in ["first", "second"]:
         project = _project(tmp_path / directory, logical)
         observed = lifecycle.plan(
-            lifecycle.ProjectImageScope(project),
-            docker=docker,
-            artifact_policy=policy,
+            lifecycle.ProjectImageScope(project), docker=docker, artifact_policy=policy
         )
         prepared = lifecycle.prepare(observed, docker=docker, builder=TransactionBuilder(docker))
         result = lifecycle.commit(prepared, docker=docker)
@@ -303,13 +302,17 @@ def test_failed_commit_untags_references_without_prior_image(tmp_path, monkeypat
     ]
     assert all(docker.image_id(ref) is None for ref in project_references)
     assert docker.image_id(lifecycle.STABLE_RUNTIME_BASE_IMAGE) == base_id
+    assert [
+        m[1] for m in docker.mutations if m[0] == "remove_tag" and m[1] in project_references
+    ] == (project_references[-2::-1])
+    assert not [ref for ref in docker.images if ref.startswith("booley-lifecycle-")]
 
 
 def test_stale_base_requires_bootstrap_and_is_never_repaired(tmp_path, monkeypatch):
     root = _project(tmp_path)
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
-    docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE][1][lifecycle.LABEL_EFFECTIVE_INPUTS] = "old"
+    docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE][1][LABEL_IMAGE_INPUT_HASH] = "0" * 64
     with pytest.raises(lifecycle.ImageLifecycleError, match="booley bootstrap --update"):
         lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     assert docker.mutations == []
@@ -359,9 +362,7 @@ def test_run_init_observes_bootstrap_only_and_fails_base_before_project_mutation
     if base_state == "missing":
         docker.images.clear()
     elif base_state == "stale":
-        docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE][1][lifecycle.LABEL_EFFECTIVE_INPUTS] = (
-            "stale"
-        )
+        docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE][1][LABEL_IMAGE_INPUT_HASH] = "0" * 64
     else:
         monkeypatch.setattr(
             docker,
@@ -379,7 +380,7 @@ def test_run_init_observes_bootstrap_only_and_fails_base_before_project_mutation
 def test_init_ignores_a_journal_in_the_real_home_config(tmp_path, monkeypatch):
     """A journal under the real home config must not be recovered by init (#3837)."""
     from booley.harness import init_cmd
-    from booley.runtime import issuance_invalidation
+    from booley.runtime.session import issuance_invalidation
     from tests.harness.test_init_bootstrap import _args
 
     home = tmp_path / "home"
@@ -411,7 +412,7 @@ def test_init_ignores_a_journal_in_the_real_home_config(tmp_path, monkeypatch):
 
 
 def test_generated_file_symlink_is_user_owned(tmp_path):
-    from booley.runtime import project_image
+    from booley.runtime.images import project_image
 
     target = tmp_path / "user-recipe"
     target.write_text("FROM scratch\n")
@@ -426,28 +427,28 @@ def test_external_node_preserves_layout_parent_provenance(tmp_path):
     root = _project(tmp_path, "external:custom")
     labels = {
         lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT: "wheel-source",
-        lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT: "logical-selection",
         lifecycle.LABEL_RUNTIME_BASE_CONTRACT: "runtime-contract",
         lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT: "substrate-contract",
     }
     docker = FakeDocker({"external:custom": ("sha256:external", labels)})
     node = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker).nodes[0]
     assert node.wheel_source_fingerprint == "wheel-source"
-    assert node.logical_selection_fingerprint == "logical-selection"
     assert node.runtime_base_contract == "runtime-contract"
     assert node.standard_substrate_contract == "substrate-contract"
 
 
 # Private seam: the real adapter's context and ancestry checks run only inside a real `docker build`.
 class _PreservingDependencyBuilder(TransactionBuilder):
-    def __init__(self, root, docker):
+    def __init__(self, root, docker, *, recipe_dir=None):
         super().__init__(docker)
         self.root = root
+        self.directory = recipe_dir or root / ".booley/common/docker"
+        self.docker_dir = self.directory
 
     def prepare(self, node, **kwargs):
-        from booley.harness.image_lifecycle import _IncrementalBuildAdapter
+        from booley.runtime.images.build_execution import _IncrementalBuildAdapter
 
-        directory = self.root / ".booley/docker"
+        directory = self.directory
         before = (directory / "requirements.txt").read_bytes()
         adapter = _IncrementalBuildAdapter(self.root, self.docker, verbose=False)
         adapter._materialize_managed_project_recipe(node)
@@ -457,9 +458,7 @@ class _PreservingDependencyBuilder(TransactionBuilder):
         }:
             with adapter._role_context(node, directory) as (_, context):
                 assert (context / "requirements.txt").read_bytes() == before
-            _, contexts, _ = adapter._role_build_inputs(
-                None, node, None, kwargs["parent_reference"]
-            )
+            _, contexts, _ = adapter._role_build_inputs(node, None, kwargs["parent_reference"])
             assert contexts == (
                 (
                     node.manual_parent or lifecycle.project_image.MANAGED_PROJECT_PARENT,
@@ -478,8 +477,8 @@ def test_lone_user_requirements_build_and_remain_current(
     root = _project(tmp_path, image)
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
-    directory = root / ".booley/docker"
-    directory.mkdir()
+    directory = root / ".booley/common/docker"
+    directory.mkdir(parents=True)
     requirements = directory / "requirements.txt"
     body = b"# user dependencies\r\nrequests==2.32.0\r\n"
     if keep:
@@ -512,12 +511,35 @@ def test_lone_user_requirements_build_and_remain_current(
     assert all(step.action is lifecycle.PlanAction.REUSE for step in repeated.steps)
 
 
+def test_linked_worktree_builds_from_main_docker_recipe(tmp_path, monkeypatch):
+    """``docker/`` is Common Booley State: a linked worktree builds from main's recipe."""
+    root = _project(tmp_path)
+    docker = FakeDocker({})
+    _bootstrap_base(monkeypatch, docker)
+    isolate_git(tmp_path, monkeypatch)
+    worktree = committed_linked_worktree(
+        root, tmp_path / "linked", monkeypatch, os.environ.get("PATH", "")
+    )
+    directory = root / ".booley/common/docker"
+    directory.mkdir(parents=True)
+    (directory / "requirements.txt").write_bytes(b"requests==2.32.0\n")
+
+    planned = lifecycle.plan(lifecycle.ProjectImageScope(worktree), docker=docker)
+    assert planned.nodes[-2].role is lifecycle.ImageRole.PROJECT_SUBSTRATE
+    builder = _PreservingDependencyBuilder(worktree, docker, recipe_dir=directory)
+    lifecycle.commit(lifecycle.prepare(planned, docker=docker, builder=builder), docker=docker)
+
+    assert (directory / "Dockerfile").is_file()
+    assert lifecycle.project_image.is_managed_generated_file(directory / "Dockerfile")
+    assert not (worktree / ".booley/common/docker").exists()
+
+
 def test_kept_manual_recipe_and_sibling_survive_convergence(tmp_path, monkeypatch):
     root = _project(tmp_path)
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
-    directory = root / ".booley/docker"
-    directory.mkdir()
+    directory = root / ".booley/common/docker"
+    directory.mkdir(parents=True)
     recipe = directory / "Dockerfile"
     recipe_body = b"# booley:keep\nFROM booley-sandbox\nCOPY requirements.txt /tmp/deps\n"
     recipe.write_bytes(recipe_body)
@@ -537,15 +559,20 @@ def test_kept_manual_recipe_and_sibling_survive_convergence(tmp_path, monkeypatc
     assert lifecycle.planned_result(repeated, docker).status is lifecycle.Status.CURRENT
 
 
+def _pip_step(recipe: str) -> tuple[str, list[str]]:
+    joined = recipe.replace("\\\n", " ")
+    mount = re.search(r"^RUN (--mount=type=cache\S+)", joined, re.MULTILINE)
+    flags = re.search(r"pip install (.*?)-r ", joined)
+    assert mount and flags, f"no pip step with a type=cache mount in:\n{recipe}"
+    return mount[1], flags[1].split()
+
+
 def test_release_overlay_preserves_lone_user_requirements(tmp_path, monkeypatch):
     root = _project(tmp_path)
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
-    monkeypatch.setattr(
-        lifecycle.project_image, "project_data_alias_capable", lambda _image: False
-    )
-    directory = root / ".booley/docker"
-    directory.mkdir()
+    directory = root / ".booley/common/docker"
+    directory.mkdir(parents=True)
     requirements = directory / "requirements.txt"
     body = b"# booley:keep\r\nrequests==2.32.0\r\n"
     requirements.write_bytes(body)
@@ -563,6 +590,11 @@ def test_release_overlay_preserves_lone_user_requirements(tmp_path, monkeypatch)
     scope = lifecycle.ProjectImageScope(root)
     planned = lifecycle.plan(scope, docker=docker, artifact_policy=policy)
     assert not (directory / "Dockerfile").exists()
+    packaged = planned.nodes[-1].recipe
+    assert packaged.name == "Dockerfile.project-overlay"
+    # The packaged recipe and the generator must run the same cached pip step.
+    packaged_step = _pip_step(packaged.read_text(encoding="utf-8"))
+    assert packaged_step == _pip_step(lifecycle.project_image._dockerfile_body())
     prepared = lifecycle.prepare(
         planned, docker=docker, builder=_PreservingDependencyBuilder(root, docker)
     )

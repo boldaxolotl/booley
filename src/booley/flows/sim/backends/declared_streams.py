@@ -1,11 +1,10 @@
 """Stream declared ``[flows.sim].trace_files`` VCDs through named pipes.
 
-On POSIX with the bwave binary, a literal relative ``.vcd`` entry inside the run
-directory becomes a named pipe before the simulator starts. A ``bwave build``
-process reads it while the test runs, so the raw VCD never lands on disk. Any
-entry that cannot stream keeps the post-run conversion path untouched. The
-Booley Directory's ownership record names each pipe, so a sweep removes what a
-killed run left behind.
+On POSIX with the bwave binary, a literal relative ``.vcd`` entry inside an
+owned run directory becomes a named pipe before the simulator starts. A
+``bwave build`` process reads it while the test runs, so the raw VCD never
+lands on disk. Any entry that cannot stream keeps the post-run conversion path
+untouched.
 """
 
 from __future__ import annotations
@@ -13,13 +12,11 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from booley.bwave import waveform_store
 from booley.bwave.waveform_store import StreamingConversion, start_streaming_conversion
-from booley.flows.sim.staged_input_ledger import StagedInputLedger, sweep_cancelled_run_inputs
 from booley.flows.sim.trace_session import TraceSession
 
 _GLOB_MAGIC = "*?["
@@ -35,7 +32,6 @@ class _Stream:
     """One declared entry being converted while the simulator writes it."""
 
     pattern: str
-    ledger: StagedInputLedger
     conversion: StreamingConversion
 
 
@@ -49,16 +45,14 @@ def _eligible_path(pattern: str, run_root: Path) -> Path | None:
     path = run_root / entry
     if not path.resolve().is_relative_to(run_root):
         return None
-    # Real directories only: the ownership record's sweep requires them.
     return path.parent.resolve() / path.name
 
 
 class DeclaredTraceStreams:
     """The pipes of one run's declared VCD entries and what became of each."""
 
-    def __init__(self, session: TraceSession, booley_dir: Path, run_root: Path) -> None:
+    def __init__(self, session: TraceSession, run_root: Path) -> None:
         self._session = session
-        self._booley_dir = booley_dir
         self._run_root = run_root
         self._streams: list[_Stream] = []
         # Declared entry -> queryable store a finished stream produced.
@@ -68,11 +62,11 @@ class DeclaredTraceStreams:
 
     @classmethod
     def start(
-        cls, session: TraceSession, patterns: tuple[str, ...], run_cwd: Path, booley_dir: Path
+        cls, session: TraceSession, patterns: tuple[str, ...], run_cwd: Path
     ) -> DeclaredTraceStreams:
         """Create a pipe and converter for every entry that may stream."""
         run_root = run_cwd.resolve()
-        streams = cls(session, booley_dir, run_root)
+        streams = cls(session, run_root)
         if not waveform_store.can_stream_waveform():
             return streams
         out_dir = session.work_dir / _STREAM_DIR
@@ -90,44 +84,28 @@ class DeclaredTraceStreams:
     def _open(self, pattern: str, path: Path, store: Path, stderr: Path) -> None:
         """Claim *path* as a pipe and start converting it, or leave it to post-run conversion."""
         session = self._session
-        # The ledger's sweep runs first, so a dead run's pipe is gone before the path is examined.
-        ledger = StagedInputLedger(self._booley_dir, self._run_root)
         taken = os.path.lexists(path)
-        conversion = None if taken else self._create_pipe(ledger, path, store, stderr)
+        conversion = None if taken else self._create_pipe(path, store, stderr)
         if conversion is None:
             why = "something already exists there" if taken else "pipe could not be created"
             session.record_attempt("declared_stream", "skipped", detail=f"{pattern}: {why}")
             return
-        self._streams.append(_Stream(pattern, ledger, conversion))
+        self._streams.append(_Stream(pattern, conversion))
         session.record_attempt("declared_stream", "started", detail=pattern)
         print(f"[bwave] streaming {pattern} through a pipe")
 
-    def _create_pipe(
-        self, ledger: StagedInputLedger, path: Path, store: Path, stderr: Path
-    ) -> StreamingConversion | None:
-        """Make the pipe under a recorded random name, then link it to *path*; ``None`` on failure."""
-        relative = path.relative_to(self._run_root)
-        staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.booley-pipe")
-        conversion = None
+    def _create_pipe(self, path: Path, store: Path, stderr: Path) -> StreamingConversion | None:
+        """Create the pipe directly at *path* without replacing an existing entry."""
         try:
-            ledger.will_create(relative, kind="pipe", identity=staged.name)
-            conversion = start_streaming_conversion(
-                staged,
+            return start_streaming_conversion(
+                path,
                 store,
                 scope=self._session.trace_scope,
                 stderr_path=stderr,
                 replace_existing=False,
             )
-            if conversion is not None:
-                ledger.created(relative, staged.lstat())
-                # Fails instead of replacing whatever appeared at *path* meanwhile.
-                conversion.link_pipe_to(path)
-                return conversion
         except OSError:
-            if conversion is not None:
-                conversion.finish(0)
-        ledger.discard()
-        return None
+            return None
 
     def watch(self, sim_proc: subprocess.Popen[str]) -> None:
         """Monitor every converter for stalls without ever killing *sim_proc*."""
@@ -139,10 +117,9 @@ class DeclaredTraceStreams:
         self._session.stop_monitor()
 
     def close_inputs(self) -> None:
-        """Give every converter EOF and remove the pipes Booley created and their record."""
+        """Give every converter EOF and remove the pipes Booley created."""
         for stream in self._streams:
             stream.conversion.close_input()
-            stream.ledger.discard()
 
     def finish(self) -> None:
         """Wait for each converter within the conversion budget and record its outcome."""
@@ -165,9 +142,3 @@ class DeclaredTraceStreams:
                 detail=stream.pattern,
                 return_code=return_code,
             )
-
-
-def clear_stale_pipes(booley_dir: str) -> None:
-    """Remove the pipes a killed run's ownership record names, so every launch starts clean."""
-    if booley_dir:
-        sweep_cancelled_run_inputs(Path(booley_dir))

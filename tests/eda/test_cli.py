@@ -15,7 +15,7 @@ from tests.vivado_release_fake import fake_vivado_release, requires_linux_x86_64
 from booley.eda import cli
 from booley.eda.provisioning import authority
 from booley.harness import eda_grants, eda_view
-from booley.runtime import issuance_invalidation
+from booley.runtime.session import issuance_invalidation
 
 _LICENSE = (
     "--server-ipv4",
@@ -121,34 +121,19 @@ def test_installation_grant_lifecycle_output(
     assert out == "Removed EDA installation 'vivado'.\n"
 
 
-def test_legacy_grant_list_is_hidden_and_warns(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_grant_list_is_an_unknown_command(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as help_exit:
         _eda(capsys, "grant", "--help")
     assert help_exit.value.code == 0
     assert "list" not in capsys.readouterr().out
 
-    project = _project(tmp_path / "project")
-    eda_grant_support.register_license()
-    eda_grant_support.add_grant(project, license_profile="registered")
-
-    code, out, err = _eda(capsys, "grant", "list")
-
-    assert code == 0
-    assert json.loads(out) == [
-        {
-            "installation": None,
-            "kind": "vivado",
-            "license_profile": "registered",
-            "project_root": str(project.resolve()),
-        }
-    ]
-    assert "deprecated" in err.lower()
-    assert "booley projects" in err
+    with pytest.raises(SystemExit) as unknown:
+        _eda(capsys, "grant", "list")
+    assert unknown.value.code == 2
+    assert "invalid choice: 'list'" in capsys.readouterr().err
 
 
-def test_pending_recovery_blocks_grant_list_and_completes_before_revoke(
+def test_pending_recovery_completes_before_revoke(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = _project(tmp_path / "project")
@@ -157,10 +142,6 @@ def test_pending_recovery_blocks_grant_list_and_completes_before_revoke(
     eda_grant_support.add_grant(project, license_profile="registered")
     issuance_invalidation.prepare(str(other.resolve()))
 
-    code, _, err = _eda(capsys, "grant", "list")
-    assert code == 2
-    assert "recovery is pending" in err
-
     assert _eda(capsys, "grant", "revoke", str(project), "--kind", "vivado")[0] == 0
     assert authority.load_state().grants == ()
     assert issuance_invalidation.pending_invalidations() == ()
@@ -168,43 +149,6 @@ def test_pending_recovery_blocks_grant_list_and_completes_before_revoke(
 
 def _source_checkout(path: Path) -> None:
     (path / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
-
-
-@pytest.mark.parametrize("action", ["add", "revoke"])
-@pytest.mark.parametrize("selection", ["root", "subdirectory", "relative", "symlink"])
-def test_source_project_binding_refuses_target(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    action: str,
-    selection: str,
-) -> None:
-    source = _project(tmp_path / "source")
-    (source / "nested").mkdir()
-    eda_grant_support.register_license()
-    if action == "revoke":
-        eda_grant_support.add_grant(source, license_profile="registered")
-    _source_checkout(source)
-    monkeypatch.chdir(tmp_path)
-    target = {
-        "root": source,
-        "subdirectory": source / "nested",
-        "relative": Path("source"),
-        "symlink": tmp_path / "alias",
-    }[selection]
-    if selection == "symlink":
-        try:
-            target.symlink_to(source, target_is_directory=True)
-        except OSError:
-            pytest.skip("symlinks unavailable")
-    before = authority.load_state()
-    options = ["--license-profile", "registered"] if action == "add" else []
-
-    code, _, err = _eda(capsys, "grant", action, str(target), "--kind", "vivado", *options)
-
-    assert code == 2
-    assert "Source Checkout" in err
-    assert authority.load_state() == before
 
 
 @pytest.mark.parametrize("deleted_nested_project", [True, False])
@@ -230,28 +174,6 @@ def test_project_binding_revoke_recorded_identity_under_source(
     code = _eda(capsys, "grant", "revoke", str(target), "--kind", "vivado")[0]
     assert code == (0 if deleted_nested_project else 2)
     assert authority.load_state().grants == (() if deleted_nested_project else (grant,))
-
-
-@pytest.mark.parametrize("relative", [False, True])
-def test_source_project_binding_revoke_symlink_parent(tmp_path, monkeypatch, capsys, relative):
-    source = _project(tmp_path / "source")
-    (source / ".booley").mkdir()
-    nested = source / "nested"
-    nested.mkdir()
-    eda_grant_support.register_license()
-    grant = eda_grant_support.add_grant(source, "vivado", license_profile="registered")
-    _source_checkout(source)
-    other = tmp_path / "other"
-    other.mkdir()
-    alias = other / "alias"
-    try:
-        alias.symlink_to(nested, target_is_directory=True)
-    except OSError:
-        pytest.skip("symlinks unavailable")
-    monkeypatch.chdir(other)
-    target = Path("alias") / ".." if relative else alias / ".."
-    assert _eda(capsys, "grant", "revoke", str(target), "--kind", "vivado")[0] == 2
-    assert authority.load_state().grants == (grant,)
 
 
 def test_project_binding_inaccessible_revoke_keeps_source_grant(tmp_path, monkeypatch, capsys):

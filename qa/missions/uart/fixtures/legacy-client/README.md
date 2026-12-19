@@ -1,52 +1,45 @@
-# Legacy Sandbox Attachment fixture procedure
+# Dev Containers container refusal fixture
 
-Recipes for the legacy-container part of the uart mission's
-`runtime-lifecycle` area: Booley must refuse an outdated VS Code Sandbox
-Attachment, never migrate or remove it, and print a working repair.
+Recipes for the Operator running the uart Mission's `runtime-lifecycle`
+Mission Area: verify that a container Dev Containers created for a Project
+makes `booley session up`, `booley session refresh` and `booley host doctor`
+refuse or fail without modifying it, and that removing it lets `booley session up`
+start a Sandbox.
 
-Run this matrix on the native QA host with a real VS Code Dev Containers
-Sandbox Attachment and a disposable Docker daemon; headless Docker output
-cannot stand in for it. Before each case, record in `log.md` the preceding
-published Booley release, the candidate build, the VS Code and Dev Containers
-extension versions, the old issued configuration, the immutable Docker
-container IDs and the named-volume identities. Run each case from a fresh copy
-of the same disposable Project and keep all attempts under `evidence/`.
+## Setup
 
-## Baseline
+Copy the Project to a disposable directory and run `booley init` at that path
+so the copy is initialized and Doctor-clean with no Sandbox
+(`booley session status` reports `absent`). Neither VS Code nor Dev Containers
+is required: Booley detects a Dev Containers container by its
+`booley.role=interactive` and `devcontainer.local_folder` labels. Start one
+run-owned container from the Project's Sandbox Image on the host:
 
-Create the baseline with the preceding release's normal `booley init` and
-VS Code **Reopen in Container**. Close the window without deleting its
-container, then prepare the Project with the candidate's normal host
-initialization. Verify that the old Sandbox still uses the old Booley Directory
-bind and is running. A copied label or invented inspect response is not an
-authenticated baseline.
+```bash
+# POSIX (Ubuntu)
+docker run -d --name <run-owned-name> --network none \
+  --label booley.role=interactive \
+  --label "devcontainer.local_folder=$(realpath <project-root>)" \
+  <sandbox-image> sleep infinity
+```
+
+On Windows PowerShell, pass the canonical Project Root with
+`--label "devcontainer.local_folder=$((Resolve-Path <project-root>).Path)"` on
+one line or with PowerShell `` ` `` continuations.
+
+Record the container name and ID in `resources.md` and save command output and
+`docker ps -a` evidence under `evidence/`.
 
 ## Cases
 
-The matrix uses actual resources, not simulated Docker inspection. Each case
-runs the candidate's `booley session prepare`, the hidden command the
-devcontainer runs as its `initializeCommand`.
-
-| Case | Fixture change before `booley session prepare` | Required observation |
-|---|---|---|
-| legacy-refuse-running | One running old VS Code Sandbox Attachment | Refusal naming the container, its removal and `booley init --seed`; the container is unchanged and still running |
-| legacy-refuse-headless | Old Sandbox created through `booley session up`, not VS Code | Refusal; Sandbox unchanged |
-| legacy-refuse-foreign | Use the old Sandbox belonging to a second run-owned Project; make the selected VS Code workspace-association label conflict in a separately created disposable container | Refusal; both Projects and original Sandbox unchanged |
-| legacy-refuse-ambiguous | Separate disposable container has the selected VS Code workspace-association label but lacks the authentic issued identity/configuration labels | Refusal with the inspect-only repair (no removal commands); every container unchanged |
-| legacy-refuse-multiple | Two distinct running containers reproduced from the authenticated old VS Code creation configuration, including its original bind/volume definitions | Refusal; neither stops; preserve both IDs |
-| legacy-repair | Follow the repair from legacy-refuse-running: close VS Code, stop and remove that container, run `booley init --seed`, reopen in the container | The current VS Code Sandbox Attachment opens; named volumes survive |
-
-For the three deliberately inconsistent or duplicate containers, save the
-original Dev Containers creation command and the exact changed Docker
-arguments. Only the VS Code workspace-association, configuration and identity
-labels and the run-owned container name may vary. Do not attach borrowed
-volumes, credentials or host directories. A host that cannot reproduce the
-recorded old creation command is missing fixture infrastructure; hand-authored
-product state is no substitute, so log the case as skipped and why.
+| Case | Action on the host | Expected result |
+| --- | --- | --- |
+| refusal | With `<run-owned-name>` running for the disposable Project, run `booley session up`, `booley session refresh` and `booley host doctor`. | `booley session up` and `booley session refresh` each exit 2 with `` ERROR: Dev Containers created container(s) '<run-owned-name>' for this Project; Booley does not use them as a Sandbox; on the host run `docker stop <run-owned-name>` and `docker rm <run-owned-name>`, then run `booley session up` `` on POSIX (on Windows, PowerShell call syntax `` & 'docker' 'stop' '<run-owned-name>' `` and `` & 'docker' 'rm' '<run-owned-name>' ``). `booley host doctor` exits 1 with a FAIL carrying the same message and fix. No Sandbox container or T3 Code relay is created, and `<run-owned-name>` stays running and unchanged. |
+| removal | Run the printed stop and remove commands (`docker stop <run-owned-name>` and `docker rm <run-owned-name>` on POSIX, or the printed PowerShell commands on Windows), then run `booley session up` and `booley host doctor`. | `booley session up` exits 0, starts the Project's Sandbox container and T3 Code relay, and prints `Sandbox ready: <sandbox-name>` and the browser pairing link. `booley host doctor` passes the host check (`no container that Dev Containers created for this Project`). |
 
 ## Cleanup
 
-After each case, capture the Docker and Sandbox Attachment evidence before
-cleanup. Stop and remove only the run-owned IDs listed in `resources.md`, keep
-named volumes until the legacy-repair proof is complete, then release the
-declared fixture.
+Stop the disposable Project's Sandbox with `booley session down`, remove it
+from Project Inventory with `booley projects forget --purge <project-root>`,
+confirm `<run-owned-name>` is absent from `docker ps -a`, and release only the
+run-owned entries listed in `resources.md`.

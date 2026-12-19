@@ -7,7 +7,9 @@ import functools
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,21 +19,15 @@ import pytest
 import tomli
 
 from booley.harness import incontainer_register as entry
+from booley.harness import incontainer_t3
 from booley.mcp import catalog
-from booley.runtime import (
-    auth_token,
-    booley_dir,
-    mount_history,
-    paths,
-    sandbox_layout,
-    worktree_mount_repair,
-)
-from booley.runtime import devcontainer as dc
-from booley.runtime import incontainer_setup as reg
-from booley.runtime.worktree_mount_repair import MountRepair, RegistrationProblem
+from booley.runtime import auth_token, paths, sandbox_spec
+from booley.runtime.session import incontainer_setup as reg
 from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
 from tests.mcp_server_launch_fake import McpServerLaunchFake
+from tests.t3code_fake import serve_t3_code, t3_listener, write_t3_runtime
+from tests.time_budget import scaled
 
 _GATEWAY_KEYS = (
     "BOOLEY_GATEWAY_URL",
@@ -47,33 +43,36 @@ _START_ENV = (
     "BOOLEY_AGENT_CLIS",
     "BOOLEY_PRIMARY_AUTH",
     "BOOLEY_CONTAINER",
+    "BOOLEY_T3_BASE_DIR",
     "BOOLEY_MCP_DEVELOPER_AGENT",
     "CODEX_HOME",
     "RTL_PROJECT_ROOT",
 )
+# Bound before the autouse stubs below replace them, for the tests of the UI start.
+_REAL_ENSURE_T3_SERVER = reg.ensure_t3_server
+_REAL_ENSURE_DASHBOARD_SERVER = getattr(reg, "ensure_dashboard_server", None)
 
 
 @pytest.fixture(autouse=True)
 def first_run(tmp_path_factory, monkeypatch):
     """Every test is a Sandbox start: a fresh home, Project and Booley Directory, no credential.
 
-    The Project is the working directory and the Booley Directory is also the Sandbox's
-    mount point, with no mount history: worktree repair runs and finds nothing to do. Its
-    name is non-ASCII and astral, so every Codex trust key it gets must be a TOML, not a
-    JSON, escape (#2258). The MCP server launch is the shared command fake; the automatic
-    Doctor is a detached worker, so a stand-in records whether the server already served.
+    The Project is the working directory and the Booley Directory is an isolated directory
+    whose name is non-ASCII and astral, so every Codex trust key it gets must be a TOML,
+    not a JSON, escape (#2258). The MCP server launch is the shared command fake; the
+    automatic Doctor is a detached worker, so a stand-in records whether the server
+    already served.
     """
     for name in _START_ENV:
         monkeypatch.delenv(name, raising=False)
-    booley_dir.reset_cache()
     home, project, booley = (
         tmp_path_factory.mktemp(name)
         for name in ("home", "project", "booley-caf\u00e9-\U0001f600")
     )
+    (booley / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(project)
     for name, value in (("PWD", project), ("HOME", home), ("BOOLEY_DIR", booley)):
         monkeypatch.setenv(name, str(value))
-    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", str(booley))
     # The server log's default is one fixed host path and no entry point sets it; each start
     # gets its own, with the real function running.
     log = str(home.parent / f"{home.name}-server.log")
@@ -95,7 +94,26 @@ def first_run(tmp_path_factory, monkeypatch):
             server=server,
             doctor=doctor,
         )
-    booley_dir.reset_cache()
+
+
+@pytest.fixture(autouse=True)
+def _t3_code_answers(monkeypatch):
+    """No test here starts the real `t3` or `booley dashboard`: both already answer.
+
+    The T3 Code fake replaces the port and descriptor probes and the `subprocess` that the
+    MCP server launch fake drives, so only the T3 Code start tests install it, through `_t3_code`.
+    """
+    monkeypatch.setattr(reg, "ensure_t3_server", lambda _root: "running")
+    monkeypatch.setattr(reg, "ensure_dashboard_server", lambda _root: "running", raising=False)
+
+
+def _t3_code(monkeypatch, **kwargs):
+    """Run the real T3 Code and Dashboard starts against the T3 Code fake; return the fake."""
+    monkeypatch.setattr(reg, "ensure_t3_server", _REAL_ENSURE_T3_SERVER)
+    monkeypatch.setattr(
+        reg, "ensure_dashboard_server", _REAL_ENSURE_DASHBOARD_SERVER, raising=False
+    )
+    return serve_t3_code(monkeypatch, **kwargs)
 
 
 def _main(capsys) -> tuple[int, str]:
@@ -169,57 +187,16 @@ def test_hook_starts_the_server_registers_and_then_launches_doctor(first_run, mo
     code, err = _main(capsys)
 
     assert code == 0
-    assert "server:started" in err and "health:started claude:written" in err
+    assert (
+        "booley incontainer-register: server:started t3:running" in err
+        and "health:started claude:written" in err
+    )
+    assert "worktrees:" not in err
     # Doctor checks the server, so it launches only once the server serves.
     assert first_run.doctor == [True]
     projects = _claude_config(first_run.home)["projects"]
     for key in first_run.keys:
         assert projects[key]["hasTrustDialogAccepted"] is True
-
-
-@pytest.mark.parametrize(
-    ("outcome", "status", "warning"),
-    [
-        (None, "current", None),
-        ("{", "failed", "worktree pointers not repaired: malformed mount history"),
-        (MountRepair(repaired=(Path("a"),)), "repaired", None),
-        (MountRepair(pruned=(Path("a"),)), "repaired", None),
-        (
-            MountRepair(problems=(RegistrationProblem(Path("a"), Path("b"), "gone"),)),
-            "problems",
-            "worktree registration a (b): gone",
-        ),
-        (OSError("denied"), "failed", "worktree pointers not repaired: denied"),
-    ],
-    ids=["no-history", "malformed-history", "repaired", "pruned", "problems", "os-error"],
-)
-def test_hook_repairs_worktree_pointers_first_and_never_stops_on_them(
-    first_run, monkeypatch, capsys, outcome, status, warning
-):
-    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
-    if isinstance(outcome, str):
-        history = first_run.booley_dir / mount_history.MOUNT_HISTORY
-        history.parent.mkdir()
-        history.write_text(outcome, encoding="utf-8")
-    repairs = []
-    real_repair = worktree_mount_repair.repair_mount_registrations
-
-    def repair(root):
-        repairs.append((root, first_run.server.listening))
-        # The repair's own tests drive real worktree registrations; these rows stand in
-        # for the outcomes that need them, to test how the hook reports each one.
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome if isinstance(outcome, MountRepair) else real_repair(root)
-
-    monkeypatch.setattr(worktree_mount_repair, "repair_mount_registrations", repair)
-
-    code, err = _main(capsys)
-
-    # From the hook's own directory, before the server starts.
-    assert repairs == [(first_run.project, False)]
-    assert code == 0 and f"worktrees:{status} server:started" in err
-    assert (warning in err) if warning else "warning: worktree" not in err
 
 
 @pytest.mark.parametrize("app", ["none", "", "gemini"])
@@ -231,6 +208,394 @@ def test_hook_without_an_agent_cli_starts_and_writes_nothing(first_run, monkeypa
     assert code == 0 and "server:skipped" in err
     assert first_run.server.launches == []
     assert not list(first_run.home.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("name", "registered", "fake", "expected"),
+    [
+        pytest.param(None, None, {}, ("started", 1, 0, "work", 0), id="registered"),
+        pytest.param(None, "work", {}, ("started", 1, 0, "work", 0), id="already-registered"),
+        pytest.param(
+            None,
+            None,
+            {"add_replies": [(78, "not ready"), (0, "Added")]},
+            ("started", 2, 0, None, 0),
+            id="server-not-ready",
+        ),
+        pytest.param(
+            None,
+            None,
+            {"add_replies": [(1, "boom")]},
+            ("unregistered", 1, 0, None, 1),
+            id="refused",
+        ),
+        pytest.param(
+            None,
+            None,
+            {"add_replies": [OSError("boom")]},
+            ("unregistered", 1, 0, None, 1),
+            id="run-error",
+        ),
+        pytest.param("picorv32", None, {}, ("started", 1, 0, "picorv32", 0), id="titled"),
+        pytest.param("picorv32", "work", {}, ("started", 1, 1, "picorv32", 0), id="retitled"),
+        pytest.param(
+            "picorv32", "picorv32", {}, ("started", 1, 1, "picorv32", 0), id="already-named"
+        ),
+        pytest.param(
+            "picorv32",
+            "work",
+            {"rename_reply": (1, "boom")},
+            ("started", 1, 1, "work", 1),
+            id="rename-refused",
+        ),
+        pytest.param(
+            "picorv32",
+            "work",
+            {"rename_reply": OSError("boom")},
+            ("started", 1, 1, "work", 1),
+            id="rename-run-error",
+        ),
+    ],
+)
+def test_ensure_t3_server_registers_the_project_under_its_name(
+    tmp_path, monkeypatch, capsys, name, registered, fake, expected
+):
+    status, adds, renames, title, lines = expected
+    project, booley = tmp_path / "work", tmp_path / ".booley"
+    project.mkdir()
+    (booley / "config").mkdir(parents=True, exist_ok=True)
+    if name:
+        (booley / "config" / "booley.toml").write_bytes(f'[project]\nname = "{name}"\n'.encode())
+    monkeypatch.setenv("BOOLEY_DIR", str(booley))
+    registrations = {str(project): registered} if registered else {}
+    volume = tmp_path / "t3-volume"
+    t3 = _t3_code(monkeypatch, projects=registrations, volume=volume, **fake)
+    stale = write_t3_runtime(volume, pid=4_194_305, port=3773, environment_id="env-fake")
+
+    assert reg.ensure_t3_server(project) == status
+    assert t3.replaced_records == [stale]  # untouched until T3 Code replaced it
+    base = ["--base-dir", reg.T3_BASE_DIR]
+    assert t3.renamed == [["t3", "project", "rename", *base, str(project), name]] * renames
+    add = ["t3", "project", "add", *base, *(["--title", name] if name else []), str(project)]
+    assert t3.added == [add] * adds
+    assert t3.projects.get(str(project)) == title
+    assert t3.checked == [["t3", "policy", "check", "/etc/t3code/policy.json"]]
+    err = capsys.readouterr().err
+    assert "boom" not in err and err.count("\n") == lines
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Sandbox's base directory is a symlink")
+@pytest.mark.parametrize("restart", ["kept", "removed", "directory", "elsewhere"])
+def test_t3_code_keeps_its_state_under_the_projects_base_dir(
+    tmp_path, monkeypatch, capsys, restart
+):
+    volume, alias = tmp_path / "t3-volume", tmp_path / "t3-alias"
+    volume.mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(b'[project]\nname = "chip"\n')
+    monkeypatch.setattr(reg, "T3_BASE_DIR", str(volume))  # a host test has no volume mount
+    monkeypatch.setenv("BOOLEY_T3_BASE_DIR", str(alias))
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    t3 = _t3_code(monkeypatch, volume=volume)
+    browser = volume / "tools/chrome-headless-shell/linux64/1.2.3.4/chrome-headless-shell"
+    image_browser = (tmp_path / "sandbox-image/chrome/chrome-headless-shell").resolve()
+    assert reg.ensure_t3_server(tmp_path) == "started"
+    assert browser.resolve() == image_browser
+    assert t3.served[0][t3.served[0].index("--base-dir") + 1] == str(alias)
+    assert t3.serve_stdouts == [subprocess.DEVNULL]  # the pairing token T3 prints reaches no log
+    record = (volume / "userdata" / "server-runtime.json").read_bytes()
+
+    t3.running = False  # the container stopped
+    if restart != "kept":
+        alias.unlink()  # a recreated container has a fresh home
+    if restart == "directory":
+        alias.mkdir()
+    elif restart == "elsewhere":
+        alias.symlink_to(tmp_path)
+    status = reg.ensure_t3_server(tmp_path)
+
+    if restart in ("directory", "elsewhere"):
+        assert status == "failed" and len(t3.served) == 1
+        assert f"T3 Code not started: cannot link {alias} to" in capsys.readouterr().err
+        return
+    assert status == "started" and t3.replaced_records == [record]  # found in the volume
+    assert browser.resolve() == image_browser
+    reg.create_t3_pairing("http://127.0.0.1:1")
+    commands = [*t3.served, *t3.added, *t3.renamed, *t3.paired]
+    assert [cmd[cmd.index("--base-dir") + 1] for cmd in commands] == [str(alias)] * 6
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the preview browser is a symlink")
+@pytest.mark.parametrize(
+    ("case", "linked", "report"),
+    [
+        ("match", True, ""),
+        ("updated", True, ""),
+        ("mismatch", False, "expects headless Chrome 9.9.9.9, the Sandbox Image ships 1.2.3.4"),
+        ("downloaded", False, ""),
+        ("unrecorded", False, "T3 Code's preview browser not linked: "),
+    ],
+    ids=["match", "updated", "mismatch", "downloaded", "unrecorded"],
+)
+def test_t3_code_starts_with_the_images_preview_browser(
+    tmp_path, monkeypatch, capsys, case, linked, report
+):
+    volume = tmp_path / "t3-volume"
+    _t3_code(monkeypatch, volume=volume)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    record = tmp_path / "sandbox-image/preview-browser-version"
+    entry = volume / "tools/chrome-headless-shell/linux64/1.2.3.4"
+    if case == "mismatch":
+        record.write_bytes(b"9.9.9.9\n")
+    elif case == "unrecorded":
+        record.unlink()
+    elif case == "updated":  # an older image's link, kept on the volume
+        entry.parent.mkdir(parents=True)
+        (entry.parent / "1.0.0.0").symlink_to(tmp_path / "sandbox-image/chrome")
+    elif case == "downloaded":  # T3 Code's own earlier download
+        entry.mkdir(parents=True)
+
+    assert reg.ensure_t3_server(tmp_path) == "started"
+
+    assert entry.is_symlink() == linked
+    assert entry.exists() == (linked or case == "downloaded")
+    err = capsys.readouterr().err
+    assert report in err
+    assert ("preview" in err) == bool(report)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Sandbox's base directory is a symlink")
+def test_a_pairing_before_any_start_links_the_projects_base_dir(tmp_path, monkeypatch):
+    """`t3` would otherwise make a directory there, and every later start would refuse it."""
+    volume, alias = tmp_path / "t3-volume", tmp_path / "t3-alias"
+    monkeypatch.setattr(reg, "T3_BASE_DIR", str(volume))  # a host test has no volume mount
+    monkeypatch.setenv("BOOLEY_T3_BASE_DIR", str(alias))
+    t3 = _t3_code(monkeypatch, check_reply=(77, "unknown driver"))
+    assert reg.ensure_t3_server(tmp_path) == "policy-rejected"
+
+    assert reg.create_t3_pairing("http://127.0.0.1:1").returncode == 0
+    assert alias.readlink() == volume and str(alias) in t3.paired[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="NTFS would allocate the sparse log files")
+def test_t3_code_restarts_with_its_logs_cut_to_the_cap(tmp_path, monkeypatch, capsys):
+    volume = tmp_path / "t3-volume"
+    t3 = _t3_code(monkeypatch, volume=volume)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    userdata = volume / "userdata"
+    logs = userdata / "logs"
+    data = ["statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm", "secrets/pairing"]
+    data = [userdata / name for name in data]
+    for path in data:
+        _write_dated(path, 0, path.name.encode())
+
+    assert reg.ensure_t3_server(tmp_path) == "started"  # no log directory yet
+    assert "not pruned" not in capsys.readouterr().err
+
+    t3.running = False  # the container stopped
+    snapshot = logs / "server-1-0.heapsnapshot"
+    _write_dated(snapshot, 0, b"heap")
+    oldest = logs / "provider" / "events.thread-a.log.1"
+    newest = ["server.trace.ndjson.1", "terminals/term.log", "server.trace.ndjson"]
+    newest = [logs / name for name in newest]
+    for mtime, path in enumerate([oldest, *newest], start=1):
+        _write_dated(path, mtime, size=60_000_000)
+
+    assert reg.ensure_t3_server(tmp_path) == "started"
+    assert {path for path in logs.rglob("*") if path.is_file()} == {*newest, snapshot}
+    assert sum(path.stat().st_size for path in newest) <= 200_000_000
+    assert [path.read_bytes() for path in data] == [path.name.encode() for path in data]
+    assert snapshot.read_bytes() == b"heap"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs a POSIX directory mode that stops the deletion",
+)
+def test_t3_code_starts_when_its_logs_cannot_be_pruned(tmp_path, monkeypatch, capsys):
+    volume = tmp_path / "t3-volume"
+    _t3_code(monkeypatch, volume=volume)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    logs = volume / "userdata" / "logs"
+    _write_dated(logs / "server.trace.ndjson", 1, size=250_000_000)
+    logs.chmod(0o500)
+    try:
+        assert reg.ensure_t3_server(tmp_path) == "started"
+    finally:
+        logs.chmod(0o700)
+    assert "T3 Code logs not pruned" in capsys.readouterr().err
+
+
+def _write_dated(path: Path, mtime: int, content: bytes = b"", *, size: int | None = None) -> None:
+    """Write *path* with a fixed modification time; *size* extends it sparsely."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as file:
+        file.write(content)
+        if size is not None:
+            file.truncate(size)
+    os.utime(path, (mtime, mtime))
+
+
+@pytest.mark.parametrize(
+    ("listener", "pid", "port_offset", "status"),
+    [
+        pytest.param("env-own", "live", 0, "running", id="own"),
+        pytest.param("env-other", "live", 0, "port-taken", id="other-base"),
+        pytest.param("not-t3", "live", 0, "port-taken", id="not-t3"),
+        pytest.param("drip", "live", 0, "port-taken", id="drip"),
+        pytest.param("banner", "live", 0, "port-taken", id="banner"),
+        pytest.param("nested", "live", 0, "port-taken", id="nested"),
+        pytest.param("oversized", "live", 0, "port-taken", id="oversized"),
+        pytest.param("env-own", None, 0, "port-taken", id="no-record"),
+        pytest.param("env-own", 4_194_305, 0, "port-taken", id="dead-pid"),
+        pytest.param("env-own", "live", 1, "port-taken", id="wrong-port"),
+    ],
+)
+def test_only_its_own_t3_code_on_the_port_counts_as_running(
+    first_run, tmp_path, monkeypatch, capsys, listener, pid, port_offset, status
+):
+    volume = tmp_path / "t3-volume"
+    monkeypatch.setattr(reg, "T3_BASE_DIR", str(volume))
+    t3 = _t3_code(monkeypatch, running=True, real_probes=True, volume=volume)
+    with t3_listener(listener) as port:
+        monkeypatch.setattr(reg, "T3_PORT", port)  # a test cannot bind T3 Code's fixed port
+        write_t3_runtime(
+            volume,
+            pid=os.getpid() if pid == "live" else pid,
+            port=port + port_offset,
+            environment_id="env-own",
+        )
+
+        assert reg.ensure_t3_server(first_run.project) == status
+
+    assert bool(t3.added) == (status == "running")
+    assert ("held by another process" in capsys.readouterr().err) == (status == "port-taken")
+
+
+@pytest.mark.parametrize("case", ["added", "retitled", "unregistered", "title-error"])
+def test_ensure_t3_server_reconciles_registration_when_already_running(
+    first_run, tmp_path, monkeypatch, capsys, case
+):
+    project = first_run.project
+    toml_bytes = (
+        b'project = "not-a-table"\n'
+        if case == "title-error"
+        else b'[project]\nname = "picorv32"\n'
+    )
+    (first_run.booley_dir / "config" / "booley.toml").write_bytes(toml_bytes)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    projects = {str(project): "work"} if case == "retitled" else None
+    replies = [(1, "cannot add")] * 2 if case == "unregistered" else None
+    t3 = _t3_code(
+        monkeypatch,
+        running=True,
+        volume=tmp_path / "t3-volume",
+        projects=projects,
+        add_replies=replies,
+    )
+
+    expected = "unregistered" if case == "unregistered" else "running"
+    assert reg.ensure_t3_server(project) == expected
+    assert t3.served == []
+    if case == "added":
+        assert t3.projects == {str(project): "picorv32"}
+        assert len(t3.added) == 1
+    elif case == "retitled":
+        assert t3.projects == {str(project): "picorv32"}
+        assert len(t3.renamed) == 1
+    elif case == "title-error":
+        assert t3.projects == {str(project): project.name}
+        assert len(t3.added) == 1
+        assert "T3 Code project title not read:" in capsys.readouterr().err
+    else:
+        assert incontainer_t3.main(["start"]) == 0
+        assert "t3:unregistered" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("reply", "reported"),
+    [((77, "allowedDrivers: unknown driver"), "unknown driver"), (OSError("no t3"), "OSError")],
+    ids=["rejected", "run-error"],
+)
+def test_a_rejected_t3_code_policy_stops_t3_serve(tmp_path, monkeypatch, capsys, reply, reported):
+    t3 = _t3_code(monkeypatch, check_reply=reply)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+
+    assert reg.ensure_t3_server(tmp_path) == "policy-rejected"
+    assert t3.served == []
+    err = capsys.readouterr().err
+    assert "t3 policy check" in err and reported in err
+
+
+def test_a_t3_code_failure_never_stops_registration(tmp_path, monkeypatch, capsys):
+    _t3_code(monkeypatch).spawn_error = OSError("no t3")
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    monkeypatch.setattr(reg, "ensure_http_server", lambda: "running")
+    monkeypatch.setattr(reg, "register", lambda _app, *, trust_paths=(): "claude:current")
+    monkeypatch.setattr(entry, "sandbox_trust_paths", lambda _start: ())
+    monkeypatch.setattr(entry, "observe_upgrade", lambda: "current")
+    monkeypatch.setattr(entry, "launch_auto_doctor", lambda: "started")
+
+    entry.main()
+
+    assert re.search(r"t3:failed dashboard:failed .* claude:current", capsys.readouterr().err)
+
+
+@pytest.mark.parametrize("no_ui", [False, True], ids=["ui", "no-ui"])
+def test_the_start_step_starts_the_dashboard_once_unless_no_ui(
+    first_run, tmp_path, monkeypatch, capsys, no_ui
+):
+    t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")
+    first_run.server.serve()
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    if no_ui:
+        monkeypatch.setenv("BOOLEY_NO_UI", "1")
+
+    errors = [_main(capsys)[1], _main(capsys)[1]]
+
+    command = [sys.executable, "-m", "booley.harness.booley", "dashboard"]
+    assert len(t3.served) == (0 if no_ui else 1)
+    assert all((" t3:off " in err) is no_ui for err in errors)
+    assert t3.dashboards == ([] if no_ui else [command])
+    assert t3.dashboard_cwds == ([] if no_ui else [first_run.project])
+    statuses = ("off", "off") if no_ui else ("started", "running")
+    for status, err in zip(statuses, errors, strict=True):
+        assert f" dashboard:{status} " in err
+
+
+@pytest.mark.parametrize("foreign", [False, True], ids=["pairs", "port-taken"])
+def test_the_pair_verb_links_the_relay_unless_another_process_holds_the_port(
+    tmp_path, monkeypatch, capsys, foreign
+):
+    t3 = serve_t3_code(monkeypatch, foreign=foreign, volume=tmp_path / "t3-volume")
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+
+    code = incontainer_t3.main(["pair", "3780"])
+
+    out = capsys.readouterr().out
+    if foreign:
+        assert (code, out, t3.paired) == (1, "port-taken\n", [])
+        return
+    assert code == 0 and json.loads(out)["pairUrl"].startswith("http://127.0.0.1:3780/pair#token=")
+    (command,) = t3.paired
+    assert command[command.index("--ttl") + 1] == "5m"
+    assert command[command.index("--base-url") + 1] == "http://127.0.0.1:3780"
+
+
+def test_no_agent_cli_skips_t3_code(tmp_path, monkeypatch, capsys):
+    t3 = _t3_code(monkeypatch)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    monkeypatch.delenv("BOOLEY_AGENT_APP", raising=False)
+    monkeypatch.setattr(entry, "observe_upgrade", lambda: "current")
+    monkeypatch.setattr(entry, "launch_auto_doctor", lambda: "started")
+
+    entry.main()
+
+    assert "server:skipped t3:skipped dashboard:skipped " in capsys.readouterr().err
+    assert t3.served == t3.dashboards == []
+    assert incontainer_t3.main(["state"]) == 0
+    assert capsys.readouterr().out == "off skipped\n"
 
 
 # ===========================================================================
@@ -257,7 +622,13 @@ def test_claude_entry_is_upserted_once_keeping_other_servers(tmp_path, servers):
     assert reg.upsert_claude(path) is False
 
     written = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
-    assert written["booley"] == {"type": "http", "url": reg.http_url(), "timeout": 7200000}
+    assert written["booley"] == {
+        "type": "http",
+        "url": reg.http_url(),
+        "timeout": 7200000,
+        # The header contract Claude Code expands; deliberately not built from the constants.
+        "headers": {"X-Booley-Checkout": "${PWD}", "X-Booley-T3-Thread": "${T3CODE_THREAD_ID:-}"},
+    }
     assert written.get("other") == (servers or {}).get("other")
 
 
@@ -266,11 +637,32 @@ def test_claude_entry_is_upserted_once_keeping_other_servers(tmp_path, servers):
 # ===========================================================================
 
 
-def test_a_serving_server_is_not_started_again(first_run):
-    first_run.server.serve()
+@pytest.mark.parametrize(
+    ("holder", "status"),
+    [("booley", "running"), ("http", "port-taken"), ("silent", "port-taken")],
+    ids=["booley", "http", "silent"],
+)
+def test_only_booley_on_the_port_counts_as_running(first_run, monkeypatch, capsys, holder, status):
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    if holder == "booley":
+        first_run.server.serve()
+    else:
+        first_run.server.occupy(holder)
 
-    assert reg.ensure_http_server() == "running"
+    start = time.monotonic()
+    code, err = _main(capsys)
+
+    assert time.monotonic() - start < scaled(5)
+    assert code == 0
+    assert f"server:{status}" in err
+    assert " claude:written" in err
     assert first_run.server.launches == []
+    # One identity request; a silent listener never records it.
+    assert first_run.server.requests == ([] if holder == "silent" else ["/.well-known/booley/mcp"])
+    if status == "port-taken":
+        assert (
+            f"127.0.0.1:{first_run.server.port.getsockname()[1]} is held by another process" in err
+        )
 
 
 def test_started_server_is_the_developer_agents_detached_surface(first_run, tmp_path, monkeypatch):
@@ -281,6 +673,7 @@ def test_started_server_is_the_developer_agents_detached_surface(first_run, tmp_
     assert reg.ensure_http_server(log_path=str(tmp_path / "server.log")) == "started"
 
     [(argv, options)] = first_run.server.launches
+    assert "/.well-known/booley/mcp" in first_run.server.requests  # ready once it answered
     assert argv[-2:] == ["--transport", "http"]
     # Detached: it must outlive the postStartCommand shell.
     assert options["start_new_session"] is True
@@ -293,14 +686,21 @@ def test_started_server_is_the_developer_agents_detached_surface(first_run, tmp_
 
 
 @pytest.mark.parametrize(
-    ("outcome", "reason"), [("exits", "exited with 3"), ("unlaunchable", "spawn failed: no exec")]
+    ("outcome", "reason"),
+    [
+        ("exits", "exited with 3"),
+        ("unlaunchable", "spawn failed: no exec"),
+        ("accepts", "not ready after"),
+    ],
+    ids=["exits", "unlaunchable", "accepts"],
 )
 def test_a_server_that_cannot_start_is_failed_not_raised(
     first_run, tmp_path, capsys, outcome, reason
 ):
     first_run.server.outcome = outcome
 
-    assert reg.ensure_http_server(log_path=str(tmp_path / "server.log")) == "failed"
+    result = reg.ensure_http_server(log_path=str(tmp_path / "server.log"), timeout_seconds=0.5)
+    assert result == "failed"
     assert reason in capsys.readouterr().err
 
 
@@ -316,7 +716,7 @@ def skill_sources(tmp_path, monkeypatch):
     # The packaged skills live in the installed package; no setting points them elsewhere.
     monkeypatch.setattr(paths, "skills_dir", lambda: packaged)
     # The host-side spec mounts host skills here; registration must read the same place.
-    host = tmp_path / Path(dc.HOST_SKILLS_SIDECAR).relative_to(dc.AGENT_HOME)
+    host = tmp_path / Path(sandbox_spec.HOST_SKILLS_SIDECAR).relative_to(sandbox_spec.AGENT_HOME)
     return {"packaged": (reg.deploy_skills, packaged), "host": (reg.deploy_host_skills, host)}
 
 
@@ -324,6 +724,26 @@ def _skills(source, *names):
     for name in names:
         (source / name).mkdir(parents=True)
         (source / name / "SKILL.md").write_text("---\nname: x\n---\n", encoding="utf-8")
+
+
+def test_a_gated_skill_is_linked_only_while_its_project_enables_its_flag(
+    tmp_path, skill_sources, first_run, feature_flags
+):
+    gated = "booley-reviewed-commit"
+    _skills(skill_sources["packaged"][1], "booley-a", gated)
+    feature_flags.enable(first_run.booley_dir, "reviewed-commits")
+    assert reg.deploy_skills("claude", tmp_path) == 2
+
+    # An earlier package location still resolves, so only the name decides ownership.
+    link = tmp_path / ".claude" / "skills" / gated
+    earlier = tmp_path / "earlier" / gated
+    _skills(earlier.parent, gated)
+    link.unlink()
+    link.symlink_to(earlier)
+    (first_run.booley_dir / "config" / "booley.toml").write_bytes(b"")
+
+    assert reg.deploy_skills("claude", tmp_path) == 0
+    assert [path.name for path in link.parent.iterdir()] == ["booley-a"]
 
 
 @pytest.mark.parametrize("kind", ["packaged", "host"])
@@ -399,22 +819,21 @@ def _credential_file(home, app):
     return reg.claude_settings_path(home) if app == "claude" else reg.codex_auth_path(home)
 
 
-@pytest.mark.parametrize("app", ["claude", "codex"])
 @pytest.mark.parametrize("exported", [None, "", "SYNTHETIC_EXPORTED"], ids=["no", "empty", "set"])
-def test_stored_credential_is_applied_unless_one_is_exported(tmp_path, monkeypatch, app, exported):
+def test_stored_credential_is_applied_unless_one_is_exported(tmp_path, monkeypatch, exported):
     # VS Code resolves an absent ${localEnv:...} to "": that falls through to the store.
-    # A real export wins, whichever way Claude layers settings env over the process env.
+    # A real export wins over the stored Codex API key.
     if exported is not None:
-        monkeypatch.setenv(_CREDENTIAL_VARS[app], exported)
-    _store_credential(tmp_path, app)
+        monkeypatch.setenv(_CREDENTIAL_VARS["codex"], exported)
+    _store_credential(tmp_path, "codex")
 
-    assert reg.apply_stored_credential(app, tmp_path) == "written"
-    assert reg.apply_stored_credential(app, tmp_path) == "current"
+    assert reg.apply_stored_credential("codex", tmp_path) == "written"
+    assert reg.apply_stored_credential("codex", tmp_path) == "current"
 
-    path = _credential_file(tmp_path, app)
+    path = _credential_file(tmp_path, "codex")
     written = json.loads(path.read_text(encoding="utf-8"))
-    expected = {_CREDENTIAL_VARS[app]: exported or "SYNTHETIC_STORED"}
-    assert (written["env"] if app == "claude" else written) == expected
+    expected = {_CREDENTIAL_VARS["codex"]: exported or "SYNTHETIC_STORED"}
+    assert written == expected
     # The file holds a secret: owner-only, like the host store.
     assert path.stat().st_mode & 0o077 == 0
 
@@ -427,18 +846,22 @@ def test_stored_credential_is_applied_unless_one_is_exported(tmp_path, monkeypat
             {"model": "opus", "env": {"FOO": "bar"}},
             {
                 "model": "opus",
-                "env": {"FOO": "bar", "CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_STORED"},
+                "env": {"FOO": "bar", "CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_EXPORTED"},
             },
         ),
-        # After the postStart creds-seed copy: a stored key deliberately replaces the login.
         ("codex", {"tokens": {"access_token": "x"}}, {"OPENAI_API_KEY": "SYNTHETIC_STORED"}),
     ],
 )
-def test_stored_credential_lands_in_the_existing_file(tmp_path, app, existing, expected):
+def test_stored_credential_lands_in_the_existing_file(
+    tmp_path, monkeypatch, app, existing, expected
+):
     path = _credential_file(tmp_path, app)
     path.parent.mkdir()
     path.write_text(json.dumps(existing), encoding="utf-8")
-    _store_credential(tmp_path, app)
+    if app == "claude":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED")
+    else:
+        _store_credential(tmp_path, app)
 
     reg.apply_stored_credential(app, tmp_path)
 
@@ -483,8 +906,11 @@ def test_without_a_credential_only_booleys_entry_is_removed(tmp_path, app, exist
 @pytest.mark.parametrize("app", ["claude", "codex"])
 def test_policy_switch_clears_only_managed_credential_entries(tmp_path, monkeypatch, app):
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "auto")
-    sidecar = tmp_path / auth_token.TOKEN_SEED_BASENAME[app]
-    sidecar.write_text("SYNTHETIC", encoding="utf-8")
+    if app == "claude":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC")
+    else:
+        sidecar = tmp_path / auth_token.TOKEN_SEED_BASENAME[app]
+        sidecar.write_text("SYNTHETIC", encoding="utf-8")
     assert reg.apply_stored_credential(app, tmp_path) == "written"
     policy = "api_key" if app == "claude" else "subscription"
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", policy)
@@ -515,6 +941,39 @@ def test_api_policy_refuses_user_login_without_deleting_it(tmp_path, monkeypatch
     assert settings.read_bytes() == settings_before
 
 
+@pytest.mark.parametrize(
+    ("policy", "workspace", "expected_env"),
+    [
+        (
+            "api_key",
+            "wrkspc_SYNTHETIC",
+            {"ANTHROPIC_CUSTOM_HEADERS": "anthropic-workspace-id: wrkspc_SYNTHETIC"},
+        ),
+        ("api_key", None, None),
+        ("subscription", "wrkspc_SYNTHETIC", None),
+    ],
+    ids=["api_key", "unset", "subscription"],
+)
+def test_claude_custom_header_carries_the_workspace_id_only_under_api_key(
+    tmp_path, monkeypatch, policy, workspace, expected_env
+):
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", policy)
+    if workspace:
+        monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", workspace)
+    reg.apply_stored_credential("claude", tmp_path)
+    settings = reg.claude_settings_path(tmp_path)
+    written = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
+    assert written.get("env") == expected_env
+
+
+def test_malformed_workspace_id_refuses_claude_registration(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc\nAuthorization: x")
+    with pytest.raises(ValueError, match="ANTHROPIC_WORKSPACE_ID"):
+        reg.apply_stored_credential("claude", tmp_path)
+    assert not reg.claude_settings_path(tmp_path).exists()
+
+
 # ===========================================================================
 # Permission mode (settings.json)
 # ===========================================================================
@@ -529,10 +988,12 @@ def test_api_policy_refuses_user_login_without_deleting_it(tmp_path, monkeypatch
         {"model": "opus", "permissions": {"deny": ["Bash(rm -rf /)"]}},
     ],
 )
-def test_claude_sessions_launch_in_bypass_mode_beside_the_credential(tmp_path, settings):
+def test_claude_sessions_launch_in_bypass_mode_beside_the_credential(
+    tmp_path, monkeypatch, settings
+):
     """The container IS the sandbox; Claude Code offers bypassPermissions only to a session
     launched in it, so settings.json is the one lever that reaches every door."""
-    _store_credential(tmp_path, "claude")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED")
     path = reg.claude_settings_path(tmp_path)
     if settings is not None:
         path.parent.mkdir()
@@ -543,7 +1004,7 @@ def test_claude_sessions_launch_in_bypass_mode_beside_the_credential(tmp_path, s
 
     written = json.loads(path.read_text(encoding="utf-8"))
     # Both writers rewrite settings.json wholesale: neither may drop the other's keys.
-    assert written["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_STORED"
+    assert written["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_EXPORTED"
     assert written["permissions"]["defaultMode"] == "bypassPermissions"
     user_denied = (settings or {}).get("permissions", {}).get("deny", [])
     assert written["permissions"]["deny"] == [*user_denied, "WebFetch", "WebSearch"]
@@ -644,10 +1105,7 @@ def _registered(original):
         "web_search": "disabled",
         "features": {**original.get("features", {}), "mcp_2026_07_28": True},
         "notice": {**original.get("notice", {}), "hide_full_access_warning": True},
-        "mcp_servers": {
-            **servers,
-            "booley": {"url": reg.http_url(), "tool_timeout_sec": 7200},
-        },
+        "mcp_servers": {**servers, "booley": {"url": reg.http_url(), "tool_timeout_sec": 7200}},
     }
 
 
@@ -895,7 +1353,7 @@ def test_claude_legacy_theme_blocks_default_theme(first_run, monkeypatch):
     assert config["hasCompletedOnboarding"] is True
 
 
-def test_sandbox_trust_paths_cover_linked_booley_dir(tmp_path, monkeypatch):
+def test_sandbox_trust_paths_skip_symlinked_booley_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "unmounted"))
     real_root = tmp_path / "real-project"
     real_root.mkdir()
@@ -909,9 +1367,15 @@ def test_sandbox_trust_paths_cover_linked_booley_dir(tmp_path, monkeypatch):
 
     assert str(real_root.resolve()) in keys
     assert str(spelled_root.absolute()) in keys
-    assert str(linked_target.resolve()) in keys
-    assert str(spelled_root / ".booley") in keys
+    assert str(linked_target.resolve()) not in keys
+    assert str(spelled_root / ".booley") not in keys
     assert str(tmp_path / "unmounted") not in keys
+
+    # A symlinked BOOLEY_DIR is also not trusted.
+    monkeypatch.setenv("BOOLEY_DIR", str(spelled_root / ".booley"))
+    env_keys = entry.sandbox_trust_paths(spelled_root)
+    assert str(linked_target.resolve()) not in env_keys
+    assert str(spelled_root / ".booley") not in env_keys
 
 
 def test_booley_directory_symlink_to_an_ancestor_is_not_trusted(tmp_path, monkeypatch):
@@ -968,7 +1432,11 @@ def test_an_invalid_user_config_is_refused_before_any_write(
     path.parent.mkdir(exist_ok=True)
     path.write_text(existing, encoding="utf-8")
     # A mounted host skill: deploying it before validation would link it (f1999f6bd).
-    _skills(first_run.home / Path(dc.HOST_SKILLS_SIDECAR).relative_to(dc.AGENT_HOME), "host-a")
+    _skills(
+        first_run.home
+        / Path(sandbox_spec.HOST_SKILLS_SIDECAR).relative_to(sandbox_spec.AGENT_HOME),
+        "host-a",
+    )
     before = sorted(_files(first_run.home))
 
     with pytest.raises(ValueError, match="repair") as refused:
@@ -1268,6 +1736,7 @@ def test_each_listed_cli_applies_its_own_recorded_policy(first_run, monkeypatch,
         )
         login = first_run.home / ".claude" / ".credentials.json"
         login.parent.mkdir()
+        (login.parent / ".booley-sandbox-login").write_bytes(b'{"schema_version": 1}\n')
         login.write_text(
             json.dumps({"claudeAiOauth": {"accessToken": "SYNTHETIC_ACCESS"}}), encoding="utf-8"
         )
@@ -1307,11 +1776,7 @@ def test_one_cli_refusal_leaves_the_other_registered(first_run, monkeypatch, cap
 
 @pytest.mark.parametrize(
     "spec",
-    [
-        ("claude", None, None),
-        ("codex", None, None),
-        ("codex", "codex=auto", "auto"),
-    ],
+    [("claude", None, None), ("codex", None, None), ("codex", "codex=auto", "auto")],
     ids=["handwritten-claude", "handwritten-codex", "issued-codex"],
 )
 def test_single_cli_sandbox_registers_only_that_cli(first_run, monkeypatch, capsys, spec):
@@ -1355,6 +1820,7 @@ def test_subscription_refusal_on_shared_volume_names_the_file(first_run, monkeyp
     )
     auth_path = reg.codex_auth_path(first_run.home)
     auth_path.parent.mkdir(parents=True, exist_ok=True)
+    (auth_path.parent / ".booley-sandbox-login").write_bytes(b'{"schema_version": 1}\n')
     auth_path.write_text(
         json.dumps({"OPENAI_API_KEY": "SYNTHETIC_KEY", "tokens": {"access_token": "SYNTHETIC"}}),
         encoding="utf-8",
@@ -1364,6 +1830,7 @@ def test_subscription_refusal_on_shared_volume_names_the_file(first_run, monkeyp
 
     assert code == 1
     assert "auth.json" in err
+    assert "codex login --device-auth" in err
     assert "recreate the Sandbox" not in err
 
     auth_path.unlink()
@@ -1397,3 +1864,169 @@ def test_subscription_refuses_a_claude_bearer_kept_in_settings(
     assert code == 1
     assert expected in err and "settings.json" in err
     assert "recreate the Sandbox" not in err
+
+
+def _host_login_body(app: str) -> str:
+    return (
+        '{"claudeAiOauth":{"accessToken":"HOST"}}'
+        if app == "claude"
+        else '{"tokens":{"access_token":"HOST"},"OPENAI_API_KEY":null}'
+    )
+
+
+@pytest.mark.parametrize("app", ["claude", "codex"])
+def test_sandbox_login_cleans_copied_login_once_and_keeps_in_sandbox_login(
+    app: str, first_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, booley_toml = first_run.home, first_run.booley_dir / "config" / "booley.toml"
+    booley_toml.write_bytes(b"")
+    _multi_cli_start(
+        monkeypatch, app=app, record=f"{app}=subscription", primary_auth="subscription"
+    )
+    login = auth_token.subscription_creds_path(app, home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    host_body = _host_login_body(app)
+    in_sandbox_body = host_body.replace("HOST", "SANDBOX")
+    login.write_bytes(host_body.encode())
+    if app == "claude":
+        (home / ".booley-oauth-token-seed").write_bytes(b"STORED_SEED")
+        reg.claude_settings_path(home).write_bytes(
+            json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": "STORED"}, "keep": 1}).encode()
+        )
+
+    reg.register(app, home=home)
+    assert not login.exists() and (login.parent / ".booley-sandbox-login").is_file()
+    if app == "claude":
+        assert _claude_settings(home)["keep"] == 1 and "env" not in _claude_settings(home)
+        assert "hasCompletedOnboarding" not in _claude_config(home)
+
+    login.write_bytes(in_sandbox_body.encode())
+    if app == "claude":
+        reg.claude_config_path(home).unlink()
+    reg.register(app, home=home)
+    assert login.read_text(encoding="utf-8") == in_sandbox_body
+    if app == "claude":
+        assert _claude_config(home)["hasCompletedOnboarding"] is True
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "EXPORTED")
+        reg.register(app, home=home)
+        assert _claude_settings(home)["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "EXPORTED"
+        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+        reg.register(app, home=home)
+        assert "env" not in _claude_settings(home)
+
+
+@pytest.mark.parametrize("app", ["claude", "codex"])
+def test_sandbox_login_leaves_visitor_policy_untouched(
+    app: str, first_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, booley_toml = first_run.home, first_run.booley_dir / "config" / "booley.toml"
+    booley_toml.write_bytes(b"")
+    login = auth_token.subscription_creds_path(app, home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    body = _host_login_body(app).replace("HOST", "SANDBOX")
+    login.write_bytes(body.encode())
+    _multi_cli_start(monkeypatch, app=app, record=f"{app}=auto", primary_auth="auto")
+
+    reg.apply_stored_credential(app, home=home)
+    assert login.read_text(encoding="utf-8") == body
+    assert not (login.parent / ".booley-sandbox-login").exists()
+
+
+def test_post_signin_applies_claude_first_run_settings_without_overwriting_existing(
+    first_run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = first_run.home
+    (first_run.booley_dir / "config" / "booley.toml").write_bytes(b"")
+    _multi_cli_start(
+        monkeypatch, app="claude", record="claude=subscription", primary_auth="subscription"
+    )
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert not reg.claude_config_path(home).exists()
+    assert not reg.claude_settings_path(home).exists()
+
+    login = auth_token.subscription_creds_path("claude", home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    login.write_bytes(_host_login_body("claude").replace("HOST", "SANDBOX").encode())
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is True
+    assert _claude_settings(home)["theme"] == "dark"
+
+    _write_claude_config(home, {"hasCompletedOnboarding": False, "keep": 1})
+    reg.claude_settings_path(home).write_bytes(json.dumps({"theme": "light"}).encode())
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is False
+    assert _claude_config(home)["keep"] == 1
+    assert _claude_settings(home)["theme"] == "light"
+
+    _write_claude_config(home, {"theme": "light-daltonized"})
+    reg.claude_settings_path(home).unlink()
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is True
+    assert _claude_config(home)["theme"] == "light-daltonized"
+    assert not reg.claude_settings_path(home).exists()
+
+    reg.claude_config_path(home).write_bytes(b"{not json")
+    assert incontainer_t3.main(["post-signin"]) == 1
+    assert "error:" in capsys.readouterr().err
+    assert reg.claude_config_path(home).read_bytes() == b"{not json"
+
+
+def test_start_incontainer_ui_short_circuits_before_resolving_start_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from booley.runtime import session
+
+    def fail_start_dir() -> Path:
+        raise AssertionError("start directory must not be resolved when UI is skipped or off")
+
+    monkeypatch.delenv(reg.NO_UI_ENV, raising=False)
+    assert session.start_incontainer_ui(fail_start_dir, ()) == "t3:skipped dashboard:skipped"
+
+    monkeypatch.setenv(reg.NO_UI_ENV, "1")
+    assert session.start_incontainer_ui(fail_start_dir, ("claude",)) == "t3:off dashboard:off"
+
+
+def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from booley.core.directories import run_roots
+
+    other, project = tmp_path / "other", tmp_path / "target"
+    (other / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (other / ".booley" / "config" / "booley.toml").write_bytes(b'[project]\nname = "other"\n')
+    (project / ".booley" / "config" / "booley.toml").write_bytes(b'[project]\nname = "target"\n')
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")
+
+    assert reg.ensure_dashboard_server(project) == "started"
+    assert reg.ensure_t3_server(project) == "started"
+    assert (project / ".booley" / "build" / "dashboard.log").is_file()
+    assert (project / ".booley" / "build" / "t3-serve.log").is_file()
+    assert not (other / ".booley" / "build").exists()
+    assert t3.projects[str(project)] == "target"
+    # T3 Code's worktree folder ignores itself before `t3 serve` runs (ADR 0111).
+    worktrees = project / ".booley" / "t3-worktrees"
+    assert (worktrees / ".gitignore").read_bytes() == b"*\n"
+
+    # A file holding the name keeps `t3 serve` from running and is left as is.
+    t3.running = False
+    shutil.rmtree(worktrees)
+    worktrees.write_bytes(b"not a folder")
+    assert reg.ensure_t3_server(project) == "failed"
+    assert len(t3.served) == 1
+    assert worktrees.read_bytes() == b"not a folder"
+    worktrees.unlink()
+
+    removed = project / ".booley"
+    monkeypatch.setenv("BOOLEY_DIR", str(removed))
+    shutil.rmtree(removed)
+    t3.dashboard_running = False
+    t3.running = False
+    with run_roots(removed), pytest.warns(UserWarning, match="does not exist"):
+        assert reg.ensure_dashboard_server(project) == "failed"
+        assert reg.ensure_t3_server(project) == "failed"
+    assert not removed.exists()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import json
 import os
 from dataclasses import replace
@@ -11,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.sim import coverage_record_store as store
+from booley.flows.sim import coverage_sqlite
 from booley.flows.sim.coverage_json import (
     MANIFEST_JSON,
     content_digest,
@@ -19,9 +18,9 @@ from booley.flows.sim.coverage_json import (
     freeze_coverage_mapping,
 )
 from booley.flows.sim.coverage_policy import (
-    ApprovedWaiverSet,
     CoverageCriterion,
     CoverageThreshold,
+    WaiverSet,
     coverage_metrics,
     evaluate_coverage_record,
 )
@@ -34,10 +33,12 @@ from booley.flows.sim.coverage_record import (
     encode_coverage_point,
     encode_coverage_point_id,
 )
-from booley.flows.sim.coverage_record_store import (
+from booley.flows.sim.coverage_record_types import (
     COVERAGE_RECORD_SCHEMA,
     MAX_MANIFEST_BYTES,
     CoverageRecordStoreError,
+)
+from booley.flows.sim.coverage_sqlite import (
     load_coverage_record,
     load_coverage_record_bytes,
     publish_coverage_record,
@@ -49,9 +50,6 @@ from tests.flows.sim.test_simulation_record_unsupported_formats import (
     _assert_refused,
     _assert_unsupported_type,
 )
-from tests.runtime.test_sandbox_layout import project_alias
-
-__all__ = ["project_alias"]
 
 TARGET = DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
 
@@ -60,9 +58,8 @@ def _coverage_record():
     return decode_document(_valid_document(), TARGET)
 
 
-@pytest.mark.parametrize("boundary", ["manifest", "jsonl"])
 def test_nested_coverage_exact_and_over_limit_preserve_authoritative_hook_sidecars(
-    tmp_path, monkeypatch, boundary
+    tmp_path, monkeypatch
 ):
     from tests.flows.sim.test_endpoint_record_lifecycle import _successful_pre_sim_record
 
@@ -92,20 +89,14 @@ def test_nested_coverage_exact_and_over_limit_preserve_authoritative_hook_sideca
     )
     coverage_record = replace(coverage_record, runs=runs)
     measured = publish_coverage_record(attempt / "measured", coverage_record)
-    if boundary == "manifest":
-        limit, constant = measured.coverage_record.stat().st_size, "MAX_MANIFEST_BYTES"
-    else:
-        limit = len(gzip.decompress(measured.points.read_bytes()))
-        constant = "MAX_UNCOMPRESSED_BYTES"
-    monkeypatch.setattr(store, constant, limit)
-    exact = publish_coverage_record(attempt / "exact", coverage_record)
+    limit = measured.coverage_record.stat().st_size
+    exact = publish_coverage_record(attempt / "exact", coverage_record, max_manifest_bytes=limit)
     assert exact.coverage_record.is_file()
-    monkeypatch.setattr(store, constant, limit - 1)
     with pytest.raises(CoverageRecordStoreError):
-        publish_coverage_record(attempt / "over", coverage_record)
+        publish_coverage_record(attempt / "over", coverage_record, max_manifest_bytes=limit - 1)
     assert firing.path.read_bytes() == before
     assert not (attempt / "over/coverage.json").exists()
-    assert not (attempt / "over/coverage-points.jsonl.gz").exists()
+    assert not (attempt / "over/coverage.sqlite").exists()
 
 
 def _invalid_coverage_record():
@@ -154,7 +145,7 @@ def _large_coverage_record(point_count: int, covered: int | None = None):
         encoded_identity = encode_coverage_point(point)["identity"]
         assert isinstance(encoded_identity, dict)
         points.append(replace(point, id=encode_coverage_point_id(encoded_identity)))
-    frozen = tuple(points)
+    frozen = tuple(sorted(points, key=lambda item: item.id))
     return replace(base, points=frozen, rollups=derive_coverage_rollups(frozen))
 
 
@@ -175,9 +166,7 @@ def _evaluated_coverage_record(
         coverage_record, collector=replace(coverage_record.collector, capabilities=capabilities)
     )
     criterion = CoverageCriterion(TARGET, (CoverageThreshold("line", minimum),), None)
-    waivers = ApprovedWaiverSet(
-        freeze_coverage_mapping({"status": "disabled"}), "sha256:empty", ()
-    )
+    waivers = WaiverSet(freeze_coverage_mapping({"status": "disabled"}), "sha256:empty")
     return evaluate_coverage_record(coverage_record, criterion, waivers)
 
 
@@ -199,11 +188,12 @@ def _point(
             {"record_type": f"v_{metric}", "native_key": f"{source}:{metric}:{line}"}
         ),
     )
+    disp_doc: dict[str, object] = {"kind": disposition}
+    if disposition == "waived":
+        disp_doc["waiver_file"] = f"{source}.toml"
+        disp_doc["waiver_fingerprint"] = f"sha256:{'a' * 64}"
     point = CoveragePoint(
-        "pending",
-        identity,
-        {"run:reset": hits} if hits else {},
-        freeze_coverage_mapping({"kind": disposition}),
+        "pending", identity, {"run:reset": hits} if hits else {}, freeze_coverage_mapping(disp_doc)
     )
     encoded_identity = encode_coverage_point(point)["identity"]
     assert isinstance(encoded_identity, dict)
@@ -243,8 +233,13 @@ def test_publish_separates_summary_from_lossless_points(tmp_path: Path) -> None:
     assert "points" not in manifest
     assert manifest["rollups"][0]["percent"] == 100.0
     assert manifest["evaluation"]["status"] == "not_requested"
-    assert manifest["point_store"]["path"] == "coverage-points.jsonl.gz"
+    assert manifest["point_store"]["$schema"] == "booley.coverage-sqlite/v1"
+    assert manifest["point_store"]["path"] == "coverage.sqlite"
+    assert manifest["point_store"]["encoding"] == "sqlite3"
+    assert manifest["point_store"]["bytes"] == paths.points.stat().st_size
+    assert manifest["point_store"]["sha256"] == content_digest(paths.points.read_bytes())
     assert manifest["point_store"]["point_count"] == 1
+    assert paths.points.name == "coverage.sqlite"
     assert [item["source"] for item in manifest["source_rollups"]] == ["rtl/counter.sv"]
     assert [item["metric"] for item in manifest["source_rollups"][0]["rollups"]] == [
         "line",
@@ -313,17 +308,13 @@ def test_manifest_has_canonical_per_source_rollups(tmp_path: Path) -> None:
     )
 
 
-def test_publish_rejects_oversized_manifest_and_removes_point_store(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.setattr(store, "MAX_MANIFEST_BYTES", 1)
-
+def test_publish_rejects_oversized_manifest_and_removes_point_store(tmp_path: Path) -> None:
     with pytest.raises(CoverageRecordStoreError) as error:
-        publish_coverage_record(tmp_path, _coverage_record())
+        publish_coverage_record(tmp_path, _coverage_record(), max_manifest_bytes=1)
 
     assert error.value.code == "COV_MANIFEST_LIMIT"
     assert not (tmp_path / "coverage.json").exists()
-    assert not (tmp_path / "coverage-points.jsonl.gz").exists()
+    assert not (tmp_path / "coverage.sqlite").exists()
 
 
 def test_publish_decodes_nothing_it_just_encoded(tmp_path: Path, monkeypatch) -> None:
@@ -331,7 +322,7 @@ def test_publish_decodes_nothing_it_just_encoded(tmp_path: Path, monkeypatch) ->
         raise AssertionError("publication must not decode the manifest it just encoded")
 
     with monkeypatch.context() as patched:
-        patched.setattr(store, "decode_coverage_record", refuse_decode)
+        patched.setattr(coverage_sqlite, "decode_manifest", refuse_decode)
         paths = publish_coverage_record(tmp_path, _coverage_record())
 
     assert (
@@ -341,8 +332,10 @@ def test_publish_decodes_nothing_it_just_encoded(tmp_path: Path, monkeypatch) ->
 
 def test_failed_manifest_link_removes_point_store(tmp_path: Path, monkeypatch) -> None:
     real_link = os.link
+    linked_names: list[str] = []
 
     def link_unless_manifest(source, destination, *args, **kwargs):
+        linked_names.append(Path(destination).name)
         if Path(destination).name == "coverage.json":
             raise OSError("injected manifest link failure")
         return real_link(source, destination, *args, **kwargs)
@@ -352,11 +345,12 @@ def test_failed_manifest_link_removes_point_store(tmp_path: Path, monkeypatch) -
     with pytest.raises(OSError, match="injected manifest link failure"):
         publish_coverage_record(tmp_path, _coverage_record())
 
+    assert "coverage.sqlite" in linked_names
     assert not (tmp_path / "coverage.json").exists()
-    assert not (tmp_path / "coverage-points.jsonl.gz").exists()
+    assert not (tmp_path / "coverage.sqlite").exists()
 
 
-@pytest.mark.parametrize("name", ["coverage-points.jsonl.gz", "coverage.json"])
+@pytest.mark.parametrize("name", ["coverage.sqlite", "coverage.json"])
 def test_publish_never_replaces_an_existing_coverage_record_file(
     tmp_path: Path, name: str
 ) -> None:
@@ -368,7 +362,7 @@ def test_publish_never_replaces_an_existing_coverage_record_file(
 
     assert existing.read_bytes() == b"owned"
     if name == "coverage.json":
-        assert not (tmp_path / "coverage-points.jsonl.gz").exists()
+        assert not (tmp_path / "coverage.sqlite").exists()
 
 
 def test_deep_reader_rejects_truncated_point_storage(tmp_path: Path) -> None:
@@ -380,22 +374,9 @@ def test_deep_reader_rejects_truncated_point_storage(tmp_path: Path) -> None:
     assert error.value.code == "COV_POINT_FORMAT"
 
 
-def test_deep_reader_stops_at_the_uncompressed_ceiling(tmp_path: Path, monkeypatch) -> None:
-    paths = publish_coverage_record(tmp_path, _coverage_record())
-    ceiling = json.loads(paths.coverage_record.read_bytes())["point_store"]["uncompressed_bytes"]
-    monkeypatch.setattr(store, "MAX_UNCOMPRESSED_BYTES", ceiling)
-    load_coverage_record(paths.coverage_record, TARGET)
-    paths.points.write_bytes(gzip.compress(b" " * (ceiling + 1), mtime=0))
-
-    with pytest.raises(CoverageRecordStoreError) as error:
-        load_coverage_record(paths.coverage_record, TARGET)
-    assert error.value.code == "COV_POINT_LIMIT"
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Windows symlink setup requires host privileges")
 def test_deep_reader_rejects_linked_point_storage(tmp_path: Path) -> None:
     paths = publish_coverage_record(tmp_path, _coverage_record())
-    retained = tmp_path / "retained.gz"
+    retained = tmp_path / "retained.sqlite"
     paths.points.rename(retained)
     paths.points.symlink_to(retained.name)
 
@@ -404,7 +385,6 @@ def test_deep_reader_rejects_linked_point_storage(tmp_path: Path) -> None:
     assert error.value.code == "COV_PATH_UNSAFE"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows symlink setup requires host privileges")
 def test_manifest_reader_rejects_linked_parent(tmp_path: Path) -> None:
     retained = tmp_path / "retained"
     paths = publish_coverage_record(retained, _coverage_record())
@@ -436,8 +416,7 @@ def test_deep_load_validates_the_coverage_record_once(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.parametrize(
-    ("honest", "forged"),
-    [("not_requested", "pass"), ("blocked", "pass"), ("blocked", "fail")],
+    ("honest", "forged"), [("not_requested", "pass"), ("blocked", "pass"), ("blocked", "fail")]
 )
 def test_deep_load_rejects_a_forged_verdict(tmp_path: Path, honest: str, forged: str) -> None:
     coverage_record = (
@@ -513,7 +492,7 @@ def test_unsupported_schema_is_rejected_before_coverage_record_decode(
 ) -> None:
     path = tmp_path / "coverage.json"
     path.write_text(json.dumps(_valid_document()), encoding="utf-8")
-    decode = store.decode_coverage_record
+    decode = coverage_sqlite.decode_manifest
     calls = 0
 
     def counted_decode(manifest, points, expected_target):
@@ -521,7 +500,7 @@ def test_unsupported_schema_is_rejected_before_coverage_record_decode(
         calls += 1
         return decode(manifest, points, expected_target)
 
-    monkeypatch.setattr(store, "decode_coverage_record", counted_decode)
+    monkeypatch.setattr(coverage_sqlite, "decode_manifest", counted_decode)
 
     with pytest.raises(CoverageRecordStoreError) as error:
         load_coverage_record(path, TARGET)
@@ -541,58 +520,7 @@ def test_large_coverage_record_keeps_manifest_and_summary_work_constant(tmp_path
 
     assert len(large_manifest) - len(small_manifest) < 128
     assert point_store["point_count"] == 40_000
-    assert large.points.stat().st_size < point_store["uncompressed_bytes"]
-
-
-def test_image_alias_store_readers_and_suffix_links(project_alias):
-    alias, target = project_alias
-    published = publish_coverage_record(target / "record", _coverage_record())
-    path = alias / "record/coverage.json"
-    assert (
-        load_coverage_record(path).coverage_record
-        == load_coverage_record(published.coverage_record).coverage_record
-    )
-    assert (
-        load_coverage_record_bytes(path, published.coverage_record.read_bytes()).coverage_record
-        == _coverage_record()
-    )
-    (target / "linked").symlink_to(target / "record", target_is_directory=True)
-    for read in (
-        load_coverage_record,
-        lambda p: load_coverage_record_bytes(p, published.coverage_record.read_bytes()),
-    ):
-        with pytest.raises((ValueError, OSError), match=r"link|regular|unsafe"):
-            read(alias / "linked/coverage.json")
-
-
-@pytest.mark.parametrize("linked", ["entry", "below"])
-def test_store_follows_only_the_booley_dir_entry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: str
-) -> None:
-    """Publish and both readers cross the symlinked ``.booley`` entry, nothing else (#2192)."""
-    from tests.conftest import symlink_or_skip
-    from tests.fusesoc_test_support import symlinked_booley_dir
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
-    external = symlinked_booley_dir(project, tmp_path / "external-booley")
-    if linked == "below":
-        (tmp_path / "elsewhere").mkdir()
-        symlink_or_skip(
-            external / "flow-reports", tmp_path / "elsewhere", target_is_directory=True
-        )
-    target_dir = project / ".booley/flow-reports/sim/1/targets/sim"
-
-    if linked == "below":
-        with pytest.raises(CoverageRecordStoreError, match="contains a link"):
-            publish_coverage_record(target_dir, _coverage_record())
-        return
-    paths = publish_coverage_record(target_dir, _coverage_record())
-    assert (
-        load_coverage_record(paths.coverage_record, TARGET).coverage_record == _coverage_record()
-    )
-    assert _load_bytes(paths.coverage_record, TARGET).coverage_record == _coverage_record()
+    assert large.points.stat().st_size == point_store["bytes"]
 
 
 def _publish_coverage_record_as_written_by_booley_0_3_0(root: Path):
@@ -604,9 +532,7 @@ def _publish_coverage_record_as_written_by_booley_0_3_0(root: Path):
     return paths
 
 
-def test_a_coverage_record_written_by_booley_0_3_0_is_refused_as_older(
-    tmp_path: Path,
-) -> None:
+def test_a_coverage_record_written_by_booley_0_3_0_is_refused_as_older(tmp_path: Path) -> None:
     paths = _publish_coverage_record_as_written_by_booley_0_3_0(tmp_path)
 
     with pytest.raises(UnsupportedSimulationRecordFormatError) as error:
@@ -641,13 +567,11 @@ def test_a_run_without_its_test_run_identity_is_refused(
         assert ("COV_FIELD_REQUIRED", f"/tests/runs/0/{field}") in findings
 
 
-# Pinned on the base commit, before the load recomputed anything, and re-pinned for the
-# Coverage Record names of #3688 (only the schema, point store schema and identity key
-# changed): the sha256 of the manifest Booley then wrote for
-# ``_evaluated_coverage_record(1, 2, Fraction(50))``, with the zlib-dependent
-# ``point_store.sha256`` and ``point_store.bytes`` dropped.
+# Pinned on the SQLite point-store cutover (#6733 / ADR 0103): the sha256 of the manifest
+# Booley writes for ``_evaluated_coverage_record(1, 2, Fraction(50))``, with the
+# SQLite-build-dependent ``point_store.sha256`` and ``point_store.bytes`` dropped.
 _PRE_CHANGE_MANIFEST_SHA256 = (
-    "sha256:5c6f2c0842a7ef78408c3e51c0f823257608eb019235c726a101dcde968886b1"
+    "sha256:af60efa00541ab0900ed9a2a3a3ca9356f5e9fbdbe99bd45d3ce31498366d157"
 )
 
 
@@ -704,6 +628,18 @@ def test_reload_rescores_threshold_edges_like_the_criterion(
     summary = coverage_mapping_document(loaded.summary.document)
     assert summary["evaluation"]["status"] == verdict
     assert summary["rollups"][0]["covered_points"] == covered
+
+
+def test_deep_load_rejects_a_malformed_stored_threshold(tmp_path: Path) -> None:
+    paths = publish_coverage_record(tmp_path, _evaluated_coverage_record(1, 2, Fraction(50)))
+    manifest = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
+    manifest["evaluation"]["thresholds"]["line"] = 150
+    paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(CoverageRecordValidationError) as caught:
+        load_coverage_record(paths.coverage_record, TARGET)
+
+    assert [finding.code for finding in caught.value.findings] == ["COV_EVALUATION_MISMATCH"]
 
 
 @pytest.mark.parametrize(

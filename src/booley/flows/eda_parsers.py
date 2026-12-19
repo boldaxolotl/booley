@@ -8,7 +8,7 @@ and Yosys area extraction (re-exported from ``booley.flows.synth.backends.yosys.
 
 Formerly the public ``booley.adapterlib.parsers`` — the one module the
 built-in flows imported from the adapter library; it moved here as a private
-module when the project-native adapters were dropped (ADR 0039).
+module when project-native adapters were retired.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ def first_error_line(output: str) -> str | None:
 
 
 # Verible lint findings (also the built-in lint parser's regex for Targets
-# whose flow_options.tool is verible, ADR 0033). Under ``--parse_fatal
+# whose flow_options.tool is verible). Under ``--parse_fatal
 # --lint_fatal=false`` findings arrive with rc 0, one per line:
 #   rtl/top.sv:4:11: Interface names must end with _if. [interface-name-style]
 # The column may be a range (``line:col-col``); the leading column is kept.
@@ -78,6 +78,17 @@ def verible_first_error_line(output: str) -> str | None:
     return match.group(0).strip() if match else None
 
 
+# Icarus (ivlpp) only warns when a macro is undefined and expands it to empty
+# text; when the null expansion still parses (e.g. ``[`W-1:0]`` -> ``[-1:0]``),
+# ``iverilog`` exits 0. Anchored at column 0 like the Verilator/Verible regexes.
+ICARUS_UNDEFINED_MACRO_RE = re.compile(
+    r"^(?:[^\s\n][^\n]*:\d+(?::\d+)?:\s+)?"
+    r"(?P<message>warning:\s+macro\s+(?P<macro>\S+)\s+undefined\s+\(and assumed null\)"
+    r"(?:\s+at this point\.)?)\s*$",
+    re.MULTILINE,
+)
+
+
 def extract_error_gist(error_output: str) -> str:
     """Extract a one-line error gist from compiler output.
 
@@ -90,12 +101,15 @@ def extract_error_gist(error_output: str) -> str:
     error_re = re.compile(
         r"(?:%Error[^:]*:\s*\S+:\d+:\s*(.+)"  # Verilator
         r"|(?:^|\n)\s*(?:error|Error):\s*(.+)"  # generic
-        r"|(?:^|\n)\s*(\S+:\d+:\s*(?:error|syntax error).+))",  # Icarus/sv2v
+        r"|(?:^|\n)\s*(\S+:\d+:\s*(?:error|syntax error).+))"  # Icarus/sv2v
     )
     m = error_re.search(error_output)
     if m:
         msg = next(g for g in m.groups() if g)
         return msg.strip()[:80]
+    macro_match = ICARUS_UNDEFINED_MACRO_RE.search(error_output)
+    if macro_match:
+        return macro_match.group("message").strip()[:80]
     # Fallback: last non-empty line.
     for line in reversed(error_output.splitlines()):
         stripped = line.strip()

@@ -11,8 +11,8 @@ and comparable across runs. For what all
 Flows share (choosing Targets, common options, logs, exit codes), see
 [Running Flows](FLOW_REFERENCE.md).
 
-Mutation drives a [Simulation](FLOW-SIM.md) Target and runs the whole suite of
-that Target's Tests, so the Tests must already pass.
+Mutation drives a [Simulation](FLOW-SIM.md) Target and runs the Target's full
+suite of Tests on the baseline, so the Tests must already pass.
 
 ## Running mutation testing
 
@@ -43,7 +43,7 @@ refused.
 | `--count <N\|auto>` | Number of Mutants (default `10`). `auto` derives it from the size of the scope, capped by the time limit (about one Mutant per 150 seconds, at least 3). |
 | `--seed <N>` | Non-negative integer that selects the Mutants (default `0`). Change it to try a different sample. |
 | `--min-detected <N>` | Detected Mutants needed to pass. Default: 80 % of `--count`, rounded up; when fewer Mutants are scored than `--count` (the candidates ran out or failed to build), 80 % of the Mutants scored, rounded up. |
-| `--dry-run` | Validate the Target and scope and print the count, threshold, and seed. Nothing is built or simulated. |
+| `--dry-run` | Print the run's plan as JSON and save it as `mutation/flow_plan.json` in the report directory. Its `recipe` holds the count, threshold, seed, and how `auto` derived the count. Nothing is built or simulated. |
 
 The shared options (`-C/--project`, `--timeout`, `--report-dir`,
 `-q/--quiet`) work as for every Flow.
@@ -55,13 +55,24 @@ The shared options (`-C/--project`, `--timeout`, `--report-dir`,
    pass; otherwise the run ends with `ERROR`, because a failing test could not
    tell a Mutant apart from the original.
 3. Each Mutant is applied to a private copy of the sources, built, and the
-   Target's tests run on it. Your RTL is never modified.
+   Target's tests run on it. Once a test fails or times out on a Mutant,
+   Booley stops launching remaining tests for that Mutant and records them as
+   `not_run` in its log. Your RTL is never modified.
 4. A Mutant is **detected** when a test fails on it, or when a test runs past
    its time limit (reported as `detected (timeout)`): ten times the test's
    baseline duration, at least 30 seconds and at most 300 seconds. A Mutant
    that no test fails on **survives**. A Mutant that does not build is dropped
    and the next candidate takes its place, so it never counts toward the
    threshold, which is 80 % of the Mutants scored.
+
+<details markdown>
+<summary>With a cocotb testbench</summary>
+
+On a [Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches), tests
+sharing one batch run inside the same simulator process, so early stopping
+applies between batches rather than between tests inside a running batch.
+
+</details>
 
 Every run rebuilds the baseline and every Mutant, so a result never depends on
 stale builds. Some survivors may be equivalent Mutants that change no
@@ -77,11 +88,11 @@ behavior twice. Booley skips either and takes the next candidate instead. The
 run still scores `--count` Mutants unless the candidates run out or fail to
 build; the report then states how many it scored. A Mutant that does not build
 is replaced the same way on every Target, and the report states how many
-candidates did not build. The run stops replacing after `--count` candidates
-failed to build and scores the Mutants it kept; with none kept it ends with
-`ERROR`. The report does not list the skipped Mutants; the run's
-machine-readable result holds their IDs. On other Targets, such as Icarus, no
-Mutant is skipped as equivalent or duplicate.
+candidates did not build and how many were replaced. The run stops replacing
+after `--count` candidates failed to build and scores the Mutants it kept; with
+none kept it ends with `ERROR`. The report does not list the skipped Mutants;
+the run's machine-readable result holds their IDs. On other Targets, such as
+Icarus, no Mutant is skipped as equivalent or duplicate.
 
 ## Which Mutants it plants
 
@@ -188,9 +199,13 @@ RESULT: PASS (8/10 detected)
 ```
 
 Survivors are listed with file, line, and the original and mutated code: each
-is a spot your tests do not check. When candidates did not build, a line such
-as `[mutation_test] 3 candidate Mutants did not build and were replaced`
-appears in the report header, after the shortfall line if there is one; it is absent when every candidate built.
+is a spot your tests do not check. When candidates did not build, a line
+appears in the report header, after the shortfall line if there is one; it is
+absent when every candidate built:
+
+- All replaced: `[mutation_test] 3 candidate Mutants did not build and were replaced`
+- Partially replaced: `[mutation_test] 3 candidate Mutants did not build (2 replaced)`
+- None replaced: `[mutation_test] 3 candidate Mutants did not build and were dropped`
 
 On a `--count auto` run the header reads
 `count auto -> N (formula F, budget cap C)`, and `mutation-results.md` shows the
@@ -203,8 +218,8 @@ limit, and N the smaller of the two.
 | `FAIL` | Fewer Mutants were detected than required. | `1` |
 | `ERROR` | No verdict: a failing baseline, a Target that cannot run, an unusable `--scope` entry, an invalid option, a baseline build failure, or a test run killed by the system, for example out of memory. | `2` |
 
-Each run's files are in its numbered run directory, under `flow-reports/` in
-the Booley Directory or `--report-dir`
+Each run's files are in its numbered run directory, under
+`build/flow-reports/` in the Booley Directory or `--report-dir`
 ([Reports](FLOW_REFERENCE.md#reading-results)):
 
 | File | What it holds |
@@ -253,6 +268,9 @@ seed = 3
 enabled = true         # false turns the Flow off
 timeout_ms = 1800000   # default: 30 minutes for the whole run
 ```
+
+`enabled = false` also refuses a dry run. `[flows.sim].enabled` does not turn
+Mutation off, although Mutation runs simulation Targets.
 
 `timeout_ms` (or `--timeout`) sizes `--count auto`: the budget is divided to cap
 the number of Mutants, so a larger limit allows more of them. Over MCP it also

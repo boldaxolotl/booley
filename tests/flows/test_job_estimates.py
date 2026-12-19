@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 import pytest
@@ -19,6 +20,7 @@ def _record(
     test_run: str = "",
     flags: tuple[str, ...] = (),
     outcome: str = "exit_zero",
+    lower_bound: float | None = None,
 ) -> dict[str, Any]:
     """A history record with only the fields the estimator reads."""
     return {
@@ -26,6 +28,7 @@ def _record(
         "peak_memory_mb": memory,
         "wall_s": wall,
         "outcome": outcome,
+        "oom_lower_bound_mb": lower_bound,
     }
 
 
@@ -65,6 +68,31 @@ def test_oom_killed_record_only_raises_the_estimate(outcome: str) -> None:
         job = estimates.ResourceEstimator(records).estimate([_sim("t", "a")])
 
         assert _phase(job, "sim_run", "a").memory_mb.value == expected, oom_peak
+
+
+@pytest.mark.parametrize(
+    "margin", [estimates.ESTIMATE_MARGIN, estimates.SWAP_MEMORY_MARGIN], ids=["no-swap", "swap"]
+)
+def test_oom_lower_bound_is_reserved_without_a_margin(margin: float) -> None:
+    records = [_record("t", "sim_run", memory=mb, test_run="a") for mb in (2048, 6656)]
+    records.append(
+        _record("t", "sim_run", memory=4000, test_run="a", outcome="oom_kill", lower_bound=12000)
+    )
+
+    def memory(test_run: str) -> Any:
+        job = estimates.ResourceEstimator(records, memory_margin=margin).estimate(
+            [_sim("t", test_run)]
+        )
+        return _phase(job, "sim_run", test_run).memory_mb
+
+    # The bound already carries its factor: reserved as stored, above 6656 x margin.
+    assert memory("a").value == 12000.0 and memory("a").source is estimates.Source.OWN
+    # Another Test Run of the Target borrows it like any record value.
+    assert memory("b").value == 12000.0 and memory("b").source is estimates.Source.TARGET
+
+    # A measured peak whose margined value is above the bound wins.
+    records.append(_record("t", "sim_run", memory=11000, test_run="a"))
+    assert memory("a").value == 11000 * margin
 
 
 def _borrow_records() -> list[dict[str, Any]]:
@@ -114,10 +142,7 @@ def test_missing_key_borrows_from_target_then_project() -> None:
     assert (pre_sim.value, pre_sim.source) == (3750.0, estimates.Source.OWN)
     unmeasured = estimator.estimate([_sim("t1", "x", pre_sim_commands=True)])
     fallback = _phase(unmeasured, "sim_pre_run")
-    assert (fallback.memory_mb.value, fallback.memory_mb.source) == (
-        25000.0,
-        estimates.Source.OWN,
-    )
+    assert (fallback.memory_mb.value, fallback.memory_mb.source) == (25000.0, estimates.Source.OWN)
     assert fallback.key.phase == "sim_pre_run"
 
     lint = estimator.estimate([estimates.JobRequest("lint", "t1")])
@@ -148,42 +173,15 @@ def test_missing_key_borrows_from_target_then_project() -> None:
         assert (size_dependent.value, size_dependent.source) == (None, estimates.Source.UNKNOWN)
 
 
-def test_wall_clock_unknown_and_independent_of_memory() -> None:
-    records = [_record("t1", "sim_run", memory=7000, test_run="blank")]
+def test_estimate_carries_memory_but_no_wall_clock() -> None:
+    records = [_record("t1", "sim_run", memory=7000, wall=12.0, test_run="a")]
 
-    job = estimates.ResourceEstimator(records).estimate([_sim("t1", "blank")])
+    job = estimates.ResourceEstimator(records).estimate([_sim("t1", "a")])
 
-    run = _phase(job, "sim_run", "blank")
+    run = _phase(job, "sim_run", "a")
     assert (run.memory_mb.value, run.memory_mb.source) == (8750.0, estimates.Source.OWN)
-    assert (run.wall_s.value, run.wall_s.source) == (None, estimates.Source.UNKNOWN)
-
-
-def test_own_wall_clock_needs_own_history_for_every_phase() -> None:
-    records = [
-        _record("t1", "sim_prepare", memory=100, wall=4.0),
-        _record("t1", "sim_build", memory=100, wall=8.0),
-        _record("t1", "sim_run", memory=100, wall=12.0, test_run="a"),
-        _record("t2", "sim_run", memory=100, wall=2.0, test_run="b"),
-    ]
-    estimator = estimates.ResourceEstimator(records)
-
-    own = estimator.estimate([_sim("t1", "a")])
-    borrowed = estimator.estimate([_sim("t1", "a"), _sim("t1", "new")])
-    unknown = estimator.estimate([_sim("t3", "a")])
-
-    # Every phase has its own history: (4 + 8 + 12) x 1.25.
-    assert own.own_wall_s == 30.0
-    assert borrowed.own_wall_s is None  # the second Test Run borrows its wall-clock
-    assert unknown.own_wall_s is None
-    assert estimator.estimate([]).own_wall_s is None  # no phases
-    # A phase measured for memory only has no wall-clock of its own.
-    blank = estimates.ResourceEstimator([_record("t1", "sim_run", memory=1, test_run="a")])
-    assert blank.estimate([_sim("t1", "a")]).own_wall_s is None
-    # A corrupt (negative) record is no history either.
-    corrupt = estimates.ResourceEstimator(
-        [_record("t1", "sim_run", memory=1, wall=-5.0, test_run="a")]
-    )
-    assert corrupt.estimate([_sim("t1", "a")]).own_wall_s is None
+    assert [f.name for f in dataclasses.fields(run)] == ["key", "memory_mb", "stand_in"]
+    assert not hasattr(job, "own_wall_s")
 
 
 def test_every_sim_request_starts_with_sim_prepare() -> None:

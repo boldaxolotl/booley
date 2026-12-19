@@ -14,12 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core.sharing_retry import is_transient_read_error, read_file_bytes
 from booley.flows.progress_lifecycle import read_progress_for_run
-from booley.mcp.call_context import CallContext, container_jobs_root, project_booley_dir
-from booley.measurement.mcp_job import MEASURE_ENDPOINT, read_progress, read_result
+from booley.mcp.call_context import CallContext, container_jobs_root
+from booley.measurement.mcp_job import COMMAND_ENDPOINTS, read_progress, read_result
 from booley.runtime import job_records as jobrec
 from booley.runtime import job_slots
-from booley.runtime.filesystem_utils import is_transient_read_error, read_file_bytes
 from booley.runtime.pid import is_pid_alive
 from booley.runtime.session_paths import logs_runtime_dir
 
@@ -84,12 +84,9 @@ def _job_phase(run_id: str) -> str:
 
 
 def _phase_for_record(rec: jobrec.JobRecord | None) -> str:
-    """Admission phase of a detached job: "RUNNING", "RUNNING (<reason>)" or "QUEUED (position N)".
+    """Admission phase of a detached job: "RUNNING" or "QUEUED (position N)".
 
-    A holder whose claim carries a requeue reason reads ``RUNNING (<reason>)``.
-
-    A queued memory claim appends ``: <what it waits for>``, the leading
-    reason first (see ``MemoryWait.describe``).
+    A queued memory claim appends ``: <what it waits for>`` (see ``MemoryWait.describe``).
 
     Derived from the child's own slot-store claim (ADR 0028): a waiter entry
     means the child process is alive but idling for its class slot. Position
@@ -102,14 +99,11 @@ def _phase_for_record(rec: jobrec.JobRecord | None) -> str:
     try:
         store = job_slots.SlotStore(root)
         state = store.state_for_pid(rec.pid)
-        if state is not None and state.state == job_slots.HOLDING and state.reason:
-            # A requeued Job holding its run-alone claim: the reason would otherwise vanish.
-            return f"RUNNING ({state.reason})"
         if state is None or state.state != job_slots.QUEUED:
             return "RUNNING"
         # Only a memory waiter (admitted by Memory Reservation) has a wait to report.
         wait = store.memory_wait(rec.pid)
-    except OSError:
+    except (OSError, ValueError):
         return "RUNNING"
     if wait is not None:
         return f"QUEUED (position {wait.position}): {wait.describe()}"
@@ -161,18 +155,14 @@ def _report_for_run_id(
 
 
 def _progress_for_run_id(
-    endpoint: str,
-    run_id: str,
-    *,
-    report_dirs: tuple[Path, ...] | None = None,
-    booley_dir: Path | None = None,
+    endpoint: str, run_id: str, *, report_dirs: tuple[Path, ...] | None = None
 ) -> dict[str, Any] | None:
     """Newest run-scoped checkpoint when a killed matrix has no final report."""
     reports = _endpoint_report_dirs(_locate_job(run_id)) if report_dirs is None else report_dirs
     if not reports:
         return None
     try:
-        found = read_progress_for_run(reports, endpoint, run_id, booley_dir=booley_dir)
+        found = read_progress_for_run(reports, endpoint, run_id)
     except OSError as exc:
         raise jobrec.JobRecordError(f"Job progress for {run_id} unreadable: {exc}") from exc
     if found is None:
@@ -213,7 +203,7 @@ def _job_report(
     # last-writer-wins flat copy.  In particular, an old legacy flat report
     # must not hide this run's durable progress checkpoint after a worker dies.
     report = repository.report_for_run(rec.endpoint, rec.run_id)
-    if report is None and rec.endpoint != MEASURE_ENDPOINT:  # its progress is no report
+    if report is None and rec.endpoint not in COMMAND_ENDPOINTS:  # its progress is no report
         report = repository.progress_for_run(rec.endpoint, rec.run_id)
     if report is not None:
         return report, True
@@ -229,8 +219,7 @@ def _job_report(
 
 
 def _gate_report_by_window(
-    rec: jobrec.JobRecord,
-    report: dict[str, Any],
+    rec: jobrec.JobRecord, report: dict[str, Any]
 ) -> tuple[dict[str, Any] | None, bool]:
     """Legacy freshness gate for reports with no ``run_id`` (see _job_report)."""
     report_ts = jobrec.parse_stamp(report.get("timestamp"))
@@ -334,17 +323,6 @@ def _try_read_report() -> dict[str, Any] | None:
     return _latest_report(None)
 
 
-def _available_report_endpoints(*, context: CallContext | None = None) -> list[str]:
-    """Names of endpoints that have a flat report on disk."""
-    return sorted(
-        {
-            p.stem
-            for reports in _endpoint_report_dirs(context=context)
-            for p in reports.glob("*.json")
-        }
-    )
-
-
 def _strip_transcript_dir(argv: list[str]) -> list[str]:
     """*argv* minus any ``--transcript-dir <path>`` pair.
 
@@ -369,10 +347,7 @@ def _strip_transcript_dir(argv: list[str]) -> list[str]:
 
 
 def _find_attachable_job(
-    name: str,
-    cmd: list[str],
-    *,
-    roots: tuple[Path, ...] | None = None,
+    name: str, cmd: list[str], *, roots: tuple[Path, ...] | None = None
 ) -> str | None:
     """run_id of a live (running or queued) job matching endpoint + argv, or None.
 
@@ -407,6 +382,10 @@ class JobRepository:
     def roots(self) -> tuple[Path, ...]:
         return job_roots()
 
+    def remember_root(self, run_id: str, root: Path | None) -> None:
+        """Record the root where *run_id* was written so later lookups find it."""
+        _KNOWN_JOB_ROOTS[run_id] = root
+
     def locate(self, run_id: str) -> LocatedJob | None:
         return _locate_job(run_id, roots=self.roots())
 
@@ -419,6 +398,16 @@ class JobRepository:
     ) -> tuple[Path, ...]:
         return _endpoint_report_dirs(located, context=context)
 
+    def available_report_endpoints(self, *, context: CallContext | None = None) -> list[str]:
+        """Names of endpoints that have a flat report on disk."""
+        return sorted(
+            {
+                p.stem
+                for reports in self.report_dirs(context=context)
+                for p in reports.glob("*.json")
+            }
+        )
+
     def latest_report(
         self,
         endpoint: str | None = None,
@@ -428,45 +417,35 @@ class JobRepository:
     ) -> dict[str, Any] | None:
         return _latest_report(endpoint, report_dirs=self.report_dirs(located, context=context))
 
-    def _measure_dir(self, run_id: str) -> Path | None:
-        """Where a ``measure`` Job keeps its progress and result: beside its ``job.log``."""
+    def _command_dir(self, run_id: str) -> Path | None:
+        """Where a ``measure`` or ``review`` Job keeps its progress and result: beside its ``job.log``."""
         located = self.locate(run_id)
         return None if located is None or located.root is None else located.root / run_id
 
     def report_for_run(self, endpoint: str, run_id: str) -> dict[str, Any] | None:
-        if endpoint == MEASURE_ENDPOINT:
-            job_dir = self._measure_dir(run_id)
+        if endpoint in COMMAND_ENDPOINTS:
+            job_dir = self._command_dir(run_id)
             result = None if job_dir is None else read_result(job_dir)
             return result if result is not None and result.get("run_id") == run_id else None
         return _report_for_run_id(
             endpoint, run_id, report_dirs=self.report_dirs(self.locate(run_id))
         )
 
-    def report_booley_dir(self) -> Path | None:
-        """The Booley Directory entry the Job's report roots live under, if any.
-
-        Always the session's Booley Directory, so a linked entry stays refused
-        (fail closed), as it was before the entry was followed.
-        """
-        return project_booley_dir()
-
     def progress_for_run(self, endpoint: str, run_id: str) -> dict[str, Any] | None:
-        if endpoint == MEASURE_ENDPOINT:
-            job_dir = self._measure_dir(run_id)
+        if endpoint in COMMAND_ENDPOINTS:
+            job_dir = self._command_dir(run_id)
             return None if job_dir is None else read_progress(job_dir)
         located = self.locate(run_id)
-        return _progress_for_run_id(
-            endpoint,
-            run_id,
-            report_dirs=self.report_dirs(located),
-            booley_dir=self.report_booley_dir(),
-        )
+        return _progress_for_run_id(endpoint, run_id, report_dirs=self.report_dirs(located))
 
     def report(self, rec: jobrec.JobRecord | None) -> tuple[dict[str, Any] | None, bool]:
         return _job_report(rec, repository=self)
 
+    def phase_for_record(self, rec: jobrec.JobRecord | None) -> str:
+        return _phase_for_record(rec)
+
     def phase(self, run_id: str) -> str:
-        return _phase_for_record(self.record(run_id))
+        return self.phase_for_record(self.record(run_id))
 
     def progress(self, run_id: str) -> dict[str, Any] | None:
         return _running_progress(run_id, repository=self)

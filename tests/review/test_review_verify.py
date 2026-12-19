@@ -68,6 +68,14 @@ def discovered(
     return root, first, runs[0] if runs else {}
 
 
+def with_older_field(root: Path, commit: str, run: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite the stored *run* with the separate Booley Directory commit it once recorded."""
+    older = {**run, "booley_commit": "c" * 40}
+    path = root / ".booley" / "common" / "reviews" / commit / f"{run['run_id']}.json"
+    path.write_bytes(json.dumps(older).encode())
+    return older
+
+
 def ids_of(run: dict[str, Any]) -> dict[str, str]:
     """Each introduced finding's ID, by summary."""
     (rtl,) = run["reviews"]
@@ -99,7 +107,7 @@ def commit_source(root: Path, text: str, message: str) -> str:
 
 def stored_markdown(root: Path, commit: str, run: dict[str, Any]) -> str:
     """The Markdown report stored beside the JSON of *run*."""
-    path = root / ".booley" / "reviews" / commit / f"{run['run_id']}.md"
+    path = root / ".booley" / "common" / "reviews" / commit / f"{run['run_id']}.md"
     return path.read_text(encoding="utf-8")
 
 
@@ -131,13 +139,7 @@ def assert_sections(
             {ENABLE: True, NAMING: False},
             1,
         ),
-        (
-            "clears-all",
-            0,
-            {RESET: "fixed", ENABLE: "waived", NAMING: "fixed"},
-            {ENABLE: True},
-            0,
-        ),
+        ("clears-all", 0, {RESET: "fixed", ENABLE: "waived", NAMING: "fixed"}, {ENABLE: True}, 0),
         (
             "reviewer-error",
             2,
@@ -164,7 +166,7 @@ def test_verify_rechecks_open_findings_and_links_its_discovery_run(
     root, first, run = discovered(
         tmp_path, monkeypatch, feature_flags, agent, {"issues": DISCOVERED}
     )
-    ids = ids_of(run)
+    ids = ids_of(with_older_field(root, first, run))
     write(root / "rtl" / "a.sv", FIX_1)
     first_fix = commit_all(root, "Fix 1")
     write(root / "rtl" / "a.sv", FIX_2)
@@ -197,7 +199,7 @@ def test_verify_rechecks_open_findings_and_links_its_discovery_run(
     assert PRE not in prompt
     assert seen[-1] == FIX_2
     (verify,) = stored_runs(root, second_fix)
-    assert verify["kind"] == "verify"
+    assert (verify["kind"], "booley_commit" in verify) == ("verify", False)
     assert verify["discovery"] == {"commit": first, "run_id": run["run_id"]}
     assert verify["commits"] == [first_fix, second_fix]
     assert verify["outcome"] == {0: "pass", 1: "open", 2: "error"}[exit_code]
@@ -273,7 +275,10 @@ def test_verify_refusals_exit_two_and_store_nothing(
     first_id = ids.get(RESET, "x")
     write(root / "rtl" / "a.sv", FIX_1)
     changes = {
-        "declared-changed": (root / ".booley" / "reviews.toml", reviews.replace("major", "minor")),
+        "declared-changed": (
+            root / ".booley" / "config" / "reviews.toml",
+            reviews.replace("major", "minor"),
+        ),
         "spec-changed": (root / "docs" / "spec.md", SPEC + "SPEC-TEXT-V2\n"),
         "file-added": (root / "rtl" / "d.sv", "module d;\nendmodule\n"),
     }
@@ -374,7 +379,9 @@ def test_the_latest_verify_run_decides_and_a_bad_run_is_an_error(
     assert "latest verify Review Run" in capsys.readouterr().out
     assert [item["kind"] for item in stored_runs(root, first)] == ["discovery", "verify", "verify"]
 
-    (root / ".booley" / "reviews" / first / "0-broken.json").write_text("{", encoding="utf-8")
+    (root / ".booley" / "common" / "reviews" / first / "0-broken.json").write_text(
+        "{", encoding="utf-8"
+    )
 
     assert review(monkeypatch, root, "--status", first) == 2
     assert "0-broken.json cannot be read" in capsys.readouterr().err
@@ -410,3 +417,123 @@ def test_the_report_chains_earlier_verify_runs_of_ancestors_only(
     assert "sibling reason" not in report
     assert f"fixed in `{fix[:12]}`:" in report
     assert sibling[:12] not in report
+
+
+def test_review_and_verify_store_in_main(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+) -> None:
+    import shutil
+
+    from booley.harness.review_command import ReviewRequest, run_review
+    from booley.harness.review_support import load_live_settings
+
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    linked = tmp_path / "linked"
+    git(root, "worktree", "add", "-q", "-b", "wt-feature", str(linked), "main")
+    write(linked / ".booley" / "config" / "reviews.toml", BUGS.format(resolve="minor"))
+    write(linked / "rtl" / "a.sv", A_V2)
+    commit = commit_all(linked, "Linked edit")
+
+    agent.answer({"issues": [finding(summary=RESET)]})
+    assert run_review(linked, ReviewRequest(commit, None, None, False)) == 1
+    (disc,) = stored_runs(root, commit)
+    assert disc["reviews"][0]["resolve"] == "minor"
+    assert not (linked / ".booley" / "common" / "reviews").exists()
+
+    shutil.rmtree(linked / ".booley")
+    fid = ids_of(disc)[RESET]
+    steps = (
+        (ReviewRequest(commit, None, None, False), {"issues": [finding(summary=RESET)]}, 1),
+        (
+            ReviewRequest(commit, None, None, False, verify=True),
+            [{"verdicts": [verdict(fid, "fixed")]}],
+            0,
+        ),
+        (ReviewRequest(commit, None, None, False, status=True), None, 0),
+    )
+    for req, ans, code in steps:
+        monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
+        load_live_settings(linked)
+        if ans is not None:
+            agent.answer(ans)
+        assert run_review(linked, req) == code
+    assert [r["kind"] for r in stored_runs(root, commit)] == ["discovery", "discovery", "verify"]
+
+
+@pytest.mark.parametrize(
+    ("resolve", "new_severity", "reason", "expected_exit", "expected_outcome"),
+    [
+        ("major", "MINOR", "bounded by handshake", 0, "pass"),
+        ("critical", "CRITICAL", "corrupts bus on reset", 1, "open"),
+    ],
+    ids=["downgrade-makes-reviewed", "upgrade-blocks-critical"],
+)
+def test_verify_regrade_updates_blocking_and_reports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811 - pytest fixture parameter shadows imported fixture
+    capsys: pytest.CaptureFixture[str],
+    resolve: str,
+    new_severity: str,
+    reason: str,
+    expected_exit: int,
+    expected_outcome: str,
+) -> None:
+    """AC1, AC4, AC5, AC7, AC8: verify re-grade updates blocking, metadata, and reports in one call."""
+    root, _first, run = discovered(
+        tmp_path,
+        monkeypatch,
+        feature_flags,
+        agent,
+        {"issues": [finding(summary=RESET, severity="MAJOR", line=2)]},
+        BUGS.format(resolve=resolve),
+    )
+    fid = ids_of(run)[RESET]
+    child = commit_source(root, FIX_1, "Fix 1")
+    agent.answer(
+        [
+            {
+                "verdicts": [
+                    {
+                        **verdict(fid, "still_open"),
+                        "regrade": {"severity": new_severity, "reason": reason},
+                    }
+                ]
+            }
+        ]
+    )
+    calls = len(agent.calls)
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--verify") == expected_exit
+    assert len(agent.calls) == calls + 1
+    (stored,) = stored_runs(root, child)
+    (row,) = stored["reviews"][0]["introduced"]
+    assert (stored["outcome"], row["finding_id"], row["status"], row["severity"]) == (
+        expected_outcome,
+        fid,
+        "still_open",
+        new_severity,
+    )
+    assert row["regrade"] == {
+        "original_severity": "MAJOR",
+        "severity": new_severity,
+        "reason": reason,
+        "actor": "reviewer",
+    }
+    report = stored_markdown(root, child, stored)
+    assert "## Re-grades" in report
+    assert (
+        f"`{fid}` rtl/a.sv:2 MAJOR → {new_severity} re-graded: {RESET}; "
+        f"reason: {reason}; verify Review Run {stored['run_id']}"
+    ) in report
+    assert ("**Reviewed**" in report) == (expected_exit == 0)
+    assert ("## Needs you" in report) == bool(expected_exit)
+    assert ("## Non-blocking: introduced" in report) == (expected_exit == 0)
+    capsys.readouterr()
+    assert review(monkeypatch, root, "--status", child) == expected_exit
+    assert ("not Reviewed" in capsys.readouterr().out) == bool(expected_exit)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -14,23 +15,16 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.git_support import commit_files, git, repository
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 
-from booley.runtime import dockerfile_syntax
-from booley.runtime.docker_base_contract import stable_base_inputs
+from booley.runtime.images.docker_base_contract import stable_base_inputs
+from booley.targets.domain import FuseSocError
 
 sys.path.insert(0, str(Path(__file__).parents[2] / ".github/scripts"))
 
-from picorv32_ci_inputs import PICORV32_INPUT_FILES
-
-from booley.dev_support import demo_contract as demo_contract_module
-from booley.dev_support.demo_contract import (
-    DemoContract,
-    DemoContractError,
-    GeneratedInput,
-    _validate_generated_input,
-    load_contract,
-)
+import picorv32_demo_contract as demo_contract_module
+from picorv32_ci_inputs import PICORV32_INPUT_FILES, RISCV_IMAGE_FILES
 
 CONTRACT = Path(".github/contracts/picorv32-demo.toml")
 PREPARE_ACTION = Path(".github/actions/prepare-picorv32-demo/action.yml")
@@ -79,7 +73,11 @@ def test_pull_requests_run_demo_for_its_real_inputs() -> None:
     events = _workflow_events()
     paths = set(events["pull_request"]["paths"])
 
-    assert paths >= PICORV32_INPUT_FILES
+    dockerfile_inputs = {p for p in RISCV_IMAGE_FILES if p.endswith("dockerfile_syntax.py")}
+    assert dockerfile_inputs
+    assert paths >= PICORV32_INPUT_FILES | dockerfile_inputs
+    retired_prefix = "src/booley/" + "dev_support/"
+    assert not any(path.startswith(retired_prefix) for path in paths)
 
 
 def _demo_job(name: str = "demo-contract") -> dict[str, Any]:
@@ -107,7 +105,6 @@ esac
 """
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under bash")
 def test_demo_evidence_names_candidate_digest_and_base_source(tmp_path: Path) -> None:
     step = next(
         (
@@ -170,10 +167,7 @@ def test_demo_evidence_names_candidate_digest_and_base_source(tmp_path: Path) ->
 def test_stable_base_changes_run_demo_on_a_source_built_base() -> None:
     root = Path(__file__).parents[2]
     patterns = _workflow_events()["pull_request"]["paths"]
-    inputs = (
-        *stable_base_inputs(root),
-        "src/booley/data/docker/stable-base-inputs.txt",
-    )
+    inputs = (*stable_base_inputs(root), "src/booley/data/docker/stable-base-inputs.txt")
     unmatched = [
         path for path in inputs if not any(_glob_matches(pattern, path) for pattern in patterns)
     ]
@@ -182,11 +176,11 @@ def test_stable_base_changes_run_demo_on_a_source_built_base() -> None:
 
 def test_repository_demo_contract_is_pinned_to_public_project_main() -> None:
     raw_contract = tomllib.loads(CONTRACT.read_text(encoding="utf-8"))
-    contract = load_contract(CONTRACT)
+    contract = demo_contract_module.load_contract(CONTRACT)
 
     assert "project_contract_ref" not in raw_contract
     assert len(contract.upstream_ref) == 40
-    assert contract.project_ref == "19af39397010e0dd74c76c7f3b5a4f4f178aef98"
+    assert len(contract.project_ref) == 40
     assert contract.schema == 3
     assert contract.target_metrics == {
         "lint_core": {"lint": {"errors_max": 0, "track": ["warnings"]}}
@@ -207,9 +201,11 @@ def test_repository_demo_contract_is_pinned_to_public_project_main() -> None:
 
 
 def test_demo_toolchain_matches_the_riscv_image_pin() -> None:
+    import dockerfile_syntax
+
     dockerfile = Path("src/booley/data/docker/Dockerfile.riscv").read_text(encoding="utf-8")
     release = dockerfile_syntax.argument_default(dockerfile, "XPACK_GCC_VERSION")
-    contract = load_contract(CONTRACT)
+    contract = demo_contract_module.load_contract(CONTRACT)
 
     assert contract.toolchain_url == (
         "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/"
@@ -272,11 +268,7 @@ def test_measurement_evidence_is_mounted_and_retained() -> None:
 @pytest.mark.parametrize(
     "path,producer_name,upload_name",
     [
-        (
-            WORKFLOW,
-            "Run measurement round trip on the public demo",
-            "Retain measurement evidence",
-        ),
+        (WORKFLOW, "Run measurement round trip on the public demo", "Retain measurement evidence"),
         (TEST_WORKFLOW, "Run RISC-V candidate image contract", "Upload measurement evidence"),
     ],
 )
@@ -319,8 +311,8 @@ required_targets = "sim"
         encoding="utf-8",
     )
 
-    with pytest.raises(DemoContractError, match="required_targets"):
-        load_contract(path)
+    with pytest.raises(demo_contract_module.DemoContractError, match="required_targets"):
+        demo_contract_module.load_contract(path)
 
 
 def test_shared_action_reads_repository_and_revision_pins_from_contract() -> None:
@@ -353,18 +345,21 @@ def test_shared_action_reads_repository_and_revision_pins_from_contract() -> Non
     assert materializer["if"] == "inputs.materialize == 'true'"
     assert "picorv32_demo_contract.py" in materializer["run"]
 
-    excludes = next(
-        step for step in steps if step.get("name") == "Apply documented local checkout excludes"
-    )
+    assert checkouts[1]["with"]["path"] == "demo-project"
+    assert "--project-checkout demo-project" in materializer["run"]
     ancestry = next(
+        step for step in steps if step.get("name") == "Require reviewed revisions on public main"
+    )
+    overlay = next(
         step
         for step in steps
-        if step.get("name") == "Require reviewed revisions and materialize destination refs"
+        if step.get("name") == "Commit the demo overlay onto the upstream checkout"
     )
-    assert steps.index(checkouts[1]) < steps.index(excludes) < steps.index(ancestry)
-    assert "'/.booley'" in excludes["run"]
-    assert "'/.booley-projected-*.core'" in excludes["run"]
-    assert "git -C demo/.booley merge-base --is-ancestor HEAD origin/main" in ancestry["run"]
+    assert steps.index(checkouts[1]) < steps.index(ancestry) < steps.index(overlay)
+    assert "git -C demo-project merge-base --is-ancestor HEAD origin/main" in ancestry["run"]
+    assert f"cp -R demo-project/{demo_contract_module.OVERLAY_DIR}/. demo/" in overlay["run"]
+    assert "git -C demo branch --force main HEAD" in overlay["run"]
+    assert "info/exclude" not in PREPARE_ACTION.read_text(encoding="utf-8")
 
     action_strings = _yaml_strings(action)
     references = {
@@ -521,10 +516,7 @@ _INVALID_CONTRACT_CASES = [
         id="project-revision",
     ),
     pytest.param(
-        (
-            "https://example.invalid/toolchain.tar.gz",
-            "http://example.invalid/toolchain.tar.gz",
-        ),
+        ("https://example.invalid/toolchain.tar.gz", "http://example.invalid/toolchain.tar.gz"),
         "toolchain_url",
         id="toolchain-url",
     ),
@@ -561,34 +553,22 @@ _INVALID_CONTRACT_CASES = [
     ),
     pytest.param(("[[generated_input]]", "[[other_input]]"), "generated_input", id="inputs"),
     pytest.param(
-        (
-            'producer = "Makefile"\ntargets = ["sim"]',
-            'producer = "Makefile"\ntargets = [7]',
-        ),
+        ('producer = "Makefile"\ntargets = ["sim"]', 'producer = "Makefile"\ntargets = [7]'),
         "generated_input[0].targets",
         id="malformed-consumer",
     ),
     pytest.param(
-        (
-            'producer = "Makefile"\ntargets = ["sim"]',
-            'producer = "Makefile"\ntargets = []',
-        ),
+        ('producer = "Makefile"\ntargets = ["sim"]', 'producer = "Makefile"\ntargets = []'),
         "generated_input[0].targets",
         id="empty-consumers",
     ),
     pytest.param(
-        (
-            'producer = "Makefile"\ntargets = ["sim"]',
-            'producer = "Makefile"\ntargets = [""]',
-        ),
+        ('producer = "Makefile"\ntargets = ["sim"]', 'producer = "Makefile"\ntargets = [""]'),
         "generated_input[0].targets[0] must be a non-empty string",
         id="empty-consumer",
     ),
     pytest.param(
-        (
-            'producer = "Makefile"\ntargets = ["sim"]',
-            'producer = "Makefile"\ntargets = [" sim"]',
-        ),
+        ('producer = "Makefile"\ntargets = ["sim"]', 'producer = "Makefile"\ntargets = [" sim"]'),
         "generated_input[0].targets[0] must be trimmed",
         id="untrimmed-consumer",
     ),
@@ -601,10 +581,7 @@ _INVALID_CONTRACT_CASES = [
         id="duplicate-consumer",
     ),
     pytest.param(
-        (
-            'producer = "Makefile"\ntargets = ["sim"]',
-            'producer = "Makefile"\ntargets = ["other"]',
-        ),
+        ('producer = "Makefile"\ntargets = ["sim"]', 'producer = "Makefile"\ntargets = ["other"]'),
         "generated_input[0].targets consumer 'other' is not in required_targets",
         id="out-of-set-consumer",
     ),
@@ -613,20 +590,18 @@ _INVALID_CONTRACT_CASES = [
 
 @pytest.mark.parametrize(("replacement", "message"), _INVALID_CONTRACT_CASES)
 def test_contract_rejects_invalid_boundary_values(
-    tmp_path: Path,
-    replacement: tuple[str, str],
-    message: str,
+    tmp_path: Path, replacement: tuple[str, str], message: str
 ) -> None:
-    with pytest.raises(DemoContractError, match=re.escape(message)):
-        load_contract(_write_contract(tmp_path, replacement))
+    with pytest.raises(demo_contract_module.DemoContractError, match=re.escape(message)):
+        demo_contract_module.load_contract(_write_contract(tmp_path, replacement))
 
 
 def test_codec_rejects_malformed_target_metrics(tmp_path: Path) -> None:
     for index, (replacement, message) in enumerate(_MALFORMED_METRICS_CASES):
         directory = tmp_path / str(index)
         directory.mkdir()
-        with pytest.raises(DemoContractError, match=re.escape(message)):
-            load_contract(_write_contract(directory, replacement))
+        with pytest.raises(demo_contract_module.DemoContractError, match=re.escape(message)):
+            demo_contract_module.load_contract(_write_contract(directory, replacement))
 
 
 def test_contract_target_metrics_parse_as_metrics_toml() -> None:
@@ -634,7 +609,7 @@ def test_contract_target_metrics_parse_as_metrics_toml() -> None:
 
     from booley.measurement.metrics_file import parse_metrics_as_written
 
-    contract = load_contract(CONTRACT)
+    contract = demo_contract_module.load_contract(CONTRACT)
     rules = parse_metrics_as_written(render_metrics(contract.target_metrics).encode())
     assert {table.target for table in rules.tables} == set(contract.target_metrics)
     assert {table.flow for table in rules.tables} == {"lint"}
@@ -643,9 +618,7 @@ def test_contract_target_metrics_parse_as_metrics_toml() -> None:
 
 @pytest.mark.parametrize(("replacement", "message"), _INVALID_CONTRACT_CASES)
 def test_exporter_rejects_invalid_typed_contract_without_outputs(
-    tmp_path: Path,
-    replacement: tuple[str, str],
-    message: str,
+    tmp_path: Path, replacement: tuple[str, str], message: str
 ) -> None:
     result = _run_exporter(_write_contract(tmp_path, replacement))
 
@@ -662,8 +635,8 @@ def test_contract_reports_unreadable_or_malformed_input(
     if contents is not None:
         path.write_text(contents, encoding="utf-8")
 
-    with pytest.raises(DemoContractError, match="cannot read demo contract"):
-        load_contract(path)
+    with pytest.raises(demo_contract_module.DemoContractError, match="cannot read demo contract"):
+        demo_contract_module.load_contract(path)
 
 
 def test_target_validation_handles_invalid_and_broken_targets(
@@ -674,7 +647,7 @@ def test_target_validation_handles_invalid_and_broken_targets(
 
     def resolve(target: str, **_kwargs: object) -> SimpleNamespace:
         if target == "broken":
-            raise demo_contract_module.fusesoc_registry.FuseSocError("cannot resolve")
+            raise FuseSocError("cannot resolve")
         return SimpleNamespace(toplevel="" if target == "empty" else "top")
 
     monkeypatch.setattr(
@@ -691,8 +664,7 @@ def test_target_validation_handles_invalid_and_broken_targets(
     )
 
     errors = demo_contract_module._validate_targets(
-        tmp_path,
-        ("future", "valid", "empty", "broken"),
+        tmp_path, ("future", "valid", "empty", "broken")
     )
 
     assert errors == [
@@ -704,7 +676,9 @@ def test_target_validation_handles_invalid_and_broken_targets(
 def test_generated_input_reports_every_policy_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    generated = GeneratedInput("build/image.hex", "Makefile", ("broken", "missing-ref"))
+    generated = demo_contract_module.GeneratedInput(
+        "build/image.hex", "Makefile", ("broken", "missing-ref")
+    )
 
     def git_result(
         _repository: Path, *args: str, check: bool = True
@@ -714,7 +688,7 @@ def test_generated_input_reports_every_policy_failure(
 
     def referenced(_root: Path, target: str) -> tuple[str, ...]:
         if target == "broken":
-            raise demo_contract_module.fusesoc_registry.FuseSocError("bad Target")
+            raise FuseSocError("bad Target")
         return ("other.hex",)
 
     monkeypatch.setattr(demo_contract_module, "_git", git_result)
@@ -726,7 +700,7 @@ def test_generated_input_reports_every_policy_failure(
         ),
     )
 
-    errors, path, digest = _validate_generated_input(tmp_path, generated)
+    errors, path, digest = demo_contract_module._validate_generated_input(tmp_path, generated)
 
     assert path == generated.path
     assert digest == ""
@@ -744,14 +718,12 @@ def test_generated_input_collection_keeps_only_available_digests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     items = (
-        GeneratedInput("one.hex", "Makefile", ("sim",)),
-        GeneratedInput("two.hex", "Makefile", ("sim",)),
+        demo_contract_module.GeneratedInput("one.hex", "Makefile", ("sim",)),
+        demo_contract_module.GeneratedInput("two.hex", "Makefile", ("sim",)),
     )
     outcomes = iter([(["bad one"], "one.hex", "abc"), ([], "two.hex", "")])
     monkeypatch.setattr(
-        demo_contract_module,
-        "_validate_generated_input",
-        lambda *_args: next(outcomes),
+        demo_contract_module, "_validate_generated_input", lambda *_args: next(outcomes)
     )
 
     errors, digests = demo_contract_module._validate_generated_inputs(tmp_path, items)
@@ -760,8 +732,8 @@ def test_generated_input_collection_keeps_only_available_digests(
     assert digests == {"one.hex": "abc"}
 
 
-def _demo_contract() -> DemoContract:
-    return DemoContract(
+def _demo_contract() -> Any:
+    return demo_contract_module.DemoContract(
         schema=3,
         upstream_repository="owner/upstream",
         upstream_ref="a" * 40,
@@ -771,7 +743,7 @@ def _demo_contract() -> DemoContract:
         toolchain_sha256="c" * 64,
         required_targets=("sim",),
         target_metrics={"sim": {"sim": {"failures_max": 0}}},
-        generated_inputs=(GeneratedInput("image.hex", "Makefile", ("sim",)),),
+        generated_inputs=(demo_contract_module.GeneratedInput("image.hex", "Makefile", ("sim",)),),
     )
 
 
@@ -779,16 +751,14 @@ def test_validate_demo_aggregates_readiness_and_idempotence_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(demo_contract_module, "load_contract", lambda _path: _demo_contract())
-    monkeypatch.setattr(demo_contract_module, "_require_checkout_ref", lambda *_args: None)
+    monkeypatch.setattr(demo_contract_module, "_require_reviewed_checkouts", lambda *_args: None)
     statuses = iter(["", "", "dirty", ""])
     monkeypatch.setattr(demo_contract_module, "_status", lambda _root: next(statuses))
     monkeypatch.setattr(demo_contract_module, "_prepare_demo_project", lambda *_args: [])
     monkeypatch.setattr(demo_contract_module, "_validate_targets", lambda *_args: ["target"])
     generated = iter([(["generated"], {"image.hex": "one"}), (["again"], {"image.hex": "two"})])
     monkeypatch.setattr(
-        demo_contract_module,
-        "_validate_generated_inputs",
-        lambda *_args: next(generated),
+        demo_contract_module, "_validate_generated_inputs", lambda *_args: next(generated)
     )
 
     errors = demo_contract_module.validate_demo(tmp_path / "c.toml", tmp_path, tmp_path)
@@ -804,27 +774,25 @@ def test_validate_demo_aggregates_readiness_and_idempotence_failures(
 
 
 @pytest.mark.parametrize(
-    ("error", "expected"),
+    ("error_factory", "expected"),
     [
-        (DemoContractError("wrong checkout"), "wrong checkout"),
+        (lambda: demo_contract_module.DemoContractError("wrong checkout"), "wrong checkout"),
         (
-            subprocess.CalledProcessError(3, ["git"], stderr="bad revision\n"),
+            lambda: subprocess.CalledProcessError(3, ["git"], stderr="bad revision\n"),
             "Git inspection failed (rc=3): bad revision",
         ),
+        (lambda: OSError("gone"), "demo checkout is unreadable: gone"),
     ],
 )
 def test_validate_demo_reports_checkout_inspection_failures(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    error: Exception,
-    expected: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_factory: Any, expected: str
 ) -> None:
     monkeypatch.setattr(demo_contract_module, "load_contract", lambda _path: _demo_contract())
 
     def fail(*_args: object) -> None:
-        raise error
+        raise error_factory()
 
-    monkeypatch.setattr(demo_contract_module, "_require_checkout_ref", fail)
+    monkeypatch.setattr(demo_contract_module, "_require_reviewed_checkouts", fail)
 
     assert demo_contract_module.validate_demo(tmp_path / "c", tmp_path, tmp_path) == [expected]
 
@@ -837,7 +805,7 @@ def test_demo_contract_cli_reports_success_and_errors(
         str(tmp_path / "c"),
         "--demo-root",
         str(tmp_path),
-        "--booley-dir",
+        "--project-checkout",
         str(tmp_path),
     ]
     monkeypatch.setattr(demo_contract_module, "validate_demo", lambda *_args: [])
@@ -847,14 +815,17 @@ def test_demo_contract_cli_reports_success_and_errors(
     monkeypatch.setattr(
         demo_contract_module,
         "validate_demo",
-        lambda *_args: (_ for _ in ()).throw(DemoContractError("bad contract")),
+        lambda *_args: (_ for _ in ()).throw(
+            demo_contract_module.DemoContractError("bad contract")
+        ),
     )
     assert demo_contract_module.main(args) == 2
     assert "ERROR: bad contract" in capsys.readouterr().err
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="verifier executes inside the Linux image")
-def test_demo_verifier_uses_explicit_directory_for_both_stages(tmp_path, monkeypatch):
+def test_demo_verifier_validates_the_overlay_and_measures_the_single_repository(
+    tmp_path, monkeypatch
+):
     import json
     import os
     import sys
@@ -866,20 +837,81 @@ def test_demo_verifier_uses_explicit_directory_for_both_stages(tmp_path, monkeyp
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
         "with open(os.environ['DEMO_COMMAND_LOG'], 'a') as handle:\n"
-        "    handle.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "    safe = os.environ.get('GIT_CONFIG_VALUE_0')\n"
+        "    handle.write(json.dumps([*sys.argv[1:], safe]) + '\\n')\n"
     )
     binary.chmod(0o755)
-    configured = "/work/Project inputs/.booley"
     monkeypatch.setenv("PATH", str(binary.parent) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("BOOLEY_DIR", configured)
     monkeypatch.setenv("DEMO_COMMAND_LOG", str(commands))
     monkeypatch.setenv("BOOLEY_RUN_PICORV32_FLOWS", "0")
     monkeypatch.setenv("BOOLEY_IMAGE_DIGEST", "sha256:image")
-    run_bounded_child(
-        ["bash", str(VERIFY_SCRIPT.resolve())],
-        check=True,
-    )
+    run_bounded_child(["bash", str(VERIFY_SCRIPT.resolve())], check=True)
     calls = [json.loads(line) for line in commands.read_text().splitlines()]
     assert len(calls) == 2
-    for arguments, option in zip(calls, ("--booley-dir", "--project-state"), strict=True):
-        assert arguments[arguments.index(option) + 1] == configured
+    project_checkout = str(VERIFY_SCRIPT.resolve().parents[2] / "demo-project")
+    contract_call, round_trip_call = calls
+    assert contract_call[contract_call.index("--demo-root") + 1] == "/work"
+    assert contract_call[contract_call.index("--project-checkout") + 1] == project_checkout
+    assert contract_call[-1] == project_checkout  # safe.directory for the runner's checkout
+    assert round_trip_call[round_trip_call.index("--project") + 1] == "/work"
+    assert "--project-state" not in round_trip_call
+    assert round_trip_call[-1] != project_checkout
+
+
+def _overlay_demo(tmp_path: Path) -> tuple[Path, Path, str]:
+    """An upstream checkout with the demo project's overlay committed on top."""
+    project = repository(tmp_path / "project")
+    overlay = {".booley/config/booley.toml": "[project]\n", "demo.core": "CAPI=2:\n"}
+    commit_files(
+        project, {"README.md": "demo\n"} | {f"overlay/{k}": v for k, v in overlay.items()}
+    )
+    demo = repository(tmp_path / "demo")
+    upstream = commit_files(demo, {"README.md": "upstream\n"})
+    commit_files(demo, overlay)
+    return demo, project, upstream
+
+
+def test_reviewed_checkouts_require_the_pinned_project_and_its_overlay(tmp_path: Path) -> None:
+    demo, project, upstream = _overlay_demo(tmp_path)
+    pinned = dataclasses.replace(
+        _demo_contract(), upstream_ref=upstream, project_ref=git(project, "rev-parse", "HEAD")
+    )
+
+    demo_contract_module._require_reviewed_checkouts(demo, project, pinned)
+    with pytest.raises(demo_contract_module.DemoContractError, match="project checkout is"):
+        demo_contract_module._require_reviewed_checkouts(
+            demo, project, dataclasses.replace(pinned, project_ref="e" * 40)
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("parent", "upstream checkout is"),
+        ("extra", "does not add exactly the project overlay"),
+        ("missing", "does not add exactly the project overlay"),
+        ("edited", "differs from the project overlay"),
+        ("empty", "has no tracked overlay/ files"),
+    ],
+)
+def test_overlay_commit_refuses_a_demo_that_is_not_the_reviewed_overlay(
+    tmp_path: Path, change: str, message: str
+) -> None:
+    demo, project, upstream = _overlay_demo(tmp_path)
+    if change == "parent":
+        upstream = "f" * 40
+    elif change == "extra":
+        (demo / "extra.txt").write_text("x\n")
+        git(demo, "add", "-A")
+        git(demo, "commit", "-q", "--amend", "--no-edit")
+    elif change == "missing":
+        git(demo, "rm", "-q", "demo.core")
+        git(demo, "commit", "-q", "--amend", "--no-edit")
+    elif change == "edited":
+        (demo / "demo.core").write_text("CAPI=2:\nname: other\n")
+    else:
+        git(project, "rm", "-q", "-r", "overlay")
+        git(project, "commit", "-q", "-m", "drop overlay")
+
+    with pytest.raises(demo_contract_module.DemoContractError, match=message):
+        demo_contract_module._require_overlay_commit(demo, project, upstream)

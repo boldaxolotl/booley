@@ -3,26 +3,28 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import pytest
 
-if TYPE_CHECKING:
-    from booley.measurement.metrics_file import MetricsLoadError, MetricsRules, TableRules
-
+from booley.flows.metric_declarations import Better
+from booley.flows.sim.custom_metrics import CustomSimMetric
+from booley.measurement.metrics_file import (
+    MetricsFileError,
+    MetricsLoadError,
+    MetricsRules,
+    TableRules,
+    load_metrics_rules,
+    parse_metrics_as_written,
+)
 from tests.measurement.metrics_project_support import EXAMPLE_METRICS, write_metrics_project
 
 
 def _load(root: Path, text: str) -> MetricsRules:
-    from booley.measurement.metrics_file import load_metrics_rules
-
     write_metrics_project(root, text)
     return load_metrics_rules(root)
 
 
 def _errors(root: Path, text: str) -> tuple[MetricsLoadError, ...]:
-    from booley.measurement.metrics_file import MetricsFileError
-
     with pytest.raises(MetricsFileError) as raised:
         _load(root, text)
     return raised.value.errors
@@ -48,20 +50,10 @@ def test_example_file_from_issue_3045_loads(tmp_path: Path) -> None:
         ("sim_fifo", "sim"),
     ]
     assert _table(rules, "synth_core", "synth").identity == "::synth_core:0#synth_core"
-    assert _bounds(_table(rules, "sim_core", "coverage")) == {
-        "tests_failed_max": 0,
-        "line_coverage_min": 90,
-    }
+    assert _bounds(_table(rules, "sim_core", "coverage")) == {"line_coverage_min": 90}
     fifo = _table(rules, "sim_fifo", "sim")
     assert fifo.bounds == ()
     assert [tracked.key for tracked in fifo.tracked] == ["tests_failed"]
-
-
-def test_sim_fifo_without_track_is_a_load_error(tmp_path: Path) -> None:
-    text = EXAMPLE_METRICS.replace('track = ["tests_failed"]\n', "")
-    (error,) = _errors(tmp_path, text)
-    assert error.table == "[sim_fifo.sim]"
-    assert "no reported metric" in error.message
 
 
 # (toml, table, key, fragment of the message)
@@ -190,7 +182,7 @@ LOAD_ERRORS = {
         '[sim_core.sim]\n"nope.cycle_count_max" = 5\n',
         "[sim_core.sim]",
         "nope.cycle_count_max",
-        "unknown test prefix",
+        "Declared Tests: smoke",
     ),
     "single-random-seed-prefix": (
         '[sim_core.sim]\n"smoke@x1.cycle_count_max" = 5\n',
@@ -212,24 +204,17 @@ LOAD_ERRORS = {
         "smoke@1.cycle_count_max",
         "same address",
     ),
-    "relative-bound": (
-        "[sim_core.sim]\ntests_failed_increase_at_most = 1\n",
-        "[sim_core.sim]",
-        "tests_failed_increase_at_most",
-        "only absolute bounds",
-    ),
     "nested-table": (
         "[synth_core.synth]\nclk_i.fmax_mhz_min = 400\n",
         "[synth_core.synth]",
         "clk_i",
         "nested",
     ),
-    "nested-table-unwritable-values": (
-        "[synth_core.synth]\nclk_i.fmax_mhz_min = 1979-05-27\nclk_i.a = inf\nclk_i.b = true\n"
-        'clk_i.c = "x"\n',
+    "nested-table-non-finite-value": (
+        "[synth_core.synth]\nclk_i.fmax_mhz_min = 1979-05-27\n",
         "[synth_core.synth]",
-        "clk_i",
-        "nested",
+        "clk_i.fmax_mhz_min",
+        "finite number",
     ),
     "unquoted-selector": (
         "[sim_core.sim]\nsmoke+fast.cycle_count_max = 10\n",
@@ -287,6 +272,31 @@ LOAD_ERRORS = {
         "Flow",
     ),
     "defaults-not-a-table": ("defaults = 1\n", "", "defaults", "holds only"),
+    "sim-metric-better": (
+        '[sim_metrics.ipc]\nbetter = "up"\n',
+        "[sim_metrics.ipc]",
+        "better",
+        "must be 'lower' or 'higher'",
+    ),
+    "sim-metrics-not-a-table": ("sim_metrics = 1\n", "", "sim_metrics", "must be a table"),
+    "sim-metric-cycle-sentinel": (
+        '[sim_metrics.ipc]\nbetter = "higher"\nsentinel = "[SIM_CYCLES]"\n',
+        "[sim_metrics.ipc]",
+        "sentinel",
+        "cycle sentinel",
+    ),
+    "custom-metric-in-defaults": (
+        '[sim_metrics.ipc]\nbetter = "higher"\n[defaults.sim]\n"smoke.ipc_min" = 1\n',
+        "[defaults.sim]",
+        "smoke.ipc_min",
+        "test prefix",
+    ),
+    "custom-metric-in-coverage": (
+        '[sim_metrics.ipc]\nbetter = "higher"\n[sim_core.coverage]\n"smoke.ipc_min" = 1\n',
+        "[sim_core.coverage]",
+        "smoke.ipc_min",
+        "unknown metric",
+    ),
 }
 
 
@@ -320,8 +330,6 @@ track = ["mutants_detected"]
 
 def test_mutation_table_takes_count_and_seed_over_the_defaults(tmp_path: Path) -> None:
     """AC2: a table's settings override the defaults, which override the built-in ones."""
-    from booley.measurement.metrics_file import parse_metrics_as_written
-
     rules = _load(tmp_path, _MUTATION_SETTINGS_TOML)
 
     core, fifo = _table(rules, "sim_core", "mutation"), _table(rules, "sim_fifo", "mutation")
@@ -343,15 +351,144 @@ def test_mutation_table_takes_count_and_seed_over_the_defaults(tmp_path: Path) -
 def test_unquoted_prefix_shows_quoted_line(tmp_path: Path) -> None:
     """A selector with ``+``/``@`` is not a TOML bare key; a dotted one nests."""
     cases = [
-        ("clk_i.fmax_mhz_min = 400", '"clk_i.fmax_mhz_min" = 400'),
-        ("smoke+fast.cycle_count_max = 10", '"smoke+fast.cycle_count_max" = 10'),
-        ("smoke@7.cycle_count_max = 10", '"smoke@7.cycle_count_max" = 10'),
+        (
+            "[synth_core.synth]",
+            "area_kge_max = 5\nclk_i.fmax_mhz_min = 400",
+            '"clk_i.fmax_mhz_min" = 400',
+        ),
+        (
+            "[synth_core.synth]",
+            "area_kge_max = 5\nsmoke+fast.cycle_count_max = 10",
+            '"smoke+fast.cycle_count_max" = 10',
+        ),
+        (
+            "[synth_core.synth]",
+            "area_kge_max = 5\nsmoke@7.cycle_count_max = 10",
+            '"smoke@7.cycle_count_max" = 10',
+        ),
+        ("[synth_core.fpga]", "clk_i.fmax_mhz_min = 200", '"clk_i.fmax_mhz_min" = 200'),
+        ("[defaults.synth]", "clk_i.fmax_mhz_min = 400", '"clk_i.fmax_mhz_min" = 400'),
+        ("[sim_core.sim]", "smoke.cycle_count_max = 10", '"smoke.cycle_count_max" = 10'),
+        (
+            "[sim_core.sim]",
+            'smoke.ipc_min = 1.2\n[sim_metrics.ipc]\nbetter = "higher"',
+            '"smoke.ipc_min" = 1.2',
+        ),
     ]
-    for line, corrected in cases:
-        (error,) = _errors(tmp_path, f"[synth_core.synth]\narea_kge_max = 5\n{line}\n")
-        assert error.table == "[synth_core.synth]", line
-        assert error.corrected_line == corrected, line
-        assert f"write instead: {corrected}" in error.render(), line
+    for table, body, corrected in cases:
+        (error,) = _errors(tmp_path, f"{table}\n{body}\n")
+        assert error.table == table, body
+        assert error.corrected_line == corrected, body
+        assert f"write instead: {corrected}" in error.render(), body
+
+
+def test_unquoted_dotted_key_omits_invalid_write_instead(tmp_path: Path) -> None:
+    """Unquoted dotted keys omit ``write instead:`` when the quoted key would fail validation."""
+    no_suggestion = [
+        ("[sim_core.coverage]\ngap.toggle_coverage_min = 50", "toggle_coverage takes no prefix"),
+        ("[defaults.coverage]\ngap.line_coverage_min = 80", "line_coverage takes no prefix"),
+        ('[sim_core.coverage]\n"".tests_failed_max = 0', "coverage metrics only"),
+        ("[synth_core.synth]\nfoo.area_kge_max = 50", "area_kge takes no prefix"),
+        ("[synth_core.fpga]\nfoo.lut_count_max = 5000", "lut_count takes no prefix"),
+        ("[sim_core.lint]\nfoo.warnings_max = 0", "warnings takes no prefix"),
+        ("[sim_core.mutation]\nfoo.mutation_score_min = 50", "mutation_score takes no prefix"),
+        ("[sim_core.sim]\nfoo.tests_failed_max = 0", "tests_failed takes no prefix"),
+        ("[sim_core.coverage]\nfoo.bogus_max = 1", "unknown metric 'bogus'"),
+        ("[sim_core.sim]\nsmoke.bogus_max = 1", "unknown metric 'bogus'"),
+        ("[sim_core.sim]\nnope.cycle_count_max = 10", "unknown test prefix"),
+        ("[defaults.sim]\nsmoke.cycle_count_max = 10", "per test"),
+        ("[sim_core.coverage]\ngap.toggle_coverage_increase_at_most = 5", "only absolute bounds"),
+        (
+            '[sim_core.sim]\n"smoke@1.cycle_count_max" = 20\nsmoke.cycle_count_max = 10',
+            "same address",
+        ),
+        (
+            '[sim_core.sim]\nsmoke.cycle_count_max = 10\n"smoke@1.cycle_count_max" = 20',
+            "same address",
+        ),
+        (
+            '[synth_core.synth]\n"clk_i.fmax_mhz_min" = 300\nclk_i.fmax_mhz_min = 400',
+            "same address",
+        ),
+        (
+            '[sim_core.sim]\ntrack = ["smoke.cycle_count"]\nsmoke.cycle_count_max = 10',
+            "also tracked",
+        ),
+        ("[synth_core.synth.clk_i]", "nested"),
+    ]
+    for text, fragment in no_suggestion:
+        (error,) = _errors(tmp_path, text + "\n")
+        assert fragment in error.message, (text, error.render())
+        assert error.corrected_line is None, (text, error.render())
+        assert "write instead:" not in error.render(), (text, error.render())
+
+    area_err, nested_err = _errors(
+        tmp_path, "[synth_core.synth]\nclk_i.fmax_mhz_min = 400\nclk_i.area_kge_max = 50\n"
+    )
+    assert "area_kge takes no prefix" in area_err.message
+    assert area_err.corrected_line is None
+    assert nested_err.corrected_line == '"clk_i.fmax_mhz_min" = 400'
+    assert _bounds(
+        _table(
+            _load(tmp_path, f"[synth_core.synth]\n{nested_err.corrected_line}\n"),
+            "synth_core",
+            "synth",
+        )
+    ) == {"clk_i.fmax_mhz_min": 400}
+
+    for line, expected in (
+        ('"😀".fmax_mhz_min = 400', '"😀.fmax_mhz_min" = 400'),
+        ('"😀".fmax_mhz_min = -5', '"😀.fmax_mhz_min" = 0'),
+        ('"\\u007f".fmax_mhz_min = 400', '"\\u007f.fmax_mhz_min" = 400'),
+        ('"\\u2028".fmax_mhz_min = 400', '"\\u2028.fmax_mhz_min" = 400'),
+    ):
+        (err,) = _errors(tmp_path, f"[synth_core.synth]\n{line}\n")
+        assert err.corrected_line == expected, line
+        (suggestion,) = [
+            ln.removeprefix("  write instead: ")
+            for ln in err.render().splitlines()
+            if ln.startswith("  write instead: ")
+        ]
+        assert suggestion == expected, line
+        _load(tmp_path, f"[synth_core.synth]\n{suggestion}\n")
+
+    # Nested-vs-nested, invalid-existing, and range-clamped alias collisions omit write instead:.
+    for text, first_frag, second_frag in (
+        (
+            '[synth_core.synth]\n"clk_i.fmax_mhz_min" = -5\nclk_i.fmax_mhz_min = 400\n',
+            "must be at least",
+            "same address",
+        ),
+        (
+            '[sim_core.sim]\nsmoke.cycle_count_max = -5\n"smoke@1".cycle_count_max = 10\n',
+            "must be at least",
+            "same address",
+        ),
+        (
+            '[sim_core.sim]\nsmoke.cycle_count_max = 10\n"smoke@1".cycle_count_max = 20\n',
+            "nested",
+            "same address",
+        ),
+    ):
+        first, second = _errors(tmp_path, text)
+        assert first_frag in first.message and second_frag in second.message, (text, first, second)
+        assert first.corrected_line is not None and second.corrected_line is None, text
+
+    for raw, frag in (
+        (
+            b"[sim_core.coverage]\ngap.toggle_coverage_min = 50\n",
+            "toggle_coverage takes no prefix",
+        ),
+        (
+            b'[synth_core.synth]\n"clk_i.fmax_mhz_min" = 300\nclk_i.fmax_mhz_min = 400\n',
+            "same address",
+        ),
+    ):
+        with pytest.raises(MetricsFileError) as raised:
+            parse_metrics_as_written(raw)
+        (written_err,) = raised.value.errors
+        assert frag in written_err.message
+        assert written_err.corrected_line is None
 
 
 def test_relative_bound_shows_absolute_line(tmp_path: Path) -> None:
@@ -370,10 +507,18 @@ def test_relative_bound_shows_absolute_line(tmp_path: Path) -> None:
         assert "only absolute bounds exist" in error.message, line
         assert error.corrected_line == corrected, line
 
+    # A declared metric's own absolute bound is not relative syntax, whatever its name.
+    text = (
+        '[sim_metrics.tail_increase_at_most]\nbetter = "lower"\n'
+        '[sim_core.sim]\n"smoke.tail_increase_at_most_max" = 4\n'
+    )
+    (bound,) = _table(_load(tmp_path, text), "sim_core", "sim").bounds
+    assert (bound.metric, bound.test_run) == ("tail_increase_at_most", "smoke@1")
+    (written,) = parse_metrics_as_written(text.encode()).tables
+    assert [b.metric for b in written.bounds] == ["tail_increase_at_most"]
+
 
 def test_bound_outside_its_metric_range_shows_in_range_line(tmp_path: Path) -> None:
-    from booley.measurement.metrics_file import MetricsFileError, parse_metrics_as_written
-
     cases = [
         (
             "[sim_core.coverage]\nline_coverage_min = 100.01",
@@ -411,7 +556,8 @@ def test_bound_outside_its_metric_range_shows_in_range_line(tmp_path: Path) -> N
         tmp_path,
         "[sim_core.coverage]\nline_coverage_min = 100\nbranch_coverage_min = 0\n"
         "[sim_core.sim]\ntests_failed_max = 0\n"
-        '[synth_core.synth]\n"clk_i.wns_ns_min" = -0.5\n"clk_i.whs_ns_min" = -0.1\n',
+        '[synth_core.synth]\n"clk_i.wns_ns_min" = -0.5\n"clk_i.whs_ns_min" = -0.1\n'
+        'track = ["reg2reg_fmax_mhz"]\n',
     )
     assert _bounds(_table(rules, "sim_core", "coverage")) == {
         "line_coverage_min": 100,
@@ -422,18 +568,36 @@ def test_bound_outside_its_metric_range_shows_in_range_line(tmp_path: Path) -> N
         "clk_i.wns_ns_min": -0.5,
         "clk_i.whs_ns_min": -0.1,
     }
+    assert _table(rules, "synth_core", "synth").tracked[0].key == "reg2reg_fmax_mhz"
+    (neg,) = _errors(tmp_path, "[synth_core.synth]\nreg2reg_fmax_mhz_min = -1\n")
+    assert neg.corrected_line == "reg2reg_fmax_mhz_min = 0"
     with pytest.raises(MetricsFileError):
         parse_metrics_as_written(b"[sim_core.coverage]\nline_coverage_min = 100.01\n")
 
 
+def test_sim_metric_sentinel_may_not_reuse_a_configured_cycle_sentinel(tmp_path: Path) -> None:
+    text = '[sim_metrics.ipc]\nbetter = "higher"\nsentinel = "Cycles:"\n'
+    project = write_metrics_project(tmp_path, text)
+    config = b'[flows.sim]\ncycle_sentinels = ["Cycles:"]\n'
+    (project / ".booley" / "config" / "booley.toml").write_bytes(config)
+
+    with pytest.raises(MetricsFileError) as excinfo:
+        load_metrics_rules(project)
+
+    (error,) = excinfo.value.errors
+    assert (error.table, error.key) == ("[sim_metrics.ipc]", "sentinel")
+
+
 def test_every_load_error_is_reported(tmp_path: Path) -> None:
     text = (
+        '[sim_metrics.ipc]\nbetter = "up"\n'
         "[nope.sim]\ntests_failed_max = 0\n"
         "[sim_core.sim]\nbogus_max = 1\ntests_failed_increase_at_most = 1\n"
         "[sim_core.lint]\n"
     )
     errors = _errors(tmp_path, text)
     assert [(error.table, error.key) for error in errors] == [
+        ("[sim_metrics.ipc]", "better"),
         ("[nope.sim]", None),
         ("[sim_core.sim]", "bogus_max"),
         ("[sim_core.sim]", "tests_failed_increase_at_most"),
@@ -455,20 +619,8 @@ def test_sim_defaults_reach_every_sim_table_and_no_coverage_table(tmp_path: Path
 
 
 def test_defaults_create_no_table(tmp_path: Path) -> None:
-    text = "[defaults.sim]\ntests_failed_max = 0\n[defaults.coverage]\ntests_failed_max = 0\n"
+    text = "[defaults.sim]\ntests_failed_max = 0\n[defaults.coverage]\nline_coverage_min = 90\n"
     assert _load(tmp_path, text).tables == ()
-
-
-def test_test_prefix_matching_no_test_is_a_load_error(tmp_path: Path) -> None:
-    (error,) = _errors(tmp_path, '[sim_core.sim]\n"nope.cycle_count_max" = 5\n')
-    assert error.key == "nope.cycle_count_max"
-    assert "Declared Tests: smoke" in error.message
-
-
-def test_test_prefix_matching_several_seeds_is_a_load_error(tmp_path: Path) -> None:
-    (error,) = _errors(tmp_path, '[sim_core.sim]\n"smoke@x3.cycle_count_max" = 5\n')
-    assert error.key == "smoke@x3.cycle_count_max"
-    assert "random seeds" in error.message
 
 
 def test_unknown_clock_prefix_loads(tmp_path: Path) -> None:
@@ -492,6 +644,7 @@ area_kge_max = 100
 [synth_core.synth]
 off = ["clk_i.wns_ns_min"]
 area_kge_max = 50
+reg2reg_fmax_mhz_min = 250
 track = ["cell_count", "clk_i.critical_path_ps"]
 notes = { area_kge_max = "after sharing", "clk_i.fmax_mhz_min" = "from the library" }
 
@@ -500,7 +653,19 @@ track = ["fmax_mhz"]
 
 [sim_core.sim]
 "smoke@1.cycle_count_max" = 9
-notes = { "smoke.cycle_count_max" = "one cycle per beat" }
+"smoke.queue_depth_max" = 4
+track = ["smoke.ipc"]
+
+[sim_core.sim.notes]
+"smoke.cycle_count_max" = "one cycle per beat"
+"smoke.queue_depth_max" = "the FIFO holds four"
+
+[sim_metrics.queue_depth]
+better = "lower"
+unit = "entries"
+
+[sim_metrics.ipc]
+better = "higher"
 """
     rules = _load(tmp_path, text)
     synth = _table(rules, "synth_core", "synth")
@@ -508,6 +673,7 @@ notes = { "smoke.cycle_count_max" = "one cycle per beat" }
     assert [(bound.key, bound.value, bound.note) for bound in synth.bounds] == [
         ("clk_i.fmax_mhz_min", 300, "from the library"),
         ("area_kge_max", 50, "after sharing"),
+        ("reg2reg_fmax_mhz_min", 250, None),
     ]
     assert [(m.key, m.metric, m.prefix) for m in synth.tracked] == [
         ("cell_count", "cell_count", None),
@@ -516,9 +682,17 @@ notes = { "smoke.cycle_count_max" = "one cycle per beat" }
     fpga = _table(rules, "synth_core", "fpga")
     assert fpga.bounds == ()
     assert [m.key for m in fpga.tracked] == ["fmax_mhz"]
-    (cycles,) = _table(rules, "sim_core", "sim").bounds
+    sim = _table(rules, "sim_core", "sim")
+    cycles, queue = sim.bounds
     assert (cycles.metric, cycles.limit, cycles.value) == ("cycle_count", "max", 9)
     assert (cycles.test_run, cycles.note) == ("smoke@1", "one cycle per beat")
+    assert (queue.test_run, queue.note) == ("smoke@1", "the FIFO holds four")
+    assert [(m.metric, m.test_run) for m in sim.tracked] == [("ipc", "smoke@1")]
+    assert sim.custom_metrics == (
+        CustomSimMetric("queue_depth", Better.LOWER, "entries"),
+        CustomSimMetric("ipc", Better.HIGHER),
+    )
+    assert synth.custom_metrics == ()
 
 
 def test_unprefixed_per_test_bound_resolves_a_single_test_run(tmp_path: Path) -> None:
@@ -536,8 +710,6 @@ def test_a_quoted_vlnv_target_key_resolves_like_a_bare_name(tmp_path: Path) -> N
 
 
 def test_missing_file_declares_nothing(tmp_path: Path) -> None:
-    from booley.measurement.metrics_file import load_metrics_rules
-
     write_metrics_project(tmp_path)
     rules = load_metrics_rules(tmp_path)
     assert rules.tables == ()
@@ -545,18 +717,14 @@ def test_missing_file_declares_nothing(tmp_path: Path) -> None:
     assert not rules.path.exists()
 
 
-def test_file_without_tables_declares_nothing(tmp_path: Path) -> None:
-    assert _load(tmp_path, "# nothing yet\n").tables == ()
-
-
 def test_as_written_mode_needs_no_checkout() -> None:
-    from booley.measurement.metrics_file import MetricsFileError, parse_metrics_as_written
-
     text = (
         "[defaults.sim]\ntests_failed_max = 0\n"
         '[nope.sim]\n"nosuchtest.cycle_count_max" = 10\n"smoke.cycle_count_max" = 5\n'
         'notes = { "smoke@1.cycle_count_max" = "respelled" }\n'
         '[other.sim]\noff = ["tests_failed_max"]\ntrack = ["tests_failed"]\n'
+        '[sim_metrics.ipc]\nbetter = "higher"\n'
+        '[custom.sim]\n"smoke.ipc_min" = 1\ntrack = ["nosuchtest.ipc"]\n'
     )
 
     written = parse_metrics_as_written(text.encode())
@@ -568,6 +736,11 @@ def test_as_written_mode_needs_no_checkout() -> None:
         "smoke.cycle_count_max",
     }
     assert all(bound.note is None for bound in nope.bounds)  # the respelled note is dropped
+    custom = next(table for table in written.tables if table.target == "custom")
+    assert [bound.key for bound in custom.bounds] == ["tests_failed_max", "smoke.ipc_min"]
+    assert [tracked.key for tracked in custom.tracked] == ["nosuchtest.ipc"]
+    assert custom.custom_metrics == (CustomSimMetric("ipc", Better.HIGHER),)
+    assert nope.custom_metrics == ()
     assert written.switched_off[("other", "sim")] == {("tests_failed", "max", None)}
     for bad, fragment in (
         ('[nope.sim]\n"smoke@x3.cycle_count_max" = 1\n', "random seeds"),
@@ -576,3 +749,13 @@ def test_as_written_mode_needs_no_checkout() -> None:
         with pytest.raises(MetricsFileError) as raised:
             parse_metrics_as_written(bad.encode())
         assert fragment in raised.value.errors[0].message
+
+
+def test_coverage_table_unknown_metric_omits_test_counts(tmp_path: Path) -> None:
+    text = '[sim_core.coverage]\nbogus_max = 1\ntests_failed_max = 0\ntrack = ["tests_total"]\n'
+    unknown, failed, total = _errors(tmp_path, text)
+    tail = "branch_coverage, expression_coverage, toggle_coverage, cover_property_coverage"
+    assert unknown.message == f"unknown metric 'bogus'; coverage declares: line_coverage, {tail}"
+    assert {failed.message, total.message} == {"a `coverage` table declares coverage metrics only"}
+    assert failed.corrected_line == "[sim_core.sim]\ntests_failed_max = 0"
+    assert total.corrected_line == '[sim_core.sim]\ntrack = ["tests_total"]'

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
-import tempfile
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -13,23 +13,31 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
+from booley.core.atomic_files import STAGED_SUFFIX, atomic_write_json
+from booley.core.booley_dir import BooleyPaths, common_path
+from booley.core.directories import make_directories
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
-from booley.runtime.atomic_files import STAGED_SUFFIX
-from booley.runtime.booley_dir import resolve_booley_dir
-from booley.runtime.filesystem_utils import (
+from booley.core.sharing_retry import (
     is_transient_read_error,
-    make_directories,
     read_file_bytes,
     replace_file,
+    unlink_file,
 )
+from booley.core.timefmt import utc_now_rfc3339
+from booley.runtime import admission_db
 from booley.runtime.pid import RUNNING, ProcessIdentity, ProcessObservation, observe_process
 from booley.runtime.process_tree import has_ancestor
-from booley.runtime.timefmt import utc_now_rfc3339
 
 PROTOCOL_VERSION = 1
 RUNTIME_EXECUTION_ENV = "BOOLEY_RUNTIME_EXECUTION_ID"
 RELEASE_TOKEN_ENV = "BOOLEY_RELEASE_TOKEN"
 EXECUTION_RETENTION_SECONDS = 7 * 24 * 60 * 60
+# Well above the sequential host loop's combined heartbeat-write and record-read
+# sharing-retry budgets (~2.26 s) plus concurrent supervisor reads, while staying
+# strictly below the host attachment recovery ceiling (12.0 s).
+ATTACHMENT_TIMEOUT_SECONDS = 10.0
+logger = logging.getLogger(__name__)
 _EXECUTION_ID_RE = re.compile(r"[0-9a-f]{32}")
 _PROTOCOL_FILENAMES = {
     "record.json",
@@ -82,8 +90,12 @@ def execution_paths(
 ) -> ExecutionPaths:
     """Resolve protocol paths for one validated opaque execution ID."""
     validated_id = ExecutionId(execution_id)
-    resolved = booley_dir if booley_dir is not None else resolve_booley_dir()
-    root = resolved / ".runtime" / "executions" / validated_id
+    executions = (
+        common_path(booley_dir, booley_dir_parts.EXECUTIONS)
+        if booley_dir is not None
+        else BooleyPaths.from_ambient().common_path(booley_dir_parts.EXECUTIONS)
+    )
+    root = executions / validated_id
     return ExecutionPaths(
         root=root,
         record=root / "record.json",
@@ -96,28 +108,8 @@ def execution_paths(
     )
 
 
-def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Durably replace one protocol JSON file with canonical content."""
-    make_directories(path.parent)
-    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    # *name* as *path*'s own path class: a replace and its cleanup are then calls on that
-    # type, which a test can schedule step by step.
-    temporary = type(path)(name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        replace_file(temporary, path)
-        _fsync_directory(path.parent)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def update_execution_record(
-    paths: ExecutionPaths,
-    change: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+    paths: ExecutionPaths, change: Callable[[dict[str, Any] | None], dict[str, Any] | None]
 ) -> None:
     """Read, change and replace one execution record under its cross-process lock.
 
@@ -138,16 +130,6 @@ def update_execution_record(
                 atomic_write_json(paths.record, updated)
         finally:
             release_file_lock(handle)
-
-
-def _fsync_directory(path: Path) -> None:
-    if os.name == "nt":
-        return
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def _read_protocol_bytes(path: Path) -> bytes | None:
@@ -176,25 +158,6 @@ def read_json(path: Path) -> dict[str, Any] | None:
     try:
         payload = json.loads(raw.decode("utf-8"))
     except ValueError:
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def read_slot_entry(
-    path: Path,
-    *,
-    sleep: Callable[[float], None] = time.sleep,
-) -> dict[str, Any] | None:
-    """Read one Memory Reservation entry, keeping "missing" apart from "unreadable".
-
-    Returns the payload, or ``None`` when the file is missing or its content is
-    corrupt (not UTF-8, not JSON, not an object). Any other ``OSError``,
-    including a Windows sharing error that outlasted the shared retry budget,
-    propagates so the caller can fail closed instead of reading "no token".
-    """
-    try:
-        payload = json.loads(read_file_bytes(path, sleep=sleep).decode("utf-8"))
-    except (FileNotFoundError, ValueError):  # ValueError: bad UTF-8 or bad JSON
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -321,10 +284,16 @@ def write_attachment_heartbeat(paths: ExecutionPaths, *, generation: int) -> Non
     """Publish a monotonically changing attachment generation."""
     make_directories(paths.root)
     tmp = paths.heartbeat.with_name(f".{paths.heartbeat.name}.{os.getpid()}.tmp")
-    tmp.write_text(f"{generation}\n", encoding="ascii")
     try:
+        tmp.write_text(f"{generation}\n", encoding="ascii")
         replace_file(tmp, paths.heartbeat)
-    except PermissionError:
+    except PermissionError as exc:
+        logger.warning(
+            "Cannot publish attachment heartbeat %s (generation %d): %s",
+            paths.heartbeat,
+            generation,
+            exc,
+        )
         with suppress(OSError):
             tmp.unlink()
 
@@ -332,10 +301,14 @@ def write_attachment_heartbeat(paths: ExecutionPaths, *, generation: int) -> Non
 def read_attachment_heartbeat(paths: ExecutionPaths) -> int | None:
     """Read the current attachment generation without comparing host clocks.
 
-    A sharing error that outlasts the retry budget raises ``PermissionError``.
+    A sharing error (including Linux host-remapped bind-mount ``EACCES``) that
+    outlasts the retry budget raises ``PermissionError``.
     """
-    raw = _read_protocol_bytes(paths.heartbeat)
-    if raw is None:
+    try:
+        raw = read_file_bytes(paths.heartbeat)
+    except OSError as exc:
+        if is_transient_read_error(exc, paths.heartbeat):
+            raise
         return None
     try:
         generation = int(raw.decode("ascii").strip())
@@ -345,11 +318,7 @@ def read_attachment_heartbeat(paths: ExecutionPaths) -> int | None:
 
 
 def request_cancellation(
-    paths: ExecutionPaths,
-    *,
-    force: bool = False,
-    signum: int = 2,
-    reason: str = "cancelled",
+    paths: ExecutionPaths, *, force: bool = False, signum: int = 2, reason: str = "cancelled"
 ) -> None:
     """Durably and idempotently request cancellation of one execution."""
     if force:
@@ -366,12 +335,7 @@ def request_cancellation(
         return
     atomic_write_json(
         paths.cancel,
-        {
-            "force": force,
-            "reason": reason,
-            "signum": signum,
-            "requested_at": utc_now_rfc3339(),
-        },
+        {"force": force, "reason": reason, "signum": signum, "requested_at": utc_now_rfc3339()},
     )
 
 
@@ -381,17 +345,26 @@ def force_cancellation_requested(paths: ExecutionPaths) -> bool:
 
 
 def _referenced_execution_ids(booley_dir: Path) -> set[str] | None:
-    """Execution IDs pinned by live claims, or ``None`` when a slot entry is unreadable."""
-    references: set[str] = set()
-    slots = booley_dir / "runtime" / "jobs" / "slots"
-    for path in slots.glob("*/*.json"):
-        try:
-            payload = read_slot_entry(path)
-        except OSError:
+    """Execution IDs pinned by live claims, or ``None`` when the admission DB is unreadable."""
+    db_path = admission_db.admission_db_path(booley_dir)
+    try:
+        if db_path.is_symlink():
             return None
-        execution_id = payload.get("execution_id") if payload is not None else None
+        if not db_path.exists():
+            return set()
+        with admission_db.open_read(db_path) as conn:
+            meta = admission_db.read_store_meta(conn, db_path)
+            if meta is None or "claims" not in admission_db.list_user_tables(conn):
+                return set()
+            rows = conn.execute(
+                "SELECT DISTINCT execution_id FROM claims WHERE execution_id IS NOT NULL"
+            ).fetchall()
+    except (OSError, ValueError):
+        return None
+    references: set[str] = set()
+    for (raw_id,) in rows:
         try:
-            references.add(ExecutionId(execution_id))
+            references.add(ExecutionId(raw_id))
         except ValueError:
             continue
     return references
@@ -428,7 +401,7 @@ def _remove_terminal_record(root: Path, *, cutoff: float) -> bool:
         return False
     try:
         for entry in entries:
-            entry.unlink()
+            unlink_file(entry)
         root.rmdir()
     except OSError:
         return False
@@ -442,7 +415,7 @@ def gc_terminal_executions(
     retention_seconds: float = EXECUTION_RETENTION_SECONDS,
 ) -> list[str]:
     """Remove old complete records not pinned by any current Job lease."""
-    executions = booley_dir / ".runtime" / "executions"
+    executions = booley_dir_parts.EXECUTIONS.under(booley_dir)
     if not executions.is_dir():
         return []
     referenced = _referenced_execution_ids(booley_dir)

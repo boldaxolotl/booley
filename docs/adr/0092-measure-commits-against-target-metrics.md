@@ -12,9 +12,6 @@ Decided in [#3045](https://github.com/boldaxolotl/booley/issues/3045)
   [ADR 0074](0074-make-the-review-goal-the-whole-review-contract.md)**: a
   review is no longer part of what makes work acceptable. Its review contract
   is replaced by [ADR 0091](0091-review-commits-outside-measurement.md);
-- **amends [ADR 0068](0068-booley-dashboard.md)**: the Dashboard's Goal status
-  summary, Goal views and Goal-change proposals are replaced by one
-  session-row line about Measured Commits;
 - **amends [ADR 0072](0072-declare-test-variants-and-seeds-instead-of-run-overrides.md)**:
   its Goal rules (Goals naming Test Runs, multi-seed `@xN` Goals, evidence
   matching) go with Goal Mode. Test Variants, seeds and Test Runs stand. A
@@ -49,7 +46,7 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 **commits**, never a working tree.
 
 - **Target Metrics.** A Project declares metrics per Target and Booley Flow in
-  `metrics.toml` in the Booley Directory. A metric with a bound is
+  `config/metrics.toml` in the Booley Directory. A metric with a bound is
   **enforced**; a metric listed as **tracked** is reported and its value never
   blocks. Bounds are absolute only: no ratchet, no tolerance, no bound
   relative to another commit. Noise is handled by choosing the bound. Only
@@ -71,9 +68,12 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 - **Runs are keyed by Git tree.** A stored **Measurement Run** belongs to the
   tree it measured, not to the commit sha. A rewrite that leaves the files
   identical (an amended message, a squash or rebase with the same content)
-  keeps the commit Measured. With a **Versioned Booley Directory** the rules
-  are not in the RTL repository's tree, so the key is the pair of trees. The
-  toolchain is recorded with each run and is not part of the key.
+  keeps the commit Measured. The rules are in that tree, because `.booley/`
+  is committed in the Project repository. A stored run that also records a
+  separate rules tree never makes a commit Measured, and it serves as a run of
+  the **Base** only behind any run under the Base's own rules, marked as
+  measured under other rules. The toolchain is recorded with each run and is
+  not part of the key.
 - **Tree facts are stored, the comparison is recomputed.** A run stores what
   follows from the tree alone: values, verdicts, the effective rules, the
   toolchain. Whatever depends on the commit and its **Base** (changed files,
@@ -84,9 +84,11 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 - **Fail closed.** A value that could not be produced is an error, and any
   error blocks, for tracked metrics too. A **Measured Commit** is one whose
   tree's latest full run met every enforced metric with no error.
-- **Loosened rules are shown, not refused.** The report compares the rules
-  with the Base's and marks a loosened rule, or any change to the declared
-  tests, prominently. It never blocks on it.
+- **Changed rules and waivers are shown, not refused.** The report lists
+  changed Booley configuration and coverage waiver files from the Git diff
+  against the Base and marks the header amber when `metrics.toml`,
+  `tests.toml`, or coverage waivers changed. It never blocks on them; exact
+  diffs are left to `git diff` and pull request review.
 - **One parent Job.** A running `booley measure` is one Job that holds no
   admission of its own. Each declared Flow runs as a child that is admitted
   like any other Flow Job, so measurement competes fairly with interactive
@@ -116,7 +118,7 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
   same-content rebase would need a new run.
 - **A real `git worktree` for the checkout.** It shares Git metadata with the
   live repository, which the Developer Agent can write, and it does not cover
-  submodules at their pinned commits or a Versioned Booley Directory.
+  submodules at their pinned commits.
 - **A separate state-directory override**, so the Booley Directory selection
   could point at the checkout while state went elsewhere. It adds a second
   resolution rule for every caller. Treating the checkout like a Snapshot
@@ -132,8 +134,8 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 
 - A commit must exist before anything is accepted. The inner loop stays plain
   `booley flow`; `booley measure` is an end-of-task check.
-- `metrics.toml`, `tests.toml` and `booley.toml` must be versioned. A Booley
-  Directory outside any repository cannot be measured.
+- `metrics.toml`, `tests.toml` and `booley.toml` must be committed in the
+  Project repository, or the commit cannot be measured.
 - A file that needs a Git filter (Git LFS included) cannot be exported, so
   such a Project cannot be measured in v1. A generator or Pre-Sim Command
   that calls Git fails in the checkout with a clear error.

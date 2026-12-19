@@ -4,7 +4,6 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.boundary import require_bool_value
 from booley.flows.request import FlowRequest, RequestFieldError
 from booley.flows.test_runs import (
     SEED_WITH_SEEDED_SELECTOR,
@@ -38,17 +37,14 @@ class SimRequest(FlowRequest):
     # Test Run (ADR 0072). ``None`` means each run's own or the Default Seed.
     seed: SeedRequest = None
     resume_from: Path | None = None
-    verbose: bool = False
     trace: bool = False
     coverage: bool = False
     # Raw coverage: apply no approved waivers (requires ``coverage``).
     no_waivers: bool = False
     no_kill: bool = False
-    _legacy_standalone_without_elab: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        require_bool_value(self.verbose, field="verbose")
         if not isinstance(self.coverage, bool):
             raise ValueError("coverage must be boolean")
         if not isinstance(self.no_waivers, bool):

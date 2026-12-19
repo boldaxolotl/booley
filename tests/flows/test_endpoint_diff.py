@@ -6,21 +6,19 @@ import pytest
 
 
 @pytest.fixture
-def _flow_project_root() -> None:
+def pinned_project_root() -> None:
     """Exercise the actual lazy root resolver rather than the synthetic checkout."""
 
 
 def _detached_data_config(tmp_path, monkeypatch, text):
     from booley.runtime import shared_infra
-    from booley.runtime.booley_dir import reset_cache
 
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "booley.toml").write_text(text)
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text(text)
     monkeypatch.chdir(data)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    reset_cache()
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     with pytest.raises(ProjectRootDiscoveryError):

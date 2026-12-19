@@ -9,14 +9,13 @@ from typing import Any
 
 import pytest
 
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.endpoint_state import EndpointState
 from booley.flows.lint.flow import LintFlow
+from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.runtime.endpoint_execution import EndpointOutcome
 from tests.flows.report_headline import assert_paired_headline
 from tests.memory_budget_support import pin_budget
-from tests.oom_priority_support import FakeProc
 
 
 def _bind_logs(runtime: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -110,10 +109,8 @@ def _spy_lifecycle(monkeypatch: pytest.MonkeyPatch) -> tuple[list[object], list[
         return original_invoke(self, prepared, **kwargs)
 
     @contextmanager
-    def record_admission(
-        self: EndpointState, prepared: PreparedExecution, *, requeued: bool = False
-    ) -> Iterator[Any]:
-        with original_admission(self, prepared, requeued=requeued) as borrowed:
+    def record_admission(self: EndpointState, prepared: PreparedExecution) -> Iterator[Any]:
+        with original_admission(self, prepared) as borrowed:
             entered.append(borrowed)
             yield borrowed
 
@@ -127,7 +124,8 @@ def test_prepared_invocation_kind_drives_lifecycle(
     kind: str, session_runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime = session_runtime
-    from booley.flows.prepared_invocation import OrdinaryRunInvocation, TargetSelectionInvocation
+    from booley.flows.base import TargetSelectionInvocation
+    from booley.flows.prepared_invocation import OrdinaryRunInvocation
     from booley.flows.sim.record_invocation import SimulationRecordInvocation
 
     expected_type = {
@@ -181,16 +179,13 @@ def _assert_holds_reservation_through_run(
     kind: str, runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A Custom Flow and lint hold one Memory Reservation while they run."""
-    from booley.flows import endpoint_admission
     from booley.runtime import job_slots
 
     booley_dir = runtime / ".booley"
     booley_dir.mkdir()
     pin_budget(monkeypatch, 1000)
-    # A fake /proc with no process: ranking never touches the worker's real OOM priority.
-    monkeypatch.setattr("booley.runtime.oom_priority.PROC", FakeProc())
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
-    monkeypatch.setattr(endpoint_admission, "resolve_common_booley_dir", lambda: booley_dir)
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     _bind_logs(runtime, monkeypatch)
     if kind == "ordinary":
         flow, request = _ordinary(runtime)

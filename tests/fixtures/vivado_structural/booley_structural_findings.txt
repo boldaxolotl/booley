@@ -1,0 +1,18 @@
+BOOLEY_STRUCTURAL	latch	tl_reg		top
+BOOLEY_STRUCTURAL	latch	u_ia/q_reg	u_ia	inc_a
+BOOLEY_STRUCTURAL	latch	u_ib/q_reg	u_ib	inc_b
+BOOLEY_STRUCTURAL	latch	u_icg/en_l_reg	u_icg	icg
+BOOLEY_STRUCTURAL	latch	u_pl/u_ld	u_pl	prim_lat
+BOOLEY_STRUCTURAL	multi_driven	1	b_IBUF_inst		top
+BOOLEY_STRUCTURAL	multi_driven	1	a_IBUF_inst		top
+BOOLEY_STRUCTURAL	multi_driven	2	g_IBUF_inst		top
+BOOLEY_STRUCTURAL	multi_driven	2	d_IBUF_inst		top
+BOOLEY_STRUCTURAL	loop	3	o_OBUF[3]_inst_i_1		top
+BOOLEY_STRUCTURAL	loop	4	u_al/o_INST_0	u_al	al
+BOOLEY_STRUCTURAL	loop	5	u_mid/u_ro/a_inferred_i_1	u_mid/u_ro	ro_wrap
+BOOLEY_STRUCTURAL	loop	6	u_ro0/a_inferred_i_1	u_ro0	ro_wrap
+BOOLEY_STRUCTURAL	loop	7	u_ro1/a_inferred_i_1	u_ro1	ro_wrap
+BOOLEY_STRUCTURAL	loop	8	u_ro2/a_inferred_i_1	u_ro2	ro_wrap
+BOOLEY_STRUCTURAL	loop	9	u_ro2/a_inferred_i_1	u_ro2	ro_wrap
+BOOLEY_STRUCTURAL	loop	9	u_ro2_i_1		top
+BOOLEY_STRUCTURAL	loop	10	u_aa/a_inferred_i_1	u_aa	al_attr

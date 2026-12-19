@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 import tempfile
@@ -18,14 +17,9 @@ from booley.flows.sim.coverage_invocation import (
 )
 from booley.flows.sim.coverage_json import coverage_mapping_document, freeze_coverage_mapping
 from booley.flows.sim.coverage_policy import CoverageCriterion, CoverageThreshold, coverage_metrics
-from booley.flows.sim.coverage_record import (
-    NO_DECLARED_INPUTS_FINGERPRINT,
-    DurableTargetIdentity,
-)
-from booley.flows.sim.coverage_record_store import (
-    load_coverage_record,
-)
+from booley.flows.sim.coverage_record import NO_DECLARED_INPUTS_FINGERPRINT, DurableTargetIdentity
 from booley.flows.sim.coverage_source_gaps import GAP_CODE
+from booley.flows.sim.coverage_sqlite import load_coverage_record, open_coverage_sqlite_query
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
 from booley.flows.sim.coverage_waivers import CoverageWaiverConfig, load_approved_waiver_set
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
@@ -36,15 +30,19 @@ from booley.flows.sim.verilator_coverage import (
     SimulationRunResult,
 )
 from booley.flows.sim.verilator_coverage_execution import VerilatorCoverageExecution
+from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.test_coverage_invocation import project
 
 
 class NativeExecution:
     """Only the external simulator/native-merge port is substituted."""
 
-    def __init__(self, *, verdict="pass", hits=2, missing=False):
+    def __init__(self, *, verdict="pass", hits=2, missing=False, cycles=None):
         self.verdict, self.hits, self.missing = verdict, hits, missing
+        self.cycles = cycles
+        self.builds = 0
         self.runs = []
+        self.commands: list = []
         self.build_root = Path(tempfile.mkdtemp(prefix="booley-coverage-test-"))
         self.executable = self.build_root / "simv"
         self.executable.write_bytes(b"authenticated simulator image")
@@ -54,14 +52,60 @@ class NativeExecution:
 
     @contextmanager
     def retaining_build_lease(self):
-        """Mirror the real execution's optional port method: the lease spans ``build``."""
+        """Mirror the real execution's port method: the lease spans ``build``."""
         self.lease_open = True
         try:
             yield
         finally:
             self.lease_open = False
 
+    def set_pre_sim_evidence_sink(self, sink):
+        self.pre_sim_sink = sink
+
     def build(self, request):
+        self.builds += 1
+        return SimulationBuildResult(True, collector=PINNED_VERILATOR)
+
+    def build_recovery_document(self):
+        return {
+            "$schema": "booley.simulation-build-execution/v1",
+            "process": {
+                "returncode": 0,
+                "stdout": "",
+                "stderr": "",
+                "timed_out": False,
+                "duration_s": 0.0,
+                "dispatched_unix": 0.0,
+                "peak_rss_mb": None,
+                "oom_kill_delta": 0,
+            },
+            "build": {
+                "ran": True,
+                "verdict": "pass",
+                "failure_kind": "",
+                "elapsed_s": 0.0,
+                "output": "",
+                "returncode": 0,
+                "timed_out": False,
+                "peak_rss_mb": None,
+                "oom_kill_delta": 0,
+                "terminal_record": True,
+                "reason": "",
+                "cache_decision": "miss",
+            },
+        }
+
+    def check_collector_identity(self):
+        return SimulationBuildResult(True, collector=PINNED_VERILATOR)
+
+    def bind_recovered_bundle(self, bundle_root, executable_paths, build_execution, *, trace):
+        del trace
+        if build_execution.get("$schema") != "booley.simulation-build-execution/v1":
+            raise ValueError("build execution evidence schema disagrees")
+        if not executable_paths:
+            raise ValueError("recovered coverage build has no simulator executable")
+        self.build_root = bundle_root
+        self.executable = executable_paths[0]
         return SimulationBuildResult(True, collector=PINNED_VERILATOR)
 
     def payload(self, hits):
@@ -79,11 +123,18 @@ class NativeExecution:
         if not self.missing:
             request.raw_path.parent.mkdir(parents=True, exist_ok=True)
             request.raw_path.write_text(self.payload(self.hits))
-        return SimulationRunResult(self.verdict)
+        return SimulationRunResult(self.verdict, cycles=self.cycles)
 
     def command(self, request):
+        self.commands.append(request)
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
-        request.output_path.write_text(self.payload(self.hits * len(self.runs)))
+        inputs = [
+            arg
+            for arg in request.argv[1:]
+            if arg.endswith(".dat") and Path(arg) != request.output_path
+        ]
+        count = len(inputs) if inputs else len(self.runs)
+        request.output_path.write_text(self.payload(self.hits * count))
         return SimulationCommandResult(0)
 
     def authenticated_image(self):
@@ -126,7 +177,7 @@ def run_target(plan, execution, **options):
 
 def test_ungated_target_persists_valid_coverage_record_and_independent_simulation(tmp_path: Path):
     plan = target_plan(project(tmp_path), tmp_path)
-    execution = NativeExecution()
+    execution = NativeExecution(cycles=42)
     outcome = run_target(plan, execution)
     assert outcome.exit_code == 0
     assert len(execution.runs) == 2
@@ -143,6 +194,8 @@ def test_ungated_target_persists_valid_coverage_record_and_independent_simulatio
     assert coverage_record.points[0].hits_by_run == {"run:001:reset@1": 2, "run:002:wrap@1": 2}
     simulation = coverage_mapping_document(outcome.detail)
     assert simulation["passed"] is True
+    assert [run.attributes["cycle_count"] for run in coverage_record.runs] == [42, 42]
+    assert [row["cycle_count"] for row in simulation["tests"]] == [42, 42]
     assert simulation["coverage_record"] == "coverage.json"
     assert "coverage_campaign" not in simulation
     assert "source_rollups" not in simulation
@@ -281,8 +334,7 @@ def _invalid_hook_plan(tmp_path: Path, failure: str, gated: bool):
         custom_main_hooks=("write_hook",) if custom_main else (),
     )
     return replace(
-        plan,
-        collection_request=replace(request, target=target, reset_included=custom_main),
+        plan, collection_request=replace(request, target=target, reset_included=custom_main)
     )
 
 
@@ -429,27 +481,27 @@ def _run_with_waivers(
 
 def test_ungated_run_applies_approved_waivers_and_no_waivers_reports_raw(tmp_path):
 
+    from booley.flows.sim.coverage_waiver_entries import point_id_lines, source_lines_sha256
+
     context = project(tmp_path)
     _plan, first = _run_with_waivers(tmp_path, None, invocation="1", prepare=lambda: context)
     assert first.exit_code == 0
     point_id = load_coverage_record(first.coverage_record_path).coverage_record.points[0].id
-    digest = hashlib.sha256((tmp_path / "rtl/counter.sv").read_bytes()).hexdigest()
+    lines = point_id_lines(point_id)
+    assert lines is not None
+    digest = source_lines_sha256((tmp_path / "rtl/counter.sv").read_bytes(), lines[1], lines[2])
+    assert digest is not None
     waiver_file = tmp_path / "project-data/coverage-waivers/rtl/counter.sv.toml"
     waiver_file.parent.mkdir(parents=True)
     waiver_file.write_text(
-        f'''schema = "booley.coverage-waivers/v1"
-source = "rtl/counter.sv"
-source_sha256 = "sha256:{digest}"
+        f'''schema = "booley.coverage-waivers/v2"
 
-[[approval]]
-id = "counter-line"
+[[waiver]]
 target = "acme:demo:counter:1#sim_0"
 point_id = "{point_id}"
 reason = "excluded"
 justification = "Reserved behavior is intentionally excluded."
-approved_by = "verification-owner@example.test"
-approved_at = "2026-08-31T09:00:00Z"
-approval_ref = "review:CR-1042"
+source_lines_sha256 = "{digest}"
 ''',
         encoding="utf-8",
     )
@@ -462,8 +514,9 @@ approval_ref = "review:CR-1042"
     assert loaded.coverage_record.points[0].disposition["kind"] == "waived"
     rollup = loaded.coverage_record.rollups[0]
     assert (rollup.eligible_points, rollup.waived_points, rollup.percent) == (0, 1, None)
-    session = CoverageEvidenceSession(loaded.coverage_record, None)
-    matched = session.query({"view": "points", "disposition": "waived"})["matched_points"]
+    with open_coverage_sqlite_query(second.coverage_record_path) as query:
+        session = CoverageEvidenceSession(query, None)
+        matched = session.query({"view": "points", "disposition": "waived"})["matched_points"]
     assert matched == 1
 
     _plan, third = _run_with_waivers(
@@ -591,11 +644,8 @@ def test_merge_failure_keeps_simulation_truth_when_later_publication_fails(tmp_p
         if boundary == "after:coverage_record":
             raise OSError("injected post-merge publication failure")
 
-    outcome = run_target(
-        plan,
-        MergeUnavailable(),
-        publication_checkpoint=checkpoint,
-    )
+    with inject_faults(checkpoint):
+        outcome = run_target(plan, MergeUnavailable())
 
     assert outcome.exit_code == 2
     assert outcome.detail["passed"] is True
@@ -651,10 +701,7 @@ def test_target_transaction_never_resumes_existing_native_state(tmp_path):
 
 def persistence_fault(boundary):
     original_replace, original_link = Path.replace, os.link
-    filenames = {
-        "point_store": "coverage-points.jsonl.gz",
-        "coverage_record": "coverage.json",
-    }
+    filenames = {"point_store": "coverage.sqlite", "coverage_record": "coverage.json"}
 
     def replace_file(source, destination):
         if Path(destination).name == filenames.get(boundary):
@@ -717,8 +764,9 @@ def test_direct_publication_preserves_source_gaps(tmp_path):
     outcome = run_target(plan, NativeExecution())
     loaded = load_coverage_record(outcome.coverage_record_path)
     assert gaps.source_gap_paths(loaded.coverage_record) == ("rtl/unused.sv",)
-    session = CoverageEvidenceSession(loaded.coverage_record, None)
-    assert session.query({"view": "zero_point_sources"})["paths"] == ["rtl/unused.sv"]
+    with open_coverage_sqlite_query(outcome.coverage_record_path) as query:
+        session = CoverageEvidenceSession(query, None)
+        assert session.query({"view": "zero_point_sources"})["paths"] == ["rtl/unused.sv"]
     # The finding is advisory: exit code, Criterion and verdict match a project without the gap.
     clean = gap_plan(tmp_path / "clean", {}, criterion=True)
     baseline = run_target(clean, NativeExecution())
@@ -728,11 +776,7 @@ def test_direct_publication_preserves_source_gaps(tmp_path):
         outcome.exit_code,
         loaded.coverage_record.evaluation,
         loaded.coverage_record.rollups,
-    ) == (
-        baseline.exit_code,
-        other.evaluation,
-        other.rollups,
-    )
+    ) == (baseline.exit_code, other.evaluation, other.rollups)
     assert loaded.coverage_record.evaluation["status"] == "pass"
     assert [r.simulation_verdict for r in loaded.coverage_record.runs] == [
         r.simulation_verdict for r in other.runs
@@ -795,7 +839,8 @@ def test_direct_coverage_outcome_includes_metrics(tmp_path):
             if boundary == "after:coverage_record":
                 raise OSError("publication interrupted")
 
-        retained = run_target(retained_plan, NativeExecution(), publication_checkpoint=checkpoint)
+        with inject_faults(checkpoint):
+            retained = run_target(retained_plan, NativeExecution())
         assert retained.exit_code == 2 and retained.detail["coverage_metrics"] == expected
 
     coverage_record = load_coverage_record(outcome.coverage_record_path).coverage_record
@@ -814,3 +859,16 @@ def test_direct_coverage_outcome_includes_metrics(tmp_path):
         assert coverage_metrics(edge) == {
             "line": {"percent": percent, "threshold": 66.67, "met": met}
         }
+
+
+def test_direct_coverage_build_failure_reports_not_run(tmp_path):
+    class _BuildFailExecution(NativeExecution):
+        def build(self, request):
+            self.builds += 1
+            return SimulationBuildResult(False, "%Error: syntax error")
+
+    plan = target_plan(project(tmp_path), tmp_path, tests=("reset",))
+    outcome = run_target(plan, _BuildFailExecution())
+    assert outcome.exit_code == 2
+    assert outcome.detail["passed"] is None
+    assert outcome.detail["simulation"] == "not_run"

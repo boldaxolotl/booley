@@ -43,7 +43,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core.path_links import is_link_or_junction
 from booley.flows.sim.backends.shared import RunTermination
+from booley.runtime.process_group import owned_tree_running
 
 logger = logging.getLogger(__name__)
 
@@ -284,9 +286,7 @@ def _normalized_input_path(path: str, run_dir: Path) -> str | None:
 
 
 def classify_readmemh_termination(
-    missing: MissingMemoryInput,
-    run_dir: Path,
-    runtime_inputs: tuple[str, ...] | list[str],
+    missing: MissingMemoryInput, run_dir: Path, runtime_inputs: tuple[str, ...] | list[str]
 ) -> RunTermination:
     """Classify a fatal initializer against Target-declared destinations."""
     normalized = _normalized_input_path(missing.filename, run_dir)
@@ -307,17 +307,11 @@ def classify_readmemh_termination(
             "declare the file in the Target fileset (file_type: user/copyto)"
         )
         failure_kind = "missing_input"
-    return RunTermination(
-        "fatal_init",
-        detail,
-        failure_kind,
-        missing_input_path=missing.filename,
-    )
+    return RunTermination("fatal_init", detail, failure_kind, missing_input_path=missing.filename)
 
 
 _UNSTAGED_INPUT_RE = re.compile(
-    r"^ERROR: (declared runtime input '.+' was not staged before \$readmem[hb].*)$",
-    re.MULTILINE,
+    r"^ERROR: (declared runtime input '.+' was not staged before \$readmem[hb].*)$", re.MULTILINE
 )
 
 
@@ -344,7 +338,7 @@ def dir_size_bytes(path: Path) -> int:
         with os.scandir(path) as it:
             for entry in it:
                 try:
-                    if entry.is_symlink():
+                    if is_link_or_junction(entry):
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         total += dir_size_bytes(Path(entry.path))
@@ -398,7 +392,7 @@ def largest_files_written_since(
             with os.scandir(directory) as it:
                 for entry in it:
                     try:
-                        if entry.is_symlink():
+                        if is_link_or_junction(entry):
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             _walk(Path(entry.path))
@@ -532,11 +526,11 @@ class DiskBudgetGuard:
         # the moment stop() is called, so a finished run tears the thread down
         # promptly instead of sleeping out the last interval.
         while not self._stop.wait(self.interval):
-            if self.proc.poll() is not None:
-                return  # run already exited — nothing to guard
+            if not owned_tree_running(self.proc):
+                return  # the whole tree exited — nothing to guard
             used = dir_size_bytes(self.rundir)
             with self._state_lock:
-                if self._stop.is_set() or self._finalized or self.proc.poll() is not None:
+                if self._stop.is_set() or self._finalized or not owned_tree_running(self.proc):
                     return
                 self._measure(used)
                 if not self.tripped:
@@ -671,12 +665,7 @@ class SimTimeStallGuard:
     """
 
     def __init__(
-        self,
-        proc: Any,
-        grace_s: float,
-        *,
-        interval: float = 5.0,
-        clock: Any = time.monotonic,
+        self, proc: Any, grace_s: float, *, interval: float = 5.0, clock: Any = time.monotonic
     ) -> None:
         self.proc = proc
         self.grace_s = float(grace_s)
@@ -719,10 +708,10 @@ class SimTimeStallGuard:
         from booley.runtime.platform_paths import kill_process_tree
 
         while not self._stop.wait(self.interval):
-            if self.proc.poll() is not None:
-                return  # run already exited — nothing to guard
+            if not owned_tree_running(self.proc):
+                return  # the whole tree exited — nothing to guard
             if self.stalled():
-                if self.proc.poll() is not None:
+                if not owned_tree_running(self.proc):
                     return
                 self.tripped = True
                 kill_process_tree(self.proc)

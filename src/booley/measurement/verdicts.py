@@ -47,7 +47,8 @@ FlowOutcome = FlowValues | FlowFailed | FlowNotStarted
 
 def evaluate_table(rules: TableRules, outcome: FlowOutcome) -> tuple[MetricResult, ...]:
     """One result per rules entry, bounds first then tracked (the order a run serializes in)."""
-    kinds = {declaration.name: declaration.kind for declaration in metric_declarations(rules.flow)}
+    declared = metric_declarations(rules.flow, rules.custom_metrics)
+    kinds = {declaration.name: declaration.kind for declaration in declared}
     entries: list[Bound | TrackedMetric] = [*rules.bounds, *rules.tracked]
     if isinstance(outcome, FlowFailed):
         return tuple(
@@ -105,7 +106,9 @@ def _read_value(
         by_test = values.per_test.get(metric, {}).get(entry.test_run)
         if by_test is not None:
             return by_test, None
-        return None, f"no {metric} for Test Run {entry.test_run}"
+        why = values.per_test_reasons.get(metric, {}).get(entry.test_run)
+        suffix = f": {why}" if why else ""
+        return None, f"no {metric} for Test Run {entry.test_run}{suffix}"
     return _read_clock_value(entry, outcome)
 
 

@@ -7,10 +7,13 @@ import argparse
 import sys
 from pathlib import Path
 
-_ROOT = Path(__file__).parents[2]
-sys.path.insert(0, str(_ROOT / "src"))
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_ROOT = _SCRIPTS_DIR.parents[1]
+for _entry in (str(_SCRIPTS_DIR), str(_ROOT / "src")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
 
-from booley.dev_support.demo_contract_codec import DemoContract, DemoContractError, load_contract
+from demo_contract_codec import DemoContract, DemoContractError, load_contract
 
 OUTPUT_KEYS = (
     "upstream_repository",
@@ -35,9 +38,7 @@ def _render_outputs(contract: DemoContract) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--contract",
-        type=Path,
-        default=Path(".github/contracts/picorv32-demo.toml"),
+        "--contract", type=Path, default=Path(".github/contracts/picorv32-demo.toml")
     )
     args = parser.parse_args(argv)
     try:

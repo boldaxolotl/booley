@@ -119,7 +119,8 @@ def hardware(root: Path) -> None:
     put(
         root,
         "rtl/transport.sv",
-        "module qa_transport(input wire [7:0] data_i, output wire [7:0] data_o);\nassign data_o = data_i;\nendmodule\n",
+        "module qa_transport(input wire [7:0] data_i, output wire [7:0] data_o);\n"
+        "assign data_o = (data_i ^ 8'h5a) + 8'h01;\nendmodule\n",
     )
     put(
         root,
@@ -142,7 +143,7 @@ endmodule
     )
     template = Path(__file__).with_name("fixture.core").read_text(encoding="utf-8")
     put(root, "fixture.core", template)
-    put(root, ".gitignore", ".booley/\nbuild/\n")
+    put(root, ".gitignore", "build/\n")
 
 
 def outer_sources(root: Path, sources: Path, histories: dict) -> dict:
@@ -152,19 +153,13 @@ def outer_sources(root: Path, sources: Path, histories: dict) -> dict:
     clone(sources / "leaf", root / "deps/data/nested/leaf", histories["leaf"]["A"])
     clone(sources / "unselected", root / "deps/unselected", histories["unselected"]["A"])
     modules(root, ["deps/data", "deps/unselected"])
-    pair = root / ".booley"
-    init(pair)
-    clone(sources / "control", pair / "deps/control", histories["control"]["A"])
-    modules(pair, ["deps/control"])
-    outer, paired = {}, {}
+    outer = {}
     for label in ["A", "B"]:
         for name in ["data", "unselected"]:
             git(root / "deps" / name, "checkout", "--detach", histories[name][label])
         git(root / "deps/data/nested/leaf", "checkout", "--detach", histories["leaf"][label])
-        git(pair / "deps/control", "checkout", "--detach", histories["control"][label])
-        paired[label] = commit(pair, f"project control {label}")
         outer[label] = commit(root, f"companion {label}")
-    return {"outer": outer, "paired": paired}
+    return {"outer": outer}
 
 
 def populate(root: Path) -> dict:
@@ -172,13 +167,14 @@ def populate(root: Path) -> dict:
     sources = root / "sources"
     histories = {"leaf": leaf_sources(sources / "leaf")}
     histories["data"] = data_sources(sources / "data", sources / "leaf", histories["leaf"])
-    histories["control"] = text_sources(sources / "control", "fixture-control.txt", "control")
     histories["unselected"] = text_sources(sources / "unselected", "harmless.txt", "unselected")
     histories.update(outer_sources(root / "companion", sources, histories))
+    files = sorted(
+        (p for p in root.rglob("*") if p.is_file() and ".git" not in p.parts),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
     hashes = {
-        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in sorted(root.rglob("*"))
-        if p.is_file() and ".git" not in p.parts
+        p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files
     }
     manifest = {"object_format": "sha1", **histories, "files": hashes}
     put(root, "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")

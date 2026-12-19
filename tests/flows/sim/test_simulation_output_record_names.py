@@ -28,15 +28,12 @@ from booley.flows.sim.config import literal_run_cwd_problem, parse_run_cwd_templ
 from booley.flows.sim.record_presentation import _attach_failure_reference
 from booley.mcp.catalog import Exposure
 from booley.mcp.flow_adapter import flow_schema
-from booley.presentation.report_results import (
-    present_job_report,
-    present_report,
-    project_facts,
-)
+from booley.presentation.report_results import present_job_report, present_report
 from booley.runtime import owned_scratch
 from booley.runtime.pid import capture_process_identity
 from booley.specialists import coverage_analyst as coverage_analyst_module
 from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
+from tests.adapter_call_support import adapter_call
 from tests.flows.sim.simulation_record_boundary import run_simulation_record_sim
 from tests.flows.sim.simulation_record_test_support import coverage_invocation
 from tests.flows.sim.test_flow import PASS_PROCESS
@@ -72,13 +69,17 @@ def test_record_detail_names_the_simulation_record_and_its_dependency(
     ordinary = tmp_path / "ordinary"
     ordinary.mkdir()
     _ordinary_run(ordinary, monkeypatch)
-    manifest = _json(ordinary / "reports/sim/1/targets/lite/record/manifest.json")
-    record_id = manifest["simulation_record_id"]
+    record_id = _json(ordinary / "reports/sim/1/targets/lite/simulation.json")[
+        "simulation_record_id"
+    ]
     report_row = _json(ordinary / "reports/sim/1/report.json")["detail"]["records"]["lite"]
     progress_row = _json(ordinary / "reports/sim/1/progress.json")["detail"]["lite"]
 
     assert report_row["simulation_record_id"] == record_id
     assert report_row["dependency"] == "local_record"
+    assert report_row["dependency_available"] is True
+    assert set(report_row["artifacts"]) == {"simulation"}
+    assert report_row["artifacts"]["simulation"]["kind"] == "simulation_projection"
     # Progress is always built without the invocation, so it names the external value.
     assert progress_row["simulation_record_id"] == record_id
     assert progress_row["dependency"] == "external_origin_record"
@@ -88,6 +89,26 @@ def test_record_detail_names_the_simulation_record_and_its_dependency(
         assert row["dependency"] not in {"local_campaign", "external_origin_campaign"}
 
 
+def test_relative_report_dir_keeps_the_run_record_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative ``--report-dir`` is taken from the current directory, so the Record stays local."""
+    monkeypatch.chdir(tmp_path)
+    run = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"lite": ["smoke"]},
+        PASS_PROCESS,
+        target="lite",
+        report_dir=Path("reports"),
+    )
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+
+    row = _json(tmp_path / "reports/sim/1/report.json")["detail"]["records"]["lite"]
+    assert row["dependency"] == "local_record"
+    assert row["artifacts"]["simulation"]["path_base"] == "report_invocation"
+
+
 def test_coverage_reports_name_the_coverage_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -95,17 +116,11 @@ def test_coverage_reports_name_the_coverage_record(
     persisted = _json(run.reports / "sim/1/report.json")
     row = persisted["detail"]["targets"]["sim_0"]
 
-    owner = _json(run.target / "record/manifest.json")["simulation_record_id"]
+    owner = _json(run.target / "simulation.json")["simulation_record_id"]
     failed: dict[str, object] = {}
     _attach_failure_reference(failed, run.public, run.reports / "sim/1", owner)
     assert failed["coverage_record"] == row["coverage_record"]
     assert "coverage_campaign" not in failed
-
-
-def test_the_coverage_record_path_label() -> None:
-    rows = project_facts({"campaign_path": "reports/sim/1/coverage.json"})
-
-    assert [row.label for row in rows] == ["Coverage Record path"], "label is not the record one"
 
 
 def test_coverage_analyst_takes_the_record_argument_parameter_and_environment(
@@ -115,7 +130,7 @@ def test_coverage_analyst_takes_the_record_argument_parameter_and_environment(
 
     record = tmp_path / "coverage.json"
     analyst = CoverageAnalystSpecialist()
-    analyst.parse_args(["--work-dir", str(tmp_path), "--record", str(record)])
+    adapter_call(analyst).parse_args(["--work-dir", str(tmp_path), "--record", str(record)])
     assert analyst.args.record == record
 
     schema = flow_schema(CoverageAnalystSpecialist())
@@ -149,7 +164,7 @@ def test_an_old_run_cwd_placeholder_fails_validation_naming_record(
         monkeypatch,
         {"lite": ["smoke"]},
         PASS_PROCESS,
-        files={".booley/booley.toml": '[flows.sim]\nrun_cwd = "runs/{campaign}/{test}"\n'},
+        files={".booley/config/booley.toml": '[flows.sim]\nrun_cwd = "runs/{campaign}/{test}"\n'},
         target="lite",
     )
     assert literal_run_cwd_problem(tmp_path) == run_cwd_message(run.result.outcome.report_text)
@@ -187,14 +202,6 @@ def test_report_listing_reports_a_0_4_0_simulation_report_as_older() -> None:
             report, endpoint="sim", exit_code=report["exit_code"], argv=["sim"]
         )
         assert job.flow_result.value == expected, name
-        for presentation in (present_report(report), job):
-            values = " ".join(row.value for row in presentation.result_rows)
-            for unavailable in (
-                "Summary unavailable",
-                "grade unavailable",
-                "evaluation unavailable",
-            ):
-                assert unavailable not in values, name
 
 
 @requires_procfs

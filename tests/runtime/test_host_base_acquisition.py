@@ -1,4 +1,4 @@
-"""The import-light Bootstrap owner verifies compatibility and migration.
+"""The import-light Bootstrap owner verifies compatibility.
 
 Every test drives ``acquire`` or ``main`` against the shared fake Docker CLI with an
 image store (``tests/fake_docker_executable.py``): nothing of Booley is patched.
@@ -6,9 +6,10 @@ image store (``tests/fake_docker_executable.py``): nothing of Booley is patched.
 
 from __future__ import annotations
 
+import json
 import os
-import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,22 +17,19 @@ import pytest
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.subprocess_budget import run_bounded_child
 
-from booley.runtime import host_base_acquisition as owner
-from booley.runtime.docker_capacity import (
-    BuildEstimateClass,
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCapacityError,
+from booley.core import timefmt
+from booley.runtime.images import host_base_acquisition as owner
+from booley.runtime.images.docker_capacity import DockerCapacityError
+from booley.runtime.images.image_build_contracts import source_image_build_contracts
+from booley.runtime.images.image_contract import (
+    LABEL_IMAGE_INPUT_HASH,
+    LABEL_IMAGE_PARENT_ID,
+    LABEL_IMAGE_SCHEMA,
 )
-from booley.runtime.image_build_contracts import source_image_build_contracts
-from booley.runtime.image_provenance import (
-    LABEL_RUNTIME_BASE_CONTRACT,
-    LABEL_SCHEMA,
-)
+from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
 
 ROOT = Path(__file__).resolve().parents[2]
 RECIPE = ROOT / "src/booley/data/docker/Dockerfile.base"
-ROLE = "io.booley.artifact.role"
 SKIP_PREFLIGHT = "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT"
 GIB = 2**30
 
@@ -39,11 +37,9 @@ GIB = 2**30
 @pytest.fixture
 def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Install the store-backed fake Docker CLI; call it again to restart with new state."""
-    if os.name == "nt":
-        # host_base_acquisition starts the bare name ``docker``; Windows process creation
-        # finds only ``docker.exe`` for it, and the fake is a ``.cmd`` launcher.
-        pytest.skip("the fake Docker CLI is a .cmd launcher that the bare name docker misses")
     monkeypatch.setenv(SKIP_PREFLIGHT, "1")
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
 
     def install(replies=None, images=None, **options) -> FakeDocker:
         return install_fake_docker(
@@ -62,8 +58,13 @@ def current(fake) -> dict:
 
 
 def _stale(current: dict) -> dict:
-    """The installed base with the current contract and one other label changed."""
-    return {owner.REFERENCE: {**current, "Labels": {**current["Labels"], ROLE: "stale"}}}
+    """The installed base with the current contract and stale schema-1 input hash."""
+    return {
+        owner.REFERENCE: {
+            **current,
+            "Labels": {**current["Labels"], LABEL_IMAGE_INPUT_HASH: "0" * 64},
+        }
+    }
 
 
 def _flags(command: list[str], flag: str) -> dict[str, str]:
@@ -77,12 +78,9 @@ def _builds(docker: FakeDocker) -> list[list[str]]:
     return [call for call in docker.calls if call[0] == "build"]
 
 
-def _removals(docker: FakeDocker) -> list[str]:
-    """The references ``image rm`` was asked to remove."""
-    return [call[-1] for call in docker.calls if call[:2] == ["image", "rm"]]
-
-
-@pytest.mark.parametrize("case", ["missing", "stale", "refresh"])
+@pytest.mark.parametrize(
+    "case", ["missing", "stale", "stale-label", "forbidden-parent", "refresh"]
+)
 def test_acquire_builds_missing_stale_or_refreshed_base(fake, current, case) -> None:
     images = {
         "missing": {},
@@ -90,6 +88,13 @@ def test_acquire_builds_missing_stale_or_refreshed_base(fake, current, case) -> 
             owner.REFERENCE: {
                 **current,
                 "Labels": {**current["Labels"], LABEL_RUNTIME_BASE_CONTRACT: "old"},
+            }
+        },
+        "stale-label": _stale(current),
+        "forbidden-parent": {
+            owner.REFERENCE: {
+                **current,
+                "Labels": {**current["Labels"], LABEL_IMAGE_PARENT_ID: f"sha256:{'a' * 64}"},
             }
         },
         "refresh": {owner.REFERENCE: current},
@@ -100,18 +105,37 @@ def test_acquire_builds_missing_stale_or_refreshed_base(fake, current, case) -> 
 
     (build,) = _builds(docker)
     assert build[-5:] == ["-t", owner.REFERENCE, "-f", str(RECIPE), str(ROOT)]
+    assert not any(call[0] == "tag" or call[:2] == ["image", "rm"] for call in docker.calls)
+    for removed in ("_upgrade", "_verified_upgrade", "_tag", "_cleanup_migration"):
+        assert not hasattr(owner, removed)
     labels = _flags(build, "--label")
     contract = source_image_build_contracts(ROOT).runtime_base
     assert labels[LABEL_RUNTIME_BASE_CONTRACT] == contract
-    assert labels[ROLE] == "runtime-base"
-    assert labels[LABEL_SCHEMA] == "3"  # the persisted label format
+    assert not [
+        key
+        for key in labels
+        if key.startswith(("io.booley.provenance.", "io.booley.artifact.", "io.booley.build."))
+    ]
+    assert labels[LABEL_IMAGE_SCHEMA] == "1"
+    assert LABEL_IMAGE_PARENT_ID not in labels
+    from booley.runtime.images.image_contract import (
+        ImageLayer,
+        compute_input_hash,
+        repo_layer_inputs,
+    )
+
+    expected_hash = compute_input_hash(repo_layer_inputs(ROOT, ImageLayer.RUNTIME_BASE))
+    assert labels[LABEL_IMAGE_INPUT_HASH] == expected_hash
     build_args = _flags(build, "--build-arg")
     assert set(build_args) == {
-        "BOOLEY_BASE_SOURCE_REVISION",
         "BOOLEY_BASE_CONTRACT",
-        "BOOLEY_BASE_BUILT_AT",
+        "BOOLEY_IMAGE_SCHEMA",
+        "BOOLEY_IMAGE_INPUT_HASH",
     }
+    assert "--provenance=false" in build
     assert build_args["BOOLEY_BASE_CONTRACT"] == contract
+    assert build_args["BOOLEY_IMAGE_SCHEMA"] == "1"
+    assert build_args["BOOLEY_IMAGE_INPUT_HASH"] == expected_hash
     assert image_id == docker.images[owner.REFERENCE]["Id"]
     assert (image_id != current["Id"]) is (case != "missing")  # the empty store restarts its IDs
 
@@ -120,78 +144,7 @@ def test_acquire_reuses_current_base_without_docker_changes(fake, current) -> No
     docker = fake(images={owner.REFERENCE: current})
 
     assert owner.acquire(ROOT) == current["Id"]
-    assert docker.calls == [["image", "inspect", owner.REFERENCE]]
-
-
-@pytest.mark.parametrize("plan", ["no plan", "plan with base", "plan without base"])
-def test_acquire_upgrades_metadata_on_pinned_parent(fake, current, plan) -> None:
-    base = DockerBuildRequest(owner.REFERENCE, owner.REFERENCE)
-    wheel = DockerBuildRequest("wheel", "wheel", BuildEstimateClass.THIN_OVERLAY)
-    capacity_plan = {
-        "no plan": None,
-        "plan with base": DockerBuildPlan((base, wheel)),
-        "plan without base": DockerBuildPlan((wheel,)),
-    }[plan]
-    docker = fake(images=_stale(current))
-
-    image_id = owner.acquire(ROOT, capacity_plan=capacity_plan)
-
-    record = docker.images[owner.REFERENCE]
-    assert image_id == record["Id"] != current["Id"]
-    assert record["Labels"] == current["Labels"]
-    assert record["Layers"] == current["Layers"]
-    assert record["Parent"].endswith(":parent")  # built on the pinned alias, not the moving tag
-    (build,) = _builds(docker)
-    assert build[build.index("-f") + 1] != str(RECIPE)  # a thin overlay, never a cold build
-    assert list(docker.images) == [owner.REFERENCE]  # both transaction tags are gone
-
-
-_UPGRADE_FAILURES = {
-    "alias": ({"tag": (0, "")}, {}, "parent alias changed"),
-    "build": ({"build": (1, "boom")}, {}, "migration failed"),
-    "layers": ({}, {"<output>": {"Layers": ["sha256:other"]}}, "changed filesystem layers"),
-    "provenance": ({}, {"<output>": {"Labels": {}}}, "expected provenance"),
-    "base-changed": ({}, {owner.REFERENCE: {"Id": "sha256:foreign"}}, "identity changed before"),
-}
-
-
-@pytest.mark.parametrize("failure", list(_UPGRADE_FAILURES))
-def test_upgrade_failure_keeps_base_and_cleans_up(fake, current, failure) -> None:
-    replies, after_build, message = _UPGRADE_FAILURES[failure]
-    docker = fake(
-        replies | {"image rm": (1, "image is in use")},
-        images=_stale(current),
-        after_build=after_build,
-    )
-
-    with pytest.raises(RuntimeError, match=message) as caught:
-        owner.acquire(ROOT)
-
-    assert not any(call[0] == "tag" and call[-1] == owner.REFERENCE for call in docker.calls)
-    assert [ref.rpartition(":")[2] for ref in _removals(docker)] == ["candidate", "parent"]
-    assert docker.calls[-1][:3] == ["image", "rm", _removals(docker)[1]]
-    assert "image is in use" in caught.value.__notes__[0]
-
-
-def test_upgrade_cleanup_failure_after_success_is_reported(fake, current) -> None:
-    docker = fake({"image rm": (1, "image is in use")}, images=_stale(current))
-
-    with pytest.raises(RuntimeError, match="Bootstrap migration cleanup failed"):
-        owner.acquire(ROOT)
-
-    assert docker.images[owner.REFERENCE]["Id"] != current["Id"]  # REFERENCE already moved
-
-
-def test_upgrade_tag_failure_still_attempts_both_cleanups(fake, current) -> None:
-    docker = fake({"tag": (1, "denied")}, images=_stale(current), remove_after="tag")
-
-    with pytest.raises(RuntimeError, match="cannot tag Bootstrap image") as caught:
-        owner.acquire(ROOT)
-
-    assert isinstance(caught.value.__cause__, subprocess.CalledProcessError)
-    note = caught.value.__notes__[0]
-    assert ":candidate" in note and ":parent" in note  # the CLI is gone: both removals raised
-    assert not _removals(docker)
+    assert docker.calls == [["image", "inspect", owner.REFERENCE, "--format", "{{json .}}"]]
 
 
 @pytest.mark.parametrize("case", ["build fails", "no image", "CLI missing", "capacity"])
@@ -210,8 +163,11 @@ def test_acquire_build_failures(fake, monkeypatch, case) -> None:
         with pytest.raises(RuntimeError, match="incomplete provenance"):
             owner.acquire(ROOT)
     elif case == "capacity":
-        with pytest.raises(DockerCapacityError, match="could not query Docker storage root"):
+        with pytest.raises(
+            DockerCapacityError, match="could not query Docker storage root"
+        ) as caught:
             owner.acquire(ROOT)
+        assert "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1" in str(caught.value)
     else:
         with pytest.raises(owner.RuntimeBaseBuildError) as caught:
             owner.acquire(ROOT)
@@ -240,13 +196,13 @@ def test_acquire_preserves_inspect_failure_before_build(fake, detail) -> None:
         "not JSON",
         "[]",
         "{}",
-        "[null]",
+        "null",
         '[{"Id": "base"}, {"Id": "other"}]',
-        '[{"Config": {}, "RootFS": {"Layers": []}}]',
-        '[{"Id": "base", "Config": {"Labels": []}, "RootFS": {"Layers": []}}]',
-        '[{"Id": "base", "Config": {"Labels": {"role": 42}}, "RootFS": {"Layers": []}}]',
-        '[{"Id": "base", "Config": {}, "RootFS": null}]',
-        '[{"Id": "base", "Config": {}, "RootFS": {"Layers": [42]}}]',
+        '{"Config": {}, "RootFS": {"Layers": []}}',
+        '{"Id": "base", "Config": {"Labels": []}, "RootFS": {"Layers": []}}',
+        '{"Id": "base", "Config": {"Labels": {"role": 42}}, "RootFS": {"Layers": []}}',
+        '{"Id": "base", "Config": {}, "RootFS": null}',
+        '{"Id": "base", "Config": {}, "RootFS": {"Layers": [42]}}',
     ],
 )
 def test_acquire_controls_malformed_inspect_metadata_before_build(fake, body) -> None:
@@ -258,18 +214,10 @@ def test_acquire_controls_malformed_inspect_metadata_before_build(fake, body) ->
     assert not _builds(docker)
 
 
-@pytest.mark.parametrize("case", ["ok", "failure", "failure with note"])
-def test_cli_reports_acquisition_result(fake, current, monkeypatch, capsys, case) -> None:
-    replies, images, after_build = {
-        "ok": ({}, {}, {}),
-        "failure": ({"image": (1, "Cannot connect to the Docker daemon")}, {}, {}),
-        "failure with note": (
-            {"image rm": (1, "image is in use")},
-            _stale(current),
-            {"<output>": {"Layers": ["sha256:other"]}},
-        ),
-    }[case]
-    fake(replies, images=images, after_build=after_build)
+@pytest.mark.parametrize("case", ["ok", "failure"])
+def test_cli_reports_acquisition_result(fake, monkeypatch, capsys, case) -> None:
+    replies = {"ok": {}, "failure": {"image": (1, "Cannot connect to the Docker daemon")}}[case]
+    fake(replies)
     monkeypatch.setattr(sys, "argv", ["owner", "--repo", str(ROOT)])
 
     status = owner.main()
@@ -278,55 +226,68 @@ def test_cli_reports_acquisition_result(fake, current, monkeypatch, capsys, case
     assert status == (0 if case == "ok" else 2)
     assert ("Bootstrap runtime-base acquisition failed: " in error) is (case != "ok")
     assert "Traceback" not in error
-    assert ("image is in use" in error) is (case == "failure with note")
 
 
 @pytest.mark.parametrize(
-    ("installed", "free_gib", "refused", "with_base"),
-    [
-        (False, 37, True, True),
-        (True, 20, False, True),
-        (True, 11, True, True),
-        (True, 11, True, False),
-    ],
-    ids=["full 37 GiB", "upgrade 20 GiB", "upgrade 11 GiB", "upgrade 11 GiB, plan without base"],
+    ("free_gib", "refused"), [(39, True), (40, False)], ids=["below 40 GiB", "at 40 GiB"]
 )
-def test_acquire_passes_capacity_plan_to_preflight(
-    fake, current, tmp_path, monkeypatch, installed, free_gib, refused, with_base
+def test_acquire_checks_required_capacity_floor(
+    fake, tmp_path, monkeypatch, free_gib, refused
 ) -> None:
     monkeypatch.delenv(SKIP_PREFLIGHT)
     monkeypatch.setattr(
         "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=free_gib * GIB)
     )
-    replies = {"info": (0, str(tmp_path)), "system": (0, "Build Cache\t20GB\t18GB")}
-    base = DockerBuildRequest(owner.REFERENCE, owner.REFERENCE)
-    other = DockerBuildRequest("other", "other")  # a second cold build: the plan needs 40 GiB
-    wheel = DockerBuildRequest("wheel", "wheel", BuildEstimateClass.THIN_OVERLAY)
-    follow = wheel if installed else other
-    plan = DockerBuildPlan((base, follow) if with_base else (follow,))
-    fake(replies, images=_stale(current) if installed else {})
+    fake({"info": (0, json.dumps({"DockerRootDir": str(tmp_path)}))})
 
     if refused:
-        with pytest.raises(DockerCapacityError, match="free"):
-            owner.acquire(ROOT, capacity_plan=plan)
+        with pytest.raises(DockerCapacityError, match=r"40\.0 GiB required"):
+            owner.acquire(ROOT, required_gib=40)
     else:
-        owner.acquire(ROOT, capacity_plan=plan)
+        owner.acquire(ROOT, required_gib=40)
+
+    if refused:
+        monkeypatch.setattr(
+            "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=34 * GIB)
+        )
+        with pytest.raises(DockerCapacityError, match=r"35\.0 GiB required"):
+            owner.acquire(ROOT)
+    else:
+        monkeypatch.setattr(
+            "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=10 * GIB)
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["owner", "--repo", str(ROOT), "--refresh", "--required-gib", "10"]
+        )
+        assert owner.main() == 0
+        monkeypatch.setattr(
+            "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=9 * GIB)
+        )
+        assert owner.main() == 2
+        monkeypatch.setattr(sys, "argv", ["owner", "--repo", str(ROOT), "--plan-file", "p.json"])
+        with pytest.raises(SystemExit) as caught:
+            owner.main()
+        assert caught.value.code == 2
 
 
-def test_bootstrap_and_maintenance_paths_build_the_same_base(fake, tmp_path, monkeypatch) -> None:
-    from booley.harness.setup import docker_image
-    from booley.harness.setup.common import InitContext
-
+def test_bootstrap_and_maintenance_paths_build_the_same_base(fake, monkeypatch) -> None:
     docker = fake()
-    # Public Project Initialization reaches this step only after its whole sandbox build
-    # pipeline, which no test of the host base can run.
-    docker_image._acquire_runtime_base(InitContext(project_root=tmp_path), ROOT, rebuild=True)
+
+    class Clock(datetime):  # boundary: the wall clock
+        moment = datetime(2026, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.moment
+
+    monkeypatch.setattr(timefmt, "datetime", Clock)
+    owner.acquire(ROOT, rebuild=True)  # the call Host Bootstrap makes
+    Clock.moment = datetime(2027, 6, 7, 8, 9, 10, tzinfo=UTC)
     monkeypatch.setattr(sys, "argv", ["owner", "--repo", str(ROOT), "--refresh"])
     assert owner.main() == 0
 
     bootstrap, maintenance = _builds(docker)
-    assert _flags(bootstrap, "--label") == _flags(maintenance, "--label")
-    assert set(_flags(bootstrap, "--build-arg")) == set(_flags(maintenance, "--build-arg"))
+    assert bootstrap == maintenance
 
 
 def test_build_timeout_reads_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -336,7 +297,7 @@ def test_build_timeout_reads_environment(monkeypatch: pytest.MonkeyPatch) -> Non
 
 def test_owner_cli_imports_with_only_standard_library():
     result = run_bounded_child(
-        [sys.executable, "-S", "-m", "booley.runtime.host_base_acquisition", "--help"],
+        [sys.executable, "-S", "-m", "booley.runtime.images.host_base_acquisition", "--help"],
         env=dict(os.environ, PYTHONPATH=str(ROOT / "src")),
     )
     assert result.returncode == 0, result.stderr

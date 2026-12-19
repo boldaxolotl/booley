@@ -74,8 +74,7 @@ def test_start_fifo_streams_into_the_session_store_path(tmp_path, cache_root):
     with (
         _cache_patch(cache_root),
         patch(
-            "booley.flows.sim.trace_session.start_streaming_conversion",
-            side_effect=_fake_start,
+            "booley.flows.sim.trace_session.start_streaming_conversion", side_effect=_fake_start
         ),
     ):
         session = TraceSession(work)
@@ -90,12 +89,12 @@ def test_start_fifo_streams_into_the_session_store_path(tmp_path, cache_root):
         (1_000_000, 2_000_000),
         # copy2 preserves mtime; on that tie reports name the host-visible published file.
         (2_000_000, 2_000_000),
+        # Mount timestamp truncation can leave the published copy slightly older than /tmp.
+        (2_000_000.5, 2_000_000.0),
     ],
-    ids=["fresher-published", "equal-mtime"],
+    ids=["fresher-published", "equal-mtime", "truncated-published-mtime"],
 )
-def test_published_store_beats_cache_unless_cache_is_newer(
-    tmp_path, cache_root, cached_mtime, published_mtime
-):
+def test_published_store_beats_cache(tmp_path, cache_root, cached_mtime, published_mtime):
     work = tmp_path / "sim"
     work.mkdir()
 
@@ -110,6 +109,24 @@ def test_published_store_beats_cache_unless_cache_is_newer(
         os.utime(published, (published_mtime, published_mtime))
 
         assert session.find() == published
+
+
+def test_publish_bwave_overwrites_existing_dest_regardless_of_mtime(tmp_path, cache_root):
+    work = tmp_path / "sim"
+    work.mkdir()
+    fresh_bytes = MINIMAL_FST_BYTES[:-1] + b"\x01"
+
+    with _cache_patch(cache_root):
+        session = TraceSession(work)
+        session.work_bwave_path.write_bytes(MINIMAL_FST_BYTES)
+        os.utime(session.work_bwave_path, (2_000_000, 2_000_000))
+        session.bwave_path.write_bytes(fresh_bytes)
+        os.utime(session.bwave_path, (1_000_000, 1_000_000))
+
+        published = session.publish_bwave(session.bwave_path)
+
+    assert published == session.work_bwave_path
+    assert session.work_bwave_path.read_bytes() == fresh_bytes
 
 
 def test_reset_for_run_removes_every_candidate_from_an_earlier_attempt(tmp_path, cache_root):
@@ -150,16 +167,12 @@ def test_successful_postprocess_consumes_raw_vcd_outside_work_dir(tmp_path, cach
 
         bwave_path.write_bytes(MINIMAL_FST_BYTES)
         return ConversionResult(
-            bwave_path,
-            inspection=inspect_store(bwave_path, probe_reader=False),
+            bwave_path, inspection=inspect_store(bwave_path, probe_reader=False)
         )
 
     with (
         _cache_patch(cache_root),
-        patch(
-            "booley.flows.sim.trace_session.convert_vcd",
-            side_effect=_build,
-        ),
+        patch("booley.flows.sim.trace_session.convert_vcd", side_effect=_build),
     ):
         session = TraceSession(work, trace_scope="tb")
         session.postprocess(raw_vcd)
@@ -183,17 +196,12 @@ def test_failed_postprocess_moves_raw_vcd_and_diagnostic_into_work_dir(tmp_path,
         from booley.bwave.waveform_store import ConversionResult
 
         return ConversionResult(
-            bwave_path,
-            failure_kind="conversion_failed",
-            detail="conversion failed",
+            bwave_path, failure_kind="conversion_failed", detail="conversion failed"
         )
 
     with (
         _cache_patch(cache_root),
-        patch(
-            "booley.flows.sim.trace_session.convert_vcd",
-            side_effect=_fail,
-        ),
+        patch("booley.flows.sim.trace_session.convert_vcd", side_effect=_fail),
     ):
         session = TraceSession(work, trace_scope="tb")
         session.postprocess(raw_vcd)

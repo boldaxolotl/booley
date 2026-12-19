@@ -9,9 +9,14 @@ import shutil
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from booley.core import booley_dir_parts
 from booley.core.config_paths import main_repository_root
 from booley.flows.endpoint_diff import read_source_dirs_from_toml
+
+if TYPE_CHECKING:
+    from booley.core.booley_dir import BooleyPaths
 
 logger = logging.getLogger(__name__)
 
@@ -21,10 +26,7 @@ logger = logging.getLogger(__name__)
 
 # Legacy fallback when no ``.core`` is authored. Category membership otherwise
 # comes only from the ``.core`` filesets; no project directory is special-cased.
-CATEGORY_DIRS_DEFAULT: dict[str, tuple[str, ...]] = {
-    "rtl": ("rtl/",),
-    "tb": ("tb/",),
-}
+CATEGORY_DIRS_DEFAULT: dict[str, tuple[str, ...]] = {"rtl": ("rtl/",), "tb": ("tb/",)}
 
 # ---------------------------------------------------------------------------
 # Category directory resolution
@@ -108,56 +110,70 @@ def _configured_outputs(value: object, table: tuple[str, ...] = ()) -> list[Path
     ]
 
 
-def _booley_copy_roots(directory: Path) -> list[Path]:
-    """Known disposable copies in one authoritative or checkout Booley Directory."""
-    from booley.core.booley_layout import (
-        GOAL_RECORD_LOGS_DIR,
-        GOALS_DIR_NAME,
-        JOB_LOGS_DIR_NAME,
-        is_goal_record_name,
-    )
-    from booley.runtime.session_paths import RUNTIME_DIR
+# Rows outside ``build/`` and the two runtime containers that hold only disposable copies.
+_DISPOSABLE_COPY_ENTRIES = (
+    booley_dir_parts.SELFTEST,
+    booley_dir_parts.WORKTREES,
+    booley_dir_parts.T3_WORKTREES,
+    booley_dir_parts.LOGS,
+    booley_dir_parts.JOB_LOGS,
+)
 
+
+def _booley_copy_roots(paths: BooleyPaths) -> list[Path]:
+    """Known disposable copies in one authoritative or checkout Booley Directory.
+
+    ``build/`` and both runtime containers stay whole, so a temporary written beside
+    a row in them (such as Doctor's atomic-write stamp temporary) stays excluded too.
+    Each old Build path an earlier layout left (ADR 0111) stays disposable as well.
+    """
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
+
+    directory = paths.checkout_dir
     roots = [
-        directory / name
-        for name in (
-            ".runtime",
-            "runtime",
-            "selftest",
-            "worktrees",
-            "flow-reports",
-            "logs",
-            JOB_LOGS_DIR_NAME,
-        )
+        paths.path(booley_dir_parts.BUILD),
+        # ``common/.runtime/`` holds Common state.
+        booley_dir_parts.EXECUTIONS.under(directory).parent,
+        # ``runtime/`` has no row of its own; Doctor's state sits directly in it.
+        booley_dir_parts.DOCTOR_STATE.under(directory).parent,
+        *(entry.under(directory) for entry in _DISPOSABLE_COPY_ENTRIES),
     ]
-    roots.extend(directory.glob(".baseline-wt-*"))
-    goals = directory / GOALS_DIR_NAME
-    for child in goals.iterdir() if goals.is_dir() else ():
-        if not is_goal_record_name(child.name):
-            continue  # history and locks are not per-Goal artifact trees
-        roots.extend((child / RUNTIME_DIR, child / GOAL_RECORD_LOGS_DIR))
+    for old, entry in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items():
+        if (
+            entry.booley_class is booley_dir_parts.BooleyDirClass.VERSIONED
+            and entry not in _DISPOSABLE_COPY_ENTRIES
+        ):
+            continue
+        leftover = booley_dir_parts.BooleyDirPath(old, entry.booley_class).under(directory)
+        if not any(leftover.is_relative_to(root) for root in roots):
+            roots.append(leftover)
+    if directory.name == BOOLEY_DIR_NAME and directory.is_dir():
+        for child in directory.iterdir():
+            if not child.is_symlink() and child.is_dir() and (child / ".git").exists():
+                roots.append(child)
     return roots
 
 
 def owned_copy_roots(real_root: Path) -> tuple[Path, ...]:
     """Read artifact authorities without creating runtime state in the live tree."""
+    from booley.core.booley_dir import BooleyPaths
     from booley.core.config_paths import resolve_toml
-    from booley.runtime.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
 
     roots = [
         Path(value)
         for key in ("BOOLEY_RUNTIME_DIR", "BOOLEY_LOGS_DIR")
         if (value := os.environ.get(key))
     ]
-    directories: set[Path] = set()
-    for resolver in (resolve_booley_dir, resolve_checkout_booley_dir):
+    booley_paths: dict[Path, BooleyPaths] = {}
+    for resolve_paths in (BooleyPaths.from_ambient, BooleyPaths.for_checkout):
         try:
-            directories.add(resolver(real_root))
+            paths = resolve_paths(real_root)
         except FileNotFoundError:
             continue
-    for directory in directories:
-        roots.extend(_booley_copy_roots(directory))
-    for config in (resolve_toml(path) for path in (*directories, real_root)):
+        booley_paths.setdefault(paths.checkout_dir, paths)
+    for paths in booley_paths.values():
+        roots.extend(_booley_copy_roots(paths))
+    for config in (resolve_toml(path) for path in (*booley_paths, real_root)):
         if config.is_file():
             roots.extend(_configured_outputs(tomllib.loads(config.read_text(encoding="utf-8"))))
     return tuple(path if path.is_absolute() else real_root / path for path in roots)
@@ -239,10 +255,7 @@ def _remove_snapshot_paths(root: Path, paths: set[Path], category: str) -> list[
 
 
 def _category_membership(
-    root: Path,
-    category: str,
-    category_files: dict[str, tuple[str, ...]],
-    scope: tuple[str, ...],
+    root: Path, category: str, category_files: dict[str, tuple[str, ...]], scope: tuple[str, ...]
 ) -> tuple[set[str], set[str]]:
     """Validate exact declarations and grant only explicit unregistered files."""
     if category not in ("rtl", "tb"):

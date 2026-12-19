@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.fusesoc.fusesoc_registry import canonical_project_path
+from booley.fusesoc.target_sources import canonical_project_path
 from booley.specialists.review_simulators import (
     ScopeSimulators,
     render_simulation_context,

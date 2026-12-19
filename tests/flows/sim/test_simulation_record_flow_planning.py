@@ -11,13 +11,12 @@ from booley.flows.sim.execution.contract import SimulationPreview
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
-from tests.conftest import symlink_or_skip
+from tests.conftest import require_symlinks, symlink_or_skip
 
 
-def test_resolved_target_plans_one_private_serial_item_per_exact_test(
-    tmp_path: Path,
-) -> None:
-    project, handle, inspection, preview = _planning_fixture(tmp_path)
+def test_resolved_target_plans_one_serial_item_per_exact_test(tmp_path: Path) -> None:
+    require_symlinks(tmp_path)
+    _project, handle, inspection, preview = _planning_fixture(tmp_path)
     document = _plan(handle, inspection, preview, ("reset", "count"))
     assert "build_timeout" not in repr(document)
     assert [item["selection"]["names"] for item in document["work_items"]] == [  # type: ignore[index]
@@ -25,25 +24,24 @@ def test_resolved_target_plans_one_private_serial_item_per_exact_test(
         ("count",),
     ]
     assert document["required_suite"]["names"] == ("reset", "count")  # type: ignore[index]
-    assert document["workload"]["run_cwd"]["configured"] == "."  # type: ignore[index]
+    assert document["workload"]["run_cwd"]["kind"] == "own"  # type: ignore[index]
+    assert (
+        document["workload"]["run_cwd"]["configured"]  # type: ignore[index]
+        == ".booley/build/sim-runs/{record}/{test}/{attempt}"
+    )
     assert document["workload"]["eda"]["kind"] == "icarus"  # type: ignore[index]
     assert all(item["kind"] == "ordinary_hdl" for item in document["work_items"])  # type: ignore[union-attr]
+    assert document["build_variants"][0]["sharing_eligible"] is True  # type: ignore[index]
     catalog_empty = _plan(handle, inspection, preview, (), catalog_backed=True)
     assert catalog_empty["required_suite"]["names"] == ()  # type: ignore[index]
     assert catalog_empty["required_suite"]["default_invocation"] is False  # type: ignore[index]
-    assert catalog_empty["required_suite"]["source_path"] == ".booley/tests.toml"  # type: ignore[index]
-    (project / "booley.toml").write_text(
-        '[flows.sim]\nrun_cwd = "."\npre_sim_build_access = "legacy-per-test"\n',
-        encoding="utf-8",
-    )
-    private = _plan(handle, inspection, preview, ("reset", "count"))
-    assert private["build_variants"][0]["sharing_eligible"] is False  # type: ignore[index]
+    assert catalog_empty["required_suite"]["source_path"] == ".booley/config/tests.toml"  # type: ignore[index]
 
 
 def test_invalid_run_cwd_template_is_refused_before_a_manifest_exists(tmp_path: Path) -> None:
     """Planning rejects a bad template; no plan means nothing can be published."""
     project, handle, inspection, preview = _planning_fixture(tmp_path)
-    (project / "booley.toml").write_text(
+    (project / "config" / "booley.toml").write_text(
         '[flows.sim]\nrun_cwd = "runs/{bogus}"\n', encoding="utf-8"
     )
 
@@ -65,7 +63,7 @@ def test_invalid_pre_run_commands_are_refused_before_a_manifest_exists(
 ) -> None:
     """Planning rejects a knob that is not a list of strings; nothing is frozen."""
     project, handle, inspection, preview = _planning_fixture(tmp_path)
-    (project / "booley.toml").write_text(
+    (project / "config" / "booley.toml").write_text(
         f"[flows.sim]\npre_run_commands = {value}\n", encoding="utf-8"
     )
 
@@ -75,9 +73,13 @@ def test_invalid_pre_run_commands_are_refused_before_a_manifest_exists(
 
 def _planning_fixture(tmp_path: Path):
     project = tmp_path / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text("[flows.sim]\nrun_cwd = '.'\n", encoding="utf-8")
-    (project / "tests.toml").write_text('[sim]\ntests = ["reset", "count"]\n', encoding="utf-8")
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text(
+        "[flows.sim]\nrun_cwd = '.'\n", encoding="utf-8"
+    )
+    (project / "config" / "tests.toml").write_text(
+        '[sim]\ntests = ["reset", "count"]\n', encoding="utf-8"
+    )
     source = tmp_path / "tb.sv"
     source.write_text("module tb; endmodule\n", encoding="utf-8")
     handle = cast(
@@ -93,15 +95,7 @@ def _planning_fixture(tmp_path: Path):
         ),
     )
     inputs = (TargetInput("tb.sv", "acme:lib:dut:1", "systemVerilogSource", ("tb",), False, {}),)
-    inspection = TargetInspection(
-        handle,
-        "tb",
-        "sim",
-        "icarus",
-        {},
-        {},
-        inputs,
-    )
+    inspection = TargetInspection(handle, "tb", "sim", "icarus", {}, {}, inputs)
     preview = SimulationPreview(
         commands=(("run", "reset"), ("run", "count")),
         groups=(("reset",), ("count",)),
@@ -164,14 +158,8 @@ def test_copyto_destination_outside_the_run_directory_is_refused_at_planning(tmp
 
 
 @pytest.mark.parametrize("linked", ["entry", "below"])
-def test_target_input_under_symlinked_booley_dir_is_project_relative(
-    tmp_path: Path, linked: str
-) -> None:
-    """#2191: a stealth-core input below the linked entry is project-relative.
-
-    An input reached through a link *below* the entry that points outside the
-    Project Root still escapes it.
-    """
+def test_target_input_under_symlinked_booley_dir_is_refused(tmp_path: Path, linked: str) -> None:
+    """An input reached through a symlinked ``.booley`` or a link below it escapes Project Root."""
     root = tmp_path / "root"
     root.mkdir()
     _project, handle, inspection, preview = _planning_fixture(root)
@@ -187,19 +175,14 @@ def test_target_input_under_symlinked_booley_dir_is_project_relative(
     directory.mkdir(exist_ok=True)
     (directory / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
     # The Target reports the input by its lexical spelling through the entry.
-    lexical = entry / "cores" / "dut.sv"
+    lexical = entry / "config" / "cores" / "dut.sv"
     inputs = (
         TargetInput(str(lexical), "acme:lib:dut:1", "systemVerilogSource", ("tb",), False, {}),
     )
     planned = dataclasses.replace(inspection, inputs=inputs)
 
-    if linked == "below":
-        with pytest.raises(SimulationRecordIntegrityError, match="escapes Project Root"):
-            _plan(handle, planned, preview, ("reset", "count"))
-        return
-    document = _plan(handle, planned, preview, ("reset", "count"))
-    closure = document["build_variants"][0]["source_closure"]  # type: ignore[index]
-    assert [entry_["path"] for entry_ in closure] == [".booley/cores/dut.sv"]
+    with pytest.raises(SimulationRecordIntegrityError, match="escapes Project Root"):
+        _plan(handle, planned, preview, ("reset", "count"))
 
 
 _VARIANTS = (
@@ -210,7 +193,7 @@ _SECTION = '[sim]\ntests = ["reset", "count"]\n'
 
 
 def _target_tests(handle, inspection, preview, tmp_path: Path, text: str):
-    (tmp_path / ".booley" / "tests.toml").write_bytes(text.encode())
+    (tmp_path / ".booley" / "config" / "tests.toml").write_bytes(text.encode())
     return _plan(handle, inspection, preview, ("reset", "count"))["required_suite"][  # type: ignore[index]
         "target_tests"
     ]

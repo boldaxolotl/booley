@@ -8,28 +8,36 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from booley.runtime import execution_records, job_slots, runtime_attachment
+from booley.core import sharing_retry
+from booley.runtime import execution_records, job_slots
 from booley.runtime.pid import RUNNING, UNKNOWN, ProcessIdentity, observe_process
-from tests.harness.session_docker_fake import install_sandbox_exec
-from tests.sharing_error_support import hold_opens
+from booley.runtime.session import runtime_attachment
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.sharing_error_support import hold_opens, sharing_error
 from tests.time_budget import hang_guard_s
 
 pytestmark = pytest.mark.skipif(
-    sys.platform != "linux",
-    reason="Sandbox Attachment execution supervision requires Linux",
+    sys.platform != "linux", reason="Sandbox Attachment execution supervision requires Linux"
 )
 
 
 @pytest.fixture
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A Project root whose Sandbox `docker exec` runs on this host."""
+def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
+    return install_fake_docker(tmp_path / "docker", monkeypatch, {}, images={})
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> Path:
+    """A Project root whose Sandbox `session-name` runs `docker exec` on this host."""
+    docker.containers["session-name"] = {"Image": "sha256:session"}
     root = tmp_path / "project"
     (root / ".booley").mkdir(parents=True)
-    install_sandbox_exec(tmp_path, monkeypatch, root / ".booley")
+    monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))  # the Sandbox's Booley Directory
     return root
 
 
@@ -42,7 +50,7 @@ def _attach(root: Path, script: str, **kwargs) -> runtime_attachment.ExecutionRe
 
 def _wait_for_execution_leader_exit(project: Path, *, timeout_s: float = hang_guard_s()) -> bool:
     deadline = time.monotonic() + timeout_s
-    executions = project / ".runtime" / "executions"
+    executions = project / "common" / ".runtime" / "executions"
     while time.monotonic() < deadline:
         for record in executions.glob("*/record.json"):
             payload = execution_records.read_json(record)
@@ -181,7 +189,9 @@ def test_second_sigint_forces_cleanup(project: Path, tmp_path: Path) -> None:
     assert second_interrupt_sent.is_set()
     assert result.exit_code == 130
     assert result.tree_terminal is True
-    assert list((project / ".booley" / ".runtime" / "executions").glob("*/force-cancel"))
+    assert list(
+        (project / ".booley" / "common" / ".runtime" / "executions").glob("*/force-cancel")
+    )
 
 
 def test_sigint_after_root_exit_cancels_surviving_descendant(
@@ -214,15 +224,15 @@ def test_sigint_after_root_exit_cancels_surviving_descendant(
 
 
 def test_sigint_during_slot_queue_wait_withdraws_waiter(project: Path) -> None:
-    slots = project / ".booley" / "runtime" / "jobs" / "slots"
+    slots = project / ".booley" / "common" / "runtime" / "jobs" / "slots"
     alone = job_slots.MemoryClaim(budget_mb=1024, run_alone=True)
     holder_store = job_slots.SlotStore(slots)
     holder = holder_store.acquire(job_slots.CLASS_MEMORY, pid=os.getpid(), memory=alone)
     command = (
         "import os\n"
         "from booley.runtime import job_slots\n"
-        "from booley.runtime.booley_dir import resolve_booley_dir\n"
-        "root=resolve_booley_dir()/'runtime'/'jobs'/'slots'\n"
+        "from booley.core.booley_dir import BooleyPaths\n"
+        "root=BooleyPaths.from_ambient().checkout_dir/'common'/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
         "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
         "store.acquire(job_slots.CLASS_MEMORY,pid=os.getpid(),poll_interval=0.02,memory=alone)\n"
@@ -243,8 +253,8 @@ def test_sigint_after_promotion_allows_repeated_slot_cleanup(
     command = (
         "import os,time\n"
         "from booley.runtime import job_slots\n"
-        "from booley.runtime.booley_dir import resolve_booley_dir\n"
-        "root=resolve_booley_dir()/'runtime'/'jobs'/'slots'\n"
+        "from booley.core.booley_dir import BooleyPaths\n"
+        "root=BooleyPaths.from_ambient().checkout_dir/'common'/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
         "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
         "store.acquire(job_slots.CLASS_MEMORY,pid=os.getpid(),poll_interval=0.02,memory=alone)\n"
@@ -253,27 +263,29 @@ def test_sigint_after_promotion_allows_repeated_slot_cleanup(
     )
     _signal_in_thread(promoted.exists)
     result = _attach(project, command)
-    store = job_slots.SlotStore(project / ".booley" / "runtime" / "jobs" / "slots")
+    store = job_slots.SlotStore(project / ".booley" / "common" / "runtime" / "jobs" / "slots")
 
     assert result.exit_code == 130
     assert len(store.reap(job_slots.CLASS_MEMORY)) == 1
     assert store.reap(job_slots.CLASS_MEMORY) == []
 
 
-def test_missing_container_protocol_fails_fast_with_actionable_message(
-    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
-) -> None:
-    install_sandbox_exec(tmp_path, monkeypatch, project / ".booley", protocol=False)
+_NO_SUPERVISOR = ("exec", "booley.runtime.execution_supervisor")  # a Sandbox without the protocol
 
-    result = runtime_attachment.run_command(project, "stale-session", ["true"], tty=False)
+
+def test_missing_container_protocol_fails_fast_with_actionable_message(
+    project: Path, docker: FakeDocker, caplog
+) -> None:
+    docker.answer(*_NO_SUPERVISOR, code=127)
+    name = docker.add_headless_session(project)
+
+    result = runtime_attachment.run_command(project, name, ["true"], tty=False)
 
     assert result.exit_code == 125
     assert result.terminal_cause == "protocol_unavailable"
     assert [record.getMessage() for record in caplog.records] == [
-        (
-            "Sandbox execution protocol is unavailable or incompatible; restore Docker "
-            "connectivity and inspect Sandbox ownership on the host before repair"
-        )
+        "Sandbox execution protocol is unavailable or incompatible; "
+        "run `booley session refresh` on the host"
     ]
 
 
@@ -300,10 +312,10 @@ def test_protocol_version_mismatch_fails_closed(
 
 
 def test_cwd_disappearing_at_startup_is_not_reported_as_image_defect(
-    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+    project: Path, docker: FakeDocker, tmp_path: Path, caplog
 ) -> None:
-    install_sandbox_exec(tmp_path, monkeypatch, project / ".booley", protocol=False)
-    runtime_attachment.run_command(project, "immutable-id", ["pwd"], tty=False, cwd=str(tmp_path))
+    docker.answer(*_NO_SUPERVISOR, code=127)
+    runtime_attachment.run_command(project, "session-name", ["pwd"], tty=False, cwd=str(tmp_path))
     assert f"selected directory {str(tmp_path)!r}" in caplog.text
     assert "published image" not in caplog.text
 
@@ -353,3 +365,165 @@ def test_record_poll_survives_sharing_error(
     result = _drive_with_held_record(tmp_path, monkeypatch, held)
     assert (result.exit_code, result.terminal_cause) == (7, "exited")
     assert ("Cannot read execution record" in caplog.text) is logged
+
+
+@pytest.mark.parametrize("hold_record", [False, True], ids=["heartbeat", "heartbeat-and-record"])
+def test_attached_command_survives_over_two_second_file_hold(
+    project: Path, docker: FakeDocker, tmp_path: Path, monkeypatch, caplog, hold_record: bool
+) -> None:
+    ready, done = tmp_path / "ready", tmp_path / "done"
+    script = (
+        f"import pathlib, time\npathlib.Path({str(ready)!r}).touch()\n"
+        f"done, end = pathlib.Path({str(done)!r}), time.monotonic() + {hang_guard_s()}\n"
+        "while not done.exists() and time.monotonic() < end: time.sleep(0.02)\n"
+    )
+    real_replace, real_open, hold_until, fails = Path.replace, Path.open, [0.0], [0, 0]
+
+    def still_held() -> bool:
+        if not ready.exists():
+            return False
+        now = time.monotonic()
+        hold_until[0] = hold_until[0] or now + 2.6
+        return now < hold_until[0] or fails[0] < 9 or (hold_record and fails[1] < 9)
+
+    def replace_with_hold(self: Path, target: object) -> Path:
+        if "attachment-heartbeat" in str(target) and ready.exists():
+            if still_held():
+                fails[0] += 1
+                raise sharing_error()
+            done.touch()
+        return real_replace(self, target)  # type: ignore[arg-type]
+
+    def open_with_hold(self: Path, *args: object, **kwargs: object):
+        if self.name == "record.json" and still_held():
+            fails[1] += 1
+            raise sharing_error()
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "replace", replace_with_hold)
+    if hold_record:
+        monkeypatch.setattr(Path, "open", open_with_hold)
+    result = _attach(project, script)
+
+    assert (result.exit_code, result.terminal_cause, result.tree_terminal) == (0, "exited", True)
+    assert "Cannot publish attachment heartbeat" in caplog.text
+    assert ("Cannot read execution record" in caplog.text) is hold_record
+    argv = next(call for call in docker.calls if call[0] == "exec")
+    timeout = float(argv[argv.index("--attachment-timeout-seconds") + 1])
+    assert timeout == execution_records.ATTACHMENT_TIMEOUT_SECONDS
+    assert timeout > 2 * sharing_retry.SHARING_RETRY_BUDGET_SECONDS
+    assert timeout < runtime_attachment._RECOVERY_LIMIT_SECONDS
+
+
+# In-Sandbox script tails that lose the command; killing the supervisor also ends the
+# transport, as a Sandbox stop does.
+_KILL = "os.kill(os.getppid(), signal.SIGKILL)\n"
+_CANCEL = "r.request_cancellation(paths, signum=signal.SIGTERM, reason={!r})\ntime.sleep(60)\n"
+_RECOVERED = (
+    # Wait out the supervisor's own `running` write, so it cannot replace this record.
+    f"end = time.monotonic() + {hang_guard_s()}\n"
+    "while (r.read_json(paths.record) or {}).get('state') != 'running' and time.monotonic() < end:\n"
+    "    time.sleep(0.01)\n"
+    "r.atomic_write_json(paths.record, dict(schema_version=r.PROTOCOL_VERSION, state='terminal',"
+    " exit_code=125, tree_terminal=True, terminal_cause='orphan_recovered'))\n"
+) + _KILL
+_TRANSPORT = "transport_lost"
+_LEASE = "lease_recovery"
+# case: (the Sandbox afterwards, script tail, exit code, recorded cause, message facts)
+_LOSSES = {
+    "stopped": ("stopped", _KILL, 125, "recovery_timeout", ["stopped", "`booley session up`"]),
+    "replaced": ("replaced", _KILL, 125, "recovery_timeout", ["was replaced"]),
+    "still-running": (
+        "same",
+        _KILL,
+        125,
+        "recovery_timeout",
+        ["still running", "recovery timeout"],
+    ),
+    "cannot-inspect": ("unknown", _KILL, 125, "recovery_timeout", ["cannot inspect"]),
+    "transport-lost": ("same", _CANCEL.format(_TRANSPORT), 143, _TRANSPORT, ["`docker exec`"]),
+    "unknown-cause": ("same", _CANCEL.format(_LEASE), 143, _LEASE, ["cause lease_recovery"]),
+    "orphan-recovered": ("same", _RECOVERED, 125, "orphan_recovered", ["supervisor died"]),
+}
+
+
+@pytest.mark.parametrize("case", list(_LOSSES))
+def test_lost_execution_names_its_cause(
+    project: Path,
+    docker: FakeDocker,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+) -> None:
+    after, tail, exit_code, cause, facts = _LOSSES[case]
+    started_id = "c" * 64
+    # The command ran in `started_id`; this sets up the Project's Sandbox as found after the loss.
+    name = docker.add_headless_session(project, running=after != "stopped")
+    if after == "same":
+        del docker.containers["session-name"]
+        docker.containers[name] = docker.containers[name] | {"Id": started_id}
+    else:
+        docker.containers["session-name"] = {"Id": started_id, "Image": "sha256:session"}
+    if after == "unknown":
+        docker.answer("ps", code=1, stderr="Cannot connect to the Docker daemon")
+    monkeypatch.setattr(  # boundary: the recovery deadline (clock); no setting shortens the 12 s
+        runtime_attachment, "_RECOVERY_LIMIT_SECONDS", 0.5
+    )
+    interrupt = signal.getsignal(signal.SIGINT)
+    inspecting: list[object] = []
+
+    def observe() -> None:
+        docker.wait_until_paused()
+        inspecting.append(signal.getsignal(signal.SIGINT))
+        docker.resume()
+
+    script = (
+        "import os,signal,time\nfrom booley.runtime import execution_records as r\n"
+        "paths = r.execution_paths(os.environ[r.RUNTIME_EXECUTION_ENV])\n"
+    ) + tail
+
+    with ThreadPoolExecutor(1) as observer:  # joins the observer on every exit
+        if cause == "recovery_timeout":  # hold the inspection to see its Ctrl-C handler
+            docker.pause_after("ps")
+            observer.submit(observe)
+        result = runtime_attachment.run_command(
+            project, started_id, [sys.executable, "-c", script], tty=False, sandbox_name="lost-box"
+        )
+
+    assert (result.exit_code, result.terminal_cause) == (exit_code, cause)
+    [message] = [record.getMessage() for record in caplog.records]
+    assert all(fact in message for fact in ["'lost-box'", *facts]), message
+    # A hung inspection after the loss must stay interruptible by Ctrl-C.
+    assert inspecting == ([interrupt] if cause == "recovery_timeout" else [])
+    assert [call[0] for call in docker.calls].count("ps") == len(inspecting)
+
+
+def test_run_command_resolution_branches_honor_checkout_and_authoritative_root(
+    tmp_path: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker.containers["session-name"] = {"Image": "sha256:session"}
+    docker.answer(*_NO_SUPERVISOR, code=127)
+    ambient_project = tmp_path / "ambient"
+    uninit_checkout = tmp_path / "uninit-checkout"
+    uninit_auth = tmp_path / "uninit-auth"
+    (ambient_project / ".booley").mkdir(parents=True)
+    uninit_checkout.mkdir()
+    (uninit_auth / ".booley").mkdir(parents=True)  # the Booley Directory is never created for it
+
+    monkeypatch.setenv("BOOLEY_DIR", str(ambient_project / ".booley"))
+
+    runtime_attachment.run_command(uninit_checkout, "session-name", ["true"], tty=False)
+    assert list(
+        (ambient_project / ".booley" / "common" / ".runtime" / "executions").glob(
+            "*/attachment-heartbeat"
+        )
+    )
+
+    runtime_attachment.run_command(
+        uninit_auth, "session-name", ["true"], tty=False, cwd=str(tmp_path)
+    )
+    assert list(
+        (uninit_auth / ".booley" / "common" / ".runtime" / "executions").glob(
+            "*/attachment-heartbeat"
+        )
+    )

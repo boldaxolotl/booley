@@ -12,12 +12,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from booley.core.progress_shape import TERMINAL_PHASES
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.job_resources import label_commands
 from booley.flows.progress_lifecycle import write_progress_json
 from booley.flows.reservation_phases import report_phase_end
 from booley.flows.run_log import RunLogIdentity, current_run_token
-from booley.flows.sim.record_reports import simulation_booley_dir
-from booley.runtime.timefmt import utc_now_rfc3339
 
 # Each lifecycle stage, and the Job resource history phase of the commands it runs.
 _RESOURCE_PHASES = {
@@ -149,7 +148,7 @@ class LiveProgressSink:
         if self._base is None:
             return
         try:
-            write_progress_json(self.path, self._document(), lock_timeout_s=0.05)
+            write_progress_json(self.path, self._document())
         except (OSError, ValueError, TypeError) as error:
             self._record_error(error)
 
@@ -279,9 +278,7 @@ def prepare_attempt_log(
     if scope is not None and scope.ephemeral_root is not None:
         allowed.append(scope.ephemeral_root)
     try:
-        return RunLogIdentity.create(
-            root, target, token, tuple(allowed), booley_dir=simulation_booley_dir(project)
-        )
+        return RunLogIdentity.create(root, target, token, tuple(allowed))
     except OSError as error:
         if required:
             raise

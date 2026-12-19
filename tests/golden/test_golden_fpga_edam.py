@@ -1,4 +1,4 @@
-"""Golden snapshots for the fpga_impl EDAM (edalize vivado flow input).
+"""Golden snapshots for the fpga EDAM (edalize vivado flow input).
 
 What drift these protect against: the same failure class as ``519842f``/
 ``ca5adaf`` — a silently missing or misshapen entry in generated EDA-tool input.
@@ -30,7 +30,7 @@ from tests.golden.conftest import assert_matches_golden
 # Canned workspace layout. work_root mirrors work_root_for()'s real
 # shape so the relative file names in the golden look like production ones.
 _WS = Path("/ws")
-_WORK_ROOT = _WS / ".booley" / ".runtime" / "edalize" / "fpga" / "lite"
+_WORK_ROOT = _WS / ".booley" / "build" / "edalize" / "fpga" / "lite"
 
 
 def _build(extra_eda_tool_options: dict | None = None) -> str:

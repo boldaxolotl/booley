@@ -11,15 +11,11 @@ SOURCE = Path(__file__).resolve().parents[2] / "src" / "booley"
 AUDITED = (
     "bwave",
     "flows",
-    "runtime/_claude_backend.py",
-    "runtime/_claude_transcript_md.py",
-    "runtime/_codex_backend.py",
-    "runtime/_codex_transcript_md.py",
-    "runtime/atomic_files.py",
-    "runtime/booley_dir.py",
+    "runtime/agents",
+    "core/atomic_files.py",
+    "core/booley_dir.py",
     "runtime/exception_diagnostics.py",
     "runtime/execution_records.py",
-    "runtime/prompt_artifacts.py",
     "specialists",
 )
 # Working directories, temporary scratch and host roots: not reports, diagnostics or records.
@@ -29,7 +25,9 @@ ALLOWED = {
     ("flows/sim/compiler_cache.py", "_cache_blocker"),
     ("flows/sim/record/run_directory.py", "_create_run_directory"),
     ("flows/sim/record/run_directory.py", "_create_marked_chain"),
-    ("runtime/_codex_backend.py", "_create_nested_codex_home"),
+    ("flows/sim/selftest_overlay.py", "stage_bad_overlay"),
+    ("flows/sim/selftest_overlay.py", "_mirror_runtime_dir"),
+    ("runtime/agents/_codex_backend.py", "_create_nested_codex_home"),
     ("specialists/specialist_workspace.py", "_copy_path"),
 }
 
@@ -77,6 +75,4 @@ def test_audited_module_creates_no_parents_outside_the_allow_list(path):
         if (relative, function) not in ALLOWED
     ]
 
-    assert not offenders, "use make_directories (booley.runtime.filesystem_utils): " + ", ".join(
-        offenders
-    )
+    assert not offenders, "use make_directories (booley.core.directories): " + ", ".join(offenders)

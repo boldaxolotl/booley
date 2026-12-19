@@ -19,17 +19,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from booley.fusesoc import selftest_overlay
-from booley.harness import doctor
+from booley.core import doctor_selftest
 from booley.harness import doctor_deep as deep
-from booley.runtime import issuance_invalidation
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
-from tests.harness.test_doctor import (
-    _doctor_run,
-    _git_init,
-    _script_flow,
-    _write_bad_overlay,
-    _write_project,
+from tests.harness.doctor_run_support import (
+    doctor_report_dir,
+    git_init,
+    run_doctor,
+    script_flow,
+    write_bad_overlay,
+    write_project,
 )
 
 
@@ -79,7 +78,7 @@ def _simulation_failure_report(target="sim_fast", test="smoke", variant=None):
 def _write_sim_bad_report(cmd, *, project=None):
     # Host transports render container paths; use the owning Project when supplied.
     root = (
-        project.booley_dir / doctor.DOCTOR_TMP_DIR / "flow-reports"
+        doctor_report_dir(project.booley_dir, cmd)
         if project
         else Path(cmd[cmd.index("--report-dir") + 1])
     )
@@ -150,17 +149,26 @@ def _evidence_case(kind):
     return report
 
 
-def _setup(tmp_path, monkeypatch, *, tests='["smoke", "full"]', overlay=True, sim_enabled=True):
+def _setup(
+    tmp_path,
+    monkeypatch,
+    *,
+    tests='["smoke", "full"]',
+    variants="",
+    overlay=True,
+    sim_enabled=True,
+):
     """A healthy whole-run Project; *tests* is the `sim_fast` list `tests.toml` selects from."""
-    _git_init(tmp_path)
-    booley_dir = _write_project(tmp_path)
+    git_init(tmp_path)
+    booley_dir = write_project(tmp_path)
     serve_healthy_doctor_host(monkeypatch, tmp_path)
     if tests is not None:
-        (booley_dir / "tests.toml").write_text(f"[sim_fast]\ntests = {tests}\n", encoding="utf-8")
+        text = f"[sim_fast]\ntests = {tests}\n{variants}"
+        (booley_dir / "config" / "tests.toml").write_text(text, encoding="utf-8")
     if overlay:
-        _write_bad_overlay(booley_dir)
+        write_bad_overlay(booley_dir)
     if not sim_enabled:
-        config = booley_dir / "booley.toml"
+        config = booley_dir / "config" / "booley.toml"
         text = config.read_text(encoding="utf-8")
         config.write_text(
             text.replace("[flows.sim]", "[flows.sim]\nenabled = false"), encoding="utf-8"
@@ -168,8 +176,10 @@ def _setup(tmp_path, monkeypatch, *, tests='["smoke", "full"]', overlay=True, si
     return booley_dir
 
 
-def _report_path(booley_dir):
-    return booley_dir / doctor.DOCTOR_TMP_DIR / "flow-reports" / "sim.json"
+def _earlier_report_path(booley_dir):
+    """The bad case's report that an ended earlier Doctor run left."""
+    folder = booley_dir / "build/doctor/checks/sim.sim_fast+selftest-bad/0123456789ab"
+    return folder / "flow-reports" / "sim.json"
 
 
 def _deep_run(booley_dir, monkeypatch, on_bad=None):
@@ -177,27 +187,29 @@ def _deep_run(booley_dir, monkeypatch, on_bad=None):
 
     A good case exits 0; a bad case exits 1 after ``on_bad(argv, report_path)`` (by default
     the accepted failure report). Returns the result and one ``(flow, kind, argv, prior)`` per
-    launch, *prior* being whether the sim report existed when it started.
+    launch, *prior* being whether an earlier run's sim report existed when it started.
     """
-    report = _report_path(booley_dir)
+    earlier = _earlier_report_path(booley_dir)
     launches = []
 
     def answer(argv, env):
-        kind = env.get(selftest_overlay.INTERNAL_KIND_ENV)
+        kind = env.get(doctor_selftest.INTERNAL_KIND_ENV)
         if kind is None:
             return None
         flow = "sim" if "booley.flows.sim" in argv else "lint"
-        launches.append((flow, kind, argv, report.exists()))
+        launches.append((flow, kind, argv, earlier.exists()))
         if kind == "bad" and flow == "sim":
+            report = doctor_report_dir(booley_dir, argv) / "sim.json"
+            report.parent.mkdir(parents=True, exist_ok=True)
             (on_bad or _accepted_report)(argv, report)
         return subprocess.CompletedProcess(argv, 1 if kind == "bad" else 0, "", "")
 
     def _accepted_report(argv, _report):
         _write_sim_bad_report(argv, project=SimpleNamespace(booley_dir=booley_dir))
 
-    _script_flow(monkeypatch, "sim", answer)
-    _script_flow(monkeypatch, "lint", answer)
-    result = _doctor_run(booley_dir.parent, deep=True, record_clean=True)
+    script_flow(monkeypatch, "sim", answer)
+    script_flow(monkeypatch, "lint", answer)
+    result = run_doctor(booley_dir.parent, deep=True, record_clean=True)
     return result, launches
 
 
@@ -247,7 +259,6 @@ _KINDS = [
     "retired-records-field",
     "stale",
     "missing-waived",
-    "unremovable",
 ]
 _ACCEPTED = {"behavioral", "dirty-assertions"}
 _UNVALIDATED = ("warn", "flow.selftest-evidence-unvalidated")
@@ -257,14 +268,11 @@ _UNVALIDATED = ("warn", "flow.selftest-evidence-unvalidated")
 def test_sim_bad_case_requires_its_own_behavioral_failure(tmp_path, monkeypatch, capsys, kind):
     """The bad case passes only on its own selected behavioral failure, never a stale report."""
     booley_dir = _setup(tmp_path, monkeypatch)
-    report = _report_path(booley_dir)
-    report.parent.mkdir(parents=True)
-    if kind == "unremovable":
-        report.mkdir()
-    else:
-        report.write_text(json.dumps(_simulation_failure_report()))
+    earlier = _earlier_report_path(booley_dir)
+    earlier.parent.mkdir(parents=True)
+    earlier.write_text(json.dumps(_simulation_failure_report()))
     if kind == "missing-waived":
-        (booley_dir / "doctor-waivers.toml").write_text(
+        (booley_dir / "config" / "doctor-waivers.toml").write_text(
             'version=1\n[[waiver]]\ncheck="flow.selftest-evidence-unvalidated"\n'
             'reason="Reviewed exclusion"\npermanent=true\n'
         )
@@ -284,7 +292,6 @@ def test_sim_bad_case_requires_its_own_behavioral_failure(tmp_path, monkeypatch,
     good = ("pass", None)
     bad = {
         "build-failed": ("warn", "flow.selftest-overlay-build-failed"),
-        "unremovable": ("fail", None),
         "behavioral": ("pass", None),
         "dirty-assertions": ("pass", None),
         "missing-waived": ("waived", "flow.selftest-evidence-unvalidated"),
@@ -292,17 +299,20 @@ def test_sim_bad_case_requires_its_own_behavioral_failure(tmp_path, monkeypatch,
     rows = _sim_rows(result)
     assert rows[0] == good
     assert rows[1:] == [bad]
-    assert [(flow, case) for flow, case, _argv, _prior in launches] == (
-        [("sim", "good")] if kind == "unremovable" else [("sim", "good"), ("sim", "bad")]
-    )
-    # The prior report is gone before the bad case runs.
-    priors = [prior for _flow, case, _argv, prior in launches if case == "bad"]
-    assert priors == ([] if kind == "unremovable" else [False])
+    assert [(flow, case) for flow, case, _argv, _prior in launches] == [
+        ("sim", "good"),
+        ("sim", "bad"),
+    ]
+    # The earlier run's report is gone before the bad case runs.
+    assert [prior for _flow, case, _argv, prior in launches if case == "bad"] == [False]
+    # Graded without a FAIL, after its Simulation Record was read: no folder is left.
+    [bad_argv] = [argv for _flow, case, argv, _prior in launches if case == "bad"]
+    assert not doctor_report_dir(booley_dir, bad_argv).parent.parent.exists()
     assert ("sim.selftest.bad" in _reasons(booley_dir)) is (kind not in _ACCEPTED)
     assert result.counts["waived"] == int(kind == "missing-waived")
     if kind == "build-failed":
         output = capsys.readouterr().out
-        assert str((booley_dir / "selftest/sim/bad-overlay").resolve()) in output
+        assert str((booley_dir / "config" / "selftest/sim/bad-overlay").resolve()) in output
         assert "%Error: stale ports" in output
     if kind == "behavioral":
         tests = [argv[argv.index("--test") + 1] for _flow, _kind, argv, _prior in launches]
@@ -325,34 +335,31 @@ def test_sim_bad_case_accepts_the_unselected_test_identity(tmp_path, monkeypatch
     assert "sim.selftest.bad" not in _reasons(booley_dir)
 
 
+_DEFAULT_VARIANT = '[sim_fast.variants.hello_world]\ndefault = "plain"\nplain = []\n'
+
+
 @pytest.mark.parametrize(
-    ("selected", "test", "variant", "accepted"),
+    ("declared", "variants", "selector", "variant", "accepted"),
     [
-        ("cocotb_test", "cocotb_test", None, True),
-        ("hello_world+fast", "hello_world", "fast", True),
-        ("hello_world+fast", "hello_world", "slow", False),
+        ("cocotb_test", "", "cocotb_test", None, True),
+        ("hello_world", "", "hello_world", "fast", False),
+        ("hello_world", _DEFAULT_VARIANT, "hello_world+plain", "plain", True),
     ],
-    ids=["test", "test-and-variant", "other-variant"],
+    ids=["test", "variant-not-selected", "default-variant"],
 )
 def test_sim_bad_case_grades_the_selected_test_and_variant(
-    tmp_path, monkeypatch, selected, test, variant, accepted
+    tmp_path, monkeypatch, declared, variants, selector, variant, accepted
 ):
     """The bad case is graded on the run carrying the selected Test and its Variant."""
-    booley_dir = _setup(tmp_path, monkeypatch, tests=None)
-    # A selector with a Variant is not a tests.toml entry; the legacy registry carries it.
-    (booley_dir / "configs.toml").write_text(
-        '[lint_fast]\ndefines = []\ntop_module = "dut"\ntb_top = "tb"\n'
-        f"tests = [{json.dumps(selected)}]\n",
-        encoding="utf-8",
-    )
+    booley_dir = _setup(tmp_path, monkeypatch, tests=json.dumps([declared]), variants=variants)
 
     def on_bad(_argv, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(_simulation_failure_report(test=test, variant=variant)))
+        path.write_text(json.dumps(_simulation_failure_report(test=declared, variant=variant)))
 
     result, launches = _deep_run(booley_dir, monkeypatch, on_bad)
 
-    assert [argv[argv.index("--test") + 1] for _f, _k, argv, _p in launches] == [selected] * 2
+    assert [argv[argv.index("--test") + 1] for _f, _k, argv, _p in launches] == [selector] * 2
     assert _sim_rows(result)[1:] == [("pass", None) if accepted else _UNVALIDATED]
     assert ("sim.selftest.bad" in _reasons(booley_dir)) is not accepted
 
@@ -360,8 +367,8 @@ def test_sim_bad_case_grades_the_selected_test_and_variant(
 @pytest.mark.parametrize(
     ("case", "hints"),
     [
-        ("sim", (".booley/selftest/sim/bad-overlay/", "Footprint:")),
-        ("sim-waived", (".booley/selftest/sim/bad-overlay/",)),
+        ("sim", (".booley/config/selftest/sim/bad-overlay/", "Footprint:")),
+        ("sim-waived", (".booley/config/selftest/sim/bad-overlay/",)),
         ("lint", ("lint_selftest_bad", "dedicated tracked .core")),
         ("lint-waived", ("lint_selftest_bad",)),
         ("lint-unmarked", ("booley.doctor_selftest metadata",)),
@@ -373,7 +380,7 @@ def test_missing_fail_path_fixture_warns_and_keeps_deep_due(tmp_path, monkeypatc
     flow = case.split("-")[0]
     booley_dir = _setup(tmp_path, monkeypatch, overlay=False, sim_enabled=case != "sim-disabled")
     if case.endswith("waived"):
-        (booley_dir / "doctor-waivers.toml").write_text(
+        (booley_dir / "config" / "doctor-waivers.toml").write_text(
             'version=1\n[[waiver]]\ncheck="flow.fail-path-unvalidated"\n'
             'reason="Reviewed exclusion"\npermanent=true\n'
         )
@@ -429,22 +436,3 @@ def test_lint_selftest_runs_the_conventional_bad_target(tmp_path, monkeypatch):
         ("pass", "lint self-test bad case 'lint_selftest_bad' correctly graded a failure"),
     ]
     assert not [reason for reason in _reasons(booley_dir) if reason.startswith("lint.selftest")]
-
-
-def test_pending_recovery_skips_both_sim_selftests(tmp_path, monkeypatch):
-    """A pending Sandbox recovery skips the self-tests instead of failing them (#5253)."""
-    booley_dir = _setup(tmp_path, monkeypatch)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    issuance_invalidation.prepare(str(tmp_path.resolve()))
-
-    result, launches = _deep_run(booley_dir, monkeypatch)
-
-    assert launches == []
-    skipped = [
-        (f.severity.value, f.message) for f in result.findings if "sim self-test" in f.message
-    ]
-    assert skipped == [
-        ("skip", f"sim self-test {case} skipped - Sandbox recovery is pending on this host")
-        for case in ("good case 'smoke'", "bad case 'smoke + bad overlay'")
-    ]
-    assert {"sim.selftest.good", "sim.selftest.bad"} <= set(_reasons(booley_dir))

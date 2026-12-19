@@ -1,72 +1,95 @@
-"""Tests for the Sandbox Image init step: staleness, release refresh, pull and local build.
+"""Tests for the Sandbox Image build behind the lifecycle's Host Bootstrap build port.
 
-The step runs against the shared fake of its two command boundaries, the Docker CLI
-and the wheel build (``tests/harness/sandbox_image_docker_fake.py``), so the real
-fingerprints, labels, capacity plan, runtime-base acquisition and build runner execute.
+The build runs against the shared fakes of its two command boundaries, the Docker CLI
+and the wheel build (``tests/fake_docker_executable.py``, ``tests/wheel_build_fake.py``),
+so the real fingerprints, labels, capacity plan, runtime-base acquisition and build runner
+execute. The setup module's own helpers (build scripts) are tested here too.
 """
 
 from __future__ import annotations
 
+import functools
 import re
+import secrets
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 import booley
+from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness import init_cmd
 from booley.harness.setup import docker_image as init_docker_image
-from booley.harness.setup.common import InitContext
-from booley.runtime import host_base_acquisition as owner
-from booley.runtime.build_stamp import (
-    resolve_payload_fingerprint,
-    resolve_wheel_source_fingerprint,
+from booley.runtime.images import build_execution, project_image
+from booley.runtime.images import host_base_acquisition as owner
+from booley.runtime.images import image_lifecycle as runtime_lifecycle
+from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint
+from booley.runtime.images.docker_build import DockerBuildResult
+from booley.runtime.images.docker_capacity import SKIP_PREFLIGHT_ENV, DockerCapacityError
+from booley.runtime.images.image_contract import LABEL_IMAGE_PARENT_ID
+from booley.runtime.images.image_lifecycle import (
+    BASE_IMAGE,
+    ArtifactPolicy,
+    ImageLifecycleError,
+    ImageNode,
+    ImageRole,
+    Intent,
+    LifecycleResult,
+    ProjectImageScope,
+    Status,
 )
-from booley.runtime.docker_build import DockerBuildResult
-from booley.runtime.packaged_docs import SHIPPED_DOCS
-from tests.git_support import git, repository
-from tests.harness.sandbox_image_docker_fake import (
-    Build,
-    Reply,
-    SandboxImageDocker,
-    serve_sandbox_image_docker,
+from booley.runtime.images.image_provenance import (
+    LABEL_WHEEL_SHA256,
+    LABEL_WHEEL_SOURCE_FINGERPRINT,
 )
+from booley.runtime.images.packaged_docs import SHIPPED_DOCS
+from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.subprocess_budget import run_bounded_child
+from tests.wheel_build_fake import WheelBuild, install_wheel_build
 
 VERSION = "0.2.6"
 SANDBOX = init_docker_image.DOCKER_IMAGE
 BASE = init_docker_image.LOCAL_RUNTIME_BASE_IMAGE
-RELEASE_TAG = f"ghcr.io/boldaxolotl/booley-sandbox:{VERSION}"
-FINGERPRINT = init_docker_image.LABEL_FINGERPRINT
-OCI_VERSION = init_docker_image.LABEL_VERSION
-WHEEL_SOURCE = init_docker_image.LABEL_WHEEL_SOURCE_FINGERPRINT
-#: Label placeholders that resolve to the checkout's own current fingerprints.
-CURRENT = "<current>"
-CURRENT_WHEEL = "<current-wheel>"
+WHEEL_SOURCE = LABEL_WHEEL_SOURCE_FINGERPRINT
 
 #: The tracked files the local build reads; the wheel step writes to its checkout, so the
 #: tests build in a copy of these, never in the live repository.
 _CHECKOUT_FILES = (
     ".dockerignore",
     "VERSION",
+    "CHANGELOG.md",
     "pyproject.toml",
     "src/booley/data/docker",
     "src/booley/data/edalize/verible.py",
-    "src/booley/runtime/docker_base_contract.py",
+    "src/booley/runtime/images/docker_base_contract.py",
     "crates/bwave/Cargo.toml",
     "crates/bwave/Cargo.lock",
     "crates/bwave/src",
     "crates/bwave/schema",
     "crates/bwave/docs",
+    "crates/bwave/vendor",
+    ".github/scripts/validate_installed_artifact.py",
     *SHIPPED_DOCS,
 )
 
 
 @pytest.fixture
-def docker(monkeypatch: pytest.MonkeyPatch) -> SandboxImageDocker:
-    return serve_sandbox_image_docker(monkeypatch)
+def wheel(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> WheelBuild:
+    return install_wheel_build(tmp_path_factory.mktemp("wheel"), monkeypatch)
+
+
+@pytest.fixture
+def docker(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch, wheel: WheelBuild
+) -> FakeDocker:
+    # The disk preflight is the build runner's subject (tests/runtime/test_docker_build.py).
+    monkeypatch.setenv(SKIP_PREFLIGHT_ENV, "1")
+    return install_fake_docker(tmp_path_factory.mktemp("docker"), monkeypatch, {}, images={})
 
 
 @pytest.fixture(scope="session")
@@ -94,82 +117,90 @@ def source_checkout(
     return root
 
 
-def _seed_source(root: Path) -> None:
-    """Minimal checkout the payload fingerprint hashes (no Dockerfile: a build stops early)."""
-    pkg = root / "src" / "booley"
-    pkg.mkdir(parents=True)
-    (pkg / "incontainer_register.py").write_text("x = 1\n", encoding="utf-8")
-    (root / ".dockerignore").write_text(".git\n", encoding="utf-8")
-    (root / "pyproject.toml").write_text("[project]\nname='booley'\n", encoding="utf-8")
-    (root / "VERSION").write_text(f"{VERSION}\n", encoding="utf-8")
-    bwave = root / "crates" / "bwave"
-    (bwave / "src").mkdir(parents=True)
-    (bwave / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
-    (bwave / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
-
-
-def _point_at(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
-    """Make *root* the Booley tree the step inspects; the install location is the host's."""
+def _host_pull(monkeypatch: pytest.MonkeyPatch, root: Path) -> str | None:
+    """Pull the published image of the Booley tree at *root* through the Host Bootstrap port."""
     monkeypatch.setattr(
-        init_docker_image, "docker_data_dir", lambda: root / "src" / "booley" / "data" / "docker"
+        booley,
+        "version_attribution",
+        VersionAttribution(version=VERSION, origin=VersionOrigin.SOURCE, source_root=root),
+    )
+    node = ImageNode(
+        BASE_IMAGE,
+        root / "Dockerfile",
+        version=VERSION,
+        role=ImageRole.WHEEL_OVERLAY,
+        acquisition_policy=ArtifactPolicy.VERIFIED_RELEASE_ONLY,
+    )
+    # The pull deadline's public path needs an official-release install, so reach its adapter.
+    adapter = build_execution._transaction_build_adapter(
+        None,
+        runtime_lifecycle.docker_adapter(),
+        verbose=False,
+        reporter=harness_lifecycle._HARNESS_REPORTER,
+    )
+    return adapter.prepare(node, parent_reference=None, iidfile=root / "iid")
+
+
+def _use_checkout(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    """Make the source checkout copy at *root* the Booley tree the host plan reads."""
+    data = root / "src" / "booley" / "data" / "docker"
+    monkeypatch.setattr(runtime_lifecycle, "docker_data_dir", lambda: data)
+    monkeypatch.setattr(
+        booley,
+        "version_attribution",
+        VersionAttribution(version=VERSION, origin=VersionOrigin.SOURCE, source_root=root),
     )
 
 
-def _run_step(
-    monkeypatch: pytest.MonkeyPatch,
-    root: Path,
-    *,
-    check_only: bool = False,
-    force: bool = False,
-    version: str = VERSION,
-    **step_kwargs: bool,
-) -> InitContext:
-    """Run the Docker image step for the Booley tree at *root* (empty: a release install)."""
-    monkeypatch.setattr(booley, "__version__", version)
-    _point_at(monkeypatch, root)
-    ctx = InitContext(project_root=root, check_only=check_only, force=force)
-    # private: no public function reaches the step with a Docker client to fake. Its only
-    # caller, ``image_lifecycle``, runs it inside a plan of the whole Project image chain.
-    init_docker_image._step_docker_image(ctx, **step_kwargs)
-    return ctx
+def _host_build(
+    monkeypatch: pytest.MonkeyPatch, root: Path, *, verbose: bool = False, force: bool = False
+) -> LifecycleResult:
+    """Build the Sandbox Image of the Booley tree at *root* through Host Bootstrap."""
+    requested = verbose
+    _use_checkout(monkeypatch, root)
+    build_image = build_execution._docker_build_image
+
+    def spy(spec: object, *, verbose: bool, reporter: object = None) -> int:
+        assert verbose is requested
+        return build_image(spec, verbose=verbose, reporter=reporter)
+
+    # private: the spy passes every build through; it shows Bootstrap's verbosity reaches
+    # the Docker build with no initialization context to carry it.
+    monkeypatch.setattr(  # boundary: the Docker build
+        build_execution, "_docker_build_image", spy
+    )
+    return harness_lifecycle.reconcile(Intent.REFRESH if force else Intent.ENSURE, verbose=verbose)
 
 
-def _verdict(ctx: InitContext) -> tuple[str, str]:
-    return ctx.results[-1].status, ctx.results[-1].detail
+def _failure(call: Callable[[], object]) -> str | None:
+    """The lifecycle error text *call* raises, or ``None`` when it completes."""
+    try:
+        call()
+    except ImageLifecycleError as error:
+        return str(error)
+    return None
 
 
-def _add_image(docker: SandboxImageDocker, name: str, root: Path, labels: dict[str, str]) -> None:
-    """Add an image whose ``CURRENT`` and ``CURRENT_WHEEL`` labels name *root*'s fingerprints."""
-    current = {
-        CURRENT: resolve_payload_fingerprint(root),
-        CURRENT_WHEEL: resolve_wheel_source_fingerprint(root),
-    }
-    docker.add(name, {key: current.get(value, value) or "" for key, value in labels.items()})
+def _put_image(docker: FakeDocker, name: str, labels: dict[str, str]) -> None:
+    """Put an image under *name* with a fresh Id."""
+    docker.images[name] = {"Id": f"sha256:{secrets.token_hex(32)}", "Labels": labels}
 
 
-def _build_tags(docker: SandboxImageDocker, since: int = 0) -> list[str]:
+def _count(docker: FakeDocker, *prefix: str) -> int:
+    return sum(call[: len(prefix)] == list(prefix) for call in docker.calls)
+
+
+def _build_tags(docker: FakeDocker, since: int = 0) -> list[str]:
     return [
-        call[call.index("-t") + 1]
+        call[call.index("-t") + 1] if "-t" in call else "<staged>"
         for call in docker.calls[since:]
-        if call[:2] == ["docker", "build"]
+        if call[0] == "build"
     ]
 
 
 @pytest.mark.parametrize(
     ("fields", "expected"),
     [
-        pytest.param(
-            {"parent_artifact": "sha256:" + "a" * 64},
-            [
-                [
-                    "--label",
-                    f"{init_docker_image.LABEL_PARENT_ARTIFACT_KIND}="
-                    f"{init_docker_image.PARENT_ARTIFACT_LOCAL_IMAGE_ID}",
-                ],
-                ["--label", f"{init_docker_image.LABEL_PARENT_ARTIFACT}=sha256:{'a' * 64}"],
-            ],
-            id="parent-labels",
-        ),
         pytest.param(
             {"labels": (("io.booley.wheel.sha256", "f" * 64),)},
             [["--label", "io.booley.wheel.sha256=" + "f" * 64]],
@@ -180,279 +211,46 @@ def _build_tags(docker: SandboxImageDocker, since: int = 0) -> list[str]:
             [["--build-context", "booley-runtime-base=docker-image://base-image"]],
             id="build-contexts",
         ),
+        pytest.param({"network": "none"}, [["--network", "none"]], id="layout"),
+        pytest.param({}, [["--iidfile", "staged.iid"]], id="staged-untagged"),
         pytest.param(
-            {"image": SANDBOX},
-            [
-                ["--build-arg", "BOOLEY_SOURCE_REVISION={revision}"],
-                ["--build-arg", "BOOLEY_SOURCE_UPDATED_AT=2026-08-10T10:00:00+02:00"],
-                ["--build-arg", "BOOLEY_VERSION={version}"],
-                ["--build-arg", "BOOLEY_PAYLOAD_FINGERPRINT={payload}"],
-            ],
-            id="booley-sandbox-provenance",
+            {"metadata_file": Path("staged.metadata.json")},
+            [["--iidfile", "staged.iid"], ["--metadata-file", "staged.metadata.json"]],
+            id="metadata-file",
         ),
     ],
 )
-def test_build_command_carries_provenance_labels_and_contexts(
-    tmp_path, monkeypatch, fields, expected
-) -> None:
-    repo = repository(tmp_path / "repo")
-    (repo / "VERSION").write_text("1.2.3\n", encoding="utf-8")
-    (repo / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-    git(repo, "add", ".")
-    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-08-10T10:00:00+02:00")
-    git(repo, "commit", "-q", "-m", "seed")
-    facts = {
-        "revision": git(repo, "rev-parse", "--short", "HEAD"),
-        "version": "1.2.3",
-        "payload": resolve_payload_fingerprint(repo),
-    }
+def test_build_command_carries_provenance_labels_and_contexts(tmp_path, fields, expected) -> None:
     fields = {"image": "project-image", **fields}
-    # private: extra labels and a non-default image come only from ``image_lifecycle`` plans,
-    # which no run of the step reaches, so the command is built from the spec directly.
-    spec = init_docker_image._DockerBuildSpec(
-        dockerfile=repo / "Dockerfile", context=repo, exists=False, **fields
+    # private: the command is built from the spec directly; each field comes from a plan node.
+    spec = build_execution._DockerBuildSpec(
+        dockerfile=tmp_path / "Dockerfile",
+        context=tmp_path,
+        exists=False,
+        iidfile=Path("staged.iid"),
+        **fields,
     )
-    command = init_docker_image._docker_build_command(spec)
+    command = build_execution._docker_build_command(spec)
+    assert "-t" not in command
 
     pairs = [command[i : i + 2] for i in range(len(command) - 1)]
     for fragment in expected:
-        assert [part.format(**facts) for part in fragment] in pairs
-    built_at = [pair for pair in pairs if pair[1].startswith("BOOLEY_IMAGE_BUILT_AT=")]
-    assert bool(built_at) is (fields["image"] == SANDBOX)
+        assert fragment in pairs
+    assert command[:3] == ["docker", "build", "--provenance=false"]
 
 
-STALE = ("warn", "would rebuild (stale)")
-PRESENT = ("current", "already present")
+def test_expected_version_falls_back_to_the_distribution_version(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(booley, "__version__", "9.9.9")
+
+    assert build_execution._expected_version(tmp_path) == "9.9.9"
 
 
-@pytest.mark.parametrize(
-    ("labels", "force", "expected", "df"),
-    [
-        pytest.param({}, False, STALE, 0, id="no-label"),
-        pytest.param(
-            {FINGERPRINT: CURRENT, OCI_VERSION: VERSION}, False, PRESENT, 1, id="current"
-        ),
-        pytest.param(
-            {FINGERPRINT: CURRENT, OCI_VERSION: "0.1.0"}, False, STALE, 0, id="old-version"
-        ),
-        pytest.param({FINGERPRINT: "other", OCI_VERSION: VERSION}, False, STALE, 0, id="drifted"),
-        pytest.param({FINGERPRINT: f"pulled:{VERSION}"}, False, PRESENT, 1, id="pulled-current"),
-        pytest.param({FINGERPRINT: "pulled:0.1.0"}, False, STALE, 0, id="pulled-old"),
-        pytest.param({FINGERPRINT: "other"}, True, PRESENT, 0, id="forced"),
-        pytest.param(None, False, ("warn", "would build"), 0, id="absent"),
-    ],
-)
-def test_checkout_image_is_rebuilt_only_when_stale(
-    tmp_path, monkeypatch, docker, labels, force, expected, df
-) -> None:
-    _seed_source(tmp_path)
-    if labels is not None:
-        _add_image(docker, SANDBOX, tmp_path, labels)
+def test_staged_pull_leaves_canonical_adoption_to_lifecycle(tmp_path, monkeypatch, docker) -> None:
+    pulled = _host_pull(monkeypatch, tmp_path)
 
-    # Distribution metadata says 0.1.0; the checkout's VERSION file (0.2.6) must win.
-    ctx = _run_step(monkeypatch, tmp_path, check_only=True, force=force, version="0.1.0")
-
-    assert _verdict(ctx) == expected
-    assert docker.count("pull") == 0
-    assert docker.count("system", "df") == df
-
-
-@pytest.mark.parametrize(
-    ("checkout", "labels", "expected"),
-    [
-        pytest.param(False, {FINGERPRINT: "whatever"}, None, id="no-checkout"),
-        pytest.param(True, {}, None, id="unlabeled"),
-        pytest.param(True, {FINGERPRINT: ""}, None, id="empty-label"),
-        pytest.param(True, None, None, id="image-absent"),
-        pytest.param(True, {FINGERPRINT: "pulled:0.1.0"}, None, id="pulled"),
-        pytest.param(True, {FINGERPRINT: CURRENT, OCI_VERSION: VERSION}, False, id="current"),
-        pytest.param(True, {FINGERPRINT: CURRENT, OCI_VERSION: "0.1.0"}, True, id="old-version"),
-        pytest.param(True, {FINGERPRINT: "other"}, True, id="drifted"),
-        pytest.param(
-            True, {FINGERPRINT: CURRENT, WHEEL_SOURCE: "b" * 64}, True, id="wheel-source-differs"
-        ),
-        pytest.param(
-            True, {FINGERPRINT: "other", WHEEL_SOURCE: CURRENT_WHEEL}, False, id="wheel-matches"
-        ),
-    ],
-)
-def test_source_fingerprint_mismatch_verdicts(
-    tmp_path, monkeypatch, docker, checkout, labels, expected
-) -> None:
-    if checkout:
-        _seed_source(tmp_path)
-    if labels is not None:
-        _add_image(docker, "img", tmp_path, labels)
-    _point_at(monkeypatch, tmp_path)
-
-    assert init_docker_image.source_fingerprint_mismatch("img") is expected
-
-
-@pytest.mark.parametrize(
-    ("labels", "options", "check_only", "expected", "present", "absent", "pulls"),
-    [
-        pytest.param(
-            {FINGERPRINT: "pulled:0.2.3"},
-            {},
-            False,
-            ("ok", "pulled"),
-            (),
-            (),
-            1,
-            id="old-release-pulled",
-        ),
-        pytest.param(
-            {FINGERPRINT: "pulled:0.2.3"},
-            {"pull": Reply(1, stderr="not found")},
-            False,
-            ("warn", "compatible image pull failed"),
-            (
-                "v0.2.3",
-                f"Booley v{VERSION} requires sandbox image v{VERSION}",
-                "may be incompatible",
-            ),
-            (),
-            1,
-            id="pull-fails",
-        ),
-        pytest.param(
-            {FINGERPRINT: f"pulled:{VERSION}"},
-            {},
-            False,
-            ("current", "already present"),
-            (),
-            (),
-            0,
-            id="matching-release",
-        ),
-        pytest.param(
-            {FINGERPRINT: "abc123", OCI_VERSION: "0.2.3"},
-            {},
-            False,
-            ("ok", "pulled"),
-            (),
-            (),
-            1,
-            id="oci-version-without-pull-stamp",
-        ),
-        pytest.param(
-            {},
-            {},
-            True,
-            ("warn", "would pull compatible image"),
-            ("unknown version", f"would pull the Booley v{VERSION} image"),
-            (),
-            0,
-            id="check-only-unverifiable",
-        ),
-        pytest.param(
-            {FINGERPRINT: "pulled:0.2.3"},
-            {"tag": Reply(raises=subprocess.TimeoutExpired(["docker", "tag"], 30))},
-            False,
-            ("warn", "compatible image pull failed"),
-            ("docker tag timed out after 30 seconds",),
-            ("pull timed out",),
-            1,
-            id="tag-times-out",
-        ),
-    ],
-)
-def test_release_install_refreshes_image_to_its_version(
-    tmp_path,
-    monkeypatch,
-    capsys,
-    docker,
-    labels,
-    options,
-    check_only,
-    expected,
-    present,
-    absent,
-    pulls,
-) -> None:
-    # An empty tree is a pip install: no checkout fingerprint, but the release pins the image.
-    docker.add(SANDBOX, labels)
-    for name, reply in options.items():
-        setattr(docker, name, reply)
-
-    ctx = _run_step(monkeypatch, tmp_path, check_only=check_only)
-
-    output = capsys.readouterr().out
-    assert _verdict(ctx) == expected
-    assert all(fragment in output for fragment in present)
-    assert not any(fragment in output for fragment in absent)
-    assert docker.count("pull") == pulls
-    if pulls:
-        assert ["docker", "pull", RELEASE_TAG] in docker.calls
-    if expected == ("ok", "pulled"):
-        # The pulled image, not the stale one, is what the managed name now resolves to.
-        assert docker.images[SANDBOX]["Id"] == docker.images[RELEASE_TAG]["Id"]
-
-
-@pytest.mark.parametrize(
-    ("override", "pull", "timeout", "fragment"),
-    [
-        pytest.param(
-            None,
-            Reply(1),
-            init_docker_image.DEFAULT_IMAGE_PULL_TIMEOUT_S,
-            "docker exited 1",
-            id="default",
-        ),
-        pytest.param(
-            "900",
-            Reply(raises=subprocess.TimeoutExpired(["docker", "pull"], 900)),
-            900,
-            "BOOLEY_IMAGE_PULL_TIMEOUT",
-            id="override",
-        ),
-        pytest.param(
-            "never",
-            Reply(1),
-            init_docker_image.DEFAULT_IMAGE_PULL_TIMEOUT_S,
-            "invalid BOOLEY_IMAGE_PULL_TIMEOUT='never'",
-            id="invalid",
-        ),
-    ],
-)
-def test_registry_pull_timeout(
-    tmp_path, monkeypatch, capsys, docker, override, pull, timeout, fragment
-) -> None:
-    monkeypatch.delenv("BOOLEY_IMAGE_PULL_TIMEOUT", raising=False)
-    if override is not None:
-        monkeypatch.setenv("BOOLEY_IMAGE_PULL_TIMEOUT", override)
-    docker.pull = pull
-
-    _run_step(monkeypatch, tmp_path)
-
-    assert [sent["timeout"] for sent in docker.sent("pull")] == [timeout]
-    assert fragment in capsys.readouterr().out
-
-
-def test_checkout_builds_locally_when_pull_is_unavailable(
-    tmp_path, monkeypatch, capsys, docker
-) -> None:
-    _seed_source(tmp_path)
-    docker.pull = Reply(1)
-
-    ctx = _run_step(monkeypatch, tmp_path)
-
-    assert docker.count("pull") == 1
-    assert (
-        "pre-built image unavailable, rebuilding the Sandbox Image locally"
-        in capsys.readouterr().out
-    )
-    # The seeded tree has no Dockerfile, so the local build starts and stops there.
-    assert _verdict(ctx) == ("err", "Dockerfile missing")
-
-
-def test_staged_pull_leaves_canonical_adoption_to_lifecycle(docker) -> None:
-    # private: ``image_lifecycle`` is the only caller of a staged pull and runs it inside a
-    # full plan of the Project image chain.
-    assert init_docker_image._try_pull_image("0.2.0", adopt=False) is True
-
-    assert docker.count("pull") == 1
-    assert docker.count("tag") == 0
+    assert pulled == init_docker_image.remote_tag(BASE_IMAGE, VERSION)
+    assert _count(docker, "pull") == 1
+    assert _count(docker, "tag") == 0
 
 
 @pytest.mark.parametrize(
@@ -489,102 +287,212 @@ def test_staged_pull_leaves_canonical_adoption_to_lifecycle(docker) -> None:
         pytest.param(None, (), ("docker build cache",), id="docker-fails"),
     ],
 )
-def test_current_image_reports_build_cache(
-    tmp_path, monkeypatch, capsys, docker, df, present, absent
+def test_built_image_reports_build_cache(
+    source_checkout, monkeypatch, capsys, docker, df, present, absent
 ) -> None:
-    _seed_source(tmp_path)
-    _add_image(docker, SANDBOX, tmp_path, {FINGERPRINT: CURRENT, OCI_VERSION: VERSION})
-    docker.system_df = Reply(stdout=df) if df is not None else Reply(1)
+    docker.answer("system", "df", code=int(df is None), stdout=df or "")
 
-    ctx = _run_step(monkeypatch, tmp_path)
+    _host_build(monkeypatch, source_checkout)
 
     output = capsys.readouterr().out
-    assert _verdict(ctx) == PRESENT
     assert all(fragment in output for fragment in present)
     assert not any(fragment in output for fragment in absent)
 
 
-def _local_build(monkeypatch, root: Path, **kwargs: bool) -> InitContext:
-    """The local build the way ``image_lifecycle`` runs it: a missing image, no pull."""
-    return _run_step(monkeypatch, root, allow_pull=False, rebuild_runtime_base=False, **kwargs)
+_Hold = tuple[tuple[str, ...], Callable]  # the words of the held call, the edit
+
+
+def _edit_during(docker: FakeDocker, hold: _Hold, step: Callable) -> object:
+    """Run *step* in a worker and apply the edit while the call holding the words is held."""
+    words, edit = hold
+    docker.pause_after(*words)
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(step)
+        docker.wait_until_paused()
+        edit(docker)
+        docker.resume()
+        return running.result()
+
+
+SUBSTRATE = runtime_lifecycle.STANDARD_SUBSTRATE_IMAGE
+
+
+def _parent_id(docker: FakeDocker, reference: str) -> str:
+    return docker.images[reference]["Labels"][LABEL_IMAGE_PARENT_ID]
+
+
+@pytest.mark.parametrize("store", ["classic", "containerd"])
+def test_local_bootstrap_builds_booley_sandbox_on_the_host_standard_substrate(
+    source_checkout, monkeypatch, docker, store
+) -> None:
+    docker.containerd_store = store == "containerd"
+    _host_build(monkeypatch, source_checkout)
+
+    assert _parent_id(docker, SANDBOX) == docker.images[SUBSTRATE]["Id"]
+    assert _parent_id(docker, SUBSTRATE) == docker.images[BASE]["Id"]
+    labels = docker.images[SANDBOX]["Labels"]
+    assert labels[WHEEL_SOURCE] == resolve_wheel_source_fingerprint(source_checkout)
+    assert labels[LABEL_WHEEL_SHA256]
+    assert not [name for name in docker.images if name.startswith("booley-lifecycle-")]
+    substrate, overlay = [call for call in docker.calls if call[0] == "build"][1:]
+    for call in (substrate, overlay):
+        assert "--iidfile" in call and "--metadata-file" in call and "-t" not in call
+    assert any(
+        word.startswith("booley-substrate=docker-image://booley-lifecycle-")
+        and word.endswith(":parent")
+        for word in overlay
+    )
+    tagged = {call[-1] for call in docker.calls if call[0] == "tag"}
+    assert {tag for tag in tagged if not tag.endswith(":parent")} <= {BASE, SUBSTRATE, SANDBOX}
+    if store == "containerd":
+        inspected = [
+            call[2] for call in docker.calls if call[:2] == ["image", "inspect"] and len(call) > 2
+        ]
+        assert any(ref.startswith("sha256:c") for ref in inspected)
+
+
+def _stale_previous_host_path_image(docker: FakeDocker) -> None:
+    """A pre-schema-1 ``booley-sandbox`` lacking schema-1 provenance labels."""
+    _put_image(docker, SANDBOX, {"org.opencontainers.image.version": "0.5.0"})
 
 
 @pytest.mark.parametrize(
-    ("runs", "prepare", "status", "detail", "builds"),
+    ("start", "expected", "floor"),
     [
-        pytest.param(1, None, "ok", "built", [BASE, SANDBOX], id="base-absent"),
-        pytest.param(2, None, "ok", "built", [SANDBOX], id="base-reused"),
-        pytest.param(
-            1,
-            lambda docker: docker.failing.add(BASE),
-            "err",
-            "Sandbox Image capacity check failed: cannot inspect",
-            [],
-            id="capacity-check-cannot-inspect",
-        ),
-        pytest.param(
-            1,
-            lambda docker: docker.after.update(wheel=lambda: docker.retag(BASE)),
-            "err",
-            "runtime-base identity changed",
-            [BASE],
-            id="base-retagged-before-candidate",
-        ),
-        pytest.param(
-            1,
-            lambda docker: docker.after.update({SANDBOX: lambda: docker.retag(BASE)}),
-            "err",
-            "runtime-base identity changed",
-            [BASE, SANDBOX],
-            id="base-retagged-during-candidate",
-        ),
-        pytest.param(
-            1,
-            lambda docker: docker.after.update(wheel=lambda: docker.failing.add(BASE)),
-            "err",
-            "cannot inspect Docker image",
-            [BASE],
-            id="base-unreadable-before-candidate",
-        ),
-        pytest.param(
-            1,
-            lambda docker: docker.after.update({SANDBOX: lambda: docker.failing.add(BASE)}),
-            "err",
-            "daemon down",
-            [BASE, SANDBOX],
-            id="base-unreadable-after-candidate",
-        ),
+        pytest.param("empty", {BASE, SUBSTRATE, SANDBOX}, 35, id="empty"),
+        pytest.param("bootstrapped", set(), None, id="bootstrapped"),
+        pytest.param("previous-host-path", {SUBSTRATE, SANDBOX}, 10, id="previous-host-path"),
     ],
 )
-def test_local_build_guards_the_runtime_base(
-    source_checkout, monkeypatch, docker, runs, prepare, status, detail, builds
+def test_bootstrap_check_predicts_the_run_and_a_rerun_builds_nothing(
+    source_checkout, monkeypatch, docker, start, expected, floor
 ) -> None:
-    if prepare is not None:
-        prepare(docker)
-    for _ in range(runs):
-        docker.images.pop(SANDBOX, None)
-        start = len(docker.calls)
-        ctx = _local_build(monkeypatch, source_checkout)
+    if start == "bootstrapped":
+        _host_build(monkeypatch, source_checkout)
+    if start == "previous-host-path":
+        owner.acquire(source_checkout, verbose=False)
+        _stale_previous_host_path_image(docker)
+    _use_checkout(monkeypatch, source_checkout)
+    first = len(docker.calls)
 
-    assert _build_tags(docker, start) == builds
-    assert ctx.results[-1].status == status
-    assert detail in ctx.results[-1].detail
-    if status == "ok":
-        base_id = docker.images[BASE]["Id"]
-        candidate = next(
-            c for c in docker.calls[start:] if c[:2] == ["docker", "build"] and SANDBOX in c
+    checked = harness_lifecycle.reconcile(Intent.CHECK)
+    predicted = {item.message.split(": ", 1)[0] for item in checked.diagnostics}
+    required = harness_lifecycle.host_required_capacity_gib(Intent.ENSURE)
+    ran = _host_build(monkeypatch, source_checkout)
+
+    assert required == floor
+    assert predicted == set(ran.changed_images) == expected
+    assert (BASE in _build_tags(docker, first)) is (BASE in expected)
+    calls = len(docker.calls)
+    assert harness_lifecycle.reconcile(Intent.CHECK).status is Status.CURRENT
+    assert _host_build(monkeypatch, source_checkout).status is Status.CURRENT
+    assert not [call for call in docker.calls[calls:] if call[0] in {"build", "tag"}]
+
+
+def test_forced_bootstrap_rebuilds_every_host_image_and_an_unforced_one_builds_nothing(
+    source_checkout, monkeypatch, docker
+) -> None:
+    _host_build(monkeypatch, source_checkout)
+    first = len(docker.calls)
+
+    _host_build(monkeypatch, source_checkout)
+    assert not _build_tags(docker, first)
+
+    _host_build(monkeypatch, source_checkout, force=True)
+    tags = _build_tags(docker, first)
+    assert len(tags) == 3
+    assert BASE in tags
+
+
+@pytest.mark.parametrize("recipe", ["default", "manual-recipe"])
+def test_project_after_bootstrap_builds_only_its_own_recipe(
+    source_checkout, tmp_path, monkeypatch, docker, recipe
+) -> None:
+    _host_build(monkeypatch, source_checkout)
+    project = tmp_path / "project"
+    (project / ".booley" / "common" / "docker").mkdir(parents=True)
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (project / ".booley" / "config" / "booley.toml").write_bytes(b"[sandbox]\n")
+    if recipe == "manual-recipe":
+        (project / ".booley" / "common" / "docker" / "Dockerfile").write_bytes(
+            b"FROM booley-sandbox\nRUN true\n"
         )
-        pairs = [candidate[i : i + 2] for i in range(len(candidate) - 1)]
-        assert ["--build-context", f"booley-runtime-base=docker-image://{BASE}"] in pairs
-        assert ["--build-arg", f"BOOLEY_RUNTIME_BASE_IMAGE={base_id}"] in pairs
-        assert [
-            "--label",
-            f"{init_docker_image.LABEL_PARENT_ARTIFACT}={base_id}",
-        ] in pairs
-        assert [
-            "--label",
-            f"{init_docker_image.LABEL_PARENT_ARTIFACT_KIND}={init_docker_image.PARENT_ARTIFACT_LOCAL_IMAGE_ID}",
-        ] in pairs
+    host_id = docker.images[SANDBOX]["Id"]
+    first = len(docker.calls)
+
+    result = harness_lifecycle.reconcile_planned(ProjectImageScope(project), Intent.ENSURE)
+
+    builds = [call for call in docker.calls[first:] if call[0] == "build"]
+    own = docker.images[project_image.project_image_name(project)]
+    if recipe == "default":
+        assert not builds
+        assert own["Id"] == host_id
+    else:
+        (build,) = builds
+        assert build[build.index("-f") + 1] == str(
+            project / ".booley" / "common" / "docker" / "Dockerfile"
+        )
+        assert any(word.startswith("booley-sandbox=docker-image://") for word in build), (
+            "the recipe's FROM booley-sandbox resolves to the host image"
+        )
+        assert own["Labels"][LABEL_IMAGE_PARENT_ID] == host_id
+    assert result.selected_id == own["Id"]
+
+
+@pytest.mark.parametrize("recipe", ["manual-recipe", "requirements"])
+def test_containerd_store_stages_project_images(
+    source_checkout, tmp_path, monkeypatch, docker, recipe
+) -> None:
+    docker.containerd_store = True
+    _host_build(monkeypatch, source_checkout)
+    project = tmp_path / "project"
+    (project / ".booley" / "common" / "docker").mkdir(parents=True)
+    (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    manual = recipe == "manual-recipe"
+    toml = b"[sandbox]\n" if manual else b'[sandbox]\npip_requirements = ["requirements.txt"]\n'
+    (project / ".booley" / "config" / "booley.toml").write_bytes(toml)
+    if manual:
+        (project / ".booley" / "common" / "docker" / "Dockerfile").write_bytes(
+            b"FROM booley-sandbox\nRUN true\n"
+        )
+    else:
+        (project / "requirements.txt").write_bytes(b"cocotb==2.0.0\n")
+    first = len(docker.calls)
+
+    result = harness_lifecycle.reconcile_planned(ProjectImageScope(project), Intent.ENSURE)
+
+    builds = [call for call in docker.calls[first:] if call[0] == "build"]
+    assert builds and all(
+        "--iidfile" in c and "--metadata-file" in c and "-t" not in c for c in builds
+    )
+    name = project_image.project_image_name(project)
+    own = docker.images[name]
+    assert result.selected_id == own["Id"]
+    parent_ref = SANDBOX if manual else f"{name}-substrate"
+    assert own["Labels"][LABEL_IMAGE_PARENT_ID] == docker.images[parent_ref]["Id"]
+    assert not [tag for tag in docker.images if tag.startswith("booley-lifecycle-")]
+
+
+@pytest.mark.parametrize(
+    ("containerd", "match"),
+    [
+        pytest.param(
+            True,
+            r"neither --iidfile digest sha256:c[0-9a-f]{63} "
+            r"nor build metadata manifest digest sha256:[0-9a-f]{64} is inspectable",
+            id="containerd",
+        ),
+        pytest.param(False, r"build metadata reported the same digest", id="classic-same-digest"),
+    ],
+)
+def test_staged_build_fails_cleanly_when_neither_digest_is_inspectable(
+    source_checkout, monkeypatch, docker, containerd, match
+) -> None:
+    owner.acquire(source_checkout, verbose=False)
+    docker.containerd_store = containerd
+    docker.after_build = {"<output>": None}
+    with pytest.raises(ImageLifecycleError, match=match):
+        _host_build(monkeypatch, source_checkout)
 
 
 _PYVER = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -594,35 +502,37 @@ _PYVER = f"{sys.version_info.major}.{sys.version_info.minor}"
     ("prepare", "detail", "present", "absent"),
     [
         pytest.param(
-            lambda docker, root: docker.builds.update(
-                {BASE: Build(raises=FileNotFoundError("no docker"))}
+            # The CLI vanishes after capturing prior tags right before runtime-base acquisition.
+            lambda docker, wheel, root: setattr(
+                docker, "remove_after", f"image inspect {SANDBOX} --format {{{{json .Id}}}}"
             ),
-            "no docker",
-            ("docker build failed: no docker",),
+            "No such file or directory",
+            ("runtime-base acquisition failed:",),
             (),
             id="docker-cli-missing",
         ),
         pytest.param(
-            lambda docker, root: docker.builds.update({BASE: Build(1, b"boom\n")}),
+            lambda docker, wheel, root: docker.answer("build", BASE, code=1, stdout="boom\n"),
             "runtime-base build failed",
             ("stable runtime-base build failed", "boom"),
             (),
             id="runtime-base-exits-1",
         ),
         pytest.param(
-            lambda docker, root: docker.builds.update(
-                {SANDBOX: Build(1, b"ERROR: checksum mismatch\n")}
+            lambda docker, wheel, root: docker.answer(
+                "build",
+                str(root / "src/booley/data/docker/Dockerfile.wheel"),
+                code=1,
+                stdout="ERROR: checksum mismatch\n",
             ),
-            "build failed",
-            ("docker build failed", "ERROR: checksum mismatch"),
+            "wheel-overlay build failed",
+            ("ERROR: checksum mismatch",),
             (),
             id="candidate-exits-1",
         ),
         pytest.param(
-            lambda docker, root: setattr(
-                docker,
-                "wheel",
-                Reply(1, stdout="* Creating isolated environment\nboom: real cause"),
+            lambda docker, wheel, root: wheel.answer(
+                1, stdout="* Creating isolated environment\nboom: real cause"
             ),
             "wheel build failed",
             ("boom: real cause",),
@@ -630,24 +540,18 @@ _PYVER = f"{sys.version_info.major}.{sys.version_info.minor}"
             id="wheel-reports-on-stdout",
         ),
         pytest.param(
-            lambda docker, root: setattr(
-                docker, "wheel", Reply(1, stderr="stderr side of the story")
-            ),
+            lambda docker, wheel, root: wheel.answer(1, stderr="stderr side of the story"),
             "wheel build failed",
             ("stderr side of the story",),
             (),
             id="wheel-reports-on-stderr",
         ),
         pytest.param(
-            lambda docker, root: setattr(
-                docker,
-                "wheel",
-                Reply(
-                    1,
-                    stdout="* Creating isolated environment: venv+pip...\n"
-                    "The virtual environment was not created successfully because "
-                    "ensurepip is not available.",
-                ),
+            lambda docker, wheel, root: wheel.answer(
+                1,
+                stdout="* Creating isolated environment: venv+pip...\n"
+                "The virtual environment was not created successfully because "
+                "ensurepip is not available.",
             ),
             "wheel build failed",
             (f"apt install python{_PYVER}-venv", "--no-isolation"),
@@ -655,16 +559,14 @@ _PYVER = f"{sys.version_info.major}.{sys.version_info.minor}"
             id="wheel-ensurepip-missing",
         ),
         pytest.param(
-            lambda docker, root: setattr(
-                docker, "wheel", Reply(1, stdout="No module named build")
-            ),
+            lambda docker, wheel, root: wheel.answer(1, stdout="No module named build"),
             "wheel build failed",
             ("pip install build",),
             (),
             id="wheel-build-module-missing",
         ),
         pytest.param(
-            lambda docker, root: (root / SHIPPED_DOCS[0]).unlink(),
+            lambda docker, wheel, root: (root / SHIPPED_DOCS[0]).unlink(),
             "wheel build failed",
             (SHIPPED_DOCS[0],),
             ("pip install build",),
@@ -673,49 +575,24 @@ _PYVER = f"{sys.version_info.major}.{sys.version_info.minor}"
     ],
 )
 def test_local_build_reports_build_failures(
-    source_checkout, monkeypatch, capsys, docker, prepare, detail, present, absent
+    source_checkout, monkeypatch, capsys, docker, wheel, prepare, detail, present, absent
 ) -> None:
-    prepare(docker, source_checkout)
+    held = prepare(docker, wheel, source_checkout)
+    step = functools.partial(_host_build, monkeypatch, source_checkout)
 
-    ctx = _local_build(monkeypatch, source_checkout)
+    failure = _failure(step if held is None else lambda: _edit_during(docker, held, step))
 
     output = capsys.readouterr().out
-    assert (ctx.results[-1].name, ctx.results[-1].status) == ("docker_image", "err")
-    assert detail in ctx.results[-1].detail
+    assert failure is not None
+    assert detail in failure
     # Each message and the retained Docker output are shown once.
     assert all(output.count(fragment) == 1 for fragment in present)
     assert not any(fragment in output for fragment in absent)
 
 
-@pytest.mark.parametrize(
-    ("output", "force"),
-    [
-        pytest.param(b">>> Building \x81 from source\n", False, id="byte-outside-cp1252"),
-        pytest.param(b">>> ok\n", True, id="forced-keeps-layer-cache"),
-    ],
-)
-def test_local_build_streams_docker_output_as_utf8(
-    source_checkout, monkeypatch, docker, output, force
-) -> None:
-    docker.builds[SANDBOX] = Build(0, output)
-
-    ctx = _local_build(monkeypatch, source_checkout, force=force)
-
-    assert _verdict(ctx) == ("ok", "built")
-    builds = docker.sent("build")
-    assert len(builds) == 2
-    # Decoding the pipe with the locale codec (cp1252 on Windows) once killed a long rebuild.
-    assert all(sent["encoding"] == "utf-8" and sent["errors"] == "replace" for sent in builds)
-    # An open pipe leaks a handle (a ResourceWarning, an error under CI) after every build.
-    assert len(docker.children) == 2
-    assert all(child.stdout.closed for child in docker.children)
-    assert not any(
-        "--no-cache" in call for call in docker.calls if call[:2] == ["docker", "build"]
-    )
-
-
-def test_runtime_base_build_timeout_keeps_docker_image_records(
-    tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize("capacity", [False, True], ids=["timeout", "capacity"])
+def test_runtime_base_build_timeout_names_the_override(
+    source_checkout, monkeypatch, capsys, docker, capacity: bool
 ) -> None:
     # A real build timeout needs a real wait, so ``acquire`` reports it directly. private: the
     # runtime-base report is reached only through the local build of a whole Sandbox Image.
@@ -725,15 +602,18 @@ def test_runtime_base_build_timeout_keeps_docker_image_records(
     )
 
     def acquire(*_args, **_kwargs):
-        raise failure
+        raise DockerCapacityError("capacity refused") if capacity else failure
 
-    monkeypatch.setattr(init_docker_image, "acquire", acquire)
-    ctx = InitContext(project_root=tmp_path)
+    monkeypatch.setattr(owner, "acquire", acquire)
 
-    assert init_docker_image._acquire_runtime_base(ctx, tmp_path, rebuild=False) is None
+    expected = DockerCapacityError if capacity else ImageLifecycleError
+    with pytest.raises(expected, match="capacity refused" if capacity else "build timed out"):
+        _host_build(monkeypatch, source_checkout)
 
-    assert _verdict(ctx) == ("err", "build timed out")
     output = capsys.readouterr().out
+    if capacity:
+        assert "runtime-base acquisition failed" not in output
+        return
     assert (
         "docker build timed out after 2h 00m (override with BOOLEY_IMAGE_BUILD_TIMEOUT)" in output
     )
@@ -758,10 +638,7 @@ def test_build_sh_probe_uses_dash_p_isolation() -> None:
     """The candidate-Python probe must use `-P`, matching the wheel invocation."""
     text = _BUILD_SH.read_text(encoding="utf-8")
     # The probe line runs each candidate against `import build` inside the loop.
-    probe = next(
-        (l for l in text.splitlines() if "import build" in l and '"$cand"' in l),
-        None,
-    )
+    probe = next((l for l in text.splitlines() if "import build" in l and '"$cand"' in l), None)
     assert probe is not None, "guard probe line not found in build.sh"
     assert re.search(r'"\$cand"\s+-P\s+-c', probe), (
         f"probe must isolate with -P so the repo-root build/ dir cannot shadow "
@@ -788,8 +665,12 @@ def test_manual_image_build_scripts_run_shared_capacity_preflight() -> None:
     scripts = (_BUILD_SH, _BUILD_SH.with_name("build-riscv.sh"))
     for script in scripts:
         text = script.read_text(encoding="utf-8")
-        assert "booley.runtime.docker_capacity" in text
+        assert "booley.runtime.images.docker_capacity" in text
         assert "run_docker_build " in text
+        assert "--required-gib" in text
+        assert "--plan-file" not in text
+        assert "--current-index" not in text
+        assert "BOOLEY_IMAGE_BUILD_PLAN" not in text
 
 
 def _seed_riscv_script_tree(tmp_path: Path) -> Path:
@@ -812,74 +693,168 @@ def _seed_riscv_script_tree(tmp_path: Path) -> Path:
     return docker_dir
 
 
-def _fake_riscv_build_tools(tmp_path: Path, *, build_marker: Path, plan_marker: Path) -> Path:
+_REAL_REPO = Path(__file__).resolve().parents[3]
+
+
+def _fake_script_build_tools(
+    tmp_path: Path, *, build_log: Path, capacity_log: Path, contract_log: Path, refuse_first: bool
+) -> Path:
     fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
+    fake_bin.mkdir(parents=True, exist_ok=True)
     fake_python = fake_bin / "python"
+    exit_code = "9" if refuse_first else "0"
+    wheel_fp = "f" * 64
     fake_python.write_text(
-        """#!/bin/bash
+        f"""#!/bin/bash
 set -e
 case "$*" in
-  *"import build"*) exit 0 ;;
+  *"import build"*|*"import booley.runtime.images.docker_capacity"*) exit 0 ;;
   *"sys.executable"*) echo "$0" ;;
   *"-m build"*)
     while [ "$#" -gt 0 ]; do
-      if [ "$1" = "--outdir" ]; then shift; mkdir -p "$1"; touch "$1/booley_rtl-0.whl"; exit 0; fi
+      if [ "$1" = "--outdir" ]; then shift; mkdir -p "$1"; touch -d '+2 seconds' "$1/booley_rtl-0.whl"; exit 0; fi
       shift
     done
     exit 2 ;;
-  *"booley.runtime.docker_capacity"*|*"booley.runtime.host_base_acquisition"*)
+  *"booley.runtime.images.docker_capacity"*|*"booley.runtime.images.host_base_acquisition"*)
+    printf '%s\\n' "$*" >>"{capacity_log}"
+    exit {exit_code} ;;
+  *"booley.runtime.images.image_contract"*)
+    printf '%s\\n' "$*" >>"{contract_log}"
+    forwarded=()
     while [ "$#" -gt 0 ]; do
-      if [ "$1" = "--plan-file" ]; then shift; plan="$1"; break; fi
-      shift
+      if [ "$1" = "--repo" ]; then forwarded+=("--repo" "{_REAL_REPO}"); shift 2; continue; fi
+      forwarded+=("$1"); shift
     done
-    count=$(grep -o managed_image "$plan" | wc -l)
-    printf '%s' "$count" >"$PLAN_MARKER"
-    [ "$count" -eq 5 ] || exit 8
-    exit 9 ;;
+    PYTHONPATH="{_REAL_REPO}/src" exec "{sys.executable}" "${{forwarded[@]}}" ;;
+  *"resolve_wheel_source_fingerprint"*) echo "{wheel_fp}" ;;
   *) echo fingerprint ;;
 esac
 """,
         encoding="utf-8",
+        newline="\n",
     )
     fake_python.chmod(0o755)
     fake_docker = fake_bin / "docker"
+    base_id, std_id, riscv_id = f"sha256:{'1' * 64}", f"sha256:{'2' * 64}", f"sha256:{'3' * 64}"
     fake_docker.write_text(
-        f"#!/bin/bash\ntouch {build_marker}\nexit 0\n",
+        f"""#!/bin/bash
+printf '%s\\n' "$*" >>"{build_log}"
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  case "$*" in
+    *"Labels"*) echo "fingerprint" ;;
+    *"booley-runtime-base:local"*) echo "{base_id}" ;;
+    *"booley-sandbox-standard-substrate:local"*) echo "{std_id}" ;;
+    *"booley-sandbox-riscv-substrate:local"*) echo "{riscv_id}" ;;
+    *) echo "{base_id}" ;;
+  esac
+fi
+exit 0
+""",
         encoding="utf-8",
+        newline="\n",
     )
     fake_docker.chmod(0o755)
     return fake_bin
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell-script execution")
-def test_riscv_script_refuses_five_image_plan_before_first_docker_build(
+def _assert_script_schema_v1_builds(
+    build_lines: list[str], contract_log: Path, script_name: str
+) -> None:
+    hex64 = r"[0-9a-f]{64}"
+    for line in build_lines:
+        assert "--build-arg BOOLEY_IMAGE_SCHEMA=1" in line
+        assert re.search(rf"--build-arg BOOLEY_IMAGE_INPUT_HASH={hex64}\b", line)
+        assert re.search(rf"--build-arg BOOLEY_IMAGE_PARENT_ID=sha256:{hex64}\b", line)
+        assert "--label io.booley.image.schema=1" in line
+        assert re.search(rf"--label io\.booley\.image\.input-hash={hex64}\b", line)
+        assert re.search(rf"--label io\.booley\.image\.parent-id=sha256:{hex64}\b", line)
+        for retired in (
+            "io.booley.provenance.schema",
+            "io.booley.artifact.",
+            "io.booley.build.",
+            "io.booley.sandbox.selection-fingerprint",
+        ):
+            assert retired not in line, f"retired v3 label {retired!r} still in: {line}"
+        if "Dockerfile.wheel" in line:
+            assert f"--build-arg BOOLEY_WHEEL_SOURCE_FINGERPRINT={'f' * 64}" in line
+    contract_calls = contract_log.read_text(encoding="utf-8").splitlines()
+    expected_layers = ["--layer standard-substrate", "--layer wheel-overlay --flavor standard"]
+    if script_name == "build-riscv.sh":
+        expected_layers += ["--layer riscv-substrate", "--layer wheel-overlay --flavor riscv"]
+    assert len(contract_calls) == len(expected_layers)
+    for call, fragment in zip(contract_calls, expected_layers, strict=True):
+        assert fragment in call
+
+
+@pytest.mark.docker_cli
+@pytest.mark.parametrize(
+    ("script_name", "expected_upfront", "expected_inner"),
+    [("build.sh", "40", 3), ("build-riscv.sh", "47", 5)],
+)
+def test_build_scripts_enforce_capacity_floors_and_cli_args(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    script_name: str,
+    expected_upfront: str,
+    expected_inner: int,
 ) -> None:
     docker_dir = _seed_riscv_script_tree(tmp_path)
-    build_marker = tmp_path / "docker-build-ran"
-    plan_marker = tmp_path / "plan-count"
-    fake_bin = _fake_riscv_build_tools(
-        tmp_path,
-        build_marker=build_marker,
-        plan_marker=plan_marker,
+    refuse_dir = tmp_path / "refuse"
+    refuse_build_log, refuse_cap_log = refuse_dir / "docker.log", refuse_dir / "capacity.log"
+    refuse_bin = _fake_script_build_tools(
+        refuse_dir,
+        build_log=refuse_build_log,
+        capacity_log=refuse_cap_log,
+        contract_log=refuse_dir / "contract.log",
+        refuse_first=True,
     )
-    fake_python = fake_bin / "python"
-    monkeypatch.setenv("PYTHON", str(fake_python))
-    monkeypatch.setenv("PLAN_MARKER", str(plan_marker))
-    monkeypatch.setenv("PATH", f"{fake_bin}:/usr/bin:/bin")
+    monkeypatch.setenv("PYTHON", str(refuse_bin / "python"))
+    monkeypatch.setenv("PATH", f"{refuse_bin}:/usr/bin:/bin")
 
-    result = subprocess.run(
-        [str(docker_dir / "build-riscv.sh")],
-        capture_output=True,
-        text=True,
-        check=False,
+    refused = run_bounded_child([str(docker_dir / script_name)])
+
+    assert refused.returncode == 9 and not refuse_build_log.exists()
+    assert (
+        f"--required-gib {expected_upfront}"
+        in refuse_cap_log.read_text(encoding="utf-8").splitlines()[0]
     )
 
-    assert result.returncode == 9
-    assert plan_marker.read_text(encoding="utf-8") == "5"
-    assert not build_marker.exists()
+    pass_dir = tmp_path / "pass"
+    pass_build_log, pass_cap_log, pass_contract_log = (
+        pass_dir / "docker.log",
+        pass_dir / "capacity.log",
+        pass_dir / "contract.log",
+    )
+    pass_bin = _fake_script_build_tools(
+        pass_dir,
+        build_log=pass_build_log,
+        capacity_log=pass_cap_log,
+        contract_log=pass_contract_log,
+        refuse_first=False,
+    )
+    monkeypatch.setenv("PYTHON", str(pass_bin / "python"))
+    monkeypatch.setenv("PATH", f"{pass_bin}:/usr/bin:/bin")
+
+    passed = run_bounded_child([str(docker_dir / script_name), "--refresh-base", "--no-cache"])
+
+    assert passed.returncode == 0, passed.stderr
+    cap_lines = pass_cap_log.read_text(encoding="utf-8").splitlines()
+    assert (
+        len(cap_lines) == 1 + expected_inner
+        and f"--required-gib {expected_upfront}" in cap_lines[0]
+    )
+    assert all("--required-gib 10" in line for line in cap_lines[1:])
+    assert any("host_base_acquisition" in line and "--refresh" in line for line in cap_lines[1:])
+    build_lines = [
+        line
+        for line in pass_build_log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("build ")
+    ]
+    assert build_lines and all(
+        "--no-cache" in line and "--refresh-base" not in line for line in build_lines
+    )
+    _assert_script_schema_v1_builds(build_lines, pass_contract_log, script_name)
 
 
 # ---------------------------------------------------------------------------
@@ -890,11 +865,7 @@ def test_riscv_script_refuses_five_image_plan_before_first_docker_build(
 # stale the moment a step is added, skipped, or retired. Steps are named by
 # their record key instead.
 
-_INIT_MODULES = (
-    "init_cmd.py",
-    "setup/docker_image.py",
-    "setup/git_hooks.py",
-)
+_INIT_MODULES = ("init_cmd.py", "setup/docker_image.py", "setup/git_repo_policy.py")
 
 
 def test_init_sources_carry_no_hardcoded_step_numbers() -> None:
@@ -913,9 +884,7 @@ def test_init_sources_carry_no_hardcoded_step_numbers() -> None:
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_build_timeout_uses_human_duration_and_preserves_record(
-    monkeypatch, tmp_path, capsys, raises
-):
+def test_build_timeout_uses_human_duration(monkeypatch, tmp_path, capsys, raises):
     # A 3661 s timeout renders as ``1h 01m``; no real wait can reach it, so the runner is
     # replaced. private: the build step is reached only through a whole local build.
     def build(*_a, **_k):
@@ -924,14 +893,19 @@ def test_build_timeout_uses_human_duration_and_preserves_record(
         return DockerBuildResult(None, timed_out=True, diagnostics=("last build output",))
 
     monkeypatch.setenv("BOOLEY_IMAGE_BUILD_TIMEOUT", "3661")
-    monkeypatch.setattr(init_docker_image, "run_docker_build", build)
-    ctx = InitContext(project_root=tmp_path)
-    spec = init_docker_image._DockerBuildSpec(
-        dockerfile=tmp_path / "Dockerfile", context=tmp_path, exists=False
+    monkeypatch.setattr(  # boundary: the Docker build runner
+        build_execution, "run_docker_build", build
     )
-    assert init_docker_image._docker_build_image(ctx, spec) is None
+    spec = build_execution._DockerBuildSpec(
+        dockerfile=tmp_path / "Dockerfile",
+        context=tmp_path,
+        exists=False,
+        iidfile=tmp_path / "iid",
+    )
+    with pytest.raises(ImageLifecycleError, match="build timed out"):
+        build_execution._docker_build_image(
+            spec, verbose=False, reporter=harness_lifecycle._HARNESS_REPORTER
+        )
     output = capsys.readouterr().out
     assert "timed out after 1h 01m" in output
     assert ("last build output" in output) is not raises
-    assert ctx.results[-1].status == "err"
-    assert ctx.results[-1].detail == "build timed out"

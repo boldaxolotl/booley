@@ -122,6 +122,24 @@ def test_dir_size_bytes_skips_symlinks(tmp_path: Path):
     assert rg.dir_size_bytes(run) == 500
 
 
+def test_run_guard_walkers_skip_simulated_windows_junctions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.reparse_point_support import mark_reparse_points
+
+    run = tmp_path / "run"
+    run.mkdir()
+    real = run / "real.bin"
+    real.write_bytes(b"a" * 300)
+    junction_dir = run / "junction_dir"
+    junction_dir.mkdir()
+    (junction_dir / "big.bin").write_bytes(b"b" * 4096)
+    mark_reparse_points(monkeypatch, [junction_dir])
+
+    assert rg.dir_size_bytes(run) == 300
+    assert rg.largest_files_written_since(run, 0.0) == [("real.bin", 300)]
+
+
 # ---------------------------------------------------------------------------
 # DiskBudgetGuard (SETUP-25)
 # ---------------------------------------------------------------------------
@@ -133,7 +151,7 @@ class _FakeProc:
     def __init__(self):
         self._alive = True
         self.killed = False
-        self.pid = 4321
+        self.pid = 4_194_305  # above the kernel's PID limit
 
     def poll(self):
         return None if self._alive else 0
@@ -464,7 +482,6 @@ def test_sim_time_stall_diagnosis_names_the_fixes_that_work():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PDEATHSIG is Linux-only")
 def test_child_death_kwargs_kill_the_simulator_when_its_parent_dies():
     """A sim spawned with these kwargs dies with the run-half that spawned it.
 
@@ -523,7 +540,6 @@ def test_child_death_kwargs_kill_the_simulator_when_its_parent_dies():
             sup.stdout.close()
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PDEATHSIG is Linux-only")
 def test_prctl_is_resolved_once_at_import_in_the_parent():
     """The dlopen must have happened in the parent, never after fork()."""
     # Private seam: `preexec_fn` runs only between fork and exec, so the
@@ -531,7 +547,6 @@ def test_prctl_is_resolved_once_at_import_in_the_parent():
     assert rg._PRCTL is not None
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PDEATHSIG is Linux-only")
 def test_child_death_preexec_never_imports(monkeypatch):
     """``preexec_fn`` runs between fork() and exec() of a THREADED process.
 
@@ -566,7 +581,6 @@ def test_child_death_preexec_never_imports(monkeypatch):
     assert calls == [(rg._PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)]
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PDEATHSIG is Linux-only")
 def test_parent_death_guard_keeps_a_run_whose_parent_is_pid_1(monkeypatch):
     """Booley as a container's first process is a live parent with PID 1."""
     # Private seam: arming PDEATHSIG for real would bind the pytest worker to its parent.
@@ -581,7 +595,6 @@ def test_parent_death_guard_keeps_a_run_whose_parent_is_pid_1(monkeypatch):
     assert armed == [15]
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PDEATHSIG is Linux-only")
 def test_parent_death_guard_exits_when_the_parent_changed_while_arming(monkeypatch):
     """A parent lost between entry and prctl is caught by the one manual check."""
     # Private seam: arming PDEATHSIG for real would bind the pytest worker to its parent.
@@ -617,7 +630,6 @@ def _run_half_state(pid_file: Path, stderr_file: Path) -> str:
     return f"run-half state: {state}; stderr: {stderr!r}"
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PDEATHSIG is Linux-only")
 def test_parent_death_guard_stops_a_real_run_half_when_its_launcher_dies(tmp_path):
     """Unmocked: kill the launcher, and the guarded process under it exits 143."""
     import subprocess
@@ -692,7 +704,6 @@ def test_parent_death_guard_stops_a_real_run_half_when_its_launcher_dies(tmp_pat
             launcher.stdout.close()
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PDEATHSIG is Linux-only")
 def test_parent_death_guard_kills_the_whole_tree(monkeypatch):
     """SIGTERM from the guard tears the registered children down, then exits."""
     import signal

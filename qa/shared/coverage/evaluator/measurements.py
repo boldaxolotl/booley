@@ -1,10 +1,10 @@
 """Independent arithmetic and native-record oracle; never imports Booley."""
 
 import argparse
-import gzip
 import hashlib
 import json
 import re
+import sqlite3
 from collections import Counter
 from fractions import Fraction
 from itertools import pairwise
@@ -22,33 +22,81 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _read_sqlite_points(points_path: Path, manifest: dict, ref: dict) -> list[dict]:
+    conn = sqlite3.connect(f"{points_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        require(meta.get("schema") == "booley.coverage-sqlite/v1", "point schema")
+        require(
+            meta.get("coverage_record_id") == manifest["coverage_record_id"],
+            "Coverage Record binding",
+        )
+        require(meta.get("target_identity") == manifest["target"]["identity"], "Target binding")
+        hits_by_ord: dict[int, dict[str, int]] = {}
+        for ord_id, run_id, hits in conn.execute(
+            "SELECT ordinal, run_id, hits FROM point_hits ORDER BY ordinal, run_id"
+        ):
+            hits_by_ord.setdefault(ord_id, {})[run_id] = hits
+        rows = conn.execute(
+            "SELECT ordinal, point_id, metric, source, start_line, end_line, "
+            "subject_json, collector_native_key, disposition_kind "
+            "FROM points ORDER BY ordinal ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+    points = [
+        {
+            "id": pid,
+            "identity": {
+                "metric": metric,
+                "location": {
+                    "source": src,
+                    "start": {"line": start_line},
+                    "end": {"line": end_line},
+                },
+                "subject": json.loads(subj_json),
+                "collector": {"native_key": native_key},
+            },
+            "disposition": {"kind": disp_kind},
+            "hits_by_run": hits_by_ord.get(ord_id, {}),
+        }
+        for (
+            ord_id,
+            pid,
+            metric,
+            src,
+            start_line,
+            end_line,
+            subj_json,
+            native_key,
+            disp_kind,
+        ) in rows
+    ]
+    require(len(points) == ref["point_count"], "point count mismatch")
+    require(len({p["id"] for p in points}) == len(points), "duplicate points")
+    return points
+
+
 def read_record(path: Path) -> tuple[dict, list[dict]]:
     """Read the bounded public pair and independently verify its integrity."""
     require(path.stat().st_size <= 16 * 1024 * 1024, "manifest size ceiling")
     manifest = json.loads(path.read_text())
     require(manifest["$schema"] == RECORD_SCHEMA, f"expected {RECORD_SCHEMA}")
     ref = manifest["point_store"]
-    require(ref["path"] == "coverage-points.jsonl.gz", "noncanonical point path")
+    require(ref["$schema"] == "booley.coverage-sqlite/v1", "point schema")
+    require(ref["path"] == "coverage.sqlite", "noncanonical point path")
+    require(ref["encoding"] == "sqlite3", "noncanonical point encoding")
     points_path = path.parent / ref["path"]
     require(not points_path.is_symlink(), "symlink point store")
-    require(points_path.stat().st_size <= 256 * 1024 * 1024, "compressed ceiling")
-    compressed = points_path.read_bytes()
-    require(len(compressed) == ref["bytes"], "compressed bytes mismatch")
-    digest = "sha256:" + hashlib.sha256(compressed).hexdigest()
-    require(digest == ref["sha256"], "point digest mismatch")
-    with gzip.open(points_path, "rb") as stream:
-        raw = stream.read(512 * 1024 * 1024 + 1)
-    require(len(raw) <= 512 * 1024 * 1024, "uncompressed ceiling")
-    require(len(raw) == ref["uncompressed_bytes"], "uncompressed bytes mismatch")
-    records = [json.loads(line) for line in raw.splitlines()]
-    header, *points = records
-    require(header["$schema"] == "booley.coverage-points/v2", "point schema")
+    data = points_path.read_bytes()
+    require(len(data) == ref["bytes"], "point bytes mismatch")
     require(
-        header["coverage_record_id"] == manifest["coverage_record_id"], "Coverage Record binding"
+        len(data) >= 100 and data[:16] == b"SQLite format 3\x00" and data[18:20] == b"\x01\x01",
+        "invalid SQLite rollback header",
     )
-    require(header["target_identity"] == manifest["target"]["identity"], "Target binding")
-    require(len(points) == ref["point_count"], "point count mismatch")
-    require(len({p["id"] for p in points}) == len(points), "duplicate points")
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    require(digest == ref["sha256"], "point digest mismatch")
+    points = _read_sqlite_points(points_path, manifest, ref)
     verify_scoring(manifest, points)
     return manifest, points
 

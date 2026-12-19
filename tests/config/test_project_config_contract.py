@@ -9,7 +9,6 @@ import pytest
 from booley.config import project_config
 from booley.config.project_config import (
     load_test_configuration,
-    normalize_configs_toml,
     normalize_tests_toml,
     project_name,
 )
@@ -17,8 +16,8 @@ from booley.config.project_config import (
 
 def _write_toml(work_dir: Path, body: str) -> None:
     project = work_dir / ".booley"
-    project.mkdir(parents=True, exist_ok=True)
-    (project / "booley.toml").write_text(body, encoding="utf-8")
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text(body, encoding="utf-8")
 
 
 class TestProjectName:
@@ -27,16 +26,15 @@ class TestProjectName:
         """The default-name contract assumes no intentional legacy ambient Project override."""
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
         monkeypatch.chdir(tmp_path)
-        reset_cache()
-        yield
-        reset_cache()
 
     def test_missing_toml_uses_default_without_warning(self, tmp_path: Path, caplog):
         assert project_name(tmp_path) == "rtl_project"
         assert not caplog.records
 
-    def test_malformed_toml_logs_checkout_context(self, tmp_path: Path, caplog):
-        _write_toml(tmp_path, "[project\nname = 'broken'")
+    @pytest.mark.parametrize("body", [b"[project\nname = 'broken'", b"[project]\nname = '\xff'"])
+    def test_malformed_toml_logs_checkout_context(self, tmp_path: Path, caplog, body: bytes):
+        _write_toml(tmp_path, "")
+        (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(body)
 
         with caplog.at_level(logging.WARNING, logger="booley.config.project_config"):
             assert project_name(tmp_path) == "rtl_project"
@@ -44,44 +42,24 @@ class TestProjectName:
         assert str(tmp_path) in caplog.text
         assert "could not read Project name" in caplog.text
 
+    def test_name_with_nul_is_unset(self, tmp_path: Path):
+        _write_toml(tmp_path, '[project]\nname = "a\\u0000b"\n')
 
-def test_configs_toml_resolves_shared_test_list():
-    configs = normalize_configs_toml(
-        {
-            "test_lists": {"rv_tests": ["smoke", "full"]},
-            "fast": {"defines": [], "test_list": "rv_tests"},
-            "slow": {"defines": [], "tests": ["nightly"]},
-        }
-    )
-
-    assert configs == {
-        "fast": {"defines": [], "tests": ["smoke", "full"]},
-        "slow": {"defines": [], "tests": ["nightly"]},
-    }
+        assert project_name(tmp_path) == "rtl_project"
 
 
 @pytest.mark.parametrize(
-    ("normalize", "section", "match"),
+    ("section", "match"),
     [
-        (normalize_configs_toml, {"defines": [], "test_list": "missing"}, "unknown test list"),
-        (normalize_tests_toml, {"test_list": "missing"}, "unknown test list"),
-        (
-            normalize_configs_toml,
-            {"defines": [], "tests": ["smoke"], "test_list": "rv_tests"},
-            "both tests and test_list",
-        ),
-        (
-            normalize_tests_toml,
-            {"tests": ["smoke"], "test_list": "rv_tests"},
-            "both tests and test_list",
-        ),
-        (normalize_tests_toml, {"tests": [1, 2]}, "must be list"),
+        ({"test_list": "missing"}, "unknown test list"),
+        ({"tests": ["smoke"], "test_list": "rv_tests"}, "both tests and test_list"),
+        ({"tests": [1, 2]}, "must be list"),
     ],
-    ids=["configs-unknown", "tests-unknown", "configs-both", "tests-both", "non-string"],
+    ids=["unknown", "both", "non-string"],
 )
-def test_shared_test_list_refusals(normalize, section, match):
+def test_shared_test_list_refusals(section, match):
     with pytest.raises(ValueError, match=match):
-        normalize({"test_lists": {"rv_tests": ["smoke"]}, "fast": section})
+        normalize_tests_toml({"test_lists": {"rv_tests": ["smoke"]}, "fast": section})
 
 
 class TestTestsTomlNameRules:
@@ -138,27 +116,31 @@ class TestTestsTomlNameRules:
 
     def test_explicit_checkout_read_path_applies_the_rules(self, tmp_path: Path):
         project = tmp_path / ".booley"
-        project.mkdir()
-        (project / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-        (project / "tests.toml").write_text('[sim]\ntests = ["default"]\n', encoding="utf-8")
+        (project / "config").mkdir(parents=True, exist_ok=True)
+        (project / "config" / "booley.toml").write_text(
+            '[project]\nname = "demo"\n', encoding="utf-8"
+        )
+        (project / "config" / "tests.toml").write_text(
+            '[sim]\ntests = ["default"]\n', encoding="utf-8"
+        )
         with pytest.raises(ValueError, match=r"tests\.toml \[sim\]\.tests: .*reserved"):
             load_test_configuration(tmp_path)
 
     def test_active_project_read_path_applies_the_rules(self, tmp_path: Path, monkeypatch):
         project = tmp_path / ".booley"
-        project.mkdir()
-        (project / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-        (project / "tests.toml").write_text('[sim]\ntests = ["a+b"]\n', encoding="utf-8")
+        (project / "config").mkdir(parents=True, exist_ok=True)
+        (project / "config" / "booley.toml").write_text(
+            '[project]\nname = "demo"\n', encoding="utf-8"
+        )
+        (project / "config" / "tests.toml").write_text(
+            '[sim]\ntests = ["a+b"]\n', encoding="utf-8"
+        )
         monkeypatch.setenv("BOOLEY_DIR", str(project))
         monkeypatch.chdir(tmp_path)
         # private: no public function empties the memoized Project configuration
         monkeypatch.setattr(project_config, "_CONFIG_CACHE", None)
-        reset_cache()
-        try:
-            with pytest.raises(ValueError, match=r"tests\.toml \[sim\]\.tests: .*'\+'"):
-                _ = project_config.TEST_NAMES
-        finally:
-            reset_cache()
+        with pytest.raises(ValueError, match=r"tests\.toml \[sim\]\.tests: .*'\+'"):
+            _ = project_config.TEST_NAMES
 
 
 class TestTestsTomlClosedKeySet:
@@ -186,15 +168,6 @@ class TestTestsTomlClosedKeySet:
     def test_unknown_key_names_the_qualified_target_section(self):
         with pytest.raises(ValueError, match=r"tests\.toml \[lib:ip:port#sim\] has unknown key"):
             normalize_tests_toml({"lib:ip:port#sim": {"plusargs": ["+a"]}})
-
-    def test_legacy_configs_toml_keeps_free_form_sections(self):
-        raw = {
-            "test_lists": {"any": ["a+b", "default"]},
-            "default": {"defines": [], "test_list": "any", "tb_top": "tb"},
-        }
-        assert normalize_configs_toml(raw) == {
-            "default": {"defines": [], "tb_top": "tb", "tests": ["a+b", "default"]},
-        }
 
 
 def _section(**keys: object) -> dict[str, object]:
@@ -400,6 +373,8 @@ class TestShippedTestsTemplate:
         assert sections["sim_dut"]["tests"] == ["reset", "basic", "stress"]
 
     def test_commented_seed_and_variant_examples_load_when_enabled(self):
+        from booley.flows.target_test_plan import build_target_test_plan
+
         text = self._TEMPLATE.read_text(encoding="utf-8")
         for example in (
             '# seed = "+seed={seed}"',
@@ -409,9 +384,18 @@ class TestShippedTestsTemplate:
             '# short = ["+iters=1000"]',
             '# soak  = ["+iters=100000"]',
             '# fault = { args = ["+err_rate=5"], env = { FAULT_MODE = "1" } }',
+            "# [sim_cocotb]",
+            '# tests = ["test_reset", "test_count", "test_overflow"]',
+            '# skip = ["test_known_hang"]',
+            "# [sim_cocotb.variants.test_reset]",
+            '# default = "plain"',
+            "# plain = []",
         ):
             assert text.count(example) == 1, example
             text = text.replace(example, example.removeprefix("# "))
+        xinit = '# xinit = ["+verilator+rand+reset+2"]'
+        assert text.count(xinit) == 2
+        text = text.replace(xinit, xinit.removeprefix("# "))
         # The Variant table must follow the [sim_dut] keys it belongs to.
         head, variants = text.split("[sim_dut.variants.stress]")
         table, rest = variants.split("[sim_fast]")
@@ -425,7 +409,12 @@ class TestShippedTestsTemplate:
             "fault",
             "short",
             "soak",
+            "xinit",
         ]
+        plan = build_target_test_plan(
+            "sim_cocotb", sections["sim_cocotb"], adapter="cocotb", eda_tool="verilator"
+        )
+        assert [v.name for v in plan.variant_tables[0].variants] == ["plain", "xinit"]
 
 
 class TestSelectTemplateValidation:
@@ -474,6 +463,3 @@ class TestEnvTableValidation:
             f"tests.toml [k].env key {name!r} is not a valid environment variable "
             "name ([A-Za-z_][A-Za-z0-9_]*)"
         )
-
-
-from booley.runtime.booley_dir import reset_cache

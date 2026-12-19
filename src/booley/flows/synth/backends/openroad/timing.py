@@ -9,7 +9,6 @@ area are available; there is no logical-netlist timing fallback.
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 from typing import NamedTuple
 
@@ -18,6 +17,7 @@ from booley.flows.synth.timing import StaTimingConfig
 
 from .reporting import (
     constraint_check_tcl,
+    hold_timing_tcl,
     path_clocks_tcl,
     perclock_timing_tcl,
     reg2reg_timing_tcl,
@@ -41,11 +41,6 @@ _DONT_USE = "CLKBUF_* AOI211_X1 OAI211_X1"
 # utilization-only fallback retains its historical formula.
 _GP_PAD_SITES = 1
 
-_AREA_RE = re.compile(
-    r"Design\s+area\s+([\d.]+)\s*um?\^2\s+([\d.]+)\s*%\s*utilization",
-    re.IGNORECASE,
-)
-
 
 class OpenRoadPdk(NamedTuple):
     """Physical files the OpenROAD timing engine needs alongside the liberty."""
@@ -60,7 +55,7 @@ def openroad_pdk_paths() -> OpenRoadPdk:
 
     Root mirrors :func:`syn_core.resolve_liberty`: ``$PRJ_LIB_DIR`` if set, else
     the platform default lib dir (``/opt/pdk``); files live under
-    ``<root>/nangate45/``. The generated make recipe probes their presence.
+    ``<root>/nangate45/``. The Flow checks their presence before OpenROAD runs.
     """
     root = Path(os.environ.get("PRJ_LIB_DIR") or DEFAULT_LIB_DIR)
     pdk_dir = root / "nangate45"
@@ -123,8 +118,8 @@ def _repair_setup_command(config: StaTimingConfig) -> str:
 def _pre_repair_snapshot_tcl(config: StaTimingConfig, pre_rpt: str, pre_csv: str) -> str:
     """Tcl snapshotting the placed (pre-repair) STA, or ``""`` when repair is off.
 
-    ADR 0029 D2 (pre-repair salvage): when repair_timing runs, snapshot the
-    placed (pre-repair) STA first — to its own pre_repair.{rpt,csv} + a
+    Pre-repair salvage: when repair_timing runs, snapshot the placed
+    (pre-repair) STA first — to its own pre_repair.{rpt,csv} + a
     distinct STA_PRE_REPAIR_WORST_SLACK_NS marker, flushed immediately. If the
     repair stage then stalls/errors/is-killed, file-based interpretation
     salvages these numbers instead of losing the whole run. Distinct marker
@@ -154,6 +149,36 @@ def _pre_repair_snapshot_tcl(config: StaTimingConfig, pre_rpt: str, pre_csv: str
     )
 
 
+def _sta_report_tcl(report_dir: Path, count: int) -> str:
+    """Tcl emitting final setup, hold, per-clock, reg->reg, and constraint reports."""
+    rpt = (report_dir / "overall.rpt").as_posix()
+    csv = (report_dir / "overall.csv.rpt").as_posix()
+    hold_rpt = (report_dir / "hold.rpt").as_posix()
+    reg2reg_rpt = (report_dir / "reg2reg.rpt").as_posix()
+    worst_clocks_block = path_clocks_tcl("STA_WORST_CLOCKS", "[lindex $paths 0]")
+    return (
+        f"set paths [find_timing_paths -path_delay max -sort_by_slack -group_path_count {count}]\n"
+        f"set csv_out [open {{{csv}}} w]\n"
+        "set slacks {}\n"
+        f"foreach path [lrange $paths 0 {count - 1}] {{\n"
+        "  set startpoint_name [get_property [get_property $path startpoint] full_name]\n"
+        "  set endpoint_name [get_property [get_property $path endpoint] full_name]\n"
+        "  set slack [get_property $path slack]\n"
+        '  puts $csv_out [format "%s,%s,%.6f" $startpoint_name $endpoint_name $slack]\n'
+        "  lappend slacks $slack\n"
+        "}\n"
+        "close $csv_out\n"
+        "if {[llength $slacks] > 0} {\n"
+        '  puts [format "STA_WORST_SLACK_NS: %.6f" [lindex $slacks 0]]\n'
+        f"{worst_clocks_block}}}\n"
+        + top_paths_report_tcl("slacks", count, rpt)
+        + hold_timing_tcl(hold_rpt, report_paths=count)
+        + perclock_timing_tcl()
+        + reg2reg_timing_tcl(reg2reg_rpt, report_paths=count)
+        + constraint_check_tcl(report_dir)
+    )
+
+
 def write_openroad_script(
     design_name: str,
     liberty: Path,
@@ -175,9 +200,10 @@ def write_openroad_script(
     controlled by ``config.repair_timing`` and ``config.repair_hold``. No
     trailing ``exit`` — the
     ``-exit`` flag preserves the nonzero-on-error semantics required by
-    physical mode. Reports land at stable ``overall{,.csv}.rpt`` paths and list
-    the worst ``config.report_paths`` setup paths, worst first; the
-    ``STA_*_SLACK_NS`` markers stay the single worst path's slack.
+    physical mode. Reports land at stable ``overall{,.csv}.rpt`` and
+    ``hold.rpt`` paths and list the worst ``config.report_paths`` setup and
+    hold paths, worst first; the ``STA_*_SLACK_NS`` markers stay the single
+    worst path's slack.
     """
     script_path = work_dir / "run_openroad.tcl"
     util = config.utilization_pct
@@ -186,18 +212,10 @@ def write_openroad_script(
         if config.placement_density is not None
         else min(0.80, util / 100.0 + 0.25)
     )
-    # cwd-relative, NOT work_dir-absolute: the boundary recipe runs OpenROAD
-    # under `make -C work_dir`. Keeping this relative also makes the generated
+    # cwd-relative, NOT work_dir-absolute: the Flow runs OpenROAD in work_dir. Keeping this relative also makes the generated
     # plan relocatable within the Sandbox workspace.
     out_verilog = f"openroad_{design_name}.v"
-    rpt = (report_dir / "overall.rpt").as_posix()
-    csv = (report_dir / "overall.csv.rpt").as_posix()
-    count = config.report_paths
-    reg2reg_block = reg2reg_timing_tcl((report_dir / "reg2reg.rpt").as_posix(), report_paths=count)
-    final_report_block = top_paths_report_tcl("slacks", count, rpt)
-    perclock_block = perclock_timing_tcl()
-    worst_clocks_block = path_clocks_tcl("STA_WORST_CLOCKS", "[lindex $paths 0]")
-
+    sta_report_block = _sta_report_tcl(report_dir, config.report_paths)
     repair_timing_line = _repair_timing_tcl(config)
     pre_rpt = (report_dir / "pre_repair.rpt").as_posix()
     pre_csv = (report_dir / "pre_repair.csv.rpt").as_posix()
@@ -244,21 +262,7 @@ estimate_parasitics -placement
 {pre_repair_block}{repair_timing_line}puts "BOOLEY_STAGE: sta_report"
 report_design_area
 {_INSTANCE_COUNT_LINE}write_verilog {{{out_verilog}}}
-set paths [find_timing_paths -path_delay max -sort_by_slack -group_path_count {count}]
-set csv_out [open {{{csv}}} w]
-set slacks {{}}
-foreach path [lrange $paths 0 {count - 1}] {{
-  set startpoint_name [get_property [get_property $path startpoint] full_name]
-  set endpoint_name [get_property [get_property $path endpoint] full_name]
-  set slack [get_property $path slack]
-  puts $csv_out [format "%s,%s,%.6f" $startpoint_name $endpoint_name $slack]
-  lappend slacks $slack
-}}
-close $csv_out
-if {{[llength $slacks] > 0}} {{
-  puts [format "STA_WORST_SLACK_NS: %.6f" [lindex $slacks 0]]
-{worst_clocks_block}}}
-{final_report_block}{perclock_block}{reg2reg_block}{constraint_check_tcl(report_dir)}""".lstrip()
+{sta_report_block}""".lstrip()
     script_path.write_text(script, encoding="utf-8")
     return script_path
 
@@ -272,31 +276,3 @@ def _tcl_quoted(value: str) -> str:
         .replace("[", "\\[")
         .replace("]", "\\]")
     )
-
-
-def parse_openroad_area(text: str) -> tuple[float | None, float | None]:
-    """Parse ``report_design_area`` output → (area_um2, utilization_pct).
-
-    Accepts both the legacy ``u^2`` unit and 26Q3's ``um^2`` spelling. Returns
-    ``(None, None)`` when the line is absent or unparseable.
-    """
-    m = _AREA_RE.search(text)
-    if not m:
-        return None, None
-    try:
-        return float(m.group(1)), float(m.group(2))
-    except ValueError:
-        return None, None
-
-
-def _print_openroad_area_markers(stdout: str) -> None:
-    """Print the informational OPENROAD_DESIGN_AREA_UM2/UTILIZATION_PCT markers.
-
-    Placed area is independent of the timing path group, so it is printed
-    even when only reg->reg (or nothing) timing surfaced.
-    """
-    area_um2, utilization_pct = parse_openroad_area(stdout)
-    if area_um2 is not None:
-        print(f"OPENROAD_DESIGN_AREA_UM2: {area_um2:.3f}")
-    if utilization_pct is not None:
-        print(f"OPENROAD_UTILIZATION_PCT: {utilization_pct:.3f}")

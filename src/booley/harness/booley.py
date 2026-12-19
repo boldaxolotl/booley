@@ -2,10 +2,9 @@
 """booley -- CLI entry point for the Booley RTL development harness.
 
 Subcommands:
-    chat      Open the Project's default (or --cli chosen) Agent CLI
-    worktree  Create, list, remove, or clean up linked worktrees (paired or snapshot Project inputs)
+    worktree  Prepare a linked worktree made with Git or T3 Code
     cheat     Print quick-reference cheatsheet
-    coverage  List uncovered coverage points of a finished coverage run
+    coverage  List uncovered coverage points or convert waiver files
     doctor    Run environment health checks
     bootstrap Prepare Project-independent host resources
     init      Initialize a Project
@@ -27,23 +26,23 @@ import sys
 import textwrap
 import warnings
 from collections.abc import Callable
-from contextlib import nullcontext
 from datetime import UTC
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from booley.config.agent import AGENT_CLIS
-from booley.config.feature_flags import FeatureConfigError, enabled_features, feature_enabled
-from booley.config.retired import RetiredConfigError, refuse_retired_config
-from booley.core.egress_modes import EGRESS_MODES
-from booley.feedback import cli as feedback_cli
-from booley.harness import (
-    cheatsheet,
-    coverage_cli,
-    resources_cli,
-    upgrade_cli,
+from booley.config.feature_flags import (
+    FeatureConfigError,
+    enabled_features,
+    feature_enabled,
+    readable_features,
 )
+from booley.config.retired import RetiredConfigError, refuse_retired_config
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.egress_modes import EGRESS_MODES
+from booley.harness import cheatsheet, coverage_cli, resources_cli, upgrade_cli
 from booley.harness.setup import cleanup_cli
 from booley.harness.terminal_status import MAX_WIDTH, section_header
 from booley.harness.worktree_cmd import add_subparser as add_worktree_subparser
@@ -51,7 +50,6 @@ from booley.harness.worktree_cmd import run as run_worktree
 from booley.presentation.terminal_table import render_table, width_budget
 from booley.projects import cli as project_inventory_cli
 from booley.runtime import runtime_context
-from booley.runtime.booley_dir import own_booley_dir
 from booley.runtime.docs_links import docs_url
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.paths import cheatsheet_path
@@ -64,7 +62,7 @@ if TYPE_CHECKING:
     # Type-only: keep the MCP tool registry (and endpoint packages it leads to) out
     # of the import path of every `booley` invocation.
     from booley.mcp.registry import McpToolInfo
-    from booley.runtime.session_admission import Sandbox
+    from booley.runtime.session import PairingLink, RelayStart, Sandbox
     from booley.targets.target_surface import TargetDetailPayload
 
 # --- Constants ---
@@ -86,17 +84,17 @@ class CommandLocation(Enum):
 COMMAND_LOCATIONS = {
     "help": CommandLocation.EITHER,
     "dashboard": CommandLocation.SESSION_RUNTIME,
-    "chat": CommandLocation.SESSION_RUNTIME,
     "worktree": CommandLocation.SESSION_RUNTIME,
     "cheat": CommandLocation.EITHER,
     "coverage": CommandLocation.EITHER,
-    "doctor": CommandLocation.EITHER,
+    "doctor": CommandLocation.SESSION_RUNTIME,
     "bootstrap": CommandLocation.HOST,
     "init": CommandLocation.EITHER,
     "eda": CommandLocation.HOST,
     "auth": CommandLocation.HOST,
     "session": CommandLocation.HOST,
     "projects": CommandLocation.HOST,
+    "host": CommandLocation.HOST,
     "upgrade": CommandLocation.EITHER,
     "targets": CommandLocation.EITHER,
     "resources": CommandLocation.EITHER,
@@ -104,11 +102,10 @@ COMMAND_LOCATIONS = {
     "specialist": CommandLocation.SESSION_RUNTIME,
     "measure": CommandLocation.SESSION_RUNTIME,
     "review": CommandLocation.SESSION_RUNTIME,
-    "feedback": CommandLocation.EITHER,
     "cleanup": CommandLocation.EITHER,
 }
 
-_HIDDEN_COMMANDS = frozenset({"feedback", "cleanup", "upgrade", "session", "shell"})
+_HIDDEN_COMMANDS = frozenset({"cleanup", "upgrade", "session", "shell"})
 _COMMAND_LOCATION_ORDER = {
     CommandLocation.SESSION_RUNTIME: 0,
     CommandLocation.EITHER: 1,
@@ -122,13 +119,11 @@ class ProjectBinding(Enum):
     REQUIRED = "required"
     INDEPENDENT = "independent"
     OPTIONAL = "optional"
-    FEEDBACK = "source-feedback"
 
 
 COMMAND_PROJECT_BINDINGS = {
     "help": ProjectBinding.INDEPENDENT,
     "dashboard": ProjectBinding.REQUIRED,
-    "chat": ProjectBinding.REQUIRED,
     "worktree": ProjectBinding.REQUIRED,
     "cheat": ProjectBinding.OPTIONAL,
     "coverage": ProjectBinding.INDEPENDENT,
@@ -139,6 +134,7 @@ COMMAND_PROJECT_BINDINGS = {
     "auth": ProjectBinding.OPTIONAL,
     "session": ProjectBinding.REQUIRED,
     "projects": ProjectBinding.INDEPENDENT,
+    "host": ProjectBinding.REQUIRED,
     "upgrade": ProjectBinding.REQUIRED,
     "targets": ProjectBinding.REQUIRED,
     "resources": ProjectBinding.REQUIRED,
@@ -146,7 +142,6 @@ COMMAND_PROJECT_BINDINGS = {
     "specialist": ProjectBinding.REQUIRED,
     "measure": ProjectBinding.REQUIRED,
     "review": ProjectBinding.REQUIRED,
-    "feedback": ProjectBinding.FEEDBACK,
     "cleanup": ProjectBinding.REQUIRED,
     "shell": ProjectBinding.REQUIRED,
 }
@@ -160,6 +155,10 @@ RETIRED_COMMAND_POINTERS = {
 
 # Command word -> the Feature Flag that hides it (ADR 0095).
 GATED_COMMANDS: dict[str, str] = {"review": "reviewed-commits"}
+
+# The diagnostic commands: dispatch lets them report a problem other commands refuse on.
+# `host` has one subcommand, `doctor`; a second one would need its own entry rules.
+_DOCTOR_COMMANDS = frozenset({"doctor", "host"})
 
 
 def _gated_off(command: str, features: frozenset[str]) -> bool:
@@ -193,18 +192,10 @@ def _command_project_binding(command: str, args: argparse.Namespace) -> ProjectB
     # `cheat --metrics` lists the selected Project's Targets, so it needs one.
     if command == "cheat" and getattr(args, "metrics", False) and not _cheat_lists_sections(args):
         return ProjectBinding.REQUIRED
+    # The path names the worktree, which may sit outside any Project (nothing to do then).
+    if command == "worktree" and getattr(args, "worktree_command", None) == "prepare":
+        return ProjectBinding.INDEPENDENT
     return command_project_bindings()[command]
-
-
-class _RetiredEdaToolOptionAction(argparse.Action):
-    """Reject retired scaffold flags with their canonical EDA-tool spelling."""
-
-    def __call__(self, parser, namespace, values, option_string=None) -> None:
-        replacement = {
-            "--sim-tool": "--sim-eda-tool",
-            "--lint-tool": "--lint-eda-tool",
-        }[str(option_string)]
-        parser.error(f"{option_string} is retired; use {replacement}")
 
 
 class _RootHelpAction(argparse.Action):
@@ -221,9 +212,9 @@ class _RootHelpAction(argparse.Action):
     def __call__(
         self,
         parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: Any,
-        option_string: str | None = None,
+        namespace: argparse.Namespace,  # noqa: ARG002 — argparse.Action.__call__ signature
+        values: Any,  # noqa: ARG002 — argparse.Action.__call__ signature
+        option_string: str | None = None,  # noqa: ARG002 — argparse.Action.__call__ signature
     ) -> None:
         self._root_parser.print_help()
         parser.exit()
@@ -296,7 +287,7 @@ def _baked_identity() -> tuple[str, str]:
     A wheel install has no adjacent ``.git``, so without the stamp every image
     would report a bare ``booley 0.1.0`` — leaving no way to confirm which
     commit was actually baked, which is exactly what the freshness check asks
-    you to verify (F-5). ``booley.runtime.build_stamp.write_build_stamp``
+    you to verify (F-5). ``booley.runtime.images.build_stamp.write_build_stamp``
     writes this module just before building the wheel; it is generated, not
     tracked. Unknown parts are ``""``: an older stamp has no ``COMMIT_TIME``.
     """
@@ -304,10 +295,7 @@ def _baked_identity() -> tuple[str, str]:
         from booley import _build_commit  # type: ignore[attr-defined]
     except ImportError:
         return "", ""
-    return (
-        getattr(_build_commit, "COMMIT", ""),
-        getattr(_build_commit, "COMMIT_TIME", ""),
-    )
+    return (getattr(_build_commit, "COMMIT", ""), getattr(_build_commit, "COMMIT_TIME", ""))
 
 
 def _code_identity() -> tuple[str, str]:
@@ -327,7 +315,7 @@ def _code_identity() -> tuple[str, str]:
 
 def _utc_date(timestamp: str) -> str:
     """UTC ``YYYY-MM-DD`` of an ISO-8601 *timestamp*, or ``""`` when unparseable."""
-    from booley.runtime.timefmt import parse_timestamp
+    from booley.core.timefmt import parse_timestamp
 
     try:
         return parse_timestamp(timestamp).astimezone(UTC).date().isoformat()
@@ -361,9 +349,9 @@ class _PrintVersion(argparse.Action):
     def __call__(
         self,
         parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: Any,
-        option_string: str | None = None,
+        namespace: argparse.Namespace,  # noqa: ARG002 — argparse.Action.__call__ signature
+        values: Any,  # noqa: ARG002 — argparse.Action.__call__ signature
+        option_string: str | None = None,  # noqa: ARG002 — argparse.Action.__call__ signature
     ) -> None:
         sys.stdout.write(_version_string() + "\n")
         parser.exit()
@@ -375,14 +363,7 @@ def _install_project_options(parser: argparse.ArgumentParser) -> None:
 
     def install(node, route):
         dest = "_cli_project_" + "_".join(route or ("root",))
-        add_project_option(node, dest, cheat=route == ("cheat",))
-        if route and route[0] == "feedback":
-            for option in ("-C", "--project"):
-                default = " (default: discover from cwd)" if option == "-C" else ""
-                node._option_string_actions[option].help = (
-                    f"Select the checkout for feedback context{default}; in the Sandbox, "
-                    "this does not move the shared Project Findings Log"
-                )
+        add_project_option(node, dest)
         for action in node._actions:
             if isinstance(action, argparse._SubParsersAction):
                 for name, child in action.choices.items():
@@ -398,9 +379,7 @@ def _install_project_options(parser: argparse.ArgumentParser) -> None:
 def _resolve_cli_selection(args: argparse.Namespace) -> Path:
     from booley.flows.cli_selection import resolve_selection
 
-    selection = args._cli_selection
-    root = resolve_selection(selection.value, legacy=selection.legacy)
-    return root
+    return resolve_selection(args._cli_selection.value)
 
 
 def _extract_endpoint_selection(parser, args) -> None:
@@ -416,17 +395,19 @@ def _extract_endpoint_selection(parser, args) -> None:
     # A superset of the tokens that can reach a selector, including short clusters
     # such as -qC../b; a false positive only costs one probe parse.
     if not any(
-        token.split("=", 1)[0] in {"--project", "--work-dir"}
+        token.split("=", 1)[0] == "--project"
         or (token.startswith("-") and not token.startswith("--") and "C" in token)
         for token in tail
     ):
         return
     from booley.mcp.registry import discover_mcp_tools
-    from booley.targets.flow_names import canonical
 
-    name = canonical(args.endpoint_name) if args.command == "flow" else args.endpoint_name
     info = next(
-        (item for item in discover_mcp_tools() if item.name == name and item.kind == args.command),
+        (
+            item
+            for item in discover_mcp_tools()
+            if item.name == args.endpoint_name and item.kind == args.command
+        ),
         None,
     )
     if info is None:
@@ -460,7 +441,26 @@ def _outer_endpoint_selection(args: argparse.Namespace) -> bool:
     return hasattr(args, "_cli_selection") and not getattr(args, "_cli_tail_selection", False)
 
 
-def _invoke_endpoint(endpoint, argv, args, **kwargs) -> int:
+def _refuse_disabled_override_flow(endpoint: object, project_root: Path) -> int | None:
+    """Refuse a disabled Custom Flow whose entrypoint bypasses the shared lifecycle."""
+    from booley.config.flow_enablement import FlowConfigError, flow_enabled
+    from booley.core.booley_layout import BooleyLayoutError
+    from booley.flows.base import BooleyFlow
+
+    if not isinstance(endpoint, BooleyFlow):
+        return None
+    try:
+        enabled = flow_enabled(endpoint.name, project_root)
+    except (FlowConfigError, BooleyLayoutError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if not enabled:
+        print(endpoint._disabled_outcome().report_text, file=sys.stderr)
+        return 2
+    return None
+
+
+def _invoke_endpoint(endpoint, argv, args, project_root: Path, **kwargs) -> int:
     from booley.flows.cli_selection import CliInvocation
     from booley.harness.endpoint_help import supports_shared_cli
 
@@ -474,16 +474,17 @@ def _invoke_endpoint(endpoint, argv, args, **kwargs) -> int:
             file=sys.stderr,
         )
         return 2
+    if not supported:
+        refusal = _refuse_disabled_override_flow(endpoint, project_root)
+        if refusal is not None:
+            return refusal
     endpoint._cli_invocation = CliInvocation(project=selected)
     return endpoint.main(argv, **kwargs)
 
 
 _MIN_WRAP_WIDTH = 11
 _ROOT_DESCRIPTION = "Booley — RTL development harness."
-_ROOT_FOOTER = (
-    "Run bare `booley` on the host for help, or inside the Sandbox to open this "
-    "Project's default Agent CLI. See `booley cheat --skills` for guided agent workflows."
-)
+_ROOT_FOOTER = "See `booley cheat --skills` for guided agent workflows."
 
 
 def _help_width() -> int:
@@ -510,19 +511,6 @@ class _RootHelpFormatter(argparse.RawDescriptionHelpFormatter):
 
     def __init__(self, prog: str) -> None:
         super().__init__(prog, width=_help_width())
-
-
-_SESSION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}")
-
-
-def _session_name(value: str) -> str:
-    """Validate a `--name` label (argparse ``type=``): the trimmed text, or a usage error."""
-    name = value.strip()
-    if _SESSION_NAME.fullmatch(name) is None:
-        raise argparse.ArgumentTypeError(
-            "use 1-32 letters, digits, spaces, '.', '_' or '-', starting with a letter or digit"
-        )
-    return name
 
 
 def _build_parser(features: frozenset[str] = frozenset()) -> argparse.ArgumentParser:
@@ -576,30 +564,19 @@ def _build_parser(features: frozenset[str] = frozenset()) -> argparse.ArgumentPa
 
 
 def _add_dashboard_subparser(sub: argparse._SubParsersAction) -> None:
+    from booley.core.sandbox_layout import DASHBOARD_PORT
+
     dashboard = sub.add_parser(
         "dashboard",
-        help="Open the Sandbox Dashboard",
-        description=(
-            "Open the Sandbox Dashboard: sessions, Jobs and Targets, and Run to start a Booley "
-            "Flow. With --web, serve each worktree's Jobs as a web page and JSON "
-            "instead."
-        ),
-    )
-    attach = dashboard.add_mutually_exclusive_group()
-    attach.add_argument("--attach-policy", action="store_true", help=argparse.SUPPRESS)
-    attach.add_argument("--on-attach", action="store_true", help=argparse.SUPPRESS)
-    attach.add_argument(
-        "--web",
-        action="store_true",
-        help="Serve each worktree's Jobs page and JSON on 127.0.0.1 instead of opening the "
-        "terminal Dashboard",
+        help="Serve the web Dashboard",
+        description="Serve each worktree's Dashboard page and its JSON on 127.0.0.1 until stopped.",
     )
     dashboard.add_argument(
         "--port",
         type=_tcp_port,
         default=None,
         metavar="PORT",
-        help="Port of --web (default: 8090)",
+        help=f"Port to serve on (default: {DASHBOARD_PORT})",
     )
 
 
@@ -629,22 +606,9 @@ def _describe_commands(
     parser.epilog = "\n".join(_wrap(_ROOT_FOOTER, width))
 
 
-def _project_root_parent(dest: str) -> argparse.ArgumentParser:
-    """A reusable ``--project-root``/``-p`` alias owned by one subcommand route."""
-    from booley.flows.cli_arguments import add_project_root_alias
-
-    parent = argparse.ArgumentParser(add_help=False)
-    add_project_root_alias(parent, dest, short=True)
-    return parent
-
-
 def _add_cheat_subparser(sub) -> None:
     """Add the `cheat` subparser: one `--<section>` flag per cheatsheet section."""
-    from booley.flows.cli_selection import ProjectHelpFormatter
-
-    cheat_p = sub.add_parser(
-        "cheat", help="Print quick-reference cheatsheet", formatter_class=ProjectHelpFormatter
-    )
+    cheat_p = sub.add_parser("cheat", help="Print quick-reference cheatsheet")
     cheat_sections = cheat_p.add_argument_group(
         "sections", "Print only these sections (combinable; default: list section flags)"
     )
@@ -663,19 +627,17 @@ def _add_cheat_subparser(sub) -> None:
 
 
 def _add_auth_subparser(sub) -> None:
-    """Add the host credential-management command."""
-    auth_p = sub.add_parser(
-        "auth", help="Mint + store the agent's long-lived auth token (claude setup-token)"
-    )
+    """Add the credential-management and auth-status command."""
+    auth_p = sub.add_parser("auth", help="Store an API key for Codex or report agent auth status")
     auth_p.add_argument(
         "--cli",
         dest="app",
         choices=AGENT_CLIS,
         default=None,
         help=(
-            "Agent CLI (credential changes default to claude; "
-            "status reports this CLI only, else every Agent CLI the Project allows, "
-            "default first, or both outside a Project)"
+            "Agent CLI (use --cli codex to store or clear a Codex API key; "
+            "status reports this CLI only, else every Agent CLI the Sandbox offers, "
+            "Claude first)"
         ),
     )
     # Historical spelling of --cli: same dest, so both parse identically.
@@ -691,14 +653,8 @@ def _add_auth_subparser(sub) -> None:
     )
 
 
-def _add_doctor_subparser(sub) -> None:
-    """Add setup and environment diagnostics."""
-    doctor_p = sub.add_parser(
-        "doctor",
-        help="Run setup and environment health checks [may invoke provider probe]",
-        parents=[_project_root_parent("_cli_project_doctor")],
-        description="Check setup and environment health. Deep checks may invoke a Specialist provider authorization and memory probe unless skipped.",
-    )
+def _add_report_mode_arguments(doctor_p) -> None:
+    """Add Doctor's output modes."""
     output = doctor_p.add_mutually_exclusive_group()
     output.add_argument("--verbose", "-v", action="store_true")
     output.add_argument(
@@ -706,6 +662,30 @@ def _add_doctor_subparser(sub) -> None:
         action="store_true",
         help="Hide successful check rows while preserving findings and final counts",
     )
+
+
+def _add_host_subparser(sub) -> None:
+    """Add the host-only diagnostics group."""
+    help_text = "Check host readiness for the Sandbox without changing it"
+    host_p = sub.add_parser("host", help=help_text, description=f"{help_text}.")
+    host_sub = host_p.add_subparsers(dest="host_command", required=True)
+    doctor_p = host_sub.add_parser(
+        "doctor",
+        help=help_text,
+        description="Check host, Docker, Sandbox Image and Sandbox Issuance readiness. "
+        "It changes nothing and never starts the Sandbox.",
+    )
+    _add_report_mode_arguments(doctor_p)
+
+
+def _add_doctor_subparser(sub) -> None:
+    """Add setup and environment diagnostics."""
+    doctor_p = sub.add_parser(
+        "doctor",
+        help="Run setup and environment health checks [may invoke provider probe]",
+        description="Check setup and environment health. Deep checks may invoke a Specialist provider authorization and memory probe unless skipped.",
+    )
+    _add_report_mode_arguments(doctor_p)
     doctor_p.add_argument(
         "--deep",
         action="store_true",
@@ -758,14 +738,12 @@ def _add_init_scaffold_arguments(init_p) -> None:
         choices=("verilator", "icarus"),
         help="Scaffold simulator (default: verilator)",
     )
-    init_p.add_argument("--sim-tool", action=_RetiredEdaToolOptionAction, help=argparse.SUPPRESS)
     init_p.add_argument(
         "--tb-style",
         choices=("sv", "cocotb"),
         help="Scaffold: testbench style (default sv; cocotb is sandbox-sim only)",
     )
     _add_init_lint_arguments(init_p)
-    init_p.add_argument("--lint-tool", action=_RetiredEdaToolOptionAction, help=argparse.SUPPRESS)
     init_p.add_argument(
         "--asic",
         action=argparse.BooleanOptionalAction,
@@ -782,12 +760,6 @@ def _add_init_scaffold_arguments(init_p) -> None:
         metavar="PART",
         help="Scaffold: enable fpga for this Vivado part (default off)",
     )
-    init_p.add_argument(
-        "--stealth",
-        action="store_true",
-        help="Scaffold: keep Booley out of git history ([stealth] enabled = true, "
-        "Booley-authored cores under .booley/cores/; default off)",
-    )
 
 
 def _add_init_subparser(sub) -> None:
@@ -797,7 +769,7 @@ def _add_init_subparser(sub) -> None:
         help="Set up a Booley project (in a Sandbox: Project files only)",
         description="Set up a Booley project. On the host this is full setup. Inside a "
         "hand-written Sandbox (for example a Codespace) it runs Project Initialization "
-        "only: guidance links, Dashboard task, git settings and line endings. It is "
+        "only: guidance links, git settings and line endings. It is "
         "idempotent, so a spec can call it from onCreateCommand. A Booley-issued "
         "Sandbox refuses it; run it on the host.",
     )
@@ -807,7 +779,7 @@ def _add_init_subparser(sub) -> None:
     init_p.add_argument(
         "--skip-credentials",
         action="store_true",
-        help="Skip agent credential inspection; provider and auth policy are still recorded",
+        help="Skip agent credential inspection; --auth api-key is still recorded",
     )
     init_p.add_argument(
         "--force",
@@ -825,26 +797,23 @@ def _add_init_subparser(sub) -> None:
     init_p.add_argument(
         "--seed",
         action="store_true",
-        help="Seed only the Sandbox devcontainer for this folder/worktree "
-        "(no project scaffolding); run once per worktree",
-    )
-    init_p.add_argument(
-        "--provider",
-        choices=("claude", "codex"),
-        help="Agent provider to record for this project (default: claude)",
+        help="Issue or re-issue the Sandbox spec for the Project in this folder "
+        "or worktree, without scaffolding; run once per worktree",
     )
     init_p.add_argument(
         "--auth",
         type=_agent_auth_arg,
         metavar="{subscription,api-key}",
-        help="Agent authentication policy to record (default: detected from your credentials)",
-    )
-    init_p.add_argument(
-        "--repin-booley-dir",
-        action="store_true",
-        help="Re-pin a symlinked .booley entry to its current target",
+        help="Bill every Agent CLI through its API key (api-key) or its subscription; "
+        "a fresh init records only api-key, since a missing policy bills the subscription",
     )
     _add_init_scaffold_arguments(init_p)
+
+
+def _non_empty_path_arg(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("source-checkout path must not be empty")
+    return Path(value)
 
 
 def _add_bootstrap_subparser(sub) -> None:
@@ -885,6 +854,15 @@ def _add_bootstrap_subparser(sub) -> None:
         help="Disable QA skills and remove only Booley-managed QA links",
     )
     parser.add_argument(
+        "--source-checkout",
+        type=_non_empty_path_arg,
+        metavar="PATH",
+        help=(
+            "Clean Booley source checkout matching an unpublished installed wheel "
+            "for local Sandbox Image builds (or set BOOLEY_SOURCE_CHECKOUT)"
+        ),
+    )
+    parser.add_argument(
         "--verbose", "-v", action="store_true", help="Show detailed reconciliation output"
     )
 
@@ -892,8 +870,7 @@ def _add_bootstrap_subparser(sub) -> None:
 def _add_flow_subparser(sub) -> None:
     """Add direct Flow execution."""
     flow_p = sub.add_parser(
-        "flow",
-        help="Run a Booley Flow directly (e.g. `booley flow lint --target lint_soc`)",
+        "flow", help="Run a Booley Flow directly (e.g. `booley flow lint --target lint_soc`)"
     )
     flow_p.add_argument(
         "endpoint_name",
@@ -939,9 +916,7 @@ def _add_measure_subparser(sub) -> None:
         help="The commit to measure (default: HEAD); uncommitted work is never measured",
     )
     parser.add_argument(
-        "--base",
-        metavar="<sha>",
-        help="Compare with this commit instead of the default Base",
+        "--base", metavar="<sha>", help="Compare with this commit instead of the default Base"
     )
     parser.add_argument(
         "--all",
@@ -982,9 +957,7 @@ def _add_review_subparser(sub) -> None:
         help="The commit to review (default: HEAD); uncommitted work is never reviewed",
     )
     parser.add_argument(
-        "--base",
-        metavar="<sha>",
-        help="Compare with this commit instead of the default Base",
+        "--base", metavar="<sha>", help="Compare with this commit instead of the default Base"
     )
     parser.add_argument(
         "--target",
@@ -1023,47 +996,43 @@ def _add_commit_subparsers(sub) -> None:
     _add_review_subparser(sub)
 
 
+_ENTER_HELP = (
+    "From a host shell, open a shell in the Sandbox or run `-- <cmd>` in it; "
+    "in T3 Code, use a thread's terminal"
+)
+
+
 def _add_session_subparser(sub) -> None:
     """Add lifecycle controls for the Sandbox."""
-    from booley.flows.cli_arguments import add_project_root_alias
 
-    root_opt = _project_root_parent("_cli_project_session_down")
-    session_p = sub.add_parser(
-        "session",
-        help="Start/enter/stop the Sandbox container without VS Code",
-    )
+    session_p = sub.add_parser("session", help="Start, enter, pair, refresh, or stop the Sandbox")
     session_sub = session_p.add_subparsers(
-        dest="session_command",
-        metavar="{up,enter,down,status,validate,refresh}",
+        dest="session_command", metavar="{up,enter,pair,down,status,validate,refresh}"
     )
-    up_p = session_sub.add_parser(
-        "up",
-        help="Create or start the Sandbox (default subcommand)",
-    )
+    up_p = session_sub.add_parser("up", help="Create or start the Sandbox (default subcommand)")
     up_p.add_argument(
         "--rebuild",
         action="store_true",
         help="Remove an existing container first, then recreate it",
     )
-    enter_p = session_sub.add_parser(
-        "enter",
-        help="Open a shell in the Sandbox, or run `-- <cmd>` in it",
+    up_p.add_argument(
+        "--no-ui",
+        action="store_true",
+        help="Start the Sandbox without T3 Code, its relay, the Dashboard and a pairing link",
     )
+    session_sub.add_parser("pair", help="Print a new T3 Code pairing link for the running Sandbox")
+    enter_p = session_sub.add_parser("enter", help=_ENTER_HELP)
     enter_p.add_argument(
         "exec_cmd",
         nargs=argparse.REMAINDER,
         help="Optional command, e.g. `booley session enter -- booley doctor`",
     )
-    session_sub.add_parser("down", help="Stop and remove the Sandbox", parents=[root_opt])
-    session_sub.add_parser(
-        "status", help="Print running/stopped/absent, or a pending start/recovery"
-    )
-    session_sub.add_parser(
-        "validate",
-        help="Validate the host-issued Sandbox specification",
-    )
+    session_sub.add_parser("down", help="Stop and remove the Sandbox")
+    session_sub.add_parser("status", help="Print running/stopped/absent, or a pending recovery")
+    session_sub.add_parser("validate", help="Validate the host-issued Sandbox specification")
     prepare_p = session_sub.add_parser("prepare")
-    add_project_root_alias(prepare_p, "_cli_project_session_prepare")
+    # An earlier spec's flag: accepted without the alias warning, as prepare only refuses.
+    prepare_p.add_argument("--project-root", help=argparse.SUPPRESS)
     session_sub.add_parser(
         "refresh",
         help="Rebuild the configured image from current Booley sources, recreate the session "
@@ -1097,72 +1066,6 @@ def _add_shell_subparser(sub) -> None:
 
 def _add_utility_subparsers(sub) -> None:
     """Add host utilities, setup commands, and direct Flow commands."""
-    chat_p = sub.add_parser(
-        "chat",
-        help="Open this Project's default (or chosen) Agent CLI [invokes agent]",
-        description=(
-            "Open an interactive Agent CLI for this Project: its default, or the one --cli names."
-        ),
-        usage=(
-            "%(prog)s [-h] [-C PATH | --project PATH] [--cli {claude,codex}] "
-            "[--new-worktree | --here] [--name NAME] [--] [ARGS ...]"
-        ),
-        epilog=(
-            "Arguments after `chat` and its own options are passed unchanged to the "
-            "Agent CLI, after Booley's own launch arguments, for example "
-            "`booley chat --resume <id>` (Claude) or `booley chat resume --last` (Codex); "
-            "a resumed conversation reopens in the worktree it ran in. "
-            "Booley reads -h/--help, -C/--project, --cli, --new-worktree, --here and --name "
-            "only before any other argument. Put `--` first to forward them to the agent: "
-            "`booley chat -- --help`. Claude Code's own `--worktree` is not Booley's and "
-            "goes to the agent."
-        ),
-    )
-    chat_p.add_argument(
-        "--cli",
-        choices=AGENT_CLIS,
-        default=None,
-        help=(
-            "Agent CLI to open; must be listed in booley.toml [agent] clis "
-            "(default: the Project's default Agent CLI)"
-        ),
-    )
-    placement = chat_p.add_mutually_exclusive_group()
-    placement.add_argument(
-        "--new-worktree",
-        dest="chat_worktree",
-        action="store_const",
-        const="always",
-        default=None,
-        help=(
-            "Start in a new worktree `s<N>` even if the main checkout is free "
-            "(overrides [worktree] chat for this launch)"
-        ),
-    )
-    placement.add_argument(
-        "--here",
-        dest="chat_worktree",
-        action="store_const",
-        const="never",
-        default=None,
-        help=(
-            "Start in the main checkout even if another session uses it; from inside a "
-            "linked worktree, stay there (overrides [worktree] chat for this launch)"
-        ),
-    )
-    chat_p.add_argument(
-        "--name",
-        dest="session_name",
-        metavar="NAME",
-        type=_session_name,
-        default=None,
-        help=(
-            "Label the session: the tab title and the Dashboard show `S3 · NAME` "
-            "(1-32 letters, digits, spaces, '.', '_' or '-', starting with a letter or "
-            "digit). A conversation resumed in its worktree keeps its label unless --name sets a "
-            "new one"
-        ),
-    )
     _add_cheat_subparser(sub)
 
     from booley.eda import cli as eda_cli
@@ -1170,6 +1073,7 @@ def _add_utility_subparsers(sub) -> None:
     eda_cli.add_subparser(sub)
     _add_auth_subparser(sub)
     _add_doctor_subparser(sub)
+    _add_host_subparser(sub)
     _add_bootstrap_subparser(sub)
     _add_init_subparser(sub)
     _add_flow_subparser(sub)
@@ -1180,7 +1084,6 @@ def _add_utility_subparsers(sub) -> None:
     coverage_cli.add_subparser(sub)
 
     # Skill adapters stay registered; top-level help advertises human commands only.
-    feedback_cli.add_subparser(sub)
     cleanup_cli.add_subparser(sub)
     project_inventory_cli.add_subparser(sub)
     upgrade_cli.add_subparser(sub)
@@ -1189,18 +1092,10 @@ def _add_utility_subparsers(sub) -> None:
 
 
 def _cmd_dashboard(args: argparse.Namespace, project_root: Path) -> int:
-    if args.port is not None and not args.web:
-        print("booley dashboard: --port needs --web", file=sys.stderr)
-        return 2
-    if args.web:
-        from booley.harness.dashboard.web import DEFAULT_PORT, serve
+    from booley.core.sandbox_layout import DASHBOARD_PORT
+    from booley.harness.dashboard.web import serve
 
-        return serve(project_root, args.port or DEFAULT_PORT)
-    from booley.harness.dashboard.command import run_attach, run_dashboard
-
-    if args.attach_policy or args.on_attach:
-        return run_attach(project_root, policy_only=args.attach_policy)
-    return run_dashboard(project_root)
+    return serve(project_root, args.port or DASHBOARD_PORT)
 
 
 def _add_targets_subparser(sub) -> None:
@@ -1208,8 +1103,7 @@ def _add_targets_subparser(sub) -> None:
     # The positional does double duty: a glob (contains * ? [) filters the
     # listing, anything else selects one Target for the resolved detail view.
     targets_p = sub.add_parser(
-        "targets",
-        help="List or filter .core Targets; full detail resolution requires the Sandbox",
+        "targets", help="List or filter .core Targets; full detail resolution requires the Sandbox"
     )
     targets_p.add_argument(
         "selector",
@@ -1233,16 +1127,19 @@ def _add_targets_subparser(sub) -> None:
         action="store_true",
         help="Machine-readable output (same data as the listing/detail view)",
     )
+    targets_p.add_argument(
+        "--files",
+        action="store_true",
+        help="List all resolved file paths in the single-Target detail view (no truncation)",
+    )
 
 
 def _normalize_project_options(parser, args) -> None:
     from booley.flows.cli_selection import collect_project_selection
 
     collect_project_selection(parser, args)
-    if args.command == "cleanup" and not hasattr(args, "project_root"):
-        args.project_root = ""
     if hasattr(args, "_cli_selection") and (
-        command_project_bindings()[args.command] is ProjectBinding.INDEPENDENT
+        _command_project_binding(args.command, args) is ProjectBinding.INDEPENDENT
     ):
         parser.error(f"--project is unsupported for {args.command}")
     _extract_endpoint_selection(parser, args)
@@ -1251,21 +1148,18 @@ def _normalize_project_options(parser, args) -> None:
 def _normalize_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> argparse.Namespace:
-    """Resolve the location-dependent default command."""
+    """Answer a bare `booley` with the help; the host adds a getting-started hint."""
     if args.command is None:
+        parser.print_help()
         if not runtime_context.inside_session_runtime():
-            parser.print_help()
             getting_started = (
                 "Getting started: run `booley bootstrap`, then `booley init` in your RTL "
-                "repo, and open the Project in its devcontainer. "
+                "repo, then `booley session up`; open the pairing link it prints and work in "
+                "a T3 Code thread. "
                 f"See `booley --help` and {docs_url('SETUP.md')}"
             )
             print("\n" + "\n".join(_wrap(getting_started, _help_width())))
-            parser.exit(0)
-        else:
-            args.command = "chat"
-            args.default_chat = True
-            args.agent_args = []
+        parser.exit(0)
 
     _normalize_project_options(parser, args)
     _validate_doctor_args(parser, args)
@@ -1273,10 +1167,7 @@ def _normalize_args(
     return args
 
 
-def _validate_doctor_args(
-    parser: argparse.ArgumentParser,
-    args: argparse.Namespace,
-) -> None:
+def _validate_doctor_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Reject incomplete Doctor automation profiles at the CLI boundary."""
     if (
         args.command == "doctor"
@@ -1316,78 +1207,18 @@ def _argv_command_index(argv: list[str], globals_parser: argparse.ArgumentParser
     return None
 
 
-def _chat_option_width(tail: list[str], position: int) -> int:
-    """Return how many tokens Booley's own `chat` option takes at `position`.
-
-    Those are -C/--project, --cli, --new-worktree, --here and --name.
-    """
-    if position >= len(tail):
-        return 0
-    token = tail[position]
-    if token in ("-C", "--project"):
-        return 2 if position + 1 < len(tail) else 1
-    if token in ("--cli", "--name"):
-        return 2 if position + 1 < len(tail) else 1
-    if token in ("--new-worktree", "--here"):
-        return 1
-    if token.startswith(("--project=", "--cli=", "--name=")) or (
-        token.startswith("-C") and len(token) > 2
-    ):
-        return 1
-    return 0
-
-
-def _split_chat_tail(argv: list[str], command_index: int) -> tuple[list[str], list[str]]:
-    """Split `booley ... chat TAIL` into Booley's argv and the agent CLI's arguments.
-
-    Booley keeps `-C`/`--project`, `--cli`, `--new-worktree`, `--here` and `--name` only
-    while they lead the tail. Everything after them goes to the agent CLI untouched, with
-    one leading `--` dropped so `booley chat -- --help` forwards `--help`. A leading
-    `-h`/`--help` stays Booley's: the whole argv goes to argparse, which prints the `chat`
-    help.
-    """
-    tail = argv[command_index + 1 :]
-    own_end = 0
-    while width := _chat_option_width(tail, own_end):
-        own_end += width
-    agent_args = tail[own_end:]
-    if agent_args[:1] in (["-h"], ["--help"]):
-        return argv, []
-    if agent_args[:1] == ["--"]:
-        agent_args = agent_args[1:]
-    return argv[: command_index + 1] + tail[:own_end], agent_args
-
-
-def _parse_features() -> frozenset[str]:
-    """The ambient Project's enabled flags, or none when they cannot be read.
-
-    The parser exists before a Project is selected, so this only decides what help
-    shows and which command words parse; dispatch validates the selected Project.
-    """
-    from booley.core.booley_layout import BooleyLayoutError
-
-    try:
-        return enabled_features()
-    # FeatureConfigError and tomllib.TOMLDecodeError are ValueErrors; a pin error is a layout error.
-    except (BooleyLayoutError, OSError, ValueError):
-        return frozenset()
-
-
 def _parse_cli() -> argparse.Namespace:
     """Parse CLI args with subcommands."""
     _force_utf8()
-    parser = _build_parser(_parse_features())
+    # No Project is selected yet: the ambient flags decide only what help shows and
+    # which command words parse; dispatch validates the selected Project.
+    parser = _build_parser(readable_features())
     argv = sys.argv[1:]
     command_index = _argv_command_index(argv, _global_options_parser())
     command = None if command_index is None else argv[command_index]
     if command in RETIRED_COMMAND_POINTERS:
         parser.exit(2, RETIRED_COMMAND_POINTERS[command] + "\n")
-    agent_args: list[str] = []
-    if command == "chat" and command_index is not None:
-        argv, agent_args = _split_chat_tail(argv, command_index)
     args = parser.parse_args(argv)
-    if args.command == "chat":
-        args.agent_args = agent_args
     if args.command == "help":
         parser.print_help()
         parser.exit()
@@ -1400,35 +1231,6 @@ def _cheat_lists_sections(args: argparse.Namespace) -> bool:
         not getattr(args, "all", False)
         and not any(getattr(args, slug, False) for slug in cheatsheet.section_slugs())
     )
-
-
-def _cheat_flow_reference(text: str, project_root: Path | None) -> str:
-    """Splice live Flow and Specialist catalogs, retaining committed fallbacks."""
-    try:
-        from booley.dev_support.flow_specialist_reference import (
-            render_flow_reference,
-            render_specialists_reference,
-            splice_generated,
-        )
-        from booley.runtime.booley_dir import resolve_checkout_booley_dir
-
-        if project_root is None:
-            raise ValueError("No selected Project for live reference")
-        project_mcp_tools_dir = resolve_checkout_booley_dir(project_root) / "mcp_tools"
-        body = render_flow_reference(project_mcp_tools_dir=project_mcp_tools_dir)
-        text = splice_generated(text, body)
-        text = splice_generated(
-            text,
-            render_specialists_reference(project_mcp_tools_dir=project_mcp_tools_dir),
-            name="specialists",
-        )
-    except (
-        Exception  # noqa: BLE001 — best-effort live splice; fall back to committed block
-    ):
-        # Markers absent, registry unavailable, or optional deps missing:
-        # fall back to the committed block so `booley cheat` always renders.
-        pass
-    return text
 
 
 # Stands for the raw metrics listing while `render` wraps the prose around it.
@@ -1465,7 +1267,6 @@ def _cmd_cheat(args: argparse.Namespace, project_root: Path | None) -> int:
         print("cheatsheet not found", file=sys.stderr)
         return 1
     text = cs.read_text(encoding="utf-8")
-    text = _cheat_flow_reference(text, project_root)
     from booley.targets.domain import FuseSocError
 
     try:
@@ -1476,8 +1277,7 @@ def _cmd_cheat(args: argparse.Namespace, project_root: Path | None) -> int:
     if listing is not None:
         text = _METRICS_BLOCK.sub(_METRICS_PLACEHOLDER, text)
 
-    # Narrow to the requested sections (after splicing, so a filtered view still
-    # shows live registry tables). --all keeps the whole sheet.
+    # Narrow to the requested sections; --all keeps the whole sheet.
     text = cheatsheet.select(
         text,
         []
@@ -1521,33 +1321,70 @@ def _report_session_health(
 def _session_up(args: argparse.Namespace, project_root: Path) -> int:
     """Create or resume the headless Sandbox."""
     from booley.runtime import health
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     _report_upgrade_before_session(project_root)
     startup_due_reason = health.due_reason(project_root)
-    result = sr.ensure(project_root, rebuild=getattr(args, "rebuild", False))
+    result = sr.ensure(
+        project_root,
+        rebuild=getattr(args, "rebuild", False),
+        ui=not getattr(args, "no_ui", False),
+        before_stop=_warn_standalone_jobs,
+    )
     name = result.name
-    if result.vscode:
-        print(f"Reusing Sandbox owned by VS Code: {name}")
     _report_session_health(
         project_root, startup_due_reason=startup_due_reason, started=result.started
     )
-    from booley.harness.doctor import observe_deep_status
+    from booley.harness.doctor_deep import observe_deep_status
 
     print(observe_deep_status(project_root, container=name).render())
     print(f"Sandbox ready: {name}")
-    print("  enter it with: booley session enter")
+    if result.relay is not None:
+        _report_relay(result.relay)
+        _report_pairing(name, result.relay.port)
+        print(
+            "  work in a T3 Code thread and its terminal; from a host shell: booley session enter"
+        )
+    else:
+        print("  enter it with: booley session enter")
     return 0
+
+
+def _print_pairing(link: PairingLink) -> None:
+    """Print a pairing link, which holds a one-time token."""
+    from booley.runtime.session import PAIRING_TTL
+
+    print(f"  pair a browser (link valid {PAIRING_TTL}): {link.url}")
+
+
+def _report_pairing(name: str, port: int) -> None:
+    """Print a pairing link; the Sandbox is up either way, so a failure only warns."""
+    from booley.runtime import session as sr
+
+    try:
+        _print_pairing(sr.create_pairing_link(name, port))
+    except sr.SessionError as exc:
+        print(f"warning: no T3 Code pairing link: {exc}", file=sys.stderr)
+
+
+def _report_relay(relay: RelayStart) -> None:
+    """Print the host address of the T3 Code relay, warning when its port moved."""
+    if relay.moved_from is not None:
+        print(
+            f"warning: 127.0.0.1:{relay.moved_from} is held by another process; the T3 Code "
+            f"relay moved to 127.0.0.1:{relay.port}, so paired browsers must pair again.",
+            file=sys.stderr,
+        )
+    print(f"  T3 Code relay: 127.0.0.1:{relay.port}")
 
 
 def _report_upgrade_before_session(project_root: Path) -> None:
     """Observe host version state and advise before starting a Sandbox."""
     # Imported before the `try` so an import failure is not swallowed as advisory noise.
     from booley.harness import upgrade_review
-    from booley.runtime.booley_dir import resolve_common_booley_dir
 
     try:
-        status = upgrade_review.observe(resolve_common_booley_dir(project_root))
+        status = upgrade_review.observe(BooleyPaths.from_ambient(project_root).common_dir)
     except Exception:  # noqa: BLE001 — advisory state must never block Session startup
         return
     if status.condition is upgrade_review.ReviewCondition.CURRENT:
@@ -1564,17 +1401,14 @@ def _session_refresh(args: argparse.Namespace, project_root: Path) -> int:
     configure_progress_output()
 
     verbose = getattr(args, "verbose", False)
-    result = refresh(project_root, verbose=verbose)
-    _report_session_health(
-        project_root,
-        startup_due_reason=health.due_reason(project_root),
-    )
+    result = refresh(project_root, verbose=verbose, before_stop=_warn_standalone_jobs)
+    _report_session_health(project_root, startup_due_reason=health.due_reason(project_root))
     print(result.message)
     return 0
 
 
 def _session_enter(args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     raw = list(getattr(args, "exec_cmd", []) or [])
     if raw and raw[0] == "--":
@@ -1600,58 +1434,57 @@ def _warn_standalone_jobs(sandbox: Sandbox | None) -> None:
 
 
 def _session_down(_args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     result = sr.down(project_root, before_stop=_warn_standalone_jobs)
     if result:
         details = []
         if result.headless:
             details.append(f"removed {sr.session_container_name(project_root)}")
-        if result.claim_cleared:
-            details.append("cleared pending editor start claim")
+        if result.t3_relay:
+            details.append("stopped the T3 Code relay")
         print("; ".join(details) or "removed Sandbox resources")
-        if result.claim_cleared:
-            print(
-                "Cancel any in-progress VS Code create before clearing its claim.", file=sys.stderr
-            )
     else:
         print("no Sandbox container for this Project")
     return 0
 
 
 def _session_status(_args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     print(sr.status(project_root))
+    ui = sr.ui_status(project_root)
+    if ui is not None:
+        print(ui)
+    return 0
+
+
+def _session_pair(_args: argparse.Namespace, project_root: Path) -> int:
+    from booley.runtime import session as sr
+
+    _print_pairing(sr.pairing_link(project_root))
     return 0
 
 
 def _session_validate(_args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     print(sr.validate(project_root))
     return 0
 
 
-def _session_prepare(_args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
-
-    print(sr.prepare(project_root))
-    return 0
-
-
 def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
-    """Drive the Sandbox container headlessly (no VS Code, no UI)."""
-    from booley.runtime import session_runtime as sr
-    from booley.runtime.docker_capacity import DockerCapacityError
+    """Drive the Sandbox lifecycle (``booley session``)."""
+    from booley.runtime import session as sr
+    from booley.runtime.images import DockerCapacityError
 
     handlers: dict[str, Callable[[argparse.Namespace, Path], int]] = {
         "up": _session_up,
         "enter": _session_enter,
+        "pair": _session_pair,
         "down": _session_down,
         "status": _session_status,
         "validate": _session_validate,
-        "prepare": _session_prepare,
         "refresh": _session_refresh,
     }
     sub = getattr(args, "session_command", None) or "up"
@@ -1677,17 +1510,41 @@ def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
         return 2
 
 
+def _shell_sandbox_limit_error(project_root: Path) -> str | None:
+    """Validate raw ``[sandbox]`` memory/swap limits before shell defaults apply."""
+    from booley.audit import resource_policy
+    from booley.core.config_paths import resolve_toml
+
+    problems = resource_policy.sandbox_limit_problems_in_file(
+        resolve_toml(project_root / BOOLEY_DIR_NAME)
+    )
+    return "; ".join(msg for msg, _fix in problems) if problems else None
+
+
 def _set_shell_memory_swap(docker_cfg: DockerSandboxConfig, swap: str) -> str | None:
     """Set the shell container's ``--memory-swap``; return an error message when it cannot."""
-    from booley.audit.resource_policy import memory_swap_limit
-    from booley.runtime.project_image import DockerImageError, probe_docker_host_memory
+    from booley.audit import resource_policy
+    from booley.runtime.images import DockerImageError, probe_docker_host_memory
 
     try:
         host = probe_docker_host_memory(docker_cfg.image)
     except DockerImageError as exc:
         return str(exc)
-    docker_cfg.memory_swap = memory_swap_limit(docker_cfg.memory_limit, swap, host.swap_bytes)
+    docker_cfg.memory_swap = resource_policy.memory_swap_limit(
+        docker_cfg.memory_limit, swap, host.swap_bytes
+    )
     return None
+
+
+def _verify_shell_docker(
+    docker_cfg: DockerSandboxConfig, swap: str, project_root: Path
+) -> str | None:
+    """Validate ``[sandbox]`` limits, verify Docker, and compute ``--memory-swap``."""
+    return (
+        _shell_sandbox_limit_error(project_root)
+        or docker_cfg.verify()
+        or _set_shell_memory_swap(docker_cfg, swap)
+    )
 
 
 def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
@@ -1696,7 +1553,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
     A **host** command by design: it spawns a throwaway `booley-sandbox`
     container with the worktree bind-mounted at `/work` and the same security /
     resource flags as the MCP-tool-call path, so a host-side agent (or a person) can
-    poke at the toolchain during setup without Reopen-in-Container. It cannot run
+    poke at the toolchain during setup without starting a full Sandbox. It cannot run
     inside the sandbox — the container has no Docker access (ADR 0016).
     """
     if runtime_context.inside_session_runtime():
@@ -1710,7 +1567,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
         )
         return 2
 
-    from booley.config.settings import get_agent_settings, load_agent_settings
+    from booley.config.agent import get_agent_settings, load_agent_settings
     from booley.harness.sandbox import DockerRunner, DockerSandboxConfig
 
     # Load the project's booley.toml ([sandbox].image, memory, ...) — without
@@ -1720,7 +1577,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
     try:
         load_agent_settings(project_root)
     except (OSError, ValueError, RuntimeError) as exc:
-        # RuntimeError covers BackendConfigError (invalid [agent] default /
+        # RuntimeError covers BackendConfigError (invalid [agent] or [models] /
         # sandbox mode) — mirror doctor, which warns-and-defaults rather than
         # tracebacking a `booley shell` on a fixable toml typo.
         print(
@@ -1743,9 +1600,9 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
         # Sandbox the same Flows and Specialists normally run in.
         memory_limit=cfg.sandbox.memory or "4g",
     )
-    error = docker_cfg.verify() or _set_shell_memory_swap(docker_cfg, cfg.sandbox.swap)
-    if error:
-        print(f"ERROR: {error}", file=sys.stderr)
+    err = _verify_shell_docker(docker_cfg, cfg.sandbox.swap, project_root)
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
         return 2
 
     # Strip an optional leading `--` separator: `booley shell -- cmd` and
@@ -1760,7 +1617,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
     # (e.g. an agent capturing output) fails with "the input device is not a TTY".
     tty = is_interactive and sys.stdin.isatty() and sys.stdout.isatty()
 
-    runner = DockerRunner(docker_cfg, project_root, label="shell")
+    runner = DockerRunner(docker_cfg, project_root)
     argv = runner.ephemeral_argv(payload, tty=tty)
     try:
         return subprocess.run(argv, check=False).returncode
@@ -1779,14 +1636,18 @@ def _discover_project_mcp_tools(project_root: Path) -> list[McpToolInfo]:
     """
     from booley.mcp.registry import discover_mcp_tools
 
-    return discover_mcp_tools(project_mcp_tools_dir=own_booley_dir(project_root) / "mcp_tools")
+    return discover_mcp_tools(
+        project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(
+            Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
+        )
+    )
 
 
 def _load_mcp_tool_class(info: McpToolInfo) -> type | None:
     """Import the module behind a discovered endpoint.
 
     Built-in paths include their canonical package. Project-defined endpoints
-    are absolute files below ``.booley/mcp_tools``.
+    are absolute files below ``.booley/config/mcp_tools``.
     """
     import importlib
     import importlib.util
@@ -1831,10 +1692,28 @@ def _flow_listing(flows: list[McpToolInfo]) -> str:
     return "\n".join(render_table(["Name", "Description"], rows, width=width_budget()))
 
 
+def _retired_specialist_hint(raw_name: object) -> str | None:
+    """Return the replacement Flow hint for a statically retired Specialist name."""
+    from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
+
+    if isinstance(raw_name, str) and (flow := RETIRED_SPECIALIST_TO_FLOW.get(raw_name)):
+        return f"Use booley flow {flow}."
+    return None
+
+
+def _host_retired_specialist_error(command: str, args: argparse.Namespace) -> str | None:
+    """Refuse statically retired Specialist names on the host before the Sandbox venue gate."""
+    if command != "specialist" or runtime_context.inside_session_runtime():
+        return None
+    raw_name = getattr(args, "endpoint_name", None)
+    if hint := _retired_specialist_hint(raw_name):
+        return f"ERROR: {raw_name!r} is not a specialist for booley specialist. {hint}"
+    return None
+
+
 def _select_endpoint(args, endpoints: list[McpToolInfo], kind: str) -> McpToolInfo | int:
     """List or select a registered endpoint, with wrong-command guidance."""
     from booley.presentation import colors
-    from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW, canonical
 
     choices = [item for item in endpoints if item.kind == kind]
     heading = "Flows" if kind == "flow" else "Specialists"
@@ -1842,20 +1721,19 @@ def _select_endpoint(args, endpoints: list[McpToolInfo], kind: str) -> McpToolIn
     if raw_name is None:
         print(f"{section_header(f'Available {heading}')}\n{_flow_listing(choices)}")
         return 0
-    name = canonical(raw_name) if kind == "flow" else raw_name
-    info = next((item for item in choices if item.name == name), None)
+    info = next((item for item in choices if item.name == raw_name), None)
     if info is not None:
         return info
     if _endpoint_help_candidate(args):
         _enforce_runtime_location(args.command)
-    other = next((item for item in endpoints if item.name == canonical(raw_name)), None)
+    other = next((item for item in endpoints if item.name == raw_name), None)
     suggestion = f" Use booley {other.kind} {other.name}." if other is not None else ""
-    if other is None and raw_name in RETIRED_SPECIALIST_TO_FLOW:
-        suggestion = f" Use booley flow {RETIRED_SPECIALIST_TO_FLOW[raw_name]}."
+    if other is None and (hint := _retired_specialist_hint(raw_name)):
+        suggestion = f" {hint}"
     # Colour follows stdout, so the stderr listing is printed plain.
     listing = colors.strip_ansi(f"Available {heading}\n{_flow_listing(choices)}")
     print(
-        f"ERROR: {name!r} is not a {kind} for booley {kind}.{suggestion}\n\n{listing}",
+        f"ERROR: {raw_name!r} is not a {kind} for booley {kind}.{suggestion}\n\n{listing}",
         file=sys.stderr,
     )
     return 2
@@ -1888,7 +1766,12 @@ def _quiet_keyboard_interrupt(
     return hook
 
 
-def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path, *, flow: bool) -> int:
+def _endpoint_argv(args: argparse.Namespace) -> list[str]:
+    argv = list(getattr(args, "endpoint_args", []) or [])
+    return argv[1:] if argv and argv[0] == "--" else argv
+
+
+def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path) -> int:
     """Dispatch a Flow or Specialist through its execution adapter.
 
     A shell run is a Standalone Job: it gets a Job record and a ``job.log`` copy of its output.
@@ -1906,9 +1789,7 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path, *, flow: boo
     if endpoint_cls is None:
         print(f"ERROR: could not load endpoint {info.name!r} from {info.path}.", file=sys.stderr)
         return 2
-    argv = list(getattr(args, "endpoint_args", []) or [])
-    if argv and argv[0] == "--":
-        argv = argv[1:]
+    argv = _endpoint_argv(args)
     # Prepared before the endpoint exists: it reads BOOLEY_RUN_ID as its invocation identity.
     job = StandaloneJob.prepare(
         project_root,
@@ -1922,7 +1803,8 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path, *, flow: boo
             from booley.harness.endpoint_help import supports_shared_cli, try_render_help
 
             if supports_shared_cli(endpoint):
-                try_render_help(endpoint, argv, getattr(args, "_cli_endpoint_project", None))
+                selected = getattr(args, "_cli_endpoint_project", None)
+                try_render_help(endpoint, argv, selected)
             elif not runtime_context.inside_session_runtime():
                 print(
                     "ERROR: host help requires the shared CLI; inspect this custom command inside the Sandbox.",
@@ -1936,9 +1818,9 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path, *, flow: boo
             _enforce_runtime_location(args.command)
             runtime_context.ensure_proxy_env()
         if job is None:
-            return _invoke_endpoint(endpoint, argv, args)
+            return _invoke_endpoint(endpoint, argv, args, project_root)
         try:
-            return job.run(lambda: _invoke_endpoint(endpoint, argv, args))
+            return job.run(lambda: _invoke_endpoint(endpoint, argv, args, project_root))
         except KeyboardInterrupt:
             # The Job runner records a started run as cancelled with exit 130 (when it can).
             print("interrupted; run cancelled", file=sys.stderr)
@@ -1951,35 +1833,28 @@ def _dispatch_endpoint(args, info: McpToolInfo, project_root: Path, *, flow: boo
 def _cmd_flow(args: argparse.Namespace, project_root: Path) -> int:
     """Run a deterministic Flow through its existing entry point."""
     info = _select_endpoint(args, _discover_project_mcp_tools(project_root), "flow")
-    return (
-        info if isinstance(info, int) else _dispatch_endpoint(args, info, project_root, flow=True)
-    )
+    return info if isinstance(info, int) else _dispatch_endpoint(args, info, project_root)
 
 
 def _cmd_specialist(args: argparse.Namespace, project_root: Path) -> int:
     """Run a visible Specialist through its existing entry point."""
     from booley.mcp.endpoint_config import get_endpoint_config
     from booley.mcp.registry import discover_mcp_tools
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
     config, flows = get_endpoint_config(project_root)
     try:
-        project_tools = resolve_checkout_booley_dir(project_root) / "mcp_tools"
+        project_tools = BooleyPaths.for_checkout(project_root).path(booley_dir_parts.MCP_TOOLS)
     except FileNotFoundError:
         project_tools = None
     endpoints = discover_mcp_tools(
-        project_mcp_tools_dir=project_tools,
-        specialist_config=config,
-        flow_config=flows,
+        project_mcp_tools_dir=project_tools, specialist_config=config, flow_config=flows
     )
     info = _select_endpoint(args, endpoints, "specialist")
-    return (
-        info if isinstance(info, int) else _dispatch_endpoint(args, info, project_root, flow=False)
-    )
+    return info if isinstance(info, int) else _dispatch_endpoint(args, info, project_root)
 
 
 def _target_detail_payload(
-    project_root: Path, selector: str, *, as_json: bool
+    project_root: Path, selector: str, *, as_json: bool, show_files: bool = False
 ) -> TargetDetailPayload:
     """Resolve Target detail in-Sandbox, or return actionable host metadata."""
     from booley.flows.synth.recipe import synth_target_tools
@@ -1991,12 +1866,46 @@ def _target_detail_payload(
     )
     if inside_runtime:
         return payload
+    if any("FuseSoC rejects this .core" in warning for warning in payload["warnings"]):
+        payload["resolved_error"] = payload["warnings"][0]
+        return payload
     command = ["booley", "session", "enter", "--", "booley", "targets", selector]
+    if show_files:
+        command.append("--files")
     if as_json:
         command.append("--json")
     payload["resolved_error"] = "detailed Target resolution requires the Sandbox"
     payload["resolution_command"] = shlex.join(command)
     return payload
+
+
+def _cmd_targets_detail(
+    project_root: Path, selector: str, *, for_flow: str | None, as_json: bool, show_files: bool
+) -> int:
+    import json as _json
+
+    from booley.harness import targets_view
+    from booley.targets.domain import FuseSocError
+
+    if for_flow:
+        print(
+            "ERROR: --for filters the listing; it cannot combine with a single-Target detail view.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        payload = _target_detail_payload(
+            project_root, selector, as_json=as_json, show_files=show_files
+        )
+    except FuseSocError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(
+        _json.dumps(payload, indent=2)
+        if as_json
+        else targets_view.render_detail(payload, show_files=show_files)
+    )
+    return 0
 
 
 def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
@@ -2009,41 +1918,29 @@ def _cmd_targets(args: argparse.Namespace, project_root: Path) -> int:
     import json as _json
 
     from booley.flows.synth.recipe import synth_target_tools
-    from booley.fusesoc import fusesoc_registry
     from booley.harness import targets_view
     from booley.targets import target_surface
+    from booley.targets.domain import FuseSocError
 
     selector: str | None = getattr(args, "selector", None)
     for_flow: str | None = getattr(args, "for_flow", None)
-    if for_flow:
-        from booley.targets.flow_names import canonical
-
-        for_flow = canonical(for_flow)
     as_json: bool = getattr(args, "json", False)
+    show_files: bool = getattr(args, "files", False)
 
     if selector and not target_surface.is_glob(selector):
-        # Detail view. --for is a listing filter — combining it with a single
-        # Target would silently answer a different question, so refuse.
-        if for_flow:
-            print(
-                "ERROR: --for filters the listing; it cannot combine with a "
-                "single-Target detail view.",
-                file=sys.stderr,
-            )
-            return 2
-        try:
-            payload = _target_detail_payload(project_root, selector, as_json=as_json)
-        except fusesoc_registry.FuseSocError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
-        print(_json.dumps(payload, indent=2) if as_json else targets_view.render_detail(payload))
-        return 0
+        return _cmd_targets_detail(
+            project_root, selector, for_flow=for_flow, as_json=as_json, show_files=show_files
+        )
+
+    if show_files:
+        print("ERROR: --files requires a single-Target detail view.", file=sys.stderr)
+        return 2
 
     try:
         surface = target_surface.collect_surface(project_root)
-        nothing_authored = not surface.groups
+        nothing_authored = not surface.groups and not surface.warnings
         surface = target_surface.filter_surface(surface, for_flow=for_flow, glob=selector)
-    except fusesoc_registry.FuseSocError as exc:  # e.g. cross-root VLNV collision
+    except FuseSocError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     except ValueError as exc:  # --for names a non-Target-aware endpoint
@@ -2089,20 +1986,23 @@ def _measure_commit(args: argparse.Namespace, project_root: Path) -> int:
 
 def _cmd_review(args: argparse.Namespace, project_root: Path) -> int:
     """`booley review`: run the Declared Reviews of a commit and store the Review Run."""
-    from booley.harness.review_command import ReviewRequest, run_review
+    from booley.harness.review_command import run_review
+    from booley.harness.review_support import ReviewRequest
 
-    return run_review(
-        project_root,
-        ReviewRequest(
-            args.revision,
-            args.base,
-            args.target,
-            args.json,
-            args.verify,
-            args.status,
-            tuple((finding_id, reason) for finding_id, reason in args.waive),
-        ),
+    request = ReviewRequest(
+        args.revision,
+        args.base,
+        args.target,
+        args.json,
+        args.verify,
+        args.status,
+        tuple((finding_id, reason) for finding_id, reason in args.waive),
     )
+    try:
+        return run_review(project_root, request)
+    except KeyboardInterrupt:  # Ctrl-C, or SIGTERM and SIGHUP turned into one
+        print("interrupted; review cancelled", file=sys.stderr)
+        raise _CancelledRun from None
 
 
 def _cmd_measure(args: argparse.Namespace, project_root: Path) -> int:
@@ -2143,33 +2043,13 @@ def _cmd_measure(args: argparse.Namespace, project_root: Path) -> int:
                 f"  {table_header(table.target, table.flow)} {len(table.bounds)} bounds, "
                 f"{len(table.tracked)} tracked"
             )
-        from booley.core.booley_dir import main_booley_dir_of
         from booley.measurement.clock_prefixes import unreported_clock_warnings
         from booley.measurement.run_store import MeasurementStore
 
-        store = MeasurementStore(main_booley_dir_of(project_root))
+        store = MeasurementStore(BooleyPaths.for_checkout(project_root).common_dir)
         for warning in unreported_clock_warnings(rules.tables, store):
             print(f"warning: {warning}", file=sys.stderr)
     return 0
-
-
-def _cmd_feedback(args: argparse.Namespace, project_root: Path) -> int:
-    """Compose Doctor state only for Feedback operations that render it."""
-    from booley.feedback.storage import feedback_storage_dir
-    from booley.harness import feedback_view
-    from booley.harness.feedback_environment import resolve_feedback_environment
-
-    env = None
-    if feedback_cli.requires_environment(args):
-        env = resolve_feedback_environment(feedback_storage_dir(project_root))
-    return feedback_cli.run(args, project_root, env=env, list_view=feedback_view.render_listing)
-
-
-def _cmd_chat(args: argparse.Namespace, project_root: Path) -> int:
-    """Dispatch `booley chat`; the chat module loads only when it runs."""
-    from booley.harness.chat_cmd import run
-
-    return run(args, project_root)
 
 
 def _cmd_doctor(args: argparse.Namespace, project_root: Path) -> int:
@@ -2177,6 +2057,13 @@ def _cmd_doctor(args: argparse.Namespace, project_root: Path) -> int:
     from booley.harness.doctor import run_doctor
 
     return run_doctor(args, project_root)
+
+
+def _cmd_host(args: argparse.Namespace, project_root: Path) -> int:
+    """Dispatch `booley host doctor`; its audits load only when it runs."""
+    from booley.harness.host_doctor_cmd import run_host_doctor
+
+    return run_host_doctor(args, project_root)
 
 
 def _cmd_init(args: argparse.Namespace, project_root: Path) -> int:
@@ -2199,9 +2086,9 @@ def _cmd_auth(args: argparse.Namespace, project_root: Path | None) -> int:
 # `--version` do not pay for commands they never run. Entries that name an imported module's
 # function (`resources_cli.run`, ...) are fine: those modules also register their subparser.
 _EARLY_COMMANDS: dict[str, Callable] = {
-    "chat": _cmd_chat,
     "cheat": _cmd_cheat,
     "doctor": _cmd_doctor,
+    "host": _cmd_host,
     "init": _cmd_init,
     "auth": _cmd_auth,
     "shell": _cmd_shell,
@@ -2215,7 +2102,6 @@ _EARLY_COMMANDS: dict[str, Callable] = {
     "specialist": _cmd_specialist,
     "measure": _cmd_measure,
     "review": _cmd_review,
-    "feedback": _cmd_feedback,
     "cleanup": cleanup_cli.run,
     "upgrade": upgrade_cli.run,
 }
@@ -2242,14 +2128,13 @@ def _handle_early_exits(args: argparse.Namespace, project_root: Path | None) -> 
 
 
 def _reject_source_project_command(command: str, project_root: Path) -> int | None:
-    """Reject Project commands in Booley source while allowing dogfood feedback."""
+    """Reject Project commands in Booley's own source checkout."""
     if command_project_bindings()[command] in {
         ProjectBinding.INDEPENDENT,
         ProjectBinding.OPTIONAL,
-        ProjectBinding.FEEDBACK,
     }:
         return None
-    from booley.runtime.checkout_role import SourceCheckoutProjectError, require_project_checkout
+    from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 
     try:
         require_project_checkout(project_root)
@@ -2267,7 +2152,8 @@ def _reject_source_project_command(command: str, project_root: Path) -> int | No
 # Runtime-location table (ADR 0028 Decision 2): where each command may run.
 # Container-only commands ARE the Booley workflow — they act on the Session
 # Runtime. Host-only commands create/serve the container boundary itself.
-# `doctor` is dual (context-aware checks inside); `cheat` runs anywhere.
+# `doctor` checks the Project from inside the Sandbox; `host doctor` diagnoses the
+# host from the host; `cheat` runs anywhere.
 # `shell` needs host Docker too, but keeps its own tailored refusal in
 # _cmd_shell ("you are already inside a sandbox — just use this shell").
 _CONTAINER_ONLY_COMMANDS = frozenset(
@@ -2284,20 +2170,13 @@ _HOST_ONLY_COMMANDS = frozenset(
 )
 
 
-def _effective_command(args: argparse.Namespace) -> str | None:
-    """Return the command supplied by CLI normalization, if any."""
-    return str(args.command) if args.command else None
-
-
-def _enforce_runtime_location(command: str | None) -> None:
+def _enforce_runtime_location(command: str) -> None:
     """Refuse a command invoked on the wrong side of the container boundary.
 
     One chokepoint before runtime setup (ADR 0028): Project validation may
     reject explicit Project-bound commands first. The venue refusal names
     the fix and precedes runtime mutation.
     """
-    if command is None:
-        return
     error: str | None = None
     location = COMMAND_LOCATIONS.get(command)
     if location is CommandLocation.SESSION_RUNTIME:
@@ -2316,7 +2195,8 @@ def _host_install_authority_error(command: str | None) -> str | None:
     host_install_governed = command in _HOST_ONLY_COMMANDS or (
         command == "init" and not runtime_context.inside_session_runtime()
     )
-    if not host_install_governed or command == "bootstrap":
+    # Bootstrap repairs the installation and `host doctor` reports it as a finding.
+    if not host_install_governed or command in {"bootstrap", "host"}:
         return None
     from booley.runtime.host_install import host_install_error
     from booley.runtime.paths import skills_dir
@@ -2324,45 +2204,65 @@ def _host_install_authority_error(command: str | None) -> str | None:
     return host_install_error(skills_dir())
 
 
-def _command_project_root(command: str) -> Path:
-    """Feedback retains its explicitly supported source-checkout routing."""
-    from booley.core.checkout_role import is_booley_source_checkout
-    from booley.runtime.project_discovery import ProjectRootDiscoveryError
+def _checkout_root_at(start: Path) -> Path:
+    """Nearest Git checkout root at or above *start*, else *start* resolved."""
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
 
-    if command in {"init", "doctor"}:
+    current = start.resolve()
+    for parent in (current, *current.parents):
+        if (parent / ".git").exists() and not (
+            parent.name == BOOLEY_DIR_NAME and (parent.parent / ".git").exists()
+        ):
+            return parent
+    return current
+
+
+def _command_project_root(command: str) -> Path:
+    """Resolve the Project Root for *command*."""
+    if command == "init" or command in _DOCTOR_COMMANDS:
         # Init/Doctor must reach their layout boundary even for an old-only Project.
-        current = Path.cwd().resolve()
-        for parent in (current, *current.parents):
-            if (parent / ".git").exists():
-                return parent
-        return current
-    try:
-        return find_project_root()
-    except ProjectRootDiscoveryError:
-        if command == "feedback":
-            current = Path.cwd().resolve()
-            for parent in (current, *current.parents):
-                if is_booley_source_checkout(parent):
-                    return parent
-        raise
+        return _checkout_root_at(Path.cwd())
+    return find_project_root()
 
 
 class ProjectRequiredError(RuntimeError):
     """A Project-bound CLI command has no initialized Project context."""
 
 
+def _doctor_reports_layout_failure(project_root: Path) -> bool:
+    """Whether ``run_doctor`` should report this checkout's layout failure as a FAIL."""
+    from booley.core.booley_dir import require_supported_layout
+    from booley.core.booley_layout import (
+        BOOLEY_DIR_NAME,
+        BooleyLayoutError,
+        SymlinkedBooleyDirError,
+    )
+
+    try:
+        require_supported_layout(project_root)
+    except SymlinkedBooleyDirError:
+        if not (project_root / BOOLEY_DIR_NAME).is_symlink():
+            raise
+        return True  # run_doctor reports this checkout's symlinked .booley as a FAIL
+    except BooleyLayoutError:
+        return True  # run_doctor reports the refusal as a FAIL
+    return False
+
+
 def _require_command_project(command: str, project_root: Path) -> None:
     """Validate required Project context before dispatch, allowing initialization."""
-    from booley.core.booley_dir_pin import BooleyDirPinError, entry_needs_pin
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
+    from booley.core.booley_layout import (
+        BOOLEY_DIR_NAME,
+        BooleyLayoutError,
+        SymlinkedBooleyDirError,
+    )
 
     # Initialization creates the context this guard requires, including in non-Git folders.
     if command == "init":
         return
-    if command == "doctor":
-        from booley.core.booley_layout import require_current_layout
-
-        require_current_layout(project_root)
+    if command in _DOCTOR_COMMANDS and _doctor_reports_layout_failure(project_root):
+        return
+    local_symlink = (project_root / BOOLEY_DIR_NAME).is_symlink()
     try:
         with warnings.catch_warnings():
             # Replace the stale-selection warning with the CLI's actionable error.
@@ -2371,18 +2271,33 @@ def _require_command_project(command: str, project_root: Path) -> None:
                 message=r"BOOLEY_DIR=.*does not exist; using anyway",
                 category=UserWarning,
             )
-            present = resolve_checkout_booley_dir(project_root).is_dir()
+            present = BooleyPaths.for_checkout(project_root).checkout_dir.is_dir()
     except FileNotFoundError:
         present = False
     except PermissionError as exc:
         raise ProjectRequiredError(f"cannot access Booley Directory: {exc}") from exc
-    except BooleyDirPinError:
-        # Doctor reports the checkout's own untrusted entry as a FAIL; an ancestor's
-        # untrusted link is not Doctor's to report, so it refuses like any command.
-        if command != "doctor" or not entry_needs_pin(project_root):
+    except SymlinkedBooleyDirError:
+        # Doctor reports this checkout's own symlinked .booley as a FAIL; an ancestor's
+        # symlink is not Doctor's to report, so it refuses like any other command.
+        if command not in _DOCTOR_COMMANDS or not local_symlink:
             raise
         present = True
+    except BooleyLayoutError:
+        if command in _DOCTOR_COMMANDS:
+            return  # run_doctor reports the refusal as a FAIL
+        raise
     if not present:
+        from booley.runtime.project_discovery import linked_project_owner
+
+        try:
+            main = linked_project_owner(project_root)
+        except PermissionError:
+            main = None  # An unreadable main checkout is not proven to be a Project.
+        # Under the Project Root, location is not the cause: keep the generic refusal.
+        if main is not None and not project_root.resolve().is_relative_to(main):
+            raise ProjectRequiredError(
+                f"this is a linked worktree of {main}; run from the Project Root {main}."
+            )
         raise ProjectRequiredError(
             f"not a Booley Project; cd into one or run {runtime_context.booley_init_hint(code=True)}."
         )
@@ -2403,11 +2318,9 @@ def _optional_project_root(args: argparse.Namespace) -> Path | None:
             else find_project_root()
         )
         root = require_project_checkout(root)
-        from booley.runtime.booley_dir import resolve_checkout_booley_dir
-
-        booley_dir = resolve_checkout_booley_dir(root)
+        booley_dir = BooleyPaths.for_checkout(root).checkout_dir
         require_project_checkout(booley_dir)
-        require_project_checkout(booley_dir / "mcp_tools")
+        require_project_checkout(booley_dir_parts.MCP_TOOLS.under(booley_dir))
         return root
     except (
         ProjectRootDiscoveryError,
@@ -2420,26 +2333,33 @@ def _optional_project_root(args: argparse.Namespace) -> Path | None:
         return None
 
 
+def _linked_auth_error(selected: Path | None) -> str | None:
+    """Refuse host credential mutation only for a proven linked Project checkout."""
+    from booley.runtime.project_discovery import linked_project_owner
+
+    # Without a proven owner, auth keeps its Project-independent behavior.
+    if os.environ.get("BOOLEY_CONTAINER") == "1" or linked_project_owner(selected) is None:
+        return None
+    return "Auth mutation from a linked worktree is unsupported; run from the Project Root."
+
+
 def _auth_project_root(args: argparse.Namespace) -> Path | None:
     """Keep optional auth authority within the selected checkout's own state."""
-    from booley.runtime.booley_dir import resolve_authoritative_booley_dir
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     root = _optional_project_root(args)
     if root is None:
         return None
     for candidate in (root, *root.parents):
-        own_state = (candidate / ".booley").is_dir() or (candidate / "booley.toml").is_file()
-        if own_state and resolve_authoritative_booley_dir(candidate).is_dir():
+        own_state = (candidate / BOOLEY_DIR_NAME).is_dir() or (candidate / "booley.toml").is_file()
+        if own_state and BooleyPaths.for_authoritative_root(candidate).checkout_dir.is_dir():
             return candidate
         if (candidate / ".git").exists():
             break
     if hasattr(args, "_cli_selection") or getattr(args, "project_root", None):
-        from booley.runtime.project_discovery import linked_auth_error
-
         # A linked worktree needs the Project Root, not `booley init`.
         raise ProjectRootDiscoveryError(
-            linked_auth_error(root)
+            _linked_auth_error(root)
             or "not a Booley Project; cd into one or run "
             f"{runtime_context.booley_init_hint(code=True)}."
         )
@@ -2455,7 +2375,14 @@ def _selected_project_root(
     if binding is ProjectBinding.OPTIONAL:
         return _auth_project_root(args) if command == "auth" else _optional_project_root(args)
     if hasattr(args, "_cli_selection"):
-        return _resolve_cli_selection(args)
+        from booley.core.booley_layout import BooleyLayoutError
+
+        try:
+            return _resolve_cli_selection(args)
+        except BooleyLayoutError:
+            if command == "init" or command in _DOCTOR_COMMANDS:
+                return _checkout_root_at(Path(args._cli_selection.value))
+            raise
     if getattr(args, "project_root", None):
         return Path(args.project_root).resolve()
     return _command_project_root(command)
@@ -2482,13 +2409,12 @@ def _host_session_selection(
     from booley.runtime.project_discovery import (
         ProjectRootDiscoveryError,
         discover_session_context,
-        linked_auth_error,
     )
 
     if (
         command == "auth"
         and not getattr(args, "status", False)
-        and (message := linked_auth_error(selected))
+        and (message := _linked_auth_error(selected))
     ):
         raise ProjectRequiredError(message)
     if command != "session":
@@ -2501,10 +2427,6 @@ def _host_session_selection(
     context = discover_session_context(selected, invocation_cwd=None if explicit else Path.cwd())
     sub = getattr(args, "session_command", None) or "up"
     if context.checkout != context.project_root:
-        if sub == "prepare":
-            raise ProjectRootDiscoveryError(
-                "Cannot prepare a linked worktree folder; run from the Project Root."
-            )
         if sub == "enter" and context.cwd is None:
             raise ProjectRootDiscoveryError(
                 "Linked worktree is outside the issued Sandbox mounts; run from the Project Root."
@@ -2513,20 +2435,27 @@ def _host_session_selection(
     return context.project_root
 
 
+_PREPARE_REFUSAL = (
+    "ERROR: VS Code Dev Containers is not a supported way into the Sandbox; on the host run "
+    "`booley session up` and open the link it prints"
+)
+
+
 def _dispatch_main() -> int:
     """Parse CLI, handle early exits, and dispatch the selected command."""
     args = _parse_cli()
-    command = _effective_command(args)
-    assert command is not None, "CLI normalization always supplies a command"
+    command: str = args.command  # CLI normalization always supplies one
 
-    default_chat = getattr(args, "default_chat", False)
-    if default_chat:
-        _enforce_runtime_location(command)
+    # A devcontainer.json from an earlier release runs this as its host hook. Refused before any Project selection or
+    # gate, so nothing on the host changes and the message is the same in any folder.
+    if command == "session" and args.session_command == "prepare":
+        print(_PREPARE_REFUSAL, file=sys.stderr)
+        return 2
 
     if deleted_root := _deleted_session_down_root(command, args):
-        # A deleted Project has no checkout to discover or guard; INDEPENDENT skips
-        # only those checks, while the host-only and host-install gates still run.
-        return _dispatch_selected(args, command, deleted_root, ProjectBinding.INDEPENDENT)
+        # A deleted Project has no checkout to discover or guard; skipping discovery
+        # here still runs the host-only and host-install gates.
+        return _dispatch_selected(args, command, deleted_root)
 
     binding = _command_project_binding(command, args)
     project_root = _selected_project_root(command, args, binding)
@@ -2542,10 +2471,10 @@ def _dispatch_main() -> int:
     if binding is ProjectBinding.REQUIRED:
         assert project_root is not None, "a REQUIRED command resolves a Project Root"
         _require_command_project(command, project_root)
-    # Doctor reports retired config as a FAIL; upgrade, session and chat open the
+    # Doctor reports retired config as a FAIL; upgrade and session open the
     # Developer Agent chat where booley-heal removes it. Flows and MCP tools refuse.
     exempt = (
-        command in {"doctor", "upgrade", "session", "chat"}
+        command in {*_DOCTOR_COMMANDS, "upgrade", "session"}
         or binding is ProjectBinding.INDEPENDENT
     )
     if project_root is not None and not exempt:
@@ -2553,12 +2482,12 @@ def _dispatch_main() -> int:
     if project_root is not None and binding is not ProjectBinding.INDEPENDENT:
         _refuse_gated_command(command, project_root)
 
-    return _dispatch_selected(args, command, project_root, binding)
+    return _dispatch_selected(args, command, project_root)
 
 
 def _refuse_gated_command(command: str, project_root: Path) -> None:
     """Validate the selected Project's ``[features]`` and refuse a command it keeps off."""
-    if command in {"doctor", "init"}:
+    if command == "init" or command in _DOCTOR_COMMANDS:
         return  # Doctor reports an invalid table as a FAIL; init creates the Project.
     try:
         selected = enabled_features(project_root)
@@ -2570,31 +2499,35 @@ def _refuse_gated_command(command: str, project_root: Path) -> None:
         _build_parser(selected).parse_args([command])  # argparse's own unknown-command exit
 
 
-def _dispatch_selected(
-    args: argparse.Namespace, command: str, project_root: Path | None, binding: ProjectBinding
-) -> int:
-    """Dispatch an already validated selection under its host consumer admission."""
-    default_chat = getattr(args, "default_chat", False)
+def _dispatch_selected(args: argparse.Namespace, command: str, project_root: Path | None) -> int:
+    """Dispatch an already validated selection."""
+    if retired_error := _host_retired_specialist_error(command, args):
+        print(retired_error, file=sys.stderr)
+        return 2
     if _endpoint_help_candidate(args):
         return _dispatch_help_candidate(args, project_root)
-    # Bootstrap has no Project and must not even discover one. Its host-only
-    # venue guard still runs before configuration or reconciliation.
-    if not default_chat:
+    # Read-only `booley auth --status` works inside a Sandbox to report in-Sandbox sign-in;
+    # mutating `booley auth` commands remain host-only (`COMMAND_LOCATIONS["auth"]`).
+    if not (
+        command == "auth"
+        and getattr(args, "status", False)
+        and runtime_context.inside_session_runtime()
+    ):
         _enforce_runtime_location(command)
-    if authority_error := _host_install_authority_error(command):
-        print(authority_error, file=sys.stderr)
-        return 2
+        if authority_error := _host_install_authority_error(command):
+            print(authority_error, file=sys.stderr)
+            return 2
     if command == "bootstrap":
         from booley.harness.bootstrap_cli import run_bootstrap
 
         return run_bootstrap(args)
     if command == "projects":
         from booley.harness import projects_view
-        from booley.runtime import image_keepers as runtime_image_keepers
+        from booley.runtime.session import keeper_operations
 
         return project_inventory_cli.run(
             args,
-            keeper_operations=runtime_image_keepers,
+            keeper_operations=keeper_operations,
             leftovers_view=projects_view.render_leftovers,
         )
 
@@ -2606,33 +2539,23 @@ def _dispatch_selected(
             logger.debug("proxy env was absent in-container — defaulted to booley-proxy")
     except runtime_context.EgressModeError:
         # Doctor must still run to report the invalid declaration as a FAIL.
-        if command != "doctor":
+        if command not in _DOCTOR_COMMANDS:
             raise
 
     if _outer_endpoint_selection(args) and command in {"flow", "specialist"}:
         args._cli_endpoint_project = project_root
-    from booley.runtime.layout_consumers import directory_consumer
-
-    guarded = binding is ProjectBinding.REQUIRED and command not in {"init"}
-    scope = (
-        directory_consumer(project_root) if guarded and project_root is not None else nullcontext()
-    )
-    with scope:
-        early = _handle_early_exits(args, project_root)
+    early = _handle_early_exits(args, project_root)
     if early is not None:
         return early
     raise AssertionError(f"unhandled command: {command}")
 
 
 def _dispatch_help_candidate(args: argparse.Namespace, project_root: Path | None) -> int:
-    """Keep metadata admission while avoiding execution-path runtime setup."""
-    from booley.runtime.layout_consumers import directory_consumer
-
+    """Run endpoint help without execution-path runtime setup."""
     assert project_root is not None, "endpoint help applies to Project-bound commands"
     if _outer_endpoint_selection(args):
         args._cli_endpoint_project = project_root
-    with directory_consumer(project_root):
-        result = _handle_early_exits(args, project_root)
+    result = _handle_early_exits(args, project_root)
     assert result is not None, "endpoint help command has no handler"
     return result
 
@@ -2640,8 +2563,8 @@ def _dispatch_help_candidate(args: argparse.Namespace, project_root: Path | None
 def main() -> int:
     """Run the CLI with one rendering boundary for lifecycle contention."""
     from booley.core.booley_layout import BooleyLayoutError
+    from booley.core.checkout_role import SourceCheckoutProjectError
     from booley.mcp.endpoint_config import EndpointConfigError
-    from booley.runtime.checkout_role import SourceCheckoutProjectError
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     try:

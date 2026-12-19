@@ -1,25 +1,14 @@
 """Single-field Coverage Record corruption on an explicitly marked disposable copy."""
 
 import argparse
-import gzip
 import hashlib
 import json
 from pathlib import Path
 
 REFERENCE_SCHEMA = "booley.coverage-record-reference/v1"
-#: Booley's uncompressed point-store ceiling (coverage_record_store.MAX_UNCOMPRESSED_BYTES).
-POINT_CEILING_BYTES = 512 * 1024 * 1024
 #: Faults that damage only the point store; the manifest and reference stay as published.
 POINT_FAULTS = frozenset(
-    {
-        "missing-points",
-        "truncated-gzip",
-        "trailing-data",
-        "duplicate-point",
-        "invalid-final-record",
-        "resource-ceiling",
-        "symlink",
-    }
+    {"missing-points", "truncated-sqlite", "trailing-data", "wal-sidecar", "symlink"}
 )
 #: Coverage Campaign schema versions (Booley 0.4.0 and earlier) Booley no longer reads;
 #: each has an unsupported-schema mode.
@@ -56,31 +45,21 @@ def manifest_json(value: object) -> bytes:
 def corrupt_points(mode: str, path: Path, owned: Path) -> None:
     """Damage the point store only; Booley trusts its recorded identity."""
     if mode == "symlink":
-        outside = owned / "outside.gz"
+        outside = owned / "outside.sqlite"
         with outside.open("xb") as stream:
             stream.write(path.read_bytes())
         path.unlink()
         path.symlink_to(outside)
     elif mode == "missing-points":
         path.unlink()
-    elif mode == "truncated-gzip":
+    elif mode == "truncated-sqlite":
         path.write_bytes(path.read_bytes()[:-8])
     elif mode == "trailing-data":
-        path.write_bytes(path.read_bytes() + b"not a gzip member")
-    elif mode == "resource-ceiling":
-        # Decompresses one byte past the ceiling; the reader must stop there.
-        with gzip.GzipFile(path, "wb", compresslevel=1, mtime=0) as stream:
-            for start in range(0, POINT_CEILING_BYTES + 1, 1 << 20):
-                stream.write(b" " * min(1 << 20, POINT_CEILING_BYTES + 1 - start))
+        path.write_bytes(path.read_bytes() + b"not a sqlite page")
+    elif mode == "wal-sidecar":
+        path.with_name(f"{path.name}-wal").write_bytes(b"stray wal sidecar")
     else:
-        records = [json.loads(line) for line in gzip.decompress(path.read_bytes()).splitlines()]
-        if mode == "duplicate-point":
-            records.append(records[-1])
-        elif mode == "invalid-final-record":
-            records[-1]["hits_by_run"] = {"wrong-run": -1}
-        else:
-            raise ValueError("unknown point fault")
-        path.write_bytes(gzip.compress(b"".join(canonical(row) for row in records), mtime=0))
+        raise ValueError("unknown point fault")
 
 
 def regular_owned(path: Path, owned: Path) -> None:
@@ -140,8 +119,8 @@ def mutate(reference: Path, owned: Path, mode: str) -> None:
         raise ValueError("Coverage Record must be a regular file in the owned copy")
     regular_owned(reference, owned)
     path, reference_document = nested_record(reference, owned)
-    regular_owned(path.parent / "coverage-points.jsonl.gz", owned)
-    points = path.parent / "coverage-points.jsonl.gz"
+    regular_owned(path.parent / "coverage.sqlite", owned)
+    points = path.parent / "coverage.sqlite"
     if mode == "older-layout":
         older_layout(reference, reference_document, owned)
         return
@@ -166,6 +145,11 @@ def corrupt_manifest(mode: str, document: dict) -> None:
         if document["evaluation"]["status"] in {"pass", "fail"}:
             raise ValueError("wrong-evaluation needs a blocked or not-requested evaluation")
         document["evaluation"]["status"] = "pass"
+    elif mode == "legacy-gzip":
+        ps = document["point_store"]
+        ps["$schema"] = "booley.coverage-points/v2"
+        ps["path"] = "coverage-points.jsonl.gz"
+        ps["encoding"] = "jsonl+gzip"
     else:
         raise ValueError(f"unknown Coverage Record fault: {mode}")
 

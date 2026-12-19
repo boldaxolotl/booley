@@ -5,6 +5,9 @@ import json
 import pytest
 
 from booley.flows import target_parameters as parameters
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
+from tests.sandbox_venue_fake import place
 
 
 def test_declared_types_and_raw_values():
@@ -41,17 +44,14 @@ def test_macro_contract_remains_raw_tokens():
     ) == ["M=a b"]
 
 
-def test_synthesis_flow_carries_types_without_changing_numeric_arguments(
-    tmp_path, monkeypatch, capsys
-):
+def test_synthesis_flow_plans_declared_parameter_types(tmp_path, monkeypatch, capsys):
     from booley.flows.synth.flow import AsicSynthesizeFlow
-    from booley.runtime import runtime_context
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley/booley.toml").write_bytes(b"")
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley/config/booley.toml").write_bytes(b"")
     params = "".join(
         f"  {name}:\n    datatype: {datatype}\n    paramtype: vlogparam\n    default: {default}\n"
         for name, datatype, default in (
@@ -70,22 +70,15 @@ def test_synthesis_flow_carries_types_without_changing_numeric_arguments(
     )
     (tmp_path / "demo.core").write_bytes(core.encode())
     args = ["--work-dir", str(tmp_path), "--target", "synth", "--dry-run"]
-    assert AsicSynthesizeFlow().execute_cli(args).exit_code == 0
+    assert adapter_call(AsicSynthesizeFlow()).execute_cli(args).exit_code == 0
     plan, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
-    argv = [a for unit in plan["work_units"] for c in unit["commands"] for a in c["argv"]]
-    assert argv[argv.index("-p") :][:14] == [
-        "-p",
-        "N=12",
-        "-p",
-        "B=1",
-        "-p",
-        "R=1.25",
-        "-p",
-        'NAME= a"b\\c ',
-        "--param-datatype",
-        "NAME=str",
-        "-p",
-        "FILE=a.mem",
-        "--param-datatype",
-        "FILE=file",
-    ]
+    (unit,) = plan["work_units"]
+    assert {
+        name: (spec["datatype"], spec["default"]) for name, spec in unit["parameters"].items()
+    } == {
+        "N": ("int", 12),
+        "B": ("bool", True),
+        "R": ("real", 1.25),
+        "NAME": ("str", ' a"b\\c '),
+        "FILE": ("file", "a.mem"),
+    }

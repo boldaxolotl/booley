@@ -36,13 +36,17 @@ import sys
 import tomllib
 from pathlib import Path
 
-_ROOT = Path(__file__).parents[2]
-sys.path.insert(0, str(_ROOT / "src"))
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_ROOT = _SCRIPTS_DIR.parents[1]
+for _entry in (str(_SCRIPTS_DIR), str(_ROOT / "src")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+from dockerfile_syntax import Instruction, logical_instructions
 
 from booley.core.boundary import as_dict
-from booley.runtime.docker_base_contract import RemoteImage, resolve_labeled_image_remote
-from booley.runtime.dockerfile_syntax import Instruction, logical_instructions
-from booley.runtime.image_provenance import ImageProvenanceError, resolve_recipe_fingerprint
+from booley.runtime.images.docker_base_contract import RemoteImage, resolve_labeled_image_remote
+from booley.runtime.images.image_provenance import ImageProvenanceError, resolve_recipe_fingerprint
 
 STAGE = "riscv-tooling"
 DEFAULT_DOCKERFILE = _ROOT / "src/booley/data/docker/Dockerfile.riscv"
@@ -341,10 +345,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _key_outputs(dockerfile: Path, key: str) -> str:
-    labels = {
-        **expected_labels(key),
-        RECIPE_LABEL: resolve_recipe_fingerprint((dockerfile,)),
-    }
+    labels = {**expected_labels(key), RECIPE_LABEL: resolve_recipe_fingerprint((dockerfile,))}
     label_lines = "".join(f"{name}={value}\n" for name, value in labels.items())
     return (
         f"key={key}\ntag={tag(key)}\nimage={final_image(key)}\n"

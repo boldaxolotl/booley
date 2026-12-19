@@ -7,7 +7,7 @@ import logging
 
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import BASELINE_HELP, EXPERT_GUIDANCE, PPA_HELP, HelpGroup, HelpOption
-from booley.flows.synth.backends.configure import FRONTEND_CHOICES
+from booley.flows.synth.backends.yosys.core import FRONTEND_CHOICES
 from booley.flows.synth.ppa_config import add_ppa_arguments
 
 logger = logging.getLogger(__name__)
@@ -108,14 +108,12 @@ class SynthArguments(BuiltinArguments):
     @staticmethod
     def add_args(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(
-            "--baseline",
-            default=None,
-            help="Baseline git ref (SHA/branch/tag) for comparison",
+            "--baseline", default=None, help="Baseline git ref (SHA/branch/tag) for comparison"
         )
-        # ADR 0029 decision 7: flatten is an A/B experiment toggle, so it lives
-        # on the Flow CLI. Tri-state: unset (None) means "use the selected
-        # Target's flow_options.flatten"; the explicit flag
-        # wins over it. --no-flatten shares the dest so the two are exclusive.
+        # flatten is an A/B experiment toggle, so it lives on the Flow CLI.
+        # Tri-state: unset (None) means "use the selected Target's
+        # flow_options.flatten"; the explicit flag wins over it. --no-flatten
+        # shares the dest so the two are exclusive.
         parser.add_argument(
             "--flatten",
             dest="flatten",

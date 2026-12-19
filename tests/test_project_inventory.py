@@ -9,9 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from booley.core import private_store
 from booley.projects import inventory as project_inventory
 from tests import eda_grant_support
+from tests.conftest import symlink_or_skip
+from tests.reparse_point_support import mark_reparse_points
 
 
 def _project(root: Path, *, booley: bool = True) -> Path:
@@ -30,27 +31,57 @@ def _grant(root: Path) -> None:
 _REGISTERED = project_inventory.ProjectGrantSummary("vivado", None, "registered")
 
 
-@pytest.mark.parametrize("case", ["present", "deleted", "grant-only"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "present",
+        "deleted",
+        "grant-only",
+        "old-layout",
+        "old-layout-with-grant",
+        "project-dir-layout",
+    ],
+)
 def test_inventory_joins_status_memory_and_grants(tmp_path: Path, case: str) -> None:
-    project = _project(tmp_path / "project", booley=case != "grant-only")
+    project = _project(tmp_path / "my project", booley=case != "grant-only")
     if case != "grant-only":
         assert project_inventory.remember_project(project) == project.resolve()
-    if case != "present":
+    has_grant = case in {"deleted", "grant-only", "old-layout-with-grant"}
+    if has_grant:
         _grant(project)
     if case == "deleted":
         shutil.rmtree(project)
+    elif case in {"old-layout", "old-layout-with-grant"}:
+        (project / ".booley" / "booley.toml").write_bytes(b"[project]\n")
+    elif case == "project-dir-layout":
+        (project / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
+
+    entries = project_inventory.project_inventory()
+    root = str(project.resolve())
+    remedy: str | None = None
+    if case in {"old-layout", "project-dir-layout"}:
+        remedy = (
+            f"run `booley -C '{root}' host doctor` for migration steps, "
+            f"or `booley projects forget '{root}'`"
+        )
+    elif case == "old-layout-with-grant":
+        remedy = f"run `booley -C '{root}' host doctor` for migration steps"
     status = {
         "present": project_inventory.ProjectStatus.PRESENT,
         "deleted": project_inventory.ProjectStatus.MISSING,
         "grant-only": project_inventory.ProjectStatus.UNINITIALIZED,
+        "old-layout": project_inventory.ProjectStatus.MIGRATION_NEEDED,
+        "old-layout-with-grant": project_inventory.ProjectStatus.MIGRATION_NEEDED,
+        "project-dir-layout": project_inventory.ProjectStatus.MIGRATION_NEEDED,
     }[case]
 
-    assert project_inventory.project_inventory() == (
+    assert entries == (
         project_inventory.ProjectInventoryEntry(
-            project_root=str(project.resolve()),
+            project_root=root,
             status=status,
             remembered=case != "grant-only",
-            grants=() if case == "present" else (_REGISTERED,),
+            grants=(_REGISTERED,) if has_grant else (),
+            remedy=remedy,
         ),
     )
 
@@ -72,40 +103,75 @@ def test_discovery_remembers_projects_and_prunes_their_subtrees(tmp_path: Path) 
     ]
 
 
-def test_inventory_rejects_a_symlinked_state_file(tmp_path: Path) -> None:
-    project_inventory.remember_project(_project(tmp_path / "project"))
-    redirected = tmp_path / "redirected.json"
-    redirected.write_text(json.dumps({"schema": 1, "projects": []}), encoding="utf-8")
-    project_inventory.state_path().unlink()
-    project_inventory.state_path().symlink_to(redirected)
+def test_discovery_accepts_checkout_beside_booley_project_and_skips_unsupported_layout(
+    tmp_path: Path,
+) -> None:
+    search_root = tmp_path / "workplace"
+    clean = _project(search_root / "clean")
+    beside = _project(search_root / "beside")
+    (beside / ".booley_project").mkdir()
+    unsupported = _project(search_root / "unsupported")
+    (unsupported / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
 
-    with pytest.raises(project_inventory.ProjectInventoryError, match="must not be a symlink"):
-        project_inventory.project_inventory()
+    assert project_inventory.discover_projects((search_root,)) == (
+        beside.resolve(),
+        clean.resolve(),
+    )
 
 
-def test_inventory_lock_contention_has_a_bounded_error(
+def test_discovery_skips_simulated_windows_junctions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project = _project(tmp_path / "project")
-    times = iter((0.0, 11.0))  # the deadline check comes before any sleep
-    with project_inventory.locked_protected_roots():
-        monkeypatch.setattr(private_store, "monotonic", lambda: next(times))
+    search_root = tmp_path / "workplace"
+    inside = _project(search_root / "inside")
+    junction_dir = _project(search_root / "junction_dir")
+    onedrive_dir = search_root / "onedrive"
+    cloud_project = _project(onedrive_dir / "cloud")
+    mark_reparse_points(monkeypatch, [junction_dir], reparse_tag=0xA0000003)
+    mark_reparse_points(monkeypatch, [onedrive_dir], reparse_tag=0x9000001A)
 
-        with pytest.raises(project_inventory.ProjectInventoryError, match="busy"):
-            project_inventory.remember_project(project)
+    assert project_inventory.discover_projects((search_root,)) == (
+        inside.resolve(),
+        cloud_project.resolve(),
+    )
 
 
-def test_inventory_rejects_a_symlinked_config_directory(tmp_path: Path) -> None:
-    config = project_inventory.state_path().parent
-    config.parent.mkdir(mode=0o700)
-    redirected = tmp_path / "redirected"
-    redirected.mkdir(mode=0o700)
-    config.symlink_to(redirected, target_is_directory=True)
+def test_discovery_skips_symlinks(tmp_path: Path) -> None:
+    search_root = tmp_path / "workplace"
+    inside = _project(search_root / "inside")
+    outside = _project(tmp_path / "outside")
+    symlink_or_skip(search_root / "outside_link", outside, target_is_directory=True)
+    symlink_or_skip(search_root / "inside_alias", inside, target_is_directory=True)
 
-    with pytest.raises(project_inventory.ProjectInventoryError, match="must not be a symlink"):
-        project_inventory.remember_project(_project(tmp_path / "project"))
+    assert project_inventory.discover_projects((search_root,)) == (inside.resolve(),)
 
-    assert not (redirected / "projects.json").exists()
+
+@pytest.mark.parametrize("case", ["remember", "descend"])
+def test_discovery_enforces_resolved_containment_before_descending_or_remembering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    search_root = tmp_path / "workplace"
+    search_root.mkdir()
+    outside = _project(tmp_path / "outside") if case == "remember" else tmp_path / "outside_holder"
+    if case == "descend":
+        _project(outside / "nested")
+        candidate = search_root / "holder"
+        _project(candidate / "nested")
+    else:
+        candidate = _project(search_root / "escaped")
+
+    real_resolve = Path.resolve
+    escaped_target = outside.resolve()
+    candidate_key = os.path.normcase(str(candidate.absolute()))
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if os.path.normcase(str(self.absolute())) == candidate_key:
+            return escaped_target
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    assert project_inventory.discover_projects((search_root,)) == ()
 
 
 @pytest.mark.parametrize(

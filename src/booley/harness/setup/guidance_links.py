@@ -16,14 +16,13 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import posixpath
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from booley.runtime.booley_dir import BooleyDirOutsideCheckoutError, own_booley_dir_relative
-from booley.runtime.devcontainer import devcontainer_path
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.git import add_git_excludes
 from booley.runtime.init_plan import (
     InitAction,
@@ -35,8 +34,6 @@ from booley.runtime.init_plan import (
     apply_init_plan,
     plan_init_filesystem,
 )
-from booley.runtime.mount_history import MountHistoryError, recorded_former_mounts
-from booley.runtime.sandbox_layout import WORK_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +47,7 @@ _EXCLUDE_HEADER = "# Booley guidance links (generated; canonical file in project
 
 
 def ensure_guidance_links(
-    project_root: Path,
-    booley_dir: Path,
-    *,
-    plan: InitPlan | None = None,
+    project_root: Path, booley_dir: Path, *, plan: InitPlan | None = None
 ) -> list[Path]:
     """Point ``<project_root>/{AGENTS,CLAUDE}.md`` at ``<booley_dir>/AGENTS.md``.
 
@@ -89,27 +83,41 @@ class _GuidanceHostProbe:
         return _is_git_tracked(root, path)
 
 
+def _legacy_guidance_link_targets(
+    project_root: Path, booley_dir: Path, link_parent: Path, expected_relative: str
+) -> tuple[str, ...]:
+    """Recognized relative symlink targets, including pre-move ``AGENTS.md`` paths."""
+    candidates: list[str] = [expected_relative]
+    old_patterns = [
+        old
+        for old, row in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items()
+        if row == booley_dir_parts.AGENTS_MD
+    ]
+    for old in old_patterns:
+        for base in (project_root / BOOLEY_DIR_NAME, booley_dir):
+            try:
+                rel = os.path.relpath(base / old, link_parent)
+            except ValueError:
+                continue
+            candidates.append(rel)
+            candidates.append(rel.replace("\\", "/"))
+    return tuple(dict.fromkeys(candidates))
+
+
 def plan_guidance_links(project_root: Path, booley_dir: Path) -> InitPlan:
     """Inspect every root guidance entry without changing any of them."""
-    canon = (booley_dir / CANON_NAME).resolve()
+    canon = booley_dir_parts.AGENTS_MD.under(booley_dir).resolve()
     if not canon.is_file():
         raise FileNotFoundError(f"canonical guidance file not found: {canon}")
     portable_target = _portable_target(project_root, canon)
     legacy_digest = hashlib.sha256(canon.read_bytes()).hexdigest()
-    try:
-        former_mounts = recorded_former_mounts(booley_dir, devcontainer_path(project_root))
-    except MountHistoryError as exc:
-        raise OSError(str(exc)) from exc
-    # A release that linked through a Sandbox mount left `../<mount>/AGENTS.md`, in the
-    # native spelling `init_plan` reads back from the link.
-    former_relative = tuple(
-        str(Path(posixpath.relpath(f"{former}/{CANON_NAME}", WORK_DIR)))
-        for former in former_mounts
-    )
     targets = []
     for name in LINK_NAMES:
         link = project_root / name
         expected_relative = os.path.relpath(portable_target, link.parent)
+        legacy_targets = _legacy_guidance_link_targets(
+            project_root, booley_dir, link.parent, expected_relative
+        )
         targets.append(
             InitTarget.link_file(
                 link,
@@ -117,12 +125,11 @@ def plan_guidance_links(project_root: Path, booley_dir: Path) -> InitPlan:
                 portable_target,
                 reason="point root guidance at the canonical project guidance",
                 recognized_legacy_digests=(legacy_digest,),
-                recognized_legacy_link_targets=(expected_relative, *former_relative),
+                recognized_legacy_link_targets=legacy_targets,
             )
         )
     return plan_init_filesystem(
-        InitFilesystemRequest(root=project_root, targets=tuple(targets)),
-        _GuidanceHostProbe(),
+        InitFilesystemRequest(root=project_root, targets=tuple(targets)), _GuidanceHostProbe()
     )
 
 
@@ -140,7 +147,7 @@ def remaining_guidance_hardlinks(project_root: Path, booley_dir: Path) -> tuple[
     (a locked file, an unreadable tracking status). An unreadable status counts as
     remaining: the link may be Booley's.
     """
-    canon = booley_dir / CANON_NAME
+    canon = booley_dir_parts.AGENTS_MD.under(booley_dir)
     remaining: list[Path] = []
     for name in LINK_NAMES:
         link = project_root / name
@@ -167,7 +174,7 @@ def detach_guidance_hardlinks(project_root: Path, booley_dir: Path) -> tuple[Pat
     the affected entry intact; completed removals are still returned so the
     caller can discard its stale plan and restore those links.
     """
-    canon = booley_dir / CANON_NAME
+    canon = booley_dir_parts.AGENTS_MD.under(booley_dir)
     try:
         if not canon.is_file() or canon.stat().st_nlink < 2:
             return ()
@@ -239,21 +246,15 @@ def _portable_target(project_root: Path, canon: Path) -> Path:
     """The path a symlink should point at, valid in both launch contexts (F-13).
 
     Inside the Sandbox the Booley Directory is bind-mounted at
-    ``/booley``, outside the workspace — so a link relative to it reads
-    ``../booley/AGENTS.md``, which on the host resolves to a sibling of
-    the repo that does not exist. The host then sees two dangling links and an
-    editor or host-side agent reads no guidance at all.
+    ``/work/.booley``, so a link to that absolute path dangles on the host.
+    The host then sees two dangling links and an editor or host-side agent reads
+    no guidance at all.
 
-    ``<own Booley Directory>/AGENTS.md`` (``<project_root>/.booley`` unless a
-    relative ``[project].dir`` relocates it) names the same file in both
+    ``<project_root>/.booley/config/AGENTS.md`` names the same file in both
     contexts (the container reaches it through the workspace mount), so prefer it
-    whenever it exists. Falls back to *canon* when the Booley Directory is
-    outside the Project Root, where no such repo-local path exists.
+    whenever it exists, and fall back to *canon* otherwise.
     """
-    try:
-        repo_local = project_root / own_booley_dir_relative(project_root) / CANON_NAME
-    except BooleyDirOutsideCheckoutError:
-        return canon
+    repo_local = booley_dir_parts.AGENTS_MD.under(project_root / BOOLEY_DIR_NAME)
     return repo_local if repo_local.is_file() else canon
 
 

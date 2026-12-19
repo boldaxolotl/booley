@@ -9,10 +9,8 @@ including the Docker storage filesystem the image-build preflight measures.
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
-import pytest
 import yaml
 from tests.subprocess_budget import run_bounded_child
 
@@ -42,7 +40,6 @@ _REMOVED = [
 ]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the action's step runs under bash on Linux")
 def test_free_runner_disk_logs_docker_storage_around_removal(tmp_path: Path) -> None:
     assert _ACTION.is_file(), "the shared free-runner-disk composite action is missing"
     steps = yaml.safe_load(_ACTION.read_text(encoding="utf-8"))["runs"]["steps"]

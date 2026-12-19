@@ -3,6 +3,7 @@
 The site (website/hooks/user_docs.py, ADR 0081) renders the user docs with
 Python-Markdown, which needs list-item block content indented four spaces;
 GitHub accepts less. The hook also rewrites links so they work on the site.
+The Sandbox and reference docs name no VS Code route into the Sandbox (#5374).
 """
 
 from __future__ import annotations
@@ -12,12 +13,22 @@ import re
 from pathlib import Path, PurePosixPath
 
 import pytest
+from tests.source_checkout_support import source_checkout_files
 
 from booley.runtime.docs_links import SITE_URL
 
 ROOT = Path(__file__).resolve().parents[2]
 _MARKER = re.compile(r"^( *)(?:[-*+]|\d+[.)]) +\S")
 _FENCE = re.compile(r"^ *(```+|~~~+)")
+_NO_VS_CODE_DOCS = (
+    "docs/user/SANDBOX.md",
+    "docs/user/DOCTOR.md",
+    "docs/user/CONFIG.md",
+    "docs/user/CLI-REFERENCE.md",
+    "docs/user/FLOW_REFERENCE.md",
+    "docs/user/FLOW-SIM.md",
+    "src/booley/data/cheatsheet.md",
+)
 
 
 def _shallow_list_blocks(text: str) -> list[int]:
@@ -72,6 +83,104 @@ def test_detector_flags_shallow_blocks_only() -> None:
 @pytest.mark.parametrize("doc", sorted((ROOT / "docs/user").glob("*.md")), ids=lambda p: p.name)
 def test_user_doc_list_blocks_are_indented_four_spaces(doc: Path) -> None:
     assert _shallow_list_blocks(doc.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize("doc", _NO_VS_CODE_DOCS)
+def test_listed_docs_name_no_vs_code_route(doc: str) -> None:
+    # T3 Code's button for opening files in a host editor is host-editor wording.
+    text = (ROOT / doc).read_text(encoding="utf-8").replace("**Open in VS Code**", "")
+
+    assert (
+        re.findall(r"VS\s?Code|Dev\s+Containers?|Codespaces?|Reopen\s+in\s+Container", text) == []
+    )
+
+
+def test_user_facing_text_names_no_stealth_layout() -> None:
+    scope = "docs/user website/docs/docs src/booley/data qa docs/GLOSSARY.md GLOSSARY-MAP.md"
+    retired = re.compile(
+        r"stealth|versioned booley director|paired checkout|\.booley/cores"
+        r"|ignore_native_cores|booley-worktree/",
+        re.IGNORECASE,
+    )
+    hits = [
+        path.relative_to(ROOT).as_posix()
+        for path in source_checkout_files(ROOT, *scope.split())
+        if retired.search(path.read_text(encoding="utf-8", errors="replace"))
+    ]
+    assert not hits, hits
+
+
+# Common Booley State paths distinctive enough to flag without a ``.booley/`` prefix.
+_DISTINCTIVE_OLD_COMMON = (
+    "job_logs",
+    "runtime/jobs",
+    "runtime/resources",
+    "runtime/doctor",
+    ".runtime/compiler-cache",
+    ".runtime/transcripts",
+    "setup-evidence",
+    "reviewer-evidence",
+    "reviewer-state",
+    "result-cache",
+)
+
+
+def test_docs_and_skills_name_no_old_booley_dir_path() -> None:
+    """Docs, cheatsheet, skills, templates and QA name moved paths under new folders (#7273)."""
+    from booley.core.booley_dir_parts import MOVED_BOOLEY_DIR_PATHS as MOVED
+
+    moved = "|".join(re.escape(k.rstrip("/")) for k in sorted(MOVED, key=len, reverse=True))
+    common = "|".join(re.escape(k.rstrip("/")) for k, n in MOVED.items() if n.part == "common")
+    bare = "|".join(re.escape(old) for old in _DISTINCTIVE_OLD_COMMON)
+    old = re.compile(
+        rf"(?:\.booley/|\$\{{?BOOLEY_DIR\}}?/|<booley_dir>/)(?:{moved})(?![\w.-])"
+        rf"|(?<=`)(?:{common})/"
+        rf"|(?<!common/)(?<![\w.-])(?:{bare})(?![\w-])"
+    )
+    scope = (
+        "docs/user/*.md docs/internals/*.md docs/GLOSSARY.md website/docs/docs/**/*.md"
+        " src/booley/data/*.md src/booley/data/**/*.md src/booley/data/**/*.toml"
+    )
+    uart_mission = ROOT / "qa/missions/uart/MISSION.md"
+    allowed = "`.booley/AGENTS.md`, then rerun `booley worktree prepare`"
+    hits = [
+        f"{path.relative_to(ROOT).as_posix()}:{number}: {line.strip()}"
+        for path in source_checkout_files(ROOT, *scope.split(), "qa/*.md", "qa/**/*.md")
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if old.search(line) and not (path == uart_mission and allowed in line)
+    ]
+    assert not hits, "\n".join(hits)
+
+
+_DOCTOR_TEXT = sorted(
+    {
+        *(ROOT / "docs/user").glob("*.md"),
+        ROOT / "src/booley/data/cheatsheet.md",
+        *(ROOT / "src/booley/data/skills").rglob("*.md"),
+        *(ROOT / "qa").rglob("*.md"),
+    }
+)
+# Doctor is two commands, one per side (ADR 0107): host diagnosis is `booley host doctor`.
+_ONE_DOCTOR_FOR_BOTH_SIDES = re.compile(
+    r"context-aware|whichever side|\b(?:from|on|works on) (?:each|either|both) sides?\b"
+    r"|\beach side checks|host[- ]side (?:`booley doctor`|doctor)"
+    r"|(?<!booley )\bhost:? (?:final plain )?(?:`booley doctor|doctor\b)"
+    r"|`booley doctor[^`]*`[^.\n]{0,20}\b(?:on|in) (?:the |a )?\**host\b"
+    r"|\bdoctor (?:once )?on the \**host|`booley doctor`[^.\n]*checks the host",
+    re.IGNORECASE,
+)
+
+
+@pytest.mark.parametrize("doc", _DOCTOR_TEXT, ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_doctor_text_names_one_command_per_side(doc: Path) -> None:
+    lines = doc.read_text(encoding="utf-8").splitlines()
+    # A sentence may wrap, so each line is read with the one before it.
+    windows = [f"{before} {line}" for before, line in zip(["", *lines], lines, strict=False)]
+    assert [
+        line
+        for line in windows
+        if "doctor" in line.lower() and _ONE_DOCTOR_FOR_BOTH_SIDES.search(line)
+    ] == []
 
 
 def _hook():

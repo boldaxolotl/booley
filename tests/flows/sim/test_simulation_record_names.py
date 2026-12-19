@@ -11,21 +11,27 @@ from __future__ import annotations
 import json
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from booley.flows.sim.record import codec, read_durable_results
+from booley.flows.sim.record import codec
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
     SimulationRecordIntegrityError,
     canonical_json_bytes,
     decode_bundle_build_attempt,
     decode_bundle_build_result,
-    decode_simulation_attempt,
-    decode_simulation_record_manifest,
-    decode_simulation_result,
     decode_simulator_bundle,
 )
+from booley.flows.sim.record.coordinator import (
+    NewSimulationRecordRunRequest,
+    SimulationRecord,
+    SimulationRecordPolicy,
+)
+from booley.flows.sim.record.model import create_simulation_record_plan
+from booley.flows.sim.record.resume import validate_resume_manifest
 from booley.runtime.execution_records import (
     ExecutionId,
     child_context_matches,
@@ -34,16 +40,20 @@ from booley.runtime.execution_records import (
 )
 from booley.runtime.execution_recovery import recover_execution
 from tests.flows.sim import test_simulation_record_lane_pool as lane_pool
-from tests.flows.sim.simulation_record_test_support import _retained_invocation
-from tests.flows.sim.test_simulation_record_dependency import _two_role_simulation_records
+from tests.flows.sim.simulation_record_test_support import (
+    _admission,
+    _create_build_root,
+    _handle,
+    _manifest_for,
+    _recovery_executor,
+    _retained_invocation,
+)
 from tests.flows.sim.test_simulation_record_unsupported_formats import (
     _assert_refused,
     _assert_unsupported_type,
     copy_older_invocation,
 )
-from tests.flows.sim.test_simulation_record_unsupported_formats import (
-    reports as _reports_fixture,
-)
+from tests.flows.sim.test_simulation_record_unsupported_formats import reports as _reports_fixture
 
 # The report-root fixture of the Part 1 tests, collected here under the same name.
 reports = _reports_fixture
@@ -53,9 +63,9 @@ reports = _reports_fixture
 _OLD_MANIFEST = "booley.simulation-campaign-manifest/v4"
 _OLD_RESULT = "booley.simulation-result/v3"
 _OLD_RECORDS = {
-    _OLD_MANIFEST: decode_simulation_record_manifest,
-    _OLD_RESULT: decode_simulation_result,
-    "booley.simulation-attempt/v1": decode_simulation_attempt,
+    _OLD_MANIFEST: codec.refuse_retired_document,
+    _OLD_RESULT: codec.refuse_retired_document,
+    "booley.simulation-attempt/v1": codec.refuse_retired_document,
     "booley.bundle-build-attempt/v1": decode_bundle_build_attempt,
     "booley.bundle-build-result/v1": decode_bundle_build_result,
     "booley.simulator-bundle/v1": decode_simulator_bundle,
@@ -83,17 +93,38 @@ def _rewrite(path: Path, raw: bytes) -> None:
 # --- AC1: the names a run writes -----------------------------------------------------------
 
 
-def test_a_run_writes_simulation_record_names(tmp_path: Path) -> None:
-    _reports, _project_data, store = _retained_invocation(tmp_path)
+def test_a_run_writes_simulation_record_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
+        lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: _handle(project)),
+    )
+    invocation = tmp_path / "reports/sim/1"
+    invocation.mkdir(parents=True)
+    plan = create_simulation_record_plan(_manifest_for(("alpha",)))
+    executor = _recovery_executor(_create_build_root(tmp_path / "engine-build"))
+    SimulationRecord(executor).run(
+        NewSimulationRecordRunRequest(
+            plan, project, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
+        )
+    )
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
 
-    manifest = _json(store.manifest_path)
-    assert manifest["$schema"] == "booley.simulation-record-manifest/v1"
-    record_id = manifest["simulation_record_id"]
+    assert store.root.is_dir()
+    for retired in (
+        "manifest.json",
+        "summary.json",
+        "work-items/*/result.json",
+        "work-items/*/attempts/*/attempt.json",
+    ):
+        assert not list(store.root.glob(retired)), retired
+    record_id = _json(store.root.parent / "simulation.json")["simulation_record_id"]
     assert uuid.UUID(record_id).version == 4
 
     schemas = {
-        "work-items/*/result.json": "booley.simulation-result/v5",
-        "work-items/*/attempts/*/attempt.json": "booley.simulation-attempt/v2",
         "build-variants/*/attempts/*/build-attempt.json": "booley.bundle-build-attempt/v2",
         "build-variants/*/attempts/*/build-result.json": "booley.bundle-build-result/v2",
         "build-variants/*/attempts/*/evidence/bundle.json": "booley.simulator-bundle/v3",
@@ -105,24 +136,6 @@ def test_a_run_writes_simulation_record_names(tmp_path: Path) -> None:
             document = _json(path)
             assert document["$schema"] == schema, path
             assert document["simulation_record_id"] == record_id, path
-
-    # The summary is retention's projection of the Record: its own schema, same identity key.
-    summary = _json(store.summary_path)
-    assert summary["$schema"] == "booley.simulation-record-summary/v1"
-    assert summary["simulation_record_id"] == record_id
-
-
-def test_prerequisites_name_the_simulation_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _invocation, candidate, baseline = _two_role_simulation_records(tmp_path, monkeypatch)
-    baseline_id = _json(baseline.manifest_path)["simulation_record_id"]
-    prerequisites = _json(candidate.manifest_path)["prerequisites"]
-    assert prerequisites
-    for entry in prerequisites:
-        assert entry["simulation_record_id"] == baseline_id
-        assert "campaign_id" not in entry
-        assert entry["manifest"]["kind"] == "simulation_record_manifest"
 
 
 def _prepared_lane(
@@ -174,9 +187,8 @@ def test_a_0_4_0_manifest_is_refused_naming_its_invocation(reports: Path) -> Non
     _at_record_layout(invocation)
     manifest = invocation / "targets" / "sim" / "record" / "manifest.json"
 
-    # The Dashboard reads it through this.
     with pytest.raises(ValueError) as refused:
-        read_durable_results(manifest, "sha256:" + "0" * 64)
+        validate_resume_manifest(manifest, project_root=reports)
     _assert_unsupported_type(refused.value)
     _assert_refused(str(refused.value), _OLD_MANIFEST, invocation)
 
@@ -211,14 +223,15 @@ def _with_old_key(document: dict[str, Any]) -> bytes:
 def test_old_simulation_record_names_are_not_aliases(tmp_path: Path) -> None:
     _reports, _project_data, store = _retained_invocation(tmp_path)
     documents = {
-        decode_simulation_record_manifest: store.manifest_path,
-        decode_simulation_result: next(store.root.glob("work-items/*/result.json")),
-        decode_simulation_attempt: next(store.root.glob("work-items/*/attempts/*/attempt.json")),
+        decode_bundle_build_attempt: next(store.root.rglob("build-attempt.json")).read_bytes(),
+        decode_bundle_build_result: next(store.root.rglob("build-result.json")).read_bytes(),
     }
-    for decode, path in documents.items():
-        # The old key is an unknown field: an integrity error, not an older Booley's record.
-        with pytest.raises(SimulationRecordIntegrityError, match="exact fields") as refused:
-            decode(_with_old_key(_json(path)))
+    for decode, raw in documents.items():
+        # The old key leaves a field missing: an integrity error, not an older Booley's record.
+        with pytest.raises(
+            SimulationRecordIntegrityError, match="lacks required fields"
+        ) as refused:
+            decode(_with_old_key(json.loads(raw)))
         assert "older Booley" not in str(refused.value)
 
     # A context sidecar is the current one only: schema v1, or v2 with the old key, is not.

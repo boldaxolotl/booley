@@ -44,15 +44,7 @@ def builtin_types() -> list[type[BuiltinFlow]]:
 
 
 FLOWS = builtin_types()
-PAIRS = (
-    "flatten",
-    "generic-abc-before-mapping",
-    "repair-setup",
-    "repair-hold",
-    "gate-cloning",
-)
-# These are the entire human compatibility exception, not a blanket SUPPRESS exemption.
-HIDDEN = {"--work-dir", "--timeout-ms", "--elab-only", "--build-only", "--standalone"}
+PAIRS = ("flatten", "generic-abc-before-mapping", "repair-setup", "repair-hold", "gate-cloning")
 
 
 # Private seam: argparse has no public accessor for one option's help text and group.
@@ -81,14 +73,10 @@ def test_complete_grouped_help(flow_type: type[BuiltinFlow], cli: bool) -> None:
             assert owners[0].title == "options"
             continue
         assert owners[0] in named
-        if action.help == argparse.SUPPRESS:
-            assert set(action.option_strings) <= HIDDEN
-            assert all(option not in body for option in action.option_strings)
-        else:
-            assert action.help and any(
-                word in action.help for word in ("omitted", "Default:", "Required:")
-            )
-            assert action.option_strings[0] in body
+        assert action.help and any(
+            word in action.help for word in ("omitted", "Default:", "Required:")
+        )
+        assert action.option_strings[0] in body
     assert {"--help-all", "--help-expert", "--cache", "--waivers", "--kill"}.isdisjoint(
         parser._option_string_actions
     )
@@ -130,7 +118,6 @@ def test_pair_parsing_and_typed_normalization(
     assert getattr(args, name.replace("-", "_")) is expected
     normalize_endpoint_args(args)
     normalize_target_arg(args)
-    flow.argument_adapter.normalize(args, parser)
     request = flow.request_type(**vars(args))
     assert getattr(request, name.replace("-", "_")) is expected
 
@@ -169,6 +156,9 @@ def test_resume_and_required_target_guidance() -> None:
             for flag in ("--coverage", "--trace", "--no-waivers"):
                 assert "resume restores the manifest" in actions[flag].help
                 assert "rejects this flag" in actions[flag].help
+            for flag in ("--coverage", "--no-waivers", "--resume-from"):
+                assert "never resumes" not in actions[flag].help
+            assert "coverage" in actions["--resume-from"].help
             assert "omission is required" in actions["--mode"].help
         elif cls.name == "mutation":
             # Mutation judges one simulation Target and never auto-selects it.
@@ -242,9 +232,7 @@ def test_module_help_outside_project(tmp_path: Path) -> None:
     }
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
     result = run_bounded_child(
-        [sys.executable, "-m", "booley.flows.synth", "--help"],
-        cwd=tmp_path,
-        env=env,
+        [sys.executable, "-m", "booley.flows.synth", "--help"], cwd=tmp_path, env=env
     )
     assert result.returncode == 0, result.stderr
     assert "Common:" in result.stdout and "Expert: OpenROAD:" in result.stdout
@@ -258,7 +246,7 @@ def test_expert_pairs_defer_and_override_configuration(
     name: str, configured: bool, explicit: bool | None
 ) -> None:
     from booley.flows.synth.mode import SynthMode
-    from booley.flows.synth.ppa_config import append_ppa_args
+    from booley.flows.synth.ppa_config import resolve_ppa_recipe
     from booley.flows.synth.request import SynthRequest
 
     dest = name.replace("-", "_")
@@ -267,13 +255,11 @@ def test_expert_pairs_defer_and_override_configuration(
         if name == "generic-abc-before-mapping"
         else "advanced_settings_openroad"
     )
-    cmd = []
-    append_ppa_args(
-        cmd,
+    cmd = resolve_ppa_recipe(
         {section: {dest: configured}},
         SynthRequest(target="synth_example", **{dest: explicit}),
         synth_mode=SynthMode.PHYSICAL,
-    )
+    ).args()
     flags = [flag for flag in cmd if flag in {f"--{name}", f"--no-{name}"}]
     expected = configured if explicit is None else explicit
     assert flags[-1] == f"--{'' if expected else 'no-'}{name}"

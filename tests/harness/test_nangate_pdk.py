@@ -22,6 +22,11 @@ def _item(source: str, destination: str, payload: bytes) -> nangate_pdk.PinnedFi
     return nangate_pdk.PinnedFile(source, destination, hashlib.sha256(payload).hexdigest())
 
 
+def _pin(monkeypatch, *files: nangate_pdk.PinnedFile) -> None:
+    """Pin *files* in place of the upstream release, so no test downloads it."""
+    monkeypatch.setattr(nangate_pdk, "FILES", files)
+
+
 def test_cache_root_is_versioned_user_config(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
 
@@ -37,7 +42,7 @@ def test_fetch_verifies_and_installs_complete_cache(tmp_path: Path, monkeypatch)
         _item("upstream/a.lib", "cell/lib/a.lib", payloads["a.lib"]),
         _item("upstream/b.lef", "nangate45/b.lef", payloads["b.lef"]),
     )
-    monkeypatch.setattr(nangate_pdk, "FILES", files)
+    _pin(monkeypatch, *files)
     requested: list[str] = []
 
     def opener(request, _timeout):
@@ -58,7 +63,7 @@ def test_fetch_verifies_and_installs_complete_cache(tmp_path: Path, monkeypatch)
 @pytest.mark.skipif(os.name == "nt", reason="Windows mode bits do not describe ACLs")
 def test_fetch_secures_shared_config_root_for_authority_store(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    monkeypatch.setattr(nangate_pdk, "FILES", ())
+    _pin(monkeypatch)
     config_root = tmp_path / "booley"
     config_root.mkdir(mode=0o755)
 
@@ -91,11 +96,7 @@ def test_default_cache_rejects_config_root_owned_by_another_user(
 
 
 def test_checksum_failure_never_installs_download(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        nangate_pdk,
-        "FILES",
-        (nangate_pdk.PinnedFile("bad.lib", "cell/lib/bad.lib", "0" * 64),),
-    )
+    _pin(monkeypatch, nangate_pdk.PinnedFile("bad.lib", "cell/lib/bad.lib", "0" * 64))
 
     opener, calls = _flaky_opener([], b"wrong")
     delays: list[float] = []
@@ -137,7 +138,7 @@ def _flaky_opener(failures: list[Exception | io.BytesIO], payload: bytes):
 
 def test_fetch_retries_a_timed_out_download_then_installs(tmp_path: Path, monkeypatch) -> None:
     item = _item("upstream/a.lib", "cell/lib/a.lib", b"liberty\n")
-    monkeypatch.setattr(nangate_pdk, "FILES", (item,))
+    _pin(monkeypatch, item)
     # The first attempt writes part of the file before timing out; it must not survive.
     opener, calls = _flaky_opener([_BodyThatTimesOut(b"libe")], b"liberty\n")
     delays: list[float] = []
@@ -152,7 +153,7 @@ def test_fetch_retries_a_timed_out_download_then_installs(tmp_path: Path, monkey
 
 def test_fetch_fails_after_every_attempt_times_out(tmp_path: Path, monkeypatch) -> None:
     item = _item("upstream/a.lib", "cell/lib/a.lib", b"liberty\n")
-    monkeypatch.setattr(nangate_pdk, "FILES", (item,))
+    _pin(monkeypatch, item)
     failures: list[Exception | io.BytesIO] = [
         urllib.error.URLError(TimeoutError("timed out")),
         urllib.error.HTTPError(item.url, 504, "Gateway Timeout", Message(), None),
@@ -182,7 +183,7 @@ def test_fetch_does_not_retry_a_permanent_failure(
     tmp_path: Path, monkeypatch, failure: Exception, message: str
 ) -> None:
     item = _item("upstream/a.lib", "cell/lib/a.lib", b"liberty\n")
-    monkeypatch.setattr(nangate_pdk, "FILES", (item,))
+    _pin(monkeypatch, item)
     opener, calls = _flaky_opener([failure], b"liberty\n")
     delays: list[float] = []
 
@@ -195,7 +196,7 @@ def test_fetch_does_not_retry_a_permanent_failure(
 
 def test_validation_reports_missing_and_changed_members(tmp_path: Path, monkeypatch) -> None:
     item = _item("a", "cell/lib/a.lib", b"right")
-    monkeypatch.setattr(nangate_pdk, "FILES", (item,))
+    _pin(monkeypatch, item)
     root = tmp_path / "cache"
 
     assert nangate_pdk.validation_errors(root) == (
@@ -211,22 +212,21 @@ def test_validation_reports_missing_and_changed_members(tmp_path: Path, monkeypa
 
 def test_sandbox_sources_do_not_redistribute_nangate_files() -> None:
     docker_root = docker_data_dir()
-    dockerfile = (docker_root / "Dockerfile").read_text(encoding="utf-8")
+    dockerfiles = [path.read_text(encoding="utf-8") for path in docker_root.glob("Dockerfile*")]
 
-    assert "COPY src/booley/data/docker/pdk" not in dockerfile
+    assert not any("COPY src/booley/data/docker/pdk" in text for text in dockerfiles)
     pdk_root = docker_root / "pdk"
     assert not pdk_root.exists() or not any(path.is_file() for path in pdk_root.rglob("*"))
 
 
 @pytest.mark.parametrize("failure", ["member", "license", "parent"])
-def test_cache_inspection_keeps_access_failures_separate(tmp_path, monkeypatch, failure):
-    member = _item("member", "member", b"ok")
-    monkeypatch.setattr(nangate_pdk, "FILES", (member,))
-    (tmp_path / "member").write_bytes(b"ok")
-    license_path = tmp_path / nangate_pdk.LICENSE_FILENAME
-    license_path.write_bytes(nangate_pdk._license_bytes())
+def test_cache_access_failures_are_errors_not_pending_downloads(tmp_path, monkeypatch, failure):
+    _pin(monkeypatch, _item("member", "member", b"ok"))
+    root = nangate_pdk.fetch(
+        tmp_path / "cache", opener=lambda _request, _timeout: io.BytesIO(b"ok")
+    )
     original_open, original_stat = Path.open, Path.stat
-    target = license_path if failure == "license" else tmp_path / "member"
+    target = root / (nangate_pdk.LICENSE_FILENAME if failure == "license" else "member")
 
     def denied_open(path, *args, **kwargs):
         if path == target and failure != "parent":
@@ -234,40 +234,23 @@ def test_cache_inspection_keeps_access_failures_separate(tmp_path, monkeypatch, 
         return original_open(path, *args, **kwargs)
 
     def denied_stat(path, *args, **kwargs):
-        if path.parent == tmp_path and failure == "parent":
+        if path.parent == root and failure == "parent":
             raise PermissionError("injected parent search denial")
         return original_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", denied_open)
     monkeypatch.setattr(Path, "stat", denied_stat)
-    result = nangate_pdk.inspect_cache(tmp_path)
+    result = nangate_pdk.inspect_cache(root)
     assert result.errors and not result.pending
     assert str(target) in result.errors[0]
     assert "restore read access" in result.errors[0]
+    if failure == "member":  # the legacy validation keeps its own diagnostic
+        assert nangate_pdk.validation_errors(root) == ("cannot read member: injected read denial",)
 
 
 def test_cache_inspection_missing_and_checksum_are_pending(tmp_path, monkeypatch):
-    monkeypatch.setattr(nangate_pdk, "FILES", (_item("member", "member", b"right"),))
+    _pin(monkeypatch, _item("member", "member", b"right"))
     assert nangate_pdk.inspect_cache(tmp_path).pending
     assert not nangate_pdk.inspect_cache(tmp_path).errors
     (tmp_path / "member").write_bytes(b"wrong")
     assert "checksum mismatch for member" in nangate_pdk.inspect_cache(tmp_path).pending
-
-
-def test_legacy_cache_validation_keeps_read_error_text(tmp_path, monkeypatch):
-    member = _item("member", "member", b"ok")
-    monkeypatch.setattr(nangate_pdk, "FILES", (member,))
-    path = tmp_path / "member"
-    path.write_bytes(b"ok")
-    (tmp_path / nangate_pdk.LICENSE_FILENAME).write_bytes(nangate_pdk._license_bytes())
-    original = Path.open
-
-    def denied(path_to_open, *args, **kwargs):
-        if path_to_open == path:
-            raise PermissionError("denied")
-        return original(path_to_open, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", denied)
-    assert nangate_pdk.validation_errors(tmp_path) == ("cannot read member: denied",), (
-        "preserve legacy cache diagnostics"
-    )

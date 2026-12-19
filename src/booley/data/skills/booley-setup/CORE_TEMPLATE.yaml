@@ -47,8 +47,7 @@ targets:
   # Target names follow <axis>_<subject>: an axis token for the driving Booley Flow
   # (sim | lint | synth | fpga) then a distinguishing subject, coarse to fine —
   # `sim_soc`, `synth_matmul_b8`. The axis alone (`sim`) is not a name.
-  # `booley doctor` notes names that do not follow it. Do NOT declare a `default:`
-  # target unless another .core `depend:`s on this one.
+  # Do NOT declare a `default:` target unless another .core `depend:`s on this one.
   sim_dut:                   # one target per (EDA tool, intent); name == the --target
     flow: sim
     flow_options:
@@ -60,7 +59,10 @@ targets:
       # normal case) fails Verilator 5 elaboration with %Error-NEEDTIMINGOPT
       # without --timing; --main/--exe generate + build the C++ main wrapper.
       # Drop this line for icarus.
-      verilator_options: [--timing, --main, --exe]
+      # --x-assign/--x-initial unique serve the `xinit` Test Variant (reset and
+      # X checking). Drop them only for a custom C++ main that does not pass
+      # its arguments to Verilator before building the model.
+      verilator_options: [--timing, --main, --exe, --x-assign, unique, --x-initial, unique]
     filesets: [rtl, tb]
     toplevel: tb_dut         # a sim target's toplevel is its TB top
     parameters: [WIDTH]
@@ -79,6 +81,8 @@ targets:
   #     booley: {doctor: [sim]}
   #     cocotb_module: test_dut   # the Python module — makes this a Cocotb Target
   #     iverilog_options: [-g2012]  # SV sources need -g2012; drop for verilator
+  #     # For verilator, replace iverilog_options with:
+  #     # verilator_options: [--timing, --x-assign, unique, --x-initial, unique]
   #     timescale: 1ns/1ps
   #   filesets: [rtl, tb_py]
   #   toplevel: dut          # what the PYTHON TB attaches to. Usually the DUT
@@ -95,7 +99,7 @@ targets:
                              # elaborate / sim), SystemVerilog sources need
                              # iverilog_options: [-g2012] — iverilog defaults to
                              # Verilog-2005 and rejects `logic`/`always_ff` with
-                             # a bare syntax error. `booley doctor` flags this.
+                             # a bare syntax error.
     filesets: [rtl]
     toplevel: dut            # NB: if `dut`'s ports are SystemVerilog interfaces it
                              # CANNOT be elaborated standalone (the ports take the
@@ -103,13 +107,13 @@ targets:
                              # elaboration checks fire: "Interface DATA_W parameter
                              # mismatch"). Point lint AND synth at a flat-port
                              # wrapper that instantiates the interfaces with real
-                             # parameters. `booley doctor` flags this.
+                             # parameters.
   lint_dut_style:            # Verible style lint (row 11; drop when declined)
     flow: lint
     flow_options: {tool: verible, booley: {doctor: [lint]}}
     filesets: [rtl]
     toplevel: dut
-  synth_dut:                 # asic_synthesize (an fpga_impl target would be `fpga_dut`)
+  synth_dut:                 # synth (an fpga target would be `fpga_dut`)
     flow: generic
     flow_options: {tool: yosys, arch: xilinx, booley: {doctor: [synth]}}
                              # Every Doctor-marked synth Target is deep-run;

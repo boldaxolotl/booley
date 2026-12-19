@@ -24,17 +24,10 @@ class GrantMutator(Protocol):
     """Outer-composition interface for coordinated grant mutations."""
 
     def add(
-        self,
-        project: Path,
-        kind: str,
-        *,
-        installation: str | None,
-        license_profile: str | None,
+        self, project: Path, kind: str, *, installation: str | None, license_profile: str | None
     ) -> authority.ProjectGrant: ...
 
     def revoke(self, project: Path, kind: str) -> authority.ProjectGrant: ...
-
-    def recovery_pending(self) -> bool: ...
 
 
 class RecordView(Protocol):
@@ -130,7 +123,6 @@ def _grant_parser(groups: argparse._SubParsersAction) -> None:
     revoke.add_argument("project", type=Path)
     revoke.add_argument("--kind", choices=("vivado",), required=True)
     _add_json_option(revoke)
-    actions.add_parser("list")
 
 
 def _add_json_option(parser: argparse.ArgumentParser) -> None:
@@ -150,13 +142,7 @@ def run(
     except (authority.AuthorityError, SourceCheckoutProjectError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    legacy_grant_list = args.eda_group == "grant" and args.eda_action == "list"
-    if legacy_grant_list:
-        print(
-            "WARNING: `booley eda grant list` is deprecated; use `booley projects`.",
-            file=sys.stderr,
-        )
-    if value is not None and (legacy_grant_list or getattr(args, "json", False)):
+    if value is not None and getattr(args, "json", False):
         print(json.dumps(value, indent=2, sort_keys=True))
     elif value is not None:
         _render_human(args, value, record_view)
@@ -213,25 +199,17 @@ def _license_action(args: argparse.Namespace, action: str) -> _Result:
 
 
 def _grant_action(
-    args: argparse.Namespace,
-    action: str,
-    *,
-    grant_mutator: GrantMutator,
+    args: argparse.Namespace, action: str, *, grant_mutator: GrantMutator
 ) -> _Result:
-    if action == "list" and grant_mutator.recovery_pending():
-        raise authority.AuthorityError(
-            "Sandbox recovery is pending; run a host lifecycle command first"
-        )
     # Missing revoke targets retain the authority's exact recorded-identity
     # recovery; their former checkout boundary can no longer be inspected.
-    if action in {"add", "revoke"}:
-        role_targets = (
-            (args.project,)
-            if action == "add"
-            else (Path(os.path.normpath(str(args.project.absolute()))), args.project)
-        )
-        for target in role_targets:
-            _require_grant_checkout(target, allow_missing=action == "revoke")
+    role_targets = (
+        (args.project,)
+        if action == "add"
+        else (Path(os.path.normpath(str(args.project.absolute()))), args.project)
+    )
+    for target in role_targets:
+        _require_grant_checkout(target, allow_missing=action == "revoke")
     if action == "add":
         grant = grant_mutator.add(
             args.project,
@@ -240,12 +218,10 @@ def _grant_action(
             license_profile=args.license_profile,
         )
         return asdict(grant)
-    if action == "revoke":
-        grant = grant_mutator.revoke(args.project, args.kind)
-        result = asdict(grant)
-        result["residual_resources"] = []
-        return result
-    return [asdict(item) for item in authority.load_state().grants]
+    grant = grant_mutator.revoke(args.project, args.kind)
+    result = asdict(grant)
+    result["residual_resources"] = []
+    return result
 
 
 def _require_grant_checkout(project: Path, *, allow_missing: bool) -> None:

@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
 from booley.mcp.endpoint_config import endpoint_is_enabled, parse_specialist_config
 
 logger = logging.getLogger(__name__)
@@ -40,18 +42,41 @@ class McpToolInfo:
 # module is skipped automatically. This set is only for modules that WOULD
 # pass that check but must stay unregistered, plus endpoint infrastructure that
 # should never be considered a candidate in the first place.
-SKIP_MODULES = frozenset(
-    {
-        "__init__",
-        "base",
-        "specialist",
-        "registry",
-    }
-)
+SKIP_MODULES = frozenset({"__init__", "base", "specialist", "registry"})
 
 BUILTIN_FLOW_PACKAGES = ("sim", "lint", "synth", "fpga", "mutation")
 _FLOW_BASE_NAMES = frozenset({"BooleyFlow", "BuiltinFlow", "ImplementationFlow"})
 _ENDPOINT_BASE_NAMES = _FLOW_BASE_NAMES | {"McpTool", "Specialist"}
+
+
+def selected_directory() -> Path | None:
+    """Preserve built-in-only startup when no Project has been selected."""
+    try:
+        return BooleyPaths.from_ambient().checkout_dir
+    except FileNotFoundError:
+        return None
+
+
+def custom_directory(directory: Path | None) -> Path | None:
+    """Validate the retired directory boundary, including later installations."""
+    if directory is None:
+        return None
+    current, retired = (
+        booley_dir_parts.MCP_TOOLS.under(directory),
+        booley_dir_parts.RETIRED_TOOLS.under(directory),
+    )
+    if retired.is_dir() and not current.is_dir():
+        raise RuntimeError(
+            f"{retired} is retired; rename it to {current} and migrate legacy `Tool` classes "
+            "to McpTool, Specialist, or BooleyFlow"
+        )
+    return current if current.is_dir() else None
+
+
+def ensure_unique_names(candidates: list[McpToolInfo]) -> None:
+    """Reject ambiguous metadata before a path index could discard a duplicate."""
+    if len({item.name for item in candidates}) != len(candidates):
+        raise ValueError("Duplicate MCP endpoint name in discovery")
 
 
 def flow_blurb(description: str) -> str:
@@ -132,11 +157,7 @@ def _scan_builtin_flows(flows_dir: Path) -> list[McpToolInfo]:
         if not flow_file.is_file():
             logger.warning("Built-in Flow implementation missing: %s", flow_file)
             continue
-        info = extract_mcp_tool_info(
-            flow_file,
-            builtin=True,
-            package=f"flows/{package_name}",
-        )
+        info = extract_mcp_tool_info(flow_file, builtin=True, package=f"flows/{package_name}")
         if info is None:
             logger.warning("Built-in Flow metadata missing: %s", flow_file)
             continue
@@ -144,12 +165,7 @@ def _scan_builtin_flows(flows_dir: Path) -> list[McpToolInfo]:
     return results
 
 
-def _scan_directory(
-    endpoint_dir: Path,
-    *,
-    builtin: bool,
-    package: str = "",
-) -> list[McpToolInfo]:
+def _scan_directory(endpoint_dir: Path, *, builtin: bool, package: str = "") -> list[McpToolInfo]:
     """Scan a directory for MCP endpoint subclasses via AST."""
     results: list[McpToolInfo] = []
     if not endpoint_dir.is_dir():
@@ -170,10 +186,7 @@ def _scan_directory(
 
 
 def extract_mcp_tool_info(
-    py_file: Path,
-    *,
-    builtin: bool,
-    package: str = "",
+    py_file: Path, *, builtin: bool, package: str = ""
 ) -> McpToolInfo | None:
     """Extract endpoint metadata from a Python file via AST (no import).
 
@@ -198,11 +211,7 @@ def extract_mcp_tool_info(
         attrs = _extract_endpoint_metadata_attrs(node)
         if attrs["name"] and attrs["description"]:
             return _build_mcp_tool_info(
-                py_file,
-                builtin=builtin,
-                package=package,
-                base_names=base_names,
-                attrs=attrs,
+                py_file, builtin=builtin, package=package, base_names=base_names, attrs=attrs
             )
 
     return None
@@ -234,20 +243,11 @@ def _extract_endpoint_metadata_attrs(node: ast.ClassDef) -> dict[str, Any]:
         elif attr_name == "code_modifying" and isinstance(val, bool):
             code_modifying = val
 
-    return {
-        "name": name,
-        "description": description,
-        "code_modifying": code_modifying,
-    }
+    return {"name": name, "description": description, "code_modifying": code_modifying}
 
 
 def _build_mcp_tool_info(
-    py_file: Path,
-    *,
-    builtin: bool,
-    package: str,
-    base_names: set[str],
-    attrs: dict[str, Any],
+    py_file: Path, *, builtin: bool, package: str, base_names: set[str], attrs: dict[str, Any]
 ) -> McpToolInfo:
     """Assemble MCP endpoint metadata from extracted class attributes."""
     rel_path = f"{package}/{py_file.name}" if builtin and package else str(py_file)

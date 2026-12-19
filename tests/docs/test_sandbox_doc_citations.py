@@ -24,16 +24,14 @@ from booley.harness.init_cmd import (
     TESTS_TOML_SKELETON,
 )
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
-from booley.runtime import docs_links, packaged_docs
+from booley.runtime import docs_links
+from booley.runtime.images import packaged_docs
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "src/booley/data"
 SKILLS = DATA / "skills"
 # Python modules whose string literals are agent-facing runtime messages.
-MESSAGE_MODULES = (
-    ROOT / "src/booley/specialists/review_contract.py",
-    ROOT / "src/booley/runtime/project_worktree_pairing.py",
-)
+MESSAGE_MODULES = (ROOT / "src/booley/specialists/review_contract.py",)
 
 _FIXED_PATH = re.compile(r"/booley-docs/(?P<name>[\w-]+\.md)(?:#(?P<anchor>[\w-]+))?")
 _SECTION = re.compile(r"""[`*_)\]]*\s*→\s*(?:"(?P<a>[^"]+)"|“(?P<b>[^”]+)”|`(?P<c>[^`]+)`)""")
@@ -187,7 +185,7 @@ def _scanned_texts() -> list[tuple[str, str, bool]]:
     )
     scaffold = scaffold_files(
         ScaffoldChoices("my_ip", "verilator", "sv", "verilator", True, None)
-    )[".booley/booley.toml"]
+    )[".booley/config/booley.toml"]
     texts.extend(
         [
             ("BOOLEY_TOML_SKELETON", BOOLEY_TOML_SKELETON, False),
@@ -230,7 +228,7 @@ def test_guard_rejects_unmarked_unshipped_citation_and_missing_section() -> None
         ("see /booley-docs/NOPE.md", "is not a shipped doc"),
         ("see /booley-docs/CONFIG.md#no-such-anchor", "has no such anchor"),
         ('see /booley-docs/CONFIG.md → "No Such Heading"', "matches no heading"),
-        ("see /booley-docs/CONFIG.md → protected_inputs", "needs a quoted section"),
+        ("see /booley-docs/CONFIG.md → enabled", "needs a quoted section"),
         ("read https://booley.dev/docs/setup/ first", "needs (host doc, not shipped)"),
         ("read https://booley.dev/docs/config/ alone", "needs (host doc, not shipped)"),
         ("run troubleshooting_path()", "python one-liner"),
@@ -247,9 +245,9 @@ def test_guard_rejects_unmarked_unshipped_citation_and_missing_section() -> None
         "see `docs/user/SETUP.md` (host doc, not shipped)",
         "the install guide at https://booley.dev/docs/install/ (host doc, not shipped),",
         '`SETUP.md` → "First run" (host doc, not shipped)',
-        'see `/booley-docs/CONFIG.md` → "Additional Protected Inputs".',
-        "see /booley-docs/CONFIG.md → “Feedback”",
-        "see /booley-docs/CONFIG.md#additional-protected-inputs-projectprotected_inputs",
+        'see `/booley-docs/CONFIG.md` → "Flow and Specialist availability".',
+        "see /booley-docs/CONFIG.md → “Worktrees”",
+        "see /booley-docs/CONFIG.md#flow-and-specialist-availability-enabled",
         "`/booley-docs/CONFIG.md` (online: https://booley.dev/docs/config/)",
         "the docs site https://booley.dev/docs/ has one page per doc",
         "CONFIG.md-like names in TESTS_TEMPLATE.toml and ../SETUP-PLAN.md are not doc names",
@@ -269,7 +267,7 @@ def test_setup_step0_and_booley_toml_cite_the_fixed_path() -> None:
     assert fixed("FLOW-SIM.md") in BOOLEY_TOML_SKELETON
     scaffold = scaffold_files(
         ScaffoldChoices("my_ip", "verilator", "sv", "verilator", True, None)
-    )[".booley/booley.toml"]
+    )[".booley/config/booley.toml"]
     assert f"# Knob reference: {fixed('CONFIG.md')}" in scaffold
     heal = (SKILLS / "booley-heal/SKILL.md").read_text(encoding="utf-8")
     assert fixed("TROUBLESHOOTING.md") in heal

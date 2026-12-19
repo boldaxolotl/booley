@@ -7,12 +7,14 @@ fake elaboration and simulation results.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.metadata
 import itertools
 import json
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -24,7 +26,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from booley.flows.base import SubprocessResult
-from booley.flows.job_resources import ResourceLabel
 from booley.flows.metric_declarations import MetricsUnavailable
 from booley.flows.mutation.flow import (
     MutationFlow,
@@ -33,25 +34,31 @@ from booley.flows.mutation.flow import (
     MutationSpec,
     MutationSummary,
     UnsupportedSimTargetError,
+    _ScopeEntry,
     generate_results_markdown,
 )
 from booley.flows.mutation.memory_claims import CampaignClaims
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
 from booley.flows.target_test_suite import NoRunnableTestsError
-from booley.fusesoc import fusesoc_registry
-from booley.runtime import resource_history, runtime_context
+from booley.flows.tool_runs import ToolRun
+from booley.fusesoc import core_discovery, target_sources
+from booley.runtime import resource_history
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EXIT_FAILURE,
     EXIT_SUCCESS,
     EndpointOutcome,
 )
+from booley.runtime.runtime_context import RuntimeLocation
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import IncompatibleTargetError
+from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
 from tests.conftest import require_symlinks, symlink_or_skip
-from tests.flows.sim.launched_work import launched_work
+from tests.flows.sim.launched_work import launched_environment, launched_work
+from tests.sandbox_venue_fake import place
+from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import write_two_core_sim_project
 
 # The parameters the fake ``.core`` Target declares; a test may add plusargs.
@@ -73,9 +80,15 @@ def _flow_env(logs_dir: Path, slug: str = "test-ticket") -> dict[str, str]:
 def _write_tests_toml(root: Path, text: str) -> None:
     """Give the checkout at *root* a Project directory with this ``tests.toml``."""
     project = root / ".booley"
-    project.mkdir(exist_ok=True)
-    (project / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-    (project / "tests.toml").write_text(text, encoding="utf-8")
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (project / "config" / "tests.toml").write_text(text, encoding="utf-8")
+
+
+def _ensure_git_repo(root: Path) -> None:
+    """Give a test Project Root minimal Git metadata so Run Views can list untracked files."""
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
 
 
 def _make_endpoint(
@@ -90,6 +103,7 @@ def _make_endpoint(
     seed: int | None = None,
     extra_args: list[str] | None = None,
     state_file: bool = True,
+    report_dir: bool = True,
 ) -> MutationFlow:
     """Build a endpoint with parsed args.
 
@@ -98,28 +112,22 @@ def _make_endpoint(
     When *monkeypatch* is supplied, the BOOLEY_LOGS_DIR env var is set for
     the lifetime of the test so the run's scratch files land in tmp_path.
     """
+    _ensure_git_repo(tmp_path)
     state_path = tmp_path / "state.json"
     if state_file:
         state_path.write_bytes(b'{"opaque": true}\n')
-    logs_dir = tmp_path / "logs"
-    logs_dir.mkdir(exist_ok=True)
-    report_dir = tmp_path / "reports"
-    argv = [
-        "--work-dir",
-        str(tmp_path),
-        "--report-dir",
-        str(report_dir),
-        "--target",
-        target,
-    ]
-    if scope is not None:
-        argv.extend(["--scope", scope])
-    if count is not None:
-        argv.extend(["--count", str(count)])
-    if min_detected is not None:
-        argv.extend(["--min-detected", str(min_detected)])
-    if seed is not None:
-        argv.extend(["--seed", str(seed)])
+    logs_dir = tmp_path / "common" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    argv = ["--work-dir", str(tmp_path), "--target", target]
+    for flag, value in (
+        ("--report-dir", tmp_path / "reports" if report_dir else None),
+        ("--scope", scope),
+        ("--count", count),
+        ("--min-detected", min_detected),
+        ("--seed", seed),
+    ):
+        if value is not None:
+            argv.extend([flag, str(value)])
     if extra_args:
         argv.extend(extra_args)
     env = _flow_env(logs_dir)
@@ -132,13 +140,12 @@ def _make_endpoint(
             monkeypatch.setenv(k, v)
         if not state_file:
             monkeypatch.delenv("BOOLEY_STATE_FILE", raising=False)
-    endpoint = MutationFlow()
+    endpoint = adapter_call(MutationFlow())
     with patch.dict(os.environ, env):
         endpoint.parse_args(argv)
     if monkeypatch is not None:
         monkeypatch.setattr(
-            "booley.flows.mutation.flow.tb_top_for_target",
-            lambda *_args, **_kwargs: tb_top,
+            "booley.flows.mutation.flow.tb_top_for_target", lambda *_args, **_kwargs: tb_top
         )
     return endpoint
 
@@ -216,32 +223,44 @@ def test_summary_classifies_every_result_state() -> None:
 
 
 def _run_count_preview(endpoint, monkeypatch):
-    """Dry-run *endpoint* on the fake Target: it creates no file and runs no build or run."""
+    """Dry-run *endpoint* on the fake Target; return the result and the plan's one work unit.
+
+    It creates no file outside the report directory and runs no build or run.
+    """
     fake = _patch_fake_simulation(monkeypatch)
-    before = set(endpoint.args.work_dir.rglob("*"))
+    root = endpoint.args.work_dir
+
+    def _tree() -> set[Path]:
+        return {p for p in root.rglob("*") if p.relative_to(root).parts[0] != "reports"}
+
+    before = _tree()
     result = endpoint.run_with_claims(CampaignClaims())
-    assert set(endpoint.args.work_dir.rglob("*")) == before
+    assert _tree() == before
     assert fake.builds == fake.runs == []
-    return result, fake
+    units = result.detail.get("work_units") or [None]
+    return result, units[0]
 
 
-def _assert_preview_lines(result, count):
-    assert result.exit_code == EXIT_SUCCESS
-    assert result.detail["mode"] == "dry_run"
-    assert result.detail["count"] == count
-    assert result.report_text == "\n".join(result.display_lines)
-    assert len(result.display_lines) > 1
-    assert all("\n" not in line for line in result.display_lines)
-    assert result.display_lines[-1].startswith("mutation dry-run:")
-    assert result.display_lines[-1].endswith(
-        f"count={count}; min_detected={_eighty_percent(count)}; seed=0"
-    )
+def _assert_plan(tmp_path, result, count):
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert result.detail["flow"] == "mutation"
+    (unit,) = result.detail["work_units"]
+    assert unit["recipe"]["count"] == count
+    assert unit["recipe"]["min_detected"] == _eighty_percent(count)
+    assert unit["commands"] == []
+    assert "lists no commands" in result.detail["planning_disclosures"][0]
+    written = tmp_path / "reports" / "mutation" / "flow_plan.json"
+    assert json.loads(written.read_text(encoding="utf-8")) == result.detail
 
 
 @pytest.mark.parametrize(
-    "sizes,timeout,count", [((4, 1), 1800, 3), ((100, 125), 1800, 12)], ids=["small", "time-cap"]
+    "sizes,timeout,formula,count",
+    [((4, 1), 1800, 3, 3), ((100, 125), 1800, 15, 12)],
+    ids=["small", "time-cap"],
 )
-def test_auto_dry_run_explains_source_size_count(tmp_path, monkeypatch, sizes, timeout, count):
+def test_auto_dry_run_explains_source_size_count(
+    tmp_path, monkeypatch, capsys, sizes, timeout, formula, count
+):
     for name, lines in zip(("mod_a.sv", "mod_b.sv"), sizes, strict=True):
         source = tmp_path / "rtl" / name
         source.parent.mkdir(exist_ok=True)
@@ -252,32 +271,36 @@ def test_auto_dry_run_explains_source_size_count(tmp_path, monkeypatch, sizes, t
         count="auto",
         extra_args=["--dry-run", "--timeout-ms", str(timeout * 1000)],
     )
-    result, _ = _run_count_preview(endpoint, monkeypatch)
-    _assert_preview_lines(result, count)
-    for name, lines in zip(("mod_a.sv", "mod_b.sv"), sizes, strict=True):
-        assert f"rtl/{name}: {lines} lines ({10 * lines} bytes)" in result.report_text
-    assert f"total: {sum(sizes)} lines" in result.report_text
-    assert f"time cap: max(3, {timeout}s // 150) = 12" in result.report_text
-    assert any(f") = {count}" in line for line in result.display_lines)
+    result, unit = _run_count_preview(endpoint, monkeypatch)
+    _assert_plan(tmp_path, result, count)
+    budget = unit["recipe"]["source_size_budget"]
+    assert budget["files"] == [
+        {"path": f"rtl/{name}", "source_lines": lines, "source_bytes": 10 * lines}
+        for name, lines in zip(("mod_a.sv", "mod_b.sv"), sizes, strict=True)
+    ]
+    assert budget["source_lines"] == sum(sizes)
+    assert (budget["timeout_seconds"], budget["budget_cap"]) == (timeout, 12)
+    assert budget["formula_count"] == formula
+    assert json.loads(capsys.readouterr().out) == result.detail
 
 
 def test_auto_count_is_case_insensitive_in_dry_run(tmp_path, monkeypatch):
-    """``--count AUTO`` prints the same auto explanation as ``--count auto``."""
+    """``--count AUTO`` plans the same recipe as ``--count auto``."""
     for name in ("mod_a.sv", "mod_b.sv"):
         source = tmp_path / "rtl" / name
         source.parent.mkdir(exist_ok=True)
         source.write_bytes(b"// source\n" * 4)
     extra_args = ["--dry-run", "--timeout-ms", "1800000"]
     baseline_endpoint = _make_endpoint(tmp_path, monkeypatch, count="auto", extra_args=extra_args)
-    baseline, _ = _run_count_preview(baseline_endpoint, monkeypatch)
-    assert "count (auto):" in baseline.report_text
+    _, baseline = _run_count_preview(baseline_endpoint, monkeypatch)
+    assert baseline["recipe"]["auto_mode"] is True
 
     for spelling in ("AUTO", "Auto", " auto "):
         endpoint = _make_endpoint(tmp_path, monkeypatch, count=spelling, extra_args=extra_args)
         assert endpoint.args.count == "auto"
-        result, _ = _run_count_preview(endpoint, monkeypatch)
+        result, unit = _run_count_preview(endpoint, monkeypatch)
         assert result.exit_code == EXIT_SUCCESS, spelling
-        assert result.report_text == baseline.report_text, spelling
+        assert unit["recipe"] == baseline["recipe"], spelling
 
 
 def test_fixed_dry_run_identifies_given_count(tmp_path, monkeypatch):
@@ -286,13 +309,13 @@ def test_fixed_dry_run_identifies_given_count(tmp_path, monkeypatch):
         source.parent.mkdir(exist_ok=True)
         source.write_bytes(b"// source\n")
     endpoint = _make_endpoint(tmp_path, monkeypatch, count=7, extra_args=["--dry-run"])
-    result, _ = _run_count_preview(endpoint, monkeypatch)
-    _assert_preview_lines(result, 7)
-    assert "count source: fixed; count=7 (not auto-derived)" in result.report_text
-    assert "source-size breakdown" not in result.report_text
+    result, unit = _run_count_preview(endpoint, monkeypatch)
+    _assert_plan(tmp_path, result, 7)
+    assert unit["recipe"]["auto_mode"] is False
+    assert unit["recipe"]["source_size_budget"] is None
 
 
-def test_auto_dry_run_keeps_complete_long_scope_report(tmp_path, monkeypatch):
+def test_auto_dry_run_with_long_scope_paths_succeeds(tmp_path, monkeypatch):
     paths = [f"rtl/module_{i:02d}_{'x' * 130}.sv" for i in range(20)]
     for path in paths:
         source = tmp_path / path
@@ -301,11 +324,11 @@ def test_auto_dry_run_keeps_complete_long_scope_report(tmp_path, monkeypatch):
     runtime_dir = tmp_path / "runtime"
     runtime_dir.mkdir()
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(runtime_dir))
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     _patch_fake_simulation(monkeypatch)
     _make_endpoint(tmp_path, monkeypatch)  # the run's environment and Target top
 
-    code = MutationFlow().main(
+    result = adapter_call(MutationFlow()).execute_cli(
         [
             "--work-dir",
             str(tmp_path),
@@ -321,14 +344,8 @@ def test_auto_dry_run_keeps_complete_long_scope_report(tmp_path, monkeypatch):
         ]
     )
 
-    events = [
-        json.loads(line)
-        for line in (runtime_dir / "display.jsonl").read_text(encoding="utf-8").splitlines()
-    ]
-    [end] = [event for event in events if event["type"] == "endpoint_end"]
-    assert code == EXIT_SUCCESS
-    assert end["display_lines_truncated"] > 0
-    assert end["summary"].startswith("mutation dry-run:")
+    assert result.exit_code == EXIT_SUCCESS
+    assert result.outcome.report_text == "Dry run: 1 work unit(s)"
 
 
 # ---------------------------------------------------------------------------
@@ -459,10 +476,7 @@ def _patch_resolve_target(
         edam_path = root / "fixture.eda.yml"
         edam_path.write_text(
             yaml.safe_dump(
-                {
-                    "cores": {"acme:test:fixture:1": {"core_file": str(core_file)}},
-                    "files": entries,
-                }
+                {"cores": {"acme:test:fixture:1": {"core_file": str(core_file)}}, "files": entries}
             )
         )
         resolved = types.SimpleNamespace(
@@ -472,6 +486,8 @@ def _patch_resolve_target(
             eda_tool=eda_tool,
             configured_eda_tool=eda_tool,
             files=(),
+            cocotb_module=handle.cocotb_module,
+            parameters=dict(_TARGET_PARAMETERS),
         )
         return PreparedSimulationBuild(
             target=handle.selector,
@@ -495,8 +511,14 @@ def _patch_resolve_target(
                 "FakeCatalog",
                 (),
                 {
+                    "project_root": Path(work_dir).resolve(),
                     "select": lambda _self, target, **kwargs: _fake_select(
                         work_dir, target, **kwargs
+                    ),
+                    "select_many": lambda _self, targets, **kwargs: tuple(
+                        _fake_select(work_dir, token.strip(), **kwargs)
+                        for token in targets.split(",")
+                        if token.strip()
                     ),
                     "core_closure": lambda _self, _handles: frozenset(),
                     "inspect": lambda _self, _handle: _fake_inspection(work_dir),
@@ -505,8 +527,7 @@ def _patch_resolve_target(
         ),
     )
     monkeypatch.setattr(
-        "booley.flows.mutation.flow.prepare_simulation_build",
-        _fake_prepare,
+        "booley.flows.sim.execution.engine.prepare_simulation_build", _fake_prepare
     )
     # No faked test spawns a real `verilator`: the baseline build's version is `verilator`.
     monkeypatch.setattr(
@@ -528,10 +549,23 @@ class FakeSimulation:
     launches: list[tuple[PreparedSimulationWork, dict[str, str]]] = field(default_factory=list)
 
 
+def _is_build_script(cmd: Any) -> bool:
+    """Whether *cmd* is the ``sh -c`` script of ``SimulationExecution.build``."""
+    return isinstance(cmd, list) and len(cmd) == 3 and "BOOLEY_BUILD_STAGE token=" in cmd[2]
+
+
+def answer_build(cmd: list[str], proc: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
+    """*proc*, the canned answer of a build, with the terminal record the build script prints."""
+    token = re.search(r"BOOLEY_BUILD_STAGE token=(\w+)", cmd[2])[1]
+    answered = copy.copy(proc)
+    answered.stdout = f"{proc.stdout or ''}\nBOOLEY_BUILD_STAGE token={token} rc={proc.returncode} duration_ms=1\n"
+    return answered
+
+
 def _mutant_index(text: str) -> int | None:
     """The Mutant a build directory or launched work names, or ``None`` for the baseline."""
     # Anchored on the builds directory: a test's own name may end in `mutant_<digit>`.
-    match = re.search(r"builds[/\\]mutant_(\d+)", text)
+    match = re.search(r"builds[/\\]+mutant_(\d+)", text)
     return int(match.group(1)) if match else None
 
 
@@ -605,21 +639,25 @@ def _patch_fake_simulation(
         return real_run_tool(canned_command(replay), flow="mutation", **kwargs)
 
     def _fake(cmd, *args, **kwargs):
-        if isinstance(cmd, list) and cmd[:2] == ["make", "-C"]:
-            index = _mutant_index(" ".join(cmd))
+        if _is_build_script(cmd):
+            index = _mutant_index(cmd[2])
             fake.builds.append(index)
-            fake.build_environments.append(dict(kwargs.get("env") or {}))
+            fake.build_environments.append(
+                {**(kwargs.get("env") or {}), **launched_environment(cmd)}
+            )
             built = build(index) if build else _fake_proc(rc=0, stdout="[make] ok")
             if verilate and built.returncode == 0:
-                verilate(Path(cmd[2]))
-            return _answer(built, kwargs)
+                # The script quotes the directory when the platform's quoting needs it (Windows paths).
+                verilate(Path(re.search(r"make -C (\S+)", cmd[2])[1].strip("'\"")))
+            return _answer(answer_build(cmd, built), kwargs)
         if isinstance(cmd, list) and "booley.flows.sim.backends." in " ".join(cmd):
             work = launched_work(cmd)
             index = _mutant_index(repr(work))
             fake.runs.append(index)
             fake.run_timeouts.append(kwargs["timeout"])
             fake.run_limits.append(work.timeout_s)
-            fake.launches.append((work, dict(kwargs.get("env") or {})))
+            environment = {**(kwargs.get("env") or {}), **launched_environment(cmd)}
+            fake.launches.append((work, environment))
             if run_work:
                 return run_work(index, work)
             return _answer(run(index) if run else _fake_proc(rc=0, stdout="[sim] ok"), kwargs)
@@ -638,24 +676,24 @@ _SMOKE_TESTS = '[default]\ntests = ["smoke"]\nselect = "+test={name}"\n'
 
 def _wrap_preparer(monkeypatch, **replaced: Any) -> list[tuple[Any, dict[str, Any]]]:
     """Record each ``prepare_simulation_build`` call; the result carries *replaced* fields."""
-    import booley.flows.mutation.flow as mutation_flow_module
+    import booley.flows.sim.execution.engine as engine_module
 
     calls: list[tuple[Any, dict[str, Any]]] = []
-    prepare = mutation_flow_module.prepare_simulation_build
+    prepare = engine_module.prepare_simulation_build
 
     def recording_prepare(handle, **kwargs):
         calls.append((handle, kwargs))
         return replace(prepare(handle, **kwargs), **replaced)
 
-    monkeypatch.setattr(mutation_flow_module, "prepare_simulation_build", recording_prepare)
+    monkeypatch.setattr(engine_module, "prepare_simulation_build", recording_prepare)
     return calls
 
 
 def _wrap_commands(
     monkeypatch, answers: dict[str, subprocess.CompletedProcess]
 ) -> list[list[str]]:
-    """Record every command; one whose program is in *answers* gets that answer, the rest
-    go to the simulation fake installed before."""
+    """Record every command; one whose program is in *answers* (or in a build script) gets
+    that answer, the rest go to the simulation fake installed before."""
     import booley.flows.mutation.flow as mutation_flow_module
 
     commands: list[list[str]] = []
@@ -665,6 +703,10 @@ def _wrap_commands(
         commands.append(list(cmd))
         if cmd[0] in answers:
             return answers[cmd[0]]
+        if _is_build_script(cmd):
+            for program, answer in answers.items():
+                if program in shlex.split(cmd[2]):
+                    return answer_build(cmd, answer)
         return fake_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", recording_run)
@@ -678,9 +720,9 @@ def test_baseline_builds_then_runs_the_verilator_binary(tmp_path: Path, monkeypa
     [(work, _environment)] = launches
     assert fake.builds[0] is None
     assert work.adapter == "verilator"
-    assert work.top == "design_top_tb"
+    assert work.top == "tb"  # the prepared build's toplevel, as in the Flow
     assert not work.trace
-    # The build records the bin dir marker for the run-many loop to reuse.
+    # The build records the bin dir marker for the Verilator comparison.
     [baseline_root] = [
         marker.parent
         for marker in tmp_path.rglob(".booley_edalize_bindir")
@@ -709,13 +751,32 @@ def test_baseline_build_runs_the_exact_command_of_the_shared_preparer(
     _handle, kwargs = prepares[0]
     assert kwargs.pop("build_root").name == "baseline"
     assert callable(kwargs.pop("setup_runner"))  # the measured FuseSoC setup
-    assert kwargs == {"lane_kind": "unreserved", "core_library": None, "environment": {}}
-    assert commands[0] == ["custom-build", "--exact-command"]
+    assert kwargs == {
+        "variant": "",
+        "lane_kind": "unreserved",
+        "environment": {},
+        "option_patch": None,
+    }
+    assert "\ncustom-build --exact-command\n" in commands[0][2]
     # The baseline build records the version of the Verilator it builds with.
     [version] = tmp_path.rglob(".booley_verilator_version")
     assert version.read_text(encoding="utf-8") == "Verilator 5.052"
     assert len(probed) == 1
     assert probed[0]["PATH"] == os.environ["PATH"]
+
+
+def test_build_tools_read_the_checkouts_own_booley_dir(tmp_path: Path, monkeypatch) -> None:
+    """The FuseSoC setup of a build gets its checkout's ``BOOLEY_DIR``, not the ambient one."""
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    fake = _patch_fake_simulation(monkeypatch)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "ambient-main"))
+    (tmp_path / ".booley").mkdir(exist_ok=True)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1, min_detected=0)
+
+    result = endpoint.run_with_claims(CampaignClaims())
+
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert fake.build_environments[0]["BOOLEY_DIR"] == str(tmp_path / ".booley")
 
 
 @pytest.mark.parametrize(
@@ -727,16 +788,16 @@ def test_baseline_build_runs_the_exact_command_of_the_shared_preparer(
     ),
 )
 def test_baseline_surfaces_shared_preparation_failures(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    message: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message: str
 ) -> None:
     def failing_prepare(*args, **kwargs):
         raise SimulationBuildPreparationError(message)
 
     _prepare_scope_files(tmp_path, [_SCOPE])
     fake = _patch_fake_simulation(monkeypatch)
-    monkeypatch.setattr("booley.flows.mutation.flow.prepare_simulation_build", failing_prepare)
+    monkeypatch.setattr(
+        "booley.flows.sim.execution.engine.prepare_simulation_build", failing_prepare
+    )
     endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1)
 
     result = endpoint.run_with_claims(CampaignClaims())
@@ -871,13 +932,15 @@ def test_sim_on_an_unseeded_target_passes_no_seed(tmp_path: Path, monkeypatch):
 
 
 def test_mutant_launch_forwards_the_project_sim_settings(tmp_path: Path, monkeypatch):
-    """Verdict sentinels, and the trace files the adapter can clear a stale pipe at."""
+    """Verdict sentinels and project sim settings are forwarded to the adapter."""
     _write_tests_toml(tmp_path, _SMOKE_TESTS)
-    (tmp_path / ".booley" / "booley.toml").write_text(
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(
         '[project]\nname = "demo"\n\n[flows.sim]\n'
         'pass_sentinels = ["Correct operation validated."]\n'
         'fail_sentinels = ["ERROR!"]\n'
-        'trace_files = ["fpu.vcd"]\n',
+        'trace_files = ["fpu.vcd"]\n'
+        "max_rundir_bytes = 12345\n"
+        "sim_time_grace_s = 7\n",
         encoding="utf-8",
     )
 
@@ -887,7 +950,7 @@ def test_mutant_launch_forwards_the_project_sim_settings(tmp_path: Path, monkeyp
     assert work.pass_sentinels == ("Correct operation validated.",)
     assert work.fail_sentinels == ("ERROR!",)
     assert work.trace_files == ("fpu.vcd",)
-    assert work.booley_dir == str(tmp_path / ".booley")
+    assert (work.max_rundir_bytes, work.sim_time_grace_s) == (12345, 7)
 
 
 @pytest.mark.parametrize("outcome", ["detected", "survived", "inconclusive"])
@@ -939,7 +1002,7 @@ def test_mutant_launch_grades_from_the_document(
     assert row["status"] == expected[outcome]
     work = fake.launches[-1][0]
     assert work.adapter == ("cocotb" if cocotb else "verilator")
-    assert work.tests == (("test_a",) if cocotb else ())
+    assert work.tests == ("test_a",)
     if adapter == "hdl" and outcome == "inconclusive":
         assert "work document rejected" in row["sim_output_snippet"]
 
@@ -1087,9 +1150,11 @@ def _mutant_keys(result: EndpointOutcome) -> list[tuple[Any, ...]]:
 
 
 def test_leftover_lock_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
+    from booley.flows.mutation import workspace
+
     _prepare_scope_files(tmp_path, [_SCOPE])
     digest = "sha256:" + hashlib.sha256((tmp_path / _SCOPE).read_bytes()).hexdigest()
-    lock_dir = tmp_path / "logs" / ".runtime" / "mutation_tester" / "lock"
+    lock_dir = tmp_path / "common" / "logs" / ".runtime" / "mutation_tester" / "lock"
     lock_dir.mkdir(parents=True)
     legacy_mutations = [
         {
@@ -1121,14 +1186,15 @@ def test_leftover_lock_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     assert {row["category"] for row in result.detail["classified"]} <= _GENERATOR_OPERATORS
-    assert not lock_dir.parent.exists()  # the retired Specialist's scratch tree is deleted
+    assert lock_dir.parent.exists()  # leftover pre-0.5 scratch tree is ignored, not deleted
+    assert not hasattr(workspace, "legacy_runtime_dir")
 
 
 def test_a_smaller_count_drops_what_an_earlier_larger_run_left(
     tmp_path: Path, monkeypatch
 ) -> None:
     _campaign(tmp_path, monkeypatch, count=3, min_detected=0)
-    campaign = tmp_path / "logs" / ".runtime" / "mutation" / "campaign"
+    campaign = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
     logs = campaign / "mutant_logs"
     assert sorted(path.name for path in logs.iterdir()) == [f"mutant_{i}.log" for i in (1, 2, 3)]
     stale = campaign / "builds" / "mutant_9"
@@ -1220,7 +1286,7 @@ def test_omitted_scope_defaults_to_the_targets_own_rtl(tmp_path: Path, monkeypat
     # The testbench, the vendored and generated files, the include header and the
     # non-Verilog inputs are not mutable.
     assert result.exit_code == EXIT_SUCCESS, result.report_text
-    assert result.detail["scope"] == ["rtl/a.sv", "rtl/b.v"]
+    assert result.detail["work_units"][0]["sources"] == ["rtl/a.sv", "rtl/b.v"]
 
 
 @pytest.mark.parametrize("count, expected", [(10, 8), (15, 12), (5, 4)])
@@ -1230,9 +1296,9 @@ def test_default_threshold_is_eighty_percent_of_count(
     _prepare_scope_files(tmp_path, ["rtl/mod_a.sv", "rtl/mod_b.sv"])
     endpoint = _make_endpoint(tmp_path, monkeypatch, count=count, extra_args=["--dry-run"])
 
-    result, _ = _run_count_preview(endpoint, monkeypatch)
+    _, unit = _run_count_preview(endpoint, monkeypatch)
 
-    assert result.detail["min_detected"] == expected
+    assert unit["recipe"]["min_detected"] == expected
 
 
 def test_explicit_min_detected_overrides_the_default(tmp_path: Path, monkeypatch) -> None:
@@ -1242,18 +1308,12 @@ def test_explicit_min_detected_overrides_the_default(tmp_path: Path, monkeypatch
         tmp_path, monkeypatch, count=10, min_detected=3, extra_args=["--dry-run"]
     )
 
-    default_result, _ = _run_count_preview(omitted, monkeypatch)
-    cli_result, _ = _run_count_preview(from_cli, monkeypatch)
+    _, default_unit = _run_count_preview(omitted, monkeypatch)
+    _, cli_unit = _run_count_preview(from_cli, monkeypatch)
 
-    assert default_result.detail["min_detected"] == 8  # what the overrides replace
-    rebase_line = (
-        "min_detected: default 80% of --count; if fewer Mutants are scored than --count, "
-        "it follows the number scored"
-    )
-    assert rebase_line in default_result.display_lines[:-1]  # before the summary line
-    assert default_result.display_lines[-1].startswith("mutation dry-run:")
-    assert rebase_line not in cli_result.display_lines
-    assert cli_result.detail["min_detected"] == 3
+    default, given = default_unit["recipe"], cli_unit["recipe"]
+    assert (default["min_detected"], default["explicit_min_detected"]) == (8, False)
+    assert (given["min_detected"], given["explicit_min_detected"]) == (3, True)
 
 
 def test_survivors_are_not_detected_with_one_equivalence_note(tmp_path: Path, monkeypatch) -> None:
@@ -1306,11 +1366,7 @@ def test_replaced_build_failures_leave_a_full_count_that_passes(
     _prepare_scope_files(tmp_path, [_SCOPE])
     ranked = _candidates(tmp_path)
     _, result, fake = _campaign(
-        tmp_path,
-        monkeypatch,
-        count=10,
-        run=_detects_every_mutant,
-        build=_failing_builds(2, 5, 8),
+        tmp_path, monkeypatch, count=10, run=_detects_every_mutant, build=_failing_builds(2, 5, 8)
     )
 
     # The 3 candidates that did not build are replaced: all 10 kept Mutants are scored
@@ -1326,6 +1382,44 @@ def test_replaced_build_failures_leave_a_full_count_that_passes(
     assert "invalid" not in result.report_text.lower()
     assert "invalid" not in _results_markdown(tmp_path, result).lower()
     assert fake.builds == [None, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9, 10]
+    failed_dir, specs_md = _assert_run_dir_failed_builds(tmp_path, result)
+    for mutant_id in result.detail["invalid_dropped"]:
+        assert mutant_id in specs_md
+        assert f"[{mutant_id}.log]({mutant_id}.log)" in specs_md
+        assert (failed_dir / f"{mutant_id}.log").is_file()
+
+
+@pytest.mark.parametrize(
+    ("count", "failing", "expected_line", "forbidden"),
+    [
+        (58, (2, 5, 8), "3 candidate Mutants did not build (2 replaced)", "were replaced"),
+        (60, (2, 5, 8), "3 candidate Mutants did not build and were dropped", "replaced"),
+        (58, (58, 59, 60), "3 candidate Mutants did not build and were dropped", "replaced"),
+    ],
+    ids=["partial", "exhausted", "trailing"],
+)
+def test_build_failure_header_reports_partial_and_zero_replacement(
+    tmp_path: Path,
+    monkeypatch,
+    count: int,
+    failing: tuple[int, ...],
+    expected_line: str,
+    forbidden: str,
+) -> None:
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    ranked = _candidates(tmp_path)
+    _, result, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=count,
+        run=_detects_every_mutant,
+        build=_failing_builds(*failing),
+    )
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert result.detail["total_scored"] == 57
+    assert result.detail["invalid_dropped"] == [ranked[i - 1].id for i in failing]
+    assert f"[mutation_test] {expected_line}" in result.report_text
+    assert forbidden not in result.report_text
 
 
 @pytest.mark.parametrize("eda_tool", ["verilator", "icarus"])
@@ -1357,6 +1451,46 @@ def test_build_failure_is_replaced_by_the_next_candidate(
     assert (tmp_path / _SCOPE).read_bytes() == pristine  # a Mutant never stays in the live RTL
 
 
+@pytest.mark.parametrize("step", ["validate_mutation_closure", "materialize_build_mutation"])
+def test_mutant_whose_sources_cannot_be_prepared_does_not_build(
+    tmp_path: Path, monkeypatch, step: str
+) -> None:
+    """A failure before the compile drops the candidate like a build failure."""
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("no private copy")
+
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    fake = _patch_fake_simulation(monkeypatch)
+    monkeypatch.setattr(f"booley.flows.mutation.flow.{step}", refuse)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1, min_detected=0)
+
+    result = endpoint.run_with_claims(CampaignClaims())
+
+    assert fake.builds == [None]  # only the baseline compiled
+    assert result.detail["invalid_dropped"]
+
+
+def test_timed_out_mutant_build_ends_the_run_without_a_replacement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A compile past its limit is not a build failure: no next candidate is built."""
+
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        if index == 1:
+            raise subprocess.TimeoutExpired(["make"], 900)
+        return _fake_proc(rc=0)
+
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    fake = _patch_fake_simulation(monkeypatch, build=build)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=2, min_detected=0)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        endpoint.run_with_claims(CampaignClaims())
+
+    assert fake.builds == [None, 1]
+
+
 @pytest.mark.parametrize("min_detected", [None, 3], ids=["default", "explicit"])
 def test_build_failure_cap_scores_the_kept_mutants(
     tmp_path: Path, monkeypatch, min_detected: int | None
@@ -1379,9 +1513,12 @@ def test_build_failure_cap_scores_the_kept_mutants(
     assert result.detail["invalid_dropped"] == [ranked[i].id for i in (0, 2, 3)]
     assert [row["id"] for row in result.detail["classified"]] == [ranked[1].id]
     assert (result.detail["total_scored"], result.detail["total_valid"]) == (1, 1)
-    shortfall = "only 1 Mutants could be scored (3 requested)"
+    shortfall = "only 1 Mutant could be scored (3 requested)"
     assert result.detail["shortfall"] == shortfall
     assert f"[mutation_test] {shortfall}" in result.report_text
+    assert result.report_text.splitlines()[0].startswith("[mutation_test] 1 Mutant (")
+    assert "3 candidate Mutants did not build and were dropped" in result.report_text
+    assert "replaced" not in result.report_text
     if min_detected is None:
         assert result.exit_code == EXIT_SUCCESS, result.report_text
         assert result.detail["min_detected"] == 1
@@ -1444,27 +1581,121 @@ def test_survivor_line_keeps_both_sides_of_a_long_source_line() -> None:
     assert line.endswith("...'")
 
 
-def test_run_with_no_buildable_candidate_has_nothing_to_score(tmp_path: Path, monkeypatch) -> None:
+def _assert_run_dir_failed_builds(tmp_path: Path, result: EndpointOutcome) -> tuple[Path, str]:
+    artifacts = result.detail["artifacts"]
+    failed_rel = artifacts["dirs"]["failed_builds"]
+    assert failed_rel.startswith("reports/mutation/") and failed_rel.endswith("/failed-builds")
+    specs_file = tmp_path / artifacts["failed_build_specs"]
+    failed_dir = tmp_path / failed_rel
+    assert specs_file.is_file() and failed_dir.is_dir()
+    return failed_dir, specs_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("eda_tool", ["verilator", "icarus"])
+def test_run_with_no_buildable_candidate_has_nothing_to_score(
+    tmp_path: Path, monkeypatch, eda_tool: str
+) -> None:
+    from booley.flows.mutation import workspace
+
     _prepare_scope_files(tmp_path, [_SCOPE])
     ranked = _candidates(tmp_path)
+    seen = 0
 
+    def failing_build(index: int | None) -> subprocess.CompletedProcess:
+        nonlocal seen
+        if index is None:
+            return _fake_proc(rc=0)
+        seen += 1
+        return _fake_proc(rc=2, stderr=f"error: build failure #{seen}")
+
+    simulation: dict[str, Any] = {"eda_tool": eda_tool}
+    if eda_tool == "verilator":
+        simulation["verilate"] = _write_fake_verilation
     _, result, fake = _campaign(
         tmp_path,
         monkeypatch,
         count=3,
         run=_detects_every_mutant,
-        build=lambda index: _fake_proc(rc=0 if index is None else 2, stderr="error: no"),
+        build=failing_build,
+        simulation=simulation,
     )
 
     assert result.exit_code == EXIT_ERROR, result.report_text
     assert result.detail["phase"] == "mutant_selection"
     assert result.report_text.splitlines()[-1] == (
-        "RESULT: ERROR (selection: no candidate Mutant changes what the Target builds)"
+        "RESULT: ERROR (selection: no candidate Mutant built (3 failed to build))"
     )
+    assert "changes what the Target builds" not in result.report_text
+    assert "; scope files whose modules" not in result.report_text
     assert result.detail["invalid_dropped"] == [ranked[i].id for i in range(3)]
-    assert "3 candidate Mutants did not build and were replaced" in result.report_text
+    assert "3 candidate Mutants did not build and were dropped" in result.report_text
+    assert "replaced" not in result.report_text
     assert fake.runs == [None]
     assert _reported_values(result) == {"lite": MetricsUnavailable("no valid Mutant was scored")}
+
+    artifacts = result.detail["artifacts"]
+    failed_dir, specs_md = _assert_run_dir_failed_builds(tmp_path, result)
+    assert f"failed candidate specs: {artifacts['failed_build_specs']}" in result.report_text
+    assert f"failed build logs: {artifacts['dirs']['failed_builds']}" in result.report_text
+    for attempt, mutant in enumerate(ranked[:3], start=1):
+        for token in (
+            mutant.id,
+            f"[{mutant.id}.log]({mutant.id}.log)",
+            mutant.operator,
+            f"{mutant.file}:{mutant.line}",
+            mutant.site_original,
+            mutant.site_mutated,
+        ):
+            assert token in specs_md
+        log_file = failed_dir / f"{mutant.id}.log"
+        assert f"error: build failure #{attempt}" in log_file.read_text(encoding="utf-8")
+    assert not workspace.variant_build_dir(1).exists()
+
+
+def test_failed_builds_fall_back_to_workspace_without_report_dir_and_clear_stale_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from booley.flows.mutation import workspace
+
+    seen = 0
+
+    def fail_first_candidate(index: int | None) -> subprocess.CompletedProcess:
+        nonlocal seen
+        if index is None:
+            return _fake_proc(rc=0)
+        seen += 1
+        if seen == 1:
+            return _fake_proc(rc=2, stderr="error: fallback failure")
+        return _fake_proc(rc=0)
+
+    _, first, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=2,
+        report_dir=False,
+        run=_detects_every_mutant,
+        build=fail_first_candidate,
+    )
+    assert first.exit_code == EXIT_SUCCESS, first.report_text
+    failed_dir = workspace.failed_builds_dir()
+    failed_id = first.detail["invalid_dropped"][0]
+    assert (
+        tmp_path / first.detail["artifacts"]["dirs"]["failed_builds"]
+    ).resolve() == failed_dir.resolve()
+    assert (tmp_path / first.detail["artifacts"]["failed_build_specs"]).resolve() == (
+        failed_dir / "failed-specs.md"
+    ).resolve()
+    assert (failed_dir / "failed-specs.md").is_file()
+    assert "error: fallback failure" in (failed_dir / f"{failed_id}.log").read_text(
+        encoding="utf-8"
+    )
+
+    _, second, _ = _campaign(
+        tmp_path, monkeypatch, count=1, report_dir=False, run=_detects_every_mutant
+    )
+    assert second.exit_code == EXIT_SUCCESS, second.report_text
+    assert not failed_dir.exists()
+    assert "failed_build_specs" not in second.detail.get("artifacts", {})
 
 
 def test_inconclusive_mutant_after_a_replaced_build_failure_is_an_infrastructure_error(
@@ -1491,6 +1722,35 @@ def test_inconclusive_mutant_after_a_replaced_build_failure_is_an_infrastructure
     ]
     assert "invalid" not in result.detail
     assert "1 candidate Mutant did not build and was replaced" in result.report_text
+
+
+def test_oom_killed_replacement_build_does_not_claim_replacement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    ranked = _candidates(tmp_path)
+    seen = 0
+
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        nonlocal seen
+        if index is None:
+            return _fake_proc(rc=0)
+        seen += 1
+        if seen == 1:
+            return _fake_proc(rc=2, stderr="error: does not elaborate")
+        if seen == 3:
+            return ToolRun([], -9, "", "killed", "sandbox_limit")
+        return _fake_proc(rc=0)
+
+    _, result, _ = _campaign(
+        tmp_path, monkeypatch, count=2, min_detected=0, run=_detects_every_mutant, build=build
+    )
+
+    assert result.exit_code == EXIT_ERROR, result.report_text
+    assert result.detail["phase"] == "variant_infrastructure"
+    assert result.detail["invalid_dropped"] == [ranked[0].id]
+    assert "[mutation_test] 1 candidate Mutant did not build and was dropped" in result.report_text
+    assert "was replaced" not in result.report_text
 
 
 def test_generator_shortfall_lowers_the_default_threshold(tmp_path: Path, monkeypatch) -> None:
@@ -1657,7 +1917,11 @@ def test_timed_out_mutant_counts_as_detected_timeout(tmp_path: Path, monkeypatch
 def test_mutation_run_records_its_setups_builds_and_simulations(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Every setup, build and simulation of the baseline and a Mutant is in the history."""
+    """Every setup, build and simulation of the baseline and a Mutant is in the history.
+
+    Each build handle serves its build's Test Runs: two baseline runs, and one Mutant run
+    because the Mutant stops after ``reset`` times out.
+    """
     _write_tests_toml(tmp_path, _MUTATION_VARIANTS)
 
     def run(index: int | None) -> subprocess.CompletedProcess:
@@ -1665,29 +1929,29 @@ def test_mutation_run_records_its_setups_builds_and_simulations(
             return _fake_proc(rc=0, stdout="[sim] ok")
         return _fake_proc(rc=1, stdout="ERROR: Verilator simulation timed out (30s)\n")
 
-    _campaign(
-        tmp_path,
-        monkeypatch,
-        target="default",
-        count=1,
-        min_detected=0,
-        run=run,
-        simulation={"measured": True},
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    _patch_fake_simulation(monkeypatch, run=run, measured=True)
+    prepares = _wrap_preparer(monkeypatch)
+    endpoint = _make_endpoint(
+        tmp_path, monkeypatch, scope=_SCOPE, target="default", count=1, min_detected=0
     )
 
+    endpoint.run_with_claims(CampaignClaims())
+
+    assert [kwargs["build_root"].name for _handle, kwargs in prepares] == ["baseline", "mutant_1"]
     records = resource_history.load_records(tmp_path)
     assert {record["flow"] for record in records} == {"mutation"}
     assert {record["key"]["target"] for record in records} == {"default"}
     assert [record["key"]["flags"] for record in records] == [[]] * len(records)
-    assert [(r["key"]["phase"], r["key"]["test_run"], r["outcome"]) for r in records] == [
-        ("sim_prepare", "", "exit_zero"),
+    # Sorted: the engine's build records land before the setup's, which the campaign holds.
+    assert sorted((r["key"]["phase"], r["key"]["test_run"], r["outcome"]) for r in records) == [
         ("sim_build", "", "exit_zero"),
+        ("sim_build", "", "exit_zero"),
+        ("sim_prepare", "", "exit_zero"),
+        ("sim_prepare", "", "exit_zero"),
         ("sim_run", "reset", "exit_zero"),
-        ("sim_run", "stress", "exit_zero"),
-        ("sim_prepare", "", "exit_zero"),
-        ("sim_build", "", "exit_zero"),
         ("sim_run", "reset", "timeout"),
-        ("sim_run", "stress", "timeout"),
+        ("sim_run", "stress", "exit_zero"),
     ]
     shown = [
         (s["key"]["phase"], s["key"]["test_run"]) for s in resource_history.summarize(records)
@@ -1811,13 +2075,18 @@ def test_baseline_that_times_out_is_inconclusive(tmp_path: Path, monkeypatch) ->
     assert fake.runs == [None]  # no Mutant ran
 
 
-def test_identity_is_in_results_and_manifest(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("count", "mutants_label"), [(1, "1 Mutant"), (2, "2 Mutants")], ids=["singular", "plural"]
+)
+def test_identity_is_in_results_and_manifest(
+    tmp_path: Path, monkeypatch, count: int, mutants_label: str
+) -> None:
     from booley.flows.mutation.generator import GENERATOR_VERSION
 
     progress: list[str] = []
     monkeypatch.setattr(MutationFlow, "emit_progress", lambda _self, line: progress.append(line))
 
-    _, result, _ = _campaign(tmp_path, monkeypatch, count=2, min_detected=0, seed=5)
+    _, result, _ = _campaign(tmp_path, monkeypatch, count=count, min_detected=0, seed=5)
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     digest = "sha256:" + hashlib.sha256((tmp_path / _SCOPE).read_bytes()).hexdigest()
@@ -1826,7 +2095,7 @@ def test_identity_is_in_results_and_manifest(tmp_path: Path, monkeypatch) -> Non
         "generator_version": GENERATOR_VERSION,
         "pyslang_version": importlib.metadata.version("pyslang"),
         "seed": 5,
-        "count": 2,
+        "count": count,
         "verilator_version": _VERILATOR_VERSION,  # a Verilator Target records its version
         "elaboration": "per-file",  # the scope file alone does not elaborate: undeclared names
     }
@@ -1834,6 +2103,7 @@ def test_identity_is_in_results_and_manifest(tmp_path: Path, monkeypatch) -> Non
     identity = dict(result.detail["identity"])
     reason = identity.pop("elaboration_fallback")
     assert reason.startswith(f"{_SCOPE}:")
+    assert f"target: {mutants_label}" in progress
     assert f"Mutant generation: per-file elaboration ({reason})" in progress
     assert identity == expected
     assert result.report_text.splitlines()[2] == _DUPLICATE_RISK_LINE
@@ -1849,12 +2119,13 @@ def test_identity_is_in_results_and_manifest(tmp_path: Path, monkeypatch) -> Non
     ):
         assert line in markdown
     # An explicit count is shown as the bare number and adds no auto fields.
-    assert "- Count: 2\n" in markdown
+    assert f"- Count: {count}\n" in markdown
     assert not {"auto", "formula_count", "budget_capped"} & manifest.keys()
-    assert (
-        f"seed 5, count 2, generator {GENERATOR_VERSION}, "
-        f"pyslang {expected['pyslang_version']}, {_VERILATOR_VERSION})"
-    ) in result.report_text
+    assert result.report_text.splitlines()[0] == (
+        f"[mutation_test] {mutants_label} (seed 5, count {count}, "
+        f"generator {GENERATOR_VERSION}, pyslang {expected['pyslang_version']}, "
+        f"{_VERILATOR_VERSION})"
+    )
     assert (
         f"[mutation_test] Target elaboration failed, Mutants generated per file: {reason}"
     ) in result.report_text.splitlines()[1]
@@ -1881,11 +2152,7 @@ def test_auto_count_names_formula_and_cap_and_keeps_the_identity(
 ) -> None:
     """32 source lines give formula 6; a 450 s timeout caps the count at 3."""
     _, auto, _ = _campaign(
-        tmp_path,
-        monkeypatch,
-        count="auto",
-        min_detected=0,
-        extra_args=["--timeout-ms", "450000"],
+        tmp_path, monkeypatch, count="auto", min_detected=0, extra_args=["--timeout-ms", "450000"]
     )
     _, explicit, _ = _campaign(tmp_path, monkeypatch, count=3, min_detected=0)
 
@@ -2074,7 +2341,7 @@ def _dry_run_scope(
     return endpoint.run_with_claims(CampaignClaims())
 
 
-_MIRROR = ".booley/cores/rtl/counter.sv"
+_MIRROR = ".booley/config/cores/rtl/counter.sv"
 
 
 @pytest.mark.parametrize(
@@ -2109,9 +2376,11 @@ def test_refuses_when_target_unresolvable(tmp_path: Path):
     # Private seam: campaign resolution refuses an unknown Target ("Unknown target 'sim'")
     # before any scope check, so only a direct call reaches the inspection-failure refusal.
     endpoint = _make_endpoint(tmp_path, target="sim")
-    result = endpoint._validate_scope_against_target(["anything.sv"])
-    assert result is not None
-    assert "cannot inspect Target" in result.report_text
+    problem = endpoint._validate_scope_against_target(
+        [_ScopeEntry("./anything.sv", "anything.sv")]
+    )
+    assert problem is not None
+    assert "cannot inspect Target 'sim' for scope ['./anything.sv']:" in problem
 
 
 # ---------------------------------------------------------------------------
@@ -2173,11 +2442,10 @@ def test_cocotb_target_runs_the_cocotb_run_half_over_the_whole_suite(
     assert work.cocotb_module == "tb.test_ravenoc"
     assert work.tests == ("test_a", "test_b")
     assert work.eda_tool == "verilator"
-    assert work.build_dir.endswith("builds/baseline")
+    assert Path(work.build_dir).parts[-2:] == ("builds", "baseline")
     assert work.cocotb_seed == 1  # the Target declares no seed: the Flow default
-    # Sentinels and a top do not apply to Cocotb Targets (ADR 0034 decision 6).
+    # Sentinels do not apply to Cocotb Targets.
     assert not work.pass_sentinels and not work.fail_sentinels
-    assert work.top == ""
 
 
 def test_cocotb_suite_whose_default_variants_differ_in_env_runs_in_batches(
@@ -2263,8 +2531,10 @@ def test_pristine_baseline_reports_missing_literal_run_cwd_before_elaboration(
 ) -> None:
     """Issue #881: the baseline must not build before it knows run_cwd is usable."""
     state = tmp_path / ".booley"
-    state.mkdir()
-    (state / "booley.toml").write_text('[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8")
+    (state / "config").mkdir(parents=True, exist_ok=True)
+    (state / "config" / "booley.toml").write_text(
+        '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
+    )
 
     _, result, fake = _campaign(tmp_path, monkeypatch, count=1)
 
@@ -2292,7 +2562,7 @@ def test_scope_accepts_canonical_rtl_through_symlink(
         assert (tmp_path / "lib/self").is_dir()
         assert (tmp_path / "lib/self").resolve() == tmp_path.resolve()
         expected = "lib/self/rtl/counter.sv"
-        original_plan = fusesoc_registry.prepare_core_library_plan
+        original_plan = core_discovery.prepare_core_library_plan
 
         def with_alias_library(project_root):
             plan = original_plan(project_root)
@@ -2303,7 +2573,7 @@ def test_scope_accepts_canonical_rtl_through_symlink(
             )
 
         # Real duplicate-core discovery, independent of platform traversal order.
-        monkeypatch.setattr(fusesoc_registry, "prepare_core_library_plan", with_alias_library)
+        monkeypatch.setattr(core_discovery, "prepare_core_library_plan", with_alias_library)
     else:
         symlink_or_skip(tmp_path / "design", "rtl", target_is_directory=True)
         core = tmp_path / "design.core"
@@ -2336,10 +2606,15 @@ def test_scope_rejects_rtl_symlink_outside_project(tmp_path: Path, monkeypatch) 
     assert rejected.exit_code == EXIT_ERROR
     assert "outside the Project" in rejected.report_text
 
+    via_link = _dry_run_scope(root, monkeypatch, "rtl/counter.sv")
+    assert via_link.exit_code == EXIT_ERROR
+    assert "--scope entry 'rtl/counter.sv' is outside the Project" in via_link.report_text
+    assert external.resolve().as_posix() not in via_link.report_text
+
 
 def test_scope_refuses_when_identity_resolution_fails(tmp_path: Path) -> None:
     # Private seam: the failure is injected after the scope was canonicalized by the code that
-    # runs before the check (``_scope_files`` does not catch ``OSError``), so only a direct
+    # runs before the check (``_scope_entries`` does not catch ``OSError``), so only a direct
     # call reaches the refusal.
     _author_scope_core(tmp_path)
     endpoint = _make_endpoint(tmp_path, target="sim")
@@ -2347,13 +2622,13 @@ def test_scope_refuses_when_identity_resolution_fails(tmp_path: Path) -> None:
     inspection = catalog.inspect(catalog.select("sim"))
     with (
         patch.object(TargetCatalog, "inspect", return_value=inspection),
-        patch.object(
-            fusesoc_registry, "canonical_project_path", side_effect=OSError("unreadable")
-        ),
+        patch.object(target_sources, "canonical_project_path", side_effect=OSError("unreadable")),
     ):
-        result = endpoint._validate_scope_against_target(["rtl/counter.sv"])
-        assert result is not None
-        assert "unreadable" in result.report_text
+        problem = endpoint._validate_scope_against_target(
+            [_ScopeEntry("rtl/counter.sv", "rtl/counter.sv")]
+        )
+        assert problem is not None
+        assert "unreadable" in problem
 
 
 def test_cpp_scope_refuses_before_generation_and_build(tmp_path, monkeypatch):
@@ -2392,7 +2667,7 @@ def test_default_scope_keeps_rtl_that_shares_a_directory_with_testbench_files(
     result = _dry_run_scope(tmp_path, monkeypatch, None)
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
-    assert result.detail["scope"] == ["shared/dut.sv"]
+    assert result.detail["work_units"][0]["sources"] == ["shared/dut.sv"]
 
 
 @pytest.mark.parametrize("cocotb", [False, True])
@@ -2414,40 +2689,6 @@ def test_mutation_report_records_resolved_simulator(tmp_path, monkeypatch, cocot
     assert json.loads(path.read_bytes()).get("eda_tool") == "verilator"
 
 
-@pytest.mark.parametrize("cocotb", [False, True])
-def test_mutation_report_records_the_simulator_of_a_cached_build(tmp_path, monkeypatch, cocotb):
-    # Private seam: the run half records the simulator from the build's cached marker, and no
-    # public path runs a simulation without a build of the same process first (every campaign
-    # builds the baseline and each Mutant before running it).
-    tool = "verilator"
-    _patch_resolve_target(monkeypatch, eda_tool=tool, cocotb_module="tb_test" if cocotb else None)
-    endpoint = _make_endpoint(tmp_path, monkeypatch, target="default")
-    build = tmp_path / "build"
-    build.mkdir()
-    (build / ".booley_edalize_eda_tool").write_text(tool)
-    monkeypatch.setattr(
-        endpoint, "_pinned_build", lambda *_args: SimpleNamespace(rel=".", runtime_inputs=())
-    )
-    monkeypatch.setattr(
-        endpoint,
-        "_pinned_sim_command",
-        lambda *_args, **_kwargs: ([tool], SimpleNamespace(environment={}), None),
-    )
-    monkeypatch.setattr("booley.flows.mutation.flow._target_environment", lambda *_args: {})
-    monkeypatch.setattr("booley.flows.mutation.flow.launch_environment", lambda *_args: {})
-    monkeypatch.setattr(
-        "booley.flows.mutation.flow.run_tool",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, "", ""),
-    )
-
-    endpoint._run_sim_pinned(
-        "default", tmp_path, build, "tb", label=ResourceLabel("default", "sim_run")
-    )
-
-    path = endpoint.write_report(EndpointOutcome(report_text="mutation result"))
-    assert json.loads(path.read_bytes()).get("eda_tool") == tool
-
-
 def test_mutation_preflight_alone_does_not_report_eda_tool(tmp_path, monkeypatch):
     _prepare_scope_files(tmp_path, ["rtl/mod_a.sv", "rtl/mod_b.sv"])
     endpoint = _make_endpoint(tmp_path, monkeypatch, target="default", extra_args=["--dry-run"])
@@ -2460,17 +2701,16 @@ def test_mutation_preflight_alone_does_not_report_eda_tool(tmp_path, monkeypatch
     assert "eda_tools" not in report
 
 
-def test_mutation_dir_falls_back_when_no_project_runtime_exists(monkeypatch) -> None:
+def test_mutation_dir_falls_back_when_no_project_runtime_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Direct callers outside a Project get the relative scratch directory."""
     from booley.flows.mutation import workspace
 
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
-
-    def _no_project() -> Path:
-        raise FileNotFoundError
-
-    monkeypatch.setattr("booley.runtime.booley_dir.runtime_dir", _no_project)
+    monkeypatch.chdir(tmp_path)
     assert workspace.mutation_dir() == Path("mutation_runtime") / "mutation"
 
 
@@ -2488,46 +2728,83 @@ def test_mutation_dir_falls_back_when_no_project_runtime_exists(monkeypatch) -> 
             "--min-detected must be between 0 and --count",
             "options",
         ),
-        ({"count": 3, "tb_top": ""}, "selected Target does not declare a toplevel", "target"),
+        (
+            {"count": None, "min_detected": 11},
+            "--min-detected must be between 0 and --count",
+            "options",
+        ),
+        ({"count": 3, "tb_top": ""}, "selected Target does not declare a toplevel", None),
+        (
+            {"count": "auto", "min_detected": 99},
+            "--min-detected must be between 0 and --count",
+            None,
+        ),
     ],
-    ids=["negative-seed", "min-detected-above-count", "negative-min-detected", "no-toplevel"],
+    ids=[
+        "negative-seed",
+        "min-detected-above-count",
+        "negative-min-detected",
+        "min-detected-above-default-count",
+        "no-toplevel",
+        "min-detected-above-auto-count",
+    ],
 )
 def test_validation_errors_end_with_a_result_error_line(
-    tmp_path: Path, monkeypatch, endpoint_args: dict[str, Any], message: str, phase: str
+    tmp_path: Path, monkeypatch, endpoint_args: dict[str, Any], message: str, phase: str | None
 ) -> None:
-    """AC3: each validation refusal reports its phase on a final ``RESULT:`` line (#3979, #3962)."""
+    """Each option refusal reports its phase on a final ``RESULT:`` line (#3979, #3962).
+
+    A missing toplevel, or a threshold above the resolved ``auto`` count, fails planning.
+    """
     _prepare_scope_files(tmp_path, ["rtl/mod_a.sv", "rtl/mod_b.sv"])
     endpoint = _make_endpoint(tmp_path, monkeypatch, extra_args=["--dry-run"], **endpoint_args)
 
     result, _ = _run_count_preview(endpoint, monkeypatch)
 
     assert result.exit_code == EXIT_ERROR
+    if phase is None:
+        assert result.report_text == f"Dry-run planning failed: {message}"
+        return
     assert result.report_text.endswith(f"\n\nRESULT: ERROR ({phase}: {message})")
     assert message in result.report_text.split("\n\n")[0]
 
 
-def test_validation_refusals_without_a_public_path(tmp_path: Path, monkeypatch) -> None:
-    # Private seam: argparse refuses a non-positive ``--count`` before the run
-    # (``test_count_rejects_text_that_is_not_auto_or_an_integer``), and ``--target`` is required
-    # by the parser. With ``--scope``, campaign resolution refuses an undeclared ``a,b`` as an
-    # unknown Target first, so only a comma-named Target reaches the one-Target refusal; a
-    # direct call reaches these three.
-    message = "--count must be positive"
-    outcome = MutationFlow._validate_count(0, 0, 0)
-    assert outcome is not None
-    assert outcome.report_text == f"{message}\n\nRESULT: ERROR (options: {message})"
+@pytest.mark.parametrize(
+    ("count", "sim_config", "refusal"),
+    [
+        (0, None, "options: --count must be positive"),
+        (-2, None, "options: --count must be positive"),
+        (3, 'pre_sim_build_access = "legacy-per-test"', "config: booley.toml [flows.sim]"),
+    ],
+    ids=["zero", "negative", "legacy-per-test"],
+)
+def test_typed_request_refusal_comes_before_planning(
+    tmp_path: Path, monkeypatch, count: int, sim_config: str | None, refusal: str
+) -> None:
+    """A typed request reaches the Flow's own option and configuration checks."""
+    _prepare_scope_files(tmp_path, ["rtl/mod_a.sv"])
+    if sim_config is not None:
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley/config/booley.toml").write_text(f"[flows.sim]\n{sim_config}\n")
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
+    fake = _patch_fake_simulation(monkeypatch)
+    _make_endpoint(tmp_path, monkeypatch)  # the run's environment and Target top
+    request = MutationFlow.request_type(
+        target="lite",
+        work_dir=tmp_path,
+        report_dir=tmp_path / "reports",
+        scope="rtl/mod_a.sv",
+        count=count,
+        dry_run=True,
+    )
 
-    endpoint = _make_endpoint(tmp_path, monkeypatch)
-    outcome = endpoint._validate_run_inputs("a,b", tmp_path, [])
-    assert outcome is not None
-    message = "--target must select exactly one Target"
-    assert outcome.report_text == f"mutation: {message}\n\nRESULT: ERROR (options: {message})"
+    result = MutationFlow().execute(request)
 
-    no_target = _make_endpoint(tmp_path, monkeypatch, target="")
-    outcome = no_target._validate_scope_against_target([])
-    assert outcome is not None
-    message = "scope validation requires a Target"
-    assert outcome.report_text == f"mutation: {message}\n\nRESULT: ERROR (scope: {message})"
+    assert result.exit_code == EXIT_ERROR
+    assert f"RESULT: ERROR ({refusal}" in result.outcome.report_text
+    assert not (tmp_path / "reports" / "mutation" / "flow_plan.json").exists()
+    assert fake.builds == fake.runs == []
 
 
 # ---------------------------------------------------------------------------
@@ -2709,15 +2986,16 @@ def test_icarus_target_simulates_every_mutant_without_comparing(
     assert "  4 detected (0 timeout), 0 not detected" in result.report_text
 
 
+@pytest.mark.parametrize("failing_attempt", [None, 5], ids=["initial", "reserve"])
 def test_equivalent_and_build_failure_drops_share_one_replacement_order(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, failing_attempt: int | None
 ) -> None:
     _write_scope(tmp_path)
     ranked = _candidates(tmp_path)
     first_dead = next(i for i, mutant in enumerate(ranked) if mutant.line == _DEAD_LINE)
-    # The candidate after the first equivalent drop is the one that does not build:
+    # The candidate after the first equivalent drop (or in the reserve window) does not build:
     # attempts are 1-based and every candidate is built once.
-    failing = first_dead + 2
+    failing = first_dead + 2 if failing_attempt is None else failing_attempt
     kept: list[str] = []
     equivalent: list[str] = []
     invalid: list[str] = []
@@ -2747,6 +3025,7 @@ def test_equivalent_and_build_failure_drops_share_one_replacement_order(
     )
     assert result.detail["equivalent_dropped"] == equivalent
     assert result.detail["invalid_dropped"] == invalid
+    assert "1 candidate Mutant did not build and was replaced" in result.report_text
     assert fake.runs == [None, 1, 2, 3, 4]
 
 
@@ -2818,8 +3097,52 @@ def _assert_duplicate_is_replaced(tmp_path: Path, monkeypatch, *, inconclusive: 
     assert fake.runs == [None, 1, 2, 3]
     assert [row["index"] for row in detail["variant_files"]] == [1, 2, 3]
     assert _DUPLICATE_RISK_LINE not in result.report_text  # the scope elaborated whole
+    assert "2 candidate Mutants did not build and were replaced" in result.report_text
     for i in (2, 5, 6):
         assert ranked[i].id not in result.report_text
+
+
+@pytest.mark.parametrize(
+    ("count", "failing", "expected", "kind", "drop_idx"),
+    [
+        (14, (1, 3), "2 candidate Mutants did not build (1 replaced)", "equivalent", (1, 14)),
+        (15, (17,), "1 candidate Mutant did not build and was dropped", "equivalent", (1, 14)),
+        (5, (1,), "1 candidate Mutant did not build and was dropped", "duplicate", (2, 5, 6)),
+    ],
+    ids=["equivalent", "reserve_after_equiv", "duplicate"],
+)
+def test_exhausted_verilator_pool_keeps_equivalent_and_duplicate_drops_out_of_header(
+    tmp_path: Path,
+    monkeypatch,
+    count: int,
+    failing: tuple[int, ...],
+    expected: str,
+    kind: str,
+    drop_idx: tuple[int, ...],
+) -> None:
+    _write_scope(tmp_path) if kind == "equivalent" else _write_scope(tmp_path, _FOLDING_RTL)
+    ranked = _candidates(tmp_path)
+    _, result, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=count,
+        seed=0,
+        run=_detects_every_mutant,
+        build=_failing_builds(*failing),
+        simulation=_VERILATED,
+    )
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert result.detail["invalid_dropped"] == [ranked[i - 1].id for i in failing]
+    assert f"[mutation_test] {expected}" in result.report_text
+    assert kind not in result.report_text.lower()
+    expected_drops = [ranked[i].id for i in drop_idx]
+    drops = (
+        result.detail["equivalent_dropped"]
+        if kind == "equivalent"
+        else [row["id"] for row in result.detail["duplicate_dropped"]]
+    )
+    assert drops == expected_drops
+    assert all(dropped_id not in result.report_text for dropped_id in expected_drops)
 
 
 def test_verilator_version_separates_run_identities(tmp_path: Path, monkeypatch) -> None:
@@ -2889,8 +3212,65 @@ def test_run_whose_every_candidate_builds_the_baseline_has_nothing_to_score(
     assert result.report_text.splitlines()[-1] == (
         "RESULT: ERROR (selection: no candidate Mutant changes what the Target builds)"
     )
+    assert "; scope files whose modules" not in result.report_text
+    assert "choose files whose modules 'design_top_tb' elaborates" in result.report_text
+    assert "replaced" not in result.report_text
+    assert "failed_build_specs" not in result.detail.get("artifacts", {})
     assert result.detail["equivalent_dropped"] == [m.id for m in ranked]
     assert fake.runs == [None]  # no Mutant was simulated
+
+
+def test_run_with_mixed_build_failures_and_equivalents_reports_both(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _write_scope(
+        tmp_path, "module m;\n  assign y = a + b; // dead\n  assign z = c + d;\nendmodule\n"
+    )
+    ranked = _candidates(tmp_path)
+    failing_attempts = {i for i, m in enumerate(ranked, start=1) if m.line == 3}
+    equiv_ids = [m.id for m in ranked if m.line == 2]
+    invalid_ids = [m.id for m in ranked if m.line == 3]
+    assert len(invalid_ids) == 2
+    assert len(equiv_ids) == 2
+    seen = 0
+
+    def mixed_build(index: int | None) -> subprocess.CompletedProcess:
+        nonlocal seen
+        if index is None:
+            return _fake_proc(rc=0)
+        seen += 1
+        if seen in failing_attempts:
+            return _fake_proc(rc=2, stderr=f"error: mixed build failure #{seen}")
+        return _fake_proc(rc=0)
+
+    _, result, fake = _campaign(
+        tmp_path, monkeypatch, count=4, seed=0, build=mixed_build, simulation=_VERILATED
+    )
+
+    assert result.exit_code == EXIT_ERROR, result.report_text
+    assert result.detail["phase"] == "mutant_selection"
+    assert result.report_text.splitlines()[-1] == (
+        "RESULT: ERROR (selection: no scorable Mutant remained "
+        "(2 failed to build, 2 equivalent to baseline))"
+    )
+    assert "; scope files whose modules" not in result.report_text
+    assert "replaced" not in result.report_text
+    assert "2 candidate Mutants did not build and were dropped" in result.report_text
+    assert result.detail["invalid_dropped"] == invalid_ids
+    assert result.detail["equivalent_dropped"] == equiv_ids
+    assert fake.runs == [None]
+
+    failed_dir, specs_md = _assert_run_dir_failed_builds(tmp_path, result)
+    for attempt, mutant in enumerate(ranked, start=1):
+        if attempt in failing_attempts:
+            assert mutant.id in specs_md
+            assert f"[{mutant.id}.log]({mutant.id}.log)" in specs_md
+            assert f"error: mixed build failure #{attempt}" in (
+                failed_dir / f"{mutant.id}.log"
+            ).read_text(encoding="utf-8")
+        else:
+            assert mutant.id not in specs_md
+            assert not (failed_dir / f"{mutant.id}.log").exists()
 
 
 def test_mutant_whose_build_lacks_the_verilator_layout_is_still_simulated(
@@ -2985,3 +3365,321 @@ def test_generation_elaborates_the_target_with_its_parameters(tmp_path: Path, mo
     assert generated.identity["elaboration"] == "target"
     assert "elaboration_fallback" not in generated.identity
     assert ("1", "2") in {(m.original_code, m.mutated_code) for m in generated.ranked}
+
+
+def _write_mixed_timescale_project(
+    tmp_path: Path, target_lines: str, *, extra_tb: str = ""
+) -> None:
+    """Write a mixed-timescale ``.core`` project: unannotated ``leaf.sv`` before ``tb_top.sv``."""
+    core = (
+        "CAPI=2:\nname: ::demo:0\nfilesets:\n"
+        "  rtl: {files: [rtl/leaf.sv], file_type: systemVerilogSource}\n"
+        "  tb: {files: [tb/tb_top.sv], file_type: systemVerilogSource, tags: [tb]}\n"
+        "parameters:\n  W: {datatype: int, paramtype: vlogparam, default: 8}\n"
+        f"targets:\n  sim:\n{target_lines}    filesets: [rtl, tb]\n"
+        "    toplevel: tb_top\n    parameters: [W]\n"
+    )
+    (tmp_path / "design.core").write_text(core, encoding="utf-8")
+    files = {
+        "rtl/leaf.sv": (
+            "module leaf #(parameter int W = 1) (output logic [W-1:0] c, output logic [7:0] out);\n"
+            "  localparam int TW = int'(1ns) > 1 ? 8 : 1;\n  logic [TW-1:0] t;\n"
+            "  assign c = 1;\n  assign t = 1;\n  assign out = 8'(t);\nendmodule\n"
+        ),
+        "tb/tb_top.sv": (
+            "`timescale 1ns/1ps\nmodule tb_top #(parameter int W = 1) ();\n"
+            f"  logic [W-1:0] c;\n  logic [7:0] out;\n  leaf #(.W(W)) u (c, out);\n{extra_tb}"
+            "endmodule\n"
+        ),
+    }
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    _write_tests_toml(tmp_path, '[sim]\ntests = ["smoke"]\n')
+
+
+@pytest.mark.parametrize(
+    ("target_lines", "expected_default", "expected_override", "expect_wide_time"),
+    [
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, timescale: 1ns/1ps}\n",
+            "1ps/1ps",
+            None,
+            True,
+            id="verilator-flow-timescale-uses-simulator-default",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: [--timing, --timescale, 1ns/1ps]}\n",
+            "1ns/1ps",
+            None,
+            False,
+            id="verilator-cli-timescale",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: ['--timescale/*c*/1ns/']}\n",
+            "1ns/1ps",
+            None,
+            False,
+            id="verilator-cli-partial-and-block-comment",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: [--timescale, 10ns/1ns, --timescale-override, /1ps]}\n",
+            "10ns/1ps",
+            "/1ps",
+            False,
+            id="verilator-cli-partial-override",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: ['--timescale-override=/1ps', '--timescale-override=1ns/']}\n",
+            "1ns/1ps",
+            "1ns/1ps",
+            False,
+            id="verilator-cli-merged-overrides",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: [--timescale=1ns/1ps]}\n    tools: {verilator: {verilator_options: [--timescale=1ps/1ps]}}\n",
+            "1ns/1ps",
+            None,
+            False,
+            id="verilator-flow-options-precedence",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    tools: {verilator: {verilator_options: ['--timescale=1ns/1ps // comment']}}\n",
+            "1ns/1ps",
+            None,
+            False,
+            id="verilator-legacy-tool-options",
+        ),
+        pytest.param(
+            "    default_tool: icarus\n    flow: sim\n    flow_options: {tool: icarus, timescale: 1ns/1ps}\n",
+            "1ns/1ps",
+            None,
+            False,
+            id="icarus-flow-timescale",
+        ),
+        pytest.param(
+            "    default_tool: icarus\n    tools: {icarus: {timescale: 10ns/1ps}}\n",
+            "10ns/1ps",
+            None,
+            False,
+            id="icarus-legacy-timescale",
+        ),
+        pytest.param(
+            "    default_tool: icarus\n    flow: sim\n    flow_options: {tool: icarus}\n",
+            "1s/1s",
+            None,
+            False,
+            id="icarus-simulator-default",
+        ),
+    ],
+)
+def test_generation_elaborates_mixed_timescale_target_from_core_options(
+    tmp_path: Path,
+    monkeypatch,
+    target_lines: str,
+    expected_default: str,
+    expected_override: str | None,
+    expect_wide_time: bool,
+) -> None:
+    """Simulator-accurate timescale propagation elaborates mixed-timescale Targets with Parameters."""
+    _write_mixed_timescale_project(tmp_path, target_lines)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, target="sim", scope="rtl/leaf.sv")
+    generated = endpoint._generate(_run_plan(tmp_path, ("rtl/leaf.sv",)))
+
+    assert generated.identity["elaboration"] == "target"
+    assert "elaboration_fallback" not in generated.identity
+    _, _, design = endpoint._generator_inputs()
+    assert design is not None
+    assert (design.default_timescale, design.timescale_override) == (
+        expected_default,
+        expected_override,
+    )
+    plus_one_lines = {
+        m.line for m in generated.ranked if (m.original_code, m.mutated_code) == ("1", "2")
+    }
+    assert 4 in plus_one_lines
+    assert (5 in plus_one_lines) is expect_wide_time
+
+
+@pytest.mark.parametrize(
+    ("target_lines", "extra_tb", "expected_fragments"),
+    [
+        pytest.param(
+            "    default_tool: icarus\n    flow: sim\n    flow_options: {tool: icarus, timescale: bogus}\n",
+            "",
+            ("time scale", "bogus"),
+            id="icarus-invalid-timescale",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: [--timescale-override, 10ns/1ns]}\n",
+            "",
+            ("timescale override", "tb_top"),
+            id="verilator-override-conflict",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: ['--timescale=']}\n",
+            "",
+            ("unparseable time scale",),
+            id="verilator-empty-timescale-flag",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, verilator_options: [-f, missing.vc]}\n",
+            "",
+            ("cannot read Verilator option file", "missing.vc"),
+            id="verilator-missing-option-file",
+        ),
+        pytest.param(
+            "    default_tool: verilator\n    flow: sim\n    flow_options: {tool: verilator, timescale: 1ns/1ps}\n",
+            "  vendor_pll pll();\n",
+            ("vendor_pll",),
+            id="genuine-unknown-module",
+        ),
+    ],
+)
+def test_generation_mixed_timescale_falls_back_on_invalid_option_or_genuine_error(
+    tmp_path: Path,
+    monkeypatch,
+    target_lines: str,
+    extra_tb: str,
+    expected_fragments: tuple[str, ...],
+) -> None:
+    """Invalid timescales, conflicting overrides, and genuine errors fall back with clear reasons."""
+    _write_mixed_timescale_project(tmp_path, target_lines, extra_tb=extra_tb)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, target="sim", scope="rtl/leaf.sv")
+    generated = endpoint._generate(_run_plan(tmp_path, ("rtl/leaf.sv",)))
+
+    assert generated.identity["elaboration"] == "per-file"
+    fallback = generated.identity["elaboration_fallback"]
+    for fragment in expected_fragments:
+        assert fragment in fallback
+
+
+def test_generation_reads_verilator_option_file_and_coarse_precision_override(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verilator ``-f`` option files and coarse precision-only overrides match simulator rules."""
+    (tmp_path / "sim.vc").write_text("--timescale 1ns/1ps\n", encoding="utf-8")
+    _write_mixed_timescale_project(
+        tmp_path,
+        "    default_tool: verilator\n    flow: sim\n"
+        "    flow_options: {tool: verilator, verilator_options: [-f, sim.vc]}\n",
+    )
+    endpoint = _make_endpoint(tmp_path, monkeypatch, target="sim", scope="rtl/leaf.sv")
+    generated = endpoint._generate(_run_plan(tmp_path, ("rtl/leaf.sv",)))
+    assert generated.identity["elaboration"] == "target"
+    _, _, design = endpoint._generator_inputs()
+    assert design is not None and design.default_timescale == "1ns/1ps"
+
+    # Precision-only override coarser than 1ps succeeds when all HDL units declare 10ns/1ns.
+    (tmp_path / "rtl/leaf.sv").write_text(
+        "`timescale 10ns/1ns\nmodule leaf #(parameter int W = 1) (output logic [W-1:0] c, output logic [7:0] out);\n"
+        "  assign c = 1;\n  assign out = 8'(c);\nendmodule\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tb/tb_top.sv").write_text(
+        "`timescale 10ns/1ns\nmodule tb_top #(parameter int W = 1) ();\n"
+        "  logic [W-1:0] c;\n  logic [7:0] out;\n  leaf #(.W(W)) u (c, out);\nendmodule\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "design.core").write_text(
+        (tmp_path / "design.core")
+        .read_text(encoding="utf-8")
+        .replace("[-f, sim.vc]", "[--timescale-override, /1ns]"),
+        encoding="utf-8",
+    )
+    endpoint2 = _make_endpoint(tmp_path, monkeypatch, target="sim", scope="rtl/leaf.sv")
+    generated2 = endpoint2._generate(_run_plan(tmp_path, ("rtl/leaf.sv",)))
+    assert generated2.identity["elaboration"] == "target"
+
+
+def test_widened_operand_drop_renders_minimal_site_across_report_surfaces(
+    tmp_path: Path, monkeypatch
+) -> None:
+    rtl = (
+        "module alu(input logic [1:0] op, input logic a, b, sum, output logic y);\n"
+        "  assign y = op[0] ? (a & b) : sum;\nendmodule\n"
+    )
+    run_a, run_b = tmp_path / "survivors", tmp_path / "inconclusive"
+    run_a.mkdir()
+    _write_scope(run_a, rtl)
+    _, result, _ = _campaign(run_a, monkeypatch, count=20, seed=0)
+
+    cdir = (run_a / result.detail["artifacts"]["results"]).parent
+    specs_md = (cdir / "mutation-specs.md").read_text(encoding="utf-8")
+    results_md = (cdir / "mutation-results.md").read_text(encoding="utf-8")
+    a_id = "1c9fa6edb725ac3ae6cf"
+    row_head = f"| 1 | {a_id} | arithmetic-logical | rtl/mod_a.sv:2 |"
+    assert f"{row_head} `a` | `((a) \\| ~(a))` |" in specs_md
+    assert "| `b` | `((b) \\| ~(b))` |" in specs_md
+    assert "`a` -> `((a) | ~(a))`" in results_md and "`b` -> `((b) | ~(b))`" in results_md
+    assert "`a` → `((a) \\| ~(a))`" in results_md and "`b` → `((b) \\| ~(b))`" in results_md
+    prefix = "NOT DETECTED [arithmetic-logical] rtl/mod_a.sv:2:"
+    assert f"{prefix} 'a' -> '((a) | ~(a))'" in result.report_text
+    assert f"{prefix} 'b' -> '((b) | ~(b))'" in result.report_text
+    survived = _reported_values(result)["lite"].counted_items["mutants_survived"]
+    assert f"{a_id} arithmetic-logical rtl/mod_a.sv:2: 'a' -> '((a) | ~(a))'" in survived
+    variant = (cdir / "variants" / "mutant_1" / "rtl" / "mod_a.sv").read_text(encoding="utf-8")
+    assert variant.splitlines()[1] == "  assign y = op[0] ? (((a) | ~(a)) & b) : sum;"
+
+    run_b.mkdir()
+    _write_scope(run_b, rtl)
+    _, err, _ = _campaign(
+        run_b,
+        monkeypatch,
+        count=1,
+        seed=0,
+        run=lambda i: _fake_proc(rc=0 if i is None else 1, stdout="" if i is None else _INFRA_OUT),
+    )
+    assert err.exit_code == EXIT_ERROR
+    m0 = err.detail["mutations"][0]
+    assert (m0["id"], m0["original_code"], m0["mutated_code"]) == (a_id, "a", "((a) | ~(a))")
+
+
+@pytest.mark.parametrize(
+    ("files", "header", "hint"),
+    [
+        (
+            ("rtl/mod_a.sv",),
+            "cannot parse 1 source file:\n",
+            "check that rtl/mod_a.sv parses with the defines (none) and "
+            "include directories (none) the Target gives it",
+        ),
+        (
+            ("rtl/mod_a.sv", "rtl/mod_b.sv"),
+            "cannot parse 2 source files:\n",
+            "check that rtl/mod_a.sv, rtl/mod_b.sv parse with the defines (none) and "
+            "include directories (none) the Target gives them",
+        ),
+    ],
+    ids=["singular", "plural"],
+)
+def test_parse_failure_hint_agrees_with_file_count(
+    tmp_path: Path, monkeypatch, files: tuple[str, ...], header: str, hint: str
+) -> None:
+    for rel in files:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"module m(;\n  assign = ;\nendmodule\n")
+
+    _, result, _ = _campaign(tmp_path, monkeypatch, scope=",".join(files), count=1)
+
+    assert result.exit_code == EXIT_ERROR, result.report_text
+    assert header in result.report_text
+    assert hint in result.report_text
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        (1, "Evidence: 1 isolated exact replacement from sha256:"),
+        (2, "Evidence: 2 isolated exact replacements from sha256:"),
+    ],
+    ids=["singular", "plural"],
+)
+def test_coverage_gap_evidence_agrees_with_mutant_count(
+    tmp_path: Path, monkeypatch, count: int, expected: str
+) -> None:
+    _, result, _ = _campaign(tmp_path, monkeypatch, count=count)
+
+    assert result.exit_code == EXIT_FAILURE, result.report_text
+    assert expected in result.report_text

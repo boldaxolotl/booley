@@ -39,16 +39,14 @@ enabled = false
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch) -> Path:
     root = tmp_path / "proj"
-    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    from booley.runtime.booley_dir import reset_cache
 
-    reset_cache()
     return root
 
 
 def _write(project: Path, toml: str, *, agents: bool = True) -> None:
-    (project / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
+    (project / ".booley" / "config" / "booley.toml").write_text(toml, encoding="utf-8")
     (project / "demo.core").write_text(
         "CAPI=2:\n"
         "name: ::demo:0\n"
@@ -68,7 +66,7 @@ def _write(project: Path, toml: str, *, agents: bool = True) -> None:
         encoding="utf-8",
     )
     if agents:
-        (project / ".booley" / "AGENTS.md").write_text("# guide\n", encoding="utf-8")
+        (project / ".booley" / "config" / "AGENTS.md").write_text("# guide\n", encoding="utf-8")
 
 
 class SendOff(NamedTuple):
@@ -140,7 +138,7 @@ _OUTSTANDING = {
 def test_send_off_lists_only_outstanding_setup_steps(
     project: Path, send_off: SendOffRunner, case: str
 ) -> None:
-    """A half-finished project lists only its gaps (F-4: fpga_impl silent is one).
+    """A half-finished project lists only its gaps (F-4: fpga silent is one).
 
     `enabled = false` is a deliberate choice (ADR 0039), and an unparsable config is
     never reported as ready.
@@ -155,6 +153,7 @@ def test_send_off_lists_only_outstanding_setup_steps(
         assert "Step 0, the plan phase" in off.advice
         assert "Step 4 (doctor)" in off.advice
         assert "plans setup with you first" in off.summary
+        assert "T3 Code thread" in off.summary and "Reopen in Container" not in off.summary
     else:
         assert off.detail == "configured"
 
@@ -175,8 +174,8 @@ def _publish(project: Path, origin: str, toml: str, *, fetched: bool = True) -> 
     """
     _write(project, toml)
     state_dir = project / ".booley"
-    (state_dir / "scripts").mkdir()
-    (state_dir / "scripts" / "build.sh").write_text("exit 0\n", encoding="utf-8")
+    (state_dir / "config" / "scripts").mkdir(parents=True)
+    (state_dir / "config" / "scripts" / "build.sh").write_text("exit 0\n", encoding="utf-8")
     _git(state_dir, "init", "-q", "-b", "main")
     _git(state_dir, "remote", "add", "origin", origin)
     _git(state_dir, "add", "-A")
@@ -226,37 +225,40 @@ def test_published_project_gets_runtime_steps_instead_of_setup_skill(
         "preconfigured demo_cpu Project",
         "the booley-setup skill does not apply",
         "this preconfigured Project is ready",
-        "open the proj folder",
-        "popup notification",
-        "F1",
-        "Ctrl+Shift+P",
-        '"Dev Containers: Reopen in Container"',
+        "booley session up",
+        "pairing link",
+        "T3 Code",
+        "start a thread",
     ):
         assert fragment in out
+    assert "VS Code" not in out and "Reopen in Container" not in out
+    assert "booley session up" in off.summary
+    assert "`booley doctor --deep` in that thread's terminal" in off.advice
     assert "Run the booley-setup skill" not in out
     assert "Step 2 (fpga)" not in out
     assert off.detail == "published"
-    # The post-setup hook is named only when the Project ships one.
-    assert "hooks/post-setup.sh" not in out
-    hook = project / ".booley" / "hooks" / "post-setup.sh"
+    # Sandbox start runs a shipped post-setup hook, so no step asks the user to.
+    hook = project / ".booley" / "config" / "hooks" / "post-setup.sh"
     hook.parent.mkdir()
     hook.write_bytes(b"#!/bin/sh\n")
-    assert "bash .booley/hooks/post-setup.sh" in send_off().advice
+    assert "hooks/post-setup" not in send_off().advice
 
 
 #: Files a change writes into a pristine published checkout (None deletes AGENTS.md).
 _CHANGES = {
-    # Init appends to .gitignore and writes untracked state on every run.
-    "init-owned": {".gitignore": "goals/*/\n", ".managed/project-git-hooks.pyz": ""},
+    # Init writes untracked state on every run.
+    "init-owned": {".managed/project-git-hooks.pyz": ""},
     # Init records the agent choice when the published file leaves it open.
-    "agent-choice": {"booley.toml": CONFIGURED_TOML + '[agent]\ndefault="claude"\nauth="api"\n'},
+    "agent-choice": {
+        "config/booley.toml": CONFIGURED_TOML + '[agent]\ndefault="claude"\nauth="api"\n'
+    },
     # Reports and notes from ordinary use are not setup changes.
     "setup-notes": {"SETUP-NOTES.md": "x\n"},
-    "edit-toml": {"booley.toml": CONFIGURED_TOML + "\n[flows.formal]\n"},
-    "break-toml": {"booley.toml": "[project\n"},
-    "add-core": {"cores/extra.core": "CAPI=2:\n"},
+    "edit-toml": {"config/booley.toml": CONFIGURED_TOML + "\n[flows.formal]\n"},
+    "break-toml": {"config/booley.toml": "[project\n"},
+    "add-core": {"config/cores/extra.core": "CAPI=2:\n"},
     "delete-agents": None,
-    "edit-script": {"scripts/build.sh": "exit 1\n"},  # any tracked published file counts
+    "edit-script": {"config/scripts/build.sh": "exit 1\n"},  # any tracked published file counts
     "commit": {"notes.md": "mine\n"},
 }
 _KEEPS_PUBLISHED = ["init-owned", "agent-choice", "setup-notes"]
@@ -271,7 +273,7 @@ _OTHER_ORIGINS = [
 def _change(state_dir: Path, change: str) -> None:
     files = _CHANGES[change]
     if files is None:
-        (state_dir / "AGENTS.md").unlink()
+        (state_dir / "config" / "AGENTS.md").unlink()
     for name, text in (files or {}).items():
         (state_dir / name).parent.mkdir(parents=True, exist_ok=True)
         (state_dir / name).write_text(text, encoding="utf-8")
@@ -290,11 +292,7 @@ def _change(state_dir: Path, change: str) -> None:
     ],
 )
 def test_only_an_unmodified_published_checkout_is_sent_to_its_runtime_steps(
-    project: Path,
-    send_off: SendOffRunner,
-    origin: str,
-    change: str | None,
-    fetched: bool,
+    project: Path, send_off: SendOffRunner, origin: str, change: str | None, fetched: bool
 ) -> None:
     """A user who changed the published files owns them; the per-step probe decides."""
     _publish(project, origin, CONFIGURED_TOML, fetched=fetched)
@@ -336,6 +334,7 @@ def test_configured_project_send_off_routes_through_doctor(
     assert off.detail == "configured"
     assert off.code == 0
     assert "this project is ready" in off.summary
+    assert "booley session up" in off.summary and "Reopen in Container" not in off.summary
     assert "plans setup with you first" not in off.summary
 
 
@@ -348,11 +347,11 @@ def test_scaffold_send_off_is_unchanged(project: Path, send_off: SendOffRunner) 
 
     assert "Scaffolded starter project" in off.advice
     assert off.detail == "scaffold"
-    # Host first: the skill runs here, and it says when to Reopen in Container.
+    # Host first: the skill runs here, and it says when to move into the Sandbox.
     assert "`/booley-setup new` in your agent chat here on the host" in off.advice
-    assert "tells you when to Reopen in Container" in off.advice
-    assert off.advice.index("/booley-setup new") < off.advice.index("Reopen in Container")
-    assert 'choose "Reopen in Container"' not in off.advice
+    assert "tells you when to run `booley session up`" in off.advice
+    assert off.advice.index("/booley-setup new") < off.advice.index("booley session up")
+    assert "T3 Code thread" in off.advice and "Reopen in Container" not in off.advice
 
 
 @pytest.mark.parametrize(
@@ -468,7 +467,8 @@ def test_configured_scaffold_stops_repeating_greenfield_setup(
             assert "/booley-setup new" not in output
             assert "AGENTS.md is\n" not in output
             assert "doctor" in output.lower()
-            (project / ".booley/AGENTS.md").unlink(missing_ok=True)
+            assert "T3 Code thread's terminal on the main checkout." in output
+            (project / ".booley/config/AGENTS.md").unlink(missing_ok=True)
     (project / "demo.core").unlink()
     output = send_off().advice
     assert "/booley-setup new" in output
@@ -488,7 +488,7 @@ def test_unrecorded_legacy_projects_keep_generic_advice(
         for configured in (False, True):
             body = CONFIGURED_TOML if configured else init_cmd.BOOLEY_TOML_SKELETON
             _write(project, header + body, agents=configured)
-            before = (project / ".booley/booley.toml").read_bytes()
+            before = (project / ".booley/config/booley.toml").read_bytes()
             output = send_off().advice
             assert "/booley-setup new" not in output
             assert ("already configured" in output) == configured
@@ -496,15 +496,15 @@ def test_unrecorded_legacy_projects_keep_generic_advice(
                 assert "Step 2 (fpga)" not in output
             else:
                 assert "plan phase" in output
-            assert (project / ".booley/booley.toml").read_bytes() == before
-            (project / ".booley/AGENTS.md").unlink(missing_ok=True)
+            assert (project / ".booley/config/booley.toml").read_bytes() == before
+            (project / ".booley/config/AGENTS.md").unlink(missing_ok=True)
 
 
 def test_plain_init_without_rtl_suggests_new_ip_setup(
     project: Path, send_off: SendOffRunner
 ) -> None:
     """No RTL or `.core`: a new IP starts with `/booley-setup new` on the host."""
-    (project / ".booley" / "booley.toml").write_text(
+    (project / ".booley" / "config" / "booley.toml").write_text(
         init_cmd.BOOLEY_TOML_SKELETON, encoding="utf-8"
     )
 
@@ -521,4 +521,25 @@ def test_plain_init_without_rtl_suggests_new_ip_setup(
         "Step 0, the plan phase",  # the port checklist still follows, unchanged
     ):
         assert fragment in out
-    assert 'choose "Reopen in Container"' not in out
+    assert "Reopen in Container" not in out
+
+
+def test_fusesoc_rejected_core_does_not_satisfy_setup_steps(
+    project: Path, send_off: SendOffRunner
+) -> None:
+    (project / ".booley" / "config" / "booley.toml").write_bytes(CONFIGURED_TOML.encode())
+    (project / ".booley" / "config" / "AGENTS.md").write_bytes(b"# guide\n")
+    (project / "demo.core").write_bytes(
+        b"CAPI=2:\nname: ::demo:0\nfilesets:\n  tb:\n    depend:\n"
+        b"targets:\n"
+        b"  sim_core:\n    flow: sim\n"
+        b"    flow_options: {tool: verilator, booley: {doctor: [sim]}}\n    filesets: [tb]\n"
+        b"  lint_core:\n    flow: lint\n"
+        b"    flow_options: {tool: verilator, booley: {doctor: [lint]}}\n    filesets: [tb]\n"
+        b"  synth_core:\n    flow: generic\n"
+        b"    flow_options: {tool: yosys, booley: {doctor: [synth]}}\n    filesets: [tb]\n"
+    )
+
+    off = send_off()
+    assert "already configured" not in off.advice
+    assert "Step 2 (sim)" in off.advice

@@ -3,46 +3,41 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from booley.flows.sim.execution import record_executor
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import serial_execution
-from booley.flows.sim.record.codec import (
-    SimulationRecordIntegrityError,
-    encode_simulation_record_manifest,
-)
+from booley.flows.sim.record import coordinator
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
-    ResumeSimulationRecordPreviewRequest,
     SimulationRecord,
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
-from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
+from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.run_directory import RunDirectory, claimed_run_directory
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.flows.sim.leased_session import canned_build_session
 from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
     _executor,
     _handle,
-    _legacy_disclosures,
     _manifest_for,
+    _NoEdaExecutor,
     _run_coverage_simulation_record,
 )
 from tests.flows.sim.test_coverage_flow import _coverage, _coverage_project, _pin_revision
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import (
-    _baseline_manifest,
-    _distinct_root_resume,
+    _TARGET_TESTS,
     _manifest,
     _selection_test_runs,
     _sha,
@@ -55,15 +50,16 @@ _MISSING = "literal run directory must already exist"
 _IDENTITY = {"simulation_record_id": "c", "work_item_id": "w", "attempt_id": "a"}
 
 
-def literal_manifest(access: str, *, configured: str = "run"):
+def literal_manifest(access: str, *, configured: str = "run", selector: str = "sim"):
     """One-item ordinary HDL manifest whose run_cwd is the literal ``configured``."""
-    return finalize_manifest(literal_document(access, configured=configured))
+    return finalize_manifest(literal_document(access, configured=configured, selector=selector))
 
 
-def literal_document(access: str, *, configured: str = "run") -> dict:
+def literal_document(access: str, *, configured: str = "run", selector: str = "sim") -> dict:
     """Unfinalized document behind :func:`literal_manifest`."""
     document = _manifest()
     document.pop("fingerprints")
+    document["target"] = {**document["target"], "name": selector, "selector": selector}
     document["workload"]["pre_sim_build_access"] = access
     document["workload"]["run_cwd"] = {
         "configured": configured,
@@ -75,6 +71,7 @@ def literal_document(access: str, *, configured: str = "run") -> dict:
     document["required_suite"] = {
         "names": [name],
         "default_invocation": False,
+        "target_tests": _TARGET_TESTS,
         "source_path": "tests.toml",
         "source_bytes": len(suite_raw),
         "source_sha256": "sha256:" + hashlib.sha256(suite_raw).hexdigest(),
@@ -104,8 +101,6 @@ def literal_document(access: str, *, configured: str = "run") -> dict:
             "fingerprint_sha256": fingerprint,
         }
     ]
-    if access == "legacy-per-test":
-        document["planning_disclosures"] = [_legacy_disclosures()[name]]
     return document
 
 
@@ -122,16 +117,14 @@ class _Harness:
         (build_root / "simv").write_bytes(b"image")
         self.counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
         self.hooks: list[tuple[str, ...]] = []
-        self.executor = _executor(build_root, self.counters, disclosures=_legacy_disclosures())
-        # Private seam: the legacy per-test hook runs inside the serial executor
-        # and no public result reports whether it was invoked.
+        self.executor = _executor(build_root, self.counters)
         monkeypatch.setattr(
-            serial_execution,
-            "_run_hook",
-            lambda _handle, _root, names, *_args, **_kwargs: self.hooks.append(names),
+            record_executor,
+            "run_pre_sim_commands",
+            lambda _handle, *, test_names, **_kwargs: self.hooks.append(test_names),
         )
         monkeypatch.setattr(
-            serial_execution.TargetCatalog,
+            record_executor.TargetCatalog,
             "build",
             lambda _root: SimpleNamespace(select=lambda *_a, **_k: _handle(self.project)),
         )
@@ -159,9 +152,9 @@ class _Harness:
         assert not tuple(root.glob("build-variants/*/attempts/*"))
 
 
-@pytest.fixture(params=["immutable", "legacy-per-test"])
-def harness(request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Harness:
-    return _Harness(tmp_path, monkeypatch, request.param)
+@pytest.fixture
+def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Harness:
+    return _Harness(tmp_path, monkeypatch, "immutable")
 
 
 def _make_missing(project: Path) -> None:
@@ -257,7 +250,7 @@ def test_claim_rejects_literal_removed_after_preflight(tmp_path: Path) -> None:
 def test_missing_literal_run_cwd_blocks_every_publication_across_the_invocation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A candidate's missing directory is found before anything builds or publishes."""
+    """A later Target's missing directory fails preflight before any Target publishes or builds."""
     harness = _Harness(tmp_path, monkeypatch, "immutable")
 
     def request(manifest, root: Path) -> NewSimulationRecordRunRequest:
@@ -270,90 +263,83 @@ def test_missing_literal_run_cwd_blocks_every_publication_across_the_invocation(
             _admission(),
         )
 
-    candidate = request(literal_manifest("immutable"), harness.project)
+    valid = request(_manifest_for(("alpha",)), harness.project)
+    missing = request(literal_manifest("immutable", selector="sim_b"), harness.project)
 
-    # Private seam: the all-requests-before-first-publication order is held by
-    # this method, and no public flow fixture builds two requests with a missing
-    # literal run_cwd.
-    with pytest.raises(SimulationRecordIntegrityError, match=_MISSING):
-        SimulateFlow()._publish_and_run_simulation_record_requests(
-            SimulationRecord(harness.executor), [candidate]
-        )
+    with pytest.raises(coordinator.SimulationRecordBatchError) as caught:
+        list(SimulationRecord(harness.executor).iter_batch([valid, missing]))
 
-    assert harness.counters["compile"] == 0
+    assert caught.value.phase == "preflight"
+    assert caught.value.index == 1
+    assert caught.value.request is missing
+    assert isinstance(caught.value.cause, SimulationRecordIntegrityError)
+    assert _MISSING in str(caught.value.cause)
+    assert harness.counters == {"compile": 0, "durable_reuse": 0, "launch": 0}
     assert not tuple(harness.invocation.glob("targets/*/record/*manifest*"))
 
 
-def test_owner_missing_run_cwd_fails_before_prerequisite_build(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The baseline's own directory exists, so only the owner check can stop its build."""
-    harness = _Harness(tmp_path, monkeypatch, "immutable")
-    (harness.project / "run").mkdir()  # the baseline's literal "run"
-    owner_document = literal_document("immutable", configured="owner-run")
-    owner_document["prerequisites"] = [
-        _prerequisite_entry(harness, _baseline_manifest(), "base-revision")
+def test_iter_batch_publishes_all_manifests_before_executing_any_target(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / ".booley").mkdir(parents=True)
+    (project / "run").mkdir()
+    invocation = tmp_path / "reports/sim/1"
+    invocation.mkdir(parents=True)
+    requests = [
+        NewSimulationRecordRunRequest(
+            create_simulation_record_plan(literal_manifest("immutable", selector=selector)),
+            project,
+            invocation.parent,
+            SimulationRecordPolicy(),
+            invocation,
+            _admission(),
+        )
+        for selector in ("sim_a", "sim_b")
     ]
+    manifests = [invocation / f"targets/{name}/simulation.json" for name in ("sim_a", "sim_b")]
+    events: list[tuple[str, bool, bool]] = []
 
-    with pytest.raises(SimulationRecordIntegrityError, match=_MISSING) as caught:
-        harness.run(finalize_manifest(owner_document))
+    class _RecordingExecutor(_NoEdaExecutor):
+        def execute(self, request):
+            selector = str(request.manifest.document["target"]["selector"])
+            events.append((selector, manifests[0].exists(), manifests[1].exists()))
+            return super().execute(request)
 
-    assert "owner-run" in str(caught.value)
-    assert harness.counters["compile"] == 0
-
-
-def _prerequisite_entry(harness, manifest, slug: str) -> dict:
-    """Publish ``manifest`` under the invocation and return the entry that references it."""
-    store = SimulationRecordStore(harness.invocation / "targets" / slug / "record")
-    store.publish_manifest(manifest)
-    raw = encode_simulation_record_manifest(manifest)
-    document = json.loads(raw)
-    return {
-        "role": "cycle_count_baseline",
-        "manifest": {
-            "path_base": "origin_invocation",
-            "path": store.manifest_path.relative_to(harness.invocation).as_posix(),
-            "bytes": len(raw),
-            "sha256": manifest_digest(manifest),
-            "kind": "simulation_record_manifest",
-            "owner": document["simulation_record_id"],
-        },
-        "simulation_record_id": document["simulation_record_id"],
-        "target": document["target"],
-        "required_observation": "cycle_count",
-        "work_item_id": document["work_items"][0]["work_item_id"],
-    }
-
-
-def test_nested_prerequisite_missing_run_cwd_fails_before_deeper_build(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A -> B -> C: B's missing directory must stop C's build, not only A's or B's own run."""
-    harness = _Harness(tmp_path, monkeypatch, "immutable")
-    (harness.project / "run").mkdir()  # owner A and leaf C use the literal "run"
-    leaf = _prerequisite_entry(harness, _baseline_manifest(), "leaf-revision")
-    middle_document = json.loads(encode_simulation_record_manifest(_baseline_manifest()))
-    middle_document.pop("fingerprints")
-    middle_document["simulation_record_id"] = "550e8400-e29b-41d4-a716-446655440001"
-    middle_document["workload"]["run_cwd"]["configured"] = "middle-run"
-    middle_document["prerequisites"] = [leaf]
-    middle = _prerequisite_entry(harness, finalize_manifest(middle_document), "middle-revision")
-    owner_document = literal_document("immutable")
-    owner_document["prerequisites"] = [middle]
-
-    with pytest.raises(SimulationRecordIntegrityError, match=_MISSING) as caught:
-        harness.run(finalize_manifest(owner_document))
-
-    assert "middle-run" in str(caught.value)
-    assert harness.counters["compile"] == 0
-
-
-def test_missing_literal_run_cwd_fails_coverage_before_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        "booley.flows.sim.record.flow_planning.resolve_run_cwd", lambda _root: "missing-run"
+    published: list[Path] = []
+    outcomes = list(
+        SimulationRecord(_RecordingExecutor(), manifest_published=published.append).iter_batch(
+            requests
+        )
     )
+
+    assert [o.target["selector"] for o in outcomes] == ["sim_a", "sim_b"]
+    assert published == manifests
+    assert events == [("sim_a", True, True), ("sim_b", True, True)]
+
+
+def test_iter_batch_without_executor_refuses_before_publishing(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / ".booley").mkdir(parents=True)
+    (project / "run").mkdir()
+    invocation = tmp_path / "reports/sim/1"
+    invocation.mkdir(parents=True)
+    request = NewSimulationRecordRunRequest(
+        create_simulation_record_plan(literal_manifest("immutable", selector="sim_a")),
+        project,
+        invocation.parent,
+        SimulationRecordPolicy(),
+        invocation,
+        _admission(),
+    )
+    published: list[Path] = []
+
+    with pytest.raises(RuntimeError, match="SimulationRecord requires a serial work executor"):
+        SimulationRecord(manifest_published=published.append).iter_batch([request])
+
+    assert published == []
+    assert not tuple(invocation.glob("targets/*/record/*manifest*"))
+
+
+def test_missing_literal_run_cwd_fails_coverage_before_attempt(tmp_path: Path) -> None:
     builds: list[object] = []
 
     class CountingNative(NativeExecution):
@@ -362,7 +348,7 @@ def test_missing_literal_run_cwd_fails_coverage_before_attempt(
             return SimulationBuildResult(True)
 
     with pytest.raises(SimulationRecordIntegrityError, match=_MISSING):
-        _run_coverage_simulation_record(tmp_path, CountingNative())
+        _run_coverage_simulation_record(tmp_path, CountingNative(), run_cwd="missing-run")
 
     store = tmp_path / "reports/1/targets/sim_0/record"
     assert builds == []
@@ -381,7 +367,7 @@ def _ordinary_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str
                 monkeypatch,
                 {"sim_0": ["reset"]},
                 PASS_PROCESS,
-                files={".booley/booley.toml": _toml(run_cwd)},
+                files={".booley/config/booley.toml": _toml(run_cwd)},
                 dry_run=dry_run,
             ).result
 
@@ -390,7 +376,7 @@ def _ordinary_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str
 
 def _coverage_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str):
     data = _coverage_project(tmp_path, monkeypatch)
-    (data / "booley.toml").write_text(_toml(run_cwd), newline="\n")
+    (data / "config" / "booley.toml").write_text(_toml(run_cwd), newline="\n")
     return lambda dry_run: _coverage(tmp_path, dry_run=dry_run)
 
 
@@ -420,6 +406,38 @@ def test_dry_run_refuses_missing_literal_run_cwd_like_the_real_run(
     assert dry.exit_code == real.exit_code == 2
     assert _MISSING in dry.outcome.report_text
     assert dry.outcome.report_text == real.outcome.report_text.splitlines()[0]
+    if mode != "resume":
+        assert not tuple(tmp_path.glob("reports/sim/*/targets/*/simulation.json"))
+
+
+def test_multi_target_coverage_missing_literal_run_cwd_fails_before_any_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _coverage_project(
+        tmp_path,
+        monkeypatch,
+        '[sim_0]\ntests = ["reset"]\n[sim_1]\ntests = ["reset"]\n',
+        tools=("verilator", "verilator"),
+    )
+    (data / "config" / "booley.toml").write_text(_toml("run"), newline="\n")
+    builds: list[object] = []
+
+    class CountingNative(NativeExecution):
+        def build(self, request):
+            builds.append(request)
+            return SimulationBuildResult(True)
+
+    result = _coverage(tmp_path, CountingNative(), target="sim_0,sim_1")
+
+    assert result.exit_code == 2
+    assert result.outcome.report_text.splitlines()[0].startswith(
+        "Simulation Record coverage execution failed:"
+    )
+    assert _MISSING in result.outcome.report_text
+    assert result.outcome.detail["pending_targets"] == ["sim_0", "sim_1"]
+    assert result.outcome.detail["targets"] == {}
+    assert not tuple(tmp_path.glob("reports/sim/*/targets/*/simulation.json"))
+    assert builds == []
 
 
 @pytest.mark.parametrize("mode", ["existing-literal", "templated", "resume-without-pending-work"])
@@ -431,7 +449,7 @@ def test_dry_run_and_run_accept_usable_run_cwd(
         (tmp_path / "run").mkdir()
         done = _ordinary_runs(tmp_path, monkeypatch, "run")(False)
         assert done.exit_code == 0
-        manifest = tmp_path / "reports/sim/1/targets/sim_0/record/manifest.json"
+        manifest = tmp_path / "reports/sim/1/targets/sim_0/simulation.json"
         (tmp_path / "run").rmdir()
 
         def run(dry_run: bool):
@@ -454,27 +472,17 @@ def test_dry_run_and_run_accept_usable_run_cwd(
     assert run(False).exit_code == 0
 
 
-@pytest.mark.parametrize("baseline_run", [False, True], ids=["baseline-missing", "both-present"])
-def test_resume_preflight_checks_each_record_in_its_own_checkout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, baseline_run: bool
+def test_missing_literal_run_cwd_fails_under_the_run_view_before_any_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    validated, _candidate, _store, candidate_root, baseline_root = _distinct_root_resume(
-        tmp_path, monkeypatch
-    )
-    (candidate_root / "run").mkdir()
-    if baseline_run:
-        (baseline_root / "run").mkdir()
-    request = ResumeSimulationRecordPreviewRequest(
-        validated,
-        create_simulation_record_plan(validated.manifest),
-        candidate_root,
-        None,
-        SimulationRecordPolicy(),
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    commit_all(tmp_path)
+    files = {".booley/config/booley.toml": '[flows.sim]\nrun_cwd = "tests/work"\n'}
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", files=files
     )
 
-    if baseline_run:
-        SimulationRecord().preflight(request)
-        return
-    with pytest.raises(SimulationRecordIntegrityError, match=_MISSING) as caught:
-        SimulationRecord().preflight(request)
-    assert str(baseline_root / "run") in str(caught.value)
+    assert run.launched == []
+    assert run.result.exit_code != 0
+    assert _MISSING in run.result.outcome.report_text

@@ -19,17 +19,10 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim.coverage_analysis_input import read_coverage_record
-from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.coverage_reference import (
-    CoverageRecordReferenceError,
-    resolve_persisted_coverage_record_reference,
-)
+from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import collect_pre_sim_firings, read_durable_results
-from booley.flows.sim.record.codec import (
-    SimulationRecordIntegrityError,
-    linked_manifest_path,
-)
+from booley.flows.sim.record import collect_pre_sim_firings
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.resume import validate_resume_manifest
 from booley.flows.sim.request import SimRequest
 from tests.flows.sim.test_simulation_record_names import _OLD_MANIFEST, _at_record_layout
@@ -41,9 +34,7 @@ from tests.flows.sim.test_simulation_record_unsupported_formats import (
     _assert_unsupported_type,
     copy_older_invocation,
 )
-from tests.flows.sim.test_simulation_record_unsupported_formats import (
-    reports as _reports_fixture,
-)
+from tests.flows.sim.test_simulation_record_unsupported_formats import reports as _reports_fixture
 
 # The report-root fixture of the Part 1 tests, collected here under the same name.
 reports = _reports_fixture
@@ -73,36 +64,69 @@ def _tree(root: Path) -> dict[str, bytes]:
 # A new run writes the Record layout: see ``test_simulation_record_documents.py``.
 
 
+def test_resume_from_record_manifest_json_is_refused_with_migration_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim.record.codec import OlderBooleyRecordError
+
+    reports_root, sim_json, _executions = _interrupted_simulation_record(tmp_path, monkeypatch)
+    legacy_manifest = sim_json.parent / "record" / "manifest.json"
+
+    with pytest.raises(OlderBooleyRecordError, match=r"record/manifest\.json") as excinfo:
+        validate_resume_manifest(legacy_manifest, project_root=tmp_path)
+    assert not isinstance(excinfo.value, SimulationRecordIntegrityError)
+    assert str(sim_json) in str(excinfo.value)
+
+    result = SimulateFlow().execute(
+        SimRequest(resume_from=legacy_manifest, work_dir=tmp_path, report_dir=reports_root)
+    )
+    assert result.exit_code == 2
+    assert "record/manifest.json" in result.outcome.report_text
+    assert str(sim_json) in result.outcome.report_text
+
+    # Without sibling simulation.json, refusal points to fresh run / invocation directory.
+    sim_json.unlink()
+    without_sibling = SimulateFlow().execute(
+        SimRequest(resume_from=legacy_manifest, work_dir=tmp_path, report_dir=reports_root)
+    )
+    assert without_sibling.exit_code == 2
+    assert "record/manifest.json" in without_sibling.outcome.report_text
+    assert "simulation.json" in without_sibling.outcome.report_text
+    assert str(reports_root / "sim" / "1") in without_sibling.outcome.report_text
+
+
 def test_resume_from_a_record_with_an_executable_snapshot_is_refused_before_any_work(
     tmp_path: Path, monkeypatch
 ) -> None:
-    reports_root, manifest, _executions = _interrupted_simulation_record(tmp_path, monkeypatch)
-    (attempt, *_rest) = manifest.parent.glob("work-items/*/attempts/*")
-    snapshot = attempt / "snapshot" / "snapshot.json"
-    snapshot.parent.mkdir()
-    snapshot.write_bytes(
-        (Path(__file__).parents[1] / "fixtures/simulation_record/snapshot.json").read_bytes()
-    )
+    import json
+
+    reports_root, sim_json, _executions = _interrupted_simulation_record(tmp_path, monkeypatch)
+    # A retired booley.simulation-projection/v3 simulation.json is refused before any work.
+    doc = json.loads(sim_json.read_text(encoding="utf-8"))
+    doc["$schema"] = "booley.simulation-projection/v3"
+    sim_json.write_text(json.dumps(doc), encoding="utf-8")
     original = reports_root / "sim" / "1"
     before = _tree(original)
 
     def reached(_executor, _request):
         raise AssertionError("resume reached execution")
 
-    monkeypatch.setattr("booley.flows.sim.flow_resume.OrdinaryHdlSerialExecutor.execute", reached)
+    monkeypatch.setattr(
+        "booley.flows.sim.execution.record_executor.SimulationRecordExecutor.execute", reached
+    )
 
     result = SimulateFlow().execute(
-        SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports_root)
+        SimRequest(resume_from=sim_json, work_dir=tmp_path, report_dir=reports_root)
     )
 
     assert result.exit_code == 2
     assert (
-        "Executable snapshot booley.executable-snapshot/v2 was written by an older Booley"
+        "Simulation projection booley.simulation-projection/v3 was written by an older Booley"
         in result.outcome.report_text
     )
     # The refusal reads the record only: it neither changes it nor starts a new one.
     assert _tree(original) == before
-    assert not list(reports_root.glob("sim/2/**/manifest.json"))
+    assert not list(reports_root.glob("sim/2/**/simulation.json"))
 
 
 # --- AC2: --resume-from an older layout is refused before any work ----------------------
@@ -144,27 +168,12 @@ def test_resume_from_an_older_layout_manifest_is_refused_before_any_work(
 # --- AC3: Coverage analysis and waiver binding ---------------------------------------------
 
 
-@pytest.mark.parametrize("entry", ["analysis", "persisted_reference"])
-def test_coverage_entry_points_refuse_an_older_layout(reports: Path, entry: str) -> None:
+def test_coverage_entry_points_refuse_an_older_layout(reports: Path) -> None:
     invocation = copy_older_invocation("0.4.0", "coverage", reports)
     coverage_json = invocation / "targets" / "sim_0" / "coverage.json"
 
     with pytest.raises(ValueError) as excinfo:
-        if entry == "analysis":
-            read_coverage_record(coverage_json)
-        else:
-            # Waiver binding reads a persisted pointer to the public reference.
-            raw = coverage_json.read_bytes()
-            resolve_persisted_coverage_record_reference(
-                reports,
-                {
-                    "path_base": "reports_root",
-                    "path": "sim/1/targets/sim_0/coverage.json",
-                    "bytes": len(raw),
-                    "sha256": content_digest(raw),
-                    "nested_campaign_sha256": "sha256:" + "0" * 64,
-                },
-            )
+        read_coverage_record(coverage_json)
 
     # The 0.4.0 reference is refused by its schema before its nested path is read.
     _assert_refused(
@@ -173,10 +182,8 @@ def test_coverage_entry_points_refuse_an_older_layout(reports: Path, entry: str)
         invocation,
     )
     assert "fully pruned" not in str(excinfo.value)
-    # Neither entry point calls the refusal a corrupt reference.
+    # The refusal is not called a corrupt reference.
     assert not isinstance(excinfo.value, CoverageRecordReferenceError)
-    if entry == "persisted_reference":
-        _assert_unsupported_type(excinfo.value)
 
 
 # --- AC4: the old names are not aliases --------------------------------------------------
@@ -186,15 +193,11 @@ def test_the_old_directory_names_are_not_aliases(reports: Path) -> None:
     older = copy_older_invocation("0.4.0", "complete", reports)
     older_manifest = _manifest_of(older, "complete")
 
-    # A prerequisite link names the Record directory exactly.
-    with pytest.raises(SimulationRecordIntegrityError) as linked:
-        linked_manifest_path(older, {"path": "targets/t/campaign/manifest.json"})
-    assert "is not targets/<Target>/record/manifest.json" in str(linked.value)
-
-    # Readers of a manifest path refuse the old name as an older Booley's record.
+    # Readers of a manifest path or a Target's report refuse the old name as an older Booley's.
     for read in (
-        lambda: read_durable_results(older_manifest, "sha256:" + "0" * 64),
+        lambda: validate_resume_manifest(older_manifest, project_root=reports),
         lambda: collect_pre_sim_firings(older_manifest),
+        lambda: collect_pre_sim_firings(older_manifest.parents[1] / "simulation.json"),
     ):
         with pytest.raises(ValueError) as refused:
             read()
@@ -221,5 +224,5 @@ def test_a_manifest_path_naming_no_older_record_is_not_called_one(
     with pytest.raises(SimulationRecordIntegrityError) as excinfo:
         validate_resume_manifest(path, project_root=tmp_path)
 
-    assert "must name one exact record/manifest.json" in str(excinfo.value)
+    assert "must name one exact targets/<Target>/simulation.json" in str(excinfo.value)
     assert "older Booley" not in str(excinfo.value)

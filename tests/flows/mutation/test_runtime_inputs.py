@@ -8,9 +8,9 @@ afterwards, with a missing declared ``$readmemh`` input read as infrastructure.
 
 from __future__ import annotations
 
+import json
 import os
-import shutil
-import signal
+import socket
 import subprocess
 import sys
 from dataclasses import replace
@@ -21,12 +21,15 @@ from typing import Any
 import pytest
 
 import booley
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.mutation.flow import run_tool
 from booley.flows.mutation.memory_claims import CampaignClaims
 from booley.flows.sim.backends import cocotb_results as cr
-from booley.fusesoc.fusesoc_registry import ResolvedFile
+from booley.flows.sim.execution import engine
+from booley.fusesoc.target_setup import ResolvedFile
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_SUCCESS, EndpointOutcome
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.flows.mutation.test_flow import (
     _SCOPE,
     _fake_proc,
@@ -35,7 +38,7 @@ from tests.flows.mutation.test_flow import (
     _prepare_scope_files,
 )
 from tests.flows.sim.launched_work import launched_work
-from tests.flows.sim.simulation_record_test_support import as_if_the_sandbox_restarted
+from tests.project_runtime_git_support import git
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="stand-in V<top> is a POSIX shell script")
 
@@ -61,6 +64,36 @@ _ADAPTERS = ("verilator", "icarus", "cocotb")
 _LAUNCH_MARK = "booley.flows.sim.backends."
 
 
+def _configure_copyto_project(
+    tmp_path: Path,
+    monkeypatch: Any,
+    run_dir: Path,
+    run_cwd: str | None,
+    view: bool,
+    seed_conflict: bool,
+) -> None:
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    toml = '[project]\nname = "demo"\n\n[flows.sim]\n'
+    if run_cwd == "run" and not view:
+        toml += f"run_cwd = {json.dumps(str(run_dir.resolve()))}\n"
+    elif run_cwd is not None:
+        toml += f'run_cwd = "{run_cwd}"\n'
+    if run_cwd is None or view:
+        isolate_git(tmp_path, monkeypatch)
+        init_repo(tmp_path)
+        (tmp_path / (run_cwd or ".")).mkdir(exist_ok=True)
+        if seed_conflict:
+            (tmp_path / (run_cwd or ".") / "vectors.hex").write_bytes(b"other\n")
+        else:
+            (tmp_path / ".gitignore").write_bytes(
+                b".booley/\nfixture.core\nlogs/\nreports/\nstate.json\n"
+            )
+        commit_all(tmp_path)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(toml, encoding="utf-8")
+    if run_cwd is not None and "{" not in run_cwd:
+        run_dir.mkdir(exist_ok=True)
+
+
 def _copyto_run(
     tmp_path: Path,
     monkeypatch,
@@ -70,12 +103,18 @@ def _copyto_run(
     launch: Any = None,
     staged_before: str | None = None,
     staged_inode: list[int] | None = None,
+    run_cwd: str | None = "run",
+    view: bool = False,
+    seed_conflict: bool = True,
 ) -> tuple[EndpointOutcome, Path]:
     """Run a whole one-Mutant campaign whose Target ``copyto``s ``vectors.hex`` (issue #2061).
 
     The adapter's run half is real and starts the stand-in ``Vtb`` of *binary* in the
-    configured ``run_cwd`` (``run``); *launch(cmd, original)* may replace a launch of the
-    run half.  Returns the campaign result and the ``run`` directory.
+    configured *run_cwd* (an absolute ``run`` directory for literal-directory staging;
+    ``None`` leaves it unset for a Run View in a Git Project that tracks a ``vectors.hex``
+    of other bytes; *view* does so with relative ``run`` set);
+    *launch(cmd, original)* may
+    replace a launch of the run half.  Returns the campaign result and the ``run`` directory.
     """
     # The real run half is a child `python -m booley...` started in the checkout.
     monkeypatch.setenv("PYTHONPATH", str(Path(booley.__file__).resolve().parents[1]))
@@ -83,7 +122,7 @@ def _copyto_run(
     _patch_resolve_target(
         monkeypatch, eda_tool=tool, cocotb_module="tb_test" if adapter == "cocotb" else None
     )
-    fake_prepare = _flow_attr("prepare_simulation_build")
+    fake_prepare = engine.prepare_simulation_build
 
     def _prepare(handle, *, build_root, **kwargs):
         # Like FuseSoC, `copyto` places the file in the build root beside the binary.
@@ -97,13 +136,9 @@ def _copyto_run(
         )
         return replace(prepared, resolved=resolved, make_argv=(sys.executable, "-c", ""))
 
-    monkeypatch.setattr("booley.flows.mutation.flow.prepare_simulation_build", _prepare)
-    (tmp_path / ".booley").mkdir(exist_ok=True)
-    (tmp_path / ".booley" / "booley.toml").write_text(
-        '[project]\nname = "demo"\n\n[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
-    )
+    monkeypatch.setattr(engine, "prepare_simulation_build", _prepare)
     run_dir = tmp_path / "run"
-    run_dir.mkdir(exist_ok=True)
+    _configure_copyto_project(tmp_path, monkeypatch, run_dir, run_cwd, view, seed_conflict)
     if staged_before is not None:
         (run_dir / "vectors.hex").write_text(staged_before, encoding="utf-8")
         if staged_inode is not None:
@@ -118,27 +153,12 @@ def _copyto_run(
 
         monkeypatch.setattr("booley.flows.mutation.flow.run_tool", _run)
     _prepare_scope_files(tmp_path, [_SCOPE])
+    if (run_cwd is None or view) and not seed_conflict:
+        commit_all(tmp_path)
     endpoint = _make_endpoint(
         tmp_path, monkeypatch, target="default", scope=_SCOPE, count=1, min_detected=0, tb_top="tb"
     )
     return endpoint.run_with_claims(CampaignClaims()), run_dir
-
-
-def _flow_attr(name: str) -> Any:
-    from booley.flows.mutation import flow
-
-    return getattr(flow, name)
-
-
-def _overlays(root: Path) -> list[Path]:
-    """Overlay directories any run left behind under the checkout."""
-    return list(root.rglob(".booley-runtime-inputs"))
-
-
-def _ledger_records(root: Path) -> list[Path]:
-    """Staged-input records any run left in the checkout's Booley Directory."""
-    ledger = resolve_checkout_booley_dir(root) / ".runtime/staged-runtime-inputs"
-    return list(ledger.glob("*.json"))
 
 
 def test_a_run_stages_the_copyto_input_for_baseline_and_mutant(
@@ -150,16 +170,19 @@ def test_a_run_stages_the_copyto_input_for_baseline_and_mutant(
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     assert [row["status"] for row in result.detail["classified"]] == ["not_detected"]
     assert list(run_dir.iterdir()) == []
-    assert _overlays(tmp_path) == []
-    assert _ledger_records(tmp_path) == []
 
 
+@pytest.mark.parametrize(
+    ("run_cwd", "view"),
+    [("run", False), ("runs/{attempt}", False), (None, False), ("run", True)],
+    ids=["fixed", "templated", "own", "view"],
+)
 @pytest.mark.parametrize("adapter", _ADAPTERS)
 def test_pinned_runs_stage_inputs_for_every_adapter(
-    tmp_path: Path, monkeypatch, adapter: str
+    tmp_path: Path, monkeypatch, adapter: str, run_cwd: str | None, view: bool
 ) -> None:
     seen: list[tuple[tuple[str, ...], str | None]] = []
-    run_dir = tmp_path / "run"
+    launched_in: list[Path] = []
     passing_line = cr.format_results_line(
         cr.results_payload(
             cr.CocotbResults(state=cr.STATE_OK, tests=(cr.CocotbTest("t", "tb", cr.VERDICT_PASS),))
@@ -167,17 +190,84 @@ def test_pinned_runs_stage_inputs_for_every_adapter(
     )
 
     def _launch(cmd):
-        staged = run_dir / "vectors.hex"
+        work = launched_work(cmd)
+        launched_in.append(Path(work.run_cwd))
+        staged = Path(work.run_cwd) / "vectors.hex"
         text = staged.read_text(encoding="utf-8") if staged.is_file() else None
-        seen.append((launched_work(cmd).runtime_inputs, text))
+        seen.append((work.runtime_inputs, text))
         return _fake_proc(rc=0, stdout=passing_line if adapter == "cocotb" else "passed")
 
-    result, _ = _copyto_run(tmp_path, monkeypatch, adapter, launch=_launch)
+    result, run_dir = _copyto_run(
+        tmp_path, monkeypatch, adapter, launch=_launch, run_cwd=run_cwd, view=view
+    )
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     assert seen == [(("vectors.hex",), _PAYLOAD)] * 2  # the baseline and the Mutant
-    assert list(run_dir.iterdir()) == []
-    assert _overlays(tmp_path) == []
+    assert [p for p in tmp_path.rglob("*") if "{" in p.name or "}" in p.name] == []
+    if run_cwd == "run" and not view:
+        assert launched_in == [run_dir] * 2
+        assert list(run_dir.iterdir()) == []
+        return
+    # A templated run_cwd: each launch ran in its own filled directory, removed afterwards.
+    assert len(set(launched_in)) == 2
+    if run_cwd is None or view:  # the own directory leaves the tracked file as it was (#6424)
+        assert all(tmp_path.joinpath(".booley/build/sim-runs") in p.parents for p in launched_in)
+        assert all(p.name == run_cwd for p in launched_in if view)
+        assert not any(tmp_path.joinpath(".booley/build/sim-runs").rglob("*"))
+        assert (tmp_path / (run_cwd or ".") / "vectors.hex").read_bytes() == b"other\n"
+        return
+    assert all(p.parent == tmp_path / "runs" for p in launched_in)
+    assert list((tmp_path / "runs").iterdir()) == []
+
+
+def test_unusable_templated_run_directory_is_an_infrastructure_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A claim that fails (``runs`` is a link) ends the baseline without launching anything."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "foreign.txt").write_text("keep\n", encoding="utf-8")
+    (tmp_path / "runs").symlink_to(elsewhere, target_is_directory=True)
+    launches: list[object] = []
+
+    result, _ = _copyto_run(
+        tmp_path,
+        monkeypatch,
+        launch=lambda cmd: launches.append(cmd) or _fake_proc(),
+        run_cwd="runs/{attempt}",
+    )
+
+    assert result.exit_code == EXIT_ERROR
+    assert "RESULT: ERROR (baseline:" in result.report_text
+    assert "contains a link" in result.report_text
+    assert launches == []
+    assert [p.name for p in elsewhere.iterdir()] == ["foreign.txt"]
+    locks = BooleyPaths.for_checkout(tmp_path).path(booley_dir_parts.SIMULATION_RUN_LOCKS)
+    assert list(locks.glob("*.lock")) == []
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs AF_UNIX for a socket entry")
+def test_unremovable_templated_run_directory_keeps_the_launch_an_infrastructure_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A launch that leaves a socket in its run directory cannot be cleaned: not a Target verdict."""
+
+    def _launch(cmd):
+        run_dir = Path(launched_work(cmd).run_cwd)
+        previous = Path.cwd()
+        os.chdir(run_dir)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.bind("sock")
+        finally:
+            os.chdir(previous)
+        return _fake_proc(rc=0, stdout="passed")
+
+    result, _ = _copyto_run(tmp_path, monkeypatch, launch=_launch, run_cwd="runs/{attempt}")
+
+    assert result.exit_code == EXIT_ERROR
+    assert "RESULT: ERROR (baseline:" in result.report_text
+    assert "unsafe run-directory entry" in result.report_text
 
 
 def test_staged_input_is_removed_after_timeout(tmp_path: Path, monkeypatch) -> None:
@@ -234,11 +324,7 @@ def test_identical_existing_destination_is_left_untouched(tmp_path: Path, monkey
 
     # Create the destination before the campaign; the launch sees the same file.
     result, _ = _copyto_run(
-        tmp_path,
-        monkeypatch,
-        staged_before=_PAYLOAD,
-        staged_inode=created,
-        launch=_stat_and_pass,
+        tmp_path, monkeypatch, staged_before=_PAYLOAD, staged_inode=created, launch=_stat_and_pass
     )
 
     staged = run_dir / "vectors.hex"
@@ -248,38 +334,59 @@ def test_identical_existing_destination_is_left_untouched(tmp_path: Path, monkey
     assert set(inode) == {created[0]} == {staged.stat().st_ino}
 
 
-@pytest.mark.timeout(120)
-@pytest.mark.parametrize("restarted", [False, True])
-def test_mutant_killed_by_sigterm_leaves_no_link_for_the_next_run(
-    tmp_path: Path, monkeypatch, restarted: bool
+def test_symlink_fallback_stages_copyto_without_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Mutant run killed in its process group does not break the next run's staging."""
-    launches: list[object] = []
+    """Mutation Flow stages copyto inputs as regular copies when symlinks are unavailable."""
 
-    def _die_on_the_mutant(cmd):
-        launches.append(cmd)
-        if len(launches) == 2:
-            os.kill(os.getpid(), signal.SIGTERM)
-        return _fake_proc(rc=0, stdout="passed")
+    def forbid_symlink(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("symlink denied")
 
-    pid = os.fork()
-    if pid == 0:
-        try:
-            _copyto_run(tmp_path, monkeypatch, launch=_die_on_the_mutant)
-        finally:
-            os._exit(3)
-    _, status = os.waitpid(pid, 0)
-    assert os.waitstatus_to_exitcode(status) == -signal.SIGTERM
+    monkeypatch.setattr(os, "symlink", forbid_symlink)
+    result, _ = _copyto_run(tmp_path, monkeypatch, run_cwd=None, seed_conflict=False)
+
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert [row["status"] for row in result.detail["classified"]] == ["not_detected"]
+    assert not (tmp_path / "vectors.hex").exists()
+    assert not (tmp_path / ".booley/.runtime/staged-runtime-inputs").exists()
+    assert git(tmp_path, "status", "--porcelain") == ""
+
+
+def test_stale_ledger_file_from_older_version_does_not_break_mutation_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stale v2 ledger and corrupt files under .runtime/staged-runtime-inputs are ignored."""
     run_dir = tmp_path / "run"
-    assert (run_dir / "vectors.hex").is_symlink()
-    for overlay in _overlays(tmp_path):
-        shutil.rmtree(overlay)
-    assert not (run_dir / "vectors.hex").exists()
-    if restarted:
-        as_if_the_sandbox_restarted(resolve_checkout_booley_dir(tmp_path))
+    run_dir.mkdir()
+    existing = run_dir / "vectors.hex"
+    existing.write_text(_PAYLOAD, encoding="utf-8", newline="\n")
+    st = existing.lstat()
+    ledger_dir = tmp_path / ".booley/.runtime/staged-runtime-inputs"
+    ledger_dir.mkdir(parents=True)
+    record = {
+        "kind": "booley-staged-runtime-inputs",
+        "version": 2,
+        "owner": {
+            "pid": 4_194_305,
+            "identity_scope": "old-sandbox",
+            "start_token": 1,
+            "identity_kind": "linux-procfs-start",
+        },
+        "run_directory": str(run_dir.resolve()),
+        "entries": [
+            {
+                "path": "vectors.hex",
+                "kind": "file",
+                "identity": "0" * 64,
+                "created": [st.st_dev, st.st_ino],
+            }
+        ],
+    }
+    (ledger_dir / "stale.json").write_bytes(json.dumps(record).encode("utf-8"))
+    (ledger_dir / "stale.lock").write_bytes(b"")
+    (ledger_dir / "corrupt.json").write_bytes(b"{not valid json")
 
     result, _ = _copyto_run(tmp_path, monkeypatch)
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
-    assert list(run_dir.iterdir()) == []
-    assert _ledger_records(tmp_path) == []
+    assert existing.read_text(encoding="utf-8") == _PAYLOAD

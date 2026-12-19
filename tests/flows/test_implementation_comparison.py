@@ -13,7 +13,7 @@ from booley.flows.implementation_comparison import (
     target_pair_plans_for_handles,
     target_plan_for_handle,
 )
-from booley.fusesoc import fusesoc_registry
+from booley.fusesoc import target_setup
 from booley.targets.catalog import TargetCatalog
 
 
@@ -62,15 +62,14 @@ def test_plan_lookup_defaults_to_the_target_paired_with_itself(tmp_path: Path) -
 
 
 def test_resolution_uses_the_planned_selector(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _project(tmp_path)
     candidate = select_target(tmp_path, "synth_after", for_flow="synth")
     (plan,) = target_pair_plans_for_handles((candidate,), flow="synth")
     resolve = Mock()
     resolve.return_value = object()
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
+    monkeypatch.setattr(target_setup, "resolve_target_handle", resolve)
 
     resolve_target_execution_ref(candidate, plan.candidate, build_root=tmp_path / "build")
 

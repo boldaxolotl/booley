@@ -1,0 +1,35 @@
+name: Packaging tools
+description: >-
+  Download the hashed packaging-tools lock into a wheelhouse, verifying every
+  hash, and install build and twine from it into their own virtual
+  environment. A build run with PIP_NO_INDEX=1 and PIP_FIND_LINKS set to the
+  wheelhouse takes its isolated setuptools backend from those verified wheels.
+outputs:
+  python:
+    description: The Python of the packaging-tools virtual environment.
+    value: ${{ steps.tools.outputs.python }}
+  wheels:
+    description: The wheelhouse of hash-verified packaging wheels.
+    value: ${{ steps.tools.outputs.wheels }}
+runs:
+  using: composite
+  steps:
+    # A fresh environment: a build or twine already installed in the job's
+    # Python (for example as a Booley runtime dependency) would satisfy the
+    # lock without its hash being checked. --only-binary: pip checks no hash
+    # of what it fetches to build a source distribution.
+    - name: Install hash-verified packaging tools
+      id: tools
+      shell: bash
+      env:
+        LOCK: ${{ github.action_path }}/../../ci/requirements-build.lock
+      run: |
+        root="${RUNNER_TEMP}/packaging-tools"
+        python -m pip download --disable-pip-version-check --retries 10 --require-hashes \
+          --only-binary :all: --dest "${root}/wheels" -r "${LOCK}"
+        python -m venv "${root}/venv"
+        "${root}/venv/bin/python" -m pip install --disable-pip-version-check --retries 10 \
+          --require-hashes --only-binary :all: --no-index \
+          --find-links "${root}/wheels" -r "${LOCK}"
+        echo "python=${root}/venv/bin/python" >> "${GITHUB_OUTPUT}"
+        echo "wheels=${root}/wheels" >> "${GITHUB_OUTPUT}"

@@ -10,8 +10,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import require_finite_number
 
 PLAN_SCHEMA_VERSION = 1
@@ -49,10 +47,7 @@ def _json_value(value: object) -> object:
 def plan_value_fingerprint(value: object) -> str:
     """Hash a semantic value without exposing it in the rendered plan."""
     encoded = json.dumps(
-        _json_value(value),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
+        _json_value(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -64,8 +59,7 @@ def normalize_plan_path(path: str | Path, work_dir: Path) -> str:
         return candidate.as_posix()
     root = work_dir.resolve()
     try:
-        physical = lexical_booley_path(root / BOOLEY_DIR_NAME, candidate.resolve())
-        return physical.relative_to(root).as_posix()
+        return candidate.resolve().relative_to(root).as_posix()
     except ValueError:
         return candidate.as_posix()
 
@@ -108,8 +102,7 @@ def normalize_plan_argv(argv: tuple[str, ...], work_dir: Path) -> tuple[str, ...
 
 
 def normalize_plan_inputs(
-    inputs: Iterable[PlanInput],
-    work_dir: Path,
+    inputs: Iterable[PlanInput], work_dir: Path
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return normalized ``(sources, constraints)`` for Target inputs."""
     sources: list[str] = []
@@ -227,10 +220,7 @@ class FlowPlan:
             "work_units": [unit.semantic_projection() for unit in self.work_units],
         }
         encoded = json.dumps(
-            projection,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
+            projection, sort_keys=True, separators=(",", ":"), ensure_ascii=True
         ).encode()
         return hashlib.sha256(encoded).hexdigest()
 
@@ -256,9 +246,7 @@ def stable_unit_id(
 ) -> str:
     """Build a readable collision-resistant ID from semantic unit identity."""
     identity = json.dumps(
-        [flow, role, revision, selector, list(scope)],
-        separators=(",", ":"),
-        ensure_ascii=True,
+        [flow, role, revision, selector, list(scope)], separators=(",", ":"), ensure_ascii=True
     )
     digest = hashlib.sha256(identity.encode()).hexdigest()[:12]
     stem = re.sub(r"[^a-zA-Z0-9_.-]+", "-", f"{flow}-{role}-{selector}").strip("-")

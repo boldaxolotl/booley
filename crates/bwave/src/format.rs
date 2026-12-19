@@ -184,6 +184,11 @@ pub fn parse_time_range(
     Ok((start, end))
 }
 
+/// The `-t` error for a range whose start lies after its end.
+pub fn reversed_range_message(text: &str, start: i64, end: i64) -> String {
+    format!("-t '{text}': start ({start}) is after end ({end}) — did you mean `{end}:{start}`?")
+}
+
 // -- Radix display control ----------------------------------------------------
 
 /// Display radix for signal values.
@@ -709,12 +714,12 @@ pub fn hex_slice(value: &str, sig_width: u32, msb: u32, lsb: u32) -> String {
     pack_bits_to_hex(&bits[high..=low])
 }
 
-/// Bits `msb..=lsb` (offsets from the least significant bit) of a stored
-/// value, in the store's canonical form. A short x/z bit-text value is
-/// left-extended with its leading x/z (zero otherwise) before slicing: the
-/// store drops that padding (`cache::minimal_xz`), and `expand_to_bits` alone
-/// would read it as 0.
-pub fn slice_value(value: &str, width: u32, msb: u32, lsb: u32) -> String {
+/// Full-width bits of a stored value, MSB first in `0`/`1`/`x`/`z`. A short
+/// x/z bit-text value is left-extended with its leading x/z (zero otherwise)
+/// before expanding: the store drops that padding (`cache::minimal_xz`), and
+/// `expand_to_bits` alone would read it as 0. `None` for text that is not a
+/// vector value (a real's `1.5`).
+pub fn value_bits(value: &str, width: u32) -> Option<String> {
     let bit_text = |b: u8| matches!(b.to_ascii_lowercase(), b'0' | b'1' | b'x' | b'z');
     let short = value.len() < width as usize
         && value.bytes().all(bit_text)
@@ -731,12 +736,17 @@ pub fn slice_value(value: &str, width: u32, msb: u32, lsb: u32) -> String {
         value
     };
     let bits = expand_to_bits(value, width);
-    if bits.is_empty() {
+    (!bits.is_empty()).then(|| String::from_utf8_lossy(&bits).into_owned())
+}
+
+/// Bits `msb..=lsb` (offsets from the least significant bit) of a stored
+/// value, in the store's canonical form (see `value_bits`).
+pub fn slice_value(value: &str, width: u32, msb: u32, lsb: u32) -> String {
+    let Some(bits) = value_bits(value, width) else {
         return value.to_string();
-    }
+    };
     let (high, low) = ((width - 1 - msb) as usize, (width - 1 - lsb) as usize);
-    let text = String::from_utf8_lossy(&bits[high..=low]).into_owned();
-    crate::cache::minimal_xz(format_value(&text))
+    crate::cache::minimal_xz(format_value(&bits[high..=low]))
 }
 
 fn expand_to_bits(value: &str, sig_width: u32) -> Vec<u8> {

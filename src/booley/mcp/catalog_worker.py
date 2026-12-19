@@ -11,17 +11,19 @@ import sys
 import tempfile
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
 from pydantic import TypeAdapter
 
+from booley.core import booley_dir_parts
 from booley.core.boundary import require_dict
 from booley.mcp import catalog
 from booley.mcp.flow_adapter import flow_negative_flags
 from booley.runtime.process_group import (
-    capture_process_group,
-    new_group_kwargs,
+    own_process_group,
+    owned_group_kwargs,
+    release_process_group,
     terminate_process_group,
 )
 
@@ -47,7 +49,8 @@ def run_schema_worker(
         directory = Path(temporary)
         request = directory / "request.json"
         result = directory / "result.json"
-        project_directory = next(iter(paths.values())).parent.parent
+        mcp_tools_depth = len(PurePosixPath(booley_dir_parts.MCP_TOOLS.pattern.rstrip("/")).parts)
+        project_directory = next(iter(paths.values())).parents[mcp_tools_depth]
         environment = {**os.environ, "BOOLEY_DIR": str(project_directory)}
         environment["PYTHONPATH"] = os.pathsep.join(
             (str(Path(__file__).resolve().parents[2]), environment.get("PYTHONPATH", ""))
@@ -63,16 +66,19 @@ def run_schema_worker(
             str(result),
         ]
         process = subprocess.Popen(
-            command, stdout=output, stderr=output, env=environment, **new_group_kwargs()
+            command, stdout=output, stderr=output, env=environment, **owned_group_kwargs()
         )
-        group = capture_process_group(process)
+        group = own_process_group(process)
         try:
             _wait_for_worker(process, cancel)
         except RuntimeError as exc:
             raise RuntimeError(f"{exc}\n{_diagnostic_tail(output)}") from exc
         finally:
             # Also terminate descendants that outlive a successfully exited importer.
-            terminate_process_group(process, group, grace_seconds=0.2)
+            try:
+                terminate_process_group(process, group, grace_seconds=0.2)
+            finally:
+                release_process_group(process)
         return _read_result(result)
 
 
@@ -106,9 +112,7 @@ def _read_result(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     )
 
 
-def _import_file_safe(
-    py_path: Path,
-) -> tuple[object | None, str | None]:
+def _import_file_safe(py_path: Path) -> tuple[object | None, str | None]:
     """Import a Python file as a module. Returns (module, None) or (None, error_msg)."""
     import importlib.util
     import traceback
@@ -116,8 +120,7 @@ def _import_file_safe(
     module_name = py_path.stem
     try:
         spec = importlib.util.spec_from_file_location(
-            f"booley_custom_mcp_tools.{module_name}",
-            py_path,
+            f"booley_custom_mcp_tools.{module_name}", py_path
         )
         if spec is None or spec.loader is None:
             return None, f"Could not create module spec for {py_path}"
@@ -134,22 +137,20 @@ def _import_file_safe(
         return None, msg
 
 
-def _import_and_extract_file(
-    py_path: Path,
-) -> tuple[dict[str, Any] | None, str | None]:
+def _import_and_extract_file(py_path: Path) -> tuple[dict[str, Any] | None, str | None]:
     """Import a custom MCP tool from a file path and extract its schema."""
     mod, err = _import_file_safe(py_path)
     if err is not None:
         return None, err
 
-    found = catalog._find_mcp_tool_class_in_module(mod, str(py_path))
+    found = catalog.find_mcp_tool_class_in_module(mod, str(py_path))
     if found is None:
         msg = f"NO MCP ENDPOINT CLASS FOUND: custom MCP tool {py_path} has no recognized MCP endpoint subclass"
         logger.warning(msg)
         return None, msg
 
     _, instance, schema = found
-    return catalog._mcp_tool_def_from_endpoint(
+    return catalog.mcp_tool_def_from_endpoint(
         instance,
         schema,
         py_path.stem,

@@ -1,4 +1,4 @@
-"""Tests for init's configured-provider authentication reporting."""
+"""Tests for init's authentication reporting."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
 from booley.runtime import auth_token
+from booley.runtime.session import session_issuance
 from tests.harness.init_agent_support import (
     api_key,
     credential_reads,
@@ -38,33 +39,34 @@ def _auth_step(selection, **kwargs):
         pytest.param(
             ("claude",),
             ("codex",),
-            ("claude", "subscription"),
+            ("subscription", "subscription"),
             False,
-            ("auth", "ok", "claude/subscription"),
+            ("auth", "ok", "claude/subscription (in Sandbox); codex/subscription (in Sandbox)"),
             (
-                "configured agent: claude/subscription",
-                "detected subscription auth for claude",
-                "using ",
+                "agent auth: claude=subscription,codex=subscription",
+                "claude: subscription sign-in happens inside the Sandbox",
+                "codex: subscription sign-in happens inside the Sandbox",
+                "Sign in to Claude",
             ),
-            ("codex",),
-            id="configured-provider-only",
+            (),
+            id="every-cli-reported",
         ),
         pytest.param(
             ("claude",),
             ("claude",),
-            ("claude", "subscription"),
+            ("subscription", "subscription"),
             False,
-            ("auth", "ok", "claude/subscription"),
-            ("detected subscription auth for claude",),
+            ("auth", "ok", "claude/subscription (in Sandbox); codex/subscription (in Sandbox)"),
+            ("claude: subscription sign-in happens inside the Sandbox",),
             ("ANTHROPIC_API_KEY",),
             id="policy-picks-subscription",
         ),
         pytest.param(
             ("claude",),
             ("claude",),
-            ("claude", "api_key"),
+            ("api_key", "subscription"),
             False,
-            ("auth", "ok", "claude/api_key"),
+            ("auth", "ok", "claude/api_key; codex/subscription (in Sandbox)"),
             (
                 "detected api_key auth for claude",
                 "using ANTHROPIC_API_KEY (exported)",
@@ -76,17 +78,17 @@ def _auth_step(selection, **kwargs):
         pytest.param(
             (),
             (),
-            ("codex", "subscription"),
+            ("subscription", "api_key"),
             False,
-            ("auth", "warn", "codex/subscription unavailable"),
-            ("no subscription auth available for codex",),
+            ("auth", "warn", "claude/subscription (in Sandbox); codex/api_key unavailable"),
+            ("no api_key auth available for codex",),
             (),
             id="no-credential-warns",
         ),
         pytest.param(
             ("codex",),
             (),
-            ("codex", "subscription"),
+            ("subscription", "subscription"),
             True,
             ("auth", "skip", "credential check skipped"),
             ("credential check skipped by --skip-credentials",),
@@ -104,7 +106,10 @@ def test_auth_step_reports_the_credential_that_bills(
         api_key(monkeypatch, cli)
 
     with credential_reads(_home) as opened:
-        result = _auth_step(init_cmd.AgentSelection(*selection), skip_credentials=skip)
+        result = _auth_step(
+            init_cmd.AgentSelection(dict(zip(("claude", "codex"), selection, strict=True))),
+            skip_credentials=skip,
+        )
 
     assert (result.name, result.status, result.detail) == record
     out = capsys.readouterr().out
@@ -112,8 +117,11 @@ def test_auth_step_reports_the_credential_that_bills(
         assert text in out
     for text in absent:
         assert text not in out
-    # Skipping the check must not even read a credential (commit 1616d0dae).
-    assert (opened == []) is skip
+    # Skipping or host subscription must not read host login files.
+    if skip or "api_key" not in selection:
+        assert opened == []
+    else:
+        assert opened != []
     if "is present but not used; the line above wins" in present:
         lines = out.splitlines()
         winner = next(i for i, line in enumerate(lines) if "using ANTHROPIC_API_KEY" in line)
@@ -141,10 +149,10 @@ def test_auth_step_reports_every_allowed_cli_under_its_policy(_home, tmp_path, c
     assert (result.name, result.status, result.detail) == (
         "auth",
         "warn",
-        "claude/subscription; codex/api_key unavailable",
+        "claude/subscription (in Sandbox); codex/api_key unavailable",
     )
     out = capsys.readouterr().out
-    assert "detected subscription auth for claude" in out
+    assert "claude: subscription sign-in happens inside the Sandbox" in out
     assert "no api_key auth available for codex" in out
 
 
@@ -152,17 +160,9 @@ def test_auth_step_reports_every_allowed_cli_under_its_policy(_home, tmp_path, c
     ("holds", "models", "detail", "code", "missing"),
     [
         pytest.param(
-            "codex",
-            b"",
-            "claude/subscription unavailable; codex/api_key",
-            1,
-            "no subscription auth available for claude",
-            id="default-missing",
-        ),
-        pytest.param(
             "claude",
             b'[models]\nreviewer = "gpt-5"\n',
-            "claude/subscription; codex/api_key unavailable",
+            "claude/subscription (in Sandbox); codex/api_key unavailable",
             1,
             "no api_key auth available for codex",
             id="specialist-cli-missing",
@@ -170,7 +170,7 @@ def test_auth_step_reports_every_allowed_cli_under_its_policy(_home, tmp_path, c
         pytest.param(
             "claude",
             b"",
-            "checked authentication: claude/subscription; codex/api_key unavailable",
+            "checked authentication: claude/subscription (in Sandbox); codex/api_key unavailable",
             0,
             "no api_key auth available for codex",
             id="optional-cli-missing",
@@ -205,31 +205,34 @@ def test_check_only_exit_follows_required_clis(
     assert missing in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("external", [False, True])
-def test_issued_policy_uses_authorized_source_not_ambient_auth_handoff(
-    tmp_path, monkeypatch, external
-):
+def test_issued_policy_uses_authorized_source_not_ambient_auth_handoff(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "subscription")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_SECRET")
     data = tmp_path / "project" / ".booley"
-    data.mkdir(parents=True)
-    (data / "booley.toml").write_text('[agent]\nprovider="claude"\nauth="api_key"\n')
-    selected = data
-    if external:
-        selected = tmp_path / "trusted-external-data"
-        selected.mkdir()
-        (selected / "booley.toml").write_text((data / "booley.toml").read_text())
-        (data / "booley.toml").write_text('[agent]\nprovider="claude"\nauth="subscription"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(selected))
-    # private: the public `current_interactive_spec` previews the spec through Docker.
-    sources = init_cmd._sandbox_spec_sources(
-        InitContext(project_root=data.parent),
-        init_cmd._NANGATE_PDK_NOT_REQUESTED,  # private: same reason as the call above
-        "claude",
-        None,
-    )
-    assert sources.project_data_source == selected
-    (plan,) = sources.credential_plans
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "booley.toml").write_text('[agent]\nprovider="claude"\nauth="api_key"\n')
+    sources = session_issuance.current_sandbox_spec_sources(data.parent, None, agent_app="claude")
+    assert sources.project_data_source == data
+    (plan,) = [plan for plan in sources.credential_plans if plan.app == "claude"]
     assert plan.policy == "api_key"
     assert plan.selected.mode == auth_token.MODE_API_KEY
-    assert plan.subscription_seed is None
+
+
+def test_auth_step_defers_host_subscription_without_reading_host_login(_home, tmp_path, capsys):
+    login(_home, "claude")
+    login(_home, "codex")
+    config = project_config(tmp_path / "project", b'[sandbox]\nmemory = "8g"\n')
+    ctx = InitContext(check_only=True, show_step_banners=False)
+    selection = init_cmd._resolve_agent_selection(ctx, argparse.Namespace(), config)
+    assert selection is not None
+
+    with credential_reads(_home) as opened:
+        init_cmd._step_auth(ctx, selection)
+    exit_code = init_cmd._print_summary(ctx)
+
+    assert opened == []
+    assert exit_code == 0
+    assert ctx.results[-1].status == "ok"
+    out = capsys.readouterr().out
+    assert "Sign in to Claude" in out
+    assert "Sign in to Codex" in out

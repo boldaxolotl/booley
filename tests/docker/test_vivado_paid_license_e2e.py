@@ -18,7 +18,6 @@ from pathlib import Path
 
 import pytest
 from tests import eda_grant_support
-from tests.devcontainer_spec_support import build_spec
 from tests.license_evidence import (
     LicenseEvidenceError,
     parse_flexnet_lmstat,
@@ -27,13 +26,13 @@ from tests.license_evidence import (
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
 
+from booley.config.agent import SANDBOX_IMAGE
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
-from booley.runtime import devcontainer as dc
-from booley.runtime import session_issuance as runtime_spec
-from booley.runtime import session_runtime
-from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime import host_docker, sandbox_spec
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session import session_runtime
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "vivado_mount_poc"
 _PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$")
@@ -112,25 +111,15 @@ def _issue(workspace: Path, p: Prerequisites) -> None:
         vendor_port=p.vendor_port,
     )
     eda_grant_support.add_grant(
-        workspace,
-        "vivado",
-        installation="vivado_2025_2",
-        license_profile="approved_site",
+        workspace, "vivado", installation="vivado_2025_2", license_profile="approved_site"
     )
 
-    def build(inputs: runtime_spec.SessionSpecInputs) -> dict:
-        return build_spec(
-            dc.APP_NONE,
-            booley_dir_source=docker_mount_path(inputs.project_data_source),
-            mcp_start_command=dc.mcp_post_start_command(),
-            trusted_eda_mounts=inputs.trusted_eda_mounts,
-            protected_devcontainer_source=str(workspace / ".devcontainer"),
-            fixed_container_env=dict(inputs.fixed_container_environment),
-        )
-
-    # The fixture enables the fpga Flow, so preview requests the registered Vivado and licence.
-    prepared = runtime_spec.preview(workspace, build)
-    runtime_spec.issue_prepared(workspace, prepared, reconcile_dashboard=False)
+    # The fixture enables the fpga Flow, so issuance requests the registered Vivado and licence.
+    image_id = host_docker.image_id(SANDBOX_IMAGE)
+    assert image_id is not None
+    runtime_spec.issue(
+        runtime_spec.IssuanceRequest(workspace, image_id, agent_app=sandbox_spec.APP_NONE)
+    )
 
 
 def _flow(container: str, *, timeout_ms: int = _FLOW_MS) -> subprocess.CompletedProcess[str]:
@@ -150,12 +139,12 @@ def _flow_argv(container: str, *, timeout_ms: int) -> list[str]:
         "booley.flows.fpga",
         "--target",
         "fpga",
-        "--work-dir",
+        "-C",
         "/work",
         "--report-dir",
         "/work/report",
-        "--timeout-ms",
-        str(timeout_ms),
+        "--timeout",
+        f"{timeout_ms // 1000}s",
     ]
 
 
@@ -175,7 +164,7 @@ def _lmstat(container: str, p: Prerequisites) -> subprocess.CompletedProcess[str
             p.feature,
             "-t",
             "3",
-        ],
+        ]
     )
 
 
@@ -252,17 +241,13 @@ def test_paid_vivado_checkout_uses_production_relay_and_vendor_status_evidence(
     try:
         _run_paid_flow_with_vendor_evidence(container, p)
         relay_logs = run_bounded_child(
-            ["docker", "logs", relay.relay_container],
-            timeout=SUBPROCESS_TIMEOUT_S,
+            ["docker", "logs", relay.relay_container], timeout=SUBPROCESS_TIMEOUT_S
         )
         assert f"listener_port={p.lmgrd_port}" in relay_logs.stdout + relay_logs.stderr
         assert f"listener_port={p.vendor_port}" in relay_logs.stdout + relay_logs.stderr
         assert p.server_ipv4 not in relay_logs.stdout + relay_logs.stderr
 
-        run_bounded_child(
-            ["docker", "stop", relay.relay_container],
-            timeout=SUBPROCESS_TIMEOUT_S,
-        )
+        run_bounded_child(["docker", "stop", relay.relay_container], timeout=SUBPROCESS_TIMEOUT_S)
         failed = _flow(container, timeout_ms=4 * hang_guard_s() * 1000)
         assert failed.returncode != 0, "paid Flow passed with its fixed relay stopped"
     finally:

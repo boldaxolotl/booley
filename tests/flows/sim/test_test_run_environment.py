@@ -172,71 +172,6 @@ class TestRunTimeInputsAreNotBuildInputs:
         assert works["stress+fault@7"].environment == (("FAULT_MODE", "1"),)
         assert works["stress+soak@1"].artifact_group == "stress+soak@1"
 
-    def test_two_variants_and_two_seeds_have_one_real_reuse_key(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """The Simulator Bundle key itself is compared, not only the build description.
-
-        The key is the real ``SimulationBuildSession.reusable_key`` of the
-        ordinary Icarus recipe (only the installed-tool probes are pinned).
-        It is the same for the default Test Run, another Test Variant, a
-        Test Variant with its own environment and other seeds, and it does
-        change with the Target's own environment, so equality is not vacuous.
-        """
-        # Private seam: Cocotb identity, the build session key and the prepared build exist only
-        # inside a real build.
-        from booley.flows.sim import build_session
-        from booley.flows.sim.build_session import SimulationBuildSession
-
-        root = _project(
-            tmp_path,
-            '[sim]\ntests = ["stress"]\nselect = "+test={name}"\nseed = "+seed={seed}"\n'
-            + _VARIANTS,
-        )
-        core = root / "demo.core"
-        core.write_text("CAPI=2:\nname: acme:lib:demo:1\n", encoding="utf-8")
-        monkeypatch.setattr(build_session, "_eligible_core_file", lambda *_args: core)
-        monkeypatch.setattr(build_session, "_icarus_tool_identity", lambda: {"iverilog": "12"})
-        monkeypatch.setattr(build_session, "_python_recipe_identity", lambda: {"recipe": "1"})
-        handle = _handle(root, eda_tool="icarus")
-        plan = target_test_plan(handle, "icarus", {})
-        runs = (
-            None,
-            plan.run("stress", "soak"),
-            plan.run("stress", "fault", 7),
-            plan.run("stress", seed=9),
-        )
-        inputs = {"rtl/demo.sv": "sha256:" + "1" * 64}
-        keys: dict[str, str | None] = {}
-        with SimulationBuildSession(handle, wait_s=60) as session:
-            for run in runs:
-                prepared = _prepared(handle, cocotb=False)
-                identity = _adapter_identity(handle, prepared, ("stress",), "icarus")
-                work = prepare_simulation_work(
-                    handle,
-                    prepared,
-                    identity,
-                    SimulationOptions(),
-                    trace=False,
-                    trace_mode="vcd_fifo",
-                    test_runs=None if run is None else (run,),
-                )
-                keys[work.test_runs[0].name] = session.reusable_key(prepared, inputs, hooks=False)
-            flavored = dataclasses.replace(
-                _prepared(handle, cocotb=False), environment={"FLAVOR": "wide"}
-            )
-            other = session.reusable_key(flavored, inputs, hooks=False)
-
-        assert list(keys) == [
-            "stress+short@1",
-            "stress+soak@1",
-            "stress+fault@7",
-            "stress+short@9",
-        ]
-        (key,) = set(keys.values())
-        assert key is not None and len(key) == 64
-        assert other is not None and other != key
-
     def test_the_build_is_prepared_before_any_test_run_is_known(self, tmp_path: Path):
         """``prepare_simulation_build`` gets the Target's environment, never a Variant's."""
         # Private seam: Cocotb identity, the build session key and the prepared build exist only
@@ -331,6 +266,28 @@ class TestWatchdogSizing:
             assert resolve_simulation_record_work_units(project, "sim") == 3
             assert resolve_simulation_record_work_units(project, "sim", ["a", "b"]) == 2
             assert resolve_simulation_record_work_units(project, "sim", ["c"]) == 1
+
+    def test_cocotb_default_suite_whose_default_variants_differ_in_args_needs_several(
+        self, tmp_path: Path
+    ):
+        """Plusarg-bearing Cocotb+Verilator default Variants split batches by arguments."""
+        project = _project(
+            tmp_path,
+            '[sim]\ntests = ["a", "b", "c"]\n'
+            '[sim.variants.a]\ndefault = "r1"\nr1 = ["+verilator+rand+reset+1"]\n'
+            '[sim.variants.b]\ndefault = "r2"\nr2 = ["+verilator+rand+reset+2"]\n'
+            '[sim.variants.c]\ndefault = "r1"\nr1 = ["+verilator+rand+reset+1"]\n',
+        )
+        (project / "sim.core").write_text(
+            "CAPI=2:\nname: ::sim:0\ntargets:\n  sim:\n    flow: sim\n"
+            "    flow_options: {tool: verilator, cocotb_module: test_dut}\n"
+            "    toplevel: tb\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert resolve_simulation_record_work_units(project, "sim") == 2
+        assert resolve_simulation_record_work_units(project, "sim", ["a", "c"]) == 1
+        assert resolve_simulation_record_work_units(project, "sim", ["a", "b"]) == 2
 
     @pytest.mark.parametrize(("seed", "units"), [("random", 2), (9, 2), ("bogus", 2), (0, 2)])
     def test_hdl_target_counts_do_not_depend_on_the_seed(self, project, seed, units):

@@ -12,6 +12,12 @@ import pytest
 from tests.conftest import require_symlinks
 from tests.subprocess_budget import run_bounded_child
 
+from booley.runtime.commit_export import (
+    CommitExport,
+    CommitExportError,
+    SubmoduleDrift,
+    export_commit,
+)
 from booley.runtime.pinned_history import raw_git
 from booley.targets.catalog import TargetCatalog
 
@@ -92,13 +98,20 @@ def listing(root: Path) -> set[str]:
     }
 
 
+def assert_refused(repo: Path, head: str, destination: Path, match: str) -> None:
+    """The export raises *match* and leaves no destination behind."""
+    with pytest.raises(CommitExportError, match=match):
+        export_commit(repo, head, destination)
+    assert not destination.exists()
+    assert not [p for p in destination.parent.iterdir() if ".export-" in p.name]
+
+
 @pytest.fixture(autouse=True)
 def no_ambient_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
 
 
 def test_export_holds_exactly_the_commits_tracked_files(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import CommitExport, export_commit
 
     require_symlinks(tmp_path)
     repo = new_repository(tmp_path / "repo")
@@ -114,7 +127,7 @@ def test_export_holds_exactly_the_commits_tracked_files(tmp_path: Path) -> None:
 
     result = export_commit(repo, head, tmp_path / "out")
 
-    assert result == CommitExport(tmp_path / "out", (), None)
+    assert result == CommitExport(tmp_path / "out", ())
     assert listing(result.root) == {".gitignore", "rtl/a.v", "run.sh", "link"}
     assert not (result.root / ".git").exists()
     assert (result.root / "rtl" / "a.v").read_text() == "module a; endmodule\n"
@@ -128,14 +141,7 @@ def test_export_holds_exactly_the_commits_tracked_files(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("attributes", "expected"),
     [
-        (
-            "",
-            {
-                "crlf.txt": b"one\r\ntwo\r\n",
-                "data.bin": b"one\ntwo\n",
-                "lf.txt": b"one\ntwo\n",
-            },
-        ),
+        ("", {"crlf.txt": b"one\r\ntwo\r\n", "data.bin": b"one\ntwo\n", "lf.txt": b"one\ntwo\n"}),
         (
             "*.txt text eol=crlf\n",
             {
@@ -151,7 +157,6 @@ def test_export_holds_exactly_the_commits_tracked_files(tmp_path: Path) -> None:
 def test_export_applies_only_committed_attributes(
     tmp_path: Path, attributes: str, expected: dict[str, bytes]
 ) -> None:
-    from booley.runtime.commit_export import export_commit
 
     repo = new_repository(tmp_path / "repo")
     if attributes:
@@ -179,16 +184,13 @@ def test_export_applies_only_committed_attributes(
 def test_destination_inside_working_tree_or_booley_directory_is_refused(
     tmp_path: Path, place: str
 ) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     write(repo / "a.v", "x")
-    external = tmp_path / "external-booley"
-    write(repo / "booley.toml", f'[project]\ndir = "{external.as_posix()}"\n')
     head = commit_all(repo)
     destination = {
         "working-tree": repo / "sub" / "out",
-        "booley-directory": external / "out",
+        "booley-directory": repo / ".booley" / "out",
         "exists": tmp_path,
     }[place]
 
@@ -196,24 +198,7 @@ def test_destination_inside_working_tree_or_booley_directory_is_refused(
         export_commit(repo, head, destination)
 
     assert not (repo / "sub").exists()
-    assert not external.exists()
-
-
-def test_exported_booley_directory_outside_export_is_refused(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
-
-    repo = new_repository(tmp_path / "repo")
-    write(repo / "a.v", "x")
-    write(repo / "booley.toml", f'[project]\ndir = "{(tmp_path / "live-booley").as_posix()}"\n')
-    head = commit_all(repo)
-    # The live tree no longer says so: only the committed file does.
-    (repo / "booley.toml").unlink()
-
-    with pytest.raises(CommitExportError, match="live directory"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert not (tmp_path / "out").exists()
-    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".out.")] == []
+    assert not (repo / ".booley").exists()
 
 
 def make_submodule(tmp_path: Path) -> tuple[Path, Path, str, str]:
@@ -233,7 +218,6 @@ def make_submodule(tmp_path: Path) -> tuple[Path, Path, str, str]:
 
 
 def test_submodule_exported_at_gitlink_and_drift_reported(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import SubmoduleDrift, export_commit
 
     parent, _, sub_pin, deep_pin = make_submodule(tmp_path)
     head = commit_all(parent)
@@ -257,7 +241,6 @@ def test_submodule_exported_at_gitlink_and_drift_reported(tmp_path: Path) -> Non
 
 @pytest.mark.parametrize("state", ["uninitialized", "object-absent"])
 def test_missing_submodule_objects_name_the_path(tmp_path: Path, state: str) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     write(repo / "top.v", "x")
@@ -267,63 +250,78 @@ def test_missing_submodule_objects_name_the_path(tmp_path: Path, state: str) -> 
     add_gitlink(repo, "libs/core")
     head = commit_all(repo, staged_only=True)
 
-    with pytest.raises(CommitExportError, match=r"submodule objects missing for libs/core"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert not (tmp_path / "out").exists()
+    assert_refused(repo, head, tmp_path / "out", r"submodule objects missing for libs/core")
 
 
-def make_versioned_booley_directory(tmp_path: Path, layout: str) -> tuple[Path, Path]:
-    """RTL checkout plus a Versioned Booley Directory holding committed and live edits."""
+@pytest.mark.parametrize("config_dir", [".booley", ".booley/config"])
+def test_export_reads_the_submodule_selection_of_either_layout(
+    tmp_path: Path, config_dir: str
+) -> None:
+    repo = new_repository(tmp_path / "repo")
+    write(repo / "rtl.v", "rtl\n")
+    write(repo / config_dir / "booley.toml", "[submodules]\npaths = []\n")
+    git(repo, "add", "rtl.v", config_dir)
+    add_gitlink(repo, "unselected")
+    head = commit_all(repo, staged_only=True)
+
+    result = export_commit(repo, head, tmp_path / "out")
+
+    assert listing(result.root) == {"rtl.v", ".booley/config/booley.toml"}
+
+
+def make_versioned_booley_directory(tmp_path: Path) -> tuple[Path, Path]:
+    """RTL checkout plus a Booley Directory repository holding committed and live edits."""
     main = new_repository(tmp_path / "main")
     write(main / ".gitignore", ".booley/\n")
     write(main / "rtl.v", "rtl\n")
     git(main, "add", ".gitignore", "rtl.v")
     add_gitlink(main, "unselected")
-    head_commit = commit_all(main, staged_only=True)
+    commit_all(main, staged_only=True)
     booley = new_repository(main / ".booley")
-    write(booley / "booley.toml", "[submodules]\npaths = []\n")
-    write(booley / "cores" / "x.core", "committed\n")
+    write(booley / "config" / "booley.toml", "[submodules]\npaths = []\n")
+    write(booley / "config" / "cores" / "x.core", "committed\n")
     commit_all(booley)
-    checkout = main
-    if layout == "paired-checkout":
-        checkout = tmp_path / "linked"
-        git(main, "worktree", "add", "-q", "-b", "feature", str(checkout), head_commit)
-        git(booley, "worktree", "add", "-q", "-b", "feature", str(checkout / ".booley"))
-        write(checkout / ".booley" / "cores" / "x.core", "paired committed\n")
-        commit_all(checkout / ".booley", "paired")
-    write(checkout / ".booley" / "cores" / "x.core", "uncommitted edit\n")
+    write(booley / "config" / "cores" / "x.core", "uncommitted edit\n")
     # An uncommitted selection that, if read, would fail on the fake ``unselected`` gitlink.
-    write(checkout / ".booley" / "booley.toml", '[submodules]\npaths = ["unselected"]\n')
-    write(checkout / ".booley" / "new.core", "untracked\n")
-    return checkout, checkout / ".booley"
+    write(booley / "config" / "booley.toml", '[submodules]\npaths = ["unselected"]\n')
+    write(booley / "new.core", "untracked\n")
+    return main, booley
 
 
-@pytest.mark.parametrize("layout", ["standalone", "paired-checkout"])
-def test_versioned_booley_directory_exported_at_committed_head(
+def assert_booley_repository_refused(repo: Path, head: str, destination: Path) -> None:
+    """The export names the Booley Directory's repository and leaves it untouched."""
+    metadata = repo / ".booley" / ".git"
+    refs = git(repo / ".booley", "for-each-ref")
+    index = (metadata / "index").read_bytes()
+    assert_refused(repo, head, destination, r"\.git.*its own Git repository.*booley doctor")
+    assert git(repo / ".booley", "for-each-ref") == refs
+    assert (metadata / "index").read_bytes() == index
+
+
+@pytest.mark.parametrize("layout", ["ignored", "gitlink"])
+def test_a_booley_directory_repository_is_refused_by_the_export(
     tmp_path: Path, layout: str
 ) -> None:
-    from booley.runtime.commit_export import export_commit
 
-    checkout, booley = make_versioned_booley_directory(tmp_path, layout)
-    head = git(checkout, "rev-parse", "HEAD")
-    paired_head = git(booley, "rev-parse", "HEAD")
+    repo = new_repository(tmp_path / "repo")
+    write(repo / "rtl.v", "x")
+    if layout == "ignored":
+        write(repo / ".gitignore", ".booley/\n")
+        head = commit_all(repo)
+    else:
+        git(repo, "add", "rtl.v")
+        add_gitlink(repo, ".booley")
+        head = commit_all(repo, staged_only=True)
+    booley = new_repository(repo / ".booley")
+    write(booley / "config" / "cores" / "x.core", "bd\n")
+    commit_all(booley)
 
-    result = export_commit(checkout, head, tmp_path / "out")
-
-    committed = "paired committed\n" if layout == "paired-checkout" else "committed\n"
-    assert (result.root / ".booley" / "cores" / "x.core").read_text() == committed
-    assert not (result.root / ".booley" / "new.core").exists()
-    assert (result.root / ".booley" / "booley.toml").is_file()
-    assert result.paired_commit == paired_head
-    assert not (result.root / "unselected").exists()
-    assert result.drift == ()
+    assert_booley_repository_refused(repo, head, tmp_path / "out")
 
 
 def test_filesystem_failure_is_a_commit_export_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     write(repo / "a.v", "x")
@@ -334,57 +332,12 @@ def test_filesystem_failure_is_a_commit_export_error(
 
     monkeypatch.setattr("booley.runtime.commit_export.materialize_tree", fail)
 
-    with pytest.raises(CommitExportError, match="read-only destination"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert not (tmp_path / "out").exists()
+    assert_refused(repo, head, tmp_path / "out", "read-only destination")
 
 
-def test_committed_symlink_cannot_redirect_the_booley_directory(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
-
-    require_symlinks(tmp_path)
-    victim = tmp_path / "victim"
-    write(victim / "live.core", "uncommitted live work\n")
-    repo = new_repository(tmp_path / "repo")
-    add_index_entry(repo, "100644", "rtl.v", "x\n")
-    add_index_entry(repo, "120000", ".booley", victim.as_posix())
-    head = commit_all(repo, staged_only=True)
-    booley = new_repository(repo / ".booley.live")
-    write(booley / "cores" / "x.core", "committed\n")
-    commit_all(booley)
-    (repo / ".booley.live").rename(repo / ".booley-moved")
-    (repo / ".booley-moved").rename(repo / ".booley")
-
-    with pytest.raises(CommitExportError, match="symlink"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert listing(victim) == {"live.core"}
-    assert (victim / "live.core").read_text() == "uncommitted live work\n"
-    assert not (tmp_path / "out").exists()
-
-
-def test_booley_directory_gitlink_is_not_recursed_into(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import export_commit
-
-    repo = new_repository(tmp_path / "repo")
-    write(repo / "rtl.v", "x")
-    git(repo, "add", "rtl.v")
-    add_gitlink(repo, ".booley")
-    head = commit_all(repo, staged_only=True)
-    booley = new_repository(repo / ".booley")
-    write(booley / "cores" / "x.core", "bd\n")
-    commit_all(booley)
-
-    result = export_commit(repo, head, tmp_path / "out")
-
-    assert (result.root / ".booley" / "cores" / "x.core").read_text() == "bd\n"
-
-
-def test_versioned_booley_directory_ignores_ambient_selection(
+def test_export_ignores_ambient_booley_directory_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime.commit_export import export_commit
 
     foreign = new_repository(tmp_path / "foreign")
     write(foreign / "foreign.txt", "foreign\n")
@@ -396,8 +349,13 @@ def test_versioned_booley_directory_ignores_ambient_selection(
 
     result = export_commit(repo, head, tmp_path / "out")
 
-    assert result.paired_commit is None
     assert listing(result.root) == {"rtl.v"}
+    booley = new_repository(repo / ".booley")
+    commit_all(booley)
+    with monkeypatch.context() as ambient:
+        ambient.setenv("GIT_DIR", str(foreign / ".git"))
+        with pytest.raises(CommitExportError, match="its own Git repository"):
+            export_commit(repo, head, tmp_path / "refused")
 
 
 @pytest.mark.parametrize(
@@ -411,7 +369,6 @@ def test_versioned_booley_directory_ignores_ambient_selection(
 def test_filter_and_encoding_attributes_refused(
     tmp_path: Path, attributes: str, path: str
 ) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     # Index entries directly: `git add` itself would run the (absent) filter or re-encode.
@@ -419,10 +376,7 @@ def test_filter_and_encoding_attributes_refused(
     add_index_entry(repo, "100644", path, "payload\n")
     head = commit_all(repo, staged_only=True)
 
-    with pytest.raises(CommitExportError, match=rf"{re.escape(path)}.*Git LFS"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert not (tmp_path / "out").exists()
+    assert_refused(repo, head, tmp_path / "out", rf"{re.escape(path)}.*Git LFS")
 
 
 @pytest.mark.parametrize(
@@ -431,22 +385,17 @@ def test_filter_and_encoding_attributes_refused(
     ids=["same-name", "file-vs-directory", "parent-directories", "unicode-normalization"],
 )
 def test_case_colliding_paths_refused(tmp_path: Path, paths: tuple[str, str]) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     for path in paths:
         add_index_entry(repo, "100644", path, f"{path}\n")
     head = commit_all(repo, staged_only=True)
 
-    with pytest.raises(CommitExportError, match="case-colliding"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert not (tmp_path / "out").exists()
+    assert_refused(repo, head, tmp_path / "out", "case-colliding")
 
 
 @pytest.mark.timeout(120)
 def test_export_streams_each_file_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from booley.runtime.commit_export import export_commit
 
     repo = new_repository(tmp_path / "repo")
     blobs = {f"big{i}.bin": os.urandom(2 * 1024 * 1024) for i in range(8)}
@@ -477,22 +426,219 @@ def test_export_streams_each_file_once(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_untracked_live_core_is_not_an_exported_target(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import export_commit
 
     repo = new_repository(tmp_path / "repo")
     write(repo / ".gitignore", ".booley/\n")
     write(repo / "rtl.sv", "module top; endmodule\n")
     write(repo / "alpha.core", CORE_TEMPLATE.format(name="alpha"))
     head = commit_all(repo)
-    booley = new_repository(repo / ".booley")
-    write(booley / "cores" / "beta.core", CORE_TEMPLATE.format(name="beta"))
-    commit_all(booley)
+    booley = repo / ".booley"
+    write(booley / "config" / "cores" / "beta.core", CORE_TEMPLATE.format(name="beta"))
     write(repo / "live_rtl.core", CORE_TEMPLATE.format(name="live_rtl"))
-    write(booley / "cores" / "live_booley.core", CORE_TEMPLATE.format(name="live_booley"))
+    write(
+        booley / "config" / "cores" / "live_booley.core", CORE_TEMPLATE.format(name="live_booley")
+    )
 
     result = export_commit(repo, head, tmp_path / "out")
 
     live = {h.vlnv for h in TargetCatalog.build(repo).list()}
     exported = {h.vlnv for h in TargetCatalog.build(result.root).list()}
-    assert {"acme:ip:live_rtl:1.0", "acme:ip:live_booley:1.0"} <= live
-    assert exported == {"acme:ip:alpha:1.0", "acme:ip:beta:1.0"}
+    # `.booley/config/cores/` is retired: its files declare no Target, live or exported.
+    assert live == {"acme:ip:alpha:1.0", "acme:ip:live_rtl:1.0"}
+    assert exported == {"acme:ip:alpha:1.0"}
+
+
+def test_export_normalizes_old_layout_and_retargets_symlinks(tmp_path: Path) -> None:
+    from booley.core.booley_dir import BooleyPaths
+    from booley.core.booley_layout import old_layout_error
+
+    require_symlinks(tmp_path)
+    repo = new_repository(tmp_path / "repo")
+    write(
+        repo / ".booley/booley.toml",
+        '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n',
+    )
+    write(repo / ".booley/tests.toml", "[tests]\n")
+    write(repo / ".booley/metrics.toml", "[defaults.sim]\n")
+    write(repo / ".booley/waivers/sim.toml", "# waiver\n")
+    write(repo / ".booley/runtime/doctor/core-resolve/item.txt", "cr\n")
+    write(repo / ".booley/runtime/doctor/state.json", "{}\n")
+    write(repo / ".booley/FUSESOC_IGNORE", "")
+    write(repo / "scripts/setup.sh", "#!/bin/sh\n")
+    (repo / ".booley/hooks").mkdir(parents=True)
+    (repo / ".booley/hooks/post-setup.sh").symlink_to("../../scripts/setup.sh")
+    (repo / ".booley/hooks/link_cfg").symlink_to("../booley.toml")
+    (repo / ".booley/hooks/link_nested").symlink_to("../runtime/doctor/core-resolve/item.txt")
+    head = commit_all(repo)
+
+    result = export_commit(repo, head, tmp_path / "out")
+    booley = result.root / ".booley"
+
+    assert old_layout_error(booley) is None
+    assert BooleyPaths.for_checkout(result.root).checkout_dir == booley.resolve()
+    assert listing(result.root) == {
+        ".booley/FUSESOC_IGNORE",
+        ".booley/build/core-resolve/item.txt",
+        ".booley/common/runtime/doctor/state.json",
+        ".booley/config/booley.toml",
+        ".booley/config/hooks/link_cfg",
+        ".booley/config/hooks/link_nested",
+        ".booley/config/hooks/post-setup.sh",
+        ".booley/config/metrics.toml",
+        ".booley/config/tests.toml",
+        ".booley/config/waivers/sim.toml",
+        "scripts/setup.sh",
+    }
+    assert (booley / "config/hooks/post-setup.sh").resolve() == (
+        result.root / "scripts/setup.sh"
+    ).resolve()
+    assert (booley / "config/hooks/link_cfg").resolve() == (
+        booley / "config/booley.toml"
+    ).resolve()
+    assert (booley / "config/hooks/link_nested").resolve() == (
+        booley / "build/core-resolve/item.txt"
+    ).resolve()
+
+
+def _commit_refusal_case(repo: Path, case: str) -> str:
+    staged_only = False
+    if case == "old-cores-dir":
+        write(repo / ".booley/cores/top.core", "CAPI=2:\nname: x:ip:top:1\n")
+    elif case == "old-cores-symlink":
+        (repo / ".booley").mkdir()
+        (repo / ".booley/cores").symlink_to("../rtl.v")
+    elif case in {"old-booley-gitlink", "old-hooks-nested-gitlink"}:
+        git(repo, "add", "rtl.v")
+        add_gitlink(repo, ".booley" if case == "old-booley-gitlink" else ".booley/hooks/vendor")
+        staged_only = True
+    elif case == "old-waiver-gitlink":
+        write(
+            repo / ".booley/config/booley.toml",
+            '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n',
+        )
+        git(repo, "add", "rtl.v", ".booley/config/booley.toml")
+        add_gitlink(repo, ".booley/waivers")
+        staged_only = True
+    elif case == "colliding-booley-toml":
+        write(repo / ".booley/booley.toml", "[project]\n")
+        write(repo / ".booley/config/booley.toml", "[project]\n")
+    elif case == "symlink-config-dir":
+        write(repo / ".booley/booley.toml", "[project]\n")
+        (repo / ".booley/config").symlink_to("../outside")
+    else:
+        write(
+            repo / ".booley/booley.toml",
+            '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "config/waivers"\n',
+        )
+        write(repo / ".booley/config/waivers/w.toml", "# w\n")
+    return commit_all(repo, staged_only=staged_only)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "old-cores-dir",
+        "old-cores-symlink",
+        "old-booley-gitlink",
+        "old-hooks-nested-gitlink",
+        "old-waiver-gitlink",
+        "colliding-booley-toml",
+        "symlink-config-dir",
+        "ambiguous-waiver-dir",
+    ],
+)
+def test_export_refuses_old_cores_and_normalization_conflicts(tmp_path: Path, case: str) -> None:
+    repo = new_repository(tmp_path / "repo")
+    write(repo / "rtl.v", "module m; endmodule\n")
+    if case in {"old-cores-symlink", "symlink-config-dir"}:
+        require_symlinks(tmp_path)
+    head = _commit_refusal_case(repo, case)
+    pattern = {
+        "old-booley-gitlink": rf"{head[:12]}.*submodule",
+        "colliding-booley-toml": rf"{head[:12]}.*booley\.toml",
+        "symlink-config-dir": rf"{head[:12]}.*symlink",
+    }.get(case, rf"{head[:12]}.*after the move")
+    assert_refused(repo, head, tmp_path / "out", pattern)
+    if case == "old-cores-dir":
+        git(repo, "rm", "-q", "-r", ".booley/cores")
+        write(repo / ".booley/config/cores/top.core", "CAPI=2:\nname: x:ip:top:1\n")
+        migrated = commit_all(repo, "migrated")
+        assert ".booley/config/cores/top.core" in listing(
+            export_commit(repo, migrated, tmp_path / "ok").root
+        )
+
+
+@pytest.mark.parametrize(
+    ("case", "pattern"),
+    [
+        ("waiver-symlink", "after the move"),
+        ("waiver-ancestor-gitlink", "after the move"),
+        ("new-config-symlink", "symlink"),
+        ("escaping-toml", "outside the export"),
+        ("escaping-legacy-pipeline-toml", "outside the export"),
+        ("hooks-dir-collision", "colliding"),
+    ],
+)
+def test_export_refuses_escaping_config_and_waiver_layout_hazards(
+    tmp_path: Path, case: str, pattern: str
+) -> None:
+    if case in {
+        "waiver-symlink",
+        "new-config-symlink",
+        "escaping-toml",
+        "escaping-legacy-pipeline-toml",
+    }:
+        require_symlinks(tmp_path)
+    repo = new_repository(tmp_path / "repo")
+    staged_only = False
+    if case == "waiver-symlink":
+        write(
+            repo / ".booley/booley.toml",
+            '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n',
+        )
+        (repo / ".booley/waivers").symlink_to("../outside")
+    elif case == "waiver-ancestor-gitlink":
+        write(
+            repo / ".booley/config/booley.toml",
+            '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers/sub"\n',
+        )
+        git(repo, "add", ".booley/config/booley.toml")
+        add_gitlink(repo, ".booley/waivers")
+        staged_only = True
+    elif case == "new-config-symlink":
+        (repo / ".booley").mkdir()
+        (repo / ".booley/config").symlink_to("../outside")
+    elif case == "escaping-toml":
+        (repo / ".booley/config").mkdir(parents=True)
+        write(tmp_path / "outside.toml", "[project]\n")
+        (repo / ".booley/config/booley.toml").symlink_to("../../../outside.toml")
+    elif case == "escaping-legacy-pipeline-toml":
+        write(repo / ".booley/config/booley.toml", "[project]\n")
+        write(tmp_path / "outside.toml", "[project]\n")
+        (repo / ".booley/pipeline.toml").symlink_to("../../outside.toml")
+    else:
+        write(repo / ".booley/hooks/a.sh", "# a\n")
+        write(repo / ".booley/config/hooks/b.sh", "# b\n")
+    head = commit_all(repo, staged_only=staged_only)
+    assert_refused(repo, head, tmp_path / "out", rf"{head[:12]}.*{pattern}")
+
+
+def test_export_normalizes_pruned_nested_container_and_untracked_link_target(
+    tmp_path: Path,
+) -> None:
+    require_symlinks(tmp_path)
+    repo = new_repository(tmp_path / "repo")
+    write(repo / ".booley/booley.toml", "[project]\n")
+    write(repo / ".booley/runtime/doctor/core-resolve/item.txt", "cr\n")
+    (repo / ".booley/hooks").mkdir(parents=True)
+    (repo / ".booley/hooks/link_cfg").symlink_to("../booley.toml")
+    (repo / ".booley/hooks/link_untracked").symlink_to("../.runtime/syn")
+    head = commit_all(repo)
+    (tmp_path / "sub").mkdir()
+    result = export_commit(repo, head, tmp_path / "sub" / ".." / "out")
+    booley = result.root / ".booley"
+    assert (booley / "build/core-resolve/item.txt").is_file()
+    assert (booley / "config/hooks/link_cfg").resolve() == (
+        booley / "config/booley.toml"
+    ).resolve()
+    assert (booley / "config/hooks/link_untracked").readlink().as_posix() == "../../build/syn"

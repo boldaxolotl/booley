@@ -34,9 +34,9 @@ _Avoid_: Project bootstrap, machine setup, installation
 
 **Project Initialization**:
 Idempotent, location-neutral reconciliation of one codebase's Project files
-(Booley Directory, Git integration, guidance links, core projections, Dashboard
-task), making it a **Project** without interpreting its design and without
-Docker, host credentials or **Sandbox Issuance** ([ADR
+(Booley Directory, Git integration, guidance links), making it a **Project**
+without interpreting its design and without Docker, host credentials or
+**Sandbox Issuance** ([ADR
 0085](adr/0085-run-project-initialization-anywhere.md)).
 _Avoid_: Project bootstrap, Project enrollment, Project Setup
 
@@ -58,8 +58,8 @@ _Avoid_: coding agent, host agent, main agent, outer agent
 
 **Agent CLI**:
 The coding-agent program an agent runs on: Claude Code (`claude`) or Codex
-(`codex`). A Project lists the Agent CLIs it may use and names a default; each
-**Specialist** runs on the Agent CLI its model implies.
+(`codex`). Every **Sandbox** offers both. A **Specialist** runs on the Agent CLI
+its model implies, else on the first usable one, Claude Code first.
 _Avoid_: agent app, provider (in user-facing text)
 
 **Visitor mode**:
@@ -73,7 +73,8 @@ The isolated environment, one per opened project folder, where all Booley work
 executes: file access, shell, git, EDA subprocesses, MCP servers, logs, and
 secrets. Its **Sandbox Policy** is the shared isolation rule set for mounts,
 credentials, memory, process limits, capabilities, and egress. Docker by
-default.
+default. Egress goes through the egress proxy, and the Sandbox's enforcement
+layer blocks direct egress unless it is an **Unproxied Sandbox**.
 _Avoid_: Session Runtime, Session Container, Docker Session, MCP sandbox; per-Flow network policy (for Sandbox Policy)
 
 **Sandbox Image**:
@@ -87,21 +88,21 @@ The host-owned act of sealing and vouching for one exact Sandbox specification, 
 _Avoid_: Session Runtime Issuance, EDA runtime spec, provisioning issuance
 
 **Protected Input**:
-A file that decides how evidence is produced and is therefore a protected input:
-Project configuration, `booley.toml`, hooks, generators, Project MCP tool code
-under `mcp_tools`, and files the Project lists in `[project].protected_inputs`.
-A Measurement reports edits to them as protected-set changes.
+A file that decides how evidence is produced: Booley configuration
+(`booley.toml`, `tests.toml`, `metrics.toml`, `reviews.toml`) and coverage
+waivers. A Measurement Report flags edits to them as protected edits, and
+switches to an amber header when `metrics.toml`, `tests.toml`, or coverage
+waivers changed.
 _Avoid_: frozen file, locked config, Scope
 
 **Session**:
-In the Session Registry, one agent client thread or process that calls Booley
-from a worktree, falling back to the worktree itself when the client cannot be
-told apart. It feeds the Dashboard and the shared-worktree warning.
+One agent client thread working in one checkout: a **Booley UI** thread, or a
+Claude or Codex conversation. A Job records the Session that started it.
 _Avoid_: connection, tab, MCP session, Sandbox session
 
 **Sandbox Attachment**:
 The connection method by which a human-facing app or a script uses a
-Sandbox, such as VS Code Dev Containers or `booley session` terminal attachment.
+Sandbox: **Booley UI** or `booley session` terminal attachment.
 _Avoid_: Runtime Attachment, remote, tunnel, app bridge
 
 **Doctor**:
@@ -115,7 +116,10 @@ _Avoid_: design verification, Ticket Preflight, acceptance gate
 A **Sandbox** that explicitly opts out of Booley's egress proxy, so agents and
 tools reach the network the platform provides, such as a Codespace. It is never
 inferred; Doctor keeps it visible as the waivable WARN `sandbox.unproxied` ([ADR
-0077](adr/0077-declare-unproxied-sandboxes-explicitly.md)).
+0077](adr/0077-declare-unproxied-sandboxes-explicitly.md)). It is the declared
+way out when the Sandbox leaks to public addresses: a `proxy` Sandbox that
+does so FAILs instead. The declaration is not a boundary, and a process can
+set it for itself.
 _Avoid_: no proxy, open egress, direct egress
 
 **EDA Provisioning**:
@@ -139,9 +143,10 @@ Booley Dashboard. It is admitted against the Memory Budget like any other Job.
 _Avoid_: human run, dashboard job, manual job
 
 **Job admission**:
-How a Job starts: it reserves its estimated peak memory and runs while the
-reservations fit the Memory Budget, the Sandbox's memory limit less a reserve
-for the agents ([ADR
+How a Job starts: it reserves its estimated peak memory, and Jobs start in
+arrival order, each once its reservation fits the Memory Budget, the
+Sandbox's memory limit less a reserve for the agents. The first Job that cannot
+start holds back every later one ([ADR
 0087](adr/0087-admit-jobs-against-a-measured-memory-budget.md)).
 _Avoid_: Job class, Job type, Job kind, queue
 
@@ -157,10 +162,21 @@ _Avoid_: repo, workspace
 Where Booley keeps everything for a **Project**: configuration, evidence, logs,
 and worktrees; by default `.booley/` at the **Project Root**. **Common Booley
 State**, what all checkouts share, lives only in the **Main Booley Directory**;
-**Checkout Booley State** belongs to one checkout (its versioned configuration,
-build trees and reports). A linked worktree's **Worktree Booley Directory**
-holds only the latter.
+**Checkout Booley State** belongs to one checkout: its **Booley Config** and
+its **Build Booley State**. A linked worktree's **Worktree Booley Directory**
+holds only Checkout Booley State.
 _Avoid_: Project directory, Project dir, Project data, state dir; global state, worktree state (for Common or Checkout Booley State)
+
+**Booley Config**:
+The versioned part of a checkout's **Booley Directory**: the **Project**'s
+Booley configuration, committed with the RTL.
+_Avoid_: settings, Project config (for the whole Booley Directory)
+
+**Build Booley State**:
+The generated part of a checkout's **Booley Directory**, tied to that
+checkout's sources: build trees, Flow reports, locks and logs, not only build
+output.
+_Avoid_: build dir, build output (for all of it), source-tied state
 
 **Project Root**:
 The top directory of a **Project**'s codebase checkout, and the default home of its **Booley Directory**.
@@ -172,22 +188,11 @@ and the main checkout's Checkout Booley State, and so owns the **Project**'s
 lifecycle files.
 _Avoid_: control Project, control Project directory, session Project
 
-**Paired Checkout**:
-A linked worktree's **Booley Directory** when the Booley Directory is a **Versioned Booley Directory**: a Git checkout on the worktree's own branch.
-_Avoid_: paired Project checkout, paired Project repository, paired copy
-
 **Snapshot**:
-A linked worktree's **Booley Directory** when the Booley Directory is not versioned: a copy of its configuration taken when the worktree is created. Results, logs, and Common Booley State stay in the Main Booley Directory.
+A linked worktree's **Booley Directory** when Git does not track it: a copy of
+its configuration taken when the worktree is prepared.
+Results, logs, and Common Booley State stay in the Main Booley Directory.
 _Avoid_: clean snapshot, project copy
-
-**Versioned Booley Directory**:
-A **Booley Directory** that is its own Git repository, separate from the RTL repository.
-_Avoid_: Project repository, versioned Project
-
-**Stealth**:
-The Project mode, Stealth Mode in user docs, set by `[stealth] enabled = true`,
-that keeps Booley out of the RTL repository and its history. It is off unless
-enabled.
 
 **Feature Flag**:
 A maintainer-only switch, registered in `FEATURE_FLAGS` and enabled per
@@ -275,9 +280,9 @@ _Avoid_: agentic MCP tool, agent, worker; optional blindness, reviewer independe
 
 **Custom Flow**:
 A project-authored Booley Flow that does not ship with Booley, implemented under
-`.booley/mcp_tools/` and discovered and invoked like the built-in Flows. It adds
-a new Flow alongside the built-ins (for example, a DRC check); it does not
-replace the EDA tool an existing Flow drives.
+`.booley/config/mcp_tools/` and discovered and invoked like the built-in Flows.
+It adds a new Flow alongside the built-ins (for example, a DRC check); it does
+not replace the EDA tool an existing Flow drives.
 _Avoid_: Custom Tool, plugin, user tool, project tool
 
 **Mutation Flow**:
@@ -295,6 +300,15 @@ Projects cannot change, and judged detected or not detected by the Target's
 tests. Its ID comes from the change and its enclosing design unit, so it
 survives edits elsewhere.
 _Avoid_: mutation (for one change), variant, fault; mutator, mutation rule (for an operator)
+
+**Synth Waiver**:
+An entry, approved by merging, that lets one module definition contain
+latches or combinational loops, with a reason. It covers every instance of
+that module in the synth and FPGA Flows and names no signal. See
+[ADR 0109](adr/0109-waive-latches-and-loops-per-module.md).
+It is not part of a Simulation Coverage [Waiver
+Set](../src/booley/flows/sim/GLOSSARY.md), which waives Coverage Points.
+_Avoid_: expected count, allowance, structural waiver
 
 ### Simulation evidence
 
@@ -323,8 +337,21 @@ Record**](../src/booley/flows/sim/GLOSSARY.md) ([ADR
 _Avoid_: Simulation Campaign, campaign, regression run, test batch
 
 **Simulator Bundle**:
-An authenticated simulator executable and its supporting build outputs, built for a declared build variant of one **Simulation Record**. Its scope is either shared by compatible work items in that Simulation Record or private to one simulation attempt; it is not a cross-record cache.
+An authenticated simulator executable and its supporting build outputs, built
+for a declared build variant of one **Simulation Record**. Its scope is shared
+by compatible work items in that Simulation Record; it is not a cross-record
+cache.
 _Avoid_: binary cache, global build cache, simulator image
+
+**Run View**:
+One simulation attempt's view of the **Project Root**: a directory under the
+**Booley Directory** that links the Project's top-level entries and is private
+to the attempt ([ADR
+0101](adr/0101-run-each-simulation-attempt-in-its-own-run-view.md)). A
+relative literal `run_cwd` without `..` names the working directory inside it.
+_Avoid_: attempt directory, own run directory, owned run directory, attempt run
+directory, run directory (bare, for the whole view), overlay, mirror, shadow
+tree
 
 **Trace Artifact**:
 Fresh waveform evidence produced by a traced simulation and proven queryable by
@@ -340,12 +367,18 @@ _Avoid_: regex, marker, exit-code-only verdict
 
 ### Presentation
 
+**Booley UI**:
+The web user interface the Sandbox serves to your browser, built on open-source
+[T3 Code](https://github.com/pingdotgg/t3code). It hosts Developer Agent
+threads, their terminals, their worktrees, and the **Booley Dashboard** panel.
+_Avoid_: T3 Code (in user docs, except when crediting the project), T3, web
+app, frontend
+
 **Booley Dashboard**:
-The terminal view, one per Sandbox, of agent sessions, Booley Flow Jobs,
-Targets, and health signals, from which a human can also launch Booley Flows as
-Standalone Jobs. Its **Session activity** is what a session's agent client last
-reported, never inferred from Booley calls or Jobs.
-_Avoid_: control room, console, monitor; session status, session state (for Session activity)
+The web page, one per worktree and served from inside the Sandbox, of that
+worktree's Booley Flow and Specialist Jobs, from which a human can also Run them
+as Standalone Jobs. It shows no sessions, Goals, or health signals.
+_Avoid_: control room, console, monitor
 
 ## Execution and evidence
 

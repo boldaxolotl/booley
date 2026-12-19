@@ -5,11 +5,10 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import markdown_line_length as gate
 import pytest
 from tests.git_support import git, repository
 from tests.subprocess_budget import run_bounded_child
-
-from booley.dev_support import markdown_line_length as gate
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 _LAUNCHER = _SOURCE_ROOT / ".github/scripts/markdown_line_length.py"
@@ -71,15 +70,10 @@ def test_unchanged_over_long_lines_pass(repo: Path) -> None:
 
 
 def test_generator_and_test_owned_markdown_is_not_checked(repo: Path) -> None:
-    """Generated, fixture and changelog-fragment Markdown is owned elsewhere."""
+    """Generated and changelog-fragment Markdown is owned elsewhere."""
     _commit(repo, {"keep.md": "x\n"}, "base")
     git(repo, "switch", "-q", "-c", "codex/feature")
-    owned = [
-        "CHANGELOG.md",
-        "src/booley/data/refs/CHANGELOG.md",
-        "changelog.d/1.fix.md",
-        "tests/fixtures/ticket_guidance/x.md",
-    ]
+    owned = ["CHANGELOG.md", "changelog.d/1.fix.md"]
     _commit(repo, dict.fromkeys(owned, _LONG + "\n"), "owned")
     assert _run(repo)[0] == 0
 
@@ -176,3 +170,37 @@ def test_prose_past_a_closed_fence_or_short_token_fails() -> None:
         text = "\n".join(lines) + "\n"
         found = gate.long_lines(text, set(range(1, len(lines) + 1)))
         assert [number for number, _ in found] == [len(lines)], lines
+
+
+def test_untracked_markdown_checked_exempt_and_empty(repo: Path) -> None:
+    """Untracked Markdown is checked with exemptions, empty files, and staged diffs."""
+    _commit(repo, {"base.md": "first\n"}, "base")
+    git(repo, "switch", "-q", "-c", "codex/feature")
+    _write(repo, {"base.md": "first\nstaged\n"})
+    git(repo, "add", "base.md")
+    ok_md = f"short\n## {_LONG}\n{_FENCE}\n{_LONG}\n{_FENCE}"
+    _write(repo, {"docs/ok.md": ok_md, "empty.md": "", "notes.txt": _LONG + "\n"})
+    code, out, _ = _run(repo)
+    assert code == 0, out
+    assert "6 changed line(s) in 3 file(s)" in out
+    _write(repo, {"docs/long.md": f"ok\n{_LONG}\n"})
+    code, out, _ = _run(repo)
+    assert code == 1
+    assert "docs/long.md:2: 103 columns (limit 80)" in out
+    assert out.count("columns (limit 80)") == 1
+
+
+def test_untracked_ignored_and_skipped_markdown_not_checked(repo: Path) -> None:
+    """Ignored and skipped untracked Markdown stays excluded; changelog README fails."""
+    _commit(repo, {".gitignore": "ignored.md\nignored_dir/\n", "keep.md": "x\n"}, "base")
+    git(repo, "switch", "-q", "-c", "codex/feature")
+    excluded = ["ignored.md", "ignored_dir/doc.md", "CHANGELOG.md", "changelog.d/1.fix.md"]
+    _write(repo, {**dict.fromkeys(excluded, _LONG + "\n"), "note.md": "short\n"})
+    code, out, _ = _run(repo)
+    assert code == 0, out
+    assert "1 changed line(s) in 1 file(s)" in out
+    _write(repo, {"changelog.d/README.md": _LONG + "\n"})
+    code, out, _ = _run(repo)
+    assert code == 1
+    assert "changelog.d/README.md:1: 103 columns (limit 80)" in out
+    assert out.count("columns (limit 80)") == 1

@@ -3,26 +3,28 @@
 from __future__ import annotations
 
 import functools
+import json
 import re
 import subprocess
+import sys
 import textwrap
+import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
 
+from booley.core import doctor_selftest
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.file_lock import LockContentionError, acquire_file_lock
+from booley.core.timefmt import parse_timestamp
 from booley.flows.synth.recipe import synth_target_tools
-from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.core_projection import (
-    CoreProjectionError,
-    projected_core_path,
-    reconcile_projected_cores,
-)
 from booley.harness import targets_view
 from booley.targets import target_surface
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
+    FuseSocError,
     IncompatibleTargetError,
     TargetHandle,
     TargetRef,
@@ -35,12 +37,8 @@ from booley.targets.target_surface import (
     filter_surface,
     is_glob,
 )
-from booley.targets.target_surface import (
-    detail_payload as _detail_payload,
-)
-from booley.targets.target_surface import (
-    surface_payload as _surface_payload,
-)
+from booley.targets.target_surface import detail_payload as _detail_payload
+from booley.targets.target_surface import surface_payload as _surface_payload
 from tests.conftest import symlink_or_skip
 from tests.fusesoc_test_support import fusesoc_setup_runner
 from tests.target_test_support import make_target_handle
@@ -143,8 +141,8 @@ def project(tmp_path: Path) -> Path:
     (tmp_path / "alpha" / "alpha.core").write_text(_ALPHA_CORE, encoding="utf-8")
     (tmp_path / "beta").mkdir()
     (tmp_path / "beta" / "beta.core").write_text(_BETA_CORE, encoding="utf-8")
-    (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_text(_BOOLEY_TOML, encoding="utf-8")
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".booley" / "config" / "booley.toml").write_text(_BOOLEY_TOML, encoding="utf-8")
     return tmp_path
 
 
@@ -171,21 +169,6 @@ def _lint_core(toplevel: str) -> str:
     )
 
 
-def _stealth_core(
-    root: Path, core_text: str, stealth: str = "enabled = true", *, ignore: bool = True
-) -> Path:
-    """Author ``.booley/cores/demo.core`` under *stealth* settings; create its RTL."""
-    booley_dir = root / ".booley"
-    (booley_dir / "cores").mkdir(parents=True)
-    (booley_dir / "booley.toml").write_text(f"[stealth]\n{stealth}\n", encoding="utf-8")
-    if ignore:
-        (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
-    _rtl(root, *re.findall(r"rtl/(\w+)\.sv", core_text))
-    authored = booley_dir / "cores" / "demo.core"
-    authored.write_text(core_text, encoding="utf-8")
-    return authored
-
-
 def _touch(root: Path, *relative: str) -> None:
     for rel in relative:
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -198,8 +181,7 @@ def _entry(surface: target_surface.TargetSurface, selector: str) -> TargetHandle
 
 class TestTargetInterface:
     def test_all_target_aware_flows_share_canonical_selection_contract(
-        self,
-        project: Path,
+        self, project: Path
     ) -> None:
         cases = {
             "lint": ("acme:ip:alpha:1.0#lint", "alpha#lint"),
@@ -244,7 +226,7 @@ class TestTargetInterface:
         )
         handle = select_target(tmp_path, "good_target")
 
-        with pytest.raises(fusesoc_registry.FuseSocError) as excinfo:
+        with pytest.raises(FuseSocError) as excinfo:
             inspect_target(tmp_path, handle)
 
         message = str(excinfo.value)
@@ -253,40 +235,9 @@ class TestTargetInterface:
         assert "targets.bad_target" in message
         assert "booley" in message
 
-    def test_inspection_uses_projected_view_of_stealth_authored_core(self, tmp_path: Path):
-        authored = _stealth_core(tmp_path, _synth_core("demo"))
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "synth"))
-
-        assert inspection.handle.core_file == authored
-        assert [item.path for item in inspection.inputs] == ["rtl/demo.sv"]
-        assert inspection.rtl_files == ("rtl/demo.sv",)
-
-    def test_inspection_refreshes_owned_stale_projection(self, tmp_path: Path):
-        authored = _stealth_core(tmp_path, _synth_core("old"))
-        _rtl(tmp_path, "fresh")
-        reconcile_projected_cores(tmp_path)
-        authored.write_text(_synth_core("fresh"), encoding="utf-8")
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "synth"))
-
-        assert inspection.toplevel == "fresh"
-        assert [item.path for item in inspection.inputs] == ["rtl/fresh.sv"]
-
-    def test_inspection_uses_state_core_as_second_library_when_projection_is_disabled(
-        self, tmp_path: Path
-    ):
-        authored = _stealth_core(tmp_path, _lint_core("demo"), "enabled = false")
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "lint"))
-
-        assert inspection.handle.core_file == authored
-        assert inspection.toplevel == "demo"
-        assert inspection.inputs == ()
-
     def test_inspection_ignores_generated_build_core_copy(self, tmp_path: Path):
-        (tmp_path / ".booley").mkdir()
-        (tmp_path / ".booley" / "booley.toml").write_text(
+        (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".booley" / "config" / "booley.toml").write_text(
             "[stealth]\nenabled = false\n", encoding="utf-8"
         )
         authored = tmp_path / "demo.core"
@@ -299,24 +250,9 @@ class TestTargetInterface:
         assert inspection.handle.core_file == authored
         assert inspection.toplevel == "authored"
 
-    def test_inspection_ignores_state_worktree_core_copies(self, tmp_path: Path):
-        authored = _stealth_core(tmp_path, _lint_core("authored"), ignore=False)
-        reconcile_projected_cores(tmp_path)
-        for state_copy in (
-            tmp_path / ".booley" / "worktrees" / "ticket" / "stale.core",
-            tmp_path / ".booley" / ".baseline-wt-old" / "stale.core",
-        ):
-            state_copy.parent.mkdir(parents=True)
-            state_copy.write_text(_lint_core("stale"), encoding="utf-8")
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "lint"))
-
-        assert inspection.handle.core_file == authored
-        assert inspection.toplevel == "authored"
-
     @pytest.mark.parametrize(
         "excluded_tree",
-        [Path(".booley/worktrees/ticket"), Path("build/cache")],
+        [Path(".booley/common/worktrees/ticket"), Path("build/cache")],
         ids=["project-state", "generated-build"],
     )
     def test_inspection_prunes_symlink_aliases_into_excluded_trees(
@@ -325,8 +261,7 @@ class TestTargetInterface:
         hidden_root = tmp_path / excluded_tree
         hidden_root.mkdir(parents=True)
         (hidden_root / "hidden.core").write_text(
-            "CAPI=2:\nname: booley::hidden:0\n",
-            encoding="utf-8",
+            "CAPI=2:\nname: booley::hidden:0\n", encoding="utf-8"
         )
         (tmp_path / "top.core").write_text(
             textwrap.dedent(
@@ -348,35 +283,21 @@ class TestTargetInterface:
         )
         symlink_or_skip(tmp_path / "shadow-alias", hidden_root, target_is_directory=True)
 
-        with pytest.raises(fusesoc_registry.FuseSocError, match="could not inspect Target"):
+        with pytest.raises(FuseSocError, match="could not inspect Target"):
             inspect_target(tmp_path, select_target(tmp_path, "lint"))
 
-    def test_inspection_refuses_foreign_expected_projection(self, tmp_path: Path):
-        authored = _stealth_core(tmp_path, _lint_core("demo"), ignore=False)
-        projected = projected_core_path(tmp_path, authored)
+    def test_inspection_keeps_a_foreign_root_file(self, tmp_path: Path):
+        authored = tmp_path / "demo.core"
+        authored.write_text(_lint_core("demo"), encoding="utf-8")
+        foreign = tmp_path / ".booley-projected-demo.core"
         foreign_content = "CAPI=2:\nname: foreign::core:0\n"
-        projected.write_text(foreign_content, encoding="utf-8")
+        foreign.write_text(foreign_content, encoding="utf-8")
 
-        with pytest.raises(
-            fusesoc_registry.FuseSocError,
-            match="refusing to overwrite non-Booley file",
-        ) as failure:
-            inspect_target(tmp_path, select_target(tmp_path, "lint"))
-
-        assert isinstance(failure.value.__cause__, CoreProjectionError)
-        assert projected.read_text(encoding="utf-8") == foreign_content
-
-    def test_inspection_uses_isolated_registry_when_native_cores_are_ignored(self, tmp_path: Path):
-        authored = _stealth_core(
-            tmp_path, _synth_core("demo"), "enabled = true\nignore_native_cores = true"
-        )
-        (tmp_path / "native.core").write_text("not valid CAPI2\n", encoding="utf-8")
-        reconcile_projected_cores(tmp_path)
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "synth"))
+        inspection = inspect_target(tmp_path, select_target(tmp_path, "lint"))
 
         assert inspection.handle.core_file == authored
-        assert [item.path for item in inspection.inputs] == ["rtl/demo.sv"]
+        assert inspection.toplevel == "demo"
+        assert foreign.read_text(encoding="utf-8") == foreign_content
 
     def test_inspection_resolves_conditional_files_with_fusesoc_semantics(self, tmp_path: Path):
         (tmp_path / "conditional.core").write_text(
@@ -440,7 +361,7 @@ class TestTargetInterface:
         broken = catalog.select("lint_broken")
         healthy = catalog.select("lint_healthy")
 
-        with pytest.raises(fusesoc_registry.FuseSocError, match="lint_broken"):
+        with pytest.raises(FuseSocError, match="lint_broken"):
             catalog.inspect(broken)
 
         assert catalog.inspect(healthy).rtl_files == ("rtl/healthy.sv",)
@@ -468,7 +389,7 @@ class TestTargetInterface:
         other = tmp_path / "other"
         other.mkdir()
 
-        with pytest.raises(fusesoc_registry.FuseSocError, match="selected for Project"):
+        with pytest.raises(FuseSocError, match="selected for Project"):
             inspect_target(other, selected)
 
     def test_handle_has_no_public_dataclass_constructor(self) -> None:
@@ -488,10 +409,7 @@ class TestTargetInterface:
             )
 
     def test_endpoint_selection_returns_exact_callable_selectors(self, project: Path):
-        selected = select_targets(
-            project,
-            "acme:ip:alpha:1.0#lint,acme:ip:beta:1.0#fpga",
-        )
+        selected = select_targets(project, "acme:ip:alpha:1.0#lint,acme:ip:beta:1.0#fpga")
 
         assert tuple(item.identity for item in selected) == (
             "acme:ip:alpha:1.0#lint",
@@ -570,7 +488,7 @@ class TestCollectSurface:
         with pytest.raises(UnknownTargetError, match="Unknown target"):
             select_target(project, "lint_selftest_bad", for_flow="lint")
 
-        monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+        monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
 
         handle = select_target(project, "lint_selftest_bad", for_flow="lint")
         assert handle.name == "lint_selftest_bad"
@@ -578,16 +496,14 @@ class TestCollectSurface:
         assert handle.doctor_private
 
     def test_doctor_authority_is_preserved_by_multi_target_selection(
-        self,
-        project: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         with pytest.raises(UnknownTargetError, match="Unknown target"):
             select_targets(project, "lint_selftest_bad")
 
-        monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+        monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
         catalog = TargetCatalog.build(project)
-        monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV)
+        monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV)
 
         selected = catalog.select_many(" lint_selftest_bad ", for_flow="lint")
 
@@ -657,18 +573,12 @@ class TestFilterSurface:
 
     def test_for_flow_consumes_catalog_drivability_facts(self, project: Path):
         handle = make_target_handle(
-            project,
-            "catalog_owned",
-            flow="lint",
-            eda_tool="verilator",
-            drivable_by=("sim",),
+            project, "catalog_owned", flow="lint", eda_tool="verilator", drivable_by=("sim",)
         )
         surface = target_surface.TargetSurface(
             groups=(
                 target_surface.CoreGroup(
-                    vlnv=handle.vlnv,
-                    core_file=handle.core_file,
-                    entries=(handle,),
+                    vlnv=handle.vlnv, core_file=handle.core_file, entries=(handle,)
                 ),
             ),
             warnings=(),
@@ -678,9 +588,10 @@ class TestFilterSurface:
         assert tuple(filter_surface(surface, for_flow="sim").entries()) == (handle,)
         assert not tuple(filter_surface(surface, for_flow="lint").entries())
 
-    def test_for_flow_rejects_non_flow(self, project: Path):
+    @pytest.mark.parametrize("name", ["reviewer", "asic_synthesize", "fpga_impl", "simulate"])
+    def test_for_flow_rejects_non_flow(self, project: Path, name: str):
         with pytest.raises(ValueError, match=", ".join(TARGET_AWARE_FLOWS)):
-            filter_surface(collect_surface(project), for_flow="reviewer")
+            filter_surface(collect_surface(project), for_flow=name)
 
     def test_observations_survive_filtering(self, project: Path):
         original = collect_surface(project)
@@ -756,10 +667,7 @@ class TestToplevelDisplay:
 class TestSurfacePayload:
     def test_shape_and_relative_core_paths(self, project: Path):
         payload = surface_payload(collect_surface(project), project)
-        assert [c["core_file"] for c in payload["cores"]] == [
-            "alpha/alpha.core",
-            "beta/beta.core",
-        ]
+        assert [c["core_file"] for c in payload["cores"]] == ["alpha/alpha.core", "beta/beta.core"]
         sim = next(t for t in payload["cores"][0]["targets"] if t["name"] == "sim")
         assert sim == {
             "name": "sim",
@@ -815,13 +723,13 @@ class TestDetail:
         assert payload["drivable_by"] == ["sim"]
         assert "resolved" not in payload and "resolved_error" not in payload
         assert calls == []
-        assert not (project / ".booley" / ".runtime" / "edalize").exists()
+        assert not (project / ".booley" / "build" / "edalize").exists()
 
     def test_source_checkout_rejection_is_not_a_resolution_error(self, project):
         (project / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
         with pytest.raises(SourceCheckoutProjectError, match="cannot be initialized"):
             detail_payload(project, "sim")
-        assert not (project / ".booley" / ".runtime" / "edalize").exists()
+        assert not (project / ".booley" / "build" / "edalize").exists()
 
     def test_resolution_error_names_unprovided_dependency(self, tmp_path: Path):
         (tmp_path / "top.core").write_bytes(
@@ -865,14 +773,43 @@ class TestDetail:
         with pytest.raises(AmbiguousTargetError):
             detail_payload(project, "lint", resolve=False)
 
+    def test_detail_on_fusesoc_rejected_core_reports_rejection_without_setup(self, tmp_path: Path):
+        (tmp_path / "broken.core").write_bytes(
+            b"CAPI=2:\nname: acme:ip:broken:1.0\nfilesets:\n  tb:\n    depend:\n"
+            b"targets:\n  bad_sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+            b"    filesets: [tb]\n"
+        )
+        warning = (
+            "broken.core: FuseSoC rejects this .core (Targets unusable): "
+            "filesets.tb.depend must be array"
+        )
+
+        cheap = detail_payload(tmp_path, "bad_sim", resolve=False)
+        assert cheap["drivable_by"] == []
+        assert cheap["warnings"] == [warning]
+        assert "resolved" not in cheap and "resolved_error" not in cheap
+
+        def fail_if_called(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            raise AssertionError("fusesoc setup must not be invoked for a rejected core")
+
+        resolved = detail_payload(tmp_path, "bad_sim", resolve=True, runner=fail_if_called)
+        assert resolved["drivable_by"] == []
+        assert resolved["warnings"] == [warning]
+        assert resolved["resolved_error"] == (
+            "FuseSoC rejected broken.core: filesets.tb.depend must be array"
+        )
+        assert "resolved" not in resolved
+        assert not (tmp_path / ".booley" / "build" / "edalize").exists()
+
     @pytest.mark.parametrize(
         ("error", "expected"),
         [
+            # The launcher runs under this interpreter, so the error names it.
             (
                 OSError("no fusesoc on this host"),
-                "could not invoke fusesoc (fusesoc): no fusesoc on this host",
+                f"could not invoke fusesoc ({sys.executable}): no fusesoc on this host",
             ),
-            (OSError(), "could not invoke fusesoc (fusesoc) with no diagnostic output"),
+            (OSError(), f"could not invoke fusesoc ({sys.executable}) with no diagnostic output"),
         ],
         ids=["diagnostic", "silent"],
     )
@@ -900,6 +837,10 @@ class TestDetail:
             "rtl_hdl_sources": 1,
             "rtl_include_dirs": 0,
             "tb_files": 1,
+            "rtl_hdl_source_paths": ["rtl/alpha.sv"],
+            "rtl_include_dir_paths": [],
+            "tb_file_paths": ["tb/tb_alpha.sv"],
+            "user_files": [],
             "sdc_files": [],
             "xdc_files": [],
             "build_root": "build",
@@ -908,6 +849,17 @@ class TestDetail:
         assert lines[-1] == "WARNING: something odd"
         assert any(line.endswith("(none)") and "parameters" in line for line in lines)
         assert any("cocotb" in line and "tb_alpha_tests" in line for line in lines)
+
+    def test_resolved_half_reports_an_unleasable_tree(self, project: Path):
+        _touch(project, "alpha/rtl/alpha.sv", "alpha/tb/tb_alpha.sv")
+        locks = project / ".booley/build/edalize/targets/.locks"
+        locks.parent.mkdir(parents=True, exist_ok=True)
+        locks.write_bytes(b"a file where the lock folder belongs\n")
+
+        payload = detail_payload(project, "sim", runner=fusesoc_setup_runner(edams={}))
+
+        assert "cannot lease" in payload["resolved_error"]
+        assert "resolved" not in payload
 
     def test_resolved_half_reads_edam(self, project: Path):
         _touch(project, "alpha/rtl/alpha.sv", "alpha/tb/tb_alpha.sv")
@@ -919,12 +871,81 @@ class TestDetail:
             parameters:
               WIDTH: {datatype: int, default: 8, paramtype: vlogparam}
             files:
+            - {name: rtl/pkg.sv, file_type: systemVerilogSource}
             - {name: rtl/alpha.sv, file_type: systemVerilogSource}
+            - {name: rtl/inc/defs.svh, file_type: systemVerilogSource, is_include_file: true}
+            - {name: rtl/inc/macros.svh, file_type: systemVerilogSource, is_include_file: true}
             - {name: constraints/alpha.sdc, file_type: SDC}
             - name: tb/tb_alpha.sv
               file_type: systemVerilogSource
               tags: [tb]
+            - {name: tb_alpha_tests.py, file_type: user}
+            - {name: helpers/util.py}
             """
+        )
+        edam = ("acme_ip_alpha_1.0/sim/acme_ip_alpha_1.0.eda.yml", edam_text)
+
+        setup = fusesoc_setup_runner(edams={"acme:ip:alpha:1.0": edam})
+        locks = project / ".booley/build/edalize/targets/.locks"
+        leased: list[bool] = []
+
+        def runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            with (locks / "sim.lock").open("a+b") as probe, suppress(LockContentionError):
+                acquire_file_lock(probe, preserve_contents=True)
+                leased.append(False)
+            leased.append(True)
+            return setup(cmd, **kwargs)
+
+        payload = detail_payload(project, "sim", runner=runner)
+
+        assert leased == [True]
+        stamp = (locks / "sim.last-used").read_text("ascii").strip()
+        assert abs(parse_timestamp(stamp).timestamp() - time.time()) < 60
+        resolved = payload["resolved"]
+        assert resolved["toplevel"] == "tb_alpha"
+        assert resolved["eda_tool"] == "verilator"
+        assert resolved["rtl_hdl_sources"] == 2
+        assert resolved["rtl_include_dirs"] == 1
+        assert resolved["tb_files"] == 1
+        assert resolved["rtl_hdl_source_paths"] == ["rtl/pkg.sv", "rtl/alpha.sv"]
+        assert resolved["rtl_include_dir_paths"] == ["rtl/inc"]
+        assert resolved["tb_file_paths"] == ["tb/tb_alpha.sv"]
+        assert resolved["user_files"] == ["tb_alpha_tests.py", "helpers/util.py"]
+        assert resolved["sdc_files"] == ["constraints/alpha.sdc"]
+        assert resolved["xdc_files"] == []
+        assert resolved["build_root"] == (
+            ".booley/build/edalize/targets/sim/acme_ip_alpha_1.0/sim"
+        )
+        assert (project / ".booley" / "build" / ".gitignore").read_bytes() == b"*\n"
+        assert resolved["parameters"] == {
+            "WIDTH": {"datatype": "int", "default": 8, "paramtype": "vlogparam"}
+        }
+
+        text = targets_view.render_detail(payload)
+        assert "WIDTH (int) = 8" in text
+        assert "rtl/pkg.sv" in text and "rtl/alpha.sv" in text
+        assert "rtl/inc" in text
+        assert "tb/tb_alpha.sv" in text
+        assert "tb_alpha_tests.py" in text and "helpers/util.py" in text
+        assert "constraints/alpha.sdc" in text
+
+    def test_detail_view_bounds_file_lists_until_show_files(self, project: Path) -> None:
+        _touch(project, "alpha/rtl/alpha.sv", "alpha/tb/tb_alpha.sv")
+        ext_inc = (project / "rtl" / "inc").resolve()
+        ext_header = json.dumps(str(ext_inc / "ext.svh"))
+        file_lines = [
+            f"- {{name: rtl/src_{i:02d}.sv, file_type: systemVerilogSource}}" for i in range(12)
+        ]
+        file_lines.extend(
+            [
+                "- {name: rtl/inc/defs.svh, file_type: systemVerilogSource, is_include_file: true}",
+                f"- {{name: {ext_header}, file_type: systemVerilogSource, is_include_file: true}}",
+            ]
+        )
+        edam_text = (
+            "name: acme_ip_alpha_1.0\ntoplevel: tb_alpha\nflow_options: {tool: verilator}\nfiles:\n"
+            + "\n".join(file_lines)
+            + "\n"
         )
         edam = ("acme_ip_alpha_1.0/sim/acme_ip_alpha_1.0.eda.yml", edam_text)
 
@@ -932,23 +953,16 @@ class TestDetail:
             project, "sim", runner=fusesoc_setup_runner(edams={"acme:ip:alpha:1.0": edam})
         )
 
-        resolved = payload["resolved"]
-        assert resolved["toplevel"] == "tb_alpha"
-        assert resolved["eda_tool"] == "verilator"
-        assert resolved["rtl_hdl_sources"] == 1
-        assert resolved["tb_files"] == 1
-        assert resolved["sdc_files"] == ["constraints/alpha.sdc"]
-        assert resolved["xdc_files"] == []
-        assert resolved["build_root"] == (
-            ".booley/.runtime/edalize/targets/sim/acme_ip_alpha_1.0/sim"
-        )
-        assert resolved["parameters"] == {
-            "WIDTH": {"datatype": "int", "default": 8, "paramtype": "vlogparam"}
-        }
-
         text = targets_view.render_detail(payload)
-        assert "WIDTH (int) = 8" in text
-        assert "constraints/alpha.sdc" in text
+        assert "rtl/src_00.sv" in text and "rtl/src_09.sv" in text
+        assert "rtl/src_10.sv" not in text and "rtl/src_11.sv" not in text
+        assert "... (2 more; pass --files to show all)" in text
+
+        full = targets_view.render_detail(payload, show_files=True)
+        assert "rtl/src_10.sv" in full and "rtl/src_11.sv" in full
+        assert "pass --files" not in full
+
+        assert payload["resolved"]["rtl_include_dir_paths"] == ["rtl/inc", str(ext_inc)]
 
     @pytest.mark.parametrize(
         ("token", "vlnv", "backend", "configured_tool"),
@@ -998,7 +1012,7 @@ class TestDetail:
         assert resolved["toplevel"] == "beta"
         assert set(resolved["parameters"]) == {"DEPTH"}
         assert resolved["build_root"] == (
-            ".booley/.runtime/edalize/targets/beta_lint/acme_ip_beta_1.0/lint"
+            ".booley/build/edalize/targets/beta_lint/acme_ip_beta_1.0/lint"
         )
         text = targets_view.render_detail(payload)
         assert "DEPTH" in text

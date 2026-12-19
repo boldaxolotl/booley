@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Run an edalize-built sim of a **Cocotb Target** — the cocotb run-half.
 
-ADR 0034: FuseSoC+Edalize own the *build* (``fusesoc run --setup`` → ``make``
+FuseSoC+Edalize own the *build* (``fusesoc run --setup`` → ``make``
 bakes the VPI linkage from the ``.core`` flow options); Booley owns the *run*.
 This module is the cocotb sibling of :mod:`booley.flows.sim.backends.icarus` /
 :mod:`booley.flows.sim.backends.verilator` — a self-contained subprocess entry-point
 (``python -m booley.flows.sim.backends.cocotb …``) supervised wholly inside the Session
 Runtime — with the run-stage glue Edalize's bypassed ``Sim.run()`` would have
-supplied (decision 9):
+supplied:
 
   * env: ``COCOTB_TEST_MODULES`` (+ legacy ``MODULE``), the test-selection
     variable in the dialect the installed cocotb generation speaks —
@@ -29,7 +29,7 @@ supplied (decision 9):
     (edalize forces ``--prefix Vtop`` and compiles cocotb's own
     ``verilator.cpp`` main when ``cocotb_module`` is set).
 
-**Verdict** (decision 6): sentinels do not apply — per-test pass/fail parses
+**Verdict**: sentinels do not apply — per-test pass/fail parses
 from cocotb's ``results.xml`` (:mod:`booley.flows.sim.backends.cocotb_results`), re-emitted
 as a ``[COCOTB_RESULTS]`` line for simulate's per-test fan-out plus the usual
 ``[SIM_SUMMARY]`` batch verdict. Output scanning is retained only for what the
@@ -37,10 +37,10 @@ XML cannot see: ``count_sva_errors`` still runs (the RTL under a cocotb TB can
 ``$fatal``/``$error``), and a missing/truncated XML is **inconclusive, never a
 pass** — the exit code alone decides nothing (a failing cocotb test exits 0).
 
-**Trace** (decision 12, spikes S2/S3): file → postprocess, no FIFO. Icarus
-reuses the trace-overlay ``booley_vcd_dump`` second top (``+trace`` plusarg →
+**Trace**: file → postprocess, no FIFO. Icarus
+reuses Booley's ``booley_vcd_dump`` second top (``+trace`` plusarg →
 ``dump.vcd`` in the run cwd); Verilator uses cocotb's built-in main flags
-(``--trace --trace-file dump.vcd`` — the overlay's ``--trace`` build enables
+(``--trace --trace-file dump.vcd`` — Booley's ``--trace`` build enables
 ``VM_TRACE``). Both feed the same ``TraceSession`` VCD→bwave postprocess the
 Icarus run-half already uses.
 """
@@ -58,9 +58,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from booley.config.tests_toml_rules import VERILATOR_SEED_OPTION
 from booley.core.boundary import BoundaryError
+from booley.core.directories import make_directories
 from booley.flows.run_log import write_run_log
-from booley.flows.sim.adapter_contract import PreparedSimulationWork, run_adapter_entry
+from booley.flows.sim.adapter_contract import (
+    COCOTB_CAPABILITIES,
+    PreparedSimulationWork,
+    run_adapter_entry,
+)
 from booley.flows.sim.adapter_transport import (
     AdapterFailureKind,
     AdapterResult,
@@ -87,7 +93,6 @@ from booley.flows.sim.backends.cocotb_results import (
     recover_timeout_progress,
     results_payload,
 )
-from booley.flows.sim.backends.declared_streams import clear_stale_pipes
 from booley.flows.sim.backends.shared import (
     BOOLEY_DUMP_VCD_NAME,
     CurrentRunTraces,
@@ -106,8 +111,9 @@ from booley.flows.sim.result import (
 )
 from booley.flows.sim.run_guard import DEFAULT_SIM_TIME_GRACE_S, find_sim_time_stall
 from booley.flows.sim.trace_session import TraceSession
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.python_artifacts import python_artifact_root, relocate_python_artifacts
+
+ADAPTER_CAPABILITIES = COCOTB_CAPABILITIES
 
 
 def _publish_adapter_result(
@@ -160,7 +166,7 @@ def _cocotb_adapter_result(
     test_results = _apply_batch_termination(_adapter_test_results(results, names), termination)
     test_results = _apply_design_evidence(test_results, sva_errors, failure_kind, detail)
     test_results, detail, trace_failed, functional_failed = _cocotb_evidence(
-        test_results, trace, detail, failure_kind
+        test_results, trace, detail, failure_kind, termination.aborted
     )
     inconclusive = _cocotb_inconclusive(test_results, termination, passed, results)
     timed_out = any(test.verdict == "timeout" for test in test_results)
@@ -190,9 +196,10 @@ def _cocotb_adapter_result(
     )
 
 
-def _cocotb_evidence(test_results, trace, detail, failure_kind):
+def _cocotb_evidence(test_results, trace, detail, failure_kind, aborted):
     functional_failed = any(test.verdict == "fail" for test in test_results)
-    preserve_failure = functional_failed or failure_kind in {"design", "timeout"}
+    # An abort ends the batch, not the tests that already finished: keep their verdicts.
+    preserve_failure = functional_failed or aborted or failure_kind == "design"
     test_results, detail, trace_failed = _apply_trace_evidence(
         test_results, trace, detail, preserve_failure=preserve_failure
     )
@@ -235,10 +242,7 @@ def _extra_test_diagnostics(extras: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _apply_design_evidence(
-    tests: tuple[AdapterTestResult, ...],
-    sva_errors: int,
-    failure_kind: str,
-    detail: str,
+    tests: tuple[AdapterTestResult, ...], sva_errors: int, failure_kind: str, detail: str
 ) -> tuple[AdapterTestResult, ...]:
     if sva_errors:
         reason = describe_error_message_count(sva_errors)
@@ -273,10 +277,7 @@ def _apply_trace_evidence(
 
 
 def _cocotb_failure_kind(
-    timed_out: bool,
-    functional_failed: bool,
-    trace_failed: bool,
-    inconclusive: bool,
+    timed_out: bool, functional_failed: bool, trace_failed: bool, inconclusive: bool
 ) -> AdapterFailureKind:
     if timed_out:
         return "timeout"
@@ -288,8 +289,7 @@ def _cocotb_failure_kind(
 
 
 def _adapter_test_results(
-    results: CocotbResults | None,
-    names: tuple[str, ...],
+    results: CocotbResults | None, names: tuple[str, ...]
 ) -> tuple[AdapterTestResult, ...]:
     """Normalize Cocotb's result line into the shared per-test transport."""
     if results is None:
@@ -315,12 +315,12 @@ def _adapter_test_results(
 _DEFAULT_VCD_NAME = BOOLEY_DUMP_VCD_NAME
 
 # The results file name, pinned inside the work dir (never guessed —
-# COCOTB_RESULTS_FILE is always set explicitly, ADR 0034 / C1).
+# COCOTB_RESULTS_FILE is always set explicitly).
 RESULTS_XML_NAME = "results.xml"
 FULL_RESULTS_JSON_NAME = "cocotb_results.json"
 
-# D3: the actionable stale-image error when the sandbox predates cocotb
-# support. Named as a constant so simulate's tests can assert the wording.
+# Actionable stale-image error when the Sandbox predates cocotb support.
+# Named as a constant so simulate's tests can assert the wording.
 COCOTB_CONFIG_MISSING_MSG = (
     "cocotb-config not found — the sandbox image predates cocotb support; "
     "run booley bootstrap --update on the host, then refresh the Project Sandbox"
@@ -328,9 +328,7 @@ COCOTB_CONFIG_MISSING_MSG = (
 
 
 def _partial_result_publisher(
-    identity: AdapterTransportIdentity | None,
-    selected: list[str],
-    results_file: Path,
+    identity: AdapterTransportIdentity | None, selected: list[str], results_file: Path
 ) -> Callable[[str], None] | None:
     """Publish authenticated Cocotb progress while terminal cleanup is pending."""
     if identity is None:
@@ -344,11 +342,7 @@ def _partial_result_publisher(
         if line and "cocotb.regression" not in line:
             return
         output = "".join(lines)
-        recovered = recover_timeout_progress(
-            output,
-            selected,
-            parse_results_xml(results_file),
-        )
+        recovered = recover_timeout_progress(output, selected, parse_results_xml(results_file))
         names = tuple(selected) or tuple(test.name for test in recovered.tests)
         tests = _adapter_test_results(recovered, names)
         write_adapter_result(
@@ -365,10 +359,7 @@ def _partial_result_publisher(
                     test
                     if test.verdict in {"pass", "fail"}
                     else replace(
-                        test,
-                        verdict="timeout",
-                        termination="timeout",
-                        failure_kind="timeout",
+                        test, verdict="timeout", termination="timeout", failure_kind="timeout"
                     )
                     for test in tests
                 ),
@@ -380,7 +371,7 @@ def _partial_result_publisher(
 
 
 def build_cocotb_test_filter(module: str, names: list[str]) -> str:
-    """Build the anchored ``COCOTB_TEST_FILTER`` regex for the selected set (A3).
+    """Build the anchored ``COCOTB_TEST_FILTER`` regex for the selected set.
 
     cocotb 2.x matches the filter against the fully-qualified
     ``<module>.<test>`` name (spike S4 — an anchored bare-name alternation
@@ -402,16 +393,11 @@ def _cocotb_config(arg_sets: list[list[str]]) -> list[str]:
     """Run ``cocotb-config`` once per arg set; return the stripped outputs.
 
     Raises ``FileNotFoundError`` when the binary is absent — callers surface
-    the D3 stale-image message instead of a raw traceback.
+    the stale-image message instead of a raw traceback.
     """
     outputs: list[str] = []
     for args in arg_sets:
-        proc = subprocess.run(
-            ["cocotb-config", *args],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        proc = subprocess.run(["cocotb-config", *args], capture_output=True, text=True, check=True)
         outputs.append(proc.stdout.strip())
     return outputs
 
@@ -493,13 +479,9 @@ def _gpi_users(libpython: str, existing: str) -> str:
 
 
 def _build_cocotb_env(
-    build_dir: Path,
-    module: str,
-    tests: list[str],
-    results_file: Path,
-    seed: int | None = None,
+    build_dir: Path, module: str, tests: list[str], results_file: Path, seed: int | None = None
 ) -> dict[str, str]:
-    """The cocotb run environment (decision 9's run-stage glue).
+    """The cocotb run environment (run-stage glue).
 
     With a *seed*, exactly one seed variable is set: the one the installed
     cocotb reads. An inherited value of either variable never survives.
@@ -535,18 +517,15 @@ def _build_cocotb_env(
 
 
 def _build_run_cmd(
-    *,
-    eda_tool: str,
-    build_dir: Path,
-    plusargs: list[str],
-    vcd: bool,
+    *, eda_tool: str, build_dir: Path, plusargs: list[str], vcd: bool, seed: int | None = None
 ) -> list[str] | None:
     """Assemble the sim invocation for one cocotb run; None when unbuilt.
 
     Plusargs follow SETUP-7: a ``+…`` token is a plusarg, a ``-…`` token is
     forwarded verbatim. Trace flags are owned here (mirroring the other
-    run-halves): Icarus gets ``+trace`` (fires the overlay's dump module),
-    Verilator gets cocotb's ``--trace --trace-file`` main flags.
+    run-halves): Icarus gets ``+trace`` (fires the traced build's dump module),
+    Verilator gets cocotb's ``--trace --trace-file`` main flags and, when
+    seeded, ``+verilator+seed+<seed>``.
     """
     plus = [pa if pa.startswith(("+", "-")) else f"+{pa}" for pa in plusargs]
     if eda_tool == "icarus":
@@ -555,15 +534,7 @@ def _build_run_cmd(
             return None
         (libpath,) = _cocotb_config([["--lib-name-path", "vpi", "icarus"]])
         vvp_bin = shutil.which("vvp") or "vvp"
-        cmd = [
-            vvp_bin,
-            "-n",
-            f"-M{build_dir}",
-            "-m",
-            libpath,
-            str(build_dir / image),
-            *plus,
-        ]
+        cmd = [vvp_bin, "-n", f"-M{build_dir}", "-m", libpath, str(build_dir / image), *plus]
         if vcd and not any(p.lstrip("+") == "trace" for p in plus):
             cmd.append("+trace")
         return cmd
@@ -571,6 +542,8 @@ def _build_run_cmd(
     if exe is None:
         return None
     cmd = [str(exe), *plus]
+    if seed is not None:
+        cmd.append(f"{VERILATOR_SEED_OPTION}{seed}")
     if vcd:
         cmd += ["--trace", "--trace-file", _DEFAULT_VCD_NAME]
     return cmd
@@ -609,10 +582,7 @@ class _CocotbRun:
 
 
 def _persist_result_transport(
-    results: CocotbResults,
-    work_dir: Path,
-    selected: list[str],
-    focused: bool,
+    results: CocotbResults, work_dir: Path, selected: list[str], focused: bool
 ) -> tuple[str, CocotbResults | None, int]:
     """Write lossless JSON; return the stdout line, what it carries, and the unselected skip count.
 
@@ -622,8 +592,7 @@ def _persist_result_transport(
     """
     full = results_payload(results)
     (work_dir / FULL_RESULTS_JSON_NAME).write_text(
-        json.dumps(full, indent=2) + "\n",
-        encoding="utf-8",
+        json.dumps(full, indent=2) + "\n", encoding="utf-8"
     )
     try:
         transported = decode_results_payload(full)
@@ -641,11 +610,7 @@ def _selected_verdicts(tests: list[str], results) -> tuple[bool, list[str], list
 
 
 def _load_cocotb_results(
-    results_file: Path,
-    output: str,
-    timed_out: bool,
-    tests: list[str],
-    skip_log: str = "",
+    results_file: Path, output: str, timed_out: bool, tests: list[str], skip_log: str = ""
 ) -> CocotbResults:
     """Load current results and replace generic missing-file diagnostics.
 
@@ -745,7 +710,7 @@ def _evaluate_verdict(
     last item is what the printed ``[COCOTB_RESULTS]`` line carries (``None``
     when it is undecodable). The batch passes iff every
     selected test reconciles to a real XML pass AND the raw output carries no
-    SVA/$fatal errors AND nothing timed out (decision 6 / C2). Sentinel
+    SVA/$fatal errors AND nothing timed out. Sentinel
     scanning (``parse_sim_verdict``) is deliberately absent — sentinels do not
     apply to Cocotb Targets.
     """
@@ -759,10 +724,7 @@ def _evaluate_verdict(
         results, output, returncode, termination, tests, infrastructure_error
     )
     results_line, transported, skipped_unselected = _persist_result_transport(
-        results,
-        work_dir,
-        list(assessment.selected),
-        focused,
+        results, work_dir, list(assessment.selected), focused
     )
     output = _persist_cocotb_verdict(
         output,
@@ -830,7 +792,7 @@ def _prepare_invocation(
 ) -> tuple[dict[str, str], list[str]] | str:
     """Resolve the sim env + command; ``None`` means the failure was reported.
 
-    D3: an image built before the cocotb pip layer has no cocotb-config —
+    An image built before the cocotb pip layer has no cocotb-config —
     name the cause and the fix instead of a raw FileNotFoundError. A
     cocotb-config that exists but errors is surfaced with its own detail.
 
@@ -842,10 +804,7 @@ def _prepare_invocation(
     try:
         env = _build_cocotb_env(build_dir, cocotb_module, tests, results_file, seed)
         cmd = _build_run_cmd(
-            eda_tool=eda_tool,
-            build_dir=build_dir,
-            plusargs=plusargs,
-            vcd=vcd,
+            eda_tool=eda_tool, build_dir=build_dir, plusargs=plusargs, vcd=vcd, seed=seed
         )
     except FileNotFoundError:
         return _reported_infra_failure(work_dir, COCOTB_CONFIG_MISSING_MSG)
@@ -998,8 +957,10 @@ def _pending_trace_publisher(
 ) -> Callable[[AdapterTraceResult], None] | None:
     """Publish the simulation's verdict plus a trace incident before conversion starts.
 
-    A kill or crash during conversion then still leaves the verdict (never
-    ``timeout``) behind. Written in addition to the mid-simulation progress partial.
+    It uses the terminal publish's failure kind for the run's real *termination*,
+    so a kill or crash during conversion still leaves that verdict behind, a test
+    passed before an abort included. Written in addition to the mid-simulation
+    progress partial.
     """
     if transport is None:
         return None
@@ -1009,13 +970,13 @@ def _pending_trace_publisher(
         results = _load_cocotb_results(
             run.results_file, output, termination.aborted, run.tests, run.skip_log.text()
         )
-        ran_clean = returncode == 0 and not count_sva_errors(output)
+        failure_kind = _failure_kind(termination, returncode, output)
         _publish_adapter_result(
             partial,
             output,
-            ran_clean and results.state == STATE_OK,
+            not failure_kind and results.state == STATE_OK,
             results=results,
-            failure_kind="" if ran_clean else "design",
+            failure_kind=failure_kind,
             trace=pending,
             termination=termination,
             simulator_returncode=returncode,
@@ -1098,7 +1059,11 @@ def run_cocotb_sim(
     seed: int | None = None,
     trace_convert_timeout: int = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S,
 ) -> int:
-    """Run the edalize-built Cocotb simulator once; *seed* seeds cocotb's Python side."""
+    """Run the edalize-built Cocotb simulator once.
+
+    *seed* seeds cocotb's Python side and, on Verilator, Verilator's
+    ``+verilator+seed+<seed>``.
+    """
     tests = list(tests or [])
     run = _prepare_cocotb_run(
         build_dir,
@@ -1119,19 +1084,13 @@ def run_cocotb_sim(
         return 1
     _print_run_banner(run.env, run.command, run.run_cwd, cocotb_module, eda_tool, tests)
     lines, proc, termination = _execute_cocotb_run(
-        run,
-        timeout,
-        max_rundir_bytes,
-        sim_time_grace_s,
-        transport,
-        runtime_inputs,
+        run, timeout, max_rundir_bytes, sim_time_grace_s, transport, runtime_inputs
     )
     return _complete_cocotb_run(run, lines, proc, termination, transport, trace_convert_timeout)
 
 
 def _run_work(work: PreparedSimulationWork) -> int:
     """Run the prepared *work* as this process's one Cocotb launch."""
-    clear_stale_pipes(work.booley_dir)
     return run_cocotb_sim(
         build_dir=Path(work.build_dir),
         eda_tool=work.eda_tool,

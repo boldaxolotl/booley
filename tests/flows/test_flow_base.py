@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import logging
 import math
 import os
@@ -11,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -21,7 +23,12 @@ from booley.flows import base as flow_base
 from booley.flows.base import BooleyFlow, SubprocessResult
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
 from booley.runtime.endpoint_execution import ExecutionResult
+from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.adapter_call_support import adapter_call
 from tests.memory_budget_support import fail_budget
+from tests.sandbox_venue_fake import place
+from tests.subprocess_budget import STALL_DUMP_S
 from tests.time_budget import hang_guard_s, scaled
 
 # A grandchild must outlive the tree wait, the flow timeout, the kill and the death poll,
@@ -51,11 +58,38 @@ class EchoFlow(BooleyFlow):
         if result.timed_out:
             return McpToolResult(exit_code=EXIT_ERROR, report_text="Timed out")
         if result.returncode == 0:
-            return McpToolResult(
-                exit_code=EXIT_SUCCESS,
-                detail={"output": result.stdout.strip()},
-            )
+            return McpToolResult(exit_code=EXIT_SUCCESS, detail={"output": result.stdout.strip()})
         return McpToolResult(exit_code=EXIT_FAILURE)
+
+
+def test_child_io_runs_in_its_directory_with_one_log(tmp_path: Path) -> None:
+    # Imported here so that a tree without ChildIo still collects the other tests.
+    from booley.flows.base import ChildIo
+
+    build = tmp_path / "build"
+    build.mkdir()
+    script = (
+        "import os, sys\n"
+        "print(os.getcwd(), flush=True)\n"
+        "print('to-stderr', file=sys.stderr, flush=True)\n"
+        "print(os.environ['STAGE_VALUE'], flush=True)\n"
+    )
+    flow = EchoFlow()
+    adapter_call(flow).parse_args(["--target", "test", "--work-dir", str(tmp_path)])
+    child = ChildIo(directory=build, log=build / "stage.log", env={"STAGE_VALUE": "from-env"})
+
+    result = flow._execute([sys.executable, "-c", script], child=child)
+
+    assert result.returncode == 0
+    assert result.stdout == ""
+    lines = (build / "stage.log").read_text(encoding="utf-8").splitlines()
+    assert lines == [str(build.resolve()), "to-stderr", "from-env"]
+
+    hang = "import time; print('started', flush=True); time.sleep(60)"
+    timed_out = flow._execute([sys.executable, "-c", hang], child=child, timeout=5)
+
+    assert (timed_out.returncode, timed_out.timed_out) == (-1, True)
+    assert (build / "stage.log").read_text(encoding="utf-8").splitlines() == ["started"]
 
 
 class CommandFlow(EchoFlow):
@@ -79,18 +113,14 @@ class CommandFlow(EchoFlow):
 
 
 def _run_command(
-    root: Path,
-    command: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    booley_dir: bool = True,
+    root: Path, command: list[str], monkeypatch: pytest.MonkeyPatch, *, booley_dir: bool = True
 ) -> tuple[ExecutionResult, list[SubprocessResult]]:
     """Run *command* as a Custom Flow through its public CLI entry point."""
     if booley_dir:
         monkeypatch.setenv("BOOLEY_DIR", str(root))
     flow = CommandFlow()
     flow.command = command
-    result = flow.execute_cli(
+    result = adapter_call(flow).execute_cli(
         ["--work-dir", str(root), "--target", "t", "--report-dir", str(root / "reports")]
     )
     return result, flow.seen
@@ -100,12 +130,11 @@ class TestBooleyFlowExecution:
     def test_host_entry_is_rejected_before_flow_execution(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
     ) -> None:
-        from booley.runtime import runtime_context
 
-        monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: False)
+        place(monkeypatch, RuntimeLocation.HOST)
         flow = CommandFlow()
         flow.command = ["false"]
-        exit_code = flow.main(["--target", "test", "--work-dir", str(tmp_path)])
+        exit_code = adapter_call(flow).main(["--target", "test", "--work-dir", str(tmp_path)])
 
         assert exit_code == EXIT_ERROR
         assert flow.seen == []
@@ -137,20 +166,64 @@ class TestBooleyFlowExecution:
         if command == ["nonexistent_binary_12345"]:
             assert seen[0].returncode != 0
 
+    def test_reused_flow_reports_only_its_own_invocation(
+        self,
+        session_runtime: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        report_clock: Callable[[float], None],
+    ) -> None:
+        fail_budget(monkeypatch)
+        monkeypatch.setenv("BOOLEY_DIR", str(session_runtime))
+        flow = CommandFlow()
+        flow.command = ["true"]
+        args = ["--work-dir", str(session_runtime), "--target", "t"]
+        args += ["--report-dir", str(session_runtime / "reports")]
+
+        adapter_call(flow).execute_cli(args)
+        report_clock(1000.0)
+        adapter_call(flow).execute_cli(args)
+
+        report = json.loads((session_runtime / "reports" / "command_tool.json").read_text())
+        assert report["elapsed_s"] == 0.0
+
+    def test_disabled_custom_flow_refuses_before_admission_and_runs_when_reenabled(
+        self, session_runtime: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        config = session_runtime / ".booley" / "config" / "booley.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(
+            "[flows.command_tool]\nenabled = false\n", encoding="utf-8", newline="\n"
+        )
+        # Invalid execution identity raises inside admission(), proving refusal precedes admission.
+        monkeypatch.setenv(RUNTIME_EXECUTION_ENV, "invalid")
+
+        result, seen = _run_command(
+            session_runtime, [sys.executable, "-c", "print('ran')"], monkeypatch, booley_dir=False
+        )
+        expected = "command_tool is disabled ([flows.command_tool].enabled = false)."
+        assert result.exit_code == EXIT_ERROR
+        assert result.outcome.refused is True
+        assert result.outcome.report_text == expected
+        assert seen == []
+        assert capsys.readouterr().err.strip() == expected
+
+        config.write_text("[flows.command_tool]\nenabled = true\n", encoding="utf-8", newline="\n")
+        monkeypatch.delenv(RUNTIME_EXECUTION_ENV)
+        result, seen = _run_command(
+            session_runtime, [sys.executable, "-c", "print('ran')"], monkeypatch, booley_dir=False
+        )
+        assert result.exit_code == EXIT_SUCCESS, result.outcome.report_text
+        assert result.outcome.report_text == "ran"
+        assert len(seen) == 1
+
 
 class TestResourceEvidence:
     def test_local_execution_without_project_data_uses_temp_cache(
         self, session_runtime: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from booley.runtime.booley_dir import reset_cache
-
-        reset_cache()
 
         result, _seen = _run_command(
-            session_runtime,
-            [sys.executable, "-c", "print('ok')"],
-            monkeypatch,
-            booley_dir=False,
+            session_runtime, [sys.executable, "-c", "print('ok')"], monkeypatch, booley_dir=False
         )
 
         assert result.exit_code == EXIT_SUCCESS, result.outcome.report_text
@@ -175,7 +248,8 @@ class TestResourceEvidence:
         script = (
             "import custom_helper, subprocess, sys; "
             "assert custom_helper.VALUE == 7; "
-            f"raise SystemExit(subprocess.run([sys.executable, '-m', 'pytest', '--lf', "
+            f"raise SystemExit(subprocess.run([sys.executable, '-m', 'pytest', "
+            f"'-o', 'faulthandler_timeout={STALL_DUMP_S:g}', '--lf', "
             f"'-q', {str(nested)!r}]).returncode)"
         )
 
@@ -186,7 +260,7 @@ class TestResourceEvidence:
             f"stdout:\n{seen[0].stdout or '(none captured)'}\n"
             f"stderr:\n{seen[0].stderr or '(none captured)'}"
         )
-        runtime = tmp_path / ".runtime" / "python-artifacts"
+        runtime = tmp_path / "build" / "python-artifacts"
         assert any((runtime / "bytecode").rglob("*.pyc"))
         assert any((runtime / "pytest").rglob("*"))
         assert not (tmp_path / "__pycache__").exists()
@@ -230,7 +304,7 @@ class TestOpenRunLog:
         log_dir = tmp_path / "not" / "there" / "yet"
         flow = EchoFlow()
         with patch.dict(os.environ, _flow_env()):
-            flow.parse_args(["--target", "test", "--work-dir", str(tmp_path)])
+            adapter_call(flow).parse_args(["--target", "test", "--work-dir", str(tmp_path)])
 
         # Private seam: the Flows open the log inside their own run, after Target
         # resolution and a toolchain build, so only a direct call controls the
@@ -255,7 +329,7 @@ class TestTimeoutKillsTheWholeTree:
     ``subprocess.run(timeout=...)`` kills only the direct child, so the
     grandchild that does the actual work (``python -m booley.flows.sim.backends.verilator``
     and its ``V<top>``) was reparented to init and kept burning a core — 99.9%
-    CPU for 38+ minutes was observed after a single simulate timeout.
+    CPU for 38+ minutes was observed after a single sim timeout.
     """
 
     @staticmethod
@@ -319,7 +393,7 @@ class TestTimeoutKillsTheWholeTree:
 
         flow = HangFlow()
         with patch.dict(os.environ, _flow_env()):
-            flow.parse_args(["--target", "test", "--work-dir", str(tmp_path)])
+            adapter_call(flow).parse_args(["--target", "test", "--work-dir", str(tmp_path)])
         return flow
 
     @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")

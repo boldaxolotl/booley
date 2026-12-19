@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import json
-import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,16 +13,14 @@ import pytest
 from booley.config.host_config import HostConfigError, SandboxHostPolicy
 from booley.harness import bootstrap, bootstrap_cli, init_cmd
 from booley.harness.setup.skills import HostSkillReconciliation
-from booley.runtime import issuance_invalidation
-from booley.runtime.docker_capacity import (
-    BuildEstimateClass,
-    DockerBuildRequest,
-    DockerCapacityError,
-)
-from booley.runtime.image_lifecycle import ImageCleanup, Intent, LifecycleResult, Status
+from booley.runtime.images import docker_capacity
+from booley.runtime.images.docker_capacity import DockerCapacityError
+from booley.runtime.images.image_lifecycle import ImageCleanup, Intent, LifecycleResult, Status
+from booley.runtime.session import issuance_invalidation
 from booley.runtime.skill_links import Outcome, SkillLinkEvent, SkillLinkReport
-from tests.conftest import require_symlinks
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
+from tests.fake_docker_executable import install_fake_docker
+from tests.python_modules import set_importable
 
 
 @pytest.fixture(autouse=True)
@@ -39,9 +36,7 @@ def _current(resource: str) -> bootstrap.BootstrapFinding:
 def _current_sidecars() -> bootstrap.host_sidecars.SidecarResult:
     findings = tuple(
         bootstrap.host_sidecars.SidecarFinding(
-            resource,
-            bootstrap.host_sidecars.SidecarState.CURRENT,
-            "current",
+            resource, bootstrap.host_sidecars.SidecarState.CURRENT, "current"
         )
         for resource in ("proxy-image", "reaper-image", "network", "proxy", "reaper")
     )
@@ -55,20 +50,20 @@ def _prepare_empty_invalidation_store(config_root: Path, project: Path) -> Path:
     return config_root / "booley"
 
 
-def _wire_current(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def _wire_current(
+    monkeypatch: pytest.MonkeyPatch, *, image_kwargs: list[dict[str, object]] | None = None
+) -> list[str]:
     """Fake each collaborator as current so the real steps run; return the consulted ones."""
-    from booley.config import editor
-
     calls: list[str] = []
+    set_importable(monkeypatch, ensurepip=True)
     route_bounded_capture_through_subprocess_run(monkeypatch, bootstrap)
-    monkeypatch.setattr(bootstrap, "host_capacity_requests", lambda _intent: ())
+    monkeypatch.setattr(bootstrap, "host_required_capacity_gib", lambda _intent: None)
     monkeypatch.setattr(
         bootstrap.host_sidecars, "plan_image_builds", lambda _intent, **_kwargs: ()
     )
     monkeypatch.setattr(bootstrap, "load_host_policy", lambda **_kwargs: SandboxHostPolicy())
     monkeypatch.setattr(bootstrap, "host_install_error", lambda _source: None)
     monkeypatch.setattr(bootstrap.shutil, "which", lambda name: "/fake/" + name)
-    monkeypatch.setattr(editor, "resolve_editor_management_command", lambda: "/fake/code")
 
     real_run = subprocess.run
 
@@ -79,18 +74,13 @@ def _wire_current(monkeypatch: pytest.MonkeyPatch) -> list[str]:
             output = "git version 2.48.0" if argv[0].endswith("git") else f"{argv[0]} 1.0"
         elif argv[-1] == "info":
             output = ""
-        elif argv == ["/fake/code", "--list-extensions"]:
-            calls.append("vscode-dev-containers")
-            output = bootstrap.DEV_CONTAINERS_EXTENSION_ID
         else:
             raise AssertionError(f"unexpected process: {argv}")
         return subprocess.CompletedProcess(argv, 0, output, "")
 
     monkeypatch.setattr(bootstrap.subprocess, "run", run)
     monkeypatch.setattr(
-        bootstrap,
-        "reconcile_host_skills",
-        lambda *_args, **_kwargs: calls.append("skills") or (),
+        bootstrap, "reconcile_host_skills", lambda *_args, **_kwargs: calls.append("skills") or ()
     )
     nangate = bootstrap.nangate_pdk
     monkeypatch.setattr(nangate, "cache_root", lambda: Path("nangate-cache"))
@@ -108,9 +98,14 @@ def _wire_current(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         lambda _source: SimpleNamespace(error=None, pending=False),
     )
     base = LifecycleResult("booley-sandbox", "sha256:base", Status.CURRENT)
-    monkeypatch.setattr(
-        bootstrap, "reconcile_images", lambda *_args, **_kwargs: calls.append("base-image") or base
-    )
+
+    def _reconcile_images(*_args, **kwargs):
+        calls.append("base-image")
+        if image_kwargs is not None:
+            image_kwargs.append(kwargs)
+        return base
+
+    monkeypatch.setattr(bootstrap, "reconcile_images", _reconcile_images)
     monkeypatch.setattr(
         bootstrap.host_sidecars,
         "reconcile_sidecars",
@@ -138,23 +133,22 @@ def _skill_event(outcome: Outcome, detail: str = "") -> SkillLinkEvent:
     return SkillLinkEvent("x", outcome, None, Path("x"), detail=detail)
 
 
-def test_bootstrap_reconciles_resources_in_fixed_order(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("vscode_on_path", [True, False])
+def test_bootstrap_reconciles_resources_in_fixed_order(
+    monkeypatch: pytest.MonkeyPatch, vscode_on_path: bool
+) -> None:
     calls = _wire_current(monkeypatch)
+    if not vscode_on_path:
+        monkeypatch.setattr(
+            bootstrap.shutil, "which", lambda name: None if name == "code" else "/fake/" + name
+        )
     result = bootstrap.reconcile_bootstrap(Intent.CHECK)
-    assert calls == [
-        "vscode-dev-containers",
-        "skills",
-        "nangate45",
-        "base-image",
-        "sidecars",
-    ]
+    assert calls == ["skills", "nangate45", "base-image", "sidecars"]
     assert [finding.resource for finding in result.findings] == [
         "host-config",
         "git",
         "docker",
-        "vscode",
         "host-agent-cli",
-        "vscode-dev-containers",
         "skills",
         "nangate45",
         "base-image",
@@ -171,102 +165,162 @@ def test_bootstrap_refuses_aggregate_image_plan_before_first_build(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls = _wire_current(monkeypatch)
-    base = DockerBuildRequest("runtime base", "base")
-    sandbox = DockerBuildRequest("Sandbox Image", "sandbox")
-    proxy = DockerBuildRequest("proxy", "proxy", BuildEstimateClass.THIN_OVERLAY)
-    reaper = DockerBuildRequest("reaper", "reaper", BuildEstimateClass.THIN_OVERLAY)
-    monkeypatch.setattr(bootstrap, "host_capacity_requests", lambda _intent: (base, sandbox))
+    monkeypatch.setattr(bootstrap, "host_required_capacity_gib", lambda _intent: 40)
     monkeypatch.setattr(
         bootstrap.host_sidecars,
         "plan_image_builds",
-        lambda _intent, **_kwargs: (proxy, reaper),
+        lambda _intent, **_kwargs: ("proxy", "reaper"),
     )
     observed = []
 
-    def refuse(*_args, **kwargs):
-        observed.extend(kwargs["remaining_plan"].requests)
+    def refuse(required_gib, **_kwargs):
+        observed.append(required_gib)
         raise DockerCapacityError("capacity refused")
 
     monkeypatch.setattr(bootstrap, "ensure_docker_build_capacity", refuse)
 
     result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
 
-    assert [request.managed_image for request in observed] == [
-        "runtime base",
-        "Sandbox Image",
-        "proxy",
-        "reaper",
-    ]
+    assert observed == [40]
     assert "base-image" not in calls
     assert "sidecars" not in calls
     assert result.findings[-1].resource == "image-capacity"
 
 
-def test_bootstrap_threads_aggregate_plan_through_every_build(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("importable", "planned", "blocked"),
+    [
+        pytest.param({}, True, True, id="missing-ensurepip"),
+        pytest.param({"virtualenv": True}, True, False, id="virtualenv"),
+        pytest.param({"ensurepip": True}, True, False, id="ensurepip"),
+        pytest.param({}, False, False, id="release-wheel"),
+    ],
+)
+def test_missing_ensurepip_stops_bootstrap_before_any_image_build(
+    monkeypatch: pytest.MonkeyPatch, importable: dict[str, bool], planned: bool, blocked: bool
+) -> None:
+    calls = _wire_current(monkeypatch)
+    set_importable(monkeypatch, **{"ensurepip": False, "virtualenv": False, **importable})
+    monkeypatch.setattr(
+        bootstrap, "host_required_capacity_gib", lambda _i: 40 if planned else None
+    )
+    monkeypatch.setattr(
+        bootstrap, "ensure_docker_build_capacity", lambda *_a, **_k: calls.append("capacity")
+    )
+
+    result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
+
+    last = result.findings[-1]
+    assert (last.resource == "python-venv") is blocked
+    assert ("base-image" in calls) is not blocked
+    if blocked:
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        assert f"apt install python{version}-venv" in last.detail
+        assert (result.exit_status, "capacity" in calls) == (2, False)
+
+
+def test_check_only_reports_missing_ensurepip_for_a_planned_wheel_build(
+    monkeypatch, tmp_path, capsys
+):
+    _inspection_environment(monkeypatch, tmp_path)
+    set_importable(monkeypatch, ensurepip=False, virtualenv=False)
+    monkeypatch.setattr(bootstrap, "host_required_capacity_gib", lambda _intent: 40)
+
+    status, output = _run_inspection(capsys)
+
+    rows = [line for line in output.splitlines() if " python-venv:" in line]
+    assert len(rows) == 1, f"python-venv rows: {rows}"
+    (row,) = rows
+    assert row.lstrip().startswith("\u2717")
+    assert f"apt install python{sys.version_info.major}.{sys.version_info.minor}-venv" in row
+    assert status == 2
+
+
+@pytest.mark.parametrize("refuse", [False, True], ids=["passes", "mid-sequence-refusal"])
+def test_bootstrap_reports_mid_sequence_capacity_refusal(
+    monkeypatch: pytest.MonkeyPatch, refuse: bool
 ) -> None:
     _wire_current(monkeypatch)
-    base = DockerBuildRequest("runtime base", "base")
-    proxy = DockerBuildRequest("proxy", "proxy", BuildEstimateClass.THIN_OVERLAY)
-    monkeypatch.setattr(bootstrap, "host_capacity_requests", lambda _intent: (base,))
+    monkeypatch.setattr(bootstrap, "host_required_capacity_gib", lambda _intent: 35)
     monkeypatch.setattr(
-        bootstrap.host_sidecars,
-        "plan_image_builds",
-        lambda _intent, **_kwargs: (proxy,),
+        bootstrap.host_sidecars, "plan_image_builds", lambda _intent, **_kwargs: ("proxy",)
     )
     monkeypatch.setattr(bootstrap, "ensure_docker_build_capacity", lambda *_a, **_kw: None)
-    observed = []
+    observed: list[str] = []
 
-    def reconcile_images(_intent, *, capacity_plan, **_kwargs):
-        observed.append(capacity_plan)
+    def reconcile_images(_intent, **_kwargs):
+        assert "capacity_plan" not in _kwargs
+        observed.append("images")
+        if refuse:
+            raise DockerCapacityError("capacity refused")
         return LifecycleResult("booley-sandbox", "sha256:base", Status.CURRENT)
 
     def reconcile_sidecars(_policy, _intent, **kwargs):
-        observed.append(kwargs["capacity_plan"])
+        assert "capacity_plan" not in kwargs
+        observed.append("sidecars")
         return _current_sidecars()
 
     monkeypatch.setattr(bootstrap, "reconcile_images", reconcile_images)
     monkeypatch.setattr(bootstrap.host_sidecars, "reconcile_sidecars", reconcile_sidecars)
 
-    assert bootstrap.reconcile_bootstrap(Intent.ENSURE).exit_status == 0
-    assert [plan.requests for plan in observed] == [(base, proxy), (base, proxy)]
+    result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
+    assert result.exit_status == (2 if refuse else 0)
+    assert observed == (["images"] if refuse else ["images", "sidecars"])
+    if refuse:
+        assert result.findings[-1] == bootstrap.BootstrapFinding(
+            "image-capacity", bootstrap.BootstrapState.ERROR, "capacity refused"
+        )
 
 
-def test_unproxied_capacity_plan_omits_proxy_image(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("reaper_current", [True, False], ids=["reaper-current", "reaper-missing"])
+def test_unproxied_capacity_plan_omits_proxy_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reaper_current: bool
+) -> None:
     sidecars = bootstrap.host_sidecars
     plan_image_builds = sidecars.plan_image_builds
+    reconcile_sidecars = sidecars.reconcile_sidecars
     _wire_current(monkeypatch)
     monkeypatch.setattr(sidecars, "plan_image_builds", plan_image_builds)
-    monkeypatch.setattr(
-        bootstrap, "load_host_policy", lambda **_kwargs: SandboxHostPolicy(egress="unproxied")
+    policy = SandboxHostPolicy(egress="unproxied")
+    monkeypatch.setattr(bootstrap, "load_host_policy", lambda **_kwargs: policy)
+    docker = install_fake_docker(
+        tmp_path / "docker-bin",
+        monkeypatch,
+        {
+            "context inspect": (0, '"unix:///var/run/docker.sock"'),
+            "version": (0, "linux\tDocker Engine - Community"),
+            "info --format {{.ID}}": (0, "daemon-a"),
+        },
+        images={},
     )
-    # private: the sidecar adapter is the only Docker seam; there is no public factory to fake.
-    monkeypatch.setattr(
-        sidecars,
-        "_docker_adapter",
-        lambda: Mock(
-            run=Mock(return_value=subprocess.CompletedProcess([], 1, "", "No such image"))
-        ),
-    )
-    observed = []
+    if reaper_current:
+        monkeypatch.setenv(docker_capacity.SKIP_PREFLIGHT_ENV, "1")
+        seeded = reconcile_sidecars(policy, Intent.ENSURE)
+        monkeypatch.delenv(docker_capacity.SKIP_PREFLIGHT_ENV, raising=False)
+        assert seeded.ready, seeded.findings
+        assert sidecars.legacy.REAPER_IMAGE in docker.images
+        docker.forget_calls()
+    observed: list[int] = []
 
-    def refuse(*_args, **kwargs):
-        observed.extend(kwargs["remaining_plan"].requests)
+    def refuse(required_gib, **_kwargs):
+        observed.append(required_gib)
         raise DockerCapacityError("capacity refused")
 
     monkeypatch.setattr(bootstrap, "ensure_docker_build_capacity", refuse)
 
     result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
 
-    assert result.findings[-1].resource == "image-capacity"
-    assert [request.output_tag for request in observed] == [sidecars.legacy.REAPER_IMAGE], (
-        "the capacity plan must not charge the unused egress-proxy image"
-    )
+    assert any(sidecars.legacy.REAPER_IMAGE in args for args in docker.calls)
+    assert all(sidecars.legacy.PROXY_IMAGE not in args for args in docker.calls)
+    if reaper_current:
+        assert observed == []
+        assert result.exit_status == 0
+    else:
+        assert observed == [docker_capacity.THIN_OVERLAY_REQUIRED_GIB]
+        assert result.findings[-1].resource == "image-capacity"
 
 
-def test_noncanonical_install_stops_before_host_mutation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_noncanonical_install_stops_before_host_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bootstrap, "load_host_policy", lambda **_kwargs: SandboxHostPolicy())
     monkeypatch.setattr(
         bootstrap,
@@ -302,9 +356,7 @@ def test_check_only_rejects_qa_selection_flags(flag: str, capsys) -> None:
     assert "cannot be combined" in capsys.readouterr().out
 
 
-def test_opt_out_prunes_qa_before_failing_prerequisites(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_opt_out_prunes_qa_before_failing_prerequisites(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _wire_current(monkeypatch)
     monkeypatch.setattr(
         bootstrap,
@@ -330,7 +382,6 @@ def test_opt_out_prunes_qa_before_failing_prerequisites(
         "qa-skills",
         "git",
         "docker",
-        "vscode",
         "host-agent-cli",
     ]
 
@@ -372,9 +423,7 @@ def test_qa_selection_flags_order_and_status(
             raise error_type(selection_error)
 
     monkeypatch.setattr(
-        bootstrap_cli,
-        "register_host_installation",
-        lambda *_a, **_kw: observed.append("register"),
+        bootstrap_cli, "register_host_installation", lambda *_a, **_kw: observed.append("register")
     )
     monkeypatch.setattr(
         bootstrap_cli,
@@ -397,130 +446,6 @@ def test_qa_selection_flags_order_and_status(
     assert observed == events
     if selection_error:
         assert f"Cannot {events[-1]} QA skills: {selection_error}" in capsys.readouterr().out
-
-
-def test_qa_reconciliation_relinks_on_refresh_and_prunes_on_opt_out(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _wire_current(monkeypatch)
-    packaged = tmp_path / "packaged"
-    packaged.mkdir()
-    monkeypatch.setattr(bootstrap, "skills_dir", lambda: packaged)
-    observed: list[tuple[Path, frozenset[str], bool]] = []
-    recorded = Mock(return_value=Path("/qa"))
-    monkeypatch.setattr(bootstrap, "active_qa_source_root", recorded)
-
-    def reconcile(source, *, names, allow_retarget, **_kwargs):
-        observed.append((source, names, allow_retarget))
-        return ()
-
-    monkeypatch.setattr(bootstrap, "reconcile_host_qa_skills", reconcile)
-
-    calls = ((Intent.ENSURE, False), (Intent.REFRESH, False), (Intent.ENSURE, True))
-    for intent, opt_out in calls:
-        result = bootstrap.reconcile_bootstrap(intent, qa_opt_out=opt_out, include_images=False)
-        (finding,) = (item for item in result.findings if item.resource == "qa-skills")
-        assert finding.state is bootstrap.BootstrapState.CURRENT
-    assert observed == [
-        (Path("/qa"), bootstrap.QA_SKILL_NAMES, False),
-        (Path("/qa"), bootstrap.QA_SKILL_NAMES, True),
-        (packaged, frozenset(), False),
-    ]
-    assert recorded.call_count == 2  # opt-out never reads a possibly corrupt selection
-
-
-def _record_qa_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Record a complete source checkout in the current release's selection format."""
-    _wire_current(monkeypatch)
-    monkeypatch.setattr(bootstrap_cli, "register_host_installation", Mock())
-    root = tmp_path / "Booley"
-    root.mkdir()
-    (root / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
-    for name in bootstrap.QA_SKILL_NAMES:
-        (root / "qa" / name).mkdir(parents=True)
-        (root / "qa" / name / "SKILL.md").write_text("# QA\n")
-    home = tmp_path / "home"
-    monkeypatch.setattr(Path, "home", lambda: home)
-    for agent in (".agents", ".claude"):
-        (home / agent / "skills").mkdir(parents=True)
-    sample = Path(__file__).parents[1] / "runtime" / "fixtures" / "qa-selection-v1.json"
-    document = {**json.loads(sample.read_text()), "checkout_root": str(root)}
-    (home / ".agents" / "booley-qa-skills.json").write_text(json.dumps(document))
-    return root
-
-
-def test_enable_links_every_agent_folder_and_refuses_linked_worktree(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    root = _record_qa_checkout(tmp_path, monkeypatch)
-    selection = tmp_path / "home" / ".agents" / "booley-qa-skills.json"
-    (root / ".git").mkdir()  # primary checkout; branch, cleanliness and HEAD are not inspected
-    monkeypatch.chdir(root / "qa")
-    enable = SimpleNamespace(with_qa_skills=True)
-
-    assert bootstrap_cli.run_bootstrap(enable) == 0
-    recorded = selection.read_bytes()
-    assert json.loads(recorded) == {"checkout_root": str(root)}
-    for agent in (".agents", ".claude"):
-        for name in bootstrap.QA_SKILL_NAMES:
-            assert (tmp_path / "home" / agent / "skills" / name).resolve() == root / "qa" / name
-    (root / ".git").rmdir()
-    (root / ".git").write_text("gitdir: elsewhere\n")  # linked worktree links would dangle
-    assert bootstrap_cli.run_bootstrap(enable) == 2
-    assert "primary Booley source checkout" in capsys.readouterr().out
-    assert selection.read_bytes() == recorded
-
-
-@pytest.mark.parametrize("equivalent", [False, True])
-def test_force_does_not_adopt_unrecorded_qa_links(tmp_path, monkeypatch, capsys, equivalent):
-    require_symlinks(tmp_path)
-    skill = _record_qa_checkout(tmp_path, monkeypatch) / "qa" / "booley-qa-run"
-    if equivalent:
-        skill = shutil.copytree(skill, tmp_path / "copy" / "booley-qa-run")
-    link = tmp_path / "home" / ".agents" / "skills" / "booley-qa-run"
-    link.symlink_to(skill, target_is_directory=True)
-
-    assert bootstrap_cli.run_bootstrap(SimpleNamespace(force=True)) == 0
-    assert f"`{link}` is not Booley's" in capsys.readouterr().out
-    assert link.resolve() == skill.resolve()  # Windows readlink adds a \\?\ prefix
-    manifest = json.loads((link.parent / ".booley-qa-skill-links.json").read_text())
-    assert "booley-qa-run" not in manifest["links"]
-
-
-# "." moves the whole recorded checkout away; pyproject.toml carries its source marker.
-@pytest.mark.parametrize(
-    "missing", [".", "pyproject.toml", *(f"qa/{n}" for n in sorted(bootstrap.QA_SKILL_NAMES))]
-)
-@pytest.mark.parametrize("consumer", ["plain", "check-only", "init"])
-def test_missing_qa_source_warns_without_git(tmp_path, monkeypatch, consumer, missing) -> None:
-    root = _record_qa_checkout(tmp_path, monkeypatch)
-    bootstrap.reconcile_bootstrap(Intent.ENSURE)  # record owned QA links first
-    skills = tmp_path / "home" / ".agents" / "skills"
-
-    def entries() -> dict[Path, object]:  # realpath covers junctions; lower: Windows case drift
-        return {
-            f: f.read_bytes() if f.suffix == ".json" else os.path.realpath(f).lower()
-            for f in skills.iterdir()
-        }
-
-    owned = entries()
-    (root / missing).rename(tmp_path / "moved")
-    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=AssertionError("QA ran Git")))
-    result = {
-        "plain": lambda: bootstrap.reconcile_bootstrap(Intent.ENSURE),
-        "check-only": lambda: bootstrap.inspect_bootstrap(include_images=False),
-        # private: booley init would run Project Setup, far heavier than this check.
-        "init": lambda: init_cmd._reconcile_init_bootstrap(
-            init_cmd.InitContext(project_root=tmp_path), SimpleNamespace()
-        ),
-    }[consumer]()
-
-    assert len(owned) > len(bootstrap.QA_SKILL_NAMES)  # QA links plus their manifest
-    assert result is not None and result.exit_status == 0
-    qa = [finding for finding in result.findings if finding.resource == "qa-skills"]
-    assert [finding.state for finding in qa] == [bootstrap.BootstrapState.WARNING]
-    assert "--without-qa-skills" in qa[0].detail
-    assert entries() == owned  # a missing skill never prunes owned links
 
 
 @pytest.fixture
@@ -570,9 +495,7 @@ def test_public_adapter_recovers_before_registering_installation(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(
-        issuance_invalidation,
-        "shared_recovery_blocks_command",
-        lambda *, read_only: not read_only,
+        issuance_invalidation, "shared_recovery_blocks_command", lambda *, read_only: not read_only
     )
     monkeypatch.setattr(
         bootstrap_cli,
@@ -593,21 +516,22 @@ def test_public_adapter_recovers_before_registering_installation(
     assert "Recovered interrupted Sandbox host state" in capsys.readouterr().out
 
 
-def test_public_adapter_rejects_update_in_check_only(capsys):
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"update": True}, id="update"),
+        pytest.param({"source_checkout": Path("candidate-src")}, id="source-checkout"),
+    ],
+)
+def test_public_adapter_rejects_update_in_check_only(capsys, extra):
     status = bootstrap_cli.run_bootstrap(
-        SimpleNamespace(
-            force=False,
-            check_only=True,
-            verbose=False,
-            update=True,
-        )
+        SimpleNamespace(force=False, check_only=True, verbose=False, **extra)
     )
 
     assert status == 2
     assert "check-only" in capsys.readouterr().out
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX mode validation")
 @pytest.mark.parametrize("check_only", [True, False], ids=["check-only", "mutate"])
 def test_public_adapter_reports_unsafe_private_store(
     monkeypatch: pytest.MonkeyPatch,
@@ -641,7 +565,6 @@ def test_public_adapter_reports_unsafe_private_store(
     assert "Traceback" not in captured.err
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX mode validation")
 @pytest.mark.parametrize("layout", ["repaired-0700", "shared-xdg-0755"])
 def test_public_adapter_accepts_safe_private_store(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, layout: str
@@ -673,11 +596,7 @@ def test_public_adapter_reports_registration_failure(monkeypatch, capsys):
     )
 
     status = bootstrap_cli.run_bootstrap(
-        SimpleNamespace(
-            force=False,
-            check_only=False,
-            verbose=False,
-        )
+        SimpleNamespace(force=False, check_only=False, verbose=False)
     )
 
     assert status == 2
@@ -723,23 +642,17 @@ def test_skill_conflicts_name_each_entry_and_fix_in_bootstrap_and_doctor(
     ("failed_resource", "expected_calls"),
     [
         ("git", []),
-        ("vscode-dev-containers", ["vscode-dev-containers"]),
-        ("skills", ["vscode-dev-containers", "skills"]),
-        ("nangate45", ["vscode-dev-containers", "skills"]),
-        ("base-image", ["vscode-dev-containers", "skills", "nangate45", "base-image"]),
+        ("skills", ["skills"]),
+        ("nangate45", ["skills"]),
+        ("base-image", ["skills", "nangate45", "base-image"]),
     ],
 )
 def test_bootstrap_stops_after_each_failed_dependency(
-    monkeypatch: pytest.MonkeyPatch,
-    failed_resource: str,
-    expected_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch, failed_resource: str, expected_calls: list[str]
 ) -> None:
     calls = _wire_current(monkeypatch)
     wired_run = subprocess.run
-    failing_probe = {
-        "git": ("git", "--version"),
-        "vscode-dev-containers": ("code", "--list-extensions"),
-    }
+    failing_probe = {"git": ("git", "--version")}
 
     def run(argv, **kwargs):
         completed = wired_run(argv, **kwargs)
@@ -757,7 +670,6 @@ def test_bootstrap_stops_after_each_failed_dependency(
 
     breakers = {
         "git": lambda: monkeypatch.setattr(bootstrap.subprocess, "run", run),
-        "vscode-dev-containers": lambda: monkeypatch.setattr(bootstrap.subprocess, "run", run),
         "skills": lambda: monkeypatch.setattr(
             bootstrap,
             "reconcile_host_skills",
@@ -791,8 +703,7 @@ def test_bootstrap_stops_after_each_failed_dependency(
     ],
 )
 def test_parse_git_version_is_strict_capability_evidence(
-    version_line: str,
-    expected: tuple[int, int, int] | None,
+    version_line: str, expected: tuple[int, int, int] | None
 ) -> None:
     assert bootstrap.parse_git_version(version_line) == expected
 
@@ -851,22 +762,12 @@ _PROBE_ROWS = [
         info=subprocess.TimeoutExpired("docker", 10),
     ),
     _row("daemon-oserror", "docker", _ERROR, ("cannot contact",), info=OSError("denied")),
-    _row("vscode-path-command", "vscode", _CURRENT, "codium available", command="/usr/bin/codium"),
     _row(
-        "vscode-gui-app",
-        "vscode",
-        _CURRENT,
-        ("Visual Studio Code.app",),
-        command=None,
-        app=Path("Visual Studio Code.app"),
-    ),
-    _row(
-        "vscode-no-editor",
-        "vscode",
+        "daemon-silent",
+        "docker",
         _ERROR,
-        ("compatible editor is required",),
-        command=None,
-        app=None,
+        "Docker daemon is not running or accessible",
+        info=(1, "", ""),
     ),
     _row(
         "agent-cli-none",
@@ -882,8 +783,6 @@ _PROBE_ROWS = [
 
 @pytest.mark.parametrize(("setup", "resource", "state", "expected"), _PROBE_ROWS)
 def test_prerequisite_probe_findings(monkeypatch, tmp_path, setup, resource, state, expected):
-    from booley.config import editor
-
     _inspection_environment(monkeypatch, tmp_path)
     missing = setup.get("missing", ())
     monkeypatch.setattr(
@@ -901,13 +800,6 @@ def test_prerequisite_probe_findings(monkeypatch, tmp_path, setup, resource, sta
         return subprocess.CompletedProcess(argv, *reply)
 
     monkeypatch.setattr(bootstrap.subprocess, "run", run)
-    for key, resolver in (
-        ("command", "resolve_editor_management_command"),
-        ("app", "resolve_editor_install"),
-    ):
-        if key in setup:
-            monkeypatch.setattr(editor, resolver, lambda value=setup[key]: value)
-
     result = bootstrap.inspect_bootstrap(include_images=False)
 
     finding = next(item for item in result.findings if item.resource == resource)
@@ -917,153 +809,6 @@ def test_prerequisite_probe_findings(monkeypatch, tmp_path, setup, resource, sta
     else:
         for fragment in expected:
             assert fragment in finding.detail
-
-
-def _editor_replies(monkeypatch: pytest.MonkeyPatch, *replies) -> list[list[str]]:
-    """Answer ``/fake/code`` calls in order with ``(rc, stdout, stderr)`` or an exception."""
-    seen: list[list[str]] = []
-    pending = iter(replies)
-    wired_run = subprocess.run
-
-    def run(argv, **kwargs):
-        if argv[0] != "/fake/code":
-            return wired_run(argv, **kwargs)
-        seen.append(argv[1:])
-        reply = next(pending)
-        if isinstance(reply, BaseException):
-            raise reply
-        return subprocess.CompletedProcess(argv, *reply)
-
-    monkeypatch.setattr(bootstrap.subprocess, "run", run)
-    return seen
-
-
-_EXTENSION = bootstrap.DEV_CONTAINERS_EXTENSION_ID
-_LISTING = ["--list-extensions"]
-_OTHER = (0, "ms-python.python\n", "")
-_INSTALLED = (0, "", "")
-_OFFLINE = (1, "", "marketplace offline\n")
-
-
-@pytest.mark.parametrize(
-    ("intent", "replies", "state", "expected", "argv"),
-    [
-        pytest.param(
-            Intent.CHECK,
-            [(0, "MS-VSCODE-REMOTE.REMOTE-CONTAINERS\n", "")],
-            bootstrap.BootstrapState.CURRENT,
-            (_EXTENSION,),
-            [_LISTING],
-            id="current-any-case",
-        ),
-        pytest.param(
-            Intent.CHECK,
-            [_OTHER],
-            bootstrap.BootstrapState.PENDING,
-            (_EXTENSION,),
-            [_LISTING],
-            id="check-pending-no-install",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, _INSTALLED, (0, f"{_EXTENSION}\n", "")],
-            bootstrap.BootstrapState.CHANGED,
-            (_EXTENSION,),
-            [_LISTING, ["--install-extension", _EXTENSION, "--force"], _LISTING],
-            id="install-and-verify",
-        ),
-        pytest.param(
-            Intent.ENSURE, [_OFFLINE], _ERROR, ("marketplace offline",), None, id="list-fails"
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, _OFFLINE],
-            _ERROR,
-            "Dev Containers extension installation failed: marketplace offline",
-            None,
-            id="install-fails",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [subprocess.TimeoutExpired("code", 30)],
-            _ERROR,
-            ("within 30 seconds",),
-            None,
-            id="list-timeout",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [OSError("denied")],
-            _ERROR,
-            ("cannot inspect",),
-            None,
-            id="list-oserror",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, subprocess.TimeoutExpired("code", 120)],
-            _ERROR,
-            ("within 120 seconds",),
-            None,
-            id="install-timeout",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, OSError("denied")],
-            _ERROR,
-            ("cannot install",),
-            None,
-            id="install-oserror",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, _INSTALLED, _OTHER],
-            _ERROR,
-            ("did not report the extension",),
-            None,
-            id="verify-missing",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, _INSTALLED, OSError("verification denied")],
-            _ERROR,
-            ("verification denied",),
-            None,
-            id="verify-oserror",
-        ),
-    ],
-)
-def test_dev_containers_reconciliation(monkeypatch, intent, replies, state, expected, argv):
-    _wire_current(monkeypatch)
-    seen = _editor_replies(monkeypatch, *replies)
-
-    result = bootstrap.reconcile_bootstrap(intent, include_images=False)
-
-    finding = next(item for item in result.findings if item.resource == "vscode-dev-containers")
-    assert finding.state is state
-    if isinstance(expected, str):
-        assert finding.detail == expected
-    else:
-        assert all(fragment in finding.detail for fragment in expected)
-    if argv is not None:
-        assert seen == argv
-
-
-def test_dev_containers_need_an_extension_management_command(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from booley.config import editor
-
-    calls = _wire_current(monkeypatch)
-    monkeypatch.setattr(editor, "resolve_editor_management_command", lambda: None)
-    monkeypatch.setattr(editor, "resolve_editor_install", lambda: Path("Visual Studio Code.app"))
-
-    result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
-
-    assert result.findings[-1].resource == "vscode-dev-containers"
-    assert result.findings[-1].state is _ERROR
-    assert "management command" in result.findings[-1].detail
-    assert calls == []
 
 
 _CONFLICT = _skill_event("conflict", "`x` is not Booley's")
@@ -1199,7 +944,6 @@ def test_nangate_finding(monkeypatch, intent, issues, fetch_error, config_error,
         assert all(fragment in finding.detail for fragment in expected)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows mode bits do not describe ACLs")
 def test_nangate_reconciliation_hardens_config_for_existing_cache(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
@@ -1412,10 +1156,13 @@ def test_cli_bootstrap_registers_persistent_wheel_venv(tmp_path, monkeypatch, up
     monkeypatch.setattr(
         issuance_invalidation, "shared_recovery_blocks_command", lambda **_kwargs: False
     )
+    reconcile_kwargs: list[dict[str, object]] = []
     monkeypatch.setattr(
         bootstrap_cli,
         "reconcile_bootstrap",
-        lambda intent, **_kwargs: bootstrap.BootstrapResult(intent, ()),
+        lambda intent, **kwargs: (
+            reconcile_kwargs.append(kwargs) or bootstrap.BootstrapResult(intent, ())
+        ),
     )
     if update:
         from dataclasses import replace
@@ -1424,9 +1171,24 @@ def test_cli_bootstrap_registers_persistent_wheel_venv(tmp_path, monkeypatch, up
         host_install._write_identity(
             replace(identity, revision="old"), host_install.host_installation_path()
         )
-    assert bootstrap_cli.run_bootstrap(SimpleNamespace(update=update)) == 0
+    checkout = tmp_path / "src"
+    assert (
+        bootstrap_cli.run_bootstrap(SimpleNamespace(update=update, source_checkout=checkout)) == 0
+    )
+    assert reconcile_kwargs[-1].get("source_checkout") == checkout
+    assert bootstrap_cli.run_bootstrap(SimpleNamespace(update=update, source_checkout="")) == 2
     assert host_install.load_host_installation() == identity
     assert host_install.host_install_error(source) is None
+
+
+def test_reconcile_bootstrap_forwards_source_checkout_to_image_reconcile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    image_kwargs: list[dict[str, object]] = []
+    _wire_current(monkeypatch, image_kwargs=image_kwargs)
+    result = bootstrap.reconcile_bootstrap(Intent.ENSURE, source_checkout=tmp_path)
+    assert result.exit_status == 0
+    assert image_kwargs == [{"verbose": False, "source_checkout": tmp_path}]
 
 
 @pytest.mark.parametrize("intent", [Intent.CHECK, Intent.ENSURE])
@@ -1501,6 +1263,7 @@ def test_cli_invalid_registration_never_prints_update_success(
     if failure == "empty-revision":
         assert "revision" in output
         assert "complete source checkout" in output
+        assert "CONTRIBUTING.md#building-a-candidate-wheel" in output
         assert state.read_bytes() == before
         assert host_install.load_host_installation(state) == identity
     else:
@@ -1511,9 +1274,8 @@ def test_cli_invalid_registration_never_prints_update_success(
 # These CLI regressions isolate external state while retaining real registration,
 # skill planning, cache validation, and sidecar orchestration.
 def _inspection_environment(monkeypatch, tmp_path, *, recorded=True, skills_current=False):
-    from booley.config import editor
-
     # Other modules' check-only tests call this helper: route the probes in any of them.
+    set_importable(monkeypatch, ensurepip=True)
     route_bounded_capture_through_subprocess_run(monkeypatch, bootstrap)
     home = tmp_path / "home"
     home.mkdir()
@@ -1524,8 +1286,12 @@ def _inspection_environment(monkeypatch, tmp_path, *, recorded=True, skills_curr
     monkeypatch.setattr(
         issuance_invalidation, "shared_recovery_blocks_command", lambda **_kwargs: False
     )
-    monkeypatch.setattr(editor, "resolve_editor_management_command", lambda: "/fake/code")
-    monkeypatch.setattr(bootstrap.shutil, "which", lambda name: "/fake/" + name)
+    real_which = shutil.which  # the Windows fake's launcher shim looks docker up with path=
+    monkeypatch.setattr(
+        bootstrap.shutil,
+        "which",
+        lambda name, **where: real_which(name, **where) if where else "/fake/" + name,
+    )
     if skills_current:
         bootstrap.reconcile_host_skills(source, dry_run=False, allow_retarget=True)
     calls = []
@@ -1536,9 +1302,16 @@ def _inspection_environment(monkeypatch, tmp_path, *, recorded=True, skills_curr
     monkeypatch.setattr(bootstrap, "reconcile_images", lambda *_a, **_kw: base)
     cache = _inspection_cache(monkeypatch, tmp_path)
 
-    docker = _InspectionDocker()
-    # private: the sidecar adapter is the only Docker seam; there is no public factory to fake.
-    monkeypatch.setattr(bootstrap.host_sidecars, "_docker_adapter", lambda: docker)
+    docker = install_fake_docker(
+        tmp_path.with_name(tmp_path.name + "-docker"),  # outside the snapshotted tree
+        monkeypatch,
+        {
+            "": (2, "fake docker: a check-only inspection runs only inspect calls"),
+            "version": (0, "linux\tDocker Engine"),
+            "context inspect": (0, '"unix:///var/run/docker.sock"'),
+            "inspect": (1, "Error: No such object"),
+        },
+    )
     return SimpleNamespace(
         home=home,
         identity_path=path,
@@ -1560,19 +1333,12 @@ def _inspection_installation(monkeypatch, tmp_path, recorded):
     (source / "example").mkdir(parents=True)
     (source / "example" / "SKILL.md").write_text("# Example\n", encoding="utf-8")
     identity = host_install.HostInstallationIdentity(
-        1,
-        "/opt/bin/booley",
-        "/opt/bin/python",
-        "/opt/site-packages",
-        "1.0",
-        "abc123",
-        "f" * 64,
+        1, "/opt/bin/booley", "/opt/bin/python", "/opt/site-packages", "1.0", "abc123", "f" * 64
     )
     # private: the eligibility gate reads the interpreter's install layout; no public seam.
     monkeypatch.setattr(host_install, "_eligibility_error", lambda _source: None)
     monkeypatch.setattr(host_install, "current_host_installation", lambda _source: identity)
     monkeypatch.setattr(bootstrap, "skills_dir", lambda: source)
-    monkeypatch.setattr(bootstrap, "active_qa_source_root", lambda: None)
     monkeypatch.setattr(bootstrap, "load_host_policy", lambda **_kwargs: SandboxHostPolicy())
     path = host_install.host_installation_path()
     if recorded:
@@ -1600,39 +1366,13 @@ def _inspection_cache(monkeypatch, tmp_path):
 def _inspection_subprocess(calls):
     def run(command, **kwargs):
         assert kwargs.get("timeout")
-        assert not any(arg in command for arg in ("--install-extension", "build", "pull", "run"))
+        forbidden = ("--list-extensions", "--install-extension", "build", "pull", "run")
+        assert not any(arg in command for arg in forbidden)
         calls.append(command)
         output = "git version 2.48.0" if command[0].endswith("git") else "available"
-        if "--list-extensions" in command:
-            output = ""
         return subprocess.CompletedProcess(command, 0, output, "")
 
     return run
-
-
-class _InspectionDocker:
-    def __init__(self):
-        self.failure = None
-        self.calls = []
-
-    def run(self, args, *, timeout=30):
-        assert timeout
-        assert "inspect" in args, args
-        self.calls.append(args)
-        resource = (
-            "proxy-image"
-            if args[2] == bootstrap.host_sidecars.legacy.PROXY_IMAGE
-            else "reaper-image"
-            if args[2] == bootstrap.host_sidecars.legacy.REAPER_IMAGE
-            else "network"
-            if args[0] == "network"
-            else "proxy"
-            if args[2] == bootstrap.host_sidecars.legacy.PROXY_CONTAINER
-            else "reaper"
-        )
-        if resource == self.failure:
-            raise bootstrap.host_sidecars.SidecarError("access denied " + resource)
-        return subprocess.CompletedProcess(args, 1, "", "No such object")
 
 
 def _run_inspection(capsys):
@@ -1641,13 +1381,18 @@ def _run_inspection(capsys):
     return status, output
 
 
+def _assert_inspect_only(docker):
+    """A check-only run asks Docker only to inspect: no call may change the host."""
+    assert docker.calls
+    for call in docker.calls:
+        assert call[0] == "version" or "inspect" in call[:2], call
+
+
 def _assert_complete(output):
     for resource in (
         "host-config",
         "git",
         "docker",
-        "vscode",
-        "vscode-dev-containers",
         "skills",
         "nangate45",
         "base-image",
@@ -1659,6 +1404,7 @@ def _assert_complete(output):
         "host-install",
     ):
         assert f" {resource}:" in output, f"missing resource {resource}"
+    assert " vscode" not in output
 
 
 def _tree_snapshot(root):
@@ -1678,7 +1424,7 @@ def _snapshot_bytes(path, reader=Path.open):
 
 
 def test_check_only_fresh_config_reports_all_pending_without_writes(monkeypatch, tmp_path, capsys):
-    _inspection_environment(monkeypatch, tmp_path, recorded=False)
+    environment = _inspection_environment(monkeypatch, tmp_path, recorded=False)
     before = _tree_snapshot(tmp_path)
     status, output = _run_inspection(capsys)
     assert status == 1, "fresh eligible wheel must be pending"
@@ -1687,6 +1433,7 @@ def test_check_only_fresh_config_reports_all_pending_without_writes(monkeypatch,
         if "  +  " in line:
             assert "booley bootstrap" in line
     assert _tree_snapshot(tmp_path) == before
+    _assert_inspect_only(environment.docker)
 
 
 def _deny_cache_read(monkeypatch, environment):
@@ -1705,20 +1452,15 @@ def _deny_cache_read(monkeypatch, environment):
     monkeypatch.setattr(Path, "open", denied)
 
 
-@pytest.mark.parametrize(
-    "resource",
-    ["host-install", "git", "vscode-dev-containers", "skills", "nangate45", "base-image"],
-)
+@pytest.mark.parametrize("resource", ["host-install", "git", "skills", "nangate45", "base-image"])
 def test_check_only_continues_after_resource_error(monkeypatch, tmp_path, capsys, resource):
     environment = _inspection_environment(monkeypatch, tmp_path)
     if resource == "host-install":
         environment.identity_path.write_text("{invalid", encoding="utf-8")
-    elif resource in {"git", "vscode-dev-containers"}:
+    elif resource == "git":
 
         def failed(command, **kwargs):
-            if (resource == "git" and command[0].endswith("git")) or (
-                resource == "vscode-dev-containers" and "--list-extensions" in command
-            ):
+            if command[0].endswith("git"):
                 return subprocess.CompletedProcess(command, 1, "", "probe denied")
             return environment.run(command, **kwargs)
 
@@ -1805,7 +1547,7 @@ def test_check_only_pending_recovery_lists_resources_without_recovering(
 
 
 def test_check_only_recovery_error_preserves_other_findings(monkeypatch, tmp_path, capsys):
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     _inspection_environment(monkeypatch, tmp_path)
 
@@ -1820,20 +1562,6 @@ def test_check_only_recovery_error_preserves_other_findings(monkeypatch, tmp_pat
     _assert_complete(output)
     assert status == 2
     assert "restore permissions" in output
-
-
-def test_complete_inspection_never_takes_lock_or_registers(monkeypatch, tmp_path, capsys):
-    _inspection_environment(monkeypatch, tmp_path, recorded=False)
-
-    def forbidden(*_args, **_kwargs):
-        pytest.fail("read-only inspection attempted mutation")
-
-    monkeypatch.setattr(bootstrap_cli, "host_lifecycle_lock", forbidden)
-    monkeypatch.setattr(bootstrap_cli, "register_host_installation", forbidden)
-    monkeypatch.setattr(bootstrap.nangate_pdk, "fetch", forbidden)
-    monkeypatch.setattr(bootstrap.nangate_pdk, "secure_config_dir_for_cache", forbidden)
-    status, _output = _run_inspection(capsys)
-    assert status == 1
 
 
 def test_complete_inspection_missing_docker_does_not_execute_it(monkeypatch, tmp_path, capsys):
@@ -1875,24 +1603,18 @@ def test_complete_inspection_all_current_and_warning_only(monkeypatch, tmp_path)
     (environment.cache / "member").write_bytes(b"ok")
     (environment.cache / nangate_pdk.LICENSE_FILENAME).write_bytes(b"license")
 
-    def current_extensions(command, **kwargs):
-        if "--list-extensions" in command:
-            return subprocess.CompletedProcess(
-                command, 0, bootstrap.DEV_CONTAINERS_EXTENSION_ID, ""
-            )
-        return environment.run(command, **kwargs)
-
-    monkeypatch.setattr(bootstrap.subprocess, "run", current_extensions)
     result = bootstrap.inspect_bootstrap(include_images=False)
     assert result.exit_status == 0
+    assert not [f.resource for f in result.findings if "vscode" in f.resource]
     assert not any("image" in finding.resource for finding in result.findings)
-    monkeypatch.setattr(
+    monkeypatch.setattr(  # no VS Code and no agent CLI on this host
         bootstrap.shutil,
         "which",
-        lambda name: None if name in {"claude", "codex"} else "/fake/" + name,
+        lambda name: "/fake/" + name if name in {"git", "docker"} else None,
     )
     result = bootstrap.inspect_bootstrap(include_images=False)
     assert result.exit_status == 0
+    assert not [f.resource for f in result.findings if "vscode" in f.resource]
     assert [f.state for f in result.findings if f.resource == "host-agent-cli"] == [
         bootstrap.BootstrapState.WARNING
     ]

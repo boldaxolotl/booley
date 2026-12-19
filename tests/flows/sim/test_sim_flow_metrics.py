@@ -15,10 +15,23 @@ import pytest
 
 from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record.serial_execution import observation_document
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.codec import canonical_json_bytes
+from booley.flows.sim.record.coordinator import (
+    NewSimulationRecordRunRequest,
+    SimulationRecord,
+    SimulationRecordPolicy,
+)
+from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
+from booley.flows.sim.record.store_records import observation_document
 from booley.flows.sim.request import SimRequest
-from booley.flows.sim.verilator_coverage import SimulationRunResult
-from tests.flows.sim.simulation_record_test_support import _observation, _simulation_outcome
+from booley.flows.sim.verilator_coverage import SimulationBuildResult, SimulationRunResult
+from tests.flows.sim.simulation_record_test_support import (
+    _admission,
+    _coverage_simulation_record_plan,
+    _observation,
+    _simulation_outcome,
+)
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 
@@ -93,9 +106,7 @@ def test_failing_test_runs_keep_their_names_and_first_failure_line(tmp_path: Pat
     assert simulation_report_metric_values(json.loads(json.dumps(stored)))["sim_0"] == values
 
 
-def test_inconclusive_test_counts_as_failed_and_its_cycles_are_not_a_value(
-    tmp_path: Path,
-) -> None:
+def test_inconclusive_test_counts_as_failed_and_its_cycles_are_not_a_value(tmp_path: Path) -> None:
     from booley.flows.sim.metrics import simulation_flow_metrics
 
     outcome = _simulation_outcome(
@@ -141,17 +152,18 @@ def test_test_run_without_a_cycle_count_gives_no_value(tmp_path: Path) -> None:
 
 def test_incomplete_simulation_record_produces_no_metrics(tmp_path: Path) -> None:
     from booley.flows.metric_declarations import MetricsUnavailableError
-    from booley.flows.sim.metrics import simulation_flow_metrics
+    from booley.flows.sim.metrics import sim_table_metrics, simulation_flow_metrics
 
     outcome = _simulation_outcome(tmp_path, [_row("reset")], complete=False)
 
-    with pytest.raises(MetricsUnavailableError, match="did not finish"):
-        simulation_flow_metrics(outcome)
+    for measure in (simulation_flow_metrics, sim_table_metrics):
+        with pytest.raises(MetricsUnavailableError, match="did not finish"):
+            measure(outcome)
 
 
 def test_infrastructure_failure_produces_no_metrics(tmp_path: Path) -> None:
     from booley.flows.metric_declarations import MetricsUnavailableError
-    from booley.flows.sim.metrics import simulation_flow_metrics
+    from booley.flows.sim.metrics import sim_table_metrics, simulation_flow_metrics
 
     outcome = _simulation_outcome(
         tmp_path,
@@ -167,17 +179,16 @@ def test_infrastructure_failure_produces_no_metrics(tmp_path: Path) -> None:
         ],
     )
 
-    with pytest.raises(MetricsUnavailableError, match="count") as raised:
-        simulation_flow_metrics(outcome)
-    assert "(build crashed)" in str(raised.value)  # the first errored Test Run's reason
+    for measure in (simulation_flow_metrics, sim_table_metrics):
+        with pytest.raises(MetricsUnavailableError, match="count") as raised:
+            measure(outcome)
+        assert "(build crashed)" in str(raised.value)  # the first errored Test Run's reason
 
 
-def test_cocotb_import_failure_produces_no_metrics_and_names_the_module(
-    tmp_path: Path,
-) -> None:
+def test_cocotb_import_failure_produces_no_metrics_and_names_the_module(tmp_path: Path) -> None:
     from booley.flows.metric_declarations import MetricsUnavailableError
     from booley.flows.sim.backends.cocotb_results import IMPORT_FAILURE_PREFIX
-    from booley.flows.sim.metrics import simulation_flow_metrics
+    from booley.flows.sim.metrics import sim_table_metrics, simulation_flow_metrics
 
     reason = f"{IMPORT_FAILURE_PREFIX} 'tb_top': ModuleNotFoundError: No module named 'pyuvm'"
     outcome = _simulation_outcome(
@@ -186,8 +197,9 @@ def test_cocotb_import_failure_produces_no_metrics_and_names_the_module(
         required=("silent",),
     )
 
-    with pytest.raises(MetricsUnavailableError, match=r"tb_top.*pyuvm"):
-        simulation_flow_metrics(outcome)
+    for measure in (simulation_flow_metrics, sim_table_metrics):
+        with pytest.raises(MetricsUnavailableError, match=r"tb_top.*pyuvm"):
+            measure(outcome)
 
 
 # ---- coverage runs ----------------------------------------------------------------------
@@ -232,37 +244,39 @@ class _TimedOutCoverageExecution(_MixedCoverageExecution):
     def run(self, request: Any) -> SimulationRunResult:
         result = super().run(request)
         if request.test.name == "wrap":
-            return SimulationRunResult("timeout", termination="timeout")
+            return SimulationRunResult("timeout", termination="timeout", cycles=self.cycles)
         return result
 
 
 def _coverage_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution: Any) -> Any:
-    """Run ``sim --coverage`` on a two-test Target and return its Simulation Record outcome."""
+    """Run ``sim --coverage`` on a two-test Target; return its record outcome and report detail."""
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     project(tmp_path)
     data = tmp_path / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
     flow = SimulateFlow(coverage_execution=lambda *_args: execution)
-    flow.execute(
+    result = flow.execute(
         SimRequest(
             target="sim_0", work_dir=tmp_path, coverage=True, report_dir=tmp_path / "reports"
         )
     )
     # Private seam: the outcome is read before the Flow publishes it; the public result carries only the rendered report.
-    (outcome,) = flow._simulation_record_outcomes
-    return outcome
+    outcome = next(iter(flow._simulation_record_outcomes), None)
+    return outcome, json.loads(json.dumps(result.outcome.detail))
 
 
 def test_coverage_run_returns_coverage_percents_with_simulation_metrics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.flows.sim.metrics import simulation_flow_metrics
+    from booley.flows.sim.metrics import coverage_run_sim_metric_values, simulation_flow_metrics
 
-    outcome = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution())
+    outcome, detail = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution(cycles=40))
 
     values = simulation_flow_metrics(outcome)
 
+    observed = [(row["test_run"], row["cycle_count"]) for row in outcome.observations]
+    assert observed == [("reset@1", 40), ("wrap@1", 40)]
     assert values.plain == {
         "tests_failed": 0,
         "tests_total": 2,
@@ -273,21 +287,95 @@ def test_coverage_run_returns_coverage_percents_with_simulation_metrics(
         "toggle_coverage": 200 / 3,
         "cover_property_coverage": 20.0,
     }
-    assert values.per_test == {}  # a coverage run observes no Cycle Count
+    assert values.per_test == {}  # the coverage table declares no Cycle Count
+    sim = coverage_run_sim_metric_values(detail)["sim_0"]
+    assert sim.plain == {"tests_failed": 0, "tests_total": 2}
+    assert sim.per_test == {"cycle_count": {"reset@1": 40, "wrap@1": 40}}
 
 
 def test_coverage_run_with_timed_out_test_keeps_simulation_metrics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.flows.sim.metrics import simulation_flow_metrics
+    from booley.flows.sim.metrics import coverage_run_sim_metric_values, simulation_flow_metrics
 
-    outcome = _coverage_outcome(tmp_path, monkeypatch, _TimedOutCoverageExecution())
+    outcome, detail = _coverage_outcome(
+        tmp_path, monkeypatch, _TimedOutCoverageExecution(cycles=40)
+    )
 
     values = simulation_flow_metrics(outcome)
 
+    observed = [(row["test_run"], row["cycle_count"]) for row in outcome.observations]
+    assert observed == [("reset@1", 40), ("wrap@1", None)]
     # Collection fails after a timeout: no coverage value, but the failing test is a value.
     assert values.plain == {"tests_failed": 1, "tests_total": 2}
-    assert values.counted_items == {"tests_failed": ["wrap@1: coverage simulation timeout"]}
+    assert values.counted_items == {"tests_failed": ["wrap@1"]}
+    sim = coverage_run_sim_metric_values(detail)["sim_0"]
+    assert sim.plain == values.plain
+    assert sim.per_test == {"cycle_count": {"reset@1": 40}}  # the timed-out run has no count
+    assert sim.counted_items == values.counted_items
+
+
+def test_a_coverage_collector_error_keeps_the_sim_table_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.metric_declarations import MetricsUnavailable
+    from booley.flows.sim.metrics import (
+        coverage_run_sim_metric_values,
+        simulation_report_metric_values,
+    )
+
+    execution = _MixedCoverageExecution(cycles=40, missing=True)
+    _, detail = _coverage_outcome(tmp_path, monkeypatch, execution)
+
+    coverage = simulation_report_metric_values(detail)["sim_0"]
+    assert isinstance(coverage, MetricsUnavailable)
+    assert coverage.reason.startswith("the coverage collection did not complete")
+    sim = coverage_run_sim_metric_values(detail)["sim_0"]
+    assert sim.plain == {"tests_failed": 0, "tests_total": 2}
+    assert sim.per_test == {"cycle_count": {"reset@1": 40, "wrap@1": 40}}
+
+
+class _FailedBuildCoverageExecution(_MixedCoverageExecution):
+    def build(self, request: Any) -> SimulationBuildResult:
+        return SimulationBuildResult(False, "%Error: coverage instrumentation failed")
+
+
+class _InfrastructureCoverageExecution(_MixedCoverageExecution):
+    def run(self, request: Any) -> SimulationRunResult:
+        return SimulationRunResult("inconclusive", infrastructure_error=True)
+
+
+@pytest.mark.parametrize(
+    ("execution", "why"),
+    [
+        pytest.param(
+            _FailedBuildCoverageExecution,
+            "the coverage-instrumented build failed, so no Test Run ran: "
+            "%Error: coverage instrumentation failed",
+            id="build-failure",
+        ),
+        # The abort leaves the Simulation Record unfinished: no entry for either table.
+        pytest.param(_InfrastructureCoverageExecution, None, id="infrastructure-error"),
+    ],
+)
+def test_a_coverage_run_without_a_verdict_gives_the_sim_table_no_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution: type, why: str | None
+) -> None:
+    from booley.flows.metric_declarations import MetricsUnavailable
+    from booley.flows.sim.metrics import (
+        coverage_run_sim_metric_values,
+        simulation_report_metric_values,
+    )
+
+    _, detail = _coverage_outcome(tmp_path, monkeypatch, execution())
+
+    coverage = simulation_report_metric_values(detail)
+    sim = coverage_run_sim_metric_values(detail)
+    if why is None:
+        assert (coverage, sim) == ({}, {})
+        return
+    assert isinstance(coverage["sim_0"], MetricsUnavailable)
+    assert sim["sim_0"] == MetricsUnavailable(why)
 
 
 def test_boolean_cycle_count_gives_no_value(tmp_path: Path) -> None:
@@ -306,8 +394,233 @@ def test_unreadable_coverage_record_produces_no_metrics(
     from booley.flows.metric_declarations import MetricsUnavailableError
     from booley.flows.sim.metrics import coverage_record_path, simulation_flow_metrics
 
-    outcome = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution())
+    outcome, _ = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution())
     coverage_record_path(outcome).write_bytes(b"{ not json")
 
     with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
         simulation_flow_metrics(outcome)
+
+
+def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) -> None:
+    from booley.flows.sim.acceptance import publish_simulation_record_projections
+    from booley.flows.sim.metrics import simulation_flow_metrics
+    from booley.flows.sim.record import SimulationRecordOutcomeView
+
+    plan, target = _coverage_simulation_record_plan(tmp_path)
+    execution = _TimedOutCoverageExecution(cycles=40)
+    record = SimulationRecord(
+        CoverageAggregateExecutor(
+            plans={target.handle.identity: target}, execution_factory=lambda *_args: execution
+        )
+    )
+    invocation = tmp_path / "reports" / "1"
+    invocation.mkdir(parents=True)
+    policy = SimulationRecordPolicy()
+    first = record.run(
+        NewSimulationRecordRunRequest(
+            plan, tmp_path, invocation.parent, policy, invocation, _admission()
+        )
+    )
+    assert [row["detail"]["reason"] for row in first.observations] == ["", ""]
+    # Rewrite the Result as a run before this wording change stored it.
+    store = SimulatorBundleStore(invocation / "targets/sim_0/record")
+    sim_json = invocation / "targets/sim_0/simulation.json"
+    cp_doc = json.loads(sim_json.read_text(encoding="utf-8"))
+    cp_obs = cp_doc["checkpoint"]["work_item_states"][1]["result"]["observations"][0]["detail"]
+    cp_obs["reason"] = "coverage simulation timeout"
+    cp_obs["retired_member"] = {"kept": True}
+    sim_json.write_bytes(canonical_json_bytes(cp_doc))
+
+    stored = record.run(
+        NewSimulationRecordRunRequest(
+            plan,
+            tmp_path,
+            invocation.parent,
+            policy,
+            record_directory=store.root,
+            invocation_directory=invocation,
+            admission=_admission(),
+        )
+    )
+    publish_simulation_record_projections((stored,))
+
+    assert stored.complete is True
+    assert stored.aggregate_grade == first.aggregate_grade
+    reasons = [row["detail"]["reason"] for row in stored.observations]
+    assert reasons == ["", "coverage simulation timeout"]
+    view = SimulationRecordOutcomeView(stored)
+    assert [
+        (o.test, o.seed, o.execution.value, o.reason, o.termination, o.build_stage)
+        for o in view.observations
+    ] == [
+        ("reset", None, "completed", "", None, None),
+        ("wrap", None, "timeout", "coverage simulation timeout", None, None),
+    ]
+    assert view.observations[1].document["detail"]["retired_member"] == {"kept": True}
+    assert view.target.selector == "sim_0" and view.coverage_reference is not None
+    assert simulation_flow_metrics(stored).counted_items == {
+        "tests_failed": ["wrap: coverage simulation timeout"]
+    }
+
+
+def test_coverage_metrics_authenticate_against_completed_sibling_simulation_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.metric_declarations import MetricsUnavailableError
+    from booley.flows.sim.metrics import coverage_record_path, simulation_flow_metrics
+
+    outcome, _ = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution(cycles=40))
+    target_dir = coverage_record_path(outcome).parent
+    sim_json = target_dir / "simulation.json"
+
+    assert simulation_flow_metrics(outcome).plain["toggle_coverage"] == 200 / 3
+
+    # Rejects incomplete sibling simulation.json.
+    sim_raw = sim_json.read_bytes()
+    incomplete = json.loads(sim_raw)
+    incomplete["complete"] = False
+    sim_json.write_bytes(canonical_json_bytes(incomplete))
+    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
+        simulation_flow_metrics(outcome)
+
+    # Rejects tampered checkpoint evidence in sibling simulation.json.
+    tampered = json.loads(sim_raw)
+    tampered["checkpoint"]["work_item_states"][-1]["result"]["evidence"][0]["sha256"] = (
+        "sha256:" + "0" * 64
+    )
+    sim_json.write_bytes(canonical_json_bytes(tampered))
+    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
+        simulation_flow_metrics(outcome)
+
+    # Rejects missing sibling simulation.json.
+    sim_json.unlink()
+    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
+        simulation_flow_metrics(outcome)
+
+
+def test_custom_sim_metrics_emitted_for_passing_runs_only(tmp_path: Path) -> None:
+    from booley.flows.metric_declarations import Better, metrics_document, metrics_from_document
+    from booley.flows.sim.custom_metrics import CustomSimMetric, custom_metric_declarations
+    from booley.flows.sim.metrics import sim_table_metrics, simulation_flow_metrics
+
+    decls = custom_metric_declarations(
+        (
+            CustomSimMetric("loop_cycles", Better.LOWER, unit="cycles"),
+            CustomSimMetric("ipc", Better.HIGHER),
+            CustomSimMetric("bad_m", Better.LOWER),
+            CustomSimMetric("dup_m", Better.LOWER),
+            CustomSimMetric("gone_m", Better.LOWER),
+            CustomSimMetric("other_m", Better.LOWER),
+        )
+    )
+    outcome = _simulation_outcome(
+        tmp_path,
+        [
+            _row(
+                "ok",
+                cycle_count=10,
+                custom_metrics={
+                    "loop_cycles": {"status": "observed", "value": 4},
+                    "ipc": {"status": "unnamed", "value": 1.5},
+                    "bad_m": {"status": "malformed", "value": None},
+                    "dup_m": {"status": "duplicate", "value": None},
+                    "gone_m": {"status": "missing", "value": None},
+                    "other_m": {"status": "wrong_test", "value": None},
+                },
+            ),
+            _row(
+                "silent",
+                functional="inconclusive",
+                custom_metrics={"loop_cycles": {"status": "observed", "value": 9}},
+            ),
+            _row(
+                "broken",
+                functional="fail",
+                failure_class="design",
+                custom_metrics={"loop_cycles": {"status": "observed", "value": 7}},
+            ),
+        ],
+        required=("ok", "silent", "broken"),
+    )
+    expected = {"cycle_count": {"ok": 10}, "loop_cycles": {"ok": 4}, "ipc": {"ok": 1.5}}
+    reasons = {
+        "bad_m": {"ok": "its record has no number"},
+        "dup_m": {"ok": "its log has more than one record of it"},
+        "gone_m": {"ok": "its log has no record of it"},
+        "other_m": {"ok": "its log records it only for another test"},
+    }
+    for measure in (simulation_flow_metrics, sim_table_metrics):
+        values = measure(outcome, custom_declarations=decls)
+        assert values.per_test == expected
+        assert values.per_test_reasons == reasons
+        document = metrics_document(lambda values=values: values)
+        assert metrics_from_document(json.loads(json.dumps(document))) == values
+
+
+def test_coverage_run_persists_and_emits_custom_sim_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim.custom_metrics import CustomMetricObservation
+    from booley.flows.sim.metrics import coverage_run_sim_metric_values, simulation_flow_metrics
+
+    class _CustomMetricsCoverageExecution(_MixedCoverageExecution):
+        def run(self, request: Any) -> SimulationRunResult:
+            base = super().run(request)
+            val = 10 if request.test.name == "reset" else 20
+            return SimulationRunResult(
+                base.verdict,
+                base.output,
+                cycles=None,
+                custom_metrics={
+                    "loop_cycles": CustomMetricObservation("observed", val),
+                    "ipc": CustomMetricObservation("unnamed", val / 10.0),
+                    "queue": CustomMetricObservation("duplicate")
+                    if request.test.name == "wrap"
+                    else CustomMetricObservation("observed", 3),
+                },
+            )
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    project(tmp_path)
+    data = tmp_path / ".booley"
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text(
+        '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
+    )
+    (data / "config" / "metrics.toml").write_text(
+        '[sim_metrics.loop_cycles]\nbetter = "lower"\n[sim_metrics.ipc]\nbetter = "higher"\n'
+        '[sim_metrics.queue]\nbetter = "lower"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    flow = SimulateFlow(coverage_execution=lambda *_args: _CustomMetricsCoverageExecution())
+    result = flow.execute(
+        SimRequest(
+            target="sim_0", work_dir=tmp_path, coverage=True, report_dir=tmp_path / "reports"
+        )
+    )
+    outcome = next(iter(flow._simulation_record_outcomes), None)
+    assert outcome is not None
+    detail = json.loads(json.dumps(result.outcome.detail))
+
+    observed = {row["test_run"]: row["custom_metrics"] for row in outcome.observations}
+    assert observed == {
+        "reset@1": {
+            "loop_cycles": {"status": "observed", "value": 10},
+            "ipc": {"status": "unnamed", "value": 1.0},
+            "queue": {"status": "observed", "value": 3},
+        },
+        "wrap@1": {
+            "loop_cycles": {"status": "observed", "value": 20},
+            "ipc": {"status": "unnamed", "value": 2.0},
+            "queue": {"status": "duplicate", "value": None},
+        },
+    }
+    assert simulation_flow_metrics(outcome).per_test == {}
+    sim = coverage_run_sim_metric_values(detail)["sim_0"]
+    assert sim.per_test == {
+        "loop_cycles": {"reset@1": 10, "wrap@1": 20},
+        "ipc": {"reset@1": 1.0, "wrap@1": 2.0},
+        "queue": {"reset@1": 3},
+    }
+    assert sim.per_test_reasons == {"queue": {"wrap@1": "its log has more than one record of it"}}

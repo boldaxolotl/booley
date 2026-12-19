@@ -13,6 +13,7 @@ from booley.flows.sim.request import SimRequest
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
 from booley.flows.target_test_plan import build_target_test_plan
 from booley.runtime.endpoint_execution import EXIT_ERROR
+from tests.adapter_call_support import adapter_call
 from tests.flows.sim.leased_session import canned_build_session
 from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
 from tests.target_test_support import write_two_core_sim_project
@@ -29,7 +30,7 @@ _MAP = {"sim": ["reset", "stress"]}
 
 def _flow(tmp_path: Path, monkeypatch, *argv: str, adapter: str = "verilator") -> SimulateFlow:
     # Private seam: importers resolve Test Runs without a project, so the plan and skips are stubbed.
-    flow = SimulateFlow()
+    flow = adapter_call(SimulateFlow())
     flow.parse_args(["--work-dir", str(tmp_path), "--target", "sim", *argv])
     plan = build_target_test_plan("sim", normalize_tests_toml(_TESTS)["sim"], adapter=adapter)
     monkeypatch.setattr(flow, "_target_test_plan", lambda _target: plan)
@@ -51,7 +52,7 @@ def _launched(tmp_path: Path, monkeypatch, *, files=None, **request):
             monkeypatch,
             {"sim": ["reset", "stress"]},
             PASS_PROCESS,
-            files={".booley/tests.toml": _TESTS_TOML, **(files or {})},
+            files={".booley/config/tests.toml": _TESTS_TOML, **(files or {})},
             target="sim",
             **request,
         )
@@ -81,7 +82,7 @@ def test_unseeded_target_refuses_a_seed_before_anything_runs(tmp_path, monkeypat
         "CAPI=2:\nname: ::sim:0\ntargets:\n  sim:\n    flow: sim\n"
         "    flow_options: {tool: icarus}\n    toplevel: tb\n"
     )
-    files = {"sim.core": core, ".booley/tests.toml": tests_toml}
+    files = {"sim.core": core, ".booley/config/tests.toml": tests_toml}
     result, runs = _launched(tmp_path, monkeypatch, files=files, seed=3)
     assert result.exit_code == EXIT_ERROR
     assert "is unseeded" in result.outcome.report_text

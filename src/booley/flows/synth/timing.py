@@ -15,8 +15,8 @@ from typing import Any, NamedTuple
 
 from booley.flows.synth.mode import SynthMode
 
-# Worst setup paths listed by each OpenROAD diagnostic timing report. Override
-# project-wide with ``[flows.synth].timing_report_paths`` in ``booley.toml``.
+# Worst paths (setup and hold) listed by each OpenROAD diagnostic timing report.
+# Override project-wide with ``[flows.synth].timing_report_paths`` in ``booley.toml``.
 DEFAULT_TIMING_REPORT_PATHS = 10
 
 
@@ -181,8 +181,7 @@ def detect_clock_port(netlist: Path) -> str | None:
         return None
     inputs = set()
     for match in re.finditer(
-        r"\binput\b\s*(?:wire\s+|reg\s+|logic\s+)?(?:\[[^\]]+\]\s*)?([^;]+);",
-        text,
+        r"\binput\b\s*(?:wire\s+|reg\s+|logic\s+)?(?:\[[^\]]+\]\s*)?([^;]+);", text
     ):
         for raw_name in match.group(1).split(","):
             name = raw_name.strip().split()[-1].lstrip("\\")

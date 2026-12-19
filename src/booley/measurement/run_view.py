@@ -4,7 +4,8 @@ Contract for the caller (``booley measure``, #3507; rendering and ``--json`` are
 call :func:`run_view` with a stored run and the full sha of the commit the user asked
 about. The result is the stored document, unchanged, plus a ``view`` block that holds
 everything derived at read time: the commit, its Base and changed files, the rules diff
-and what turns the header amber, Δ and base-run warnings, the run's place among the runs
+and what turns the header amber (including the coverage waiver diff), Δ and base-run
+warnings, the run's place among the runs
 of its key, verdict counts and excerpts, the Targets that no rules table names (from the run's stored Target list), and where
 the evidence is. Everything in it is JSON, and the result equals its own JSON round trip.
 
@@ -30,23 +31,17 @@ from typing import Any
 from booley.measurement.base import (
     Base,
     ChangedFiles,
+    ProtectedPaths,
+    amber_reasons,
     changed_files,
-    is_protected,
-    protected_edits,
+    config_edits,
+    is_config_or_waiver,
+    protected_paths,
     resolve_base,
 )
 from booley.measurement.base_run import base_run_view
-from booley.measurement.rules_diff import (
-    RulesDiff,
-    header_amber,
-    paired_protected_edits,
-    rules_base_tree,
-    rules_diff,
-)
 from booley.measurement.run_document import RunStatus, Verdict
-from booley.measurement.run_key import KeyedCommit, MeasurementKey
 from booley.measurement.run_store import MeasurementStore, StoredRun
-from booley.runtime.commit_export import versioned_booley_dir
 from booley.runtime.pinned_history import raw_git, validate_pin
 
 _REPORTED_VERDICTS = (Verdict.ERROR, Verdict.UNMET)
@@ -60,20 +55,10 @@ def _git_text(repository: Path, *args: str) -> str:
     return raw_git(repository, *args).decode("utf-8", "replace").strip()
 
 
-def _commit_identity(
-    repository: Path, commit: str, document: Mapping[str, Any]
-) -> tuple[KeyedCommit, str]:
-    """The asked commit as the identity the rules diff reads, and its subject.
-
-    Message and parents come from the commit object itself, so no ``log.*`` user
-    configuration changes the text.
-    """
+def _commit_message(repository: Path, commit: str) -> str:
+    """The message of the commit object itself, so no ``log.*`` user configuration changes it."""
     raw = raw_git(repository, "cat-file", "commit", commit).decode("utf-8", "replace")
-    headers, _, message = raw.partition("\n\n")
-    parents = tuple(line.split()[1] for line in headers.splitlines() if line.startswith("parent "))
-    stored = document["key"]
-    key = MeasurementKey(stored["project_tree"], stored["booley_tree"])
-    return KeyedCommit(key, commit, message, parents, document["booley_commit"]), message
+    return raw.partition("\n\n")[2]
 
 
 def _check_tree(repository: Path, commit: str, run: StoredRun) -> str:
@@ -89,25 +74,25 @@ def _check_tree(repository: Path, commit: str, run: StoredRun) -> str:
 
 
 def _commit_block(
-    keyed: KeyedCommit, tree: str, message: str, document: Mapping[str, Any]
+    commit: str, tree: str, message: str, document: Mapping[str, Any]
 ) -> dict[str, Any]:
     stored_sha = document["commit"]["sha"]
     # Git's subject is the whole first paragraph, its lines joined by a space.
     paragraph, _, body = message.partition("\n\n")
     subject = " ".join(line.strip() for line in paragraph.splitlines())
     return {
-        "sha": keyed.commit,
+        "sha": commit,
         "tree": tree,
         "subject": subject,
         "body": body.strip(),
-        "measured_as": stored_sha if stored_sha != keyed.commit else None,
+        "measured_as": stored_sha if stored_sha != commit else None,
         "booley_commit": document["booley_commit"],
         "booley_tree": document["key"]["booley_tree"],
     }
 
 
 def _changed_block(
-    changed: ChangedFiles | None, protected: tuple[str, ...], edits: tuple[str, ...]
+    changed: ChangedFiles | None, protected: ProtectedPaths
 ) -> dict[str, Any] | None:
     """What the commit changed since the Base; None without a Base commit."""
     if changed is None:
@@ -117,39 +102,14 @@ def _changed_block(
             {
                 "path": file.path,
                 "status": file.status,
-                "protected": is_protected(file.path, protected),
+                "protected": is_config_or_waiver(file.path, protected),
                 "constraint": file.constraint,
             }
             for file in changed.files
         ],
-        "submodules": [
-            {**asdict(change), "protected": change.path in edits} for change in changed.submodules
-        ],
+        "submodules": [{**asdict(change), "protected": False} for change in changed.submodules],
         "file_count": len(changed.files),
         "submodule_count": len(changed.submodules),
-    }
-
-
-def _rules_diff_block(diff: RulesDiff, base: Base) -> dict[str, Any]:
-    """The rules diff, with why none was made when the Base gave nothing to compare."""
-    source = base if diff.paired_base is None else diff.paired_base
-    return {
-        "changes": [
-            {
-                "target": change.target,
-                "flow": change.flow,
-                "key": change.key,
-                "kind": change.kind,
-                "direction": change.direction,
-                "old": change.old,
-                "new": change.new,
-                "note": change.note_text,
-            }
-            for change in diff.changes
-        ],
-        "tests_diff": diff.tests_diff,
-        "unreadable": diff.unreadable,
-        "not_compared": source.no_base,
     }
 
 
@@ -242,15 +202,22 @@ def _evidence(run: StoredRun) -> list[dict[str, Any]]:
 
 
 def _base_run_block(
-    repository: Path,
-    store: MeasurementStore,
-    document: Mapping[str, Any],
-    base: Base,
-    rules_tree: str | None,
+    repository: Path, store: MeasurementStore, document: Mapping[str, Any], base: Base
 ) -> dict[str, Any]:
-    block = asdict(base_run_view(repository, store, document, base, rules_tree))
+    block = asdict(base_run_view(repository, store, document, base))
     del block["base"]  # the Base is the view's ``base`` block
     return block
+
+
+def _repo_edits(
+    repository: Path, commit: str, resolved: Base
+) -> tuple[ChangedFiles | None, tuple[str, ...], ProtectedPaths]:
+    protected = protected_paths(repository, commit, resolved.commit)
+    changed = (
+        None if resolved.commit is None else changed_files(repository, resolved.commit, commit)
+    )
+    edits = () if changed is None else config_edits(changed, protected)
+    return changed, edits, protected
 
 
 def _view(
@@ -263,40 +230,24 @@ def _view(
 ) -> dict[str, Any]:
     document = run.document
     tree = _check_tree(repository, commit, run)
-    keyed, message = _commit_identity(repository, commit, document)
-    paired = versioned_booley_dir(repository)
-    if keyed.booley_commit is not None and paired is not None:
-        # A vanished paired commit must not read as "shares no history" below.
-        validate_pin(paired, keyed.booley_commit)
+    message = _commit_message(repository, commit)
     resolved = resolve_base(repository, commit, base)
-    diff = rules_diff(repository, keyed, resolved.commit)
-    protected = tuple(document["protected_paths"])
-    changed = (
-        None if resolved.commit is None else changed_files(repository, resolved.commit, commit)
-    )
-    edits = () if changed is None else protected_edits(changed, protected)
+    changed, repo_edits, protected = _repo_edits(repository, commit, resolved)
     tabled = {rules["identity"] for rules in document["rules"]}
     return {
-        "commit": _commit_block(keyed, tree, message, document),
+        "commit": _commit_block(commit, tree, message, document),
         "base": asdict(resolved),
-        "rules_base": None if diff.paired_base is None else asdict(diff.paired_base),
-        "changed": _changed_block(changed, protected, edits),
-        "protected_edits": {
-            "repository": list(edits),
-            "booley_directory": list(paired_protected_edits(repository, keyed, diff, protected)),
-        },
-        "rules_diff": _rules_diff_block(diff, resolved),
-        "amber": list(header_amber(diff)),
-        "base_run": _base_run_block(
-            repository, store, document, resolved, rules_base_tree(repository, keyed, diff)
-        ),
+        # ``rules_base`` and ``booley_directory`` stay empty: stored 0.5.x views fill them.
+        "rules_base": None,
+        "changed": _changed_block(changed, protected),
+        "protected_edits": {"repository": list(repo_edits), "booley_directory": []},
+        "amber": amber_reasons(repo_edits, protected),
+        "base_run": _base_run_block(repository, store, document, resolved),
         "excerpts": _excerpts(document),
         "target": target,
         "history": None if target is not None else _history_block(store, run),
         "counts": _counts_block(document),
-        "targets_without_table": [
-            target for target in document["targets"] if target not in tabled
-        ],
+        "targets_without_table": [t for t in document["targets"] if t not in tabled],
         "evidence": _evidence(run),
         "paths": {"json": str(run.path), "markdown": str(run.markdown)},
     }
@@ -316,16 +267,13 @@ def run_view(
     *commit* is a full sha the caller resolved from user input (#3507); *base* is the
     user's ``--base`` or None. *target* is the identity of a ``--target`` run, which is
     kept outside *store* (the Project's store, still the source of Base runs): its
-    ``history`` is None and the view's ``target`` names it; a full run's ``target`` is None. Everything is a deep copy in JSON
-    types: ``run.document`` is never changed.
+    ``history`` is None and the view's ``target`` names it; a full run's ``target`` is None.
+    Everything is a deep copy in JSON types: ``run.document`` is never changed.
 
     Raises:
         TreeMismatchError: the tree of *commit* is not the run's.
         BaseError: *base* is not a commit or shares no history with *commit*.
-        FileCommitError: *commit*, or the paired commit the run was measured with,
-            does not exist.
-        ValueError: the run's rules came from a Versioned Booley Directory that this
-            checkout no longer has.
+        FileCommitError: *commit* does not exist.
     """
     view = _view(repository, store, run, commit, base, target)
     result: dict[str, Any] = json.loads(

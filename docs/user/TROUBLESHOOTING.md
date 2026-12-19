@@ -3,8 +3,8 @@
 The few problems Booley can't explain by itself. For any other problem, read
 the error first: it names the fix.
 
-Then run `booley doctor`: it checks the host, the Project and the Sandbox and
-prints a fix hint (`→`) under most problems; see
+Then run Doctor: `booley host doctor` in a host terminal, `booley doctor` in a
+container terminal. Each prints a fix hint (`→`) under most problems; see
 [Doctor](https://booley.dev/docs/doctor/). Easier still, type `/booley-heal` in
 the Developer Agent chat. The agent runs Doctor, fixes what it can, checks the
 result with `booley doctor --deep`, and hands you the steps only you can do on
@@ -12,7 +12,7 @@ the host. Do the same when Booley tells you its version changed.
 
 If you suspect the agent planted Git configuration or hooks, read the
 [known Sandbox escape warning](https://booley.dev/docs/sandbox/#known-sandbox-escape-through-shared-git-metadata)
-before you run Doctor on the host: host-side Doctor can trigger it.
+before you run `booley host doctor`: it can trigger it.
 
 ## Synthesis
 
@@ -39,8 +39,8 @@ Target to the `slang` frontend, which reads interfaces natively: set
 ## Still stuck
 
 Type `/booley-feedback` in the Developer Agent chat while the problem is still
-on screen. It records how to reproduce it, checks Booley's code before blaming
-it, and saves a report locally; see
+on screen. It collects Booley version and environment details, checks Booley's
+code before blaming it, and drafts a sanitized issue for your review; see
 [When Booley itself misbehaves](https://booley.dev/docs/usage/#when-booley-itself-misbehaves).
 Then [open an issue on GitHub](https://github.com/boldaxolotl/Booley/issues/new),
 which is public, or email it privately to

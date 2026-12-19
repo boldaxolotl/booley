@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -11,42 +12,32 @@ import pytest
 
 from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulateFlow
-from booley.flows.sim.record import serial_execution
-from booley.flows.sim.record.codec import (
-    MANIFEST_SCHEMA,
-    SimulationRecordIntegrityError,
-    canonical_json_bytes,
-    decode_simulation_record_manifest,
-    encode_simulation_record_manifest,
+from booley.flows.sim.record import (
+    CheckpointWorkItemRecovery,
+    SimulationCheckpointWriter,
+    planning,
+    recover_simulation_checkpoint,
+    store_records,
 )
-from booley.flows.sim.record.coordinator import (
-    SimulationRecord,
-    SimulationRecordRecoveryStatus,
-)
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.model import (
+    SimulationRecordManifest,
     SimulationRecordPlan,
     create_simulation_record_plan,
 )
-from booley.flows.sim.record.planning import (
-    compare_manifests,
-    finalize_manifest,
-    manifest_digest,
-)
+from booley.flows.sim.record.planning import finalize_manifest
+from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 from booley.flows.sim.record.resume import (
     ValidatedManifestNode,
     ValidatedResumeManifest,
     validate_resume_manifest,
 )
-from booley.flows.sim.record.store import SimulationRecordStore
-from booley.flows.sim.record_files import document_digest
+from booley.flows.sim.request import SimRequest
 from booley.flows.test_runs import build_test_run, test_run_document
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.targets.catalog import TargetCatalog
-from tests.fusesoc_test_support import symlinked_booley_dir
-from tests.runtime.test_sandbox_layout import project_alias
-from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
-
-__all__ = ["project_alias"]
+from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S
 
 
 def _sha(value: object) -> str:
@@ -74,7 +65,7 @@ def _manifest() -> dict[str, object]:
     target, source_recipe, build_recipe, workload, suite = _manifest_components()
     variants, items = _manifest_work(target, source_recipe, build_recipe, workload)
     manifest = {
-        "$schema": MANIFEST_SCHEMA,
+        "$schema": SIMULATION_CHECKPOINT_SCHEMA,
         "simulation_record_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
         "created_at": "2026-09-21T10:00:00Z",
         "origin": {"execution_id": "", "invocation_id": 1},
@@ -93,6 +84,13 @@ def _manifest() -> dict[str, object]:
     return manifest
 
 
+# The shape the planner writes for a Target with no test section.
+_TARGET_TESTS = {
+    "tests": [],
+    "settings": {"select": None, "env": None, "seed": None, "default_seed": None},
+}
+
+
 def _manifest_components():
     target = {
         "vlnv": "acme:lib:dut:1",
@@ -103,12 +101,7 @@ def _manifest_components():
         "role": "candidate",
         "display_name": "sim",
     }
-    source_recipe = {
-        "sources": [],
-        "parameters": [],
-        "defines": [],
-        "pre_sim_commands": [],
-    }
+    source_recipe = {"sources": [], "parameters": [], "defines": [], "pre_sim_commands": []}
     build_recipe = {
         "eda_tool": "icarus",
         "toplevel": "tb",
@@ -131,6 +124,7 @@ def _manifest_components():
     suite = {
         "names": [],
         "default_invocation": True,
+        "target_tests": _TARGET_TESTS,
         "source_path": "",
         "source_bytes": 0,
         "source_sha256": "sha256:" + hashlib.sha256(b"").hexdigest(),
@@ -210,27 +204,6 @@ def _manifest_fingerprints(manifest, target, source_recipe, build_recipe, varian
     }
 
 
-def _baseline_manifest():
-    document = _manifest()
-    document.pop("fingerprints")
-    document["simulation_record_id"] = "550e8400-e29b-41d4-a716-446655440000"
-    target = document["target"]
-    target.update(  # type: ignore[union-attr]
-        {
-            "name": "base",
-            "selector": "base",
-            "revision": "base-rev",
-            "role": "cycle_count_baseline",
-        }
-    )
-    item = document["work_items"][0]  # type: ignore[index]
-    item.update(  # type: ignore[union-attr]
-        {"role": "cycle_count_baseline", "revision": "base-rev", "target": target}
-    )
-    _seal_item(item)  # type: ignore[arg-type]
-    return finalize_manifest(document)
-
-
 def _prerequisite_entry() -> dict[str, object]:
     """A cycle-count baseline prerequisite entry with literal, self-consistent fields."""
     return {
@@ -272,108 +245,14 @@ def test_finalize_manifest_accepts_immutable_nested_planning_input() -> None:
     assert manifest.document["planning_disclosures"][0]["planner"] == "fusesoc_setup"  # type: ignore[index]
 
 
-def _linked_simulation_record_stores(tmp_path: Path, *, topology_revisions=None):
-    baseline = _baseline_manifest()
-    if topology_revisions is not None:
-        document = json.loads(encode_simulation_record_manifest(baseline))
-        document.pop("fingerprints")
-        _retarget_topology_manifest(document, topology_revisions[1])
-        baseline = finalize_manifest(document)
-    invocation = tmp_path / "reports" / "000001"
-    baseline_store = SimulationRecordStore(invocation / "targets" / "base-revision" / "record")
-    baseline_store.publish_manifest(baseline)
-    raw = encode_simulation_record_manifest(baseline)
-    baseline_json = json.loads(raw)
-    candidate_document = _manifest()
-    candidate_document.pop("fingerprints")
-    if topology_revisions is not None:
-        _retarget_topology_manifest(candidate_document, topology_revisions[0])
-    candidate_document["prerequisites"] = [
-        {
-            "role": "cycle_count_baseline",
-            "manifest": {
-                "path_base": "origin_invocation",
-                "path": baseline_store.manifest_path.relative_to(invocation).as_posix(),
-                "bytes": len(raw),
-                "sha256": manifest_digest(baseline),
-                "kind": "simulation_record_manifest",
-                "owner": baseline_json["simulation_record_id"],
-            },
-            "simulation_record_id": baseline_json["simulation_record_id"],
-            "target": baseline_json["target"],
-            "required_observation": "cycle_count",
-            "work_item_id": baseline_json["work_items"][0]["work_item_id"],
-        }
-    ]
-    candidate = finalize_manifest(candidate_document)
-    candidate_store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
-    candidate_store.publish_manifest(candidate)
-    return candidate, candidate_store, baseline, baseline_store
-
-
 def test_simulation_record_plan_is_derived_only_from_a_validated_manifest() -> None:
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
+    manifest = SimulationRecordManifest(_manifest())
     plan = create_simulation_record_plan(manifest)
     assert plan.work_item_ids == (manifest.document["work_items"][0]["work_item_id"],)  # type: ignore[index]
     with pytest.raises(TypeError, match="create_simulation_record_plan"):
         SimulationRecordPlan()
     with pytest.raises(TypeError):
         SimulationRecordPlan(manifest, ("item:0000:ffffffffffffffff",))  # type: ignore[call-arg]
-
-
-def _distinct_root_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Validate a candidate resume whose baseline prerequisite has its own checkout root."""
-    candidate, candidate_store, baseline, baseline_store = _linked_simulation_record_stores(
-        tmp_path
-    )
-    candidate_root = tmp_path / "candidate-source"
-    baseline_root = tmp_path / "baseline-source"
-    candidate_root.mkdir()
-    baseline_root.mkdir()
-
-    class Catalog:
-        def __init__(self, root: Path) -> None:
-            self.root = root
-
-        def select(self, selector: str, *, for_flow: str):
-            assert for_flow == "sim"
-            target = (
-                candidate.document["target"] if selector == "sim" else baseline.document["target"]
-            )
-            return SimpleNamespace(
-                identity=f"{target['vlnv']}#{target['name']}",
-                selector=selector,
-                project_root=self.root,
-            )
-
-    monkeypatch.setattr(TargetCatalog, "build", lambda root: Catalog(Path(root)))
-    roots = {"candidate": candidate_root, "cycle_count_baseline": baseline_root}
-    revisions = {candidate_root.resolve(): "abc123", baseline_root.resolve(): "base-rev"}
-    monkeypatch.setattr(
-        "booley.flows.sim.record.resume.git_full_sha",
-        lambda _ref, root: revisions[Path(root).resolve()],
-    )
-    validated = validate_resume_manifest(
-        candidate_store.manifest_path,
-        project_root=candidate_root,
-        revision_root=lambda target: roots[target["role"]],
-    )
-    return validated, candidate, baseline_store, candidate_root, baseline_root
-
-
-def test_resume_binds_distinct_candidate_and_baseline_revision_roots(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    validated, candidate, baseline_store, candidate_root, baseline_root = _distinct_root_resume(
-        tmp_path, monkeypatch
-    )
-
-    assert [binding.project_root for binding in validated.bindings] == [
-        candidate_root,
-        baseline_root,
-    ]
-    reference = candidate.document["prerequisites"][0]["manifest"]  # type: ignore[index]
-    assert validated.prerequisite_for(reference).path == baseline_store.manifest_path
 
 
 def _stub_resume_target(monkeypatch: pytest.MonkeyPatch, manifest) -> None:
@@ -393,28 +272,33 @@ def _stub_resume_target(monkeypatch: pytest.MonkeyPatch, manifest) -> None:
     )
 
 
-@pytest.mark.parametrize("defect", ["ancestor_symlink", "final_symlink", "hardlink"])
+def _publish_checkpoint(store: SimulatorBundleStore, manifest, checkout_root: Path) -> Path:
+    store.ensure_root()
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, checkout_root=checkout_root
+    ).publish_initial()
+    return store.root.parent / "simulation.json"
+
+
+@pytest.mark.parametrize("defect", ["ancestor_symlink", "final_symlink"])
 def test_resume_rejects_linked_manifest_paths_without_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str
 ) -> None:
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    real = SimulationRecordStore(tmp_path / "real/000001/targets/sim/record")
-    real.publish_manifest(manifest)
-    view = tmp_path / "view/000001/targets/sim/record"
+    manifest = SimulationRecordManifest(_manifest())
+    real = SimulatorBundleStore(tmp_path / "real/000001/targets/sim/record")
+    real_sim = _publish_checkpoint(real, manifest, tmp_path / "source")
+    view = tmp_path / "view/000001/targets/sim"
     if defect == "ancestor_symlink":
         (tmp_path / "view").mkdir()
         (tmp_path / "view/000001").symlink_to(real.root.parents[2], target_is_directory=True)
     else:
         view.mkdir(parents=True)
-        if defect == "final_symlink":
-            (view / "manifest.json").symlink_to(real.manifest_path)
-        else:
-            (view / "manifest.json").hardlink_to(real.manifest_path)
+        (view / "simulation.json").symlink_to(real_sim)
     _stub_resume_target(monkeypatch, manifest)
     before = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*"))
 
     with pytest.raises(SimulationRecordIntegrityError, match=r"regular|link"):
-        validate_resume_manifest(view / "manifest.json", project_root=tmp_path / "source")
+        validate_resume_manifest(view / "simulation.json", project_root=tmp_path / "source")
 
     assert sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*")) == before
 
@@ -423,57 +307,34 @@ def test_resume_rejects_linked_manifest_paths_without_writes(
 def test_resume_validation_discards_a_staged_link_of_the_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A kill between link and unlink leaves the manifest whole with a second link."""
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    published = SimulationRecordStore(tmp_path / "reports/000001/targets/sim/record")
-    published.publish_manifest(manifest)
-    staged = published.manifest_path.with_name(".manifest.json.x.booley-staged")
-    os.link(published.manifest_path, staged)
+    """A kill between link and unlink leaves simulation.json whole with a second link."""
+    manifest = SimulationRecordManifest(_manifest())
+    published = SimulatorBundleStore(tmp_path / "reports/000001/targets/sim/record")
+    sim_json = _publish_checkpoint(published, manifest, tmp_path)
+    staged = sim_json.with_name(".simulation.json.x.booley-staged")
+    os.link(sim_json, staged)
     _stub_resume_target(monkeypatch, manifest)
 
-    validated = validate_resume_manifest(published.manifest_path, project_root=tmp_path)
+    validated = validate_resume_manifest(sim_json, project_root=tmp_path)
 
-    assert validated.path == published.manifest_path
+    assert validated.path == sim_json
     assert not staged.exists()
 
 
-@pytest.mark.parametrize("spelling", ["lexical", "physical", "below"])
-def test_resume_reads_through_the_booley_dir_entry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
+def test_validated_resume_manifest_names_its_record_origin_and_report_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#2191: resume follows a symlinked ``.booley`` entry, in either spelling, and no deeper."""
-    root = tmp_path.resolve()
-    project = root / "project"
-    project.mkdir()
-    external = symlinked_booley_dir(project, root / "external-booley")
-    entry = project / ".booley"
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    # Publish through the physical spelling: only resume itself crosses the entry.
-    reports = external / "flow-reports"
-    if spelling == "below":
-        # ``flow-reports`` below the entry is a link: refused exactly as today.
-        (root / "real-reports").mkdir()
-        reports.symlink_to(root / "real-reports", target_is_directory=True)
-        reports = root / "real-reports"
-    published = SimulationRecordStore(reports / "000001/targets/sim/record")
-    published.publish_manifest(manifest)
-    lexical = entry / "flow-reports" / published.manifest_path.relative_to(reports)
-    physical = external / "flow-reports" / published.manifest_path.relative_to(reports)
+    manifest = SimulationRecordManifest(_manifest())
+    record = tmp_path / "reports/sim/7/targets/sim/record"
+    published = SimulatorBundleStore(record)
+    sim_json = _publish_checkpoint(published, manifest, tmp_path)
     _stub_resume_target(monkeypatch, manifest)
 
-    if spelling == "below":
-        with pytest.raises(SimulationRecordIntegrityError, match="not a regular file"):
-            validate_resume_manifest(lexical, project_root=project)
-        return
-    validated = validate_resume_manifest(
-        lexical if spelling == "lexical" else physical, project_root=project
-    )
+    validated = validate_resume_manifest(sim_json, project_root=tmp_path)
 
-    # A copied physical path yields the same lexical origin, and recovery reads through it.
-    assert validated.path == lexical
-    assert validated.booley_dir == entry
-    status = SimulationRecord().inspect_resume(validated)
-    assert isinstance(status, SimulationRecordRecoveryStatus)
+    assert validated.record_directory == record
+    assert validated.origin_invocation == tmp_path / "reports/sim/7"
+    assert validated.report_root == tmp_path / "reports"
 
 
 def test_simulation_record_store_rejects_linked_root_before_lock_write(tmp_path: Path) -> None:
@@ -481,7 +342,7 @@ def test_simulation_record_store_rejects_linked_root_before_lock_write(tmp_path:
     outside.mkdir()
     linked = tmp_path / "linked"
     linked.symlink_to(outside, target_is_directory=True)
-    store = SimulationRecordStore(linked / "record")
+    store = SimulatorBundleStore(linked / "record")
 
     with (
         pytest.raises(SimulationRecordIntegrityError, match="contains a link"),
@@ -527,7 +388,7 @@ def _source_equal_revision_drift(tmp_path: Path) -> tuple[Path, str]:
     return root, original
 
 
-def _publish_stale_candidate_manifest(tmp_path: Path, revision: str) -> SimulationRecordStore:
+def _publish_stale_candidate_manifest(tmp_path: Path, revision: str) -> SimulatorBundleStore:
     document = _manifest()
     target = dict(document["target"])  # type: ignore[arg-type]
     target["revision"] = revision
@@ -539,8 +400,8 @@ def _publish_stale_candidate_manifest(tmp_path: Path, revision: str) -> Simulati
     document["work_items"] = items
     document.pop("fingerprints")
     manifest = finalize_manifest(document)
-    store = SimulationRecordStore(tmp_path / "000001" / "targets" / "sim" / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "000001" / "targets" / "sim" / "record")
+    _publish_checkpoint(store, manifest, tmp_path)
     return store
 
 
@@ -554,15 +415,15 @@ def test_resume_rejects_stale_candidate_revision_with_source_equal(
         def select(self, selector: str, *, for_flow: str):
             assert (selector, for_flow) == ("sim", "sim")
             return SimpleNamespace(
-                identity="acme:lib:dut:1#sim",
-                selector=selector,
-                project_root=root,
+                identity="acme:lib:dut:1#sim", selector=selector, project_root=root
             )
 
     monkeypatch.setattr(TargetCatalog, "build", lambda _root: Catalog())
 
     flow = SimulateFlow()
-    flow._args = SimpleNamespace(resume_from=store.manifest_path, work_dir=root, coverage=False)
+    flow._args = SimpleNamespace(
+        resume_from=store.root.parent / "simulation.json", work_dir=root, coverage=False
+    )
 
     outcome = flow.prepare_simulation_endpoint()
 
@@ -582,13 +443,18 @@ def test_resume_of_a_non_coverage_record_with_an_interrupted_item_is_not_refused
     item["kind"] = kind
     _seal_item(item)
     manifest = finalize_manifest(document)
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "record")
+    sim_json = _publish_checkpoint(store, manifest, tmp_path)
     work_item_id = manifest.document["work_items"][0]["work_item_id"]  # type: ignore[index]
-    store.allocate_attempt_directory(work_item_id, "550e8400-e29b-41d4-a716-446655440001")
-    assert store.scan().interrupted == (work_item_id,)
+    SimulationCheckpointWriter.open(
+        store.root.parent,
+        manifest,
+        checkout_root=tmp_path,
+        recovery_items=(CheckpointWorkItemRecovery(work_item_id, "interrupted", 1),),
+    ).publish_initial()
+    assert recover_simulation_checkpoint(sim_json).interrupted == (work_item_id,)
     validated = ValidatedResumeManifest(
-        ValidatedManifestNode(store.manifest_path, manifest, "0" * 64), (), ()
+        ValidatedManifestNode(sim_json, manifest, "0" * 64), (object(),)
     )
 
     def forbidden(*_args: object) -> None:
@@ -599,9 +465,7 @@ def test_resume_of_a_non_coverage_record_with_an_interrupted_item_is_not_refused
     )
     monkeypatch.setattr("booley.flows.sim.flow_resume.SimulationRecord.inspect_resume", forbidden)
     flow = SimulateFlow()
-    flow._args = SimpleNamespace(
-        resume_from=store.manifest_path, work_dir=tmp_path, coverage=False
-    )
+    flow._args = SimRequest(target="", work_dir=tmp_path, resume_from=sim_json)
 
     prepared = flow.prepare_simulation_endpoint()
 
@@ -611,14 +475,10 @@ def test_resume_of_a_non_coverage_record_with_an_interrupted_item_is_not_refused
 
 def test_serial_result_classifies_simulator_crash_as_design_failure() -> None:
     test = SimulationTestOutcome(
-        name="smoke",
-        verdict="crash",
-        passed=False,
-        crashed=True,
-        reason="terminated by signal 11",
+        name="smoke", verdict="crash", passed=False, crashed=True, reason="terminated by signal 11"
     )
-    observation = serial_execution.observation_document(test)
-    assert serial_execution.settled_state([observation]) == "crash"
+    observation = store_records.observation_document(test)
+    assert store_records.settled_state([observation]) == "crash"
     assert observation["execution"] == "crash"
     assert observation["failure_class"] == "design"
     assert observation["functional"] == "not_observed"
@@ -632,59 +492,6 @@ def _retarget_topology_manifest(document, revision):
     _seal_item(item)
 
 
-@pytest.mark.parametrize("topology", ["standalone", "linked"])
-def test_resume_baseline_materializes_project_topologies(tmp_path, monkeypatch, topology):
-    from booley.flows.sim.mode import SimulationMode
-    from tests.flows.test_baseline_worktree import (
-        _assert_topology_baseline,
-        _project_topology_checkout,
-    )
-
-    root, revision = _project_topology_checkout(tmp_path, monkeypatch, topology)
-    current = run_bounded_child(["git", "rev-parse", "HEAD"], cwd=root, check=True).stdout.strip()
-    _candidate, store, _baseline, baseline_store = _linked_simulation_record_stores(
-        tmp_path, topology_revisions=(current, revision)
-    )
-    flow = SimulateFlow()
-    flow._args = SimpleNamespace(
-        work_dir=root,
-        resume_from=store.manifest_path,
-        mode=SimulationMode.SIMULATE,
-        coverage=False,
-    )
-    roots = []
-
-    def validate(path, *, project_root, revision_root):
-        def inspect(target):
-            historical = revision_root(target)
-            if target["role"] != "candidate":
-                _assert_topology_baseline(historical, root, "sim_core")
-                assert revision_root(target) == historical
-                roots.append(historical)
-            return historical
-
-        return validate_resume_manifest(path, project_root=project_root, revision_root=inspect)
-
-    monkeypatch.setattr("booley.flows.sim.flow.validate_resume_manifest", validate)
-    try:
-        prepared = flow.prepare_simulation_endpoint()
-        assert isinstance(prepared, PreparedSimulationEndpoint)
-        validated = prepared.resume
-        assert validated is not None
-        handles = prepared.targets
-        assert handles == validated.target_handles
-        assert handles[0].project_root == root
-        assert handles[1].identity == "acme:lib:top:1#sim_core"
-        assert handles[1].project_root == roots[0]
-        assert validated.prerequisites[0].path == baseline_store.manifest_path
-        assert prepared.selected_targets == ()
-        assert prepared.test_names_map == {}
-        assert roots[0].exists()
-    finally:
-        flow.publication_resources.close()
-    assert not roots[0].exists()
-
-
 def _diagnostic_document(*, sources=(), parameters=(), names=()):
     document = _manifest()
     document.pop("fingerprints")
@@ -694,7 +501,7 @@ def _diagnostic_document(*, sources=(), parameters=(), names=()):
     document["required_suite"]["names"] = list(names)
     document["required_suite"]["default_invocation"] = not names
     if names:
-        document["required_suite"]["source_path"] = ".booley/tests.toml"
+        document["required_suite"]["source_path"] = ".booley/config/tests.toml"
         document["work_items"][0]["kind"] = "cocotb_batch"
         document["work_items"][0]["selection"] = {"kind": "unfiltered", "names": []}
     return document
@@ -726,531 +533,117 @@ def _finalize_diagnostic_document(document):
     return finalize_manifest(document)
 
 
-def _project_diagnostics(old, new):
-    from booley.flows.sim.record.planning import (
-        SimulationRecordWorkloadMismatchError,
-        verify_workload,
-    )
-
-    left, right = _finalize_diagnostic_document(old), _finalize_diagnostic_document(new)
-    raw = compare_manifests(left, right)
-    with pytest.raises(SimulationRecordWorkloadMismatchError) as exc:
-        verify_workload(left, right)
-    assert exc.value.diagnostic.mismatches == raw
-    assert exc.value.diagnostic.detail["mismatches"] == [item.message for item in raw]
-    return exc.value.diagnostic
+def _grow_source(document):
+    document["workload"]["source_recipe"]["sources"][0]["bytes"] = 2
+    document["build_variants"][0]["source_closure"][0]["bytes"] = 2
 
 
-def test_manifest_with_recorded_flow_option_defines_still_decodes_and_compares():
-    """A Simulation Record stored with `source_recipe.defines` stays readable; resume names the cause."""
-    import copy
-
-    legacy_doc = _diagnostic_document()
-    legacy_doc["workload"]["source_recipe"]["defines"] = ["LEGACY=1"]
-    current_doc = _diagnostic_document()
-
-    stored = _finalize_diagnostic_document(copy.deepcopy(legacy_doc))
-    encoded = encode_simulation_record_manifest(stored)
-    assert encode_simulation_record_manifest(decode_simulation_record_manifest(encoded)) == (
-        encoded
-    )
-    assert compare_manifests(stored, stored) == ()
-
-    diagnostic = _project_diagnostics(legacy_doc, current_doc)
-    assert diagnostic.mismatch_summary == (
-        "recorded flow_options.defines is no longer recorded (no Flow applies it); "
-        "re-plan the Simulation Record",
-    )
-
-
-def _sources(*paths: str, size: int = 1) -> list[dict[str, object]]:
-    return [_diagnostic_source(path, size=size) for path in paths]
+_SOURCE_AREAS = ("Target recipe", "source closures", "work items")
 
 
 @pytest.mark.parametrize(
-    ("old_sources", "new_sources", "lines"),
+    ("kwargs", "mutate", "areas"),
     [
-        (_sources("a.sv"), _sources("head.sv", "a.sv"), ("source added: head.sv",)),
-        (_sources("a.sv", "b.sv"), _sources("b.sv"), ("source removed: a.sv",)),
-        (
-            _sources("a.sv"),
-            _sources("b.sv"),
-            ("source removed: a.sv", "source added: b.sv"),
+        pytest.param(
+            {"sources": [_diagnostic_source("a.sv")]}, _grow_source, _SOURCE_AREAS, id="source"
         ),
-        (_sources("a.sv", "b.sv"), _sources("b.sv", "a.sv"), ("source order changed",)),
-        # Control characters in a path are escaped in the label.
-        (_sources("a\n.sv"), _sources("a\n.sv", size=2), ('source changed: "a\\n.sv"',)),
-    ],
-)
-def test_source_diagnostics_align_paths_across_positional_diff(old_sources, new_sources, lines):
-    old = _diagnostic_document(sources=old_sources)
-    new = _diagnostic_document(sources=new_sources)
-    diagnostic = _project_diagnostics(old, new)
-    assert tuple(diagnostic.mismatch_summary) == lines
-    assert diagnostic.derived_fingerprint_count == 5
-
-
-@pytest.mark.parametrize("duplicate_digest", ["a", "b"])
-def test_duplicate_source_paths_preserve_second_entry_evidence(duplicate_digest):
-    old = _diagnostic_document(
-        sources=[_diagnostic_source("a.sv"), _diagnostic_source("a.sv", digest=duplicate_digest)]
-    )
-    new = json.loads(json.dumps(old))
-    new["workload"]["source_recipe"]["sources"][1]["bytes"] = 2
-    new["build_variants"][0]["source_closure"][1]["bytes"] = 2
-    diagnostic = _project_diagnostics(old, new)
-    assert "source paths ambiguous: duplicate source path" in diagnostic.mismatch_summary
-    assert any("/sources/1/bytes" in line for line in diagnostic.mismatch_summary)
-    assert any("/source_closure/1/bytes" in line for line in diagnostic.mismatch_summary)
-    assert diagnostic.derived_fingerprint_count == 5
-
-
-@pytest.mark.parametrize(
-    ("old_parameters", "new_parameters"),
-    [
-        ([{"name": "N", "value": 1}, {"name": "N", "value": 2}], [{"name": "N", "value": 1}]),
-        ([{"name": {}, "value": 1}], [{"name": "N", "value": 1}]),
-    ],
-    ids=["duplicate-name", "non-string-name"],
-)
-def test_ambiguous_parameter_names_report_ambiguity_instead_of_crashing(
-    old_parameters, new_parameters
-):
-    old = _diagnostic_document(parameters=old_parameters)
-    new = _diagnostic_document(parameters=new_parameters)
-    diagnostic = _project_diagnostics(old, new)
-    assert (
-        "parameter names ambiguous: duplicate or non-string parameter name"
-        in diagnostic.mismatch_summary
-    )
-
-
-def test_conflicting_source_replica_remains_visible():
-    old = _diagnostic_document(sources=[_diagnostic_source("a.sv")])
-    new = json.loads(json.dumps(old))
-    new["workload"]["source_recipe"]["sources"][0]["bytes"] = 2
-    new["build_variants"][0]["source_closure"][0]["bytes"] = 3
-    diagnostic = _project_diagnostics(old, new)
-    assert "source changed: a.sv" in diagnostic.mismatch_summary
-    assert any("/source_closure/0/bytes" in line for line in diagnostic.mismatch_summary)
-
-
-@pytest.mark.parametrize(
-    ("old_names", "new_names", "line"),
-    [
-        (("a", "b"), ("b", "c"), "suite changed: +c -a"),
-        (("a", "b"), ("b", "a"), "suite order changed"),
-    ],
-)
-def test_suite_names_are_manifest_projection_cases(old_names, new_names, line):
-    diagnostic = _project_diagnostics(
-        _diagnostic_document(names=old_names), _diagnostic_document(names=new_names)
-    )
-    assert diagnostic.mismatch_summary == (line,)
-
-
-@pytest.mark.parametrize(
-    ("old_parameters", "new_parameters", "line"),
-    [
-        (
-            ({"name": "a/~b", "value": False},),
-            ({"name": "a/~b", "value": "false"},),
-            'parameter a/~b: false → "false"',
+        pytest.param(
+            {"names": ["reset"]},
+            lambda d: d["required_suite"].update(names=["reset", "wrap"]),
+            ("test suite",),
+            id="suite",
         ),
-        ((), ({"name": "N", "value": "<absent>"},), 'parameter N: <absent> → "<absent>"'),
-        ((), ({"name": "N", "value": 2},), "parameter N: <absent> → 2"),
-        (({"name": "N", "value": 2},), (), "parameter N: 2 → <absent>"),
-        (
-            ({"name": "shape", "value": {"x": [1, False]}},),
-            ({"name": "shape", "value": {"x": [2, True]}},),
-            'parameter shape: {"x":[1,false]} → {"x":[2,true]}',
+        pytest.param(
+            {},
+            lambda d: d["workload"]["run_cwd"].update(configured="other"),
+            ("other workload settings",),
+            id="run-cwd",
         ),
-        (
-            ({"name": "A", "value": 1}, {"name": "B", "value": 2}),
-            ({"name": "B", "value": 2}, {"name": "A", "value": 1}),
-            "parameter order changed",
-        ),
-    ],
-)
-def test_parameter_diagnostics_preserve_values_and_absence(old_parameters, new_parameters, line):
-    diagnostic = _project_diagnostics(
-        _diagnostic_document(parameters=old_parameters),
-        _diagnostic_document(parameters=new_parameters),
-    )
-    assert diagnostic.mismatch_summary == (line,)
-
-
-def test_opaque_command_model_digest_is_a_named_root_cause():
-    old, new = _diagnostic_document(), _diagnostic_document()
-    new["workload"]["build_recipe"]["command_model_sha256"] = "sha256:" + "b" * 64
-    diagnostic = _project_diagnostics(old, new)
-    assert diagnostic.mismatch_summary == ("build command model changed",)
-    assert diagnostic.derived_fingerprint_count == 5
-
-
-def test_fingerprint_only_report_retains_details():
-    from booley.flows.sim.record.planning import WorkloadDiagnostic, WorkloadMismatch
-
-    finding = WorkloadMismatch("/build_variants/0/recipe_sha256", "sha256:old", "sha256:new")
-    diagnostic = WorkloadDiagnostic((finding,), (), 1)
-    assert "no root cause identified" in diagnostic.report()
-    assert "1 derived fingerprints differ" in diagnostic.report()
-    assert finding.message in diagnostic.report(verbose=True)
-
-
-def test_target_revision_fallback_collapses_verified_replicas():
-    old, new = _diagnostic_document(), _diagnostic_document()
-    new["target"]["revision"] = "changed"
-    diagnostic = _project_diagnostics(old, new)
-    assert len(diagnostic.mismatch_summary) == 1
-    assert "/target/revision" in diagnostic.mismatch_summary[0]
-    assert diagnostic.derived_fingerprint_count == 2
-
-
-def test_zero_mismatch_verification_remains_successful():
-    from booley.flows.sim.record.planning import project_workload_mismatches, verify_workload
-
-    manifest = finalize_manifest(_diagnostic_document())
-    verify_workload(manifest, manifest)
-    diagnostic = project_workload_mismatches(manifest, manifest)
-    assert diagnostic.detail == {
-        "mismatches": [],
-        "mismatch_summary": [],
-        "derived_fingerprint_count": 0,
-    }
-
-
-@pytest.mark.parametrize("region", ["planning_disclosures", "prerequisites"])
-def test_independent_container_additions_preserve_raw_fallback(region):
-    old, new = _diagnostic_document(), _diagnostic_document()
-    if region == "planning_disclosures":
-        new[region] = [
-            {
-                "planner": "setup",
-                "scratch_inputs": [],
-                "generated_files": [],
-                "tool_provenance": {"kind": "fusesoc", "version": "1", "contract_version": "1"},
-                "cleanup": {"removed": True},
-            }
-        ]
-    else:
-        new[region] = [_prerequisite_entry()]
-    diagnostic = _project_diagnostics(old, new)
-    assert len(diagnostic.mismatch_summary) == 1
-    assert (
-        diagnostic.mismatch_summary[0] == "workload changed: " + diagnostic.mismatches[0].message
-    )
-    assert f"/{region}/0" in diagnostic.mismatch_summary[0]
-    assert diagnostic.derived_fingerprint_count == 0
-
-
-@pytest.mark.parametrize("field", ["sharing_eligible", "eda_version", "run_cwd"])
-def test_unrecognized_identity_changes_remain_visible(field):
-    old, new = _diagnostic_document(), _diagnostic_document()
-    if field == "sharing_eligible":
-        new["build_variants"][0][field] = False
-        pointer = "/build_variants/0/sharing_eligible"
-    elif field == "eda_version":
-        new["workload"]["eda"]["version"] = "13"
-        pointer = "/workload/eda/version"
-    else:
-        new["workload"]["run_cwd"]["configured"] = "other"
-        pointer = "/workload/run_cwd/configured"
-    diagnostic = _project_diagnostics(old, new)
-    assert any(pointer in line for line in diagnostic.mismatch_summary)
-
-
-def _runtime_inputs(*pairs: tuple[str, str]) -> list[dict[str, str]]:
-    """Runtime input declarations for ``(destination, source_artifact_path)`` pairs."""
-    declarations = []
-    for destination, source in pairs:
-        declaration = {"destination": destination, "source_artifact_path": source}
-        declarations.append({**declaration, "declaration_id": document_digest(declaration)})
-    return declarations
-
-
-@pytest.mark.parametrize(
-    ("old_inputs", "new_inputs", "line", "derived_count"),
-    [
-        (
-            _runtime_inputs(("input/data.bin", "old/data.bin")),
-            _runtime_inputs(("input/data.bin", "new/data.bin")),
-            "runtime input changed: input/data.bin",
-            1,
-        ),
-        (
-            _runtime_inputs(("a", "a")),
-            _runtime_inputs(("head", "head"), ("a", "a")),
-            "runtime input added: head",
-            0,
-        ),
-        (
-            _runtime_inputs(("a", "a"), ("b", "b")),
-            _runtime_inputs(("b", "b")),
-            "runtime input removed: a",
-            0,
-        ),
-        (
-            _runtime_inputs(("a", "a"), ("b", "b")),
-            _runtime_inputs(("b", "b"), ("a", "a")),
-            "runtime input order changed",
-            0,
-        ),
-    ],
-)
-def test_runtime_declarations_are_aligned_by_destination(
-    old_inputs, new_inputs, line, derived_count
-):
-    old, new = _diagnostic_document(), _diagnostic_document()
-    old["workload"]["runtime_inputs"] = old_inputs
-    new["workload"]["runtime_inputs"] = new_inputs
-    diagnostic = _project_diagnostics(old, new)
-    assert diagnostic.mismatch_summary == (line,)
-    assert diagnostic.derived_fingerprint_count == derived_count
-
-
-def _change_source_size(document: dict[str, object]) -> None:
-    document["workload"]["source_recipe"]["sources"][0]["bytes"] = 2  # type: ignore[index]
-
-
-def _change_target_revision(document: dict[str, object]) -> None:
-    document["target"]["revision"] = "changed"  # type: ignore[index]
-
-
-@pytest.mark.parametrize(
-    ("mutate", "pointers", "detail"),
-    [
-        (
-            _change_source_size,
-            [
-                "/build_variants/0/build_variant_id",
-                "/build_variants/0/recipe_sha256",
-                "/build_variants/0/source_closure/0/bytes",
-                "/work_items/0/build_variant_id",
-                "/work_items/0/fingerprint_sha256",
-                "/work_items/0/work_item_id",
-                "/workload/source_recipe/sources/0/bytes",
-            ],
-            (
-                "/workload/source_recipe/sources/0/bytes",
-                1,
-                2,
-                "/workload/source_recipe/sources/0/bytes: manifest has 1, current workload has 2",
+        pytest.param(
+            {},
+            lambda d: d.update(
+                planning_disclosures=[
+                    {
+                        "planner": "setup",
+                        "scratch_inputs": [],
+                        "generated_files": [],
+                        "tool_provenance": {
+                            "kind": "fusesoc",
+                            "version": "1",
+                            "contract_version": "1",
+                        },
+                        "cleanup": {"removed": True},
+                    }
+                ]
             ),
+            ("planning disclosures",),
+            id="disclosure",
         ),
-        # A resume preview reports every place a changed revision is recorded.
-        (
-            _change_target_revision,
-            [
-                "/target/revision",
-                "/work_items/0/fingerprint_sha256",
-                "/work_items/0/revision",
-                "/work_items/0/target/revision",
-                "/work_items/0/work_item_id",
-            ],
-            (
-                "/work_items/0/target/revision",
-                "abc123",
-                "changed",
-                '/work_items/0/target/revision: manifest has "abc123", current workload has "changed"',
-            ),
+        pytest.param(
+            {},
+            lambda d: d.update(prerequisites=[_prerequisite_entry()]),
+            ("prerequisites",),
+            id="prerequisite",
+        ),
+        pytest.param(
+            {},
+            lambda d: d["work_items"][0].update(arguments=["+extra"]),
+            ("work items",),
+            id="arguments",
+        ),
+        pytest.param(
+            {},
+            lambda d: d["target"].update(revision="changed"),
+            ("Target recipe", "work items"),
+            id="revision",
+        ),
+        # False == 0, so only a digest comparison sees the changed parameter type.
+        pytest.param(
+            {"parameters": [{"name": "N", "value": False}]},
+            lambda d: d["workload"]["source_recipe"]["parameters"][0].update(value=0),
+            _SOURCE_AREAS,
+            id="typed-parameter",
+        ),
+        pytest.param(
+            {},
+            lambda d: d["required_suite"]["target_tests"]["settings"].update(seed=1),
+            ("test suite",),
+            id="target-tests",
+        ),
+        pytest.param({}, lambda d: None, (), id="unchanged"),
+        # No named area's members differ, so the catch-all must still name something.
+        pytest.param(
+            {},
+            lambda d: d["build_variants"][0].update(sharing_eligible=False),
+            ("other workload settings",),
+            id="sharing",
         ),
     ],
-    ids=["source-bytes", "target-revision"],
 )
-def test_raw_comparator_pointer_value_contract_is_unchanged(mutate, pointers, detail):
-    old = _diagnostic_document(sources=[_diagnostic_source("a.sv")])
-    new = _diagnostic_document(sources=[_diagnostic_source("a.sv")])
+def test_workload_mismatch_names_each_changed_area(kwargs, mutate, areas):
+    old = _diagnostic_document(**kwargs)
+    new = copy.deepcopy(old)
     mutate(new)
     left, right = _finalize_diagnostic_document(old), _finalize_diagnostic_document(new)
-    raw = compare_manifests(left, right)
-    assert [item.pointer for item in raw] == pointers
-    pointer, expected, actual, message = detail
-    (finding,) = [item for item in raw if item.pointer == pointer]
-    assert (finding.expected, finding.actual) == (expected, actual)
-    assert finding.message == message
-
-
-def test_independent_work_item_arguments_remain_visible():
-    old, new = _diagnostic_document(), _diagnostic_document()
-    new["work_items"][0]["arguments"] = ["+extra"]
-    diagnostic = _project_diagnostics(old, new)
-    assert any("/work_items/0/arguments/0" in line for line in diagnostic.mismatch_summary)
-    assert diagnostic.derived_fingerprint_count == 2
-
-
-def test_diagnostic_projection_needs_no_path_read_bytes_or_text(monkeypatch):
-    from booley.flows.sim.record.planning import project_workload_mismatches
-
-    old = _diagnostic_document(sources=[_diagnostic_source("relative/a.sv")])
-    new = _diagnostic_document(sources=[_diagnostic_source("relative/a.sv", size=2)])
-    left, right = _finalize_diagnostic_document(old), _finalize_diagnostic_document(new)
-
-    def forbidden_read(*_args, **_kwargs):
-        pytest.fail("diagnostic projection must not read files")
-
-    monkeypatch.setattr(Path, "read_bytes", forbidden_read)
-    monkeypatch.setattr(Path, "read_text", forbidden_read)
-    diagnostic = project_workload_mismatches(left, right)
-    assert diagnostic.mismatch_summary == ("source changed: relative/a.sv",)
-
-
-@pytest.mark.parametrize(
-    ("old_value", "new_value", "line"),
-    [
-        (False, 0, "parameter N: false → 0"),
-        (True, 1, "parameter N: true → 1"),
-        (1, 1.0, "parameter N: 1 → 1.0"),
-        ([1], [True], "parameter N: [1] → [true]"),
-        ({"x": 0}, {"x": False}, 'parameter N: {"x":0} → {"x":false}'),
-    ],
-)
-def test_typed_json_parameter_causes_preserve_static_digest_raw_comparison(
-    old_value, new_value, line
-):
-    old = _diagnostic_document(parameters=[{"name": "N", "value": old_value}])
-    new = _diagnostic_document(parameters=[{"name": "N", "value": new_value}])
-    diagnostic = _project_diagnostics(old, new)
-    assert diagnostic.mismatch_summary == (line,)
-    assert diagnostic.derived_fingerprint_count == 5
-    assert not any(
-        item.pointer.startswith("/workload/source_recipe/parameters")
-        for item in diagnostic.mismatches
-    )
-
-
-def _prepared_disclosure(sources):
-    return {
-        "planner": "fusesoc_setup",
-        "scratch_inputs": [],
-        "generated_files": [{**source, "kind": "generated_input"} for source in sources],
-        "tool_provenance": {"kind": "fusesoc", "version": "1", "contract_version": "1"},
-        "cleanup": {"removed": True},
-    }
-
-
-def _prepared_diagnostic_pair():
-    old = _diagnostic_document(sources=[_diagnostic_source("a.sv")])
-    new = _diagnostic_document(sources=[_diagnostic_source("a.sv", size=2, digest="b")])
-    for document in (old, new):
-        document["planning_disclosures"] = [
-            _prepared_disclosure(document["workload"]["source_recipe"]["sources"])
-        ]
-    return old, new
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        json.loads(line)
-        for line in (Path(__file__).parent / "fixtures/v4_manifest_pairs.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
-    ],
-    ids=lambda case: case["id"],
-)
-def test_prepared_manifest_pair_corpus(case):
-    from booley.flows.sim.record.planning import (
-        SimulationRecordWorkloadMismatchError,
-        project_workload_mismatches,
-        verify_workload,
-    )
-
-    left, right = [
-        decode_simulation_record_manifest(canonical_json_bytes(case[key]))
-        for key in ("expected", "current")
-    ]
-    raw = compare_manifests(left, right)
-    assert canonical_json_bytes(
-        [[item.pointer, item.expected, item.actual, item.message] for item in raw]
-    ) == canonical_json_bytes(case["raw"])
-    assert [manifest_digest(left), manifest_digest(right)] == case["digests"]
-    diagnostic = project_workload_mismatches(left, right, raw)
-    assert project_workload_mismatches(left, right) == diagnostic
-    assert diagnostic.detail == case["detail"]
-    assert diagnostic.report() == case["report"]
-    assert diagnostic.report(verbose=True) == case["verbose_report"]
-    assert diagnostic.report(verbose=True) == diagnostic.report() + case["raw_verbose_suffix"]
-    if case["outcome"] == "accept":
-        verify_workload(left, right)
+    if areas:
+        with pytest.raises(planning.SimulationRecordWorkloadMismatchError) as exc:
+            planning.verify_workload(left, right)
+        assert exc.value.diagnostic.areas == areas
     else:
-        with pytest.raises(SimulationRecordWorkloadMismatchError) as exc:
-            verify_workload(left, right)
-        assert exc.value.diagnostic == diagnostic
-
-
-def test_explicit_zero_findings_produces_no_typed_parameter_roots():
-    from booley.flows.sim.record.planning import project_workload_mismatches
-
-    old = _finalize_diagnostic_document(
-        _diagnostic_document(parameters=[{"name": "N", "value": False}])
-    )
-    new = _finalize_diagnostic_document(
-        _diagnostic_document(parameters=[{"name": "N", "value": 0}])
-    )
-    diagnostic = project_workload_mismatches(old, new, ())
-    assert diagnostic.mismatch_summary == ()
-    assert diagnostic.derived_fingerprint_count == 0
-
-
-def test_unrecognized_pointers_keep_every_raw_fallback_in_order():
-    from booley.flows.sim.record.planning import WorkloadMismatch, project_workload_mismatches
-
-    manifest = _finalize_diagnostic_document(_diagnostic_document())
-    derived = ("/build_variants/0/recipe_sha256",) * 2
-    unknown = ("/", "//child", "/required_suites", "/build_variants/01/recipe_sha256", "/x", "/x")
-    findings = tuple(WorkloadMismatch(pointer, "old", "new") for pointer in derived + unknown)
-    diagnostic = project_workload_mismatches(manifest, manifest, findings)
-    assert diagnostic.mismatch_summary == tuple(
-        f"workload changed: {item.message}" for item in findings[2:]
-    )
-    assert diagnostic.derived_fingerprint_count == 2
-
-
-def test_parameter_display_escapes_nested_controls_without_changing_raw_values():
-    old = _diagnostic_document(parameters=[{"name": "N", "value": {"x": ["safe"]}}])
-    controls = "\u0085\u202e\u2066\u2028\u2029"
-    new = _diagnostic_document(parameters=[{"name": "N", "value": {"x": [controls]}}])
-    diagnostic = _project_diagnostics(old, new)
-    assert diagnostic.mismatch_summary == (
-        'parameter N: {"x":["safe"]} → {"x":["\\u0085\\u202e\\u2066\\u2028\\u2029"]}',
-    )
-    assert not any(character in diagnostic.report() for character in controls)
-    assert any(item.actual == controls for item in diagnostic.mismatches)
-    assert diagnostic.detail["mismatches"] == [item.message for item in diagnostic.mismatches]
-
-
-def test_copyto_prepared_digest_diagnostic_uses_declared_source():
-    old, new = _prepared_diagnostic_pair()
-    for document in (old, new):
-        entry = document["planning_disclosures"][0]["generated_files"][0]
-        entry["source_path"] = entry["path"]
-        entry["path"] = "renamed.sv"
-    diagnostic = _project_diagnostics(old, new)
-    assert diagnostic.mismatch_summary == ("source changed: a.sv",)
-    new["planning_disclosures"][0]["generated_files"][0]["source_path"] = "other.sv"
-    assert any("source_path" in line for line in _project_diagnostics(old, new).mismatch_summary)
-
-
-def test_image_alias_resume_returns_canonical_manifest(project_alias, monkeypatch):
-    alias, root = project_alias
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    store = SimulationRecordStore(root / "sim/1/targets/sim/record")
-    store.publish_manifest(manifest)
-    _stub_resume_target(monkeypatch, manifest)
-    validated = validate_resume_manifest(
-        alias / store.manifest_path.relative_to(root), project_root=root
-    )
-    assert validated.candidate.path == store.manifest_path
-    (root / "linked").symlink_to(root, target_is_directory=True)
-    with pytest.raises(SimulationRecordIntegrityError, match=r"link|regular"):
-        validate_resume_manifest(
-            alias / "linked" / store.manifest_path.relative_to(root), project_root=root
-        )
+        planning.verify_workload(left, right)
+    assert planning.workload_diagnostic(left, right).areas == areas
 
 
 def test_finalize_manifest_writes_the_planned_fingerprints() -> None:
     """Planning computes the same seven fingerprints an independent helper does."""
     document = _manifest()
     document.pop("fingerprints")
-    assert finalize_manifest(document).canonical_bytes() == canonical_json_bytes(_manifest())
+    assert finalize_manifest(document).document == SimulationRecordManifest(_manifest()).document
+
+
+def test_finalize_manifest_refuses_a_plan_over_the_size_ceiling(monkeypatch) -> None:
+    document = _manifest()
+    document.pop("fingerprints")
+    monkeypatch.setattr(planning, "MANIFEST_MAX_BYTES", 10)  # boundary: real ceiling is 16 MiB
+    with pytest.raises(SimulationRecordIntegrityError, match="size ceiling"):
+        finalize_manifest(document)

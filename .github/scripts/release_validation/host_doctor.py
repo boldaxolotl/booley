@@ -1,4 +1,4 @@
-"""Exercise Host Bootstrap, Project Initialization, and plain Doctor in isolation."""
+"""Exercise Host Bootstrap, Project Initialization, and host Doctor in isolation."""
 
 from __future__ import annotations
 
@@ -9,16 +9,51 @@ import re
 import subprocess
 from pathlib import Path
 
-_MCP_TOOLS = re.compile(r"MCP server exposes [0-9]+ MCP tool\(s\)")
 # Doctor's closing counts row for failures, e.g. "  ✗ failed     0".
 _FAILED_COUNT = re.compile(r"^\s*\S*\s*failed\s+(\d+)$", re.MULTILINE)
 # Color codes a FORCE_COLOR environment adds around Doctor's rows.
 _COLOR_CODES = re.compile(r"\x1b\[[0-9;]*m")
 # A Project Initialization status row led by the warning (!) or failure (✗) glyph.
 _PROBLEM_ROW = re.compile(r"^\s*[!\u2717]\s{2}")
-# Executables stubbed into the isolated home's bin for the duration of a run.
-_EDITOR_PROBE = "code"
+# Executable stubbed into the isolated home's bin for the duration of a run.
 _AGENT_CLI_PROBE = "codex"
+# PASS-anchored host Doctor readiness proofs (color codes stripped before matching).
+_HOST_DOCTOR_PROOFS: tuple[tuple[str, str, tuple[re.Pattern[str], ...]], ...] = (
+    (
+        "host-doctor.prerequisites",
+        "host prerequisites",
+        (
+            re.compile(r"^\s*\u2713\s{2}canonical Booley host installation ", re.MULTILINE),
+            re.compile(r"^\s*\u2713\s{2}Host Bootstrap git:", re.MULTILINE),
+            re.compile(r"^\s*\u2713\s{2}Host Bootstrap host-agent-cli:", re.MULTILINE),
+        ),
+    ),
+    (
+        "host-doctor.docker",
+        "Docker daemon",
+        (re.compile(r"^\s*\u2713\s{2}Host Bootstrap docker:", re.MULTILINE),),
+    ),
+    (
+        "host-doctor.sandbox-image",
+        "Sandbox Image",
+        (
+            re.compile(r"^\s*\u2713\s{2}\S+ image present\b", re.MULTILINE),
+            re.compile(
+                r"^\s*\u2713\s{2}\S+ bakes BOOLEY_CONTAINER=1 \(runtime marker\)", re.MULTILINE
+            ),
+        ),
+    ),
+    (
+        "host-doctor.sandbox-issuance",
+        "Sandbox Issuance",
+        (
+            re.compile(
+                r"^\s*\u2713\s{2}Sandbox spec has valid host issuance \([0-9a-f]{12}\)",
+                re.MULTILINE,
+            ),
+        ),
+    ),
+)
 
 
 def doctor_reports_no_failures(output: str) -> bool:
@@ -81,26 +116,6 @@ def _write_probe(home: Path, name: str, script: str) -> Path:
     return probe
 
 
-def _prepare_editor_probe(home: Path) -> Path:
-    return _write_probe(
-        home,
-        _EDITOR_PROBE,
-        "#!/bin/sh\n"
-        "set -eu\n"
-        'marker="${HOME}/.booley-ci-dev-containers"\n'
-        'case "${1:-}" in\n'
-        "  --version) printf '1.0.0\\n' ;;\n"
-        "  --list-extensions)\n"
-        '    if test -e "${marker}"; then '
-        "printf 'ms-vscode-remote.remote-containers\\n'; fi ;;\n"
-        "  --install-extension)\n"
-        '    test "${2:-}" = ms-vscode-remote.remote-containers\n'
-        '    : > "${marker}" ;;\n'
-        "  *) exit 2 ;;\n"
-        "esac\n",
-    )
-
-
 def _prepare_agent_cli_probe(home: Path) -> Path:
     """Stub the host agent CLI that Host Bootstrap's ``host-agent-cli`` check looks for.
 
@@ -125,8 +140,21 @@ def _problem_lines(output: str) -> list[str]:
     return [line for line in lines if _PROBLEM_ROW.match(line)]
 
 
-def _editor_marker(home: Path) -> Path:
-    return home / ".booley-ci-dev-containers"
+def _assert_host_doctor_readiness(doctor_output: str) -> list[dict[str, str]]:
+    """Verify host prerequisites, Docker, Sandbox Image, Sandbox Issuance, and 0 failures."""
+    plain = _COLOR_CODES.sub("", doctor_output)
+    checks: list[dict[str, str]] = []
+    for check_id, label, patterns in _HOST_DOCTOR_PROOFS:
+        missing = [pattern.pattern for pattern in patterns if pattern.search(plain) is None]
+        if missing:
+            raise RuntimeError(
+                f"host Doctor did not prove {label} readiness (missing {missing})\n{plain}"
+            )
+        checks.append({"id": check_id, "status": "pass"})
+    if not doctor_reports_no_failures(plain):
+        raise RuntimeError(f"host Doctor summary contains failures\n{plain}")
+    checks.append({"id": "host-doctor.summary", "status": "pass"})
+    return checks
 
 
 def validate(
@@ -150,7 +178,6 @@ def validate(
     probes: list[Path] = []
     checks = [{"id": "host.identity", "status": "pass"}]
     try:
-        probes.append(_prepare_editor_probe(home))
         probes.append(_prepare_agent_cli_probe(home))
         env = _environment(home, booley)
         _run(["git", "init", "-b", "main"], project=project, env=env)
@@ -170,8 +197,6 @@ def validate(
                 "--lint-eda-tool",
                 "verilator",
                 "--no-asic",
-                "--provider",
-                "codex",
                 # A pinned policy without its credential is a Doctor failure by design, and
                 # the runner has no login, so pin the API key that _environment provides.
                 "--auth",
@@ -187,24 +212,17 @@ def validate(
                 "Project Initialization reported a warning or failure:\n" + "\n".join(problems)
             )
         checks.append({"id": "project-initialization.clean", "status": "pass"})
-        doctor = _run([str(booley), "doctor"], project=project, env=env)
-        if not doctor_reports_no_failures(doctor) or _MCP_TOOLS.search(doctor) is None:
-            raise RuntimeError("plain host Doctor did not prove the issued-image MCP seam")
-        checks.append({"id": "host-doctor.plain-issued-image", "status": "pass"})
+        doctor = _run([str(booley), "host", "doctor"], project=project, env=env)
+        checks.extend(_assert_host_doctor_readiness(doctor))
     finally:
         for probe in probes:
             probe.unlink(missing_ok=True)
-        _editor_marker(home).unlink(missing_ok=True)
     return {
         "schema": 1,
         "candidate": {"sha": candidate_sha, "image_digest": image_digest},
         "identity": identity,
         "checks": checks,
-        "cleanup": {
-            "editor_probe_removed": not (home / "bin" / _EDITOR_PROBE).exists(),
-            "agent_cli_probe_removed": not (home / "bin" / _AGENT_CLI_PROBE).exists(),
-            "editor_marker_removed": not _editor_marker(home).exists(),
-        },
+        "cleanup": {"agent_cli_probe_removed": not (home / "bin" / _AGENT_CLI_PROBE).exists()},
     }
 
 

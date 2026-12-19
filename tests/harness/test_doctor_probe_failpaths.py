@@ -1,13 +1,14 @@
 """FAIL and WARN branches of Doctor probes, driven through a whole Doctor run.
 
 Each test answers the commands Doctor runs through the shared fake in
-``tests/harness/test_doctor.py`` and lets every Booley step between the run and
-that fake execute.
+``tests/harness/doctor_host_support.py`` and lets every Booley step between the run
+and that fake execute.
 """
 
 from __future__ import annotations
 
 import importlib.metadata
+import shutil
 from pathlib import Path
 from typing import ClassVar
 
@@ -17,11 +18,12 @@ import booley
 from booley.audit import host_environment
 from booley.audit.diagnostic_results import Severity
 from booley.harness import doctor
-from booley.runtime import agent_config as runtime_agent_config
+from booley.runtime import agents as runtime_agents
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
-from tests.diagnostic_helpers import _Rec, _record_environment
+from tests.diagnostic_helpers import _Rec
+from tests.harness.doctor_environment_support import place_in_hand_written_sandbox
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
-from tests.harness.test_doctor import _doctor_run, _messages, _write_project
+from tests.harness.doctor_run_support import finding_messages, run_doctor, write_project
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -38,7 +40,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list
     """
     root = tmp_path / "project"
     root.mkdir()
-    _write_project(root)
+    write_project(root)
     _git(root, "init", "-q")
     _git(root, "add", ".")
     _git(root, "commit", "-qm", "project")
@@ -72,15 +74,16 @@ _CODEX_MISSING = (
     ],
     ids=["warning", "warning-deep", "healthy"],
 )
-def test_backend_health_row(project, cli, deep, rows):
+def test_backend_health_row(project, monkeypatch, cli, deep, rows):
     root, _calls = project
-    config = root / ".booley" / "booley.toml"
-    # Bytes keep LF on Windows, where Doctor would report a CRLF checkout.
-    config.write_bytes(
-        config.read_bytes().replace(b"[agent]", f'[agent]\ndefault = "{cli}"'.encode())
-    )
+    # This Sandbox lacks the Codex CLI.
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "codex" else which(name))
+    # A hand-written Sandbox offers only its BOOLEY_AGENT_APP, which the backend then serves.
+    place_in_hand_written_sandbox(monkeypatch)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", cli)
 
-    result = _doctor_run(root, deep=deep)
+    result = run_doctor(root, deep=deep)
 
     assert [
         (f.severity, f.message) for f in result.findings if f.message.startswith("worker backend")
@@ -95,9 +98,9 @@ def test_backend_config_failure_is_a_warning_not_a_crash(project, monkeypatch):
 
     # load_backend_config re-reads the [agent] settings that Project load already validated,
     # so no Project file makes this later read fail; only the replaced load can.
-    monkeypatch.setattr(runtime_agent_config, "load_backend_config", unreadable)
+    monkeypatch.setattr(runtime_agents, "load_backend_config", unreadable)
 
-    warnings = _messages(_doctor_run(root), Severity.WARN, check_id="agent.backend-health")
+    warnings = finding_messages(run_doctor(root), Severity.WARN, check_id="agent.backend-health")
 
     assert warnings == ["worker backend health check failed: models.toml is garbage"]
 
@@ -110,7 +113,7 @@ def test_git_state_reports_an_unfinished_merge_and_a_dirty_tree(project, dirty):
         (root / "rtl" / "dut.sv").write_bytes(b"module dut; wire w; endmodule\n")
         (root / "untracked.txt").write_bytes(b"new\n")
 
-    result = _doctor_run(root)
+    result = run_doctor(root)
 
     git_rows = [
         (finding.severity, finding.message)
@@ -137,12 +140,12 @@ def test_sim_dry_run_pins_the_first_test_of_the_selected_cores_section(project):
         b"    file_type: systemVerilogSource\ntargets:\n  sim_fast:\n    flow: sim\n"
         b"    flow_options: {tool: verilator}\n    filesets: [rtl]\n    toplevel: dut\n"
     )
-    (root / ".booley" / "tests.toml").write_bytes(
+    (root / ".booley" / "config" / "tests.toml").write_bytes(
         b'["::other:0#sim_fast"]\ntests = ["other_first"]\n'
         b'["::unit:0#sim_fast"]\ntests = ["unit_first"]\n'
     )
 
-    _doctor_run(root)
+    run_doctor(root)
 
     [dry_run] = [argv for argv in calls if "booley.flows.sim" in argv and "--dry-run" in argv]
     assert dry_run[dry_run.index("--target") + 1] == "unit#sim_fast"
@@ -152,17 +155,20 @@ def test_sim_dry_run_pins_the_first_test_of_the_selected_cores_section(project):
 @pytest.mark.parametrize(
     ("source_checkout", "fix"),
     [
-        (False, "fix .booley/mcp_tools and the [flows]/[specialists] tables in booley.toml"),
+        (
+            False,
+            "fix .booley/config/mcp_tools and the [flows]/[specialists] tables in booley.toml",
+        ),
         (True, "run Doctor from the Project's workspace, not a Booley source checkout"),
     ],
     ids=["retired-config", "source-checkout"],
 )
 def test_custom_endpoint_validation_failure_fails_with_its_fix(tmp_path, source_checkout, fix):
-    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     if source_checkout:
         (tmp_path / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
     else:
-        (tmp_path / ".booley" / "booley.toml").write_bytes(
+        (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(
             b"[mcp_tools.custom_check]\nenabled = true\n"
         )
     rec = _Rec()
@@ -183,9 +189,9 @@ class _FakeDist:
 @pytest.mark.parametrize(
     ("installed", "dist_name", "expected"),
     [
-        ({"booley"}, "booley", ("fail", "booley-rtl` is not installed at all", "0.0.9")),
-        ({"booley", "booley-rtl"}, "booley-rtl", ("fail", "both `booley`", "shadow")),
-        (set(), "booley-rtl", ("pass",)),
+        ({"booley"}, "booley", (Severity.FAIL, "booley-rtl` is not installed at all", "0.0.9")),
+        ({"booley", "booley-rtl"}, "booley-rtl", (Severity.FAIL, "both `booley`", "shadow")),
+        (set(), "booley-rtl", (Severity.PASS,)),
     ],
     ids=["legacy-only", "both-shadowing", "current-only"],
 )
@@ -204,8 +210,6 @@ def test_legacy_distribution_audit(monkeypatch, installed, dist_name, expected):
             version="1.0.0", origin=VersionOrigin.DISTRIBUTION, distribution_name=dist_name
         ),
     )
-    rec = _Rec()
-    _record_environment(host_environment.audit_legacy_distribution(), passed=rec.p, failed=rec.f)
-    [(kind, message)] = rec.events
-    assert kind == expected[0]
-    assert all(text in message for text in expected[1:])
+    finding = host_environment.audit_legacy_distribution()
+    assert finding.severity is expected[0]
+    assert all(text in finding.message for text in expected[1:])

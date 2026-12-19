@@ -4,30 +4,30 @@ from __future__ import annotations
 
 import re
 import textwrap
-from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
+from fusesoc.coremanager import CoreManager
 
+from booley.core import doctor_selftest
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.baseline_worktree import baseline_worktree
-from booley.flows.sim.trace_overlay import write_trace_overlay
-from booley.fusesoc import fusesoc_registry, selftest_overlay, target_inspection
-from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
-from booley.harness import doctor
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
-from booley.runtime.project_repositories import paired_project_repository
+from booley.fusesoc import core_schema, target_setup, target_sources
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
+    CoreSources,
     DuplicateTargetError,
     ForeignTargetHandleError,
+    FuseSocError,
     IncompatibleTargetError,
     StaleTargetCatalogError,
     TargetRef,
     TargetResolutionError,
     UnknownTargetError,
 )
-from tests.conftest import require_symlinks, symlink_or_skip
+from tests.fusesoc_test_support import count_core_reads, write_comparison_project
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -128,8 +128,7 @@ def test_catalog_rejects_duplicate_canonical_target_identities(project: Path) ->
     with pytest.raises(DuplicateTargetError, match=r"'lint_a'.*already selected by 'lint_a'"):
         catalog.select_many("lint_a,lint_a", for_flow="lint")
     with pytest.raises(
-        DuplicateTargetError,
-        match=r"'alpha#lint_a'.*acme:ip:alpha:1.0#lint_a.*'lint_a'",
+        DuplicateTargetError, match=r"'alpha#lint_a'.*acme:ip:alpha:1.0#lint_a.*'lint_a'"
     ):
         catalog.select_many("lint_a,alpha#lint_a", for_flow="lint")
 
@@ -164,18 +163,21 @@ def test_catalog_select_many_preserves_authored_order(project: Path) -> None:
 
 def test_unrelated_malformed_core_does_not_hide_valid_targets(project: Path) -> None:
     (project / "broken.core").write_text("CAPI=2:\n- not\n- a\n- mapping\n", encoding="utf-8")
+    (project / "unreadable.core").write_bytes(b"CAPI=2:\nname: \xff\n")
 
     catalog = TargetCatalog.build(project)
 
     assert catalog.select("lint_a").identity == "acme:ip:alpha:1.0#lint_a"
+    # Inspection still refuses a Project with an unreadable core, as its own read did.
+    with pytest.raises(FuseSocError, match=r"could not read \.core .*unreadable\.core"):
+        catalog.inspect(catalog.select("lint_a"))
 
 
 def test_catalog_rejects_same_root_drift(project: Path) -> None:
     catalog = TargetCatalog.build(project)
     handle = catalog.select("lint_a")
     (project / "alpha.core").write_text(
-        (project / "alpha.core").read_text(encoding="utf-8") + "\n# changed\n",
-        encoding="utf-8",
+        (project / "alpha.core").read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8"
     )
 
     with pytest.raises(StaleTargetCatalogError):
@@ -187,20 +189,7 @@ def test_catalog_rejects_same_root_drift(project: Path) -> None:
     with pytest.raises(StaleTargetCatalogError):
         catalog.core_closure([handle])
     with pytest.raises(StaleTargetCatalogError):
-        fusesoc_registry.setup_command_for_handle(handle, build_root=project / "build")
-
-
-def test_trace_overlay_rejects_stale_handle_before_writing(project: Path) -> None:
-    handle = TargetCatalog.build(project).select("alpha#sim", for_flow="sim")
-    (project / "alpha.core").write_text(
-        (project / "alpha.core").read_text(encoding="utf-8") + "\n# drifted\n",
-        encoding="utf-8",
-    )
-
-    with pytest.raises(StaleTargetCatalogError):
-        write_trace_overlay(handle)
-
-    assert not tuple(project.rglob(f"*{TRACE_OVERLAY_MARKER}*"))
+        target_setup.setup_command_for_handle(handle, build_root=project / "build")
 
 
 def test_catalog_rejects_handle_from_another_snapshot(project: Path) -> None:
@@ -224,8 +213,7 @@ def test_catalog_rejects_unknown_flow_filter(project: Path) -> None:
 
 
 def test_catalog_fails_loudly_when_frozen_document_is_missing(
-    project: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     catalog = TargetCatalog.build(project)
     # private: discovery and the snapshot read the same cores, so no Project
@@ -237,13 +225,12 @@ def test_catalog_fails_loudly_when_frozen_document_is_missing(
 
 
 def test_catalog_reuses_condition_safe_inspection(
-    project: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     managers = 0
     resolutions = 0
-    real_manager = target_inspection.CoreManager
-    real_get_depends = target_inspection.CoreManager.get_depends
+    real_manager = core_schema.IgnoringCoreManager
+    real_get_depends = core_schema.IgnoringCoreManager.get_depends
 
     def counting_manager(*args, **kwargs):
         nonlocal managers
@@ -256,7 +243,7 @@ def test_catalog_reuses_condition_safe_inspection(
         return real_get_depends(self, *args, **kwargs)
 
     monkeypatch.setattr(real_manager, "get_depends", counting_get_depends)
-    monkeypatch.setattr(target_inspection, "CoreManager", counting_manager)
+    monkeypatch.setattr(core_schema, "IgnoringCoreManager", counting_manager)
     catalog = TargetCatalog.build(project)
     a = catalog.select("lint_a")
     b = catalog.select("lint_b")
@@ -291,11 +278,7 @@ def test_cached_inspection_mappings_are_deeply_immutable(project: Path) -> None:
             ("OPT_FAST=-O3",),
             (),
         ),
-        (
-            "default_tool: verilator\ntools:\n  verilator:\n    make_options: [-j7]",
-            (),
-            ("-j7",),
-        ),
+        ("default_tool: verilator\ntools:\n  verilator:\n    make_options: [-j7]", (), ("-j7",)),
     ),
     ids=("modern-flow-api", "legacy-tool-api"),
 )
@@ -369,8 +352,7 @@ def test_real_baseline_worktree_receives_an_independent_catalog(tmp_path: Path) 
     baseline_sha = _git(root, "rev-parse", "HEAD")
     core = root / "design.core"
     core.write_text(
-        core.read_text(encoding="utf-8").replace("baseline_top", "active_top"),
-        encoding="utf-8",
+        core.read_text(encoding="utf-8").replace("baseline_top", "active_top"), encoding="utf-8"
     )
     _git(root, "add", "design.core")
     _git(root, "commit", "-m", "active")
@@ -387,56 +369,17 @@ def test_real_baseline_worktree_receives_an_independent_catalog(tmp_path: Path) 
         with pytest.raises(ForeignTargetHandleError):
             active_catalog.inspect(baseline)
         with pytest.raises(ForeignTargetHandleError):
-            fusesoc_registry.require_current_target_handle(
-                active,
-                project_root=baseline.project_root,
-            )
+            target_setup.require_current_target_handle(active, project_root=baseline.project_root)
 
 
-def test_paired_project_worktree_targets_belong_to_outer_checkout(tmp_path: Path) -> None:
-    outer = tmp_path / "outer"
-    _init_repository(outer)
-    (outer / ".gitignore").write_text("/.booley\n", encoding="utf-8")
-    (outer / "README.md").write_text("outer\n", encoding="utf-8")
-    _git(outer, "add", ".")
-    _git(outer, "commit", "-m", "outer")
-
-    project = tmp_path / "project-data"
-    _init_repository(project)
-    (project / "cores" / "rtl").mkdir(parents=True)
-    (project / "cores" / "rtl" / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
-    _write_core(
-        project / "cores",
-        "paired.core",
-        "acme:paired:design:1.0",
-        """
-        lint:
-          flow: lint
-          flow_options: {tool: verilator}
-          filesets: [rtl]
-          toplevel: a
-        """,
-    )
-    _git(project, "add", ".")
-    _git(project, "commit", "-m", "Booley Directory")
-    _git(project, "worktree", "add", "--detach", str(outer / ".booley"), "HEAD")
-
-    paired = paired_project_repository(outer)
-    assert paired is not None
-    catalog = TargetCatalog.build(outer)
-    handle = catalog.select("lint", for_flow="lint")
-
-    assert paired.worktree == outer / ".booley"
-    assert handle.project_root == outer.resolve()
-    assert handle.core_file == (paired.worktree / "cores" / "paired.core").resolve()
-
-
-def test_external_booley_directory_does_not_retarget_catalog_root(tmp_path: Path) -> None:
+def test_external_booley_directory_does_not_retarget_catalog_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     external = tmp_path / "project-data"
     external.mkdir()
-    (checkout / "booley.toml").write_text('[project]\ndir = "../project-data"\n', encoding="utf-8")
+    monkeypatch.setenv("BOOLEY_DIR", str(external))
     (checkout / "rtl").mkdir()
     (checkout / "rtl" / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
     _write_core(
@@ -455,7 +398,7 @@ def test_external_booley_directory_does_not_retarget_catalog_root(tmp_path: Path
     catalog = TargetCatalog.build(checkout)
     handle = catalog.select("lint", for_flow="lint")
 
-    assert resolve_checkout_booley_dir(checkout) == external.resolve()
+    assert BooleyPaths.for_checkout(checkout).checkout_dir == external.resolve()
     assert handle.project_root == checkout.resolve()
     assert handle.core_file == (checkout / "external.core").resolve()
 
@@ -519,7 +462,7 @@ def test_inspection_rejects_invalid_parameter_before_missing_source_deferral(
 
     catalog = TargetCatalog.build(tmp_path)
 
-    with pytest.raises(fusesoc_registry.FuseSocError, match="invalid literal"):
+    with pytest.raises(FuseSocError, match="invalid literal"):
         catalog.inspect(catalog.select("lint_new"))
 
 
@@ -558,15 +501,14 @@ def test_inspection_resolves_parameter_supplied_by_dependency(tmp_path: Path) ->
 
 
 def test_handle_setup_does_not_resolve_selector_again(
-    project: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     handle = TargetCatalog.build(project).select("lint_private", for_flow="lint")
     # Selecting the token again without Doctor authority would hide the Target.
-    monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV)
+    monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV)
 
-    command = fusesoc_registry.setup_command_for_handle(handle, build_root=project / "build")
+    command = target_setup.setup_command_for_handle(handle, build_root=project / "build")
 
     assert handle.doctor_private is True
     assert command[-3:] == ["--target", "lint_private", "acme:ip:alpha:1.0"]
@@ -597,91 +539,6 @@ def test_mixed_lint_unfiltered_conditional_inputs_control(tmp_path, eda_tool, mi
         assert inspection.flow_options["ruleset"] == "all"
 
 
-def _author_alias_core(root: Path, layout: str) -> tuple[str, str]:
-    core_root = root / "nested" if layout == "nested" else root
-    core_root.mkdir(exist_ok=True)
-    for directory, module in (("rtl", "dut"), ("tb", "tb")):
-        (core_root / directory).mkdir()
-        (core_root / directory / f"{module}.sv").write_text(f"module {module}; endmodule\n")
-    tb_decl = "tb/tb.sv"
-    prefix = "nested/" if layout == "nested" else ""
-    if layout in {"recursive", "declared"}:
-        require_symlinks(root)
-        if layout == "recursive":
-            (root / "lib").mkdir()
-            symlink_or_skip(root / "lib/self", Path(".."), target_is_directory=True)
-            assert (root / "lib/self").is_dir()
-            assert (root / "lib/self").resolve() == root.resolve()
-            prefix = "lib/self/"
-        else:
-            symlink_or_skip(root / "rtl/tblink", "../tb", target_is_directory=True)
-            tb_decl = "rtl/tblink/tb.sv"
-    (core_root / "design.core").write_text(
-        "CAPI=2:\nname: ::alias_dut:0\nfilesets:\n"
-        "  rtl:\n    files: [rtl/dut.sv]\n    file_type: systemVerilogSource\n"
-        f"  tb:\n    files: [{tb_decl}: {{copyto: copied/tb.sv}}]\n    tags: [tb]\n"
-        "    file_type: systemVerilogSource\ntargets:\n"
-        "  sim_dut:\n    flow: sim\n    flow_options: {tool: icarus}\n"
-        "    filesets: [rtl, tb]\n    toplevel: tb\n"
-    )
-    return prefix, tb_decl
-
-
-@pytest.mark.parametrize("layout", ["control", "recursive", "declared", "nested"])
-@pytest.mark.parametrize("strip_tags", [False, True])
-def test_catalog_restores_tb_tags_across_symlinks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, strip_tags: bool
-) -> None:
-    root = tmp_path
-    prefix, tb_decl = _author_alias_core(root, layout)
-    if layout == "recursive":
-        original_plan = fusesoc_registry.prepare_core_library_plan
-
-        def with_alias_library(project_root):
-            plan = original_plan(project_root)
-            return replace(
-                plan,
-                roots=(*plan.roots, root / "lib/self"),
-                ignored_dirs=(*plan.ignored_dirs, frozenset({str((root / "lib").resolve())})),
-            )
-
-        # Real duplicate-core discovery, independent of platform traversal order.
-        monkeypatch.setattr(fusesoc_registry, "prepare_core_library_plan", with_alias_library)
-    stripped_calls = []
-    if strip_tags:
-        from fusesoc.capi2.core import CoreInterface as Core
-
-        original = Core.get_files
-
-        def other_tags_only(self, flags):
-            stripped_calls.append(self)
-            return [{**item, "tags": ["other"]} for item in original(self, flags)]
-
-        # FuseSoC drops the tb tag; inspection restores it beside the kept tags.
-        monkeypatch.setattr(Core, "get_files", other_tags_only)
-    catalog = TargetCatalog.build(root)
-    inspection = catalog.inspect(catalog.select("sim_dut"))
-    if strip_tags:
-        assert stripped_calls
-    assert tuple(item.path for item in inspection.inputs) == (
-        prefix + "rtl/dut.sv",
-        prefix + tb_decl,
-    )
-    assert inspection.rtl_files == (prefix + "rtl/dut.sv",)
-    assert inspection.tb_files == (prefix + tb_decl,)
-    assert inspection.inputs[1].tags == (("other", "tb") if strip_tags else ("tb",))
-    assert inspection.inputs[1].attributes["copyto"] == "copied/tb.sv"
-    assert all(item.file_type == "systemVerilogSource" for item in inspection.inputs)
-    passed, failed = [], []
-    # private: Doctor runs this check only inside a whole run_doctor_result, whose
-    # host checks need the Doctor tests' environment patches (tests/harness).
-    doctor._check_sim_target_tb_staging(  # pyright: ignore[reportPrivateUsage]
-        "sim_dut", inspection.sources, passed.append, lambda *args: failed.append(args)
-    )
-    assert passed == ["sim Target 'sim_dut' TB fileset tagged"]
-    assert failed == []
-
-
 def test_authored_flag_selects_parameter_and_dependency(tmp_path):
     import yaml
 
@@ -709,7 +566,7 @@ def test_authored_flag_selects_parameter_and_dependency(tmp_path):
                     "rtl": {
                         "files": ["top.sv", {"owned ? (conditional_tb.sv)": {"tags": ["tb"]}}],
                         "depend": ["owned ? (proof:param:dependency:1)"],
-                    },
+                    }
                 },
                 "targets": {
                     "sim": {
@@ -730,7 +587,7 @@ def test_authored_flag_selects_parameter_and_dependency(tmp_path):
     assert inspection.parameters["W"]["default"] == 4
     assert {item.path for item in inspection.inputs} == {"top.sv", "dependency.sv"}
     ref = TargetRef("sim", "proof:param:conditional:1", tmp_path / "top.core")
-    sources = fusesoc_registry.target_source_files_for_ref(tmp_path, ref)
+    sources = target_sources.target_source_files_for_ref(tmp_path, ref)
     assert "conditional_tb.sv" in sources.tb_files
     assert "top.sv" in sources.rtl_source_files
 
@@ -770,16 +627,6 @@ targets:
 """)
 
 
-def test_compile_inputs_optional_config_follows_relocated_booley_dir(tmp_path):
-    _category_sim_core(tmp_path)
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    catalog = TargetCatalog.build(tmp_path)
-
-    surface = catalog.compile_inputs(catalog.select("sim"))
-
-    assert surface.optional_paths == (tmp_path / "state" / "booley.toml",)
-
-
 def test_typed_sim_harness_roles_preserve_selected_compile_inputs(tmp_path):
     _category_sim_core(tmp_path)
     catalog = TargetCatalog.build(tmp_path)
@@ -795,7 +642,7 @@ def test_typed_sim_harness_roles_preserve_selected_compile_inputs(tmp_path):
             next(item for item in inspection.inputs if item.path == "shared/driver.c").file_type
             == "cSource"
         )
-    sources = fusesoc_registry.classified_sources(tmp_path, strict=True)
+    sources = target_sources.classified_sources(tmp_path, strict=True)
     assert sources.rtl_source_files == ("shared/dut.sv",)
     assert set(sources.tb_files) == {
         "shared/tb.sv",
@@ -812,7 +659,7 @@ def test_explicit_role_wins_over_sim_inference_and_conflicts_refuse(tmp_path):
     core.write_text(
         core.read_text().replace("- shared/main.cpp", "- shared/main.cpp: {tags: [rtl]}")
     )
-    sources = fusesoc_registry.classified_sources(tmp_path, strict=True)
+    sources = target_sources.classified_sources(tmp_path, strict=True)
     assert "shared/main.cpp" in sources.rtl_source_files
     catalog = TargetCatalog.build(tmp_path)
     inspection = catalog.inspect(catalog.select("sim"))
@@ -820,8 +667,8 @@ def test_explicit_role_wins_over_sim_inference_and_conflicts_refuse(tmp_path):
     core.write_text(
         core.read_text().replace("files: [shared/tb.sv]", "files: [shared/tb.sv, shared/main.cpp]")
     )
-    with pytest.raises(fusesoc_registry.FuseSocError, match=r"conflicting source roles.*main.cpp"):
-        fusesoc_registry.classified_sources(tmp_path, strict=True)
+    with pytest.raises(FuseSocError, match=r"conflicting source roles.*main.cpp"):
+        target_sources.classified_sources(tmp_path, strict=True)
 
 
 def test_prepared_omitted_selection_is_opt_in(project):
@@ -858,7 +705,7 @@ def test_inspection_failure_names_unprovided_dependency(tmp_path: Path) -> None:
     )
     catalog = TargetCatalog.build(tmp_path)
 
-    with pytest.raises(fusesoc_registry.FuseSocError) as excinfo:
+    with pytest.raises(FuseSocError) as excinfo:
         catalog.inspect(catalog.select("sim"))
 
     assert str(excinfo.value).endswith(
@@ -868,3 +715,219 @@ def test_inspection_failure_names_unprovided_dependency(tmp_path: Path) -> None:
         "(check first whether the testbench guards its use with an `ifdef` or defines the module "
         "itself)"
     )
+
+
+@pytest.mark.parametrize("case", ["conditional", "version", "rejected", "inherited"])
+def test_static_inventory_and_active_inspection_answer_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root = write_comparison_project(tmp_path, case)
+    catalog = TargetCatalog.build(root)
+    handle = catalog.select("sim")
+
+    with monkeypatch.context() as patch:
+        reads = count_core_reads(patch)
+        if case in {"version", "rejected"}:
+            with pytest.raises(FuseSocError, match="could not inspect Target"):
+                catalog.inspect(handle)
+            active = None
+        else:
+            active = [(item.path, item.tags) for item in catalog.inspect(handle).inputs]
+        assert reads == [], f"catalog.inspect re-read .core files: {reads}"
+
+    if case == "conditional":
+        assert active == [("rtl/dut.sv", ()), ("tb/vl.sv", ("tb",))]
+        assert target_sources.classified_sources(root).tb_files == ("tb/ic.sv", "tb/vl.sv")
+        assert target_sources.explicit_target_sources(root, handle) == CoreSources(
+            rtl_source_files=("rtl/dut.sv",), tb_files=("tb/vl.sv", "tb/ic.sv")
+        )
+    elif case == "inherited":
+        assert active == [("dep/tb/harness.cpp", ("tb",)), ("rtl/top.sv", ())]
+        assert target_sources.classified_sources(root).tb_files == ("dep/tb/harness.cpp",)
+        assert target_sources.explicit_target_sources(root, handle) == CoreSources(
+            rtl_source_files=("dep/tb/harness.cpp", "rtl/top.sv"), tb_files=()
+        )
+    else:
+        closure = catalog.core_closure([handle])
+        assert closure is not None
+        assert root / "dep" / "dep.core" in closure
+        assert catalog.unprovided_dependencies(handle) == ()
+    if case == "rejected":
+        rejection = core_schema.fusesoc_core_rejection(root / "dep" / "dep.core")
+        assert rejection is not None
+        assert "bogus" in rejection.message
+
+
+def test_first_inspection_refuses_a_core_edited_while_fusesoc_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # FuseSoC scans the live cores while this catalog's documents classify them, so a
+    # core edited in between would mix two generations of the Project (#6983).
+    root = write_comparison_project(tmp_path, "inherited")
+    catalog = TargetCatalog.build(root)
+    handle = catalog.select("sim")
+    add_library = CoreManager.add_library
+
+    def edit_then_scan(manager: CoreManager, *args: Any, **kwargs: Any) -> None:
+        with (root / "dep" / "dep.core").open("a", encoding="utf-8", newline="\n") as core:
+            core.write("# edited\n")
+        add_library(manager, *args, **kwargs)
+
+    monkeypatch.setattr(CoreManager, "add_library", edit_then_scan)  # FuseSoC, outside Booley
+
+    with pytest.raises(StaleTargetCatalogError, match="is stale"):
+        catalog.inspect(handle)
+
+
+def test_catalog_excludes_fusesoc_rejected_cores_from_runnable_listings(tmp_path: Path) -> None:
+    (tmp_path / "01_bad.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:demo:1.0\nfilesets:\n  tb:\n    depend:\n"
+        b"targets:\n"
+        b"  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+        b"  bad_only:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+    )
+    (tmp_path / "02_good.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:demo:2.0\n"
+        b"targets:\n  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+    )
+
+    catalog = TargetCatalog.build(tmp_path)
+    assert [handle.identity for handle in catalog.list()] == ["acme:ip:demo:2.0#sim"]
+    assert catalog.list()[0].selector == "sim"
+    assert catalog.select("sim").identity == "acme:ip:demo:2.0#sim"
+    assert catalog.rejected_cores() == {
+        (tmp_path / "01_bad.core").resolve(): "filesets.tb.depend must be array"
+    }
+    assert catalog.select("bad_only").core_file == (tmp_path / "01_bad.core").resolve()
+    assert any(handle.name == "bad_only" for handle in catalog.list(include_rejected=True))
+    selected = PreparedTargetSelection.resolve(tmp_path, "", for_flow="sim", select_omitted=True)
+    assert [handle.identity for handle in selected.handles] == ["acme:ip:demo:2.0#sim"]
+
+
+def test_catalog_select_unknown_omits_rejected_and_malformed_yaml_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "01_bad.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:demo:1.0\nfilesets:\n  tb:\n    depend:\n"
+        b"targets:\n"
+        b"  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+        b"  bad_only:\n    flow: sim\n    flow_options: {tool: verilator}\n    filesets: [tb]\n"
+    )
+    (tmp_path / "02_good.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:demo:2.0\n"
+        b"targets:\n  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
+    )
+    (tmp_path / "03_yaml.core").write_bytes(b"CAPI=2:\nname: acme:ip:yaml:1.0\ntargets: [bad\n")
+
+    with caplog.at_level("WARNING"):
+        catalog = TargetCatalog.build(tmp_path)
+
+    assert (tmp_path / "03_yaml.core").resolve() in catalog.rejected_cores()
+    assert any("skipping unreadable core" in rec.message for rec in caplog.records)
+    assert catalog.select("sim", include_rejected=True).identity == "acme:ip:demo:1.0#sim"
+
+    with pytest.raises(UnknownTargetError) as bare_exc:
+        catalog.select("nonexistent")
+    assert "sim" in str(bare_exc.value)
+    assert "bad_only" not in str(bare_exc.value)
+
+    with pytest.raises(UnknownTargetError) as qual_exc:
+        catalog.select("nonexistent#sim")
+    assert "acme:ip:demo:1.0" not in str(qual_exc.value)
+
+
+def test_closure_and_inspect_exclude_outside_root_symlinked_dependency(tmp_path: Path) -> None:
+    outside, project = tmp_path / "outside", tmp_path / "project"
+    outside.mkdir()
+    project.mkdir()
+    (outside / "ext.sv").write_bytes(b"module ext; endmodule\n")
+    (outside / "ext.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:ext:0\nfilesets: {rtl: {files: [ext.sv]}}\n"
+        b"targets: {default: {filesets: [rtl]}}\n"
+    )
+    (project / "top.sv").write_bytes(b"module top; endmodule\n")
+    (project / "top.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:top:0\nfilesets: {rtl: {files: [top.sv], depend: [acme:lib:ext]}}\n"
+        b"targets: {sim: {flow: sim, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}}\n"
+    )
+    try:
+        (project / "ip").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    catalog = TargetCatalog.build(project)
+    handle = catalog.select("sim")
+    assert catalog.inspect(handle).toplevel == "top"
+    assert catalog.core_closure([handle]) == frozenset({(project / "top.core").resolve()})
+
+
+def test_closure_and_inspect_exclude_leftover_projected_core(tmp_path: Path) -> None:
+    (tmp_path / "top.sv").write_bytes(b"module top; endmodule\n")
+    (tmp_path / "dep.sv").write_bytes(b"module dep; endmodule\n")
+    (tmp_path / "top.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:top:0\nfilesets: {rtl: {files: [top.sv], depend: [acme:lib:dep]}}\n"
+        b"targets: {sim: {flow: sim, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}}\n"
+    )
+    (tmp_path / ".booley-projected-dep.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:dep:0\nfilesets: {rtl: {files: [dep.sv]}}\n"
+        b"targets: {default: {filesets: [rtl]}}\n"
+    )
+    catalog = TargetCatalog.build(tmp_path)
+    handle = catalog.select("sim")
+    assert catalog.inspect(handle).toplevel == "top"
+    assert catalog.core_closure([handle]) == frozenset({(tmp_path / "top.core").resolve()})
+
+
+def test_inspect_with_sim_dependencies_does_not_scale_quadratically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "top.sv").write_bytes(b"module top; endmodule\n")
+    (tmp_path / "dep.sv").write_bytes(b"module dep; endmodule\n")
+    (tmp_path / "dep.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:dep:0\nfilesets: {rtl: {files: [dep.sv]}}\n"
+        b"targets: {default: {filesets: [rtl]}}\n"
+    )
+    (tmp_path / "top.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:top:0\nfilesets: {rtl: {files: [top.sv], depend: [acme:lib:dep]}}\n"
+        b"targets:\n"
+        b"  sim_a: {flow: sim, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}\n"
+        b"  sim_b: {flow: sim, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}\n"
+        b"  lint: {flow: lint, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}\n"
+    )
+    managers, solves = 0, 0
+    real_manager = core_schema.IgnoringCoreManager
+    real_get_depends = real_manager.get_depends
+
+    def counting_manager(*args: Any, **kwargs: Any) -> Any:
+        nonlocal managers
+        managers += 1
+        return real_manager(*args, **kwargs)
+
+    def counting_get_depends(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal solves
+        solves += 1
+        return real_get_depends(self, *args, **kwargs)
+
+    monkeypatch.setattr(core_schema, "IgnoringCoreManager", counting_manager)  # boundary: FuseSoC
+    monkeypatch.setattr(real_manager, "get_depends", counting_get_depends)
+
+    catalog = TargetCatalog.build(tmp_path)
+    catalog.compile_inputs(catalog.select("sim_a"))
+    catalog.inspect(catalog.select("lint"))
+    assert managers == 1
+    assert solves == 5
+
+
+def test_strict_classification_rejects_non_string_file_key_and_tolerant_reader_skips_multi_key(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "bad.core").write_bytes(
+        b"CAPI=2:\nname: ::bad:0\nfilesets: {rtl: {files: [{42: {tags: [tb]}}]}}\n"
+    )
+    with pytest.raises(FuseSocError):
+        target_sources.classified_sources(tmp_path, strict=True)
+    (tmp_path / "bad.core").unlink()
+    (tmp_path / "multi.core").write_bytes(
+        b"CAPI=2:\nname: ::multi:0\nfilesets:\n  rtl:\n    files:\n"
+        b"      - a.sv\n      - {b.sv: {tags: [tb]}, c.sv: {tags: [rtl]}}\n"
+    )
+    assert target_sources.all_referenced_files(tmp_path) == ["a.sv"]

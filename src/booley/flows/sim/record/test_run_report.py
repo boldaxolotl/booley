@@ -11,7 +11,8 @@ with the command that reruns its whole batch.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import os
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -24,12 +25,8 @@ from booley.flows.test_runs import (
     test_run_from_document,
 )
 
-from .codec import (
-    SimulationRecordIntegrityError,
-    SimulationRecordManifest,
-    UnsupportedSimulationRecordFormatError,
-    decode_simulation_record_manifest,
-)
+from .codec import SimulationRecordIntegrityError
+from .model import SimulationRecordManifest
 from .planning import manifest_digest
 from .test_run_files import TestRunFiles, simulation_record_test_run_files
 
@@ -41,6 +38,7 @@ __all__ = [
     "informative_test_run_lines",
     "observation_grade",
     "observation_test_run_rows",
+    "simulation_record_run_directory_lines",
     "simulation_record_test_run_files_by_row",
     "simulation_record_test_run_lines",
     "simulation_record_test_run_rows",
@@ -61,7 +59,7 @@ PATH_ROW_LIMIT = 8
 
 class _Outcome(Protocol):
     @property
-    def manifest_path(self) -> Path: ...
+    def manifest(self) -> SimulationRecordManifest: ...
 
     @property
     def observations(self) -> tuple[Mapping[str, object], ...]: ...
@@ -100,7 +98,13 @@ test_run_grade.__test__ = False  # type: ignore[attr-defined]
 test_run_row.__test__ = False  # type: ignore[attr-defined]
 
 
-def observation_grade(observation: Mapping[str, object]) -> str:
+def _is_coverage_manifest(manifest: SimulationRecordManifest) -> bool:
+    """Whether *manifest* describes a coverage-instrumented Simulation Record."""
+    workload = cast(Mapping[str, object], manifest.document["workload"])
+    return workload["coverage"] is True
+
+
+def observation_grade(observation: Mapping[str, object], *, coverage: bool = False) -> str:
     """Grade a record observation."""
     return test_run_grade(
         passed=(
@@ -108,17 +112,16 @@ def observation_grade(observation: Mapping[str, object]) -> str:
             and observation["functional"] == "pass"
             and observation["assertions"] != "dirty"
         ),
-        infrastructure=observation["failure_class"] == "infrastructure",
+        infrastructure=(
+            observation["failure_class"] == "infrastructure"
+            or (coverage and observation["execution"] == "blocked_by_build")
+        ),
         inconclusive=observation["functional"] == "inconclusive",
     )
 
 
-def _recorded_test_runs(manifest_path: Path) -> dict[tuple[object, str], TestRun]:
-    """Every Test Run the manifest at *manifest_path* records; none if unreadable."""
-    try:
-        manifest = decode_simulation_record_manifest(manifest_path.read_bytes())
-    except (OSError, SimulationRecordIntegrityError, UnsupportedSimulationRecordFormatError):
-        return {}
+def _recorded_test_runs(manifest: SimulationRecordManifest) -> dict[tuple[object, str], TestRun]:
+    """Every Test Run *manifest* records; none when one of them is not valid."""
     try:
         return _manifest_test_runs(manifest)
     except TestRunNameError:
@@ -173,12 +176,15 @@ def _observed_run(
 
 def _observed_rows(outcome: _Outcome) -> list[tuple[dict[str, object], int]]:
     """Each observed Test Run's row with the index of its observation."""
-    recorded = _recorded_test_runs(outcome.manifest_path)
+    recorded = _recorded_test_runs(outcome.manifest)
+    coverage = _is_coverage_manifest(outcome.manifest)
     rows: list[tuple[dict[str, object], int]] = []
     for index, observation in enumerate(outcome.observations):
         run = _observed_run(observation, recorded)
         if run is not None:
-            rows.append((test_run_row(run, observation_grade(observation)), index))
+            rows.append(
+                (test_run_row(run, observation_grade(observation, coverage=coverage)), index)
+            )
     return rows
 
 
@@ -187,7 +193,7 @@ def simulation_record_test_run_rows(outcome: _Outcome) -> list[dict[str, object]
 
     Each row holds the recorded ``name``, ``test``, ``variant``, ``seed``,
     ``args``, ``env`` and ``fingerprint`` plus ``grade``. A record whose
-    manifest cannot be read has no rows.
+    manifest holds an invalid Test Run has no rows.
     """
     return [row for row, _ in _observed_rows(outcome)]
 
@@ -206,25 +212,69 @@ def simulation_record_test_run_lines(
     A failed Test that the unfiltered batch discovered is answered with the
     command that reruns the batch, since it has no registered Test to select.
     """
-    recorded = _recorded_test_runs(outcome.manifest_path)
+    recorded = _recorded_test_runs(outcome.manifest)
+    coverage = _is_coverage_manifest(outcome.manifest)
     evidence = simulation_record_test_run_files(outcome)
     rows: list[dict[str, object]] = []
     files: list[TestRunFiles] = []
     batches: dict[str, TestRun] = {}
+    executions: list[object] = []
+    never_ran_indices: set[int] = set()
     for index, observation in enumerate(outcome.observations):
         run, batch = _resolve_observation(observation, recorded)
         if run is None:
             continue
-        rows.append(test_run_row(run, observation_grade(observation)))
+        row_index = len(rows)
+        execution = observation["execution"]
+        executions.append(execution)
+        if execution in {"blocked_by_build", "not_run"}:
+            never_ran_indices.add(row_index)
+        rows.append(test_run_row(run, observation_grade(observation, coverage=coverage)))
         files.append(evidence[index])
         if batch is not None:
             batches[run.name] = batch
-    return informative_test_run_lines(
-        selector, rows, default_seed=default_seed, batches=batches, files=files
+    if coverage and rows and all(execution == "blocked_by_build" for execution in executions):
+        return [f"  Test Runs: {len(rows)} (not run — coverage-instrumented build failed)"]
+    return _informative_test_run_lines(
+        selector,
+        rows,
+        default_seed=default_seed,
+        batches=batches,
+        files=files,
+        coverage=coverage,
+        omit_rerun_indices=never_ran_indices,
     )
 
 
+def simulation_record_run_directory_lines(outcome: _EvidenceOutcome) -> list[str]:
+    """The ``run directories:`` block: where each kept run directory is (#6425).
+
+    Each directory is named by the first Test Run that ran in it; directories of Test Runs
+    that did not pass come first. At most :data:`PATH_ROW_LIMIT` print, then one line
+    names the folder the rest share. Empty when no attempt kept a directory.
+    """
+    files = simulation_record_test_run_files(outcome)
+    kept: dict[Path, tuple[str, bool]] = {}
+    for row, index in _observed_rows(outcome):
+        directory = files[index].run_directory
+        if directory is not None:
+            name, passed = kept.get(directory, (str(row["name"]), True))
+            kept[directory] = (name, passed and row["grade"] == "pass")
+    ordered = sorted(kept.items(), key=lambda item: item[1][1])  # stable: failures first
+    if not ordered:
+        return []
+    lines = ["  run directories:"]
+    lines += [f"    {name}: {directory}" for directory, (name, _) in ordered[:PATH_ROW_LIMIT]]
+    rest = [str(directory.parent) for directory, _ in ordered[PATH_ROW_LIMIT:]]
+    if rest:
+        lines.append(f"    ... and {len(rest)} more in {os.path.commonpath(rest)}")
+    return lines
+
+
 class _EvidenceOutcome(_Outcome, Protocol):
+    @property
+    def target_root(self) -> Path | None: ...
+
     @property
     def acceptance_facts(self) -> _Facts: ...
 
@@ -238,23 +288,17 @@ def evidence_test_run_rows(outcome: _EvidenceOutcome) -> list[dict[str, object]]
     """The rows of :func:`simulation_record_test_run_rows`, authenticated for evidence.
 
     A record that later matches evidence on a Test Run's ``name`` and
-    ``fingerprint`` must not take them from a file that merely sits where the
-    manifest should be. The manifest read here must be the one the acceptance
-    facts name by digest, and every row must carry the fingerprint its
-    observation recorded.
+    ``fingerprint`` must not take them from a manifest that is not the record's.
+    The outcome's manifest must be the one the acceptance facts name by digest,
+    and every row must carry the fingerprint its observation recorded.
 
-    Raises :class:`SimulationRecordIntegrityError` when the manifest is
-    missing or is not the record's, or when an observation has no recorded
-    Test Run with its fingerprint.
+    Raises :class:`SimulationRecordIntegrityError` when the manifest is not the
+    record's, or when an observation has no recorded Test Run with its
+    fingerprint.
     """
     facts = outcome.acceptance_facts.document
     observations = cast(tuple[Mapping[str, object], ...], facts["observations"])
-    try:
-        manifest = decode_simulation_record_manifest(outcome.manifest_path.read_bytes())
-    except OSError as exc:
-        raise SimulationRecordIntegrityError(
-            f"Simulation Record manifest cannot be read for its Test Runs: {exc}"
-        ) from exc
+    manifest = outcome.manifest
     if manifest_digest(manifest) != facts["manifest_sha256"]:
         raise SimulationRecordIntegrityError(
             "Simulation Record manifest is not the one its acceptance facts name"
@@ -271,6 +315,7 @@ def observation_test_run_rows(
     recorded Test Run with the fingerprint it bound.
     """
     recorded = _manifest_test_runs(manifest)
+    coverage = _is_coverage_manifest(manifest)
     rows: list[dict[str, object]] = []
     for observation in observations:
         run = _observed_run(observation, recorded)
@@ -279,7 +324,7 @@ def observation_test_run_rows(
                 f"observation of Test Run {observation['test_run']!r} has no recorded "
                 "Test Run with its fingerprint in the Simulation Record manifest"
             )
-        row = test_run_row(run, observation_grade(observation))
+        row = test_run_row(run, observation_grade(observation, coverage=coverage))
         if row["grade"] == "fail":
             row["functional_failure"] = (
                 observation["execution"] == "completed"
@@ -299,6 +344,7 @@ def informative_test_run_lines(
     default_seed: int | None,
     batches: Mapping[str, TestRun] | None = None,
     files: Sequence[TestRunFiles] = (),
+    coverage: bool = False,
 ) -> list[str]:
     """Report rows only where they say more than the Target's own line.
 
@@ -311,6 +357,21 @@ def informative_test_run_lines(
     discovered Tests to the batch that reruns them (see
     :func:`test_run_report_lines`).
     """
+    return _informative_test_run_lines(
+        selector, rows, default_seed=default_seed, batches=batches, files=files, coverage=coverage
+    )
+
+
+def _informative_test_run_lines(
+    selector: str,
+    rows: Sequence[Mapping[str, object]],
+    *,
+    default_seed: int | None,
+    batches: Mapping[str, TestRun] | None = None,
+    files: Sequence[TestRunFiles] = (),
+    coverage: bool = False,
+    omit_rerun_indices: Collection[int] = (),
+) -> list[str]:
     tests = [row["test"] for row in rows]
     informative = (
         any(row["grade"] != "pass" for row in rows)
@@ -321,7 +382,16 @@ def informative_test_run_lines(
         or any(found.trace is not None for found in files)
     )
     return (
-        test_run_report_lines(selector, rows, files=files, batches=batches) if informative else []
+        _test_run_report_lines(
+            selector,
+            rows,
+            files=files,
+            batches=batches,
+            coverage=coverage,
+            omit_rerun_indices=omit_rerun_indices,
+        )
+        if informative
+        else []
     )
 
 
@@ -332,6 +402,7 @@ def test_run_report_lines(
     limit: int = ROW_LIMIT,
     batches: Mapping[str, TestRun] | None = None,
     files: Sequence[TestRunFiles] = (),
+    coverage: bool = False,
 ) -> list[str]:
     """The Test Run rows of *selector*'s report, and a rerun command per failure.
 
@@ -343,6 +414,21 @@ def test_run_report_lines(
     *batches*: a discovered Test cannot be selected alone, so every discovered
     failure of one batch shares one command, printed once.
     """
+    return _test_run_report_lines(
+        selector, rows, limit=limit, batches=batches, files=files, coverage=coverage
+    )
+
+
+def _test_run_report_lines(
+    selector: str,
+    rows: Sequence[Mapping[str, object]],
+    *,
+    limit: int = ROW_LIMIT,
+    batches: Mapping[str, TestRun] | None = None,
+    files: Sequence[TestRunFiles] = (),
+    coverage: bool = False,
+    omit_rerun_indices: Collection[int] = (),
+) -> list[str]:
     if not rows:
         return []
     counts = {grade: sum(1 for row in rows if row["grade"] == grade) for grade in TEST_RUN_GRADES}
@@ -360,7 +446,14 @@ def test_run_report_lines(
         lines.append(
             f"  Log and waveform paths of {omitted} more Test Runs: simulation.json tests[]"
         )
-    return lines + _rerun_lines(selector, rows, limit, batches or {})
+    return lines + _rerun_lines(
+        selector,
+        rows,
+        limit,
+        batches or {},
+        coverage=coverage,
+        omit_rerun_indices=omit_rerun_indices,
+    )
 
 
 def _rerun_lines(
@@ -368,16 +461,23 @@ def _rerun_lines(
     rows: Sequence[Mapping[str, object]],
     limit: int,
     batches: Mapping[str, TestRun],
+    *,
+    coverage: bool = False,
+    omit_rerun_indices: Collection[int] = (),
 ) -> list[str]:
     """The rerun block of the failed *rows*: a command each, one per shared batch."""
-    failed = [row for row in rows if row["grade"] == "fail"]
+    failed = [
+        row
+        for index, row in enumerate(rows)
+        if row["grade"] == "fail" and index not in omit_rerun_indices
+    ]
     if not failed:
         return []
     commands = list(
         dict.fromkeys(
-            rerun_command(selector, batches[str(row["name"])])
+            rerun_command(selector, batches[str(row["name"])], coverage=coverage)
             if row["name"] in batches
-            else _rerun(selector, row)
+            else _rerun(selector, row, coverage=coverage)
             for row in failed
         )
     )
@@ -401,6 +501,8 @@ def _row_path_lines(row: Mapping[str, object], found: TestRunFiles) -> list[str]
     if found.trace is not None:
         lines.append(f"      waveform: {found.trace.resolve()}")
         lines.extend(f"        {warning}" for warning in found.trace_warnings)
+    elif found.trace_warnings:
+        lines.extend(f"      waveform: {warning}" for warning in found.trace_warnings)
     return lines
 
 
@@ -423,14 +525,14 @@ def _path_lines(
     return {index: wanted[index] for index in sorted(chosen)}, len(wanted) - len(chosen)
 
 
-def _rerun(selector: str, row: Mapping[str, object]) -> str:
+def _rerun(selector: str, row: Mapping[str, object], *, coverage: bool = False) -> str:
     """The rerun command of one row."""
     document = {
         key: value
         for key, value in row.items()
         if key not in {"grade", "functional_failure", "failure_execution"}
     }
-    return rerun_command(selector, test_run_from_document(document))
+    return rerun_command(selector, test_run_from_document(document), coverage=coverage)
 
 
 # Not pytest tests, although their names start with ``test_``.

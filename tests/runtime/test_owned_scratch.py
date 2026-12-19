@@ -2,7 +2,6 @@
 
 import json
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -18,10 +17,6 @@ from tests.time_budget import hang_guard_s
 from booley.runtime import owned_scratch
 from booley.runtime.pid import UNKNOWN, ProcessObservation, capture_process_identity
 
-requires_procfs = pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="owner liveness fixtures need procfs"
-)
-
 
 def _own_payload() -> dict[str, object]:
     identity = capture_process_identity(os.getpid())
@@ -36,7 +31,6 @@ def _entry(root: Path, name: str = "booley-specialist-ro-case") -> Path:
     return entry
 
 
-@requires_procfs
 def test_sweep_removes_dead_and_reused_owners(tmp_path, monkeypatch):
     dead = _entry(tmp_path, "booley-specialist-ro-dead")
     write_marker(dead, exited_process_payload())
@@ -51,7 +45,6 @@ def test_sweep_removes_dead_and_reused_owners(tmp_path, monkeypatch):
     assert live.is_dir()
 
 
-@requires_procfs
 @pytest.mark.parametrize(
     "case",
     [
@@ -74,22 +67,14 @@ def test_sweep_never_removes_unowned_or_live_entries(tmp_path, monkeypatch, case
     survivor = entry
     if case == "malformed-json":
         marker.write_text("{not json", encoding="utf-8")
-    elif case == "wrong-kind":
-        marker.write_text(json.dumps({"kind": "other", "version": 1, "owner": dead_owner}))
-    elif case == "wrong-version":
-        marker.write_text(json.dumps({"kind": owned_scratch.MARKER_KIND, "version": 2}))
-    elif case == "oversized":
-        padding = "x" * owned_scratch.MAX_MARKER_BYTES
-        marker.write_text(
-            json.dumps(
-                {
-                    "kind": owned_scratch.MARKER_KIND,
-                    "version": 1,
-                    "owner": dead_owner,
-                    "p": padding,
-                }
-            )
-        )
+    elif case in ("wrong-kind", "wrong-version", "oversized"):
+        valid = {"kind": owned_scratch.MARKER_KIND, "version": 1, "owner": dead_owner}
+        broken = {
+            "wrong-kind": {"kind": "other"},
+            "wrong-version": {"version": 2},
+            "oversized": {"p": "x" * owned_scratch.MAX_MARKER_BYTES},
+        }
+        marker.write_text(json.dumps(valid | broken[case]))
     elif case == "bad-owner":
         write_marker(entry, {"pid": "not-a-pid"})
     elif case == "marker-is-directory":
@@ -127,7 +112,6 @@ def test_sweep_skips_directories_of_other_users(tmp_path, monkeypatch):
     assert entry.is_dir()
 
 
-@requires_procfs
 def test_owned_tempdir_marks_then_removes_on_exception(tmp_path, monkeypatch):
     import tempfile
 
@@ -150,7 +134,6 @@ def test_mark_without_identity_leaves_directory_unmarked(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
-@requires_procfs
 def test_concurrent_marks_publish_one_valid_marker(tmp_path, monkeypatch):
     """AC2: threads marking one directory at once all succeed and leave one marker."""
     gate_marker_publishes(monkeypatch, 8, hang_guard_s())

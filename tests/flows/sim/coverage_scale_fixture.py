@@ -30,10 +30,7 @@ def scale_coverage_record(point_count: int) -> CoverageRecord:
     collector = replace(base.collector, capabilities=capabilities)
     points = tuple(_scale_point(index) for index in range(point_count))
     return replace(
-        base,
-        collector=collector,
-        points=points,
-        rollups=derive_coverage_rollups(points),
+        base, collector=collector, points=points, rollups=derive_coverage_rollups(points)
     )
 
 
@@ -58,15 +55,14 @@ def _scale_point(index: int) -> CoveragePoint:
         {
             "kind": "waived",
             "reason": "unreachable",
-            "waiver_id": f"waiver:scale-{index}",
             "waiver_file": "coverage/waivers.toml",
             "waiver_fingerprint": "sha256:" + "8" * 64,
             "provenance": {
+                "waiver_file": "coverage/waivers.toml",
+                "point_id": f"cp1:scale-{index}",
+                "target": None,
+                "reason": "unreachable",
                 "justification": "Deterministic characterization fixture",
-                "approved_by": "fixture",
-                "approved_at": "2026-09-10T08:00:00Z",
-                "approval_ref": f"fixture:{index}",
-                "proof": {"kind": "formal", "reference": f"proof:{index}"},
             },
         }
         if index % 17 == 0

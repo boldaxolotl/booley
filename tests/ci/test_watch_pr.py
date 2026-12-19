@@ -127,7 +127,10 @@ def answer_reads(
 
 
 def gh_transport(gh: PathToolFake, clock: FakeClock | None = None) -> watch_pr.GhTransport:
-    return watch_pr.GhTransport(clock=clock or FakeClock(), executable=str(gh.executable))
+    active = clock or FakeClock()
+    return watch_pr.GhTransport(
+        monotonic=active.monotonic, sleep=active.sleep, executable=str(gh.executable)
+    )
 
 
 class FakeClock:
@@ -191,15 +194,7 @@ def producer_run(
     url: str = "https://ci.example/run/100",
 ) -> watch_pr.ProducerRun:
     return watch_pr.ProducerRun(
-        workflow,
-        event,
-        status,
-        conclusion,
-        head_sha,
-        attempt,
-        created_at,
-        database_id,
-        url,
+        workflow, event, status, conclusion, head_sha, attempt, created_at, database_id, url
     )
 
 
@@ -250,21 +245,16 @@ def run_watch(
         timeout_seconds=timeout,
         expected_head=expected_head,
         producer_registration_grace_seconds=producer_registration_grace,
-        clock=clock,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
     )
 
 
 def test_ci_waits_for_required_checks_and_uses_sixty_second_cadence() -> None:
     transport = FakeTransport(
         ci=[
-            snapshot(
-                required_check_names={"ci-required"},
-                producer_runs=(producer_run(),),
-            ),
-            snapshot(
-                checks=(check(bucket="pass"),),
-                required_check_names={"ci-required"},
-            ),
+            snapshot(required_check_names={"ci-required"}, producer_runs=(producer_run(),)),
+            snapshot(checks=(check(bucket="pass"),), required_check_names={"ci-required"}),
         ]
     )
     clock = FakeClock()
@@ -278,10 +268,7 @@ def test_ci_waits_for_required_checks_and_uses_sixty_second_cadence() -> None:
 
 @pytest.mark.parametrize(
     "state",
-    [
-        snapshot(),
-        snapshot(checks=(check(bucket="pass"),), required_check_names=set()),
-    ],
+    [snapshot(), snapshot(checks=(check(bucket="pass"),), required_check_names=set())],
     ids=["no-checks", "visible-checks"],
 )
 def test_ci_empty_required_rules_fail_closed(state: watch_pr.Snapshot) -> None:
@@ -310,10 +297,7 @@ def test_ci_waits_while_producer_requires_approval(status: str, conclusion: str 
     )
 
     result = run_watch(
-        FakeTransport(ci=[pending, pending, pending]),
-        FakeClock(),
-        mode="ci",
-        timeout=180,
+        FakeTransport(ci=[pending, pending, pending]), FakeClock(), mode="ci", timeout=180
     )
 
     assert result.outcome == "timeout"
@@ -369,33 +353,29 @@ def test_ci_uses_newest_producer_attempt() -> None:
     )
 
     decision = watch_pr.classify_missing_producers(
-        state,
-        HEAD,
-        watch_pr.CiMemory(),
-        now=500,
-        registration_grace_seconds=120,
+        state, HEAD, {}, now=500, registration_grace_seconds=120
     )
 
     assert decision.outcome == "pending"
 
 
 def test_ci_producer_appearance_clears_registration_timer() -> None:
-    memory = watch_pr.CiMemory()
+    unregistered_since: dict[str, float] = {}
     missing = snapshot(required_check_names={"ci-required"})
     running = snapshot(required_check_names={"ci-required"}, producer_runs=(producer_run(),))
 
     watch_pr.classify_missing_producers(
-        missing, HEAD, memory, now=0, registration_grace_seconds=120
+        missing, HEAD, unregistered_since, now=0, registration_grace_seconds=120
     )
     watch_pr.classify_missing_producers(
-        running, HEAD, memory, now=60, registration_grace_seconds=120
+        running, HEAD, unregistered_since, now=60, registration_grace_seconds=120
     )
     decision = watch_pr.classify_missing_producers(
-        missing, HEAD, memory, now=150, registration_grace_seconds=120
+        missing, HEAD, unregistered_since, now=150, registration_grace_seconds=120
     )
 
     assert decision.outcome == "pending"
-    assert memory.unregistered_since == {"ci-required": 150}
+    assert unregistered_since == {"ci-required": 150}
 
 
 def test_ci_rejects_required_context_without_a_producer_mapping() -> None:
@@ -480,10 +460,7 @@ def test_ci_expands_an_abbreviated_expected_head() -> None:
 
 @pytest.mark.parametrize(
     ("state", "expected"),
-    [
-        (snapshot(head=NEXT_HEAD), "head_changed"),
-        (snapshot(state="closed"), "closed"),
-    ],
+    [(snapshot(head=NEXT_HEAD), "head_changed"), (snapshot(state="closed"), "closed")],
 )
 def test_ci_returns_head_change_and_closure(state: watch_pr.Snapshot, expected: str) -> None:
     assert watch_pr.classify_ci(state, HEAD).outcome == expected
@@ -573,9 +550,9 @@ def newer_control(command: str) -> watch_pr.Snapshot:
     ],
 )
 def test_queue_states(state: watch_pr.Snapshot, expected: str) -> None:
-    memory = watch_pr.QueueMemory(baseline_comment_ids={"9"}, initialized=True)
+    memory = watch_pr.QueueMemory(baseline_comment_ids={"9"})
 
-    assert watch_pr.classify_queue(state, memory, remaining_seconds=600, now=0).outcome == expected
+    assert watch_pr.classify_queue(state, memory, now=0).outcome == expected
 
 
 def test_requeue_ignores_stale_dequeued_label_and_waits_for_merge() -> None:
@@ -639,10 +616,7 @@ def test_queue_snapshot_reads_label_events_only_for_a_lone_dequeued_label(
     undated = {"id": 1, "body": "@mergifyio queue", "user": {"login": "owner"}}
     answer_reads(
         gh,
-        pull=[
-            open_pull(labels=[{"name": "queued"}]),
-            open_pull(labels=[{"name": "dequeued"}]),
-        ],
+        pull=[open_pull(labels=[{"name": "queued"}]), open_pull(labels=[{"name": "dequeued"}])],
         comments=json.dumps([[undated, comment], []]),
     )
     events = [
@@ -776,6 +750,24 @@ def test_every_outcome_has_an_explicit_exit_mapping() -> None:
     mapped = set(watch_pr.EXIT_CODES) | {watch_pr.Outcome.CANCELLED}
 
     assert mapped == set(watch_pr.Outcome)
+    # Contract pinned in docs/internals/agents/merge-queue.md#outcomes.
+    assert watch_pr.EXIT_CODES == {
+        watch_pr.Outcome.CI_PASSED: 0,
+        watch_pr.Outcome.MERGED: 0,
+        watch_pr.Outcome.HEAD_CHANGED: 1,
+        watch_pr.Outcome.CLOSED: 1,
+        watch_pr.Outcome.CHECK_FAILED: 1,
+        watch_pr.Outcome.REQUIRED_CHECKS_MISSING: 1,
+        watch_pr.Outcome.QUEUE_FAILED: 1,
+        watch_pr.Outcome.DEQUEUED: 1,
+        watch_pr.Outcome.COMPETING_CONTROL: 1,
+        watch_pr.Outcome.PENDING: 2,
+        watch_pr.Outcome.OBSERVATION_ERROR: 2,
+        watch_pr.Outcome.TIMEOUT: 124,
+    }
+    assert watch_pr._exit_code(watch_pr.Outcome.CANCELLED, signal_number=signal.SIGINT) == 130
+    assert watch_pr._exit_code(watch_pr.Outcome.CANCELLED, signal_number=signal.SIGTERM) == 143
+    assert watch_pr._exit_code(watch_pr.Outcome.CANCELLED) == 130
 
 
 def cli(*extra: str) -> list[str]:
@@ -791,13 +783,13 @@ CONFIDENTIAL_RUN = run_json(
 )
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Popen(['gh', ...]) does not resolve a .cmd launcher")
 @pytest.mark.parametrize(
-    ("mode", "reads", "code", "expected"),
+    ("mode", "reads", "timeout", "code", "expected"),
     [
         (
             [*CI_MODE, str(hang_guard_s())],
             {"pull": open_pull(url=LONG_URL), "checks": json.dumps([passing_check()])},
+            None,
             0,
             {
                 "outcome": "ci_passed",
@@ -816,6 +808,7 @@ CONFIDENTIAL_RUN = run_json(
                 ),
                 "required": ("ci-required", "confidential-content"),
             },
+            None,
             1,
             {
                 "outcome": "required_checks_missing",
@@ -826,27 +819,57 @@ CONFIDENTIAL_RUN = run_json(
         (
             ["--mode", "queue", "--producer-registration-grace-seconds", "0"],
             {"pull": open_pull(state="MERGED", mergedAt="2026-09-15T10:00:00Z")},
+            None,
             0,
             {"outcome": "merged"},
         ),
+        (["--mode", "queue"], {"pull": "{"}, None, 2, {"outcome": "observation_error"}),
+        (
+            ["--mode", "queue"],
+            {"pull": open_pull(statusCheckRollup={"bad": True})},
+            None,
+            2,
+            {"outcome": "observation_error"},
+        ),
+        (
+            ["--mode", "queue"],
+            {"pull": open_pull(labels=[{"name": "queued"}])},
+            1,
+            124,
+            {"outcome": "timeout"},
+        ),
     ],
-    ids=["passing-ci", "missing-producers", "queue-ignores-grace"],
+    ids=[
+        "passing-ci",
+        "missing-producers",
+        "queue-ignores-grace",
+        "observation-error",
+        "malformed-schema",
+        "timeout",
+    ],
 )
 def test_cli_scenarios(
     gh: PathToolFake,
     mode: list[str],
     reads: dict[str, Any],
+    timeout: int | None,
     code: int,
     expected: dict[str, object],
 ) -> None:
     answer_reads(gh, **reads)
+    effective_timeout = hang_guard_s() if timeout is None else timeout
+    expected_mode = mode[mode.index("--mode") + 1]
 
     result = run_bounded_child(
-        cli(*mode, "--timeout-seconds", str(hang_guard_s())), timeout=2 * hang_guard_s()
+        cli(*mode, "--timeout-seconds", str(effective_timeout)), timeout=2 * hang_guard_s()
     )
 
     lines = result.stdout.splitlines()
     assert len(lines) == 2, result.stderr
+    assert lines[0] == (
+        f"watch_pr: started mode={expected_mode} repo=example/repo pr=7 "
+        f"timeout_seconds={effective_timeout}"
+    )
     summary = json.loads(lines[1])
     assert result.returncode == code
     assert {key: summary[key] for key in expected} == expected
@@ -862,13 +885,7 @@ def test_cli_scenarios(
 
 
 def ci_argv(timeout: int, grace: int) -> list[str]:
-    return [
-        *cli()[2:],
-        *CI_MODE,
-        str(grace),
-        "--timeout-seconds",
-        str(timeout),
-    ]
+    return [*cli()[2:], *CI_MODE, str(grace), "--timeout-seconds", str(timeout)]
 
 
 @pytest.mark.parametrize(
@@ -906,19 +923,14 @@ def test_cli_rejects_invalid_arguments(
     assert all(len(line) <= watch_pr.MAX_OUTPUT_LINE_LENGTH for line in stderr.splitlines())
 
 
-@pytest.mark.skipif(
-    os.name == "nt",
-    reason="the fake is a .cmd wrapper there: terminate() ends only it and the child keeps the pipes",
-)
 def test_cancel_terminates_active_child_process(gh: PathToolFake) -> None:
     gh.answer("pr", "view", hang_s=4 * hang_guard_s())
-    clock = watch_pr.SystemClock()
-    transport = gh_transport(gh, clock)
+    transport = watch_pr.GhTransport(executable=str(gh.executable))
     errors: list[BaseException] = []
 
     def read() -> None:
         try:
-            transport.ci_snapshot("example/repo", 7, clock.monotonic() + 2 * hang_guard_s())
+            transport.ci_snapshot("example/repo", 7, time.monotonic() + 2 * hang_guard_s())
         except watch_pr.CancelledWatchError as error:
             errors.append(error)
 
@@ -934,17 +946,18 @@ def test_cancel_terminates_active_child_process(gh: PathToolFake) -> None:
     assert errors and isinstance(errors[0], watch_pr.CancelledWatchError)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX signal behavior")
-def test_cancel_interrupts_quiet_polling_sleep(gh: PathToolFake) -> None:
+@pytest.mark.parametrize(
+    ("sig", "expected_code"),
+    [(signal.SIGTERM, 143), (signal.SIGINT, 130)],
+    ids=["sigterm", "sigint"],
+)
+def test_cancel_interrupts_quiet_polling_sleep(
+    gh: PathToolFake, sig: signal.Signals, expected_code: int
+) -> None:
     answer_reads(gh)
-    # The test drives this Popen itself (SIGTERM, communicate).
+    # The test drives this Popen itself (signal delivery, communicate).
     process = subprocess.Popen(
-        cli(
-            *CI_MODE,
-            str(2 * hang_guard_s()),
-            "--timeout-seconds",
-            str(4 * hang_guard_s()),
-        ),
+        cli(*CI_MODE, str(2 * hang_guard_s()), "--timeout-seconds", str(4 * hang_guard_s())),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -956,11 +969,11 @@ def test_cancel_interrupts_quiet_polling_sleep(gh: PathToolFake) -> None:
     while len(gh.calls()) < 6 and time.monotonic() < poll_deadline:
         time.sleep(0.01)
 
-    process.send_signal(signal.SIGTERM)
+    process.send_signal(sig)
     stdout, stderr = process.communicate(timeout=hang_guard_s())
 
     assert stderr == ""
-    assert process.returncode == 143
+    assert process.returncode == expected_code
     summary = json.loads(stdout)
     assert summary["outcome"] == "cancelled"
     assert summary["elapsed_seconds"] >= 0

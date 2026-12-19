@@ -41,6 +41,8 @@
   "run_evidence": null,
   "cache_consumer_run_id": null,
   "baseline_ref": "abc1234",
+  "baseline_reused": false,
+  "baseline_measurement_run_id": null,
   "baseline_metrics": {
     "lut_count": 12000,
     "ff_count": 8000,
@@ -64,7 +66,7 @@
     "cached": false,
     "cache_fingerprint": null,
     "failure_output": "",
-    "log_path": ""
+    "log_path": ".booley/build/edalize/fpga/default-baseline/run.log"
   },
   "baseline_recipe_fingerprint": "",
   "baseline_recipe_snapshot": {},
@@ -124,10 +126,8 @@
     "conditions": {
       "has_critical": false,
       "latches": 0,
-      "expected_latches": 0,
       "unexpected_latches": 0,
       "comb_loops": 0,
-      "expected_comb_loops": 0,
       "unexpected_comb_loops": 0,
       "multi_driven": 0
     },
@@ -143,6 +143,8 @@
     "comparison": {
       "requested_ref": "v1.0",
       "resolved_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "baseline_reused": false,
+      "baseline_measurement_run_id": null,
       "baseline_target": "default",
       "candidate_target": "default",
       "baseline_target_identity": "::test:0#default",
@@ -188,10 +190,8 @@
         "conditions": {
           "has_critical": false,
           "latches": 0,
-          "expected_latches": 0,
           "unexpected_latches": 0,
           "comb_loops": 0,
-          "expected_comb_loops": 0,
           "unexpected_comb_loops": 0,
           "multi_driven": 0
         },
@@ -289,8 +289,6 @@
             },
             "conditions": {
               "comb_loops": 0,
-              "expected_comb_loops": 0,
-              "expected_latches": 0,
               "has_critical": false,
               "latches": 0,
               "multi_driven": 0,
@@ -341,6 +339,8 @@
               "warning_reasons": []
             }
           },
+          "baseline_measurement_run_id": null,
+          "baseline_reused": false,
           "baseline_target": "default",
           "baseline_target_identity": "::test:0#default",
           "basis_errors": [],
@@ -390,8 +390,6 @@
         },
         "conditions": {
           "comb_loops": 0,
-          "expected_comb_loops": 0,
-          "expected_latches": 0,
           "has_critical": false,
           "latches": 0,
           "multi_driven": 0,

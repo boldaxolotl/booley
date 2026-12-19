@@ -1,4 +1,4 @@
-"""Golden snapshot for the Edalize flow-API Verible lint tool node (ADR 0033).
+"""Golden snapshot for the Edalize flow-API Verible lint tool node.
 
 The node (``src/booley/data/edalize/verible.py``) is Booley-authored but
 destined for upstream Edalize — this test doubles as the upstream PR's test,
@@ -28,7 +28,7 @@ pytest.importorskip("edalize")
 
 def _load_verible_node():
     """Import the vendored node from booley's data dir (its install target is
-    the sandbox image's ``site-packages/edalize/tools/`` — see Dockerfile)."""
+    the sandbox image's ``site-packages/edalize/tools/`` — see Dockerfile.substrate)."""
     import booley
 
     src = Path(booley.__file__).parent / "data" / "edalize" / "verible.py"
@@ -46,9 +46,7 @@ def _edam(files: list[dict], eda_tool_options: dict | None = None) -> dict:
         # A vlogdefine parameter must be *tolerated* (the lint flow declares
         # the argtype) but never forwarded — verible-verilog-lint lints
         # unpreprocessed sources and has no define flag.
-        "parameters": {
-            "CFG": {"datatype": "bool", "paramtype": "vlogdefine", "default": True},
-        },
+        "parameters": {"CFG": {"datatype": "bool", "paramtype": "vlogdefine", "default": True}},
         "tool_options": {"verible": eda_tool_options or {}},
     }
 
@@ -86,21 +84,17 @@ def test_verible_node_makefile_golden(tmp_path: Path) -> None:
     )
     makefile = tmp_path / "Makefile"
     node.commands.write(str(makefile))
-    assert_matches_golden(
-        "lint/verible_node_makefile.mk",
-        makefile.read_text(encoding="utf-8"),
-    )
+    assert_matches_golden("lint/verible_node_makefile.mk", makefile.read_text(encoding="utf-8"))
 
 
 def test_verible_node_minimal_makefile_golden(tmp_path: Path) -> None:
     """No rules/waivers/options: bare ``--parse_fatal`` and the sources — the
-    node injects no ruleset policy of its own (ADR 0033 decision 3)."""
+    node injects no ruleset policy of its own."""
     node = _setup([{"name": "rtl/top.sv", "file_type": "systemVerilogSource"}])
     makefile = tmp_path / "Makefile"
     node.commands.write(str(makefile))
     assert_matches_golden(
-        "lint/verible_node_minimal_makefile.mk",
-        makefile.read_text(encoding="utf-8"),
+        "lint/verible_node_minimal_makefile.mk", makefile.read_text(encoding="utf-8")
     )
 
 

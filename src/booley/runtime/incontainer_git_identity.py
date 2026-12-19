@@ -13,8 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core import booley_dir_parts
 from booley.core.boundary import BoundaryError, as_str, require_dict
-from booley.runtime.sandbox_layout import BOOLEY_DIR_TARGET
+from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
+from booley.core.sharing_retry import replace_file
 
 _DEFAULT_NAME = "Dev"
 _DEFAULT_EMAIL = "dev@localhost"
@@ -63,7 +65,7 @@ def _identity_field(git: Mapping[str, Any], field: str, default: str) -> str:
 
 def load_git_identity(booley_dir: Path) -> GitIdentity:
     """Load ``[agent.git]`` from the Project's ``booley.toml``."""
-    path = booley_dir / "booley.toml"
+    path = booley_dir_parts.BOOLEY_TOML.under(booley_dir)
     if not path.is_file():
         return GitIdentity(_DEFAULT_NAME, _DEFAULT_EMAIL)
     try:
@@ -74,8 +76,7 @@ def load_git_identity(booley_dir: Path) -> GitIdentity:
     agent = _table(data.get("agent", {}), "[agent]")
     git = _table(agent.get("git", {}), "[agent.git]")
     return GitIdentity(
-        _identity_field(git, "name", _DEFAULT_NAME),
-        _identity_field(git, "email", _DEFAULT_EMAIL),
+        _identity_field(git, "name", _DEFAULT_NAME), _identity_field(git, "email", _DEFAULT_EMAIL)
     )
 
 
@@ -114,7 +115,7 @@ def _require_git(checkout: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _worktree_config_path(checkout: Path) -> Path:
+def worktree_config_path(checkout: Path) -> Path:
     raw_path = _require_git(checkout, "rev-parse", "--git-path", "config.worktree")
     path = Path(raw_path)
     return path if path.is_absolute() else checkout / path
@@ -169,11 +170,11 @@ def apply_git_identity(checkout: Path, identity: GitIdentity) -> None:
         _identity_field({"name": identity.name}, "name", _DEFAULT_NAME),
         _identity_field({"email": identity.email}, "email", _DEFAULT_EMAIL),
     )
-    target = _worktree_config_path(checkout)
+    target = worktree_config_path(checkout)
     staged = _stage_worktree_config(checkout, target, normalized)
     try:
         enabled = _worktree_config_enabled(checkout)
-        staged.replace(target)
+        replace_file(staged, target)
     except OSError as exc:
         raise GitIdentityError(f"cannot publish worktree Git identity: {exc}") from exc
     finally:
@@ -187,7 +188,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ticket", action="store_true", required=True)
     parser.parse_args()
-    booley_dir = Path(os.environ.get("BOOLEY_DIR", BOOLEY_DIR_TARGET))
+    booley_dir = Path(os.environ.get("BOOLEY_DIR", PROJECT_DATA_MOUNT_PATH))
     identity = load_git_identity(booley_dir)
     checkout = Path(os.environ.get("BOOLEY_GIT_CHECKOUT", Path.cwd()))
     apply_git_identity(checkout, identity)

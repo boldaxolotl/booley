@@ -41,10 +41,7 @@ def _git_identity_env() -> dict[str, str]:
 
 
 def _git(repo: Path, *args: str) -> str:
-    result = run_bounded_child(
-        ["git", "-C", str(repo), *args],
-        check=True,
-    )
+    result = run_bounded_child(["git", "-C", str(repo), *args], check=True)
     return result.stdout.strip()
 
 
@@ -52,11 +49,7 @@ def _commit(repo: Path, message: str) -> str:
     env = _git_identity_env()
     staged = run_bounded_child(["git", "-C", str(repo), "add", "-A"], env=env)
     assert staged.returncode == 0, staged.stderr
-    run_bounded_child(
-        ["git", "-C", str(repo), "commit", "-m", message],
-        check=True,
-        env=env,
-    )
+    run_bounded_child(["git", "-C", str(repo), "commit", "-m", message], check=True, env=env)
     return _git(repo, "rev-parse", "HEAD")
 
 
@@ -148,19 +141,29 @@ def test_windows_shard_experiment_builds_complete_matrix(shard_count: int) -> No
     compatibility = [entry for entry in entries if entry["mode"] != "shard"]
 
     assert len(entries) == 3 + shard_count
+    windows_mark = "os_specific and not native_bwave"
+    assert all(entry["mark_expression"] == windows_mark for entry in shards)
     assert compatibility == [
-        {"name": "ubuntu-3.11-full", "os": "ubuntu-latest", "python": "3.11", "mode": "full"},
+        {
+            "name": "ubuntu-3.11-full",
+            "os": "ubuntu-latest",
+            "python": "3.11",
+            "mode": "full",
+            "mark_expression": "not native_bwave",
+        },
         {
             "name": "windows-3.11-compatibility",
             "os": "windows-latest",
             "python": "3.11",
             "mode": "compatibility",
+            "mark_expression": windows_mark,
         },
         {
             "name": "windows-3.13-compatibility",
             "os": "windows-latest",
             "python": "3.13",
             "mode": "compatibility",
+            "mark_expression": windows_mark,
         },
     ]
     assert [entry["shard_index"] for entry in shards] == list(range(shard_count))
@@ -264,9 +267,7 @@ def test_shard_benchmark_selects_the_ordinary_python_job_set(
             id="non-merge-head",
         ),
         pytest.param(
-            {"event_name": "pull_requset"},
-            "invalid choice: 'pull_requset'",
-            id="unknown-event",
+            {"event_name": "pull_requset"}, "invalid choice: 'pull_requset'", id="unknown-event"
         ),
         pytest.param(
             {"event_name": "push", "linux_options": {"shard-benchmark": "true"}},
@@ -295,7 +296,7 @@ def test_shard_benchmark_selects_the_ordinary_python_job_set(
             )
             for override in (
                 {"shard-count": "1"},
-                {"shard-count": "3"},
+                {"shard-count": "2"},
                 {"scheduler": "worksteal"},
             )
         ),
@@ -319,6 +320,7 @@ def test_pull_request_uses_matching_merge_parent_instead_of_stale_event_base(
     _git(repo, "switch", "-c", "feature")
     _write(repo, "src/booley/example.py")
     _write(repo, "tests/unit/test_example.py")
+    _write(repo, "tests/os_specific.py", "OS_SPECIFIC_TESTS: tuple[str, ...] = ()\n")
     _commit(repo, "feature changes")
 
     _git(repo, "switch", "main")
@@ -327,12 +329,7 @@ def test_pull_request_uses_matching_merge_parent_instead_of_stale_event_base(
     current_base = _commit(repo, "upstream image changes")
     merge_head = _merge(repo, "feature")
 
-    outputs = _classify(
-        repo,
-        stale_base,
-        merge_head,
-        event_name="pull_request",
-    )
+    outputs = _classify(repo, stale_base, merge_head, event_name="pull_request")
 
     assert outputs["diff_base"] == current_base
     assert outputs["python_source"] == "true"
@@ -355,13 +352,7 @@ def test_push_ending_in_merge_still_uses_event_base(tmp_path: Path) -> None:
     _commit(repo, "stable base change")
     merge_head = _merge(repo, "side-branch")
 
-    outputs = _classify(
-        repo,
-        before,
-        merge_head,
-        force_all=True,
-        event_name="push",
-    )
+    outputs = _classify(repo, before, merge_head, force_all=True, event_name="push")
 
     assert outputs["diff_base"] == before
     assert outputs["stable_base"] == "true"
@@ -414,6 +405,9 @@ def test_project_metadata_edit_selects_stable_base_only_for_runtime_changes(
         ("src/booley/data/docker/base-python-requirements.txt", True),
         # The contract gates every image lane but not the base.
         (".github/contracts/session-runtime.toml", False),
+        # #4781: a T3 Code pin or policy change must run the binary probe.
+        ("src/booley/data/docker/agent-clis-package.json", True),
+        ("src/booley/data/docker/t3code-policy.json", True),
     ],
 )
 def test_package_inventory_inputs_select_their_image_gates(path: str, stable_base: bool) -> None:
@@ -428,7 +422,7 @@ def test_package_inventory_inputs_select_their_image_gates(path: str, stable_bas
     ("paths", "categories", "jobs"),
     [
         pytest.param(
-            ["docs/setup.md", "src/booley/data/docker/Dockerfile"],
+            ["docs/setup.md", "src/booley/data/docker/Dockerfile.wheel"],
             {"docs", "docker_toolchain"},
             {"docs-check", "package-artifacts", "bwave-smoke"},
             id="docker-and-docs",
@@ -514,6 +508,11 @@ _STABLE_BASE_JOBS = _ORDINARY_PYTHON_JOBS | {"bwave-smoke", "riscv-image"}
         pytest.param(
             ["src/booley/data/docker/Dockerfile.base"], _STABLE_BASE_JOBS, id="stable-base"
         ),
+        pytest.param(
+            [".github/ci/deny.toml"],
+            {"changes", "release-semantic", "cargo-deny"},
+            id="cargo-deny-config",
+        ),
     ],
 )
 def test_changes_select_their_exact_job_sets(paths: list[str], expected: set[str]) -> None:
@@ -543,6 +542,7 @@ def test_readme_and_website_pull_request_outputs_the_narrow_set(tmp_path: Path) 
 _NOT_SELECTED_BY_SOURCE = {
     "bwave-integration",
     "bwave-smoke",
+    "cargo-deny",
     "renovate-config",
     "riscv-image",
     "rust-test",
@@ -560,13 +560,7 @@ _NOT_SELECTED_BY_SOURCE = {
         pytest.param(["pyproject.toml"], set(), id="pyproject.toml"),
         *(
             pytest.param([path], {"riscv-image"}, id=path)
-            for path in (
-                "setup.cfg",
-                "CHANGELOG.md",
-                "src/booley/data/refs/CHANGELOG.md",
-                "release-assets/x",
-                "unmapped/config.xyz",
-            )
+            for path in ("setup.cfg", "CHANGELOG.md", "release-assets/x", "unmapped/config.xyz")
         ),
         pytest.param(
             ["src/booley/example.py"],
@@ -617,6 +611,7 @@ def test_renovate_change_selects_validation_not_full_ci(path: str) -> None:
 
 _CI_REQUIREMENT_FILES = (
     ".github/ci/requirements-build.txt",
+    ".github/ci/requirements-build.lock",
     ".github/ci/requirements-lint.txt",
     ".github/ci/requirements-runners-release.txt",
     ".github/ci/requirements-runners.txt",
@@ -633,6 +628,7 @@ def test_ci_requirements_file_selects_ci_tooling_not_full() -> None:
         assert categories == {"ci_tooling"}, path
         assert {
             "release-semantic",
+            "build-dist",
             "package-artifacts",
             "sidecar-smoke",
             "bwave-smoke",
@@ -653,9 +649,12 @@ def test_aggregate_waits_for_every_conditional_job() -> None:
     assert set(ALL_JOBS) <= set(workflow["jobs"]["ci-required"]["needs"])
 
 
-def _pull_request(tmp_path: Path) -> tuple[Path, str]:
+def _pull_request(
+    tmp_path: Path, registered: tuple[str, ...] = ("tests/unit/test_kept.py",)
+) -> tuple[Path, str]:
     """Return a repository whose merge head adds, modifies and deletes test modules."""
     repo, _ = _repository(tmp_path)
+    _write(repo, "tests/os_specific.py", f"OS_SPECIFIC_TESTS: tuple[str, ...] = {registered!r}\n")
     _write(repo, "tests/unit/test_kept.py")
     _write(repo, "tests/unit/test_gone.py")
     _commit(repo, "seed tests")
@@ -668,16 +667,102 @@ def _pull_request(tmp_path: Path) -> tuple[Path, str]:
     return repo, _merge(repo, "feature")
 
 
-def test_pull_request_test_changes_require_flake_stress(tmp_path: Path) -> None:
-    repo, head = _pull_request(tmp_path)
+@pytest.mark.parametrize(
+    "registered", [("tests/unit/test_kept.py",), ()], ids=["registered", "none-registered"]
+)
+def test_pull_request_test_changes_require_flake_stress(
+    tmp_path: Path, registered: tuple[str, ...]
+) -> None:
+    repo, head = _pull_request(tmp_path, registered)
 
     outputs = _classify(repo, "", head, event_name="pull_request", head_ref="codex/feature")
 
-    assert json.loads(outputs["stress_modules"]) == [
-        "tests/unit/test_kept.py",
-        "tests/unit/test_new.py",
+    legs = {"ubuntu": ["tests/unit/test_kept.py", "tests/unit/test_new.py"]}
+    if registered:
+        legs["windows"] = list(registered)
+    assert json.loads(outputs["stress_matrix"])["include"] == [
+        {
+            "name": f"{os_}-3.14",
+            "os": f"{os_}-latest",
+            "python": "3.14",
+            "modules": modules,
+            "count": 10,
+        }
+        for os_, modules in legs.items()
     ]
-    assert outputs["stress_count"] == "10"
+    assert "stress_count" not in outputs
+    assert _jobs(outputs)[STRESS_JOB] is True
+    assert STRESS_JOB in _required(outputs)
+
+
+_SESSION_6 = tuple(f"tests/session/test_m{i}.py" for i in range(6))
+
+
+@pytest.mark.parametrize(
+    ("modified", "added", "registered", "expected"),
+    [
+        pytest.param(
+            dict.fromkeys(_SESSION_6, 55),
+            {},
+            _SESSION_6,
+            [("ubuntu", [*_SESSION_6], 7), ("windows", [*_SESSION_6], 4)],
+            id="mid-sized-diff",
+        ),
+        pytest.param(
+            dict.fromkeys(_SESSION_6, 90),
+            {"tests/session/test_new.py": 10},
+            (*_SESSION_6, "tests/session/test_new.py"),
+            [
+                ("ubuntu", [*_SESSION_6, "tests/session/test_new.py"], 4),
+                ("windows", ["tests/session/test_new.py"], 10),
+            ],
+            id="windows-degrades-to-added",
+        ),
+        pytest.param(
+            dict.fromkeys(_SESSION_6, 90),
+            {},
+            _SESSION_6,
+            [("ubuntu", [*_SESSION_6], 4)],
+            id="windows-omitted-linux-kept",
+        ),
+        pytest.param(
+            {
+                **{f"tests/unit/test_u{i}.py": 150 for i in range(6)},
+                "tests/session/test_win.py": 10,
+            },
+            {},
+            ("tests/session/test_win.py",),
+            [("windows", ["tests/session/test_win.py"], 10)],
+            id="linux-omitted-windows-kept",
+        ),
+    ],
+)
+def test_flake_stress_plans_windows_budget_and_degradation_independently(
+    tmp_path: Path,
+    modified: dict[str, int],
+    added: dict[str, int],
+    registered: tuple[str, ...],
+    expected: list[tuple[str, list[str], int]],
+) -> None:
+    repo, _ = _repository(tmp_path)
+    _write(repo, "tests/os_specific.py", f"OS_SPECIFIC_TESTS: tuple[str, ...] = {registered!r}\n")
+    for path in modified:
+        _write(repo, path, "def test_seed():\n    pass\n")
+    _commit(repo, "seed")
+    _git(repo, "checkout", "-b", "feature")
+    for path, count in (modified | added).items():
+        _write(repo, path, "".join(f"def test_case_{i}():\n    pass\n" for i in range(count)))
+    _commit(repo, "change tests")
+    _git(repo, "checkout", "main")
+    head = _merge(repo, "feature")
+
+    outputs = _classify(repo, "", head, event_name="pull_request", head_ref="codex/feature")
+
+    assert json.loads(outputs["stress_matrix"])["include"] == [
+        {"name": f"{o}-3.14", "os": f"{o}-latest", "python": "3.14", "modules": m, "count": n}
+        for o, m, n in expected
+    ]
+    assert "stress_count" not in outputs
     assert _jobs(outputs)[STRESS_JOB] is True
     assert STRESS_JOB in _required(outputs)
 
@@ -693,7 +778,7 @@ def test_queue_drafts_and_pushes_skip_flake_stress(
 
     outputs = _classify(repo, f"{head}^", head, event_name=event_name, head_ref=head_ref)
 
-    assert outputs["stress_modules"] == "[]"
+    assert json.loads(outputs["stress_matrix"]) == {"include": []}
     assert _jobs(outputs)[STRESS_JOB] is False
     assert STRESS_JOB not in _required(outputs)
     assert "test" in _required(outputs)
@@ -740,17 +825,17 @@ def test_rename_classifies_both_old_and_new_paths(tmp_path: Path) -> None:
         RISCV_IMAGE_FILES
         | {
             ".dockerignore",
-            "src/booley/data/docker/Dockerfile",
             "src/booley/data/docker/Dockerfile.riscv",
+            "src/booley/data/docker/Dockerfile.substrate",
             # The tooling key and its publisher decide which toolchain the
             # RISC-V candidate composes, so they must run the full lane.
             ".github/scripts/riscv_tooling.py",
             ".github/workflows/riscv-tooling-publish.yml",
-            "src/booley/runtime/dockerfile_syntax.py",
+            ".github/scripts/dockerfile_syntax.py",
             ".github/actions/prepare-picorv32-demo/action.yml",
             "demo/picorv32.core",
             # The demo evidence input needs no git to select the RISC-V validation.
-            "src/booley/evidence/acceptance.py",
+            "src/booley/evidence/measurement_runs.py",
         }
     ),
 )
@@ -779,8 +864,10 @@ def test_riscv_image_input_requests_extended_image_smoke(path: str) -> None:
         # PR #351: synthesis changes must exercise the OpenROAD promotion probe.
         ("src/booley/flows/synth/flow.py", False),
         ("src/booley/mcp/project_flow_loader.py", False),
-        ("src/booley/runtime/agent_execution.py", False),
+        ("src/booley/runtime/agents/_execution.py", False),
         ("tests/runtime/test_agent_execution.py", False),
+        # #4781: the T3 Code binary probe runs in bwave-smoke.
+        (".github/scripts/verify_t3code_runtime.py", False),
         # The OpenROAD probe belongs to the standard image only.
         (".github/scripts/verify_openroad_runtime.sh", False),
     ],
@@ -807,7 +894,7 @@ def test_release_regression_paths_request_focused_image_smoke(path: str, riscv: 
                 "src/booley/data/docker/Dockerfile.reaper",
                 "src/booley/docker/egress_proxy.py",
                 "src/booley/eda/provisioning/licensing/relay.py",
-                "src/booley/runtime/dockerfile_syntax.py",
+                ".github/scripts/dockerfile_syntax.py",
                 "tests/docker/test_sidecar_image_helpers.py",
                 "tests/sidecar_image_helpers.py",
                 "tests/docker/test_egress_proxy.py",
@@ -836,12 +923,7 @@ def test_main_push_runs_only_the_cache_writing_tier(tmp_path: Path) -> None:
 
     outputs = _classify(repo, base, head, force_all=True, event_name="push", ref=MAIN_REF)
 
-    assert _required(outputs) == {
-        "changes",
-        "release-semantic",
-        "build-dist",
-        "bwave-smoke",
-    }
+    assert _required(outputs) == {"changes", "release-semantic", "build-dist", "bwave-smoke"}
     assert {job for job, selected in _jobs(outputs).items() if selected} == {
         "build-dist",
         "bwave-smoke",
@@ -855,7 +937,12 @@ def test_main_push_runs_only_the_cache_writing_tier(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("event_name", "ref"),
-    [("schedule", MAIN_REF), ("workflow_dispatch", MAIN_REF), ("push", "refs/tags/v1.2.3")],
+    [
+        ("schedule", MAIN_REF),
+        ("workflow_dispatch", MAIN_REF),
+        ("workflow_dispatch", "refs/heads/release/1.2.3"),
+        ("push", "refs/tags/v1.2.3"),
+    ],
 )
 def test_nightly_manual_and_release_runs_keep_every_job(
     tmp_path: Path, event_name: str, ref: str
@@ -872,7 +959,6 @@ def test_nightly_manual_and_release_runs_keep_every_job(
     assert _required(outputs) == set(ALL_JOBS) - {STRESS_JOB, "riscv-image"}
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Win32 rejects newlines in path components")
 def test_rust_fixture_and_nul_unsafe_filename_are_not_lost(tmp_path: Path) -> None:
     repo, base = _repository(tmp_path)
     _write(repo, "crates/bwave/tests/fixtures/trace.fst")
@@ -932,18 +1018,18 @@ def _merged_source_change(tmp_path: Path) -> tuple[Path, str, str]:
 
 
 _TODAYS_LINUX_FULL_COMMAND = (
-    "pytest tests/ -q --tb=short -n 4 --dist=loadscope"
-    ' --basetemp "${{ runner.temp }}/pytest" -m "${{ env.TEST_MARK_EXPRESSION }}"'
-    " --timeout=60 ${{ runner.os == 'Windows' && '--timeout-headroom=0.8"
-    " --timeout-headroom-warn=0.5' || '' }}"
-    ' --durations=30 --junitxml="${{ runner.temp }}/junit.xml" -p ci_pytest_shard'
+    "python .github/scripts/ci_pytest_rerun.py"
+    ' --junitxml "${{ runner.temp }}/junit.xml" --basetemp "${{ runner.temp }}/pytest"'
+    ' pytest tests/ -q --tb=short -n 4 --dist="loadscope"'
+    ' -m "${TEST_MARK_EXPRESSION}"'
+    " --timeout=60 ${{ runner.os == 'Windows' && '"
+    "--timeout-headroom-warn=0.5' || '' }}"
+    " --durations=30 -p ci_pytest_shard"
     ' --ci-timing-output "${{ runner.temp }}/timing/test-timings.json"'
 )
 
 
-def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(
-    tmp_path: Path,
-) -> None:
+def test_default_linux_inputs_shard_ubuntu_in_three_and_keep_linux_command(tmp_path: Path) -> None:
     repo, base, head = _merged_source_change(tmp_path)
     workflow = yaml.safe_load((_ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8"))
     full_step = next(
@@ -955,28 +1041,31 @@ def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(
         "include": [
             *(
                 {
-                    "name": f"ubuntu-{python}-shard-{index + 1}-of-2",
+                    "name": f"ubuntu-{python}-shard-{index + 1}-of-3",
                     "os": "ubuntu-latest",
                     "python": python,
                     "mode": "shard",
                     "group": f"linux-{python}",
                     "shard_index": index,
-                    "shard_count": 2,
+                    "shard_count": 3,
+                    "mark_expression": "not native_bwave",
                 }
                 for python in ("3.11",)
-                for index in range(2)
+                for index in range(3)
             ),
             {
                 "name": "windows-3.11-compatibility",
                 "os": "windows-latest",
                 "python": "3.11",
                 "mode": "compatibility",
+                "mark_expression": "os_specific and not native_bwave",
             },
             {
                 "name": "windows-3.13-compatibility",
                 "os": "windows-latest",
                 "python": "3.13",
                 "mode": "compatibility",
+                "mark_expression": "os_specific and not native_bwave",
             },
             *(
                 {
@@ -987,11 +1076,14 @@ def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(
                     "group": "windows",
                     "shard_index": index,
                     "shard_count": 10,
+                    "mark_expression": "os_specific and not native_bwave",
                 }
                 for index in range(10)
             ),
         ]
     }
+    assert build_test_matrix(10) == todays_matrix
+    default_opts = {"shard-count": "3", "scheduler": "loadscope", "shard-benchmark": "false"}
 
     for event in ("pull_request", "push", "workflow_call"):
         outputs = _classify(
@@ -1000,22 +1092,18 @@ def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(
             head,
             event_name=event,
             windows_shard_count=10,
-            linux_options={
-                "shard-count": "2",
-                "scheduler": "loadscope",
-                "shard-benchmark": "false",
-            },
+            linux_options=None if event == "push" else default_opts,
         )
-        rendered = full_step["run"].replace(
-            "${{ needs.changes.outputs.linux_scheduler }}", outputs["linux_scheduler"]
-        )
+        expression = "${{ needs.changes.outputs.linux_scheduler }}"
+        assert full_step["env"]["LINUX_SCHEDULER"] == expression
+        rendered = full_step["run"].replace("${LINUX_SCHEDULER}", outputs["linux_scheduler"])
 
         assert json.loads(outputs["test_matrix"]) == todays_matrix
-        assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("2", "loadscope")
+        assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("3", "loadscope")
         assert " ".join(rendered.split()) == _TODAYS_LINUX_FULL_COMMAND
 
 
-@pytest.mark.parametrize("count", [1, 3])
+@pytest.mark.parametrize("count", [1, 2])
 def test_linux_shard_dispatch_emits_matrix_for_a_count_and_scheduler(
     tmp_path: Path, count: int
 ) -> None:
@@ -1058,11 +1146,12 @@ def test_paired_jobs_run_together(category: str, stress: bool) -> None:
     """A consumer without build-dist would be skipped; build-dist alone wastes a runner.
 
     ``coverage-shards`` produces the data ``coverage`` combines, so either alone is a bug
-    (914c8401d decoupled them once).
+    (914c8401d decoupled them once). ``cargo-deny`` checks the lockfiles the Rust tests build.
     """
     jobs = required_jobs({category}, stress=stress)
     assert ("build-dist" in jobs) == bool(jobs & _DIST_CONSUMERS), sorted(jobs)
     assert ("coverage" in jobs) == ("coverage-shards" in jobs), sorted(jobs)
+    assert "rust-test" not in jobs or "cargo-deny" in jobs, sorted(jobs)
 
 
 def test_build_dist_selection_covers_both_outcomes() -> None:

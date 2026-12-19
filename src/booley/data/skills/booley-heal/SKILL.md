@@ -1,6 +1,6 @@
 ---
 name: booley-heal
-description: Repair a Booley project's environment, configuration, and build-system health by running Doctor, resolving every actionable FAIL and WARN, reviewing packaged release changes after a version update, and verifying the result with plain and deep checks. Use when `booley doctor` is red or warning, an automatic Doctor notice reports problems, Booley reports a pending upgrade review, setup has drifted, a Booley Flow, Specialist, EDA tool, or Target stopped working, or the user asks to heal, repair, or make Doctor green. Hand host-only or otherwise external actions to the user with exact instructions, and route verified Booley or documentation defects through `booley-feedback`.
+description: Repair a Booley project's environment, configuration, and build-system health by running Doctor, resolving every actionable FAIL and WARN, reviewing packaged release changes after a version update, and verifying the result with plain and deep checks. Use when `booley doctor` or `booley host doctor` is red or warning, an automatic Doctor notice reports problems, Booley reports a pending upgrade review, setup has drifted, a Booley Flow, Specialist, EDA tool, or Target stopped working, or the user asks to heal, repair, or make Doctor green. Hand host-only or otherwise external actions to the user with exact instructions, and route verified Booley or documentation defects through `booley-feedback`.
 ---
 
 # Heal a Booley project
@@ -34,7 +34,7 @@ Use one of these outcomes when the full contract is not met:
 
 - **Locally clean — user action required**: the Sandbox is clean, but a host,
   credential, license, service, GUI, or other external action remains.
-- **Booley defect — feedback captured**: source inspection confirms Booley or
+- **Booley defect — feedback drafted**: source inspection confirms Booley or
   its documentation is wrong. State whether a workaround restored health.
 - **Project/design issue**: Doctor exposed an RTL, testbench, or intentional
   project-design problem outside build-system repair.
@@ -63,27 +63,21 @@ Never describe one of those partial outcomes as healed.
 ## 1. Establish the baseline
 
 1. Before Doctor can refresh any health evidence, record the Sandbox location,
-   `git status --short`, and `booley upgrade status --json`. Doctor is
-   context-aware, so do not assume a host result proves the Sandbox or
-   vice versa.
+   `git status --short`, and `booley upgrade status --json`. If
+   `booley upgrade status --json` refuses because the Booley Directory uses an
+   earlier layout, run Doctor (`booley doctor` in the Sandbox,
+   `booley host doctor` on the host) and resolve `project.layout` first (see
+   Section 5) before re-recording the baseline. `booley doctor` checks the
+   Sandbox and `booley host doctor` the host; neither result proves the other
+   side.
 2. Run plain `booley doctor` and retain its complete output. Doctor changes no
    Project file. Repair `guidance.links-unhealthy` with the command its `→` hint
-   names (`booley init`; as an external action when the hint says "on the
-   host"). Refresh `stealth.projections-not-current` (missing or stale root
-   copies of stealth cores) by running any Booley Flow in place, for example a
-   lint of one Target, never by handing it to the user. When that WARN names
-   copies that outlive their authored cores, delete the files its hint names
-   yourself; no Flow removes them while no Target is left. The `✗` projection
-   rows need the action their hint names: ask the user before moving or
-   deleting a foreign file, fix an authored core that cannot be read, and hand
-   the Git exclusion (`booley init` on the host) to the user in an issued
-   Sandbox.
+   names (`booley init`, or `booley worktree prepare` in a linked worktree;
+   as an external action when the hint says "on the host").
    Include each repair in the evidence and rerun before diagnosing remaining
-   rows. The `... skipped - stealth core projections are not current` rows
-   (Flow dry-runs, `.core` audit, deep checks) clear once the WARN and any
-   foreign-file or unreadable-core `✗` row are resolved.
+   rows.
    Then check the Project's guidance for the measuring pointer: when the
-   canonical `<booley_dir>/AGENTS.md` exists and does not contain
+   canonical `<booley_dir>/config/AGENTS.md` exists and does not contain
    `booley cheat --metrics`, add this bullet (the `booley-setup` template's
    Metric-Driven Development bullet, verbatim) at the end of its
    "Booley-Specific Instructions" section, or at the end of the file when that
@@ -93,8 +87,7 @@ Never describe one of those partial outcomes as healed.
    - Metric-Driven Development: before measuring a commit with `booley measure`, read `booley cheat --metrics`; it gives the measuring rules and each Target's metrics.
    ```
 
-   For a hybrid footprint, apply the same edit to the tracked root copy so the
-   two stay identical. Never add the bullet when the text is present, never
+   Never add the bullet when the text is present, never
    create `AGENTS.md` for it, and list the edit among the changed files in the
    report. This is not a Doctor finding and not a reason to add `metrics.toml`
    tables.
@@ -189,19 +182,6 @@ user hand-off. Do not let one host-only action hide other useful progress.
 
 ## 5. Handle exceptional findings
 
-### Ticket leftovers need a user decision
-
-Treat every `tickets.leftover-*` finding as a user decision. Ask the user before
-moving, archiving, or deleting the reported files or directories, including
-unchanged shipped guidance. The `→` fix hint describes the available repair;
-it does not authorize deletion. Inspect and explain what would be preserved,
-where it would go, and what would be deleted so the user can approve a concrete
-choice. Gitignored Ticket content can still contain work the user needs.
-
-Continue independent repairs while waiting. Leave the finding active until
-the user approves and the chosen action is verified; report **Repair blocked**
-if this decision is the only remaining work.
-
 ### External or host-only action
 
 Do not execute an action outside the current Sandbox. Give the user a
@@ -212,7 +192,7 @@ copyable guide containing:
 3. **Do:** minimal numbered commands or UI actions, with placeholders clearly
    marked.
 4. **Expect:** the observable successful result.
-5. **Verify:** the exact command to rerun, usually host `booley doctor`, and
+5. **Verify:** the exact command to rerun, usually `booley host doctor`, and
    what must disappear or change.
 6. **Resume:** tell the user to reinvoke `booley-heal` in the Sandbox.
 
@@ -223,11 +203,60 @@ to the user.
 
 Explain the warning's concrete failure mode and the real repair first. If the
 user explicitly accepts the constraint, create the narrowest structured entry
-in `.booley/doctor-waivers.toml` using Doctor's check ID and subject.
+in `.booley/config/doctor-waivers.toml` using Doctor's check ID and subject.
 Require a specific reason and exactly one expiry date or `permanent = true`.
 Rerun the originating command and confirm the row changes from `!` (WARN) to
-`~` (WAIVED); it must not disappear. Never waive a `FAIL`, transient machine issue,
-Doctor bug, or fixable defect.
+`~` (WAIVED); it must not disappear. Never waive a `FAIL`, transient machine
+issue, Doctor bug, or fixable defect.
+
+### Old or half-moved Booley Directory layout (`project.layout`)
+
+`project.layout` is a hard `FAIL` that stops Doctor before later checks, reads
+no waiver file, writes nothing, and cannot be waived. Every other Booley
+command on the Project refuses an old or half-moved layout until it clears.
+
+Always follow Doctor's numbered steps in order. If Doctor reports a linked
+worktree on a pre-move branch, do not move that worktree's Booley Config
+locally (that creates rename/rename conflicts on merge): still run any printed
+preconditions, Build Booley State deletions, and Main Booley Directory steps,
+then follow Doctor's step to rebase the branch onto the migrated `main`, and
+finish with the Doctor rerun:
+
+1. **Preconditions first:** stop or wait for any running Jobs Doctor names
+   (hand off `docker stop` or host claim cleanup when inside the Sandbox), and
+   resolve every registered Git worktree Doctor lists under a moving path
+   (`git worktree unlock` if locked, then `git worktree remove`,
+   `git worktree move`, or `git worktree repair` as printed; never
+   `git worktree prune`).
+2. **Nested coverage waiver dirs:** relocate any waiver directory Doctor lists
+   first, before its enclosing Build or Common folder is deleted or moved.
+3. **Delete Build Booley State:** delete each Build Booley State path Doctor
+   lists (Booley rebuilds it under `build/`).
+4. **Move Common Booley State:** create `common/` with a `.gitignore`
+   containing only `*` when Doctor asks, then move each listed Common path into
+   `common/` keeping its contents. On a collision, merge by hand (keeping every
+   Measurement Run and Review Run) before deleting the old path; on a symlink
+   collision, remove the link without deleting its target.
+5. **Move Booley Config (`git mv`, staged without committing):** create
+   `config/` and any missing parent folders, run each printed
+   `git -C ... mv` for tracked Booley Config so renames are staged without
+   committing (leave pre-existing unstaged changes untouched and never commit
+   unless the user separately asks), move untracked Booley Config without
+   overwriting existing files, and hand-merge collisions or remove unsafe
+   symlink or non-directory destination ancestors first.
+6. **Fix paths, `.core` files, scripts, and root links:** retarget relative
+   symlinks Doctor names; resolve ambiguous `[coverage.waivers].directory`
+   entries in `config/booley.toml`; update relative fileset paths in every
+   escaping or unreadable `.core` file Doctor names by hand (moving into
+   `config/cores/` adds one parent directory; Booley never rewrites `.core`
+   files); switch `post-setup` hooks that count parent directories to
+   `BOOLEY_PROJECT_ROOT` and `.booley/config/mcp_tools/` scripts to
+   `self.args.work_dir` or `BOOLEY_DIR`; run `booley init` on the host (as an
+   external-action hand-off from inside the Sandbox) to repair untracked root
+   `AGENTS.md`/`CLAUDE.md` links, or update tracked root links by hand.
+7. **Rerun Doctor** (`booley doctor` in the Sandbox, `booley host doctor` on
+   the host) to confirm `project.layout` clears, then continue with normal
+   baseline and diagnosis.
 
 ### Verified Booley or documentation defect
 
@@ -236,19 +265,21 @@ Capture the evidence before applying a workaround, then invoke
 the reproduction, observed behavior, expected behavior, Doctor transcript or
 log, affected component, and whether source inspection confirmed the defect.
 
-Follow `booley-feedback`'s redaction and inspection rules. Logging and export
-are local and must not block healing; Booley never transmits the report. If a
-safe workaround exists,
-apply it after capture and continue the Doctor loop without calling the
-workaround a Booley success.
+Use `/booley-feedback` to draft a sanitized GitHub issue for the user to review
+and submit manually. Booley never transmits feedback, and drafting must not
+block healing. If a safe workaround exists, apply it after capture and continue
+the Doctor loop without calling the workaround a Booley success.
 
 ## 6. Deep verification and acknowledgment
 
 When plain Doctor has no active findings other than the expected
 `upgrade.review-pending` warning and the delivered files are settled, run
-`booley doctor --deep`. A complete, qualifying run with no active findings other
-than the expected `upgrade.review-pending` warning is the final deep evidence;
-do not repeat it
+`booley doctor --deep` in the checkout that holds those files. Only a run in the
+main checkout (`/work` in the Sandbox) is recorded. If the delivered files are
+in a linked worktree, still verify them there, and report that recorded deep
+verification is due from the main checkout once they are merged. A complete,
+qualifying run with no active findings other than the expected
+`upgrade.review-pending` warning is the final deep evidence; do not repeat it
 when no deep-relevant input changed. Deep
 checks can take minutes or tens of minutes. Run a long invocation in a managed
 background session or detached with output redirected to a file, then poll it;
@@ -271,7 +302,7 @@ Changes affecting project configuration, Targets, dependencies, or the Sandbox r
 
 - Sandbox: final plain `booley doctor`;
 - Sandbox: final `booley doctor --deep`;
-- host: final plain `booley doctor`.
+- host: final `booley host doctor`.
 
 Run the invocations available in the current context. Hand unavailable external actions
 to the user using the external-action template and wait for its result; do not
@@ -304,8 +335,8 @@ State the outcome first. Include:
 - each repair and the finding it removed;
 - every remaining waiver with check ID, subject, reason, and expiry/permanence;
 - every external action still required, using the copyable guide; and
-- any feedback finding captured, workaround status, and whether anything was
-  submitted; and
+- any `/booley-feedback` issue draft prepared for user review and manual
+  submission, plus workaround status; and
 - the initial and final upgrade status, reviewed changelog range, history gap,
   migration checklist dispositions, and acknowledgment result.
 

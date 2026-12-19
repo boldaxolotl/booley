@@ -24,10 +24,11 @@ from tests.harness.agent_auth_support import credential_findings
 from tests.source_checkout_support import source_checkout_files
 
 from booley.audit import agent_schema, flow_schema, project_schema
-from booley.audit.config_common import ConfigTableAudit
+from booley.audit.diagnostic_results import DiagnosticReport
 from booley.config import agent as agent_config
-from booley.config.eda import parse_eda_config
+from booley.config import settings
 from booley.config.flow_enablement import flow_enabled_from_config
+from booley.config.flow_knobs import pre_sim_build_access
 from booley.config.host_config import (
     load_host_policy,
     plan_host_egress,
@@ -35,18 +36,18 @@ from booley.config.host_config import (
 )
 from booley.config.jobs import RETIRED_JOBS_KEYS
 from booley.config.retired import refuse_retired_config
+from booley.config.synth_waivers import RETIRED_COUNT_KEYS
 from booley.core import booley_layout
 from booley.flows.sim.config import parse_run_cwd_template
 from booley.flows.synth.backends.yosys import core as yosys_core
-from booley.flows.synth.ppa_config import append_ppa_args
+from booley.flows.synth.ppa_config import resolve_ppa_recipe
 from booley.flows.synth.recipe import resolve_synth_mode
 from booley.flows.synth.timing import SynthMode
-from booley.fusesoc.fusesoc_registry import core_schema_errors
+from booley.fusesoc.core_schema import core_schema_errors
 from booley.mcp.endpoint_config import parse_endpoint_config
 from booley.mcp.endpoint_validation import validate_custom_endpoints
-from booley.mcp.live_catalog import custom_directory
-from booley.runtime import booley_dir as booley_dir_module
-from booley.targets.flow_names import LEGACY_TO_CANONICAL, RETIRED_SPECIALIST_TO_FLOW
+from booley.mcp.registry import custom_directory
+from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -88,7 +89,7 @@ def _raised(call: Callable[[], object]) -> str:
     pytest.fail("the call did not refuse")
 
 
-def _audit(result: ConfigTableAudit) -> str:
+def _audit(result: DiagnosticReport) -> str:
     return "\n".join(f"{item.message}\n{item.fix or ''}" for item in result.findings)
 
 
@@ -116,8 +117,9 @@ def _logged(call: Callable[[], object]) -> str:
 
 def _booley_dir(env: Env, text: str, name: str = "booley.toml") -> Path:
     directory = env.tmp / ".booley"
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / name).write_bytes(text.encode("utf-8"))
+    config = directory / "config"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / name).write_bytes(text.encode("utf-8"))
     return directory
 
 
@@ -134,9 +136,12 @@ def _flows_audit(flows: dict) -> Callable[[Env], str]:
 
 
 def _models(raw: dict) -> Callable[[Env], str]:
-    return lambda _env: _raised(
-        lambda: agent_config.parse_models_section(raw, ("claude",), "claude")
-    )
+    return lambda _env: _raised(lambda: agent_config.parse_models_section(raw, "claude"))
+
+
+def _primary_provider_warning(env: Env) -> str:
+    env.mp.setenv("BOOLEY_PRIMARY_PROVIDER", "codex")
+    return _logged(lambda: agent_config.settings_from_data({}, lazy=False))
 
 
 def _sandbox_warning(toml: str) -> Callable[[Env], str]:
@@ -151,7 +156,6 @@ def _refuse_config(toml: str) -> Callable[[Env], str]:
     def trigger(env: Env) -> str:
         _booley_dir(env, toml)
         env.mp.setenv("BOOLEY_DIR", str(env.tmp / ".booley"))
-        booley_dir_module.reset_cache()
         return _raised(lambda: refuse_retired_config(env.tmp))
 
     return trigger
@@ -159,15 +163,21 @@ def _refuse_config(toml: str) -> Callable[[Env], str]:
 
 def _jobs_doctor(toml: str) -> Callable[[Env], str]:
     def trigger(env: Env) -> str:
-        path = _booley_dir(env, toml) / "booley.toml"
+        path = _booley_dir(env, toml) / "config" / "booley.toml"
         return _audit(project_schema.audit_retired_jobs_keys(path))
 
     return trigger
 
 
-def _goals_doctor(env: Env) -> str:
-    path = _booley_dir(env, "[goals]\n") / "booley.toml"
-    return _audit(project_schema.audit_retired_goals_section(path))
+def _stealth_doctor(env: Env) -> str:
+    path = _booley_dir(env, "[stealth]\nenabled = false\n") / "config" / "booley.toml"
+    return _audit(project_schema.audit_retired_stealth_table(path))
+
+
+def _project_protected_inputs_load(env: Env) -> str:
+    _booley_dir(env, "[project]\nprotected_inputs = []\n")
+    env.mp.setenv("BOOLEY_DIR", str(env.tmp / ".booley"))
+    return _raised(lambda: settings.load_submodule_config(env.tmp))
 
 
 def _host_file(toml: str) -> Callable[[Env], Path]:
@@ -207,7 +217,7 @@ def _legacy_pipeline_toml(env: Env) -> str:
 
 
 def _endpoint_sandbox_attr(env: Env) -> str:
-    mcp_tools = _booley_dir(env, "") / "mcp_tools"
+    mcp_tools = _booley_dir(env, "") / "config" / "mcp_tools"
     mcp_tools.mkdir()
     (mcp_tools / "custom.py").write_bytes(
         b"class Custom(McpTool):\n    name = 'custom_check'\n"
@@ -218,7 +228,7 @@ def _endpoint_sandbox_attr(env: Env) -> str:
 
 
 def _mcp_tools_directory(env: Env) -> str:
-    (env.tmp / "tools").mkdir()
+    (env.tmp / "config" / "tools").mkdir(parents=True)
     return _raised(lambda: custom_directory(env.tmp))
 
 
@@ -228,8 +238,8 @@ def _synth_timing_engine(_env: Env) -> str:
 
 def _synth_expert_table(table: str) -> Callable[[Env], str]:
     return lambda _env: _raised(
-        lambda: append_ppa_args(
-            [], {table: {}}, argparse.Namespace(ppa_profile=None), synth_mode=SynthMode.PHYSICAL
+        lambda: resolve_ppa_recipe(
+            {table: {}}, argparse.Namespace(ppa_profile=None), synth_mode=SynthMode.PHYSICAL
         )
     )
 
@@ -267,24 +277,8 @@ def _doctor_auth_auto(env: Env) -> str:
         "BOOLEY_DIR",
     ):
         env.mp.delenv(name, raising=False)
-    findings = credential_findings(
-        env.tmp, {"agent": {"clis": ["claude"], "default": "claude", "auth": "auto"}}
-    )
+    findings = credential_findings(env.tmp, {"agent": {"auth": "auto"}})
     return "\n".join(f"{item.message}\n{item.fix or ''}" for item in findings)
-
-
-def _env_project_dir(env: Env) -> str:
-    env.mp.setenv("BOOLEY_PROJECT_DIR", "x")
-    return _raised(booley_layout.validate_environment)
-
-
-def _layout_retired_path(env: Env) -> str:
-    return _raised(lambda: booley_layout.reject_retired_path(env.tmp / ".booley_project"))
-
-
-def _layout_retired_dir(env: Env) -> str:
-    (env.tmp / ".booley_project").mkdir()
-    return _raised(lambda: booley_layout.require_current_layout(env.tmp))
 
 
 # --- Cases ---
@@ -297,16 +291,15 @@ _HOST = "src/booley/config/host_config.py"
 _LAYOUT = "src/booley/core/booley_layout.py"
 _YOSYS = "src/booley/flows/synth/backends/yosys/core.py"
 _RECIPE = "src/booley/flows/synth/recipe_migrations.py"
-_RETIRED_FLOW = f"{_FLOW_ENABLEMENT}::retired_config_error"
-_RETIRED_FLOW_KEY = f"{_FLOW_ENABLEMENT}::_retired_flow_key_error"
+_RETIRED_FLOW = f"{_FLOW_ENABLEMENT}::retired_config_errors"
 _RETIRED_FLOW_KEYS = f"{_FLOW_SCHEMA}::_retired_flow_key_findings"
 _RETIRED_FLOWS = f"{_FLOW_SCHEMA}::_retired_flow_findings"
-_SANDBOX_PARSE = f"{_AGENT}::_parse_sandbox_config"
+_SANDBOX_PARSE = f"{_AGENT}::parse_sandbox_config"
 _RETIRED_MODELS = f"{_AGENT}::_retired_models_error"
 _UNKNOWN_MODELS = f"{_AGENT}::unknown_models_key_message"
 _RETIRED_OPTION = f"{_RECIPE}::retired_option_message"
 _YOSYS_TIMING = f"{_YOSYS}::load_timing_config"
-_RETIRED_CONFIG = "src/booley/config/retired.py::refuse_retired_config"
+_SYNTH_WAIVERS_COUNT = "src/booley/config/synth_waivers.py::refused_count_key_message"
 
 # A new member of one of these production mappings gets a case with no edit to the cases
 # below, and a new member with no entry here fails with ``KeyError``.
@@ -325,7 +318,7 @@ def _mapping_cases() -> Iterator[Refusal]:
     for key in RETIRED_JOBS_KEYS:
         yield Refusal(
             f"jobs-{key}",
-            ("src/booley/config/jobs.py::retired_jobs_keys_message", _RETIRED_CONFIG),
+            ("src/booley/config/jobs.py::retired_jobs_keys_message",),
             key,
             None,
             _refuse_config(f"[jobs]\n{key} = 1\n"),
@@ -340,7 +333,9 @@ def _mapping_cases() -> Iterator[Refusal]:
         yield Refusal(
             f"models-{name}", (_UNKNOWN_MODELS,), name, None, _models({name: "claude-opus-5-5"})
         )
-    for old, new in LEGACY_TO_CANONICAL.items():
+    literal_fix = {"asic_synthesize": "synth", "fpga_impl": "fpga", "simulate": "sim"}
+    assert literal_fix == flow_schema.RETIRED_FLOW_TABLES
+    for old, new in literal_fix.items():
         yield Refusal(
             f"flows-legacy-{old}",
             (_RETIRED_FLOWS,),
@@ -356,6 +351,17 @@ def _mapping_cases() -> Iterator[Refusal]:
             _TABLE_FIX[table],
             lambda _env, table=table: _audit(project_schema.audit_known_tables({table: {}})),
         )
+    for key in RETIRED_COUNT_KEYS:
+        for flow in ("synth", "fpga"):
+            yield Refusal(
+                f"synth-waivers-{flow}-{key}",
+                (_SYNTH_WAIVERS_COUNT,),
+                key,
+                None,
+                lambda _env, flow=flow, key=key: _audit(
+                    project_schema.audit_synth_waivers_table({"flows": {flow: {key: 1}}})
+                ),
+            )
     # private: no public name lists the migrated keys; iterating it gives a new key its case
     for key in sorted(yosys_core._MIGRATED_CONSTRAINT_KEYS):
         yield Refusal(
@@ -374,14 +380,10 @@ def _flow_cases() -> Iterator[Refusal]:
         "keep-build-dir": ("sim", {"keep_build_dir": True}, None),
         "sim-output-dir": ("sim", {"output_dir": "x"}, None),
         "target": ("lint", {"target": "x"}, None),
-        "standalone-frontend-doctor": ("sim", {"standalone_frontend": "auto"}, None),
     }
     for name, (flow, section, fix) in flow_keys.items():
         key = next(iter(section))
-        site = _RETIRED_FLOW_KEYS
-        if key == "standalone_frontend":
-            site = f"{_FLOW_SCHEMA}::_flow_shape_findings"
-        yield Refusal(f"flow-{name}", (site,), key, fix, _flow_audit(flow, section))
+        yield Refusal(f"flow-{name}", (_RETIRED_FLOW_KEYS,), key, fix, _flow_audit(flow, section))
 
 
 CASES: list[Refusal] = [
@@ -393,27 +395,6 @@ CASES: list[Refusal] = [
         _flow({"flows": {"elab": {}}}),
     ),
     Refusal(
-        "flows-venue",
-        (_RETIRED_FLOW, _RETIRED_FLOW_KEY),
-        "venue",
-        None,
-        _flow({"flows": {"venue": "x"}}),
-    ),
-    Refusal(
-        "flows-sim-backend",
-        (_RETIRED_FLOW, _RETIRED_FLOW_KEY),
-        "backend",
-        None,
-        _flow({"flows": {"sim": {"backend": "docker"}}}),
-    ),
-    Refusal(
-        "flows-sim-backend-none",
-        (_RETIRED_FLOW_KEY,),
-        "backend",
-        "enabled = false",
-        _flow({"flows": {"sim": {"backend": "none"}}}),
-    ),
-    Refusal(
         "flows-sim-standalone-frontend",
         (_RETIRED_FLOW,),
         "standalone_frontend",
@@ -421,18 +402,11 @@ CASES: list[Refusal] = [
         _flow({"flows": {"sim": {"standalone_frontend": "auto"}}}),
     ),
     Refusal(
-        "sandbox-passthrough-env",
-        (_RETIRED_FLOW,),
-        "passthrough_env",
-        "License Profile",
-        _flow({"sandbox": {"passthrough_env": []}}),
-    ),
-    Refusal(
         "audit-eda-retired",
         (f"{_PROJECT_SCHEMA}::audit_eda_config",),
-        "venue",
+        "[flows.elab]",
         None,
-        lambda _env: _audit(project_schema.audit_eda_config({"flows": {"venue": "x"}})),
+        lambda _env: _audit(project_schema.audit_eda_config({"flows": {"elab": {}}})),
     ),
     Refusal(
         "agent-auth-auto",
@@ -463,29 +437,43 @@ CASES: list[Refusal] = [
         _sandbox_warning("[sandbox]\nmemory_tiers = {}\n"),
     ),
     Refusal(
-        "eda-installation",
-        ("src/booley/config/eda.py::_parse_kind",),
-        "installation",
-        "booley eda grant add --installation",
-        lambda _env: _raised(lambda: parse_eda_config({"vivado": {"installation": "x"}})),
-    ),
-    Refusal(
         "jobs-doctor",
         (f"{_PROJECT_SCHEMA}::audit_retired_jobs_keys",),
         "max_heavy",
         None,
         _jobs_doctor("[jobs]\nmax_heavy = 1\n"),
     ),
-    Refusal("goals-section", (_RETIRED_CONFIG,), "[goals]", None, _refuse_config("[goals]\n")),
     Refusal(
-        "goals-doctor",
-        (
-            f"{_PROJECT_SCHEMA}::audit_retired_goals_section",
-            "src/booley/config/retired.py::goals_section_fix",
-        ),
-        "[goals]",
+        "stealth-disabled",
+        ("src/booley/config/retired.py::retired_stealth_message",),
+        "[stealth]",
         None,
-        _goals_doctor,
+        _refuse_config("[stealth]\nenabled = false\n"),
+    ),
+    Refusal(
+        "stealth-doctor",
+        ("src/booley/config/retired.py::retired_stealth_message",),
+        "[stealth]",
+        None,
+        _stealth_doctor,
+    ),
+    Refusal(
+        "project-protected-inputs-load",
+        ("src/booley/config/flow_enablement.py::retired_protected_inputs_message",),
+        "[project].protected_inputs",
+        None,
+        _project_protected_inputs_load,
+    ),
+    Refusal(
+        "project-protected-inputs-doctor",
+        ("src/booley/config/flow_enablement.py::retired_protected_inputs_message",),
+        "[project].protected_inputs",
+        None,
+        lambda _env: _audit(
+            project_schema.audit_project_table(
+                {"project": {"name": "demo", "protected_inputs": []}}
+            )
+        ),
     ),
     Refusal(
         "host-interactive",
@@ -534,9 +522,9 @@ CASES: list[Refusal] = [
         ),
     ),
     Refusal(
-        "feedback-mode",
-        (f"{_PROJECT_SCHEMA}::_feedback_field_findings",),
-        "[feedback].mode",
+        "feedback-table",
+        (f"{_PROJECT_SCHEMA}::audit_feedback_table",),
+        "[feedback]",
         None,
         lambda _env: _audit(project_schema.audit_feedback_table({"feedback": {"mode": "off"}})),
     ),
@@ -571,11 +559,61 @@ CASES: list[Refusal] = [
         lambda _env: _audit(project_schema.audit_ignored_settings({"jobs": {"max_tickets": 1}})),
     ),
     Refusal(
+        "ignored-worktree-chat",
+        (f"{_PROJECT_SCHEMA}::audit_ignored_settings",),
+        "[worktree].chat",
+        None,
+        lambda _env: _audit(project_schema.audit_ignored_settings({"worktree": {"chat": "auto"}})),
+    ),
+    Refusal(
+        "ignored-worktree-gc-older-than",
+        (f"{_PROJECT_SCHEMA}::audit_ignored_settings",),
+        "[worktree].gc_older_than",
+        None,
+        lambda _env: _audit(
+            project_schema.audit_ignored_settings({"worktree": {"gc_older_than": "7d"}})
+        ),
+    ),
+    Refusal(
+        "ignored-sandbox-dashboard",
+        (f"{_PROJECT_SCHEMA}::audit_ignored_settings",),
+        "[sandbox].dashboard",
+        None,
+        lambda _env: _audit(
+            project_schema.audit_ignored_settings({"sandbox": {"dashboard": True}})
+        ),
+    ),
+    Refusal(
         "agent-primary",
         ("src/booley/audit/agent_schema.py::audit_agent_table",),
         "primary",
-        "[agent].clis",
+        "[agent] auth",
         lambda _env: _audit(agent_schema.audit_agent_table({"agent": {"primary": "claude"}})),
+    ),
+    Refusal(
+        "agent-cli-choice",
+        (f"{_AGENT}::retired_cli_keys",),
+        "default",
+        "[models]",
+        lambda _env: _raised(
+            lambda: agent_config.settings_from_data({"agent": {"default": "codex"}}, lazy=False)
+        ),
+    ),
+    Refusal(
+        "agent-cli-keys-ignored",
+        ("src/booley/audit/agent_schema.py::audit_agent_table",),
+        "clis",
+        None,
+        lambda _env: _audit(
+            agent_schema.audit_agent_table({"agent": {"clis": ["claude"], "default": "claude"}})
+        ),
+    ),
+    Refusal(
+        "primary-provider-env",
+        (f"{_AGENT}::settings_from_data",),
+        "BOOLEY_PRIMARY_PROVIDER",
+        None,
+        _primary_provider_warning,
     ),
     Refusal(
         "flows-tools",
@@ -585,13 +623,6 @@ CASES: list[Refusal] = [
         lambda _env: _audit(flow_schema.audit_flow_tables({"tools": {}}, [])),
     ),
     Refusal("flows-builtin", (_RETIRED_FLOWS,), "builtin", None, _flows_audit({"builtin": []})),
-    Refusal(
-        "flows-elab-doctor",
-        (_RETIRED_FLOWS,),
-        "[flows.elab]",
-        "--mode elab-only",
-        _flows_audit({"elab": {}}),
-    ),
     Refusal(
         "synth-timing-engine",
         (_RETIRED_OPTION,),
@@ -622,38 +653,34 @@ CASES: list[Refusal] = [
     ),
     Refusal(
         "core-doctor-elab",
-        ("src/booley/fusesoc/fusesoc_registry.py::_check_booley_target_metadata",),
+        ("src/booley/fusesoc/core_schema.py::_check_booley_target_metadata",),
         "elab",
         "doctor: [sim]",
         _core_doctor_elab,
     ),
     Refusal(
         "doctor-auth-auto",
-        ("src/booley/harness/doctor.py::_check_auth_recorded",),
+        ("src/booley/harness/doctor_agent_credentials.py::_check_auth_recorded",),
         "'auto'",
-        'auth = "api_key"',
+        'claude = "api_key"',
         _doctor_auth_auto,
     ),
     Refusal(
-        "env-booley-project-dir",
-        (f"{_LAYOUT}::validate_environment",),
-        "BOOLEY_PROJECT_DIR",
-        "BOOLEY_DIR",
-        _env_project_dir,
+        "layout-project-dir",
+        (f"{_LAYOUT}::project_dir_refusal_message",),
+        "[project].dir",
+        None,
+        lambda env: (
+            (env.tmp / "booley.toml").write_bytes(b'[project]\ndir = "state"\n'),
+            _raised(lambda: booley_layout.require_current_layout(env.tmp)),
+        )[1],
     ),
     Refusal(
-        "layout-retired-path",
-        (f"{_LAYOUT}::reject_retired_path",),
-        ".booley_project",
-        ".booley",
-        _layout_retired_path,
-    ),
-    Refusal(
-        "layout-retired-dir",
-        (f"{_LAYOUT}::require_current_layout",),
-        ".booley_project",
-        ".booley",
-        _layout_retired_dir,
+        "project-schema-dir",
+        (f"{_PROJECT_SCHEMA}::audit_project_table",),
+        "[project].dir",
+        None,
+        lambda _env: _audit(project_schema.audit_project_table({"project": {"dir": "state"}})),
     ),
     Refusal(
         "endpoint-tools",
@@ -677,8 +704,17 @@ CASES: list[Refusal] = [
         lambda _env: _raised(lambda: parse_run_cwd_template("{campaign}")),
     ),
     Refusal(
+        "sim-pre-sim-build-access-legacy-per-test",
+        ("src/booley/config/flow_knobs.py::<module>",),
+        "pre_sim_build_access",
+        None,
+        lambda _env: _raised(
+            lambda: pre_sim_build_access("sim", {"pre_sim_build_access": "legacy-per-test"})
+        ),
+    ),
+    Refusal(
         "mcp-tools-directory",
-        ("src/booley/mcp/live_catalog.py::custom_directory",),
+        ("src/booley/mcp/registry.py::custom_directory",),
         "tools",
         "mcp_tools",
         _mcp_tools_directory,
@@ -697,35 +733,31 @@ NOT_A_KEY: dict[str, str] = {
         "provider is still accepted as the old spelling of default; this refuses two "
         "conflicting values, not a retired key"
     ),
-    "src/booley/eda/cli.py::run": "a deprecated CLI command, not configuration",
+    "src/booley/harness/setup/readiness.py::_check_project_setup": (
+        "warns that a leftover configs.toml file is ignored; it names a file, not a key"
+    ),
     "src/booley/flows/endpoint_session.py::finish_execution": "reports a removed checkout",
     "src/booley/flows/mutation/flow.py::<module>": (
         "a report note that duplicate Mutants are removed, not configuration"
     ),
-    "src/booley/runtime/filesystem_utils.py::RemovedDirectoryError.__init__": (
+    "src/booley/core/directories.py::RemovedDirectoryError.__init__": (
         "refuses to recreate a removed checkout, not configuration"
     ),
-    "src/booley/flows/cli_selection.py::warn_alias": "a deprecated CLI option alias",
-    "src/booley/flows/sim/cli.py::SimArguments.normalize": "deprecated CLI flags",
     "src/booley/flows/synth/warnings.py::<module>": "a pattern for OpenROAD's own warning text",
     "src/booley/harness/auth_cmd.py::_clear": "reports a removed credential",
+    "src/booley/harness/coverage_cli.py::_apply_conversion#proof file no longer used": (
+        "lists a proof file left on disk after waiver conversion, not a retired key"
+    ),
     "src/booley/harness/auth_cmd.py::_host_policy": (
         "an environment hand-off outside a Sandbox, not a retired key"
     ),
-    "src/booley/harness/booley.py::_RetiredEdaToolOptionAction.__call__": (
-        "a retired CLI option, not configuration"
-    ),
-    "src/booley/harness/doctor.py::_check_goal_leftovers": (
-        "leftover Goal record files, not configuration"
-    ),
     "src/booley/harness/host_sidecars.py::_remove_egress": "reports a removed Docker resource",
-    "src/booley/harness/init_cmd.py::_sandbox_precondition_failed": (
-        "a repository precondition, not a retired key"
-    ),
     "src/booley/harness/setup/scaffold.py::_cocotb_testbench": (
         "scaffold text about a renamed cocotb file, not configuration"
     ),
-    "src/booley/harness/worktree_rm.py::_move_evidence": "a failure report",
+    "src/booley/fusesoc/launcher.py::IgnoringCoreManager._load_core_file": (
+        "mirrors FuseSoC's own CAPI1 core-file skip message, not a Booley configuration key"
+    ),
 }
 
 
@@ -760,7 +792,6 @@ class _Texts:
                 try:
                     self.seen[case.id] = case.trigger(Env(self._factory.mktemp(case.id), mp))
                 finally:
-                    booley_dir_module.reset_cache()
                     agent_config.set_agent_settings(None)  # settings a trigger installed
         return self.seen[case.id]
 

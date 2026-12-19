@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -25,21 +24,25 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest import mock
 
+import agent_readiness
 import pytest
 
-from booley.audit import eda_environment
 from booley.audit.diagnostic_results import Findings
-from booley.dev_support import agent_readiness
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
-from booley.flows import runtime_reality
-from booley.flows.fpga import vivado_startup
-from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
-from booley.harness.setup import docker_image, readiness
-from booley.mcp import server_inspection
-from booley.runtime import host_docker, session_runtime
-from booley.runtime.session_admission import Sandbox
+from booley.harness import (
+    bootstrap,
+    doctor,
+    doctor_deep,
+    host_doctor,
+    sandbox,
+    sandbox_stop_warning,
+)
+from booley.harness.setup import readiness
+from booley.runtime import host_docker
+from booley.runtime.images import ImageBuildReporter, build_execution
+from booley.runtime.session import license_relay
+from booley.runtime.session.session_admission import Sandbox
 from tests.pipe_holding_tree import (
     heartbeat_tree,
     parent_argv,
@@ -50,10 +53,6 @@ from tests.time_budget import scaled
 
 _IMAGE_ID = "sha256:" + "a" * 64
 _OUTCOMES = ("ok", "nonzero", "missing", "timeout")
-_MARKER_PATTERN = re.compile(r"BOOLEY_VIVADO_STARTUP_[0-9a-f]{32}")
-_MCP_OK_PAYLOAD = (
-    '{"tools": ["bwave", "sim", "lint", "synth", "reviewer"], "errors": [], "logs_dir_ok": true}'
-)
 
 
 @dataclass(frozen=True)
@@ -73,8 +72,6 @@ class _Site:
     ok_stdout: str | Callable[[list[str]], str]
     #: Observation per outcome: ``returned:<value>`` or the raised exception's type name.
     expected: dict[str, str]
-    #: Stdout of earlier commands in the same call (the command under test is the last).
-    prior_stdout: str = ""
     #: Keyword arguments the bounded call must carry (``stdin``, ``text``).
     kwargs: dict[str, Any] = field(default_factory=dict)
 
@@ -121,88 +118,19 @@ def _bootstrap_state(name: str, flag: str) -> str:
 
 
 def _sandbox_probe_returncode() -> int:
-    box = Sandbox("cid", "n", "/p", None, datetime.now(UTC), None, True, False)
+    box = Sandbox("cid", "n", "/p", None, datetime.now(UTC), None, True)
     return sandbox_stop_warning._run_probe(box).returncode
 
 
 def _build_cache_messages() -> list[str]:
     messages: list[str] = []
-    with mock.patch.object(docker_image, "info", messages.append):
-        docker_image._report_build_cache()
+    build_execution._report_build_cache(reporter=ImageBuildReporter(info=messages.append))
     return messages
 
 
-def _marker_stdout(argv: list[str]) -> str:
-    found = _MARKER_PATTERN.search(" ".join(argv))
-    return (found.group(0) if found else "") + "\n"
-
-
-def _first_finding(report: Any) -> tuple[str, str]:
-    finding = report.findings[0]
-    return finding.severity.value, finding.message.partition(" (")[0].partition(": ")[0]
-
-
-def _mcp_request(root: Path) -> server_inspection.McpServerInspectionRequest:
-    return server_inspection.McpServerInspectionRequest(
-        project_root=root,
-        booley_dir=root,
-        docker_exe="docker",
-        image="img",
-        booley_toml={},
-        fpga_covered=False,
-    )
-
-
-def _runtime_request(root: Path, flow: str) -> runtime_reality.FlowRuntimeInspectionRequest:
-    return runtime_reality.FlowRuntimeInspectionRequest(
-        flow_name=flow,
-        targets=(),
-        project_root=root,
-        runtime_available=True,
-        inside_sandbox=False,
-        sandbox_command=lambda inner: ["docker", "exec", "c", *inner],
-    )
-
-
-def _session_binary_finding(root: Path) -> tuple[str, str]:
-    findings = Findings()
-    runtime_reality._check_session_binary(_runtime_request(root, "sim"), "verilator", findings)
-    return _first_finding(findings.report())
-
-
-def _container_uid_events(root: Path) -> list[tuple[str, str]]:
-    events = _Events()
-    project = SimpleNamespace(booley_dir=root)
-    doctor._check_container_uid(
-        project,  # type: ignore[arg-type]
-        "docker",
-        "img",
-        events.pass_,
-        events.warn,
-        events.fail,
-    )
-    return events.log
-
-
 def _runtime_marker_events() -> list[tuple[str, str]]:
-    events = _Events()
-    doctor._check_image_bakes_runtime_marker(
-        "docker", "img", events.pass_, events.warn, events.skip
-    )
-    return events.log
-
-
-def _container_check_events() -> list[tuple[str, str]]:
-    events = _Events()
-    check = doctor._container_command_check("docker", "img", False, events.pass_, events.fail)
-    check("tool", ["tool"], "fix")
-    return events.log
-
-
-def _riscv_first_event(root: Path) -> tuple[str, str]:
-    events = _Events()
-    doctor._check_riscv_toolchain("docker", "img", events.pass_, events.skip, events.fail)
-    return events.log[0]
+    report = host_doctor.inspect_image_runtime_marker("docker", "img")
+    return [(finding.severity.value, finding.message) for finding in report.findings]
 
 
 def _selftest_result(root: Path) -> tuple[int | None, list[tuple[str, str]]]:
@@ -235,8 +163,6 @@ def _flow_check_result(root: Path) -> tuple[int | None, list[str]]:
 
 # private: the same reason as for the drivers above.
 def _sites() -> list[_Site]:
-    riscv_command = list(eda_environment.riscv_probe_specs()[0].command)
-    riscv_description = eda_environment.riscv_probe_specs()[0].description
     relay = resources_for_session("project")
     sites = [
         _Site(
@@ -305,27 +231,8 @@ def _sites() -> list[_Site]:
             kwargs={"stdin": subprocess.DEVNULL},
         ),
         _Site(
-            "docker_image image label",
-            docker_image,
-            ["docker", "image", "inspect", "-f"],
-            15,
-            lambda _root: docker_image._image_label("img", "label"),
-            "v1\n",
-            {"ok": "returned:'v1'"} | _same("returned:None"),
-        ),
-        _Site(
-            "docker_image tag pulled image",
-            docker_image,
-            ["docker", "tag"],
-            30,
-            lambda _root: docker_image._tag_pulled_image("src", "dst"),
-            "",
-            {"ok": "returned:True"} | _same("returned:False"),
-            kwargs={"text": False},
-        ),
-        _Site(
             "docker_image build cache",
-            docker_image,
+            build_execution,
             ["docker", "system", "df"],
             15,
             lambda _root: _build_cache_messages(),
@@ -335,26 +242,17 @@ def _sites() -> list[_Site]:
         ),
         _Site(
             "doctor sandbox identity",
-            doctor,
+            doctor_deep,
             ["docker", "exec"],
             15,
-            lambda root: doctor._observe_sandbox_identity(root, "cid"),
+            lambda root: doctor_deep.observe_sandbox_identity(root, "cid"),
             f"{_IMAGE_ID}\n1.2.3\n",
             {"ok": f"returned:('{_IMAGE_ID}', '1.2.3')"} | _same("returned:(None, None)"),
             kwargs={"stdin": subprocess.DEVNULL},
         ),
         _Site(
-            "doctor image env value",
-            doctor,
-            ["docker", "image", "inspect", "img"],
-            10,
-            lambda _root: doctor._image_env_value("docker", "img", "KEY"),
-            '["KEY=value"]',
-            {"ok": "returned:'value'"} | _same("returned:None"),
-        ),
-        _Site(
             "doctor runtime marker",
-            doctor,
+            host_doctor,
             ["docker", "image", "inspect", "img"],
             10,
             lambda _root: _runtime_marker_events(),
@@ -377,46 +275,12 @@ def _sites() -> list[_Site]:
         ),
         _Site(
             "doctor image created epoch",
-            doctor,
-            ["docker", "image", "inspect", "--format"],
+            host_doctor,
+            ["docker", "image", "inspect", "img"],
             10,
-            lambda _root: doctor._image_created_epoch("docker", "img"),
-            "2024-01-01T00:00:00Z\n",
+            lambda _root: host_doctor.image_created_epoch("docker", "img"),
+            '"2024-01-01T00:00:00Z"',
             {"ok": "returned:1704067200.0"} | _same("returned:None"),
-        ),
-        _Site(
-            "doctor container uid",
-            doctor,
-            ["docker", "run", "--rm", "img", "id", "-u"],
-            30,
-            _container_uid_events,
-            f"{os.getuid() if hasattr(os, 'getuid') else 0}\n",
-            {
-                "ok": (
-                    f"returned:[('pass', 'container agent uid "
-                    f"{os.getuid() if hasattr(os, 'getuid') else 0} matches .booley owner')]"
-                ),
-                "nonzero": "returned:[('warn', 'could not probe container uid')]",
-                "missing": "returned:[('warn', 'could not probe container uid: docker')]",
-                "timeout": (
-                    "returned:[('warn', \"could not probe container uid: Command "
-                    "'['docker', 'run', '--rm', 'img', 'id', '-u']' timed out after 30 seconds\")]"
-                ),
-            },
-        ),
-        _Site(
-            "doctor container command check",
-            doctor,
-            ["docker", "run", "--rm", "img", "tool"],
-            30,
-            lambda _root: _container_check_events(),
-            "",
-            {
-                "ok": "returned:[('pass', 'tool')]",
-                "nonzero": "returned:[('fail', 'tool')]",
-                "missing": "returned:[('fail', 'tool (timeout/error)')]",
-                "timeout": "returned:[('fail', 'tool (timeout/error)')]",
-            },
         ),
         _Site(
             "doctor self-test",
@@ -447,21 +311,6 @@ def _sites() -> list[_Site]:
             },
         ),
         _Site(
-            "doctor riscv toolchain probe",
-            doctor,
-            ["docker", "run", "--rm", "img", riscv_command[0]],
-            30,
-            _riscv_first_event,
-            "",
-            {
-                "ok": f"returned:('pass', {riscv_description!r})",
-                "nonzero": f"returned:('fail', {riscv_description!r})",
-                "missing": f"returned:('fail', {riscv_description + ' (timeout/error)'!r})",
-                "timeout": f"returned:('fail', {riscv_description + ' (timeout/error)'!r})",
-            },
-            prior_stdout='["BOOLEY_SANDBOX_FLAVOR=riscv"]',
-        ),
-        _Site(
             "readiness sandbox image git",
             readiness,
             ["docker", "run", "--rm", "img", "git", "--version"],
@@ -471,50 +320,6 @@ def _sites() -> list[_Site]:
             ),
             "git version 2.40.1\n",
             {"ok": "returned:(2, 40, 1)"} | _same("returned:None"),
-        ),
-        _Site(
-            "mcp server inspection",
-            server_inspection,
-            ["docker", "run", "--init", "--rm"],
-            60,
-            lambda root: _first_finding(server_inspection.inspect_mcp_server(_mcp_request(root))),
-            _MCP_OK_PAYLOAD,
-            {
-                "ok": "returned:('pass', 'MCP server exposes 5 MCP tool(s)')",
-                "nonzero": "returned:('fail', 'MCP server probe failed with exit 1')",
-                "missing": "returned:('fail', 'MCP server probe failed to start')",
-                "timeout": "returned:('fail', 'MCP server probe failed to start')",
-            },
-        ),
-        _Site(
-            "vivado startup",
-            vivado_startup,
-            ["docker", "exec", "c", "sh", "-c"],
-            30,
-            lambda root: _first_finding(
-                vivado_startup.inspect_vivado_startup(_runtime_request(root, "fpga"))
-            ),
-            _marker_stdout,
-            {
-                "ok": "returned:('pass', 'fpga')",
-                "nonzero": "returned:('fail', 'fpga')",
-                "missing": "returned:('fail', 'fpga')",
-                "timeout": "returned:('fail', 'fpga')",
-            },
-        ),
-        _Site(
-            "runtime reality session binary",
-            runtime_reality,
-            ["docker", "exec", "c", "sh", "-c"],
-            30,
-            _session_binary_finding,
-            "/usr/bin/verilator\n",
-            {
-                "ok": "returned:('pass', 'sim')",
-                "nonzero": "returned:('fail', 'sim')",
-                "missing": "returned:('fail', 'sim')",
-                "timeout": "returned:('fail', 'sim')",
-            },
         ),
         _Site(
             "agent_readiness docker daemon",
@@ -536,9 +341,9 @@ def _sites() -> list[_Site]:
             host_docker,
             ["docker", "container", "rm"],
             30,
-            lambda _root: _remove_relay_for_site(relay),
+            lambda _root: license_relay.remove(relay),
             "",
-            {"ok": "returned:None"} | _same("SessionError"),
+            {"ok": "returned:True"} | _same("SessionError"),
         ),
     ]
     return sites
@@ -548,11 +353,6 @@ def _readiness_docker_observation() -> tuple[str, str]:
     # private: same reason as the drivers above; the public readiness report issues other calls.
     check = agent_readiness._docker_check(True)
     return check.id, check.status.value
-
-
-def _remove_relay_for_site(relay: Any) -> None:
-    # private: same reason as the drivers above; the public Session teardown issues other calls.
-    session_runtime._remove_license_relay(relay)
 
 
 def _check_site(
@@ -567,7 +367,7 @@ def _check_site(
     ) -> subprocess.CompletedProcess[str]:
         calls.append((list(argv), timeout, kwargs))
         if list(argv[: len(site.target)]) != site.target:
-            return subprocess.CompletedProcess(argv, 0, site.prior_stdout, "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if outcome == "missing":
             raise FileNotFoundError(argv[0])
         if outcome == "timeout":
@@ -583,6 +383,8 @@ def _check_site(
 
     with monkeypatch.context() as patch:
         patch.setattr(site.module, "run_captured_bounded", bounded, raising=False)
+        # Some sites reach Docker through host_docker.run_docker, not their own module.
+        patch.setattr(host_docker, "run_captured_bounded", bounded)  # boundary: the Docker CLI
         patch.setattr(subprocess, "run", unbounded)
         patch.setattr(shutil, "which", lambda name: name)
         shown = _observe(lambda: site.drive(tmp_path))
@@ -612,15 +414,11 @@ def _observe(drive: Callable[[], Any]) -> str:
     return f"returned:{value!r}"
 
 
-@pytest.mark.usefixtures("fake_sandbox_attachment")
 def test_every_timed_docker_call_uses_the_bounded_helper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each audited call goes through the bounded helper and keeps its caller-visible results."""
     sites = _sites()
-    if not (sys.platform.startswith("linux") and hasattr(os, "getuid")):
-        # ``_check_container_uid`` returns before any Docker call outside Linux hosts.
-        sites = [site for site in sites if site.name != "doctor container uid"]
     failures = [
         problem
         for site in sites

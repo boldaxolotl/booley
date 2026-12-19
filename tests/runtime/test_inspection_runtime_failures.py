@@ -11,15 +11,14 @@ from pathlib import Path
 import pytest
 from tests.diagnostic_helpers import _isolate_runtime_files
 from tests.docker_cli_guard import route_bounded_captures_through_subprocess_run
-from tests.harness import test_session_runtime as resolution_fixtures
+from tests.sandbox_venue_fake import place
 
 from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
 from booley.eda.provisioning.policies import vivado
-from booley.runtime import inspection, runtime_context, sandbox_apply
-
-project_sandbox_resolution = resolution_fixtures.project_sandbox_resolution
-workspace = resolution_fixtures.workspace
+from booley.runtime import sandbox_apply
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import inspection
 
 
 def _runtime_files(monkeypatch, state):
@@ -78,9 +77,9 @@ def mounted_runtime(tmp_path, monkeypatch):
         "returncode": 0,
     }
     calls = []
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.delenv("XILINXD_LICENSE_FILE", raising=False)
-    _isolate_runtime_files(monkeypatch)
+    _isolate_runtime_files(monkeypatch, tmp_path)
     _runtime_files(monkeypatch, state)
 
     def run(argv, **kwargs):
@@ -187,6 +186,9 @@ def test_runtime_rejects_broken_isolation_before_vivado_probe(
     assert len(failures) == 1 and "forbidden host-authority surface" in failures[0].message
     if failure == "hand-written":
         assert failures[0].fix == sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS
+    else:
+        assert "`booley host doctor`" in failures[0].fix
+        assert failures[0].fix.endswith("then rerun `booley doctor` here")
     assert not calls
 
 
@@ -211,6 +213,7 @@ def test_agent_inaccessible_authority_paths_do_not_break_runtime_inspection(
     monkeypatch.setattr(Path, "lstat", lstat)
     report = inspection.inspect_runtime(request).issuance
     assert all(f.severity is Severity.PASS for f in report.findings)
+    assert any(f"mounted Vivado {vivado.SUPPORTED_VERSION}" in f.message for f in report.findings)
     assert len(calls) == 1
 
 
@@ -343,78 +346,15 @@ def test_ssh_mount_point_is_host_authority(mounted_runtime, monkeypatch, tmp_pat
     assert not calls
 
 
-def test_retained_resources_separate_current_project_from_other_project_keepers(
-    tmp_path, monkeypatch
-):
-    from booley.runtime import host_docker, session_issuance
-
-    mine = session_issuance.keeper_image(tmp_path)
-    other = session_issuance.keeper_image(tmp_path / "old-project")
-    monkeypatch.setattr(host_docker, "state_volumes", lambda: [])
-    monkeypatch.setattr(host_docker, "issued_image_tags", lambda: [mine, other])
-    report = inspection.inspect_retained_resources(tmp_path, "docker")
-    assert any(
-        f.severity is Severity.PASS and "retained for this Project" in f.message
-        for f in report.findings
-    )
-    notes = [f for f in report.findings if f.severity is Severity.NOTE]
-    assert len(notes) == 1 and "1 issued image keeper(s)" in notes[0].message
-    assert len(report.details) == 1 and report.details[0].message.strip() == other
-    assert report.details[0].after_finding == len(report.findings)
-
-
-def test_keeper_listing_failure_is_a_doctor_finding(tmp_path, monkeypatch):
-    """A Docker failure while listing keepers is a FAIL, never "no retained keepers"."""
-    from booley.runtime import host_docker
-
-    monkeypatch.setattr(
-        host_docker,
-        "_run_docker",
-        lambda args, **_kwargs: subprocess.CompletedProcess(
-            args, 1, "", "Cannot connect to the Docker daemon"
-        ),
-    )
-
-    report = inspection.inspect_retained_resources(tmp_path, "docker")
-
-    failures = _fail_findings(report)
-    assert len(failures) == 1
-    assert "could not list issued Sandbox Image keepers" in failures[0].message
-    assert "Cannot connect to the Docker daemon" in failures[0].message
-    assert "booley doctor" in failures[0].fix
-    assert not any("no retained Sandbox Image keepers" in f.message for f in report.findings)
-
-
-def test_host_inspection_reports_unknown_project_inventory(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    fixture = project_sandbox_resolution
-    fixture.state["Config"]["Labels"].pop("booley.project-id")
-    monkeypatch.setattr(
-        inspection,
-        "_list_issued_containers",
-        lambda *_: subprocess.CompletedProcess([], 0, "", ""),
-    )
-    report = inspection.Findings()
-    inspection._inspect_live_runtime(
-        inspection.RuntimeInspectionRequest(workspace, fixture.spec["image"], "docker"),
-        "docker",
-        fixture.spec,
-        fixture.issuance,
-        report,
-    )
-    assert any("identity disagrees" in item.message for item in report.report().findings)
-
-
 def _fail_findings(report):
     """Return every FAIL finding (identity and host-authority) from one runtime inspection."""
     return [f for f in report.findings if f.severity is Severity.FAIL]
 
 
-def _hide_image_alias(monkeypatch):
-    """Make the image's ``/booley`` alias dangle, as in a Codespace."""
+def _existing_directory(monkeypatch, path: str) -> None:
+    """Make *path* report as an existing directory, as an image entry there would."""
     original = Path.is_dir
-    monkeypatch.setattr(Path, "is_dir", lambda p: False if p == Path("/booley") else original(p))
+    monkeypatch.setattr(Path, "is_dir", lambda p: True if p == Path(path) else original(p))
 
 
 def _booley_dir_spelling(project_root: Path, spelling: str) -> str:
@@ -457,24 +397,18 @@ def test_runtime_accepts_booley_dir_under_symlinked_project_root(
     alias_root = tmp_path / "alias"
     alias_root.symlink_to(real_root, target_is_directory=True)
     monkeypatch.setenv("BOOLEY_DIR", str(real_root / ".booley"))
-    _hide_image_alias(monkeypatch)
     monkeypatch.delenv("CODESPACES", raising=False)
     report = inspection.inspect_runtime(replace(request, project_root=alias_root)).issuance
     assert any("Booley Directory identity verified" in f.message for f in report.findings)
 
 
-@pytest.mark.parametrize("spelling", ["fixed-alias", "project-directory", "project-symlink"])
-def test_runtime_accepts_supported_booley_dir_spellings(
-    mounted_runtime, monkeypatch, tmp_path, spelling
-):
-    """The fixed alias and the Project Root's ``.booley`` entry both pass identity."""
+def test_runtime_accepts_the_project_root_booley_dir(mounted_runtime, monkeypatch, tmp_path):
+    """The Project Root's ``.booley`` entry passes identity."""
     request, _, calls = mounted_runtime
     project_root = tmp_path / "workspace"
     project_root.mkdir()
     request = replace(request, project_root=project_root)
-    monkeypatch.setenv("BOOLEY_DIR", _booley_dir_spelling(project_root, spelling))
-    if spelling != "fixed-alias":
-        _hide_image_alias(monkeypatch)
+    monkeypatch.setenv("BOOLEY_DIR", _booley_dir_spelling(project_root, "project-directory"))
     monkeypatch.delenv("CODESPACES", raising=False)
     report = inspection.inspect_runtime(request).issuance
     assert _fail_findings(report) == []
@@ -490,6 +424,7 @@ def test_runtime_accepts_supported_booley_dir_spellings(
         "fixed-alias",
         "outside-project-root",
         "other-directory-dot-booley",
+        "project-symlink",
         "project-dangling-symlink",
         "project-relative",
     ],
@@ -504,11 +439,13 @@ def test_runtime_rejects_other_booley_dir_spellings_and_keeps_surface_checks(
     request = replace(request, project_root=project_root)
     monkeypatch.chdir(project_root)
     monkeypatch.setenv("BOOLEY_DIR", _booley_dir_spelling(project_root, spelling))
-    _hide_image_alias(monkeypatch)  # a missing alias must not rescue the fixed spelling
+    if spelling == "fixed-alias":
+        _existing_directory(monkeypatch, "/booley")  # an image entry there must not rescue it
     report = inspection.inspect_runtime(request).issuance
     failures = _fail_findings(report)
     assert len(failures) == 1
     assert "Booley Directory identity" in failures[0].message
+    assert failures[0].message.endswith(f" is not {project_root / '.booley'}")
     fix = failures[0].fix
     assert f"BOOLEY_DIR to {project_root / '.booley'}" in fix
     assert "issued Sandbox" in fix
@@ -542,6 +479,5 @@ def test_codespaces_variable_never_widens_booley_dir_identity(
     request = replace(request, project_root=project_root)
     monkeypatch.setenv("BOOLEY_DIR", _booley_dir_spelling(project_root, "outside-project-root"))
     monkeypatch.setenv("CODESPACES", "true")
-    _hide_image_alias(monkeypatch)
     failures = _fail_findings(inspection.inspect_runtime(request).issuance)
     assert len(failures) == 1 and "Booley Directory identity" in failures[0].message

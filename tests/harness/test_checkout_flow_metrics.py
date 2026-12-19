@@ -12,18 +12,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
 
 import pytest
 
 from booley.flows.base import SubprocessResult
-from booley.flows.lint.flow import LintFlow
-from booley.flows.lint.request import LintRequest
 from booley.flows.sim.backends.cocotb_results import find_import_failure
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.runtime import job_records
-from tests.flows.conftest import _flow_project_root, _set_booley_dir, _set_flow_project_root
+from tests.flows.conftest import _set_flow_project_root
+from tests.flows.lint import linter_run_fake
 from tests.flows.lint.linter_run_fake import stub_resolved
 from tests.flows.lint.test_flow import _REAL_CATALOG_BUILD, _target_handle
 from tests.flows.sim.conftest import (
@@ -51,8 +49,6 @@ if TYPE_CHECKING:
 
 # The conftest fixtures the Flow tests rely on are imported so they apply here too.
 __all__ = [
-    "_flow_project_root",
-    "_set_booley_dir",
     "_set_flow_project_root",
     "bare_identity_for_targets_without_a_core",
     "declared_trace_files_convert_after_the_run",
@@ -117,32 +113,30 @@ def lint_result(
     prepare_error: Exception | None = None,
 ) -> CheckoutFlowResult:
     """Run the ``lint`` Flow for Target ``lite`` with a faked linter and return the runner's view."""
-    monkeypatch.setenv("BOOLEY_CONTAINER", "1")  # a Flow runs only inside the Sandbox
     monkeypatch.setenv("BOOLEY_RUN_ID", RUN_ID)
     outer = tmp_path / "out"
     work = tmp_path / "work"
     work.mkdir(parents=True)
-    prepared = (
-        {"side_effect": prepare_error}
-        if prepare_error is not None
-        else {"return_value": (["verilator", "--lint-only"], stub_resolved())}
-    )
+
+    def resolved(handle: Any, build_root: Path) -> object:
+        if prepare_error is not None:
+            raise prepare_error
+        return stub_resolved(build_root=build_root)
+
     with monkeypatch.context() as scoped:
         install_lenient_target_catalog(
             scoped,
             real_catalog_build=_REAL_CATALOG_BUILD,
             fallback_handle=lambda root, token: _target_handle(token, project_root=root),
         )
-        # private: this helper predates tests/flows/lint/linter_run_fake.py; moving it onto
-        # that fake is the follow-up #4692's review recorded (the two-tuple shim goes with it).
-        with (
-            patch.object(LintFlow, "_prepare_lint_command", **prepared),
-            patch.object(LintFlow, "_execute", return_value=execution),
-        ):
-            outcome = LintFlow().execute(
-                LintRequest(target="lite", work_dir=work, report_dir=outer / "flow-reports")
-            )
-    return checkout_result(outer, "lint", outcome.exit_code)
+        run = linter_run_fake.install(tmp_path, scoped)
+        result, _commands = run(
+            *([execution] if execution is not None else []),
+            args=("--report-dir", str(outer / "flow-reports")),
+            work_dir=work,
+            resolved=resolved,
+        )
+    return checkout_result(outer, "lint", result.exit_code)
 
 
 def linter_output(
@@ -169,10 +163,10 @@ def coverage_result(
     work.mkdir(parents=True)
     project(work)
     data = work / ".booley"
-    data.mkdir()
-    (data / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
+    (data / "config").mkdir(parents=True, exist_ok=True)
+    (data / "config" / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
     if booley_toml:
-        (data / "booley.toml").write_text(booley_toml, encoding="utf-8", newline="\n")
+        (data / "config" / "booley.toml").write_text(booley_toml, encoding="utf-8", newline="\n")
     outer = tmp_path / "out"
     flow = SimulateFlow(coverage_execution=lambda *_args: execution)
     result = flow.execute(
@@ -216,6 +210,7 @@ def test_sim_and_lint_runs_return_their_typed_values(
     (lint_values,) = lint.metrics.values()
     assert lint_values.plain == {"warnings": 2, "errors": 0}
     assert (sim.unavailable, lint.unavailable) == ({}, {})
+    assert (sim.implementation_baselines, lint.implementation_baselines) == ({}, {})
 
 
 _WAIVERS = '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "{}"\n'
@@ -297,10 +292,7 @@ def test_missing_tool_and_cocotb_import_failure_return_no_values_and_an_excerpt(
     detail = find_import_failure(noise)
     stdout = noise + _cocotb_output([], state="missing", detail=detail, passed=False)
     _run_cocotb(
-        import_failure,
-        monkeypatch,
-        stdout,
-        report_dir=import_failure / "out" / "flow-reports",
+        import_failure, monkeypatch, stdout, report_dir=import_failure / "out" / "flow-reports"
     )
     cocotb = checkout_result(import_failure / "out", "sim", 1)
 
@@ -311,10 +303,7 @@ def test_missing_tool_and_cocotb_import_failure_return_no_values_and_an_excerpt(
         (Bound("tests_total_min", "tests_total", "min", 1, None, None, None),),
         (),
     )
-    for result, expected in (
-        (missing, ("missing tool: verilator",)),
-        (cocotb, fragments),
-    ):
+    for result, expected in ((missing, ("missing tool: verilator",)), (cocotb, fragments)):
         assert result.metrics == {}
         assert result.excerpt is not None
         assert all(fragment in result.excerpt for fragment in expected), result.excerpt
@@ -439,3 +428,128 @@ def test_failing_test_and_lint_errors_return_values_judged_unmet(
         verdicts, exit_code = judged(result, flow, key, metric)
         assert [v.verdict for v in verdicts] == [Verdict.UNMET]
         assert exit_code == 1
+
+
+def _write_synth_checkout_reports(outer: Path, metrics: Any, *, exit_code: int = 0) -> None:
+    from booley.flows.implementation_publication import ImplementationPublisher
+    from booley.flows.implementation_report import (
+        ImplementationContext,
+        build_implementation_aggregate,
+    )
+    from booley.flows.synth.implementation_report import build_synth_implementation_report
+
+    report_dir = outer / "flow-reports"
+    invocation = report_dir / "synth" / "1"
+    invocation.mkdir(parents=True, exist_ok=True)
+    ctx = ImplementationContext(
+        flow="synth", target="asic", eda_tool="yosys", invocation_run_id=RUN_ID
+    )
+    report = build_synth_implementation_report(ctx, metrics, None, fatal_timing=False)
+    ImplementationPublisher(outer, report_dir, invocation).publish_report(
+        report, {"passed": report.passed}
+    )
+    agg = build_implementation_aggregate({"asic": report})
+    detail = {**agg.detail, "asic": {**metrics.qor_detail(), **metrics.status_detail()}}
+    document = {"run_id": RUN_ID, "exit_code": exit_code, "detail": detail, "report_text": ""}
+    (invocation / "report.json").write_bytes(json.dumps(document).encode())
+
+
+def test_synth_and_fpga_checkout_runs_capture_implementation_baseline_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.fpga import implementation_report as fpga_impl_report
+    from booley.flows.fpga.flow import FpgaImplFlow
+    from booley.flows.synth import implementation_report as synth_impl_report
+    from booley.flows.synth.mode import SynthMode
+    from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
+    from tests.flows.test_implementation_report import _sample_synth_metrics
+
+    monkeypatch.setenv("BOOLEY_RUN_ID", RUN_ID)
+    fpga_proj = write_fpga_project(tmp_path / "fpga_proj")
+    fake = FakeVivado.install(monkeypatch, fpga_proj, tmp_path / "vivado")
+    fake.answer(
+        metrics={
+            "lut_count": 120,
+            "ff_count": 210,
+            "bram_count": 1.0,
+            "dsp_count": 2,
+            "wns_ns": 0.35,
+            "whs_ns": 0.12,
+            "per_clock": {"clk": {"period_ns": 10.0, "wns_ns": 0.35, "whs_ns": 0.12}},
+        }
+    )
+    fpga_outer = tmp_path / "fpga_out"
+    flow = FpgaImplFlow()
+    flow.parse_args(
+        [
+            "--target",
+            "fpga",
+            "--project",
+            str(fpga_proj),
+            "--report-dir",
+            str(fpga_outer / "flow-reports"),
+        ]
+    )
+    fpga_outcome = flow.execute_prepared().outcome
+    fpga_res = checkout_result(fpga_outer, "fpga", fpga_outcome.exit_code)
+    assert set(fpga_res.implementation_baselines) == {"fpga"}
+    restored_fpga = fpga_impl_report.fpga_metrics_from_baseline_payload(
+        fpga_res.implementation_baselines["fpga"]
+    )
+    assert (restored_fpga.lut_count, restored_fpga.ff_count, restored_fpga.wns_ns) == (
+        120,
+        210,
+        0.35,
+    )
+    assert restored_fpga.per_clock["clk"].period_ns == 10.0
+    assert restored_fpga.recipe_fingerprint and restored_fpga.recipe_snapshot
+
+    synth_outer = tmp_path / "synth_out"
+    synth_metrics = _sample_synth_metrics(SynthMode.PHYSICAL)
+    _write_synth_checkout_reports(synth_outer, synth_metrics)
+    synth_res = checkout_result(synth_outer, "synth", 0)
+    assert set(synth_res.implementation_baselines) == {"asic"}
+    restored_synth = synth_impl_report.synth_metrics_from_baseline_payload(
+        synth_res.implementation_baselines["asic"]
+    )
+    assert restored_synth.qor_detail() == synth_metrics.qor_detail()
+    assert restored_synth.recipe_fingerprint == synth_metrics.recipe_fingerprint
+    assert restored_synth.recipe_snapshot == synth_metrics.recipe_snapshot
+
+
+def test_errored_and_incomplete_implementation_checkout_runs_omit_baseline_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.fpga.flow import FpgaImplFlow
+    from booley.flows.synth.mode import SynthMode
+    from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
+    from tests.flows.test_implementation_report import _sample_synth_metrics
+
+    monkeypatch.setenv("BOOLEY_RUN_ID", RUN_ID)
+    fpga_proj = write_fpga_project(tmp_path / "fpga_fail")
+    fake = FakeVivado.install(monkeypatch, fpga_proj, tmp_path / "vivado_fail")
+    fake.answer(returncode=1, route=False)
+    fpga_outer = tmp_path / "fpga_fail_out"
+    flow = FpgaImplFlow()
+    flow.parse_args(
+        [
+            "--target",
+            "fpga",
+            "--project",
+            str(fpga_proj),
+            "--report-dir",
+            str(fpga_outer / "flow-reports"),
+        ]
+    )
+    fpga_outcome = flow.execute_prepared().outcome
+    assert (
+        checkout_result(fpga_outer, "fpga", fpga_outcome.exit_code).implementation_baselines == {}
+    )
+
+    synth_outer = tmp_path / "synth_fail_out"
+    broken = _sample_synth_metrics(SynthMode.PHYSICAL)
+    broken.ppa_complete = False
+    broken.returncode = 1
+    broken.termination = "design_failure"
+    _write_synth_checkout_reports(synth_outer, broken, exit_code=1)
+    assert checkout_result(synth_outer, "synth", 1).implementation_baselines == {}

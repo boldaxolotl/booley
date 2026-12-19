@@ -1,35 +1,67 @@
-"""One-attempt adapter for serial native coverage collection and merge."""
+"""Work-item adapter for serial native coverage collection and merge.
+
+Each Test Run is a ``coverage_test_run`` item on one shared instrumented build,
+and a ``coverage_merge`` item replays the kept runs, in plan order, through the
+collector and Coverage Record transaction.
+"""
 
 from __future__ import annotations
 
+import json
+import shutil
+import tempfile
 import time
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, ExitStack, nullcontext
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
-from typing import cast
+from typing import Any, Protocol, cast
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
-from booley.flows.artifact_durability import durable_directory
+from booley.core.atomic_files import atomic_write_once
+from booley.core.directories import make_directories
+from booley.core.file_hash import file_sha256
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
+from booley.flows.sim.build_session import (
+    SimulationBuildLeaseStoppedError,
+    SimulationBuildLeaseTimeoutError,
+    SimulationBuildSlotError,
+)
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
-from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
+from booley.flows.sim.coverage_json import FrozenJson, content_digest
+from booley.flows.sim.coverage_record import CoverageFinding, CoverageRun
+from booley.flows.sim.coverage_sqlite import SQLITE_POINT_STORE_NAME
+from booley.flows.sim.coverage_transaction import (
+    CoverageTargetOutcome,
+    coverage_test_projection,
+    project_coverage_abort,
+    run_coverage_target,
+)
+from booley.flows.sim.custom_metrics import (
+    CustomSimMetric,
+    deserialize_custom_metrics,
+    serialize_custom_metrics,
+)
 from booley.flows.sim.execution.contract import (
-    SimulationInfrastructureFailure,
+    PreSimEvidence,
     SimulationOptions,
-    SimulationTargetOutcome,
     SimulationTestOutcome,
     SimulationVerdict,
 )
-from booley.flows.sim.live_progress import attempt_scope
-from booley.flows.sim.record.bundle import verify_bundle_in_place
-from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY
-from booley.flows.sim.runtime_inputs import (
-    RuntimeInputBinding,
-    materialize_simulation_record_runtime_inputs,
+from booley.flows.sim.execution.freshness import (
+    ArtifactFailure,
+    ArtifactValidationError,
+    validate_fresh_artifact,
 )
+from booley.flows.sim.record_files import record_reference
+from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY
+from booley.flows.sim.runtime_inputs import RuntimeInputBinding
 from booley.flows.sim.verilator_coverage import (
+    PINNED_VERILATOR,
     AuthenticatedSimulationExecutionPort,
+    CollectedTestRun,
+    CoverageCollectionRequest,
+    CoverageCollectionResult,
     SimulationBuildRequest,
     SimulationBuildResult,
     SimulationCommandRequest,
@@ -37,41 +69,62 @@ from booley.flows.sim.verilator_coverage import (
     SimulationExecutionPort,
     SimulationRunRequest,
     SimulationRunResult,
+    build_collection,
+    collect_aborted_snapshot,
+    collect_test_run,
+    coverage_build_warning_hint,
+    not_run_test_run,
 )
-from booley.runtime.timefmt import utc_now_rfc3339
 
-from .codec import SimulationRecordIntegrityError
-from .coordinator import (
-    SerialWorkExecutor,
-    WorkExecutionRequest,
-    simulation_options_from_policy,
-)
+from .bundle import BundleVerificationCache, verify_bundle_in_place
+from .checkpoint import CheckpointRecovery, recover_simulation_checkpoint
+from .codec import SimulationRecordIntegrityError, canonical_json_bytes
+from .coordinator import WorkExecutionRequest, coverage_attempt_directory, publish_pre_sim_firing
 from .model import (
     BundleBuildAttempt,
     BundleBuildResult,
+    SimulationRecordManifest,
     SimulationResult,
     SimulatorBundle,
+    aggregate_grade,
     frozen_pre_sim_commands,
 )
-from .run_directory import RunDirectory, claimed_run_directory
-from .serial_execution import (
-    BuildScope,
-    blocked_result,
-    bundle_build_attempt,
-    bundle_verification,
-    capture_private_image,
+from .run_directory import RunDirectory
+from .store_records import (
+    BUILD_FAILED_REASON,
+    BuildFailureInfo,
+    CoverageBundleVerificationError,
+    RecordWorkExecutor,
+    RecoveredSharedBuild,
+    SettledSharedBuild,
+    SharedBuildFailure,
+    SharedBuildMemo,
+    SharedReadyBundle,
+    VerifiedBundle,
+    blocked_shared_result,
+    capture_build_execution,
+    capture_bundle_evidence,
+    claimed_attempt_run_directory,
+    link_hook_entries,
     observation_document,
-    publish_failed_build_result,
     publish_ready_build_result,
-    record_reference,
+    publish_shared_build_attempt,
+    publish_shared_build_failure,
+    recovered_shared_failure,
+    request_workload,
     runtime_input_documents,
     settled_state,
-    simulation_attempt,
     simulation_result,
+    staged_runtime_inputs,
+    verified_before_launch,
 )
 
+_KEPT_RUN_DIRECTORY = "coverage-test-run"
+_KEPT_RUN_DOCUMENT = "kept-run.json"
+_MISSING_REASON_BYTES = 256
 
-class _CoverageAggregateError(RuntimeError):
+
+class CoverageAggregateError(RuntimeError):
     """A nested Coverage Record failed with validated Target facts."""
 
     def __init__(self, message: str, detail: Mapping[str, object]) -> None:
@@ -79,7 +132,7 @@ class _CoverageAggregateError(RuntimeError):
         self.detail = _endpoint_failure_detail(detail)
 
 
-def _endpoint_collection(status: object) -> object:
+def endpoint_collection(status: object) -> object:
     """Name a collector failure with the endpoint's infrastructure vocabulary."""
     return "infrastructure_error" if status == "collector_error" else status
 
@@ -91,51 +144,37 @@ def _endpoint_failure_detail(detail: Mapping[str, object]) -> Mapping[str, objec
         "simulation": "fail"
         if detail.get("simulation") == "elab_error"
         else detail.get("simulation"),
-        "collection": _endpoint_collection(detail.get("collection")),
+        "collection": endpoint_collection(detail.get("collection")),
         "abort_remaining": True,
     }
     validated.pop("coverage_record", None)
     return validated
 
 
-@dataclass(slots=True)
-class _CapturedBuild:
-    directory: Path
-    result: BundleBuildResult
-    bundle: SimulatorBundle
-    pre_launch_sha256: str
+@dataclass(frozen=True, slots=True)
+class _Launch:
+    """The verified bundle the collector runs from, with its staged runtime inputs."""
+
+    checked: VerifiedBundle
+    bindings: tuple[RuntimeInputBinding, ...]
 
 
 class _CapturingExecution:
     """Capture the exact collector-built simulator before its first run."""
 
     def __init__(
-        self,
-        delegate: SimulationExecutionPort,
-        ready: Callable[[float], _CapturedBuild],
-        staged: Callable[[_CapturedBuild], tuple[RuntimeInputBinding, ...]],
-        request: WorkExecutionRequest,
-        checkpoint: Callable[[str], None],
+        self, delegate: AuthenticatedSimulationExecutionPort, ready: Callable[[float], _Launch]
     ):
         self._delegate = delegate
         self._ready = ready
-        self._staged = staged
-        self.captured: _CapturedBuild | None = None
-        self.bindings: tuple[RuntimeInputBinding, ...] = ()
+        self.launch: _Launch | None = None
         self.build_result: SimulationBuildResult | None = None
         self.build_elapsed = 0.0
-        self._hook_ordinal = 0
-        self._request = request
-        self._checkpoint = checkpoint
 
     def build(self, request: SimulationBuildRequest) -> SimulationBuildResult:
         # The delegate's build slot lease must outlive the image copy below, or another
-        # attempt could prune the generation being copied. Test fakes may lack the method.
-        retain = cast(
-            "Callable[[], AbstractContextManager[None]] | None",
-            getattr(self._delegate, "retaining_build_lease", None),
-        )
-        with retain() if callable(retain) else nullcontext():
+        # attempt could prune the generation being copied.
+        with self._delegate.retaining_build_lease():
             return self._build_and_capture(request)
 
     def _build_and_capture(self, request: SimulationBuildRequest) -> SimulationBuildResult:
@@ -146,22 +185,15 @@ class _CapturingExecution:
             result = SimulationBuildResult(False, str(exc), infrastructure_error=True)
         self.build_elapsed = time.monotonic() - started
         self.build_result = result
-        if result.success:
+        if result.success and result.collector == PINNED_VERILATOR:
             try:
-                self.captured = self._ready(self.build_elapsed)
-                self.bindings = self._staged(self.captured)
-            except SimulationRecordIntegrityError as exc:
-                raise _RecordIntegrityCarrierError(str(exc)) from exc
+                self.launch = self._ready(self.build_elapsed)
+            except Exception as exc:
+                raise _LaunchCarrierError(str(exc)) from exc
         return result
 
     def run(self, request: SimulationRunRequest) -> SimulationRunResult:
-        result = self._delegate.run(request)
-        if result.pre_sim is not None and not callable(
-            getattr(self._delegate, "set_pre_sim_evidence_sink", None)
-        ):
-            self._hook_ordinal += 1
-            _publish_hook(self._request, result.pre_sim, self._hook_ordinal, self._checkpoint)
-        return result
+        return self._delegate.run(request)
 
     def command(self, request: SimulationCommandRequest) -> SimulationCommandResult:
         return self._delegate.command(request)
@@ -176,367 +208,658 @@ def _raise_if_coverage_aborted(
     message = outcome.detail.get("error")
     if message is None and build_result is not None:
         message = build_result.output
-    raise _CoverageAggregateError(
-        str(message or "native coverage collection failed"),
-        outcome.detail,
+    raise CoverageAggregateError(
+        str(message or "native coverage collection failed"), outcome.detail
     )
 
 
-class _RecordIntegrityCarrierError(Exception):
-    """Carry integrity failure through compatibility collectors without recategorizing it.
+class _LaunchCarrierError(Exception):
+    """Carry a record step's failure through the collector without recategorizing it.
 
-    Collection catches ``ValueError``, which :class:`SimulationRecordIntegrityError` is.
+    Collection catches ``OSError`` and ``ValueError``, which
+    :class:`SimulationRecordIntegrityError` is.
     """
 
 
-def _raise_if_pre_sim_scope_stopped(request: WorkExecutionRequest) -> None:
-    from booley.flows.sim.execution.contract import PreSimScopeStoppedError
-    from booley.runtime.supervised_execution import current_supervised_execution
-
-    scope = current_supervised_execution()
-    if frozen_pre_sim_commands(request.manifest) and scope is not None and scope.cancelled():
-        raise PreSimScopeStoppedError("execution scope stopped before Pre-Sim Commands")
-
-
-def _publish_hook(request, evidence, ordinal, checkpoint) -> None:
-    from .pre_sim_evidence import publish_pre_sim_firing
-
+@contextmanager
+def _carried_failures() -> Iterator[None]:
+    """Raise a record step's failure that crossed the collector as itself."""
     try:
-        publish_pre_sim_firing(request, evidence, ordinal=ordinal, checkpoint=checkpoint)
+        yield
+    except _LaunchCarrierError as exc:
+        original = exc.__cause__
+        assert original is not None
+        raise original from original.__cause__
+
+
+def _pre_sim_sink(request: WorkExecutionRequest) -> Callable[[PreSimEvidence], None]:
+    """Publish each Pre-Sim Commands firing of *request*'s attempt, numbered from one."""
+    ordinal = 0
+
+    def publish(evidence: PreSimEvidence) -> None:
+        nonlocal ordinal
+        ordinal += 1
+        try:
+            publish_pre_sim_firing(request, evidence, ordinal=ordinal)
+        except SimulationRecordIntegrityError as exc:
+            raise _LaunchCarrierError(str(exc)) from exc
+
+    return publish
+
+
+@dataclass(frozen=True, slots=True)
+class _CoverageBuildState:
+    """Executor-specific launch state attached to a coverage :class:`SharedReadyBundle`."""
+
+    execution: AuthenticatedSimulationExecutionPort
+    build: SimulationBuildResult
+
+
+@dataclass(frozen=True, slots=True)
+class _KeptBuildExpectations:
+    """What committed ``coverage_test_run`` results in ``simulation.json`` require of the build."""
+
+    has_kept_results: bool
+    kept_bundle_ids: frozenset[str]
+    has_blocked_results: bool
+
+
+def _executable_paths(bundle_root: Path, bundle: SimulatorBundle) -> tuple[Path, ...]:
+    return tuple(
+        bundle_root / str(item["path"])
+        for item in cast(tuple[Mapping[str, object], ...], bundle.document["artifacts"])
+        if item["kind"] == "simulator_executable"
+    )
+
+
+def _kept_test_run_builds(
+    manifest: SimulationRecordManifest, recovery: CheckpointRecovery
+) -> _KeptBuildExpectations:
+    items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
+    test_runs = {item["work_item_id"] for item in items if item["kind"] == "coverage_test_run"}
+    bundle_ids: set[str] = set()
+    has_kept = False
+    has_blocked = False
+    for item in recovery.items:
+        if item.work_item_id not in test_runs or item.state != "complete" or item.result is None:
+            continue
+        has_kept = True
+        bid = item.result.get("bundle_id")
+        if bid is None:
+            has_blocked = True
+        else:
+            bundle_ids.add(cast(str, bid))
+    if len(bundle_ids) > 1 or (bundle_ids and has_blocked):
+        raise CoverageBundleVerificationError(
+            "kept Test Run results disagree on Simulator Bundle identity"
+        )
+    return _KeptBuildExpectations(has_kept, frozenset(bundle_ids), has_blocked)
+
+
+def _validate_recovered_ready_bundle(
+    manifest: SimulationRecordManifest,
+    variant_id: str,
+    bundle: SimulatorBundle,
+    result: BundleBuildResult,
+    kept: _KeptBuildExpectations,
+) -> None:
+    binding = cast(Mapping[str, object], result.document["bundle"])
+    if (
+        bundle.document["simulation_record_id"] != manifest.document["simulation_record_id"]
+        or bundle.document["build_variant_id"] != variant_id
+        or bundle.document["bundle_id"] != binding["bundle_id"]
+    ):
+        raise CoverageBundleVerificationError(
+            "recovered Simulator Bundle identity disagrees with manifest"
+        )
+    if kept.has_blocked_results:
+        raise CoverageBundleVerificationError(
+            "recovered ready Simulator Bundle disagrees with blocked Test Run results"
+        )
+    if kept.kept_bundle_ids and bundle.document["bundle_id"] not in kept.kept_bundle_ids:
+        raise CoverageBundleVerificationError(
+            "recovered Simulator Bundle disagrees with kept Test Run results"
+        )
+
+
+def _validate_recovered_design_failure(
+    failure: SharedBuildFailure, kept: _KeptBuildExpectations
+) -> None:
+    if failure.raw_output_tail is None:
+        raise CoverageBundleVerificationError(
+            "recovered coverage build failure lacks raw_output_tail evidence"
+        )
+    if kept.kept_bundle_ids:
+        raise CoverageBundleVerificationError(
+            "original instrumented Simulator Bundle is missing; only a failed build exists"
+        )
+
+
+class CoverageCollectorUnavailableError(RuntimeError):
+    """The pinned Verilator collector is unavailable or mismatched on resume."""
+
+
+def _collector_unavailable_detail(build_result: SimulationBuildResult) -> tuple[str, str]:
+    if not build_result.success:
+        detail = build_result.output.strip() or "Verilator collector is unavailable."
+        return "COV_INFRASTRUCTURE_ERROR", detail
+    return (
+        "COV_VERILATOR_IDENTITY_MISMATCH",
+        "Coverage collection requires the exact pinned stable Verilator identity.",
+    )
+
+
+def _verify_build_execution_success(build_execution: Mapping[str, object] | None) -> None:
+    if build_execution is None:
+        raise CoverageBundleVerificationError(
+            "build result lacks simulation_build_execution evidence"
+        )
+    process = build_execution.get("process")
+    build = build_execution.get("build")
+    if (
+        not isinstance(process, Mapping)
+        or not isinstance(build, Mapping)
+        or build.get("verdict") != "pass"
+        or process.get("returncode") != 0
+        or bool(process.get("timed_out"))
+    ):
+        raise CoverageBundleVerificationError("recovered bundle evidence is not successful")
+
+
+def _verify_ready_coverage_bind(
+    directory: Path,
+    bundle: SimulatorBundle,
+    build_execution: Mapping[str, object] | None,
+    collector_check: Callable[[], SimulationBuildResult] | None,
+) -> None:
+    if not _executable_paths(directory, bundle):
+        raise CoverageBundleVerificationError(
+            "recovered coverage build has no simulator executable"
+        )
+    _verify_build_execution_success(build_execution)
+    if collector_check is None:
+        return
+    build_result = collector_check()
+    if not build_result.success or build_result.collector != PINNED_VERILATOR:
+        _, message = _collector_unavailable_detail(build_result)
+        raise CoverageCollectorUnavailableError(
+            f"{message} Fix the Verilator environment and resume again."
+        )
+
+
+class _SharedBuildRecoveryStore(Protocol):
+    """Structural view of ``SimulatorBundleStore.recover_shared_build``."""
+
+    def recover_shared_build(
+        self, build_variant_id: str, producer_invocation_id: int | None
+    ) -> RecoveredSharedBuild | None: ...
+
+
+def verify_resumed_coverage_bundle(
+    store: _SharedBuildRecoveryStore,
+    manifest: SimulationRecordManifest,
+    recovery: CheckpointRecovery,
+    *,
+    collector_check: Callable[[], SimulationBuildResult] | None = None,
+) -> None:
+    """Verify a resumed per-Test-Run coverage record's original build before executing."""
+    items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
+    kept = _kept_test_run_builds(manifest, recovery)
+    variant_id = cast(str, items[0]["build_variant_id"])
+    try:
+        recovered = store.recover_shared_build(variant_id, None)
     except SimulationRecordIntegrityError as exc:
-        raise _RecordIntegrityCarrierError(str(exc)) from exc
+        raise CoverageBundleVerificationError(str(exc)) from exc
+    if recovered is None:
+        if kept.has_kept_results:
+            raise CoverageBundleVerificationError(
+                "original instrumented Simulator Bundle is missing; cannot resume without rebuilding"
+            )
+        return
+    if recovered.result.document["state"] == "design_failure":
+        try:
+            failure = recovered_shared_failure(recovered.directory, recovered.result)
+        except SimulationRecordIntegrityError as exc:
+            raise CoverageBundleVerificationError(str(exc)) from exc
+        _validate_recovered_design_failure(failure, kept)
+        return
+    assert recovered.bundle is not None
+    try:
+        verify_bundle_in_place(
+            recovered.bundle, recovered.result, recovered.directory, BundleVerificationCache()
+        )
+    except SimulationRecordIntegrityError as exc:
+        raise CoverageBundleVerificationError(str(exc)) from exc
+    _validate_recovered_ready_bundle(
+        manifest, variant_id, recovered.bundle, recovered.result, kept
+    )
+    _verify_ready_coverage_bind(
+        recovered.directory,
+        recovered.bundle,
+        recovered.build_execution,
+        collector_check if (recovery.pending or recovery.interrupted) else None,
+    )
 
 
-class CoverageAggregateExecutor(SerialWorkExecutor):
-    """Execute one complete Coverage Record as one Simulation Work Item."""
+@dataclass(frozen=True, slots=True)
+class _KeptRun:
+    """One committed Test Run as the merge replays it: its kept document and files."""
+
+    root: Path
+    document: Mapping[str, Any]
+
+
+class CoverageAggregateExecutor(RecordWorkExecutor):
+    """Execute per-Test-Run coverage items and their final merge item."""
+
+    _supported_kinds = frozenset({"coverage_test_run", "coverage_merge"})
+    _unsupported_kind_message = "coverage executor received another work-item kind"
 
     def __init__(
         self,
         *,
         plans: Mapping[str, CoverageTargetPlan],
         execution_factory: Callable[
-            [CoverageTargetPlan, SimulationOptions, tuple[str, ...], str],
+            [CoverageTargetPlan, SimulationOptions, tuple[str, ...]],
             AuthenticatedSimulationExecutionPort,
         ],
-        publication_checkpoint: Callable[[str], None] | None = None,
+        custom_metrics: tuple[CustomSimMetric, ...] | None = None,
     ) -> None:
+        super().__init__(custom_metrics=custom_metrics)
         self._plans = dict(plans)
         self._execution_factory = execution_factory
-        self._publication_checkpoint = publication_checkpoint or (lambda _boundary: None)
-        self._prepared: dict[Path, RunDirectory] = {}
+        self._shared: SharedBuildMemo[_CoverageBuildState] = SharedBuildMemo()
 
-    def prepare_attempt(self, request: WorkExecutionRequest) -> None:
-        """Publish the exact coverage attempt before child admission."""
-        attempt, _run_directory = simulation_attempt(request)
-        self._publication_checkpoint("before:simulation_attempt")
-        request.store.publish_attempt(request.attempt_directory, attempt)
-        self._publication_checkpoint("after:simulation_attempt")
-        self._prepared[request.attempt_directory] = _run_directory
+    def _execute_item(
+        self, request: WorkExecutionRequest, run_directory: RunDirectory
+    ) -> SimulationResult:
+        if request.work_item["kind"] == "coverage_test_run":
+            return self._execute_test_run(request, run_directory)
+        return self._execute_merge(request)
 
-    def execute(self, request: WorkExecutionRequest) -> SimulationResult:
-        """Bind lifecycle observations to this durable work item's attempt."""
-        target = cast(Mapping[str, str], request.manifest.document["target"])
-        with attempt_scope(
-            target["selector"],
-            identity=f"{target['vlnv']}#{target['name']}",
-            attempt_id=request.attempt_id,
-        ):
-            return self._execute_observed(request)
-
-    def _execute_observed(self, request: WorkExecutionRequest) -> SimulationResult:
-        """Collect, merge and commit one nested Coverage Record atomically."""
-        _raise_if_pre_sim_scope_stopped(request)
-        if request.work_item["kind"] != "coverage_aggregate":
-            raise SimulationRecordIntegrityError(
-                "coverage aggregate executor received another work-item kind"
-            )
-        if request.attempt_directory not in self._prepared:
-            self.prepare_attempt(request)
-        run_directory = self._prepared.pop(request.attempt_directory)
+    def _execute_test_run(
+        self, request: WorkExecutionRequest, run_directory: RunDirectory
+    ) -> SimulationResult:
+        """Run one Test Run on the record's shared build and keep what it left."""
         started = time.monotonic()
-        build_directory = request.attempt_directory / "private-build"
-        durable_directory(build_directory)
-        build_directory.chmod(0o700)
-        build_attempt = bundle_build_attempt(request, BuildScope.private(request))
-        request.store.publish_build_attempt(build_directory, build_attempt)
-        execution = self._execution(request)
-        identity = _attempt_identity(request)
-        with (
-            claimed_run_directory(run_directory, identity=identity) as run_cwd,
-            ExitStack() as stack,
-        ):
-            capturing = _CapturingExecution(
-                execution,
-                lambda elapsed: self._capture_build(
-                    request, build_directory, build_attempt, execution, elapsed
-                ),
-                lambda captured: self._stage_attempt(
-                    request, captured, execution, run_directory, run_cwd, stack
-                ),
-                request,
-                self._publication_checkpoint,
+        settled = self._shared_build(request)
+        if settled.failure is not None:
+            return blocked_shared_result(
+                request, settled.failure, time.monotonic() - started, grade="error"
             )
-            outcome = self._collect(request, capturing)
-        failure = self._publish_missing_build(
-            request, build_directory, build_attempt, outcome, capturing
+        ready = settled.ready
+        assert ready is not None, "a build that did not fail is ready"
+        index = cast(int, request.work_item["ordinal"]) + 1
+        collection = replace(
+            self._collection_request(request),
+            artifact_root=request.attempt_directory / _KEPT_RUN_DIRECTORY,
         )
-        if failure is not None:
-            return failure
-        _raise_if_coverage_aborted(outcome, capturing.build_result)
-        if capturing.captured is None:
-            detail = outcome.detail.get("error") or outcome.detail.get("collection")
-            raise SimulationRecordIntegrityError(
-                "coverage collection has no authenticated simulator build"
-                f" (build={capturing.build_result!r}, detail={detail!r})"
+        ready.state.execution.set_pre_sim_evidence_sink(_pre_sim_sink(request))
+        with ExitStack() as stack:
+            launch = _bind_attempt(
+                request,
+                (ready.directory, ready.result, ready.bundle, ready.verification_cache),
+                ready.state.execution,
+                run_directory,
+                stack,
             )
-        return _completed_result(request, capturing.captured, outcome, capturing.bindings, started)
+            ran = _run_test(collection, ready.state.execution, index)
+            verification = launch.checked.after_exit()
+        if ran[2] is None or ran[2].infrastructure_error:
+            self._abort_on_test_run_infrastructure(request, ready, index, ran)
+        return _test_run_result(request, launch.checked, ran, (launch, verification), started)
 
-    def _publish_missing_build(
+    def _abort_on_test_run_infrastructure(
         self,
         request: WorkExecutionRequest,
-        build_directory: Path,
-        build_attempt: BundleBuildAttempt,
-        outcome: CoverageTargetOutcome,
-        capturing: _CapturingExecution,
-    ) -> SimulationResult | None:
-        if capturing.captured is not None:
-            return None
-        return _publish_coverage_build_failure(
+        ready: SharedReadyBundle[_CoverageBuildState],
+        aborted_index: int,
+        ran: _Ran,
+    ) -> None:
+        recovery = recover_simulation_checkpoint(
+            request.bundle_store.root.parent / "simulation.json"
+        )
+        committed_indices, replay_kept = _committed_runs_for_abort(
+            request, recovery, ready.bundle.document["bundle_id"]
+        )
+        run, kept_doc, _ = ran
+        replay_kept[run.test_run] = _KeptRun(
+            request.attempt_directory / _KEPT_RUN_DIRECTORY, {"test_run": run.test_run, **kept_doc}
+        )
+        with (
+            _carried_failures(),
+            tempfile.TemporaryDirectory(
+                dir=request.attempt_directory, prefix=".abort-projection-"
+            ) as temp_dir,
+        ):
+            temp_root = Path(temp_dir)
+            snapshot = collect_aborted_snapshot(
+                replace(self._collection_request(request), artifact_root=temp_root),
+                _ReplayExecution(ready.state.execution, ready.state.build, replay_kept, temp_root),
+                committed_indices=committed_indices,
+                aborted_index=aborted_index,
+            )
+        self._raise_coverage_abort(request, snapshot, ready.state.build)
+
+    def _raise_coverage_abort(
+        self,
+        request: WorkExecutionRequest,
+        result: CoverageCollectionResult,
+        build: SimulationBuildResult | None,
+    ) -> None:
+        origin_invocation = request.bundle_store.root.parents[2]
+        nested_plan = replace(
+            self._plan(request), invocation_dir=origin_invocation, started_at=utc_now_rfc3339()
+        )
+        outcome = project_coverage_abort(nested_plan, result)
+        _raise_if_coverage_aborted(outcome, build)
+
+    def _shared_build(
+        self, request: WorkExecutionRequest
+    ) -> SettledSharedBuild[_CoverageBuildState]:
+        """Settle the record's shared instrumented build through the unified memo."""
+        variant_id = cast(str, request.work_item["build_variant_id"])
+        kept_cache: list[tuple[CheckpointRecovery, _KeptBuildExpectations]] = []
+        in_build = False
+
+        def _kept_state() -> tuple[CheckpointRecovery, _KeptBuildExpectations]:
+            if not kept_cache:
+                recovery = recover_simulation_checkpoint(
+                    request.bundle_store.root.parent / "simulation.json"
+                )
+                kept_cache.append((recovery, _kept_test_run_builds(request.manifest, recovery)))
+            return kept_cache[0]
+
+        def _build() -> SharedReadyBundle[_CoverageBuildState] | SharedBuildFailure:
+            nonlocal in_build
+            _, kept = _kept_state()
+            in_build = True
+            return self._build_shared(request, kept)
+
+        try:
+            return self._shared.settle(
+                request,
+                build=_build,
+                recover=lambda base: self._recover_shared_coverage(
+                    request, variant_id, base, *_kept_state()
+                ),
+                validate_failure=lambda failure: _validate_recovered_design_failure(
+                    failure, _kept_state()[1]
+                ),
+                cross_invocation=True,
+            )
+        except CoverageBundleVerificationError:
+            raise
+        except SimulationRecordIntegrityError as exc:
+            if in_build:
+                raise
+            raise CoverageBundleVerificationError(str(exc)) from exc
+
+    def _recover_shared_coverage(
+        self,
+        request: WorkExecutionRequest,
+        variant_id: str,
+        base: SharedReadyBundle[None],
+        recovery: CheckpointRecovery,
+        kept: _KeptBuildExpectations,
+    ) -> SharedReadyBundle[_CoverageBuildState]:
+        _validate_recovered_ready_bundle(
+            request.manifest, variant_id, base.bundle, base.result, kept
+        )
+        executable_paths = _executable_paths(base.directory, base.bundle)
+        execution = self._execution(request)
+        trace = cast(bool, request_workload(request)["trace"])
+        try:
+            build_result = execution.bind_recovered_bundle(
+                base.directory, executable_paths, base.build_execution, trace=trace
+            )
+        except (SimulationBuildLeaseTimeoutError, SimulationBuildLeaseStoppedError):
+            raise
+        except SimulationBuildSlotError as exc:
+            raise CoverageBundleVerificationError(str(exc)) from exc
+        if not build_result.success or build_result.collector != PINNED_VERILATOR:
+            self._abort_on_recovered_collector_failure(
+                request, base, recovery, execution, build_result
+            )
+        return base.with_state(_CoverageBuildState(execution, build_result))
+
+    def _abort_on_recovered_collector_failure(
+        self,
+        request: WorkExecutionRequest,
+        base: SharedReadyBundle[None],
+        recovery: CheckpointRecovery,
+        execution: AuthenticatedSimulationExecutionPort,
+        build_result: SimulationBuildResult,
+    ) -> None:
+        code, message = _collector_unavailable_detail(build_result)
+        committed_indices, replay_kept = _committed_runs_for_abort(
+            request, recovery, base.bundle.document["bundle_id"]
+        )
+        with (
+            _carried_failures(),
+            tempfile.TemporaryDirectory(
+                dir=request.attempt_directory, prefix=".abort-projection-"
+            ) as temp_dir,
+        ):
+            temp_root = Path(temp_dir)
+            snapshot = collect_aborted_snapshot(
+                replace(self._collection_request(request), artifact_root=temp_root),
+                _ReplayExecution(execution, build_result, replay_kept, temp_root),
+                committed_indices=committed_indices,
+                aborted_index=None,
+                abort_message=message,
+                abort_code=code,
+            )
+        self._raise_coverage_abort(request, snapshot, build_result)
+
+    def _build_shared(
+        self, request: WorkExecutionRequest, kept: _KeptBuildExpectations
+    ) -> SharedReadyBundle[_CoverageBuildState] | SharedBuildFailure:
+        if kept.has_kept_results or request.work_item["kind"] == "coverage_merge":
+            raise CoverageBundleVerificationError(
+                "original instrumented Simulator Bundle is missing; cannot resume without rebuilding"
+            )
+        execution = self._execution(request)
+        directory, attempt = publish_shared_build_attempt(request)
+        captured_doc: list[Mapping[str, object]] = []
+        capturing = _CapturingExecution(
+            execution,
+            lambda elapsed: _capture_shared_coverage_ready(
+                request, directory, attempt, execution, elapsed, captured_doc
+            ),
+        )
+        with _carried_failures():
+            _, failure = build_collection(self._collection_request(request), capturing)
+        build = capturing.build_result
+        if build is None:
+            detail = failure.findings[-1].message if failure is not None else None
+            raise SimulationRecordIntegrityError(
+                f"coverage collection has no authenticated simulator build (detail={detail!r})"
+            )
+        if failure is not None and failure.infrastructure_error:
+            self._raise_coverage_abort(request, failure, build)
+        if capturing.launch is None:
+            return publish_shared_build_failure(
+                request,
+                directory,
+                attempt,
+                _coverage_build_failure(build),
+                capturing.build_elapsed,
+            )
+        checked = capturing.launch.checked
+        return SharedReadyBundle(
+            checked.directory,
+            checked.result,
+            checked.bundle,
+            captured_doc[0],
+            _CoverageBuildState(execution, build),
+            verification_cache=checked.cache,
+        )
+
+    def _execute_merge(self, request: WorkExecutionRequest) -> SimulationResult:
+        """Merge every kept Test Run once, in plan order, as the aggregate merges its runs."""
+        started = time.monotonic()
+        settled = self._shared_build(request)
+        kept, grades, provenance = _kept_test_runs(request, settled)
+        request.bundle_store.discard_prior_attempt_subtrees(
+            request.attempt_directory, COVERAGE_RECORD_DIRECTORY
+        )
+        root = request.attempt_directory / COVERAGE_RECORD_DIRECTORY
+        if settled.failure is not None:
+            raw_tail = settled.failure.raw_output_tail
+            assert raw_tail is not None
+            replay_build = SimulationBuildResult(
+                False, raw_tail, output_is_tail=True, warning_hint=settled.failure.warning_hint
+            )
+            replay_exec = self._execution(request)
+            directory, build_result, bundle_id = (
+                settled.failure.directory,
+                settled.failure.result,
+                None,
+            )
+        else:
+            assert settled.ready is not None, "a build that did not fail is ready"
+            replay_build = settled.ready.state.build
+            replay_exec = settled.ready.state.execution
+            directory, build_result = settled.ready.directory, settled.ready.result
+            bundle_id = settled.ready.bundle.document["bundle_id"]
+        outcome = self._collect(
             request,
-            build_directory,
-            build_attempt,
-            outcome,
-            capturing.build_result,
-            capturing.build_elapsed,
-            self._publication_checkpoint,
+            _ReplayExecution(replay_exec, replay_build, kept, root),
+            run_provenance=provenance,
+        )
+        if settled.failure is None:
+            _raise_if_coverage_aborted(outcome, replay_build)
+        evidence, errors = _coverage_evidence_and_errors(request, outcome)
+        return simulation_result(
+            request,
+            directory,
+            build_result,
+            state=settled_state([]),
+            bundle_id=bundle_id,
+            verification=None,
+            observations=[],
+            elapsed=time.monotonic() - started,
+            evidence=evidence,
+            error_diagnostics=errors,
+            # Coverage build failures grade as error regardless of earlier item grades.
+            grade=(
+                "error" if settled.failure is not None else aggregate_grade(grades, complete=True)
+            ),
         )
 
     def _collect(
-        self, request: WorkExecutionRequest, execution: SimulationExecutionPort
+        self,
+        request: WorkExecutionRequest,
+        execution: SimulationExecutionPort,
+        *,
+        run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None = None,
     ) -> CoverageTargetOutcome:
-        target = cast(Mapping[str, str], request.manifest.document["target"])
-        identity = f"{target['vlnv']}#{target['name']}"
-        try:
-            plan = self._plans[identity]
-        except KeyError as exc:
-            raise SimulationRecordIntegrityError(
-                "coverage plan is missing for record Target"
-            ) from exc
-        origin_invocation = request.store.root.parents[2]
+        origin_invocation = request.bundle_store.root.parents[2]
         nested_plan = replace(
-            plan,
-            invocation_dir=origin_invocation,
-            started_at=utc_now_rfc3339(),
+            self._plan(request), invocation_dir=origin_invocation, started_at=utc_now_rfc3339()
         )
-        try:
+        with _carried_failures():
             return run_coverage_target(
                 nested_plan,
                 execution,
                 embedded_root=request.attempt_directory / COVERAGE_RECORD_DIRECTORY,
-                publication_checkpoint=self._publication_checkpoint,
+                run_provenance=run_provenance,
             )
-        except _RecordIntegrityCarrierError as exc:
-            assert isinstance(exc.__cause__, SimulationRecordIntegrityError)
-            raise exc.__cause__ from None
 
-    def _execution(self, request: WorkExecutionRequest) -> AuthenticatedSimulationExecutionPort:
+    def _plan(self, request: WorkExecutionRequest) -> CoverageTargetPlan:
         target = cast(Mapping[str, str], request.manifest.document["target"])
         identity = f"{target['vlnv']}#{target['name']}"
         try:
-            plan = self._plans[identity]
+            return self._plans[identity]
         except KeyError as exc:
             raise SimulationRecordIntegrityError(
                 "coverage plan is missing for record Target"
             ) from exc
-        workload = cast(Mapping[str, object], request.manifest.document["workload"])
-        # The codec's _read_workload proves workload.trace is a bool.
-        options = simulation_options_from_policy(
-            request.policy, trace=cast(bool, workload["trace"])
-        )
+
+    def _collection_request(self, request: WorkExecutionRequest) -> CoverageCollectionRequest:
+        collection = self._plan(request).collection_request
+        assert collection is not None, "a planned coverage Target has a collection request"
+        return collection
+
+    def _execution(self, request: WorkExecutionRequest) -> AuthenticatedSimulationExecutionPort:
+        options = self.simulation_options(request)
         commands = frozen_pre_sim_commands(request.manifest)
-        access = cast(str, workload["pre_sim_build_access"])
-        execution = self._execution_factory(plan, options, commands, access)
-        sink_setter = getattr(execution, "set_pre_sim_evidence_sink", None)
-        if callable(sink_setter):
-            ordinal = 0
-
-            def publish(evidence):
-                nonlocal ordinal
-                ordinal += 1
-                _publish_hook(request, evidence, ordinal, self._publication_checkpoint)
-
-            sink_setter(publish)
+        execution = self._execution_factory(self._plan(request), options, commands)
+        execution.set_pre_sim_evidence_sink(_pre_sim_sink(request))
         return execution
 
-    def _capture_build(
-        self,
-        request: WorkExecutionRequest,
-        directory: Path,
-        attempt: BundleBuildAttempt,
-        execution: AuthenticatedSimulationExecutionPort,
-        elapsed: float,
-    ) -> _CapturedBuild:
-        source_root, paths = execution.authenticated_image()
-        workload = cast(Mapping[str, object], request.manifest.document["workload"])
-        declarations = cast(tuple[Mapping[str, str], ...], workload["runtime_inputs"])
-        artifacts = capture_private_image(paths, source_root, directory, declarations)
-        result, bundle = publish_ready_build_result(
-            request, directory, attempt, artifacts, None, elapsed
-        )
-        pre_launch = verify_bundle_in_place(bundle, result, directory)
-        return _CapturedBuild(directory, result, bundle, pre_launch)
 
-    def _stage_attempt(
-        self,
-        request: WorkExecutionRequest,
-        captured: _CapturedBuild,
-        execution: AuthenticatedSimulationExecutionPort,
-        run_directory: RunDirectory,
-        run_cwd: Path,
-        stack: ExitStack,
-    ) -> tuple[RuntimeInputBinding, ...]:
-        workload = cast(Mapping[str, object], request.manifest.document["workload"])
-        declarations = cast(tuple[dict[str, str], ...], workload["runtime_inputs"])
-        self._publication_checkpoint("before:runtime_inputs")
-        bindings = stack.enter_context(
-            materialize_simulation_record_runtime_inputs(
-                bundle_root=captured.directory,
-                attempt_root=request.attempt_directory,
-                run_cwd=run_cwd,
-                declarations=declarations,
-                owned_run_directory=run_directory.owned,
-                booley_dir=resolve_checkout_booley_dir(request.project_root),
-            )
-        )
-        evidence_root = request.attempt_directory / "execution-evidence"
-        evidence_root.mkdir(mode=0o700, exist_ok=True)
-        execution.bind_authenticated_attempt(
-            captured.directory,
-            evidence_root,
-            run_cwd,
-            lambda: _verify_or_carry(captured),
-        )
-        self._publication_checkpoint("after:runtime_inputs")
-        return bindings
-
-
-def _verify_or_carry(captured: _CapturedBuild) -> None:
-    """Verify the bundle in place, carrying a failure through collection."""
-    try:
-        verify_bundle_in_place(captured.bundle, captured.result, captured.directory)
-    except SimulationRecordIntegrityError as exc:
-        raise _RecordIntegrityCarrierError(str(exc)) from exc
-
-
-def _attempt_identity(request: WorkExecutionRequest) -> dict[str, str]:
-    # The codec's _read_manifest proves the record id and every work item id are strings.
-    return {
-        "simulation_record_id": cast(str, request.manifest.document["simulation_record_id"]),
-        "work_item_id": cast(str, request.work_item["work_item_id"]),
-        "attempt_id": request.attempt_id,
-    }
-
-
-def _completed_result(
-    request: WorkExecutionRequest,
-    captured: _CapturedBuild,
-    outcome: CoverageTargetOutcome,
-    bindings: tuple[RuntimeInputBinding, ...],
-    started: float,
-) -> SimulationResult:
-    post_exit = verify_bundle_in_place(captured.bundle, captured.result, captured.directory)
-    observations = [_coverage_observation(item) for item in _coverage_tests(outcome)]
-    return simulation_result(
-        request,
-        captured.directory,
-        captured.result,
-        state=settled_state(observations),
-        bundle_id=captured.bundle.document["bundle_id"],
-        verification=bundle_verification(captured.result, captured.pre_launch_sha256, post_exit),
-        observations=observations,
-        elapsed=time.monotonic() - started,
-        evidence=_coverage_evidence(request, outcome),
-        runtime_inputs=runtime_input_documents(request, bindings),
-    )
-
-
-def _publish_coverage_build_failure(
+def _capture_shared_coverage_ready(
     request: WorkExecutionRequest,
     directory: Path,
     attempt: BundleBuildAttempt,
-    outcome: CoverageTargetOutcome,
-    build: SimulationBuildResult | None,
+    execution: AuthenticatedSimulationExecutionPort,
     elapsed: float,
-    checkpoint: Callable[[str], None],
-) -> SimulationResult | None:
-    if build is None or build.success:
-        detail = outcome.detail.get("error") or outcome.detail.get("collection")
-        raise SimulationRecordIntegrityError(
-            "coverage collection has no authenticated simulator build"
-            f" (build={build!r}, detail={detail!r})"
-        )
-    target = cast(Mapping[str, str], request.manifest.document["target"])
-    workload = cast(Mapping[str, object], request.manifest.document["workload"])
-    recipe = cast(Mapping[str, object], workload["build_recipe"])
-    infrastructure = build.infrastructure_error
-    tests = (
-        ()
-        if infrastructure
-        else tuple(_coverage_test_outcome(item) for item in _coverage_tests(outcome))
+    captured_doc: list[Mapping[str, object]],
+) -> _Launch:
+    source_root, paths = execution.authenticated_image()
+    build_execution = execution.build_recovery_document()
+    captured_doc.append(build_execution)
+    execution_ref = capture_build_execution(
+        directory, cast(str, attempt.document["build_attempt_id"]), build_execution
     )
-    failed = SimulationTargetOutcome(
-        target=target["selector"],
-        target_identity=f"{target['vlnv']}#{target['name']}",
-        toplevel=cast(str, recipe["toplevel"]),
-        eda_tool="verilator",
-        passed=False,
-        verdict="error" if infrastructure else "fail",
-        elapsed_s=elapsed,
-        tests=tests,
-        infrastructure_failure=(
-            SimulationInfrastructureFailure(
-                "build_transport",
-                build.reason or build.output or "coverage build failed",
-                detail=build.output,
-            )
-            if infrastructure
-            else None
-        ),
+    artifacts = capture_bundle_evidence(paths, source_root, directory, request_workload(request))
+    result, bundle = publish_ready_build_result(
+        request, directory, attempt, artifacts, execution_ref, elapsed
     )
-    result = publish_failed_build_result(
-        request,
-        directory,
-        attempt,
-        failed,
-        elapsed,
-        infrastructure=infrastructure,
-        checkpoint=checkpoint,
-    )
-    return blocked_result(
-        request,
-        directory,
-        result,
-        failed,
-        elapsed,
-        infrastructure=infrastructure,
-        evidence=_coverage_evidence(request, outcome),
-    )
+    return _Launch(verified_before_launch(directory, result, bundle), ())
 
 
-def _coverage_tests(outcome: CoverageTargetOutcome) -> tuple[Mapping[str, object], ...]:
-    tests = outcome.detail.get("tests", ())
-    if not isinstance(tests, tuple):
-        raise SimulationRecordIntegrityError("Coverage Record returned invalid test evidence")
-    if not tests:
-        raise SimulationRecordIntegrityError("Coverage Record returned no test evidence")
-    return cast(tuple[Mapping[str, object], ...], tests)
+def _bind_attempt(
+    request: WorkExecutionRequest,
+    built: tuple[Path, BundleBuildResult, SimulatorBundle, BundleVerificationCache | None],
+    execution: AuthenticatedSimulationExecutionPort,
+    run_directory: RunDirectory,
+    stack: ExitStack,
+) -> _Launch:
+    """Run *request*'s attempt from the built bundle, in its own run directory."""
+    directory, result, bundle, cache = built
+    run_cwd = stack.enter_context(claimed_attempt_run_directory(request, run_directory))
+    bindings = stack.enter_context(
+        staged_runtime_inputs(request, directory, run_cwd, run_directory)
+    )
+    checked = verified_before_launch(directory, result, bundle, cache)
+    evidence_root = request.attempt_directory / "execution-evidence"
+    evidence_root.mkdir(mode=0o700, exist_ok=True)
+
+    def verify_bundle() -> None:
+        _verify_or_carry(checked)
+        link_hook_entries(request, run_directory.path)
+
+    execution.bind_authenticated_attempt(directory, evidence_root, run_cwd, verify_bundle)
+    return _Launch(checked, bindings)
+
+
+def _verify_or_carry(checked: VerifiedBundle) -> None:
+    """Verify the bundle in place before a run, carrying a failure through collection."""
+    try:
+        checked.verify()
+    except SimulationRecordIntegrityError as exc:
+        raise _LaunchCarrierError(str(exc)) from exc
+
+
+def _coverage_build_failure(build: SimulationBuildResult) -> BuildFailureInfo:
+    detail = build.output.rstrip()[-1536:] or BUILD_FAILED_REASON
+    warning_hint = build.warning_hint or coverage_build_warning_hint(build.output)
+    return BuildFailureInfo(
+        infrastructure=False,
+        build_detail=detail,
+        observation_detail=detail,
+        raw_output_tail=build.output.strip()[-1000:],
+        warning_hint=warning_hint,
+    )
 
 
 def _coverage_observation(item: Mapping[str, object]) -> dict[str, object]:
     execution = item.get("execution")
     return observation_document(
-        _coverage_test_outcome(item),
-        execution="not_run" if execution == "not_run" else None,
+        _coverage_test_outcome(item), execution="not_run" if execution == "not_run" else None
     )
 
 
@@ -551,9 +874,9 @@ def _coverage_test_outcome(item: Mapping[str, object]) -> SimulationTestOutcome:
         raise SimulationRecordIntegrityError("Coverage Record test evidence is invalid")
     error_tail = item.get("error_tail")
     if not isinstance(error_tail, str):
-        error_tail = "" if verdict == "pass" else f"coverage simulation {verdict}"
-    # The verdict is checked against the literal set above; the termination and failure kind
-    # are written by this package's collector and are not re-checked on read.
+        error_tail = ""
+    # The verdict is checked against the literal set above; the termination, failure kind and
+    # Cycle Count are written by this package's collector and are not re-checked on read.
     test = SimulationTestOutcome(
         name=name,
         verdict=cast(SimulationVerdict, verdict),
@@ -565,45 +888,339 @@ def _coverage_test_outcome(item: Mapping[str, object]) -> SimulationTestOutcome:
         error_tail=error_tail,
         termination=cast(RunTerminationKind, item.get("termination", "completed")),
         failure_kind=cast(SimulationFailureKind, item.get("failure_kind", "")),
+        cycles=cast("int | None", item.get("cycle_count")),
+        custom_metrics=deserialize_custom_metrics(item.get("custom_metrics")),
     )
     return test
 
 
-def _coverage_evidence(
+def _coverage_evidence_and_errors(
     request: WorkExecutionRequest, outcome: CoverageTargetOutcome
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], tuple[dict[str, str], ...]]:
     root = request.attempt_directory / COVERAGE_RECORD_DIRECTORY
-    paths = [outcome.coverage_record_path]
-    points = root / "coverage-points.jsonl.gz"
+    manifest_raw = outcome.coverage_record_path.read_bytes()
+    references: list[dict[str, object]] = [
+        record_reference(
+            outcome.coverage_record_path,
+            request.attempt_directory,
+            manifest_raw,
+            "coverage_record_manifest",
+            request.attempt_id,
+        )
+    ]
+    points = root / SQLITE_POINT_STORE_NAME
     if points.is_file():
-        paths.append(points)
-    references = []
-    for path in paths:
-        raw = path.read_bytes()
         references.append(
             record_reference(
-                path,
-                request.attempt_directory,
-                raw,
-                "coverage_record_manifest"
-                if path.name == "coverage.json"
-                else "coverage_point_store",
-                request.attempt_id,
+                points, request.attempt_directory, None, "coverage_point_store", request.attempt_id
             )
         )
-    return references
+    return references, _coverage_error_diagnostics(manifest_raw)
 
 
-def _failure_test(item: Mapping[str, object]) -> dict[str, object]:
-    return {
-        "name": item["test"],
-        # Absent in a result written before observations named Test Runs.
-        **({"test_run": item["test_run"]} if "test_run" in item else {}),
-        "verdict": item["functional"],
-        "passed": item["functional"] == "pass",
-        "failure_kind": item["failure_class"] or "",
-        "error_tail": cast(Mapping[str, object], item["detail"]).get("reason", ""),
+def _coverage_error_diagnostics(manifest_raw: bytes) -> tuple[dict[str, str], ...]:
+    document: object = json.loads(manifest_raw.decode("utf-8"))
+    collection = document.get("collection") if isinstance(document, Mapping) else None
+    if not isinstance(collection, Mapping) or collection.get("status") == "complete":
+        return ()
+    status = str(collection.get("status") or "error")
+    raw_diagnostics = collection.get("diagnostics")
+    errors = tuple(
+        {
+            "code": str(item["code"]),
+            "pointer": str(item.get("pointer", "")),
+            "message": str(item["message"]),
+        }
+        for item in (raw_diagnostics if isinstance(raw_diagnostics, list) else ())
+        if isinstance(item, Mapping) and "code" in item and "message" in item
+    )
+    return errors or (
+        {
+            "code": "coverage_record_error",
+            "pointer": "/collection",
+            "message": f"Coverage Record {status}",
+        },
+    )
+
+
+_Ran = tuple[CoverageRun, Mapping[str, object], CollectedTestRun | None]
+
+
+class _RecordingExecution:
+    """Pass one Test Run to the shared execution, remembering what the merge replays."""
+
+    def __init__(self, delegate: SimulationExecutionPort) -> None:
+        self._delegate = delegate
+        self.result: SimulationRunResult | None = None
+
+    def build(self, request: SimulationBuildRequest) -> SimulationBuildResult:
+        del request
+        raise AssertionError("a Test Run item runs on the record's shared build")
+
+    def run(self, request: SimulationRunRequest) -> SimulationRunResult:
+        self.result = self._delegate.run(request)
+        return self.result
+
+    def command(self, request: SimulationCommandRequest) -> SimulationCommandResult:
+        return self._delegate.command(request)
+
+
+def _replay_run_result(
+    result: SimulationRunResult, collected: CollectedTestRun
+) -> SimulationRunResult:
+    """Carry collector-phase failures into the replay result committed for merge or abort."""
+    if collected.infrastructure_error and not result.infrastructure_error:
+        detail = str(collected.run.attributes.get("error_tail") or result.output)
+        return replace(result, infrastructure_error=True, output=detail)
+    if collected.raw_failure is not None:
+        return replace(result, raw_failure=collected.raw_failure)
+    return result
+
+
+def _run_test(
+    collection: CoverageCollectionRequest, execution: SimulationExecutionPort, index: int
+) -> _Ran:
+    """Run the *index*-th Test Run; its run, the document the merge replays, and what it left."""
+    recording = _RecordingExecution(execution)
+    try:
+        with _carried_failures():
+            collected = collect_test_run(collection, recording, index)
+    except OSError as exc:
+        # The aggregate's collection aborts at this run; the merge replays the same error.
+        return not_run_test_run(collection, index), {"error": str(exc)}, None
+    assert recording.result is not None, "a collected Test Run ran"
+    replay_result = _replay_run_result(recording.result, collected)
+    files = {
+        artifact.path: artifact.sha256
+        for artifact in (collected.artifact, collected.hook_artifact)
+        if artifact is not None
     }
+    kept = {"result": _run_result_document(replay_result), "files": files}
+    return collected.run, kept, collected
 
 
-__all__ = ["CoverageAggregateExecutor"]
+def _test_run_result(
+    request: WorkExecutionRequest,
+    ready: VerifiedBundle,
+    ran: _Ran,
+    launched: tuple[_Launch, dict[str, object]] | None,
+    started: float,
+) -> SimulationResult:
+    """Keep a Test Run's replay document and commit its one observation."""
+    run, kept, collected = ran
+    raw = canonical_json_bytes({"test_run": run.test_run, **kept})
+    path = request.attempt_directory / _KEPT_RUN_DIRECTORY / _KEPT_RUN_DOCUMENT
+    make_directories(path.parent)
+    atomic_write_once(path, raw)
+    reference = record_reference(
+        path, request.attempt_directory, raw, "coverage_test_run", request.attempt_id
+    )
+    assert collected is not None, "infrastructure aborts raise before committing a Test Run"
+    artifact = collected.artifact
+    reference.update(
+        native_sha256=None if artifact is None else artifact.sha256,
+        missing_reason=_missing_reason(collected),
+    )
+    observations = [_coverage_observation(coverage_test_projection(run))]
+    return simulation_result(
+        request,
+        ready.directory,
+        ready.result,
+        state=settled_state(observations),
+        bundle_id=ready.bundle.document["bundle_id"],
+        verification=None if launched is None else launched[1],
+        observations=observations,
+        elapsed=time.monotonic() - started,
+        evidence=[reference],
+        runtime_inputs=None
+        if launched is None
+        else runtime_input_documents(request, launched[0].bindings),
+    )
+
+
+def _missing_reason(collected: CollectedTestRun) -> str | None:
+    """Why a Test Run left no usable native coverage data; ``None`` when it did."""
+    if collected.artifact is not None and collected.artifact.state == "fresh_queryable":
+        return None
+    if collected.findings:
+        reason = f"{collected.findings[0].code}: {collected.findings[0].message}"
+    else:
+        reason = "no native coverage database"
+    return reason.encode("utf-8")[:_MISSING_REASON_BYTES].decode("utf-8", errors="ignore")
+
+
+def _load_kept_run_document(
+    request: WorkExecutionRequest,
+    work_item_id: str,
+    result: Mapping[str, object],
+    reference: Mapping[str, object],
+) -> _KeptRun:
+    directory = coverage_attempt_directory(request.bundle_store, work_item_id, result)
+    raw = (directory / cast(str, reference["path"])).read_bytes()
+    if content_digest(raw) != reference["sha256"]:
+        raise SimulationRecordIntegrityError(f"kept Test Run data of {work_item_id} changed")
+    document = json.loads(raw)
+    return _KeptRun(directory / _KEPT_RUN_DIRECTORY, document)
+
+
+def _committed_runs_for_abort(
+    request: WorkExecutionRequest, recovery: CheckpointRecovery, bundle_id: object
+) -> tuple[list[int], dict[str, _KeptRun]]:
+    items = cast(tuple[Mapping[str, object], ...], request.manifest.document["work_items"])
+    ordinals = {
+        cast(str, item["work_item_id"]): cast(int, item["ordinal"]) + 1
+        for item in items
+        if item["kind"] == "coverage_test_run"
+    }
+    committed_indices: list[int] = []
+    kept: dict[str, _KeptRun] = {}
+    for item in recovery.items:
+        if item.work_item_id not in ordinals or item.state != "complete" or item.result is None:
+            continue
+        evidence = cast(tuple[Mapping[str, object], ...], item.result["evidence"])
+        reference = next(
+            (entry for entry in evidence if entry["kind"] == "coverage_test_run"), None
+        )
+        if reference is None:
+            raise CoverageBundleVerificationError(
+                "recovered ready Simulator Bundle disagrees with blocked Test Run results"
+            )
+        if item.result.get("bundle_id") != bundle_id:
+            raise CoverageBundleVerificationError("coverage merge never merges two builds' data")
+        loaded = _load_kept_run_document(request, item.work_item_id, item.result, reference)
+        kept[cast(str, loaded.document["test_run"])] = loaded
+        committed_indices.append(ordinals[item.work_item_id])
+    return committed_indices, kept
+
+
+def _kept_test_runs(
+    request: WorkExecutionRequest, settled: SettledSharedBuild[_CoverageBuildState]
+) -> tuple[dict[str, _KeptRun], list[str], dict[str, dict[str, FrozenJson]]]:
+    """Every Test Run's kept document, grade, and producing-invocation provenance."""
+    recovery = recover_simulation_checkpoint(request.bundle_store.root.parent / "simulation.json")
+    items = cast(tuple[Mapping[str, object], ...], request.manifest.document["work_items"])
+    test_runs = {item["work_item_id"] for item in items if item["kind"] == "coverage_test_run"}
+    bundle_id = None if settled.ready is None else settled.ready.bundle.document["bundle_id"]
+    kept: dict[str, _KeptRun] = {}
+    grades: list[str] = []
+    provenance: dict[str, dict[str, FrozenJson]] = {}
+    for item in recovery.items:
+        if item.work_item_id not in test_runs:
+            continue
+        result = item.result
+        if item.state != "complete" or result is None:
+            raise SimulationRecordIntegrityError(
+                f"coverage merge has no result of {item.work_item_id}"
+            )
+        grades.append(cast(str, result["grade"]))
+        evidence = cast(tuple[Mapping[str, object], ...], result["evidence"])
+        reference = next(
+            (entry for entry in evidence if entry["kind"] == "coverage_test_run"), None
+        )
+        if reference is None:
+            if bundle_id is not None:
+                raise CoverageBundleVerificationError(
+                    "recovered ready Simulator Bundle disagrees with blocked Test Run results"
+                )
+            continue  # blocked by the failed build: nothing ran
+        if result["bundle_id"] != bundle_id:
+            raise CoverageBundleVerificationError("coverage merge never merges two builds' data")
+        loaded = _load_kept_run_document(request, item.work_item_id, result, reference)
+        test_run = cast(str, loaded.document["test_run"])
+        kept[test_run] = loaded
+        provenance[test_run] = {
+            "producer_invocation_id": cast(int, result["producer_invocation_id"]),
+            "attempt_id": cast(str, result["attempt_id"]),
+        }
+    return kept, grades, provenance
+
+
+def _verified_kept_file(root: Path, relative: str, digest: str) -> Path:
+    """Verify a retained file stays inside *root*, is a regular file, and matches *digest*."""
+    source = root / relative
+    error = SimulationRecordIntegrityError(f"kept coverage data changed: {source}")
+    try:
+        evidence = validate_fresh_artifact(source, roots=(root,), before=None)
+    except ArtifactValidationError as exc:
+        error.__cause__ = exc
+        raise _LaunchCarrierError(str(error)) from error
+    if f"sha256:{file_sha256(evidence.path)}" != digest:
+        raise _LaunchCarrierError(str(error)) from error
+    return evidence.path
+
+
+class _ReplayExecution:
+    """Hand the collector each kept Test Run instead of running it again."""
+
+    def __init__(
+        self,
+        execution: AuthenticatedSimulationExecutionPort,
+        build: SimulationBuildResult,
+        kept: Mapping[str, _KeptRun],
+        root: Path,
+    ) -> None:
+        self._execution = execution
+        self._build = build
+        self._kept = kept
+        self._root = root
+
+    def build(self, request: SimulationBuildRequest) -> SimulationBuildResult:
+        del request  # the merge replays the record's one build
+        return self._build
+
+    def run(self, request: SimulationRunRequest) -> SimulationRunResult:
+        kept = self._kept[request.test.run_name]
+        if "result" not in kept.document:
+            raise OSError(kept.document["error"])
+        for relative, digest in cast(Mapping[str, str], kept.document["files"]).items():
+            verified = _verified_kept_file(kept.root, relative, digest)
+            make_directories((self._root / relative).parent)
+            shutil.copyfile(verified, self._root / relative)
+        return _run_result(kept.document["result"])
+
+    def command(self, request: SimulationCommandRequest) -> SimulationCommandResult:
+        return self._execution.command(request)
+
+
+def _run_result_document(result: SimulationRunResult) -> dict[str, object]:
+    document: dict[str, object] = {
+        item.name: getattr(result, item.name) for item in fields(result)
+    }
+    document.update(
+        pre_sim=None if result.pre_sim is None else asdict(result.pre_sim),
+        diagnostics=[asdict(finding) for finding in result.diagnostics],
+        custom_metrics=serialize_custom_metrics(result.custom_metrics),
+        raw_failure=None if result.raw_failure is None else result.raw_failure.value,
+    )
+    return document
+
+
+def _run_result(document: Mapping[str, Any]) -> SimulationRunResult:
+    pre_sim = document["pre_sim"]
+    raw_failure = document["raw_failure"]
+    return SimulationRunResult(
+        **{
+            **document,
+            "pre_sim": None
+            if pre_sim is None
+            else PreSimEvidence(
+                **{
+                    **pre_sim,
+                    "commands": tuple(pre_sim["commands"]),
+                    "test_names": tuple(pre_sim["test_names"]),
+                }
+            ),
+            "diagnostics": tuple(CoverageFinding(**item) for item in document["diagnostics"]),
+            "custom_metrics": deserialize_custom_metrics(document["custom_metrics"]),
+            "raw_failure": None if raw_failure is None else ArtifactFailure(raw_failure),
+        }
+    )
+
+
+__all__ = [
+    "CoverageAggregateError",
+    "CoverageAggregateExecutor",
+    "CoverageCollectorUnavailableError",
+    "endpoint_collection",
+    "verify_resumed_coverage_bundle",
+]

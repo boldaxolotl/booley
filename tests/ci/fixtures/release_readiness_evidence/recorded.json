@@ -1,0 +1,198 @@
+{
+  "https://api.github.com/repos/boldaxolotl/booley": {
+    "body": {
+      "full_name": "boldaxolotl/booley",
+      "permissions": {
+        "admin": false,
+        "push": true,
+        "pull": true
+      }
+    }
+  },
+  "https://api.github.com/repos/boldaxolotl/booley/git/ref/heads/main": {
+    "body": {
+      "ref": "refs/heads/main",
+      "object": {
+        "type": "commit",
+        "sha": "{base}"
+      }
+    }
+  },
+  "https://api.github.com/repos/boldaxolotl/booley/issues?state=open&labels=release-blocker&per_page=100&page=1": {
+    "body": [
+      {
+        "number": 40,
+        "pull_request": {
+          "url": "https://api.github.com/repos/boldaxolotl/booley/pulls/40"
+        },
+        "labels": [
+          {
+            "name": "release-blocker"
+          }
+        ]
+      }
+    ]
+  },
+  "https://api.github.com/repos/boldaxolotl/booley/pulls?state=open&per_page=100&page=1": {
+    "body": [
+      {
+        "number": 41,
+        "head": {
+          "ref": "release-notes"
+        },
+        "labels": []
+      },
+      {
+        "number": 42,
+        "head": {
+          "ref": "codex/fix"
+        },
+        "labels": [
+          {
+            "name": "released-later"
+          }
+        ]
+      }
+    ]
+  },
+  "https://api.github.com/repos/boldaxolotl/booley/actions/workflows/test.yml/runs?branch=main&event=schedule&per_page=1": {
+    "body": {
+      "total_count": 1,
+      "workflow_runs": [
+        {
+          "id": 11,
+          "event": "schedule",
+          "head_branch": "main",
+          "path": ".github/workflows/test.yml",
+          "status": "completed",
+          "conclusion": "success",
+          "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "created_at": "2026-11-30T10:39:26Z",
+          "run_started_at": "2026-11-30T10:39:26Z"
+        }
+      ]
+    }
+  },
+  "https://api.github.com/repos/boldaxolotl/booley/actions/workflows/test.yml/runs?branch=main&event=push&per_page=1": {
+    "body": {
+      "total_count": 1,
+      "workflow_runs": [
+        {
+          "id": 12,
+          "event": "push",
+          "head_branch": "main",
+          "path": ".github/workflows/test.yml",
+          "status": "completed",
+          "conclusion": "success",
+          "head_sha": "{base}",
+          "created_at": "2026-11-30T11:00:00Z",
+          "run_started_at": "2026-11-30T11:00:00Z"
+        }
+      ]
+    }
+  },
+  "https://api.github.com/repos/boldaxolotl/booley/actions/workflows/confidential-content.yml/runs?branch=main&event=push&per_page=1": {
+    "body": {
+      "total_count": 1,
+      "workflow_runs": [
+        {
+          "id": 14,
+          "event": "push",
+          "head_branch": "main",
+          "path": ".github/workflows/confidential-content.yml",
+          "status": "completed",
+          "conclusion": "success",
+          "head_sha": "{base}",
+          "created_at": "2026-11-30T11:00:00Z",
+          "run_started_at": "2026-11-30T11:00:00Z"
+        }
+      ]
+    }
+  },
+  "https://api.github.com/repos/boldaxolotl/booley/actions/workflows/confidential-content.yml/runs?branch=main&event=workflow_dispatch&per_page=1": {
+    "body": {
+      "total_count": 1,
+      "workflow_runs": [
+        {
+          "id": 13,
+          "event": "workflow_dispatch",
+          "head_branch": "main",
+          "path": ".github/workflows/confidential-content.yml",
+          "status": "completed",
+          "conclusion": "success",
+          "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "created_at": "2026-11-29T09:00:00Z",
+          "run_started_at": "2026-11-29T09:00:00Z"
+        }
+      ]
+    }
+  },
+  "https://api.github.com/repos/boldaxolotl/booley/compare/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb...{base}?per_page=1": {
+    "body": {
+      "status": "ahead",
+      "ahead_by": 1
+    }
+  },
+  "https://api.github.com/repos/boldaxolotl/booley/git/matching-refs/tags/v1.2.10": {
+    "body": [
+      {
+        "ref": "refs/tags/v1.2.100"
+      }
+    ]
+  },
+  "https://api.github.com/repos/boldaxolotl/booley/releases?per_page=100&page=1": {
+    "body": [
+      {
+        "tag_name": "v1.2.11",
+        "draft": true
+      },
+      {
+        "tag_name": "v1.2.9",
+        "draft": false
+      }
+    ]
+  },
+  "https://pypi.org/simple/booley-rtl/": {
+    "body": {
+      "meta": {
+        "api-version": "1.4"
+      },
+      "versions": [
+        "1.2.8",
+        "1.2.9"
+      ]
+    }
+  },
+  "https://ghcr.io/token?scope=repository:boldaxolotl/booley-sandbox:pull&service=ghcr.io": {
+    "body": {
+      "token": "registry-token"
+    }
+  },
+  "https://ghcr.io/v2/boldaxolotl/booley-sandbox/manifests/1.2.10": {
+    "status": 404,
+    "body": {
+      "errors": [
+        {
+          "code": "MANIFEST_UNKNOWN",
+          "message": "manifest unknown"
+        }
+      ]
+    }
+  },
+  "https://ghcr.io/token?scope=repository:boldaxolotl/booley-sandbox-riscv:pull&service=ghcr.io": {
+    "body": {
+      "token": "registry-token"
+    }
+  },
+  "https://ghcr.io/v2/boldaxolotl/booley-sandbox-riscv/manifests/1.2.10": {
+    "status": 404,
+    "body": {
+      "errors": [
+        {
+          "code": "MANIFEST_UNKNOWN",
+          "message": "manifest unknown"
+        }
+      ]
+    }
+  }
+}
