@@ -92,7 +92,7 @@ def authenticate_coverage_record_owner(
         manifest = recovery.plan
     except (SimulationRecordIntegrityError, KeyError, TypeError) as exc:
         raise CoverageRecordReferenceError(
-            "enclosing Simulation Record cannot be authenticated"
+            f"enclosing Simulation Record cannot be authenticated: {exc}"
         ) from exc
     owner = str(document["simulation_record_id"])
     if require_complete:
@@ -123,7 +123,7 @@ def authenticate_coverage_record_owner(
         )
     except (SimulationRecordIntegrityError, KeyError, TypeError) as exc:
         raise CoverageRecordReferenceError(
-            "enclosing Simulation Record cannot be authenticated"
+            f"enclosing Simulation Record cannot be authenticated: {exc}"
         ) from exc
     if disagrees:
         raise CoverageRecordReferenceError("enclosing Simulation Record disagrees with reference")

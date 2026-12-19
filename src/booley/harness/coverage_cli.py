@@ -1,4 +1,4 @@
-"""`booley coverage`: views of a coverage run's Coverage Record, and waiver conversion."""
+"""`booley coverage`: views of a coverage run's Coverage Record."""
 
 from __future__ import annotations
 
@@ -14,20 +14,15 @@ from booley.core.exit_codes import EXIT_ERROR, EXIT_SUCCESS
 from booley.flows.sim.coverage_metrics import SCORED_METRICS
 
 if TYPE_CHECKING:
-    from booley.config.coverage_waiver_inputs import CoverageWaiverConfig
     from booley.flows.sim.coverage_point_query_contract import CoveragePointQuery
     from booley.flows.sim.coverage_record import CoveragePoint
-    from booley.flows.sim.coverage_waiver_conversion import DroppedEntry, WaiverConversion
     from booley.flows.sim.coverage_waiver_files import SecureTree
-    from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
 
 _RECORD_HINT = "Pass sim/<N>/targets/<target>/coverage.json of a retained coverage run."
 
 
 def add_subparser(sub: argparse._SubParsersAction) -> None:
-    parser = sub.add_parser(
-        "coverage", help="List uncovered coverage points or convert waiver files"
-    )
+    parser = sub.add_parser("coverage", help="List uncovered coverage points")
     commands = parser.add_subparsers(dest="coverage_command", required=True, metavar="<command>")
     uncovered = commands.add_parser(
         "uncovered",
@@ -52,24 +47,13 @@ def add_subparser(sub: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Print each point as a waiver entry with its source-line digest",
     )
-    commands.add_parser(
-        "convert-waivers",
-        help="Convert approval-record waiver files to per-point entries",
-        description=(
-            "Rewrite each approval-record waiver file of the Project as per-point entries. "
-            "Only approvals of an RTL file unchanged since approval are carried; every "
-            "dropped approval is listed."
-        ),
-    )
 
 
 def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€” _EARLY_COMMANDS handlers take (args, project_root)
-    """Convert waiver files, or list the uncovered points of one record.
+    """List the uncovered points of one record.
 
     The listing consults a Project only for ``--waiver-entries``, to read its RTL.
     """
-    if args.coverage_command == "convert-waivers":
-        return _convert_waivers()
     from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
 
     # `..` is normalized lexically so a typed relative path works; the shared reader
@@ -101,110 +85,6 @@ def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€
             listed += 1
         print(_summary(listed, waived_omitted))
         return EXIT_SUCCESS
-
-
-def _waiver_project() -> tuple[CoverageWaiverConfig, CoverageRepositoryRoots] | None:
-    """The Project's waiver configuration and repositories, or None when it names none."""
-    import tomllib
-
-    from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
-    from booley.core import booley_dir_parts
-    from booley.core.config_paths import resolve_toml
-    from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
-    from booley.runtime.project_discovery import discover_project_root
-
-    project_root = discover_project_root(BooleyPaths.from_ambient().checkout_dir)
-    data = BooleyPaths.for_checkout(project_root).checkout_dir
-    path = resolve_toml(data)
-    document = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    config = parse_coverage_waiver_config(document)
-    return (
-        None
-        if config is None
-        else (
-            config,
-            CoverageRepositoryRoots(project_root, booley_dir_parts.CONFIG_FOLDER.under(data)),
-        )
-    )
-
-
-def _convert_waivers() -> int:
-    """Plan every conversion before the first write, then apply and report it."""
-    from booley.flows.sim.coverage_waiver_conversion import (
-        WaiverConversionError,
-        plan_waiver_conversion,
-    )
-
-    try:
-        project = _waiver_project()
-        if project is None:
-            print("No [coverage.waivers] table in booley.toml; nothing to convert.")
-            return EXIT_SUCCESS
-        config, roots = project
-        conversion = plan_waiver_conversion(config, roots)
-    except WaiverConversionError as exc:
-        for problem in exc.problems:
-            print(f"ERROR: {problem}", file=sys.stderr)
-        return EXIT_ERROR
-    except (OSError, RuntimeError, ValueError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    return _apply_conversion(conversion, config.directory)
-
-
-def _apply_conversion(conversion: WaiverConversion, directory: str) -> int:
-    """Write file by file, listing each file's dropped approvals before changing it."""
-    from booley.flows.sim.coverage_waiver_conversion import write_converted_file
-
-    for converted in conversion.files:
-        for entry in converted.dropped:
-            print("\n".join(_dropped_entry(converted.path, entry)))
-        try:
-            write_converted_file(conversion.directory, converted)
-        except OSError as exc:
-            print(
-                f"ERROR: cannot write {converted.path}: {exc}; "
-                "files listed above were converted, rerun to convert the rest",
-                file=sys.stderr,
-            )
-            return EXIT_ERROR
-        if converted.content is None:
-            print(f"deleted {converted.path}: no entry carried")
-        else:
-            counts = f"{converted.carried} carried, {len(converted.dropped)} dropped"
-            print(f"converted {converted.path}: {counts}")
-    if not conversion.files:
-        print(f"No approval-record waiver files to convert in {directory}.")
-    for proof in conversion.proof_files:
-        print(f"proof file no longer used: {proof}")
-    if conversion.files:
-        print(_conversion_summary(conversion, directory))
-    return EXIT_SUCCESS
-
-
-def _dropped_entry(path: str, entry: DroppedEntry) -> list[str]:
-    """One dropped approval, its values ready to paste into a new waiver entry."""
-    from booley.flows.sim.coverage_waiver_entries import toml_string
-
-    return [
-        f"dropped {path} approval {entry.waiver_id}: {entry.why}",
-        f"  point_id = {toml_string(entry.point_id)}",
-        f"  target = {toml_string(entry.target)}",
-        f"  reason = {toml_string(entry.reason)}",
-        f"  justification = {toml_string(entry.justification)}",
-    ]
-
-
-def _conversion_summary(conversion: WaiverConversion, directory: str) -> str:
-    rewritten = sum(item.content is not None for item in conversion.files)
-    carried = sum(item.carried for item in conversion.files)
-    dropped = sum(len(item.dropped) for item in conversion.files)
-    entries = "entry" if carried == 1 else "entries"
-    return (
-        f"{_counted(rewritten, 'waiver file')} rewritten and "
-        f"{len(conversion.files) - rewritten} deleted in {directory}: "
-        f"{carried} {entries} carried, {dropped} dropped."
-    )
 
 
 def _waived_omitted_count(
