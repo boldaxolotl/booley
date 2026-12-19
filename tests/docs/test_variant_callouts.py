@@ -1,108 +1,88 @@
-"""Variant callouts in docs/user/ carry a fixed label, a variant link, and block formatting.
+"""Collapsed ``<details markdown>`` callouts in docs/user/ have valid markup and resolving links.
 
-Rule 26 of docs/internals/USER_DOCS_PRINCIPLES.md keeps text that applies to one
-variant (Windows, a cocotb testbench, host-installed licensed
-tools, your own Sandbox image, the RISC-V image, one EDA tool of a Flow) out of the main flow, in a ``<details markdown>``
-callout. This guard checks the shape of every callout: the label is one of the
-fixed strings or ``With <EDA tool>``, a fixed-variant body links the variant's
-page, and the block formatting survives the site's Python-Markdown renderer. Which passages belong in a callout stays an editorial
-judgment; no test can decide that.
+Rule 26 of docs/internals/USER_DOCS_PRINCIPLES.md keeps short variant
+differences inline and lets longer variant-specific blocks use an optional
+collapsed ``<details markdown>`` callout. This guard checks every remaining
+collapsed callout for block formatting, closure, non-empty summary/body, and
+link resolution without enforcing mandatory variant placement or fixed labels.
 """
 
 from __future__ import annotations
 
-import difflib
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import pytest
 from markdown_it import MarkdownIt
-
-from booley.runtime.docs_links import SITE_URL, USER_DOCS
+from tests.docs import test_links as _doc_links
 
 ROOT = Path(__file__).resolve().parents[2]
 USER_DOC_DIR = ROOT / "docs/user"
 
-# Label -> (user doc the callout must link, anchor it must link or None for any).
-_VARIANTS: dict[str, tuple[str, str | None]] = {
-    "On Windows": ("FEATURES.md", "windows-support"),
-    "With a cocotb testbench": ("FLOW-SIM.md", "cocotb-targets-python-testbenches"),
-    "With host-installed licensed tools": ("SANDBOX.md", "commercial-eda-provisioning"),
-    "With your own image": ("SANDBOX.md", "custom-sandbox-image"),
-    "With the RISC-V image": ("SANDBOX.md", "custom-sandbox-image"),
-}
-
-# EDA tools that may label a ``With <Tool>`` callout: the tools of Flows that
-# support more than one tool (sim and lint; see docs/user/SUPPORTED-EDA-TOOLS.md).
-# A one-tool Flow keeps its tool facts visible, so Yosys, OpenROAD, and Vivado
-# are absent; "vivado" also stays mapped to the host-installed variant below.
-# Tool callouts need no fixed link: their body links the tool's Target recipe
-# when it has one.
-_EDA_TOOLS: frozenset[str] = frozenset({"Icarus", "Verible", "Verilator"})
-_TOOL_LABELS: frozenset[str] = frozenset(f"With {tool}" for tool in _EDA_TOOLS)
-
-# Non-variant ``<summary>`` labels allowed in docs/user/. Add a label here to
-# use a collapsible block that is not a variant callout; it skips the link and
-# formatting checks. Empty today.
-OTHER_LABELS: frozenset[str] = frozenset()
-
-# Casefolded fragment -> canonical label, used only to name the expected label
-# in a failure message. Order decides ties.
-_VOCABULARY: tuple[tuple[str, str], ...] = (
-    ("cocotb", "With a cocotb testbench"),
-    ("python", "With a cocotb testbench"),
-    ("windows", "On Windows"),
-    ("licens", "With host-installed licensed tools"),
-    ("licenc", "With host-installed licensed tools"),
-    ("vivado", "With host-installed licensed tools"),
-    ("commercial", "With host-installed licensed tools"),
-    ("host", "With host-installed licensed tools"),
-)
-
 _SUMMARY = re.compile(r"^\s*<summary>(.*)</summary>\s*$")
 _FENCE = re.compile(r"^ *(```+|~~~+)(.*)$")
 _DETAILS = "<details markdown>"
-_SITE_DOC_FILES = {doc.slug: doc.file for doc in USER_DOCS}
 
 
-def _expected_label(label: str) -> str | None:
-    """Name the fixed label a non-canonical ``label`` most likely meant."""
-    folded = label.casefold()
-    for fragment, canonical in _VOCABULARY:
-        if fragment in folded:
-            return canonical
-    close = difflib.get_close_matches(label, _VARIANTS, n=1, cutoff=0.6)
-    return close[0] if close else None
+def _check_link(href: str, text: str, doc: str) -> str | None:
+    parts = urlsplit(href)
+    if not parts.scheme and not parts.netloc and not parts.path:
+        fragment = unquote(parts.fragment)
+        if fragment and fragment not in _doc_links._text_anchors(text):
+            return f"unresolved link '{href}' (missing anchor #{fragment})"
+        return None
+    try:
+        target = _doc_links._repository_path(USER_DOC_DIR / doc, href)
+    except ValueError as exc:
+        return f"unresolved link '{href}' ({exc})"
+    if target is not None and (reason := _doc_links._destination_failure(target, href)):
+        return f"unresolved link '{href}' ({reason})"
+    return None
 
 
-def _link_targets(body: str, doc: str) -> set[tuple[str, str]]:
-    """Return ``(user doc file, anchor)`` for each link in ``body`` that points at a user doc."""
-    targets: set[tuple[str, str]] = set()
-    for token in MarkdownIt().parse(body):
+def _unresolved_links(body: str, text: str, doc: str) -> list[str]:
+    md = MarkdownIt()
+    env: dict[str, object] = {}
+    md.parse(text, env)
+    problems: list[str] = []
+    for token in md.parse(body, env):
         for child in token.children or []:
             if child.type != "link_open":
                 continue
             href = child.attrGet("href")
-            parts = urlsplit(href if isinstance(href, str) else "")
-            if parts.scheme in {"http", "https"}:
-                if f"{parts.scheme}://{parts.netloc}/" != SITE_URL:
-                    continue
-                segments = [part for part in parts.path.split("/") if part]
-                if len(segments) == 2 and segments[0] == "docs" and segments[1] in _SITE_DOC_FILES:
-                    targets.add((_SITE_DOC_FILES[segments[1]], parts.fragment))
-            elif not parts.scheme and not parts.netloc:
-                name = Path(parts.path).name if parts.path else doc
-                targets.add((name, parts.fragment))
-    return targets
+            if isinstance(href, str) and (error := _check_link(href, text, doc)):
+                problems.append(error)
+    return problems
+
+
+def _advance_fence(line: str, fence: str | None) -> tuple[str | None, bool]:
+    """Update fence state for ``line`` and report whether ``line`` is inside/on a fence."""
+    match = _FENCE.match(line)
+    if fence:
+        closes = bool(match and match.group(1).startswith(fence) and not match.group(2).strip())
+        return (None if closes else fence), True
+    if match:
+        return match.group(1), True
+    return None, False
+
+
+def _find_closing_details(lines: list[str], start: int) -> int | None:
+    """Return the index of the closing ``</details>`` outside fenced code blocks."""
+    fence: str | None = None
+    for index in range(start, len(lines)):
+        fence, in_fence = _advance_fence(lines[index], fence)
+        if in_fence:
+            continue
+        if "<details" in lines[index]:
+            return None
+        if lines[index].strip() == "</details>":
+            return index
+    return None
 
 
 def _formatting_problems(lines: list[str], start: int, end: int) -> list[str]:
-    """Return block-formatting problems of the callout on ``lines[start:end + 1]``.
-
-    ``start`` is the ``<summary>`` line index (the details line sits before
-    it) and ``end`` the ``</details>`` line index.
-    """
+    """Return block-formatting problems of the callout on ``lines[start:end + 1]``."""
     problems: list[str] = []
     details = start - 1
     if details < 0 or lines[details] != _DETAILS:
@@ -112,6 +92,8 @@ def _formatting_problems(lines: list[str], start: int, end: int) -> list[str]:
         problems.append(f"leave a blank line before '{_DETAILS}'")
     if start + 1 >= end or lines[start + 1].strip():
         problems.append("leave a blank line after the summary")
+    if not "\n".join(lines[start + 1 : end]).strip():
+        problems.append("callout body must not be empty")
     if end - 1 > start and lines[end - 1].strip():
         problems.append("leave a blank line before '</details>'")
     if lines[end] != "</details>":
@@ -121,63 +103,45 @@ def _formatting_problems(lines: list[str], start: int, end: int) -> list[str]:
     return problems
 
 
-def callout_problems(
-    text: str, doc: str, other_labels: frozenset[str] | set[str] = OTHER_LABELS
+def _check_summary_callout(
+    lines: list[str], index: int, label: str, text: str, doc: str
 ) -> list[str]:
-    """Return one message per variant-callout defect in ``text``, the content of ``docs/user/<doc>``."""
+    where = f"docs/user/{doc}:{index + 1}"
+    if not label:
+        return [f"{where}: summary label must not be empty"]
+    end = _find_closing_details(lines, index + 1)
+    if end is None:
+        return [f"{where}: '{label}' callout has no closing '</details>'"]
+    body = "\n".join(lines[index + 1 : end])
+    issues = [*_formatting_problems(lines, index, end), *_unresolved_links(body, text, doc)]
+    return [f"{where}: '{label}' callout: {issue}" for issue in issues]
+
+
+def callout_problems(text: str, doc: str) -> list[str]:
+    """Return one message per collapsed-callout defect in ``text`` (``docs/user/<doc>``)."""
     lines = text.splitlines()
     problems: list[str] = []
     fence: str | None = None
     for index, line in enumerate(lines):
-        fence_match = _FENCE.match(line)
-        if fence:
-            # Only a bare fence line closes a block: a fence with an info string opens none.
-            closes = (
-                fence_match
-                and fence_match.group(1).startswith(fence)
-                and not fence_match.group(2).strip()
-            )
-            fence = None if closes else fence
+        fence, in_fence = _advance_fence(line, fence)
+        if in_fence:
             continue
-        if fence_match:
-            fence = fence_match.group(1)
-            continue
-        summary = _SUMMARY.match(line)
-        if not summary:
-            if "<summary" in line:
-                problems.append(
-                    f"docs/user/{doc}:{index + 1}: put '<summary>label</summary>' alone on its line"
-                )
-            continue
-        label = summary.group(1).strip()
         where = f"docs/user/{doc}:{index + 1}"
-        if label not in _VARIANTS and label not in _TOOL_LABELS:
-            if label not in other_labels:
-                expected = _expected_label(label)
-                hint = (
-                    f"use '{expected}'"
-                    if expected
-                    else "use a variant label, 'With <EDA tool>', or add it to OTHER_LABELS"
+        summary = _SUMMARY.match(line)
+        if summary:
+            problems.extend(
+                _check_summary_callout(lines, index, summary.group(1).strip(), text, doc)
+            )
+            continue
+        if "<summary" in line:
+            problems.append(f"{where}: put '<summary>label</summary>' alone on its line")
+            continue
+        if "<details" in line:
+            next_line = lines[index + 1] if index + 1 < len(lines) else ""
+            if not _SUMMARY.match(next_line) and "<summary" not in next_line:
+                problems.append(
+                    f"{where}: '<details>' must be followed by '<summary>label</summary>'"
                 )
-                problems.append(f"{where}: summary '{label}' is not a fixed variant label; {hint}")
-            continue
-        end = next(
-            (n for n in range(index + 1, len(lines)) if lines[n].strip() == "</details>"), None
-        )
-        if end is None:
-            problems.append(f"{where}: '{label}' callout has no closing '</details>'")
-            continue
-        for problem in _formatting_problems(lines, index, end):
-            problems.append(f"{where}: '{label}' callout: {problem}")
-        if label in _TOOL_LABELS:
-            continue
-        target_doc, anchor = _VARIANTS[label]
-        links = _link_targets("\n".join(lines[index + 1 : end]), doc)
-        if not any(
-            file == target_doc and (not anchor or fragment == anchor) for file, fragment in links
-        ):
-            suffix = f"#{anchor}" if anchor else ""
-            problems.append(f"{where}: '{label}' callout must link {target_doc}{suffix}")
     return problems
 
 
@@ -189,101 +153,22 @@ def _callout(label: str, body: str, *, indent: str = "") -> str:
     )
 
 
-_LINKS = {
-    "On Windows": "[Windows support](FEATURES.md#windows-support)",
-    "With a cocotb testbench": "[Cocotb Targets](FLOW-SIM.md#cocotb-targets-python-testbenches)",
-    "With host-installed licensed tools": "[Commercial EDA](SANDBOX.md#commercial-eda-provisioning)",
-    "With your own image": "[Custom image](SANDBOX.md#custom-sandbox-image)",
-    "With the RISC-V image": "[RISC-V image](SANDBOX.md#custom-sandbox-image)",
-}
-
-
-@pytest.mark.parametrize("label", list(_VARIANTS))
-def test_well_formed_callout_passes(label: str) -> None:
-    assert callout_problems(_callout(label, f"Text. {_LINKS[label]}"), "X.md") == []
-
-
 @pytest.mark.parametrize(
     "link",
     [
         "[Commercial EDA](SANDBOX.md#commercial-eda-provisioning)",
         "[Commercial EDA](https://booley.dev/docs/sandbox/#commercial-eda-provisioning)",
+        "[Here](#baseline-section)",
+        "[External](https://example.com/path)",
     ],
 )
 def test_variant_link_forms_resolve(link: str) -> None:
-    text = _callout("With host-installed licensed tools", f"Text. {link}")
+    text = "# Baseline section\n\n" + _callout("Notes", f"Text. {link}")
     assert callout_problems(text, "X.md") == []
 
 
-def test_same_page_anchor_counts_only_inside_the_variant_page() -> None:
-    text = _callout("With host-installed licensed tools", "[Here](#commercial-eda-provisioning)")
-    assert callout_problems(text, "SANDBOX.md") == []
-    [problem] = callout_problems(text, "X.md")
-    assert "must link SANDBOX.md#commercial-eda-provisioning" in problem
-
-
-@pytest.mark.parametrize(
-    ("label", "expected"),
-    [
-        ("On windows", "On Windows"),
-        ("On Windos", "On Windows"),
-        ("Cocotb", "With a cocotb testbench"),
-        ("With licensed tools", "With host-installed licensed tools"),
-    ],
-)
-def test_non_canonical_variant_label_fails(label: str, expected: str) -> None:
-    problems = callout_problems(_callout(label, "Text."), "X.md")
-    assert problems == [
-        f"docs/user/X.md:4: summary '{label}' is not a fixed variant label; use '{expected}'"
-    ]
-
-
-def test_unknown_label_fails_unless_allowlisted() -> None:
-    text = _callout("Reproduce", "Steps.")
-    [problem] = callout_problems(text, "X.md")
-    assert "use a variant label, 'With <EDA tool>', or add it to OTHER_LABELS" in problem
-    assert callout_problems(text, "X.md", other_labels={"Reproduce"}) == []
-
-
-@pytest.mark.parametrize("label", sorted(_TOOL_LABELS))
-def test_tool_callout_needs_no_fixed_link(label: str) -> None:
-    assert callout_problems(_callout(label, "Tool-specific text."), "X.md") == []
-
-
-def test_tool_callout_keeps_formatting_checks() -> None:
-    text = (
-        "Baseline.\n<details markdown>\n<summary>With Verilator</summary>\n\nText.\n\n</details>\n"
-    )
-    [problem] = callout_problems(text, "X.md")
-    assert "blank line before '<details markdown>'" in problem
-
-
-def test_tool_label_outside_the_multi_tool_set_fails() -> None:
-    [problem] = callout_problems(_callout("With Yosys", "Text."), "X.md")
-    assert "is not a fixed variant label" in problem
-
-
-def test_callout_without_variant_link_fails() -> None:
-    [problem] = callout_problems(_callout("On Windows", "No link here."), "X.md")
-    assert (
-        problem == "docs/user/X.md:4: 'On Windows' callout must link FEATURES.md#windows-support"
-    )
-
-
-def test_callout_linking_another_variant_fails() -> None:
-    body = "See [Custom image](SANDBOX.md#custom-sandbox-image) and [site](https://example.com/FEATURES.md#windows-support)."
-    [problem] = callout_problems(_callout("On Windows", body), "X.md")
-    assert "must link FEATURES.md#windows-support" in problem
-
-
-def test_cocotb_callout_needs_the_cocotb_section_anchor() -> None:
-    body = "[Targets](FLOW-FPGA.md#fpga-target)"
-    [problem] = callout_problems(_callout("With a cocotb testbench", body), "X.md")
-    assert "must link FLOW-SIM.md#cocotb-targets-python-testbenches" in problem
-
-
 def test_indented_callout_fails() -> None:
-    text = _callout("On Windows", f"Text. {_LINKS['On Windows']}", indent="    ")
+    text = _callout("On Windows", "Text.", indent="    ")
     [problem] = callout_problems(text, "X.md")
     assert "put '<details markdown>' at column 0" in problem
 
@@ -291,7 +176,7 @@ def test_indented_callout_fails() -> None:
 def test_callout_without_blank_lines_fails() -> None:
     text = (
         "Baseline.\n\n<details markdown>\n<summary>On Windows</summary>\n"
-        f"Text. {_LINKS['On Windows']}\n</details>\n\nMore.\n"
+        "Text.\n</details>\n\nMore.\n"
     )
     problems = callout_problems(text, "X.md")
     assert any("blank line after the summary" in problem for problem in problems)
@@ -299,10 +184,9 @@ def test_callout_without_blank_lines_fails() -> None:
 
 
 def test_callout_without_outer_blank_lines_fails() -> None:
-    body = f"Text. {_LINKS['On Windows']}"
     text = (
         "Baseline.\n<details markdown>\n<summary>On Windows</summary>\n\n"
-        f"{body}\n\n</details>\nMore.\n"
+        "Text.\n\n</details>\nMore.\n"
     )
     problems = callout_problems(text, "X.md")
     assert any("blank line before '<details markdown>'" in problem for problem in problems)
@@ -315,6 +199,33 @@ def test_unclosed_callout_fails() -> None:
     assert "no closing '</details>'" in problem
 
 
+def test_unclosed_callout_before_closed_callout_fails() -> None:
+    text = "Baseline.\n\n<details markdown>\n<summary>First</summary>\n\nUnclosed.\n\n" + _callout(
+        "Second", "Closed."
+    )
+    [problem] = callout_problems(text, "X.md")
+    assert "'First' callout has no closing '</details>'" in problem
+
+
+def test_empty_callout_body_fails() -> None:
+    text = "Baseline.\n\n<details markdown>\n<summary>Notes</summary>\n\n</details>\n"
+    [problem] = callout_problems(text, "X.md")
+    assert "callout body must not be empty" in problem
+
+
+def test_reference_link_defined_outside_callout_is_checked() -> None:
+    bad = _callout("Notes", "See [guide][missing].") + "\n[missing]: NOPE.md\n"
+    [problem] = callout_problems(bad, "X.md")
+    assert "unresolved link 'NOPE.md'" in problem
+    good = _callout("Notes", "See [guide][sandbox].") + "\n[sandbox]: SANDBOX.md\n"
+    assert callout_problems(good, "X.md") == []
+
+
+def test_empty_summary_label_fails() -> None:
+    [problem] = callout_problems(_callout("", "Text."), "X.md")
+    assert "summary label must not be empty" in problem
+
+
 def test_callout_example_inside_a_code_fence_is_ignored() -> None:
     text = "```markdown\n<details markdown>\n<summary>On windows</summary>\n```\n"
     assert callout_problems(text, "X.md") == []
@@ -323,6 +234,11 @@ def test_callout_example_inside_a_code_fence_is_ignored() -> None:
 def test_fence_with_info_string_does_not_end_a_code_block() -> None:
     text = "```markdown\n```text\n<summary>On windows</summary>\n```\n"
     assert callout_problems(text, "X.md") == []
+
+
+def test_closing_details_inside_code_fence_is_ignored() -> None:
+    body = "Example:\n\n```markdown\n</details>\n```"
+    assert callout_problems(_callout("Example", body), "X.md") == []
 
 
 @pytest.mark.parametrize(
@@ -337,3 +253,30 @@ def test_summary_not_alone_on_its_line_fails(line: str) -> None:
 @pytest.mark.parametrize("doc", sorted(USER_DOC_DIR.glob("*.md")), ids=lambda path: path.name)
 def test_user_doc_variant_callouts(doc: Path) -> None:
     assert callout_problems(doc.read_text(encoding="utf-8"), doc.name) == []
+
+
+def test_any_summary_label_without_variant_link_passes() -> None:
+    for label in ("With Yosys", "On Windows", "Notes"):
+        assert callout_problems(_callout(label, "Short note without links."), "X.md") == []
+
+
+def test_broken_link_inside_callout_fails() -> None:
+    cases = [
+        "See [missing](NOPE.md).",
+        "See [bad anchor](SANDBOX.md#no-such-anchor).",
+        "See [bad same-page](#no-such-anchor).",
+        "See [bad site](https://booley.dev/docs/nope/).",
+        "See [bad site anchor](https://booley.dev/docs/sandbox/#no-such-anchor).",
+        "See [escape](../../../outside.md).",
+    ]
+    for body in cases:
+        problems = callout_problems(_callout("With Verilator", body), "X.md")
+        assert problems, f"expected broken-link failure for: {body}"
+        assert all("unresolved link" in problem for problem in problems)
+
+
+def test_details_without_summary_fails() -> None:
+    text = "Baseline.\n\n<details markdown>\n\nBody.\n\n</details>\n"
+    problems = callout_problems(text, "X.md")
+    assert len(problems) == 1, f"expected missing-summary failure, got: {problems}"
+    assert "<summary>" in problems[0]
