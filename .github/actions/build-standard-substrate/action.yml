@@ -98,7 +98,7 @@ runs:
           --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
         echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
 
-    # Load into the local docker store (not push) so `docker run` below works.
+    # Load into the local docker store (not push) so callers can `docker run` it.
     # Every validation context may restore the trusted main-branch cache, but
     # only a push to main may replace that shared scope.
     - name: Build candidate from published stable base

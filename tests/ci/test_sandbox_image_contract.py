@@ -318,6 +318,21 @@ def test_shared_docker_cache_is_written_only_from_main() -> None:
                 # The expression yields nothing on any other run.
                 assert re.search(r"\|\| ''\s*\}\}$", expression), name
     assert writers
+    # Only bwave-smoke opts the shared action's substrate build into that write.
+    opted_in = {
+        (name, job): step["with"]["write-cache"]
+        for name, workflow in _pull_request_workflows()
+        for job, body in workflow["jobs"].items()
+        for step in body.get("steps") or []
+        if "write-cache" in (step.get("with") or {})
+    }
+    assert opted_in == {("test.yml", "bwave-smoke"): "true"}
+    gated = [
+        str(step["with"]["cache-to"])
+        for step in _action_steps(_SUBSTRATE_ACTION)
+        if "cache-to" in (step.get("with") or {})
+    ]
+    assert gated and all("inputs.write-cache == 'true' &&" in value for value in gated)
     for _job, step in _steps(_workflow("docker-publish.yml")):
         assert "cache-to" not in (step.get("with") or {})
 
