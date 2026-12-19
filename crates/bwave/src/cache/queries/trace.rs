@@ -182,5 +182,3 @@ pub fn trace_from_cache(cache: &ColumnCache, original: &ExtractConfig) {
         let _ = out.flush();
     }
 }
-
-// -- List signals from cache ----------------------------------------------

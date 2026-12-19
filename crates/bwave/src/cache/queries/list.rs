@@ -204,5 +204,3 @@ pub fn list_signals_from_cache(
     }
     let _ = stderr.flush();
 }
-
-// -- Helper functions -----------------------------------------------------

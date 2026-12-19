@@ -227,5 +227,3 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let _ = out.flush();
     let _ = err.flush();
 }
-
-// -- Snapshot query (--at-cycle / --at-time) from cache ------------------

@@ -17,8 +17,6 @@ pub struct ClockEntry {
     pub id: String,
 }
 
-// -- ColumnCache (read path) ----------------------------------------------
-
 /// Reduce a stored text value to its minimal VCD form. Simulators disagree
 /// on how much left-extension padding they dump; normalizing at decode keeps
 /// query output independent of dump dialect and identical between the

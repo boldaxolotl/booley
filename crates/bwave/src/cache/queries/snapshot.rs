@@ -193,5 +193,3 @@ pub fn snapshot_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let _ = out.flush();
     let _ = err.flush();
 }
-
-// -- Resolve user time to simulation tick ----------------------------------

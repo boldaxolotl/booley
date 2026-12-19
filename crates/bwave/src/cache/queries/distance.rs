@@ -612,5 +612,3 @@ pub fn distance_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let _ = out.flush();
     let _ = err.flush();
 }
-
-// -- Cycle trace (default mode) from cache --------------------------------

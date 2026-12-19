@@ -223,8 +223,6 @@ fn render_wave_grid(
     let _ = err.flush();
 }
 
-// -- Wave (horizontal waveform) from cache -----------------------------------
-
 /// Report an empty wave window: the stderr note, plus an empty envelope in JSON
 /// mode so `warnings[]` still reaches the caller.
 fn no_wave_data(cfg: &ExtractConfig, mode: &str, err: &mut impl Write) {
@@ -558,5 +556,3 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         );
     }
 }
-
-// -- Tests ----------------------------------------------------------------

@@ -500,5 +500,3 @@ pub(super) fn value_at_tick(transitions: &[(u64, String)], tick: u64) -> String 
         transitions[end - 1].1.clone()
     }
 }
-
-// -- Wave rendering helper ----------------------------------------------------

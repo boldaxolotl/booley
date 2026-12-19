@@ -37,8 +37,6 @@ pub(in crate::cache) fn resolve_time_to_tick(
     (tick <= cache.sim_end_tick).then_some((tick, read))
 }
 
-// -- Diff snapshot from cache ------------------------------------------------
-
 pub fn diff_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let resolved_cfg = query_config(cache, cfg);
     let cfg = &resolved_cfg;
@@ -138,5 +136,3 @@ pub fn diff_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let _ = out.flush();
     let _ = err.flush();
 }
-
-// -- Distance measurement from cache ------------------------------------------

@@ -359,7 +359,3 @@ fn array_base_name(pattern: &str) -> &str {
         None => base,
     }
 }
-
-// -- Cached query implementations -----------------------------------------
-
-// -- Virtual signal integration ------------------------------------------------
