@@ -50,6 +50,7 @@ from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
+from tests.flows.work_root_lease_support import is_work_root_leased
 from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
@@ -68,13 +69,13 @@ def _layer_target_handle(project_root: Path | str, selector: str) -> TargetHandl
 
 
 @pytest.fixture(autouse=True)
-def _adr0039_lenient_selection(monkeypatch):
-    """Pre-0039 pass-through target selection for these layer-focused tests.
+def _lenient_target_selection(monkeypatch):
+    """Pass-through target selection for these layer-focused tests.
 
-    ADR 0039 made resolve_target_selection validate every token against a
-    real .core surface. These unit tests mock the build/run layers and name
-    ad-hoc targets (lite/full/...) without authoring cores, so give them the
-    old pass-through selection — the .core-mandatory behavior itself is
+    ``resolve_target_selection`` validates every token against a real .core
+    surface. These unit tests mock the build/run layers and name ad-hoc targets
+    (lite/full/...) without authoring cores, so give them pass-through
+    selection — the .core-mandatory behavior itself is
     pinned in test_fusesoc_registry.py (test_no_core_rejects_any_token) and
     the .core-authoring integration tests.
     """
@@ -136,9 +137,9 @@ def _fake_fpga_resolved(
         ResolvedFile(name="rtl/legacy.v", file_type="verilogSource"),
         # SystemVerilog in a .v file: the declared type, not the suffix, counts.
         ResolvedFile(name="rtl/modern.v", file_type="systemVerilogSource"),
-        # ADR 0031: XDC travels with the Target as a file_type:xdc fileset (the
-        # sole source of truth now that the legacy [flows.fpga].xdc key is
-        # gone). TB-tagged constraints would be excluded, like sdc_files.
+        # XDC travels with the Target as a file_type:xdc fileset (the sole
+        # source of truth; the legacy [flows.fpga].xdc key is gone). TB-tagged
+        # constraints would be excluded, like sdc_files.
         ResolvedFile(name="constraints/timing.xdc", file_type="xdc"),
         ResolvedFile(name="tb/tb_top.sv", file_type="systemVerilogSource", tags=("tb",)),
     )
@@ -198,7 +199,7 @@ def _with_parameters(
 
 
 @pytest.fixture(autouse=True)
-def resolution(_adr0039_lenient_selection):
+def resolution(_lenient_target_selection):
     """Default every test's FuseSoC resolution to a fake vivado-flow EDAM.
 
     Without it, preparation would shell out to a real ``fusesoc run --setup``
@@ -1146,8 +1147,8 @@ def test_top_parameter_intent_is_checked_before_vivado(
 def test_xdc_resolves_from_fileset(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
-    """ADR 0031: the Target's file_type:xdc fileset is the XDC source of truth,
-    and its files resolve from the work root to the Project's files."""
+    """The Target's file_type:xdc fileset is the XDC source of truth, and its
+    files resolve from the work root to the Project's files."""
     _write_project_config(tmp_path)
     resolution.edit = lambda resolved: dataclasses.replace(
         resolved,
@@ -1896,19 +1897,35 @@ def _result_line(report_text: str) -> str:
 
 
 def test_summary_table_aligns_targets_and_colors_only_the_console(
-    tmp_path: Path, vivado: FakeVivado, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    vivado: FakeVivado,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from booley.presentation import colors
 
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-    out = _TtyOut()
-    monkeypatch.setattr("sys.stdout", out)
+    err = _TtyOut()
+    monkeypatch.setattr("sys.stderr", err)
     _write_project_config(tmp_path)
     long_name = "a_very_long_target_name_" * 3
     passing = {"lut_count": 12034, "ff_count": 8100}
     vivado.answer(metrics=[passing, {**passing, "lut_count": 77, "wns_ns": -0.5}])
 
-    outcome, _ = _run_fpga(tmp_path, targets=f"default,{long_name}")
+    outcome = (
+        adapter_call(FpgaImplFlow())
+        .execute_cli(
+            [
+                "--target",
+                f"default,{long_name}",
+                "--work-dir",
+                str(tmp_path),
+                "--report-dir",
+                str(tmp_path / "reports"),
+            ]
+        )
+        .outcome
+    )
 
     header, rows = _fpga_table(outcome.report_text)
     assert len(rows) == 2
@@ -1923,16 +1940,25 @@ def test_summary_table_aligns_targets_and_colors_only_the_console(
     # #2802: a timing violation reads FAIL in the row and in the RESULT line.
     assert [row.split()[-1] for row in rows] == ["PASS", "FAIL"]
     assert f"RESULT: FAIL ({long_name}: timing not met" in outcome.report_text
-    printed = out.getvalue()
+    printed = err.getvalue()
+    assert "RESULT:" not in capsys.readouterr().out
     assert f"{_GREEN}PASS\x1b[0m" in printed
     assert f"{_RED}FAIL\x1b[0m" in printed
     assert "\x1b" not in outcome.report_text
-    # The console shows the whole report up to its RESULT line; only the record carries the
-    # memory-admission note after it.
-    assert outcome.report_text.startswith(colors.strip_ansi(printed).rstrip("\n"))
+    assert colors.strip_ansi(printed).rstrip("\n") == outcome.report_text.rstrip("\n")
     assert _result_line(colors.strip_ansi(printed)) == _result_line(outcome.report_text)
     flat = json.loads((tmp_path / "reports" / "fpga.json").read_text(encoding="utf-8"))
     assert flat["eda_tools"] == {"default": "vivado", long_name: "vivado"}
+
+    # Typed execution stays silent on both stdout and stderr.
+    typed_dir = tmp_path / "typed"
+    typed_dir.mkdir()
+    _write_project_config(typed_dir)
+    err_before = len(err.getvalue())
+    vivado.answer(metrics=[passing, {**passing, "lut_count": 77, "wns_ns": -0.5}])
+    _run_fpga(typed_dir, targets=f"default,{long_name}")
+    assert len(err.getvalue()) == err_before
+    assert "RESULT:" not in capsys.readouterr().out
 
 
 def test_baseline_summary_rows_notes_and_result(
@@ -1941,8 +1967,8 @@ def test_baseline_summary_rows_notes_and_result(
     from booley.presentation import colors
 
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-    out = _TtyOut()
-    monkeypatch.setattr("sys.stdout", out)
+    err = _TtyOut()
+    monkeypatch.setattr("sys.stderr", err)
     _commit_project(tmp_path)
     clocks = per_clock_to_json(
         {
@@ -1977,7 +2003,22 @@ def test_baseline_summary_rows_notes_and_result(
         + [{_TRACE_FILE: _recorded_trace(("latch", "u_ib/q_reg"))}, {_TRACE_FILE: ""}],
     )
 
-    outcome, _ = _run_fpga(tmp_path, "--baseline", "HEAD", targets="default,tight,design")
+    outcome = (
+        adapter_call(FpgaImplFlow())
+        .execute_cli(
+            [
+                "--target",
+                "default,tight,design",
+                "--work-dir",
+                str(tmp_path),
+                "--report-dir",
+                str(tmp_path / "reports"),
+                "--baseline",
+                "HEAD",
+            ]
+        )
+        .outcome
+    )
 
     text = outcome.report_text
     assert outcome.exit_code == EXIT_ERROR
@@ -2019,7 +2060,7 @@ def test_baseline_summary_rows_notes_and_result(
     assert any("tight: CRITICAL --" in note for note in notes)
     assert any("baseline default: ERROR --" in note for note in notes)
     assert any(note.strip().startswith("tight: log:") for note in notes)
-    printed = out.getvalue()
+    printed = err.getvalue()
     assert f"{_RED}CRITICAL\x1b[0m" in printed
     assert f"{_RED}ERROR\x1b[0m" in printed
     assert f"{_DIM}Δ +1.0%" in printed, "the delta sub-row is dimmed on the console"
@@ -2039,7 +2080,7 @@ def test_baseline_summary_rows_notes_and_result(
 
 
 @pytest.mark.parametrize("tty", [True, False])
-def test_summary_failure_prints_once_on_stdout(
+def test_summary_failure_prints_once_on_stderr(
     tmp_path: Path,
     vivado: FakeVivado,
     monkeypatch: pytest.MonkeyPatch,
@@ -2055,7 +2096,7 @@ def test_summary_failure_prints_once_on_stdout(
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
     vivado.answer(metrics={"wns_ns": -0.5})
     sink = _TtyOut() if tty else io.StringIO()
-    monkeypatch.setattr("sys.stdout", sink)
+    monkeypatch.setattr("sys.stderr", sink)
     capsys.readouterr()  # argument-parsing notices are not the report under test
     monkeypatch.chdir(tmp_path)
 
@@ -2065,9 +2106,9 @@ def test_summary_failure_prints_once_on_stdout(
 
     printed = sink.getvalue()
     assert result.exit_code == EXIT_FAILURE
-    assert (f"{_RED}FAIL\x1b[0m" in printed) is tty
     assert printed.count("RESULT: FAIL") == 1
-    assert capsys.readouterr().err.count("RESULT: FAIL") == 0
+    assert (f"{_RED}FAIL\x1b[0m" in printed) is tty
+    assert capsys.readouterr().out.count("RESULT: FAIL") == 0
 
 
 @pytest.mark.parametrize("case", ["plain", "baseline"])
@@ -2198,8 +2239,7 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
     def resolve(handle, *, build_root, **kwargs):
         nonlocal corrupted
         if Path(handle.project_root).resolve() == tmp_path.resolve():
-            with edam_layer.try_work_root_lease(work_root) as probe:
-                candidate_calls.append((Path(build_root), probe is None))
+            candidate_calls.append((Path(build_root), is_work_root_leased(work_root)))
         elif not corrupted:
             corrupted = True
             (tmp_path / "rtl" / "top.sv").write_bytes(v2_rtl)

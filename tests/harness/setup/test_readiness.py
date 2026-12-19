@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit import host_environment
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.core.host_shell import quote_arg
 from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
@@ -264,19 +264,16 @@ def test_project_audit_reports_a_missing_booley_directory(tmp_path, monkeypatch)
     assert any("Booley Directory not found" in f.message for f in loaded.report.findings)
 
 
-@pytest.mark.parametrize(
-    "severity",
-    [host_environment.EnvironmentSeverity.FAIL, host_environment.EnvironmentSeverity.WARN],
-)
+@pytest.mark.parametrize("severity", [Severity.FAIL, Severity.WARN])
 def test_installation_check_preserves_environment_failures_and_warning_identity(
     monkeypatch, severity
 ):
     """The installation check keeps an environment finding's severity, fix and warning ID."""
-    observation = host_environment.EnvironmentFinding(
+    observation = DiagnosticFinding(
         severity,
         "legacy package observation",
         "remove legacy package",
-        "host.legacy-package" if severity is host_environment.EnvironmentSeverity.WARN else None,
+        "host.legacy-package" if severity is Severity.WARN else None,
     )
     monkeypatch.setattr(host_environment, "audit_legacy_distribution", lambda: observation)
     findings = readiness.inspect_installation().findings
@@ -284,7 +281,7 @@ def test_installation_check_preserves_environment_failures_and_warning_identity(
     assert findings[0].message.startswith("Python 3.")
     assert findings[1].message.startswith("booley package v")
     (actual,) = [f for f in findings if f.message == observation.message]
-    assert actual.severity == severity.value
+    assert actual.severity is severity
     assert (actual.fix, actual.check_id) == (observation.fix, observation.check_id)
 
 

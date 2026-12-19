@@ -1,4 +1,4 @@
-"""Unit tests for the Edalize invocation layer (booley.flows.edam, ADR 0019).
+"""Unit tests for the Edalize invocation layer (booley.flows.edam).
 
 Two tiers:
   * pure EDAM construction + security (no Edalize import) — always run;
@@ -27,7 +27,6 @@ from booley.flows.edam import (
     WorkRootLeaseError,
     build_edam,
     configure,
-    try_work_root_lease,
     work_root_lease,
 )
 from booley.flows.target_parameters import ParameterValue
@@ -73,18 +72,15 @@ def _edam(ws: Path, **overrides: Any) -> dict[str, Any]:
         "name": "d",
         "files": [_sv(ws / "rtl" / "top.sv")],
         "toplevel": "top",
-        "eda_tool": "verilator",
+        "eda_tool": "vivado",
         "workspace_root": ws,
     }
     options.update(overrides)
     return build_edam(**options)
 
 
-def _param(datatype: str, paramtype: str, default: Any = None) -> dict[str, Any]:
-    expected: dict[str, Any] = {"datatype": datatype, "paramtype": paramtype}
-    if default is not None:
-        expected["default"] = default
-    return expected
+def _param(datatype: str, paramtype: str, default: Any) -> dict[str, Any]:
+    return {"datatype": datatype, "paramtype": paramtype, "default": default}
 
 
 class TestBuildEdam:
@@ -94,8 +90,10 @@ class TestBuildEdam:
             ws,
             name="design",
             files=[EdamFile(ws / "rtl" / "top.sv", "verilogSource"), _sv(ws / "rtl" / "pkg.v")],
+            eda_tool_options={"part": "xc7a35ticsg324-1L"},
         )
         assert edam["toplevel"] == "top"
+        assert edam["flow_options"] == {"tool": "vivado", "part": "xc7a35ticsg324-1L"}
         names = {e["name"]: e["file_type"] for e in edam["files"]}
         assert names[str((ws / "rtl" / "top.sv").resolve())] == "verilogSource"
         assert names[str((ws / "rtl" / "pkg.v").resolve())] == "systemVerilogSource"
@@ -132,16 +130,6 @@ class TestBuildEdam:
                 id="vlogparams",
             ),
             pytest.param(
-                "plusargs",
-                {"TESTID": 3, "VERBOSE": None},
-                {
-                    "TESTID": _param("int", "plusarg", 3),
-                    # declare-only: no default key
-                    "VERBOSE": _param("str", "plusarg"),
-                },
-                id="plusargs-value-and-declare-only",
-            ),
-            pytest.param(
                 "vlogparams",
                 {
                     "S": ParameterValue("str", "123"),
@@ -167,8 +155,8 @@ class TestBuildEdam:
         parameters = _edam(ws, **{option: value})["parameters"]
         assert parameters == expected
         # 1 == True in dict equality: pin the default's exact type too.
-        assert {k: type(v.get("default")) for k, v in parameters.items()} == {
-            k: type(v.get("default")) for k, v in expected.items()
+        assert {k: type(v["default"]) for k, v in parameters.items()} == {
+            k: type(v["default"]) for k, v in expected.items()
         }
 
 
@@ -202,15 +190,17 @@ class TestSecurity:
 
     def test_non_whitelisted_flow_option_rejected(self, ws: Path):
         with pytest.raises(EdamSecurityError, match="not permitted"):
-            _edam(
-                ws,
-                flow="lint",
-                eda_tool_options={"iverilog_options": ["x"]},  # not allowed for lint
-            )
+            _edam(ws, flow="vivado", eda_tool_options={"verilator_options": ["x"]})
 
-    def test_unknown_flow_rejected(self, ws: Path):
+    @pytest.mark.parametrize("flow", ["sim", "lint", "generic", "bogus"])
+    def test_unknown_flow_rejected(self, ws: Path, flow: str):
         with pytest.raises(EdamSecurityError, match="unknown flow"):
-            _edam(ws, flow="bogus")
+            _edam(ws, flow=flow)
+
+    @pytest.mark.parametrize("flow", ["sim", "lint", "generic", "bogus"])
+    def test_configure_rejects_unsupported_flow(self, tmp_path: Path, flow: str):
+        with pytest.raises(ValueError, match="unsupported edalize flow"):
+            configure(flow, {}, tmp_path / flow)
 
 
 # ---------------------------------------------------------------------------
@@ -237,20 +227,20 @@ class TestRelativePaths:
 
     def test_relative_configure_relocatable(self, ws: Path):
         pytest.importorskip("edalize")
-        work_root = work_root_for(ws, "lint", "cfg")
+        work_root = work_root_for(ws, "fpga", "cfg")
         edam = _edam(
             ws,
             name="design",
-            flow="lint",
+            flow="vivado",
             relative_to=work_root,
-            eda_tool_options={"verilator_options": ["-Wall"]},
+            eda_tool_options={"part": "xc7a35ticsg324-1L"},
         )
-        configure("lint", edam, work_root)
-        vc = (work_root / "design.vc").read_text()
-        # The .vc carries a relative path, not an absolute workspace path.
-        assert str(ws) not in vc
-        assert "../" in vc
-        assert "--lint-only" in vc  # added by the Lint flow itself
+        configure("vivado", edam, work_root)
+        tcl = (work_root / "design.tcl").read_text(encoding="utf-8")
+        # The .tcl carries a relative path, not an absolute workspace path.
+        assert str(ws) not in tcl
+        assert "../" in tcl
+        assert "xc7a35ticsg324-1L" in tcl
 
 
 # ---------------------------------------------------------------------------
@@ -269,21 +259,24 @@ class TestWorkRootLease:
 
         with (
             pytest.raises(WorkRootLeaseError, match="cannot open lock"),
-            try_work_root_lease(tmp_path / "synth" / "toy"),
+            work_root_lease(tmp_path / "synth" / "toy", timeout_s=0),
         ):
             pytest.fail("unreachable")
 
     def test_acquisition_failure_is_an_infrastructure_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        def fail_acquire(_handle):
-            raise OSError("cannot acquire lock")
+        import errno
+        import fcntl
 
-        monkeypatch.setattr("booley.flows.edam.acquire_file_lock", fail_acquire)
+        def fail_acquire(*_args, **_kwargs):
+            raise OSError(errno.EIO, "cannot acquire lock")
+
+        monkeypatch.setattr(fcntl, "flock", fail_acquire)
 
         with (
             pytest.raises(WorkRootLeaseError, match="cannot acquire lock"),
-            try_work_root_lease(tmp_path / "synth" / "toy"),
+            work_root_lease(tmp_path / "synth" / "toy", timeout_s=0),
         ):
             pytest.fail("unreachable")
 
@@ -295,12 +288,14 @@ class TestWorkRootLease:
             part for part in (str(source_root), env.get("PYTHONPATH", "")) if part
         )
         probe = (
-            "from pathlib import Path; import sys; "
-            "from booley.flows.edam import try_work_root_lease; "
-            "ctx = try_work_root_lease(Path(sys.argv[1])); "
-            "leased = ctx.__enter__(); "
-            "print('acquired' if leased is not None else 'busy'); "
-            "ctx.__exit__(None, None, None)"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "from booley.flows.edam import WorkRootLeaseError, work_root_lease\n"
+            "try:\n"
+            "    with work_root_lease(Path(sys.argv[1]), timeout_s=0):\n"
+            "        print('acquired')\n"
+            "except WorkRootLeaseError:\n"
+            "    print('busy')\n"
         )
 
         with work_root_lease(work_root, timeout_s=hang_guard_s()):
@@ -316,7 +311,7 @@ class TestWorkRootLease:
 
         with (
             work_root_lease(first, timeout_s=hang_guard_s()),
-            try_work_root_lease(second) as leased,
+            work_root_lease(second, timeout_s=0) as leased,
         ):
             assert leased == second.resolve()
 
@@ -327,9 +322,10 @@ class TestWorkRootLease:
 
         with (
             work_root_lease(slash, timeout_s=hang_guard_s()),
-            try_work_root_lease(colon) as leased,
+            pytest.raises(WorkRootLeaseError),
+            work_root_lease(colon, timeout_s=0),
         ):
-            assert leased is None
+            pytest.fail("unreachable")
 
     def test_waiter_acquires_after_holder_releases(self, tmp_path: Path):
         ctx = multiprocessing.get_context("spawn")
@@ -392,48 +388,5 @@ class TestWorkRootLease:
         ):
             raise RuntimeError("body failed")
 
-        with try_work_root_lease(work_root) as leased:
+        with work_root_lease(work_root, timeout_s=0) as leased:
             assert leased == work_root.resolve()
-
-
-# ---------------------------------------------------------------------------
-# Flow configure() — needs real Edalize
-# ---------------------------------------------------------------------------
-
-
-class TestConfigure:
-    def test_sim_configure_emits_makefile_and_vc(self, ws: Path, tmp_path: Path):
-        pytest.importorskip("edalize")
-        edam = _edam(
-            ws,
-            name="design",
-            flow="sim",
-            defines=["MYDEF", "WIDTH=8"],
-            vlogparams={"DEPTH": 16},
-            eda_tool_options={"verilator_options": ["--trace", "--trace-depth", "3"]},
-        )
-        work_root = tmp_path / "wr"
-        configure("sim", edam, work_root)
-        makefile = (work_root / "Makefile").read_text()
-        assert "verilator -f design.vc" in makefile
-        vc = (work_root / "design.vc").read_text()
-        # Trace overlay + param/define encoding land in the .vc
-        assert "--trace" in vc
-        assert "--top-module top" in vc
-        assert "-DMYDEF=1" in vc
-        assert "-DWIDTH=8" in vc
-        assert "-GDEPTH=16" in vc
-
-    def test_lint_configure(self, ws: Path, tmp_path: Path):
-        pytest.importorskip("edalize")
-        edam = _edam(
-            ws,
-            name="design",
-            flow="lint",
-            eda_tool_options={"verilator_options": ["--lint-only", "-Wall"]},
-        )
-        work_root = tmp_path / "wr_lint"
-        configure("lint", edam, work_root)
-        assert (work_root / "Makefile").is_file()
-        vc = (work_root / "design.vc").read_text()
-        assert "--lint-only" in vc

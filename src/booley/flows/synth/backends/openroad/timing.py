@@ -118,8 +118,8 @@ def _repair_setup_command(config: StaTimingConfig) -> str:
 def _pre_repair_snapshot_tcl(config: StaTimingConfig, pre_rpt: str, pre_csv: str) -> str:
     """Tcl snapshotting the placed (pre-repair) STA, or ``""`` when repair is off.
 
-    ADR 0029 D2 (pre-repair salvage): when repair_timing runs, snapshot the
-    placed (pre-repair) STA first — to its own pre_repair.{rpt,csv} + a
+    Pre-repair salvage: when repair_timing runs, snapshot the placed
+    (pre-repair) STA first — to its own pre_repair.{rpt,csv} + a
     distinct STA_PRE_REPAIR_WORST_SLACK_NS marker, flushed immediately. If the
     repair stage then stalls/errors/is-killed, file-based interpretation
     salvages these numbers instead of losing the whole run. Distinct marker

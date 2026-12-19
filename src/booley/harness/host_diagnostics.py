@@ -55,7 +55,7 @@ def inspect_host(project_root: Path, *, sandbox_root: Path) -> HostDiagnosticRes
     if result.policy is not None:
         _inspect_sandbox_egress(result.policy.egress, docker_ready, project_root, report)
     _inspect_devcontainers_containers(docker_ready, sandbox_root, report)
-    readiness.add_environment_finding(host_environment.probe_host_clock(), report)
+    report.add(host_environment.probe_host_clock())
     _inspect_session_stores(project_root, report)
     return HostDiagnosticResult(
         DiagnosticReport.merge(readiness.inspect_installation(), report.report()), docker_exe

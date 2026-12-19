@@ -1,4 +1,4 @@
-"""Golden snapshot for the Edalize flow-API Verible lint tool node (ADR 0033).
+"""Golden snapshot for the Edalize flow-API Verible lint tool node.
 
 The node (``src/booley/data/edalize/verible.py``) is Booley-authored but
 destined for upstream Edalize — this test doubles as the upstream PR's test,
@@ -89,7 +89,7 @@ def test_verible_node_makefile_golden(tmp_path: Path) -> None:
 
 def test_verible_node_minimal_makefile_golden(tmp_path: Path) -> None:
     """No rules/waivers/options: bare ``--parse_fatal`` and the sources — the
-    node injects no ruleset policy of its own (ADR 0033 decision 3)."""
+    node injects no ruleset policy of its own."""
     node = _setup([{"name": "rtl/top.sv", "file_type": "systemVerilogSource"}])
     makefile = tmp_path / "Makefile"
     node.commands.write(str(makefile))

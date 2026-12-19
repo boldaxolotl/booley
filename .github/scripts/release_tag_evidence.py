@@ -13,7 +13,6 @@ import urllib.request
 from collections.abc import Sequence
 from typing import Any
 
-import release_demo
 import release_publication_evidence
 import release_readiness
 import release_readiness_evidence as sources
@@ -302,7 +301,7 @@ def _find_open_release_pr(http_: sources.Http, head_branch: str | None) -> tuple
                 if repo is not None
                 else ""
             )
-            if repo_name.casefold() != release_demo.BOOLEY_REPOSITORY.casefold():
+            if repo_name.casefold() != sources.REPOSITORY.casefold():
                 continue
             ref = require_str_value(head.get("ref"), field="head.ref")
             if head_branch and ref != head_branch:

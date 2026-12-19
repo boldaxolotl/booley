@@ -709,12 +709,12 @@ class SimulateFlow(
     def _cocotb_module_for_target(self, target: str) -> str | None:
         """The Target's declared ``cocotb_module``, from a cheap ``.core`` read.
 
-        ADR 0034 decision 2: cocotb-ness is detected from the Target's flow
-        options, never marked in tests.toml.
+        Cocotb-ness is detected from the Target's flow options, never marked
+        in tests.toml.
         This cheap read backs validation, dry-run previews and the batch-vs-loop
         dispatch *before* resolution; the run itself re-reads the *resolved*
         flow options (``ResolvedTarget.cocotb_module``) as the authority
-        (ADR 0022 decision 6's enumerate-vs-resolve line). ``None`` for a
+        (keeping enumeration cheap and resolution authoritative). ``None`` for a
         non-cocotb Target or when the read fails (degrades to the SV path).
         """
         try:

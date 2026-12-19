@@ -510,7 +510,8 @@ def test_missing_executable_is_typed_in_elab_only_result(
     result, _seen = elab_cli(tmp_path, monkeypatch, {"sim_dut": _MISSING_VERILATOR}, human=True)
 
     outcome = result.outcome
-    relayed = capsys.readouterr().err
+    captured = capsys.readouterr()
+    relayed = captured.err
     assert "output: dut.sv:1: while elaborating" in relayed
     assert "src/sim_0/" not in relayed
     assert "src/sim_0/" not in outcome.report_text
@@ -520,6 +521,8 @@ def test_missing_executable_is_typed_in_elab_only_result(
     assert outcome.detail["eda_tool_error"] == "missing_executable"
     assert outcome.detail["missing_executable"] == "verilator"
     assert "required executable 'verilator'" in outcome.report_text
+    assert captured.out.count("required executable 'verilator'") == 0
+    assert relayed.count("required executable 'verilator'") == 1
     assert f"  report: {_report(tmp_path)}" in outcome.report_text
     assert "manifest:" not in outcome.report_text
 
@@ -775,7 +778,27 @@ def test_elab_cli_card_has_one_report_pointer(
     assert output.out.count(f"  report: {_report(tmp_path)}") == 1
     assert _report(tmp_path).is_file()
     assert output.out.count("RESULT: PASS") == 1
+    assert output.err.count("RESULT:") == 0
     assert "manifest:" not in output.out + output.err
+
+    typed_flow = adapter_call(SimulateFlow())
+    typed_flow.parse_args(
+        [
+            "--work-dir",
+            str(tmp_path),
+            "--report-dir",
+            str(tmp_path / "reports"),
+            "--target",
+            "sim_dut",
+            "--mode",
+            mode,
+        ]
+    )
+    typed_result = typed_flow.execute_prepared()
+    typed_output = capsys.readouterr()
+    assert typed_result.exit_code == 0
+    assert "RESULT:" not in typed_output.out
+    assert "RESULT:" not in typed_output.err
 
 
 def test_build_only_live_checkpoint_is_building_before_invoker(

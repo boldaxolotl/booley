@@ -1,4 +1,4 @@
-"""fpga_edam.py — Edalize vivado-flow helpers for ``fpga_impl`` (ADR 0019).
+"""fpga_edam.py — Edalize vivado-flow helpers for ``fpga_impl``.
 
 ``fpga_impl`` renders a Vivado project through Edalize and interprets the
 resulting reports in Booley:
@@ -66,7 +66,7 @@ def build_fpga_edam(
     ``recipe.part`` is the only edalize ``vivado`` flow option Booley forwards by
     default (it is in the :mod:`edam` whitelist and unambiguously safe). The XDC
     constraint files (``recipe.xdc_files``, per-target and sourced from the Target's
-    ``file_type: xdc`` fileset since ADR 0031) are each carried as a typed
+    ``file_type: xdc`` fileset) are each carried as a typed
     constraint file (``file_type: xdc``), the sources keep their declared types,
     ``recipe.defines`` become
     ``vlogdefine`` parameters, ``recipe.vlogparams`` remain top-level parameter
@@ -246,7 +246,7 @@ def profile_completion_error(text: str, profile: VivadoProfile) -> str:
 
 
 def fpga_run_command(work_root: Path, work_dir: Path) -> list[str]:
-    """Return the command that drives the materialized Vivado project (ADR 0019).
+    """Return the command that drives the materialized Vivado project.
 
     The edalize ``vivado`` flow emits a ``Makefile`` whose default target runs
     ``vivado -mode batch`` over the generated tcl. The relative ``make -C``

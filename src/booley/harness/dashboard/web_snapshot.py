@@ -24,11 +24,7 @@ from booley.core.timefmt import (
     format_human_datetime_safe,
     parse_timestamp,
 )
-from booley.harness.dashboard.card_links import (
-    CardLinkContext,
-    FlowLinkContributor,
-    build_job_card_links,
-)
+from booley.harness.dashboard.card_links import CardLinkContext, build_job_card_links
 from booley.harness.dashboard.git_worktrees import Registration
 from booley.harness.dashboard.jobs import (
     FINISHED_JOB_STATES,
@@ -92,7 +88,6 @@ def read_snapshot(
     booley_dir: Path | None = None,
     features: frozenset[str] = frozenset(),
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
-    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
     assert results_limit is None or results_limit >= 1
@@ -122,7 +117,6 @@ def read_snapshot(
             registrations=tuple(registrations),
             features=features,
             flow_classes=flow_classes,
-            link_contributors=link_contributors,
         ),
     }
 
@@ -445,10 +439,9 @@ def _job_card_links(
     registrations: tuple[Registration, ...],
     features: frozenset[str],
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None,
-    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None,
 ) -> list[dict[str, str]]:
-    ctx = CardLinkContext(job, worktree, booley_dir, registrations, features)
-    links = build_job_card_links(ctx, contributors=link_contributors)
+    ctx = CardLinkContext(job, worktree, booley_dir, registrations)
+    links = build_job_card_links(ctx)
     seen = {item["url"] for item in links if "url" in item}
     for extra in _result_links(job, worktree, features, flow_classes):
         url = extra.get("url")
@@ -509,7 +502,6 @@ def _results(
     registrations: tuple[Registration, ...],
     features: frozenset[str] = frozenset(),
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
-    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
     """The listed finished Jobs, with pass/fail counts and totals over all retained Jobs."""
     rows: list[dict[str, Any]] = []
@@ -526,7 +518,7 @@ def _results(
         failed += semantic in _FAILED
         if limit is None or index < limit:
             links = _job_card_links(
-                job, worktree, booley_dir, registrations, features, flow_classes, link_contributors
+                job, worktree, booley_dir, registrations, features, flow_classes
             )
             rows.append(_result_row(job, presentation, worktree, now, titles, links))
     return {

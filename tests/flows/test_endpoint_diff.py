@@ -68,5 +68,3 @@ def test_import_is_lazy_but_implicit_operation_refuses(tmp_path, monkeypatch):
 
     with pytest.raises(ProjectRootDiscoveryError):
         shared_infra.load_job_budget_config()
-    with pytest.raises(ProjectRootDiscoveryError):
-        shared_infra.get_rtl_dir()
