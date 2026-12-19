@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Any, NamedTuple, Protocol, cast
 
 
 class ParameterIntegrityError(ValueError):
@@ -15,11 +15,18 @@ class ParameterIntegrityError(ValueError):
 _DEFINE_INT_RE = re.compile(
     r"^(?:(?P<width>\d+))?'[sS]?(?P<base>[bBoOdDhH])(?P<digits>[0-9a-fA-F_]+)$"
 )
-_MODULE_RE = re.compile(r"\bmodule\s+(?:(?:automatic|static)\s+)?(?P<name>\\\S+|[A-Za-z_$][\w$]*)")
-_AMBIGUOUS_CONDITIONAL = "__BOOLEY_UNPROVEN_PREPROCESSOR_BRANCH__"
+_TokenLoc = tuple[Any, int]
+
+
+class _UncertainMap(NamedTuple):
+    active: frozenset[_TokenLoc]
+    skipped: frozenset[_TokenLoc]
 
 
 class _ResolvedFile(Protocol):
+    @property
+    def file_type(self) -> str: ...
+
     @property
     def is_hdl(self) -> bool: ...
 
@@ -89,8 +96,8 @@ def enabled_define_names(defines: list[str] | tuple[str, ...]) -> tuple[str, ...
     return tuple(names)
 
 
-def enabled_vlogdefine_names(parameters: Mapping[str, object]) -> tuple[str, ...]:
-    """Enabled ``vlogdefine`` names from a resolved CAPI2 parameter mapping."""
+def _vlogdefine_predefines(parameters: Mapping[str, object]) -> list[str]:
+    """Resolved ``vlogdefine`` entries formatted as ``NAME`` or ``NAME=VALUE``."""
     defines: list[str] = []
     for name, spec in parameters.items():
         item = _string_mapping(spec)
@@ -101,19 +108,12 @@ def enabled_vlogdefine_names(parameters: Mapping[str, object]) -> tuple[str, ...
             defines.append(str(name))
         elif default not in (False, None, ""):
             defines.append(f"{name}={default}")
-    return enabled_define_names(defines)
+    return defines
 
 
-def defined_vlogdefine_names(parameters: Mapping[str, object]) -> set[str]:
-    """Names of every resolved ``vlogdefine`` the backend will emit."""
-    names: set[str] = set()
-    for name, spec in parameters.items():
-        item = _string_mapping(spec)
-        if item is None or item.get("paramtype") != "vlogdefine":
-            continue
-        if item.get("default") not in (False, None, ""):
-            names.add(str(name))
-    return names
+def enabled_vlogdefine_names(parameters: Mapping[str, object]) -> tuple[str, ...]:
+    """Enabled ``vlogdefine`` names from a resolved CAPI2 parameter mapping."""
+    return enabled_define_names(_vlogdefine_predefines(parameters))
 
 
 def vlogdefine_names(parameters: Mapping[str, object]) -> set[str]:
@@ -125,214 +125,413 @@ def vlogdefine_names(parameters: Mapping[str, object]) -> set[str]:
     }
 
 
-def _without_comments(text: str) -> str:
-    """Remove Verilog comments while preserving strings and line boundaries."""
-    pattern = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
-
-    def replace(match: re.Match[str]) -> str:
-        token = match.group(0)
-        if token.startswith('"'):
-            return token
-        return "".join("\n" if char == "\n" else " " for char in token)
-
-    return pattern.sub(replace, text)
-
-
-def _without_strings(text: str) -> str:
-    """Mask string contents so diagnostics cannot look like module instances."""
-    return re.sub(r'"(?:\\.|[^"\\])*"', lambda match: " " * len(match.group(0)), text)
+def _import_pyslang() -> Any:
+    try:
+        import pyslang  # type: ignore[import-not-found]
+    except ModuleNotFoundError as exc:
+        if exc.name != "pyslang":
+            raise
+        raise ModuleNotFoundError(
+            "pyslang is required for parameter integrity checks; run inside the "
+            "Booley Sandbox image or install the 'hdl-parser' optional dependency group"
+        ) from exc
+    return pyslang
 
 
-def _without_explicit_generate_blocks(text: str) -> str:
-    """Skip conditional generate regions that need real elaboration to resolve."""
-    return re.sub(
-        r"\bgenerate\b.*?\bendgenerate\b",
-        lambda match: "".join("\n" if char == "\n" else " " for char in match.group(0)),
-        text,
-        flags=re.DOTALL,
-    )
-
-
-def _module_texts(source: str) -> dict[str, str]:
-    """Return complete comment-free module declarations from one HDL source."""
-    text = _without_strings(_without_comments(source))
-    modules: dict[str, str] = {}
-    for match in _MODULE_RE.finditer(text):
-        name = match.group("name").removeprefix("\\").rstrip()
-        end = re.search(r"\bendmodule\b", text[match.end() :])
-        if end is not None:
-            modules.setdefault(name, text[match.start() : match.end() + end.end()])
-    return modules
-
-
-def _literal_zero_parameter(module_text: str, name: str) -> bool:
-    """True for a same-named parameter whose authored default is plainly zero."""
-    escaped = re.escape(name)
-    zero = r"(?:\d+\s*'\s*[sS]?[bBoOdDhH]\s*0+|'\s*0|0|false)"
-    pattern = re.compile(
-        rf"\bparameter\b(?:(?!\b(?:parameter|localparam)\b|;).)*?"
-        rf"\b{escaped}\s*=\s*{zero}(?=\s*[,;)])",
-        re.DOTALL | re.IGNORECASE,
-    )
-    return pattern.search(module_text) is not None
-
-
-def _active_for_defines(
-    module_text: str,
-    defined: set[str],
-    known: set[str] | None = None,
-    ambiguous: set[str] | None = None,
-) -> str:
-    """Select known branches and mark source-controlled regions as unproven."""
-    ambiguous = ambiguous or set()
-    known = known or defined
-    # Frames hold (parent-active, branch-taken, current-active, unknown).
-    states: list[tuple[bool, bool, bool, bool]] = []
-    active: list[str] = []
-    directive = re.compile(r"^\s*`(ifdef|ifndef|elsif|else|endif)\b\s*([A-Za-z_$][\w$]*)?")
-    for line in module_text.splitlines(keepends=True):
-        match = directive.match(line)
-        if match is None:
-            if not states or states[-1][2]:
-                active.append(line)
+def _vlogparam_overrides(parameters: Mapping[str, object]) -> list[str]:
+    overrides: list[str] = []
+    for name, spec in parameters.items():
+        item = _string_mapping(spec)
+        if item is None or item.get("paramtype") != "vlogparam" or item.get("default") is None:
             continue
-        kind, macro = match.groups()
-        if kind in {"ifdef", "ifndef"}:
-            parent = states[-1][2] if states else True
-            unknown = macro not in known or macro in ambiguous
-            if unknown:
-                if parent:
-                    active.append(f"{_AMBIGUOUS_CONDITIONAL}\n")
-                states.append((parent, False, False, True))
+        val = item["default"]
+        if isinstance(val, bool):
+            formatted = "1" if val else "0"
+        elif item.get("datatype") in {"str", "file"}:
+            escaped = str(val).replace("\\", "\\\\").replace('"', '\\"')
+            formatted = f'"{escaped}"'
+        else:
+            formatted = str(val)
+        overrides.append(f"{name}={formatted}")
+    return overrides
+
+
+def _syntax_tree_for_group(
+    pyslang: Any,
+    buffers: list[Any],
+    manager: Any,
+    predefines: list[str],
+    includes: list[str],
+    comp_opts: Any,
+    *,
+    is_verilog: bool,
+) -> Any:
+    pp_opts = pyslang.parsing.PreprocessorOptions()
+    pp_opts.predefines, pp_opts.additionalIncludePaths = predefines, includes
+    options: list[Any] = [pp_opts, comp_opts]
+    if is_verilog:
+        ver = pyslang.LanguageVersion.v1364_2005
+        lex_opts, parse_opts = pyslang.parsing.LexerOptions(), pyslang.parsing.ParserOptions()
+        pp_opts.languageVersion = lex_opts.languageVersion = parse_opts.languageVersion = ver
+        options.extend((lex_opts, parse_opts))
+    return pyslang.syntax.SyntaxTree.fromBuffers(buffers, manager, pyslang.Bag(options))
+
+
+def _hdl_source_groups(
+    resolved: ResolvedTargetLike,
+) -> tuple[list[tuple[bool, list[Path]]], list[str]]:
+    root = Path(resolved.build_root)
+    seen_paths: set[Path] = set()
+    groups: list[tuple[bool, list[Path]]] = []
+    for rf in resolved.files:
+        if not rf.is_hdl or rf.is_include:
+            continue
+        path = rf.absolute(root)
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        is_verilog = rf.file_type.startswith("verilogSource")
+        if groups and groups[-1][0] == is_verilog:
+            groups[-1][1].append(path)
+        else:
+            groups.append((is_verilog, [path]))
+    includes = list(
+        dict.fromkeys(str(rf.absolute(root).parent) for rf in resolved.files if rf.is_include)
+    )
+    return groups, includes
+
+
+def _build_compilation(
+    pyslang: Any, resolved: ResolvedTargetLike, flow: str
+) -> tuple[Any, list[Any], Any, set[str]] | None:
+    groups, includes = _hdl_source_groups(resolved)
+    predefines = _vlogdefine_predefines(resolved.parameters)
+    defined = {entry.partition("=")[0] for entry in predefines}
+    builtins = _tool_builtin_defines(resolved, flow) - defined
+    predefines.extend(sorted(builtins))
+    defined |= builtins
+    comp_opts = pyslang.ast.CompilationOptions()
+    comp_opts.topModules = set(resolved.toplevel.split())
+    comp_opts.paramOverrides = _vlogparam_overrides(resolved.parameters)
+    f = pyslang.ast.CompilationFlags
+    comp_opts.flags = (
+        f.IgnoreUnknownModules
+        | f.AllowTopLevelIfacePorts
+        | f.AllowUseBeforeDeclare
+        | f.AllowUnnamedGenerate
+        | f.RelaxEnumConversions
+        | f.RelaxStringConversions
+    )
+    manager, trees = pyslang.SourceManager(), cast(list[Any], [])
+    for is_verilog, paths in groups:
+        buffers: list[Any] = []
+        for path in paths:
+            try:
+                buffers.append(manager.assignText(str(path), path.read_text("utf-8", "replace")))
+            except OSError:
                 continue
-            condition = macro in defined
-            condition = condition if kind == "ifdef" else not condition
-            states.append((parent, condition, parent and condition, False))
-        elif kind == "elsif" and states:
-            parent, taken, _current, unknown = states[-1]
-            if unknown or macro not in known or macro in ambiguous:
-                if parent and not taken:
-                    active.append(f"{_AMBIGUOUS_CONDITIONAL}\n")
-                states[-1] = (parent, taken, False, True)
-                continue
-            condition = macro in defined
-            states[-1] = (parent, taken or condition, parent and not taken and condition, False)
-        elif kind == "else" and states:
-            parent, taken, _current, unknown = states[-1]
-            states[-1] = (parent, True, parent and not taken and not unknown, unknown)
-        elif kind == "endif" and states:
-            states.pop()
-    return "".join(active)
-
-
-def _balanced_end(text: str, start: int) -> int | None:
-    """Return the index after a balanced parenthesized expression."""
-    if start >= len(text) or text[start] != "(":
-        return None
-    depth = 0
-    for index in range(start, len(text)):
-        if text[index] == "(":
-            depth += 1
-        elif text[index] == ")":
-            depth -= 1
-            if depth == 0:
-                return index + 1
-    return None
-
-
-def _module_instances(module_text: str, module_names: set[str]) -> list[tuple[str, str | None]]:
-    """Find high-confidence unconditional instances and their overrides."""
-    if not module_names:
-        return []
-    module_text = _without_explicit_generate_blocks(_without_strings(module_text))
-    names = "|".join(re.escape(name) for name in sorted(module_names, key=len, reverse=True))
-    instances: list[tuple[str, str | None]] = []
-    # A direct declaration begins at module scope after a statement boundary.
-    # Requiring that boundary deliberately skips implicit conditional-generate
-    # forms such as ``if (0) child u()`` rather than guessing elaboration.
-    pattern = rf"(?:^|;)\s*(?P<module>{names})\b"
-    for match in re.finditer(pattern, module_text, re.MULTILINE):
-        cursor = match.end()
-        while cursor < len(module_text) and module_text[cursor].isspace():
-            cursor += 1
-        overrides: str | None = None
-        if cursor < len(module_text) and module_text[cursor] == "#":
-            cursor += 1
-            while cursor < len(module_text) and module_text[cursor].isspace():
-                cursor += 1
-            end = _balanced_end(module_text, cursor)
-            if end is None:
-                continue
-            overrides = module_text[cursor + 1 : end - 1]
-            cursor = end
-        instance = re.match(r"\s*(?:\\\S+|[A-Za-z_$][\w$]*)\s*\(", module_text[cursor:])
-        if instance is not None:
-            instances.append((match.group("module"), overrides))
-    return instances
-
-
-def _parameter_is_overridden(overrides: str | None, name: str) -> bool | None:
-    """Return whether a named override can change the parameter from zero."""
-    if overrides is None or not overrides.strip():
-        return False
-    if _AMBIGUOUS_CONDITIONAL in overrides:
-        return None
-    named = re.search(rf"\.\s*{re.escape(name)}\s*\(", overrides)
-    if named is not None:
-        start = named.end() - 1
-        end = _balanced_end(overrides, start)
-        if end is None:
+        if not buffers:
+            continue
+        tree = _syntax_tree_for_group(
+            pyslang, buffers, manager, predefines, includes, comp_opts, is_verilog=is_verilog
+        )
+        if any(diag.isError() for diag in tree.diagnostics):
             return None
-        value = overrides[start + 1 : end - 1].strip().replace(" ", "")
-        return re.fullmatch(r"(?:\d+'[sS]?[bBoOdDhH]0+|'0|0|false)", value, re.I) is None
-    if re.search(r"\.\s*[A-Za-z_$][\w$]*\s*\(", overrides):
+        trees.append(tree)
+    if not trees:
+        return None
+    compilation = pyslang.ast.Compilation(pyslang.Bag([comp_opts]))
+    for tree in trees:
+        compilation.addSyntaxTree(tree)
+    return compilation, trees, manager, defined
+
+
+def _tok_loc(tok: Any) -> _TokenLoc:
+    return (tok.location.buffer, tok.location.offset)
+
+
+def _iter_tokens(pyslang: Any, root: Any) -> list[Any]:
+    tokens: list[Any] = []
+    stack: list[Any] = [root]
+    node_t, tok_t = pyslang.syntax.SyntaxNode, pyslang.parsing.Token
+    while stack:
+        item = stack.pop()
+        if isinstance(item, tok_t):
+            tokens.append(item)
+        elif isinstance(item, node_t):
+            stack.extend(reversed([child for child in item if child is not None]))
+    return tokens
+
+
+def _directive_cond(
+    pyslang: Any, expr: Any, known: set[str], defined: set[str], *, negate: bool = False
+) -> tuple[bool, bool]:
+    if expr.kind != pyslang.syntax.SyntaxKind.NamedConditionalDirectiveExpression:
+        return False, True
+    name = str(expr.name.valueText)
+    if name not in known:
+        return False, True
+    is_def = name in defined
+    return (not is_def if negate else is_def), False
+
+
+def _apply_directive(
+    pyslang: Any,
+    directive: Any,
+    loc: _TokenLoc,
+    stack: list[tuple[bool, bool]],
+    known: set[str],
+    defined: set[str],
+    skipped: set[_TokenLoc],
+) -> None:
+    sk, kind = pyslang.syntax.SyntaxKind, directive.kind
+    in_uncertain = any(u for _, u in stack)
+    if kind in {sk.DefineDirective, sk.UndefDirective}:
+        name = str(directive.name.valueText)
+        if in_uncertain:
+            known.discard(name)
+            defined.discard(name)
+        else:
+            known.add(name)
+            (defined.add if kind == sk.DefineDirective else defined.discard)(name)
+        return
+    if kind in {sk.IfDefDirective, sk.IfNDefDirective}:
+        taken, unc = _directive_cond(
+            pyslang, directive.expr, known, defined, negate=(kind == sk.IfNDefDirective)
+        )
+        stack.append((taken and not in_uncertain, unc))
+    elif kind == sk.ElsIfDirective and stack:
+        prev_taken, prev_unc = stack[-1]
+        if not prev_taken:
+            taken, unc = _directive_cond(pyslang, directive.expr, known, defined)
+            outer_unc = any(u for _, u in stack[:-1])
+            stack[-1] = (taken and not prev_unc and not outer_unc, prev_unc or unc)
+    elif kind == sk.EndIfDirective and stack:
+        stack.pop()
+        return
+    disabled = getattr(directive, "disabledTokens", None)
+    if any(u for _, u in stack) and disabled:
+        skipped.add(loc)
+        expect = False
+        for tok in disabled:
+            raw = str(tok.rawText)
+            if expect and raw:
+                known.discard(raw)
+                defined.discard(raw)
+                expect = False
+            elif raw in {"`define", "`undef"}:
+                expect = True
+
+
+def _collect_uncertain_locations(
+    pyslang: Any, trees: list[Any], known_macros: set[str], defined_macros: set[str]
+) -> _UncertainMap:
+    directive_kind = pyslang.parsing.TriviaKind.Directive
+    active: set[_TokenLoc] = set()
+    skipped: set[_TokenLoc] = set()
+    for tree in trees:
+        known, defined = set(known_macros), set(defined_macros)
+        stack: list[tuple[bool, bool]] = []
+        for token in _iter_tokens(pyslang, tree.root):
+            loc = _tok_loc(token)
+            for trivia in token.trivia:
+                if trivia.kind == directive_kind:
+                    _apply_directive(pyslang, trivia.syntax(), loc, stack, known, defined, skipped)
+            if any(u for _, u in stack):
+                active.add(loc)
+    return _UncertainMap(frozenset(active), frozenset(skipped))
+
+
+def _is_zero_svint(pyslang: Any, value: Any) -> bool:
+    return bool(
+        isinstance(value, pyslang.SVInt) and not value.hasUnknown and value.countOnes() == 0
+    )
+
+
+def _is_literal_zero_expr(pyslang: Any, expr: Any, manager: Any) -> bool:
+    paren_t = pyslang.syntax.ParenthesizedExpressionSyntax
+    for _ in range(64):
+        if not isinstance(expr, paren_t):
+            break
+        expr = expr.expression
+    if expr is None or manager.isMacroLoc(expr.getFirstToken().location):
         return False
-    return None
+    sk = pyslang.syntax.SyntaxKind
+    if expr.kind == sk.IntegerLiteralExpression:
+        return _is_zero_svint(pyslang, expr.literal.value)
+    if expr.kind == sk.IntegerVectorExpression:
+        return _is_zero_svint(pyslang, expr.value.value)
+    if expr.kind == sk.UnbasedUnsizedLiteralExpression:
+        return bool(expr.literal.rawText == "'0")
+    return expr.kind == sk.IdentifierName and str(expr.identifier.valueText).lower() == "false"
 
 
-def _mismatched_modules(modules: Mapping[str, str], top: str, name: str) -> list[str]:
-    """Find reachable zero-default parameters lacking a named override."""
-    mismatches = [top] if _literal_zero_parameter(modules[top], name) else []
-    pending = [top]
-    visited: set[str] = set()
-    while pending:
-        parent = pending.pop()
-        if parent in visited:
-            continue
-        visited.add(parent)
-        for child, overrides in _module_instances(modules[parent], set(modules) - {parent}):
-            pending.append(child)
-            if _literal_zero_parameter(modules[child], name) and (
-                _parameter_is_overridden(overrides, name) is False
-            ):
-                mismatches.append(child)
-    return list(dict.fromkeys(mismatches))
+def _node_has_uncertain_tokens(pyslang: Any, node: Any, uncertain: _UncertainMap) -> bool:
+    return any(
+        _tok_loc(t) in uncertain.active or _tok_loc(t) in uncertain.skipped
+        for t in _iter_tokens(pyslang, node)
+    )
+
+
+def _param_context_is_uncertain(
+    pyslang: Any, inst: Any, syntax: Any, pva: Any, uncertain: _UncertainMap
+) -> bool:
+    if syntax is not None:
+        param_toks = _iter_tokens(pyslang, syntax)
+        if (
+            (
+                syntax.parent is not None
+                and _tok_loc(syntax.parent.getFirstToken()) in uncertain.active
+            )
+            or any(_tok_loc(t) in uncertain.active for t in param_toks)
+            or any(_tok_loc(t) in uncertain.skipped for t in param_toks[1:])
+        ):
+            return True
+    if pva is not None:
+        return _tok_loc(pva.openParen) in uncertain.active or any(
+            _tok_loc(t) in uncertain.active or _tok_loc(t) in uncertain.skipped
+            for t in _iter_tokens(pyslang, pva)[2:]
+        )
+    return inst.syntax is not None and _tok_loc(inst.syntax.getFirstToken()) in uncertain.skipped
+
+
+def _parameter_is_mismatched(
+    pyslang: Any, inst: Any, param: Any, port_index: int, manager: Any, uncertain: _UncertainMap
+) -> bool:
+    val = param.value
+    if not val or not _is_zero_svint(pyslang, val.value):
+        return False
+    syntax = param.syntax
+    default_expr = syntax.initializer.expr if (syntax is not None and syntax.initializer) else None
+    if not _is_literal_zero_expr(pyslang, default_expr, manager):
+        return False
+    parent = inst.syntax.parent if inst.syntax is not None else None
+    pva = (
+        parent.parameters
+        if parent is not None and isinstance(parent, pyslang.syntax.HierarchyInstantiationSyntax)
+        else None
+    )
+    if _param_context_is_uncertain(pyslang, inst, syntax, pva, uncertain):
+        return False
+    if not param.isOverridden:
+        return True
+    named_t = pyslang.syntax.NamedParamAssignmentSyntax
+    ordered_t = pyslang.syntax.OrderedParamAssignmentSyntax
+    items = (
+        [item for item in pva.parameters if isinstance(item, (named_t, ordered_t))]
+        if pva is not None
+        else []
+    )
+    override = next(
+        (
+            item.expr
+            for idx, item in enumerate(items)
+            if (isinstance(item, named_t) and str(item.name.valueText) == str(param.name))
+            or (isinstance(item, ordered_t) and idx == port_index)
+        ),
+        None,
+    )
+    return override is not None and _is_literal_zero_expr(pyslang, override, manager)
+
+
+def _generate_is_uncertain(pyslang: Any, sym: Any, uncertain: _UncertainMap) -> bool:
+    syntax = sym.syntax
+    if syntax is None:
+        return False
+    if _tok_loc(syntax.getFirstToken()) in uncertain.active:
+        return True
+    cond_owners = (pyslang.syntax.IfGenerateSyntax, pyslang.syntax.CaseGenerateSyntax)
+    node = syntax.parent
+    for _ in range(4):
+        if node is None:
+            return False
+        if isinstance(node, cond_owners):
+            return (
+                _node_has_uncertain_tokens(pyslang, node.condition, uncertain)
+                or _tok_loc(node.closeParen) in uncertain.skipped
+            )
+        node = node.parent
+    return False
+
+
+def _instance_is_uncertain(pyslang: Any, inst: Any, uncertain: _UncertainMap) -> bool:
+    parent = inst.syntax.parent if inst.syntax is not None else None
+    if (
+        parent is not None
+        and isinstance(parent, pyslang.syntax.HierarchyInstantiationSyntax)
+        and _tok_loc(parent.getFirstToken()) in uncertain.active
+    ):
+        return True
+    body_syntax = inst.body.syntax
+    return (
+        body_syntax is not None
+        and _tok_loc(body_syntax.header.getFirstToken()) in uncertain.active
+    )
+
+
+def _mismatched_modules(
+    pyslang: Any,
+    compilation: Any,
+    manager: Any,
+    enabled: tuple[str, ...],
+    uncertain: _UncertainMap,
+) -> dict[str, list[str]]:
+    enabled_set = set(enabled)
+    mismatches: dict[str, list[str]] = {name: [] for name in enabled}
+    visited_bodies: set[Any] = set()
+    stack: list[Any] = list(reversed(list(compilation.getRoot().topInstances)))
+    inst_t, param_t = pyslang.ast.InstanceSymbol, pyslang.ast.ParameterSymbol
+    gen_block, gen_array = pyslang.ast.GenerateBlockSymbol, pyslang.ast.GenerateBlockArraySymbol
+    inst_array = pyslang.ast.InstanceArraySymbol
+    while stack:
+        sym = stack.pop()
+        if isinstance(sym, inst_t):
+            if sym.body.isUninstantiated or _instance_is_uncertain(pyslang, sym, uncertain):
+                continue
+            for idx, param in enumerate(p for p in sym.body.parameters if not p.isLocalParam):
+                if (
+                    isinstance(param, param_t)
+                    and str(param.name) in enabled_set
+                    and _parameter_is_mismatched(pyslang, sym, param, idx, manager, uncertain)
+                ):
+                    mismatches[str(param.name)].append(str(sym.body.definition.name))
+            canonical = sym.canonicalBody if sym.canonicalBody is not None else sym.body
+            if canonical not in visited_bodies:
+                visited_bodies.add(canonical)
+                stack.extend(reversed(list(sym.body)))
+        elif (
+            isinstance(sym, gen_block)
+            and not sym.isUninstantiated
+            and not _generate_is_uncertain(pyslang, sym, uncertain)
+        ):
+            stack.extend(reversed(list(sym)))
+        elif isinstance(sym, gen_array):
+            stack.extend(reversed(list(sym.entries)))
+        elif isinstance(sym, inst_array):
+            stack.extend(reversed(list(sym.elements)))
+    return {name: list(dict.fromkeys(locs)) for name, locs in mismatches.items() if locs}
 
 
 def validate_top_parameter_intent(resolved: ResolvedTargetLike, *, flow: str) -> None:
     """Reject enabled macros that leave a reachable same-named parameter at zero.
 
-    This is deliberately a high-confidence source guard, not a general HDL
-    evaluator. Macro-driven defaults and explicit named overrides are allowed;
-    positional overrides and complex expressions are left to the EDA backend.
+    Elaborates the Target's HDL sources with ``pyslang``. Macro-driven defaults,
+    explicit non-zero overrides, and conditionals governed by unknown macros are
+    allowed; unreachable modules and inactive generate branches are skipped.
     """
     parameters = resolved.parameters
     enabled = enabled_vlogdefine_names(parameters)
     top = resolved.toplevel
     if not enabled or not top:
         return
-    sources, source_touched = _resolved_hdl_sources(resolved)
-    defined = defined_vlogdefine_names(parameters) | _tool_builtin_defines(resolved, flow)
-    known = vlogdefine_names(parameters) | _tool_known_macros()
-    modules: dict[str, str] = {}
-    for source in sources:
-        selected = _active_for_defines(source, defined, known, source_touched)
-        for module, module_text in _module_texts(selected).items():
-            modules.setdefault(module, module_text)
-    if top not in modules:
+    pyslang = _import_pyslang()
+    built = _build_compilation(pyslang, resolved, flow)
+    if built is None:
         return
-    mismatches = {name: _mismatched_modules(modules, top, name) for name in enabled}
-    mismatches = {name: locations for name, locations in mismatches.items() if locations}
+    compilation, trees, manager, defined = built
+    known = vlogdefine_names(parameters) | _tool_known_macros()
+    uncertain = _collect_uncertain_locations(pyslang, trees, known, defined)
+    mismatches = _mismatched_modules(pyslang, compilation, manager, enabled, uncertain)
     if not mismatches:
         return
     joined = ", ".join(
@@ -364,25 +563,3 @@ def _tool_builtin_defines(resolved: ResolvedTargetLike, flow: str) -> set[str]:
 def _tool_known_macros() -> set[str]:
     """Backend-owned macro names whose absence is also deterministic."""
     return {"VERILATOR", "__ICARUS__", "SYNTHESIS"}
-
-
-def _resolved_hdl_sources(resolved: ResolvedTargetLike) -> tuple[list[str], set[str]]:
-    """Read compiled HDL and find macros whose source state is mutable."""
-    build_root = Path(resolved.build_root)
-    sources: list[str] = []
-    source_touched: set[str] = set()
-    for resolved_file in resolved.files:
-        if not resolved_file.is_hdl:
-            continue
-        path = resolved_file.absolute(build_root)
-        try:
-            source = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        structural = _without_strings(_without_comments(source))
-        source_touched.update(
-            re.findall(r"(?m)^\s*`(?:define|undef)\s+([A-Za-z_$][\w$]*)\b", structural)
-        )
-        if not resolved_file.is_include:
-            sources.append(source)
-    return sources, source_touched
