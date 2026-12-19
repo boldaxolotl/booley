@@ -308,33 +308,24 @@ def test_installed_wheel_acknowledges_upgrade_from_its_packaged_changelog(
     assert completed.stdout.strip() == "current", completed.stderr
 
 
-_DASHBOARD_TEMPLATE_NAMES = (
-    "base.html",
-    "picker.html",
-    "markdown_report.html",
-    "file_viewer.html",
-    "file_index.html",
-    "job_report.html",
-)
-
-
 def test_official_wheel_and_sdist_package_dashboard_templates(
     tmp_path: Path, official_build: tuple[Path, Path, Path]
 ) -> None:
     """Sdist and wheel ship the Dashboard Jinja2 templates and render from the installed copy."""
+    from booley.harness.dashboard.web_templates import DASHBOARD_TEMPLATES
+
     checkout, sdist, wheel = official_build
-    expected_wheel = {
-        f"booley/data/dashboard_templates/{name}" for name in _DASHBOARD_TEMPLATE_NAMES
-    }
+    template_dir = checkout / "src" / "booley" / "data" / "dashboard_templates"
+    template_names = sorted(p.name for p in template_dir.glob("*.html"))
+    assert template_names and set(DASHBOARD_TEMPLATES) == set(template_names)
+    expected_wheel = {f"booley/data/dashboard_templates/{name}" for name in template_names}
     with zipfile.ZipFile(wheel) as archive:
         wheel_names = set(archive.namelist())
         assert expected_wheel <= wheel_names, (
             f"wheel missing dashboard templates: {sorted(expected_wheel - wheel_names)}"
         )
 
-    expected_sdist = {
-        f"src/booley/data/dashboard_templates/{name}" for name in _DASHBOARD_TEMPLATE_NAMES
-    }
+    expected_sdist = {f"src/booley/data/dashboard_templates/{name}" for name in template_names}
     with tarfile.open(sdist) as archive:
         sdist_names = {
             member.name.split("/", 1)[1] for member in archive.getmembers() if member.isfile()
@@ -418,9 +409,16 @@ job = JobView(
     handle="sim",
     checkout=str(wt),
 )
+sample = Path.cwd() / "sample.txt"
+sample.write_bytes(b"hello\\n")
+file_page = web_files.render_file_response(
+    web_files.ViewableFile(sample, str(sample), "artifact"), wt
+)
+assert file_page is not None
 pages = {
     "picker": web._picker([(wt, "main")]).body.decode("utf-8"),
     "markdown_report": web_report.render_report_page(wt, "main", "measurement", "# Hi").decode("utf-8"),
+    "file_viewer": file_page.body.decode("utf-8"),
     "file_index": web_files.render_index_response("Transcripts", "/wt/t", wt, (), empty_message="none").body.decode("utf-8"),
     "job_report": web_job_report.render_report_page(
         job, b'{"flow":"sim","exit_code":0}', dashboard_url="/?worktree=/wt", raw_report_url="/api/report"

@@ -298,9 +298,10 @@ def _resolve_artifact_file(
             return _contained_regular_file(scope_resolved / matched[1], scope_resolved)
     for root_logical, root_resolved in broad:
         if (matched := match_root_relative(candidate, root_logical)) is not None:
-            return _contained_regular_file(
-                root_resolved / matched[1], root_resolved, excluded=excluded
-            )
+            unresolved = root_resolved / matched[1]
+            if any(unresolved == ex or unresolved.is_relative_to(ex) for ex in excluded):
+                return None
+            return _contained_regular_file(unresolved, root_resolved, excluded=excluded)
     return None
 
 
@@ -360,17 +361,25 @@ def _match_job_file(
 ) -> ViewableFile | None:
     if job.log_path and job.log_path == wanted:
         job_pair = _trusted_job_root(job.root, booley_dir, booley_pair)
-        for logical, resolved in (p for p in (booley_pair, job_pair) if p is not None):
-            if (matched := match_root_relative(Path(job.log_path), logical)) is not None:
-                found = _contained_regular_file(resolved / matched[1], resolved)
-                if found is not None:
-                    return ViewableFile(
-                        found[0],
-                        job.log_path,
-                        "log",
-                        found[1].st_size,
-                        mutable=job.state not in FINISHED_JOB_STATES,
-                    )
+        anchors = [p for p in (booley_pair, job_pair) if p is not None]
+        log_dirs = [job.root / job.record.run_id]
+        if job.root == standalone_job.standalone_jobs_dir(booley_dir):
+            log_dirs.append(standalone_job.standalone_log_root(booley_dir) / job.record.run_id)
+        for scope_logical in log_dirs:
+            if (matched := match_root_relative(Path(job.log_path), scope_logical)) is None:
+                continue
+            scope_resolved = _resolve_scope(scope_logical, anchors)
+            if scope_resolved is None:
+                continue
+            found = _contained_regular_file(scope_resolved / matched[1], scope_resolved)
+            if found is not None:
+                return ViewableFile(
+                    found[0],
+                    job.log_path,
+                    "log",
+                    found[1].st_size,
+                    mutable=job.state not in FINISHED_JOB_STATES,
+                )
     for artifact in trusted_side_artifacts(job, worktree, registrations, booley_dir):
         if artifact.display_path == wanted:
             return artifact
@@ -397,7 +406,7 @@ def resolve_viewable_file(
 
 def _resolve_transcript_dir(
     jobs: Sequence[JobView], worktree: Path, booley_dir: Path, wanted_dir: str
-) -> tuple[JobView, Path] | None:
+) -> tuple[Path, bool] | None:
     booley_pair = _trusted_root(booley_dir)
     base_anchors = [
         p
@@ -408,13 +417,17 @@ def _resolve_transcript_dir(
         )
         if p is not None
     ]
+    resolved_dir: Path | None = None
+    mutable = False
     for job in jobs:
         if job.transcript_dir and job.transcript_dir == wanted_dir:
-            parent_pair = _trusted_job_root(job.root.parent, booley_dir, booley_pair)
-            anchors = [*base_anchors, *((parent_pair,) if parent_pair is not None else ())]
-            resolved = _resolve_scope(Path(job.transcript_dir), anchors)
-            return None if resolved is None else (job, resolved)
-    return None
+            if job.state not in FINISHED_JOB_STATES:
+                mutable = True
+            if resolved_dir is None:
+                parent_pair = _trusted_job_root(job.root.parent, booley_dir, booley_pair)
+                anchors = [*base_anchors, *((parent_pair,) if parent_pair is not None else ())]
+                resolved_dir = _resolve_scope(Path(job.transcript_dir), anchors)
+    return None if resolved_dir is None else (resolved_dir, mutable)
 
 
 def resolve_and_list_transcript_dir(
@@ -424,7 +437,7 @@ def resolve_and_list_transcript_dir(
     found_dir = _resolve_transcript_dir(jobs, worktree, booley_dir, wanted_dir)
     if found_dir is None:
         return None
-    _, resolved_dir = found_dir
+    resolved_dir, _ = found_dir
     entries: list[tuple[str, int]] = []
     scanned, scan_truncated = 0, False
     try:
@@ -453,16 +466,12 @@ def resolve_transcript_entry(
     found_dir = _resolve_transcript_dir(jobs, worktree, booley_dir, wanted_dir)
     if found_dir is None:
         return None
-    job, resolved_dir = found_dir
+    resolved_dir, mutable = found_dir
     found = _contained_regular_file(resolved_dir / entry, resolved_dir)
     if found is None:
         return None
     return ViewableFile(
-        found[0],
-        str(Path(wanted_dir) / entry),
-        "transcript",
-        found[1].st_size,
-        mutable=job.state not in FINISHED_JOB_STATES,
+        found[0], str(Path(wanted_dir) / entry), "transcript", found[1].st_size, mutable=mutable
     )
 
 

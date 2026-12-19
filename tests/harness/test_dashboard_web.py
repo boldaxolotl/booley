@@ -2382,6 +2382,102 @@ async def _send_file_response_with_h11(response) -> tuple[int, dict[bytes, bytes
     return status, headers, b"".join(chunks)
 
 
+def _assert_resolver_mutable_flags(world) -> None:
+    from booley.harness.dashboard.jobs import JobView
+    from booley.harness.dashboard.web_files import (
+        resolve_transcript_entry,
+        resolve_viewable_file,
+        trusted_side_artifacts,
+    )
+    from booley.runtime import job_records
+
+    jobs_root, tdir = world.booley / "jobs", world.booley / "shared-transcripts"
+    tdir.mkdir(parents=True)
+    (tdir / "01.md").write_bytes(b"# hi\n")
+    done_art, run_art = world.main / "done.txt", world.main / "running.txt"
+    done_art.write_bytes(b"done\n")
+    run_art.write_bytes(b"run\n")
+    done_log, run_log = jobs_root / "run-done" / "job.log", jobs_root / "run-active" / "job.log"
+    done_log.parent.mkdir(parents=True)
+    run_log.parent.mkdir(parents=True)
+    done_log.write_bytes(b"done log\n")
+    run_log.write_bytes(b"run log\n")
+    done_job = JobView(
+        root=jobs_root,
+        record=job_records.JobRecord(
+            "run-done", "sim", "2026-10-08T10:00:00Z", 60, argv=[], status="done", exit_code=0
+        ),
+        state="completed",
+        log_path=str(done_log),
+        transcript_dir=str(tdir),
+        artifacts=(str(done_art),),
+    )
+    active_job = JobView(
+        root=jobs_root,
+        record=job_records.JobRecord(
+            "run-active", "sim", "2026-10-08T09:59:00Z", 60, argv=[], status="running"
+        ),
+        state="running",
+        log_path=str(run_log),
+        transcript_dir=str(tdir),
+        artifacts=(str(run_art),),
+    )
+    done_f = resolve_viewable_file([done_job], world.main, (), world.booley, str(done_log))
+    active_f = resolve_viewable_file([active_job], world.main, (), world.booley, str(run_log))
+    assert done_f is not None and done_f.mutable is False
+    assert active_f is not None and active_f.mutable is True
+    assert trusted_side_artifacts(done_job, world.main, (), world.booley)[0].mutable is False
+    assert trusted_side_artifacts(active_job, world.main, (), world.booley)[0].mutable is True
+    tr_done = resolve_transcript_entry([done_job], world.main, world.booley, str(tdir), "01.md")
+    tr_shared = resolve_transcript_entry(
+        [done_job, active_job], world.main, world.booley, str(tdir), "01.md"
+    )
+    assert tr_done is not None and tr_done.mutable is False
+    assert tr_shared is not None and tr_shared.mutable is True
+
+
+def _assert_file_raw_response_framing(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import tempfile
+
+    from starlette.responses import FileResponse
+
+    from booley.harness.dashboard.web_files import ViewableFile, file_raw_response
+
+    snap_tmp = tmp_path / "snap-tmp"
+    snap_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
+    for mode in ("append", "truncate"):
+        live = tmp_path / f"live-mutable-{mode}.log"
+        initial = b"initial-data\n" * 100
+        live.write_bytes(initial)
+        resp = file_raw_response(
+            ViewableFile(live, str(live), "log", mutable=True), download=False
+        )
+        assert isinstance(resp, FileResponse) and type(resp) is not FileResponse
+        assert len(list(snap_tmp.iterdir())) == 1
+        if mode == "append":
+            with live.open("ab") as fh:
+                fh.write(b"appended-tail\n")
+        else:
+            live.write_bytes(b"short\n")
+        status, headers, body = asyncio.run(_send_file_response_with_h11(resp))
+        assert status == 200 and headers.get(b"content-length") == str(len(body)).encode()
+        assert body == initial and list(snap_tmp.iterdir()) == []
+
+    static = tmp_path / "live-finished.log"
+    static.write_bytes(b"initial-data\n")
+    resp_static = file_raw_response(
+        ViewableFile(static, str(static), "log", mutable=False), download=False
+    )
+    assert type(resp_static) is FileResponse and list(snap_tmp.iterdir()) == []
+    updated = b"initial-data\nupdated-before-send\n"
+    static.write_bytes(updated)
+    status, headers, body = asyncio.run(_send_file_response_with_h11(resp_static))
+    assert status == 200 and headers.get(b"content-length") == str(len(updated)).encode()
+    assert body == updated and list(snap_tmp.iterdir()) == []
+
+
 def test_file_viewer_bounds_large_files_with_utf8_boundary_and_raw_stream(
     world, tmp_path, monkeypatch
 ):
@@ -2416,36 +2512,8 @@ def test_file_viewer_bounds_large_files_with_utf8_boundary_and_raw_stream(
         assert r_raw.headers.get("accept-ranges") == "bytes"
         assert r_raw.content == payload
 
-    import asyncio
-    import tempfile
-
-    from starlette.responses import FileResponse
-
-    from booley.harness.dashboard.web_files import ViewableFile, file_raw_response
-
-    snap_tmp = tmp_path / "snap-tmp"
-    snap_tmp.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
-    for mutable in (True, False):
-        for mode in ("append", "truncate"):
-            live = tmp_path / f"live-{mutable}-{mode}.log"
-            initial = b"initial-data\n" * 100
-            live.write_bytes(initial)
-            resp = file_raw_response(
-                ViewableFile(live, str(live), "log", mutable=mutable), download=False
-            )
-            assert isinstance(resp, FileResponse)
-            if mutable:
-                if mode == "append":
-                    with live.open("ab") as fh:
-                        fh.write(b"appended-tail\n")
-                else:
-                    live.write_bytes(b"short\n")
-            status, headers, body = asyncio.run(_send_file_response_with_h11(resp))
-            assert status == 200
-            assert headers.get(b"content-length") == str(len(body)).encode()
-            assert body == initial
-            assert list(snap_tmp.iterdir()) == []
+    _assert_file_raw_response_framing(tmp_path, monkeypatch)
+    _assert_resolver_mutable_flags(world)
 
 
 @pytest.mark.parametrize(
@@ -2658,6 +2726,50 @@ def test_file_viewer_rejects_symlink_artifacts_and_ancestors(world, tmp_path, mo
             params={"worktree": str(world.main), "path": str(in_root_sym), "raw": "1"},
         )
         assert ok_raw.status_code == 200 and ok_raw.content == b"IN_ROOT_OK\n"
+
+    from booley.harness.dashboard.jobs import JobView
+    from booley.harness.dashboard.web_files import resolve_viewable_file, trusted_side_artifacts
+    from booley.runtime import job_records
+
+    jobs_root = world.booley / "jobs"
+    other_secret = world.booley / "config" / "secret.txt"
+    other_secret.parent.mkdir(parents=True, exist_ok=True)
+    other_secret.write_bytes(b"OTHER_BOOLEY_SECRET\n")
+    log_dir = jobs_root / "run-log-escape"
+    log_dir.mkdir(parents=True)
+    log_sym = log_dir / "job.log"
+    symlink_or_skip(log_sym, other_secret)
+    escape_log_job = JobView(
+        root=jobs_root,
+        record=job_records.JobRecord(
+            "run-log-escape",
+            "sim",
+            "2026-10-08T10:00:00Z",
+            60,
+            argv=[],
+            status="done",
+            exit_code=0,
+        ),
+        state="done",
+        log_path=str(log_sym),
+    )
+    assert (
+        resolve_viewable_file([escape_log_job], world.main, (), world.booley, str(log_sym)) is None
+    )
+
+    bad_scope = world.booley / "build" / "flow-reports" / "sim" / "run-scope-sym"
+    bad_scope.parent.mkdir(parents=True, exist_ok=True)
+    symlink_or_skip(bad_scope, other_secret.parent, target_is_directory=True)
+    escape_scope_job = JobView(
+        root=jobs_root,
+        record=job_records.JobRecord(
+            "run-scope-sym", "sim", "2026-10-08T10:00:00Z", 60, argv=[], status="done", exit_code=0
+        ),
+        state="done",
+        report_path=bad_scope / "report.json",
+        artifacts=(str(bad_scope / "secret.txt"),),
+    )
+    assert trusted_side_artifacts(escape_scope_job, world.main, (), world.booley) == ()
 
 
 def test_file_viewer_refuses_files_through_symlinked_booley_dir(tmp_path, monkeypatch):
