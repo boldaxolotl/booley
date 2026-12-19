@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -72,7 +71,6 @@ from .model import (
     aggregate_grade,
     grade_observations,
 )
-from .own_run_directory import plans_own_run_directory
 from .planning import manifest_digest, verify_workload
 from .pre_sim_collection import collect_pre_sim_firings
 from .pre_sim_evidence import (
@@ -81,27 +79,17 @@ from .pre_sim_evidence import (
     encode_pre_sim_firing,
     pre_sim_reference,
 )
-from .project_writes import ProjectWriteWatch
 from .record_paths import attempt_directory_name
 from .resume import ValidatedResumeManifest
 from .run_directory import (
     RunDirectory,
-    discard_run_directory,
     expand_run_directory,
     literal_run_path,
-    mark_run_directory_kept,
     require_literal_run_directory,
     target_run_key,
 )
-from .run_directory_retention import (
-    KeptRunDirectories,
-    keeps_run_directories,
-    retire_kept_run_directories,
-)
 from .scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt, work_item_label
 from .test_run_binding import observation_test_runs
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,8 +163,6 @@ class NewSimulationRecordRunRequest(NewSimulationRecordPreviewRequest):
     invocation_directory: Path
     admission: AdmissionContext
     pre_sim_firing_published: Callable[[tuple[str, str, str, int]], None] | None = None
-    # The run directories this run keeps, so cancelling the run can remove them.
-    kept_directories: KeptRunDirectories | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -419,17 +405,10 @@ class SimulationRecord:
             if observer is not None:
                 observer(key)
 
-        kept = KeptRunDirectories()
-        request = replace(request, pre_sim_firing_published=record_firing, kept_directories=kept)
+        request = replace(request, pre_sim_firing_published=record_firing)
         store, manifest, opened_checkpoint = self._open_simulation_record(request)
         with store.mutation_lock():
-            try:
-                outcome = self._run_locked(store, manifest, request, opened_checkpoint)
-            except BaseException as exc:
-                cancelled = isinstance(exc, KeyboardInterrupt | SimulationRecordCancellationError)
-                if cancelled or request.admission.cancellation():
-                    kept.remove_all()  # a cancelled run keeps none of its directories
-                raise
+            outcome = self._run_locked(store, manifest, request, opened_checkpoint)
         return replace(
             outcome,
             producer_invocation_directory=request.invocation_directory.absolute(),
@@ -461,10 +440,8 @@ class SimulationRecord:
     ) -> SimulationRecordOutcome:
         self._raise_if_cancelled(request)
         with self._checkpoint_session(store, manifest, recovery, request.project_root):
-            warnings = (
-                *request.plan.diagnostics,
-                *self._run_pending(store, manifest, recovery, request),
-            )
+            self._run_pending(store, manifest, recovery, request)
+        warnings = request.plan.diagnostics
         self._raise_if_cancelled(request)
         final = _recover_final_checkpoint(store, manifest)
         target = cast(Mapping[str, str], manifest.document["target"])
@@ -628,12 +605,14 @@ class SimulationRecord:
         manifest: SimulationRecordManifest,
         recovery: CheckpointRecovery,
         request: NewSimulationRecordRunRequest,
-    ) -> tuple[str, ...]:
+    ) -> None:
         project_root = request.project_root
         paths = BooleyPaths.for_checkout(project_root)
         project_data = paths.checkout_dir
         main_dir = paths.common_dir  # records are Common Booley State
-        _clean_up_earlier_runs(manifest, recovery, project_root, project_data, main_dir)
+        recover_interrupted_attempts(
+            manifest, recovery.interrupted_attempts, project_data, main_booley_dir=main_dir
+        )
         items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
         by_id = {cast(str, item["work_item_id"]): item for item in items}
         invocation = _invocation_number(request.invocation_directory)
@@ -647,12 +626,6 @@ class SimulationRecord:
         self._raise_if_cancelled(request)
         self._expect_builds(request.admission, store, pending)
         flow_claim = self._flow_claim
-        watch = ProjectWriteWatch.begin(
-            manifest,
-            pending,
-            project_root,
-            (project_data, main_dir, store.root, request.invocation_directory),
-        )
         for phase in _scheduling_phases(pending):
             # The scheduler borrows the Flow's outer permit once per capacity.
             capacity = SimulationRecordCapacity(
@@ -664,21 +637,13 @@ class SimulationRecord:
                 else lambda item: flow_claim.item_claim(store.root, manifest, item),
             )
             scheduler = self._scheduler(
-                capacity, store, manifest, project_root, invocation, request, watch
+                capacity, store, manifest, project_root, invocation, request
             )
             scheduler.run(phase)
             self._raise_if_cancelled(request)
-        return () if watch is None else watch.warnings()
 
     def _scheduler(
-        self,
-        capacity,
-        store,
-        manifest,
-        project_root,
-        invocation,
-        request,
-        watch: ProjectWriteWatch | None,
+        self, capacity, store, manifest, project_root, invocation, request
     ) -> BoundedSimulationRecordScheduler:
         def execute(attempt: ScheduledAttempt, child_id: str | None) -> None:
             self._execute_scheduled(store, manifest, attempt, invocation, request, child_id)
@@ -686,7 +651,7 @@ class SimulationRecord:
         return BoundedSimulationRecordScheduler(
             capacity,
             allocate=lambda item: self._allocate_scheduled(store, manifest, project_root, item),
-            execute=execute if watch is None else watch.timed(execute),
+            execute=execute,
             prepare_child=lambda attempt, child_id: self._prepare_child(
                 store, manifest, attempt, invocation, request, child_id
             ),
@@ -761,42 +726,24 @@ class SimulationRecord:
         any other, naming the kill; its lane takes the next item.
         """
         work_item = attempt.item
-        own = _scheduled_own_directory(store, manifest, request, attempt)
-        marked = False
-        try:
-            result = self._execute_item(
-                store, manifest, attempt, invocation, request, child_execution_id
-            )
-            passed = (
-                result.document["grade"] == "pass"
-                and not _has_error_diagnostic(result)
-                and not work_item_limit_oom_killed()
-            )
-            if not passed:
-                result = _with_oom_kill_reason(result)
-            if self._flow_claim is not None:
-                # The item's shared build is settled; the last one frees the Flow's reservation.
-                self._flow_claim.settle(store.root, work_item)
-                self._flow_claim.release(store.root)
-            raise_if_cancelled_before_publication()
-            note_final_work_item_oom_kill(work_item_label(work_item), passed=passed)
-            _verify_result_identity(manifest, attempt, result)
-            if own is not None and keeps_run_directories(manifest):
-                marked = mark_run_directory_kept(
-                    own.run,
-                    own.identity,
-                    target=own.target,
-                    failed=not passed,
-                    invocation=store.root.parents[2],
-                )
-                if marked:
-                    result = _with_kept_directory(result, own.run.path.resolve())
-                    if request.kept_directories is not None:  # before publication: a cancel there
-                        request.kept_directories.add(own.run, own.identity)  # still removes it
-            self._publish_attempt(store, manifest, attempt, result)
-        finally:
-            if own is not None and not marked:
-                _discard_quietly(own)
+        result = self._execute_item(
+            store, manifest, attempt, invocation, request, child_execution_id
+        )
+        passed = (
+            result.document["grade"] == "pass"
+            and not _has_error_diagnostic(result)
+            and not work_item_limit_oom_killed()
+        )
+        if not passed:
+            result = _with_oom_kill_reason(result)
+        if self._flow_claim is not None:
+            # The item's shared build is settled; the last one frees the Flow's reservation.
+            self._flow_claim.settle(store.root, work_item)
+            self._flow_claim.release(store.root)
+        raise_if_cancelled_before_publication()
+        note_final_work_item_oom_kill(work_item_label(work_item), passed=passed)
+        _verify_result_identity(manifest, attempt, result)
+        self._publish_attempt(store, manifest, attempt, result)
 
     def _publish_attempt(
         self,
@@ -883,21 +830,6 @@ def _invocation_number(directory: Path) -> int:
         raise SimulationRecordIntegrityError(
             "record invocation directory must end in a numeric id"
         ) from exc
-
-
-def _clean_up_earlier_runs(
-    manifest: SimulationRecordManifest,
-    recovery: CheckpointRecovery,
-    project_root: Path,
-    project_data: Path,
-    main_dir: Path,
-) -> None:
-    """Before scheduling, clean up after this record's interrupted attempts and older runs."""
-    recover_interrupted_attempts(
-        manifest, recovery.interrupted_attempts, project_data, main_booley_dir=main_dir
-    )
-    if keeps_run_directories(manifest):
-        retire_kept_run_directories(manifest, project_root)
 
 
 def _verify_result_identity(
@@ -1018,44 +950,7 @@ def _scheduled_collision_key(
     ).collision_key
 
 
-@dataclass(frozen=True, slots=True)
-class _OwnDirectory:
-    """The own run directory of one attempt, which the coordinator keeps or discards."""
-
-    run: RunDirectory
-    identity: dict[str, str]
-    target: str
-
-
-def _scheduled_own_directory(
-    store: SimulatorBundleStore,
-    manifest: SimulationRecordManifest,
-    request: NewSimulationRecordRunRequest,
-    attempt: ScheduledAttempt,
-) -> _OwnDirectory | None:
-    """The attempt's own run directory, or ``None`` when the record plans no such directory."""
-    if not plans_own_run_directory(manifest):
-        return None
-    work_item_id = cast(str, attempt.item["work_item_id"])
-    run = _scheduled_run_directory(
-        store, manifest, request.project_root, work_item_id, attempt.attempt_id, attempt.ordinal
-    )
-    identity = {
-        "simulation_record_id": cast(str, manifest.document["simulation_record_id"]),
-        "work_item_id": work_item_id,
-        "attempt_id": attempt.attempt_id,
-    }
-    return _OwnDirectory(
-        run, identity, cast(Mapping[str, str], manifest.document["target"])["selector"]
-    )
-
-
 _MAX_OBSERVATION_REASON_CHARS = 1536  # the bound of ``observation_document``'s reason
-
-
-def _with_kept_directory(result: SimulationResult, path: Path) -> SimulationResult:
-    """*result* with the optional ``kept_run_directory`` field naming *path*."""
-    return SimulationResult({**result.document, "kept_run_directory": str(path)})
 
 
 def _is_error_diagnostic(item: object) -> bool:
@@ -1137,14 +1032,6 @@ def _led_by_kill(observation: Mapping[str, FrozenJson], kill: str) -> Mapping[st
     room = _MAX_OBSERVATION_REASON_CHARS - len(kill) - 1
     reason = f"{kill}\n{original[-room:]}" if original else kill
     return {**observation, "detail": {**detail, "reason": reason}}
-
-
-def _discard_quietly(own: _OwnDirectory) -> None:
-    """Remove an attempt's directory nothing kept; a failure never replaces the real error."""
-    try:
-        discard_run_directory(own.run, own.identity)
-    except (OSError, ValueError, SimulationRecordIntegrityError) as exc:
-        logger.warning("cannot remove the run directory %s: %s", own.run.path, exc)
 
 
 def _new_preview(request: NewSimulationRecordPreviewRequest) -> NewSimulationRecordPreview:
@@ -1419,8 +1306,6 @@ def collected_result_facts(
             "result": reference,
             "finished_at": document["finished_at"],
         }
-        if "kept_run_directory" in document:
-            entry["kept_run_directory"] = document["kept_run_directory"]
         consumed.append(entry)
         results = result_observations(document)
         observations.extend(_observation_facts(recovered.work_item_id, item, digest, results))
