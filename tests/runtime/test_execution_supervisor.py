@@ -22,7 +22,9 @@ if sys.platform != "linux":
 import pty
 
 from tests.execution_test_support import (
+    non_zombie_alive,
     runtime_env,
+    setsid_leader_command,
     start_supervisor_with_detached_descendant,
     wait_for,
 )
@@ -207,12 +209,7 @@ def test_cancellation_before_start_never_launches_the_command(
     assert payload["leader"] is None
 
 
-def _non_zombie_alive(pid: int) -> bool:
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except OSError:
-        return False
-    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+_non_zombie_alive = non_zombie_alive
 
 
 def test_cancellation_reaps_descendant_that_created_a_new_session(
@@ -337,23 +334,7 @@ def test_supervisor_refreshes_reaper_heartbeat_during_cancellation(
         supervisor.wait(timeout=hang_guard_s())
 
 
-def _setsid_leader_command(descendant_pid_file: Path) -> list[str]:
-    descendant_script = (
-        "import os,signal,time\n"
-        "from pathlib import Path\n"
-        "signal.signal(signal.SIGINT,signal.SIG_IGN)\n"
-        f"pid_file = Path({str(descendant_pid_file)!r})\n"
-        "pending = pid_file.with_suffix('.tmp')\n"
-        "pending.write_text(str(os.getpid()),encoding='utf-8')\n"
-        "pending.replace(pid_file)\n"
-        "time.sleep(120)\n"
-    )
-    leader_script = (
-        "import subprocess,sys,time\n"
-        f"subprocess.Popen([sys.executable,'-c',{descendant_script!r}],start_new_session=True)\n"
-        "time.sleep(120)\n"
-    )
-    return [sys.executable, "-c", leader_script]
+_setsid_leader_command = setsid_leader_command
 
 
 def _wait_pid_exit(pid: int, *, timeout_s: float) -> int:
@@ -791,21 +772,84 @@ def _recorded_pids(tmp_path: Path) -> dict[str, int]:
     }
 
 
-@pytest.mark.parametrize("ending", ["exited", "cancelled", "force_cancelled", "stdin_eof"])
+def _start_attach_watcher(
+    execution_id: ExecutionId, env: dict[str, str]
+) -> subprocess.Popen[bytes]:
+    attach = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "booley.runtime.execution_supervisor",
+            "attach",
+            "--execution-id",
+            execution_id,
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert attach.stdout is not None and attach.stdin is not None
+    ready, _, _ = select.select([attach.stdout], [], [], hang_guard_s())
+    ready_line = attach.stdout.readline() if ready else b""
+    assert ready_line == b"ready\n", f"attach did not report ready (code={attach.poll()})"
+    return attach
+
+
+def _close_attach_watcher(attach: subprocess.Popen[bytes] | None) -> None:
+    if attach is None:
+        return
+    for stream in (attach.stdin, attach.stdout, attach.stderr):
+        if stream is not None and not stream.closed:
+            stream.close()
+    if attach.poll() is None:
+        attach.kill()
+    attach.wait(timeout=hang_guard_s())
+
+
+def _trigger_attachment_ending(
+    ending: str,
+    paths: ExecutionPaths,
+    supervisor: subprocess.Popen[str],
+    attach: subprocess.Popen[bytes] | None,
+) -> int:
+    if ending == "cancelled":
+        request_cancellation(paths)
+        return 130
+    if ending == "force_cancelled":
+        request_cancellation(paths, force=True)
+        return 130
+    if ending == "stdin_eof":
+        assert supervisor.stdin is not None
+        supervisor.stdin.close()
+        return 143
+    if ending == "attach_eof":
+        assert attach is not None and attach.stdin is not None
+        attach.stdin.close()
+        return 143
+    return 0
+
+
+@pytest.mark.parametrize(
+    "ending", ["exited", "cancelled", "force_cancelled", "stdin_eof", "attach_eof"]
+)
 def test_released_worker_outlives_the_attachment(
     tmp_path: Path, execution: _Execution, ending: str
 ) -> None:
     """A detached worker and its adopted grandchild survive; every other descendant ends."""
     booley_dir, execution_id, paths = execution.booley_dir, execution.id, execution.paths
     command = _write_scenario(tmp_path, exit_after_ready=ending == "exited")
+    env = runtime_env(booley_dir, execution_id)
+    attach = _start_attach_watcher(execution_id, env) if ending == "attach_eof" else None
+    extra = ("--attach-channel",) if ending == "attach_eof" else ()
     # Kept on Popen: the test cancels and waits on the supervisor itself.
     supervisor = subprocess.Popen(
-        _supervisor_argv(execution_id, command, "--grace-seconds", str(scaled(0.1))),
+        _supervisor_argv(execution_id, command, "--grace-seconds", str(scaled(0.1)), *extra),
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         text=True,
-        env=runtime_env(booley_dir, execution_id),
+        env=env,
     )
     try:
         wait_for(
@@ -818,14 +862,7 @@ def test_released_worker_outlives_the_attachment(
         assert len(_recorded_pids(tmp_path)) == len(_RELEASED_PROCESSES), (
             f"supervisor exited before processes became ready: {supervisor.returncode}"
         )
-        if ending == "cancelled":
-            request_cancellation(paths)
-        elif ending == "force_cancelled":
-            request_cancellation(paths, force=True)
-        elif ending == "stdin_eof":
-            assert supervisor.stdin is not None
-            supervisor.stdin.close()
-        expected = 0 if ending == "exited" else 143 if ending == "stdin_eof" else 130
+        expected = _trigger_attachment_ending(ending, paths, supervisor, attach)
         assert supervisor.wait(timeout=hang_guard_s()) == expected
 
         pids = _recorded_pids(tmp_path)
@@ -851,6 +888,7 @@ def test_released_worker_outlives_the_attachment(
         assert (record["state"], record["tree_terminal"]) == ("terminal", True)
         assert record["exit_code"] == expected
     finally:
+        _close_attach_watcher(attach)
         if supervisor.stdin is not None and not supervisor.stdin.closed:
             supervisor.stdin.close()
         if supervisor.poll() is None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import logging
 import os
 import select
 import signal
@@ -48,9 +49,16 @@ _POLL_SECONDS = 0.02
 _CANCEL_POLL_MS = 100
 _FORCE_REAP_SECONDS = 5.0
 _EXECUTION_HEARTBEAT_SECONDS = 0.25
-_ATTACH_CONNECT_TIMEOUT_S = 15.0
+_MAX_ATTACH_BUFFER_BYTES = 65536
 _POLLRDHUP = getattr(select, "POLLRDHUP", 0)
-_STDIN_EOF_EVENTS = select.POLLHUP | select.POLLERR | select.POLLNVAL | _POLLRDHUP
+_STDIN_EOF_EVENTS = (
+    getattr(select, "POLLHUP", 0)
+    | getattr(select, "POLLERR", 0)
+    | getattr(select, "POLLNVAL", 0)
+    | _POLLRDHUP
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -72,14 +80,16 @@ def _capture_runtime_signals(pending: _RuntimeSignals):
     wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
     signals = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]
     previous = {signum: signal.getsignal(signum) for signum in [*signals, signal.SIGCHLD]}
-    previous_wakeup = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+    previous_wakeup: int | None = None
     try:
+        previous_wakeup = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
         signal.signal(signal.SIGCHLD, _noop_sigchld)
         for signum in signals:
             signal.signal(signum, pending.receive)
         yield wake_r
     finally:
-        signal.set_wakeup_fd(previous_wakeup)
+        if previous_wakeup is not None:
+            signal.set_wakeup_fd(previous_wakeup)
         for signum, handler in previous.items():
             signal.signal(signum, handler)
         os.close(wake_r)
@@ -101,8 +111,8 @@ def _attach_address(execution_id: ExecutionId) -> str:
 
 def _peer_uid_matches(sock: socket.socket) -> bool:
     so_peercred = getattr(socket, "SO_PEERCRED", 17)
-    creds = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
-    _pid, uid, _gid = struct.unpack("3i", creds)
+    creds = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("iII"))
+    _pid, uid, _gid = struct.unpack("iII", creds)
     return uid == os.getuid()
 
 
@@ -178,6 +188,8 @@ class _AttachChannel:
                 self.disconnected = True
                 return
             self._buf.extend(chunk)
+            if len(self._buf) >= _MAX_ATTACH_BUFFER_BYTES:
+                return
 
     def close(self) -> None:
         if self.sock is not None:
@@ -200,31 +212,44 @@ def _connect_attach(execution_id: ExecutionId) -> _AttachChannel | None:
     return _AttachChannel(sock=sock)
 
 
-def _accept_attach_peer(
-    server: socket.socket, *, timeout_s: float = _ATTACH_CONNECT_TIMEOUT_S
-) -> tuple[socket.socket | None, bytearray]:
+def _accept_attach_peer(server: socket.socket) -> tuple[socket.socket | None, bytearray]:
     poller = select.poll()
     poller.register(0, select.POLLIN | _POLLRDHUP)
     poller.register(server.fileno(), select.POLLIN)
     buffered = bytearray()
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-        events = dict(poller.poll(remaining_ms))
+    while True:
+        events = dict(poller.poll())
         stdin_ev = events.get(0, 0)
         if stdin_ev & select.POLLIN:
-            chunk = os.read(0, 4096)
+            try:
+                chunk = os.read(0, 4096)
+            except OSError:
+                return None, buffered
             if not chunk:
                 return None, buffered
-            buffered.extend(chunk)
+            if len(buffered) < _MAX_ATTACH_BUFFER_BYTES:
+                buffered.extend(chunk[: _MAX_ATTACH_BUFFER_BYTES - len(buffered)])
         elif stdin_ev & _STDIN_EOF_EVENTS:
             return None, buffered
         if events.get(server.fileno(), 0) & select.POLLIN:
-            peer, _ = server.accept()
-            if _peer_uid_matches(peer):
+            peer = _try_accept_peer(server)
+            if peer is not None:
                 return peer, buffered
-            peer.close()
-    return None, buffered
+
+
+def _try_accept_peer(server: socket.socket) -> socket.socket | None:
+    try:
+        peer, _ = server.accept()
+    except OSError:
+        return None
+    try:
+        if _peer_uid_matches(peer):
+            return peer
+    except OSError:
+        pass
+    with contextlib.suppress(OSError):
+        peer.close()
+    return None
 
 
 def _relay_attach(peer: socket.socket, buffered: bytearray) -> None:
@@ -467,7 +492,10 @@ def _owned_tree_exit_code(
 def _cancellation_request(paths: ExecutionPaths) -> tuple[str, bool, int] | None:
     if not paths.cancel.exists():
         return None
-    cancel = read_json(paths.cancel)
+    try:
+        cancel = read_json(paths.cancel)
+    except OSError:
+        return None
     if cancel is None:
         return None
     reason = as_str(cancel.get("reason"), "cancelled") or "cancelled"
@@ -631,20 +659,32 @@ def _supervise_connected(
             paths, supervisor, ("transport_lost", False, signal.SIGTERM)
         )
     grouped_tty = tty and os.isatty(0) and hasattr(os, "tcsetpgrp")
-    try:
-        child = subprocess.Popen(command, process_group=0 if grouped_tty else None)
-    except (FileNotFoundError, PermissionError) as exc:
-        return _finish_spawn_failure(paths, supervisor, command[0], exc)
     pending = _RuntimeSignals()
     with _capture_runtime_signals(pending) as wake_r:
-        with _foreground_child(child, enabled=grouped_tty):
-            leader = capture_process_identity(child.pid)
-            running = _execution_record(state="running", supervisor=supervisor, leader=leader)
-            atomic_write_json(paths.record, running)
-            stop = _wait_until_stop(child, paths, channel, pending, wake_r)
-        return _finish_owned_tree(
-            child, paths, supervisor, leader, stop, grace_seconds, channel, pending
-        )
+        try:
+            child = subprocess.Popen(command, process_group=0 if grouped_tty else None)
+        except (FileNotFoundError, PermissionError) as exc:
+            return _finish_spawn_failure(paths, supervisor, command[0], exc)
+        try:
+            with _foreground_child(child, enabled=grouped_tty):
+                leader = capture_process_identity(child.pid)
+                running = _execution_record(state="running", supervisor=supervisor, leader=leader)
+                atomic_write_json(paths.record, running)
+                stop = _wait_until_stop(child, paths, channel, pending, wake_r)
+            return _finish_owned_tree(
+                child, paths, supervisor, leader, stop, grace_seconds, channel, pending
+            )
+        except BaseException:
+            _terminate_tree(
+                child,
+                paths,
+                grace_seconds=grace_seconds,
+                initial_signal=signal.SIGKILL,
+                channel=channel,
+                pending=pending,
+                force=True,
+            )
+            raise
 
 
 def supervise(
@@ -679,8 +719,10 @@ def _foreground_child(child: subprocess.Popen[Any], *, enabled: bool):
     previous = signal.getsignal(signal.SIGTTOU)
     try:
         signal.signal(signal.SIGTTOU, signal.SIG_IGN)
-        with contextlib.suppress(OSError):
+        try:
             os.tcsetpgrp(0, child.pid)
+        except OSError as exc:
+            logger.debug("could not foreground child %s: %s", child.pid, exc)
         yield
     finally:
         with contextlib.suppress(OSError):

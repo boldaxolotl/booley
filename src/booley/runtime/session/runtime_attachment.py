@@ -26,7 +26,13 @@ from booley.runtime.execution_records import (
     gc_terminal_executions,
     read_json,
 )
-from booley.runtime.process_group import new_group_kwargs
+from booley.runtime.process_group import (
+    ProcessGroup,
+    own_process_group,
+    owned_group_kwargs,
+    release_process_group,
+    terminate_process_group,
+)
 from booley.runtime.session import _session_ops
 from booley.runtime.session.session_argv import exec_argv
 from booley.runtime.session_errors import SessionError
@@ -91,11 +97,13 @@ class SupervisedExecutionDriver:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                **new_group_kwargs(),
+                **owned_group_kwargs(),
             )
+            watcher_group = own_process_group(watcher)
             process: subprocess.Popen[Any] | None = None
+            stdout_busy = False
             try:
-                ready_failure = _wait_attach_ready(watcher, pending)
+                ready_failure, stdout_busy = _wait_attach_ready(watcher, watcher_group, pending)
                 if ready_failure is not None:
                     result = ready_failure
                 else:
@@ -103,10 +111,12 @@ class SupervisedExecutionDriver:
                     result = _drive_execution(process, watcher, paths, pending)
             finally:
                 _close_stream(watcher.stdin)
-                _close_stream(watcher.stdout)
                 if process is not None:
                     _stop_transport(process)
-                _stop_transport(watcher)
+                _stop_watcher(watcher, watcher_group)
+                if not stdout_busy:
+                    _close_stream(watcher.stdout)
+                release_process_group(watcher)
         # Outside the signal capture: inspecting a hung Docker must stay interruptible.
         self._report(result)
         return result
@@ -191,8 +201,8 @@ def _close_stream(stream: Any) -> None:
 
 
 def _wait_attach_ready(
-    watcher: subprocess.Popen[bytes], pending: _PendingSignals
-) -> ExecutionResult | None:
+    watcher: subprocess.Popen[bytes], watcher_group: ProcessGroup, pending: _PendingSignals
+) -> tuple[ExecutionResult | None, bool]:
     """Wait for the companion ``attach`` stream to emit ``ready\\n``."""
     line_box: list[bytes] = []
     done = threading.Event()
@@ -201,7 +211,7 @@ def _wait_attach_ready(
         try:
             if watcher.stdout is not None:
                 line_box.append(watcher.stdout.readline())
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             done.set()
@@ -209,25 +219,27 @@ def _wait_attach_ready(
     reader = threading.Thread(target=_read_ready, daemon=True)
     reader.start()
     deadline = time.monotonic() + _ATTACH_READY_TIMEOUT_S
+    result: ExecutionResult | None = None
     try:
         while not done.wait(_WAIT_SLICE_SECONDS):
             if pending.signum is not None:
-                _close_stream(watcher.stdin)
-                return ExecutionResult(128 + pending.signum, "terminal", True, "cancelled")
+                result = ExecutionResult(128 + pending.signum, "terminal", True, "cancelled")
+                break
             if time.monotonic() >= deadline:
-                _close_stream(watcher.stdin)
-                return ExecutionResult(125, "unrecoverable", False, "protocol_unavailable")
-        if pending.signum is not None:
-            _close_stream(watcher.stdin)
-            return ExecutionResult(128 + pending.signum, "terminal", True, "cancelled")
-        if line_box and line_box[0].strip() == b"ready":
-            return None
-        return ExecutionResult(125, "unrecoverable", False, "protocol_unavailable")
+                result = ExecutionResult(125, "unrecoverable", False, "protocol_unavailable")
+                break
+        else:
+            if pending.signum is not None:
+                result = ExecutionResult(128 + pending.signum, "terminal", True, "cancelled")
+            elif not (line_box and line_box[0].strip() == b"ready"):
+                result = ExecutionResult(125, "unrecoverable", False, "protocol_unavailable")
     finally:
+        if result is not None:
+            _close_stream(watcher.stdin)
         if not done.is_set():
-            _stop_transport(watcher)
-            _close_stream(watcher.stdout)
+            _stop_watcher(watcher, watcher_group)
         reader.join(timeout=2.0)
+    return result, reader.is_alive()
 
 
 def _terminal_result(payload: dict[str, Any] | None) -> ExecutionResult | None:
@@ -261,6 +273,15 @@ def _stop_transport(process: subprocess.Popen[Any]) -> None:
             process.terminate()
         with contextlib.suppress(subprocess.TimeoutExpired, OSError):
             process.wait(timeout=2)
+
+
+def _stop_watcher(watcher: subprocess.Popen[Any], group: ProcessGroup) -> None:
+    if watcher.poll() is not None:
+        return
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        watcher.wait(timeout=1)
+    if watcher.poll() is None:
+        terminate_process_group(watcher, group, grace_seconds=2)
 
 
 def _send_cancel(watcher: subprocess.Popen[Any], signum: int, *, force: bool) -> None:
@@ -318,6 +339,20 @@ def _await_terminal_record(paths: ExecutionPaths, deadline: float) -> ExecutionR
         time.sleep(_WAIT_SLICE_SECONDS)
 
 
+def _check_absent_record_after_exit(
+    watcher: subprocess.Popen[Any], paths: ExecutionPaths
+) -> ExecutionResult:
+    _close_stream(getattr(watcher, "stdin", None))
+    if watcher.poll() is None:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            watcher.wait(timeout=2.0)
+    payload, _readable = _read_execution_record(paths)
+    result = _terminal_result(payload)
+    if result is not None:
+        return result
+    return ExecutionResult(125, "unrecoverable", False, "protocol_unavailable")
+
+
 def _drive_execution(
     process: subprocess.Popen[Any],
     watcher: subprocess.Popen[Any],
@@ -338,13 +373,17 @@ def _drive_execution(
 
     now = time.monotonic()
     state.forward(watcher, pending, now)
-    if pending.signum is None:
-        payload, record_readable = _read_execution_record(paths)
+    payload, record_readable = _read_execution_record(paths)
+    if pending.signum is not None:
+        if payload is None and record_readable:
+            _close_stream(getattr(watcher, "stdin", None))
+            return ExecutionResult(128 + pending.signum, "terminal", True, "cancelled")
+    else:
         result = _terminal_result(payload)
         if result is not None:
             return result
         if payload is None and record_readable:
-            return ExecutionResult(125, "unrecoverable", False, "protocol_unavailable")
+            return _check_absent_record_after_exit(watcher, paths)
         _close_stream(getattr(watcher, "stdin", None))
         state.recovery_started = state.recovery_started or now
 

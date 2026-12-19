@@ -17,6 +17,7 @@ import pytest
 from booley.runtime import execution_records, job_slots
 from booley.runtime.pid import RUNNING, UNKNOWN, ProcessIdentity, observe_process
 from booley.runtime.session import runtime_attachment
+from tests.execution_test_support import non_zombie_alive, setsid_leader_command
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sharing_error_support import hold_opens
 from tests.time_budget import hang_guard_s
@@ -467,14 +468,6 @@ raise SystemExit(child.wait())
 """
 
 
-def _non_zombie_alive(pid: int) -> bool:
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except OSError:
-        return False
-    return stat.rsplit(")", 1)[1].split()[0] != "Z"
-
-
 def _install_run_transport_proxy(monkeypatch: pytest.MonkeyPatch, pid_file: Path) -> None:
     real_exec_argv = runtime_attachment.exec_argv
 
@@ -495,47 +488,36 @@ def test_abrupt_transport_termination_triggers_stdin_eof_cleanup(
     wrapper_pid_file = tmp_path / "wrapper.pid"
     descendant_pid_file = tmp_path / "descendant.pid"
     _install_run_transport_proxy(monkeypatch, wrapper_pid_file)
-
-    descendant_script = (
-        "import os,signal,time\n"
-        "from pathlib import Path\n"
-        "signal.signal(signal.SIGINT,signal.SIG_IGN)\n"
-        f"pid_file = Path({str(descendant_pid_file)!r})\n"
-        "pending = pid_file.with_suffix('.tmp')\n"
-        "pending.write_text(str(os.getpid()),encoding='utf-8')\n"
-        "pending.replace(pid_file)\n"
-        "time.sleep(120)\n"
-    )
-    leader_script = (
-        "import subprocess,sys,time\n"
-        f"subprocess.Popen([sys.executable,'-c',{descendant_script!r}],start_new_session=True)\n"
-        "time.sleep(120)\n"
-    )
+    leader_script = setsid_leader_command(descendant_pid_file)[2]
+    stop = threading.Event()
 
     def kill_transport() -> None:
         deadline = time.monotonic() + hang_guard_s()
-        while time.monotonic() < deadline:
+        while not stop.is_set() and time.monotonic() < deadline:
             if wrapper_pid_file.exists() and descendant_pid_file.exists():
                 wrapper_pid = int(wrapper_pid_file.read_text(encoding="utf-8"))
                 os.kill(wrapper_pid, signal.SIGKILL)
                 return
-            time.sleep(0.01)
+            stop.wait(0.01)
 
     killer = threading.Thread(target=kill_transport, daemon=True)
     killer.start()
+    descendant_alive_after: bool | None = None
     try:
         result = _attach(project, leader_script)
+        descendant_pid = int(descendant_pid_file.read_text(encoding="utf-8"))
+        descendant_alive_after = non_zombie_alive(descendant_pid)
     finally:
+        stop.set()
         killer.join(timeout=hang_guard_s())
         if descendant_pid_file.exists():
             desc_pid = int(descendant_pid_file.read_text(encoding="utf-8"))
-            if _non_zombie_alive(desc_pid):
+            if non_zombie_alive(desc_pid):
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(desc_pid, signal.SIGKILL)
 
     assert result == runtime_attachment.ExecutionResult(143, "terminal", True, "transport_lost")
-    descendant_pid = int(descendant_pid_file.read_text(encoding="utf-8"))
-    assert not _non_zombie_alive(descendant_pid)
+    assert descendant_alive_after is False
     executions = project / ".booley" / "common" / ".runtime" / "executions"
     assert list(executions.glob("*/attachment-heartbeat")) == []
     assert list(executions.glob("*/cancel.json")) == []
@@ -554,27 +536,82 @@ def test_terminal_ctrl_c_hitting_transport_still_cancels_cleanly(
         f"open({str(ready)!r}, 'w').close()\n"
         "time.sleep(120)\n"
     )
+    stop = threading.Event()
 
     def interrupt_both() -> None:
         deadline = time.monotonic() + hang_guard_s()
-        while time.monotonic() < deadline:
+        while not stop.is_set() and time.monotonic() < deadline:
             if wrapper_pid_file.exists() and ready.exists():
                 wrapper_pid = int(wrapper_pid_file.read_text(encoding="utf-8"))
-                os.kill(wrapper_pid, signal.SIGINT)
                 os.kill(os.getpid(), signal.SIGINT)
+                os.kill(wrapper_pid, signal.SIGINT)
                 return
-            time.sleep(0.01)
+            stop.wait(0.01)
 
     interrupter = threading.Thread(target=interrupt_both, daemon=True)
     interrupter.start()
-    result = _attach(project, script)
-    interrupter.join(timeout=hang_guard_s())
+    try:
+        result = _attach(project, script)
+    finally:
+        stop.set()
+        interrupter.join(timeout=hang_guard_s())
 
     assert result == runtime_attachment.ExecutionResult(0, "terminal", True, "cancelled")
     assert caplog.records == []
     executions = project / ".booley" / "common" / ".runtime" / "executions"
     assert list(executions.glob("*/attachment-heartbeat")) == []
     assert list(executions.glob("*/cancel.json")) == []
+
+
+def test_sigint_before_supervisor_starts_cancels_without_recovery_timeout(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    real_exec_argv = runtime_attachment.exec_argv
+    pid_file = tmp_path / "transport.pid"
+
+    def prestart_exit_argv(container: str, command: list[str], **kwargs):
+        if "run" in command and "attach" not in command:
+            script = (
+                "import os,signal,time\n"
+                "from pathlib import Path\n"
+                "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+                f"p = Path({str(pid_file)!r})\n"
+                "p.with_suffix('.tmp').write_text(str(os.getpid()), encoding='utf-8')\n"
+                "p.with_suffix('.tmp').replace(p)\n"
+                "time.sleep(30)\n"
+            )
+            return [sys.executable, "-c", script]
+        return real_exec_argv(container, command, **kwargs)
+
+    monkeypatch.setattr(  # boundary: docker exec client killed before supervisor starts
+        runtime_attachment, "exec_argv", prestart_exit_argv
+    )
+    stop = threading.Event()
+
+    def send_sigint() -> None:
+        deadline = time.monotonic() + hang_guard_s()
+        while not stop.is_set() and time.monotonic() < deadline:
+            if pid_file.exists():
+                transport_pid = int(pid_file.read_text(encoding="utf-8"))
+                os.kill(os.getpid(), signal.SIGINT)
+                os.kill(transport_pid, signal.SIGINT)
+                return
+            stop.wait(0.01)
+
+    interrupter = threading.Thread(target=send_sigint, daemon=True)
+    interrupter.start()
+    t0 = time.monotonic()
+    try:
+        result = _attach(project, "pass")
+    finally:
+        stop.set()
+        interrupter.join(timeout=hang_guard_s())
+
+    assert result == runtime_attachment.ExecutionResult(
+        128 + signal.SIGINT, "terminal", True, "cancelled"
+    )
+    assert time.monotonic() - t0 < runtime_attachment._RECOVERY_LIMIT_SECONDS / 2
+    assert caplog.records == []
 
 
 def test_normal_execution_writes_no_heartbeat_and_reads_record_once(

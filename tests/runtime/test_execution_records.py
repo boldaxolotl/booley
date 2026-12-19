@@ -364,6 +364,15 @@ def test_gc_keeps_record_whose_read_outlasts_sharing_budget(tmp_path: Path, monk
     assert paths.record.exists()
 
 
+def test_gc_removes_legacy_terminal_record_with_retired_protocol_files(tmp_path: Path) -> None:
+    _old_terminal(tmp_path, _EXEC_ID)
+    paths = execution_paths(_EXEC_ID, booley_dir=tmp_path)
+    (paths.root / "attachment-heartbeat").write_text('{"generation": 1}\n', encoding="utf-8")
+    (paths.root / "force-cancel").write_text("", encoding="utf-8")
+    assert gc_terminal_executions(tmp_path) == [_EXEC_ID]
+    assert not paths.root.exists()
+
+
 def test_cancellation_request_is_rewritten_when_the_cancel_read_stays_held(
     tmp_path: Path, monkeypatch
 ) -> None:

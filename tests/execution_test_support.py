@@ -58,10 +58,17 @@ def wait_for(probe: Callable[[], bool], *, failure: str, timeout_s: float = _WAI
     wait_for_value(lambda: True if probe() else None, failure=failure, timeout_s=timeout_s)
 
 
-def start_supervisor_with_detached_descendant(
-    booley_dir: Path, execution_id: ExecutionId, descendant_pid_file: Path
-) -> subprocess.Popen[str]:
-    """Start a marked supervisor whose SIGINT-resistant descendant calls setsid."""
+def non_zombie_alive(pid: int) -> bool:
+    """Return True when *pid* exists in /proc and is not a zombie."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def setsid_leader_command(descendant_pid_file: Path) -> list[str]:
+    """Return a Python command whose SIGINT-resistant descendant calls ``setsid``."""
     descendant_script = (
         "import os,signal,time\n"
         "from pathlib import Path\n"
@@ -77,6 +84,13 @@ def start_supervisor_with_detached_descendant(
         f"subprocess.Popen([sys.executable,'-c',{descendant_script!r}],start_new_session=True)\n"
         "time.sleep(120)\n"
     )
+    return [sys.executable, "-c", leader_script]
+
+
+def start_supervisor_with_detached_descendant(
+    booley_dir: Path, execution_id: ExecutionId, descendant_pid_file: Path
+) -> subprocess.Popen[str]:
+    """Start a marked supervisor whose SIGINT-resistant descendant calls setsid."""
     # Kept on Popen: callers kill and wait on the supervisor themselves.
     return subprocess.Popen(
         [
@@ -89,9 +103,7 @@ def start_supervisor_with_detached_descendant(
             "--grace-seconds",
             str(scaled(0.1)),
             "--",
-            sys.executable,
-            "-c",
-            leader_script,
+            *setsid_leader_command(descendant_pid_file),
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,

@@ -32,6 +32,9 @@ _PROTOCOL_FILENAMES = {
     "context.json",
     "record.lock",
     "release-tokens",
+    # Retired Booley <= 0.6.0 filenames kept only so GC can remove legacy directories.
+    "attachment-heartbeat",
+    "force-cancel",
 }
 _RECORD_LOCK_TIMEOUT_SECONDS = 30.0
 _TERMINAL_FIELDS = {
