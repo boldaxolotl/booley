@@ -36,7 +36,7 @@ here to look up what a setting means and what its default is.
 
 The file sits at `config/booley.toml` in the Booley Directory
 (`.booley/config/booley.toml` at the top of your repository).
-`[project].name` is the Project's name; `booley init` shows it in its output.
+`[project].name` is the Project's name; Booley UI lists the Project under it.
 
 ## Flow and Specialist availability: `enabled`
 
