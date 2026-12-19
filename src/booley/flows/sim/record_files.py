@@ -1,7 +1,8 @@
 """Shared file, JSON and digest helpers for Simulation Records and Coverage Records.
 
-Every bounded record read, canonical-JSON object read, sha256 helper and streaming
-hash of the record modules lives here so each rule is stated once.  The module
+The bounded record read, canonical-JSON object read, sha256 helper, streaming hash
+and relative-path containment of the record modules live here so each rule is
+stated once.  The module
 imports nothing from ``booley.flows.sim.record`` (whose package ``__init__`` pulls
 in the coordinator), so the Coverage Record reference can use it without a cycle.
 Callers name the domain error type each refusal raises.
@@ -12,16 +13,21 @@ from __future__ import annotations
 import json
 import os
 import stat
-from pathlib import Path
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
+from typing import TypeAlias
 
 from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.boundary import BoundaryError, require_dict
 from booley.core.file_hash import file_sha256_and_size
+from booley.core.path_links import is_link_or_junction
 from booley.flows.sim.coverage_json import REFERENCE_JSON, SHA256_PREFIX, content_digest
-from booley.flows.sim.record_reports import is_report_link
 from booley.runtime.regular_file import open_regular_nofollow
 
 _CHUNK_BYTES = 64 * 1024
+
+ErrorFactory: TypeAlias = Callable[[str], Exception]
+"""Build the caller's domain error from a refusal message; an exception class fits."""
 
 
 def canonical_json(value: object) -> bytes:
@@ -78,20 +84,24 @@ def record_reference(
     }
 
 
-def read_bounded(path: Path, *, limit: int, error: type[Exception]) -> bytes:
+def read_bounded(
+    path: Path, *, limit: int, error: ErrorFactory, oversize: ErrorFactory | None = None
+) -> bytes:
     """Read a regular file of at most *limit* bytes reached without links.
 
     A file that grows past *limit* while it is read is refused.  Every refusal
-    raises *error*.
+    raises *error*, except that a size refusal raises *oversize* when given.
     """
+    too_large = oversize or error
     descriptor: int | None = None
     try:
         # Refuse a link or FIFO before opening: open would follow or block.
-        if is_report_link(path) or not stat.S_ISREG(path.lstat().st_mode):
+        info = path.lstat()
+        if is_link_or_junction(info, any_reparse_point=True) or not stat.S_ISREG(info.st_mode):
             raise error(f"not a regular file reached without links: {path}")
         descriptor = open_regular_nofollow(path)
         if os.fstat(descriptor).st_size > limit:
-            raise error(f"file exceeds size limit: {path}")
+            raise too_large(f"file exceeds size limit: {path}")
         raw = bytearray()
         while len(raw) <= limit:
             chunk = os.read(descriptor, min(_CHUNK_BYTES, limit + 1 - len(raw)))
@@ -99,7 +109,7 @@ def read_bounded(path: Path, *, limit: int, error: type[Exception]) -> bytes:
                 break
             raw.extend(chunk)
         if len(raw) > limit:
-            raise error(f"file exceeds size limit: {path}")
+            raise too_large(f"file exceeds size limit: {path}")
         return bytes(raw)
     except OSError as exc:
         raise error(f"not a regular file reached without links: {path}: {exc}") from exc
@@ -108,8 +118,39 @@ def read_bounded(path: Path, *, limit: int, error: type[Exception]) -> bytes:
             os.close(descriptor)
 
 
+def normalized_relative(value: str, *, error: ErrorFactory) -> PurePosixPath:
+    """Return *value* as a normalized, non-empty relative POSIX path."""
+    path = PurePosixPath(value)
+    if (
+        not value
+        or "\\" in value
+        or "\x00" in value
+        or path.is_absolute()
+        or not path.parts
+        or any(part in {"", ".", ".."} for part in path.parts)
+        or path.as_posix() != value
+    ):
+        raise error(f"path is not normalized: {value!r}")
+    return path
+
+
+def contained_path(root: Path, relative: str, *, error: ErrorFactory) -> Path:
+    """Join *relative* below *root*, refusing an escape or a link up to *root* itself."""
+    parts = normalized_relative(relative, error=error).parts
+    path = root.joinpath(*parts)
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError as exc:
+        raise error(f"path escapes its base: {path}") from exc
+    for depth in range(len(parts), -1, -1):
+        candidate = root.joinpath(*parts[:depth])
+        if is_link_or_junction(candidate, any_reparse_point=True):
+            raise error(f"path contains a link: {candidate}")
+    return path
+
+
 def parse_json_object(
-    raw: bytes, *, error: type[Exception], canonical: bool = False
+    raw: bytes, *, error: ErrorFactory, canonical: bool = False
 ) -> dict[str, object]:
     """Parse UTF-8 JSON that must be an object, canonical bytes when *canonical*."""
     try:
@@ -126,7 +167,7 @@ def parse_json_object(
     return document
 
 
-def read_json_object(path: Path, *, limit: int, error: type[Exception]) -> dict[str, object]:
+def read_json_object(path: Path, *, limit: int, error: ErrorFactory) -> dict[str, object]:
     """Read a bounded file with ``read_bounded`` and parse it as one JSON object."""
     raw = read_bounded(path, limit=limit, error=error)
     return parse_json_object(raw, error=error)

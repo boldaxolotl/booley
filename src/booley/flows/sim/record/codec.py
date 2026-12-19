@@ -9,18 +9,20 @@ principle 17).
 from __future__ import annotations
 
 import functools
-import json
 import re
 from collections.abc import Callable, Mapping
-from typing import ParamSpec, TypeAlias, TypeVar, cast
+from typing import ParamSpec, TypeVar, cast
 
-from booley.core.boundary import BoundaryError, require_dict, require_str_value
-from booley.flows.sim.record_files import canonical_json
+from booley.core.boundary import BoundaryError, require_str_value
+from booley.flows.sim.record_files import canonical_json, parse_json_object
 
-from .model import BundleBuildAttempt, BundleBuildResult, SimulationRecordDocument, SimulatorBundle
-
-JsonScalar: TypeAlias = str | int | float | bool | None
-FrozenJson: TypeAlias = JsonScalar | tuple["FrozenJson", ...] | Mapping[str, "FrozenJson"]
+from .model import (
+    BundleBuildAttempt,
+    BundleBuildResult,
+    FrozenJson,
+    SimulationRecordDocument,
+    SimulatorBundle,
+)
 
 MANIFEST_MAX_BYTES = 16 * 1024 * 1024
 RECORD_MAX_BYTES = 1024 * 1024
@@ -147,14 +149,7 @@ def _decode(
     raw: bytes, *, schema: str, fields: frozenset[str], limit: int, value_type: type[T]
 ) -> T:
     _require_within_ceiling(raw, limit)
-    try:
-        value = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        raise SimulationRecordIntegrityError(f"document is not valid UTF-8 JSON: {exc}") from exc
-    try:
-        document = require_dict(value, field="document")
-    except BoundaryError as exc:
-        raise SimulationRecordIntegrityError(str(exc)) from exc
+    document = parse_json_object(raw, error=SimulationRecordIntegrityError)
     if "$schema" in document and document["$schema"] != schema:
         raise SimulationRecordIntegrityError(f"unsupported $schema {document['$schema']!r}")
     missing = sorted(fields - set(document))

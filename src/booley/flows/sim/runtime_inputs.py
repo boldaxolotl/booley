@@ -11,8 +11,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 from booley.core.directories import make_directories
-from booley.core.file_hash import file_sha256_and_size
 from booley.flows.artifact_durability import durable_copy, durable_directory
+from booley.flows.sim.record_files import stream_digest
 
 if TYPE_CHECKING:
     from booley.fusesoc.target_setup import ResolvedTarget
@@ -237,14 +237,13 @@ def _materialize_simulation_record_input(
     authoritative = copies_root / destination_relative
     make_directories(authoritative.parent)
     durable_copy(source, authoritative)
-    hex_digest, size = file_sha256_and_size(authoritative)
-    digest = "sha256:" + hex_digest
+    size, digest = stream_digest(authoritative)
     destination = run_cwd / destination_relative
     _prepare_destination_parent(run_cwd, destination_relative, owned_directories)
     method, owned = _expose_simulation_record_input(
         authoritative, destination, destination_relative, owned_run_directory, owned_destinations
     )
-    if file_sha256_and_size(destination) != (hex_digest, size):
+    if stream_digest(destination) != (size, digest):
         raise RuntimeInputError(f"runtime input authentication failed: {destination_relative}")
     return RuntimeInputBinding(
         declaration["declaration_id"],
