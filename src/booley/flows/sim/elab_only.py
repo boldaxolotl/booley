@@ -464,7 +464,6 @@ class ElabOnlyMixin:
         report_text = self._with_simulation_record_paths(
             EndpointOutcome(report_text="\n".join(lines))
         ).report_text
-        print(report_text)
         for result in results:
             self._record_eda_tool(result.target, result.eda_tool)
         detail: dict[str, Any] = {
@@ -735,7 +734,6 @@ class ElabOnlyMixin:
                 report_text=f"{message}\n\n--- output tail ---\n{tail}" if tail else message
             )
         ).report_text
-        print(report_text)
         return EndpointOutcome(
             exit_code=EXIT_ERROR,
             display_lines=[f"Flow error: {exc.binary} not found"],

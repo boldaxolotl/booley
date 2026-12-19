@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.audit.doctor_waivers import DoctorWarning, warning
 
 
@@ -29,19 +28,6 @@ def _record_report(report, *, passed=None, warned=None, skipped=None, failed=Non
             sink(message, finding.fix)
         else:
             sink(message)
-
-
-def _record_environment(finding, **sinks):
-    _record_report(
-        DiagnosticReport(
-            (
-                DiagnosticFinding(
-                    Severity(finding.severity), finding.message, finding.fix, finding.check_id
-                ),
-            )
-        ),
-        **sinks,
-    )
 
 
 def _require_doctor_warning(message: str) -> None:

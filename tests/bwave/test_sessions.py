@@ -37,7 +37,7 @@ BWAVE = FIXTURE_DIR / "test_distance.test.fst"
 
 @pytest.fixture(autouse=True)
 def _inside_session_runtime(monkeypatch):
-    """bwave is container-only (ADR 0028); simulate the Sandbox.
+    """bwave is container-only; simulate the Sandbox.
 
     Covers both in-process cli.main() calls and the _query() subprocess
     (which inherits os.environ), so the venue guard passes on a host machine.
@@ -110,8 +110,8 @@ def _main(monkeypatch, capsys, *argv: str) -> str:
 
 
 def _query(*extra_args: str) -> subprocess.CompletedProcess[str]:
-    # bwave is container-only (ADR 0028); mark the venue so the subprocess
-    # exercises the query surface rather than dying on the host guard.
+    # bwave is container-only; mark the venue so the subprocess exercises the
+    # query surface rather than dying on the host guard.
     env = {
         **os.environ,
         "BOOLEY_CONTAINER": "1",

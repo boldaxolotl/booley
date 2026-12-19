@@ -1,7 +1,7 @@
 """Tests for booley.flows.eda_parsers — the shared EDA log parsers.
 
-The private successor of the retired public ``adapterlib.parsers`` (ADR
-0039): the Verilator/Verible regexes + first-error helpers the built-in
+The private successor of the retired public ``adapterlib.parsers``: the
+Verilator/Verible regexes + first-error helpers the built-in
 ``lint`` imports, and the compiler-error gist ``elaborate`` uses. Warning
 parsing through the regexes is additionally covered end-to-end in
 test_lint.py (``parse_warnings`` / ``parse_verible_warnings``).

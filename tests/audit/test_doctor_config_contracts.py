@@ -9,8 +9,7 @@ from typing import Any
 import pytest
 
 from booley.audit import agent_schema, flow_schema, project_schema
-from booley.audit.config_common import ConfigFindingSeverity, ConfigTableAudit
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.flows.invocation import resolve_timeout_ms
 from booley.flows.sim.config import (
@@ -21,7 +20,7 @@ from booley.flows.sim.config import (
 from booley.harness.setup import readiness
 
 
-def _texts(audit: ConfigTableAudit, severity: ConfigFindingSeverity) -> str:
+def _texts(audit: DiagnosticReport, severity: Severity) -> str:
     """Message and fix of every finding of one severity, one per line."""
     return "\n".join(
         f"{finding.message} {finding.fix}"
@@ -71,8 +70,8 @@ def test_retired_and_target_owned_flow_settings_fail_with_their_migration(
 ) -> None:
     audit = flow_schema.audit_flow_tables(data, ())
 
-    assert not audit.is_valid
-    failures = _texts(audit, ConfigFindingSeverity.FAIL)
+    assert audit.health.fail_count > 0
+    failures = _texts(audit, Severity.FAIL)
     for text in expected:
         assert text in failures
 
@@ -98,7 +97,7 @@ def test_flow_knob_warns_only_under_a_flow_that_ignores_it(
 
     def ignored(flow: str) -> tuple[bool, set[str | None]]:
         audit = flow_schema.audit_flow_table(flow, {knob: value})
-        return audit.is_valid, {
+        return audit.health.fail_count == 0, {
             f.subject for f in audit.findings if f.check_id == "config.flow-knob-ignored"
         }
 
@@ -199,8 +198,8 @@ def test_sim_output_dir_is_retired_without_failing_doctor() -> None:
         ("sim", "lint", "synth"),
     )
 
-    assert audit.is_valid
-    (finding,) = [f for f in audit.findings if f.severity is ConfigFindingSeverity.WARN]
+    assert audit.health.fail_count == 0
+    (finding,) = [f for f in audit.findings if f.severity is Severity.WARN]
     assert "[flows.sim].output_dir is retired" in finding.message
     assert finding.check_id == "config.flow-key-retired"
     assert finding.subject == "sim.output_dir"
@@ -216,10 +215,8 @@ def test_windows_rejects_host_provisioning_during_config_audit(
 
     audit = project_schema.audit_eda_config({"eda": {"vivado": {"provisioning": "host"}}})
 
-    assert not audit.is_valid
-    assert "host provisioning is unsupported on Windows" in _texts(
-        audit, ConfigFindingSeverity.FAIL
-    )
+    assert audit.health.fail_count > 0
+    assert "host provisioning is unsupported on Windows" in _texts(audit, Severity.FAIL)
 
 
 @pytest.mark.parametrize(
@@ -259,18 +256,18 @@ def test_agent_table_fails_only_a_present_and_wrong_value(
     only warn, and the warning names each key to delete."""
     audit = agent_schema.audit_agent_table(data)
 
-    assert audit.is_valid is valid
+    assert (audit.health.fail_count == 0) is valid
     messages = [finding.message for finding in audit.findings]
     assert len(messages) == len(expected)
     for text, message in zip(expected, messages, strict=True):
         assert text in message
     for finding in audit.findings:
-        if finding.severity is ConfigFindingSeverity.WARN:
+        if finding.severity is Severity.WARN:
             assert (finding.check_id, finding.fix) == (
                 "config.ignored-key",
                 "delete [agent] clis, default",
             )
-        elif finding.severity is ConfigFindingSeverity.FAIL and "retired" in finding.message:
+        elif finding.severity is Severity.FAIL and "retired" in finding.message:
             assert "add the [models] lines above" in finding.fix
 
 

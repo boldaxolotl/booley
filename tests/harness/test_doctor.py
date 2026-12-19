@@ -38,7 +38,7 @@ from booley.evidence.measurement_runs import resolve_measurement_key
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.sim.execution import stale_outputs
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc import target_inspection
+from booley.fusesoc import core_schema
 from booley.harness import (
     developer_probe,
     doctor,
@@ -3132,7 +3132,7 @@ def test_doctor_reuses_one_target_source_inspector(
     refs = {handle.name: handle for handle in catalog.list()}
     managers: list[object] = []
     resolutions = 0
-    real_manager = target_inspection.CoreManager
+    real_manager = core_schema.IgnoringCoreManager
     real_get_depends = real_manager.get_depends
 
     def counting_manager(*args, **kwargs):
@@ -3145,7 +3145,7 @@ def test_doctor_reuses_one_target_source_inspector(
         resolutions += 1
         return real_get_depends(self, *args, **kwargs)
 
-    monkeypatch.setattr(target_inspection, "CoreManager", counting_manager)  # boundary: FuseSoC
+    monkeypatch.setattr(core_schema, "IgnoringCoreManager", counting_manager)  # boundary: FuseSoC
     monkeypatch.setattr(real_manager, "get_depends", counting_get_depends)
 
     # Private: it counts CoreManager instances and dependency resolutions per

@@ -1,11 +1,11 @@
-"""SimulateFlow Cocotb Target tests (ADR 0034 — G3, G4, B2, B3, B4, G6).
+"""SimulateFlow Cocotb Target tests.
 
 Host-runnable: the Cocotb Target is simulated through the real record path
 (``SimulateFlow.execute``) with only the process edge faked
 (``simulation_record_boundary``). The fake process prints canned run-half output
 ([COCOTB_RESULTS] + [SIM_SUMMARY] lines built with the real formatters) and the
 production Cocotb adapter's verdict logic turns it into the adapter result. The
-real icarus/verilator cocotb runs are the Sandbox e2e's job (G8-G15).
+real icarus/verilator cocotb runs are the Sandbox e2e's job.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from tests.flows.sim.simulation_record_boundary import (
 )
 from tests.flows.sim.test_flow import SimulateFlow
 
-# A .core declaring a Cocotb Target (flow_options.cocotb_module — decision 2).
+# A .core declaring a Cocotb Target (flow_options.cocotb_module).
 _COCOTB_CORE_TEXT = """\
 CAPI=2:
 name: ::ccfg:0
@@ -138,7 +138,7 @@ def _error_tails(tmp_path: Path) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# G3 — verdict matrix (the two cocotb traps front and center)
+# Verdict matrix (the two cocotb traps front and center)
 # ---------------------------------------------------------------------------
 
 _ALL_PASS = {name: "pass" for name, _status, _text in _PASSING}
@@ -159,7 +159,7 @@ _ZERO_MATCH_RESULTS = cr.CocotbResults(
     [
         pytest.param(_cocotb_output(_PASSING), 0, {}, EXIT_SUCCESS, _ALL_PASS, (), id="pass"),
         pytest.param(
-            # Regression (G3): exit code 0 with a failing test in the XML is FAIL;
+            # Regression: exit code 0 with a failing test in the XML is FAIL;
             # the siblings stay pass (G9 shape) and the cocotb failure text is surfaced.
             _cocotb_output(
                 [
@@ -180,7 +180,7 @@ _ZERO_MATCH_RESULTS = cr.CocotbResults(
             id="fail",
         ),
         pytest.param(
-            # Regression (G3): exit code 0 with no results.xml is INCONCLUSIVE.
+            # Regression: exit code 0 with no results.xml is INCONCLUSIVE.
             _cocotb_output(
                 [],
                 state=cr.STATE_MISSING,
@@ -260,7 +260,7 @@ _ZERO_MATCH_RESULTS = cr.CocotbResults(
             id="extra",
         ),
         pytest.param(
-            # C3: output scanning retained: RTL $fatal under a green XML fails the batch.
+            # Output scanning retained: RTL $fatal under a green XML fails the batch.
             _cocotb_output(_PASSING, sva_lines=_SVA_LINE, sva_errors=1, passed=False),
             0,
             {},
@@ -270,7 +270,7 @@ _ZERO_MATCH_RESULTS = cr.CocotbResults(
             id="sva",
         ),
         pytest.param(
-            # G3 matrix: an all-pass XML after a failed-verdict run stays FAIL; the
+            # Verdict matrix: an all-pass XML after a failed-verdict run stays FAIL; the
             # production adapter turns every passing test into a failure.
             _cocotb_output(_PASSING, passed=False),
             1,
@@ -364,7 +364,7 @@ def test_cocotb_named_cycles_within_batch(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 # ---------------------------------------------------------------------------
-# B2 — batching: one prepared command, --test set filtering
+# Batching: one prepared command, --test set filtering
 # ---------------------------------------------------------------------------
 
 
@@ -418,7 +418,7 @@ def test_cocotb_selection(
 
 
 # ---------------------------------------------------------------------------
-# G4 — tests.toml validation: `select` is a setup-time error on cocotb
+# tests.toml validation: `select` is a setup-time error on cocotb
 # ---------------------------------------------------------------------------
 
 
@@ -452,7 +452,7 @@ def test_select_template_rejected_only_on_cocotb(
 
 
 # ---------------------------------------------------------------------------
-# B4 — build failure: no simulator ever starts
+# Build failure: no simulator ever starts
 # ---------------------------------------------------------------------------
 
 
@@ -464,7 +464,7 @@ def test_cocotb_build_failure_blocks_every_test(
     The record records every selected test as blocked by the build and rides
     the compile error on each (taxi: an icarus Target whose SV interface ports
     don't parse in iverilog gave 14 phantom FAILs). Nothing is launched, so the
-    build failure can never read as a pass (ADR 0034 dec 6).
+    build failure can never read as a pass.
     """
     build_output = (
         "[cocotb simulation: test_counter on icarus]\n"
@@ -488,7 +488,7 @@ def test_cocotb_build_failure_blocks_every_test(
 
 
 # ---------------------------------------------------------------------------
-# B4 — dry-run parity
+# Dry-run parity
 # ---------------------------------------------------------------------------
 
 

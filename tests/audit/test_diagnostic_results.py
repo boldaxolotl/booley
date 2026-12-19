@@ -1,7 +1,10 @@
 """Warning identities are required before findings reach a rendering caller."""
 
+import importlib.util
+
 import pytest
 
+from booley.audit import eda_environment, host_environment
 from booley.audit.diagnostic_results import (
     DiagnosticDetail,
     DiagnosticFinding,
@@ -78,3 +81,37 @@ def test_merge_reports_shifts_detail_offsets():
         (0, "leading detail"),
         (2, "after second"),
     ]
+
+
+def test_findings_add_extend_and_failure_report() -> None:
+    failure = DiagnosticReport.failure("broken config", "repair config")
+    assert failure == DiagnosticReport(
+        (DiagnosticFinding(Severity.FAIL, "broken config", "repair config"),)
+    )
+
+    first = Findings()
+    first.add(DiagnosticFinding(Severity.PASS, "first pass"))
+    first.detail("after first")
+
+    second = Findings()
+    second.detail("leading detail")
+    second.warn("risky", "fix risky", check_id="config.ignored-key", subject="a.b")
+    second.detail("after second")
+
+    first.extend(second.report())
+    first.extend(failure)
+    combined = first.report()
+    assert [f.message for f in combined.findings] == ["first pass", "risky", "broken config"]
+    assert [(d.after_finding, d.message) for d in combined.details] == [
+        (1, "after first"),
+        (0, "leading detail"),
+        (2, "after second"),
+    ]
+
+
+def test_duplicate_audit_finding_hierarchies_are_retired() -> None:
+    assert importlib.util.find_spec("booley.audit.config_common") is None
+    for name in ("EnvironmentSeverity", "EnvironmentFinding"):
+        assert not hasattr(host_environment, name)
+    for name in ("EdaFindingSeverity", "EdaEnvironmentFinding"):
+        assert not hasattr(eda_environment, name)

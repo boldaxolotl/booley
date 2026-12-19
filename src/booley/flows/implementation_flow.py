@@ -59,7 +59,7 @@ from .implementation_report import (
 from .invocation import BudgetPlan
 from .plan import FlowPlan, WorkUnitPlan
 from .progress_lifecycle import ProgressPublicationError
-from .result_table import compose_result, note_line, tty_text
+from .result_table import compose_result, note_line
 from .run_log import RUN_LOG_NAME, persist_run_log
 from .terminal_progress import announce_unit
 
@@ -512,7 +512,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         baseline_results: dict[str, MetricsT],
         short_sha: str | None,
     ) -> EndpointOutcome:
-        """Build and print the run verdict from every Target's published report."""
+        """Build the run verdict from every Target's published report."""
         reports = {
             target: getattr(self, "_implementation_reports", {}).get(target)
             or self._implementation_report(
@@ -538,10 +538,10 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
                 else f"{short_sha} (fresh)"
             )
         result = compose_result(baseline_header, table, notes, headline)
-        print(tty_text(result), flush=True)
         return EndpointOutcome(
             exit_code=aggregate.exit_code,
             report_text=result.record,
+            console_report_text=result.console,
             display_lines=self._display_lines(targets, current_results),
             detail=self._result_detail(
                 targets, current_results, baseline_results, short_sha, reports, aggregate
