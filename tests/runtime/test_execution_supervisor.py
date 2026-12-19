@@ -893,8 +893,8 @@ def test_released_worker_outlives_the_attachment(
             supervisor.stdin.close()
         if supervisor.poll() is None:
             supervisor.kill()
-        # Kept on Popen: reaps the supervisor the test drives itself.
-        supervisor.communicate(timeout=hang_guard_s())
+        # Not communicate(): it flushes the closed stdin and raises before Python 3.12.
+        supervisor.wait(timeout=hang_guard_s())
         for pid in _recorded_pids(tmp_path).values():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
