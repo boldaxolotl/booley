@@ -16,9 +16,9 @@ from typing import Any
 
 import pytest
 
-from booley.flows.sim.record import codec
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
+    OlderBooleyRecordError,
     SimulationRecordIntegrityError,
     canonical_json_bytes,
     decode_bundle_build_attempt,
@@ -31,7 +31,6 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
-from booley.flows.sim.record.resume import validate_resume_manifest
 from booley.runtime.execution_records import (
     ExecutionId,
     child_context_matches,
@@ -48,28 +47,17 @@ from tests.flows.sim.simulation_record_test_support import (
     _recovery_executor,
     _retained_invocation,
 )
-from tests.flows.sim.test_simulation_record_unsupported_formats import (
-    _assert_refused,
-    _assert_unsupported_type,
-    copy_older_invocation,
-)
+from tests.flows.sim.test_simulation_record_unsupported_formats import copy_older_invocation
 from tests.flows.sim.test_simulation_record_unsupported_formats import reports as _reports_fixture
 
 # The report-root fixture of the Part 1 tests, collected here under the same name.
 reports = _reports_fixture
 
-# Every schema Booley 0.4.0 wrote for the records this part renames, with the decoder
-# that must refuse it.
-_OLD_MANIFEST = "booley.simulation-campaign-manifest/v4"
-_OLD_RESULT = "booley.simulation-result/v3"
+# Active bundle/build decoders refuse Booley 0.4.0's schemas as unsupported.
 _OLD_RECORDS = {
-    _OLD_MANIFEST: codec.refuse_retired_document,
-    _OLD_RESULT: codec.refuse_retired_document,
-    "booley.simulation-attempt/v1": codec.refuse_retired_document,
     "booley.bundle-build-attempt/v1": decode_bundle_build_attempt,
     "booley.bundle-build-result/v1": decode_bundle_build_result,
     "booley.simulator-bundle/v1": decode_simulator_bundle,
-    "booley.executable-snapshot/v1": codec.refuse_retired_document,
 }
 
 
@@ -182,17 +170,6 @@ def test_a_child_lane_writes_the_record_context_and_terminal_causes(tmp_path: Pa
 # --- AC2: every 0.4.0 record is refused as older -------------------------------------------
 
 
-def test_a_0_4_0_manifest_is_refused_naming_its_invocation(reports: Path) -> None:
-    invocation = copy_older_invocation("0.4.0", "complete", reports)
-    _at_record_layout(invocation)
-    manifest = invocation / "targets" / "sim" / "record" / "manifest.json"
-
-    with pytest.raises(ValueError) as refused:
-        validate_resume_manifest(manifest, project_root=reports)
-    _assert_unsupported_type(refused.value)
-    _assert_refused(str(refused.value), _OLD_MANIFEST, invocation)
-
-
 def test_every_0_4_0_record_of_a_complete_run_is_refused(reports: Path) -> None:
     invocation = copy_older_invocation("0.4.0", "complete", reports)
     seen: set[str] = set()
@@ -202,12 +179,11 @@ def test_every_0_4_0_record_of_a_complete_run_is_refused(reports: Path) -> None:
         if decode is None:
             continue
         seen.add(schema)
-        # Decoder level: a sibling record is reached only after its manifest, which is
-        # refused first, so this proves the decoder never reports it as corrupt.
-        with pytest.raises(ValueError) as excinfo:
+        with pytest.raises(
+            SimulationRecordIntegrityError, match=rf"unsupported \$schema '{schema}'"
+        ) as excinfo:
             decode(path.read_bytes())
-        _assert_unsupported_type(excinfo.value)
-        _assert_refused(str(excinfo.value), schema)
+        assert not isinstance(excinfo.value, OlderBooleyRecordError)
     assert seen == set(_OLD_RECORDS)
 
 

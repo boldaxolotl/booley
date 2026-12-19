@@ -280,7 +280,7 @@ def test_installed_wheel_plans_and_prepares_hybrid_graph_without_checkout_access
     assert observed["references"] == [selected + "-release", selected]
     assert observed["roles"] == ["wheel-overlay", "project-overlay"]
     assert observed["actions"] == ["pull", "build"]
-    assert observed["prepared"] == 2
+    assert observed["changed"] == 2
 
 
 def test_installed_wheel_acknowledges_upgrade_from_its_packaged_changelog(
@@ -362,8 +362,8 @@ from booley.runtime.images.image_contract import (
 )
 from booley.runtime.images.image_identity import ImageMetadata
 
-# DockerPort and TransactionBuildPort stand-ins: the logic above them under test is planning and
-# preparing the hybrid image graph from an installed wheel.
+# DockerPort and BuildPort stand-ins: the logic above them under test is planning and
+# executing the hybrid image graph from an installed wheel.
 class Docker:
     def __init__(self): self.images = {}
     def image_id(self, ref): return self.images.get(ref, (None, {}))[0]
@@ -377,7 +377,6 @@ class Docker:
         if record is None: return ()
         parent = record[1].get(IMAGE_PARENT_ID_LABEL)
         return (*self._layers(parent), record[0]) if parent and parent.startswith("sha256:") else (record[0],)
-    def repo_digests(self, ref): return ()
     def image_references(self): return ()
     def container_image_ids(self): return frozenset()
     def tag(self, source, target): self.images[target] = self.images[source]
@@ -395,7 +394,7 @@ class Builder:
     source_root = None  # an installed wheel has no verified checkout
 
     def __init__(self, docker, project): self.docker, self.project = docker, project
-    def prepare(self, node, *, parent_reference, iidfile):
+    def build(self, node, *, parent_reference, parent_id, contract_labels):
         labels = _retained_labels(node)
         if node.acquisition_policy is lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY:
             labels.update({
@@ -405,28 +404,16 @@ class Builder:
                 lifecycle.LABEL_WHEEL_SHA256: "e" * 64,
             })
         else:
-            parent_id = self.docker.image_id(parent_reference)
-            generated = {name: body.encode() for name, body in node.generated_files}
-            digests = collect_context_digests(lifecycle._project_docker_dir(self.project), overrides=generated)
-            inputs = LayerInputs(
-                ImageLayer.PROJECT_OVERLAY, SandboxFlavor.STANDARD, file_sha256(node.recipe),
-                context_file_digests=digests, parent_id=parent_id,
-                requirements_sha256=digests["requirements.txt"],
-            )
-            labels.update(build_contract_labels(inputs))
+            labels.update(dict(contract_labels))
             labels[lifecycle.LABEL_WHEEL_SHA256] = self.docker.images[parent_reference][1].get(lifecycle.LABEL_WHEEL_SHA256)
         built = "sha256:" + f"{len(self.docker.images) + 1:064x}"
-        if node.acquisition_policy is lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY:
-            self.docker.images[node.reference] = (built, labels)
-            return node.reference
-        self.docker.images[built] = (built, labels)
-        iidfile.write_text(built, encoding="utf-8")
-        return built
+        self.docker.images[node.reference] = (built, labels)
+        return node.reference
 
 docker = Docker()
 build_execution._docker_adapter = lambda: docker
 plan = harness_lifecycle.plan(lifecycle.ProjectImageScope(Path(sys.argv[1])))
-prepared = lifecycle.prepare(plan, docker=docker, builder=Builder(docker, Path(sys.argv[1])))
+result = lifecycle.execute(plan, docker=docker, builder=Builder(docker, Path(sys.argv[1])))
 image_contracts = expected_image_build_contracts(booley.version_attribution)
 print(json.dumps({
     "origin": booley.version_attribution.origin.value,
@@ -434,6 +421,6 @@ print(json.dumps({
     "references": [node.reference for node in plan.nodes],
     "roles": [node.role.value for node in plan.nodes],
     "actions": [step.action.value for step in plan.steps],
-    "prepared": len(prepared.candidates),
+    "changed": len(result.changed_images),
 }))
 """

@@ -173,20 +173,6 @@ def test_schema_v1_flavors_and_build_paths() -> None:
     )
 
 
-def test_read_iidfile_rejects_missing_or_malformed_ids(tmp_path: Path) -> None:
-    from booley.runtime.images import image_contract as c
-
-    iidfile = tmp_path / "staged.iid"
-    with pytest.raises(c.ImageContractError):
-        c.read_iidfile(iidfile)
-    for bad_bytes in (b"not-an-id\n", b"\xff\xfe"):
-        iidfile.write_bytes(bad_bytes)
-        with pytest.raises(c.ImageContractError):
-            c.read_iidfile(iidfile)
-    iidfile.write_bytes(f"{_img('2')}\n".encode())
-    assert c.read_iidfile(iidfile) == _img("2")
-
-
 def _run_image_contract_cli(repo: Path, *extra: str) -> tuple[int, str, str]:
     import sys
 

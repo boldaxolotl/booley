@@ -57,6 +57,7 @@ def _warnings(result: doctor.DoctorRunResult, check_id: str) -> list:
 
 
 def test_a_booley_directory_repository_gets_only_the_leftover_warning(tmp_path, monkeypatch):
+    """A leftover ``.booley/.git`` emits no stealth or project-data warnings and keeps its refs."""
     root, booley_dir = _repositories(tmp_path, "main", "master")
     _commit(booley_dir, "baseline.txt")
     _git(booley_dir, "branch", "booley-worktree/gone")
@@ -68,13 +69,12 @@ def test_a_booley_directory_repository_gets_only_the_leftover_warning(tmp_path, 
 
     result = _doctor(monkeypatch, root)
 
-    [warning] = _warnings(result, "stealth.booley-dir-repository")
-    assert warning.subject == ".booley/.git"
+    assert _warnings(result, "stealth.booley-dir-repository") == []
+    assert not [f for f in result.findings if f.check_id and f.check_id.startswith("stealth.")]
     naming_the_leftover = [
         (f.check_id, f.subject, f.message)
         for f in result.findings
         if f.severity != "pass"
-        and f.check_id != "stealth.booley-dir-repository"
         and (str(booley_dir) in f.message or f.subject in {str(booley_dir), "project-data"})
     ]
     assert naming_the_leftover == []

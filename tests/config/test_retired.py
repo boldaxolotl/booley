@@ -62,7 +62,14 @@ def test_stealth_table_refusal_points_to_doctor(
     with pytest.raises(retired.RetiredConfigError) as refused:
         retired.refuse_retired_config(tmp_path)
     message = str(refused.value)
-    for expected in ("[stealth]", "booley doctor", str(config.resolve()), "max_heavy"):
+    assert "list what Stealth Mode left" not in message
+    for expected in (
+        "[stealth]",
+        "booley doctor",
+        ".booley/.git",
+        str(config.resolve()),
+        "max_heavy",
+    ):
         assert expected in message
 
     # An unreadable document is reported where it is loaded, not refused here.

@@ -20,7 +20,6 @@ except ImportError:
 
 from booley.core.timefmt import utc_now_rfc3339
 from booley.mcp import _bootstrap, _job_dispatch, server
-from booley.mcp.application import McpInputRequired
 from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
@@ -53,26 +52,23 @@ def _env(tmp_path, monkeypatch):
 
 
 def _application(identity: str = SERVER):
-    # Private seams: only the SDK adapter appends the notice, and no public constructor
-    # builds the application with a chosen server identity without serving it.
-    return _bootstrap.build_mcp_application(
+    # Private seams: no public constructor builds the dispatcher with a chosen server
+    # identity without serving it.
+    _tools, call_tool = _bootstrap.build_mcp_dispatch(
         [], [], server._McpLifetime(None, None), server_identity=identity
     )
+    return call_tool
 
 
 async def _call(
-    application, name: str, arguments: dict[str, Any] | None = None, thread: str | None = "t1"
+    call_tool, name: str, arguments: dict[str, Any] | None = None, thread: str | None = "t1"
 ) -> CallToolResult:
     """One tool call through the SDK adapter, as thread *thread* (None: no context)."""
     params = CallToolRequestParams(
         name=name, arguments=arguments or {}, _meta={"threadId": thread} if thread else None
     )
-    # Private seam: the SDK adapter is the step that appends the notice.
-    result = await server._call_application_tool(
-        application, params, _context() if thread else None
-    )
-    assert isinstance(result, CallToolResult)
-    return result
+    # Private seam: the SDK adapter resolves the thread and invokes the dispatcher.
+    return await server._call_tool(call_tool, params, _context() if thread else None)
 
 
 def _texts(result: CallToolResult) -> list[str]:
@@ -320,29 +316,3 @@ async def test_first_read_time_is_recorded_once():
     await _call(application, "booley_poll", {"run_id": "mine-job"})
     # The second poll did not move the first-read time.
     assert _read("mine-job").read_at == rec.read_at
-
-
-@pytest.mark.asyncio
-async def test_form_request_is_returned_unchanged():
-    """A form is shown to the human, not a tool result: the hook never sees it."""
-    _write("mine-job")
-
-    async def form(*_args):
-        return McpInputRequired("opaque-state", "answer", "human form", {"type": "object"})
-
-    def forbidden(_payload, _context):
-        raise AssertionError("the response hook ran on a form request")
-
-    application = server.McpApplication(
-        [{"name": "probe", "schema": {"type": "object"}}],
-        dispatch=form,
-        request_dispatch=form,
-        on_discovery_error=lambda _: None,
-        finalize=forbidden,
-    )
-    params = CallToolRequestParams(name="probe", _meta={"threadId": "t1"})
-
-    # Private seam: the SDK adapter is the step that would run the response hook.
-    result = await server._call_application_tool(application, params, _context())
-
-    assert result.request_state == "opaque-state"

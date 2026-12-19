@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 import pytest
 
-from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_GLOB
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
+from booley.harness.setup.interactive import EXCLUDE_NAMES
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.session import session_refresh as runtime_refresh
 from booley.runtime.session.session_runtime import SessionError
@@ -55,22 +55,23 @@ def test_refresh_restores_project_file_drift(initialized: Path) -> None:
     (root / "AGENTS.md").unlink()
     _git(root, "config", "--unset", "gc.worktreePruneExpire")
     exclude = root / ".git" / "info" / "exclude"
-    assert PROJECTED_CORE_GLOB in exclude.read_text(encoding="utf-8")
+    expected_exclude = f"/{EXCLUDE_NAMES[0]}"
+    assert expected_exclude in exclude.read_text(encoding="utf-8")
     exclude.write_text(
         "".join(
             line + "\n"
             for line in exclude.read_text(encoding="utf-8").splitlines()
-            if PROJECTED_CORE_GLOB not in line
+            if expected_exclude not in line
         ),
         encoding="utf-8",
     )
-    assert PROJECTED_CORE_GLOB not in exclude.read_text(encoding="utf-8")
+    assert expected_exclude not in exclude.read_text(encoding="utf-8")
 
     _refresh(root)
 
     assert (root / "AGENTS.md").exists()
     assert _git(root, "config", "--get", "gc.worktreePruneExpire").strip() == "never"
-    assert PROJECTED_CORE_GLOB in exclude.read_text(encoding="utf-8")
+    assert expected_exclude in exclude.read_text(encoding="utf-8")
 
 
 def _commit_crlf_checkout(root: Path, name: str, content: bytes) -> None:
@@ -159,23 +160,3 @@ def test_refresh_converts_a_project_initialization_failure(
 
     with pytest.raises(SessionError, match=message):
         _refresh(initialized)
-
-
-def test_refresh_leaves_legacy_hooks_and_a_tracked_bundle_alone(initialized: Path) -> None:
-    root = initialized
-    booley_dir = root / ".booley"
-    hooks = booley_dir / "config" / "hooks"
-    hooks.mkdir()
-    legacy = hooks / "commit_msg_hook.py"
-    legacy.write_bytes(b"# diverged legacy hook\n")
-    bundle = booley_dir / ".managed" / "project-git-hooks.pyz"
-    bundle.parent.mkdir(exist_ok=True)
-    bundle.write_bytes(b"stale tracked bundle")
-    _git(booley_dir, "add", "-f", "config/hooks", ".managed/project-git-hooks.pyz")
-
-    _refresh(root)
-
-    assert legacy.read_bytes() == b"# diverged legacy hook\n"
-    assert not legacy.with_name("commit_msg_hook.py.pre-booley").exists()
-    assert bundle.read_bytes() == b"stale tracked bundle"
-    assert _git(booley_dir, "status", "--porcelain", "config/hooks").startswith("A")
