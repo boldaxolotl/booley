@@ -689,8 +689,14 @@ def test_dry_run_setup_writes_only_inside_the_booley_directory(synth_cli: SynthC
     assert [path.read_bytes() for path in (mine, other)] == [b"mine", b"mine"]
 
 
-def test_dry_and_real_runs_plan_the_same_work(synth_cli: SynthCli) -> None:
+def test_dry_and_real_runs_plan_the_same_work(synth_cli: SynthCli, tmp_path: Path) -> None:
+    sentinel = work_root_for(tmp_path, "synth", "lite") / "sentinel.txt"
+    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    sentinel.write_bytes(b"keep")
+
     dry = synth_cli.plan()
+    assert sentinel.read_bytes() == b"keep"
+
     outcome = synth_cli.run()
 
     assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
@@ -1087,8 +1093,11 @@ def test_paths_resolve_from_a_worktree_behind_a_linked_ancestor(
         staged["src/syn_demo_0/rtl/dut.sv"],
     )
     assert spec.inc_dirs == (staged["src/syn_demo_0/rtl/include/defs.svh"].parent,)
-    assert tuple(spec.timing.sdc) == (staged["src/syn_demo_0/constraints/dut.sdc"],)
-    assert all(path.is_relative_to(physical.resolve()) for path in spec.sources)
+    staged_sdc = work_root_for(physical, "synth", "lite").resolve() / "synth" / "sdc" / "0_dut.sdc"
+    assert tuple(spec.timing.sdc) == (staged_sdc,)
+    assert all(
+        path.is_relative_to(physical.resolve()) for path in (*spec.sources, *spec.timing.sdc)
+    )
     assert "not found" not in outcome.report_text
     assert "escapes" not in outcome.report_text
 
@@ -1149,60 +1158,78 @@ def test_timeout_precedence(
 
 
 def test_resolution_gets_a_clean_isolated_build_root(synth_cli: SynthCli, tmp_path: Path) -> None:
-    """Planning uses unleased scratch; execution wipes and stages under the lease."""
-    work_root = work_root_for(tmp_path, "synth", "lite")
-    stale = work_root / "core_0" / "lite" / "src" / "old.sv"
-    stale.parent.mkdir(parents=True)
-    stale.write_text("module old; endmodule\n", encoding="utf-8")
-    seen: list[tuple[str, Path, str, bool, bool]] = []
+    """Planning stages once in unleased scratch; execution promotes it under the lease."""
+    work_roots = {t: work_root_for(tmp_path, "synth", t) for t in ("lite", "full")}
+    stale_files: dict[str, Path] = {}
+    for target, work_root in work_roots.items():
+        stale = work_root / "core_0" / target / "src" / "old.sv"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("module old; endmodule\n", encoding="utf-8")
+        stale_files[target] = stale
+    seen: dict[str, list[tuple[Path, Path, bool, bool]]] = {"lite": [], "full": []}
 
     def resolve(handle, *, build_root, **_kwargs):
-        with try_work_root_lease(work_root) as probe:
-            seen.append(
+        target = handle.selector
+        with try_work_root_lease(work_roots[target]) as probe:
+            seen[target].append(
                 (
-                    handle.selector,
                     Path(handle.project_root).resolve(),
-                    Path(build_root).relative_to(handle.project_root).as_posix(),
-                    stale.exists(),
+                    Path(build_root),
+                    stale_files[target].exists(),
                     probe is None,
                 )
             )
-        return _fake_synth_resolved(tmp_path)
+        resolved = _fake_synth_resolved(tmp_path, config=target)
+        staged_root = Path(build_root) / "syn_demo_0" / "syn"
+        return _staged(
+            dataclasses.replace(
+                resolved, build_root=staged_root, edam_path=staged_root / "syn_demo_0.eda.yml"
+            )
+        )
 
     synth_cli.resolution.resolve = resolve
-    assert synth_cli.run().exit_code == EXIT_SUCCESS
-    assert len(seen) == 2
-    plan_sel, plan_root, plan_rel, plan_stale, plan_leased = seen[0]
-    assert (plan_sel, plan_root, plan_stale, plan_leased) == (
-        "lite",
-        tmp_path.resolve(),
-        True,
-        False,
-    )
-    assert "/.plan-" in plan_rel and plan_rel.endswith("/lite")
-    assert seen[1] == ("lite", tmp_path.resolve(), _SYNTH_ROOT, False, True)
+    assert synth_cli.run(target="lite,full").exit_code == EXIT_SUCCESS
+    for target, work_root in work_roots.items():
+        assert len(seen[target]) == 1
+        plan_root, plan_dir, plan_stale, plan_leased = seen[target][0]
+        assert (plan_root, plan_stale, plan_leased) == (tmp_path.resolve(), True, False)
+        assert plan_dir.parent == work_root.parent
+        assert plan_dir.name.startswith(f".plan-{target}-")
+        assert not stale_files[target].exists()
+        assert (
+            work_root / "syn_demo_0" / "syn" / "src" / "syn_demo_0" / "rtl" / "dut.sv"
+        ).is_file()
+        assert list(work_root.parent.glob(".plan-*")) == []
 
 
-def _write_logical_syn_demo_git_project(tmp_path: Path) -> None:
+def _write_logical_syn_demo_git_project(
+    tmp_path: Path, *, absolute_sdc: bool = False, sdc_override: str | None = None
+) -> None:
     _write_syn_demo_project(tmp_path)
     (tmp_path / ".booley").mkdir(exist_ok=True)
     core_path = tmp_path / "syn_demo.core"
-    core_path.write_text(
-        core_path.read_text(encoding="utf-8").replace(
-            "arch: xilinx", "arch: xilinx, synth_mode: logical"
-        ),
-        encoding="utf-8",
+    text = core_path.read_text(encoding="utf-8").replace(
+        "arch: xilinx", "arch: xilinx, synth_mode: logical"
     )
+    if sdc_override is not None:
+        text = text.replace("constraints/dut.sdc", sdc_override)
+    elif absolute_sdc:
+        sdc_abs = (tmp_path / "constraints" / "dut.sdc").resolve().as_posix()
+        text = text.replace("constraints/dut.sdc", sdc_abs)
+    core_path.write_text(text, encoding="utf-8")
     _git_project(tmp_path)
 
 
-def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
+def test_candidate_reuses_planned_setup_without_splitting_rtl_and_evidence(
     synth_cli: SynthCli, tmp_path: Path
 ) -> None:
-    """A workspace overwrite between planning and execution cannot split staged RTL and evidence."""
+    """Promoting planned staging wipes workspace corruption without splitting RTL and evidence."""
     _write_logical_syn_demo_git_project(tmp_path)
     work_root = work_root_for(tmp_path, "synth", "syn")
     staged_rtl = work_root / "syn_demo_0" / "syn" / "src" / "syn_demo_0" / "rtl" / "dut.sv"
+    v1_rtl = (tmp_path / "rtl" / "dut.sv").read_bytes()
+    v1_sdc = (tmp_path / "constraints" / "dut.sdc").read_bytes()
+    expected_v1_src = run_evidence.capture_flow_source_evidence(tmp_path, "syn").source_sha256
     v2_rtl = b"module dut #(parameter WIDTH=8)(input logic clk); wire v2; endmodule\n"
     v2_sdc = b"create_clock -name clk -period 2.5 [get_ports clk]\n"
     candidate_calls: list[tuple[Path, bool]] = []
@@ -1230,36 +1257,87 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
     synth_cli.resolution.resolve = resolve
     synth_cli.tool_output = tool_output
     assert synth_cli.run("--baseline", "HEAD", target="syn").exit_code == EXIT_SUCCESS
-    assert len(candidate_calls) == 2
-    assert "/.plan-" in candidate_calls[0][0].as_posix() and candidate_calls[0][1] is False
-    assert candidate_calls[1] == (work_root, True)
-    assert executed_rtl == [v2_rtl] * 2  # synthesis, then its structure check
+    assert len(candidate_calls) == 1
+    assert candidate_calls[0][0].name.startswith(".plan-syn-") and candidate_calls[0][1] is False
+    assert executed_rtl == [v1_rtl] * 2  # synthesis, then its structure check
     report = synth_cli.report("syn")
-    expected_src = run_evidence.capture_flow_source_evidence(tmp_path, "syn").source_sha256
-    assert report["run_evidence"]["source_sha256"] == expected_src
+    assert report["run_evidence"]["source_sha256"] == expected_v1_src
     assert (
         report["implementation"]["recipe"]["snapshot"]["constraints"][0]["sha256"]
-        == hashlib.sha256(v2_sdc).hexdigest()
+        == hashlib.sha256(v1_sdc).hexdigest()
     )
+    assert list(work_root.parent.glob(".plan-*")) == []
 
 
+def _setup_stale_mutation_project(tmp_path: Path, mutation: str) -> None:
+    if mutation == "absolute-sdc-symlink":
+        ext_sdc = tmp_path / "ext_sdc"
+        ext_sdc.mkdir(parents=True, exist_ok=True)
+        sdc_a = ext_sdc / "a.sdc"
+        sdc_b = ext_sdc / "b.sdc"
+        sdc_a.write_bytes(b"create_clock -name clk -period 10.0 [get_ports clk]\n")
+        sdc_b.write_bytes(b"create_clock -name clk -period 2.5 [get_ports clk]\n")
+        link = ext_sdc / "active.sdc"
+        symlink_or_skip(link, sdc_a)
+        _write_logical_syn_demo_git_project(
+            tmp_path, sdc_override=(tmp_path.resolve() / "ext_sdc" / "active.sdc").as_posix()
+        )
+        return
+    _write_logical_syn_demo_git_project(tmp_path, absolute_sdc=(mutation == "absolute-sdc"))
+    if mutation == "missing-scratch":
+        stale = (
+            work_root_for(tmp_path, "synth", "syn")
+            / "syn_demo_0"
+            / "syn"
+            / "src"
+            / "syn_demo_0"
+            / "rtl"
+            / "dut.sv"
+        )
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.write_bytes(b"module dut; wire stale; endmodule\n")
+
+
+def _apply_stale_mutation(tmp_path: Path, mutation: str, candidate_scratch: Path | None) -> None:
+    if mutation == "core":
+        core_path = tmp_path / "syn_demo.core"
+        core_path.write_text(
+            core_path.read_text(encoding="utf-8") + "\n# edited after planning\n", encoding="utf-8"
+        )
+    elif mutation == "absolute-sdc":
+        (tmp_path / "constraints" / "dut.sdc").write_bytes(
+            b"create_clock -name clk -period 2.5 [get_ports clk]\n"
+        )
+    elif mutation == "absolute-sdc-symlink":
+        link = tmp_path / "ext_sdc" / "active.sdc"
+        link.unlink()
+        symlink_or_skip(link, tmp_path / "ext_sdc" / "b.sdc")
+    elif mutation == "missing-scratch" and candidate_scratch is not None:
+        shutil.rmtree(candidate_scratch)
+
+
+@pytest.mark.parametrize(
+    "mutation", ["core", "absolute-sdc", "absolute-sdc-symlink", "missing-scratch"]
+)
 def test_execution_stale_catalog_error_surfaces_as_infra_error(
-    synth_cli: SynthCli, tmp_path: Path
+    synth_cli: SynthCli, tmp_path: Path, mutation: str
 ) -> None:
-    """A .core edit between planning and execution fails as a per-Target infra error."""
-    _write_logical_syn_demo_git_project(tmp_path)
+    """Post-plan .core, unexported input, or scratch loss fails closed as a per-Target error."""
+    _setup_stale_mutation_project(tmp_path, mutation)
+    work_root = work_root_for(tmp_path, "synth", "syn")
     edited = False
+    candidate_calls = 0
     candidate_dispatched = 0
+    candidate_scratch: Path | None = None
 
     def resolve(handle, *, build_root, **kwargs):
-        nonlocal edited
-        if Path(handle.project_root).resolve() != tmp_path.resolve() and not edited:
+        nonlocal edited, candidate_calls, candidate_scratch
+        if Path(handle.project_root).resolve() == tmp_path.resolve():
+            candidate_calls += 1
+            candidate_scratch = Path(build_root)
+        elif not edited:
             edited = True
-            core_path = tmp_path / "syn_demo.core"
-            core_path.write_text(
-                core_path.read_text(encoding="utf-8") + "\n# edited after planning\n",
-                encoding="utf-8",
-            )
+            _apply_stale_mutation(tmp_path, mutation, candidate_scratch)
         return _real_resolve_handle(handle, build_root=build_root, **kwargs)
 
     def tool_output(_cmd: list[str]) -> _Run:
@@ -1272,14 +1350,24 @@ def test_execution_stale_catalog_error_surfaces_as_infra_error(
     synth_cli.tool_output = tool_output
     outcome = synth_cli.run("--baseline", "HEAD", target="syn")
     assert outcome.exit_code == EXIT_ERROR
+    assert candidate_calls == 1
     assert candidate_dispatched == 0
     report = synth_cli.report("syn")
-    assert "stale" in report["infra_error"].lower()
+    expected_msg = {
+        "core": "stale",
+        "absolute-sdc": "changed after planning",
+        "absolute-sdc-symlink": "changed after planning",
+        "missing-scratch": "prepared staging missing",
+    }[mutation]
+    assert expected_msg in report["infra_error"].lower()
     assert report["implementation"]["recipe"]["fingerprint"] is None
     assert report["implementation"]["recipe"]["snapshot"] is None
+    assert list(work_root.parent.glob(".plan-*")) == []
 
 
-def test_resolution_failure_is_an_infrastructure_error(synth_cli: SynthCli) -> None:
+def test_resolution_failure_is_an_infrastructure_error(
+    synth_cli: SynthCli, tmp_path: Path
+) -> None:
     def fail(*_args, **_kwargs):
         raise TargetResolutionError("no such target")
 
@@ -1290,6 +1378,45 @@ def test_resolution_failure_is_an_infrastructure_error(synth_cli: SynthCli) -> N
     assert outcome.exit_code == EXIT_ERROR
     assert "synth planning failed" in outcome.report_text
     assert "no such target" in outcome.report_text
+    assert outcome.detail["plan"]["flow"] == "synth"
+    assert outcome.detail["plan"]["aggregate_errors"]
+    assert outcome.detail["lite"]["infra_error"]
+
+    work_root = work_root_for(tmp_path, "synth", "lite")
+    sentinel = work_root / "sentinel.txt"
+    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    sentinel.write_bytes(b"keep")
+
+    def fail_full(handle, *, build_root, **_kwargs):
+        if handle.selector == "full":
+            raise TargetResolutionError("no such target full")
+        resolved = _fake_synth_resolved(tmp_path, config=handle.selector)
+        staged_root = Path(build_root) / "syn_demo_0" / "syn"
+        return _staged(dataclasses.replace(resolved, build_root=staged_root))
+
+    synth_cli.resolution.resolve = fail_full
+    partial = synth_cli.run(target="lite,full")
+    assert partial.exit_code == EXIT_ERROR
+    assert [unit["selector"] for unit in partial.detail["plan"]["work_units"]] == ["lite"]
+    assert any("full" in err for err in partial.detail["plan"]["aggregate_errors"])
+    assert sentinel.read_bytes() == b"keep"
+    assert list(work_root.parent.glob(".plan-*")) == []
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["normal", "dry-run"])
+def test_planning_keyboard_interrupt_cleans_up_scratch(
+    synth_cli: SynthCli, tmp_path: Path, dry_run: bool
+) -> None:
+    """Interrupting FuseSoC setup during planning removes its .plan-* scratch directory."""
+    work_root = work_root_for(tmp_path, "synth", "lite")
+
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    synth_cli.resolution.resolve = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        synth_cli.run(*(["--dry-run"] if dry_run else []))
+    assert list(work_root.parent.glob(".plan-*")) == []
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the short root is the Linux Sandbox's /tmp")
