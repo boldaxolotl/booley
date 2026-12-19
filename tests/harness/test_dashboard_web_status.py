@@ -337,6 +337,25 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         assert review_no_md["report_url"] is None
 
 
+def test_reviewed_commit_links_the_run_that_finished_last(world, monkeypatch):
+    """#7928: not the last file decides; a run with an unorderable time is not Reviewed."""
+    anc = _commit(world.wt, "a.sv", b"module a; endmodule\n", "anc")
+    head = _commit(world.wt, "b.sv", b"module b; endmodule\n", "head")
+    slow = _write_review(world.booley, anc, "r-a-slow", PASS)
+    quick = _write_review(world.booley, anc, "r-b-quick", OPEN).with_suffix(".json")
+    quick.write_bytes(quick.read_bytes().replace(b"2026-12-19", b"2026-12-18"))
+    _write_review(world.booley, head, "r-a", PASS)
+    bad = _write_review(world.booley, head, "r-b", PASS).with_suffix(".json")
+    bad.write_bytes(bad.read_bytes().replace(b'"2026-12-19T00:00:00Z"', b"null"))
+    (world.wt / ".booley" / "config" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
+
+    with _client(world, monkeypatch) as client:
+        review = _snapshot(client, world.wt)["header"]["review"]
+
+    assert review["text"] == f"Reviewed {anc[:7]} (discovery Review Run r-a-slow)"
+    assert parse_qs(urlparse(review["report_url"]).query)["report"] == [str(slow.resolve())]
+
+
 def _css_block(css: str, selector: str) -> str:
     match = re.search(rf"(?m)^\s*{re.escape(selector)}\s*\{{([^}}]*)\}}", css)
     assert match is not None, f"missing CSS block for {selector}"

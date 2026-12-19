@@ -51,10 +51,10 @@ in `booley measure`.
   `booley review --verify`, which re-checks only those findings and adds none.
   What remains open is reported for the human.
 - **Reviewed Commit.** The commit whose latest Review Run, discovery or verify,
-  leaves nothing open at or above `resolve`. An earlier run never decides:
-  discovery is not reproducible, so a later open run outweighs an earlier clean
-  one. It is a record of what happened on that sha, not a
-  reproducible property, and never gates CI. It is independent of Measured
+  leaves nothing open at or above `resolve` and had no failed review. An earlier
+  run never decides: discovery is not reproducible, so a later open run
+  outweighs an earlier clean one. It is a record of what happened on that sha,
+  not a reproducible property, and never gates CI. It is independent of Measured
   Commit; the user may ask for either or both.
 - **Review Run.** One stored `booley review` run, kept under
   `<booley_dir>/common/reviews/<sha>/`. A verify run links to the discovery run

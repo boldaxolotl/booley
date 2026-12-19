@@ -12,7 +12,7 @@ is at or above its review's ``resolve`` (:func:`booley.specialists.reviewer.at_o
 the rule ``--fail-on`` applies). A review whose re-check errored judged nothing, so its
 findings keep their discovery state, never "fixed". A section with
 nothing to show is left out; the Run section and the state line are always shown. The Run
-section lists the discovery runs of the commit stored before the chain's discovery run.
+section lists the discovery runs of the commit stored before the chain's discovery run started.
 """
 
 from __future__ import annotations

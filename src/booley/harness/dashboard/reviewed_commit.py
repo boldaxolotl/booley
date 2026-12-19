@@ -45,7 +45,7 @@ def read_review_status(
                 continue
             path, run, _ = decided
             text = f"Reviewed {commit[:SHORT]} ({run['kind']} Review Run {run['run_id']})"
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
             continue  # A damaged run counts as not Reviewed.
         report = path.with_suffix(".md")
         return ReviewStatus(text, report.resolve() if report.is_file() else None)
