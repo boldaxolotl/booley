@@ -25,7 +25,7 @@ _FENCE = re.compile(r"^ *(```+|~~~+)(.*)$")
 _DETAILS = "<details markdown>"
 
 
-def _check_link(href: str, text: str, doc: str, doc_dir: Path) -> str | None:
+def _check_link(href: str, text: str, doc: str) -> str | None:
     parts = urlsplit(href)
     if not parts.scheme and not parts.netloc and not parts.path:
         fragment = unquote(parts.fragment)
@@ -33,7 +33,7 @@ def _check_link(href: str, text: str, doc: str, doc_dir: Path) -> str | None:
             return f"unresolved link '{href}' (missing anchor #{fragment})"
         return None
     try:
-        target = _doc_links._repository_path(doc_dir / doc, href)
+        target = _doc_links._repository_path(USER_DOC_DIR / doc, href)
     except ValueError as exc:
         return f"unresolved link '{href}' ({exc})"
     if target is not None and (reason := _doc_links._destination_failure(target, href)):
@@ -41,14 +41,17 @@ def _check_link(href: str, text: str, doc: str, doc_dir: Path) -> str | None:
     return None
 
 
-def _unresolved_links(body: str, text: str, doc: str, doc_dir: Path) -> list[str]:
+def _unresolved_links(body: str, text: str, doc: str) -> list[str]:
+    md = MarkdownIt()
+    env: dict[str, object] = {}
+    md.parse(text, env)
     problems: list[str] = []
-    for token in MarkdownIt().parse(body):
+    for token in md.parse(body, env):
         for child in token.children or []:
             if child.type != "link_open":
                 continue
             href = child.attrGet("href")
-            if isinstance(href, str) and (error := _check_link(href, text, doc, doc_dir)):
+            if isinstance(href, str) and (error := _check_link(href, text, doc)):
                 problems.append(error)
     return problems
 
@@ -69,7 +72,11 @@ def _find_closing_details(lines: list[str], start: int) -> int | None:
     fence: str | None = None
     for index in range(start, len(lines)):
         fence, in_fence = _advance_fence(lines[index], fence)
-        if not in_fence and lines[index].strip() == "</details>":
+        if in_fence:
+            continue
+        if "<details" in lines[index]:
+            return None
+        if lines[index].strip() == "</details>":
             return index
     return None
 
@@ -97,7 +104,7 @@ def _formatting_problems(lines: list[str], start: int, end: int) -> list[str]:
 
 
 def _check_summary_callout(
-    lines: list[str], index: int, label: str, text: str, doc: str, doc_dir: Path
+    lines: list[str], index: int, label: str, text: str, doc: str
 ) -> list[str]:
     where = f"docs/user/{doc}:{index + 1}"
     if not label:
@@ -106,14 +113,11 @@ def _check_summary_callout(
     if end is None:
         return [f"{where}: '{label}' callout has no closing '</details>'"]
     body = "\n".join(lines[index + 1 : end])
-    issues = [
-        *_formatting_problems(lines, index, end),
-        *_unresolved_links(body, text, doc, doc_dir),
-    ]
+    issues = [*_formatting_problems(lines, index, end), *_unresolved_links(body, text, doc)]
     return [f"{where}: '{label}' callout: {issue}" for issue in issues]
 
 
-def callout_problems(text: str, doc: str, *, doc_dir: Path = USER_DOC_DIR) -> list[str]:
+def callout_problems(text: str, doc: str) -> list[str]:
     """Return one message per collapsed-callout defect in ``text`` (``docs/user/<doc>``)."""
     lines = text.splitlines()
     problems: list[str] = []
@@ -126,7 +130,7 @@ def callout_problems(text: str, doc: str, *, doc_dir: Path = USER_DOC_DIR) -> li
         summary = _SUMMARY.match(line)
         if summary:
             problems.extend(
-                _check_summary_callout(lines, index, summary.group(1).strip(), text, doc, doc_dir)
+                _check_summary_callout(lines, index, summary.group(1).strip(), text, doc)
             )
             continue
         if "<summary" in line:
@@ -193,6 +197,28 @@ def test_unclosed_callout_fails() -> None:
     text = "Baseline.\n\n<details markdown>\n<summary>On Windows</summary>\n\nText.\n"
     [problem] = callout_problems(text, "X.md")
     assert "no closing '</details>'" in problem
+
+
+def test_unclosed_callout_before_closed_callout_fails() -> None:
+    text = "Baseline.\n\n<details markdown>\n<summary>First</summary>\n\nUnclosed.\n\n" + _callout(
+        "Second", "Closed."
+    )
+    [problem] = callout_problems(text, "X.md")
+    assert "'First' callout has no closing '</details>'" in problem
+
+
+def test_empty_callout_body_fails() -> None:
+    text = "Baseline.\n\n<details markdown>\n<summary>Notes</summary>\n\n</details>\n"
+    [problem] = callout_problems(text, "X.md")
+    assert "callout body must not be empty" in problem
+
+
+def test_reference_link_defined_outside_callout_is_checked() -> None:
+    bad = _callout("Notes", "See [guide][missing].") + "\n[missing]: NOPE.md\n"
+    [problem] = callout_problems(bad, "X.md")
+    assert "unresolved link 'NOPE.md'" in problem
+    good = _callout("Notes", "See [guide][sandbox].") + "\n[sandbox]: SANDBOX.md\n"
+    assert callout_problems(good, "X.md") == []
 
 
 def test_empty_summary_label_fails() -> None:

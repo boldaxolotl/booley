@@ -88,16 +88,20 @@ words where every supported tool behaves the same.
 - **Longer variant blocks may collapse.** When a variant difference needs a
   longer block, you may place an optional `<details markdown>` callout right
   after the baseline text it modifies, at block level (column 0, not inside a
-  list item), with blank lines around `<details markdown>`, after
-  `<summary>...</summary>`, and around `</details>`, a closing `</details>`,
-  and resolving links (checked by `tests/docs/test_variant_callouts.py`):
+  list item), with a blank line before `<details markdown>` (followed
+  immediately by `<summary>...</summary>`), a blank line after
+  `<summary>...</summary>`, blank lines around `</details>`, a closing
+  `</details>`, and resolving links (checked by
+  `tests/docs/test_variant_callouts.py`):
 
 ```markdown
 <details markdown>
-<summary>On Windows</summary>
+<summary>With a cocotb testbench</summary>
 
-Init converts CRLF line endings to LF. See
-[Windows support](FEATURES.md#windows-support).
+Set `tool = "verilator"` and `testbench_kind = "cocotb"` in the Target table,
+then install your Python test dependencies in the Sandbox image. See
+[Cocotb Targets](FLOW-SIM.md#cocotb-targets-python-testbenches) for the full
+recipe and runner options.
 
 </details>
 ```
@@ -178,10 +182,11 @@ Developer Agent measures only when you ask for a Measured Commit."
 ### 34. Do not restate what Booley already explains
 
 Across all user documentation, do not restate in prose what Doctor checks,
-refusal or error messages, or CLI `--help` (and generated reference tables)
-already explain. [TROUBLESHOOTING.md](../user/TROUBLESHOOTING.md) holds only
-the problems Booley cannot explain on its own. Before adding prose or a
-troubleshooting entry, stop at the first line that fits:
+refusal or error messages, or CLI `--help` (and generated reference tables,
+where present) already explain.
+[TROUBLESHOOTING.md](../user/TROUBLESHOOTING.md) holds only the problems Booley
+cannot explain on its own. Before adding prose or a troubleshooting entry, stop
+at the first line that fits:
 
 1. **Booley can detect it:** add a Doctor check whose hint is the fix. No
    entry titled "Doctor reports X".
@@ -192,8 +197,9 @@ troubleshooting entry, stop at the first line that fits:
    older version): the changelog and the refusal message cover it
    (principle 14).
 5. **The average user meets it** in normal use of a feature: document it in
-   that feature's doc as how the feature behaves, or leave exact flag and key
-   lists to `--help` and generated reference tables.
+   that feature's doc as how the feature behaves, or leave exact flag lists to
+   `--help` and key lists to their owning reference page (or generated
+   reference tables, where present).
 6. **Another tool's own error** (Verilator, GCC, Git, Docker, pip), which that
    tool's message and docs resolve: no entry, unless its usual fix fails in the
    Sandbox or its error names the wrong thing.

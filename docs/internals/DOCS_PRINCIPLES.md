@@ -1,9 +1,9 @@
 # Booley Docs Principles
 
 Rules for writing, editing, and reviewing Booley's documentation, written
-mainly for agents (human contributors follow the same rules). It is to docs
-what [CODING_PRINCIPLES.md](CODING_PRINCIPLES.md) is to Python code; review
-cites the principle number.
+mainly for agents (human contributors follow the same rules). This document is
+to docs what [CODING_PRINCIPLES.md](CODING_PRINCIPLES.md) is to Python code;
+review cites the principle number.
 
 **Scope:**
 
@@ -168,8 +168,8 @@ nothing.
 ### 18. Edit the source, never a rendered copy
 
 The build renders shipped docs into `src/booley/data/docs/`. Never edit a
-rendered copy. Rerun the generator of any generated block you touched
-(the cheatsheet's Flows and Specialists, ARCHITECTURE).
+rendered copy. Rerun the generator of any generated block you touched (the
+cheatsheet's Flows and Specialists).
 
 ### 19. Renaming a heading breaks its anchor
 
