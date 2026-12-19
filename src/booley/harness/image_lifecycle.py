@@ -33,7 +33,7 @@ def plan(scope: ProjectImageScope, *, intent: Intent = Intent.ENSURE) -> Lifecyc
 def reconcile(
     intent: Intent, *, verbose: bool = False, source_checkout: Path | None = None
 ) -> LifecycleResult:
-    """Plan, prepare, and commit the host chain under the installation's artifact policy."""
+    """Plan and build-then-tag the host chain under the installation's artifact policy."""
     return reconcile_host(
         intent, verbose=verbose, reporter=_HARNESS_REPORTER, source_checkout=source_checkout
     )
@@ -42,5 +42,5 @@ def reconcile(
 def reconcile_planned(
     scope: ProjectImageScope, intent: Intent, *, verbose: bool = False
 ) -> LifecycleResult:
-    """Plan, preflight, prepare, and atomically adopt one Project image graph."""
+    """Plan, preflight, and build-then-tag one Project image graph."""
     return reconcile_project(scope, intent, verbose=verbose, reporter=_HARNESS_REPORTER)
