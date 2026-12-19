@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{% block topbar_left %}<a class="btn back-link" href="{{ dashboard_url }}">Back to Dashboard</a><div class="report-identity"><div class="card-hd"><span class="pill {{ pill_class }}">{{ word }}</span><span class="flow-name">{{ endpoint }}</span><span class="mono handle">{{ handle }}</span></div>{% if meta_items %}<div class="report-meta muted">{{ meta_items | join(' · ') }}</div>{% endif %}</div>{% endblock %}
+{% block main %}
+{{ body_html }}
+{% endblock %}
