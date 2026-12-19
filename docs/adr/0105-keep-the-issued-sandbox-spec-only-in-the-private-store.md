@@ -24,11 +24,11 @@ Codespaces.
   pins no host hook, binds nothing over it, and adds no exclude line for it.
   Exclude lines an earlier version added stay.
 - **The user's `.devcontainer`.** A `.devcontainer` in the Project belongs to
-  the user, tracked or not. Booley does not refuse it, does not read it to
-  issue or admit a Sandbox, and removes nothing in it, except for the
-  version-5 upgrade below. Booley still refuses to start or refresh a Sandbox
-  while a container that the Dev Containers tooling started for the Project
-  folder exists.
+  the user, tracked or not. Booley does not refuse it, removes nothing in it,
+  and does not read it to issue or admit a Sandbox, except for the version-5
+  upgrade below. Booley still refuses to start or refresh a Sandbox while a
+  container that the Dev Containers tooling started for the Project folder
+  exists.
 - **Issued-Sandbox detection** counts only the Booley Directory mount
   targets.
 - **Upgrade from a version-5 record.** `booley init` or
@@ -37,23 +37,13 @@ Codespaces.
   `subscription` auth policy uses. While the prior record is version 5,
   issuance reads which Agent CLIs do from the version-5 spec file, but only
   from bytes whose digest that record holds. Later issues read it from the
-  record. Once the version-6 record is written, issuance removes the
-  version-5 `devcontainer.json`, then `.devcontainer` if empty, only on proof,
-  with the directories and file held open: the Project folder and
-  `.devcontainer` open without following links, a regular file with one link
-  has the recorded digest, Git answers that it tracks nothing under
-  `.devcontainer`, and the entry still names the hashed file. Another Sandbox
-  can write the Project meanwhile, so removal is relative to the held
-  directories. Any doubt, or a platform without descriptor-relative removal,
-  leaves the file in place and issuance still succeeds. Other files in
-  `.devcontainer` stay. An unchanged version-5 file that stays still names the
-  host hook that refuses to start a Sandbox.
+  record. Issuance leaves any version-5 `devcontainer.json` in place; an
+  unchanged version-5 file still names the host hook that refuses to start a
+  Sandbox.
 
 ## Consequences
 
-- The first version-6 issue replaces the only evidence of what the
-  version-5 file held, so only that issue can remove the file. The digest is
-  not kept, so a file left in place stays until the user deletes it.
+- Any version-5 `devcontainer.json` stays until the user deletes it.
 - A withdrawn issuance (an EDA grant change or a forgotten Project) removes
   the record. For a Project still on a `-subscription` volume, the next issue
   mounts the state volume common to all auth policies, and the Agent CLI
