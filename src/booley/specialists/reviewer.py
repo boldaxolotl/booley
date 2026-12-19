@@ -508,13 +508,6 @@ def _finding_record(issue: ReviewIssue) -> dict[str, Any]:
     return record
 
 
-def _is_corrective_record(record: Mapping[str, Any]) -> bool:
-    """True for an open corrective finding record produced by ``_finding_record``."""
-    return (
-        record.get("origin") != ORIGIN_PRE_EXISTING and record.get("status") == DISPOSITION_CURRENT
-    )
-
-
 def _validate_issue_dict(
     d: Any, allowed_category: str | None = None, *, require_origin: bool = False
 ) -> list[str]:
@@ -2424,7 +2417,8 @@ object, even after calling the capability.
         records = [_finding_record(issue) for issue in [*all_issues, *self._non_corrective_issues]]
         corrective_by_id: dict[str, dict[str, Any]] = {}
         for row in records:
-            if _is_corrective_record(row):
+            # _finding_record marks pre-existing findings "reported", never current.
+            if row["status"] == DISPOSITION_CURRENT:
                 corrective_by_id.setdefault(row["finding_id"], row)
         return records, list(corrective_by_id.values())
 

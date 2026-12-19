@@ -397,7 +397,6 @@ def test_duplicates_never_merge_across_open_finding_and_observation(
 def test_duplicate_finding_id_keeps_first_open_for_counts_and_gating(
     project: Path, agent: ScriptedAgent
 ) -> None:
-    """Duplicate finding_ids keep the first open row for counts, outcome, and gating."""
     args = [*BASE_ARGS, "--fail-on", "major"]
     shared_current = issue(severity="MAJOR", disposition="current")
     shared_advisory = issue(severity="MAJOR", disposition="advisory")
