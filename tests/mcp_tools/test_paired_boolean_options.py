@@ -35,7 +35,7 @@ FLATTEN_HELP = "Flatten the hierarchy before tech-mapping (overrides the selecte
 @pytest.fixture
 def synth_args(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Call the ``synth`` MCP tool; return the arguments its Flow child parses."""
-    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
     calls = mcp_runner_fake.install(monkeypatch)
 
     def call(**arguments: Any) -> argparse.Namespace:
@@ -124,7 +124,7 @@ def test_project_tool_pair_survives_catalog_worker_extraction(
     )
 
     (definition,), errors = catalog_worker.run_schema_worker({"pair_tool": tool})
-    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[definition])
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=[definition])
     calls = mcp_runner_fake.install(monkeypatch)
     for arguments in ({"fast": False, "trace": False, "no_cache": True}, {"fast": True}, {}):
         mcp_runner_fake.call(app, "pair_tool", arguments)

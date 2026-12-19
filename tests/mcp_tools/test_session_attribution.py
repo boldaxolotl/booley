@@ -8,10 +8,16 @@ from types import SimpleNamespace
 
 import pytest
 from mcp.shared.exceptions import MCPError
-from mcp.types import CallToolRequestParams
+from mcp.types import CallToolRequestParams, CallToolResult, TextContent
 
-from booley.mcp import _endpoint_dispatch, _job_dispatch, _subprocess_runner, agent_thread, server
-from booley.mcp.application import McpApplication, McpDispatchResult, McpInputRequired
+from booley.mcp import (
+    _bootstrap,
+    _endpoint_dispatch,
+    _job_dispatch,
+    _subprocess_runner,
+    agent_thread,
+    server,
+)
 from booley.runtime import job_records
 
 T3_THREAD_HEADER = "X-Booley-T3-Thread"  # The header contract, not the constant under test.
@@ -33,20 +39,23 @@ def context():
 async def test_all_application_dispatch_paths_get_same_explicit_identity(monkeypatch, name):
     observed = []
 
-    async def dispatch(_name, arguments, _source, request):
-        observed.append((arguments, request))
-        return McpDispatchResult([SimpleNamespace(text="payload")], False)
+    async def dispatch(_name, arguments, _source, _checkout, agent):
+        observed.append((arguments, agent))
+        return CallToolResult(content=[TextContent(type="text", text="payload")], is_error=False)
 
-    application = McpApplication(
-        [{"name": name, "schema": {"type": "object"}}],
-        dispatch=lambda *_: None,
-        request_dispatch=dispatch,
-        on_discovery_error=lambda _: None,
+    tools = _bootstrap.register_tools(
+        [{"name": name, "schema": {"type": "object"}}], on_discovery_error=lambda _: None
     )
+
+    async def call_tool(tool_name, arguments, checkout=None, agent=None):
+        return await _bootstrap.call_registered_tool(
+            tools, tool_name, arguments, dispatch=dispatch, checkout=checkout, agent=agent
+        )
+
     await asyncio.gather(
         *(
-            server._call_application_tool(
-                application,
+            server._call_tool(
+                call_tool,
                 CallToolRequestParams(
                     name=name, arguments={"work_dir": "/fixture"}, _meta={"threadId": thread}
                 ),
@@ -55,33 +64,40 @@ async def test_all_application_dispatch_paths_get_same_explicit_identity(monkeyp
             for thread in ("one", "two")
         )
     )
-    assert [request.agent.thread for _arguments, request in observed] == ["one", "two"]
-    assert all(arguments == {"work_dir": "/fixture"} for arguments, _request in observed)
+    assert [agent.thread for _arguments, agent in observed] == ["one", "two"]
+    assert all(arguments == {"work_dir": "/fixture"} for arguments, _agent in observed)
     resolved = agent_thread.resolve_agent_thread("codex-mcp-client", {"threadId": "one"}, None)
     assert resolved == agent_thread.AgentThread("codex", "one")
 
 
 @pytest.mark.asyncio
-async def test_validation_unknown_input_required_and_stdio_outcomes(monkeypatch):
+async def test_validation_unknown_and_context_free_outcomes():
+    dispatched: list[tuple[str, dict[str, object], Path | None, object]] = []
 
-    async def dispatch(*_args):
-        return McpInputRequired("opaque-state", "answer", "human form", {"type": "object"})
+    async def dispatch(tool_name, arguments, _source, checkout, agent):
+        dispatched.append((tool_name, arguments, checkout, agent))
+        return _subprocess_runner.text_result("ok")
 
-    app = McpApplication(
+    tools = _bootstrap.register_tools(
         [{"name": "probe", "schema": {"type": "object", "required": ["work_dir"]}}],
-        dispatch=dispatch,
-        request_dispatch=dispatch,
         on_discovery_error=lambda _: None,
     )
-    invalid = await server._call_application_tool(app, CallToolRequestParams(name="probe"))
+
+    async def call_tool(tool_name, arguments, checkout=None, agent=None):
+        return await _bootstrap.call_registered_tool(
+            tools, tool_name, arguments, dispatch=dispatch, checkout=checkout, agent=agent
+        )
+
+    invalid = await server._call_tool(call_tool, CallToolRequestParams(name="probe"))
     assert invalid.is_error
+    assert dispatched == []
     with pytest.raises(MCPError):
-        await server._call_application_tool(app, CallToolRequestParams(name="unknown"))
-    form = await server._call_application_tool(
-        app, CallToolRequestParams(name="probe", arguments={"work_dir": "/fixture"})
+        await server._call_tool(call_tool, CallToolRequestParams(name="unknown"))
+    ok = await server._call_tool(
+        call_tool, CallToolRequestParams(name="probe", arguments={"work_dir": "/fixture"})
     )
-    assert form.request_state == "opaque-state"
-    assert form.input_requests["answer"].params.message == "human form"
+    assert not ok.is_error
+    assert dispatched == [("probe", {"work_dir": "/fixture"}, None, None)]
 
 
 @pytest.mark.parametrize("explicit", [Path("/fixture"), None], ids=["explicit", "server-cwd"])
@@ -149,18 +165,22 @@ async def _start_job(tmp_path, monkeypatch, client_name, thread_meta, thread_hea
     monkeypatch.setattr(_endpoint_dispatch, "mcp_tool_timeout_seconds", lambda *_a, **_k: 60)
     jobs = _job_dispatch.JobManager(_FakeLifetime())
 
-    async def dispatch(name, args, source, request):
-        caller = job_ownership.caller_for("mcp-test", request)
+    async def dispatch(name, args, source, checkout, agent):
+        caller = job_ownership.caller_for("mcp-test", agent)
         return await _endpoint_dispatch.dispatch_booley_mcp_tool(
-            name, args, source, {}, jobs, request, caller
+            name, args, source, {}, jobs, checkout, caller
         )
 
-    app = McpApplication(
+    tools = _bootstrap.register_tools(
         [{"name": "sim", "schema": {"type": "object"}, "memory_admitted": True}],
-        dispatch=dispatch,
-        request_dispatch=dispatch,
         on_discovery_error=lambda _: None,
     )
+
+    async def call_tool(tool_name, arguments, checkout=None, agent=None):
+        return await _bootstrap.call_registered_tool(
+            tools, tool_name, arguments, dispatch=dispatch, checkout=checkout, agent=agent
+        )
+
     ctx = context()
     ctx.session.client_params.client_info.name = client_name
     headers = {} if thread_header is None else {T3_THREAD_HEADER: thread_header}
@@ -169,8 +189,8 @@ async def _start_job(tmp_path, monkeypatch, client_name, thread_meta, thread_hea
     # Codex names no workspace here, so only its call passes ``work_dir``; the others omit it
     # and run in the server cwd.
     arguments = {"work_dir": str(tmp_path)} if client_name.startswith("codex") else {}
-    await server._call_application_tool(
-        app, CallToolRequestParams(name="sim", arguments=arguments, _meta=meta), ctx
+    await server._call_tool(
+        call_tool, CallToolRequestParams(name="sim", arguments=arguments, _meta=meta), ctx
     )
 
 
@@ -189,8 +209,8 @@ def test_a_codex_call_names_its_thread_without_a_peer_lookup():
     ctx = context()
     ctx.request = SimpleNamespace(headers={T3_THREAD_HEADER: "t3-1"}, scope={})
     params = CallToolRequestParams(name="ordinary", _meta={"threadId": "cx-1"})
-    request = asyncio.run(server._request_context(ctx, params, None))
-    assert request.agent == agent_thread.AgentThread("codex", "cx-1")
+    agent = server._agent_thread(ctx, params)
+    assert agent == agent_thread.AgentThread("codex", "cx-1")
     # The thread is resolved from the call alone: nothing is awaited or looked up.
     named = agent_thread.resolve_agent_thread("codex", {"threadId": "cx-1"}, ctx.request)
     assert named == agent_thread.AgentThread("codex", "cx-1")

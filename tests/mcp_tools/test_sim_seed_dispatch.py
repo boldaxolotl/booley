@@ -52,7 +52,7 @@ def test_sim_tool_dispatch_refuses_contradictory_seed_requests(
         )
         return child.returncode, child.stdout, child.stderr, False
 
-    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
     calls = mcp_runner_fake.install(monkeypatch, run_the_real_child)
     result = mcp_runner_fake.call(app, "sim", {"work_dir": str(tmp_path), **arguments})
