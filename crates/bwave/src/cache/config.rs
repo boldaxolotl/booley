@@ -243,7 +243,7 @@ pub(super) fn resolve_query_config(
         cfg.warnings = crate::output::merge_warnings(cfg.warnings, &[text]);
     }
     if !cfg.async_mode && cache.clock_period_ticks == 0 {
-        // The finding's detail names the next step; `clock_query_config`
+        // The finding's detail names the next step; `resolve_clock_config`
         // skips it so this is the only warning for it.
         let detail = cfg
             .clock_regularity

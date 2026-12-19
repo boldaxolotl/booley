@@ -31,8 +31,20 @@ impl Diagnostics {
     }
 
     /// Transitional: write `lines(json_format)` to stderr.
+    ///
+    /// A failed write panics on a text-only line and is ignored on a line
+    /// shown in both modes, so a query with an unwritable stderr keeps its
+    /// exit code.
     pub(super) fn print(&self, json_format: bool) {
-        print_lines(&self.lines(json_format));
+        if json_format {
+            return print_lines(&self.lines(json_format));
+        }
+        for (shown, line) in &self.0 {
+            match shown {
+                Shown::Text => eprintln!("{line}"),
+                Shown::Both => print_lines(&[line]),
+            }
+        }
     }
 }
 
@@ -66,8 +78,14 @@ impl QueryError {
 }
 
 /// Transitional: print the error's lines and exit 2.
+///
+/// A failed write panics on a bad pattern and is ignored on a total miss.
 pub(super) fn exit_with(error: &QueryError) -> ! {
-    print_lines(&error.lines());
+    let lines = error.lines();
+    match error {
+        QueryError::BadPattern(_) => lines.iter().for_each(|line| eprintln!("{line}")),
+        QueryError::NoSignalMatch { .. } => print_lines(&lines),
+    }
     std::process::exit(2);
 }
 

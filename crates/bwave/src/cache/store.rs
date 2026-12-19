@@ -6,7 +6,7 @@ use crate::signal::{anchored_form, compile_patterns, match_signal};
 use crate::slice::SliceOf;
 
 use super::diagnostics::{
-    at_scope_boundary, explicit_glob, report_or_exit, scope_depth_note, selection_diagnostics,
+    at_scope_boundary, exit_with, explicit_glob, scope_depth_note, selection_diagnostics,
     selection_warnings, Diagnostics, QueryError,
 };
 
@@ -527,10 +527,10 @@ impl ColumnCache {
     ) -> SignalSelection {
         let mut diagnostics = Diagnostics::default();
         let result = self.select_signals(patterns, extra_names, &mut diagnostics);
-        let selection = report_or_exit(&Diagnostics::default(), false, result);
-        // The selection collects only lines shown in both modes, so the mode
-        // passed here does not matter.
+        let selection = result.unwrap_or_else(|error| exit_with(&error));
         if report {
+            // The selection collects only lines shown in both modes, so the
+            // mode passed here does not matter.
             diagnostics.print(false);
         }
         selection

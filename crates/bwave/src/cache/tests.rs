@@ -1135,3 +1135,34 @@ fn radix_collision_and_limit_diagnostics() {
     assert_eq!(diagnostics.lines(false), [limit]);
     assert!(diagnostics.lines(true).is_empty());
 }
+
+#[test]
+fn clock_stopped_lines_show_in_text_mode_only() {
+    // Period 10, then no edge between ticks 15 and 55.
+    let cache = build_cache(
+        "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n\
+         $upscope $end\n$enddefinitions $end\n\
+         #0\n0!\n#5\n1!\n#10\n0!\n#15\n1!\n#20\n0!\n#55\n1!\n#60\n0!\n",
+    );
+    for (cfg, line) in [
+        (
+            ExtractConfig {
+                find_pattern: Some("clk".into()),
+                ..Default::default()
+            },
+            "# clk stopped 3:5 (excluded from level matching)",
+        ),
+        (
+            ExtractConfig {
+                diff_points: Some((0, 6)),
+                ..Default::default()
+            },
+            "# clk stopped 3:5",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::default();
+        resolve_query_config(&cache, &cfg, &mut diagnostics).expect("valid query");
+        assert!(diagnostics.lines(false).contains(&line), "{diagnostics:?}");
+        assert!(diagnostics.lines(true).is_empty());
+    }
+}
