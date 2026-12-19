@@ -218,6 +218,7 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     "tests/runtime/test_execution_ports.py",
     "tests/runtime/test_execution_recovery.py",
     "tests/runtime/test_execution_supervisor.py",
+    "tests/runtime/test_execution_supervisor_edges.py",
     "tests/runtime/test_gateway_token_command.py",
     "tests/runtime/test_git_commit_scope.py",
     "tests/runtime/test_handles.py",

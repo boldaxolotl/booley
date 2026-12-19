@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import dataclass
-from enum import StrEnum
 
 from booley.audit.contracts import CommandRunner
+from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 
 RISCV_IMAGE_FIX = "run booley bootstrap --update on the host, then refresh the Project Sandbox"
 RISCV_DOC_FILES = (
@@ -20,28 +20,12 @@ RISCV_DOC_FILES = (
 )
 
 
-class EdaFindingSeverity(StrEnum):
-    """Presentation-independent severity for an EDA environment finding."""
-
-    PASS = "pass"
-    FAIL = "fail"
-
-
 @dataclass(frozen=True, slots=True)
 class ContainerProbe:
     """One required tool or artifact probe inside an EDA image."""
 
     description: str
     command: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class EdaEnvironmentFinding:
-    """Result of one containerized EDA environment probe."""
-
-    severity: EdaFindingSeverity
-    message: str
-    fix: str = ""
 
 
 def riscv_probe_specs() -> tuple[ContainerProbe, ...]:
@@ -64,22 +48,20 @@ def riscv_probe_specs() -> tuple[ContainerProbe, ...]:
     )
 
 
-def audit_riscv_toolchain_in_place(
-    flavor: str | None, *, run: CommandRunner
-) -> tuple[EdaEnvironmentFinding, ...]:
+def audit_riscv_toolchain_in_place(flavor: str | None, *, run: CommandRunner) -> DiagnosticReport:
     """Probe this Sandbox's own RISC-V promises when its flavor marker opts in."""
     if flavor != "riscv":
-        return ()
-    return tuple(_run_probe(probe, run) for probe in riscv_probe_specs())
+        return DiagnosticReport()
+    return DiagnosticReport(tuple(_run_probe(probe, run) for probe in riscv_probe_specs()))
 
 
-def _run_probe(probe: ContainerProbe, run: CommandRunner) -> EdaEnvironmentFinding:
+def _run_probe(probe: ContainerProbe, run: CommandRunner) -> DiagnosticFinding:
     try:
         result = run(list(probe.command), timeout=30)
     except (subprocess.SubprocessError, OSError):
-        return EdaEnvironmentFinding(
-            EdaFindingSeverity.FAIL, f"{probe.description} (timeout/error)", RISCV_IMAGE_FIX
+        return DiagnosticFinding(
+            Severity.FAIL, f"{probe.description} (timeout/error)", RISCV_IMAGE_FIX
         )
     if result.returncode == 0:
-        return EdaEnvironmentFinding(EdaFindingSeverity.PASS, probe.description)
-    return EdaEnvironmentFinding(EdaFindingSeverity.FAIL, probe.description, RISCV_IMAGE_FIX)
+        return DiagnosticFinding(Severity.PASS, probe.description)
+    return DiagnosticFinding(Severity.FAIL, probe.description, RISCV_IMAGE_FIX)

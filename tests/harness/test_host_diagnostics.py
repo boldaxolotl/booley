@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit import host_environment
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.config.host_config import SandboxHostPolicy
 from booley.core.host_shell import quote_arg
 from booley.eda.provisioning import authority
@@ -82,9 +82,7 @@ def offline_host(monkeypatch, tmp_path):
     monkeypatch.setattr(
         host_diagnostics, "current_host_installation", lambda _source: host.running
     )
-    skip = host_environment.EnvironmentFinding(
-        host_environment.EnvironmentSeverity.SKIP, "offline"
-    )
+    skip = DiagnosticFinding(Severity.SKIP, "offline")
     # The clock probe uses the network.
     monkeypatch.setattr(host_environment, "probe_host_clock", lambda: skip)
     return host

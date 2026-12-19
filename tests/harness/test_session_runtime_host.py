@@ -482,6 +482,7 @@ class TestT3CodeRelay:
 _TRANSPORT_CHILD = """
 import json, os, sys
 root = sys.argv[1]
+os.makedirs(root, exist_ok=True)
 record = {
     "schema_version": int(sys.argv[2]),
     "state": "terminal",
@@ -494,6 +495,8 @@ with open(os.path.join(root, "record.json.tmp"), "w", encoding="utf-8") as strea
 os.replace(os.path.join(root, "record.json.tmp"), os.path.join(root, "record.json"))
 """
 
+_ATTACH_CHILD = "import sys; print('ready', flush=True); sys.stdin.read()"
+
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows has no SIGHUP to capture")
 def test_host_attachment_supervises_a_transport_child_on_windows(
@@ -504,9 +507,11 @@ def test_host_attachment_supervises_a_transport_child_on_windows(
     monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
 
     def transport(
-        _container: str, _supervisor: list[str], *, env: Mapping[str, str], **_kwargs: object
+        _container: str, supervisor: list[str], *, env: Mapping[str, str], **_kwargs: object
     ) -> list[str]:
         """A real child in place of `docker exec`: no Docker runs on the Windows runners."""
+        if "attach" in supervisor:
+            return [sys.executable, "-c", _ATTACH_CHILD]
         execution_id = env[execution_records.RUNTIME_EXECUTION_ENV]
         execution_root = execution_records.execution_paths(execution_id).root
         version = str(execution_records.PROTOCOL_VERSION)

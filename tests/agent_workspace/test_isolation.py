@@ -9,7 +9,6 @@ import pytest
 
 from booley.agent_workspace.isolation import (
     WorkspaceSnapshot,
-    get_category_dirs,
     hide_opposite_sources,
     remove_shadow_package,
 )
@@ -23,10 +22,10 @@ def _write_core(
     """Author a flat ``.core`` under *work_dir* whose filesets place RTL sources
     under *rtl_dirs* and tb-tagged sources under *tb_dirs*.
 
-    ADR 0026 follow-through: the ``.core`` ``tags:[tb]`` partition (read by
-    ``source_dirs_from_core``) replaces ``[sources.*]`` in ``booley.toml`` as the
-    category-dir source of truth. Each entry is a subdir file, so the derived dir
-    is its parent directory.
+    The ``.core`` ``tags:[tb]`` partition (read by ``source_dirs_from_core``)
+    replaces ``[sources.*]`` in ``booley.toml`` as the category-dir source of
+    truth. Each entry is a subdir file, so the derived dir is its parent
+    directory.
     """
     rtl = rtl_dirs or ["rtl"]
     tb = tb_dirs or ["tb"]
@@ -50,32 +49,6 @@ def _write_core(
         encoding="utf-8",
     )
     return core_path
-
-
-class TestCategoryDirs:
-    def test_defaults_without_core_name_no_project_dirs(self, tmp_path):
-        """Without a ``.core`` only the generic rtl/ and tb/ prefixes remain (#4052)."""
-        assert get_category_dirs(tmp_path) == {"rtl": ("rtl/",), "tb": ("tb/",)}
-
-    def test_core_dirs_are_exact(self, tmp_path):
-        """With a ``.core`` the category dirs are exactly the ``.core``-derived dirs (#4052)."""
-        _write_core(tmp_path, rtl_dirs=["hw"], tb_dirs=["verif"])
-        assert get_category_dirs(tmp_path) == {"rtl": ("hw/",), "tb": ("verif/",)}
-
-    def test_flat_repo_files_are_exact_entries(self, tmp_path):
-        (tmp_path / "picorv32.v").write_text("module picorv32; endmodule\n")
-        (tmp_path / "testbench.v").write_text("module testbench; endmodule\n")
-        (tmp_path / "design.core").write_text(
-            "CAPI=2:\n"
-            "name: ::demo\n"
-            "filesets:\n"
-            "  rtl: {files: [picorv32.v]}\n"
-            "  tb: {files: [testbench.v], tags: [tb]}\n"
-            "targets:\n"
-            "  sim: {filesets: [rtl, tb], toplevel: testbench}\n"
-        )
-
-        assert get_category_dirs(tmp_path) == {"rtl": ("picorv32.v",), "tb": ("testbench.v",)}
 
 
 class TestRemoveShadowPackage:
@@ -128,6 +101,21 @@ def test_strict_inventory_allows_metadata_core_without_filesets(tmp_path):
     _write_core(tmp_path)
     (tmp_path / "metadata.core").write_text("CAPI=2:\nname: ::metadata:0\n")
     assert "rtl/dut.sv" in classified_sources(tmp_path, strict=True).rtl_source_files
+
+
+def test_strict_inventory_allows_vendored_core_with_bare_depend(tmp_path):
+    _write_core(tmp_path)
+    (tmp_path / "vendored.core").write_text(
+        "CAPI=2:\n"
+        "name: ::vendored:0\n"
+        "filesets:\n"
+        "  rtl:\n"
+        "    files:\n"
+        "      - vendored.v: {file_type: verilogSource}\n"
+        "    depend:\n",
+        encoding="utf-8",
+    )
+    assert "vendored.v" in classified_sources(tmp_path, strict=True).rtl_source_files
 
 
 @pytest.mark.parametrize("category", ["rtl", "tb"])

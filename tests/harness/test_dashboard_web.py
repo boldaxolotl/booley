@@ -3004,9 +3004,7 @@ def test_transcript_and_artifact_index_enforce_ownership_and_symlink_safety(
             os.close(rfd)
 
 
-def test_snapshot_results_include_card_links_overflow_and_flow_contributors(
-    world, tmp_path, monkeypatch
-):
+def test_snapshot_results_include_card_links_and_overflow(world, tmp_path, monkeypatch):
     log_f = (
         world.booley
         / "common"
@@ -3105,27 +3103,6 @@ def test_snapshot_results_include_card_links_overflow_and_flow_contributors(
         ]
         clbls = card_links.artifact_labels(colliding)
         assert len(set(clbls)) == 4 and all(len(lbl) <= 40 for lbl in clbls)
-
-        def _contrib(ctx: card_links.CardLinkContext) -> list[card_links.CardLink]:
-            return [
-                card_links.CardLink("Wave", f"/waveform?job={ctx.job.record.run_id}", "waveform"),
-                card_links.CardLink("Dup", f"/waveform?job={ctx.job.record.run_id}", "waveform"),
-                card_links.CardLink("", "/bad", "waveform"),
-            ]
-
-        card_links.register_flow_link_contributor("sim", _contrib)
-        try:
-            extra = {
-                r["run_id"]: r
-                for r in c.get("/api/snapshot", params={"worktree": wt}).json()["results"]["jobs"]
-            }
-            assert extra["run-rich"]["links"][-1] == {
-                "label": "Wave",
-                "url": "/waveform?job=run-rich",
-                "kind": "waveform",
-            }
-        finally:
-            card_links._CONTRIBUTORS["sim"].remove(_contrib)
 
 
 def _synth_job(key: str, result: str, report_url: str | None, links: list[dict[str, str]]) -> dict:

@@ -10,6 +10,7 @@ import pytest
 
 from booley.bwave import view_url as vu
 from tests.conftest import MINIMAL_FST_BYTES, symlink_or_skip
+from tests.waveform_url_support import waveform_query
 
 
 def _init_worktree(tmp_path: Path, name: str = "wt") -> tuple[Path, Path]:
@@ -46,7 +47,10 @@ def test_write_and_load_view_record_round_trips_short_url_and_enforces_256_row_l
 
     assert vu.is_valid_record_id(record.record_id)
     assert len(record.url) < vu.MAX_INLINE_URL_LENGTH
-    assert vu.parse_view_url(record.url) == record.ref
+    assert waveform_query(record.url) == [
+        ("worktree", record.ref.worktree),
+        ("record", record.ref.record),
+    ]
     loaded = vr.load_view_record(worktree, record.record_id)
     assert loaded == record
     assert not vr.trace_changed(loaded, trace.resolve())
@@ -212,12 +216,14 @@ def test_build_view_link_handles_inline_spillover_force_record_and_row_limit(
     assert vr.parse_selection(vr.selection_payload(short)) == short
 
     inline = vr.build_view_link(wt, short, origin=origin)
-    assert inline.record_id is None and vu.parse_view_url(inline.url) == short
+    assert inline.record_id is None and inline.url == vu.view_url(short)
+    inline_params = dict(waveform_query(inline.url))
+    assert "trace" in inline_params and "record" not in inline_params
     assert not views.exists()
 
     forced = vr.build_view_link(wt, short, origin=origin, force_record=True)
     assert forced.record_id is not None and vu.is_valid_record_id(forced.record_id)
-    assert vu.parse_view_url(forced.url) == vu.ViewRecordRef(str(wt), forced.record_id)
+    assert waveform_query(forced.url) == [("worktree", str(wt)), ("record", forced.record_id)]
     forced_file = views / f"{forced.record_id}.json"
     forced_bytes = forced_file.read_bytes()
 

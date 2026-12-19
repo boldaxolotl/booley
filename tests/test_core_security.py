@@ -1,4 +1,4 @@
-"""Tests for core_security: structural ``.core`` security validation (ADR 0022 dec 21).
+"""Tests for core_security: structural ``.core`` security validation.
 
 These tests cover the two deterministic structural rules: reject ``fpga``
 implementation hooks and reject expr-params, along with ``audit_scope``

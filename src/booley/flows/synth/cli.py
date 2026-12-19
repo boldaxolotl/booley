@@ -110,10 +110,10 @@ class SynthArguments(BuiltinArguments):
         parser.add_argument(
             "--baseline", default=None, help="Baseline git ref (SHA/branch/tag) for comparison"
         )
-        # ADR 0029 decision 7: flatten is an A/B experiment toggle, so it lives
-        # on the Flow CLI. Tri-state: unset (None) means "use the selected
-        # Target's flow_options.flatten"; the explicit flag
-        # wins over it. --no-flatten shares the dest so the two are exclusive.
+        # flatten is an A/B experiment toggle, so it lives on the Flow CLI.
+        # Tri-state: unset (None) means "use the selected Target's
+        # flow_options.flatten"; the explicit flag wins over it. --no-flatten
+        # shares the dest so the two are exclusive.
         parser.add_argument(
             "--flatten",
             dest="flatten",

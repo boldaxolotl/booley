@@ -20,7 +20,7 @@ def parse_specialist_config(
 ) -> dict[str, Any]:
     """Apply the same Specialist schema at audit and execution boundaries."""
     audit = audit_specialist_table({"specialists": config}, specialist_names)
-    if not audit.is_valid:
+    if audit.health.fail_count:
         raise EndpointConfigError(
             "; ".join(f"{item.message}; {item.fix}" for item in audit.findings)
         )
