@@ -269,11 +269,10 @@ def _report_document(endpoint: ReportingEndpoint, result: EndpointOutcome) -> di
     resources = _process_resources()
     if resources is not None:
         report["resources"] = resources
-    # Job identity (ADR 0027): the MCP dispatch layer exports the run_id
-    # it handed the agent, so a poll can match this report to ITS run
-    # instead of trusting the last-writer-wins flat copy — concurrent
-    # runs of the same endpoint (Specialists, Flows) would
-    # otherwise cross-attribute results.
+    # Job identity: the MCP dispatch layer exports the run_id it handed the
+    # Developer Agent, so a poll can match this report to ITS run instead of
+    # trusting the last-writer-wins flat copy — concurrent runs of the same
+    # endpoint (Specialists, Flows) would otherwise cross-attribute results.
     run_id = os.environ.get("BOOLEY_RUN_ID", "")
     if run_id:
         report["run_id"] = run_id

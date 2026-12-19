@@ -1,4 +1,4 @@
-"""Tests for the FuseSoC adapter modules: .core enumeration + EDAM resolution (ADR 0022)."""
+"""Tests for the FuseSoC adapter modules: .core enumeration + EDAM resolution."""
 
 from __future__ import annotations
 
@@ -192,7 +192,7 @@ class TestEnumerate:
 
     def test_empty_when_no_core(self, tmp_path: Path):
         """No .core authored → no selectable Targets (the legacy configs.toml
-        fallback was removed with decision 23's retirement)."""
+        fallback was removed when single-core auto-fallback was retired)."""
         assert available_targets(tmp_path) == []
 
     def test_doctor_selftest_is_resolvable_but_not_public(self, tmp_path: Path, monkeypatch):
@@ -231,11 +231,6 @@ class TestEnumerate:
 def test_core_target_eda_tool(target: dict[str, object] | None, expected: str | None):
     doc = {"targets": {} if target is None else {"sim": target}}
     assert core_target_eda_tool(doc, "sim") == expected
-
-
-# ---------------------------------------------------------------------------
-# Target selection — bare-unique / vlnv#name / shortest-unambiguous VLNV (ADR 0030)
-# ---------------------------------------------------------------------------
 
 
 def _min_core(vlnv: str, targets: list[str]) -> str:
@@ -292,7 +287,7 @@ def test_too_short_qualifier_matching_two_cores_is_ambiguous(tmp_path: Path):
 
 def test_same_vlnv_two_versions_collapse_to_first(tmp_path: Path):
     """Two *versions* of one logical core (same vendor:library:name) collapse
-    to the first discovered — not a distinct-core ambiguity (ADR 0030)."""
+    to the first discovered — not a distinct-core ambiguity."""
     _write_core(tmp_path / "v0")  # ::demo_core:0 declares 'sim'
     _write_core(tmp_path / "v1", _CORE_TEXT.replace("::demo_core:0", "::demo_core:1"))
     catalog = TargetCatalog.build(tmp_path)
@@ -302,7 +297,7 @@ def test_same_vlnv_two_versions_collapse_to_first(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# parse_edam — RTL/TB partition by tag (decision 13)
+# parse_edam — RTL/TB partition by tag
 # ---------------------------------------------------------------------------
 
 
@@ -377,8 +372,8 @@ class TestIncludePartition:
         assert r.rtl_include_dirs == ((tmp_path / "src/syn_demo_0/rtl/include").resolve(),)
 
     def test_sdc_files_surfaces_sdc_fileset_excluding_tb(self, tmp_path: Path):
-        """ADR 0029: file_type:SDC files (non-tb) surface via sdc_files; a
-        tb-tagged SDC is excluded, and SDCs never leak into the RTL source set."""
+        """file_type:SDC files (non-tb) surface via sdc_files; a tb-tagged SDC
+        is excluded, and SDCs never leak into the RTL source set."""
         edam_text = _EDAM_WITH_INCLUDE + textwrap.dedent(
             """\
             - file_type: SDC
@@ -702,7 +697,7 @@ targets:
 
 
 # ---------------------------------------------------------------------------
-# target_source_files_for_ref — pre-resolve RTL/TB partition from the .core (dec 13)
+# target_source_files_for_ref — pre-resolve RTL/TB partition from the .core
 # ---------------------------------------------------------------------------
 
 
@@ -965,7 +960,7 @@ class TestSelectableCoreClosure:
     depend graph so only reachable cores are in scope (SETUP-19)."""
 
     def test_none_without_seed(self, tmp_path: Path):
-        # No seed Targets (ADR 0030) → None → caller audits every core.
+        # No seed Targets → None → caller audits every core.
         _write_core(tmp_path / "ip")
         catalog = TargetCatalog.build(tmp_path)
         assert catalog.core_closure([]) is None

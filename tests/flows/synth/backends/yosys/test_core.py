@@ -703,9 +703,9 @@ class TestSynthTimingConfigTomlBoundary:
         ],
     )
     def test_migrated_constraint_key_is_hard_error(self, tmp_path, line):
-        # ADR 0029 decision 3 (hard cutoff): a design-constraint key still set in
-        # booley.toml is a setup-time error naming the migration, not a silent
-        # second source of truth.
+        # Hard cutoff: a design-constraint key still set in booley.toml is a
+        # setup-time error naming the migration, not a silent second source of
+        # truth.
         _timing_toml(tmp_path, line)
         with pytest.raises(SystemExit) as exc_info:
             syn_core.synth_timing_config(project_root=tmp_path)

@@ -68,13 +68,13 @@ def _target_handle(
 
 
 @pytest.fixture(autouse=True)
-def _adr0039_lenient_selection(monkeypatch):
-    """Pre-0039 pass-through target selection for these layer-focused tests.
+def _lenient_target_selection(monkeypatch):
+    """Pass-through target selection for these layer-focused tests.
 
-    ADR 0039 made resolve_target_selection validate every token against a
-    real .core surface. These unit tests mock the build/run layers and name
-    ad-hoc targets (lite/full/...) without authoring cores, so give them the
-    old pass-through selection — the .core-mandatory behavior itself is
+    ``resolve_target_selection`` validates every token against a real .core
+    surface. These unit tests mock the build/run layers and name ad-hoc targets
+    (lite/full/...) without authoring cores, so give them pass-through
+    selection — the .core-mandatory behavior itself is
     pinned in test_fusesoc_registry.py (test_no_core_rejects_any_token) and
     the .core-authoring integration tests.
     """
@@ -1337,7 +1337,7 @@ def test_unmatched_scope_entries() -> None:
 def test_a_run_without_a_target_selects_nothing(
     run_lint: LintRun, monkeypatch: pytest.MonkeyPatch, target: str, message: str
 ) -> None:
-    """An empty selection never sweeps every declared Target (ADR 0030)."""
+    """An empty selection never sweeps every declared Target."""
     # The real catalog of an empty Project: the lenient one invents Targets.
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
 
@@ -1385,7 +1385,7 @@ def test_parse_verible_warnings(output: str, expected: list[tuple[str, str, int,
 @pytest.mark.parametrize(
     ("linter", "process", "exit_code", "summary"),
     [
-        # --parse_fatal without --lint_fatal: findings arrive with rc 0 (ADR 0033 decision 5).
+        # --parse_fatal without --lint_fatal: findings arrive with rc 0.
         pytest.param(
             "verible",
             _process(stdout=SAMPLE_VERIBLE_OUTPUT),
@@ -1435,7 +1435,7 @@ def test_verible_and_exit_zero_output_grade_the_run(
             ["missing tool: verilator", "Sandbox Image", "booley doctor"],
             id="verilator-missing",
         ),
-        # An image predating the Verible binary names cause and fix (ADR 0033 decision 8).
+        # An image predating the Verible binary names cause and fix.
         pytest.param(
             "verible",
             _process(127, stderr="make: verible-verilog-lint: No such file or directory\n"),

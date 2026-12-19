@@ -68,13 +68,13 @@ def _layer_target_handle(project_root: Path | str, selector: str) -> TargetHandl
 
 
 @pytest.fixture(autouse=True)
-def _adr0039_lenient_selection(monkeypatch):
-    """Pre-0039 pass-through target selection for these layer-focused tests.
+def _lenient_target_selection(monkeypatch):
+    """Pass-through target selection for these layer-focused tests.
 
-    ADR 0039 made resolve_target_selection validate every token against a
-    real .core surface. These unit tests mock the build/run layers and name
-    ad-hoc targets (lite/full/...) without authoring cores, so give them the
-    old pass-through selection — the .core-mandatory behavior itself is
+    ``resolve_target_selection`` validates every token against a real .core
+    surface. These unit tests mock the build/run layers and name ad-hoc targets
+    (lite/full/...) without authoring cores, so give them pass-through
+    selection — the .core-mandatory behavior itself is
     pinned in test_fusesoc_registry.py (test_no_core_rejects_any_token) and
     the .core-authoring integration tests.
     """
@@ -136,9 +136,9 @@ def _fake_fpga_resolved(
         ResolvedFile(name="rtl/legacy.v", file_type="verilogSource"),
         # SystemVerilog in a .v file: the declared type, not the suffix, counts.
         ResolvedFile(name="rtl/modern.v", file_type="systemVerilogSource"),
-        # ADR 0031: XDC travels with the Target as a file_type:xdc fileset (the
-        # sole source of truth now that the legacy [flows.fpga].xdc key is
-        # gone). TB-tagged constraints would be excluded, like sdc_files.
+        # XDC travels with the Target as a file_type:xdc fileset (the sole
+        # source of truth; the legacy [flows.fpga].xdc key is gone). TB-tagged
+        # constraints would be excluded, like sdc_files.
         ResolvedFile(name="constraints/timing.xdc", file_type="xdc"),
         ResolvedFile(name="tb/tb_top.sv", file_type="systemVerilogSource", tags=("tb",)),
     )
@@ -198,7 +198,7 @@ def _with_parameters(
 
 
 @pytest.fixture(autouse=True)
-def resolution(_adr0039_lenient_selection):
+def resolution(_lenient_target_selection):
     """Default every test's FuseSoC resolution to a fake vivado-flow EDAM.
 
     Without it, preparation would shell out to a real ``fusesoc run --setup``
@@ -1146,8 +1146,8 @@ def test_top_parameter_intent_is_checked_before_vivado(
 def test_xdc_resolves_from_fileset(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
-    """ADR 0031: the Target's file_type:xdc fileset is the XDC source of truth,
-    and its files resolve from the work root to the Project's files."""
+    """The Target's file_type:xdc fileset is the XDC source of truth, and its
+    files resolve from the work root to the Project's files."""
     _write_project_config(tmp_path)
     resolution.edit = lambda resolved: dataclasses.replace(
         resolved,

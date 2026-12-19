@@ -8,7 +8,7 @@ and Yosys area extraction (re-exported from ``booley.flows.synth.backends.yosys.
 
 Formerly the public ``booley.adapterlib.parsers`` — the one module the
 built-in flows imported from the adapter library; it moved here as a private
-module when the project-native adapters were dropped (ADR 0039).
+module when project-native adapters were retired.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ def first_error_line(output: str) -> str | None:
 
 
 # Verible lint findings (also the built-in lint parser's regex for Targets
-# whose flow_options.tool is verible, ADR 0033). Under ``--parse_fatal
+# whose flow_options.tool is verible). Under ``--parse_fatal
 # --lint_fatal=false`` findings arrive with rc 0, one per line:
 #   rtl/top.sv:4:11: Interface names must end with _if. [interface-name-style]
 # The column may be a range (``line:col-col``); the leading column is kept.

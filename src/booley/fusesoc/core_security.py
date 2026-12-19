@@ -1,11 +1,11 @@
-"""core_security.py — structural ``.core`` security validation (ADR 0022 dec 21).
+"""core_security.py — structural ``.core`` security validation.
 
 Enforces two deterministic structural rules on authored ``.core`` files:
 
-- **Reject ``fpga`` implementation hooks** (decision 21): implementation Targets
+- **Reject ``fpga`` implementation hooks**: implementation Targets
   may use a privileged commercial-tool policy, so per-Target ``hooks:`` blocks
   are rejected at the design-description boundary.
-- **Reject expr-params** (decision 8): an SV expression cannot be a faithful
+- **Reject expr-params**: an SV expression cannot be a faithful
   ``-G`` vlogparam, and Booley ships no expression evaluator.
 
 The validator builds on the cheap, subprocess-free ``.core`` reader in
@@ -34,8 +34,8 @@ _HOOK_PHASES: tuple[str, ...] = ("pre_build", "post_build", "pre_run", "post_run
 
 # CAPI2's literal parameter datatypes. A ``parameters:`` entry declaring any *other*
 # datatype (e.g. the migration artifact ``datatype: expr``) is an expr-param: it
-# cannot become a faithful ``-G`` vlogparam, and Booley has no evaluator for it
-# (decision 8). The legacy configs.toml ``{kind: expr}`` marker is rejected the same
+# cannot become a faithful ``-G`` vlogparam, and Booley has no evaluator for it.
+# The legacy configs.toml ``{kind: expr}`` marker is rejected the same
 # way, in case a hand-migration transcribed it verbatim into the ``.core``.
 _CAPI2_PARAM_DATATYPES: frozenset[str] = frozenset({"bool", "file", "int", "real", "str"})
 
@@ -72,7 +72,7 @@ class CoreViolation:
 
 
 def _check_fpga_hooks(core_doc: Mapping[str, Any], core_file: Path) -> list[CoreViolation]:
-    """Reject every hook declared on an FPGA implementation Target (decision 21).
+    """Reject every hook declared on an FPGA implementation Target.
 
     Sandboxes execute inside the container, never through a host-command
     broker.  The narrower rule remains because implementation hooks add
@@ -125,7 +125,7 @@ def _declared_hook_phases(hooks: Any) -> list[str]:
 
 
 def _check_expr_params(core_doc: Mapping[str, Any], core_file: Path) -> list[CoreViolation]:
-    """Reject parameters that are not faithful literal vlogparams (decision 8)."""
+    """Reject parameters that are not faithful literal vlogparams."""
     parameters = core_doc.get("parameters")
     if not isinstance(parameters, Mapping):
         return []
@@ -178,7 +178,7 @@ def _param_datatype(spec: Any) -> str | None:
 def validate_core(
     core_doc: Mapping[str, Any], *, core_file: Path | str | None = None
 ) -> list[CoreViolation]:
-    """Validate one parsed ``.core`` against structural security rules (decision 21).
+    """Validate one parsed ``.core`` against structural security rules.
 
     Runs the two deterministic structural checks: reject ``fpga`` implementation
     hooks and reject expr-params. Returns the list of violations — empty means
@@ -193,7 +193,7 @@ def validate_core(
 def validate_project_cores(
     project_root: Path | str, *, audit_scope: Collection[Path] | None = None
 ) -> list[CoreViolation]:
-    """Validate the authored ``.core`` files under *project_root* (decision 21).
+    """Validate the authored ``.core`` files under *project_root*.
 
     Discovers cores via :func:`core_discovery.discover_cores` (generated build
     trees skipped) and aggregates structural violations (``fpga_hook`` and

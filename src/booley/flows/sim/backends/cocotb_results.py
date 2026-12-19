@@ -1,4 +1,4 @@
-"""Parse cocotb's ``results.xml`` into per-test verdicts (ADR 0034 decision 6).
+"""Parse cocotb's ``results.xml`` into per-test verdicts.
 
 A Cocotb Target has no Simulation Sentinel: the canonical verdict source is the
 JUnit-shaped ``results.xml`` cocotb writes at the path Booley pins via
@@ -34,7 +34,7 @@ Empirical XML states this parser is frozen against (spike S4, cocotb 2.0.1 and 2
 * empty — no ``<testcase>``; cocotb 2.1 omits excluded tests, so a filter
   matching nothing writes ``<testsuites name="cocotb tests" />`` at rc=0;
 * absent — a ``tests.toml`` ID not reported by cocotb never appears in the XML
-  (including a generating function's base name; reactive validation, decision 7);
+  (including a generating function's base name; reactive validation);
 * no file — SIGKILL/segfault, ``ModuleNotFoundError`` (also rc=0!), or any
   crash before cocotb's shutdown handler ran.
 """
@@ -257,7 +257,7 @@ def parse_results_xml(path: Path | str) -> CocotbResults:
 
     Missing file, truncated/unparseable XML and an empty testsuite each return
     their explicit non-OK state — the caller maps those to inconclusive
-    (decision 6: the exit code alone decides nothing).
+    (the exit code alone decides nothing).
     """
     path = Path(path)
     if not path.is_file():
@@ -557,8 +557,8 @@ def reconcile(
 ) -> list[tuple[str, ReconciledVerdict, str]]:
     """Map every *selected* tests.toml name to ``(name, verdict, detail)``.
 
-    The selected-set reconciliation of ADR 0034 decision 7: every name Booley
-    asked for must come back as a real pass/fail from the XML —
+    Selected-set reconciliation: every name Booley asked for must come back as
+    a real pass/fail from the XML —
 
     * empty file (cocotb 2.1 ran no test the filter matched) → every test
       inconclusive, naming the no-match cause and the rendered-ID rule;

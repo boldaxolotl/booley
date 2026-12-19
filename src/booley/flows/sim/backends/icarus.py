@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run an already-built Icarus (vvp) sim image — the edalize-era Icarus run-half.
 
-ADR 0019/0022: FuseSoC+Edalize own the *build* (``fusesoc run --setup`` →
+FuseSoC+Edalize own the *build* (``fusesoc run --setup`` →
 ``make`` runs ``iverilog`` and produces the vvp image named ``<edam-name>`` with
 a sibling ``<name>.scr``); Booley owns the *run* — it executes that image with
 ``vvp``, optionally postprocesses a VCD into a queryable B-Wave, and re-emits the
