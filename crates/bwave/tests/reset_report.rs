@@ -662,6 +662,7 @@ fn unwritable_stderr_keeps_each_exit_code() {
     };
     for (args, code) in [
         (&["-s", "data"][..], 101),
+        (&["-s", "data", "--async"], 101),
         (&["-s", "[oops", "--format", "json"], 101),
         (&["-s", "data", "-s", "nomatch", "--format", "json"], 0),
         (&["-s", "nomatch", "--format", "json"], 2),

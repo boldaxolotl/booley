@@ -1,34 +1,81 @@
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 
+use crate::output::{EnvelopeMeta, SignalData, SignalRecord};
 use crate::ExtractConfig;
 
-use super::super::config::{query_config, query_reset_deassert_tick};
-use super::super::diagnostics::{emit_query_json, record_limit};
+use super::super::config::{query_reset_deassert_tick, resolve_query_config};
+use super::super::diagnostics::{limit_warnings, no_signal_match, Diagnostics, QueryError, Shown};
 use super::super::grid::{observation_boundaries, sampled_cycle_window, sampled_value};
-use super::super::streams::{build_radix_map, fmt_val};
-use super::super::{exit_no_signal_match, ColumnCache, SyncGrid};
+use super::super::render::{print_or_exit, query_meta, QueryResult};
+use super::super::streams::{fmt_val, resolve_radix_map};
+use super::super::{ColumnCache, SyncGrid};
+
+/// A `signal` query's result.
+pub(in crate::cache) struct SignalResult {
+    data: SignalData,
+    /// The clock period text mode reports; `None` in async mode.
+    sync_period: Option<String>,
+    meta: EnvelopeMeta,
+}
+
+impl QueryResult for SignalResult {
+    const COMMAND: &'static str = "signal";
+    type Data = SignalData;
+
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+        if let Some(period) = &self.sync_period {
+            // One write, so the line is not split across stderr writes.
+            err.write_all(format!("# sync: period={period}\n").as_bytes())?;
+        }
+        for record in &self.data.records {
+            match record {
+                SignalRecord::Value { time, name, value } => {
+                    writeln!(out, "{} {} {}", time, name, value)?;
+                }
+                SignalRecord::ClockStopped {
+                    from_cycle,
+                    to_cycle,
+                } => writeln!(out, "# clk stopped {}:{}", from_cycle, to_cycle)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn into_json(self) -> (SignalData, EnvelopeMeta) {
+        (self.data, self.meta)
+    }
+}
 
 pub fn trace_from_cache(cache: &ColumnCache, original: &ExtractConfig) {
-    let cfg = query_config(cache, original);
-    let selection = cache.select_signals_with_names(&cfg.patterns, &[], true);
+    let mut diagnostics = Diagnostics::default();
+    let result = signal_result(cache, original, &mut diagnostics);
+    print_or_exit(&diagnostics, original.json_format, result);
+}
+
+/// Compute a `signal` query without I/O on stdout or stderr: the lines that
+/// precede the result go to `diagnostics`.
+pub(in crate::cache) fn signal_result(
+    cache: &ColumnCache,
+    original: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
+) -> Result<SignalResult, QueryError> {
+    let cfg = resolve_query_config(cache, original, diagnostics)?;
+    let selection = cache.select_signals(&cfg.patterns, &[], diagnostics)?;
     let matched = selection.stored;
     if matched.is_empty() {
-        exit_no_signal_match(&cfg.patterns, cache);
+        return Err(no_signal_match(&cfg.patterns, cache));
     }
-    let (radixes, radix_warnings) = build_radix_map(cache, &matched, &cfg);
-    let mut warnings = if cfg.json_format {
-        selection.warnings
-    } else {
-        Vec::new()
-    };
+    let (radixes, radix_warnings) = resolve_radix_map(cache, &matched, &cfg, diagnostics);
+    let mut warnings = selection.warnings;
     warnings.extend(radix_warnings);
     let names: Vec<_> = matched
         .iter()
         .map(|&i| cache.signals[i].name.clone())
         .collect();
     let prefix = crate::signal::common_scope_prefix(&names);
-    if !cfg.json_format && !prefix.is_empty() {
-        eprintln!("# scope: {}", &prefix[..prefix.len() - 1]);
+    if !prefix.is_empty() {
+        let scope = &prefix[..prefix.len() - 1];
+        diagnostics.push(Shown::Text, format!("# scope: {scope}"));
     }
     let sync = !cfg.async_mode && cache.clock_period_ticks > 0;
     let reset = query_reset_deassert_tick(cache, &cfg).unwrap_or(0);
@@ -75,7 +122,7 @@ pub fn trace_from_cache(cache: &ColumnCache, original: &ExtractConfig) {
         if sync {
             for r in &cfg.clock_stopped {
                 if position == start.max(r.from_cycle) {
-                    records.push(crate::output::SignalRecord::ClockStopped {
+                    records.push(SignalRecord::ClockStopped {
                         from_cycle: r.from_cycle,
                         to_cycle: r.to_cycle,
                     });
@@ -89,7 +136,7 @@ pub fn trace_from_cache(cache: &ColumnCache, original: &ExtractConfig) {
                 sampled_value(&cfg, &data[index], position)
             };
             if !sync || previous[index].as_ref() != Some(&value) {
-                records.push(crate::output::SignalRecord::Value {
+                records.push(SignalRecord::Value {
                     time: position,
                     name: cache.signals[signal]
                         .name
@@ -122,7 +169,7 @@ pub fn trace_from_cache(cache: &ColumnCache, original: &ExtractConfig) {
                 } else {
                     sampled_value(&cfg, &data[index], position)
                 };
-                crate::output::SignalRecord::Value {
+                SignalRecord::Value {
                     time: position,
                     name: cache.signals[signal]
                         .name
@@ -135,50 +182,26 @@ pub fn trace_from_cache(cache: &ColumnCache, original: &ExtractConfig) {
             .collect();
         held.append(&mut records);
         records = held;
-        if !cfg.json_format {
-            eprintln!(
-                "# no transitions in range — showing held values at {} {}",
-                if sync { "cycle" } else { "time" },
-                position
-            );
-        }
+        let unit = if sync { "cycle" } else { "time" };
+        diagnostics.push(
+            Shown::Text,
+            format!("# no transitions in range — showing held values at {unit} {position}"),
+        );
     }
     let truncated = records.len() > cfg.max_lines;
-    warnings.extend(record_limit(&cfg, records.len()));
+    warnings.extend(limit_warnings(&cfg, records.len(), diagnostics));
     records.truncate(cfg.max_lines);
-    if cfg.json_format {
-        emit_query_json(
-            &cfg,
-            "signal",
-            crate::output::SignalData {
-                mode: if sync { "sync" } else { "async" }.into(),
-                records,
-                truncated,
-            },
-            warnings,
-        );
-    } else {
-        let stdout = io::stdout();
-        let mut out = BufWriter::new(stdout.lock());
-        if sync {
-            eprintln!(
-                "# sync: period={}",
-                crate::format::format_tick_time(cache.clock_period_ticks, cache.timescale_exponent)
-            );
-        }
-        for record in records {
-            match record {
-                crate::output::SignalRecord::Value { time, name, value } => {
-                    let _ = writeln!(out, "{} {} {}", time, name, value);
-                }
-                crate::output::SignalRecord::ClockStopped {
-                    from_cycle,
-                    to_cycle,
-                } => {
-                    let _ = writeln!(out, "# clk stopped {}:{}", from_cycle, to_cycle);
-                }
-            }
-        }
-        let _ = out.flush();
-    }
+    let mode = if sync { "sync" } else { "async" }.into();
+    let sync_period = sync.then(|| {
+        crate::format::format_tick_time(cache.clock_period_ticks, cache.timescale_exponent)
+    });
+    Ok(SignalResult {
+        data: SignalData {
+            mode,
+            records,
+            truncated,
+        },
+        sync_period,
+        meta: query_meta(&cfg, warnings),
+    })
 }
