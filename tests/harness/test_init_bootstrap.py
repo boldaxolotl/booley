@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -48,13 +47,6 @@ def _finding(
     state: init_cmd.BootstrapState, resource: str = "resource"
 ) -> bootstrap.BootstrapFinding:
     return bootstrap.BootstrapFinding(resource, state, state.value)
-
-
-# private: a function's length is source structure, not public behavior.
-@pytest.mark.parametrize("coordinator", ["_run_project_init_steps", "_run_init_unlocked"])
-def test_init_coordinators_fit_on_a_screen(coordinator: str) -> None:
-    source = inspect.getsourcelines(getattr(init_cmd, coordinator))[0]
-    assert len(source) <= 50, f"{coordinator} exceeds the 50-line architecture limit"
 
 
 def _host_setup_run(

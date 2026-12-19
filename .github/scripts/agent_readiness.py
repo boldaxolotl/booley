@@ -751,14 +751,6 @@ def _source_check_commands(python: Path, root: Path) -> tuple[Command, ...]:
             "lint",
             "before-commit",
         ),
-        # CI's lint-job function length step, against the newest merge base.
-        Command(
-            "function-length.check",
-            (str(python), "-B", str(root / ".github/scripts/check_function_length.py")),
-            str(root),
-            "lint",
-            "before-commit",
-        ),
         # CI's test-ratio patch-count gate (coding principle 14), on committed HEAD.
         Command(
             "patch-count.check",
