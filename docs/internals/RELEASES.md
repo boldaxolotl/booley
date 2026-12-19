@@ -330,9 +330,10 @@ the workflows call. Pass `--help` to any subcommand for exact flags.
 
 Local prerequisites and bot-identity constraints:
 
-- `--help` of `gather-readiness-evidence`, `gather-tag-evidence`, and
-  `gather-publication-evidence` gives their token and host requirements. The
-  first two need a token with push access.
+- `gather-readiness-evidence --help` and `gather-publication-evidence --help`
+  give their token and host requirements. `gather-tag-evidence` follows the
+  token rules of `gather-readiness-evidence`; both need a token with push
+  access.
 - Pull request and issue write commands require `BOOLEY_LEAK_GUARD_KEY_B64` or
   `BOOLEY_LEAK_GUARD_KEY_DIR` for confidential-content scanning.
 - **Bot-only vs. personal-token commands:** `open-release-pr`,

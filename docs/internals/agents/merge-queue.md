@@ -26,6 +26,7 @@ pass on it. It posts no status comments: read its state from the
 Release PRs need no queue command: `booley-release[bot]` release PRs enter
 automatically once
 [`booley-release/approval` passes](../RELEASES.md#approval-and-changing-release-notes).
+No other PR labeled `release` or on a `release/` branch can be queued;
 `.mergify.yml` holds the exact rule.
 
 ### Priority
@@ -218,6 +219,8 @@ python3 .github/scripts/watch_pr.py \
   --repo OWNER/REPO --pr <number> --mode ci \
   --expected-head <40-character-sha> --timeout-seconds 7200
 ```
+
+`watch_pr.py --help` gives each option's meaning and limits.
 
 For a queued PR, the deadline must also cover the wait behind queue
 predecessors. Two hours is an example, not a completion guarantee: each
