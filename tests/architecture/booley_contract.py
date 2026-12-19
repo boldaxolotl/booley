@@ -484,7 +484,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.docker": InterfaceCeiling(1, 1),
     "booley.eda": InterfaceCeiling(1, 1),
     "booley.eda.provisioning": InterfaceCeiling(19, 5),
-    "booley.evidence": InterfaceCeiling(53, 9),
+    "booley.evidence": InterfaceCeiling(50, 7),
     "booley.flows": InterfaceCeiling(227, 54),
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
