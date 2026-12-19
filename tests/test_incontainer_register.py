@@ -2149,3 +2149,12 @@ def test_registration_publishes_each_config_file_once_atomically(
         _check_single_atomic_codex(scenario, first_run, monkeypatch)
     else:
         _check_single_atomic_claude(scenario, first_run, monkeypatch, capsys)
+
+
+def test_upsert_claude_rejects_null_mcp_servers_without_writing(tmp_path: Path) -> None:
+    path = reg.claude_config_path(tmp_path)
+    raw = b'{"mcpServers": null}\n'
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="mcpServers must be an object"):
+        reg.upsert_claude(path)
+    assert path.read_bytes() == raw
