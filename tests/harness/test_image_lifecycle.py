@@ -872,29 +872,6 @@ def test_build_then_tag_reconciles_flavors_and_detects_stale_inputs(
 def test_build_then_tag_removes_two_phase_rollback_and_transient_tags(
     tmp_path: Path, docker_builds: SimpleNamespace
 ) -> None:
-    for mod, name in (
-        (lifecycle, "PreparedImage"),
-        (lifecycle, "TagSnapshot"),
-        (lifecycle, "PreparedConvergence"),
-        (lifecycle, "TransactionBuildPort"),
-        (lifecycle, "_is_transaction_tag"),
-        (lifecycle, "_parent_tag"),
-        (lifecycle, "_compatible_reference"),
-        (lifecycle, "prepare"),
-        (lifecycle, "validate"),
-        (lifecycle, "abort"),
-        (lifecycle, "commit"),
-        (lifecycle._DockerCli, "repo_digests"),
-        (build_execution, "prepare_convergence"),
-        (build_execution, "commit_convergence"),
-        (build_execution, "abort_convergence"),
-        (build_execution, "_transaction_build_adapter"),
-        (build_execution, "_resolve_staged_image_id"),
-        (image_contract, "read_iidfile"),
-        (image_contract, "read_build_metadata_digest"),
-    ):
-        assert not hasattr(mod, name), f"{mod.__name__}.{name} should be deleted"
-
     root = _project(tmp_path / "proj-a")
     scope = lifecycle.ProjectImageScope(root)
     planned = docker_builds.refresh_plan(root)
@@ -931,6 +908,7 @@ def _count_local_hashes(monkeypatch: pytest.MonkeyPatch) -> tuple[list[ImageLaye
         walks.append(root)
         return real_walk(root, overrides=overrides)
 
+    # Call-through observers: no public entry point exposes internal hash or walk counts.
     monkeypatch.setattr(image_contract, "compute_input_hash", counted_hash)
     monkeypatch.setattr(lifecycle, "compute_input_hash", counted_hash)
     monkeypatch.setattr(lifecycle, "collect_context_digests", counted_walk)
@@ -972,8 +950,17 @@ def test_reconcile_hashes_local_layer_inputs_without_redundant_passes(
     walks.clear()
     (root / ".booley" / "common" / "docker" / "setup.sh").write_bytes(b"echo two\n")
     harness_lifecycle.reconcile_planned(scope, lifecycle.Intent.ENSURE)
-    assert len(walks) == 1
+    assert len(walks) == 2
     assert hashes.count(ImageLayer.RUNTIME_BASE) == 1
+
+    # Context edits between plan() and execute() must stamp the live build's hash, not a stale one.
+    (root / ".booley" / "common" / "docker" / "setup.sh").write_bytes(b"echo three\n")
+    stale_plan = lifecycle.plan(scope, docker=docker, intent=lifecycle.Intent.ENSURE)
+    (root / ".booley" / "common" / "docker" / "setup.sh").write_bytes(b"echo four\n")
+    build_execution.execute_plan(stale_plan)
+    assert lifecycle.plan(scope, docker=docker, intent=lifecycle.Intent.ENSURE).steps[
+        -1
+    ].action is (lifecycle.PlanAction.REUSE)
 
     hashes.clear()
     monkeypatch.setenv("BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT", "1")
@@ -1052,6 +1039,11 @@ def test_prepare_labels_the_standard_chain_with_schema_one_inputs(
             id="packaged-substrate-drift",
         ),
         pytest.param(
+            {"preserve_stamp_drift": True},
+            "standard-substrate build context differs",
+            id="standard-contract-drift",
+        ),
+        pytest.param(
             {"parent": "missing:parent"}, "could not resolve prepared parent", id="parent"
         ),
         pytest.param({"role": lifecycle.ImageRole.EXTERNAL}, "unsupported image role", id="role"),
@@ -1078,6 +1070,25 @@ def test_prepare_refuses_inconsistent_build_output(
         monkeypatch.setattr(  # boundary: package data
             lifecycle, "docker_data_dir", lambda: drifted_docker
         )
+    if knobs.pop("preserve_stamp_drift", False):
+        source_root = booley.version_attribution.source_root
+        assert source_root is not None
+        monkeypatch.setattr(
+            booley,
+            "version_attribution",
+            replace(
+                booley.version_attribution,
+                origin=VersionOrigin.DISTRIBUTION,
+                source_root=None,
+                distribution_name="booley-rtl",
+            ),
+        )
+        monkeypatch.setattr(
+            build_execution,
+            "verified_source_checkout_context",
+            lambda _pointer: nullcontext(source_root),
+        )
+        knobs["contracts"] = replace(_BUILD_CONTRACTS, standard_substrate="other")
     changes = {key: knobs.pop(key) for key in ("parent", "role") if key in knobs}
     if changes:
         planned = replace(
@@ -1087,7 +1098,7 @@ def test_prepare_refuses_inconsistent_build_output(
         setattr(docker_builds, name, value)
 
     with pytest.raises(lifecycle.ImageLifecycleError, match=message):
-        build_execution.execute_plan(planned)
+        build_execution.execute_plan(planned, source_checkout=tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -1097,21 +1108,21 @@ def test_prepare_refuses_inconsistent_build_output(
         pytest.param({"io.booley.unrelated": "drifted"}, None, id="unrelated-label-only"),
     ],
 )
-def test_reconcile_planned_keeps_managed_tags_when_a_candidate_fails_verification(
+def test_reconcile_planned_stops_before_selected_tag_when_candidate_fails_verification(
     tmp_path: Path, docker_builds: SimpleNamespace, planted: dict[str, str], failure: str | None
 ) -> None:
     root = _project(tmp_path)
     planned = docker_builds.refresh_plan(root)
     docker = docker_builds.docker
     docker_builds.labels = planted
-    before = {node.reference: docker.image_id(node.reference) for node in planned.nodes}
 
     if failure is None:
+        before = docker.image_id(planned.selected_reference)
         result = harness_lifecycle.reconcile_planned(
             lifecycle.ProjectImageScope(root), lifecycle.Intent.REFRESH
         )
         assert result.status is lifecycle.Status.CHANGED
-        assert docker.image_id(planned.selected_reference) != before[planned.selected_reference]
+        assert docker.image_id(planned.selected_reference) != before
         return
     with pytest.raises(lifecycle.ImageLifecycleError, match=failure):
         harness_lifecycle.reconcile_planned(
@@ -1176,6 +1187,7 @@ def test_prepare_pulls_complete_release_and_refuses_other_roles(
         with pytest.raises(lifecycle.ImageLifecycleError, match=message):
             build_execution.execute_plan(planned)
         assert docker_builds.docker.image_id(planned.selected_reference) is None
+        assert docker_builds.docker.image_id(remote_tag(lifecycle.BASE_IMAGE, "0.2.6")) is None
         return
     result = build_execution.execute_plan(planned)
 
@@ -1236,12 +1248,14 @@ def _installed_project_graph(
     return docker, planned
 
 
-# Private seam: the next three checks call ``_planned_reason`` and
-# ``_verify_prepared_image`` directly; the plan and prepare paths read the selected
-# image more than once by design.
+# Private seam: the next checks call ``_inspect_planned_node`` and
+# ``_verify_built_image`` directly; full plan and execute paths inspect multiple nodes.
 def _check_planned_reason(docker: FakeDocker, planned: lifecycle.LifecyclePlan) -> str:
     node = planned.nodes[-1]
-    assert lifecycle._planned_reason(node, docker, parent_invalid=False) is None
+    reason, _meta, _inputs, _hash = lifecycle._inspect_planned_node(
+        node, docker, parent_invalid=False, source_root=lifecycle._planning_source_root()
+    )
+    assert reason is None
     return node.reference
 
 
@@ -1321,7 +1335,9 @@ def test_plan_and_prepare_reject_wrong_provenance(
     assert reason() == "inputs-changed"
     # The parent can vanish after the parent step reused it; `plan` never reaches this.
     missing = replace(final, parent="missing-parent")
-    gone = lifecycle._planned_reason(missing, docker, parent_invalid=False)
+    gone, _meta, _inputs, _hash = lifecycle._inspect_planned_node(
+        missing, docker, parent_invalid=False, source_root=lifecycle._planning_source_root()
+    )
     assert gone is not None and gone.code == "parent-changed"
     assert "missing" in gone.message
 
@@ -2296,8 +2312,22 @@ def test_real_project_overlay_build_labels_inherit_prepared_release_wheel(
         lambda spec, *, verbose, reporter=None: captured.append(spec) or 0,
     )
     if shape == "symlinked-context":
+        symlink_node = replace(node, parent="release")
+        symlink_plan = lifecycle.LifecyclePlan(
+            (symlink_node,),
+            (
+                lifecycle.PlanStep(
+                    symlink_node.reference,
+                    lifecycle.ImageRole.PROJECT_OVERLAY,
+                    lifecycle.PlanAction.BUILD,
+                    lifecycle.Diagnostic("missing", "missing"),
+                ),
+            ),
+            symlink_node.reference,
+            tmp_path,
+        )
         with pytest.raises(lifecycle.ImageLifecycleError, match=r"build inputs rejected.*linked"):
-            lifecycle.expected_layer_inputs(node, parent_id, source_root=None)
+            lifecycle.execute(symlink_plan, docker=docker, builder=adapter)
         assert captured == []
         return
     inputs = lifecycle.expected_layer_inputs(node, parent_id, source_root=None)

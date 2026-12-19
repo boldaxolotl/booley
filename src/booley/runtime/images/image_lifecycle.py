@@ -199,7 +199,6 @@ class PlanStep:
     reason: Diagnostic
     source_reference: str | None = None
     source_image_id: str | None = None
-    expected_inputs: LayerInputs | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,7 +210,6 @@ class LifecyclePlan:
     selected_reference: str
     project_root: Path | None  # None marks the host plan
     acquisition_policy: ArtifactPolicy = ArtifactPolicy.LOCAL_ONLY
-    source_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -709,15 +707,6 @@ def _hybrid_release_graph(
     )
 
 
-def _planned_reason(
-    node: ImageNode, docker: DockerPort, *, parent_invalid: bool
-) -> Diagnostic | None:
-    reason, _meta, _inputs, _hash = _inspect_planned_node(
-        node, docker, parent_invalid=parent_invalid, source_root=_planning_source_root()
-    )
-    return reason
-
-
 def _inspect_planned_node(
     node: ImageNode,
     docker: DockerPort,
@@ -984,14 +973,14 @@ def plan(
     source_root = _planning_source_root()
     nodes = _planned_nodes(root, selected, resolved_docker, artifact_policy)
     steps = _plan_steps(nodes, resolved_docker, intent, source_root=source_root)
-    return LifecyclePlan(nodes, steps, selected, root, artifact_policy, source_root=source_root)
+    return LifecyclePlan(nodes, steps, selected, root, artifact_policy)
 
 
 def _plan_host(docker: DockerPort, intent: Intent, policy: ArtifactPolicy) -> LifecyclePlan:
     nodes = _host_graph(policy)
     source_root = _planning_source_root()
     steps = _plan_steps(nodes, docker, intent, owns_runtime_base=True, source_root=source_root)
-    return LifecyclePlan(nodes, steps, BASE_IMAGE, None, policy, source_root=source_root)
+    return LifecyclePlan(nodes, steps, BASE_IMAGE, None, policy)
 
 
 def _planned_nodes(
@@ -1109,9 +1098,7 @@ def _plan_single_node(
     if reason is None and metadata is not None:
         return _reuse_step(node, metadata.image_id), False
     assert reason is not None
-    return PlanStep(
-        node.reference, node.role, _plan_action(node), reason, expected_inputs=inputs
-    ), True
+    return PlanStep(node.reference, node.role, _plan_action(node), reason), True
 
 
 def _plan_steps(
@@ -1155,12 +1142,7 @@ def _reuse_step(node: ImageNode, image_id: str, source: str | None = None) -> Pl
 
 
 def _expected_build_contract(
-    node: ImageNode,
-    step: PlanStep,
-    parent_id: str | None,
-    *,
-    source_root: Path | None,
-    plan_source_root: Path | None,
+    node: ImageNode, step: PlanStep, parent_id: str | None, *, source_root: Path | None
 ) -> tuple[str | None, tuple[tuple[str, str], ...]]:
     if step.action is PlanAction.PULL:
         return None, ()
@@ -1168,14 +1150,7 @@ def _expected_build_contract(
         raise ImageLifecycleError(
             f"could not resolve prepared parent {node.parent!r} for {node.reference}"
         )
-    if step.expected_inputs is not None and source_root == plan_source_root:
-        inputs: LayerInputs | None = (
-            step.expected_inputs
-            if step.expected_inputs.parent_id == parent_id
-            else replace(step.expected_inputs, parent_id=parent_id)
-        )
-    else:
-        inputs = expected_layer_inputs(node, parent_id, source_root=source_root)
+    inputs = expected_layer_inputs(node, parent_id, source_root=source_root)
     if inputs is None:
         return None, ()
     labels = build_contract_labels(inputs)
@@ -1236,8 +1211,6 @@ def _execute_step(
     realized: dict[str, ImageMetadata],
     docker: DockerPort,
     builder: BuildPort,
-    *,
-    plan_source_root: Path | None,
 ) -> tuple[ImageMetadata, bool]:
     if step.action is PlanAction.REUSE:
         return _execute_reuse_step(node, step, docker)
@@ -1246,7 +1219,7 @@ def _execute_step(
         parent_meta = docker.inspect(node.parent)
     parent_id = parent_meta.image_id if parent_meta is not None else None
     expected_hash, contract_labels = _expected_build_contract(
-        node, step, parent_id, source_root=builder.source_root, plan_source_root=plan_source_root
+        node, step, parent_id, source_root=builder.source_root
     )
     built_ref = builder.build(
         node, parent_reference=node.parent, parent_id=parent_id, contract_labels=contract_labels
@@ -1277,14 +1250,7 @@ def execute(
     realized: dict[str, ImageMetadata] = {}
     changed: list[str] = []
     for node, step in zip(lifecycle_plan.nodes, lifecycle_plan.steps, strict=True):
-        metadata, did_change = _execute_step(
-            node,
-            step,
-            realized,
-            resolved_docker,
-            builder,
-            plan_source_root=lifecycle_plan.source_root,
-        )
+        metadata, did_change = _execute_step(node, step, realized, resolved_docker, builder)
         realized[node.reference] = metadata
         if did_change:
             changed.append(node.reference)

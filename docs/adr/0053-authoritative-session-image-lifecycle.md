@@ -49,22 +49,24 @@ current schema are stale.
 Managed layers build directly with `docker build -t <managed-tag>` in
 dependency order (parent before child). BuildKit reuses unchanged layers via
 its native cache and updates `<managed-tag>` only on exit 0, leaving the
-previous tag intact on failure. Once built, a parent's managed tag is directly
-inspectable and consumable as a named build context on both classic and
-containerd stores, without transient lifecycle tags or `--iidfile`. Failures
-roll forward without tag rollback: valid parent layers remain tagged, and
-re-running `booley bootstrap` or `booley init` converges.
+previous tag intact on build failure. Once built, a parent's managed tag is
+directly inspectable and consumable as a named build context on both classic
+and containerd stores. Failures roll forward without tag rollback: valid parent
+layers remain tagged, a local post-build verification failure leaves that tag
+stale for the next run to rebuild, and re-running `booley bootstrap` or
+`booley init` converges.
 
 Published release pulls fetch the registry tag first and verify schema-1
 provenance, digest-qualified parent ID, flavor, version, wheel identity, and
 base/substrate contracts before tagging the managed reference; unverifiable
 pulls are untagged without touching the managed reference.
 
-When a Project node's managed tag is missing or stale on `ENSURE`, planning
-checks only its fixed host-owned reference instead of scanning the daemon,
-pinning the verified image ID before tagging during execution. Local inputs are
-hashed in one pass: `REFRESH` skips planning hashes, `ENSURE` reuses planned
-inputs during builds, and post-build verification reuses the computed hash.
+When a Project node's managed tag is missing or stale on `CHECK` or `ENSURE`
+(and its ancestors are valid), planning checks only its fixed host-owned
+reference, pinning the verified image ID before tagging on `ENSURE`. Local
+inputs are hashed once per phase: `REFRESH` skips planning hashes for replaced
+layers, `ENSURE` hashes missing layers only during execution, and post-build
+verification reuses the build's computed hash.
 
 ## Managed-tag ownership and Project purge
 

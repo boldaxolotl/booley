@@ -558,10 +558,6 @@ class _ImageBuildAdapter:
             return self._acquire_runtime_base(node, contract_labels)
         if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
             return self._pull_complete_release(node)
-        if parent_reference is not None and parent_id is None:
-            raise ImageLifecycleError(
-                f"could not resolve prepared parent {parent_reference!r} for {node.reference}"
-            )
         self._materialize_managed_project_recipe(node)
         self._build_role(node, parent_reference, parent_id, contract_labels)
         if node.manual_parent is not None:
