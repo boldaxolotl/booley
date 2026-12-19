@@ -47,11 +47,12 @@ an explicit, recorded seed where the Target can apply one.
   `tests.toml`. Changing the constant changes every unseeded resolved Test Run,
   so it needs a release note.
 - Booley uses the simulator's native seed option where one exists. Cocotb on
-  Verilator passes the seed to both, so randomized initialization replays per
-  seed. Other simulators, and self-seeding testbenches, use a `seed` argument
-  template. A Target with neither has unseeded Test Runs: no `@seed`, no
-  recorded seed, and any seed is refused. `tests.toml` has no seed lists.
-  Xcelium's native option waits for an Xcelium launch path.
+  Verilator passes the seed to both cocotb and Verilator, so randomized
+  initialization replays per seed. Other simulators, and self-seeding
+  testbenches, use a `seed` argument template. A Target with neither has
+  unseeded Test Runs: no `@seed`, no recorded seed, and any seed is refused.
+  `tests.toml` has no seed lists. Xcelium's native option waits for an Xcelium
+  launch path.
 - `test@xN` draws N distinct random seeds when the request resolves. A metric
   must name one Test Run, not `@xN`.
 - `--seed random` picks a concrete seed before the Simulation Record manifest
@@ -75,6 +76,6 @@ an explicit, recorded seed where the Target can apply one.
 
 ## Consequences
 
-- An agent can read the seeds a metric names and special-case them in the
-  testbench. This is not prevented mechanically; testbench changes show in
+- The Developer Agent can read the seeds a metric names and special-case them in
+  the testbench. This is not prevented mechanically; testbench changes show in
   review.

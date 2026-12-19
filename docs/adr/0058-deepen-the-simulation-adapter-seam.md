@@ -25,20 +25,20 @@ forged output line could pass for current evidence.
   owns the surrounding attempt, build, bundle verification and Pre-Sim
   sequencing.
 - External callers read resume state, Coverage Record ownership and retention
-  eligibility through the record package's read capabilities, which
-  authenticate against `simulation.json` and return immutable typed evidence.
-  Pre-Sim firing collection authenticates every attempt the Target's checkpoint
-  counts. Only the attempt a result binds is terminal; earlier firings stay as
-  history across retries and resumes. Store layout stays private. Read-only
-  inspection never regenerates projections and keeps incomplete recovery and
-  corrupt storage distinct.
+  eligibility through the record package's read capabilities, which authenticate
+  against `simulation.json` and return immutable typed evidence. Pre-Sim firing
+  collection authenticates each firing of every checkpointed attempt against the
+  checkpoint and attempt directory. Only the attempt a result binds is terminal;
+  earlier ones stay as history across retries and resumes. Store layout stays
+  private. Read-only inspection never regenerates projections and keeps
+  incomplete recovery and corrupt storage distinct.
 
 ### Evidence crosses the seam typed
 
-- The caller states test intent as an ordered, nonempty set of named tests or
-  as the default selection; `None` is not a test identity. A default native
-  selection is one simulator invocation; a default Cocotb selection is an
-  unfiltered module run whose test names come from current-attempt evidence.
+- Callers state test intent as an ordered, nonempty set of named tests or as the
+  default selection; `None` is not a test identity. A default native selection
+  is one simulator invocation; a default Cocotb selection is an unfiltered
+  module run whose test names come from current-attempt evidence.
 - The child publishes a versioned result by atomic replacement, bound to an
   unpredictable attempt token, the adapter, the durable Target identity and the
   full ordered selection. The decoder rejects any contradiction. The parent
@@ -52,8 +52,8 @@ forged output line could pass for current evidence.
   verified in place before launch and after process-tree exit; see
   [ADR 0102](0102-make-simulation-json-checkpoint-the-resume-authority.md).
 - Project-owned settings (test list, selector, environment, Pre-Sim Commands)
-  resolve from the Target's own checkout on every invocation, never from a
-  cache filled for another checkout.
+  resolve from the Target's own checkout on every invocation, never from another
+  checkout's cache.
 
 ### Pre-Sim and Elaboration Check
 

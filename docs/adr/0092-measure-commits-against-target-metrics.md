@@ -24,18 +24,20 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 - **One command.** `booley measure [<sha>]` is the only place a value meets a
   bound; Flows return typed metrics. The commit's own rules apply, so a waiver
   is an ordinary `metrics.toml` edit.
-- **A clean checkout.** The commit is exported whole, without `.git`, and every
-  Flow reads only that checkout. Like a linked worktree's **Snapshot**, it
-  takes inputs from the checkout and shares Job admission, records and runs in
-  the **Main Booley Directory**.
+- **A clean checkout.** The commit is exported whole, without `.git`, into
+  scratch space outside the live tree, and every Flow reads only that checkout.
+  Like a linked worktree's **Snapshot**, it takes inputs from the checkout and
+  shares Job admission, records and runs in the **Main Booley Directory**.
 - **Runs are keyed by Git tree**, so a same-content rewrite stays Measured. A
   stored run recording a separate rules tree never makes a commit Measured, and
   serves as a **Base** run, marked, only when none under the Base's own rules
   exists. The toolchain is recorded, not keyed.
-- **Tree facts are stored, comparison is recomputed:** Base deltas, rule
-  changes and warnings are derived each time a run is shown.
+- **Tree facts are stored, comparison is recomputed:** a run stores values,
+  verdicts, effective rules and toolchain; Base deltas, rule changes and
+  warnings are derived each time a run is shown.
 - **The Base never decides a verdict**; its run is optional, never started
-  automatically.
+  automatically, and changes neither the exit status nor whether the commit is
+  Measured.
 - **Fail closed.** Any value that cannot be produced is a blocking error,
   tracked metrics included. A Measured Commit's latest full run for its tree
   met every enforced metric with no error.
@@ -62,7 +64,7 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
   caller. The Snapshot split of [ADR 0082](0082-let-t3-code-own-worktrees.md)
   is reused; a test guards against reading inputs from the live tree.
 - **Relative bounds and tolerances:** the verdict would depend on a second run
-  and toolchain; relative targets go in the agent's prompt.
+  and toolchain; a relative goal is given to the Developer Agent in prose.
 
 ## Consequences
 

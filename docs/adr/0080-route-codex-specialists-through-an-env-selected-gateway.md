@@ -7,7 +7,7 @@ Status: accepted
 An operator may run a gateway that fronts and bills the model service. Codex
 must run against it with no native OpenAI credential, login or `auth.json` in
 the Sandbox. A Codex custom provider with an `auth` command sends the command's
-output as the bearer token, and the command inherits Codex's environment.
+output as the bearer token, and it inherits Codex's environment.
 
 ## Decision
 
@@ -33,18 +33,19 @@ output as the bearer token, and the command inherits Codex's environment.
 - The token never reaches a config file or process argument: a Booley provider
   `auth` helper prints it from the inherited environment. The helper imports no
   Project code, so a Project `booley/` directory cannot shadow it.
-- The generated config explicitly excludes the token from Codex's tools, and
-  turns the priority tier off because gateways reject it.
+- The generated config explicitly excludes the token from Codex's tool
+  environments, and turns the priority tier off because gateways reject it.
 - Set exactly one of the token and the token command. The command must be safe
   to run repeatedly and concurrently; its stderr is shown on failure, its
   stdout never. Whoever can run it can mint a token.
 - For Specialists the spawning Booley process runs the command, caches the
-  result briefly in memory and passes it as a static token. A helper could not
-  cache or retry, and Codex runs it several times per launch. An HTTP 401 drops
-  the cache and retries once. A token expiring mid-run is out of scope.
+  result briefly in memory and passes it as a static token, removing the command
+  variable. A helper could not cache or retry, and Codex runs it several times
+  per launch. An HTTP 401 drops the cache and retries once. A token expiring
+  mid-run is out of scope.
 - Interactive Codex has no spawning Booley process, so the helper runs the
-  command uncached. The command variable therefore stays visible to shell
-  tools, while a static token is hidden.
+  command uncached. The command variable stays visible to Codex's shell tools so
+  `booley` commands there reach the gateway; a static token is hidden.
 
 ### Registrar and text-only Specialists
 
@@ -53,20 +54,23 @@ output as the bearer token, and the command inherits Codex's environment.
   with a warning when they defeat the gateway. The token exclusion extends any
   existing list.
 - Text-only Specialists use the same provider. Booley generates their
-  model-catalog entry, because the native login that fills Codex's cache is
-  excluded (also outside the gateway when the cache lacks the model), with
-  tools off and a short Booley prompt. An unreadable, malformed or ambiguous
-  cache still fails loud. A run without a tool allowlist gets no MCP server.
+  model-catalog entry, with tools off and a short Booley prompt, because the
+  native login that fills Codex's cache is excluded. Likewise outside the
+  gateway when the cache lacks the model. An unreadable, malformed or
+  ambiguous cache still fails loud. A run without a tool allowlist gets no MCP
+  server.
 
 ### Claude never sees the gateway
 
-Booley blanks the gateway variables for every Claude process it starts and sets
-a marker so Doctor can tell "hidden" from "never configured". Hand-written
-Sandboxes keep their environment. This is not an isolation boundary: terminals,
-hooks, the HTTP MCP server and same-user processes can still see the values; a
-short-lived token limits exposure. A `booley` command in Claude's shell cannot
-reach the gateway. `ANTHROPIC_AUTH_TOKEN` is scrub-only: it is removed where
-disallowed and never forwarded into a Sandbox spec.
+In an issued Sandbox with Codex on the gateway, Booley blanks the gateway
+variables for every Claude process it starts or configures and sets a marker so
+Doctor can tell "hidden" from "never configured". Hand-written Sandboxes keep
+their environment. This is not an isolation boundary: terminals, hooks, the HTTP
+MCP server, same-user processes and a Claude panel opened before the first start
+hook can still see the values; a short-lived token limits exposure. A `booley`
+command in Claude's shell cannot reach the gateway. `ANTHROPIC_AUTH_TOKEN` is
+scrub-only: it is removed where disallowed and never forwarded into a Sandbox
+spec.
 
 ## Rejected alternatives
 
@@ -79,5 +83,5 @@ disallowed and never forwarded into a Sandbox spec.
 ## Consequences
 
 - VS Code must start from a shell exporting the gateway variables; the spec's
-  initialize step refuses to open the Sandbox without them.
+  initialize step refuses the Sandbox without them.
 - Operator setup lives in [GATEWAY.md](../internals/GATEWAY.md).

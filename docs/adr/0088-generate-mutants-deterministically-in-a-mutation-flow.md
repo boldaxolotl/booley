@@ -4,9 +4,9 @@ Status: accepted
 
 ## Context
 
-LLM-proposed mutations are not reproducible or comparable across runs, and cost
-model tokens. So mutation testing is a Booley Flow, `booley flow mutation`,
-with a rule-based generator, no model and no agent CLI.
+LLM-proposed Mutants are not reproducible or comparable across runs, and cost
+model tokens. So mutation testing is a Booley Flow, `booley flow mutation`, with
+a rule-based generator, no model and no agent CLI.
 
 ## Decision
 
@@ -22,7 +22,7 @@ with a rule-based generator, no model and no agent CLI.
   swap is excluded: its Mutants are mostly equivalent or racy.
 - **Forbidden sites:** no change may keep a loop from ending, nothing mutates
   inside an unbounded loop or a `case` label, and selects and deletions never
-  touch port connections.
+  touch port connections. Forcing a loop condition to false stays allowed.
 - **Facts come from the Target's own elaboration** (tops, parameters, defines,
   includes); testbench files are context, never mutated. If the Target cannot
   elaborate whole, each scope file elaborates alone, and the run reports why
@@ -49,8 +49,9 @@ with a rule-based generator, no model and no agent CLI.
   generated files.
 - Each result records scope file hashes, generator and pyslang versions, seed,
   count, and the Verilator version where used. The same inputs give the same
-  Mutants only for one generator version, which changes with the operator
-  table, site rules, ID recipe or selection rule.
+  Mutants only for one generator version, which changes with the operator table,
+  site rules, ID recipe or selection rule. Target build options stay outside the
+  identity.
 
 ### Verdicts
 

@@ -14,9 +14,9 @@ test references, and agents.
 
 - The project site at `https://booley.dev/` is the canonical human-facing URL
   for the user docs, with heading anchors equal to GitHub's.
-  `booley.runtime.docs_links` holds the one site URL and the file-to-slug
-  table. Released binaries print these URLs, so slugs and anchors are a public
-  contract.
+  `booley.runtime.docs_links` holds the one site URL and the file-to-slug table.
+  Printed links and the README go through it. Released binaries print these
+  URLs, so slugs and anchors are a public contract.
 - Links printed by earlier releases name the former GitHub Pages address.
   GitHub redirects them only while the repository's Pages custom domain is set,
   so that setting must stay and the domain must not lapse.
@@ -32,7 +32,8 @@ test references, and agents.
   location. Both are Git-ignored: nothing commits or syncs them, and tests read
   the rendered output. A checkout that has not been built has neither.
 - A short list of contributor docs is also published, in an "Internals" group,
-  from `docs/internals/`. `docs_url()` covers user docs only.
+  from `docs/internals/`. Their links to published files stay on the site, other
+  links go to GitHub, and `docs_url()` covers user docs only.
 
 ## Rejected alternatives
 
@@ -52,6 +53,7 @@ test references, and agents.
 - Printed links work for PyPI installs and survive repository reorganization
   while the slug table and headings stay stable.
 - Tests fail when a printed link names an unpublished doc or missing heading,
-  and when a message cites a doc in a form the Sandbox cannot use.
+  when a message names a user doc by repository path instead of its site URL,
+  and when agent-facing text cites an unshipped doc without the host-doc marker.
 - A docs fix reaches the site on merge, so readers can see behavior newer than
   their installed version.

@@ -30,11 +30,11 @@ change.
 - Registry hits and local builds have separate duration budgets, so a slow hit
   cannot hide behind the cold ceiling.
 - The lane is its own `riscv-image` job, because inside the shared validation
-  job it was the slowest step and competed for CPU with the standard smokes. It
-  builds its own standard substrate from the trusted cache without writing it,
-  and never runs on a `main` push.
-- The composed substrate exports with zstd, since single-threaded gzip was
-  slow; the image audit needs Python 3.14 to read zstd layers.
+  job it would be the slowest step and compete for CPU with the standard smokes.
+  It builds its own standard substrate from the trusted cache without writing
+  it, and never runs on a `main` push.
+- The composed substrate exports with zstd, since gzip is single-threaded; the
+  image audit needs Python 3.14 to read zstd layers.
 - Registry hits prefetch the tooling image in the background; a failed prefetch
   never fails the lane.
 

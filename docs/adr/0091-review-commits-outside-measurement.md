@@ -28,11 +28,11 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
 - A separate file keeps `metrics.toml` no deeper than `[<target>.<flow>]` and
   reserves no Flow name. The Measurement Report lists `reviews.toml` edits and
   never blocks on them; classifying them belongs to the Review Report.
-- **`booley review [<sha>]`** uses the same clean checkout and Base as
-  `booley measure`, reviews only changed Targets and roles, and merges
-  identical reviews. The Reviewer reads changed files and their users. Only
-  findings the change introduced need resolving;
-  pre-existing problems are non-blocking. Spec and commit message give context.
+- **`booley review [<sha>]`** uses the same clean checkout and Base as `booley
+  measure`, reviews only changed Targets and roles, and merges identical
+  reviews. The Reviewer reads changed files and the files that use them. Only
+  findings the change introduced need resolving; pre-existing problems are
+  non-blocking. Spec and commit message give context.
 - **One bounded loop.** Discovery runs once. The Developer Agent fixes or
   waives each introduced finding at or above `resolve`, commits and runs
   `booley review --verify`, which re-checks only those findings and adds none.
@@ -46,7 +46,8 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
   it. A rewritten commit (amend, rebase, squash) needs a new review. There is
   no trusted CI form, and the user docs must state these limits when the
   `reviewed-commits` Feature Flag is deleted.
-- The report lists waivers first and every fix made for a finding.
+- A verify run links to the discovery run it checked. The report lists waivers
+  first and every fix made for a finding.
 - **Readable context.** Category membership comes only from `.core` filesets.
   Every project file outside a Reviewer's opposite category, firmware included
   but not undeclared HDL, is readable; findings outside the review never count.
