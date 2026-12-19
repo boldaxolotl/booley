@@ -1,9 +1,9 @@
 """Canonical JSON codecs for immutable Simulation Record values.
 
 This module is deliberately infrastructure-free. Records Booley wrote are trusted
-on read: decoding parses the document, enforces its size ceiling, refuses a format
-an older Booley wrote, and checks the required keys and ``$schema``. No field is
-checked one by one (coding principle 17).
+on read: decoding parses the document, enforces its size ceiling, and checks
+``$schema`` and the required keys. No field is checked one by one (coding
+principle 17).
 """
 
 from __future__ import annotations
@@ -12,8 +12,7 @@ import functools
 import json
 import re
 from collections.abc import Callable, Mapping
-from pathlib import Path
-from typing import NoReturn, ParamSpec, TypeAlias, TypeVar, cast
+from typing import ParamSpec, TypeAlias, TypeVar, cast
 
 from booley.core.boundary import BoundaryError, require_dict, require_str_value
 from booley.flows.sim.record_files import canonical_json
@@ -39,63 +38,10 @@ class SimulationRecordIntegrityError(ValueError):
 
 
 class OlderBooleyRecordError(ValueError):
-    """A record an older Booley wrote: intact, only too old.
+    """A record from Booley 0.5's ``record/manifest.json`` resume layout.
 
     Never report it as unreadable or corrupt.
     """
-
-
-class UnsupportedSimulationRecordFormatError(OlderBooleyRecordError):
-    """A record an older Booley wrote.
-
-    Deliberately not an integrity error: the storage is intact, only too old, so no
-    integrity catch may report it as corrupt. Callers that know the invocation
-    directory bind it with :meth:`located` so the message can name it.
-    """
-
-    def __init__(self, label: str, schema: str, invocation: Path | None = None) -> None:
-        where = (
-            f"the Simulation invocation directory {invocation}"
-            if invocation is not None
-            else "its Simulation invocation directory"
-        )
-        super().__init__(
-            f"{label} {schema} was written by an older Booley and is no longer supported; "
-            f"delete {where} and start a fresh run"
-        )
-        self.label = label
-        self.schema = schema
-
-    def located(self, invocation: Path) -> UnsupportedSimulationRecordFormatError:
-        """The same refusal naming the invocation directory to delete."""
-        return UnsupportedSimulationRecordFormatError(self.label, self.schema, invocation)
-
-
-def raise_if_retired_schema(schema: object) -> None:
-    """Refuse a schema identifier an older Booley wrote, before any other check."""
-    if isinstance(schema, str) and schema in _RETIRED_SCHEMAS:
-        raise UnsupportedSimulationRecordFormatError(_RETIRED_SCHEMAS[schema], schema)
-
-
-def raise_if_retired(document: Mapping[str, object]) -> None:
-    """Refuse a document in a format an older Booley wrote, before any other check."""
-    raise_if_retired_schema(document.get("$schema"))
-
-
-def refuse_retired_document(raw: bytes) -> NoReturn:
-    """Refuse *raw*, a document only an older Booley wrote.
-
-    Raises the retired-format refusal when its ``$schema`` is a retired one, and
-    :class:`SimulationRecordIntegrityError` for any other content: the caller
-    found the file where only an older Booley put one.
-    """
-    try:
-        value = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        raise SimulationRecordIntegrityError(f"document is not valid UTF-8 JSON: {exc}") from exc
-    if isinstance(value, dict):
-        raise_if_retired(cast(Mapping[str, object], value))
-    raise SimulationRecordIntegrityError("document is not a retired Simulation Record format")
 
 
 def canonical_json_bytes(value: object) -> bytes:
@@ -111,34 +57,6 @@ def canonical_json_bytes(value: object) -> bytes:
 # resolved name of the Test Run it observed (ADR 0072), and ``bundle_verification``, the
 # in-place check of the launched bundle. Observations are unique by Test Run.
 RESULT_SCHEMA = "booley.simulation-result/v5"
-
-# Formats an older Booley wrote. They are recognised only to be refused.
-_RETIRED_SCHEMAS = {
-    "booley.simulation-result/v4": "Simulation Result",
-    "booley.simulator-bundle/v2": "Simulator bundle",
-    "booley.executable-snapshot/v2": "Executable snapshot",
-    "booley.simulation-campaign-manifest/v4": "Simulation Campaign manifest",
-    "booley.simulation-result/v3": "Simulation Result",
-    "booley.simulation-campaign-dependency/v1": "Simulation Campaign dependency",
-    "booley.simulation-attempt/v1": "Simulation Attempt",
-    "booley.bundle-build-attempt/v1": "Bundle build attempt",
-    "booley.bundle-build-result/v1": "Bundle build result",
-    "booley.simulator-bundle/v1": "Simulator bundle",
-    "booley.executable-snapshot/v1": "Executable snapshot",
-    "booley.simulation-campaign-manifest/v1": "Simulation Campaign manifest",
-    "booley.simulation-campaign-manifest/v2": "Simulation Campaign manifest",
-    "booley.simulation-result/v2": "Simulation Result",
-    "booley.simulation-projection/v2": "Simulation projection",
-    "booley.simulation-projection/v3": "Simulation projection",
-    "booley.simulation-campaign-summary/v1": "Simulation Campaign summary",
-    "booley.cocotb-campaign-transport/v1": "cocotb Campaign transport",
-    "booley.coverage-campaign/v1": "Coverage Campaign",
-    "booley.coverage-campaign/v2": "Coverage Campaign",
-    "booley.coverage-campaign/v3": "Coverage Campaign",
-    "booley.coverage-campaign/v4": "Coverage Campaign",
-    "booley.coverage-campaign/v5": "Coverage Campaign",
-    "booley.coverage-campaign-reference/v1": "Coverage Campaign reference",
-}
 
 _BUILD_ATTEMPT_FIELDS = frozenset(
     {
@@ -209,7 +127,7 @@ def reads_simulation_record_documents(function: Callable[_P, _R]) -> Callable[_P
     def guarded(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         try:
             return function(*args, **kwargs)
-        except (SimulationRecordIntegrityError, UnsupportedSimulationRecordFormatError):
+        except SimulationRecordIntegrityError:
             raise
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise SimulationRecordIntegrityError(
@@ -237,12 +155,11 @@ def _decode(
         document = require_dict(value, field="document")
     except BoundaryError as exc:
         raise SimulationRecordIntegrityError(str(exc)) from exc
-    raise_if_retired(document)
+    if "$schema" in document and document["$schema"] != schema:
+        raise SimulationRecordIntegrityError(f"unsupported $schema {document['$schema']!r}")
     missing = sorted(fields - set(document))
     if missing:
         raise SimulationRecordIntegrityError(f"document lacks required fields {missing}")
-    if document["$schema"] != schema:
-        raise SimulationRecordIntegrityError(f"unsupported $schema {document['$schema']!r}")
     return value_type(cast(Mapping[str, FrozenJson], document))
 
 

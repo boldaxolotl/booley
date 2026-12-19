@@ -1723,8 +1723,8 @@ def _forward_subcommand_help(extra: list[str]) -> None:
 
 
 def main() -> None:
-    # Runtime-location guard (ADR 0028): bwave works on trace artifacts inside the
-    # Sandbox; host-side paths/caches would diverge.
+    # Runtime-location guard: bwave works on trace artifacts inside the Sandbox;
+    # host-side paths/caches would diverge.
     location_error = runtime_context.container_only_error("bwave")
     if location_error is not None:
         print(location_error, file=sys.stderr)

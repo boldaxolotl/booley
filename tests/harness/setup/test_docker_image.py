@@ -132,13 +132,13 @@ def _host_pull(monkeypatch: pytest.MonkeyPatch, root: Path) -> str | None:
         acquisition_policy=ArtifactPolicy.VERIFIED_RELEASE_ONLY,
     )
     # The pull deadline's public path needs an official-release install, so reach its adapter.
-    adapter = build_execution._transaction_build_adapter(
+    adapter = build_execution._build_adapter(
         None,
         runtime_lifecycle.docker_adapter(),
         verbose=False,
         reporter=harness_lifecycle._HARNESS_REPORTER,
     )
-    return adapter.prepare(node, parent_reference=None, iidfile=root / "iid")
+    return adapter.build(node, parent_reference=None, parent_id=None, contract_labels=())
 
 
 def _use_checkout(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
@@ -212,26 +212,17 @@ def _build_tags(docker: FakeDocker, since: int = 0) -> list[str]:
             id="build-contexts",
         ),
         pytest.param({"network": "none"}, [["--network", "none"]], id="layout"),
-        pytest.param({}, [["--iidfile", "staged.iid"]], id="staged-untagged"),
-        pytest.param(
-            {"metadata_file": Path("staged.metadata.json")},
-            [["--iidfile", "staged.iid"], ["--metadata-file", "staged.metadata.json"]],
-            id="metadata-file",
-        ),
+        pytest.param({}, [["-t", "project-image"]], id="direct-tag"),
     ],
 )
 def test_build_command_carries_provenance_labels_and_contexts(tmp_path, fields, expected) -> None:
     fields = {"image": "project-image", **fields}
     # private: the command is built from the spec directly; each field comes from a plan node.
     spec = build_execution._DockerBuildSpec(
-        dockerfile=tmp_path / "Dockerfile",
-        context=tmp_path,
-        exists=False,
-        iidfile=Path("staged.iid"),
-        **fields,
+        dockerfile=tmp_path / "Dockerfile", context=tmp_path, exists=False, **fields
     )
     command = build_execution._docker_build_command(spec)
-    assert "-t" not in command
+    assert "--iidfile" not in command and "--metadata-file" not in command
 
     pairs = [command[i : i + 2] for i in range(len(command) - 1)]
     for fragment in expected:
@@ -335,20 +326,11 @@ def test_local_bootstrap_builds_booley_sandbox_on_the_host_standard_substrate(
     assert labels[LABEL_WHEEL_SHA256]
     assert not [name for name in docker.images if name.startswith("booley-lifecycle-")]
     substrate, overlay = [call for call in docker.calls if call[0] == "build"][1:]
-    for call in (substrate, overlay):
-        assert "--iidfile" in call and "--metadata-file" in call and "-t" not in call
-    assert any(
-        word.startswith("booley-substrate=docker-image://booley-lifecycle-")
-        and word.endswith(":parent")
-        for word in overlay
-    )
-    tagged = {call[-1] for call in docker.calls if call[0] == "tag"}
-    assert {tag for tag in tagged if not tag.endswith(":parent")} <= {BASE, SUBSTRATE, SANDBOX}
-    if store == "containerd":
-        inspected = [
-            call[2] for call in docker.calls if call[:2] == ["image", "inspect"] and len(call) > 2
-        ]
-        assert any(ref.startswith("sha256:c") for ref in inspected)
+    for call, target in ((substrate, SUBSTRATE), (overlay, SANDBOX)):
+        assert "--iidfile" not in call and "--metadata-file" not in call
+        assert "-t" in call and call[call.index("-t") + 1] == target
+    assert f"booley-substrate=docker-image://{SUBSTRATE}" in overlay
+    assert not [call for call in docker.calls if call[0] == "tag"]
 
 
 def _stale_previous_host_path_image(docker: FakeDocker) -> None:
@@ -463,7 +445,7 @@ def test_containerd_store_stages_project_images(
 
     builds = [call for call in docker.calls[first:] if call[0] == "build"]
     assert builds and all(
-        "--iidfile" in c and "--metadata-file" in c and "-t" not in c for c in builds
+        "-t" in c and "--iidfile" not in c and "--metadata-file" not in c for c in builds
     )
     name = project_image.project_image_name(project)
     own = docker.images[name]
@@ -473,28 +455,6 @@ def test_containerd_store_stages_project_images(
     assert not [tag for tag in docker.images if tag.startswith("booley-lifecycle-")]
 
 
-@pytest.mark.parametrize(
-    ("containerd", "match"),
-    [
-        pytest.param(
-            True,
-            r"neither --iidfile digest sha256:c[0-9a-f]{63} "
-            r"nor build metadata manifest digest sha256:[0-9a-f]{64} is inspectable",
-            id="containerd",
-        ),
-        pytest.param(False, r"build metadata reported the same digest", id="classic-same-digest"),
-    ],
-)
-def test_staged_build_fails_cleanly_when_neither_digest_is_inspectable(
-    source_checkout, monkeypatch, docker, containerd, match
-) -> None:
-    owner.acquire(source_checkout, verbose=False)
-    docker.containerd_store = containerd
-    docker.after_build = {"<output>": None}
-    with pytest.raises(ImageLifecycleError, match=match):
-        _host_build(monkeypatch, source_checkout)
-
-
 _PYVER = f"{sys.version_info.major}.{sys.version_info.minor}"
 
 
@@ -502,9 +462,9 @@ _PYVER = f"{sys.version_info.major}.{sys.version_info.minor}"
     ("prepare", "detail", "present", "absent"),
     [
         pytest.param(
-            # The CLI vanishes after capturing prior tags right before runtime-base acquisition.
+            # The CLI vanishes after planning inspects SANDBOX, right before runtime-base acquisition.
             lambda docker, wheel, root: setattr(
-                docker, "remove_after", f"image inspect {SANDBOX} --format {{{{json .Id}}}}"
+                docker, "remove_after", f"image inspect {SANDBOX} --format {{{{json .}}}}"
             ),
             "No such file or directory",
             ("runtime-base acquisition failed:",),
@@ -897,10 +857,7 @@ def test_build_timeout_uses_human_duration(monkeypatch, tmp_path, capsys, raises
         build_execution, "run_docker_build", build
     )
     spec = build_execution._DockerBuildSpec(
-        dockerfile=tmp_path / "Dockerfile",
-        context=tmp_path,
-        exists=False,
-        iidfile=tmp_path / "iid",
+        dockerfile=tmp_path / "Dockerfile", context=tmp_path, exists=False
     )
     with pytest.raises(ImageLifecycleError, match="build timed out"):
         build_execution._docker_build_image(

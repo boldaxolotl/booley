@@ -44,13 +44,8 @@ from booley.flows.sim.coverage_sqlite import (
     open_coverage_sqlite_query_bytes,
     publish_coverage_record,
 )
-from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
-from tests.flows.sim.coverage_record_test_support import decode_document, rewrite_manifest_as_v4
+from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.test_coverage_record import _valid_document
-from tests.flows.sim.test_simulation_record_unsupported_formats import (
-    _assert_refused,
-    _assert_unsupported_type,
-)
 
 TARGET = DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
 
@@ -461,27 +456,16 @@ def _open_bytes(path: Path, target: DurableTargetIdentity):
 
 
 @pytest.mark.parametrize("reader", [open_coverage_sqlite_query, _open_bytes])
-@pytest.mark.parametrize("version", ["v1", "v2", "v3", "v4", "v5"])
-def test_readers_refuse_every_coverage_record_booley_0_4_0_wrote_as_older(
-    tmp_path: Path, reader, version: str
-) -> None:
-    path = tmp_path / "coverage.json"
-    document = _valid_document()
-    document["$schema"] = f"booley.coverage-campaign/{version}"
-    path.write_text(json.dumps(document), encoding="utf-8")
-
-    with pytest.raises(UnsupportedSimulationRecordFormatError, match="older Booley") as error:
-        reader(path, TARGET)
-
-    _assert_refused(str(error.value), document["$schema"])
-    _assert_unsupported_type(error.value)
-
-
-@pytest.mark.parametrize("reader", [open_coverage_sqlite_query, _open_bytes])
 @pytest.mark.parametrize(
     "schema",
-    ["booley.coverage-record/v2", [], {}, 5, None],
-    ids=["v2", "list", "dict", "int", "none"],
+    [
+        pytest.param("booley.coverage-record/v2", id="v2"),
+        pytest.param("booley.coverage-campaign/v5", id="campaign_v5"),
+        pytest.param([], id="list"),
+        pytest.param({}, id="dict"),
+        pytest.param(5, id="int"),
+        pytest.param(None, id="none"),
+    ],
 )
 def test_readers_report_an_unknown_or_non_string_schema_as_unsupported(
     tmp_path: Path, reader, schema: object
@@ -533,25 +517,6 @@ def test_large_coverage_record_keeps_manifest_and_summary_work_constant(tmp_path
     assert len(large_manifest) - len(small_manifest) < 128
     assert point_store["point_count"] == 40_000
     assert large.points.stat().st_size == point_store["bytes"]
-
-
-def _publish_coverage_record_as_written_by_booley_0_3_0(root: Path):
-    """Publish a Coverage Record, then rewrite its manifest into what Booley 0.3.0 wrote."""
-    paths = publish_coverage_record(root, _coverage_record())
-    manifest = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
-    rewrite_manifest_as_v4(manifest)
-    paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
-    return paths
-
-
-def test_a_coverage_record_written_by_booley_0_3_0_is_refused_as_older(tmp_path: Path) -> None:
-    paths = _publish_coverage_record_as_written_by_booley_0_3_0(tmp_path)
-
-    with pytest.raises(UnsupportedSimulationRecordFormatError) as error:
-        open_coverage_sqlite_query(paths.coverage_record, TARGET)
-
-    # Outside a report layout no invocation directory can be named.
-    assert "booley.coverage-campaign/v4 was written by an older Booley" in str(error.value)
 
 
 @pytest.mark.parametrize(

@@ -57,8 +57,15 @@ def persist_coverage_record(root: Path, document: dict | None = None):
     (target_dir / "simulation.json").write_text(
         json.dumps(
             {
+                "$schema": "booley.simulation-projection/v5",
                 "flow": "sim",
+                "mode": "simulate",
                 "complete": True,
+                "passed": True,
+                "inconclusive": False,
+                "tests": [],
+                "test_runs": [],
+                "simulation_record_id": "12345678-1234-4234-9234-123456789abc",
                 "target": "sim_counter",
                 "target_identity": document["target"]["identity"],
                 "collection": "complete",
@@ -172,12 +179,20 @@ def persist_large_current_coverage_record(root: Path, point_count: int = 2_000) 
     (target_dir / "simulation.json").write_text(
         json.dumps(
             {
+                "$schema": "booley.simulation-projection/v5",
                 "flow": "sim",
+                "mode": "simulate",
                 "complete": True,
+                "passed": True,
+                "inconclusive": False,
+                "tests": [],
+                "test_runs": [],
+                "simulation_record_id": "12345678-1234-4234-9234-123456789abc",
                 "target": "sim_counter",
                 "target_identity": document["target"]["identity"],
                 "collection": "complete",
                 "evaluation": "not_requested",
+                "coverage_record": "coverage.json",
             }
         )
     )

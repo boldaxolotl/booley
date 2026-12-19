@@ -138,8 +138,15 @@ def persist_record(
     (target_dir / "simulation.json").write_text(
         json.dumps(
             {
+                "$schema": "booley.simulation-projection/v5",
                 "flow": "sim",
+                "mode": "simulate",
                 "complete": True,
+                "passed": True,
+                "inconclusive": False,
+                "tests": [],
+                "test_runs": [],
+                "simulation_record_id": "12345678-1234-4234-9234-123456789abc",
                 "target": "sim_counter",
                 "target_identity": document["target"]["identity"],
                 "collection": status,
@@ -486,9 +493,13 @@ def test_waiver_entries_without_a_provable_project_is_an_error(
 
 
 def test_coverage_help_lists_waiver_commands_without_flags(tmp_path, monkeypatch, capsys) -> None:
+    import importlib.util
+
     _waiver_project(tmp_path, monkeypatch)
 
-    assert "convert-waivers" in _booley(monkeypatch, capsys, "coverage", "--help")[1]
+    assert importlib.util.find_spec("booley.flows.sim.coverage_waiver_conversion") is None
+    assert "convert-waivers" not in _booley(monkeypatch, capsys, "coverage", "--help")[1]
+    assert _booley(monkeypatch, capsys, "coverage", "convert-waivers")[0] == 2
     assert "--waiver-entries" in _booley(monkeypatch, capsys, "coverage", "uncovered", "--help")[1]
 
 

@@ -242,7 +242,7 @@ def resolve_trace_files(work_dir: Path | str | None = None) -> list[str]:
 def resolve_pre_sim_commands(work_dir: Path | str | None = None) -> list[str]:
     """Return Project-owned shell lines run before each Simulation work unit.
 
-    This is the only reader of ``[flows.sim].pre_run_commands`` (ADR 0039), a
+    This is the only reader of ``[flows.sim].pre_run_commands``, a
     per-test non-RTL build step such as compiling a firmware image.  An unset
     knob yields ``[]`` and a list of strings is returned unchanged.
 

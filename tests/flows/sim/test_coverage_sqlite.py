@@ -43,7 +43,6 @@ from booley.flows.sim.coverage_waivers import (
     CoverageWaiverConfig,
     load_approved_waiver_set,
 )
-from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.coverage_scale_fixture import scale_coverage_record
 from tests.flows.sim.test_coverage_record import _valid_document
@@ -450,7 +449,7 @@ def _check_query_tampers(tmp: Path, rec: CoverageRecord, rich: CoverageRecord) -
     retired = tmp / "inv" / "targets" / "sim_counter" / "coverage.json"
     retired.parent.mkdir(parents=True)
     retired.write_bytes(b'{"$schema":"booley.coverage-campaign/v5"}\n')
-    with pytest.raises(UnsupportedSimulationRecordFormatError):
+    with pytest.raises(_SE, match="COV_SCHEMA_VERSION_UNSUPPORTED"):
         sq.open_coverage_sqlite_query(retired)
 
 

@@ -1,0 +1,1329 @@
+use std::path::Path;
+
+use crate::format::Radix;
+use crate::format::TriggerMode;
+use crate::ExtractConfig;
+
+use super::config::resolve_query_config;
+use super::diagnostics::{
+    beyond_range_message, did_you_mean, limit_warnings, no_match_message, no_signal_match,
+    Diagnostics, QueryError,
+};
+use super::grid::{
+    checked_cycle_base, edge_on_multi_bit_only, sampled_event_runs, sampled_events,
+    union_cycle_runs, value_at_tick,
+};
+use super::queries::diff::resolve_time_to_tick;
+use super::queries::distance::{distance_summary, pair_summary, sampled_pair_segments};
+use super::queries::stats::scan_stats;
+use super::queries::trace::{signal_result, SignalResult};
+use super::render::render;
+use super::streams::{resolve_radix_map, stored_scope_prefix};
+use super::*;
+#[test]
+fn time_token_phase_checked_grid_overflow() {
+    assert!(checked_cycle_base(6, 10, u64::MAX).is_err());
+    assert_eq!(checked_cycle_base(5, 10, 18), Ok(25));
+    assert_eq!(checked_cycle_base(5, 10, 15), Ok(15));
+}
+
+#[test]
+fn issue_1098_virtual_and_real_statistics_share_occupied_run_semantics() {
+    let events = vec![
+        (0, "1".to_string()),
+        (5, "1".to_string()),
+        (10, "0".to_string()),
+        (20, "1".to_string()),
+        (30, "0".to_string()),
+    ];
+    for initial in ["x", "0"] {
+        let stats = scan_stats(&events, 0, 30, false, initial, "held".into(), 1);
+        assert_eq!(stats.transitions, 3);
+        assert_eq!(stats.value_hist.get("1"), Some(&2));
+        assert_eq!(stats.value_hist.get("0"), Some(&1));
+        assert_eq!(stats.time_in_state.get("1"), Some(&20));
+        assert_eq!(stats.time_in_state.get("0"), Some(&10));
+        assert!(!stats.time_in_state.contains_key("x"));
+    }
+}
+
+#[test]
+fn issue_1098_unknown_occupancy_does_not_inflate_binary_coverage() {
+    for unknown in ["x", "z"] {
+        let events = vec![(10, "0".into()), (20, "1".into())];
+        let stats = scan_stats(&events, 0, 30, false, unknown, "late".into(), 1);
+        assert_eq!(stats.time_in_state.get(unknown), Some(&10));
+        assert_eq!(stats.value_hist.get(unknown), Some(&1));
+        assert_eq!(stats.value_pct, 100.0);
+        let only_one = scan_stats(&[(10, "1".into())], 0, 20, false, unknown, "late".into(), 1);
+        assert_eq!(only_one.value_pct, 50.0);
+        assert_eq!(only_one.toggle_pct, 0.0);
+        let wide = scan_stats(
+            &[(10, "80".into())],
+            0,
+            20,
+            false,
+            unknown,
+            "wide".into(),
+            8,
+        );
+        assert_eq!(wide.toggle_pct, 0.0);
+    }
+    let mixed = scan_stats(
+        &[(0, "x0".into()), (10, "z1".into())],
+        0,
+        20,
+        false,
+        "x",
+        "mixed".into(),
+        8,
+    );
+    assert_eq!(mixed.value_pct, 0.0);
+    assert_eq!(mixed.toggle_pct, 12.5);
+}
+
+use std::io::BufReader;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn issue_1421_sampling_uses_last_same_tick_write() {
+    let transitions = vec![
+        (0, "0".to_string()),
+        (10, "1".to_string()),
+        (10, "0".to_string()),
+        (10, "1".to_string()),
+        (10, "0".to_string()),
+        (20, "1".to_string()),
+    ];
+    assert_eq!(value_at_tick(&transitions, 10), "0");
+    assert_eq!(value_at_tick(&transitions, 15), "0");
+    for before in 0..16 {
+        for duplicates in 1..64 {
+            for after in 0..16 {
+                let mut records: Vec<_> = (0..before).map(|t| (t, t.to_string())).collect();
+                records.extend((0..duplicates).map(|i| (20, i.to_string())));
+                records.extend((0..after).map(|i| (30 + i, i.to_string())));
+                assert_eq!(value_at_tick(&records, 20), (duplicates - 1).to_string());
+                assert_eq!(value_at_tick(&records, 25), (duplicates - 1).to_string());
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_1421_compressed_pairs_match_small_exhaustive_oracle() {
+    for mask_a in 0u64..64 {
+        let a: Vec<_> = (1..=6).filter(|c| mask_a & (1 << (c - 1)) != 0).collect();
+        let runs_a = union_cycle_runs(a.iter().map(|&c| (c, c)).collect());
+        for mask_b in 0u64..64 {
+            let b: Vec<_> = (1..=6).filter(|c| mask_b & (1 << (c - 1)) != 0).collect();
+            let runs_b = union_cycle_runs(b.iter().map(|&c| (c, c)).collect());
+            for two_event in [false, true] {
+                let expected: Vec<_> = if two_event {
+                    a.iter()
+                        .filter_map(|&a| b.iter().find(|&&b| b > a).map(|&b| (a, b)))
+                        .collect()
+                } else {
+                    a.windows(2).map(|p| (p[0], p[1])).collect()
+                };
+                let segments =
+                    sampled_pair_segments(&runs_a, two_event.then_some(runs_b.as_slice()));
+                let actual: Vec<_> = segments
+                    .iter()
+                    .flat_map(|s| {
+                        (0..s.count)
+                            .map(move |i| (s.a + i, s.b + if s.consecutive_b { i } else { 0 }))
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "A={a:?} B={b:?} two={two_event}");
+                if !expected.is_empty() {
+                    let deltas: Vec<_> = expected.iter().map(|&(a, b)| b - a).collect();
+                    assert_eq!(pair_summary(&segments), distance_summary(&deltas));
+                }
+            }
+        }
+    }
+    let huge = sampled_pair_segments(
+        &[(1, 100_000_000_000)],
+        Some(&[(100_000_000_001, 100_000_000_001)]),
+    );
+    assert_eq!(huge.len(), 1);
+    assert_eq!(
+        pair_summary(&huge),
+        "count=100000000000  min=1  max=100000000000  mean=50000000000.5  median=50000000000.5"
+    );
+}
+
+#[test]
+fn issue_1421_compressed_samples_match_grid_oracle() {
+    let mut cache = build_cache("$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! sig $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#100\n1!\n");
+    cache.override_clock(10, 0, "test_clock");
+    let transitions = vec![
+        (0, "0"),
+        (7, "1"),
+        (9, "0"),
+        (20, "1"),
+        (31, "x"),
+        (39, "z"),
+        (60, "0"),
+        (91, "1"),
+    ]
+    .into_iter()
+    .map(|(t, v)| (t, v.to_string()))
+    .collect::<Vec<_>>();
+    for (start_tick, base) in [(0, 0), (5, 5), (4, 5), (25, 25), (105, 105)] {
+        let grid = SyncGrid {
+            start: start_tick,
+            base,
+            period: 10,
+            pre_edge: false,
+        };
+        for start in 0..=12 {
+            for end in start..=12 {
+                let cfg = ExtractConfig {
+                    time_min: start,
+                    time_max: Some(end),
+                    ..Default::default()
+                };
+                for width in [1, 4] {
+                    for value in ["0", "1", "x", "z", "rising", "falling", "change"] {
+                        let expected: Vec<_> =
+                            sampled_events(&cache, &cfg, grid, &transitions, width, value)
+                                .filter_map(|(cycle, _, matched)| matched.then_some(cycle))
+                                .collect();
+                        let runs =
+                            sampled_event_runs(&cache, &cfg, &grid, &transitions, width, value);
+                        let actual: Vec<_> = runs.iter().flat_map(|&(lo, hi)| lo..=hi).collect();
+                        assert_eq!(
+                            actual, expected,
+                            "base={base} window={start}:{end} width={width} value={value}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Build an FST store from VCD text via the streaming build handler and
+/// load it back through the query-facing `ColumnCache` interface.
+fn build_cache(vcd_text: &str) -> ColumnCache {
+    build_cache_with(vcd_text, ColumnCache::load_from_file)
+}
+
+fn build_cache_with(
+    vcd_text: &str,
+    load: fn(&Path) -> Result<ColumnCache, crate::fst::StoreLoadError>,
+) -> ColumnCache {
+    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("bwave_cache_test_{}_{}.fst", std::process::id(), n));
+    let mut reader = BufReader::new(vcd_text.as_bytes());
+    let header = crate::parser::parse_header(&mut reader);
+    let mut h =
+        crate::fst::FstBuildHandler::new(&header, None, &path).expect("open fst for writing");
+    h.parse_bytes(&mut reader, None).unwrap();
+    h.finalize_and_write().unwrap();
+    let cache = load(&path).expect("load fst");
+    let _ = std::fs::remove_file(&path);
+    cache
+}
+
+const BASIC_VCD: &str = "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var wire 1 \" rstn $end
+$var wire 8 # data [7:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0\"
+b00000000 #
+#5
+1!
+#10
+0!
+#15
+1!
+1\"
+#20
+0!
+#25
+1!
+b00001010 #
+#30
+0!
+";
+
+#[test]
+fn test_load_directory_and_clock() {
+    let cache = build_cache(BASIC_VCD);
+    assert_eq!(cache.signals.len(), 3);
+    assert_eq!(cache.signals[0].name, "tb.clk");
+    assert_eq!(cache.signals[1].name, "tb.rstn");
+    assert_eq!(cache.signals[2].name, "tb.data[7:0]");
+    assert_eq!(cache.signals[2].width, 8);
+    // clock re-derived from content: rises at 5 and 15 -> period 10
+    assert_eq!(cache.clock_period_ticks, 10);
+    assert_eq!(cache.first_rise_tick, 5);
+    assert_eq!(cache.sim_end_tick, 30);
+    assert_eq!(cache.timescale_str, "1ns");
+}
+
+#[test]
+fn load_without_probe_reads_no_clock_or_reset() {
+    let probed = build_cache(BASIC_VCD);
+    assert_eq!(probed.clock_period_ticks, 10);
+    assert!(probed.reset.is_some());
+    let bare = build_cache_with(BASIC_VCD, ColumnCache::load_without_probe);
+    assert_eq!(bare.clock_period_ticks, 0);
+    assert!(bare.reset.is_none());
+    assert_eq!(bare.read_transitions(0).len(), 7);
+}
+
+#[test]
+fn test_read_transitions_canonical_values() {
+    let cache = build_cache(BASIC_VCD);
+    let data = cache.read_transitions(2);
+    // pure-binary multi-bit values report as stripped uppercase hex
+    assert_eq!(data, vec![(0, "0".to_string()), (25, "A".to_string())]);
+    let clk = cache.read_transitions(0);
+    assert_eq!(clk.len(), 7);
+    assert_eq!(clk[0], (0, "0".to_string()));
+    assert_eq!(clk[1], (5, "1".to_string()));
+}
+
+#[test]
+fn test_read_transitions_range_window() {
+    let cache = build_cache(BASIC_VCD);
+    let (before, in_range) = cache.read_transitions_range(0, 10, 20);
+    assert_eq!(before.as_deref(), Some("1")); // value entering the window
+    assert_eq!(
+        in_range,
+        vec![
+            (10, "0".to_string()),
+            (15, "1".to_string()),
+            (20, "0".to_string())
+        ]
+    );
+}
+
+#[test]
+fn test_value_at_tick_direct() {
+    let cache = build_cache(BASIC_VCD);
+    assert_eq!(cache.value_at_tick_direct(2, 0), "0");
+    assert_eq!(cache.value_at_tick_direct(2, 24), "0");
+    assert_eq!(cache.value_at_tick_direct(2, 25), "A");
+    assert_eq!(cache.value_at_tick_direct(2, 30), "A");
+}
+
+#[test]
+fn test_no_transitions_signal() {
+    let vcd = "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 4 ! quiet [3:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+#10
+";
+    let cache = build_cache(vcd);
+    assert_eq!(cache.signals.len(), 1);
+    // never dumped: the FST frame materializes x at t=0
+    let t = cache.read_transitions(0);
+    assert!(t.is_empty() || t == vec![(0, "x".to_string())]);
+}
+
+#[test]
+fn test_alias_dedup_in_match_signals() {
+    let vcd = "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! sig_a $end
+$var wire 1 ! sig_b $end
+$var wire 1 \" other $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0\"
+#5
+1!
+";
+    let cache = build_cache(vcd);
+    assert_eq!(cache.signals.len(), 3);
+    // aliases share a group id; distinct signals do not
+    assert_eq!(cache.signals[0].group_id, cache.signals[1].group_id);
+    assert_ne!(cache.signals[0].group_id, cache.signals[2].group_id);
+    // '*' keeps the LAST alias of each group plus the distinct signal
+    let matched = cache.match_signals(&["*".to_string()]);
+    assert_eq!(matched.len(), 2);
+    assert_eq!(cache.signals[matched[0]].name, "tb.sig_b");
+    assert_eq!(cache.signals[matched[1]].name, "tb.other");
+    // both aliases read the same stream
+    assert_eq!(cache.read_transitions(0), cache.read_transitions(1));
+}
+
+#[test]
+fn test_detect_clock_from_pattern() {
+    let cache = build_cache(BASIC_VCD);
+    let (period, first_rise, name) = cache.detect_clock_from_pattern("*clk*").expect("detect");
+    assert_eq!(period, 10);
+    assert_eq!(first_rise, 5);
+    assert_eq!(name, "tb.clk");
+    assert!(cache.detect_clock_from_pattern("*nope*").is_err());
+    // multi-bit signals are not clock candidates
+    assert!(cache.detect_clock_from_pattern("*data*").is_err());
+    // a stuck signal has < 2 rising edges
+    assert_eq!(cache.detect_clock_from_pattern("*rstn*").unwrap().0, 0);
+}
+
+#[test]
+fn test_override_clock_workflow() {
+    let vcd = "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var wire 1 \" clk2 $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0\"
+#5
+1!
+#10
+0!
+1\"
+#15
+1!
+#20
+0!
+0\"
+#25
+1!
+#30
+0!
+1\"
+";
+    let mut cache = build_cache(vcd);
+    // primary clock: clk (period 10); clk2 has period 20
+    assert_eq!(cache.clock_period_ticks, 10);
+    let (p2, f2, n2) = cache.detect_clock_from_pattern("*clk2*").expect("clk2");
+    assert_eq!((p2, f2), (20, 10));
+    cache.override_clock(p2, f2, &n2);
+    assert_eq!(cache.clock_period_ticks, 20);
+    assert_eq!(cache.first_rise_tick, 10);
+    assert_eq!(cache.clock_id, "tb.clk2");
+    // transition data is unaffected by a display-clock override
+    assert_eq!(cache.read_transitions(0).len(), 7);
+}
+
+#[test]
+fn test_tick_to_cycle() {
+    assert_eq!(tick_to_cycle(0, 5, 10), 0); // before the cycle base
+    assert_eq!(tick_to_cycle(5, 5, 10), 1);
+    assert_eq!(tick_to_cycle(14, 5, 10), 1);
+    assert_eq!(tick_to_cycle(15, 5, 10), 2);
+    assert_eq!(tick_to_cycle(25, 5, 10), 3);
+}
+
+#[test]
+fn test_value_at_tick_helper() {
+    let transitions = vec![
+        (0u64, "0".to_string()),
+        (10, "1".to_string()),
+        (20, "A".to_string()),
+    ];
+    assert_eq!(value_at_tick(&transitions, 0), "0");
+    assert_eq!(value_at_tick(&transitions, 9), "0");
+    assert_eq!(value_at_tick(&transitions, 10), "1");
+    assert_eq!(value_at_tick(&transitions, 100), "A");
+    assert_eq!(value_at_tick(&[], 5), "x");
+}
+
+#[test]
+fn test_minimal_xz() {
+    assert_eq!(minimal_xz("xxxx01".to_string()), "x01");
+    assert_eq!(minimal_xz("0001z".to_string()), "1z");
+    assert_eq!(minimal_xz("0z1".to_string()), "0z1");
+    assert_eq!(minimal_xz("zzz".to_string()), "z");
+    assert_eq!(minimal_xz("0".to_string()), "0");
+    assert_eq!(minimal_xz("0101".to_string()), "0101");
+}
+
+// -- Process-boundary contract pins ----------------------------------
+//
+// These substrings are matched by Python consumers across the process
+// boundary (src/booley/bwave/contract.py). Rewording the
+// diagnostics is fine ONLY if the marker substring survives — otherwise
+// e.g. coverage_analyst's discovery fallback turns into a hard error.
+// Change these together with _bwave_contract.py and its tests.
+
+#[test]
+fn no_match_message_carries_the_python_marker() {
+    let cache = build_cache(SCOPED_VCD);
+    let msg = no_match_message(&["nope".to_string()], &cache);
+    assert!(
+        msg.to_lowercase().contains("no signals match"),
+        "marker NO_MATCH_MARKER lost from: {msg}"
+    );
+    // Nothing to suggest for a bare name: byte-identical to the old line.
+    assert_eq!(
+        msg,
+        "no signals match pattern(s) 'nope' (4 signals in store; try `bwave list` \
+         or a broader -s glob); bare names match the end of the full path; use \
+         `*name*` to match a substring"
+    );
+}
+
+#[test]
+fn no_match_message_suggests_anchored_form_before_hint() {
+    let cache = build_cache(SCOPED_VCD);
+    let msg = no_match_message(&["u_core.*".to_string()], &cache);
+    assert_eq!(
+        msg,
+        "no signals match pattern(s) 'u_core.*'; did you mean 'TOP.tb.dut.u_core.*'? \
+         (4 signals in store; try `bwave list` or a broader -s glob)"
+    );
+    // Python (contract.py DID_YOU_MEAN_MARKER) greps for this substring.
+    assert!(msg.contains("did you mean"), "marker lost from: {msg}");
+}
+
+/// Common scope `TOP.tb.`: `dut` appears under it and again under `other`.
+const SCOPED_VCD: &str = "\
+$timescale 1ns $end
+$scope module TOP $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$scope module dut $end
+$var wire 1 \" valid $end
+$scope module u_core $end
+$var wire 4 # state [3:0] $end
+$upscope $end
+$upscope $end
+$scope module other $end
+$scope module dut $end
+$var wire 1 $ flag $end
+$upscope $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0\"
+b0 #
+0$
+#5
+1!
+";
+
+#[test]
+fn relative_glob_selects_list_tree_signals() {
+    let cache = build_cache(SCOPED_VCD);
+    assert_eq!(cache.scope_prefix(), "TOP.tb.");
+    let names = |pattern: &str| -> Vec<String> {
+        cache
+            .match_signals(&[pattern.to_string()])
+            .into_iter()
+            .map(|i| cache.signals[i].name.clone())
+            .collect()
+    };
+    // `dut.*` is what `list` prints under dut; other.dut.flag is outside it.
+    assert_eq!(
+        names("dut.*"),
+        vec!["TOP.tb.dut.valid", "TOP.tb.dut.u_core.state[3:0]"]
+    );
+    // Full-path and `*`-led globs keep their meaning.
+    assert_eq!(names("TOP.tb.dut.*"), names("dut.*"));
+    assert_eq!(names("*dut.*").len(), 3);
+    // A relative glob cannot climb above the scope.
+    assert!(names("tb.*").is_empty());
+}
+
+#[test]
+fn list_total_miss_names_the_anchored_form() {
+    let cache = build_cache(SCOPED_VCD);
+    let suggestions = cache.anchored_suggestions(&["u_core.*".to_string(), "tb.*".to_string()]);
+    assert_eq!(suggestions, vec!["TOP.tb.dut.u_core.*", "TOP.tb.*"]);
+    assert_eq!(
+        did_you_mean(&suggestions).as_deref(),
+        Some("did you mean 'TOP.tb.dut.u_core.*', 'TOP.tb.*'?")
+    );
+    assert_eq!(did_you_mean(&[]), None);
+    assert!(cache
+        .anchored_suggestions(&["nothing_here.*".to_string()])
+        .is_empty());
+}
+
+#[test]
+fn beyond_range_message_carries_the_python_marker() {
+    let msg = beyond_range_message("900");
+    assert!(
+        msg.to_lowercase().contains("beyond simulation range"),
+        "marker BEYOND_RANGE_MARKER lost from: {msg}"
+    );
+}
+
+#[test]
+fn empty_store_message_carries_the_python_marker() {
+    let msg = no_signals_in_store_message();
+    assert!(
+        msg.to_lowercase().contains("has no signals"),
+        "marker NO_SIGNALS_IN_STORE_MARKER lost from: {msg}"
+    );
+}
+#[test]
+fn issue_1100_zero_cycle_base_query_agreement() {
+    const CHILD: &str = "BOOLEY_ISSUE_1100_ZERO_BASE_CHILD";
+    if let Ok(query) = std::env::var(CHILD) {
+        println!();
+        let mut cache = build_cache("$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! sig $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#7\n1!\n#9\n0!\n#17\n1!\n#19\n0!\n#27\n1!\n#29\n0!\n");
+        cache.override_clock(10, 0, "test_clock");
+        let name = if query.ends_with("virtual") {
+            "v"
+        } else {
+            "sig"
+        };
+        let mut cfg = ExtractConfig {
+            patterns: vec![name.into()],
+            with_reset: true,
+            time_min: 2,
+            time_max: Some(2),
+            virtual_defs: vec!["v=tb.sig=='b1".into()],
+            ..Default::default()
+        };
+        let trigger = if query.contains("literal-") {
+            cfg.time_min = 1;
+            cfg.time_max = Some(3);
+            "0"
+        } else {
+            "change"
+        };
+        if query.starts_with("find:") {
+            cfg.find_pattern = Some(name.into());
+            cfg.find_value = Some(trigger.into());
+            find_value_from_cache(&cache, &cfg);
+        } else if query.starts_with("sample:") {
+            cfg.sample_at_pattern = Some(name.into());
+            cfg.sample_at_value = Some(trigger.into());
+            sample_at_from_cache(&cache, &cfg);
+        } else {
+            cfg.distance_a = Some((name.into(), trigger.into()));
+            if query.ends_with(":mixed-forward") {
+                cfg.distance_a = Some(("sig".into(), "rising".into()));
+                cfg.distance_b = Some(("v".into(), "change".into()));
+            } else if query.ends_with(":mixed-reverse") {
+                cfg.distance_a = Some(("v".into(), "change".into()));
+                cfg.distance_b = Some(("sig".into(), "falling".into()));
+            } else if query.ends_with(":directional-only") {
+                cfg.distance_a = Some(("sig".into(), "rising".into()));
+            }
+            distance_from_cache(&cache, &cfg);
+        }
+        return;
+    }
+    for kind in [
+        "physical",
+        "virtual",
+        "mixed-forward",
+        "mixed-reverse",
+        "directional-only",
+        "literal-physical",
+        "literal-virtual",
+    ] {
+        for command in ["find", "sample", "distance"] {
+            if !kind.contains("physical") && !kind.contains("virtual") && command != "distance" {
+                continue;
+            }
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cache::tests::issue_1100_zero_cycle_base_query_agreement",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, format!("{command}:{kind}"))
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while child.try_wait().unwrap().is_none() {
+                if std::time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    panic!("zero-base query timeout");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let text = String::from_utf8(output.stdout).unwrap();
+            let rows = text
+                .lines()
+                .filter(|line| {
+                    line.starts_with("cycle ")
+                        || line
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|token| token.parse::<u64>().is_ok())
+                        || line.starts_with("@ ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let name = if kind.ends_with("virtual") {
+                "v"
+            } else {
+                "sig"
+            };
+            // Raw pulses never survive the zero-based sampled grid.
+            // Literal zero matches all three samples, including cycle 1.
+            let expected = if kind.starts_with("literal-") {
+                match command {
+                    "find" => format!("cycle 1 {name} 0\ncycle 2 {name} 0\ncycle 3 {name} 0"),
+                    "sample" => format!("1 {name} 0\n2 {name} 0\n3 {name} 0"),
+                    _ => "@ 1 -> @ 2  d=1\n@ 2 -> @ 3  d=1".into(),
+                }
+            } else {
+                String::new()
+            };
+            assert_eq!(rows, expected, "{command} {kind}: {text}");
+        }
+    }
+}
+
+#[test]
+fn issue_1108_direct_diff_unit_provenance() {
+    let mut cache = build_cache(BASIC_VCD);
+    cache.ticks_to_ns = 0.001;
+    cache.timescale_exponent = Some(-12);
+    cache.sim_end_tick = 100_000;
+    let mut cfg = ExtractConfig {
+        async_mode: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_time_to_tick(&cache, &cfg, 35, 0).map(|t| t.0),
+        Some(35_000)
+    );
+    cfg.diff_strs = Some(("35t".to_string(), "95t".to_string()));
+    assert_eq!(
+        resolve_time_to_tick(&cache, &cfg, 35, 0).map(|t| t.0),
+        Some(35)
+    );
+    for provenance in [None, Some(("0t".to_string(), "1t".to_string()))] {
+        cfg.diff_strs = provenance;
+        assert_eq!(resolve_time_to_tick(&cache, &cfg, -1, 0).map(|t| t.0), None);
+        assert_eq!(
+            resolve_time_to_tick(&cache, &cfg, 100_001, 0).map(|t| t.0),
+            None
+        );
+    }
+}
+
+#[test]
+fn issue_1108_distance_summary_even_and_overflow() {
+    assert_eq!(
+        distance_summary(&[1, 3, 6, 15]),
+        "count=4  min=1  max=15  mean=6.2  median=4.5"
+    );
+    assert_eq!(
+        distance_summary(&[7]),
+        "count=1  min=7  max=7  mean=7.0  median=7.0"
+    );
+    let summary = distance_summary(&[u64::MAX, u64::MAX]);
+    assert!(summary.contains("count=2"));
+    assert!(summary.contains("mean=18446744073709551616.0  median=18446744073709551616.0"));
+}
+#[test]
+fn time_token_exact_legacy_cache_bounds() {
+    let mut cache = build_cache("$timescale 1ps $end\n$scope module tb $end\n$var wire 1 ! data $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#10000000000000000000\n1!\n");
+    let cfg = ExtractConfig::default();
+    assert_eq!(
+        resolve_time_to_tick(&cache, &cfg, 10_000_000_000_000_000, 0).map(|t| t.0),
+        Some(10_000_000_000_000_000_000)
+    );
+    assert_eq!(
+        resolve_time_to_tick(&cache, &cfg, i64::MAX, 0).map(|t| t.0),
+        None
+    );
+    cache.timescale_exponent = None;
+    assert_eq!(
+        resolve_time_to_tick(&cache, &cfg, 123, 0).map(|t| t.0),
+        Some(123)
+    );
+}
+
+#[test]
+fn time_token_exact_legacy_snapshot_unsigned() {
+    const CHILD: &str = "BWAVE_EXACT_LEGACY_SNAPSHOT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let cache = build_cache("$timescale 1ps $end\n$scope module tb $end\n$var wire 1 ! data $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#10000000000000000000\n1!\n");
+        snapshot_from_cache(
+            &cache,
+            &ExtractConfig {
+                at_time: Some(10_000_000_000_000_000),
+                json_format: true,
+                ..Default::default()
+            },
+        );
+        diff_from_cache(
+            &cache,
+            &ExtractConfig {
+                diff_points: Some((9_999_999_999_999_999, 10_000_000_000_000_000)),
+                ..Default::default()
+            },
+        );
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cache::tests::time_token_exact_legacy_snapshot_unsigned",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            panic!("snapshot timeout");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("\"target_tick\": 10000000000000000000"),
+        "{text}"
+    );
+    assert!(text.contains("\"value\": \"1\""), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.split_whitespace().collect::<Vec<_>>()
+                == ["data", "@9999999999999999=0", "@10000000000000000=1"]),
+        "{text}"
+    );
+}
+
+#[test]
+fn time_token_exact_parent_grid_error_precedes_conversion() {
+    let mut cache = build_cache("$timescale 1ps $end\n$scope module tb $end\n$var wire 1 ! rstn $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#18446744073709551615\n1!\n");
+    cache.first_rise_tick = 6;
+    cache.clock_period_ticks = 10;
+    cache.select_reset("tb.rstn").unwrap();
+    let policy = ExtractConfig::default();
+    assert_eq!(
+        resolve_time_token(&cache, &policy, &crate::format::TimeToken::Nano(i64::MAX)).unwrap_err(),
+        "cycle base is beyond simulation tick range"
+    );
+}
+
+#[test]
+fn time_token_exact_config_destinations() {
+    let mut cfg = ExtractConfig {
+        async_mode: true,
+        time_str: Some("1369600ps:1369700ps".into()),
+        at_str: Some("1369600ps".into()),
+        diff_strs: Some(("1369500ps".into(), "1369600ps".into())),
+        marker_tokens: vec![("edge".into(), crate::format::TimeToken::Pico(1369600))],
+        ..Default::default()
+    };
+    let mut cache = build_cache(BASIC_VCD);
+    cache.timescale_exponent = Some(-12);
+    cfg.resolve_time_tokens(&cache).unwrap();
+    assert_eq!((cfg.time_min, cfg.time_max), (1369600, Some(1369700)));
+    assert_eq!(cfg.at_time, Some(1369600));
+    assert_eq!(cfg.diff_points, Some((1369500, 1369600)));
+    assert_eq!(cfg.markers, vec![("edge".into(), 1369600)]);
+}
+
+#[test]
+fn signal_stream_unifies_stored_and_virtual_traversal_and_range_reads() {
+    let vcd = "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 4 ! bus $end
+$var wire 1 \" flag $end
+$upscope $end
+$enddefinitions $end
+#0
+b0000 !
+0\"
+#10
+b0101 !
+1\"
+#20
+bxxxx !
+1\"
+#30
+b0101 !
+0\"
+#40
+b0001 !
+1\"
+";
+    let cache = build_cache(vcd);
+    let cfg = ExtractConfig {
+        virtual_defs: vec![
+            "helper=tb.bus=='h5".into(),
+            "v=helper && tb.flag=='b1".into(),
+        ],
+        ..Default::default()
+    };
+    let bank = VirtualBank::new(&cache, &cfg);
+    assert_eq!(bank.names(), &["helper".to_string(), "v".to_string()]);
+    assert!(bank.entries.get().is_none());
+
+    let selection = select_streams(&cache, &bank, &["tb.bus".into(), "v".into()], false);
+    assert_eq!(selection.streams.len(), 2);
+    let stored_stream = selection.streams[0];
+    let virtual_stream = selection.streams[1];
+    assert_eq!(stored_stream.name(), "tb.bus");
+    assert_eq!(virtual_stream.name(), "v");
+    assert!(!stored_stream.is_virtual());
+    assert!(virtual_stream.is_virtual());
+    assert_eq!(stored_stream.width(), 4);
+    assert_eq!(virtual_stream.width(), 1);
+    assert_eq!(stored_stream.initial_value(), "x");
+    assert_eq!(virtual_stream.initial_value(), "0");
+
+    let prefix = stored_scope_prefix(&selection.streams);
+    assert_eq!(prefix, "tb.");
+    assert_eq!(stored_stream.display_name(&prefix), "bus");
+    assert_eq!(virtual_stream.display_name(&prefix), "v");
+
+    // Multi-bit stored + 1-bit virtual is NOT all-multi-bit.
+    assert!(edge_on_multi_bit_only(
+        &[stored_stream],
+        TriggerMode::Rising
+    ));
+    assert!(!edge_on_multi_bit_only(
+        &selection.streams,
+        TriggerMode::Rising
+    ));
+
+    for stream in &selection.streams {
+        let full = stream.transitions();
+        let (before, window) = stream.read_range(10, 35);
+        for tick in [10, 15, 20, 25, 30, 35] {
+            assert_eq!(
+                value_in_window(before.as_deref(), &window, tick, stream.initial_value()),
+                value_at_tick(&full, tick),
+                "stream {} disagreed at tick {}",
+                stream.name(),
+                tick
+            );
+        }
+        // Start window between transitions so tick 15 hits the `end == 0` -> `before` branch.
+        let (mid_before, mid_window) = stream.read_range(15, 35);
+        assert!(mid_before.is_some());
+        assert_eq!(
+            value_in_window(
+                mid_before.as_deref(),
+                &mid_window,
+                15,
+                stream.initial_value()
+            ),
+            value_at_tick(&full, 15),
+            "stream {} disagreed on mid-window before value at tick 15",
+            stream.name()
+        );
+    }
+    // `before = None` with `end == 0` must fall back to `default_initial`.
+    assert_eq!(value_in_window(None, &[(10, "1".into())], 5, "x"), "x");
+    assert_eq!(value_in_window(None, &[(10, "1".into())], 5, "0"), "0");
+    // X on tb.bus at tick 20 forces composed virtual predicate `v` to "0".
+    assert_eq!(value_at_tick(&virtual_stream.transitions(), 10), "1");
+    assert_eq!(value_at_tick(&virtual_stream.transitions(), 20), "0");
+    assert_eq!(value_at_tick(&virtual_stream.transitions(), 40), "0");
+}
+
+#[test]
+fn signal_stream_point_evaluation_skips_full_virtual_materialization() {
+    let vcd = "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 4 ! bus $end
+$var wire 1 \" flag $end
+$upscope $end
+$enddefinitions $end
+#0
+b0000 !
+0\"
+#10
+b0101 !
+1\"
+#20
+bxxxx !
+1\"
+#30
+bzzzz !
+1\"
+";
+    let cache = build_cache(vcd);
+    let cfg = ExtractConfig {
+        virtual_defs: vec![
+            "helper=tb.bus=='h5".into(),
+            "v=helper && tb.flag=='b1".into(),
+        ],
+        ..Default::default()
+    };
+    let bank = VirtualBank::new(&cache, &cfg);
+    let selection = select_streams(&cache, &bank, &["tb.bus".into(), "v".into()], false);
+
+    assert_eq!(
+        evaluate_streams_at_tick(&cache, &selection.streams, 10, Some(10)),
+        vec!["5".to_string(), "1".to_string()]
+    );
+    assert_eq!(
+        evaluate_streams_at_tick(&cache, &selection.streams, 20, Some(20)),
+        vec!["x".to_string(), "0".to_string()]
+    );
+    assert_eq!(
+        evaluate_streams_at_tick(&cache, &selection.streams, 30, Some(30)),
+        vec!["z".to_string(), "0".to_string()]
+    );
+    assert_eq!(
+        evaluate_streams_at_tick(&cache, &selection.streams, 10, None),
+        vec!["x".to_string(), "x".to_string()]
+    );
+    // Point queries must never materialize full virtual transition vectors.
+    assert!(bank.entries.get().is_none());
+}
+
+const RESET_LINE: &str = "# reset: tb.rstn (active-low by name, auto) deasserts @ 15ns; \
+     1 cycle skipped (--with-reset to include)";
+const MEM_HINT: &str = "(indexed element: simulators do not dump unpacked array/memory elements \
+     by default — probe the element into a wire, or check `bwave list -s '*mem*'` for what was \
+     dumped)";
+
+fn owned(patterns: &[&str]) -> Vec<String> {
+    patterns.iter().map(|p| p.to_string()).collect()
+}
+
+#[test]
+fn query_context_diagnostics_show_in_text_mode_only() {
+    let cache = build_cache(BASIC_VCD);
+    let cfg = ExtractConfig {
+        patterns: owned(&["data"]),
+        window_flag: Some("-t 99:100".into()),
+        time_min: 99,
+        time_max: Some(100),
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let resolved = resolve_query_config(&cache, &cfg, &mut diagnostics).expect("valid query");
+    let window = "-t 99:100 lies outside the trace: counted cycles are 1..2 (counted after \
+                  reset), and the trace ends at 30ns";
+    assert_eq!(
+        diagnostics.lines(false),
+        [format!("# WARNING: {window}").as_str(), RESET_LINE]
+    );
+    assert!(diagnostics.lines(true).is_empty());
+    assert_eq!(resolved.warnings, [window]);
+    assert!(resolved.reset_report.is_some());
+}
+
+#[test]
+fn selection_reports_misses_in_both_modes() {
+    let cache = build_cache(BASIC_VCD);
+    let mut diagnostics = Diagnostics::default();
+    let selection = cache
+        .select_signals(
+            &owned(&["data", "nomatch", "mem[3]", "mem[4]"]),
+            &[],
+            &mut diagnostics,
+        )
+        .expect("partial miss");
+    assert_eq!(selection.stored, [2]);
+    let hint = format!("#   {MEM_HINT}");
+    let expected = [
+        "# WARNING: no signals match 'nomatch' — filter dropped",
+        "# WARNING: no signals match 'mem[3]' — filter dropped",
+        hint.as_str(),
+        "# WARNING: no signals match 'mem[4]' — filter dropped",
+        "# 3 of 4 -s patterns matched nothing",
+        "# rows for these patterns are missing from the result; the signal may never have \
+         been dumped — check `bwave list`",
+    ];
+    assert_eq!(diagnostics.lines(false), expected);
+    assert_eq!(diagnostics.lines(true), expected);
+}
+
+#[test]
+fn bad_glob_and_total_miss_are_query_errors() {
+    let cache = build_cache(BASIC_VCD);
+    let bad_glob = "ERROR: invalid glob pattern '[oops': error parsing glob '[oops': unclosed \
+                    character class; missing ']'";
+    let error = cache
+        .select_signals(&owned(&["[oops"]), &[], &mut Diagnostics::default())
+        .err()
+        .expect("bad glob");
+    assert!(matches!(error, QueryError::BadPattern(_)));
+    assert_eq!(error.lines(), [bad_glob]);
+
+    let miss = no_signal_match(&owned(&["mem[3]", "mem[4]"]), &cache);
+    assert_eq!(
+        miss.lines(),
+        [
+            "ERROR: no signals match pattern(s) 'mem[3]', 'mem[4]' (3 signals in store; try \
+             `bwave list` or a broader -s glob); bare names match the end of the full path; \
+             use `*name*` to match a substring"
+                .to_string(),
+            format!("  {MEM_HINT}"),
+        ]
+    );
+
+    let cfg = ExtractConfig {
+        patterns: owned(&["[oops"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let error = resolve_query_config(&cache, &cfg, &mut diagnostics)
+        .err()
+        .expect("bad glob");
+    assert!(matches!(error, QueryError::BadPattern(_)));
+    assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+}
+
+#[test]
+fn radix_collision_and_limit_diagnostics() {
+    let cache = build_cache(BASIC_VCD);
+    let cfg = ExtractConfig {
+        patterns: owned(&["data", "data"]),
+        signal_radixes: vec![("data".into(), Radix::Hex), ("data".into(), Radix::Dec)],
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let (radixes, warnings) = resolve_radix_map(&cache, &[2], &cfg, &mut diagnostics);
+    let collision = "signal 'tb.data[7:0]' matched by multiple -s patterns with different \
+                     radixes ([Hex, Dec]); using last: Dec";
+    assert_eq!(radixes.get(&2), Some(&Radix::Dec));
+    assert_eq!(warnings, [collision]);
+    let line = format!("# WARNING: {collision}");
+    assert_eq!(diagnostics.lines(false), [line.as_str()]);
+    assert_eq!(diagnostics.lines(true), [line.as_str()]);
+
+    let cfg = ExtractConfig {
+        max_lines: 1,
+        ..Default::default()
+    };
+    let limit = "# WARNING: limit (1) reached, output truncated";
+    let mut diagnostics = Diagnostics::default();
+    assert!(limit_warnings(&cfg, 1, &mut diagnostics).is_empty());
+    assert!(diagnostics.lines(false).is_empty());
+    assert_eq!(limit_warnings(&cfg, 2, &mut diagnostics), [limit]);
+    assert_eq!(diagnostics.lines(false), [limit]);
+    assert!(diagnostics.lines(true).is_empty());
+}
+
+#[test]
+fn clock_stopped_lines_show_in_text_mode_only() {
+    // Period 10, then no edge between ticks 15 and 55.
+    let cache = build_cache(
+        "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n\
+         $upscope $end\n$enddefinitions $end\n\
+         #0\n0!\n#5\n1!\n#10\n0!\n#15\n1!\n#20\n0!\n#55\n1!\n#60\n0!\n",
+    );
+    for (cfg, line) in [
+        (
+            ExtractConfig {
+                find_pattern: Some("clk".into()),
+                ..Default::default()
+            },
+            "# clk stopped 3:5 (excluded from level matching)",
+        ),
+        (
+            ExtractConfig {
+                diff_points: Some((0, 6)),
+                ..Default::default()
+            },
+            "# clk stopped 3:5",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::default();
+        resolve_query_config(&cache, &cfg, &mut diagnostics).expect("valid query");
+        assert!(diagnostics.lines(false).contains(&line), "{diagnostics:?}");
+        assert!(diagnostics.lines(true).is_empty());
+    }
+}
+
+/// Run `signal` in process: its diagnostics, then what the renderer writes to
+/// stdout and stderr in the output mode.
+fn run_signal(cache: &ColumnCache, cfg: &ExtractConfig) -> (Diagnostics, String, String) {
+    let mut diagnostics = Diagnostics::default();
+    let result: SignalResult = signal_result(cache, cfg, &mut diagnostics).expect("valid query");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    render(result, cfg.json_format, &mut out, &mut err).expect("in-memory writers");
+    let text = |bytes| String::from_utf8(bytes).expect("UTF-8 output");
+    (diagnostics, text(out), text(err))
+}
+
+#[test]
+fn signal_result_renders_text_and_json() {
+    let cache = build_cache(BASIC_VCD);
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["data", "nomatch"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let misses = [
+        "# WARNING: no signals match 'nomatch' — filter dropped",
+        "# 1 of 2 -s patterns matched nothing",
+        "# rows for these patterns are missing from the result; the signal may never have \
+         been dumped — check `bwave list`",
+    ];
+
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    let mut lines = vec![RESET_LINE];
+    lines.extend(misses);
+    lines.push("# scope: tb");
+    assert_eq!(diagnostics.lines(false), lines);
+    assert_eq!(out, "0 data[7:0] 0\n2 data[7:0] A\n");
+    assert_eq!(err, "# sync: period=10ns\n");
+
+    cfg.json_format = true;
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    assert_eq!(diagnostics.lines(true), misses);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(json["command"], "signal");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "mode": "sync",
+            "records": [
+                {"kind": "value", "time": 0, "name": "data[7:0]", "value": "0"},
+                {"kind": "value", "time": 2, "name": "data[7:0]", "value": "A"},
+            ],
+            "truncated": false,
+        })
+    );
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!([
+            "no signals match 'nomatch' — filter dropped",
+            "rows for these patterns are missing from the result; the signal may never have \
+             been dumped — check `bwave list`",
+        ])
+    );
+    assert_eq!(json["reset"]["signal"], "tb.rstn");
+    assert_eq!(json["clock_regularity"]["clock"], "tb.clk");
+
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["*"]),
+        explicit_selectors: true,
+        async_mode: true,
+        time_min: 1,
+        time_max: Some(2),
+        max_lines: 1,
+        ..Default::default()
+    };
+    let limit = "# WARNING: limit (1) reached, output truncated";
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    assert_eq!(
+        diagnostics.lines(false),
+        [
+            "# scope: tb",
+            "# no transitions in range — showing held values at time 1",
+            limit,
+        ]
+    );
+    assert_eq!(out, "1 clk 0\n");
+    assert_eq!(err, "");
+
+    cfg.json_format = true;
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    assert!(diagnostics.lines(true).is_empty());
+    assert_eq!(err, "");
+    // Pins the public `--format json` bytes, which this renderer must keep.
+    let envelope = r##"{
+  "$schema": "https://raw.githubusercontent.com/boldaxolotl/booley/v0.6.0/crates/bwave/schema/bwave.json",
+  "command": "signal",
+  "data": {
+    "mode": "async",
+    "records": [
+      {
+        "kind": "value",
+        "time": 1,
+        "name": "clk",
+        "value": "0"
+      }
+    ],
+    "truncated": true
+  },
+  "warnings": [
+    "# WARNING: limit (1) reached, output truncated"
+  ]
+}
+"##;
+    assert_eq!(out, envelope);
+
+    let cfg = ExtractConfig {
+        patterns: owned(&["nomatch"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = signal_result(&cache, &cfg, &mut diagnostics);
+    assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+    assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+}
+
+/// A writer whose first write fails, as on a full nonblocking pipe.
+#[derive(Default)]
+struct FailsOnce {
+    failed: bool,
+    written: Vec<u8>,
+}
+
+impl std::io::Write for FailsOnce {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !std::mem::replace(&mut self.failed, true) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn signal_text_rows_continue_after_a_failed_write() {
+    let cache = build_cache(BASIC_VCD);
+    let cfg = ExtractConfig {
+        patterns: owned(&["data"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = signal_result(&cache, &cfg, &mut diagnostics).expect("valid query");
+    let mut out = FailsOnce::default();
+    let error = render(result, false, &mut out, &mut Vec::new()).expect_err("first row fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(out.written, b"2 data[7:0] A\n");
+}

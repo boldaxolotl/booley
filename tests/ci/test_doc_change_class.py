@@ -20,11 +20,29 @@ _WORKFLOW = _ROOT / ".github/workflows/doc-change-class.yml"
 _USAGE = "# Usage\n\n## Install\n\nText\n\n### Detail\n\n```bash\n# not a heading\n```\n"
 _CLI = (
     "# CLI\n\n| Command | Use |\n|---|---|\n| `chat`, `dashboard` | start |\n\n"
-    "```bash\nbooley flow --model x  # comment\n```\n"
+    "```bash\nbooley flow --model x  # comment\n```\n\n"
+    "<!-- BEGIN GENERATED: cli-commands -->\n"
+    "| Command | Where | Summary |\n"
+    "|---|---|---|\n"
+    "| `booley flow sim` | Sandbox | Run RTL simulation |\n"
+    "| `booley measure` | Sandbox | Record metrics |\n"
+    "<!-- END GENERATED: cli-commands -->\n\n"
+    "<!-- BEGIN GENERATED: cli-options -->\n"
+    "| Option | Description |\n"
+    "|---|---|\n"
+    "| `-q`, `--quiet` | Reduce output |\n"
+    "| `--target` | Select target |\n"
+    "<!-- END GENERATED: cli-options -->\n"
 )
 _CONFIG = (
     '# Config\n\n```toml\n[models]\n# reviewer = "x"\n```\n\n'
-    "Pick a model per role.\n\nThe `[models]` keys are `reviewer`.\n"
+    "Pick a model per role.\n\nThe `[models]` keys are `reviewer`.\n\n"
+    "<!-- BEGIN GENERATED: config-defaults -->\n"
+    "| Key | Default | Description |\n"
+    "|---|---|---|\n"
+    "| `[flows.sim].timeout` | `300` | Simulation timeout |\n"
+    "| `[models].reviewer` | `auto` | Reviewer model |\n"
+    "<!-- END GENERATED: config-defaults -->\n"
 )
 SEED = {
     "docs/GLOSSARY.md": "# Glossary\n",
@@ -214,6 +232,22 @@ _PREMERGE_CASES: dict[str, tuple[dict[str, str | None], dict[str, tuple[str, str
         _edit("docs/user/CLI-REFERENCE.md", "`dashboard`", "`dashboard`, `report`"),
         {"docs/user/CLI-REFERENCE.md": ("premerge", "cli-reference-entry")},
     ),
+    "cli-generated-table-command": (
+        _edit(
+            "docs/user/CLI-REFERENCE.md",
+            "<!-- END GENERATED: cli-commands -->",
+            "| `booley doctor` | Sandbox | Check health |\n<!-- END GENERATED: cli-commands -->",
+        ),
+        {"docs/user/CLI-REFERENCE.md": ("premerge", "cli-reference-entry")},
+    ),
+    "cli-generated-table-flag": (
+        _edit(
+            "docs/user/CLI-REFERENCE.md",
+            "<!-- END GENERATED: cli-options -->",
+            "| `-s`, `--strict` | Fail on warnings |\n<!-- END GENERATED: cli-options -->",
+        ),
+        {"docs/user/CLI-REFERENCE.md": ("premerge", "cli-reference-entry")},
+    ),
     "config-new-key": (
         _edit("docs/user/CONFIG.md", '# reviewer = "x"\n', '# reviewer = "x"\nretries = 3\n'),
         {"docs/user/CONFIG.md": ("premerge", "config-reference-key")},
@@ -232,6 +266,15 @@ _PREMERGE_CASES: dict[str, tuple[dict[str, str | None], dict[str, tuple[str, str
     ),
     "config-inline-table": (
         _append("docs/user/CONFIG.md", "\nSee `[goal].mode`.\n"),
+        {"docs/user/CONFIG.md": ("premerge", "config-reference-key")},
+    ),
+    "config-generated-table-key": (
+        _edit(
+            "docs/user/CONFIG.md",
+            "<!-- END GENERATED: config-defaults -->",
+            "| `[flows.sim].retries` | `2` | Retry count |\n"
+            "<!-- END GENERATED: config-defaults -->",
+        ),
         {"docs/user/CONFIG.md": ("premerge", "config-reference-key")},
     ),
 }
@@ -253,8 +296,16 @@ _POSTREVIEW_CASES: dict[str, tuple[dict[str, str | None], dict[str, tuple[str, s
         _edit("docs/user/CLI-REFERENCE.md", "# comment", "# remark"),
         {"docs/user/CLI-REFERENCE.md": ("postreview", "default")},
     ),
+    "cli-generated-table-prose-reworded": (
+        _edit("docs/user/CLI-REFERENCE.md", "Run RTL simulation", "Run simulation on a Target"),
+        {"docs/user/CLI-REFERENCE.md": ("postreview", "default")},
+    ),
     "config-prose-edit": (
         _edit("docs/user/CONFIG.md", "Pick a model per role.", "Pick one model per role."),
+        {"docs/user/CONFIG.md": ("postreview", "default")},
+    ),
+    "config-generated-table-prose-reworded": (
+        _edit("docs/user/CONFIG.md", "Simulation timeout", "Timeout for simulation runs"),
         {"docs/user/CONFIG.md": ("postreview", "default")},
     ),
     "changelog-renamed-to-internal-doc": (

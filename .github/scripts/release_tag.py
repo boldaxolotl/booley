@@ -12,7 +12,6 @@ import re
 from collections.abc import Sequence
 from typing import NamedTuple
 
-import release_demo
 import release_readiness
 from release_readiness import COMMIT, PREFIX, ReadinessError, matching, record_fields
 
@@ -173,7 +172,7 @@ def _pull_request_reasons(record: _Record, *, require_merged: bool = True) -> li
         reasons.append(f"{pull} is not merged")
     if record.author != RELEASE_APP:
         reasons.append(f"{pull} was opened by {record.author}, not {RELEASE_APP}")
-    repository = release_demo.BOOLEY_REPOSITORY
+    repository = release_readiness.REPOSITORY
     # GitHub repository names ignore case.
     if (record.head_repository or "").casefold() != repository.casefold():
         head = record.head_repository or "a deleted fork"

@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 from pathlib import Path
-from types import SimpleNamespace
 
+import httpx
 import pytest
 from mcp import Client, MCPError
+from mcp.server.stdio import stdio_server
 from mcp.server.transport_security import TransportSecurityMiddleware
-from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, CallToolRequestParams
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS
 from starlette.requests import Request
 
 import tests.mcp_runner_fake as fake
 from booley.mcp import _bootstrap
 from booley.mcp import server as mcp_server
+from tests.time_budget import hang_guard_s
 
 
 def _built(tmp_path, monkeypatch, logs_dir=None):
@@ -249,23 +253,143 @@ def test_layout_refusal_is_a_tool_error(tmp_path, monkeypatch, case) -> None:
     assert "booley doctor" in text and expected in text
 
 
-def test_context_free_application_call_translates_only_unexpected_errors() -> None:
-    # Private seam: the SDK always supplies a request context and an observer; only a direct
-    # call reaches the context-free arm.
-    params = CallToolRequestParams(name="broken", arguments={})
-    for error, code in (
-        (MCPError(INVALID_PARAMS, "known"), INVALID_PARAMS),
-        (RuntimeError("x"), INTERNAL_ERROR),
+_PARITY_INIT = {
+    "protocolVersion": "2025-11-25",
+    "capabilities": {},
+    "clientInfo": {"name": "parity-client", "version": "1"},
+}
+
+
+async def _recv_wire_reply(
+    out_lines: asyncio.Queue[str], server_task: asyncio.Task[None], timeout: float
+) -> dict:
+    get_task = asyncio.create_task(out_lines.get())
+    try:
+        done, _ = await asyncio.wait(
+            {get_task, server_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        if not done:
+            raise TimeoutError(f"stdio MCP server did not reply within {timeout}s")
+        if server_task in done and get_task not in done:
+            server_task.result()
+            raise RuntimeError("stdio MCP server exited before replying")
+        return json.loads(get_task.result())
+    finally:
+        if not get_task.done():
+            get_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await get_task
+
+
+async def _stdio_wire_calls(sdk, calls: list[dict]) -> list[dict]:
+    in_lines: asyncio.Queue[str | None] = asyncio.Queue()
+    out_lines: asyncio.Queue[str] = asyncio.Queue()
+    timeout = hang_guard_s()
+
+    class _Stdin:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> str:
+            line = await in_lines.get()
+            if line is None:
+                raise StopAsyncIteration
+            return line
+
+    class _Stdout:
+        async def write(self, data: str) -> None:
+            await out_lines.put(data)
+
+        async def flush(self) -> None:
+            pass
+
+    async def send(msg: dict) -> None:
+        await in_lines.put(json.dumps(msg) + "\n")
+
+    async with stdio_server(stdin=_Stdin(), stdout=_Stdout()) as (read_stream, write_stream):
+        server_task = asyncio.create_task(
+            sdk.run(read_stream, write_stream, sdk.create_initialization_options())
+        )
+        try:
+            await send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _PARITY_INIT})
+            assert (await _recv_wire_reply(out_lines, server_task, timeout))["id"] == 1
+            await send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            results = []
+            for idx, params in enumerate(calls, start=2):
+                await send({"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": params})
+                reply = await _recv_wire_reply(out_lines, server_task, timeout)
+                assert reply["id"] == idx
+                results.append(reply["result"])
+            await in_lines.put(None)
+            await asyncio.wait_for(server_task, timeout=timeout)
+            return results
+        finally:
+            if not server_task.done():
+                in_lines.put_nowait(None)
+                server_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait_for(server_task, timeout=timeout)
+
+
+async def _http_wire_calls(sdk, catalog, calls: list[dict]) -> list[dict]:
+    http = mcp_server._streamable_http_app(sdk, catalog)
+    headers = {"accept": "application/json, text/event-stream"}
+    async with (
+        sdk.session_manager.run(),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=http), base_url="http://127.0.0.1", headers=headers
+        ) as client,
     ):
-
-        async def call_tool(_name, _arguments, error=error):
-            raise error
-
-        with pytest.raises(MCPError) as raised:
-            asyncio.run(
-                mcp_server._call_application_tool(SimpleNamespace(call_tool=call_tool), params)
+        init = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _PARITY_INIT},
+        )
+        assert init.status_code == 200, init.text
+        client.headers["mcp-session-id"] = init.headers["mcp-session-id"]
+        client.headers["mcp-protocol-version"] = "2025-11-25"
+        await client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+        results = []
+        for idx, params in enumerate(calls, start=2):
+            resp = await client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": params},
             )
-        assert raised.value.code == code
+            assert resp.status_code == 200, resp.text
+            results.append(resp.json()["result"])
+        return results
+
+
+def test_http_and_stdio_return_identical_text_and_structured_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC2: HTTP and stdio transports return identical text, structuredContent, and isError."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
+    reports = tmp_path / "runtime" / "flow-reports" / "sim" / "1"
+    reports.mkdir(parents=True)
+    report = {"flow": "sim", "target": "lite", "passed": True, "report_text": "RESULT: PASS"}
+    (reports / "report.json").write_bytes(json.dumps(report).encode("utf-8"))
+    (tmp_path / "runtime" / "flow-reports" / "sim.json").write_bytes(
+        json.dumps(report).encode("utf-8")
+    )
+
+    calls = [
+        {"name": "booley_report", "arguments": {"endpoint": "sim"}},
+        {"name": "booley_report", "arguments": {"unexpected": 1}},
+    ]
+    stdio_sdk, _ = _built(tmp_path, monkeypatch)
+    stdio_results = asyncio.run(_stdio_wire_calls(stdio_sdk, calls))
+    http_sdk, http_catalog = _built(tmp_path, monkeypatch)
+    http_results = asyncio.run(_http_wire_calls(http_sdk, http_catalog, calls))
+
+    assert http_results == stdio_results
+    ok_result, err_result = http_results
+    assert ok_result["isError"] is False
+    assert "RESULT: PASS" in ok_result["content"][0]["text"]
+    assert ok_result["structuredContent"] == {"reports": [report], "passed": True}
+    assert err_result["isError"] is True
+    assert err_result["content"][0]["text"].startswith("Invalid tool arguments at $")
+    assert "structuredContent" not in err_result
 
 
 def test_server_does_not_advertise_tool_list_changes(project_sdk) -> None:

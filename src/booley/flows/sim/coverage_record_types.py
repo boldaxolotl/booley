@@ -12,7 +12,7 @@ from .coverage_waiver_entries import point_source_lines_sha256
 
 #: The stored Coverage Record: every run names its Test Run and declared-inputs
 #: fingerprint (ADR 0072), and one selected Test may have several runs. Booley reads
-#: and writes only this schema; Booley 0.4.0's ``booley.coverage-campaign/v5`` is refused.
+#: and writes only this schema.
 COVERAGE_RECORD_SCHEMA = "booley.coverage-record/v1"
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 

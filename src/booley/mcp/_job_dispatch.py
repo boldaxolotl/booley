@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent
 
 from booley.core.boundary import BoundaryError, require_finite_number
 from booley.mcp import (
@@ -20,7 +20,6 @@ from booley.mcp import (
     measure_tool,
     schema_extractor,
 )
-from booley.mcp._subprocess_runner import McpToolContent
 from booley.mcp.call_context import CallContext
 from booley.mcp.job_lifecycle import JobActivity, JobLifecycle, JobPoll, JobResult, OwnedPoll
 from booley.mcp.job_notice import requested_targets
@@ -320,12 +319,12 @@ def running_progress(run_id: str) -> dict[str, Any] | None:
     return MCP_JOB_REPOSITORY.progress(run_id)
 
 
-def _running_handoff_content(text: str, run_id: str) -> McpToolContent:
+def _running_handoff_content(text: str, run_id: str) -> CallToolResult:
     """Running handoff text plus progress; an unreadable checkpoint is noted, not fatal."""
     try:
         progress = running_progress(run_id)
     except jobrec.JobRecordError as exc:
-        return [TextContent(type="text", text=f"{text}\nProgress unavailable: {exc}")]
+        return _subprocess_runner.text_result(f"{text}\nProgress unavailable: {exc}")
     return _subprocess_runner.with_structured_report(
         [TextContent(type="text", text=text)], progress
     )
@@ -337,7 +336,7 @@ def _running_poll_content(
     *,
     record: jobrec.JobRecord | None = None,
     is_flow: bool | None = None,
-) -> McpToolContent:
+) -> CallToolResult:
     """Running poll card enriched with the latest durable matrix checkpoint."""
     rec = job_record(run_id) or record
     owned = caller is None or rec is None or job_ownership.owns(rec, caller)
@@ -405,7 +404,7 @@ class JobManager(JobLifecycle):
             result.exit_code, result.stdout, result.stderr, result.report
         )
 
-    def result_content(self, run_id: str, *, result: JobResult | None = None) -> McpToolContent:
+    def result_content(self, run_id: str, *, result: JobResult | None = None) -> CallToolResult:
         """``result_text`` as MCP content, with structuredContent attached.
 
         Only a *fresh* report (one that provably belongs to this run, see
@@ -420,10 +419,9 @@ class JobManager(JobLifecycle):
                 type="text", text=self._result_card(result, record=self._record_for(run_id))
             )
         ]
-        rendered = _subprocess_runner.with_structured_report(
-            content, report if report_fresh else None
+        return _subprocess_runner.with_structured_report(
+            content, report if report_fresh else None, is_error=exit_code != 0
         )
-        return _subprocess_runner.dispatch_result(rendered, is_error=exit_code != 0)
 
 
 def reconcile_orphaned_jobs() -> None:
@@ -433,7 +431,7 @@ def reconcile_orphaned_jobs() -> None:
 
 def _render_job_poll(
     state: JobPoll, jobs: JobManager, caller: Caller | None = None
-) -> McpToolContent:
+) -> CallToolResult:
     if state.status == "unknown":
         return _subprocess_runner.error_result(
             f"Unknown run_id {state.run_id!r}. It may belong to a different project "
@@ -479,7 +477,7 @@ def _job_listing(outcome: OwnedPoll, jobs: JobManager | None = None) -> str:
     return "\n\n".join(sections)
 
 
-def _render_owned_poll(outcome: OwnedPoll, jobs: JobManager, caller: Caller) -> McpToolContent:
+def _render_owned_poll(outcome: OwnedPoll, jobs: JobManager, caller: Caller) -> CallToolResult:
     """Render an argument-free poll: first finished result, nothing to wait for, or timeout."""
     listing = _job_listing(outcome, jobs)
     if outcome.finished is not None:
@@ -497,12 +495,12 @@ def _render_owned_poll(outcome: OwnedPoll, jobs: JobManager, caller: Caller) -> 
             f"RUNNING: none of your Jobs finished within the wait.\n\n{listing}\n\n"
             f"Call '{catalog.POLL_MCP_TOOL_NAME}' with no run_id again to keep waiting."
         )
-    return [TextContent(type="text", text=text)]
+    return _subprocess_runner.text_result(text)
 
 
 async def _dispatch_poll_impl(
     arguments: dict[str, Any], jobs: JobManager, caller: Caller | None = None
-) -> McpToolContent:
+) -> CallToolResult:
     """Validate wire inputs and compose the lifecycle's bounded poll outcome."""
     raw = arguments.get("run_id")
     run_id = raw.strip() if isinstance(raw, str) else ""
@@ -536,46 +534,40 @@ def _cancel_ack_text(run_id: str, phase: str, grace_endpoint: str, jobs: JobMana
     return text
 
 
-async def _dispatch_cancel_impl(arguments: dict[str, Any], jobs: JobManager) -> list[TextContent]:
+async def _dispatch_cancel_impl(arguments: dict[str, Any], jobs: JobManager) -> CallToolResult:
     """Handle the synthetic cancel MCP tool for queued and running jobs."""
     raw = arguments.get("run_id")
     run_id = raw.strip() if isinstance(raw, str) else ""
     if not run_id:
-        return [TextContent(type="text", text="Provide the 'run_id' of a queued job.")]
+        return _subprocess_runner.text_result("Provide the 'run_id' of a queued job.")
     record = jobs._read_run(run_id)
     phase = await jobs.cancel(run_id)
     if phase is None:
-        return [TextContent(type="text", text=f"Unknown run_id {run_id!r}.")]
+        return _subprocess_runner.text_result(f"Unknown run_id {run_id!r}.")
     if phase == "already_finished":
-        return [
-            TextContent(
-                type="text",
-                text=f"Job {run_id} already finished — nothing to cancel. "
-                f"Fetch its result with '{catalog.POLL_MCP_TOOL_NAME}'.",
-            )
-        ]
+        return _subprocess_runner.text_result(
+            f"Job {run_id} already finished — nothing to cancel. "
+            f"Fetch its result with '{catalog.POLL_MCP_TOOL_NAME}'."
+        )
     if phase == "finished":
-        return [
-            TextContent(
-                type="text",
-                text=f"Job {run_id} finished before cancellation took effect. "
-                f"Fetch its result with '{catalog.POLL_MCP_TOOL_NAME}'.",
-            )
-        ]
+        return _subprocess_runner.text_result(
+            f"Job {run_id} finished before cancellation took effect. "
+            f"Fetch its result with '{catalog.POLL_MCP_TOOL_NAME}'."
+        )
     grace_endpoint = "" if record is None else record.endpoint
-    return [TextContent(type="text", text=_cancel_ack_text(run_id, phase, grace_endpoint, jobs))]
+    return _subprocess_runner.text_result(_cancel_ack_text(run_id, phase, grace_endpoint, jobs))
 
 
 async def dispatch_poll(
     arguments: dict[str, Any], jobs: JobManager, caller: Caller | None = None
-) -> McpToolContent:
+) -> CallToolResult:
     try:
         return await _dispatch_poll_impl(arguments, jobs, caller)
     except jobrec.JobRecordError as exc:
         return _subprocess_runner.error_result(str(exc))
 
 
-async def dispatch_cancel(arguments: dict[str, Any], jobs: JobManager) -> McpToolContent:
+async def dispatch_cancel(arguments: dict[str, Any], jobs: JobManager) -> CallToolResult:
     try:
         return await _dispatch_cancel_impl(arguments, jobs)
     except jobrec.JobRecordError as exc:
@@ -592,7 +584,7 @@ async def dispatch_async_job(
     caller: Caller | None = None,
     inline_wait: float | None = None,
     attach: bool = True,
-) -> McpToolContent:
+) -> CallToolResult:
     """Compose inline completion or a background handoff from the lifecycle.
 
     *inline_wait* replaces the configured inline wait; 0 hands the ``run_id`` back at once.

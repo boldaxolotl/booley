@@ -114,7 +114,6 @@ version = "0.0.0"
 dependencies = [
  "bwave",
  "libfuzzer-sys",
- "rustc-hash",
 ]
 
 [[package]]

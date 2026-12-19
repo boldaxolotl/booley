@@ -95,7 +95,10 @@ def write_project(root: Path, booley_dir: Path) -> None:
 def project(tmp_path, monkeypatch):
     """A Project in a Sandbox, with its Booley Directory and a shell run outside any Job."""
     for name in ("BOOLEY_DIR", "BOOLEY_RUN_ID", "RTL_PROJECT_ROOT"):
-        monkeypatch.delenv(name, raising=False)
+        # ``setenv`` first: ``delenv`` of an unset variable records nothing to restore, and a
+        # Job a test leaves prepared keeps its run id exported.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
@@ -364,6 +367,59 @@ def test_signal_leaves_terminal_record(project, tmp_path, name):
     assert job_handle_expired(repaired, time.time() + 10 * 365 * 24 * 3600)
 
 
+REENTRANT_CHILD = """
+import os, signal, sys, time
+from pathlib import Path
+from booley.flows.progress_lifecycle import (
+    ProgressLifecycle,
+    progress_document,
+    write_progress_json,
+)
+from booley.harness.standalone_job import StandaloneJob, checkout_report_root
+
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+def publish(phase):
+    if phase == "aborted":
+        # Deliver a second handled signal mid-abort; _on_signal ignores re-entry
+        # so this aborted publication still finishes and the process dies by SIGTERM.
+        os.kill(os.getpid(), signal.SIGHUP)
+    write_progress_json(Path(sys.argv[3]), progress_document(
+        flow="stub", run_id=os.environ["BOOLEY_RUN_ID"], phase=phase, targets=["t1"],
+        completed_targets=[], detail=dict(),
+    ))
+
+def block():
+    with ProgressLifecycle(publish):
+        publish("running")
+        Path(sys.argv[2]).write_text("ready")
+        for _ in range(int({timeout} / 0.05)):
+            time.sleep(0.05)
+    return 0
+
+job = StandaloneJob.prepare(
+    Path(sys.argv[1]), "stub", ["booley", "flow", "stub", "--target", "t1"], report_root=checkout_report_root(Path(sys.argv[1]))
+)
+sys.exit(job.run(block))
+"""
+
+
+@posix_only
+def test_second_signal_during_abort_cleanup_is_ignored(project, tmp_path):
+    progress_path = tmp_path / "reports" / "stub" / "1" / "progress.json"
+    returncode, _stderr = run_child_until_signalled(
+        REENTRANT_CHILD,
+        (project, tmp_path / "ready", progress_path),
+        tmp_path / "ready",
+        signal.SIGTERM,
+    )
+    assert returncode == -signal.SIGTERM
+    (rec,) = records(project)
+    assert (rec.status, rec.exit_code) == ("cancelled", 128 + signal.SIGTERM)
+    progress = json.loads(progress_path.read_text(encoding="utf-8"))
+    assert (progress["phase"], progress["complete"]) == ("aborted", True)
+
+
 def test_cleanup_keeps_a_record_that_finished_after_it_was_listed(monkeypatch, project):
     """A run that ends between the cleanup's listing and its rewrite keeps its own outcome."""
     from booley.harness import standalone_job
@@ -495,3 +551,11 @@ def test_a_standalone_jobs_default_report_is_observed_below_build(monkeypatch, p
     assert view.record.report_root == str(build)
     assert view.report_path is not None
     assert view.report_path.resolve() == build / "flow-reports" / "stub" / "1" / "report.json"
+
+
+def test_the_project_fixture_takes_back_the_run_id_a_job_exports(monkeypatch, project):
+    """A test that leaves its Job's run id exported does not hand it to the next test."""
+    job = prepare(project)
+    assert job is not None
+    monkeypatch.undo()  # what the fixture's teardown does
+    assert os.environ.get("BOOLEY_RUN_ID") != job.run_id

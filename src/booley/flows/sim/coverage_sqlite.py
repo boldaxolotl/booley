@@ -571,11 +571,7 @@ def _decode_sqlite_ref(value: object, path: Path) -> CoverageSqliteReference:
     ps = require_dict(value, field="point_store")
     ps_schema = ps.get("$schema")
     if ps_schema != SQLITE_POINT_STORE_SCHEMA:
-        if (
-            isinstance(ps_schema, str)
-            or ps.get("path") == "coverage-points.jsonl.gz"
-            or ps.get("encoding") == "jsonl+gzip"
-        ):
+        if isinstance(ps_schema, str):
             raise _unsupported_schema_error(
                 path, f"Unsupported Coverage Record point store schema {ps_schema!r}"
             )
@@ -593,27 +589,6 @@ def _decode_sqlite_ref(value: object, path: Path) -> CoverageSqliteReference:
             "COV_MANIFEST_FORMAT", "Malformed SQLite point_store reference"
         )
     return CoverageSqliteReference(ps_path, SQLITE_POINT_STORE_SCHEMA, sha256, size, count)
-
-
-def _check_retired_schema(path: Path, schema: object) -> None:
-    from booley.flows.sim.record.codec import (
-        UnsupportedSimulationRecordFormatError,
-        raise_if_retired_schema,
-    )
-
-    try:
-        raise_if_retired_schema(schema)
-    except UnsupportedSimulationRecordFormatError as exc:
-        parents = path.parents
-        inv = next(
-            (
-                parents[d + 1]
-                for d in (1, 7)
-                if len(parents) > d + 1 and parents[d].name == "targets"
-            ),
-            None,
-        )
-        raise (exc if inv is None else exc.located(inv)) from None
 
 
 def _read_manifest_bytes(path: Path, *, max_manifest_bytes: int | None = None) -> bytes:
@@ -639,8 +614,6 @@ def _validate_manifest_bytes(
     *,
     max_manifest_bytes: int | None = None,
 ) -> tuple[dict[str, object], CoverageSqliteReference, CoverageRecord]:
-    from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
-
     limit = MAX_MANIFEST_BYTES if max_manifest_bytes is None else max_manifest_bytes
     if len(raw) > limit:
         raise CoverageRecordStoreError(
@@ -650,7 +623,6 @@ def _validate_manifest_bytes(
         parsed: object = json.loads(raw, parse_constant=_reject_non_finite_json)
         doc = dict(require_dict(parsed))
         schema = doc.get("$schema")
-        _check_retired_schema(path, schema)
         if schema != COVERAGE_RECORD_SCHEMA:
             raise _unsupported_schema_error(path, f"Unsupported schema: {schema}")
         if set(doc) != _MANIFEST_FIELDS:
@@ -666,11 +638,7 @@ def _validate_manifest_bytes(
             else expected_target
         )
         return doc, ref, decode_manifest(doc, target)
-    except (
-        CoverageRecordValidationError,
-        CoverageRecordStoreError,
-        UnsupportedSimulationRecordFormatError,
-    ):
+    except (CoverageRecordValidationError, CoverageRecordStoreError):
         raise
     except (ValueError, UnicodeError, BoundaryError) as exc:
         raise CoverageRecordStoreError(

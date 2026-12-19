@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block topbar_left %}<div class="wt-identity"><span class="brand">{{ heading }}</span><span class="wt-path mono" title="{{ subtitle }}">{{ subtitle }}</span></div>{% endblock %}
+{% block main %}
+{% if notice -%}
+<div class="card viewer-warn">{{ notice }}</div>
+{% endif -%}
+{% if not rows -%}
+<div class="card viewer-notice"><p>{{ empty_message }}</p></div>
+{% else -%}
+<div class="card viewer-list">
+{% for row in rows -%}
+<a class="viewer-list-row" href="{{ row.href }}"><span class="viewer-list-main"><span class="viewer-list-name">{{ row.label }}</span>{% if row.subtitle %}<span class="viewer-list-sub mono">{{ row.subtitle }}</span>{% endif %}</span>{% if row.size_text is not none %}<span class="viewer-list-size mono">{{ row.size_text }}</span>{% endif %}</a>
+{% endfor -%}
+</div>
+{% endif -%}
+{% endblock %}

@@ -1,14 +1,16 @@
-"""Tests for the Booley-owned MCP application interface."""
+"""Tests for Booley's MCP tool registration and validated dispatch."""
 
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
+import importlib.util
 
 import pytest
 from jsonschema.exceptions import SchemaError
+from mcp import MCPError
+from mcp.types import INVALID_PARAMS, CallToolResult, TextContent, Tool
 
-from booley.mcp.application import McpApplication, McpDispatchResult, UnknownMcpToolError
+from booley.mcp import _bootstrap, _subprocess_runner, server
 
 
 def _definition(name: str = "echo", **extra):
@@ -26,47 +28,79 @@ def _definition(name: str = "echo", **extra):
     }
 
 
-def _application(definitions, calls=None, errors=None):
+def _registered(definitions, calls=None, errors=None):
     calls = calls if calls is not None else []
     errors = errors if errors is not None else []
 
-    async def dispatch(name, arguments, source):
+    async def dispatch(name, arguments, source, checkout, agent):
         calls.append((name, arguments, source))
-        return [SimpleNamespace(text=arguments["text"])]
+        return _subprocess_runner.text_result(arguments["text"])
 
-    return McpApplication(definitions, dispatch=dispatch, on_discovery_error=errors.append)
+    tools = _bootstrap.register_tools(definitions, on_discovery_error=errors.append)
+    return tools, dispatch
+
+
+def test_duplicate_wrapper_types_are_removed() -> None:
+    assert importlib.util.find_spec("booley.mcp.application") is None, (
+        "booley.mcp.application must be removed"
+    )
+    removed = (
+        "McpApplication",
+        "McpTextBlock",
+        "McpToolPayload",
+        "McpToolDefinition",
+        "McpInputRequired",
+        "McpRequestContext",
+        "McpDispatchResult",
+        "UnknownMcpToolError",
+    )
+    for module in (server, _bootstrap):
+        for name in removed:
+            assert not hasattr(module, name), f"{module.__name__}.{name} still exists"
 
 
 def test_catalog_is_deterministic_and_dispatches_by_name() -> None:
     calls: list[tuple] = []
-    application = _application([_definition("zeta"), _definition()], calls=calls)
+    tools, dispatch = _registered([_definition("zeta"), _definition()], calls=calls)
 
-    assert [tool.name for tool in application.list_tools()] == ["echo", "zeta"]
-    payload = asyncio.run(application.call_tool("echo", {"text": "hello"}))
+    listed = [entry.tool for entry in tools.values()]
+    assert [tool.name for tool in listed] == ["echo", "zeta"]
+    assert all(isinstance(tool, Tool) for tool in listed)
+    result = asyncio.run(
+        _bootstrap.call_registered_tool(tools, "echo", {"text": "hello"}, dispatch=dispatch)
+    )
 
-    assert payload.content[0].text == "hello"
+    assert isinstance(result, CallToolResult)
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "hello"
+    assert result.is_error is False
     assert calls[0][0:2] == ("echo", {"text": "hello"})
 
 
 def test_invalid_arguments_return_tool_error_with_json_path() -> None:
-    application = _application([_definition()])
+    tools, dispatch = _registered([_definition()])
 
-    payload = asyncio.run(application.call_tool("echo", {"text": 7}))
+    result = asyncio.run(
+        _bootstrap.call_registered_tool(tools, "echo", {"text": 7}, dispatch=dispatch)
+    )
 
-    assert payload.is_error is True
-    assert payload.content[0].text.startswith("Invalid tool arguments at $.text:")
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text.startswith("Invalid tool arguments at $.text:")
 
 
 def test_unknown_tool_is_a_distinct_protocol_error() -> None:
-    application = _application([_definition()])
+    tools, dispatch = _registered([_definition()])
 
-    with pytest.raises(UnknownMcpToolError, match=r"missing\. Available tools: echo"):
-        asyncio.run(application.call_tool("missing", {}))
+    with pytest.raises(MCPError, match=r"missing\. Available tools: echo") as exc_info:
+        asyncio.run(_bootstrap.call_registered_tool(tools, "missing", {}, dispatch=dispatch))
+    assert exc_info.value.error.code == INVALID_PARAMS
 
 
 def test_duplicate_wire_name_fails_catalog_construction() -> None:
     with pytest.raises(ValueError, match="Duplicate"):
-        _application([_definition("echo"), _definition("echo")])
+        _registered([_definition("echo"), _definition("echo")])
 
 
 _BAD_TYPE = {"type": "definitely-not-a-json-schema-type"}
@@ -81,7 +115,7 @@ _BAD_TYPE = {"type": "definitely-not-a-json-schema-type"}
 )
 def test_invalid_builtin_schema_fails_startup(override, error, message) -> None:
     with pytest.raises(error, match=message):
-        _application([_definition(**override)])
+        _registered([_definition(**override)])
 
 
 @pytest.mark.parametrize(
@@ -99,11 +133,11 @@ def test_invalid_builtin_schema_fails_startup(override, error, message) -> None:
 def test_invalid_custom_schema_is_excluded_with_actionable_error(override, expected) -> None:
     errors: list[str] = []
 
-    application = _application(
+    tools, _ = _registered(
         [_definition(is_custom=True, **override), _definition("valid")], errors=errors
     )
 
-    assert [tool.name for tool in application.list_tools()] == ["valid"]
+    assert list(tools) == ["valid"]
     assert len(errors) == 1 and errors[0].startswith("INVALID CUSTOM MCP SCHEMA: echo:")
     assert expected is None or expected in errors[0]
 
@@ -111,60 +145,54 @@ def test_invalid_custom_schema_is_excluded_with_actionable_error(override, expec
 def test_valid_output_schema_is_advertised() -> None:
     output_schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
 
-    application = _application([_definition(output_schema=output_schema)])
+    tools, _ = _registered([_definition(output_schema=output_schema)])
 
-    assert application.list_tools()[0].output_schema == output_schema
-
-
-def _result_of(value):
-    """The payload (or the error) ``call_tool`` returns when the dispatch returns *value*."""
-
-    async def dispatch(name, arguments, source):
-        return value
-
-    application = McpApplication(
-        [_definition()], dispatch=dispatch, on_discovery_error=pytest.fail
-    )
-    return asyncio.run(application.call_tool("echo", {"text": "x"}))
-
-
-def test_structured_result_normalization_validates_tuple_shape() -> None:
-    with pytest.raises(TypeError, match="invalid structured result"):
-        _result_of(([], None))
-
-    assert _result_of(([], {"answer": "ok"})).structured_content == {"answer": "ok"}
+    assert tools["echo"].tool.output_schema == output_schema
 
 
 def test_dispatch_error_preserves_text_and_structured_content() -> None:
-    payload = _result_of(
-        McpDispatchResult(
-            value=([SimpleNamespace(text="EXIT_CODE: 2")], {"exit_code": 2}), is_error=True
+    async def dispatch(name, arguments, source, checkout, agent):
+        return _subprocess_runner.with_structured_report(
+            [TextContent(type="text", text="EXIT_CODE: 2")], {"exit_code": 2}, is_error=True
         )
+
+    tools = _bootstrap.register_tools([_definition()], on_discovery_error=pytest.fail)
+    result = asyncio.run(
+        _bootstrap.call_registered_tool(tools, "echo", {"text": "x"}, dispatch=dispatch)
     )
 
-    assert payload.content[0].text == "EXIT_CODE: 2"
-    assert payload.structured_content == {"exit_code": 2}
-    assert payload.is_error is True
+    assert isinstance(result, CallToolResult)
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "EXIT_CODE: 2"
+    assert result.structured_content == {"reports": [{"exit_code": 2}]}
+    assert result.is_error is True
 
 
 def test_explicit_older_schema_dialect_is_respected() -> None:
     definition = _definition()
     definition["schema"]["$schema"] = "http://json-schema.org/draft-07/schema#"
-    application = _application([definition])
+    tools, dispatch = _registered([definition])
 
-    payload = asyncio.run(application.call_tool("echo", {"text": "valid"}))
+    result = asyncio.run(
+        _bootstrap.call_registered_tool(tools, "echo", {"text": "valid"}, dispatch=dispatch)
+    )
 
-    assert payload.is_error is False
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is False
 
 
 @pytest.mark.parametrize(
     "alternatives", [[False, False], [{"properties": {"family": False}}, False]]
 )
 def test_boolean_schema_alternatives_return_argument_errors(alternatives):
-    application = _application([_definition(schema={"oneOf": alternatives}, is_custom=True)])
-    payload = asyncio.run(application.call_tool("echo", {"family": "invalid"}))
-    assert payload.is_error
-    assert payload.content[0].text.startswith("Invalid tool arguments at $:")
+    tools, dispatch = _registered([_definition(schema={"oneOf": alternatives}, is_custom=True)])
+    result = asyncio.run(
+        _bootstrap.call_registered_tool(tools, "echo", {"family": "invalid"}, dispatch=dispatch)
+    )
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text.startswith("Invalid tool arguments at $:")
 
 
 @pytest.mark.parametrize("default", ["Path('build')", "object()"])

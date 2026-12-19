@@ -2000,13 +2000,10 @@ def test_coverage_analysis_refuses_a_coverage_record_written_by_booley_0_3_0(tmp
     with pytest.raises(CoverageAnalysisError) as error:
         open_coverage_point_query(coverage_record_path)
 
-    # An older Booley's record, not an unreadable one: the invocation to delete is named.
     message = str(error.value)
-    assert "was written by an older Booley and is no longer supported" in message
+    assert "COV_SCHEMA_VERSION_UNSUPPORTED" in message
     assert "booley.coverage-campaign/v4" in message
-    assert str(coverage_record_path.parents[2]) in message
-    assert "COV_SCHEMA_VERSION_UNSUPPORTED" not in message
-    assert not message.startswith("Cannot analyze Coverage Record")
+    assert "older Booley" not in message
 
 
 def _tree_snapshot(root: Path) -> dict[str, bytes | None]:

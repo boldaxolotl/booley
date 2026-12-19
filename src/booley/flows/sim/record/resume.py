@@ -9,20 +9,13 @@ from typing import cast
 
 from booley.flows.artifact_durability import discard_published_staging
 from booley.flows.baseline_worktree import git_full_sha
-from booley.flows.sim.record_files import read_json_object
-from booley.flows.sim.record_layout import RECORD_DIRECTORY, refuse_older_manifest_path
+from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.sim.record_reports import report_link_ancestor
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 
 from .checkpoint import recover_simulation_checkpoint
-from .codec import (
-    MANIFEST_MAX_BYTES,
-    OlderBooleyRecordError,
-    SimulationRecordIntegrityError,
-    UnsupportedSimulationRecordFormatError,
-    raise_if_retired,
-)
+from .codec import OlderBooleyRecordError, SimulationRecordIntegrityError
 from .model import SimulationRecordManifest
 
 
@@ -74,17 +67,6 @@ class ValidatedResumeManifest:
 def _refuse_legacy_record_manifest(canonical: Path) -> None:
     if canonical.name != "manifest.json" or canonical.parent.name != RECORD_DIRECTORY:
         return
-    try:
-        doc = read_json_object(
-            canonical, limit=MANIFEST_MAX_BYTES, error=SimulationRecordIntegrityError
-        )
-        raise_if_retired(doc)
-    except UnsupportedSimulationRecordFormatError as exc:
-        if len(canonical.parents) >= 4 and canonical.parents[2].name == "targets":
-            raise exc.located(canonical.parents[3]) from None
-        raise
-    except (OSError, ValueError):
-        pass
     sibling = canonical.parents[1] / "simulation.json"
     if report_link_ancestor(sibling) is None and sibling.is_file():
         try:
@@ -113,7 +95,6 @@ def validate_resume_manifest(
 ) -> ValidatedResumeManifest:
     """Decode one simulation.json checkpoint and bind its Target at the recorded revision."""
     canonical = manifest_path.absolute()
-    refuse_older_manifest_path(canonical)
     _refuse_legacy_record_manifest(canonical)
     if canonical.name != "simulation.json":
         raise SimulationRecordIntegrityError(
@@ -158,10 +139,7 @@ def _origin_invocation(path: Path) -> Path:
 
 def _load_node(path: Path) -> ValidatedManifestNode:
     discard_published_staging(path)
-    try:
-        recovery = recover_simulation_checkpoint(path)
-    except UnsupportedSimulationRecordFormatError as exc:
-        raise exc.located(_origin_invocation(path)) from None
+    recovery = recover_simulation_checkpoint(path)
     manifest = recovery.plan
     return ValidatedManifestNode(path, manifest, recovery.manifest_sha256)
 

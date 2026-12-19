@@ -37,10 +37,6 @@ class RelayConfigError(ValueError):
     """The fixed FlexNet relay contract is incomplete or unsafe."""
 
 
-class RelayIdleTimeoutError(TimeoutError):
-    """No bytes crossed one relay direction within the configured bound."""
-
-
 @dataclass(frozen=True)
 class PortRoute:
     """One fixed listener-to-upstream port route."""
@@ -67,13 +63,19 @@ class RelayConfig:
         """Parse the relay's deliberately narrow environment contract."""
         upstream = validate_upstream_ipv4(_required(env, ENV_UPSTREAM_IPV4))
         hostid = validate_server_hostid(_required(env, ENV_SERVER_HOSTID))
-        lmgrd = _port(_required(env, ENV_LMGRD_PORT), ENV_LMGRD_PORT)
-        vendor = _port(_required(env, ENV_VENDOR_PORT), ENV_VENDOR_PORT)
+        lmgrd = _bounded_int(
+            _required(env, ENV_LMGRD_PORT), ENV_LMGRD_PORT, 65535, "decimal TCP port"
+        )
+        vendor = _bounded_int(
+            _required(env, ENV_VENDOR_PORT), ENV_VENDOR_PORT, 65535, "decimal TCP port"
+        )
         if lmgrd == vendor:
             raise RelayConfigError("lmgrd and vendor ports must be distinct")
         connect_timeout = _positive_float(env, ENV_CONNECT_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, 60.0)
         idle_timeout = _positive_float(env, ENV_IDLE_TIMEOUT, DEFAULT_IDLE_TIMEOUT, 3600.0)
-        maximum = _positive_int(env, ENV_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS, 512)
+        maximum = _bounded_int(
+            env.get(ENV_MAX_CONNECTIONS, str(DEFAULT_MAX_CONNECTIONS)), ENV_MAX_CONNECTIONS, 512
+        )
         return cls(
             upstream,
             hostid,
@@ -116,6 +118,7 @@ class FlexNetRelay:
         self.config = config
         self._route_servers: list[asyncio.Server] = []
         self._health_server: asyncio.Server | None = None
+        self._closed = asyncio.Event()
         self._active_connections = 0
         self._connection_serial = 0
 
@@ -133,6 +136,7 @@ class FlexNetRelay:
 
     async def start(self) -> None:
         """Bind every listener atomically; close partial startup on failure."""
+        self._closed.clear()
         try:
             for route in self.config.routes:
                 server = await asyncio.start_server(
@@ -154,22 +158,19 @@ class FlexNetRelay:
 
     async def close(self) -> None:
         """Stop accepting route and health connections."""
-        servers = [*self._route_servers]
-        if self._health_server is not None:
-            servers.append(self._health_server)
+        servers = [*self._route_servers, *([self._health_server] if self._health_server else [])]
         for server in servers:
             server.close()
         await asyncio.gather(*(server.wait_closed() for server in servers))
         self._route_servers.clear()
         self._health_server = None
+        self._closed.set()
 
     async def serve_forever(self) -> None:
         """Start all listeners and serve until cancellation or termination."""
         await self.start()
-        assert self._health_server is not None
-        servers = [*self._route_servers, self._health_server]
         try:
-            await asyncio.gather(*(server.serve_forever() for server in servers))
+            await self._closed.wait()
         finally:
             await self.close()
 
@@ -203,11 +204,11 @@ class FlexNetRelay:
         client_writer: asyncio.StreamWriter,
     ) -> None:
         try:
-            upstream_reader, upstream_writer = await asyncio.wait_for(
-                asyncio.open_connection(str(self.config.upstream_ipv4), route.upstream_port),
-                timeout=self.config.connect_timeout,
-            )
-        except (TimeoutError, OSError) as exc:
+            async with asyncio.timeout(self.config.connect_timeout):
+                upstream_reader, upstream_writer = await asyncio.open_connection(
+                    str(self.config.upstream_ipv4), route.upstream_port
+                )
+        except OSError as exc:
             logging.warning(
                 "upstream failed id=%d listener_port=%d error=%s",
                 connection,
@@ -217,31 +218,29 @@ class FlexNetRelay:
             await _close_writer(client_writer)
             return
         logging.info("connection opened id=%d listener_port=%d", connection, listener)
+        deadline = asyncio.timeout(self.config.idle_timeout)
         try:
-            counts = await _relay_bidirectional(
-                client_reader,
-                client_writer,
-                upstream_reader,
-                upstream_writer,
+            bytes_up, bytes_down = await _relay_streams(
+                (client_reader, client_writer),
+                (upstream_reader, upstream_writer),
+                deadline,
                 self.config.idle_timeout,
             )
             logging.info(
                 "connection closed id=%d listener_port=%d bytes_up=%d bytes_down=%d",
                 connection,
                 listener,
-                counts[0],
-                counts[1],
+                bytes_up,
+                bytes_down,
             )
-        except RelayIdleTimeoutError:
-            logging.warning(
-                "connection closed id=%d listener_port=%d reason=idle", connection, listener
+        except* OSError as exc_group:
+            detail = (
+                "reason=idle"
+                if deadline.expired()
+                else f"error={type(exc_group.exceptions[0]).__name__}"
             )
-        except (ConnectionError, OSError) as exc:
             logging.warning(
-                "connection closed id=%d listener_port=%d error=%s",
-                connection,
-                listener,
-                type(exc).__name__,
+                "connection closed id=%d listener_port=%d %s", connection, listener, detail
             )
         finally:
             await asyncio.gather(_close_writer(client_writer), _close_writer(upstream_writer))
@@ -249,64 +248,45 @@ class FlexNetRelay:
     async def _handle_health(
         self, _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        writer.write(b"READY\n")
-        await writer.drain()
-        await _close_writer(writer)
+        try:
+            writer.write(b"READY\n")
+            await writer.drain()
+        finally:
+            await _close_writer(writer)
 
 
 async def _pump(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, activity: asyncio.Queue[None]
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    deadline: asyncio.Timeout,
+    idle_timeout: float,
 ) -> int:
+    loop = asyncio.get_running_loop()
     transferred = 0
-    while True:
-        data = await reader.read(BUFFER_SIZE)
-        if not data:
-            break
+    while data := await reader.read(BUFFER_SIZE):
         transferred += len(data)
         writer.write(data)
         await writer.drain()
-        if activity.empty():
-            activity.put_nowait(None)
+        if not deadline.expired():
+            deadline.reschedule(loop.time() + idle_timeout)
     if writer.can_write_eof():
         writer.write_eof()
         await writer.drain()
+    if not deadline.expired():
+        deadline.reschedule(loop.time() + idle_timeout)
     return transferred
 
 
-async def _relay_bidirectional(
-    client_reader: asyncio.StreamReader,
-    client_writer: asyncio.StreamWriter,
-    upstream_reader: asyncio.StreamReader,
-    upstream_writer: asyncio.StreamWriter,
+async def _relay_streams(
+    client: tuple[asyncio.StreamReader, asyncio.StreamWriter],
+    upstream: tuple[asyncio.StreamReader, asyncio.StreamWriter],
+    deadline: asyncio.Timeout,
     idle_timeout: float,
 ) -> tuple[int, int]:
-    activity: asyncio.Queue[None] = asyncio.Queue(maxsize=1)
-    tasks = {
-        asyncio.create_task(_pump(client_reader, upstream_writer, activity)): 0,
-        asyncio.create_task(_pump(upstream_reader, client_writer, activity)): 1,
-    }
-    counts = [0, 0]
-    try:
-        while tasks:
-            activity_waiter = asyncio.create_task(activity.get())
-            done, _ = await asyncio.wait(
-                [*tasks, activity_waiter],
-                timeout=idle_timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not done:
-                activity_waiter.cancel()
-                raise RelayIdleTimeoutError
-            if activity_waiter not in done:
-                activity_waiter.cancel()
-            finished = [pending for pending in tasks if pending in done]
-            for task in finished:
-                counts[tasks.pop(task)] = task.result()
-        return counts[0], counts[1]
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    async with deadline, asyncio.TaskGroup() as group:
+        up = group.create_task(_pump(client[0], upstream[1], deadline, idle_timeout))
+        down = group.create_task(_pump(upstream[0], client[1], deadline, idle_timeout))
+    return up.result(), down.result()
 
 
 async def _close_writer(writer: asyncio.StreamWriter) -> None:
@@ -332,12 +312,12 @@ def _required(env: Mapping[str, str], name: str) -> str:
     return value
 
 
-def _port(raw: str, name: str) -> int:
+def _bounded_int(raw: str, name: str, maximum: int, kind: str = "positive decimal integer") -> int:
     if not raw.isascii() or not raw.isdecimal():
-        raise RelayConfigError(f"{name} must be a decimal TCP port")
+        raise RelayConfigError(f"{name} must be a {kind}")
     value = int(raw)
-    if not 1 <= value <= 65535:
-        raise RelayConfigError(f"{name} must be between 1 and 65535")
+    if not 1 <= value <= maximum:
+        raise RelayConfigError(f"{name} must be between 1 and {maximum}")
     return value
 
 
@@ -349,16 +329,6 @@ def _positive_float(env: Mapping[str, str], name: str, default: float, maximum: 
         raise RelayConfigError(f"{name} must be numeric") from exc
     if not math.isfinite(value) or not 0 < value <= maximum:
         raise RelayConfigError(f"{name} must be finite, positive, and at most {maximum:g}")
-    return value
-
-
-def _positive_int(env: Mapping[str, str], name: str, default: int, maximum: int) -> int:
-    raw = env.get(name, str(default))
-    if not raw.isascii() or not raw.isdecimal():
-        raise RelayConfigError(f"{name} must be a positive decimal integer")
-    value = int(raw)
-    if not 1 <= value <= maximum:
-        raise RelayConfigError(f"{name} must be between 1 and {maximum}")
     return value
 
 

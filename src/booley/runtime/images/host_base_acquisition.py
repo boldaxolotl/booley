@@ -100,17 +100,18 @@ def acquire(
     rebuild: bool = False,
     required_gib: int = HEAVY_BUILD_REQUIRED_GIB,
     verbose: bool = True,
+    expected_labels: Mapping[str, str] | None = None,
 ) -> str:
     """Acquire a contract-compatible base exclusively under host ownership.
 
     Raise ``RuntimeBaseBuildError`` when a required build fails.
     """
     installed = inspect_image_metadata(REFERENCE)
-    expected_labels = _labels(root)
+    resolved_labels = dict(expected_labels) if expected_labels is not None else _labels(root)
     if (
         installed is not None
         and not rebuild
-        and _has_expected_labels(installed.labels, expected_labels)
+        and _has_expected_labels(installed.labels, resolved_labels)
     ):
         return installed.image_id
     action = "Rebuilding" if installed is not None else "Building"
@@ -119,7 +120,7 @@ def acquire(
         "Dockerfile inputs are unchanged."
     )
     try:
-        outcome = _build(root, expected_labels, required_gib, verbose=verbose)
+        outcome = _build(root, resolved_labels, required_gib, verbose=verbose)
     except DockerCapacityError:
         raise  # a subclass of OSError: keep it distinct from CLI failures below
     except OSError as exc:
@@ -127,7 +128,7 @@ def acquire(
     if outcome.returncode != 0 or outcome.timed_out:
         raise RuntimeBaseBuildError("runtime-base docker build failed", outcome)
     result = inspect_image_metadata(REFERENCE)
-    if result is None or not _has_expected_labels(result.labels, expected_labels):
+    if result is None or not _has_expected_labels(result.labels, resolved_labels):
         raise RuntimeError("Bootstrap runtime-base build has incomplete provenance")
     return result.image_id
 

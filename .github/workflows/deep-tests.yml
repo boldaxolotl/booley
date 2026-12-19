@@ -132,7 +132,7 @@ jobs:
           retention-days: 30
 
   worktree-mounts:
-    name: Worktree mount Docker acceptance
+    name: Sandbox Docker acceptance and T3 audit
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -192,4 +192,35 @@ jobs:
             ${{ runner.temp }}/worktree-mounts.xml
             ${{ runner.temp }}/worktree-image-build.log
           if-no-files-found: error
+          retention-days: 30
+      - name: Run T3 Code specialist upstream-gap audit
+        id: t3code-specialists
+        if: (success() || failure()) && steps.build-image.outcome == 'success'
+        timeout-minutes: 20
+        shell: bash
+        env:
+          VALIDATION_TMP: ${{ runner.temp }}/t3code-specialists
+          CONTAINER_NAME: booley-deep-${{ github.run_id }}-${{ github.run_attempt }}-t3spec
+        run: |
+          install -d -m 0777 "${VALIDATION_TMP}"
+          trap 'if [ -f "${VALIDATION_TMP}/t3code-specialists.md" ]; then cat "${VALIDATION_TMP}/t3code-specialists.md" >> "${GITHUB_STEP_SUMMARY}"; fi' EXIT
+          .github/scripts/run_with_container_cleanup.sh "${CONTAINER_NAME}" \
+            docker run --rm --init --network none --user agent \
+            --name "${CONTAINER_NAME}" \
+            --tmpfs /home/agent:uid=1000,gid=1000,mode=700 \
+            --mount type=bind,src="${GITHUB_WORKSPACE}",dst=/work,readonly \
+            --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp \
+            -e TMPDIR=/validation-tmp \
+            booley-sandbox:latest python /work/.github/scripts/verify_t3code_specialists.py \
+            --evidence /validation-tmp/t3code-specialists.json \
+            --markdown /validation-tmp/t3code-specialists.md
+      - name: Upload T3 Code specialist upstream-gap evidence
+        if: always() && steps.t3code-specialists.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: t3code-specialists-evidence
+          path: |
+            ${{ runner.temp }}/t3code-specialists/t3code-specialists.json
+            ${{ runner.temp }}/t3code-specialists/t3code-specialists.md
+          if-no-files-found: warn
           retention-days: 30

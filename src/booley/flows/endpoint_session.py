@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Protocol
@@ -17,7 +16,6 @@ from booley.flows.endpoint_reporting import (
     ElapsedClockEndpoint,
     ReportRootEndpoint,
     ReportRunEndpoint,
-    StdoutWitness,
     release_report_run,
     removed_root,
     report_root_removed,
@@ -46,7 +44,6 @@ class SessionEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, ReportRunEndpoin
     endpoint_kind: ClassVar[str]
     name: str
     _invocation_id: str
-    _stdout_witness: StdoutWitness | None
 
     def reset_report_metadata(self) -> None: ...
     def report_run_kept(self, run: state_retention.HeldRun) -> bool: ...
@@ -153,7 +150,6 @@ def prepare_execution(endpoint: SessionEndpoint) -> PreparedExecution | Endpoint
     # An interrupted earlier run on this endpoint skipped finish.
     release_report_run(endpoint, invocation_ended=True)
     endpoint.reset_report_metadata()
-    endpoint._stdout_witness = None
     if (early_outcome := endpoint._apply_pre_state_gate()) is not None:
         return early_outcome
     if (early_outcome := _prepare_endpoint_report_root(endpoint)) is not None:
@@ -248,17 +244,11 @@ def invoke_endpoint(
     endpoint: SessionEndpoint, prepared: PreparedExecution, *, admission: object | None
 ) -> EndpointOutcome:
     """Run the prepared invocation under the neutral coordinator."""
-    witness = StdoutWitness(sys.stdout)
-    endpoint._stdout_witness = witness
     endpoint._holds_report_run = True
-    sys.stdout = witness  # type: ignore[assignment]
-    try:
-        with run_roots(*_live_roots(endpoint)):
-            _prepare_build_folder(endpoint, prepared)
-            _clean_flow_start_state(endpoint, prepared)
-            result = _run_watched(endpoint, prepared, admission)
-    finally:
-        sys.stdout = witness.wrapped
+    with run_roots(*_live_roots(endpoint)):
+        _prepare_build_folder(endpoint, prepared)
+        _clean_flow_start_state(endpoint, prepared)
+        result = _run_watched(endpoint, prepared, admission)
     _attach_memory_warning(result, admission)
     endpoint._finalize_result(result)
     return result

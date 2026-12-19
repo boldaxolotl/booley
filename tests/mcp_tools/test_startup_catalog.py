@@ -224,8 +224,8 @@ def test_disabled_duplicate_custom_flows_do_not_reject_startup(project: Path) ->
     config = project / "config" / "booley.toml"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_bytes(b"[flows.local]\nenabled = false\n")
-    application, _, _ = build_catalog()
-    names = {item.name for item in application.list_tools()}
+    catalog_tools, _, _, _ = build_catalog()
+    names = {item.name for item in catalog_tools}
     assert "sim" in names
     assert "local" not in names
 
