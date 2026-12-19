@@ -104,13 +104,16 @@ def _legacy_guidance_link_targets(
     return tuple(dict.fromkeys(candidates))
 
 
-def plan_guidance_links(project_root: Path, booley_dir: Path) -> InitPlan:
+def plan_guidance_links(
+    project_root: Path, booley_dir: Path, *, extra_legacy_digests: tuple[str, ...] = ()
+) -> InitPlan:
     """Inspect every root guidance entry without changing any of them."""
     canon = booley_dir_parts.AGENTS_MD.under(booley_dir).resolve()
     if not canon.is_file():
         raise FileNotFoundError(f"canonical guidance file not found: {canon}")
     portable_target = _portable_target(project_root, canon)
     legacy_digest = hashlib.sha256(canon.read_bytes()).hexdigest()
+    recognized_digests = tuple(dict.fromkeys((legacy_digest, *extra_legacy_digests)))
     targets = []
     for name in LINK_NAMES:
         link = project_root / name
@@ -124,7 +127,7 @@ def plan_guidance_links(project_root: Path, booley_dir: Path) -> InitPlan:
                 canon,
                 portable_target,
                 reason="point root guidance at the canonical project guidance",
-                recognized_legacy_digests=(legacy_digest,),
+                recognized_legacy_digests=recognized_digests,
                 recognized_legacy_link_targets=legacy_targets,
             )
         )
@@ -138,69 +141,6 @@ def _apply_guidance_action(action: InitAction) -> None:
     assert target.desired_identity is not None
     assert target.link_target is not None
     _link_file(target.path, target.desired_identity, target.link_target)
-
-
-def remaining_guidance_hardlinks(project_root: Path, booley_dir: Path) -> tuple[Path, ...]:
-    """Booley's root hardlinks that still share the canonical guidance file's identity.
-
-    After :func:`detach_guidance_hardlinks` these are the links it could not release
-    (a locked file, an unreadable tracking status). An unreadable status counts as
-    remaining: the link may be Booley's.
-    """
-    canon = booley_dir_parts.AGENTS_MD.under(booley_dir)
-    remaining: list[Path] = []
-    for name in LINK_NAMES:
-        link = project_root / name
-        try:
-            if link.is_symlink() or not link.is_file() or not link.samefile(canon):
-                continue
-        except OSError:
-            continue
-        if _read_tracking_status(project_root, link) is not True:
-            remaining.append(link)
-    return tuple(remaining)
-
-
-def detach_guidance_hardlinks(project_root: Path, booley_dir: Path) -> tuple[Path, ...]:
-    """Remove Booley's root hardlinks to the canonical guidance file.
-
-    On Windows without Developer Mode the root links are hardlinks. The
-    line-ending repair re-checks the canonical file out through Git, which
-    replaces its inode and would silently split it from these links, so they
-    are released first. Only untracked root entries sharing the
-    canonical file's identity are removed; their content lives on in the
-    canonical file, and :func:`ensure_guidance_links` recreates them. Tracked
-    files, symlinks, and copies are left alone. Failed probes or removals leave
-    the affected entry intact; completed removals are still returned so the
-    caller can discard its stale plan and restore those links.
-    """
-    canon = booley_dir_parts.AGENTS_MD.under(booley_dir)
-    try:
-        if not canon.is_file() or canon.stat().st_nlink < 2:
-            return ()
-    except OSError:
-        return ()
-    detached: list[Path] = []
-    for name in LINK_NAMES:
-        link = project_root / name
-        try:
-            if link.is_symlink() or not link.is_file() or not link.samefile(canon):
-                continue
-        except OSError:
-            continue
-        tracked = _read_tracking_status(project_root, link)
-        if tracked is None:
-            logger.warning("could not inspect guidance tracking; preserving %s", link)
-            continue
-        if tracked:
-            continue
-        try:
-            link.unlink()
-        except OSError as exc:
-            logger.warning("could not release guidance hardlink %s: %s", link, exc)
-            continue
-        detached.append(link)
-    return tuple(detached)
 
 
 def guidance_entry_current(project_root: Path, entry: Path, canon: Path) -> bool:

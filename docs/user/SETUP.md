@@ -77,10 +77,11 @@ is best).
 <summary>On Windows</summary>
 
 If the checkout has CRLF line endings, which is common with Git for Windows,
-the Linux container sees every file as modified. Init converts them to LF and
-turns off Git's line-ending conversion for the repository
-(`core.autocrlf=false`, `core.eol=lf`); it refuses to convert on a dirty tree.
-Don't fix it by hand: `git checkout -- .` keeps the CRLF endings. See
+the Linux container sees every file as modified. Init converts clean standard
+checkouts to LF and turns off Git's line-ending conversion for the repository
+(`core.autocrlf=false`, `core.eol=lf`); it refuses to convert on a dirty tree
+or on files with custom Git filters, and prints the Git command to run. Don't
+fix it by hand: `git checkout -- .` keeps the CRLF endings. See
 [Windows support](FEATURES.md#windows-support).
 
 </details>
