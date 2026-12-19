@@ -1,27 +1,37 @@
-"""Simulation records an older Booley wrote are refused with one actionable message.
+"""Unknown and retired Simulation/Coverage record schemas fail with unsupported-schema errors.
 
 ``tests/flows/fixtures/booley_0_3_0`` holds three invocation directories (``complete``,
 ``interrupted`` and ``coverage``) that Booley 0.3.0's own ``SimulateFlow`` wrote, with only
-the simulator replaced. They are captured data, not test cases: each text file embeds
-its capture's temporary root, replaced by ``/booley-0.3.0-capture``; the lock files,
-run logs and simulator executables were dropped.
+the simulator replaced.
 """
 
 from __future__ import annotations
 
-import json
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from booley.flows.sim.record import codec
-from booley.flows.sim.record.codec import canonical_json_bytes, decode_simulator_bundle
-from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
+from booley.flows.sim import coverage_sqlite, record_layout
+from booley.flows.sim.coverage_reference import (
+    CoverageRecordReferenceError,
+    decode_coverage_record_reference,
+)
+from booley.flows.sim.record import codec, projection
+from booley.flows.sim.record.checkpoint import decode_simulation_checkpoint
+from booley.flows.sim.record.codec import (
+    OlderBooleyRecordError,
+    SimulationRecordIntegrityError,
+    canonical_json_bytes,
+    decode_bundle_build_attempt,
+    decode_bundle_build_result,
+    decode_simulator_bundle,
+)
+from booley.flows.sim.record.projection import ProjectionTrust, decode_simulation_projection
 
-_MANIFEST = "booley.simulation-campaign-manifest/"
-_UNSUPPORTED = "UnsupportedSimulationRecordFormatError"
 _FIXTURES = Path(__file__).parents[1] / "fixtures"
+_RECORD_ID = "12345678-1234-4234-9234-123456789abc"
 
 
 @pytest.fixture
@@ -39,94 +49,144 @@ def copy_older_invocation(version: str, kind: str, reports: Path) -> Path:
     return Path(shutil.copytree(source, reports / "sim" / "1"))
 
 
-def _assert_refused(text: str, schema: str, invocation: Path | None = None) -> None:
-    """The one shape of every refusal: an older Booley, the schema, the directory, nothing corrupt."""
-    assert "was written by an older Booley and is no longer supported" in text
-    assert schema in text
-    if invocation is not None:
-        assert (
-            f"delete the Simulation invocation directory {invocation} and start a fresh run"
-            in text
-        )
-    for corrupt in (
-        "integrity failure",
-        "is invalid",
-        "corrupt",
-        "cannot be read",
-        "unreadable",
-        "missing",
-        "Traceback",
-    ):
-        assert corrupt not in text
-
-
-def _assert_unsupported_type(error: BaseException) -> None:
-    """Older-format refusals inherit OlderBooleyRecordError and never SimulationRecordIntegrityError."""
-    assert type(error).__name__ == _UNSUPPORTED
-    assert isinstance(error, codec.OlderBooleyRecordError)
-    assert "SimulationRecordIntegrityError" not in [t.__name__ for t in type(error).__mro__]
-
-
-def _as_030_manifest(raw: bytes, version: str) -> bytes:
-    """Re-encode a current manifest the way Booley 0.3.0 wrote it: no ``test_runs``."""
-    document = json.loads(raw)
-    document["$schema"] = _MANIFEST + version
-    if version == "v2":
-        document["workload"]["no_waivers"] = True
-    for item in document["work_items"]:
-        item.pop("test_runs", None)
-    return canonical_json_bytes(document)
-
-
-def _rewrite(path: Path, raw: bytes) -> None:
-    path.chmod(0o600)
-    path.write_bytes(raw)
-
-
-@pytest.mark.parametrize("version", ["v1", "v2"])
-def test_a_0_3_0_manifest_is_refused_naming_an_older_booley(version: str) -> None:
-    raw = _as_030_manifest(canonical_json_bytes(_manifest()), version)
-
-    with pytest.raises(ValueError) as excinfo:
-        codec.refuse_retired_document(raw)
-
-    _assert_unsupported_type(excinfo.value)
-    _assert_refused(str(excinfo.value), _MANIFEST + version, None)
-
-
-def test_a_schema_less_projection_cannot_authenticate_a_coverage_record() -> None:
-    from booley.flows.sim.record.projection import decode_simulation_projection
-
-    schema_less = {
+def _projection_payload(schema: str | None) -> dict[str, object]:
+    payload: dict[str, object] = {
         "flow": "sim",
+        "mode": "simulate",
         "target": "sim",
         "target_identity": "::t:0#sim",
+        "passed": True,
+        "inconclusive": False,
+        "tests": [],
+        "simulation_record_id": _RECORD_ID,
         "complete": True,
+        "test_runs": [],
     }
+    if schema is not None:
+        payload["$schema"] = schema
+    if schema == "booley.simulation-projection/v4":
+        payload["simulation_record_manifest"] = {"kind": "simulation_record_manifest"}
+    return payload
 
-    with pytest.raises(ValueError, match="cannot authenticate a Coverage Record"):
-        decode_simulation_projection(schema_less, coverage_expected=True)
 
+@pytest.mark.parametrize("coverage_expected", [False, True])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(None, id="schema_less"),
+        pytest.param("booley.simulation-projection/v3", id="v3"),
+        pytest.param("booley.simulation-projection/v4", id="v4"),
+        pytest.param("booley.simulation-projection/v99", id="unknown"),
+    ],
+)
+def test_a_schema_less_projection_cannot_authenticate_a_coverage_record(
+    schema: str | None, coverage_expected: bool
+) -> None:
+    payload = _projection_payload(schema)
 
-_SNAPSHOT_V2 = "booley.executable-snapshot/v2"
-_PREVIOUS_BUNDLE = "booley.simulator-bundle/v2"
+    with pytest.raises(ValueError, match=r"unsupported Simulation projection \$schema") as excinfo:
+        decode_simulation_projection(payload, coverage_expected=coverage_expected)
+
+    assert not isinstance(excinfo.value, OlderBooleyRecordError)
+    for module, name in (
+        (codec, "_RETIRED_SCHEMAS"),
+        (codec, "UnsupportedSimulationRecordFormatError"),
+        (codec, "raise_if_retired"),
+        (codec, "raise_if_retired_schema"),
+        (codec, "refuse_retired_document"),
+        (record_layout, "refuse_older_manifest_path"),
+        (record_layout, "refuse_older_target_directory"),
+        (record_layout, "refuse_older_nested_path"),
+        (record_layout, "_OLDER_RECORD_DIRECTORY"),
+        (projection, "_V4_PROJECTION_SCHEMA"),
+        (projection, "READABLE_PROJECTION_SCHEMAS"),
+        (projection, "_validate_legacy"),
+        (coverage_sqlite, "_check_retired_schema"),
+        (ProjectionTrust, "TARGET_CONSISTENT_LEGACY"),
+    ):
+        assert not hasattr(module, name)
 
 
 @pytest.mark.parametrize(
-    ("schema", "decode"),
-    [(_PREVIOUS_BUNDLE, decode_simulator_bundle), (_SNAPSHOT_V2, "refuse_retired_document")],
+    ("decode", "expected_type", "pattern"),
+    [
+        pytest.param(
+            lambda: decode_simulator_bundle(
+                canonical_json_bytes({"$schema": "booley.simulator-bundle/v2"})
+            ),
+            SimulationRecordIntegrityError,
+            r"unsupported \$schema 'booley\.simulator-bundle/v2'",
+            id="bundle-v2",
+        ),
+        pytest.param(
+            lambda: decode_simulator_bundle(
+                canonical_json_bytes({"$schema": "booley.simulator-bundle/v99"})
+            ),
+            SimulationRecordIntegrityError,
+            r"unsupported \$schema 'booley\.simulator-bundle/v99'",
+            id="bundle-unknown",
+        ),
+        pytest.param(
+            lambda: decode_bundle_build_attempt(
+                canonical_json_bytes({"$schema": "booley.bundle-build-attempt/v1"})
+            ),
+            SimulationRecordIntegrityError,
+            r"unsupported \$schema 'booley\.bundle-build-attempt/v1'",
+            id="build-attempt-v1",
+        ),
+        pytest.param(
+            lambda: decode_bundle_build_result(
+                canonical_json_bytes({"$schema": "booley.bundle-build-result/v1"})
+            ),
+            SimulationRecordIntegrityError,
+            r"unsupported \$schema 'booley\.bundle-build-result/v1'",
+            id="build-result-v1",
+        ),
+        pytest.param(
+            lambda: decode_simulation_checkpoint({"$schema": "booley.simulation-projection/v99"}),
+            SimulationRecordIntegrityError,
+            r"unsupported simulation\.json \$schema 'booley\.simulation-projection/v99'",
+            id="checkpoint-unknown",
+        ),
+        pytest.param(
+            lambda: decode_simulation_checkpoint(
+                {
+                    "$schema": "booley.simulation-projection/v5",
+                    "checkpoint": {"$schema": "booley.simulation-checkpoint/v99"},
+                }
+            ),
+            SimulationRecordIntegrityError,
+            r"unsupported simulation checkpoint \$schema 'booley\.simulation-checkpoint/v99'",
+            id="checkpoint-inner-unknown",
+        ),
+        pytest.param(
+            lambda: decode_simulation_projection(
+                {
+                    **_projection_payload("booley.simulation-projection/v5"),
+                    "checkpoint": {"$schema": "booley.simulation-checkpoint/v99"},
+                },
+                coverage_expected=False,
+            ),
+            ValueError,
+            r"unsupported Simulation projection checkpoint \$schema "
+            r"'booley\.simulation-checkpoint/v99'",
+            id="projection-checkpoint-unknown",
+        ),
+        pytest.param(
+            lambda: decode_coverage_record_reference(
+                canonical_json_bytes({"$schema": "booley.coverage-record-reference/v99"})
+            ),
+            CoverageRecordReferenceError,
+            r"unsupported Coverage Record reference \$schema "
+            r"'booley\.coverage-record-reference/v99'",
+            id="coverage-ref-unknown",
+        ),
+    ],
 )
-def test_previous_version_documents_are_refused(schema: str, decode) -> None:
-    if isinstance(decode, str):
-        decode = getattr(codec, decode)
-    with pytest.raises(ValueError) as excinfo:
-        decode(canonical_json_bytes({"$schema": schema}))
+def test_previous_version_documents_are_refused(
+    decode: Callable[[], object], expected_type: type[Exception], pattern: str
+) -> None:
+    with pytest.raises(expected_type, match=pattern) as excinfo:
+        decode()
 
-    _assert_unsupported_type(excinfo.value)
-    _assert_refused(str(excinfo.value), schema)
-
-
-@pytest.mark.parametrize("raw", [b"\xff", b"not json", b"[]", b'{"$schema":"booley.x/v1"}'])
-def test_a_snapshot_document_that_is_not_a_retired_format_is_corrupt(raw: bytes) -> None:
-    with pytest.raises(codec.SimulationRecordIntegrityError):
-        codec.refuse_retired_document(raw)
+    assert not isinstance(excinfo.value, OlderBooleyRecordError)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, ClassVar
@@ -29,6 +30,7 @@ from booley.flows.sim.coverage_evidence import decode_coverage_evidence_audit
 from booley.flows.sim.coverage_point_query_contract import CoveragePointQuery
 from booley.flows.sim.coverage_record import CoverageRecord
 from booley.flows.sim.coverage_sqlite import publish_coverage_record
+from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
 from booley.flows.sim.record_reports import target_report_directory
 from booley.flows.terminal_progress import sanitize
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS, McpToolResult
@@ -378,12 +380,20 @@ def analyze_coverage_record(
         (target_dir / "simulation.json").write_text(
             json.dumps(
                 {
+                    "$schema": SIMULATION_PROJECTION_SCHEMA,
                     "flow": "sim",
+                    "mode": "simulate",
                     "complete": True,
+                    "passed": True,
+                    "inconclusive": False,
+                    "tests": [],
+                    "test_runs": [],
+                    "simulation_record_id": str(uuid.uuid4()),
                     "target": coverage_record.target.selector,
                     "target_identity": coverage_record.target.identity,
                     "collection": coverage_record.collection["status"],
                     "evaluation": coverage_record.evaluation["status"],
+                    "coverage_record": "coverage.json",
                 }
             ),
             encoding="utf-8",

@@ -18,22 +18,17 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.sim.coverage_analysis_input import read_coverage_record
-from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
+from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError, read_coverage_record
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import collect_pre_sim_firings
-from booley.flows.sim.record.codec import SimulationRecordIntegrityError
+from booley.flows.sim.record.codec import OlderBooleyRecordError, SimulationRecordIntegrityError
 from booley.flows.sim.record.resume import validate_resume_manifest
 from booley.flows.sim.request import SimRequest
-from tests.flows.sim.test_simulation_record_names import _OLD_MANIFEST, _at_record_layout
+from tests.flows.sim.test_simulation_record_names import _at_record_layout
 from tests.flows.sim.test_simulation_record_resume_diagnostics import (
     _interrupted_simulation_record,
 )
-from tests.flows.sim.test_simulation_record_unsupported_formats import (
-    _assert_refused,
-    _assert_unsupported_type,
-    copy_older_invocation,
-)
+from tests.flows.sim.test_simulation_record_unsupported_formats import copy_older_invocation
 from tests.flows.sim.test_simulation_record_unsupported_formats import reports as _reports_fixture
 
 # The report-root fixture of the Part 1 tests, collected here under the same name.
@@ -120,10 +115,10 @@ def test_resume_from_a_record_with_an_executable_snapshot_is_refused_before_any_
     )
 
     assert result.exit_code == 2
-    assert (
-        "Simulation projection booley.simulation-projection/v3 was written by an older Booley"
-        in result.outcome.report_text
+    assert "unsupported simulation.json $schema 'booley.simulation-projection/v3'" in (
+        result.outcome.report_text
     )
+    assert "older Booley" not in result.outcome.report_text
     # The refusal reads the record only: it neither changes it nor starts a new one.
     assert _tree(original) == before
     assert not list(reports_root.glob("sim/2/**/simulation.json"))
@@ -138,7 +133,7 @@ def test_resume_from_a_record_with_an_executable_snapshot_is_refused_before_any_
         ("0.4.0", "interrupted", False),
         ("0.4.0", "coverage", False),
         ("0.3.0", "interrupted", False),
-        # Renamed to the Record layout, so only the manifest schema refuses it.
+        # Renamed to the Record layout, so 0.5 record/manifest.json refusal applies.
         ("0.4.0", "interrupted", True),
         ("0.4.0", "coverage", True),
     ],
@@ -147,11 +142,9 @@ def test_resume_from_an_older_layout_manifest_is_refused_before_any_work(
     tmp_path: Path, reports: Path, version: str, kind: str, relayout: bool
 ) -> None:
     invocation = copy_older_invocation(version, kind, reports)
-    refused_name = _marker(kind)
     manifest = _manifest_of(invocation, kind)
     if relayout:
         _at_record_layout(invocation)
-        refused_name = _OLD_MANIFEST
         manifest = invocation / "targets" / _TARGET[kind] / "record" / "manifest.json"
     before = _tree(invocation)
 
@@ -160,7 +153,10 @@ def test_resume_from_an_older_layout_manifest_is_refused_before_any_work(
     )
 
     assert result.exit_code == 2
-    _assert_refused(result.outcome.report_text, refused_name, invocation)
+    if relayout:
+        assert "record/manifest.json" in result.outcome.report_text
+    else:
+        assert "must name one exact targets/<Target>/simulation.json" in result.outcome.report_text
     assert not (reports / "sim" / "2").exists()
     assert _tree(invocation) == before
 
@@ -172,37 +168,42 @@ def test_coverage_entry_points_refuse_an_older_layout(reports: Path) -> None:
     invocation = copy_older_invocation("0.4.0", "coverage", reports)
     coverage_json = invocation / "targets" / "sim_0" / "coverage.json"
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(CoverageAnalysisError) as excinfo:
         read_coverage_record(coverage_json)
 
-    # The 0.4.0 reference is refused by its schema before its nested path is read.
-    _assert_refused(
-        str(excinfo.value),
-        "Coverage Campaign reference booley.coverage-campaign-reference/v1",
-        invocation,
-    )
-    assert "fully pruned" not in str(excinfo.value)
-    # The refusal is not called a corrupt reference.
-    assert not isinstance(excinfo.value, CoverageRecordReferenceError)
+    assert "COV_SCHEMA_VERSION_UNSUPPORTED" in str(excinfo.value)
+    assert "booley.coverage-campaign-reference/v1" in str(excinfo.value)
+    assert "older Booley" not in str(excinfo.value)
 
 
 # --- AC4: the old names are not aliases --------------------------------------------------
 
 
 def test_the_old_directory_names_are_not_aliases(reports: Path) -> None:
+    from booley.flows.sim import record_layout
+    from booley.flows.sim.record import codec
+
     older = copy_older_invocation("0.4.0", "complete", reports)
     older_manifest = _manifest_of(older, "complete")
 
-    # Readers of a manifest path or a Target's report refuse the old name as an older Booley's.
     for read in (
         lambda: validate_resume_manifest(older_manifest, project_root=reports),
         lambda: collect_pre_sim_firings(older_manifest),
         lambda: collect_pre_sim_firings(older_manifest.parents[1] / "simulation.json"),
     ):
-        with pytest.raises(ValueError) as refused:
+        with pytest.raises(SimulationRecordIntegrityError) as refused:
             read()
-        _assert_unsupported_type(refused.value)
-        _assert_refused(str(refused.value), _marker("complete"), older)
+        assert not isinstance(refused.value, OlderBooleyRecordError)
+        assert "older Booley" not in str(refused.value)
+
+    for module, name in (
+        (record_layout, "refuse_older_manifest_path"),
+        (record_layout, "refuse_older_target_directory"),
+        (record_layout, "refuse_older_nested_path"),
+        (codec, "UnsupportedSimulationRecordFormatError"),
+        (codec, "_RETIRED_SCHEMAS"),
+    ):
+        assert not hasattr(module, name)
 
 
 @pytest.mark.parametrize(
