@@ -50,6 +50,7 @@ from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
+from tests.flows.work_root_lease_support import is_work_root_leased
 from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
@@ -2238,8 +2239,7 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
     def resolve(handle, *, build_root, **kwargs):
         nonlocal corrupted
         if Path(handle.project_root).resolve() == tmp_path.resolve():
-            with edam_layer.try_work_root_lease(work_root) as probe:
-                candidate_calls.append((Path(build_root), probe is None))
+            candidate_calls.append((Path(build_root), is_work_root_leased(work_root)))
         elif not corrupted:
             corrupted = True
             (tmp_path / "rtl" / "top.sv").write_bytes(v2_rtl)
