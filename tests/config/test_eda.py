@@ -55,7 +55,7 @@ def test_eda_loader_absent_and_malformed_documents(document):
 
 def test_readers_preserve_different_malformed_document_behavior(document, caplog):
     document.write_text("[broken")
-    assert settings.load_submodule_config(document.parents[2]) == settings.SubmoduleConfig()
+    assert settings._load_booley_toml(document.parents[2]) == {}
     assert "Failed to load" in caplog.text
     with pytest.raises(tomllib.TOMLDecodeError):
         project_config.project_name()
@@ -63,11 +63,7 @@ def test_readers_preserve_different_malformed_document_behavior(document, caplog
 
 @pytest.mark.parametrize(
     "reader",
-    [
-        eda.load_eda_config,
-        settings.load_submodule_config,
-        lambda _root: project_config.project_name(),
-    ],
+    [eda.load_eda_config, settings._load_booley_toml, lambda _root: project_config.project_name()],
     ids=["eda", "settings", "project"],
 )
 @pytest.mark.parametrize(
@@ -119,7 +115,9 @@ def test_host_policy_is_only_applied_by_eda_loaders(document, monkeypatch):
 
     monkeypatch.setattr(configuration, "sys", SimpleNamespace(platform="win32"))
     assert eda.load_eda_config(document.parents[1]) == {"vivado": eda.EdaConfig("vivado", "host")}
-    assert settings.load_submodule_config(document.parents[1]) == settings.SubmoduleConfig()
+    assert settings._load_booley_toml(document.parents[2]) == {
+        "eda": {"vivado": {"provisioning": "host"}}
+    }
     assert project_config.project_name() == "rtl_project"
     for loader in (configuration.load_eda_config, public_eda.load_eda_config):
         with pytest.raises(eda.EdaConfigError, match="unsupported on Windows") as raised:
@@ -190,7 +188,7 @@ def test_config_readers_read_the_target_project(
     "reader",
     [
         eda.load_eda_config,
-        settings.load_submodule_config,
+        settings._load_booley_toml,
         lambda _root: project_config.project_name(),
         project_config.project_name,
         shared_infra.load_rtl_config,
@@ -229,7 +227,7 @@ def test_retired_protected_inputs_is_refused_by_project_loaders(
     "reader",
     [
         eda.load_eda_config,
-        settings.load_submodule_config,
+        settings._load_booley_toml,
         lambda _root: project_config.project_name(),
         project_config.project_name,
         shared_infra.load_rtl_config,

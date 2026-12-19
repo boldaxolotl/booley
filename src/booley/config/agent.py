@@ -185,10 +185,10 @@ def required_agent_clis(models: object) -> frozenset[str]:
 class SandboxConfig:
     """Sandbox configuration parsed from booley.toml [sandbox].
 
-    ADR 0028: Booley is container-only — everything runs inside the one
-    Sandbox (devcontainer), so there are no per-Flow containers to
-    size or route. ``memory`` is the single container memory limit fed into
-    the generated devcontainer; the empty default means "no explicit limit"
+    Booley is container-only — everything runs inside the one Sandbox
+    (devcontainer), so there are no per-Flow containers to size or route.
+    ``memory`` is the single container memory limit fed into the generated
+    devcontainer; the empty default means "no explicit limit"
     until a project opts in via ``[sandbox] memory = "8g"`` (ADR 0087).
     """
 

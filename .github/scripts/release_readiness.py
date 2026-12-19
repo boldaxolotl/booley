@@ -28,6 +28,7 @@ from booley.core.timefmt import rfc3339_from_datetime
 from booley.runtime.changelog import StableVersion, parse_stable_version
 
 _MAX_SCHEDULED_AGE = timedelta(hours=26)
+REPOSITORY = "boldaxolotl/booley"
 COMMIT = re.compile(r"[0-9a-f]{40}")
 CONCLUSION = re.compile(r"[a-z_]+")
 PREFIX = "evidence record: "

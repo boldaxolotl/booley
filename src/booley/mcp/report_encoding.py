@@ -11,10 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Mapping
 from typing import Any
-
-from booley.flows.endpoint_reporting import report_text_shown_in_streams
 
 logger = logging.getLogger(__name__)
 _DEFAULT_MAX_STDOUT_BYTES = 12_000
@@ -274,6 +271,17 @@ def _append_stream_section(
     return shown, truncated
 
 
+def _stream_shows_report(blob: str, text: str, *, leading_truncated: bool = False) -> bool:
+    """Return whether *text* appears in *blob* as a contiguous slice of whole lines."""
+    needle = text.lstrip("\r\n").rstrip().splitlines()
+    if not needle:
+        return False
+    haystack = blob.splitlines()
+    start = 1 if leading_truncated else 0
+    limit = len(haystack) - len(needle) + 1
+    return any(haystack[i : i + len(needle)] == needle for i in range(start, limit))
+
+
 def _append_report_section(
     parts: list[str],
     report: dict[str, Any] | None,
@@ -287,18 +295,17 @@ def _append_report_section(
     if not report:
         return
     detail = report.get("detail")
-    detail_map = detail if isinstance(detail, Mapping) else None
     report_lines = []
     for field in ("status", "summary", "errors", "report_text"):
         if field not in report:
             continue
-        if field == "report_text" and report_text_shown_in_streams(
-            str(report[field]),
-            detail_map,
-            shown_stdout=shown_stdout,
-            stdout_truncated=stdout_truncated,
-            shown_stderr=shown_stderr,
-            stderr_truncated=stderr_truncated,
+        if field == "report_text" and (
+            _stream_shows_report(
+                shown_stdout, str(report[field]), leading_truncated=stdout_truncated
+            )
+            or _stream_shows_report(
+                shown_stderr, str(report[field]), leading_truncated=stderr_truncated
+            )
         ):
             continue
         report_lines.append(f"{field}: {report[field]}")

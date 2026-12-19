@@ -262,7 +262,7 @@ def test_submodule_checkout_failure_is_an_infrastructure_error(
 
 
 def test_stealth_cores_copied_into_worktree(tmp_path: Path) -> None:
-    """ADR 0036 stealth cores live in the git-excluded ``.booley/``,
+    """Stealth cores live in the git-excluded ``.booley/``,
     so a bare checkout has none — the helper must mirror them in, or a
     stealth-only project's baseline run would scan zero cores."""
     _init_repo(tmp_path)
@@ -282,7 +282,7 @@ def test_stealth_cores_copied_into_worktree(tmp_path: Path) -> None:
 
 def _stealth_core_linking_to_rtl(repo: Path, link_name: str = "rtl") -> Path:
     """A stealth core dir whose fileset reaches repo-root ``rtl/`` via a
-    core-relative resolution link (ADR 0036). Returns the link path."""
+    core-relative resolution link. Returns the link path."""
     core_dir = repo / ".booley" / "config" / "cores" / "ip"
     core_dir.mkdir(parents=True)
     (core_dir / "top.core").write_text("CAPI=2:\nname: x:ip:top:1.0\n", encoding="utf-8")
@@ -364,9 +364,9 @@ def test_symlink_outside_the_project_is_left_verbatim(tmp_path: Path, monkeypatc
 
 
 def test_link_into_the_state_dir_follows_the_live_tree(tmp_path: Path) -> None:
-    """ADR 0036 blesses ``cores/worktrees -> ../worktrees`` (a core pinning a
-    frozen checkout). ``.booley/`` is git-excluded, so no checkout has
-    one — the link must keep naming the LIVE Booley Directory instead of dangling."""
+    """``cores/worktrees -> ../worktrees`` (a core pinning a frozen checkout)
+    lives in the git-excluded ``.booley/``, so no checkout has one — the link
+    must keep naming the LIVE Booley Directory instead of dangling."""
     _init_repo(tmp_path)
     frozen = tmp_path / ".booley" / "common" / "worktrees" / "pinned"
     frozen.mkdir(parents=True, exist_ok=True)

@@ -2444,7 +2444,7 @@ def test_cocotb_target_runs_the_cocotb_run_half_over_the_whole_suite(
     assert work.eda_tool == "verilator"
     assert Path(work.build_dir).parts[-2:] == ("builds", "baseline")
     assert work.cocotb_seed == 1  # the Target declares no seed: the Flow default
-    # Sentinels do not apply to Cocotb Targets (ADR 0034 decision 6).
+    # Sentinels do not apply to Cocotb Targets.
     assert not work.pass_sentinels and not work.fail_sentinels
 
 

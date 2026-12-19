@@ -20,7 +20,7 @@ from booley.audit.diagnostic_results import Severity
 from booley.harness import doctor
 from booley.runtime import agents as runtime_agents
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
-from tests.diagnostic_helpers import _Rec, _record_environment
+from tests.diagnostic_helpers import _Rec
 from tests.harness.doctor_environment_support import place_in_hand_written_sandbox
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import finding_messages, run_doctor, write_project
@@ -189,9 +189,9 @@ class _FakeDist:
 @pytest.mark.parametrize(
     ("installed", "dist_name", "expected"),
     [
-        ({"booley"}, "booley", ("fail", "booley-rtl` is not installed at all", "0.0.9")),
-        ({"booley", "booley-rtl"}, "booley-rtl", ("fail", "both `booley`", "shadow")),
-        (set(), "booley-rtl", ("pass",)),
+        ({"booley"}, "booley", (Severity.FAIL, "booley-rtl` is not installed at all", "0.0.9")),
+        ({"booley", "booley-rtl"}, "booley-rtl", (Severity.FAIL, "both `booley`", "shadow")),
+        (set(), "booley-rtl", (Severity.PASS,)),
     ],
     ids=["legacy-only", "both-shadowing", "current-only"],
 )
@@ -210,8 +210,6 @@ def test_legacy_distribution_audit(monkeypatch, installed, dist_name, expected):
             version="1.0.0", origin=VersionOrigin.DISTRIBUTION, distribution_name=dist_name
         ),
     )
-    rec = _Rec()
-    _record_environment(host_environment.audit_legacy_distribution(), passed=rec.p, failed=rec.f)
-    [(kind, message)] = rec.events
-    assert kind == expected[0]
-    assert all(text in message for text in expected[1:])
+    finding = host_environment.audit_legacy_distribution()
+    assert finding.severity is expected[0]
+    assert all(text in finding.message for text in expected[1:])

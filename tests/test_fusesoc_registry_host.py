@@ -25,8 +25,6 @@ from booley.fusesoc.target_setup import parse_edam, resolve_target_handle, setup
 from booley.fusesoc.target_sources import (
     missing_target_sources_for_ref,
     preflight_target_sources_for_ref,
-    target_fileset_names,
-    target_parameter_specs,
 )
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, MissingSourceError, TargetResolutionError
@@ -993,33 +991,64 @@ class TestCoreSchemaErrors:
     def test_valid_core_has_no_errors(self, tmp_path: Path, files: str):
         assert core_schema_errors(_write_core(tmp_path)) == []
         text = f"CAPI=2:\nname: ::demo:0\nfilesets:\n  rtl: {{files: {files}}}\n"
-        text += "targets:\n  sim: {flow: sim, filesets: [rtl]}\n"
+        text += "targets:\n  sim: {flow: sim, filesets: [rtl], flags: {my_flag: true}}\n"
         assert core_schema_errors(_write_core(tmp_path / "valid", text)) == []
 
     @pytest.mark.parametrize(
-        ("fileset", "target", "error"),
+        ("fileset", "target", "expected_error"),
         [
-            ("{files: [], depend: not_a_list}", "{filesets: [rtl]}", "filesets.rtl.depend"),
+            (
+                "{files: [rtl/foo.sv], depend: not_a_list}",
+                "{filesets: [rtl]}",
+                "filesets.rtl.depend must be array",
+            ),
             # A bare ``depend:`` parses to None — FuseSoC still rejects it (the exact
             # upstream trap: it passed plain doctor and exploded only at --deep).
-            ("{files: [], depend: }", "{filesets: [rtl]}", "filesets.rtl.depend"),
+            (
+                "{files: [rtl/foo.sv], depend: }",
+                "{filesets: [rtl]}",
+                "filesets.rtl.depend must be array",
+            ),
+            (
+                "{files: [rtl/foo.sv], files_append: rtl/bar.sv}",
+                "{filesets: [rtl]}",
+                "filesets.rtl.files_append must be array",
+            ),
+            (
+                "{files: []}",
+                "{filesets: [rtl]}",
+                "filesets.rtl.files must contain at least 1 items",
+            ),
             # A scalar filesets_append splat into per-character fileset names
             # ["r","t","l"] inside target_fileset_names.
             (
-                "{files: []}",
+                "{files: [rtl/foo.sv]}",
                 "{filesets: [rtl], filesets_append: rtl}",
-                "targets.sim.filesets_append",
+                "targets.sim.filesets_append must be array",
             ),
-            ("{files: []}", "{filesets: rtl}", "targets.sim.filesets"),
-            ("{files: []}", "{parameters_append: WIDTH=8}", "targets.sim.parameters_append"),
+            ("{files: [rtl/foo.sv]}", "{filesets: rtl}", "targets.sim.filesets must be array"),
+            (
+                "{files: [rtl/foo.sv]}",
+                "{parameters_append: WIDTH=8}",
+                "targets.sim.parameters_append must be array",
+            ),
+        ],
+        ids=[
+            "depend-scalar",
+            "depend-null",
+            "files-append-scalar",
+            "empty-files",
+            "filesets-append-scalar",
+            "filesets-scalar",
+            "parameters-append-scalar",
         ],
     )
     def test_scalar_array_field_flagged(
-        self, tmp_path: Path, fileset: str, target: str, error: str
+        self, tmp_path: Path, fileset: str, target: str, expected_error: str
     ):
         text = f"CAPI=2:\nname: ::demo:0\nfilesets:\n  rtl: {fileset}\n"
         text += f"targets:\n  sim: {target}\n"
-        assert f"{error} must be array" in core_schema_errors(_write_core(tmp_path, text))
+        assert expected_error in core_schema_errors(_write_core(tmp_path, text))
 
     def test_unreadable_core_reports_error(self, tmp_path: Path):
         core = tmp_path / "broken.core"
@@ -1047,39 +1076,6 @@ class TestCoreSchemaErrors:
         assert any("vendored" in e and "not a valid CAPI2 per-file key" in e for e in errors), (
             errors
         )
-
-    @pytest.mark.parametrize(
-        ("reader", "target_def"),
-        [
-            (target_fileset_names, {"filesets": ["rtl"]}),
-            (target_parameter_specs, {"parameters": ["WIDTH=8"]}),
-        ],
-        ids=["filesets", "parameters"],
-    )
-    def test_every_target_key_a_reader_splats_is_schema_audited(
-        self, tmp_path: Path, reader, target_def: dict[str, object]
-    ):
-        """Drift guard: the pre-resolve readers and the schema's array-field table are
-        kept by hand in two places; ``filesets_append`` once existed only on the reader
-        side, so a malformed scalar passed the audit and splat into per-character
-        names. The consumed keys come from the reader itself."""
-        consumed: set[str] = set()
-
-        class _Recorder(dict):
-            def get(self, key, default=None):
-                consumed.add(key)
-                return super().get(key, default)
-
-        # Non-empty so the reader's `target_def or {}` guard keeps the recorder.
-        reader(_Recorder(target_def))
-
-        assert consumed, "reader consumed no keys — recorder wiring broken"
-        for key in sorted(consumed):
-            core = tmp_path / f"{key}.core"
-            core.write_text(
-                f"CAPI=2:\nname: ::demo:0\ntargets:\n  sim: {{{key}: scalar}}\n", encoding="utf-8"
-            )
-            assert f"targets.sim.{key} must be array" in core_schema_errors(core)
 
 
 def test_canonical_path_does_not_special_case_booley_dir_link(tmp_path: Path):

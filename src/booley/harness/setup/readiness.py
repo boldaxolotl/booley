@@ -20,7 +20,6 @@ from typing import Any
 import booley
 from booley.audit import (
     agent_schema,
-    config_common,
     core_tree_inspection,
     flow_schema,
     host_environment,
@@ -145,28 +144,10 @@ def inspect_installation() -> DiagnosticReport:
     """Check the running Python version and the installed Booley package."""
     report = Findings()
     version = sys.version_info
-    add_environment_finding(
-        host_environment.audit_python_version((version.major, version.minor), MIN_PY), report
-    )
+    report.add(host_environment.audit_python_version((version.major, version.minor), MIN_PY))
     report.pass_(f"booley package v{booley.__version__}")
-    add_environment_finding(host_environment.audit_legacy_distribution(), report)
+    report.add(host_environment.audit_legacy_distribution())
     return report.report()
-
-
-def add_environment_finding(
-    finding: host_environment.EnvironmentFinding, report: Findings
-) -> None:
-    """Add one environment audit finding to *report* at its own severity."""
-    severity = finding.severity
-    if severity is host_environment.EnvironmentSeverity.PASS:
-        report.pass_(finding.message)
-    elif severity is host_environment.EnvironmentSeverity.SKIP:
-        report.skip(finding.message)
-    elif severity is host_environment.EnvironmentSeverity.FAIL:
-        report.fail(finding.message, finding.fix)
-    else:
-        assert finding.check_id is not None
-        report.warn(finding.message, finding.fix, check_id=finding.check_id)
 
 
 def inspect_line_endings(request: LineEndingInspectionRequest) -> DiagnosticReport:
@@ -670,13 +651,11 @@ def _validate_booley_toml(
     data: dict[str, Any], booley_dir: Path, report: Findings, init_checkout: Path | None = None
 ) -> bool:
     """Validate the project-level booley.toml schema used by doctor."""
-    if not _add_config_audit(project_schema.audit_eda_config(data), report):
+    eda = project_schema.audit_eda_config(data)
+    report.extend(eda)
+    if eda.health.fail_count:
         return False
-    valid = _add_config_audit(project_schema.audit_project_table(data), report)
     init = runtime_context.booley_init_command(init_checkout)
-    valid &= _add_config_audit(agent_schema.audit_agent_table(data, init=init), report)
-    valid &= _add_config_audit(agent_schema.audit_models_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_feedback_table(data), report)
     from booley.mcp.registry import discover_mcp_tools
 
     endpoints = discover_mcp_tools(
@@ -684,19 +663,26 @@ def _validate_booley_toml(
     )
     flows = {endpoint.name for endpoint in endpoints if endpoint.kind == "flow"}
     specialists = {endpoint.name for endpoint in endpoints if endpoint.kind == "specialist"}
-    valid &= _add_config_audit(
-        flow_schema.audit_flow_tables(data, _REQUIRED_FLOW_TABLES, flow_names=flows), report
+    tables = DiagnosticReport.merge(
+        project_schema.audit_project_table(data),
+        agent_schema.audit_agent_table(data, init=init),
+        agent_schema.audit_models_table(data),
+        project_schema.audit_feedback_table(data),
+        flow_schema.audit_flow_tables(data, _REQUIRED_FLOW_TABLES, flow_names=flows),
+        project_schema.audit_sandbox_table(data),
+        project_schema.audit_jobs_table(data),
+        project_schema.audit_submodules_table(data),
+        project_schema.audit_coverage_table(data),
+        project_schema.audit_retention_table(data),
+        project_schema.audit_ignored_settings(data),
+        project_schema.audit_known_tables(data),
+        project_schema.audit_features_table(data),
+        project_schema.audit_synth_waivers_table(data),
     )
-    valid &= _add_config_audit(project_schema.audit_sandbox_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_jobs_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_submodules_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_coverage_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_retention_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_ignored_settings(data), report)
-    valid &= _add_config_audit(project_schema.audit_known_tables(data), report)
-    valid &= _add_config_audit(project_schema.audit_features_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_synth_waivers_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_specialist_table(data, specialists), report)
+    report.extend(tables)
+    specialist_audit = project_schema.audit_specialist_table(data, specialists)
+    report.extend(specialist_audit)
+    valid = tables.health.fail_count == 0 and specialist_audit.health.fail_count == 0
     # Source RTL/TB layout is validated from the .core tags:[tb] partition (see
     # _run_core_checks → sim_target_has_untagged_tb), not a booley.toml
     # [sources.*] table — those fields were retired (ADR 0026 follow-through).
@@ -705,20 +691,6 @@ def _validate_booley_toml(
         report.fail(f"Booley Directory missing: {booley_dir}", runtime_context.booley_init_hint())
         valid = False
     return valid
-
-
-def _add_config_audit(audit: config_common.ConfigTableAudit, report: Findings) -> bool:
-    for finding in audit.findings:
-        if finding.severity is config_common.ConfigFindingSeverity.PASS:
-            report.pass_(finding.message)
-        elif finding.severity is config_common.ConfigFindingSeverity.FAIL:
-            report.fail(finding.message, finding.fix)
-        else:
-            assert finding.check_id is not None
-            report.warn(
-                finding.message, finding.fix, check_id=finding.check_id, subject=finding.subject
-            )
-    return audit.is_valid
 
 
 def _check_agents_md(project: ProjectAudit, report: Findings) -> None:

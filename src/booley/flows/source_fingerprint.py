@@ -1,7 +1,7 @@
 """Source SHA fingerprinting — hash RTL/TB sources to detect staleness.
 
 Enumerates the RTL/TB sources straight from the project's ``.core`` filesets
-(the ``tags:[tb]`` partition, ADR 0026 follow-through) and produces a
+(the ``tags:[tb]`` partition) and produces a
 conservative SHA-256 fingerprint of exactly those declared files. The
 development state stores this fingerprint so acceptance can detect whether
 sources changed since a criterion was met. A pre-migration project with no

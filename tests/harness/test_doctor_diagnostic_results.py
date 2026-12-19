@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from booley.audit import host_environment
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.config.host_config import SandboxHostPolicy
 from booley.core.host_shell import quote_arg
 from booley.harness import auto_doctor, doctor, host_diagnostics
@@ -83,11 +83,7 @@ def _use_real_host_checks(monkeypatch, root, booley_dir, bootstrap_result):
         host_diagnostics.bootstrap, "reconcile_bootstrap", lambda _intent: bootstrap_result
     )
     monkeypatch.setattr(
-        host_environment,
-        "probe_host_clock",
-        lambda: host_environment.EnvironmentFinding(
-            host_environment.EnvironmentSeverity.SKIP, "offline"
-        ),
+        host_environment, "probe_host_clock", lambda: DiagnosticFinding(Severity.SKIP, "offline")
     )
     return calls
 
@@ -570,7 +566,7 @@ FuseSoC .core checks
   ✗  FuseSoC recursive symlinks: 1 link resolves to ancestor <root> (lib00/self)
      → add a FUSESOC_IGNORE marker in each link's containing directory or an enclosing subtree (excludes all cores there); ensure markers are present in worktrees too, or remove the links
     recursive symlink lib00/self: directory link resolves to ancestor <root>
-  ✗  .core schema design.core: filesets.tb.depend must be array
+  ✗  .core schema design.core: filesets.tb.depend must be array — FuseSoC ignores this whole .core, so none of its Targets resolve
      → fix the .core — FuseSoC's CAPI2 schema requires this (caught here so it does not only surface under --deep)
   ✗  .core schema sec.core: parameters.width.datatype must be one of ['bool', 'file', 'int', 'real', 'str'] — FuseSoC ignores this whole .core, so none of its Targets resolve
      → fix the .core — FuseSoC's CAPI2 schema requires this (caught here so it does not only surface under --deep)

@@ -1539,8 +1539,9 @@ def _run_sandbox_payload_checks(
     )
     # The RISC-V flavor bakes its marker into the image's environment, so it is ours too.
     flavor = os.environ.get("BOOLEY_SANDBOX_FLAVOR")
-    findings = eda_environment.audit_riscv_toolchain_in_place(flavor, run=run_captured_bounded)
-    _report_eda_findings(findings, reporter.pass_, reporter.fail_)
+    reporter.diagnostics(
+        eda_environment.audit_riscv_toolchain_in_place(flavor, run=run_captured_bounded)
+    )
 
 
 ContainerCheck = Callable[..., None]
@@ -1605,17 +1606,6 @@ def _run_container_tool_checks(
             ["cocotb-config", "--version"],
             "sandbox image predates cocotb support — rebuild the sandbox image",
         )
-
-
-def _report_eda_findings(
-    findings: tuple[eda_environment.EdaEnvironmentFinding, ...], _pass: Check, _fail: Fail
-) -> None:
-    """Render EDA environment findings as PASS or FAIL lines."""
-    for finding in findings:
-        if finding.severity is eda_environment.EdaFindingSeverity.PASS:
-            _pass(finding.message)
-        else:
-            _fail(finding.message, finding.fix)
 
 
 def _inspect_sandbox_runtime_inside(

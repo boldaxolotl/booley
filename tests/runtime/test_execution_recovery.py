@@ -30,7 +30,6 @@ from booley.runtime.execution_records import (
     ExecutionPaths,
     execution_paths,
     read_json,
-    write_attachment_heartbeat,
 )
 
 # private (_matches_execution): the /proc scan hard-codes /proc, so no public entry point can be
@@ -151,7 +150,6 @@ def test_recovers_execution_after_supervisor_is_killed(
     descendant_pid_file = tmp_path / "descendant.pid"
     monkeypatch.delenv(RUNTIME_EXECUTION_ENV, raising=False)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    write_attachment_heartbeat(paths, generation=1)
     # Kept on Popen: the test kills the supervisor and waits on it itself.
     supervisor = start_supervisor_with_detached_descendant(
         booley_dir, execution_id, descendant_pid_file
@@ -182,6 +180,8 @@ def test_recovers_execution_after_supervisor_is_killed(
         assert terminal["terminal_cause"] == "orphan_recovered"
     finally:
         try:
+            if supervisor.stdin is not None and not supervisor.stdin.closed:
+                supervisor.stdin.close()
             supervisor.kill()  # does nothing once the test has reaped it
             supervisor.wait(timeout=_PROCESS_TIMEOUT_SECONDS)
         finally:

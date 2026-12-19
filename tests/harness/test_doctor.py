@@ -38,7 +38,7 @@ from booley.evidence.measurement_runs import resolve_measurement_key
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.sim.execution import stale_outputs
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc import target_inspection
+from booley.fusesoc import core_schema
 from booley.harness import (
     developer_probe,
     doctor,
@@ -57,6 +57,7 @@ from booley.measurement.run_store import MeasurementStore
 from booley.presentation import colors
 from booley.runtime import agents as runtime_agents
 from booley.runtime import auth_token, doctor_stamp, sandbox_apply, sandbox_spec
+from booley.runtime.commit_export import configured_submodule_paths
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.job_slots import JobLabel
 from booley.runtime.pid import capture_process_identity
@@ -1134,9 +1135,13 @@ class TestKnownTablesMatchLiveConfig:
         }
         assert unknown == {}, f"live booley.toml tables doctor calls ignored: {unknown}"
 
-    def test_submodule_table_is_read_by_python_setup(self):
-        tables = _tables_read_by_production_code()
-        assert "submodules" in tables
+    def test_submodule_table_read_by_commit_export_is_recognized(self, tmp_path):
+        """The commit export reads ``[submodules]`` in a form the scanner above misses."""
+        config = tmp_path / "booley.toml"
+        config.write_text('[submodules]\npaths = ["vendor/ip"]\n', encoding="utf-8")
+
+        assert configured_submodule_paths(config) == ("vendor/ip",)
+        assert "submodules" in project_schema.KNOWN_BOOLEY_TOML_TABLES
 
     @pytest.mark.parametrize("asic", [True, False])
     @pytest.mark.parametrize("fpga_part", [None, "xc7a35tcpg236-1"])
@@ -3120,7 +3125,7 @@ def test_doctor_reuses_one_target_source_inspector(
     refs = {handle.name: handle for handle in catalog.list()}
     managers: list[object] = []
     resolutions = 0
-    real_manager = target_inspection.CoreManager
+    real_manager = core_schema.IgnoringCoreManager
     real_get_depends = real_manager.get_depends
 
     def counting_manager(*args, **kwargs):
@@ -3133,7 +3138,7 @@ def test_doctor_reuses_one_target_source_inspector(
         resolutions += 1
         return real_get_depends(self, *args, **kwargs)
 
-    monkeypatch.setattr(target_inspection, "CoreManager", counting_manager)  # boundary: FuseSoC
+    monkeypatch.setattr(core_schema, "IgnoringCoreManager", counting_manager)  # boundary: FuseSoC
     monkeypatch.setattr(real_manager, "get_depends", counting_get_depends)
 
     # Private: it counts CoreManager instances and dependency resolutions per

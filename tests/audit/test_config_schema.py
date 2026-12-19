@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from booley.audit import agent_schema, config_common, flow_schema, project_schema
+from booley.audit import agent_schema, flow_schema, project_schema
+from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.config import flow_enablement, jobs
 from booley.config.host_config import host_config_path
 
@@ -47,9 +48,9 @@ def test_retired_lexer_and_pre05_refusal_blocks_are_removed() -> None:
 def test_unknown_top_level_tables_fail_validation(table: str) -> None:
     audit = project_schema.audit_known_tables({table: {}})
 
-    assert not audit.is_valid
+    assert audit.health.fail_count > 0
     (finding,) = audit.findings
-    assert finding.severity is config_common.ConfigFindingSeverity.FAIL
+    assert finding.severity is Severity.FAIL
     assert finding.message == f"booley.toml has unknown top-level table/key [{table}]"
     assert finding.fix == f"delete [{table}] from booley.toml"
 
@@ -158,30 +159,25 @@ def test_unknown_section_keys_fail_validation(
     }
     audit = auditors[audit_name](data)
 
-    assert not audit.is_valid
-    fails = [
-        f.message for f in audit.findings if f.severity is config_common.ConfigFindingSeverity.FAIL
-    ]
+    assert audit.health.fail_count > 0
+    fails = [f.message for f in audit.findings if f.severity is Severity.FAIL]
     assert any(expected_fragment in msg for msg in fails), fails
 
 
 def test_project_metadata_is_advisory_and_preserves_warning_identity() -> None:
     audit = project_schema.audit_project_table({"project": {"name": "  "}})
 
-    assert audit.is_valid
-    assert [finding.severity for finding in audit.findings] == [
-        config_common.ConfigFindingSeverity.WARN
-    ]
+    assert audit.health.fail_count == 0
+    assert [finding.severity for finding in audit.findings] == [Severity.WARN]
     assert {finding.check_id for finding in audit.findings} == {"config.project-metadata"}
 
 
 def test_valid_project_name_produces_pass_finding() -> None:
     project = project_schema.audit_project_table({"project": {"name": "demo"}})
 
+    assert isinstance(project, DiagnosticReport)
     assert project.findings == (
-        config_common.ConfigFinding(
-            config_common.ConfigFindingSeverity.PASS, "booley.toml [project].name set"
-        ),
+        DiagnosticFinding(Severity.PASS, "booley.toml [project].name set"),
     )
 
 
@@ -193,12 +189,8 @@ def test_project_protected_inputs_fails_as_retired(value: object) -> None:
         {"project": {"name": "demo", "protected_inputs": value}}
     )
 
-    assert not audit.is_valid
-    fails = [
-        finding
-        for finding in audit.findings
-        if finding.severity is config_common.ConfigFindingSeverity.FAIL
-    ]
+    assert audit.health.fail_count > 0
+    fails = [finding for finding in audit.findings if finding.severity is Severity.FAIL]
     assert len(fails) == 1
     assert "[project].protected_inputs" in fails[0].message
     assert "retired" in fails[0].message
@@ -208,17 +200,13 @@ def test_project_protected_inputs_fails_as_retired(value: object) -> None:
 
 def test_non_table_project_fails_while_omitted_project_warns() -> None:
     omitted = project_schema.audit_project_table({})
-    assert omitted.is_valid
-    assert [finding.severity for finding in omitted.findings] == [
-        config_common.ConfigFindingSeverity.WARN
-    ]
+    assert omitted.health.fail_count == 0
+    assert [finding.severity for finding in omitted.findings] == [Severity.WARN]
     assert "missing [project] table" in omitted.findings[0].message
 
     non_table = project_schema.audit_project_table({"project": "oops"})
-    assert not non_table.is_valid
-    assert [finding.severity for finding in non_table.findings] == [
-        config_common.ConfigFindingSeverity.FAIL
-    ]
+    assert non_table.health.fail_count > 0
+    assert [finding.severity for finding in non_table.findings] == [Severity.FAIL]
     assert "[project] must be a table" in non_table.findings[0].message
 
 
@@ -232,13 +220,13 @@ def test_non_table_project_fails_while_omitted_project_warns() -> None:
     ids=["empty-table", "table-with-old-fields", "scalar"],
 )
 def test_feedback_audit_warns_softly_for_table_and_scalar(raw: dict[str, object]) -> None:
-    assert project_schema.audit_feedback_table({}) == config_common.ConfigTableAudit()
+    assert project_schema.audit_feedback_table({}) == DiagnosticReport()
     audit = project_schema.audit_feedback_table(raw)
 
-    assert audit.is_valid
+    assert audit.health.fail_count == 0
     assert audit.findings == (
-        config_common.ConfigFinding(
-            config_common.ConfigFindingSeverity.WARN,
+        DiagnosticFinding(
+            Severity.WARN,
             "booley.toml [feedback] was removed and is ignored",
             "delete [feedback] from booley.toml",
             check_id="config.ignored-table",
@@ -251,9 +239,9 @@ def test_agent_audit_uses_authoritative_agent_parser() -> None:
     valid = agent_schema.audit_agent_table({"agent": {"auth": {"codex": "subscription"}}})
     retired = agent_schema.audit_agent_table({"agent": {"primary": "claude"}})
 
-    assert valid.is_valid
+    assert valid.health.fail_count == 0
     assert valid.findings[0].message == "booley.toml [agent] auth: {'codex': 'subscription'}"
-    assert not retired.is_valid
+    assert retired.health.fail_count > 0
     assert "retired key(s): primary" in retired.findings[0].message
 
 
@@ -267,8 +255,8 @@ def test_doctor_config_audits_read_retired_auto_auth(agent: dict[str, object]) -
     agent_audit = agent_schema.audit_agent_table(data)
     models_audit = agent_schema.audit_models_table(data)
 
-    assert agent_audit.is_valid
-    assert models_audit.is_valid
+    assert agent_audit.health.fail_count == 0
+    assert models_audit.health.fail_count == 0
     assert "reviewer=gpt-6-luna" in models_audit.findings[0].message
 
 
@@ -278,7 +266,7 @@ def test_doctor_config_audits_read_retired_auto_auth(agent: dict[str, object]) -
 def test_invalid_agent_auth_offers_only_documented_policies(agent: dict[str, object]) -> None:
     audit = agent_schema.audit_agent_table({"agent": agent})
 
-    assert not audit.is_valid
+    assert audit.health.fail_count > 0
     finding = audit.findings[0]
     assert finding.message.endswith("is invalid; use one of 'subscription', 'api_key'.")
     assert "gateway" not in finding.message
@@ -288,7 +276,7 @@ def test_invalid_agent_auth_offers_only_documented_policies(agent: dict[str, obj
 def test_models_audit_reports_pins() -> None:
     audit = agent_schema.audit_models_table({"models": {"reviewer": "gpt-6-luna"}})
 
-    assert audit.is_valid
+    assert audit.health.fail_count == 0
     assert [item.message for item in audit.findings] == [
         "booley.toml [models] pins: reviewer=gpt-6-luna"
     ]
@@ -297,7 +285,7 @@ def test_models_audit_reports_pins() -> None:
 def test_models_audit_fails_a_models_value_that_is_not_a_table() -> None:
     audit = agent_schema.audit_models_table({"models": "reviewer"})
 
-    assert not audit.is_valid
+    assert audit.health.fail_count > 0
     assert audit.findings[0].message == "booley.toml [models] must be a table"
 
 
@@ -312,11 +300,8 @@ def test_flow_audit_collects_shape_failures_and_ignored_knob_warning() -> None:
         },
     )
 
-    assert not audit.is_valid
-    assert (
-        sum(item.severity is config_common.ConfigFindingSeverity.FAIL for item in audit.findings)
-        == 3
-    )
+    assert audit.health.fail_count > 0
+    assert sum(item.severity is Severity.FAIL for item in audit.findings) == 3
     warnings = [item for item in audit.findings if item.check_id == "config.flow-knob-ignored"]
     assert {item.subject for item in warnings} == {"lint.pre_run_commands"}
 
@@ -328,7 +313,7 @@ def test_flow_collection_reports_required_sections_and_unknown_flows() -> None:
         flow_names=("sim", "lint", "synth"),
     )
 
-    assert not audit.is_valid
+    assert audit.health.fail_count > 0
     assert any(
         "[flows.simulate]: 'simulate' is not a discovered Flow" in item.message
         for item in audit.findings
@@ -338,7 +323,7 @@ def test_flow_collection_reports_required_sections_and_unknown_flows() -> None:
 
 
 def test_empty_eda_configuration_is_valid() -> None:
-    assert project_schema.audit_eda_config({}).is_valid
+    assert project_schema.audit_eda_config({}).health.fail_count == 0
 
 
 def test_doctor_does_not_reimplement_config_schema_mechanisms() -> None:
@@ -375,7 +360,7 @@ def test_doctor_does_not_reimplement_config_schema_mechanisms() -> None:
 
 def test_config_schema_domains_do_not_depend_on_presentation_layers() -> None:
     forbidden = ("booley.harness", "booley.mcp", "booley.specialists")
-    for name in ("agent_schema.py", "config_common.py", "flow_schema.py", "project_schema.py"):
+    for name in ("agent_schema.py", "flow_schema.py", "project_schema.py"):
         module_path = _ROOT / "src" / "booley" / "audit" / name
         tree = ast.parse(module_path.read_text(encoding="utf-8"))
         imports = {
@@ -397,7 +382,7 @@ def test_config_schema_domains_do_not_depend_on_presentation_layers() -> None:
 @pytest.mark.parametrize("key, value", [("max_sessions", 2), ("egress_allowlist", ["foo.test"])])
 def test_project_sandbox_rejects_host_policy_with_migration(key: str, value: object) -> None:
     audit = project_schema.audit_sandbox_table({"sandbox": {"memory": "8g", key: value}})
-    assert not audit.is_valid
+    assert audit.health.fail_count > 0
     message = audit.findings[0].message
     assert str(host_config_path()) in message
     assert "booley.toml [sandbox]" in message
@@ -420,7 +405,9 @@ def test_project_sandbox_accepts_project_fields() -> None:
         {"memory": " 8g ", "swap": "0"},
         {},
     ):
-        assert project_schema.audit_sandbox_table({"sandbox": sandbox}).is_valid, sandbox
+        assert project_schema.audit_sandbox_table({"sandbox": sandbox}).health.fail_count == 0, (
+            sandbox
+        )
 
 
 def test_project_sandbox_rejects_unparseable_memory_and_swap() -> None:
@@ -439,11 +426,11 @@ def test_project_sandbox_rejects_unparseable_memory_and_swap() -> None:
     ]
     for sandbox, needle in cases:
         audit = project_schema.audit_sandbox_table({"sandbox": sandbox})
-        assert not audit.is_valid, sandbox
+        assert audit.health.fail_count > 0, sandbox
         assert any(needle in f.message for f in audit.findings), (sandbox, audit.findings)
 
     both = project_schema.audit_sandbox_table({"sandbox": {"memory": "bad", "swap": "worse"}})
-    assert not both.is_valid and len(both.findings) == 2
+    assert both.health.fail_count > 0 and len(both.findings) == 2
 
 
 def test_project_sandbox_rejects_invalid_mask_paths() -> None:
@@ -455,13 +442,13 @@ def test_project_sandbox_rejects_invalid_mask_paths() -> None:
     ]
     for sandbox, needle in cases:
         audit = project_schema.audit_sandbox_table({"sandbox": sandbox})
-        assert not audit.is_valid, sandbox
+        assert audit.health.fail_count > 0, sandbox
         assert any(needle in f.message for f in audit.findings), (sandbox, audit.findings)
 
     both = project_schema.audit_sandbox_table(
         {"sandbox": {"memory": "bad", "mask_paths": ["/etc"]}}
     )
-    assert not both.is_valid and len(both.findings) == 2
+    assert both.health.fail_count > 0 and len(both.findings) == 2
 
 
 @pytest.mark.parametrize(
@@ -482,9 +469,9 @@ def test_ignored_settings_warn_with_a_delete_fix(
 ) -> None:
     audit = project_schema.audit_ignored_settings(data)
 
-    assert audit.is_valid
+    assert audit.health.fail_count == 0
     (warning,) = audit.findings
-    assert warning.severity is config_common.ConfigFindingSeverity.WARN
+    assert warning.severity is Severity.WARN
     assert warning.check_id == check_id
     assert warning.fix == fix
 
@@ -506,19 +493,21 @@ def test_ignored_settings_warn_with_a_delete_fix(
 )
 def test_removed_worktree_keys_warn_with_their_fix(data, message, fix):
     audit = project_schema.audit_ignored_settings(data)
-    assert audit.is_valid
+    assert audit.health.fail_count == 0
     (finding,) = audit.findings
-    assert finding.severity is config_common.ConfigFindingSeverity.WARN
+    assert finding.severity is Severity.WARN
     assert (finding.check_id, finding.message, finding.fix) == ("config.ignored-key", message, fix)
 
 
 def test_jobs_seats_audit_fails_a_malformed_count_naming_the_key() -> None:
     assert project_schema.audit_jobs_table({}).findings == ()
-    assert project_schema.audit_jobs_table({"jobs": {"seats": {"vivado": 2}}}).is_valid
+    assert (
+        project_schema.audit_jobs_table({"jobs": {"seats": {"vivado": 2}}}).health.fail_count == 0
+    )
 
     audit = project_schema.audit_jobs_table({"jobs": {"seats": {"vivado": 0}}})
 
-    assert not audit.is_valid
+    assert audit.health.fail_count > 0
     (finding,) = audit.findings
     assert "[jobs.seats].vivado" in finding.message
     assert "[jobs.seats]" in finding.fix
@@ -553,9 +542,9 @@ def test_retention_table_audit(retention: dict[str, object], error: str | None) 
 
     audit = project_schema.audit_retention_table(data)
 
-    assert audit.is_valid is (error is None)
+    assert (audit.health.fail_count == 0) is (error is None)
     if error is not None:
         (finding,) = audit.findings
-        assert finding.severity is config_common.ConfigFindingSeverity.FAIL
+        assert finding.severity is Severity.FAIL
         assert error in finding.message
         assert "[retention]" in finding.fix

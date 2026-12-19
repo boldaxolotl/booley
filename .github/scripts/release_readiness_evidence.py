@@ -34,7 +34,6 @@ from pathlib import Path
 from typing import Any, NamedTuple, Protocol, Self
 
 import release_changelog
-import release_demo
 import release_readiness
 
 from booley.core.boundary import (
@@ -46,7 +45,7 @@ from booley.core.boundary import (
 )
 from booley.runtime.changelog import StableVersion, parse_stable_version
 
-REPOSITORY = release_demo.BOOLEY_REPOSITORY
+REPOSITORY = release_readiness.REPOSITORY
 GITHUB = f"https://api.github.com/repos/{REPOSITORY}"
 _PYPI = "https://pypi.org/simple/booley-rtl/"
 _REGISTRY = "https://ghcr.io"
