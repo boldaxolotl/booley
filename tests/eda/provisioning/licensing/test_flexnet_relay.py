@@ -9,7 +9,6 @@ import logging
 import math
 import socket
 import struct
-import sys
 from collections.abc import AsyncIterator
 
 import pytest
@@ -323,8 +322,10 @@ async def test_mid_stream_reset_logs_error_instead_of_idle(caplog) -> None:
         await reader.readexactly(1)
         sock = writer.get_extra_info("socket")
         if sock is not None:
-            linger = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+            linger_fmt = (
+                "HH" if len(sock.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8)) == 4 else "ii"
+            )
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger_fmt, 1, 0))
         writer.close()
         await writer.wait_closed()
 
