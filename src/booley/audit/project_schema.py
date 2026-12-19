@@ -288,10 +288,10 @@ def audit_jobs_table(data: Mapping[str, Any]) -> DiagnosticReport:
 
 def audit_submodules_table(data: Mapping[str, Any]) -> DiagnosticReport:
     """Validate ``[submodules]``."""
-    from booley.config.settings import SubmoduleConfigError, parse_submodule_config
+    from booley.config.settings import SubmoduleConfigError, validate_submodule_config
 
     try:
-        parse_submodule_config(data)
+        validate_submodule_config(data)
     except SubmoduleConfigError as exc:
         return DiagnosticReport.failure(
             f"booley.toml {exc}", "fix [submodules] in booley.toml; supported keys: paths"

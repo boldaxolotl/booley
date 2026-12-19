@@ -10,15 +10,7 @@ import pytest
 
 from booley.audit import agent_schema, flow_schema, project_schema
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
-from booley.config import (
-    agent,
-    coverage_waiver_inputs,
-    eda,
-    feature_flags,
-    jobs,
-    project_config,
-    settings,
-)
+from booley.config import agent, coverage_waiver_inputs, eda, feature_flags, jobs, project_config
 from booley.config.flow_enablement import FlowConfigError, flow_enabled, flow_enabled_from_config
 from booley.core.boundary import BoundaryError
 from booley.flows.invocation import resolve_timeout_ms
@@ -208,13 +200,6 @@ def test_unknown_flow_tables_and_keys_fail_validation(
             BoundaryError,
             r"unknown key\(s\)",
             id="project-name-bogus",
-        ),
-        pytest.param(
-            b"[submodules]\nbogus = []\n",
-            settings.load_submodule_config,
-            settings.SubmoduleConfigError,
-            r"unknown key\(s\)",
-            id="submodules-bogus",
         ),
         pytest.param(
             None,

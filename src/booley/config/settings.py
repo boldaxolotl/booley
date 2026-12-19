@@ -65,21 +65,14 @@ class SubmoduleConfigError(ValueError):
     """The Project's submodule selection configuration is invalid."""
 
 
-@dataclass(frozen=True)
-class SubmoduleConfig:
-    """Configured top-level submodule allowlist; ``None`` selects every gitlink."""
-
-    paths: tuple[str, ...] | None = None
-
-
 SUBMODULES_KEYS = frozenset({"paths"})
 
 
-def parse_submodule_config(data: Mapping[str, Any]) -> SubmoduleConfig:
+def validate_submodule_config(data: Mapping[str, Any]) -> None:
     """Strictly validate the ``[submodules]`` table of a parsed ``booley.toml``."""
     raw_section = data.get("submodules")
     if raw_section is None:
-        return SubmoduleConfig()
+        return
     try:
         section = require_dict(raw_section, field="[submodules]")
     except BoundaryError as exc:
@@ -87,18 +80,8 @@ def parse_submodule_config(data: Mapping[str, Any]) -> SubmoduleConfig:
     unknown = sorted(str(key) for key in section if key not in SUBMODULES_KEYS)
     if unknown:
         raise SubmoduleConfigError(f"[submodules] has unknown key(s): {', '.join(unknown)}")
-    if "paths" not in section:
-        return SubmoduleConfig()
-    raw_paths = section["paths"]
-    if not is_str_list(raw_paths):
+    if "paths" in section and not is_str_list(section["paths"]):
         raise SubmoduleConfigError("[submodules].paths must be an array of strings")
-    return SubmoduleConfig(paths=tuple(raw_paths))
-
-
-def load_submodule_config(project_root: Path) -> SubmoduleConfig:
-    """Load and strictly validate the Project's ``[submodules]`` configuration."""
-    raw_section = _load_booley_toml(project_root).get("submodules")
-    return parse_submodule_config({"submodules": raw_section})
 
 
 class RetentionConfigError(ValueError):
