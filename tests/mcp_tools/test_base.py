@@ -19,12 +19,7 @@ from booley.flows.endpoint_diff import read_source_dirs_from_toml
 from booley.flows.source_fingerprint import as_str_list
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpTool, McpToolResult
 from booley.runtime import job_slots
-from booley.runtime.endpoint_execution import (
-    HOST_OOM_KILL_NOTE,
-    OOM_KILL_NOTE,
-    EndpointOutcome,
-    normalize_completion_error,
-)
+from booley.runtime.endpoint_execution import OOM_KILL_NOTE, EndpointOutcome
 from tests.adapter_call_support import adapter_call
 from tests.flows.report_headline import assert_paired_headline
 
@@ -171,64 +166,10 @@ def test_finalize_failure_propagates_without_persisting_replacement_result() -> 
         FinalizeFailingMcpTool().main([])
 
 
-def test_self_printed_verdict_gets_only_the_completion_suffix(capsys) -> None:
-    class SelfPrintingPersistenceFailure(ConcreteMcpTool):
-        def _run(self) -> McpToolResult:
-            print("design failed")
-            return McpToolResult(exit_code=EXIT_FAILURE, report_text="design failed")
-
-        def write_report(self, result: EndpointOutcome) -> Path | None:
-            raise OSError(errno.EIO, "persistence failed")
-
-    result = SelfPrintingPersistenceFailure().execute_cli([])
-
-    captured = capsys.readouterr()
-    assert result.exit_code == EXIT_ERROR
-    assert captured.out == "design failed\n"
-    assert "design failed" not in captured.err
-    assert captured.err.count("Completion failure (publish report.json)") == 1
-    assert "completion_errors" not in result.outcome.detail
-
-
-_HOST = f"{HOST_OOM_KILL_NOTE}: the host ran out of memory, so the Job is not retried."
 _KILL = (
     f"{OOM_KILL_NOTE}: the Sandbox reached its [sandbox].memory limit and the OOM killer took "
     "make (build, Target demo); the next run reserves the raised memory estimate."
 )
-
-
-@pytest.mark.parametrize(
-    ("printed", "report_text", "echoed"),
-    [
-        pytest.param("design failed", f"{_KILL}\ndesign failed", _KILL, id="oom-kill-lead"),
-        pytest.param("design failed", f"{_HOST}\ndesign failed", _HOST, id="host-lead"),
-        pytest.param(
-            "design failed",
-            f"{_HOST}\n{_KILL}\ndesign failed",
-            f"{_HOST}\n{_KILL}",
-            id="host-and-limit-lead",
-        ),
-        pytest.param(
-            "", f"{_HOST}\ndesign failed", f"{_HOST}\ndesign failed", id="host-nothing-printed"
-        ),
-    ],
-)
-def test_self_printed_verdict_gets_only_the_appended_note(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], printed: str, report_text: str, echoed: str
-) -> None:
-    """A note added around a verdict the tool already printed is shown without the verdict."""
-
-    class SelfPrinting(ConcreteMcpTool):
-        def _run(self) -> McpToolResult:
-            if printed:
-                print(printed)
-            return McpToolResult(exit_code=EXIT_FAILURE, report_text=report_text)
-
-    assert SelfPrinting().main(["--report-dir", str(tmp_path)]) == EXIT_FAILURE
-
-    captured = capsys.readouterr()
-    assert captured.out == (f"{printed}\n" if printed else "")
-    assert captured.err == f"{echoed}\n"
 
 
 def test_console_failure_is_normalized_and_the_report_recovered(
@@ -464,76 +405,7 @@ def test_success_report_prints_only_when_announced(
     assert "RESULT: PASS" not in captured.err
 
 
-def _emit(method: str, chunks: tuple[str, ...]) -> None:
-    if method == "writelines":
-        sys.stdout.writelines(chunks)
-        return
-    for chunk in chunks:
-        if method == "buffer":
-            sys.stdout.buffer.write(chunk.encode())
-        else:
-            sys.stdout.write(chunk)
-
-
-_BLOCK = "[elab] FAIL\n\nRESULT: FAIL (0/1)"
 _TABLE = "  Target   Area\n  top      1.0 kGE\n\nRESULT: PASS"
-
-
-@pytest.mark.parametrize(
-    ("method", "chunks", "report_text", "echoed"),
-    [
-        pytest.param("write", ("RESULT: FAIL\n",), "RESULT: FAIL", False, id="write"),
-        pytest.param("writelines", ("RESULT: ", "FAIL\n"), "RESULT: FAIL", False, id="writelines"),
-        # bwave's legacy-Windows fallback writes encoded bytes to sys.stdout.buffer.
-        pytest.param("buffer", ("RESULT: FAIL\n",), "RESULT: FAIL", False, id="buffer"),
-        pytest.param(
-            "write",
-            ("\x1b[1mTarget\x1b[0m   Status\n\x1b[32mRESULT: PASS\x1b[0m\n",),
-            "Target   Status\nRESULT: PASS",
-            False,
-            id="ansi-styled",
-        ),
-        pytest.param("write", ("preamble\nBLOCKED\n",), "BLOCKED", False, id="whole-line"),
-        # A short verdict must not match a streamed log line that only mentions it.
-        pytest.param(
-            "write", ("agent: the run is BLOCKED on a license\n",), "BLOCKED", True, id="mid-line"
-        ),
-        pytest.param("write", (f"noise\n{_TABLE}\n",), _TABLE, False, id="indented-block"),
-        pytest.param(
-            "write",
-            ("subprocess output:\n    RESULT: FAIL\n",),
-            "RESULT: FAIL",
-            True,
-            id="indented-echo",
-        ),
-        pytest.param("write", (f"noise\n{_BLOCK}\n",), _BLOCK, False, id="multi-line"),
-        pytest.param("write", ("[lint] scanning\n",), "boom: the reason", True, id="unprinted"),
-        # The witness drops old chunks, so its retained start is not a line start.
-        pytest.param("write", ("x" * (1 << 20), "BLOCKED"), "BLOCKED", True, id="truncated-head"),
-    ],
-)
-def test_printed_verdict_is_not_echoed_on_stderr(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    method: str,
-    chunks: tuple[str, ...],
-    report_text: str,
-    echoed: bool,
-) -> None:
-    """A verdict ``_run`` already printed whole is not repeated; any other reaches stderr."""
-
-    class Printing(ConcreteMcpTool):
-        def _run(self) -> McpToolResult:
-            _emit(method, chunks)
-            return McpToolResult(exit_code=EXIT_FAILURE, report_text=report_text)
-
-    before = sys.stdout
-    assert Printing().main(["--report-dir", str(tmp_path)]) == EXIT_FAILURE
-
-    assert sys.stdout is before
-    captured = capsys.readouterr()
-    assert captured.out == "".join(chunks)
-    assert captured.err == (f"{report_text}\n" if echoed else "")
 
 
 def _warning_admission(warning: str) -> contextlib.AbstractContextManager[object]:
@@ -559,28 +431,17 @@ def _warning_admission(warning: str) -> contextlib.AbstractContextManager[object
         ),
         pytest.param(
             EXIT_FAILURE,
-            _TABLE,
-            "Memory warning: line 1\nMemory warning: line 2",
-            False,
-            id="fail-multiline-memory-warning",
-        ),
-        pytest.param(
-            EXIT_SUCCESS,
-            _TABLE,
-            "Memory warning: running alone",
-            True,
-            id="memory-warning-and-completion-failure",
-        ),
-        pytest.param(
-            EXIT_FAILURE,
             f"{_KILL}\n{_TABLE}",
             "Memory warning: running alone",
             False,
-            id="oom-kill-and-memory-warning",
+            id="fail-oom-and-memory-warning",
+        ),
+        pytest.param(
+            EXIT_SUCCESS, _TABLE, "Memory warning: running alone", True, id="persistence-failure"
         ),
     ],
 )
-def test_self_printed_verdict_deduplicates_memory_warning_and_completion_suffixes(
+def test_post_run_notes_publish_once_without_stdout_witness(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     exit_code: int,
@@ -588,16 +449,15 @@ def test_self_printed_verdict_deduplicates_memory_warning_and_completion_suffixe
     warning: str,
     fail_write: bool,
 ) -> None:
-    """Self-printed Flow verdicts print once even when post-run suffixes are appended."""
+    """Combined post-run verdicts publish once on stdout (PASS) or stderr (FAIL/ERROR)."""
 
-    class SelfPrintingFlow(ConcreteMcpTool):
+    class AnnotatedFlow(ConcreteMcpTool):
         endpoint_kind = "flow"
 
         def admission(self, prepared: object) -> contextlib.AbstractContextManager[object]:
             return _warning_admission(warning)
 
         def _run(self) -> McpToolResult:
-            print(_TABLE)
             return McpToolResult(exit_code=exit_code, report_text=report_text)
 
         def write_report(self, result: EndpointOutcome) -> Path | None:
@@ -606,119 +466,45 @@ def test_self_printed_verdict_deduplicates_memory_warning_and_completion_suffixe
             return super().write_report(result)
 
     report_dir = tmp_path / "reports"
-    result = SelfPrintingFlow().execute_cli(["--report-dir", str(report_dir)])
+    result = AnnotatedFlow().execute_cli(["--report-dir", str(report_dir)])
     captured = capsys.readouterr()
 
     assert result.outcome.detail["memory_admission_warning"] == warning
     if fail_write:
         assert result.exit_code == EXIT_ERROR
-        assert captured.out == f"{_TABLE}\n"
-        assert _TABLE not in captured.err
-        assert captured.err.startswith(f"{warning}\nCompletion failure (publish report.json)")
-        assert result.outcome.report_text.startswith(
-            f"{_TABLE}\n{warning}\nCompletion failure (publish report.json)"
-        )
+        assert captured.out == ""
+        assert captured.err == f"{result.outcome.report_text}\n"
+        assert captured.err.count(_TABLE) == 1
+        assert captured.err.count("Completion failure (publish report.json)") == 1
         return
     assert result.exit_code == exit_code
     persisted = json.loads((report_dir / "test_endpoint.json").read_text(encoding="utf-8"))
     assert persisted["report_text"] == f"{report_text}\n{warning}"
-    assert persisted["detail"]["memory_admission_warning"] == warning
     if exit_code == EXIT_SUCCESS:
-        assert captured.out == f"{_TABLE}\n{warning}\n" and captured.err == ""
+        assert captured.out == f"{report_text}\n{warning}\n"
+        assert captured.err == ""
     else:
-        expected_err = f"{_KILL}\n{warning}\n" if report_text.startswith(_KILL) else f"{warning}\n"
-        assert captured.out == f"{_TABLE}\n" and captured.err == expected_err
+        assert captured.out == ""
+        assert captured.err == f"{report_text}\n{warning}\n"
 
 
-def test_completion_failure_before_memory_warning_keeps_deduplication(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A completion failure recorded before a memory warning still avoids reprinting the verdict."""
-    warning = "Memory warning: running alone"
+def test_endpoint_run_does_not_wrap_sys_stdout(tmp_path: Path) -> None:
+    """Endpoint execution runs with ``sys.stdout`` untouched and without StdoutWitness."""
+    from booley.flows import endpoint_reporting
 
-    class ReversedSuffixFlow(ConcreteMcpTool):
-        endpoint_kind = "flow"
-
-        def admission(self, prepared: object) -> contextlib.AbstractContextManager[object]:
-            return _warning_admission(warning)
-
-        def _run(self) -> McpToolResult:
-            print(_TABLE)
-            outcome = McpToolResult(exit_code=EXIT_SUCCESS, report_text=_TABLE)
-            return normalize_completion_error(
-                outcome, OSError(errno.EIO, "progress failed"), "publish progress"
-            )
-
-    result = ReversedSuffixFlow().execute_cli(["--report-dir", str(tmp_path / "reports")])
-    captured = capsys.readouterr()
-
-    assert (
-        result.exit_code == EXIT_ERROR
-        and captured.out == f"{_TABLE}\n"
-        and _TABLE not in captured.err
-    )
-    assert captured.err.startswith(
-        "Completion failure (publish progress): "
-    ) and captured.err.endswith(f"\n{warning}\n")
-    assert result.outcome.report_text.startswith(
-        f"{_TABLE}\nCompletion failure (publish progress): "
-    )
-    assert result.outcome.report_text.endswith(f"\n{warning}")
-
-
-def test_witness_reports_no_buffer_when_stdout_has_none(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """``hasattr(sys.stdout, "buffer")`` keeps telling the truth during ``_run``."""
-
-    class NoBuffer:
-        def write(self, text: str) -> int:
-            return len(text)
-
-        def flush(self) -> None:
-            pass
-
-    seen: list[bool] = []
+    original = sys.stdout
+    seen: list[object] = []
 
     class Probing(ConcreteMcpTool):
         def _run(self) -> McpToolResult:
-            seen.append(hasattr(sys.stdout, "buffer"))
+            seen.append(sys.stdout)
             return McpToolResult()
 
-    monkeypatch.setattr(sys, "stdout", NoBuffer())
-    Probing().main(["--report-dir", str(tmp_path)])
-
-    assert seen == [False]
-
-
-def test_reused_endpoint_does_not_reuse_an_old_stdout_witness(
-    capsys: pytest.CaptureFixture[str], human_env: None
-) -> None:
-    class ReusedEndpoint(ConcreteMcpTool):
-        name = "reused_endpoint"
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.reject_during_preparation = False
-
-        def _pre_state_gate(self) -> McpToolResult | None:
-            if self.reject_during_preparation:
-                return McpToolResult(exit_code=EXIT_ERROR, report_text="same verdict")
-            return None
-
-        def _run(self) -> McpToolResult:
-            print("same verdict")
-            return McpToolResult(exit_code=EXIT_FAILURE, report_text="same verdict")
-
-    endpoint = ReusedEndpoint()
-    assert endpoint.main([]) == EXIT_FAILURE
-    capsys.readouterr()
-    endpoint.reject_during_preparation = True
-
-    assert endpoint.main([]) == EXIT_ERROR
-
-    captured = capsys.readouterr()
-    assert captured.err == "same verdict\n"
+    assert Probing().main(["--report-dir", str(tmp_path)]) == EXIT_SUCCESS
+    assert seen == [original]
+    assert not hasattr(endpoint_reporting, "StdoutWitness")
+    assert not hasattr(endpoint_reporting, "_BufferWitness")
+    assert not hasattr(endpoint_reporting, "contains_whole_line_block")
 
 
 @pytest.mark.parametrize("slug", ["my-ticket", ""], ids=["slug", "no-slug"])

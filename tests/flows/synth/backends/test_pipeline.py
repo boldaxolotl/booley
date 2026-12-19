@@ -1,4 +1,4 @@
-"""Tests for the configure, stage-command and interpret halves of synthesis (ADR 0037 §8).
+"""Tests for the configure, stage-command and interpret halves of synthesis.
 
 Covers the two in-sandbox halves in :mod:`booley.flows.synth.backends.pipeline`:
 

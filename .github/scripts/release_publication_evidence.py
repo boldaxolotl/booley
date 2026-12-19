@@ -4,7 +4,10 @@
 its tag ``vX.Y.Z``. It writes nothing in the checkout or anywhere remote; it uses
 temporary directories for the tagged changelog and the B-Wave binary. A surface that is
 absent is recorded as absent; an answer it cannot read fails, and so does a listed asset
-that cannot be downloaded. A missing tag or tagged changelog entry fails.
+that cannot be downloaded. A missing tag or tagged changelog entry fails. PyPI's Simple
+API answers from a CDN cache that trails an upload by minutes, so after a successful
+``publish.yml`` run it asks again for a few minutes before recording the PyPI release
+absent.
 
 It runs the released ``bwave`` binary with ``--version`` and an empty environment, which
 needs Linux x86-64 and an executable temporary directory; without them the record holds no
@@ -29,7 +32,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 import release_changelog
-import release_demo
 import release_publication
 import release_readiness
 import release_readiness_evidence as sources
@@ -45,11 +47,14 @@ from booley.core.boundary import (
 )
 from booley.runtime.changelog import StableVersion, parse_stable_version
 
-_DOWNLOADS = f"https://github.com/{release_demo.BOOLEY_REPOSITORY}/releases/download"
-_RAW = f"https://raw.githubusercontent.com/{release_demo.BOOLEY_REPOSITORY}"
+_DOWNLOADS = f"https://github.com/{sources.REPOSITORY}/releases/download"
+_RAW = f"https://raw.githubusercontent.com/{sources.REPOSITORY}"
 PUBLICATION_WORKFLOWS = ("publish.yml", "docker-publish.yml")
 _MAX_CONSECUTIVE_ERRORS = 5
 _HTTP_4XX = re.compile(r": HTTP 4\d\d\b")
+# The Simple API's CDN cache usually lists a new upload within a few minutes.
+_PYPI_ATTEMPTS = 11
+_PYPI_RETRY_S = 30.0
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 _RUN: Runner = functools.partial(
@@ -172,8 +177,28 @@ def _assets(
     return checksums, {"sha256": digest, "reported_version": _reported_version(archive, run)}
 
 
+def _pypi_release(
+    http_: sources.Http,
+    version: StableVersion,
+    publish: sources.Run | None,
+    sleep: Callable[[float], None],
+) -> bool:
+    """Whether PyPI lists *version*, asking again while a successful upload propagates."""
+    published = publish is not None and publish.fields["conclusion"] == "success"
+    attempts = _PYPI_ATTEMPTS if published else 1
+    for attempt in range(1, attempts + 1):
+        if sources.pypi_release(http_, version):
+            return True
+        if attempt < attempts:
+            sleep(_PYPI_RETRY_S)
+    return False
+
+
 def gather(
-    target: str, opener: sources.Opener | None = None, run: Runner | None = None
+    target: str,
+    opener: sources.Opener | None = None,
+    run: Runner | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, object]:
     """Return the publication evidence record of release *target*."""
     version = parse_stable_version(target)
@@ -193,7 +218,7 @@ def gather(
         "publish_run": None if publish is None else publish.fields,
         "docker_publish_run": None if docker is None else docker.fields,
         "demo_smoke_job": job,
-        "pypi_release": sources.pypi_release(http_, version),
+        "pypi_release": _pypi_release(http_, version, publish, sleep),
         "github_release": None if release is None else {"body": release[0], "assets": release[1]},
         "changelog_entry": entry,
         "checksum_file": checksums,

@@ -2,9 +2,9 @@
 
 Exit codes and load-bearing stderr markers shared between the Rust binary
 (``crates/bwave``) and every Python consumer. The Rust half of the contract
-lives in ``crates/bwave/src/cache.rs`` (``no_match_message``,
+lives in ``crates/bwave/src/cache/diagnostics.rs`` (``no_match_message``,
 ``no_signals_in_store_message``, ``beyond_range_message``) and the exit sites in
-``crates/bwave/src/main.rs``; a Rust unit test in ``cache.rs``
+``crates/bwave/src/main.rs``; a Rust unit test in ``crates/bwave/src/cache/tests.rs``
 (``contract`` tests at the bottom of its test mod) pins the marker
 substrings, and ``tests/bwave/test_contract.py`` pins them
 cross-process against the built binary.
@@ -45,7 +45,7 @@ NO_MATCH_MARKER = "no signals match"
 
 # Substring of the suggestion the Rust total-miss diagnostic appends when a
 # glob matches below some scope boundary ("did you mean 'TOP.tb.dut.*'?").
-# Change together with the Rust pin in crates/bwave/src/cache.rs.
+# Change together with the Rust pin in crates/bwave/src/cache/tests.rs.
 DID_YOU_MEAN_MARKER = "did you mean"
 
 # Substring of the `value --at` diagnostic for a time past the end of the

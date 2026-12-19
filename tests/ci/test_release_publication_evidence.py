@@ -76,8 +76,12 @@ def _runner(**kwargs: Any) -> CannedRunner:
     return CannedRunner(stdout="bwave 1.2.10\n", **kwargs)
 
 
-def _gather(fake: HttpsOpenerFake, runner: CannedRunner | None = None) -> dict[str, Any]:
-    return _script().gather("1.2.10", fake, runner or _runner())
+def _gather(
+    fake: HttpsOpenerFake,
+    runner: CannedRunner | None = None,
+    sleep: Callable[[float], None] = lambda _seconds: None,
+) -> dict[str, Any]:
+    return _script().gather("1.2.10", fake, runner or _runner(), sleep)
 
 
 def _release(answers: dict[str, Any]) -> dict[str, Any]:
@@ -192,6 +196,53 @@ def test_gather_records_each_absent_surface(fake: HttpsOpenerFake, case: str) ->
 
     assert record[key] == expected
     assert not _script("release_publication").verify(record, "1.2.10").passed
+
+
+def test_gather_asks_pypi_again_while_a_successful_upload_propagates(
+    fake: HttpsOpenerFake,
+) -> None:
+    """#7863: the Simple API's CDN cache trailed ``Publish to PyPI`` and failed verify."""
+    listed = fake.answers[_PYPI]
+    fake.answers[_PYPI] = Answer({"versions": ["1.2.9"]})
+    naps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        naps.append(seconds)
+        if len(naps) == 3:
+            fake.answers[_PYPI] = listed
+
+    record = _gather(fake, sleep=sleep)
+
+    assert record["pypi_release"] is True
+    assert naps == [30.0, 30.0, 30.0]
+    assert [request.url for request in fake.requests].count(_PYPI) == 4
+
+
+def test_gather_records_pypi_absent_after_the_propagation_window(fake: HttpsOpenerFake) -> None:
+    fake.answers[_PYPI] = Answer({"versions": ["1.2.9"]})
+    naps: list[float] = []
+
+    record = _gather(fake, sleep=naps.append)
+
+    assert record["pypi_release"] is False
+    assert naps == [30.0] * 10
+    assert [request.url for request in fake.requests].count(_PYPI) == 11
+
+
+@pytest.mark.parametrize("runs", [[], [{"conclusion": "failure"}]], ids=["no-run", "failed"])
+def test_gather_asks_pypi_once_without_a_successful_upload(
+    fake: HttpsOpenerFake, runs: list[dict[str, Any]]
+) -> None:
+    fake.answers[_PYPI] = Answer({"versions": ["1.2.9"]})
+    publish = fake.answers[_PUBLISH].body
+    publish["workflow_runs"] = [{**publish["workflow_runs"][0], **run} for run in runs]
+    naps: list[float] = []
+
+    record = _gather(fake, sleep=naps.append)
+
+    assert record["pypi_release"] is False
+    assert naps == []
+    assert [request.url for request in fake.requests].count(_PYPI) == 1
 
 
 _BINARY = random.Random(5999).randbytes(4096)  # Does not compress away.

@@ -7,7 +7,6 @@ import re
 import subprocess
 import time
 from dataclasses import dataclass
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -113,74 +112,34 @@ class RelayResources:
     relay_container: str
 
 
-@dataclass(frozen=True)
-class RelayContainerSpec:
-    """Hardened FlexNet License Relay container values, typed once for run and inspect."""
-
-    user: str
-    tmpfs: tuple[str, str]  # (mount point, mount options)
-    cap_drop: str
-    security_opt: str
-    pids_limit: int
-    memory_mib: int  # also memory-plus-swap: the relay never swaps
-    cpus: str  # Docker's decimal CPUs; inspect reports nano-CPUs
-    ulimit: tuple[str, int]  # (name, soft and hard limit)
-    restart: str
-    log_driver: str
-    log_options: tuple[tuple[str, str], ...]
-
-    def run_options(self) -> list[str]:
-        """Render the spec as ``docker container run`` options."""
-        path, mount_options = self.tmpfs
-        name, limit = self.ulimit
-        memory = f"{self.memory_mib}m"
-        options = [
-            "--read-only",
-            "--tmpfs",
-            f"{path}:{mount_options}",
-            "--user",
-            self.user,
-            "--cap-drop",
-            self.cap_drop,
-            "--security-opt",
-            self.security_opt,
-            "--pids-limit",
-            str(self.pids_limit),
-            "--memory",
-            memory,
-            "--memory-swap",
-            memory,
-            "--cpus",
-            self.cpus,
-            "--ulimit",
-            f"{name}={limit}:{limit}",
-            "--restart",
-            self.restart,
-            "--log-driver",
-            self.log_driver,
-        ]
-        for key, value in self.log_options:
-            options += ["--log-opt", f"{key}={value}"]
-        return options
-
-    def check(self, config: dict, host: dict, mounts: object) -> None:
-        """Raise ``RelayDockerError`` when inspect output drifts from the spec."""
-        _validate_isolation(self, config, host, mounts)
-        _validate_host_policy(self, host)
-
-
-RELAY_CONTAINER = RelayContainerSpec(
-    user="65532:65532",
-    tmpfs=("/tmp", "rw,noexec,nosuid,nodev,size=1m"),
-    cap_drop="ALL",
-    security_opt="no-new-privileges",
-    pids_limit=64,
-    memory_mib=64,
-    cpus="0.50",
-    ulimit=("nofile", 256),
-    restart="no",
-    log_driver="json-file",
-    log_options=(("max-size", "1m"), ("max-file", "2")),
+_RELAY_RUN_OPTIONS: tuple[str, ...] = (
+    "--read-only",
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,nodev,size=1m",
+    "--user",
+    "65532:65532",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--pids-limit",
+    "64",
+    "--memory",
+    "64m",
+    "--memory-swap",
+    "64m",
+    "--cpus",
+    "0.50",
+    "--ulimit",
+    "nofile=256:256",
+    "--restart",
+    "no",
+    "--log-driver",
+    "json-file",
+    "--log-opt",
+    "max-size=1m",
+    "--log-opt",
+    "max-file=2",
 )
 
 
@@ -303,7 +262,7 @@ def relay_run_argv(
         resources.relay_container,
         "--network",
         resources.outbound_network,
-        *RELAY_CONTAINER.run_options(),
+        *_RELAY_RUN_OPTIONS,
         "--label",
         ROLE_LABEL,
         "--label",
@@ -311,23 +270,9 @@ def relay_run_argv(
     ]
     for label in issuance_labels:
         argv += ["--label", label]
-    argv += [
-        "--env",
-        f"{ENV_UPSTREAM_IPV4}={profile.server_ipv4}",
-        "--env",
-        f"{ENV_SERVER_HOSTID}={profile.server_hostid}",
-        "--env",
-        f"{ENV_LMGRD_PORT}={profile.lmgrd_port}",
-        "--env",
-        f"{ENV_VENDOR_PORT}={profile.vendor_port}",
-        "--env",
-        f"{ENV_CONNECT_TIMEOUT}={DEFAULT_CONNECT_TIMEOUT:g}",
-        "--env",
-        f"{ENV_IDLE_TIMEOUT}={DEFAULT_IDLE_TIMEOUT:g}",
-        "--env",
-        f"{ENV_MAX_CONNECTIONS}={DEFAULT_MAX_CONNECTIONS}",
-        image,
-    ]
+    for item in _relay_env(profile):
+        argv += ["--env", item]
+    argv.append(image)
     return argv
 
 
@@ -485,8 +430,8 @@ def _validate_relay_membership(
         )
 
 
-def _expected_relay_environment(profile: RelayProfile) -> set[str]:
-    return {
+def _relay_env(profile: RelayProfile) -> tuple[str, ...]:
+    return (
         f"{ENV_UPSTREAM_IPV4}={profile.server_ipv4}",
         f"{ENV_SERVER_HOSTID}={profile.server_hostid}",
         f"{ENV_LMGRD_PORT}={profile.lmgrd_port}",
@@ -494,7 +439,7 @@ def _expected_relay_environment(profile: RelayProfile) -> set[str]:
         f"{ENV_CONNECT_TIMEOUT}={DEFAULT_CONNECT_TIMEOUT:g}",
         f"{ENV_IDLE_TIMEOUT}={DEFAULT_IDLE_TIMEOUT:g}",
         f"{ENV_MAX_CONNECTIONS}={DEFAULT_MAX_CONNECTIONS}",
-    }
+    )
 
 
 def validate_relay(
@@ -506,14 +451,11 @@ def validate_relay(
     image: str = RELAY_IMAGE,
     runner: docker_cli.Runner,
 ) -> None:
-    """Fail closed unless the complete relay security contract matches issuance."""
+    """Fail closed unless the relay identity, ports, environment, and topology match issuance."""
     image_id = resolve_relay_image_id(image=image, runner=runner)
     _validate_relay_labels_and_health(runner, resources, issuance_labels)
-    _validate_container_contract(
-        runner,
-        resources.relay_container,
-        image_id=image_id,
-        expected_env=_expected_relay_environment(profile),
+    relay_state = _validate_container_contract(
+        runner, resources.relay_container, image_id=image_id, expected_env=set(_relay_env(profile))
     )
     _validate_relay_membership(runner, resources, session_container)
     _validate_network(
@@ -524,7 +466,9 @@ def validate_relay(
         resources.session_id,
         issuance_labels,
     )
-    _validate_network_endpoints(runner, resources, profile, session_container, issuance_labels)
+    _validate_network_endpoints(
+        runner, resources, profile, session_container, issuance_labels, relay_state
+    )
     _validate_network(
         runner,
         resources.outbound_network,
@@ -628,45 +572,17 @@ def _relay_log_tail(run: docker_cli.Runner, container: str) -> str:
 
 def _validate_container_contract(
     run: docker_cli.Runner, name: str, *, image_id: str, expected_env: set[str]
-) -> None:
+) -> dict[str, Any]:
     state = _inspect_object(run, "container", name)
     config = state.get("Config")
     host = state.get("HostConfig")
-    mounts = state.get("Mounts")
     if not isinstance(config, dict) or not isinstance(host, dict):
         raise RelayDockerError("Docker returned invalid relay container state")
     _validate_container_identity(state, config, image_id)
-    RELAY_CONTAINER.check(config, host, mounts)
+    if not _ports_are_private(config, host):
+        raise RelayDockerError("license relay port publication has drifted")
     _validate_relay_env(config.get("Env"), expected_env)
-
-
-def _validate_host_policy(spec: RelayContainerSpec, host: dict) -> None:
-    if not _security_options_match(host.get("SecurityOpt"), spec.security_opt):
-        raise RelayDockerError("license relay security options have drifted")
-    expected_tmpfs = dict([spec.tmpfs])
-    if host.get("Tmpfs") != expected_tmpfs:
-        raise RelayDockerError(
-            "license relay tmpfs policy has drifted: "
-            + format_differences({"tmpfs": expected_tmpfs}, {"tmpfs": host.get("Tmpfs")})
-        )
-    if not _limits_match(host, spec):
-        raise RelayDockerError("license relay resource limits have drifted")
-    expected_restart = {"Name": spec.restart, "MaximumRetryCount": 0}
-    if host.get("RestartPolicy") != expected_restart:
-        raise RelayDockerError(
-            "license relay restart policy has drifted: "
-            + format_differences(
-                {"restart_policy": expected_restart}, {"restart_policy": host.get("RestartPolicy")}
-            )
-        )
-    expected_logging = {"Type": spec.log_driver, "Config": dict(spec.log_options)}
-    if host.get("LogConfig") != expected_logging:
-        raise RelayDockerError(
-            "license relay logging policy has drifted: "
-            + format_differences(
-                {"logging_policy": expected_logging}, {"logging_policy": host.get("LogConfig")}
-            )
-        )
+    return state
 
 
 def _validate_container_identity(state: dict, config: dict, image_id: str) -> None:
@@ -683,41 +599,6 @@ def _validate_container_identity(state: dict, config: dict, image_id: str) -> No
         )
 
 
-def _validate_isolation(
-    spec: RelayContainerSpec, config: dict, host: dict, mounts: object
-) -> None:
-    if config.get("User") != spec.user:
-        raise RelayDockerError("license relay user has drifted")
-    if mounts != [] or host.get("Binds") not in (None, []):
-        raise RelayDockerError("license relay mounts have drifted")
-    if not _ports_are_private(config, host):
-        raise RelayDockerError("license relay port publication has drifted")
-    if host.get("ReadonlyRootfs") is not True:
-        raise RelayDockerError("license relay root filesystem is writable")
-    expected_cap_drop = [spec.cap_drop]
-    if host.get("CapAdd") not in (None, []) or host.get("CapDrop") != expected_cap_drop:
-        raise RelayDockerError(
-            "license relay capability policy has drifted: "
-            + format_differences(
-                {"cap_add": [], "cap_drop": expected_cap_drop},
-                {"cap_add": host.get("CapAdd") or [], "cap_drop": host.get("CapDrop")},
-            )
-        )
-    if not _host_authority_isolated(host):
-        raise RelayDockerError("license relay host authority has drifted")
-
-
-def _host_authority_isolated(host: dict) -> bool:
-    return (
-        host.get("Privileged") is False
-        and host.get("PidMode") in (None, "")
-        and host.get("IpcMode") in (None, "", "private")
-        and host.get("UsernsMode") in (None, "", "private")
-        and host.get("Devices") in (None, [])
-        and host.get("DeviceRequests") in (None, [])
-    )
-
-
 def _ports_are_private(config: dict, host: dict) -> bool:
     bindings = host.get("PortBindings")
     if bindings not in (None, {}):
@@ -726,22 +607,6 @@ def _ports_are_private(config: dict, host: dict) -> bool:
         return False
     exposed = config.get("ExposedPorts")
     return exposed in (None, {})
-
-
-def _security_options_match(raw: object, option: str) -> bool:
-    if not isinstance(raw, list) or len(raw) != 1 or not isinstance(raw[0], str):
-        return False
-    return raw[0] in {option, f"{option}:true"}
-
-
-def _limits_match(host: dict, spec: RelayContainerSpec) -> bool:
-    name, limit = spec.ulimit
-    return (
-        host.get("PidsLimit") == spec.pids_limit
-        and host.get("Memory") == spec.memory_mib * 1024 * 1024
-        and host.get("NanoCpus") == int(Decimal(spec.cpus) * 1_000_000_000)
-        and host.get("Ulimits") == [{"Name": name, "Hard": limit, "Soft": limit}]
-    )
 
 
 def _validate_relay_env(raw: object, expected: set[str]) -> None:
@@ -820,6 +685,7 @@ def _validate_network_endpoints(
     profile: RelayProfile,
     session_container: str | None,
     issuance_labels: tuple[str, ...],
+    relay_state: dict[str, Any],
 ) -> None:
     """Reject extra endpoints and require relay aliases on the private network."""
     private = _network_endpoint_names(run, resources.private_network)
@@ -839,9 +705,7 @@ def _validate_network_endpoints(
             expected = {f"{docker_cli.ROLE_LABEL}=interactive", *issuance_labels}
             if not expected.issubset(labels):
                 raise RelayDockerError("license private network has unauthorized endpoints")
-    networks = _inspect_object(run, "container", resources.relay_container).get(
-        "NetworkSettings", {}
-    )
+    networks = relay_state.get("NetworkSettings", {})
     attached = networks.get("Networks", {}) if isinstance(networks, dict) else {}
     private_state = attached.get(resources.private_network) if isinstance(attached, dict) else None
     aliases = private_state.get("Aliases") if isinstance(private_state, dict) else None
