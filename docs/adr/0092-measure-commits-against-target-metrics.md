@@ -20,7 +20,7 @@ Decided in [#3045](https://github.com/boldaxolotl/booley/issues/3045)
   are declared, where that ADR says Goal status and Review Package. The
   positioning stands.
 
-It also replaces the unfinished Result Cache design, whose remaining code is
+It also replaced the unfinished Result Cache design, whose remaining code was
 removed with Goal Mode.
 
 ## Context
@@ -28,7 +28,7 @@ removed with Goal Mode.
 Three planned features each carried part of one job, "measure a commit and
 decide whether it is acceptable":
 
-- Goal Mode and its planned successor, Sign-off (#2811), ask the user to
+- Goal Mode and its planned successor, Sign-off (#2811), asked the user to
   approve a list of criteria per task before any work starts.
 - The Result Cache guards a whole-tree key against wrong hits on a
   mutable working tree: dirty trees, ignored files, overlapping runs, before
