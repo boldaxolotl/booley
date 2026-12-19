@@ -1094,9 +1094,6 @@ def _step_sandbox_files(ctx: InitContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-#: Builtin flows with no ``[flows.<flow>]`` wiring of their own.
-_FLOWS_WITHOUT_OWN_WIRING: frozenset[str] = frozenset()
-
 #: Builtin flows booley-setup triages and wires, in display order.
 SETUP_WIRED_FLOWS = ("sim", "lint", "synth", "fpga")
 
@@ -1104,21 +1101,23 @@ SETUP_WIRED_FLOWS = ("sim", "lint", "synth", "fpga")
 def _build_setup_step_lines() -> tuple[tuple[str, str], ...]:
     """(step key, advisory line) pairs, ordered by ascending booley-setup step.
 
-    The Flow and Specialist wirings are all part of Step 2 (project config), so they precede
-    Step 3 (F-1). Column widths are computed, not typed, so adding a flow can't
-    silently misalign the list.
+    Column widths are computed so adding a flow cannot silently misalign the list.
     """
+    heads = {
+        "project": "Step 2 (project config)",
+        **{flow: f"Step 2 ({flow.replace('_', ' ')})" for flow in SETUP_WIRED_FLOWS},
+        "agents": "Step 3 (AGENTS.md)",
+    }
     what = {
         "project": "records project name, sources, configs",
+        **{
+            flow: f"configure [flows.{flow}] and its .core Target metadata"
+            for flow in SETUP_WIRED_FLOWS
+        },
         "agents": "writes the project's AGENTS.md guide",
     }
-    heads = {"project": "Step 2 (project config)", "agents": "Step 3 (AGENTS.md)"}
-    for flow in SETUP_WIRED_FLOWS:
-        heads[flow] = f"Step 2 ({flow.replace('_', ' ')})"
-        what[flow] = f"configure [flows.{flow}] and its .core Target metadata"
-    order = ("project", *SETUP_WIRED_FLOWS, "agents")
-    width = max(len(heads[key]) for key in order)
-    return tuple((key, f"{heads[key]:<{width}} - {what[key]}") for key in order)
+    width = max(len(head) for head in heads.values())
+    return tuple((key, f"{heads[key]:<{width}} - {what[key]}") for key in heads)
 
 
 #: The booley-setup steps init can *probe*, paired with the line it prints while
@@ -1126,82 +1125,49 @@ def _build_setup_step_lines() -> tuple[tuple[str, str], ...]:
 _SETUP_STEP_LINES = _build_setup_step_lines()
 
 
-def _setup_step_done(key: str, project_root: Path, data: dict) -> bool:
-    """Is booley-setup step *key* already done, judged from what's on disk?
+def _outstanding_setup_steps(project_root: Path, *, is_scaffold: bool) -> list[str]:
+    """The booley-setup step lines this project has not satisfied yet.
 
-    Evidence per step, rather than one "was this a fresh init?" flag: a flag
-    would print the whole list or none of it, and the half-finished project is
-    exactly the one that needs the list. For a Flow or Specialist line, an **absent**
-    ``[flows.<name>]`` section is outstanding but an explicit
-    ``enabled = false`` is not — doctor reads that as a deliberate "Flow or Specialist
-    disabled" (ADR 0039), not an unset knob, so nagging about it would tell
-    the user to undo their own choice.
+    An absent ``[flows.<name>]`` section is outstanding, whereas ``enabled = false``
+    is a deliberate disable (ADR 0039) and counts as satisfied.
     """
-    if key == "project":
-        project = data.get("project")
-        name = project.get("name", "") if isinstance(project, dict) else ""
-        return bool(str(name).strip())
-    if key == "agents":
-        return booley_dir_parts.AGENTS_MD.under(project_root / BOOLEY_DIR_NAME).is_file()
-    raw_flows = data.get("flows")
-    flows = raw_flows if isinstance(raw_flows, dict) else {}
+    from booley.config.settings import _load_booley_toml
+    from booley.targets.catalog import TargetCatalog
     from booley.targets.flow_names import config_section
 
-    section = config_section(flows, key)
-    if key not in flows:
-        return False
-    if section.get("enabled") is False:
-        return True
-    from booley.targets.catalog import TargetCatalog
-
-    handles = TargetCatalog.build(project_root).list()
-    if key != "fpga":
-        return any(key in handle.doctor_flows for handle in handles)
-
-    return any("fpga" in handle.drivable_by for handle in handles)
-
-
-def _outstanding_setup_steps(project_root: Path) -> list[str]:
-    """The booley-setup step lines this project has not satisfied yet."""
-    from booley.config.settings import _load_booley_toml
-
     data = _load_booley_toml(project_root)
-    return [
-        line
-        for key, line in _SETUP_STEP_LINES
-        if not (
-            key == "agents"
-            and read_project_origin(
-                BooleyPaths.for_init(project_root).path(booley_dir_parts.BOOLEY_TOML)
-            )
-            == "scaffold"
+    project = as_dict(data.get("project"), default={}) or {}
+    name = as_str(project.get("name"), "") or ""
+    flows = as_dict(data.get("flows"), default={}) or {}
+    enabled_flows = {
+        flow
+        for flow in SETUP_WIRED_FLOWS
+        if flow in flows and config_section(flows, flow).get("enabled") is not False
+    }
+    handles = TargetCatalog.build(project_root).list() if enabled_flows else ()
+    wired = {
+        flow: any(
+            ("fpga" in handle.drivable_by) if flow == "fpga" else (flow in handle.doctor_flows)
+            for handle in handles
         )
-        and not _setup_step_done(key, project_root, data)
-    ]
+        for flow in enabled_flows
+    }
+    done: dict[str, bool] = {
+        "project": bool(name.strip()),
+        "agents": is_scaffold
+        or booley_dir_parts.AGENTS_MD.under(project_root / BOOLEY_DIR_NAME).is_file(),
+        **{
+            flow: flow in flows and (flow not in enabled_flows or wired[flow])
+            for flow in SETUP_WIRED_FLOWS
+        },
+    }
+    return [line for key, line in _SETUP_STEP_LINES if not done[key]]
 
 
 def _print_configured_advisory(ctx: InitContext) -> None:
-    """Send-off for a project whose .booley/ is already fully set up.
-
-    The common case for a demo/clone: every setup step's evidence is on disk, so
-    listing the booley-setup steps contradicts the user's own repo. All that is
-    left is verification — and the doctor stamp already knows whether that has
-    happened recently, so say which.
-    """
-    if (
-        read_project_origin(
-            BooleyPaths.for_init(ctx.project_root).path(booley_dir_parts.BOOLEY_TOML)
-        )
-        == "scaffold"
-    ):
-        info("This scaffold Project is already configured; every enabled Flow is wired.")
-        info("Optional guide: AGENTS.md. Verify with `booley doctor --deep` in a")
-        info("T3 Code thread's terminal on the main checkout.")
-    else:
-        info("This project is already configured — booley.toml is populated, AGENTS.md is")
-        info(
-            "written, and every enabled Flow and Specialist is wired. No booley-setup steps are outstanding."
-        )
+    """Send-off for a project whose .booley/ is already fully set up."""
+    info("This project is already configured; every enabled Flow is wired.")
+    info("Verify with `booley doctor --deep` in a T3 Code thread's terminal on the main checkout.")
     print()
     try:
         advisory = doctor_stamp.check_stamp_advisory(
@@ -1217,192 +1183,8 @@ def _print_configured_advisory(ctx: InitContext) -> None:
     info("  * Ensure git working tree is clean (no in-progress rebase/merge/cherry-pick)")
 
 
-#: Origin prefix of the preconfigured Projects the Booley maintainers publish
-#: (``booley-prj-picorv32``, ``booley-prj-caliptra``, ...). Matching the naming
-#: scheme instead of one repository means a newly published Project gets the
-#: right send-off without a Booley release.
-_PUBLISHED_PROJECT_ORIGIN_PREFIX = "github.com/boldaxolotl/booley-prj-"
-
-#: Paths (relative to the Booley Directory) where a new untracked file changes
-#: the published setup. Untracked files
-#: elsewhere are ignored on purpose: init writes its own (``.managed/``)
-#: and ordinary use leaves reports and notes behind, so counting
-#: them would flip the send-off on the first re-run.
-_PUBLISHED_PROJECT_SETUP_PATHS = (
-    booley_dir_parts.TESTS_TOML.pattern,
-    booley_dir_parts.AGENTS_MD.pattern,
-    booley_dir_parts.CORES.pattern.rstrip("/"),
-)
-
-#: Tracked files a pristine checkout may differ in, as git pathspecs:
-#: ``booley.toml`` is compared by content instead (see ``_published_config_unchanged``).
-_PUBLISHED_PROJECT_INIT_OWNED = (f":(exclude){booley_dir_parts.BOOLEY_TOML.pattern}",)
-
-
-def _normalize_git_origin(origin: str) -> str:
-    """Normalize common GitHub remote URL forms for a repository comparison."""
-    normalized = origin.strip().lower().replace("\\", "/").rstrip("/")
-    if normalized.endswith(".git"):
-        normalized = normalized[:-4]
-    for prefix in ("https://", "http://", "ssh://", "git://"):
-        if normalized.startswith(prefix):
-            normalized = normalized[len(prefix) :]
-            break
-    return normalized.removeprefix("git@").replace("github.com:", "github.com/", 1)
-
-
-def _query_project_git(booley_dir: Path, *args: str) -> str | None:
-    """Run a read-only git query in *booley_dir*; ``None`` when it cannot answer.
-
-    A failure only ever downgrades the send-off to the ordinary one, so it is
-    reported as a warning instead of failing init. Git exiting non-zero with
-    nothing on stderr is its normal "no such value" answer and stays silent.
-    """
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(booley_dir), *args],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        warn(f"could not inspect published Project state at {booley_dir}: git timed out after 5s")
-        return None
-    except (FileNotFoundError, OSError) as exc:
-        warn(f"could not inspect published Project state at {booley_dir}: {exc}")
-        return None
-    if result.returncode != 0:
-        if error := result.stderr.strip():
-            warn(
-                f"could not inspect published Project state at {booley_dir}: "
-                f"git exited {result.returncode}: {error}"
-            )
-        return None
-    return result.stdout.strip()
-
-
-def _has_published_project_origin(booley_dir: Path) -> bool:
-    """Whether *booley_dir* was cloned from a maintainer-published Project."""
-    origin = _query_project_git(booley_dir, "config", "--get", "remote.origin.url")
-    if origin is None:
-        return False
-    normalized = _normalize_git_origin(origin)
-    # A bare prefix names no repository, so it must not match.
-    return (
-        normalized.startswith(_PUBLISHED_PROJECT_ORIGIN_PREFIX)
-        and normalized != _PUBLISHED_PROJECT_ORIGIN_PREFIX
-    )
-
-
-def _without_agent_table(toml_text: str) -> dict[str, object]:
-    """Parse booley.toml text and drop ``[agent]``, the table init itself fills in."""
-    document = tomllib.loads(toml_text)
-    document.pop("agent", None)
-    return document
-
-
-def _published_config_unchanged(booley_dir: Path) -> bool:
-    """Whether booley.toml still says what the published commit says.
-
-    Compared by parsed content with ``[agent]`` left out, not by bytes: init
-    records the user's auth choice there when the published file
-    leaves it open, and that choice must not turn a pristine checkout into a
-    "modified" one.
-    """
-    published = _query_project_git(
-        booley_dir, "show", f"HEAD:./{booley_dir_parts.BOOLEY_TOML.pattern}"
-    )
-    if published is None:
-        return False
-    try:
-        current = booley_dir_parts.BOOLEY_TOML.under(booley_dir).read_text(encoding="utf-8")
-        return _without_agent_table(current) == _without_agent_table(published)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        # Unreadable config is the ordinary send-off's problem to report.
-        return False
-
-
-def _published_files_unchanged(booley_dir: Path) -> bool:
-    """Whether the checkout still holds the published files, init's writes aside."""
-    tracked_changes = _query_project_git(
-        booley_dir,
-        "status",
-        "--porcelain",
-        "--untracked-files=no",
-        "--",
-        ".",
-        *_PUBLISHED_PROJECT_INIT_OWNED,
-    )
-    if tracked_changes != "":
-        return False
-    added_setup_files = _query_project_git(
-        booley_dir,
-        "status",
-        "--porcelain",
-        "--untracked-files=all",
-        "--",
-        *_PUBLISHED_PROJECT_SETUP_PATHS,
-    )
-    return added_setup_files == "" and _published_config_unchanged(booley_dir)
-
-
-def _is_published_project(project_root: Path) -> bool:
-    """Whether the Project state is an unmodified maintainer-published checkout.
-
-    Three conditions, cheapest first so an ordinary Project costs one git call:
-    the origin follows the published naming scheme, ``HEAD`` carries no commit
-    the origin lacks, and the published files are unchanged.
-    """
-    try:
-        booley_dir = BooleyPaths.from_ambient(project_root).checkout_dir
-    except FileNotFoundError:
-        return False
-    if not booley_dir.is_dir():
-        return False
-    if not _has_published_project_origin(booley_dir):
-        return False
-    local_commits = _query_project_git(
-        booley_dir, "rev-list", "--count", "HEAD", "--not", "--remotes=origin"
-    )
-    return local_commits == "0" and _published_files_unchanged(booley_dir)
-
-
-def _project_display_name(project_root: Path) -> str:
-    """The ``[project].name`` to show the user, or ``""`` when it is unset."""
-    from booley.config.settings import _load_booley_toml
-
-    project = as_dict(_load_booley_toml(project_root).get("project"), default={}) or {}
-    return (as_str(project.get("name"), "") or "").strip()
-
-
-def _print_published_advisory(ctx: InitContext) -> None:
-    """Send a preconfigured published Project straight to its runtime steps."""
-    name = _project_display_name(ctx.project_root)
-    subject = f"preconfigured {name} Project" if name else "preconfigured Project"
-    info(f"This is the {subject} — the booley-setup skill does not apply.")
-    print()
-    info("  * Run `booley session up` here on the host and open the pairing link it prints")
-    info("  * In T3 Code, start a thread on the main checkout")
-    info("  * Then run `booley doctor --deep` in that thread's terminal; use")
-    info("    booley-heal if it reports warnings")
-
-
-def _failed_step_names(ctx: InitContext) -> list[str]:
-    """Names of the steps that recorded an error so far, in run order."""
-    return [r.name for r in ctx.results if r.status == "err"]
-
-
 def _print_incomplete_advisory(failed: list[str]) -> None:
-    """Send-off for a run where a required step failed (fpu F-2).
-
-    After the mandatory Docker preflight, later steps deliberately keep running
-    after a failure — every init step is idempotent, so finishing the pass
-    leaves the project as far along as it can get and a re-run picks up the
-    rest. What must NOT happen is the normal
-    "now run booley-setup" send-off: the project is not ready, and the summary
-    above it is mostly green, so the only signal was the final one-line rc=2.
-    """
+    """Send-off for a run where a required step failed (fpu F-2)."""
     info(f"init did not complete: {len(failed)} step(s) failed — {', '.join(failed)}.")
     info("The remaining steps still ran (every step is idempotent), but this project")
     info("is NOT ready for the booley-setup skill yet.")
@@ -1412,25 +1194,22 @@ def _print_incomplete_advisory(failed: list[str]) -> None:
     info("  * Only then start the booley-setup skill (Step 0, the plan phase)")
 
 
-def _print_success_advisory(ctx: InitContext, *, published: bool, scaffolded: bool) -> str:
+def _print_success_advisory(ctx: InitContext, *, scaffolded: bool) -> str:
     """Print the successful-run send-off and return its summary detail."""
-    if published:
-        _print_published_advisory(ctx)
-        return "published"
-    origin = read_project_origin(
-        BooleyPaths.for_init(ctx.project_root).path(booley_dir_parts.BOOLEY_TOML)
+    is_scaffold = (
+        read_project_origin(
+            BooleyPaths.for_init(ctx.project_root).path(booley_dir_parts.BOOLEY_TOML)
+        )
+        == "scaffold"
     )
-    outstanding = _outstanding_setup_steps(ctx.project_root)
-    if scaffolded or (origin == "scaffold" and outstanding):
+    outstanding = _outstanding_setup_steps(ctx.project_root, is_scaffold=is_scaffold)
+    if scaffolded or (is_scaffold and outstanding):
         if scaffolded:
             info("Scaffolded starter project; finish greenfield setup with `/booley-setup new`.")
-        info("Next: run `/booley-setup new` in your agent chat here on the host (or continue")
-        info("it, if it ran this scaffold); it tells you when to run `booley session up`,")
-        info("open its pairing link and continue in a T3 Code thread, and runs the Doctor")
-        info("gate there.")
+        info("Next: run `/booley-setup new` in your agent chat here on the host;")
+        info("it tells you when to run `booley session up`, open its pairing link and")
+        info("continue in a T3 Code thread, and runs the Doctor gate there.")
         info("AGENTS.md is optional; commit the scaffolded files before verification.")
-        if outstanding:
-            info("Check the current enabled Flow wiring and Project configuration.")
         return "scaffold"
     if not outstanding:
         _print_configured_advisory(ctx)
@@ -1441,8 +1220,8 @@ def _print_success_advisory(ctx: InitContext, *, published: bool, scaffolded: bo
         info("agent chat here on the host; it asks the design choices and writes a starter")
         info("project.")
         print()
-    info("Before running the harness, finish project setup with the booley-setup skill")
-    info("(it starts with Step 0, the plan phase, here on the host):")
+    info("Finish project setup with the booley-setup skill")
+    info("(starts with Step 0, the plan phase, here on the host):")
     print()
     for line in outstanding:
         info(f"  * {line}")
@@ -1451,19 +1230,9 @@ def _print_success_advisory(ctx: InitContext, *, published: bool, scaffolded: bo
     return "new-ip" if new_ip else ""
 
 
-def _print_planned_scaffold_advisory() -> None:
-    info("After applying the scaffold, the greenfield route would be:")
-    info("  * Run `/booley-setup new` in your agent chat here on the host; it tells you when")
-    info("    to run `booley session up`, open its pairing link and continue in a T3 Code")
-    info("    thread, and runs the Doctor gate there")
-    info("No scaffold files were written by this check.")
-
-
 def _step_advisories(ctx: InitContext) -> None:
     ctx.step_banner("post-setup advisories")
-    # A failed required step outranks every other send-off: routing the user to
-    # booley-setup after an image build died reads as "ready" (fpu F-2).
-    failed = _failed_step_names(ctx)
+    failed = [r.name for r in ctx.results if r.status == "err"]
     if failed:
         if ctx.check_only:
             info("Check found failed steps: " + ", ".join(failed))
@@ -1472,17 +1241,15 @@ def _step_advisories(ctx: InitContext) -> None:
         ctx.record("advisories", "ok", "incomplete")
         return
     if ctx.check_only and any(r.name == "scaffold" and r.status == "warn" for r in ctx.results):
-        _print_planned_scaffold_advisory()
+        info("After applying the scaffold, the greenfield route would be:")
+        info("  * Run `/booley-setup new` in your agent chat here on the host; it tells you when")
+        info("    to run `booley session up`, open its pairing link and continue in a T3 Code")
+        info("    thread, and runs the Doctor gate there")
+        info("No scaffold files were written by this check.")
         ctx.record("advisories", "ok", "planned scaffold")
         return
-    published = _is_published_project(ctx.project_root)
-    # A scaffolded project needs a different send-off: --scaffold already wrote
-    # a populated booley.toml with every enabled Flow and Specialist already wired up, so
-    # pointing the user at Steps 4-6 ("enable the disabled Flows and Specialists") contradicts
-    # what just happened on their disk (SETUP.md: such a project "typically
-    # only wants Step 3").
     scaffolded = any(r.name == "scaffold" and r.status == "ok" for r in ctx.results)
-    detail = _print_success_advisory(ctx, published=published, scaffolded=scaffolded)
+    detail = _print_success_advisory(ctx, scaffolded=scaffolded)
     ctx.record("advisories", "ok", detail)
 
 
@@ -1555,6 +1322,25 @@ _SESSION_UP_NEXT = (
     "T3 Code thread on the main checkout."
 )
 
+_SUMMARY_SEND_OFFS: dict[str | None, tuple[str, ...]] = {
+    None: ("Booley base setup complete.",),
+    "scaffold": (
+        "Booley base setup complete. Next: `/booley-setup new` in your agent chat",
+        "here on the host.",
+    ),
+    "new-ip": (
+        "Booley base setup complete. New IP: run `/booley-setup new` from your agent",
+        "chat here on the host (or `/booley-setup` to port an existing design).",
+    ),
+    "configured": ("Booley setup complete — this project is ready.", _SESSION_UP_NEXT),
+    "": (
+        "Booley base setup complete. Run the booley-setup skill from your agent",
+        "chat here on the host — it plans setup with you first, then tells you",
+        "when to run `booley session up`, open its pairing link and continue in a",
+        "T3 Code thread.",
+    ),
+}
+
 
 def _print_summary(ctx: InitContext) -> int:
     banner("Summary")
@@ -1583,34 +1369,10 @@ def _print_summary(ctx: InitContext) -> int:
         )
         return exit_code
 
-    # The send-off has to match what the advisories step just printed. Telling a fully
-    # configured project (a published Project cloned with its .booley/ intact)
-    # to "finish the setup skills above" contradicts the empty step list right
-    # above it, and reads as if init left work undone.
     advisory = next((r for r in ctx.results if r.name == "advisories"), None)
-    if advisory is None:
-        # --seed: no advisories step ran, so there is nothing "above" to finish.
-        print(green("Booley base setup complete."))
-    elif advisory.detail == "published":
-        print(green("Booley setup complete — this preconfigured Project is ready."))
-        print(green(_SESSION_UP_NEXT))
-    elif advisory.detail == "scaffold":
-        print(green("Booley base setup complete. Next: `/booley-setup new` in your agent chat"))
-        print(green("here on the host."))
-    elif advisory.detail == "new-ip":
-        print(green("Booley base setup complete. New IP: run `/booley-setup new` from your agent"))
-        print(green("chat here on the host (or `/booley-setup` to port an existing design)."))
-    elif advisory.detail == "configured":
-        print(green("Booley setup complete — this project is ready."))
-        print(green(_SESSION_UP_NEXT))
-    else:
-        # Setup starts with the skill's plan phase, which runs on the HOST; the
-        # skill itself says when to move into the container (only its execution
-        # steps need the Sandbox toolchain).
-        print(green("Booley base setup complete. Run the booley-setup skill from your agent"))
-        print(green("chat here on the host — it plans setup with you first, then tells you"))
-        print(green("when to run `booley session up`, open its pairing link and continue in a"))
-        print(green("T3 Code thread."))
+    detail = advisory.detail if advisory is not None else None
+    for line in _SUMMARY_SEND_OFFS.get(detail, _SUMMARY_SEND_OFFS[""]):
+        print(green(line))
     return exit_code
 
 
