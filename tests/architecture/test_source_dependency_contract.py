@@ -1820,3 +1820,91 @@ def test_session_subpackage_has_no_module_cycles_cross_unit_cycles_or_private_le
         if user in session_modules or owner in session_modules
     ]
     assert not private_leaks, f"Private-name leaks involving {_SESSION_PREFIX}: {private_leaks}"
+
+
+_RETIRED_GIT_SCOPE_SYMBOLS = (
+    "BlockingError",
+    "git_run",
+    "_is_index_lock_failure",
+    "_git_dir_for_worktree",
+    "git_common_dir",
+    "_GitProcessCheckError",
+    "_remove_stale_index_lock",
+    "_git_process_owns_worktree",
+    "_iter_git_process_cmdlines",
+    "_iter_git_process_cmdlines_procfs",
+    "_iter_git_process_cmdlines_windows",
+    "_normalize_process_path",
+    "_normalize_process_text",
+    "_get_submodule_paths",
+    "expand_scope_globs",
+    "scope_matches_dirty_file",
+    "commit_scope",
+    "_guard_main_worktree",
+    "_stage_scope_files",
+    "_isolate_scope_staging",
+    "_run_commit",
+)
+
+_RETIRED_GIT_SCOPE_SYMBOL_SET = frozenset(_RETIRED_GIT_SCOPE_SYMBOLS)
+
+_RETIRED_GIT_SCOPE_REF_PATTERN = re.compile(
+    r"\bbooley\.core\.scope_matching\b"
+    r"|src/booley/core/scope_matching\.py\b"
+    r"|\bbooley\.runtime\.git\.(?:"
+    + "|".join(re.escape(name) for name in _RETIRED_GIT_SCOPE_SYMBOLS)
+    + r")\b"
+)
+
+
+def _retired_git_scope_refs(path: Path, repo_root: Path) -> list[str]:
+    rel = path.relative_to(repo_root).as_posix()
+    text = path.read_text(encoding="utf-8")
+    tree = ast.parse(text, filename=str(path))
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "booley.core.scope_matching" or alias.name.startswith(
+                    "booley.core.scope_matching."
+                ):
+                    hits.append(f"{rel}:{node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "booley.core.scope_matching" or mod.startswith(
+                "booley.core.scope_matching."
+            ):
+                hits.append(f"{rel}:{node.lineno}: from {mod} import ...")
+            elif mod == "booley.core" and any(a.name == "scope_matching" for a in node.names):
+                hits.append(f"{rel}:{node.lineno}: from booley.core import scope_matching")
+            elif mod == "booley.runtime.git":
+                bad = [a.name for a in node.names if a.name in _RETIRED_GIT_SCOPE_SYMBOL_SET]
+                if bad:
+                    hits.append(f"{rel}:{node.lineno}: from booley.runtime.git import {bad}")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if _RETIRED_GIT_SCOPE_REF_PATTERN.search(line):
+            hits.append(f"{rel}:{lineno}: {line.strip()}")
+    return hits
+
+
+def test_retired_git_scope_helpers_and_scope_matching_are_deleted() -> None:
+    """Retired Git scoped-commit helpers, stale-lock scanners, and scope_matching are deleted."""
+    assert importlib.util.find_spec("booley.core.scope_matching") is None
+    assert not (_SOURCE_ROOT / "core" / "scope_matching.py").exists()
+
+    git_module = importlib.import_module("booley.runtime.git")
+    present = [name for name in _RETIRED_GIT_SCOPE_SYMBOLS if hasattr(git_module, name)]
+    assert not present, f"Retired booley.runtime.git symbols still exist: {present}"
+
+    this_file = Path(__file__).resolve()
+    repo_root = _SOURCE_ROOT.parents[1]
+    hits = [
+        hit
+        for root in (_SOURCE_ROOT, repo_root / ".github" / "scripts", _TESTS_ROOT)
+        for path in sorted(root.rglob("*.py"))
+        if path.resolve() != this_file
+        for hit in _retired_git_scope_refs(path, repo_root)
+    ]
+    assert not hits, (
+        "References to retired Git scope helpers or scope_matching remain:\n" + "\n".join(hits)
+    )
