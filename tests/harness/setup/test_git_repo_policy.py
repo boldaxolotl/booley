@@ -33,7 +33,6 @@ from booley.harness.setup.line_endings import (
     discover_line_ending_repositories,
     read_autocrlf_setting,
     reconcile_project_line_endings,
-    sample_worktree_cleanliness,
 )
 from booley.harness.setup.line_endings import LineEndingActionKind as ActionKind
 from booley.harness.setup.line_endings import LineEndingActionResult as ActionResult
@@ -586,7 +585,6 @@ class TestProjectGitHookRetirement:
 
 LF = b"module a;\nendmodule\n"
 CRLF = b"module a;\r\nendmodule\r\n"
-GUIDANCE = b"guidance\n"
 _NEEDS_HARDLINKS = pytest.mark.skipif(not hasattr(os, "link"), reason="hard links unavailable")
 
 
@@ -629,15 +627,6 @@ def _init(root: Path, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> dict[st
     """Run Project Initialization with a Booley Directory present."""
     (root / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     return _initialize(root, monkeypatch, **kwargs)
-
-
-def _guidance_project(root: Path) -> Path:
-    """Project whose CRLF canonical guidance carries Booley's root hardlinks."""
-    _repo(root, "true", {".booley/config/AGENTS.md": GUIDANCE}, crlf=(".booley/config/AGENTS.md",))
-    data = root / ".booley"
-    for name in ("AGENTS.md", "CLAUDE.md"):
-        os.link(data / "config" / "AGENTS.md", root / name)
-    return data
 
 
 def _initialize_with_report(
@@ -711,6 +700,9 @@ def test_dirty_tree_blocks_the_repair(tmp_path, monkeypatch, capsys, dirt):
     )
     out = capsys.readouterr().out
     assert "!  1 tracked file(s) are checked out with CRLF" in out
+    assert "git -C" in out
+    assert "status" in out
+    assert "stash" in out
     # The pin is withheld: flipping autocrlf over a CRLF checkout would create phantom diffs.
     assert "would set core.autocrlf=false and core.eol=lf" in out
     assert (tmp_path / "a.v").read_bytes() == CRLF
@@ -913,6 +905,7 @@ def test_clean_crlf_checkout_is_auto_fixed_in_one_run(tmp_path, monkeypatch, cap
 
     assert results["line_endings"].status == "ok"
     assert git_repo_policy.read_local_config(tmp_path, "core.autocrlf") == "false"
+    assert git_repo_policy.read_local_config(tmp_path, "core.eol") == "lf"
     assert (tmp_path / "a.v").read_bytes() == LF
     assert _tracked_clean(tmp_path)
     out = capsys.readouterr().out
@@ -936,23 +929,6 @@ def test_rerun_heals_stale_index_from_earlier_normalization(tmp_path, monkeypatc
         "index refreshed",
     )
     assert _tracked_clean(tmp_path)
-
-
-def test_partial_normalization_reports_normalized_and_left_files(tmp_path, monkeypatch, capsys):
-    _repo(tmp_path, "true", {"a.v": LF, "b.v": LF}, crlf=("a.v", "b.v"))
-    baseline = sample_worktree_cleanliness(tmp_path)
-    edited = b"module b;\r\n  localparam KEEP = 1;\r\nendmodule\r\n"
-    (tmp_path / "b.v").write_bytes(edited)
-
-    results = _init(tmp_path, monkeypatch, line_ending_baseline=baseline)
-
-    assert results["line_endings"].status == "err"
-    assert (tmp_path / "a.v").read_bytes() == LF
-    assert (tmp_path / "b.v").read_bytes() == edited
-    out = capsys.readouterr().out
-    assert "normalized 1 file(s) to LF" in out
-    assert "'b.v' (changed)" in out
-    assert "would leave tracked files untouched" not in out
 
 
 def test_phantom_status_failure_includes_git_context(tmp_path, monkeypatch):
@@ -1082,7 +1058,7 @@ def test_unreadable_eol_scan_never_reports_container_safe(tmp_path, monkeypatch)
 # Usually ~3 s on Windows CI, but runner contention has stretched it to 48.6 s;
 # the budget keeps the timeout-headroom guard's 3x margin over that peak.
 @pytest.mark.timeout(150)
-def test_failed_smudge_filter_leaves_original_file_present(tmp_path):
+def test_failed_smudge_filter_leaves_original_file_present(tmp_path, monkeypatch, capsys):
     _repo(tmp_path, "true", {"a.v": LF, ".gitattributes": b"a.v filter=fail\n"}, crlf=("a.v",))
     for key, value in (
         ("clean", "cat"),
@@ -1091,25 +1067,52 @@ def test_failed_smudge_filter_leaves_original_file_present(tmp_path):
     ):
         _run_git(tmp_path, "config", f"filter.fail.{key}", value)
 
-    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
+    results = _init(tmp_path, monkeypatch)
 
-    assert report.status is LineEndingStatus.UNSAFE
+    assert (results["line_endings"].status, results["line_endings"].detail) == (
+        "err",
+        "custom Git filter",
+    )
+    out = capsys.readouterr().out
+    assert "git -C" in out
+    assert "rm --cached" in out
+    assert "checkout HEAD --" in out
+    assert "reset --hard" not in out
+    assert git_repo_policy.read_local_config(tmp_path, "core.autocrlf") == "true"
     assert (tmp_path / "a.v").read_bytes() == CRLF
 
 
 @_NEEDS_HARDLINKS
-def test_init_releases_own_guidance_hardlinks_for_normalization(tmp_path, monkeypatch, capsys):
-    data = _guidance_project(tmp_path)
+@pytest.mark.parametrize("ending", ["crlf", "mixed"])
+def test_init_releases_own_guidance_hardlinks_for_normalization(
+    tmp_path, monkeypatch, capsys, ending
+):
+    from booley.harness.setup import guidance_links
+
+    if ending == "mixed":
+        expected_before = b"line1\r\nline2\n"
+        _repo(tmp_path, "true", {".booley/config/AGENTS.md": expected_before})
+    else:
+        expected_before = b"line1\r\nline2\r\n"
+        _repo(
+            tmp_path,
+            "true",
+            {".booley/config/AGENTS.md": b"line1\nline2\n"},
+            crlf=(".booley/config/AGENTS.md",),
+        )
+    data = tmp_path / ".booley"
     canonical = data / "config" / "AGENTS.md"
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        os.link(canonical, tmp_path / name)
     foreign = tmp_path / "notes-mirror.md"
     os.link(canonical, foreign)
 
     _init(tmp_path, monkeypatch, check_only=True)
 
-    assert canonical.read_bytes() == b"guidance\r\n"
+    assert canonical.read_bytes() == expected_before
     assert all((tmp_path / name).samefile(canonical) for name in ("AGENTS.md", "CLAUDE.md"))
     capsys.readouterr()
-    # The preflight plan saw the links; the repair releases them and must not reuse it.
+    # The preflight plan saw the links; the repair normalizes the canonical file and re-plans.
     plan = plan_guidance_links(tmp_path, data)
 
     results = _init(tmp_path, monkeypatch, guidance_plan=plan)
@@ -1118,168 +1121,46 @@ def test_init_releases_own_guidance_hardlinks_for_normalization(tmp_path, monkey
         ("ok", "line_endings"),
         ("ok", "guidance_links"),
     ]
-    assert canonical.read_bytes() == GUIDANCE
+    assert canonical.read_bytes() == b"line1\nline2\n"
     assert all((tmp_path / name).samefile(canonical) for name in ("AGENTS.md", "CLAUDE.md"))
-    assert foreign.read_bytes() == b"guidance\r\n"
+    assert foreign.read_bytes() == expected_before
     assert not foreign.samefile(canonical)
-    assert "released guidance hardlink CLAUDE.md" in capsys.readouterr().out
+    assert "released guidance hardlink" not in capsys.readouterr().out
+    assert not hasattr(guidance_links, "detach_guidance_hardlinks")
     final = _init(tmp_path, monkeypatch, check_only=True)
     assert (final["line_endings"].status, final["guidance_links"].status) == ("ok", "ok")
 
 
-@_NEEDS_HARDLINKS
-def test_partial_release_failure_keeps_the_locked_links_bytes_and_reports_it(
-    tmp_path, monkeypatch
-):
-    data = _guidance_project(tmp_path)
-    canonical = data / "config" / "AGENTS.md"
-    plan = plan_guidance_links(tmp_path, data)
-    original_unlink = Path.unlink
+def test_retry_recovers_stranded_crlf_guidance_hardlink(tmp_path, monkeypatch):
+    _repo(tmp_path, "false", {".booley/config/AGENTS.md": b"line1\nline2\n"})
+    canonical = tmp_path / ".booley" / "config" / "AGENTS.md"
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        (tmp_path / name).write_bytes(b"line1\r\nline2\r\n")
 
-    def locked_claude(path: Path, missing_ok: bool = False) -> None:
-        if path == tmp_path / "CLAUDE.md":
-            raise PermissionError("guidance is open in another application")
-        original_unlink(path, missing_ok=missing_ok)
+    plan = plan_guidance_links(tmp_path, tmp_path / ".booley")
 
-    monkeypatch.setattr(Path, "unlink", locked_claude)
-
+    assert plan.blockers == ()
     results = _init(tmp_path, monkeypatch, guidance_plan=plan)
-
-    # A Booley link that could not be released holds the repair back: replacing the
-    # canonical file would strand that link on stale bytes and block the next run.
-    assert (results["line_endings"].status, results["line_endings"].detail) == (
-        "err",
-        "guidance hardlink not released",
-    )
     assert results["guidance_links"].status == "ok"
-    assert canonical.read_bytes() == b"guidance\r\n"
     assert all((tmp_path / name).samefile(canonical) for name in ("AGENTS.md", "CLAUDE.md"))
 
 
-@_NEEDS_HARDLINKS
-def test_release_keeps_links_when_canonical_needs_no_normalization(tmp_path, monkeypatch, capsys):
-    _repo(tmp_path, None)
-    data = _repo(tmp_path / ".booley", None, {"config/AGENTS.md": GUIDANCE})
-    os.link(data / "config" / "AGENTS.md", tmp_path / "AGENTS.md")
+def test_replan_permission_error_after_normalization_records_warning(tmp_path, monkeypatch):
+    _repo(
+        tmp_path,
+        "true",
+        {".booley/config/AGENTS.md": b"line1\nline2\n"},
+        crlf=(".booley/config/AGENTS.md",),
+    )
 
-    _init(tmp_path, monkeypatch)
+    def locked(*_args, **_kwargs):
+        raise PermissionError("sharing violation")
 
-    assert "released guidance hardlink" not in capsys.readouterr().out
-    assert (tmp_path / "AGENTS.md").samefile(data / "config" / "AGENTS.md")
+    monkeypatch.setattr(init_cmd, "plan_guidance_links", locked)
 
+    results = _init(tmp_path, monkeypatch)
 
-@_NEEDS_HARDLINKS
-def test_release_warns_when_inspection_fails(tmp_path, monkeypatch, capsys):
-    _guidance_project(tmp_path)
-
-    def unreadable(*_args: object) -> tuple[Path, ...]:
-        raise OSError("index unreadable")
-
-    # Private seam: the guidance release asks this helper for pending paths; the real
-    # inspection has no input that makes the index unreadable only for that call.
-    monkeypatch.setattr(init_cmd, "pending_normalization_paths", unreadable)
-
-    _init(tmp_path, monkeypatch)
-
-    out = capsys.readouterr().out
-    assert "could not release guidance hardlinks" in out
-    assert "released guidance hardlink" not in out
-    assert (tmp_path / "AGENTS.md").exists()
-
-
-class TestDetachGuidanceHardlinks:
-    """Only Booley's untracked root hardlinks to the canonical file are released."""
-
-    @staticmethod
-    def _canonical(tmp_path: Path) -> Path:
-        booley_dir = tmp_path / ".booley"
-        (booley_dir / "config").mkdir(parents=True, exist_ok=True)
-        canonical = booley_dir / "config" / "AGENTS.md"
-        canonical.write_bytes(b"guidance\n")
-        return canonical
-
-    def test_missing_or_unlinked_canonical_detaches_nothing(self, tmp_path: Path) -> None:
-        from booley.harness.setup.guidance_links import detach_guidance_hardlinks
-
-        booley_dir = tmp_path / ".booley"
-        assert detach_guidance_hardlinks(tmp_path, booley_dir) == ()
-        self._canonical(tmp_path)
-        (tmp_path / "AGENTS.md").write_bytes(b"guidance\n")  # a copy, not a link
-        assert detach_guidance_hardlinks(tmp_path, booley_dir) == ()
-        assert (tmp_path / "AGENTS.md").is_file()
-
-    def test_unstatable_canonical_detaches_nothing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.harness.setup import guidance_links
-
-        canonical = self._canonical(tmp_path)
-        original_stat = Path.stat
-
-        def failing_stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
-            if path == canonical:
-                raise PermissionError("denied")
-            return original_stat(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "is_file", lambda _path: True)
-        monkeypatch.setattr(Path, "stat", failing_stat)
-        assert guidance_links.detach_guidance_hardlinks(tmp_path, canonical.parent) == ()
-
-    @pytest.mark.parametrize("failure", ["exit", "timeout", "os-error"])
-    def test_unreadable_tracking_preserves_root_hardlinks(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
-    ) -> None:
-        from booley.harness.setup import guidance_links
-
-        _git_init(tmp_path)
-        canonical = self._canonical(tmp_path)
-        for name in ("AGENTS.md", "CLAUDE.md"):
-            os.link(canonical, tmp_path / name)
-        _run_git(tmp_path, "add", "-f", "AGENTS.md", "CLAUDE.md")
-        original_run = subprocess.run
-
-        def unreadable(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            if "ls-files" not in args:
-                return original_run(args, **kwargs)
-            if failure == "timeout":
-                raise subprocess.TimeoutExpired(args, 10)
-            if failure == "os-error":
-                raise OSError("Git unavailable")
-            return subprocess.CompletedProcess(args, 128, "", "index unreadable")
-
-        monkeypatch.setattr(subprocess, "run", unreadable)
-        assert guidance_links.detach_guidance_hardlinks(tmp_path, canonical.parent) == ()
-        for name in ("AGENTS.md", "CLAUDE.md"):
-            assert (tmp_path / name).samefile(canonical)
-
-    @pytest.mark.skipif(not hasattr(os, "link"), reason="hard links unavailable")
-    def test_skips_symlinks_tracked_entries_and_unreadable_entries(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.harness.setup import guidance_links
-
-        _git_init(tmp_path)
-        canonical = self._canonical(tmp_path)
-        os.link(canonical, tmp_path / "AGENTS.md")
-        _run_git(tmp_path, "add", "-f", "AGENTS.md")
-        try:
-            (tmp_path / "CLAUDE.md").symlink_to(canonical)
-        except OSError:
-            pytest.skip("symlinks unavailable")
-
-        assert guidance_links.detach_guidance_hardlinks(tmp_path, canonical.parent) == ()
-        assert (tmp_path / "AGENTS.md").samefile(canonical)
-        assert (tmp_path / "CLAUDE.md").is_symlink()
-
-        (tmp_path / "CLAUDE.md").unlink()
-        os.link(canonical, tmp_path / "CLAUDE.md")
-
-        def vanished(_path: Path, _other: Path) -> bool:
-            raise FileNotFoundError("raced away")
-
-        monkeypatch.setattr(Path, "samefile", vanished)
-        assert guidance_links.detach_guidance_hardlinks(tmp_path, canonical.parent) == ()
-        assert (tmp_path / "CLAUDE.md").exists()
+    assert (results["line_endings"].status, results["guidance_links"].status) == ("ok", "warn")
 
 
 @pytest.mark.parametrize("locked", [False, True])
@@ -1438,18 +1319,7 @@ _SUMMARY_CASES = [
         "dirty tree",
         id="dirty-tree-reason",
     ),
-    pytest.param(
-        _UNSAFE,
-        (),
-        (
-            _refused(
-                LineEndingRefusalReason.NOT_LINE_ENDING_ONLY,
-                "working tree has changes of its own kind",
-            ),
-        ),
-        "working tree has changes of its own kind",
-        id="own-refusal-detail",
-    ),
+    pytest.param(_UNSAFE, (), "custom-filter", "custom Git filter", id="custom-filter-reason"),
     pytest.param(
         _UNSAFE,
         (),
@@ -1476,6 +1346,10 @@ _SUMMARY_CASES = [
 @pytest.mark.parametrize(("status", "observations", "actions", "detail"), _SUMMARY_CASES)
 def test_line_ending_summary_detail(tmp_path, monkeypatch, status, observations, actions, detail):
     _repo(tmp_path, "false")
+    if actions == "custom-filter":
+        actions = (
+            _refused(LineEndingRefusalReason.CUSTOM_FILTER, "custom filter detail sentinel"),
+        )
 
     results = _initialize_with_report(
         tmp_path, monkeypatch, _report(status, observations, actions)

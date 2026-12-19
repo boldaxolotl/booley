@@ -228,9 +228,6 @@ class TestWindowsProjectDataLineEndings:
         _git(booley_dir, *_IDENTITY, "commit", "-qm", "notes")
         capsys.readouterr()
         assert _run_full_init(repo) == 0
-        output = capsys.readouterr().out
-        if force_hardlink_fallback:
-            assert "released guidance hardlink AGENTS.md" in output
         assert _git(booley_dir, "config", "--local", "core.autocrlf").strip() == "false"
         self._assert_safe_and_linked(repo, hardlink=force_hardlink_fallback)
 

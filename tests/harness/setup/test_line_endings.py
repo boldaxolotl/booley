@@ -7,7 +7,6 @@ import struct
 import subprocess
 import time
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -167,46 +166,6 @@ def test_repair_is_idempotent_through_public_interface(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    ("change", "status"),
-    [
-        ("worktree-edit", LineEndingStatus.UNSAFE),
-        ("index-change", LineEndingStatus.UNSAFE),
-        ("crlf-rule", LineEndingStatus.SAFE),
-    ],
-)
-def test_change_after_planning_leaves_the_file_untouched(
-    tmp_path: Path, git_commands: GitCommandFake, change: str, status: LineEndingStatus
-):
-    _crlf_repo(tmp_path)
-    path = tmp_path / "a.v"
-    snapshots: list[tuple[bytes, int, int]] = []
-
-    def change_then_snapshot() -> None:
-        if change == "worktree-edit":
-            path.write_bytes(b"module a;\r\n  localparam KEEP = 1;\r\nendmodule\r\n")
-        elif change == "index-change":
-            blob = _git(tmp_path, "hash-object", "-w", "--stdin", input_bytes=b"changed index\n")
-            oid = os.fsdecode(blob.stdout).strip()
-            assert (
-                _git(tmp_path, "update-index", "--cacheinfo", "100644", oid, "a.v").returncode == 0
-            )
-        else:
-            info_attributes = tmp_path / ".git" / "info" / "attributes"
-            info_attributes.parent.mkdir(exist_ok=True)
-            info_attributes.write_bytes(b"a.v text eol=crlf\n")
-        snapshots.append(_snapshot(path))
-
-    # ls-files call 1 is planning; call 2 is the repair's own scan, which sees the change.
-    git_commands.hook("ls-files", action=change_then_snapshot, call=2)
-
-    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    # A re-checkout would rewrite the bytes and the mtime.
-    assert _snapshot(path) == snapshots[0]
-    assert report.status is status
-
-
-@pytest.mark.parametrize(
     "ending", [pytest.param(b"\r\n", id="crlf"), pytest.param(b"\n", id="lf")]
 )
 def test_clean_baseline_never_discards_later_content_edits(tmp_path: Path, ending: bytes):
@@ -217,6 +176,7 @@ def test_clean_baseline_never_discards_later_content_edits(tmp_path: Path, endin
     assert baseline[root] is True
     edited = b"module a;\r\n  localparam KEEP = 1;" + ending + b"endmodule\r\n"
     (root / "a.v").write_bytes(edited)
+    b_before = (root / "b.v").read_bytes()
     index_before = _git(root, "ls-files", "--stage", "-z").stdout
 
     report = reconcile_project_line_endings(
@@ -226,31 +186,12 @@ def test_clean_baseline_never_discards_later_content_edits(tmp_path: Path, endin
     normalize = _action(report)
     assert report.status is LineEndingStatus.UNSAFE
     assert normalize.state is LineEndingActionState.REFUSED
-    assert normalize.reason is LineEndingRefusalReason.NOT_LINE_ENDING_ONLY
-    assert normalize.count == 2
-    assert "normalized 1" in (normalize.detail or "")
+    assert normalize.reason is LineEndingRefusalReason.DIRTY_TREE
+    assert "git -C" in (normalize.detail or "")
     assert (root / "a.v").read_bytes() == edited
-    assert (root / "b.v").read_bytes() == b"module b;\nendmodule\n"
+    assert (root / "b.v").read_bytes() == b_before
+    assert _local_autocrlf(root) == "true"
     assert _git(root, "ls-files", "--stage", "-z").stdout == index_before
-
-
-@pytest.mark.parametrize("key", ["core.autocrlf", "core.eol"])
-def test_setting_changed_after_planning_refuses_the_pin(
-    tmp_path: Path, git_commands: GitCommandFake, key: str
-):
-    _init(tmp_path, autocrlf="true")
-    value = "false" if key == "core.autocrlf" else "crlf"
-
-    # Planning reads config three times; call 4 is the pin's first re-read.
-    git_commands.hook("config", action=lambda: _git(tmp_path, "config", key, value), call=4)
-
-    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    pin = _action(report, LineEndingActionKind.PIN_AUTOCRLF)
-    assert pin.state is LineEndingActionState.REFUSED
-    assert pin.reason is LineEndingRefusalReason.SETTING_CHANGED
-    assert pin.detail == f"{key} changed during line-ending repair"
-    assert report.status is LineEndingStatus.UNSAFE
 
 
 def test_stale_index_refresh_preserves_unrelated_staged_and_unstaged_edits(tmp_path: Path):
@@ -277,7 +218,7 @@ def test_post_repair_unreadable_inspection_is_unsafe_and_retry_converges(
     tmp_path: Path, git_commands: GitCommandFake
 ):
     _crlf_repo(tmp_path)
-    git_commands.answer("ls-files", call=3)  # the final inspection: planning and repair scan first
+    git_commands.answer("ls-files", call=2)  # call 1 is planning; call 2 is the final inspection
 
     first = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
     retry = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
@@ -465,8 +406,8 @@ def test_mode_change_after_baseline_is_left_untouched(tmp_path: Path):
 
     normalize = _action(report)
     assert normalize.state is LineEndingActionState.REFUSED
-    assert normalize.reason is line_endings.LineEndingRefusalReason.NOT_LINE_ENDING_ONLY
-    assert "'a.v' (changed)" in (normalize.detail or "")
+    assert normalize.reason is line_endings.LineEndingRefusalReason.DIRTY_TREE
+    assert "git -C" in (normalize.detail or "")
     assert _snapshot(tmp_path / "a.v") == before
 
 
@@ -568,57 +509,92 @@ def test_non_repository_is_skipped_under_a_localized_git(
 
 
 def test_repair_git_process_count_is_independent_of_crlf_file_count(
-    tmp_path: Path, git_commands: GitCommandFake
+    tmp_path: Path, git_commands: GitCommandFake, monkeypatch: pytest.MonkeyPatch
 ):
     _multi_crlf_repo(tmp_path / "few", 2)
     _multi_crlf_repo(tmp_path / "many", 8)
+
+    def forbid_utime(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("line-ending repair must not shift mtimes via os.utime")
+
+    monkeypatch.setattr(os, "utime", forbid_utime)
     counts: list[int] = []
     reports: list[line_endings.LineEndingReport] = []
+    invoked: list[list[str]] = []
     for root in (tmp_path / "few", tmp_path / "many"):
         git_commands.commands.clear()
         reports.append(reconcile_project_line_endings(root, None, mode=LineEndingMode.REPAIR))
         counts.append(len(git_commands.commands))
+        invoked.extend(git_commands.commands)
+        assert _local_autocrlf(root) == "false"
+        assert _local_eol(root) == "lf"
 
     assert [report.status for report in reports] == [LineEndingStatus.SAFE] * 2
     assert counts[1] == counts[0], f"{counts[0]} Git processes for 2 files, {counts[1]} for 8"
+    assert any("rm" in cmd and "--cached" in cmd for cmd in invoked)
+    assert any("reset" in cmd and "--no-refresh" in cmd for cmd in invoked)
+    assert any("checkout-index" in cmd for cmd in invoked)
+    for forbidden in ("diff-files", "hash-object", "update-index"):
+        assert not any(forbidden in cmd for cmd in invoked), f"unexpected {forbidden} invocation"
 
 
 @pytest.mark.parametrize(
-    ("failure", "fragments"),
+    ("failure", "state", "reason", "fragments"),
     [
-        ("index-scan", ("simulated failure",)),
-        ("check-attr", ("check-attr",)),
-        ("diff-files", ("diff-files",)),
+        (
+            "check-attr",
+            LineEndingActionState.REFUSED,
+            LineEndingRefusalReason.STATUS_UNREADABLE,
+            ("check-attr",),
+        ),
+        ("rm-cached", LineEndingActionState.FAILED, None, ("rm", "simulated failure")),
+        ("reset", LineEndingActionState.FAILED, None, ("reset HEAD",)),
         (
             "checkout-exit",
-            ("simulated failure\N{REPLACEMENT CHARACTER}", "git checkout -- <path>"),
+            LineEndingActionState.FAILED,
+            None,
+            ("simulated failure\N{REPLACEMENT CHARACTER}", "checkout -- <path>"),
         ),
-        ("checkout-crash", ("git vanished", "git checkout -- <path>")),
+        (
+            "checkout-timeout",
+            LineEndingActionState.FAILED,
+            None,
+            ("timed out", "checkout -- <path>"),
+        ),
     ],
 )
 def test_git_failure_during_normalization_fails_it(
-    tmp_path: Path, git_commands: GitCommandFake, failure: str, fragments: tuple[str, ...]
+    tmp_path: Path,
+    git_commands: GitCommandFake,
+    failure: str,
+    state: LineEndingActionState,
+    reason: LineEndingRefusalReason | None,
+    fragments: tuple[str, ...],
 ):
     _crlf_repo(tmp_path)
     before = _snapshot(tmp_path / "a.v")
-    if failure == "index-scan":
-        git_commands.answer("ls-files", call=2)  # call 1 is planning
-    elif failure in ("check-attr", "diff-files"):
-        git_commands.answer(failure)
+    if failure == "check-attr":
+        git_commands.answer("check-attr")
+    elif failure == "rm-cached":
+        git_commands.answer("rm", "--cached")
+    elif failure == "reset":
+        git_commands.answer("reset", "--no-refresh")
     elif failure == "checkout-exit":
         git_commands.answer("checkout-index", "-u", stderr=b"simulated failure\xff")
     else:
-        git_commands.crash("checkout-index", "-u", error=OSError("git vanished"))
+        git_commands.crash("checkout-index", "-u", error=subprocess.TimeoutExpired(["git"], 300))
 
     report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
 
     normalize = _action(report)
-    assert normalize.state is LineEndingActionState.FAILED
+    assert normalize.state is state
+    assert normalize.reason is reason
     for fragment in fragments:
         assert fragment in (normalize.detail or "")
     assert report.status is LineEndingStatus.UNSAFE
-    # The shifted mtime is put back for a path Git never rewrote.
     assert _snapshot(tmp_path / "a.v") == before
+    if failure in ("checkout-exit", "checkout-timeout"):
+        assert _git(tmp_path, "diff", "--cached", "--name-status").stdout == b""
 
 
 def _wait_for_next_second() -> None:
@@ -663,26 +639,28 @@ def test_failed_recheckout_keeps_crlf_files_stat_clean_without_a_text_rule(
     assert (tmp_path / "locked" / "b.v").read_bytes() == b"module m;\nendmodule\n"
 
 
-@pytest.mark.parametrize("partial", ["removed", "rewritten"])
+@pytest.mark.parametrize("with_lock", [False, True], ids=["no-lock", "stale-index-lock"])
 def test_checkout_failure_after_partial_work_is_reported(
-    tmp_path: Path, git_commands: GitCommandFake, partial: str
+    tmp_path: Path, git_commands: GitCommandFake, with_lock: bool
 ):
     _crlf_repo(tmp_path)
-    path = tmp_path / "a.v"
-    # Git unlinked the path and could not write it back, or rewrote it; then it failed.
-    before = path.unlink if partial == "removed" else lambda: path.write_bytes(b"module a;\n")
-    git_commands.answer("checkout-index", "-u", returncode=1, before=before)
-    git_commands.answer("--index-info", stderr=b"index failure")
+    lock_file = _index_path(tmp_path).with_name("index.lock")
+
+    def simulate_partial() -> None:
+        if with_lock:
+            lock_file.write_bytes(b"")
+
+    git_commands.answer("checkout-index", "-u", returncode=1, before=simulate_partial)
 
     report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
 
     detail = _action(report).detail or ""
     assert "simulated failure" in detail
-    assert "git checkout -- <path>" in detail
-    if partial == "removed":
-        assert "could not restore the mtime" not in detail
-    else:
-        assert "could not refresh the index after the failure" in detail
+    assert "checkout -- <path>" in detail
+    assert ("stale lock file present" in detail) is with_lock
+    if with_lock:
+        lock_file.unlink()
+    assert _git(tmp_path, "diff", "--cached", "--name-status").stdout == b""
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a colon or a tab is not valid in a Windows file name")
@@ -711,85 +689,12 @@ def test_crlf_path_with_git_special_characters_is_normalized(
 def test_malformed_index_records_are_skipped(tmp_path: Path, git_commands: GitCommandFake):
     _init(tmp_path)
     _commit_file(tmp_path, "a.v", b"module a;\nendmodule\n")
-    records = b"no tabs at all\0H 100644\ti/lf w/crlf\ta.v\0H 100644 abc 0\ti/lf\ta.v\0"
+    records = b"no tabs at all\0H i/lf\ta.v\0H bad w/crlf\ta.v\0H i/lf w/crlf\t\0"
     git_commands.answer("ls-files", returncode=0, stdout=records, stderr=b"")
 
     report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.INSPECT)
 
     assert report.status is LineEndingStatus.SAFE
-
-
-def test_many_left_paths_are_listed_with_a_count(tmp_path: Path):
-    names = _multi_crlf_repo(tmp_path, 6)
-    baseline = line_endings.sample_worktree_cleanliness(tmp_path)
-    for name in names[1:]:
-        (tmp_path / name).write_bytes(b"module edited;\r\n// local edit\r\nendmodule\r\n")
-
-    report = reconcile_project_line_endings(
-        tmp_path, mode=LineEndingMode.REPAIR, clean_baseline=baseline
-    )
-
-    detail = _action(report).detail or ""
-    assert detail.startswith("normalized 1 file(s) to LF; left 5 tracked file(s) untouched:")
-    assert detail.endswith("'m3.v' (changed), and 2 more")
-    assert "m4.v" not in detail
-
-
-def test_mtime_that_cannot_be_shifted_leaves_the_path_with_its_cause(tmp_path: Path):
-    _crlf_repo(tmp_path)
-    before = _snapshot(tmp_path / "a.v")
-
-    with patch.object(os, "utime", side_effect=OSError("read-only volume")):
-        report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    normalize = _action(report)
-    assert normalize.state is LineEndingActionState.REFUSED
-    assert normalize.reason is line_endings.LineEndingRefusalReason.NOT_LINE_ENDING_ONLY
-    assert "'a.v' (could not update mtime: read-only volume)" in (normalize.detail or "")
-    assert _snapshot(tmp_path / "a.v") == before
-
-
-@pytest.mark.parametrize(
-    ("change", "cause"),
-    [
-        ("directory", "not a regular file"),
-        ("deleted", "could not read"),
-        pytest.param(
-            "unreadable",
-            "could not read",
-            marks=pytest.mark.skipif(os.name == "nt", reason="needs POSIX permissions"),
-        ),
-    ],
-)
-def test_candidate_changed_after_classification_starts_is_left_with_its_cause(
-    tmp_path: Path, git_commands: GitCommandFake, change: str, cause: str
-):
-    _crlf_repo(tmp_path)
-    path = tmp_path / "a.v"
-    if change == "unreadable":
-        path.chmod(0)
-        readable = os.access(path, os.R_OK)
-        path.chmod(0o644)
-        if readable:
-            pytest.skip("file permissions are not enforced for this user")
-
-    def mutate() -> None:
-        if change == "unreadable":
-            path.chmod(0)
-            return
-        path.unlink()
-        if change == "directory":
-            path.mkdir()
-
-    # The change lands after Git's mode check and before the per-file classification.
-    git_commands.answer("diff-files", returncode=0, stderr=b"", before=mutate)
-
-    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    normalize = _action(report)
-    assert normalize.state is LineEndingActionState.REFUSED
-    assert normalize.reason is LineEndingRefusalReason.NOT_LINE_ENDING_ONLY
-    assert f"'a.v' ({cause}" in (normalize.detail or "")
 
 
 def test_crlf_checkout_in_a_sha256_repository_is_normalized(tmp_path: Path):
@@ -838,179 +743,6 @@ needs_posix_filters = pytest.mark.skipif(
 _CAT_DRIVER = ("cat", "cat", "cat")
 
 
-@needs_posix_filters
-@pytest.mark.parametrize("driver", ["ident", "filter", "ident-quoted-name"])
-def test_converted_paths_are_normalized_through_git_clean_conversion(tmp_path: Path, driver: str):
-    attributes = b"*.v filter=cat\n" if driver == "filter" else b"*.v ident\n"
-    name = '"q\\\n\u00e9.v' if driver == "ident-quoted-name" else "a.v"
-    _converted_repo(
-        tmp_path,
-        attributes,
-        b"module a; // $Id$\nendmodule\n",
-        driver=_CAT_DRIVER if driver == "filter" else None,
-        name=name,
-    )
-    assert b"\r\n" in (tmp_path / name).read_bytes()
-
-    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    assert report.status is LineEndingStatus.SAFE
-    assert b"\r" not in (tmp_path / name).read_bytes()
-    assert _git(tmp_path, "status", "--porcelain", "--untracked-files=no").stdout == b""
-
-
-@needs_posix_filters
-def test_filter_that_emits_crlf_is_never_rewritten(tmp_path: Path):
-    _converted_repo(
-        tmp_path,
-        b"a.v filter=crlf -text\n",
-        b"module a;\nendmodule\n",
-        autocrlf="false",
-        driver=("crlf", "tr -d '\\r'", "sed 's/$/\\r/'"),
-    )
-    assert (tmp_path / "a.v").read_bytes() == b"module a;\r\nendmodule\r\n"
-    before = _snapshot(tmp_path / "a.v")
-
-    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    normalize = _action(report)
-    assert normalize.state is LineEndingActionState.REFUSED
-    assert normalize.reason is line_endings.LineEndingRefusalReason.NOT_LINE_ENDING_ONLY
-    assert "its line endings come from the filter" in (normalize.detail or "")
-    assert _snapshot(tmp_path / "a.v") == before
-
-
-@needs_posix_filters
-def test_filter_output_that_differs_beyond_line_endings_is_left(tmp_path: Path):
-    # A lossy clean filter: the shouting copy cleans to the stored blob, yet a checkout
-    # would bring back the quiet one, so the file differs from Git's copy by more than endings.
-    _converted_repo(
-        tmp_path,
-        b"a.v filter=quiet\n",
-        b"module a;\nendmodule\n",
-        driver=("quiet", "tr A-Z a-z", "cat"),
-    )
-    (tmp_path / "a.v").write_bytes(b"MODULE A;\r\nENDMODULE\r\n")
-    before = _snapshot(tmp_path / "a.v")
-
-    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    normalize = _action(report)
-    assert "checkout output differs from the file beyond line endings" in (normalize.detail or "")
-    assert _snapshot(tmp_path / "a.v") == before
-
-
-@pytest.mark.parametrize(
-    ("failure", "fragment"),
-    [("exit", "simulated failure"), ("short-output", "unexpected number of object ids")],
-)
-def test_failing_clean_conversion_leaves_converted_paths_with_their_cause(
-    tmp_path: Path, git_commands: GitCommandFake, failure: str, fragment: str
-):
-    _converted_repo(tmp_path, b"a.v ident\n", b"module a; // $Id$\nendmodule\n")
-    before = _snapshot(tmp_path / "a.v")
-    if failure == "exit":
-        git_commands.answer("hash-object")
-    else:
-        git_commands.answer("hash-object", returncode=0, stderr=b"")
-
-    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    normalize = _action(report)
-    assert normalize.state is LineEndingActionState.REFUSED
-    assert "'a.v' (clean conversion failed: " in (normalize.detail or "")
-    assert fragment in (normalize.detail or "")
-    assert _snapshot(tmp_path / "a.v") == before
-
-
-def _cat_filter_repo(root: Path) -> None:
-    _converted_repo(root, b"a.v filter=cat\n", b"module a;\nendmodule\n", driver=_CAT_DRIVER)
-
-
-@needs_posix_filters
-@pytest.mark.parametrize(
-    ("failure", "fragment"),
-    [
-        ("exit", "simulated failure"),
-        ("incomplete", "incomplete Git output"),
-        ("crash", "git vanished"),
-    ],
-)
-def test_failing_smudge_probe_leaves_filtered_paths_with_their_cause(
-    tmp_path: Path, git_commands: GitCommandFake, failure: str, fragment: str
-):
-    _cat_filter_repo(tmp_path)
-    before = _snapshot(tmp_path / "a.v")
-    if failure == "exit":
-        git_commands.answer("--temp")
-    elif failure == "incomplete":
-        git_commands.answer("--temp", returncode=0, stderr=b"")
-    else:
-        git_commands.crash("--temp", error=OSError("git vanished"))
-
-    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    normalize = _action(report)
-    assert f"'a.v' (filter failed: {fragment}" in (normalize.detail or "")
-    assert _snapshot(tmp_path / "a.v") == before
-
-
-@needs_posix_filters
-@pytest.mark.parametrize("cleanup", ["removable", "locked", "vanished"])
-def test_smudge_probe_timeout_removes_its_temporary_files(
-    tmp_path: Path, git_commands: GitCommandFake, cleanup: str
-):
-    _cat_filter_repo(tmp_path)
-    (tmp_path / ".merge_file_keep").write_bytes(b"not ours")
-    temporary = tmp_path / ".merge_file_new"
-    real_unlink = Path.unlink
-
-    def partial_output() -> None:
-        if cleanup != "vanished":
-            temporary.write_bytes(b"partial")
-
-    def locked_unlink(path: Path, missing_ok: bool = False) -> None:
-        if path.name == ".merge_file_new":
-            raise PermissionError("held by a scanner")
-        real_unlink(path, missing_ok=missing_ok)
-
-    git_commands.crash(
-        "--temp",
-        error=subprocess.TimeoutExpired(["git"], 300, output=b".merge_file_new\ta.v\0"),
-        before=partial_output,
-    )
-
-    if cleanup == "locked":
-        with patch.object(Path, "unlink", new=locked_unlink):
-            report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-    else:
-        report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    detail = _action(report).detail or ""
-    assert "'a.v' (filter failed: timed out after 300 s)" in detail
-    assert (tmp_path / ".merge_file_keep").read_bytes() == b"not ours"
-    assert temporary.exists() is (cleanup == "locked")
-    assert ("temporary file could not be removed: .merge_file_new" in detail) is (
-        cleanup == "locked"
-    )
-
-
-@needs_posix_filters
-def test_unreadable_filtered_path_is_left_with_its_cause(tmp_path: Path):
-    _cat_filter_repo(tmp_path)
-    real_read = Path.read_bytes
-
-    def read_bytes(path: Path) -> bytes:
-        if path.name == "a.v":
-            raise OSError("sharing violation")
-        return real_read(path)
-
-    with patch.object(Path, "read_bytes", new=read_bytes):
-        report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    assert "sharing violation" in (_action(report).detail or "")
-
-
 def _phantom_repo(root: Path) -> None:
     """a.v is LF and matches the index, but the index still holds its CRLF checkout's stat."""
     _crlf_repo(root)
@@ -1049,15 +781,12 @@ def test_unreadable_git_state_makes_inspection_unsafe(
     assert report.status is LineEndingStatus.UNSAFE
 
 
-@pytest.mark.parametrize("failing", ["--index-info", "--refresh", "index-scan"])
+@pytest.mark.parametrize("failing", ["rm", "reset"])
 def test_stale_index_refresh_failures_are_reported(
     tmp_path: Path, git_commands: GitCommandFake, failing: str
 ):
     _phantom_repo(tmp_path)
-    if failing == "index-scan":
-        git_commands.answer("ls-files", call=2)  # call 1 is planning; 2 the refresh's own scan
-    else:
-        git_commands.answer(failing)
+    git_commands.answer(failing)
 
     report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
 
@@ -1120,18 +849,6 @@ def test_failed_pin_write_is_reported_failed(
     assert report.status is LineEndingStatus.UNSAFE
 
 
-def test_unverifiable_pin_is_reported_failed(tmp_path: Path, git_commands: GitCommandFake):
-    _init(tmp_path, autocrlf="true")
-    # core.eol reads: planning is 1, the pin's re-read 2, its verification after the writes 3.
-    git_commands.answer("--get", "core.eol", call=3, returncode=0, stdout=b"crlf\n", stderr=b"")
-
-    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
-
-    pin = _action(report, LineEndingActionKind.PIN_AUTOCRLF)
-    assert pin.state is LineEndingActionState.FAILED
-    assert "did not verify" in (pin.detail or "")
-
-
 def test_unreadable_git_status_refuses_normalization_with_a_typed_reason(
     tmp_path: Path, git_commands: GitCommandFake
 ):
@@ -1147,6 +864,66 @@ def test_unreadable_git_status_refuses_normalization_with_a_typed_reason(
     assert _snapshot(tmp_path / "a.v") == before
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("filter-working", marks=needs_posix_filters),
+        "filter-failing-smudge",
+        "ident",
+        "working-tree-encoding",
+        "dirty-and-filtered",
+    ],
+)
+def test_custom_filter_checkout_is_refused_without_rewriting(tmp_path: Path, case: str):
+    if case == "filter-working":
+        _converted_repo(
+            tmp_path, b"a.v filter=cat\n", b"module a;\nendmodule\n", driver=_CAT_DRIVER
+        )
+    elif case == "filter-failing-smudge":
+        _converted_repo(tmp_path, b"a.v filter=fail\n", b"module a;\nendmodule\n")
+        for key, value in (
+            ("clean", "cat"),
+            ("smudge", "git booley-filter-must-fail"),
+            ("required", "true"),
+        ):
+            assert _git(tmp_path, "config", f"filter.fail.{key}", value).returncode == 0
+    elif case == "working-tree-encoding":
+        _converted_repo(
+            tmp_path, b"a.v working-tree-encoding=ISO-8859-1\n", b"module a;\nendmodule\n"
+        )
+    else:
+        _converted_repo(tmp_path, b"a.v ident\n", b"module a; // $Id$\nendmodule\n")
+    _commit_file(tmp_path, "b.v", b"module b;\nendmodule\n")
+    _recheckout_again(tmp_path, "b.v")
+    if case == "dirty-and-filtered":
+        (tmp_path / "b.v").write_bytes(b"module b;\r\n  localparam DIRTY = 1;\r\nendmodule\r\n")
+    a_before = (tmp_path / "a.v").read_bytes()
+    b_before = (tmp_path / "b.v").read_bytes()
+    assert b"\r\n" in a_before and b"\r\n" in b_before
+
+    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
+
+    normalize = _action(report)
+    detail = normalize.detail or ""
+    assert report.status is LineEndingStatus.UNSAFE
+    assert normalize.state is LineEndingActionState.REFUSED
+    assert (tmp_path / "a.v").read_bytes() == a_before
+    assert (tmp_path / "b.v").read_bytes() == b_before
+    assert _local_autocrlf(tmp_path) == "true"
+    if case == "dirty-and-filtered":
+        assert normalize.reason is LineEndingRefusalReason.DIRTY_TREE
+        assert "git -C" in detail
+        return
+    assert normalize.reason == "custom-filter"
+    assert normalize.reason is LineEndingRefusalReason.CUSTOM_FILTER
+    assert "refusing to normalize" in detail
+    assert "git -C" in detail
+    assert "rm --cached" in detail
+    assert "checkout HEAD --" in detail
+    assert "reset --hard" not in detail
+    assert "&&" not in detail
+
+
 def test_normalized_tracked_root_attributes_get_no_default_rule(tmp_path: Path):
     _crlf_repo(tmp_path)
     _commit_file(tmp_path, ".gitattributes", b"*.bat -text\n")
@@ -1157,3 +934,57 @@ def test_normalized_tracked_root_attributes_get_no_default_rule(tmp_path: Path):
 
     assert report.status is LineEndingStatus.SAFE
     assert (tmp_path / ".gitattributes").read_bytes() == b"*.bat -text\n"
+
+
+def test_stale_index_reset_failure_recovery_advice_is_path_scoped(
+    tmp_path: Path, git_commands: GitCommandFake
+):
+    _phantom_repo(tmp_path)
+    _commit_file(tmp_path, "b.v", b"module b;\nendmodule\n")
+    (tmp_path / "b.v").write_bytes(b"module b;\nlocalparam STAGED = 1;\nendmodule\n")
+    assert _git(tmp_path, "add", "b.v").returncode == 0
+    git_commands.answer("reset")
+
+    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
+
+    refresh = _action(report, LineEndingActionKind.REFRESH_INDEX)
+    detail = refresh.detail or ""
+    assert refresh.state is LineEndingActionState.FAILED
+    assert "--literal-pathspecs reset HEAD -- a.v" in detail
+    assert "b.v" not in detail
+
+
+def test_custom_filter_with_unreadable_status_warns_before_checkout(
+    tmp_path: Path, git_commands: GitCommandFake
+):
+    _converted_repo(tmp_path, b"a.v ident\n", b"module a; // $Id$\nendmodule\n")
+    git_commands.answer("status", call=2)
+
+    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.REPAIR)
+
+    normalize = _action(report)
+    detail = normalize.detail or ""
+    assert normalize.state is LineEndingActionState.REFUSED
+    assert normalize.reason is LineEndingRefusalReason.CUSTOM_FILTER
+    assert "simulated failure" in detail
+    assert "do not run checkout until" in detail
+    assert "--literal-pathspecs" in detail
+    assert "config --local core.autocrlf false" not in detail
+
+
+def test_unmerged_duplicate_index_entries_are_deduplicated(
+    tmp_path: Path, git_commands: GitCommandFake
+):
+    _init(tmp_path)
+    _commit_file(tmp_path, "a.v", b"module a;\nendmodule\n")
+    records = b"M i/lf w/crlf attr/\ta.v\0M i/lf w/crlf attr/\ta.v\0"
+    git_commands.answer("ls-files", returncode=0, stdout=records, stderr=b"")
+
+    report = reconcile_project_line_endings(tmp_path, None, mode=LineEndingMode.INSPECT)
+
+    mismatch = next(
+        obs
+        for obs in report.repositories[0].observations
+        if obs.code is LineEndingObservationCode.CRLF_MISMATCH
+    )
+    assert mismatch.count == 1
