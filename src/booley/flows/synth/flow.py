@@ -198,7 +198,7 @@ class _PreparedCandidateSynth:
     scratch_dir: Path
     planned: _PlannedSynthRecipe
     evidence: tuple[dict[str, Any], str, dict[str, Any]] | None
-    external_inputs: tuple[tuple[Path, str | None], ...]
+    external_inputs: tuple[tuple[Path, Path, str | None], ...]
 
 
 def _rebase_path(path: Path, old_root: Path, new_root: Path) -> Path:
@@ -230,30 +230,38 @@ def _remove_path(path: Path) -> None:
 
 def _external_input_digests(
     resolved: target_setup.ResolvedTarget, scratch_root: Path
-) -> tuple[tuple[Path, str | None], ...]:
-    """Snapshot digests for resolved RTL/include/SDC inputs located outside *scratch_root*."""
+) -> tuple[tuple[Path, Path, str | None], ...]:
+    """Snapshot paths and digests for RTL/include/SDC inputs located outside *scratch_root*."""
     resolved_scratch = scratch_root.resolve()
+    build_root = Path(resolved.build_root).resolve()
     seen: set[Path] = set()
-    digests: list[tuple[Path, str | None]] = []
+    digests: list[tuple[Path, Path, str | None]] = []
     for item in resolved.rtl_files:
         if not (item.is_hdl or item.is_include or item.file_type == "SDC"):
             continue
-        path = item.absolute(resolved.build_root)
-        if path in seen or path.is_relative_to(resolved_scratch):
+        resolved_path = item.absolute(resolved.build_root)
+        if resolved_path.is_relative_to(resolved_scratch):
             continue
-        seen.add(path)
-        digests.append((path, file_sha256_or_none(path)))
+        raw_path = Path(os.path.normpath(build_root / item.name))
+        if raw_path in seen:
+            continue
+        seen.add(raw_path)
+        digests.append((raw_path, resolved_path, file_sha256_or_none(resolved_path)))
     return tuple(digests)
 
 
 def _require_external_inputs_unchanged(
-    target: str, digests: Sequence[tuple[Path, str | None]]
+    target: str, digests: Sequence[tuple[Path, Path, str | None]]
 ) -> None:
-    """Fail closed if any unexported input changed or disappeared since planning."""
-    for path, expected in digests:
-        if file_sha256_or_none(path) != expected:
+    """Fail closed if any unexported input changed, retargeted, or disappeared since planning."""
+    for raw_path, expected_resolved, expected_digest in digests:
+        current_resolved = raw_path.resolve()
+        if (
+            current_resolved != expected_resolved
+            or file_sha256_or_none(current_resolved) != expected_digest
+        ):
             raise TargetResolutionError(
-                f"Target {target!r} input {path} changed after planning; rerun synthesis"
+                f"Target {target!r} input {raw_path} changed after planning; rerun synthesis"
             )
 
 
@@ -1419,7 +1427,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     def _resolve_synth_target(
         self, target: str, *, build_root: Path | None = None
     ) -> target_setup.ResolvedTarget:
-        """Clean and resolve one FuseSoC Target into its isolated build root."""
+        """Resolve one FuseSoC Target into its build root, cleaning the shared root when none is given."""
         selected_root = build_root or self._target_work_root(target)
         if build_root is None:
             shutil.rmtree(selected_root, ignore_errors=True)
@@ -1616,15 +1624,24 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     ) -> _PlannedSynthRecipe:
         """Validate and promote *prepared* staging into *target*'s leased work root."""
         work_root = self._target_work_root(target)
-        rebased = _rebase_planned_recipe(prepared.planned, work_root)
         try:
+            rebased = _rebase_planned_recipe(prepared.planned, work_root)
             target_setup.require_current_target_handle(
                 self._target_handle(target), project_root=self.args.work_dir
             )
             _require_external_inputs_unchanged(target, prepared.external_inputs)
-            if prepared.planned.work_root.is_dir() and any(prepared.planned.work_root.iterdir()):
+            staged_in_scratch = rebased.resolved.build_root != Path(
+                prepared.planned.resolved.build_root
+            )
+            has_staging = prepared.planned.work_root.is_dir() and any(
+                prepared.planned.work_root.iterdir()
+            )
+            if staged_in_scratch and not has_staging:
+                raise TargetResolutionError(
+                    f"Target {target!r} prepared staging missing before execution; rerun synthesis"
+                )
+            if has_staging:
                 _remove_path(work_root)
-                make_directories(work_root.parent)
                 prepared.planned.work_root.rename(work_root)
         finally:
             shutil.rmtree(prepared.scratch_dir, ignore_errors=True)
@@ -2487,27 +2504,28 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     def _plan_candidate_unit(self, target: str, revision: str | None) -> WorkUnitPlan:
         """Plan one candidate Target in invocation-owned scratch."""
         scratch_dir = self._allocate_candidate_plan_dir(target)
+        stored = False
         try:
             planned = self._resolve_synth_recipe(target, build_root=scratch_dir)
             unit = self._synth_work_unit(target, planned, role="candidate", revision=revision)
             if self.args.dry_run:
-                shutil.rmtree(scratch_dir, ignore_errors=True)
                 return unit
             evidence = getattr(self, "_recipe_evidence", {}).get(target)
             external_inputs = _external_input_digests(planned.resolved, scratch_dir)
-        except Exception:
-            shutil.rmtree(scratch_dir, ignore_errors=True)
-            raise
-        self._store_prepared_candidate(
-            target,
-            _PreparedCandidateSynth(
-                scratch_dir=scratch_dir,
-                planned=planned,
-                evidence=evidence,
-                external_inputs=external_inputs,
-            ),
-        )
-        return unit
+            self._store_prepared_candidate(
+                target,
+                _PreparedCandidateSynth(
+                    scratch_dir=scratch_dir,
+                    planned=planned,
+                    evidence=evidence,
+                    external_inputs=external_inputs,
+                ),
+            )
+            stored = True
+            return unit
+        finally:
+            if not stored:
+                shutil.rmtree(scratch_dir, ignore_errors=True)
 
     def _plan_implementation(self, targets: list[str]) -> FlowPlan:
         """Resolve candidate and baseline recipes before either revision runs."""

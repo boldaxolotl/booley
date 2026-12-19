@@ -1202,14 +1202,18 @@ def test_resolution_gets_a_clean_isolated_build_root(synth_cli: SynthCli, tmp_pa
         assert list(work_root.parent.glob(".plan-*")) == []
 
 
-def _write_logical_syn_demo_git_project(tmp_path: Path, *, absolute_sdc: bool = False) -> None:
+def _write_logical_syn_demo_git_project(
+    tmp_path: Path, *, absolute_sdc: bool = False, sdc_override: str | None = None
+) -> None:
     _write_syn_demo_project(tmp_path)
     (tmp_path / ".booley").mkdir(exist_ok=True)
     core_path = tmp_path / "syn_demo.core"
     text = core_path.read_text(encoding="utf-8").replace(
         "arch: xilinx", "arch: xilinx, synth_mode: logical"
     )
-    if absolute_sdc:
+    if sdc_override is not None:
+        text = text.replace("constraints/dut.sdc", sdc_override)
+    elif absolute_sdc:
         sdc_abs = (tmp_path / "constraints" / "dut.sdc").resolve().as_posix()
         text = text.replace("constraints/dut.sdc", sdc_abs)
     core_path.write_text(text, encoding="utf-8")
@@ -1265,33 +1269,75 @@ def test_candidate_reuses_planned_setup_without_splitting_rtl_and_evidence(
     assert list(work_root.parent.glob(".plan-*")) == []
 
 
-@pytest.mark.parametrize("mutation", ["core", "absolute-sdc"])
+def _setup_stale_mutation_project(tmp_path: Path, mutation: str) -> None:
+    if mutation == "absolute-sdc-symlink":
+        ext_sdc = tmp_path / "ext_sdc"
+        ext_sdc.mkdir(parents=True, exist_ok=True)
+        sdc_a = ext_sdc / "a.sdc"
+        sdc_b = ext_sdc / "b.sdc"
+        sdc_a.write_bytes(b"create_clock -name clk -period 10.0 [get_ports clk]\n")
+        sdc_b.write_bytes(b"create_clock -name clk -period 2.5 [get_ports clk]\n")
+        link = ext_sdc / "active.sdc"
+        symlink_or_skip(link, sdc_a)
+        _write_logical_syn_demo_git_project(
+            tmp_path, sdc_override=(tmp_path.resolve() / "ext_sdc" / "active.sdc").as_posix()
+        )
+        return
+    _write_logical_syn_demo_git_project(tmp_path, absolute_sdc=(mutation == "absolute-sdc"))
+    if mutation == "missing-scratch":
+        stale = (
+            work_root_for(tmp_path, "synth", "syn")
+            / "syn_demo_0"
+            / "syn"
+            / "src"
+            / "syn_demo_0"
+            / "rtl"
+            / "dut.sv"
+        )
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.write_bytes(b"module dut; wire stale; endmodule\n")
+
+
+def _apply_stale_mutation(tmp_path: Path, mutation: str, candidate_scratch: Path | None) -> None:
+    if mutation == "core":
+        core_path = tmp_path / "syn_demo.core"
+        core_path.write_text(
+            core_path.read_text(encoding="utf-8") + "\n# edited after planning\n", encoding="utf-8"
+        )
+    elif mutation == "absolute-sdc":
+        (tmp_path / "constraints" / "dut.sdc").write_bytes(
+            b"create_clock -name clk -period 2.5 [get_ports clk]\n"
+        )
+    elif mutation == "absolute-sdc-symlink":
+        link = tmp_path / "ext_sdc" / "active.sdc"
+        link.unlink()
+        symlink_or_skip(link, tmp_path / "ext_sdc" / "b.sdc")
+    elif mutation == "missing-scratch" and candidate_scratch is not None:
+        shutil.rmtree(candidate_scratch)
+
+
+@pytest.mark.parametrize(
+    "mutation", ["core", "absolute-sdc", "absolute-sdc-symlink", "missing-scratch"]
+)
 def test_execution_stale_catalog_error_surfaces_as_infra_error(
     synth_cli: SynthCli, tmp_path: Path, mutation: str
 ) -> None:
-    """A .core or unexported input edit between planning and execution fails as an infra error."""
-    _write_logical_syn_demo_git_project(tmp_path, absolute_sdc=(mutation == "absolute-sdc"))
+    """Post-plan .core, unexported input, or scratch loss fails closed as a per-Target error."""
+    _setup_stale_mutation_project(tmp_path, mutation)
     work_root = work_root_for(tmp_path, "synth", "syn")
     edited = False
     candidate_calls = 0
     candidate_dispatched = 0
+    candidate_scratch: Path | None = None
 
     def resolve(handle, *, build_root, **kwargs):
-        nonlocal edited, candidate_calls
+        nonlocal edited, candidate_calls, candidate_scratch
         if Path(handle.project_root).resolve() == tmp_path.resolve():
             candidate_calls += 1
+            candidate_scratch = Path(build_root)
         elif not edited:
             edited = True
-            if mutation == "core":
-                core_path = tmp_path / "syn_demo.core"
-                core_path.write_text(
-                    core_path.read_text(encoding="utf-8") + "\n# edited after planning\n",
-                    encoding="utf-8",
-                )
-            else:
-                (tmp_path / "constraints" / "dut.sdc").write_bytes(
-                    b"create_clock -name clk -period 2.5 [get_ports clk]\n"
-                )
+            _apply_stale_mutation(tmp_path, mutation, candidate_scratch)
         return _real_resolve_handle(handle, build_root=build_root, **kwargs)
 
     def tool_output(_cmd: list[str]) -> _Run:
@@ -1307,7 +1353,12 @@ def test_execution_stale_catalog_error_surfaces_as_infra_error(
     assert candidate_calls == 1
     assert candidate_dispatched == 0
     report = synth_cli.report("syn")
-    expected_msg = "stale" if mutation == "core" else "changed after planning"
+    expected_msg = {
+        "core": "stale",
+        "absolute-sdc": "changed after planning",
+        "absolute-sdc-symlink": "changed after planning",
+        "missing-scratch": "prepared staging missing",
+    }[mutation]
     assert expected_msg in report["infra_error"].lower()
     assert report["implementation"]["recipe"]["fingerprint"] is None
     assert report["implementation"]["recipe"]["snapshot"] is None
@@ -1349,6 +1400,22 @@ def test_resolution_failure_is_an_infrastructure_error(
     assert [unit["selector"] for unit in partial.detail["plan"]["work_units"]] == ["lite"]
     assert any("full" in err for err in partial.detail["plan"]["aggregate_errors"])
     assert sentinel.read_bytes() == b"keep"
+    assert list(work_root.parent.glob(".plan-*")) == []
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["normal", "dry-run"])
+def test_planning_keyboard_interrupt_cleans_up_scratch(
+    synth_cli: SynthCli, tmp_path: Path, dry_run: bool
+) -> None:
+    """Interrupting FuseSoC setup during planning removes its .plan-* scratch directory."""
+    work_root = work_root_for(tmp_path, "synth", "lite")
+
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    synth_cli.resolution.resolve = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        synth_cli.run(*(["--dry-run"] if dry_run else []))
     assert list(work_root.parent.glob(".plan-*")) == []
 
 
