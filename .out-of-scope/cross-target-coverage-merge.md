@@ -3,7 +3,7 @@
 Booley does not combine coverage from several Targets into one number. Each
 Target's coverage run produces its own Coverage Record
 ([COVERAGE.md](../docs/user/COVERAGE.md), Reading results), and each Target
-declares its own coverage Target Metrics in `metrics.toml`
+can declare its own coverage Target Metrics in `metrics.toml`
 ([METRIC-DRIVEN-DEVELOPMENT.md][mdd-metrics]). A module covered by both a
 unit-level and a top-level Target gets one result per Target.
 
