@@ -8,7 +8,7 @@ from pathlib import Path
 from booley.config.feature_flags import feature_enabled, readable_features
 from booley.core.booley_dir import BooleyPaths
 from booley.harness.dashboard.measurement import SHORT, first_parent_history
-from booley.review.review_run import load_review_runs, reviewed_by
+from booley.review.review_run import deciding_run, load_review_runs
 from booley.runtime.pinned_history import FileCommitError, raw_git
 
 FLAG = "reviewed-commits"
@@ -40,13 +40,13 @@ def read_review_status(
         return None
     for commit, _tree in history:
         try:
-            runs = load_review_runs(store, commit)
-            reviewed = reviewed_by([document for _, document in runs])
-        except (ValueError, KeyError):
+            decided = deciding_run(load_review_runs(store, commit))
+            if decided is None or not decided[2]:
+                continue
+            path, run, _ = decided
+            text = f"Reviewed {commit[:SHORT]} ({run['kind']} Review Run {run['run_id']})"
+        except (ValueError, KeyError, TypeError):
             continue  # A damaged run counts as not Reviewed.
-        if reviewed is not None:
-            report = runs[-1][0].with_suffix(".md")
-            return ReviewStatus(
-                f"Reviewed {commit[:SHORT]}", report.resolve() if report.is_file() else None
-            )
+        report = path.with_suffix(".md")
+        return ReviewStatus(text, report.resolve() if report.is_file() else None)
     return None

@@ -4,7 +4,9 @@ Status: accepted (2026-11-10; renumbered from 0087 on 2026-11-11, because
 [ADR 0087](0087-admit-jobs-against-a-measured-memory-budget.md) already had the
 number; amended 2026-11-11: reviews are declared in `reviews.toml`; amended
 2026-11-14: firmware has no special handling; amended 2026-12-19: a Reviewed
-Commit is local to one clone and one sha; see Amendments)
+Commit is local to one clone and one sha; see Amendments; amended 2026-12-19:
+the latest Review Run decides, see
+[#7928](https://github.com/boldaxolotl/booley/issues/7928))
 
 Supersedes ADR 0074's Goal-owned review contract once Goal Mode is removed
 (0.5.0). ADR 0074's verification and waiver rules carry over to
@@ -49,10 +51,11 @@ in `booley measure`.
   waives every introduced finding at or above `resolve`, commits, and runs
   `booley review --verify`, which re-checks only those findings and adds none.
   What remains open is reported for the human.
-- **Reviewed Commit.** The commit on which verify leaves nothing open at or
-  above `resolve`. A discovery run that leaves nothing open also makes its
-  commit Reviewed. It is a record of what happened on that sha, not a
-  reproducible property, and never gates CI. It is independent of Measured
+- **Reviewed Commit.** The commit whose latest Review Run, discovery or verify,
+  leaves nothing open at or above `resolve` and had no failed review. An earlier
+  run never decides: discovery is not reproducible, so a later open run
+  outweighs an earlier clean one. It is a record of what happened on that sha,
+  not a reproducible property, and never gates CI. It is independent of Measured
   Commit; the user may ask for either or both.
 - **Review Run.** One stored `booley review` run, kept under
   `<booley_dir>/common/reviews/<sha>/`. A verify run links to the discovery run
