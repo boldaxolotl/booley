@@ -140,7 +140,7 @@ def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
     for entry in entries:
         if entry.state == "conflict":
             print(
-                f"WARNING: root guidance links not created: {entry.path.name}: kept, "
-                "differs from the canonical guidance",
+                f"WARNING: root guidance file kept: {entry.path.name} differs from "
+                "the canonical guidance",
                 file=sys.stderr,
             )

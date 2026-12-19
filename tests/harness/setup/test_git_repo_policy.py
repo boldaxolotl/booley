@@ -832,6 +832,7 @@ def test_guidance_permission_error_records_warning(tmp_path, monkeypatch):
     def locked(*_args, **_kwargs):
         raise PermissionError("sharing violation")
 
+    # boundary: a Windows sharing violation, which no real file here can raise.
     monkeypatch.setattr(init_cmd, "ensure_guidance_links", locked)
 
     results = _init(tmp_path, monkeypatch)

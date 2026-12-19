@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import stat
-from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -134,9 +133,6 @@ class InitPreconditionError(RuntimeError):
     """A target changed between inspection and application."""
 
 
-ActionApplier = Callable[[InitAction], None]
-
-
 def plan_init_filesystem(request: InitFilesystemRequest, host_probe: HostProbe) -> InitPlan:
     """Classify every target without mutating the filesystem."""
     root = request.root.resolve()
@@ -154,7 +150,7 @@ def plan_init_filesystem(request: InitFilesystemRequest, host_probe: HostProbe) 
     return InitPlan(request=request, actions=tuple(actions), host_probe=host_probe)
 
 
-def apply_init_plan(plan: InitPlan, apply_action: ActionApplier | None = None) -> None:
+def apply_init_plan(plan: InitPlan) -> None:
     """Revalidate the complete plan, then apply its non-blocked mutations."""
     if plan.blockers:
         details = "; ".join(f"{action.path}: {action.blocker}" for action in plan.blockers)
@@ -166,10 +162,9 @@ def apply_init_plan(plan: InitPlan, apply_action: ActionApplier | None = None) -
             raise InitPreconditionError(
                 f"initialization target changed after planning: {action.path}"
             )
-    applier = apply_action or _apply_action
     for action in plan.actions:
         if action.mutation is not FilesystemMutation.NONE:
-            applier(action)
+            _apply_action(action)
 
 
 def _classify(target: InitTarget, observed: ObservedPrecondition) -> InitAction:

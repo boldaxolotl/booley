@@ -216,3 +216,35 @@ def test_missing_canon_raises(tmp_path: Path):
     booley_dir.mkdir(parents=True)
     with pytest.raises(FileNotFoundError):
         ensure_guidance_links(project_root, booley_dir)
+
+
+def test_an_inherited_git_index_cannot_hide_a_tracked_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    project_root, booley_dir, _canon = _make_project(tmp_path)
+    _git(project_root, "init", "-q")
+    root_agents = project_root / "AGENTS.md"
+    root_agents.write_bytes(b"# TRACKED PROJECT GUIDANCE\n")
+    _git(project_root, "add", "AGENTS.md")
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "other-index"))
+
+    entries = ensure_guidance_links(project_root, booley_dir)
+
+    assert _states(entries)["AGENTS.md"] == "conflict"
+    assert root_agents.read_bytes() == b"# TRACKED PROJECT GUIDANCE\n"
+
+
+def test_keeps_a_file_tracked_under_another_spelling(tmp_path: Path):
+    project_root, booley_dir, _canon = _make_project(tmp_path)
+    _git(project_root, "init", "-q")
+    tracked = project_root / "Agents.md"
+    tracked.write_bytes(b"# TRACKED PROJECT GUIDANCE\n")
+    _git(project_root, "add", "Agents.md")
+    root_agents = project_root / "AGENTS.md"
+    if not root_agents.exists():  # case-sensitive host: one file under both names
+        os.link(tracked, root_agents)
+
+    entries = ensure_guidance_links(project_root, booley_dir)
+
+    assert _states(entries)["AGENTS.md"] == "conflict"
+    assert root_agents.read_bytes() == b"# TRACKED PROJECT GUIDANCE\n"

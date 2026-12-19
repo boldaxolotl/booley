@@ -695,7 +695,8 @@ def _check_agents_md(project: ProjectAudit, report: Findings) -> None:
     """Check the canonical guidance file and that root links point to it.
 
     The canonical AGENTS.md lives in the Booley Directory; the Project Root
-    only carries generated AGENTS.md/CLAUDE.md links to it.
+    carries generated AGENTS.md/CLAUDE.md links to it, copies of it, or a
+    tracked file that matches it.
     """
     canon = booley_dir_parts.AGENTS_MD.under(project.booley_dir)
     if not canon.is_file():
@@ -706,7 +707,7 @@ def _check_agents_md(project: ProjectAudit, report: Findings) -> None:
     else:
         report.warn(
             "project guidance root links are missing or stale",
-            f"run {_guidance_link_command(project.project_root)} to recreate the root AGENTS.md and CLAUDE.md links",
+            f"run {_guidance_link_command(project.project_root)} to recreate the root AGENTS.md and CLAUDE.md links; it keeps a differing file that Git tracks, so reconcile that one by hand",
             check_id="guidance.links-unhealthy",
         )
     _check_guidance_runtime_note(canon, report)

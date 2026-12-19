@@ -23,6 +23,7 @@ from typing import Literal
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.git import add_git_excludes
+from booley.runtime.git_environment import inherited_git_environment
 
 logger = logging.getLogger(__name__)
 
@@ -146,8 +147,10 @@ def _read_tracking_status(project_root: Path, entry: Path) -> bool | None:
         return False
     try:
         result = subprocess.run(
-            ["git", "ls-files", "--stage", "--", rel],
+            # Any spelling: a case-insensitive filesystem gives them one file.
+            ["git", "ls-files", "-z", "--", f":(icase){rel}"],
             cwd=project_root,
+            env={**inherited_git_environment(), "GIT_LITERAL_PATHSPECS": "0"},
             capture_output=True,
             text=True,
             timeout=10,
@@ -157,7 +160,19 @@ def _read_tracking_status(project_root: Path, entry: Path) -> bool | None:
         return None
     if result.returncode != 0:
         return None
-    return bool(result.stdout.strip())
+    return any(
+        name == rel or _same_entry(project_root / name, entry)
+        for name in result.stdout.split("\0")
+        if name
+    )
+
+
+def _same_entry(first: Path, second: Path) -> bool:
+    """Whether two spellings name one directory entry, without following links."""
+    try:
+        return os.path.samestat(first.lstat(), second.lstat())
+    except OSError:
+        return False
 
 
 def _portable_target(project_root: Path, canon: Path) -> Path:

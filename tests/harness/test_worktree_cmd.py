@@ -267,7 +267,7 @@ def test_prepare_warns_when_a_root_guidance_link_cannot_be_made(project: Path, c
 
     assert _prepare(worktree) == 0
 
-    assert "WARNING: root guidance links not created: CLAUDE.md: kept" in capsys.readouterr().err
+    assert "WARNING: root guidance file kept: CLAUDE.md differs" in capsys.readouterr().err
     assert (worktree / "CLAUDE.md").read_text(encoding="utf-8") == "tracked, differs\n"
 
 
