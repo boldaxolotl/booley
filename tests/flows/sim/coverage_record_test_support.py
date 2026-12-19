@@ -10,15 +10,46 @@ from types import MappingProxyType
 from typing import Any
 
 from booley.flows.sim.coverage_json import freeze_coverage_mapping
+from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
 from booley.flows.sim.coverage_policy import rescore_stored_evaluation
 from booley.flows.sim.coverage_record import (
     CoveragePoint,
     CoveragePointIdentity,
     CoverageRecord,
+    CoverageRollup,
     DurableTargetIdentity,
     decode_manifest,
     derive_coverage_rollups,
 )
+
+
+def record_from_metadata(
+    meta: CoverageRecordMetadata,
+    *,
+    points: tuple[CoveragePoint, ...] = (),
+    rollups: tuple[CoverageRollup, ...] | None = None,
+) -> CoverageRecord:
+    """Build an in-memory ``CoverageRecord`` from ``CoverageRecordMetadata`` for test setup."""
+    return CoverageRecord(
+        coverage_record_id=meta.coverage_record_id,
+        invocation=meta.invocation,
+        target=meta.target,
+        collector=meta.collector,
+        build=meta.build,
+        coverage_window=meta.coverage_window,
+        fingerprints=meta.fingerprints,
+        source_closure=meta.source_closure,
+        declared_tests=meta.declared_tests,
+        selected_tests=meta.selected_tests,
+        runs=meta.runs,
+        artifacts=meta.artifacts,
+        normalization=meta.normalization,
+        points=points,
+        rollups=meta.rollups if rollups is None else rollups,
+        collection=meta.collection,
+        findings=meta.findings,
+        evaluation=meta.evaluation,
+    )
 
 
 def _test_point(document: Mapping[str, Any]) -> CoveragePoint:

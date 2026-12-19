@@ -36,7 +36,7 @@ from booley.flows.sim.coverage_record import (
     encode_coverage_point_id,
 )
 from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query, publish_coverage_record
-from tests.flows.sim.coverage_record_test_support import decode_document
+from tests.flows.sim.coverage_record_test_support import decode_document, record_from_metadata
 from tests.flows.sim.test_coverage_record import _valid_document
 from tests.mcp_tools.test_coverage_analyst import LINE_10_SHA256, TEN_LINE_RTL, source_project
 
@@ -919,15 +919,6 @@ def test_bound_tool_closes_queries_on_setup_error_and_key_switch(
 def test_mcp_dispatch_points_page_stays_within_response_budget(
     tmp_path, monkeypatch, fresh_evidence_session
 ):
-    from booley.flows.sim.coverage_record import (
-        CoverageRecord,
-        encode_coverage_point,
-        encode_coverage_point_id,
-    )
-    from booley.flows.sim.coverage_sqlite import (
-        open_coverage_sqlite_query,
-        publish_coverage_record,
-    )
     from booley.mcp._protocol_handlers import dispatch_coverage_evidence
 
     record_path = source_project(tmp_path, TEN_LINE_RTL)
@@ -947,26 +938,7 @@ def test_mcp_dispatch_points_page_stays_within_response_budget(
         replace(rollup, total_points=100, eligible_points=100, covered_points=100)
         for rollup in meta.rollups
     )
-    record = CoverageRecord(
-        coverage_record_id=meta.coverage_record_id,
-        invocation=meta.invocation,
-        target=meta.target,
-        collector=meta.collector,
-        build=meta.build,
-        coverage_window=meta.coverage_window,
-        fingerprints=meta.fingerprints,
-        source_closure=meta.source_closure,
-        declared_tests=meta.declared_tests,
-        selected_tests=meta.selected_tests,
-        runs=meta.runs,
-        artifacts=meta.artifacts,
-        normalization=meta.normalization,
-        points=tuple(points),
-        rollups=rollups,
-        collection=meta.collection,
-        findings=meta.findings,
-        evaluation=meta.evaluation,
-    )
+    record = record_from_metadata(meta, points=tuple(points), rollups=rollups)
     target_dir = record_path.parent
     record_path.unlink()
     (target_dir / "coverage.sqlite").unlink()

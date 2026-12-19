@@ -27,6 +27,7 @@ from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.mcp.flow_adapter import flow_schema
 from booley.targets.domain import FuseSocError
 from tests.adapter_call_support import adapter_call
+from tests.flows.sim.coverage_record_test_support import record_from_metadata
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     committed_results,
@@ -1084,7 +1085,7 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         WaiverSet,
         evaluate_coverage_record,
     )
-    from booley.flows.sim.coverage_record import CoverageRecord, DurableTargetIdentity
+    from booley.flows.sim.coverage_record import DurableTargetIdentity
     from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 
     data = _coverage_project(tmp_path, monkeypatch)
@@ -1116,26 +1117,7 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
     assert meta.evaluation["status"] == "not_requested"
     diagnostics = meta.collection["diagnostics"]
     assert diagnostics and all(item["message"].endswith(old) for item in diagnostics)
-    record = CoverageRecord(
-        coverage_record_id=meta.coverage_record_id,
-        invocation=meta.invocation,
-        target=meta.target,
-        collector=meta.collector,
-        build=meta.build,
-        coverage_window=meta.coverage_window,
-        fingerprints=meta.fingerprints,
-        source_closure=meta.source_closure,
-        declared_tests=meta.declared_tests,
-        selected_tests=meta.selected_tests,
-        runs=meta.runs,
-        artifacts=meta.artifacts,
-        normalization=meta.normalization,
-        points=(),
-        rollups=meta.rollups,
-        collection=meta.collection,
-        findings=meta.findings,
-        evaluation=meta.evaluation,
-    )
+    record = record_from_metadata(meta)
     criterion = CoverageCriterion(
         DurableTargetIdentity(meta.target.identity),
         (CoverageThreshold("line", Fraction(50)),),
