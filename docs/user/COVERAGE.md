@@ -282,10 +282,9 @@ Every coverage run applies current waivers: waived points are reported as
   that `point_id`.) A stale entry is ignored with a warning in the report;
   other valid entries still apply.
 - **File-level errors block evaluation.** A malformed TOML file, an unsupported
-  schema (including an unconverted `booley.coverage-waivers/v1` file), an
-  unknown or missing field, a duplicate point-and-Target entry, or a symlink in
-  the waiver directory blocks evaluation and exits `2`. Fix the file, or rerun
-  with `--no-waivers`.
+  schema, an unknown or missing field, a duplicate point-and-Target entry, or a
+  symlink in the waiver directory blocks evaluation and exits `2`. Fix the
+  file, or rerun with `--no-waivers`.
 
 How to add a waiver:
 
@@ -305,23 +304,6 @@ In a
 **Changed files** lists any coverage waiver file modified since the Base commit
 and turns the report header amber with `coverage waivers changed` so reviewers
 see it; it never changes the exit code or metric verdicts.
-
-### Converting `booley.coverage-waivers/v1` files
-
-Coverage runs refuse files with `schema = "booley.coverage-waivers/v1"` and
-name the converter command. Run:
-
-```bash
-booley coverage convert-waivers
-```
-
-The converter rewrites each `booley.coverage-waivers/v1` file in the waiver
-directory as `booley.coverage-waivers/v2` per-point entries. Entries whose RTL
-file matches the recorded digest are carried with fresh `source_lines_sha256`
-digests; entries whose RTL file changed or is missing are dropped and printed
-so you can re-author them if still needed. A file with no carried entries is
-deleted after its dropped entries are printed. Non-TOML files in the waiver
-directory are left untouched and listed so you can remove them if unused.
 
 ## Analyzing a Coverage Record
 
