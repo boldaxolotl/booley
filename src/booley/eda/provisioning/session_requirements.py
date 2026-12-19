@@ -18,11 +18,7 @@ from booley.eda.provisioning.licensing.flexnet_docker import (
     resolve_relay_image_id,
     resources_for_session,
 )
-from booley.eda.provisioning.policies.vivado import (
-    CONTAINER_TARGET,
-    POLICY_REVISION,
-    wrapper_sha256,
-)
+from booley.eda.provisioning.policies.vivado import POLICY_REVISION, wrapper_sha256
 
 
 class SessionRequirementsError(RuntimeError):
@@ -35,7 +31,6 @@ class SessionEdaRequirements:
 
     installation: authority.Installation | None
     license_profile: authority.LicenseProfile | None
-    installation_mount: str | None
     private_network: str | None
     license_environment: str | None
     policy_revision: int
@@ -145,11 +140,6 @@ def _requirements(
     return SessionEdaRequirements(
         installation=installation,
         license_profile=profile,
-        installation_mount=(
-            f"source={installation.source},target={CONTAINER_TARGET},type=bind,readonly"
-            if installation is not None
-            else None
-        ),
         private_network=(
             resources_for_session(str(project_root.resolve())).private_network
             if profile is not None
