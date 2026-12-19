@@ -1,8 +1,9 @@
 # Type-checking `tests/` with Pyright
 
-Booley scopes Pyright to `src/booley` (`[tool.pyright] include = ["src/booley"]`,
-enforced with `EXCLUDE_CEILING = 0` by `.github/scripts/pyright_scope.py`) and
-does not run Pyright over `tests/`.
+Booley scopes Pyright to `src/booley` (`[tool.pyright] include = ["src/booley"]`)
+and does not run Pyright over `tests/`. `tests/ci/test_pyright_scope.py` holds
+that scope with `EXCLUDE_CEILING = 0`, using the checks in
+`.github/scripts/pyright_scope.py`.
 
 ## Why this is out of scope
 
