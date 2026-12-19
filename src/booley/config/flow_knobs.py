@@ -58,6 +58,7 @@ BUILTIN_FLOW_KEYS: Mapping[str, frozenset[str]] = MappingProxyType(
                 "timeout_ms",
                 "fail_on_timing_violation",
                 "output_dir",
+                "timing",
                 "timing_report_paths",
             }
         ),
