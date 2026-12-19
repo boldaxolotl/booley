@@ -86,15 +86,16 @@ report/progress-only.
 ## Discovery and visibility
 
 The built-in Flows and Specialists are listed in one static table,
-`BUILTIN_ENDPOINTS` in `booley.mcp.registry`. A new built-in needs an entry
-there, and a test fails when an entry's metadata differs from its class.
+`BUILTIN_ENDPOINTS` in `booley.mcp.registry`, so discovering them neither reads
+their source nor imports them. A new built-in needs an entry there, and a test
+fails when an entry's metadata differs from its class.
 
 Project endpoints live in `config/mcp_tools/*.py` in the selected Booley
 Directory (by default `.booley/config/mcp_tools/`). The registry reads their
 metadata from Python source with the standard `ast` module and never imports the
 file, so a broken or slow Project module cannot crash or stall discovery. They
-are listed after the built-ins, and files whose name starts with `_` are
-skipped.
+are listed after the built-ins. Files whose name starts with `_` are skipped, as
+are `base.py`, `specialist.py`, and `registry.py`.
 
 A Project file registers the first class whose direct base is named `BooleyFlow`,
 `Specialist`, or `McpTool` and whose `name` and `description` are string

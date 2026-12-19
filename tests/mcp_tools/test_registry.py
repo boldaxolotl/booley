@@ -151,16 +151,13 @@ def test_inventory_lists_the_static_registry_then_project_tools(tmp_path, monkey
 
 
 def test_builtin_entry_matches_its_endpoint_class():
-    for entry in registry.BUILTIN_ENDPOINTS:
-        # The loader fails when no class in the entry's module carries its name.
-        cls = endpoint_class(entry)
+    # The loader fails when no class in the entry's module carries its name.
+    classes = [endpoint_class(entry) for entry in registry.BUILTIN_ENDPOINTS]
 
-        assert (entry.name, cls.description, cls.endpoint_kind, cls.code_modifying) == (
-            entry.name,
-            entry.description,
-            entry.kind,
-            entry.code_modifying,
-        )
+    # Comparing whole lists reports every drifted entry, each with its name.
+    assert [(c.name, c.description, c.endpoint_kind, c.code_modifying) for c in classes] == [
+        (e.name, e.description, e.kind, e.code_modifying) for e in registry.BUILTIN_ENDPOINTS
+    ]
 
 
 @pytest.mark.parametrize(
