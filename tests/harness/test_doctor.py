@@ -20,7 +20,7 @@ import tomllib
 import uuid
 from collections import Counter
 from collections.abc import Iterator
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -36,7 +36,6 @@ from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.evidence.measurement_runs import resolve_measurement_key
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
-from booley.flows.sim.execution import stale_outputs
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import target_inspection
 from booley.harness import (
@@ -105,7 +104,6 @@ from tests.harness.doctor_run_support import (
     write_project,
 )
 from tests.harness.setup.hook_shim_support import install_old_hooks, write_hook
-from tests.host_platform_fake import use_python_311_windows_paths
 from tests.mcp_server_launch_fake import McpServerLaunchFake
 from tests.sandbox_venue_fake import mount_booley_dir, place
 from tests.session_issuance_support import store_issued_spec
@@ -3658,83 +3656,19 @@ def test_sim_copyto_collision_check_is_absent(tmp_path, monkeypatch):
     ] == []
 
 
-def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
-    """A Project with simulation outputs and other files at its top level.
-
-    The sim Target names `boot.hex` and `lut[1].hex` (`copyto`) and `wave.ghw` (`trace_files`).
-    Runs still use `live.vcd` (absolute `trace_files`), `sandbox.vcd` (its Sandbox path), and
-    three untracked inputs: `stim.vcd` (a sim Target input), `alias.vcd` (reached through the
-    declared symlink `sim/ref.vcd`) and `ref.hex` (a sim `copyto` destination that a lint
-    Target declares as its own input). `results.xml` is ignored; *tracked* names are committed.
-    """
-    from tests.conftest import require_symlinks
-
-    require_symlinks(tmp_path)
-    if git:
-        _committed_repo(tmp_path)
-    live = (tmp_path / "live.vcd").as_posix()
-    fs = _RTL_TB + (
-        "  data: {file_type: user, files: [{sim/boot.bin: {copyto: boot.hex}},"
-        " {sim/lut.bin: {copyto: 'lut[1].hex'}}, {sim/log.bin: {copyto: sub/console.log}},"
-        " {sim/note.bin: {copyto: sub/../notes.txt}}, {sim/ref.bin: {copyto: ref.hex}},"
-        " stim.vcd, sim/ref.vcd]}\n"
-        "  lint_data: {file_type: user, files: [ref.hex]}\n"
-    )
-    targets = _target("sim_main", filesets="rtl, data", top="dut") + _target(
-        "lint_data", flow="lint", filesets="rtl, lint_data", top="dut"
-    )
-    outputs = "dump.vcd results.xml notes.txt console.log boot.hex wave.ghw lut[1].hex"
-    outputs += " lut1.hex live.vcd sandbox.vcd stim.vcd alias.vcd ref.hex"
-    sources = ["sim/boot.bin", "sim/lut.bin", "sim/log.bin", "sim/note.bin", "sim/ref.bin"]
-    files = dict.fromkeys([*outputs.split(), *sources], "x\n")
-    files |= {"design.core": _core("design", targets, fs)}
-    files[".gitignore"] = "results.xml\n"
-    booley_dir = _core_project(
-        tmp_path,
-        monkeypatch,
-        files,
-        sim=f'trace_files = ["wave.ghw", "{live}", "/work/sandbox.vcd"]\n',
-    )
-    (tmp_path / "sim" / "ref.vcd").symlink_to(Path("..") / "alias.vcd")
-    for name in tracked:
-        run_bounded_child(["git", "add", "-f", name], cwd=tmp_path, check=True)
-        _git_commit_all(tmp_path)
+def test_doctor_does_not_scan_for_stale_sim_outputs(tmp_path, monkeypatch):
+    _committed_repo(tmp_path)
+    files = {
+        "design.core": _core("design", _target("sim_main", filesets="rtl", top="dut"), _RTL_TB),
+        "dump.vcd": "x\n",
+    }
+    _core_project(tmp_path, monkeypatch, files)
     forward_to_git(monkeypatch, "ls-files")
-    return booley_dir
-
-
-def _stale_findings(result: doctor.DoctorRunResult) -> list:
-    return [f for f in result.findings if f.check_id == "sim.stale-output"]
-
-
-def test_stale_sim_output_check_skips_when_git_cannot_list_files(tmp_path, monkeypatch):
-    _stale_output_project(tmp_path, monkeypatch, git=False)
 
     result = run_doctor(tmp_path)
 
-    assert _rows(result, Severity.SKIP, "stale simulation output check skipped")
-    assert not _stale_findings(result)
-
-
-def test_stale_sim_output_name_that_is_not_utf8_is_printed_escaped(tmp_path, monkeypatch):
-    _stale_output_project(tmp_path, monkeypatch)
-    (tmp_path / os.fsdecode(b"z\xe9.vcd")).write_bytes(b"x\n")
-
-    [finding] = _stale_findings(run_doctor(tmp_path))
-
-    assert finding.message.endswith(", wave.ghw, z\\xe9.vcd")
-
-
-def test_fixed_location_glob_keeps_a_drive_absolute_path_whole_under_python_311_joins(monkeypatch):
-    # run_doctor cannot reach this join with a Windows Path on a POSIX host, so the test calls the
-    # helper that does it; the Windows host tests run the same case through run_doctor.
-    use_python_311_windows_paths(monkeypatch, stale_outputs)
-
-    glob_pattern = stale_outputs._fixed_location_glob(
-        cast("Path", PureWindowsPath("C:/checkout")), "C:/checkout/top.vcd"
-    )
-
-    assert glob_pattern == "C:/checkout/top.vcd"
+    assert [f for f in result.findings if f.check_id == "sim.stale-output"] == []
+    assert importlib.util.find_spec("booley.flows.sim.execution.stale_outputs") is None
 
 
 class TestDoctorCommonStateFromWorktree:

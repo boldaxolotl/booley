@@ -702,9 +702,8 @@ trace files), so a Target's Test Runs run in parallel while their memory
 reservations fit the Memory Budget (`--coverage` runs Tests one at a time).
 
 Files the testbench writes stay inside the attempt's Run View instead of the
-Project Root. With `run_cwd` unset, Booley keeps the last run's Run Views and
-the previous run's failed ones, and prints their paths under `run directories:`
-in the report.
+Project Root. Booley removes each Run View once its attempt finishes, while
+attempt logs, reports, and Trace Artifacts remain in the invocation directory.
 
 A testbench that loads vectors or firmware with relative paths (`data/…`,
 `../fw/…`) can point `run_cwd` at the subdirectory those paths are relative to,
@@ -750,12 +749,10 @@ must not rely on:
     or untracked top-level files (untracked top-level files are not linked into
     the Run View).
 - Writing through a linked top-level directory: those writes reach the
-    checkout, and in a run of several Test Runs Booley warns naming the Test
-    Runs that were running.
+    checkout.
 
-If your workflow opens `./dump.vcd` or top-level logs in the Project Root by
-habit, open the attempt path printed under `run directories:` in the report
-instead (or pass `--trace` for waveforms).
+Pass `--trace` to capture waveforms, and read attempt logs from the invocation
+report.
 
 ## Build reuse
 

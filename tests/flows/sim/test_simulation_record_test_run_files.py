@@ -436,8 +436,6 @@ def test_paths_name_the_attempt_the_simulation_record_accepted(
     outcome = _simulation_record_stand_in(tmp_path)
     document, first = _only_work_item(tmp_path)
     accepted = first.with_name(f"0002-{document['attempt_id']}")
-    kept_dir = tmp_path / "kept-run"
-    kept_dir.mkdir()
 
     # The Simulation Record accepted attempt 2; attempt 1 left its own log.
     first.rename(accepted)
@@ -445,13 +443,11 @@ def test_paths_name_the_attempt_the_simulation_record_accepted(
     first.joinpath("evidence", "0001-run.log").write_bytes(b"interrupted attempt")
     entry = outcome.acceptance_facts.document["consumed_results"][0]
     entry["attempt_ordinal"] = 2
-    entry["kept_run_directory"] = str(kept_dir)
 
     (files,) = simulation_record_test_run_files(outcome)  # type: ignore[arg-type]
     assert files.log is not None and files.log.parents[1] == accepted
     assert files.trace is not None and files.trace.parents[1] == accepted
     assert files.trace_warnings == (_CUT,)
-    assert files.run_directory == kept_dir
 
 
 def _stranger(outcome: SimpleNamespace) -> SimpleNamespace:

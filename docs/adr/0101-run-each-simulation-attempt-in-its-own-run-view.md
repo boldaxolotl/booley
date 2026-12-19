@@ -29,20 +29,17 @@ testbench that reads Project files by relative path cannot use it.
 - **Booley adds no cache for Pre-Sim Command output.** A Project that reuses
   it across attempts builds under the Booley Directory and copies what the
   Test reads into `BOOLEY_RUN_CWD`.
-- **Booley keeps the Run Views of a Target's last Simulation Flow run, and of
-  the failed attempts of the run before it** (with `run_cwd` unset), and
-  names them in the report; starting a run removes every older one, and a
-  cancelled run keeps none. A finished attempt's Run View is removed only
-  after its evidence is captured.
-- **A write through a link reaches the Project.** After a run of several
-  Test Runs, Booley warns when a file under a linked top-level directory
-  changed, naming the file and the Test Runs that could have written it; the
-  warning is advisory. Doctor names stale top-level outputs. There is no
-  declaration of private directories.
+- **Each finished attempt's Run View is removed once the attempt exits**,
+  after its logs, reports, and Trace Artifacts are captured into the
+  invocation directory.
+- **A write through a link reaches the Project.** Booley performs no Project
+  Root write-watching or Doctor stale-output scan, and there is no declaration
+  of private directories.
 - **Where symlinks cannot be created in the Booley Directory**, as on some
-  bind-mounted Windows checkouts, the run falls back to the shared run
-  directory with a warning, and its attempts take turns. The Simulation
-  Record freezes the choice, so a resume keeps it.
+  bind-mounted Windows checkouts, a single symlink probe detects it and the
+  run falls back to the shared run directory with a warning, running attempts
+  one at a time. The Simulation Record freezes the choice, so a resume keeps
+  it.
 
 ## Consequences
 
@@ -66,4 +63,5 @@ testbench that reads Project files by relative path cannot use it.
 - **A Booley-owned cache directory for Pre-Sim Commands**: Booley cannot tell
   when a hook's output is stale; the Project that writes the hook can.
 - **Building Run Views on a Linux-native filesystem inside the Sandbox** for
-  Windows checkouts: kept outputs would not be readable from the host.
+  Windows checkouts: host tools and relative paths would not resolve the same
+  directory tree.
