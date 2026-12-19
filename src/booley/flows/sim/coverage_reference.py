@@ -13,11 +13,7 @@ from typing import TYPE_CHECKING, Self, cast
 from booley.core.boundary import BoundaryError, require_int, require_str_value
 from booley.flows.artifact_durability import durable_create
 from booley.flows.sim.coverage_json import content_digest, freeze_coverage_mapping
-from booley.flows.sim.coverage_record_types import (
-    COVERAGE_RECORD_SCHEMA,
-    MAX_MANIFEST_BYTES,
-    LoadedCoverageRecord,
-)
+from booley.flows.sim.coverage_record_types import COVERAGE_RECORD_SCHEMA, MAX_MANIFEST_BYTES
 from booley.flows.sim.record_files import canonical_json, parse_json_object, read_bounded
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 
@@ -44,16 +40,6 @@ class CoverageRecordReference:
     """
 
     document: Mapping[str, object]
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedCoverageRecord:
-    """Nested Coverage Record selected by a public reference."""
-
-    reference: CoverageRecordReference
-    reference_path: Path
-    coverage_record_path: Path
-    loaded: LoadedCoverageRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,19 +106,6 @@ def open_coverage_record_reference_query(path: Path) -> ResolvedCoverageQuery:
     absolute = path.absolute()
     raw = read_bounded(absolute, limit=MAX_REFERENCE_BYTES, error=CoverageRecordReferenceError)
     return _resolve_coverage_record_reference_query_bytes(absolute, raw)
-
-
-def resolve_coverage_record_reference(path: Path) -> ResolvedCoverageRecord:
-    """Load the reference and only its selected nested Coverage Record."""
-    from booley.flows.sim.coverage_sqlite import hydrate_coverage_sqlite_record
-
-    with open_coverage_record_reference_query(path) as resolved:
-        return ResolvedCoverageRecord(
-            resolved.reference,
-            resolved.reference_path,
-            resolved.coverage_record_path,
-            hydrate_coverage_sqlite_record(resolved.query),
-        )
 
 
 def _resolve_coverage_record_reference_query_bytes(
@@ -396,10 +369,8 @@ __all__ = [
     "REFERENCE_SCHEMA",
     "CoverageRecordReference",
     "CoverageRecordReferenceError",
-    "ResolvedCoverageRecord",
     "build_coverage_record_reference",
     "decode_coverage_record_reference",
     "encode_coverage_record_reference",
     "publish_coverage_record_reference",
-    "resolve_coverage_record_reference",
 ]

@@ -2,8 +2,8 @@
 
 The codec is deliberately independent of filesystems, simulation orchestration,
 policy evaluation, and Verilator's native coverage format.  Its input is an
-already-read manifest mapping with its point rows and its output is one immutable
-per-Target Coverage Record.
+already-read manifest mapping (Coverage Points live in ``coverage.sqlite``) and
+its output is one immutable per-Target Coverage Record.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from types import MappingProxyType
 from typing import Literal, NewType, TypeAlias, TypedDict, cast
 
 from booley.core.boundary import (
@@ -590,62 +589,6 @@ def _validate_normalization_shape(
         _validate_unknown_record_shapes(records, findings)
 
 
-def _validate_position_shape(
-    position: object, pointer: str, findings: list[CoverageFinding]
-) -> None:
-    if not isinstance(position, Mapping):
-        return
-    _check_field(position, "line", "integer", pointer, findings)
-    _check_field(position, "column", "integer", pointer, findings)
-
-
-def _validate_identity_shape(
-    identity: Mapping[str, object], pointer: str, findings: list[CoverageFinding]
-) -> None:
-    _check_field(identity, "metric", "string", pointer, findings)
-    location = _check_field(identity, "location", "object", pointer, findings)
-    _check_field(identity, "hierarchy", "string", pointer, findings)
-    _check_field(identity, "subject", "object", pointer, findings)
-    _check_field(identity, "collector", "object", pointer, findings)
-    if isinstance(location, Mapping):
-        _check_field(location, "source", "string", f"{pointer}/location", findings)
-        start = _check_field(location, "start", "object", f"{pointer}/location", findings)
-        end = _check_field(location, "end", "object", f"{pointer}/location", findings)
-        _validate_position_shape(start, f"{pointer}/location/start", findings)
-        _validate_position_shape(end, f"{pointer}/location/end", findings)
-    collector = identity.get("collector")
-    if isinstance(collector, Mapping):
-        _check_string_fields(
-            collector, ("record_type", "native_key"), f"{pointer}/collector", findings
-        )
-
-
-def _validate_point_shapes(points: Sequence[object], findings: list[CoverageFinding]) -> None:
-    valid = _check_array_items(points, "object", "/points", findings)
-    for index, point in enumerate(valid):
-        assert isinstance(point, Mapping)
-        pointer = f"/points/{index}"
-        _check_field(point, "id", "string", pointer, findings)
-        identity = _check_field(point, "identity", "object", pointer, findings)
-        hits = _check_field(point, "hits_by_run", "object", pointer, findings)
-        disposition = _check_field(point, "disposition", "object", pointer, findings)
-        if isinstance(identity, Mapping):
-            _validate_identity_shape(identity, f"{pointer}/identity", findings)
-        if isinstance(hits, Mapping):
-            for run_id, count in hits.items():
-                hit_pointer = f"{pointer}/hits_by_run/{_pointer_token(run_id)}"
-                if not isinstance(run_id, str) or not _matches_json_type(count, "integer"):
-                    findings.append(
-                        _error(
-                            "COV_FIELD_TYPE",
-                            hit_pointer,
-                            "Sparse incidence keys must be strings and values must be integers.",
-                        )
-                    )
-        if isinstance(disposition, Mapping):
-            _check_field(disposition, "kind", "string", f"{pointer}/disposition", findings)
-
-
 def _validate_finding_shapes(records: list[object], findings: list[CoverageFinding]) -> None:
     valid = _check_array_items(records, "object", "/findings", findings)
     for index, record in enumerate(valid):
@@ -780,7 +723,7 @@ def _validate_provenance_shapes(
 
 
 def _validate_observation_shapes(
-    valid_top: Mapping[str, object], points: Sequence[object], findings: list[CoverageFinding]
+    valid_top: Mapping[str, object], findings: list[CoverageFinding]
 ) -> None:
     if isinstance(tests := valid_top.get("tests"), Mapping):
         _validate_tests_shape(tests, findings)
@@ -788,7 +731,6 @@ def _validate_observation_shapes(
         _validate_artifact_shapes(records, findings)
     if isinstance(normalization := valid_top.get("normalization"), Mapping):
         _validate_normalization_shape(normalization, findings)
-    _validate_point_shapes(points, findings)
 
 
 def _validate_outcome_shapes(
@@ -802,9 +744,7 @@ def _validate_outcome_shapes(
         _validate_evaluation_shape(evaluation, findings)
 
 
-def _structural_findings(
-    document: Mapping[str, object], points: Sequence[object]
-) -> tuple[CoverageFinding, ...]:
+def _structural_findings(document: Mapping[str, object]) -> tuple[CoverageFinding, ...]:
     findings: list[CoverageFinding] = []
     valid_top: dict[str, object] = {}
     for key, expected in _TOP_LEVEL_FIELDS:
@@ -812,7 +752,7 @@ def _structural_findings(
         if value is not None:
             valid_top[key] = value
     _validate_provenance_shapes(valid_top, findings)
-    _validate_observation_shapes(valid_top, points, findings)
+    _validate_observation_shapes(valid_top, findings)
     _validate_outcome_shapes(valid_top, findings)
     return tuple(findings)
 
@@ -902,7 +842,7 @@ def _duplicate_key_findings(
     return findings
 
 
-def _validate_tests(document: Mapping[str, object]) -> tuple[list[CoverageFinding], set[str]]:
+def _validate_tests(document: Mapping[str, object]) -> list[CoverageFinding]:
     tests = document["tests"]
     assert isinstance(tests, Mapping)
     declared = tests["declared"]
@@ -917,8 +857,7 @@ def _validate_tests(document: Mapping[str, object]) -> tuple[list[CoverageFindin
     )
     findings.extend(_duplicate_key_findings(runs, "id", "COV_RUN_ID_DUPLICATE", "/tests/runs"))
     findings.extend(_test_run_identity_findings(runs))
-    run_ids = {str(run["id"]) for run in runs}
-    return findings, run_ids
+    return findings
 
 
 def _test_run_of(run: Mapping[str, object]) -> str:
@@ -983,151 +922,6 @@ def _validate_artifacts(document: Mapping[str, object]) -> list[CoverageFinding]
         for index, artifact in enumerate(artifacts)
         if _artifact_path_is_unsafe(artifact["path"])
     )
-    return findings
-
-
-def _validate_point_identity(
-    point: Mapping[str, object],
-    pointer: str,
-    seen_identities: set[bytes],
-    reported_capabilities: set[str],
-) -> list[CoverageFinding]:
-    findings: list[CoverageFinding] = []
-    if point["id"] != encode_coverage_point_id(point["identity"]):
-        findings.append(
-            _error(
-                "COV_POINT_ID_MISMATCH",
-                f"{pointer}/id",
-                "Point id does not encode its full canonical identity.",
-            )
-        )
-    if decode_coverage_point_id(point["id"]) is None:
-        findings.append(
-            _error(
-                "COV_POINT_ID_INCOMPLETE",
-                f"{pointer}/id",
-                "Point id must encode one complete canonical Coverage Point identity.",
-            )
-        )
-    encoded_identity = POINT_ID_JSON.encode(point["identity"])
-    if encoded_identity in seen_identities:
-        findings.append(
-            _error(
-                "COV_POINT_ID_DUPLICATE",
-                f"{pointer}/id",
-                "The same most-specific Coverage Point appears more than once.",
-            )
-        )
-    seen_identities.add(encoded_identity)
-    identity = point["identity"]
-    assert isinstance(identity, Mapping)
-    metric = str(identity["metric"])
-    if metric not in reported_capabilities:
-        findings.append(
-            _error(
-                "COV_POINT_CAPABILITY_MISSING",
-                f"{pointer}/identity/metric",
-                "Normalized point has no reported collector capability fact.",
-            )
-        )
-    return findings
-
-
-def _validate_point_disposition(
-    point: Mapping[str, object], pointer: str, rtl_sources: set[str]
-) -> list[CoverageFinding]:
-    identity = point["identity"]
-    disposition = point["disposition"]
-    assert isinstance(identity, Mapping)
-    assert isinstance(disposition, Mapping)
-    metric = str(identity["metric"])
-    kind = disposition["kind"]
-    findings: list[CoverageFinding] = []
-    if kind not in {"eligible", "waived", "unscored"}:
-        findings.append(
-            _error(
-                "COV_POINT_DISPOSITION_INVALID",
-                f"{pointer}/disposition/kind",
-                "Point disposition must be eligible, waived, or unscored.",
-            )
-        )
-    if metric not in SCORED_METRICS and kind != "unscored":
-        findings.append(
-            _error(
-                "COV_REPORTED_ONLY_POINT_SCORED",
-                f"{pointer}/disposition",
-                f"Metric {metric!r} must be retained as unscored in V1.",
-            )
-        )
-    waiver_fields = {"waiver_file", "waiver_fingerprint"}
-    if kind == "waived" and not waiver_fields.issubset(disposition):
-        findings.append(
-            _error(
-                "COV_WAIVER_REFERENCE_INCOMPLETE",
-                f"{pointer}/disposition",
-                "Waived point must identify its waiver file.",
-            )
-        )
-    source = str(identity["location"]["source"])
-    if kind in {"eligible", "waived"} and source not in rtl_sources:
-        findings.append(
-            _error(
-                "COV_SCORED_POINT_OUTSIDE_RTL",
-                f"{pointer}/disposition",
-                "Only points in the resolved RTL source closure may be scored or waived.",
-            )
-        )
-    return findings
-
-
-def _validate_point_incidence(
-    point: Mapping[str, object], pointer: str, run_ids: set[str]
-) -> list[CoverageFinding]:
-    hits = point["hits_by_run"]
-    assert isinstance(hits, Mapping)
-    findings: list[CoverageFinding] = []
-    for run_id, count in hits.items():
-        hit_pointer = f"{pointer}/hits_by_run/{_pointer_token(run_id)}"
-        if str(run_id) not in run_ids:
-            findings.append(
-                _error(
-                    "COV_POINT_RUN_UNKNOWN",
-                    hit_pointer,
-                    "Point incidence references an unknown simulator run.",
-                )
-            )
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
-            findings.append(
-                _error(
-                    "COV_POINT_HIT_NONPOSITIVE",
-                    hit_pointer,
-                    "Sparse incidence records only positive integer hit counts.",
-                )
-            )
-    return findings
-
-
-def _validate_points(
-    document: Mapping[str, object], points: Sequence[object], run_ids: set[str]
-) -> list[CoverageFinding]:
-    collector = document["collector"]
-    source_closure = document["source_closure"]
-    assert isinstance(collector, Mapping)
-    assert isinstance(source_closure, Mapping)
-    reported = {
-        str(item["record_class"])
-        for item in collector["capabilities"]
-        if item["status"] == "reported"
-    }
-    rtl_sources = {str(source["path"]) for source in source_closure["rtl"]}
-    findings: list[CoverageFinding] = []
-    seen: set[bytes] = set()
-    for index, point in enumerate(points):
-        assert isinstance(point, Mapping)
-        pointer = f"/points/{index}"
-        findings.extend(_validate_point_identity(point, pointer, seen, reported))
-        findings.extend(_validate_point_disposition(point, pointer, rtl_sources))
-        findings.extend(_validate_point_incidence(point, pointer, run_ids))
     return findings
 
 
@@ -1244,23 +1038,15 @@ def _identity_semantic_findings(
 
 
 def _observation_semantic_findings(
-    document: Mapping[str, object],
-    points: Sequence[object],
-    structural_findings: tuple[CoverageFinding, ...],
+    document: Mapping[str, object], structural_findings: tuple[CoverageFinding, ...]
 ) -> list[CoverageFinding]:
     findings: list[CoverageFinding] = []
-    tests_valid = _sections_are_structurally_valid(structural_findings, "/tests")
-    run_ids: set[str] = set()
-    if tests_valid:
-        test_findings, run_ids = _validate_tests(document)
-        findings.extend(test_findings)
+    if _sections_are_structurally_valid(structural_findings, "/tests"):
+        findings.extend(_validate_tests(document))
     if _sections_are_structurally_valid(structural_findings, "/artifacts"):
         findings.extend(_validate_artifacts(document))
     if _sections_are_structurally_valid(structural_findings, "/collector"):
         findings.extend(_validate_capabilities(document))
-    point_dependencies = ("/points", "/collector", "/source_closure")
-    if tests_valid and _sections_are_structurally_valid(structural_findings, *point_dependencies):
-        findings.extend(_validate_points(document, points, run_ids))
     return findings
 
 
@@ -1277,12 +1063,11 @@ def _outcome_semantic_findings(
 
 def _semantic_findings(
     document: Mapping[str, object],
-    points: Sequence[object],
     expected_target: DurableTargetIdentity,
     structural_findings: tuple[CoverageFinding, ...],
 ) -> tuple[CoverageFinding, ...]:
     findings = _identity_semantic_findings(document, expected_target, structural_findings)
-    findings.extend(_observation_semantic_findings(document, points, structural_findings))
+    findings.extend(_observation_semantic_findings(document, structural_findings))
     findings.extend(_outcome_semantic_findings(document, structural_findings))
     return tuple(findings)
 
@@ -1358,27 +1143,6 @@ def _decode_artifact(document: Mapping[str, object]) -> CoverageArtifact:
     )
 
 
-def _decode_point(document: Mapping[str, object]) -> CoveragePoint:
-    identity = document["identity"]
-    assert isinstance(identity, Mapping)
-    hits = document["hits_by_run"]
-    assert isinstance(hits, Mapping)
-    return CoveragePoint(
-        id=str(document["id"]),
-        identity=CoveragePointIdentity(
-            metric=str(identity["metric"]),
-            location=freeze_coverage_mapping(identity["location"]),
-            hierarchy=str(identity["hierarchy"]),
-            subject=freeze_coverage_mapping(identity["subject"]),
-            collector=freeze_coverage_mapping(identity["collector"]),
-        ),
-        hits_by_run=MappingProxyType(
-            {str(run_id): int(hits[run_id]) for run_id in sorted(hits, key=str)}
-        ),
-        disposition=freeze_coverage_mapping(document["disposition"]),
-    )
-
-
 def _decode_finding(document: Mapping[str, object]) -> CoverageFinding:
     return CoverageFinding(
         severity=str(document["severity"]),
@@ -1406,18 +1170,7 @@ def _decode_invocation(document: Mapping[str, object]) -> Mapping[str, FrozenJso
     return freeze_coverage_mapping(invocation)
 
 
-def _decode_points(points: list[dict[str, object]]) -> tuple[CoveragePoint, ...]:
-    """Decode the caller's row list, consuming it so each row is freed once frozen."""
-    decoded = []
-    while points:
-        decoded.append(_decode_point(points.pop()))
-    decoded.reverse()
-    return tuple(decoded)
-
-
-def _decode_valid_coverage_record(
-    document: Mapping[str, object], points: list[dict[str, object]]
-) -> CoverageRecord:
+def _decode_valid_coverage_record(document: Mapping[str, object]) -> CoverageRecord:
     invocation = document["invocation"]
     target = document["target"]
     collector = document["collector"]
@@ -1434,10 +1187,7 @@ def _decode_valid_coverage_record(
     assert isinstance(artifacts, list)
     assert isinstance(findings, list)
     assert isinstance(collection, Mapping)
-    decoded_points = _decode_points(points)
-    # Rollups exist only for complete collection; they are always derived from the
-    # points and never decoded from the stored array.
-    rollups = derive_coverage_rollups(decoded_points) if collection["status"] == "complete" else ()
+    # Points live in coverage.sqlite; rollups are derived from SQLite by coverage_sqlite.
     return CoverageRecord(
         coverage_record_id=str(document["coverage_record_id"]),
         invocation=_decode_invocation(invocation),
@@ -1452,8 +1202,8 @@ def _decode_valid_coverage_record(
         runs=tuple(_decode_run(item) for item in runs),
         artifacts=tuple(_decode_artifact(item) for item in artifacts),
         normalization=freeze_coverage_mapping(document["normalization"]),
-        points=decoded_points,
-        rollups=rollups,
+        points=(),
+        rollups=(),
         collection=freeze_coverage_mapping(collection),
         findings=tuple(_decode_finding(item) for item in findings),
         evaluation=freeze_coverage_mapping(document["evaluation"]),
@@ -1461,19 +1211,18 @@ def _decode_valid_coverage_record(
 
 
 def decode_manifest(
-    manifest: Mapping[str, object],
-    points: list[dict[str, object]],
-    expected_target: DurableTargetIdentity,
+    manifest: Mapping[str, object], expected_target: DurableTargetIdentity
 ) -> CoverageRecord:
-    """Validate a manifest and its point rows once, then decode them to a Coverage Record.
+    """Validate a manifest once, then decode it to a Coverage Record without points.
 
-    Consumes *points*. Stored rollups are ignored: the Coverage Record's are derived.
+    Stored rollups are ignored: points live in ``coverage.sqlite`` and rollups are
+    derived from the SQLite store.
     """
-    structural_findings = _structural_findings(manifest, points)
-    semantic_findings = _semantic_findings(manifest, points, expected_target, structural_findings)
+    structural_findings = _structural_findings(manifest)
+    semantic_findings = _semantic_findings(manifest, expected_target, structural_findings)
     if all_findings := structural_findings + semantic_findings:
         raise CoverageRecordValidationError(all_findings)
-    return _decode_valid_coverage_record(manifest, points)
+    return _decode_valid_coverage_record(manifest)
 
 
 def _encode_capability(capability: CoverageCapability) -> dict[str, object]:

@@ -19,8 +19,8 @@ from booley.flows.base import SubprocessResult
 from booley.flows.sim.coverage_record import DurableTargetIdentity
 from booley.flows.sim.coverage_reference import (
     build_coverage_record_reference,
+    open_coverage_record_reference_query,
     publish_coverage_record_reference,
-    resolve_coverage_record_reference,
 )
 from booley.flows.sim.coverage_sqlite import publish_coverage_record
 from booley.flows.sim.execution import record_executor
@@ -910,8 +910,8 @@ def _assert_coverage_reference_layout(
     )
     ref_path = target_dir / "coverage.json"
     publish_coverage_record_reference(ref_path, reference)
-    resolved = resolve_coverage_record_reference(ref_path)
-    assert resolved.coverage_record_path.resolve() == nested.resolve()
+    with open_coverage_record_reference_query(ref_path) as resolved:
+        assert resolved.coverage_record_path.resolve() == nested.resolve()
 
 
 def _assert_pre_sim_sidecars_without_manifest(

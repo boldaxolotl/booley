@@ -10,9 +10,10 @@ from typing import Any
 
 import pytest
 
+from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
 from booley.flows.sim.coverage_policy import evaluate_coverage_record
 from booley.flows.sim.coverage_record import CoveragePoint, CoverageRecord, DurableTargetIdentity
-from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
 from booley.flows.sim.coverage_waivers import (
     CoverageRepositoryRoots,
     CoverageWaiverValidationError,
@@ -317,9 +318,11 @@ def _waiver_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
-def _published(reports: Path) -> tuple[Path, CoverageRecord]:
+def _published(reports: Path) -> tuple[Path, CoverageRecordMetadata, tuple[CoveragePoint, ...]]:
     path = next(reports.rglob("targets/sim_0/coverage.json"))
-    return path, resolve_coverage_record_reference(path).loaded.coverage_record
+    with open_coverage_record_reference_query(path) as resolved:
+        points = tuple(item.point for item in resolved.query.points(limit=100).items)
+        return path, resolved.query.metadata, points
 
 
 def test_entries_waive_and_stale_entries_only_warn(
@@ -333,7 +336,7 @@ def test_entries_waive_and_stale_entries_only_warn(
         return _coverage(tmp_path, _SplitMetricsExecution(), report_dir=tmp_path / name, **options)
 
     run("raw", no_waivers=True)
-    points = {point.identity.metric: point.id for point in _published(tmp_path / "raw")[1].points}
+    points = {point.identity.metric: point.id for point in _published(tmp_path / "raw")[2]}
     gone = [
         _entry(point_id, lines[0], target=_FLOW_TARGET)
         for point_id in (_POINT_ID, _BRANCH_POINT_ID)
@@ -347,11 +350,13 @@ def test_entries_waive_and_stale_entries_only_warn(
     result = run("waived")
 
     assert result.exit_code == 0, result.outcome
-    _, record = _published(tmp_path / "waived")
-    assert record.evaluation["status"] == "not_requested"
-    assert _dispositions(record)[points["line"]] == "waived"
-    assert _dispositions(record)[points["branch"]] == "eligible"
-    assert _provenance(record, points["line"]) == {
+    _, meta, published_points = _published(tmp_path / "waived")
+    assert meta.evaluation["status"] == "not_requested"
+    dispositions = {point.id: str(point.disposition["kind"]) for point in published_points}
+    assert dispositions[points["line"]] == "waived"
+    assert dispositions[points["branch"]] == "eligible"
+    line_point = next(point for point in published_points if point.id == points["line"])
+    assert dict(line_point.disposition["provenance"]) == {
         "waiver_file": _WAIVER_FILE,
         "point_id": points["line"],
         "target": None,
@@ -365,17 +370,21 @@ def test_entries_waive_and_stale_entries_only_warn(
     assert "source lines changed" in warnings[0]
     assert all("not in this Target's Coverage Record" in line for line in warnings[1:])
     assert "1 more stale coverage waiver; see coverage.json" in report
-    assert any("not a known Target" in item for item in _stale_messages(record))
+    assert any(
+        "not a known Target" in item.message
+        for item in meta.findings
+        if item.code == "COV_WAIVER_ENTRY_STALE"
+    )
     # Every published file: the Coverage Record, its point store, and the reports.
-    from booley.flows.sim.coverage_sqlite import load_coverage_record
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 
     files = [item for item in (tmp_path / "waived").rglob("*") if item.is_file()]
     assert {"coverage.json", "coverage.sqlite"} <= {item.name for item in files}
     store_path = next(item for item in files if item.name == "coverage.sqlite")
-    loaded = load_coverage_record(store_path.with_name("coverage.json"))
-    waived_points = [
-        point for point in loaded.coverage_record.points if point.disposition["kind"] == "waived"
-    ]
+    with open_coverage_sqlite_query(store_path.with_name("coverage.json")) as query:
+        waived_points = [
+            item.point for item in query.points(disposition="waived", limit=100).items
+        ]
     assert len(waived_points) == 1
     provenance = waived_points[0].disposition["provenance"]
     assert isinstance(provenance, dict | Mapping)

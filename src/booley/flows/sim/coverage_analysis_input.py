@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 from booley.core.boundary import BoundaryError, require_dict
 from booley.flows.sim.coverage_json import FrozenJson, freeze_coverage_mapping
 from booley.flows.sim.coverage_record import CoverageTarget
-from booley.flows.sim.coverage_record_types import CoverageSourceClosure, LoadedCoverageRecord
+from booley.flows.sim.coverage_record_types import CoverageSourceClosure
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
     REFERENCE_SCHEMA,
@@ -88,14 +88,6 @@ def open_coverage_point_query(path: Path) -> SqliteCoveragePointQuery:
         raise CoverageAnalysisError(
             f"Cannot analyze Coverage Record at {path}: {exc}. Use an exact retained, completed Coverage Record; fully pruned invocations cannot be analyzed."
         ) from exc
-
-
-def read_coverage_record(path: Path) -> LoadedCoverageRecord:
-    """Require an exact canonical path and hydrate its matching completed Coverage Record."""
-    from booley.flows.sim.coverage_sqlite import hydrate_coverage_sqlite_record
-
-    with open_coverage_point_query(path) as query:
-        return hydrate_coverage_sqlite_record(query)
 
 
 def _safe_path(path: Path) -> None:

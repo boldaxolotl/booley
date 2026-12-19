@@ -11,8 +11,8 @@ from booley.flows.sim.coverage_reference import (
     CoverageRecordReference,
     CoverageRecordReferenceError,
     encode_coverage_record_reference,
+    open_coverage_record_reference_query,
     publish_coverage_record_reference,
-    resolve_coverage_record_reference,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
 from tests.flows.sim.test_coverage_record_reference import (
@@ -34,14 +34,12 @@ def test_resolver_authenticates_real_nested_coverage_record_at_exact_attempt_pat
     path = target / "coverage.json"
     publish_coverage_record_reference(path, _reference(target, nested))
 
-    resolved = resolve_coverage_record_reference(path)
-
-    assert resolved.coverage_record_path == nested
-    assert (
-        resolved.loaded.coverage_record.coverage_record_id
-        == _valid_document()["coverage_record_id"]
-    )
-    assert resolved.loaded.coverage_record.target.identity == _TARGET_IDENTITY
+    with open_coverage_record_reference_query(path) as resolved:
+        assert resolved.coverage_record_path == nested
+        assert (
+            resolved.query.metadata.coverage_record_id == _valid_document()["coverage_record_id"]
+        )
+        assert resolved.query.metadata.target.identity == _TARGET_IDENTITY
 
 
 def test_resolver_decodes_authenticated_reference_bytes_during_path_swap(
@@ -62,10 +60,9 @@ def test_resolver_decodes_authenticated_reference_bytes_during_path_swap(
     monkeypatch.setattr(
         coverage_reference, "decode_coverage_record_reference", swap_after_authenticated_read
     )
-    resolved = coverage_reference.resolve_coverage_record_reference(path)
-
-    assert resolved.reference.document["producer_invocation_id"] == 19
-    assert path.read_bytes() == substitute
+    with coverage_reference.open_coverage_record_reference_query(path) as resolved:
+        assert resolved.reference.document["producer_invocation_id"] == 19
+        assert path.read_bytes() == substitute
 
 
 def test_resolver_rejects_linked_reference_and_nested_path_components(published) -> None:  # noqa: F811 -- shared fixture keeps its required name
@@ -74,7 +71,7 @@ def test_resolver_rejects_linked_reference_and_nested_path_components(published)
     real_reference.write_bytes(encode_coverage_record_reference(value))
     (target / "coverage.json").symlink_to(real_reference.name)
     with pytest.raises(CoverageRecordReferenceError, match="not a regular file"):
-        resolve_coverage_record_reference(target / "coverage.json")
+        open_coverage_record_reference_query(target / "coverage.json")
 
     (target / "coverage.json").unlink()
     actual_work_items = target / "record" / "work-items"
@@ -83,7 +80,7 @@ def test_resolver_rejects_linked_reference_and_nested_path_components(published)
     actual_work_items.symlink_to(moved_work_items.name)
     (target / "coverage.json").write_bytes(encode_coverage_record_reference(value))
     with pytest.raises(CoverageRecordReferenceError, match="contains a link"):
-        resolve_coverage_record_reference(target / "coverage.json")
+        open_coverage_record_reference_query(target / "coverage.json")
 
 
 def test_resolver_rejects_attempt_identity_as_unrelated_path_substring(tmp_path: Path) -> None:
@@ -109,4 +106,4 @@ def test_resolver_rejects_attempt_identity_as_unrelated_path_substring(tmp_path:
     path.write_bytes(encode_coverage_record_reference(value))
 
     with pytest.raises(CoverageRecordReferenceError, match="Attempt identity"):
-        resolve_coverage_record_reference(path)
+        open_coverage_record_reference_query(path)
