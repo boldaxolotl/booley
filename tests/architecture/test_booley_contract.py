@@ -188,9 +188,9 @@ def _directions_only() -> ArchitectureContract:
 def test_target_separation_allows_downward_mechanisms() -> None:
     dependencies = (
         _dependency("booley.targets.target_surface", "booley.core.build_paths"),
-        _dependency("booley.fusesoc.core_security", "booley.core.scope_matching"),
+        _dependency("booley.fusesoc.core_security", "booley.core.booley_dir"),
         _dependency("booley.flows.sim.flow", "booley.core.build_paths"),
-        _dependency("booley.runtime.git", "booley.core.scope_matching"),
+        _dependency("booley.runtime.git", "booley.core.booley_layout"),
         _dependency("booley.targets.catalog", "booley.fusesoc.target_enumeration"),
         _dependency("booley.fusesoc.target_enumeration", "booley.targets.domain"),
     )
