@@ -16,6 +16,8 @@ use super::grid::{
 use super::queries::diff::resolve_time_to_tick;
 use super::queries::distance::{distance_summary, pair_summary, sampled_pair_segments};
 use super::queries::stats::scan_stats;
+use super::queries::trace::{signal_result, SignalResult};
+use super::render::render;
 use super::streams::{resolve_radix_map, stored_scope_prefix};
 use super::*;
 #[test]
@@ -1165,4 +1167,163 @@ fn clock_stopped_lines_show_in_text_mode_only() {
         assert!(diagnostics.lines(false).contains(&line), "{diagnostics:?}");
         assert!(diagnostics.lines(true).is_empty());
     }
+}
+
+/// Run `signal` in process: its diagnostics, then what the renderer writes to
+/// stdout and stderr in the output mode.
+fn run_signal(cache: &ColumnCache, cfg: &ExtractConfig) -> (Diagnostics, String, String) {
+    let mut diagnostics = Diagnostics::default();
+    let result: SignalResult = signal_result(cache, cfg, &mut diagnostics).expect("valid query");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    render(result, cfg.json_format, &mut out, &mut err).expect("in-memory writers");
+    let text = |bytes| String::from_utf8(bytes).expect("UTF-8 output");
+    (diagnostics, text(out), text(err))
+}
+
+#[test]
+fn signal_result_renders_text_and_json() {
+    let cache = build_cache(BASIC_VCD);
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["data", "nomatch"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let misses = [
+        "# WARNING: no signals match 'nomatch' — filter dropped",
+        "# 1 of 2 -s patterns matched nothing",
+        "# rows for these patterns are missing from the result; the signal may never have \
+         been dumped — check `bwave list`",
+    ];
+
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    let mut lines = vec![RESET_LINE];
+    lines.extend(misses);
+    lines.push("# scope: tb");
+    assert_eq!(diagnostics.lines(false), lines);
+    assert_eq!(out, "0 data[7:0] 0\n2 data[7:0] A\n");
+    assert_eq!(err, "# sync: period=10ns\n");
+
+    cfg.json_format = true;
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    assert_eq!(diagnostics.lines(true), misses);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(json["command"], "signal");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "mode": "sync",
+            "records": [
+                {"kind": "value", "time": 0, "name": "data[7:0]", "value": "0"},
+                {"kind": "value", "time": 2, "name": "data[7:0]", "value": "A"},
+            ],
+            "truncated": false,
+        })
+    );
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!([
+            "no signals match 'nomatch' — filter dropped",
+            "rows for these patterns are missing from the result; the signal may never have \
+             been dumped — check `bwave list`",
+        ])
+    );
+    assert_eq!(json["reset"]["signal"], "tb.rstn");
+    assert_eq!(json["clock_regularity"]["clock"], "tb.clk");
+
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["*"]),
+        explicit_selectors: true,
+        async_mode: true,
+        time_min: 1,
+        time_max: Some(2),
+        max_lines: 1,
+        ..Default::default()
+    };
+    let limit = "# WARNING: limit (1) reached, output truncated";
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    assert_eq!(
+        diagnostics.lines(false),
+        [
+            "# scope: tb",
+            "# no transitions in range — showing held values at time 1",
+            limit,
+        ]
+    );
+    assert_eq!(out, "1 clk 0\n");
+    assert_eq!(err, "");
+
+    cfg.json_format = true;
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    assert!(diagnostics.lines(true).is_empty());
+    assert_eq!(err, "");
+    // Pins the public `--format json` bytes, which this renderer must keep.
+    let envelope = r##"{
+  "$schema": "https://raw.githubusercontent.com/boldaxolotl/booley/v0.6.0/crates/bwave/schema/bwave.json",
+  "command": "signal",
+  "data": {
+    "mode": "async",
+    "records": [
+      {
+        "kind": "value",
+        "time": 1,
+        "name": "clk",
+        "value": "0"
+      }
+    ],
+    "truncated": true
+  },
+  "warnings": [
+    "# WARNING: limit (1) reached, output truncated"
+  ]
+}
+"##;
+    assert_eq!(out, envelope);
+
+    let cfg = ExtractConfig {
+        patterns: owned(&["nomatch"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = signal_result(&cache, &cfg, &mut diagnostics);
+    assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+    assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+}
+
+/// A writer whose first write fails, as on a full nonblocking pipe.
+#[derive(Default)]
+struct FailsOnce {
+    failed: bool,
+    written: Vec<u8>,
+}
+
+impl std::io::Write for FailsOnce {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !std::mem::replace(&mut self.failed, true) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn signal_text_rows_continue_after_a_failed_write() {
+    let cache = build_cache(BASIC_VCD);
+    let cfg = ExtractConfig {
+        patterns: owned(&["data"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = signal_result(&cache, &cfg, &mut diagnostics).expect("valid query");
+    let mut out = FailsOnce::default();
+    let error = render(result, false, &mut out, &mut Vec::new()).expect_err("first row fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(out.written, b"2 data[7:0] A\n");
 }

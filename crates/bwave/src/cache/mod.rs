@@ -11,6 +11,7 @@ mod config;
 mod diagnostics;
 mod grid;
 mod queries;
+mod render;
 mod store;
 mod streams;
 #[cfg(test)]
