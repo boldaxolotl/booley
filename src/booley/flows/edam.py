@@ -87,11 +87,10 @@ class EdamFile(NamedTuple):
 # flow_options whitelist (free-form pass-through is the watch-point)
 # ---------------------------------------------------------------------------
 
-# Only these keys may appear in a Target's ``flow_options``. The upstream
-# literal ``tool`` selects the Edalize EDA tool; the ``*_options`` lists pass
-# straight through to that EDA tool
-# and so are the security-sensitive surface — anything not listed here is
-# rejected rather than forwarded blindly.
+# Only these keys may appear in a Target's ``flow_options``. Free-form
+# Edalize option fields pass straight to the EDA tool and are the
+# security-sensitive surface — anything not listed here is rejected rather
+# than forwarded blindly.
 _ALLOWED_FLOW_OPTIONS: dict[str, frozenset[str]] = {
     "vivado": frozenset({"tool", "part", "pnr", "synth", "jobs", "vivado-settings"})
 }
@@ -133,10 +132,6 @@ def _confined_path(path: Path, workspace_root: Path, relative_to: Path | None) -
         return posix_relpath(resolved, Path(relative_to).resolve())
     return str(resolved)
 
-
-# ---------------------------------------------------------------------------
-# Parameter encoding (defines / vlogparams → EDAM parameters)
-# ---------------------------------------------------------------------------
 
 _INT_RE = re.compile(r"^[+-]?\d+$")
 

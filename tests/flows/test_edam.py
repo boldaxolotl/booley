@@ -190,11 +190,7 @@ class TestSecurity:
 
     def test_non_whitelisted_flow_option_rejected(self, ws: Path):
         with pytest.raises(EdamSecurityError, match="not permitted"):
-            _edam(
-                ws,
-                flow="vivado",
-                eda_tool_options={"verilator_options": ["x"]},  # not allowed for vivado
-            )
+            _edam(ws, flow="vivado", eda_tool_options={"verilator_options": ["x"]})
 
     @pytest.mark.parametrize("flow", ["sim", "lint", "generic", "bogus"])
     def test_unknown_flow_rejected(self, ws: Path, flow: str):
@@ -270,12 +266,13 @@ class TestWorkRootLease:
     def test_acquisition_failure_is_an_infrastructure_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        def fail_acquire(*_args, **_kwargs):
-            raise OSError("cannot acquire lock")
+        import errno
+        import fcntl
 
-        monkeypatch.setattr(
-            "booley.flows.edam.wait_for_file_lock", fail_acquire
-        )  # boundary: OS file-lock acquisition error
+        def fail_acquire(*_args, **_kwargs):
+            raise OSError(errno.EIO, "cannot acquire lock")
+
+        monkeypatch.setattr(fcntl, "flock", fail_acquire)
 
         with (
             pytest.raises(WorkRootLeaseError, match="cannot acquire lock"),
