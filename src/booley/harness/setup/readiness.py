@@ -701,7 +701,7 @@ def _check_agents_md(project: ProjectAudit, report: Findings) -> None:
     if not canon.is_file():
         report.note("project guidance file missing; run setup guidance when ready")
         return
-    if guidance_links_current(project.project_root, canon):
+    if guidance_links_current(project.project_root, project.booley_dir):
         report.pass_("project guidance file present; root links current")
     else:
         report.warn(

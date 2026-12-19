@@ -20,7 +20,6 @@ from booley.harness.setup.git_repo_policy import (
     WORKTREE_RELATIVE_KEY,
     read_worktree_prune_expire,
 )
-from booley.harness.setup.guidance_links import plan_guidance_links
 from booley.harness.setup.line_endings import (
     AutocrlfSetting,
     LineEndingMode,
@@ -38,7 +37,6 @@ from booley.harness.setup.line_endings import LineEndingActionResult as ActionRe
 from booley.harness.setup.line_endings import LineEndingActionState as ActionState
 from booley.harness.setup.line_endings import LineEndingObservation as Observation
 from booley.harness.setup.line_endings import LineEndingObservationCode as ObservationCode
-from booley.runtime.init_plan import InitPlan
 from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
 
@@ -80,7 +78,6 @@ def _initialize(
     check_only: bool = False,
     host: tuple[int, int, int] | None = (2, 53, 0),
     sandbox: tuple[int, int, int] | None = (2, 53, 0),
-    guidance_plan: InitPlan | None = None,
     line_ending_baseline: Mapping[Path, bool | None] | None = None,
 ) -> dict[str, StepResult]:
     """Run one Project Initialization and return its step results by name."""
@@ -96,7 +93,6 @@ def _initialize(
         root / ".booley" / "config" / "booley.toml",
         lambda: init_cmd.ProjectFacts(sandbox),
         reconcile_interactive_files=False,
-        guidance_plan=guidance_plan,
         line_ending_baseline=line_ending_baseline,
     )
     with init_booley_dir_scope(root):
@@ -784,8 +780,7 @@ def test_init_releases_own_guidance_hardlinks_for_normalization(
             {".booley/config/AGENTS.md": b"line1\nline2\n"},
             crlf=(".booley/config/AGENTS.md",),
         )
-    data = tmp_path / ".booley"
-    canonical = data / "config" / "AGENTS.md"
+    canonical = tmp_path / ".booley" / "config" / "AGENTS.md"
     for name in ("AGENTS.md", "CLAUDE.md"):
         os.link(canonical, tmp_path / name)
     foreign = tmp_path / "notes-mirror.md"
@@ -796,17 +791,16 @@ def test_init_releases_own_guidance_hardlinks_for_normalization(
     assert canonical.read_bytes() == expected_before
     assert all((tmp_path / name).samefile(canonical) for name in ("AGENTS.md", "CLAUDE.md"))
     capsys.readouterr()
-    # The preflight plan saw the links; the repair normalizes the canonical file and re-plans.
-    plan = plan_guidance_links(tmp_path, data)
 
-    results = _init(tmp_path, monkeypatch, guidance_plan=plan)
+    results = _init(tmp_path, monkeypatch)
 
     assert [(results[n].status, n) for n in ("line_endings", "guidance_links")] == [
         ("ok", "line_endings"),
         ("ok", "guidance_links"),
     ]
     assert canonical.read_bytes() == b"line1\nline2\n"
-    assert all((tmp_path / name).samefile(canonical) for name in ("AGENTS.md", "CLAUDE.md"))
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        assert (tmp_path / name).read_bytes() == b"line1\nline2\n"
     assert foreign.read_bytes() == expected_before
     assert not foreign.samefile(canonical)
     assert "released guidance hardlink" not in capsys.readouterr().out
@@ -821,15 +815,13 @@ def test_retry_recovers_stranded_crlf_guidance_hardlink(tmp_path, monkeypatch):
     for name in ("AGENTS.md", "CLAUDE.md"):
         (tmp_path / name).write_bytes(b"line1\r\nline2\r\n")
 
-    plan = plan_guidance_links(tmp_path, tmp_path / ".booley")
-
-    assert plan.blockers == ()
-    results = _init(tmp_path, monkeypatch, guidance_plan=plan)
+    results = _init(tmp_path, monkeypatch)
     assert results["guidance_links"].status == "ok"
-    assert all((tmp_path / name).samefile(canonical) for name in ("AGENTS.md", "CLAUDE.md"))
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        assert (tmp_path / name).read_bytes() == canonical.read_bytes()
 
 
-def test_replan_permission_error_after_normalization_records_warning(tmp_path, monkeypatch):
+def test_guidance_permission_error_records_warning(tmp_path, monkeypatch):
     _repo(
         tmp_path,
         "true",
@@ -840,11 +832,27 @@ def test_replan_permission_error_after_normalization_records_warning(tmp_path, m
     def locked(*_args, **_kwargs):
         raise PermissionError("sharing violation")
 
-    monkeypatch.setattr(init_cmd, "plan_guidance_links", locked)
+    monkeypatch.setattr(init_cmd, "ensure_guidance_links", locked)
 
     results = _init(tmp_path, monkeypatch)
 
     assert (results["line_endings"].status, results["guidance_links"].status) == ("ok", "warn")
+
+
+def test_init_keeps_a_differing_tracked_root_guidance_file(tmp_path, monkeypatch):
+    _repo(
+        tmp_path,
+        "false",
+        {"AGENTS.md": b"# Upstream\n", ".booley/config/AGENTS.md": b"# Booley\n"},
+    )
+
+    results = _init(tmp_path, monkeypatch)
+
+    guidance = results["guidance_links"]
+    assert (results["line_endings"].status, guidance.status) == ("ok", "warn")
+    assert guidance.detail == "AGENTS.md: kept, differs from the canonical guidance"
+    assert (tmp_path / "AGENTS.md").read_bytes() == b"# Upstream\n"
+    assert (tmp_path / "CLAUDE.md").read_bytes() == b"# Booley\n"
 
 
 @pytest.mark.parametrize("locked", [False, True])

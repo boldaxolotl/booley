@@ -391,19 +391,19 @@ class TestFullInitRerun:
         if row != "reconciled":
             assert "this project is ready" not in output
 
-    def test_foreign_root_guidance_blocks_before_any_filesystem_mutation(self, repo: Path):
+    def test_tracked_root_guidance_is_kept_and_init_completes(self, repo: Path):
         booley_dir = repo / ".booley"
         (booley_dir / "config").mkdir(parents=True)
         canon = booley_dir / "config" / "AGENTS.md"
         canon.write_text("# canonical\n", encoding="utf-8")
-        foreign = repo / "AGENTS.md"
-        foreign.write_text("# user-owned\n", encoding="utf-8")
-        before = _complete_snapshot(repo, skip_git=True)
+        tracked = repo / "AGENTS.md"
+        tracked.write_bytes(b"# user-owned\n")
+        _git(repo, "add", "-f", "AGENTS.md")
 
-        assert _run_full_init(repo) == 2
+        assert _run_full_init(repo) == 0
 
-        assert _complete_snapshot(repo, skip_git=True) == before
-        assert not (repo / "CLAUDE.md").exists()
+        assert tracked.read_bytes() == b"# user-owned\n"
+        assert (repo / "CLAUDE.md").read_bytes() == canon.read_bytes()
 
 
 @pytest.mark.parametrize(

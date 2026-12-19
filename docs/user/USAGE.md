@@ -266,7 +266,11 @@ too. Chat transcripts live in the Developer Agent CLI's own session storage.
 The Developer Agent's project instructions live in one file:
 `.booley/config/AGENTS.md`. The `AGENTS.md` and `CLAUDE.md` in your project
 root are just links to that file, so editing any of them changes the same text.
-Booley creates the links and keeps them out of Git.
+Booley creates the links and keeps them out of Git. Where Windows does not allow
+links (Developer Mode off), Booley copies the file instead: edit
+`.booley/config/AGENTS.md`, then rerun `booley init` to refresh the copies. If
+your repository tracks its own root `AGENTS.md` or `CLAUDE.md`, Booley leaves it
+alone.
 
 To save your edits, commit the real file (`git add .booley/config/AGENTS.md`).
 

@@ -77,7 +77,6 @@ from booley.core.booley_dir import (
     require_supported_layout,
 )
 from booley.core.boundary import as_dict, as_str, require_dict
-from booley.core.file_hash import file_sha256_or_none
 from booley.core.host_shell import quote_arg
 from booley.harness import image_lifecycle, nangate_pdk
 from booley.harness.bootstrap import (
@@ -108,7 +107,7 @@ from booley.harness.setup.git_repo_policy import (
     _step_worktree_link_policy,
     _step_worktree_prune_guard,
 )
-from booley.harness.setup.guidance_links import ensure_guidance_links, plan_guidance_links
+from booley.harness.setup.guidance_links import ensure_guidance_links, inspect_guidance_links
 from booley.harness.setup.line_endings import sample_worktree_cleanliness
 from booley.harness.setup.project_origin import read_project_origin
 from booley.harness.setup.scaffold import existing_design_files, step_scaffold
@@ -133,7 +132,6 @@ from booley.runtime.images import (
 )
 from booley.runtime.images import Intent as ImageLifecycleIntent
 from booley.runtime.images import Status as ImageLifecycleStatus
-from booley.runtime.init_plan import InitPlan, InitPreconditionError
 from booley.runtime.platform_paths import IS_WINDOWS
 from booley.runtime.session import RuntimeSpecError
 
@@ -1580,14 +1578,14 @@ BOOLEY_MASCOT = r"""
 """
 
 
-def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> None:
+def _step_guidance_links(ctx: InitContext) -> None:
     """Create/repair the root AGENTS.md & CLAUDE.md links, host-side (F-13).
 
     The Booley Directory is ``/work/.booley`` inside the Sandbox, so
     a link written to that absolute path dangles on the host. A host-side
     editor or agent then reads no guidance at all. ``ensure_guidance_links``
     targets a repo-local path valid on both host and runtime and falls back to a
-    hardlink/copy where Windows forbids symlinks.
+    copy where Windows forbids symlinks. A tracked file that differs is kept.
 
     Skipped before the guidance file exists (booley-setup Step 3 authors it).
     """
@@ -1599,44 +1597,30 @@ def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> N
         ctx.record("guidance_links", "skip", "no guidance file")
         return
 
+    reconcile = inspect_guidance_links if ctx.check_only else ensure_guidance_links
     try:
-        plan = planned or plan_guidance_links(ctx.project_root, booley_dir)
-    except (OSError, FileNotFoundError) as exc:
-        warn(f"could not inspect guidance links: {exc}")
-        ctx.record("guidance_links", "warn", "inspection failed")
-        return
-
-    if plan.blockers:
-        detail = "; ".join(f"{action.path.name}: {action.blocker}" for action in plan.blockers)
-        warn(f"guidance links blocked: {detail}")
-        ctx.record("guidance_links", "warn", detail)
-        return
-
-    pending = [action for action in plan.actions if action.mutation.value != "none"]
-    if ctx.check_only:
-        if pending:
-            warn("would create/repair root AGENTS.md and CLAUDE.md links")
-            ctx.record("guidance_links", "warn", "would link")
-        else:
-            ok("root guidance links are current")
-            ctx.record("guidance_links", "ok", "current")
-        return
-
-    try:
-        links = ensure_guidance_links(ctx.project_root, booley_dir, plan=plan)
-    except InitPreconditionError as exc:
-        err(f"guidance filesystem changed before apply: {exc}")
-        ctx.record("guidance_links", "err", "filesystem precondition changed")
-        return
-    except (OSError, FileNotFoundError) as exc:
+        entries = reconcile(ctx.project_root, booley_dir)
+    except OSError as exc:
         warn(f"could not create guidance links: {exc}")
         ctx.record("guidance_links", "warn", "link failed")
         return
 
-    ok(f"root guidance links point at {booley_dir_parts.AGENTS_MD.under(booley_dir)}")
-    for link in links:
-        info(f"  {link.name}")
-    ctx.record("guidance_links", "ok", f"{len(links)} link(s)")
+    kept = [entry.path.name for entry in entries if entry.state == "conflict"]
+    if kept:
+        detail = "; ".join(f"{name}: kept, differs from the canonical guidance" for name in kept)
+        warn(f"guidance links: {detail}")
+        ctx.record("guidance_links", "warn", detail)
+    elif any(entry.state == "pending" for entry in entries):
+        warn("would create/repair root AGENTS.md and CLAUDE.md links")
+        ctx.record("guidance_links", "warn", "would link")
+    elif ctx.check_only:
+        ok("root guidance links are current")
+        ctx.record("guidance_links", "ok", "current")
+    else:
+        ok(f"root guidance links point at {booley_dir_parts.AGENTS_MD.under(booley_dir)}")
+        for entry in entries:
+            info(f"  {entry.path.name}")
+        ctx.record("guidance_links", "ok", f"{len(entries)} link(s)")
 
 
 def _reject_seed_external_booley_dir(ctx: InitContext) -> bool:
@@ -1726,9 +1710,7 @@ def _sample_line_ending_baseline(ctx: InitContext) -> dict[Path, bool | None] | 
 
 
 def _step_line_endings_and_guidance(
-    ctx: InitContext,
-    guidance_plan: InitPlan | None,
-    clean_baseline: Mapping[Path, bool | None] | None = None,
+    ctx: InitContext, clean_baseline: Mapping[Path, bool | None] | None = None
 ) -> None:
     """Normalize line endings, then recreate the root guidance links.
 
@@ -1737,38 +1719,8 @@ def _step_line_endings_and_guidance(
     still refusing a tree the user had left dirty.
     """
     booley_dir = _line_ending_booley_dir(ctx.project_root)
-    guidance_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
-    canon = booley_dir_parts.AGENTS_MD.under(guidance_dir)
-    pre_digest = file_sha256_or_none(canon) if canon.is_file() else None
-    attempted = _step_line_endings(ctx, booley_dir, clean_baseline=clean_baseline)
-    if attempted:
-        extra = (pre_digest,) if pre_digest is not None else ()
-        try:
-            guidance_plan = plan_guidance_links(
-                ctx.project_root, guidance_dir, extra_legacy_digests=extra
-            )
-        except (OSError, ValueError):
-            guidance_plan = None
-    _step_guidance_links(ctx, guidance_plan)
-
-
-def _plan_existing_guidance(ctx: InitContext) -> tuple[InitPlan | None, bool]:
-    """Inspect existing guidance links and report whether init may proceed."""
-    booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
-    if not booley_dir_parts.AGENTS_MD.under(booley_dir).is_file():
-        return None, True
-    try:
-        guidance_plan = plan_guidance_links(ctx.project_root, booley_dir)
-    except (OSError, FileNotFoundError, ValueError) as exc:
-        err(f"initialization filesystem inspection failed: {exc}")
-        ctx.record("filesystem_plan", "err", "inspection failed")
-        return None, False
-    if not guidance_plan.blockers:
-        return guidance_plan, True
-    for action in guidance_plan.blockers:
-        err(f"initialization blocked by {action.path}: {action.blocker}")
-    ctx.record("filesystem_plan", "err", "guidance ownership conflict")
-    return guidance_plan, False
+    _step_line_endings(ctx, booley_dir, clean_baseline=clean_baseline)
+    _step_guidance_links(ctx)
 
 
 def _record_bootstrap(ctx: InitContext, result: BootstrapResult) -> None:
@@ -1881,7 +1833,6 @@ class ProjectInitialization:
     #: Also reconcile the Interactive excludes (host init leaves them to its Sandbox
     #: Issuance step, which owns their preconditions).
     reconcile_interactive_files: bool = True
-    guidance_plan: InitPlan | None = None
     line_ending_baseline: Mapping[Path, bool | None] | None = None
 
 
@@ -1896,7 +1847,7 @@ def initialize_project(ctx: InitContext, request: ProjectInitialization) -> bool
         return False
     facts = request.host_facts()
     _step_worktree_policies(ctx, facts)
-    _step_line_endings_and_guidance(ctx, request.guidance_plan, request.line_ending_baseline)
+    _step_line_endings_and_guidance(ctx, request.line_ending_baseline)
     if request.reconcile_interactive_files:
         _step_sandbox_files(ctx)
     return True
@@ -1961,11 +1912,7 @@ class _HostPreparation:
 
 
 def _run_project_init_steps(
-    ctx: InitContext,
-    args: argparse.Namespace,
-    selection: AgentSelection,
-    agent_config_path: Path,
-    guidance_plan: InitPlan | None,
+    ctx: InitContext, args: argparse.Namespace, selection: AgentSelection, agent_config_path: Path
 ) -> int:
     """Run seed-only or full project mutations after preflight succeeds."""
     if getattr(args, "seed", False):
@@ -1985,7 +1932,6 @@ def _run_project_init_steps(
         agent_config_path,
         host.facts,
         reconcile_interactive_files=False,
-        guidance_plan=guidance_plan,
         line_ending_baseline=line_ending_baseline,
     )
     if not initialize_project(ctx, request):
@@ -2065,12 +2011,9 @@ def _run_init_unlocked(args: argparse.Namespace, project_root: Path) -> int:
     if selection is None:
         return _print_summary(ctx)
 
-    guidance_plan, may_proceed = _plan_existing_guidance(ctx)
-    if not may_proceed:
-        return _print_summary(ctx)
     project_scope = nullcontext() if seed else init_booley_dir_scope(ctx.project_root)
     with project_scope:
-        return _run_project_init_steps(ctx, args, selection, agent_config_path, guidance_plan)
+        return _run_project_init_steps(ctx, args, selection, agent_config_path)
 
 
 def _check_init_layout(project_root: Path) -> None:
@@ -2170,16 +2113,12 @@ def _initialize_sandbox_project(ctx: InitContext) -> int:
         err(f"cannot select an agent from {config_path}: {exc}")
         ctx.record("agent_config", "err", "invalid booley.toml")
         return _print_summary(ctx)
-    guidance_plan, may_proceed = _plan_existing_guidance(ctx)
-    if not may_proceed:
-        return _print_summary(ctx)
     local_git = git_repo_policy._host_git_version()
     request = ProjectInitialization(
         selection,
         config_path,
         lambda: ProjectFacts(local_git),
         reconcile_interactive_files=True,
-        guidance_plan=guidance_plan,
         line_ending_baseline=_sample_line_ending_baseline(ctx),
     )
     with init_booley_dir_scope(ctx.project_root):

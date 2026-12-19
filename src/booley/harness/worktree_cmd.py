@@ -128,12 +128,11 @@ def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
     """Create or repair the root guidance links, as init does; a failure only warns."""
     from booley.core.worktree_lock import worktree_mutation_lock
     from booley.harness.setup.guidance_links import ensure_guidance_links
-    from booley.runtime.init_plan import InitPreconditionError
 
     if not booley_dir_parts.AGENTS_MD.under(booley_dir).is_file():
         return
     try:
         with worktree_mutation_lock(main):  # concurrent prepares share info/exclude
             ensure_guidance_links(worktree, booley_dir)
-    except (OSError, InitPreconditionError, BooleyLayoutError) as exc:
+    except (OSError, BooleyLayoutError) as exc:
         print(f"WARNING: root guidance links not created: {exc}", file=sys.stderr)
