@@ -142,21 +142,14 @@ def load_job_budget_config(
         return {}
 
 
-# ============================================================================
-# Configurable directory paths — read from booley.toml, with backward-compat
-# defaults matching the previous hardcoded values.
-# ============================================================================
-
-
 def _core_source_dirs(project_root: Path | None = None) -> tuple[list[str], list[str], list[str]]:
     """``(rtl_dirs, tb_dirs, tb_include_dirs)`` from the project's ``.core`` filesets.
 
-    Single delegation point for every ``[sources.*]``-replacing accessor below:
+    Single delegation point for the source-prefix accessors below:
     the ``.core`` ``tags:[tb]`` partition is the source of truth (ADR 0026
     follow-through). Entries are a file-vs-dir mix exactly as ``[sources.*]``
     used to yield. Falls back to the legacy defaults outside a ``.core``
-    project — these accessors feed module-level path constants that must
-    stay importable anywhere; the Source-Isolation-critical consumers
+    project; the Source-Isolation-critical consumers
     (the Mutation Flow, diff classification) call
     ``target_sources.source_dirs_from_core`` directly and get the hard
     ADR 0039 no-``.core`` error instead of a guessed partition.

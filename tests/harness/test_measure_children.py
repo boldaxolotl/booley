@@ -643,7 +643,7 @@ def _fleet_scheduler(
         ),
     ],
 )
-def test_measure_tables_plans_one_child_per_table_except_a_targets_sim_and_coverage(
+def test_prepare_and_run_children_plan_one_child_per_table_except_sim_with_coverage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tables: list[TableRules],

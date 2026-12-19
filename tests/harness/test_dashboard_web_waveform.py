@@ -8,7 +8,7 @@ import json
 import os
 import shutil
 from pathlib import Path
-from urllib.parse import parse_qs, parse_qsl, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from starlette.applications import Starlette
@@ -22,22 +22,17 @@ from tests.git_command_fake import GitCommandFake
 from tests.harness import test_dashboard_web as web_tests
 from tests.harness.test_dashboard_web import _web
 from tests.uvicorn_support import capture_serving
+from tests.waveform_url_support import waveform_query
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 world = web_tests.world
 
 
-def _waveform_query(url: str) -> list[tuple[str, str]]:
-    parts = urlsplit(url)
-    assert parts.path == "/waveform"
-    return parse_qsl(parts.query, keep_blank_values=True)
-
-
 def _record_ref(url: str):
     from booley.bwave import view_url as vu
 
-    params = dict(_waveform_query(url))
+    params = dict(waveform_query(url))
     assert set(params) == {"worktree", "record"}
     return vu.ViewRecordRef(params["worktree"], params["record"])
 
@@ -817,7 +812,7 @@ def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
 
     bwave.cmd_gui(_gui_ns("@a"))
     url = capsys.readouterr().out.strip()
-    params = dict(_waveform_query(url))
+    params = dict(waveform_query(url))
     assert "trace" in params and "record" not in params
     assert Path(params["worktree"]).resolve() == world.wt.resolve()
 
@@ -921,7 +916,7 @@ def test_bwave_gui_and_dashboard_retry_listing_past_one_million_signals(
     fake.answer("list", "--limit", "1000000", stdout=json.dumps(truncated))
 
     bwave.cmd_gui(_gui_ns("@a"))
-    pairs = _waveform_query(capsys.readouterr().out.strip())
+    pairs = waveform_query(capsys.readouterr().out.strip())
     assert [vu.parse_row(v).name for k, v in pairs if k == "row"] == ["tb.clk", "tb.a"]
 
     with _client(world) as client:
@@ -1358,7 +1353,7 @@ def test_link_route_builds_inline_and_spillover_links_without_altering_existing_
             origin="http://localhost:8090",
         )
         assert short.status_code == 200 and short.json()["record"] is None
-        short_params = dict(_waveform_query(short.json()["url"]))
+        short_params = dict(waveform_query(short.json()["url"]))
         assert "trace" in short_params and "record" not in short_params
         sel0 = view_url.ViewSelection(
             str(world.wt), str(trace), (view_url.ViewRow("tb.clk", "h"),), 0, 5
