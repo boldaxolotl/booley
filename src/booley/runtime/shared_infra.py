@@ -142,21 +142,14 @@ def load_job_budget_config(
         return {}
 
 
-# ============================================================================
-# Configurable directory paths — read from booley.toml, with backward-compat
-# defaults matching the previous hardcoded values.
-# ============================================================================
-
-
 def _core_source_dirs(project_root: Path | None = None) -> tuple[list[str], list[str], list[str]]:
     """``(rtl_dirs, tb_dirs, tb_include_dirs)`` from the project's ``.core`` filesets.
 
-    Single delegation point for every ``[sources.*]``-replacing accessor below:
+    Single delegation point for the source-prefix accessors below:
     the ``.core`` ``tags:[tb]`` partition is the source of truth (ADR 0026
     follow-through). Entries are a file-vs-dir mix exactly as ``[sources.*]``
     used to yield. Falls back to the legacy defaults outside a ``.core``
-    project — these accessors feed module-level path constants that must
-    stay importable anywhere; the Source-Isolation-critical consumers
+    project; the Source-Isolation-critical consumers
     (the Mutation Flow, diff classification) call
     ``target_sources.source_dirs_from_core`` directly and get the hard
     ADR 0039 no-``.core`` error instead of a guessed partition.
@@ -168,41 +161,6 @@ def _core_source_dirs(project_root: Path | None = None) -> tuple[list[str], list
         return source_dirs_from_core(root)
     except Exception:  # noqa: BLE001 — no project context; legacy defaults
         return (["rtl"], ["tb"], [])
-
-
-def get_rtl_dir(project_root: Path | None = None) -> Path:
-    """First RTL source entry from the ``.core`` RTL filesets (fallback: 'rtl').
-
-    A flat-repo (ADR 0026) entry is a file (e.g. ``picorv32.v``); a structured
-    repo yields its directory. When *project_root* is given the ``.core`` under
-    that root is read, so worktrees can't shadow each other.
-    """
-    root = project_root or resolve_project_root()
-    rtl_dirs, _tb, _incl = _core_source_dirs(project_root)
-    return root / rtl_dirs[0] if rtl_dirs else root / "rtl"
-
-
-def get_rtl_source_dirs(project_root: Path | None = None) -> list[str]:
-    """RTL source entries from the ``.core`` RTL filesets (fallback: ['rtl'])."""
-    return _core_source_dirs(project_root)[0]
-
-
-def get_tb_source_dirs(project_root: Path | None = None) -> list[str]:
-    """TB source entries from the ``.core`` tb-tagged filesets (fallback: ['tb'])."""
-    return _core_source_dirs(project_root)[1]
-
-
-def get_syn_output_dir(project_root: Path | None = None) -> Path:
-    """Synthesis output directory from [flows.synth].output_dir (fallback: 'util/syn')."""
-    root = project_root or resolve_project_root()
-    cfg = load_rtl_config(project_root)
-    if cfg:
-        from booley.core.boundary import require_str_value
-        from booley.targets.flow_names import config_section
-
-        raw = config_section(cfg.get("flows", {}), "synth").get("output_dir", "util/syn")
-        return root / require_str_value(raw, field="[flows.synth].output_dir", allow_empty=True)
-    return root / "util" / "syn"
 
 
 def source_dir_prefixes(names: list[str], base_dir: Path | None) -> tuple[str, ...]:
