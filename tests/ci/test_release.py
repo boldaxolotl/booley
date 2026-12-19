@@ -2,21 +2,18 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
 from tests.ci.https_opener_fake import Answer, HttpsOpenerFake
-from tests.conftest import add_git_command_config, running_as_root
-from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.conftest import running_as_root
 from tests.git_support import commit_files, git, repository
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
@@ -25,7 +22,6 @@ _REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPOSITORY / ".github/scripts"))
 
 import release
-import release_github
 from demo_contract_codec import load_contract
 
 _SCRIPT = _REPOSITORY / ".github/scripts/release.py"
@@ -284,83 +280,7 @@ def test_check_sync_with_notes_fails_when_notes_differ(tmp_path: Path) -> None:
     assert matching.returncode == 0, matching.stderr
 
 
-_DEMO_URL = "https://github.com/boldaxolotl/booley-prj-picorv32.git"
-_IMAGE = "ghcr.io/boldaxolotl/booley-sandbox-riscv"
-_INDEX = "sha256:" + "a" * 64
-_PLATFORM_MANIFEST = "sha256:" + "c" * 64
-_PINNED = f"{_IMAGE}:1.2.3@{_INDEX}"
-_TAG_PIN = f"{_IMAGE}:0.5.1"
-_DIGEST_PIN = f"{_IMAGE}@sha256:" + "b" * 64
-_DOCKERFILE = "fly/Dockerfile"
-_DEMO_GUARD = ".github/scripts/confidential_content_guard.py"
-_BRANCH = "repin/booley-1.2.3"
-_PR_URL = "https://github.com/boldaxolotl/booley-prj-picorv32/pull/7"
-_RELEASE_CALL = ["api", "--method", "GET", "repos/boldaxolotl/booley/releases/tags/v1.2.3"]
-# Stands for the demo repository's own guard: logs what it was given and exits as told.
-_GUARD_STUB = """\
-import json, os, subprocess, sys
-
-args, records = sys.argv[1:], sys.stdin.read()
-found = subprocess.run(
-    ["git", "-C", args[1], "cat-file", "-e", records.split()[1]], check=False, timeout=60
-).returncode == 0
-entry = {{
-    "args": args,
-    "records": records,
-    "env": sorted(os.environ),
-    "config_b64": os.environ.get("BOOLEY_LEAK_GUARD_CONFIG_B64"),
-    "config_path": os.environ.get("BOOLEY_LEAK_GUARD_CONFIG"),
-    "found": found,
-}}
-with open({log!r}, "a", encoding="utf-8") as handle:
-    handle.write(json.dumps(entry) + "\\n")
-raise SystemExit({code})
-"""
-
-
-def _dockerfile(image: str) -> str:
-    """CRLF, a comment, and an unrelated FROM around the pin's --platform and AS."""
-    return (
-        "# syntax=docker/dockerfile:1\r\n"
-        f"FROM {_IMAGE}-tools:0.0.1 AS tools\r\n"
-        f"FROM --platform=linux/amd64 {image} AS demo\r\n"
-        "COPY --from=tools /bin/sh /bin/sh\r\n"
-    )
-
-
-class _Demo(NamedTuple):
-    booley: Path
-    remote: Path
-    guard_log: Path
-    gh: PathToolFake
-    docker: FakeDocker
-
-
-def _registry(missing: bool) -> dict[str, tuple[int, str]]:
-    if missing:
-        return {"buildx imagetools inspect": (1, f"ERROR: {_IMAGE}:1.2.3: not found")}
-    manifest = "application/vnd.oci.image.manifest.v1+json"
-    index = {
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.index.v1+json",
-        "digest": _INDEX,
-        "manifests": [
-            {
-                "mediaType": manifest,
-                "digest": _PLATFORM_MANIFEST,
-                "platform": {"os": "linux", "architecture": "amd64"},
-            }
-        ],
-    }
-    config = {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": _INDEX}
-    raw = {"schemaVersion": 2, "mediaType": manifest, "config": config}
-    labels = {"org.opencontainers.image.version": "1.2.3"}
-    image = {"os": "linux", "architecture": "amd64", "config": {"Labels": labels}}
-    return {
-        "buildx imagetools inspect {{json .Manifest}}": (0, json.dumps(index)),
-        "buildx imagetools inspect --raw": (0, json.dumps(raw)),
-        "buildx imagetools inspect {{json .Image}}": (0, json.dumps(image)),
-    }
+_PR_URL = "https://github.com/boldaxolotl/booley/pull/7"
 
 
 def _sealed_booley(tmp_path: Path, term: str) -> Path:
@@ -372,305 +292,6 @@ def _sealed_booley(tmp_path: Path, term: str) -> Path:
     guard = str(_REPOSITORY / ".github/scripts/confidential_content_guard.py")
     run_bounded_child([sys.executable, guard, "--repo", str(repo), "seal-config"], check=True)
     return repo
-
-
-def _demo(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    image: str = _TAG_PIN,
-    guard_code: int = 0,
-    term: str = "zzqx-forbidden-codename",
-    release: bool = True,
-    image_tag: bool = True,
-    pr_code: int = 0,
-) -> _Demo:
-    """A demo repository, a Booley repository, and fakes of ``gh`` and ``docker``."""
-    (tmp_path / "home").mkdir()
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.delenv("BOOLEY_LEAK_GUARD_CONFIG", raising=False)
-    monkeypatch.delenv("BOOLEY_LEAK_GUARD_CONFIG_B64", raising=False)
-    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(tmp_path / "keys"))
-    booley = _sealed_booley(tmp_path, term)
-    remote = repository(tmp_path / "demo")
-    log = tmp_path / "demo-guard.jsonl"
-    stub = _GUARD_STUB.format(log=str(log), code=guard_code)
-    commit_files(remote, {_DOCKERFILE: _dockerfile(image), _DEMO_GUARD: stub})
-    # Only the fixture remote is reachable: any other URL needs a refused protocol.
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
-    add_git_command_config(monkeypatch, f"url.{remote.as_posix()}.insteadOf", _DEMO_URL)
-    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
-    if release:
-        gh.answer("api", stdout=json.dumps({"tag_name": "v1.2.3"}))
-    else:
-        gh.answer("api", stderr="gh: Not Found (HTTP 404)\n", returncode=1)
-    gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code, reads_input=True)
-    docker = install_fake_docker(tmp_path / "docker", monkeypatch, _registry(not image_tag))
-    return _Demo(booley, remote, log, gh, docker)
-
-
-def _repin(demo: _Demo, *extra: str) -> subprocess.CompletedProcess[str]:
-    identity = ("--git-name", "Release Bot", "--git-email", "bot@example.invalid")
-    return _release(
-        "--repo", str(demo.booley), "repin-demo", "--target", "1.2.3", *identity, *extra
-    )
-
-
-def _refs(demo: _Demo) -> str:
-    return git(demo.remote, "for-each-ref", "--format=%(refname) %(objectname)")
-
-
-def _blob(repo: Path, revision: str) -> bytes:
-    command = ["git", "-C", str(repo), "cat-file", "blob", f"{revision}:{_DOCKERFILE}"]
-    return subprocess.run(
-        command, capture_output=True, check=True, timeout=SUBPROCESS_TIMEOUT_S
-    ).stdout
-
-
-@pytest.mark.parametrize("image", [_TAG_PIN, _DIGEST_PIN], ids=["tag", "digest"])
-def test_repin_demo_pins_only_the_image_by_digest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image: str
-) -> None:
-    demo = _demo(tmp_path, monkeypatch, image=image)
-    main = git(demo.remote, "rev-parse", "main")
-    monkeypatch.setenv("GH_TOKEN", "token")
-    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", "key")
-    monkeypatch.setenv("BOOLEY_LEAK_GUARD_CONFIG", "   \t ")
-    monkeypatch.setenv("GIT_AUTHOR_NAME", "Somebody Else")
-
-    result = _repin(demo, "--push")
-
-    assert result.returncode == 0, result.stderr
-    assert _blob(demo.remote, _BRANCH) == _dockerfile(_PINNED).encode()
-    assert git(demo.remote, "diff", "--name-only", "main", _BRANCH) == _DOCKERFILE
-    author = git(demo.remote, "log", "-1", "--format=%an <%ae>|%cn <%ce>", _BRANCH)
-    assert author == "|".join(["Release Bot <bot@example.invalid>"] * 2)
-    assert git(demo.remote, "rev-parse", "main") == main
-    head = git(demo.remote, "rev-parse", _BRANCH)
-    scan = json.loads(demo.guard_log.read_text(encoding="utf-8"))
-    assert scan["args"][2:] == ["pre-push"]
-    assert scan["records"] == f"refs/heads/{_BRANCH} {head} refs/heads/main {main}\n"
-    assert scan["found"]
-    assert scan["config_path"] is None
-    assert scan["config_b64"] is not None
-    assert "zzqx-forbidden-codename" in base64.b64decode(scan["config_b64"]).decode("utf-8")
-    assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64", "BOOLEY_LEAK_GUARD_KEY_DIR"} & set(
-        scan["env"]
-    )
-    (call,) = [call for call in demo.gh.calls() if call.args[0] == "pr"]
-    # Acceptance contract of #6134: the public pull request body names the Fly demo image.
-    assert "Fly demo image" in (call.input or "")
-    created = call.args
-    assert created[:2] == ["pr", "create"]
-    assert created[created.index("--repo") + 1] == "boldaxolotl/booley-prj-picorv32"
-    assert created[created.index("--head") + 1] == _BRANCH
-    lines = result.stdout.splitlines()
-    assert {f"old_image={image}", f"pull_request={_PR_URL}", "pull_request_number=7"} <= set(lines)
-
-
-@pytest.mark.parametrize(
-    ("mode", "config_env"),
-    [
-        ("key-b64-only", {}),
-        ("explicit-config-path", {"BOOLEY_LEAK_GUARD_CONFIG": "/custom/vocab.toml"}),
-        ("explicit-config-b64", {"BOOLEY_LEAK_GUARD_CONFIG_B64": "Y3VzdG9t"}),
-    ],
-    ids=["key-b64-only", "explicit-config-path", "explicit-config-b64"],
-)
-def test_repin_demo_unseals_via_key_b64_and_preserves_explicit_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, config_env: dict[str, str]
-) -> None:
-    demo = _demo(tmp_path, monkeypatch)
-    (key_file,) = list((tmp_path / "keys").iterdir())
-    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", key_file.read_text(encoding="ascii").strip())
-    empty_keys = tmp_path / "empty-keys"
-    empty_keys.mkdir()
-    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(empty_keys))
-    for k, v in config_env.items():
-        monkeypatch.setenv(k, v)
-
-    result = _repin(demo)
-
-    assert result.returncode == 0, result.stderr
-    scan = json.loads(demo.guard_log.read_text(encoding="utf-8"))
-    assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64", "BOOLEY_LEAK_GUARD_KEY_DIR"} & set(
-        scan["env"]
-    )
-    if mode == "key-b64-only":
-        assert scan["config_path"] is None
-        assert "zzqx-forbidden-codename" in base64.b64decode(scan["config_b64"]).decode("utf-8")
-    elif mode == "explicit-config-path":
-        assert scan["config_path"] == "/custom/vocab.toml"
-        assert scan["config_b64"] is None
-    else:
-        assert scan["config_b64"] == "Y3VzdG9t"
-
-
-def test_repin_demo_without_push_writes_nothing_remote(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    demo = _demo(tmp_path, monkeypatch)
-    before = _refs(demo)
-
-    result = _repin(demo)
-
-    assert result.returncode == 0, result.stderr
-    lines = result.stdout.splitlines()
-    assert {f"old_image={_TAG_PIN}", f"new_image={_PINNED}", "push=skipped"} <= set(lines)
-    assert _refs(demo) == before
-    assert [call.args for call in demo.gh.calls()] == [_RELEASE_CALL]
-    assert all(call[:3] == ["buildx", "imagetools", "inspect"] for call in demo.docker.calls)
-
-
-def _unchanged(remote: Path) -> None:
-    pass
-
-
-def _existing_branch(remote: Path) -> None:
-    # At the base commit, where a plain push would fast-forward it.
-    git(remote, "branch", _BRANCH)
-
-
-def _symlink_dockerfile(remote: Path) -> None:
-    (remote / _DOCKERFILE).rename(remote / "fly/elsewhere")
-    (remote / _DOCKERFILE).symlink_to("elsewhere")
-    commit_files(remote, {})
-
-
-def _second_from(line: str) -> Callable[[Path], None]:
-    def change(remote: Path) -> None:
-        commit_files(remote, {_DOCKERFILE: _dockerfile(_TAG_PIN) + line})
-
-    return change
-
-
-def _missing_dockerfile(remote: Path) -> None:
-    commit_files(remote, {_DOCKERFILE: None})
-
-
-def _rewrite_line_endings(remote: Path) -> None:
-    # The demo's own attribute makes ``git add`` rewrite every CRLF line. It is added
-    # alone, so the committed Dockerfile keeps CRLF.
-    (remote / ".gitattributes").write_bytes(b"fly/Dockerfile text eol=lf\n")
-    git(remote, "add", "--", ".gitattributes")
-    git(remote, "commit", "-q", "-m", "attributes")
-
-
-@pytest.mark.parametrize(
-    ("setup", "change", "step"),
-    [
-        pytest.param(
-            {"release": False}, _unchanged, "check the GitHub Release", id="missing-release"
-        ),
-        pytest.param(
-            {"image_tag": False}, _unchanged, "resolve the Sandbox Image", id="missing-image-tag"
-        ),
-        pytest.param(
-            {"image": _PINNED},
-            _unchanged,
-            "rewrite the image: the demo is already pinned to",
-            id="already-pinned",
-        ),
-        pytest.param(
-            {"image": "ghcr.io/other/image:1"},
-            _unchanged,
-            f"rewrite the image: no FROM in fly/Dockerfile names {_IMAGE}",
-            id="foreign-image",
-        ),
-        pytest.param(
-            {"image": _IMAGE},
-            _unchanged,
-            f"rewrite the image: image '{_IMAGE}' is not a pin",
-            id="not-a-pin",
-        ),
-        pytest.param(
-            {},
-            _second_from(f"FROM {_TAG_PIN} AS second\r\n"),
-            "rewrite the image: 2 FROM lines in fly/Dockerfile",
-            id="two-sandbox-froms",
-        ),
-        pytest.param(
-            {},
-            _second_from(f"FROM \\\r\n  {_TAG_PIN} AS second\r\n"),
-            "rewrite the image: fly/Dockerfile continues a FROM",
-            id="continued-from",
-        ),
-        pytest.param(
-            {},
-            _missing_dockerfile,
-            "rewrite the image: the demo holds no fly/Dockerfile",
-            id="missing-dockerfile",
-        ),
-        pytest.param({}, _rewrite_line_endings, "commit", id="rewritten-line-endings"),
-        pytest.param({"guard_code": 1}, _unchanged, "scan the commit", id="demo-guard"),
-        pytest.param(
-            {"term": "booley-sandbox-riscv"},
-            _unchanged,
-            "scan the pull request text",
-            id="booley-guard",
-        ),
-        pytest.param({}, _existing_branch, "clone the demo", id="existing-branch"),
-        pytest.param(
-            {},
-            _symlink_dockerfile,
-            "rewrite the image: fly/Dockerfile is a symbolic link",
-            id="symlinked-dockerfile",
-        ),
-    ],
-)
-def test_repin_demo_failure_writes_nothing_remote(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    setup: dict[str, Any],
-    change: Callable[[Path], None],
-    step: str,
-) -> None:
-    demo = _demo(tmp_path, monkeypatch, **setup)
-    change(demo.remote)
-    before = _refs(demo)
-
-    result = _repin(demo, "--push")
-
-    assert f"repin demo failed at {step}" in result.stderr, result.stderr
-    assert result.returncode == 2
-    assert _refs(demo) == before
-    assert not [call for call in demo.gh.calls() if call.args[0] == "pr"]
-
-
-def test_repin_demo_names_the_pushed_branch_when_the_pull_request_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    demo = _demo(tmp_path, monkeypatch, pr_code=1)
-    main = git(demo.remote, "rev-parse", "main")
-
-    result = _repin(demo, "--push")
-
-    assert "repin demo failed at open the pull request: " in result.stderr, result.stderr
-    assert f"opened for {_BRANCH}, delete that branch" in result.stderr, result.stderr
-    assert result.returncode == 2
-    assert _blob(demo.remote, _BRANCH) == _dockerfile(_PINNED).encode()
-    assert git(demo.remote, "rev-parse", "main") == main
-
-
-def test_repin_demo_help_names_the_fly_demo_image() -> None:
-    """Public CLI contract (#6134): ``repin-demo --help`` names the target it rewrites."""
-    result = _release("repin-demo", "--help")
-
-    assert result.returncode == 0, result.stderr
-    assert "Fly demo image" in result.stdout
-    assert "fly/Dockerfile" in result.stdout
-    assert ".devcontainer" not in result.stdout
-
-
-def test_repin_demo_refuses_a_malformed_version_first(tmp_path: Path) -> None:
-    identity = ("--git-name", "Release Bot", "--git-email", "bot@example.invalid")
-
-    result = _release("--repo", str(tmp_path), "repin-demo", "--target", "1.2", *identity)
-
-    assert "repin demo failed at check the version: " in result.stderr, result.stderr
-    assert result.returncode == 2
 
 
 _CONTRACT = ".github/contracts/picorv32-demo.toml"
@@ -1224,14 +845,14 @@ def test_open_release_pr_failure_after_the_scan_names_its_step(
             id="tag-refuse",
         ),
         pytest.param(
-            "repin",
+            "publication",
             "failure",
             "",
             "1.2.3",
             "[]",
-            "Release 1.2.3: repin failed",
+            "Release 1.2.3: publication failed",
             None,
-            id="repin-fail",
+            id="publication-fail",
         ),
     ],
 )
@@ -1560,7 +1181,6 @@ def _approval_guard_answers(
     cand_status: str | None = "success",
     timeline: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    from tests.ci.https_opener_fake import Answer
 
     base = "https://api.github.com/repos/boldaxolotl/booley"
     pull = {
@@ -2072,389 +1692,23 @@ def test_delete_branch_deletes_closed_release_branch_and_refuses_others(
     assert git(publisher.origin, "rev-parse", _RELEASE_REF) == other
 
 
-_DEMO_API = "https://api.github.com/repos/boldaxolotl/booley-prj-picorv32"
-_DEMO_COMMIT = "c" * 40
-_DEMO_MERGE_COMMIT = "d" * 40
-
-
-def _st(
-    sid: int, state: str, context: str = "confidential-content", login: str = "github-actions[bot]"
-) -> dict[str, Any]:
-    return {"id": sid, "context": context, "state": state, "creator": {"login": login}}
-
-
-def _wrun(
-    rid: int,
-    status: str = "completed",
-    conclusion: str | None = "success",
-    sha: str = _DEMO_COMMIT,
-) -> dict[str, Any]:
-    return {"id": rid, "head_sha": sha, "status": status, "conclusion": conclusion}
-
-
-def _demo_wait_answers(
-    *,
-    commit: str = _DEMO_COMMIT,
-    pr: dict[str, Any] | None = None,
-    statuses: list[dict[str, Any]] | None = None,
-    runs: list[dict[str, Any]] | None = None,
-) -> dict[str, Answer | OSError]:
-    pr_body: dict[str, Any] = {
-        "state": "open",
-        "draft": False,
-        "base": {"ref": "main"},
-        "user": {"login": "booley-release[bot]"},
-        "head": {
-            "ref": "repin/booley-1.2.3",
-            "sha": commit,
-            "repo": {"full_name": "boldaxolotl/booley-prj-picorv32"},
-        },
-        **(pr or {}),
-    }
-    return {
-        f"{_DEMO_API}/pulls/7": Answer(pr_body),
-        f"{_DEMO_API}/commits/{commit}/statuses?per_page=100&page=1": Answer(
-            [_st(10, "success")] if statuses is None else statuses
-        ),
-        f"{_DEMO_API}/actions/runs?head_sha={commit}&per_page=100&page=1": Answer(
-            {"workflow_runs": [_wrun(1), _wrun(2, conclusion="skipped")] if runs is None else runs}
-        ),
-    }
-
-
-def test_wait_and_merge_demo_pr_merges_pinned_commit_when_checks_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv("GH_TOKEN", "ghs_test")
-    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
-    gh.answer(
-        "api",
-        "--method",
-        "PUT",
-        "repos/boldaxolotl/booley-prj-picorv32/pulls/7/merge",
-        stdout=json.dumps({"merged": True, "sha": _DEMO_MERGE_COMMIT}),
-        reads_input=True,
-    )
-    st_url = f"{_DEMO_API}/commits/{_DEMO_COMMIT}/statuses?per_page=100&page=1"
-    runs_url = f"{_DEMO_API}/actions/runs?head_sha={_DEMO_COMMIT}&per_page=100&page=1"
-    null_creator_st = {"id": 9, "context": "other-ci", "state": "success", "creator": None}
-    fake = HttpsOpenerFake(_demo_wait_answers(statuses=[_st(1, "pending")], runs=[]))
-    steps: list[dict[str, Answer | OSError]] = [
-        {runs_url: Answer({}, 502)},
-        {
-            st_url: Answer([_st(2, "success"), null_creator_st]),
-            runs_url: Answer({"workflow_runs": [_wrun(1, "in_progress", None)]}),
-        },
-        {runs_url: _demo_wait_answers()[runs_url]},
-    ]
-    now = [0.0]
-
-    def advance(dt: float) -> None:
-        now[0] += dt
-        if steps:
-            fake.answers.update(steps.pop(0))
-
-    lines = release_github.wait_and_merge_demo_pr(
-        tmp_path,
-        7,
-        _DEMO_COMMIT,
-        poll_interval=5.0,
-        timeout_seconds=60.0,
-        opener=fake,
-        clock=lambda: now[0],
-        sleep=advance,
-    )
-    assert lines == ["merged=true", f"merge_commit={_DEMO_MERGE_COMMIT}"]
-    assert now[0] == 15.0
-    assert sum(req.url == runs_url for req in fake.requests) == 4
-    assert not any("/check-runs" in req.url for req in fake.requests)
-    (merge_call,) = gh.calls()
-    assert json.loads(merge_call.input or "{}") == {"sha": _DEMO_COMMIT}
-    cli = ["--repo", str(tmp_path), "wait-and-merge-demo-pr", "--pull-request", "7"]
-    cli += ["--commit", _DEMO_COMMIT, "--timeout-seconds", "0"]
-    assert release.main(cli, opener=HttpsOpenerFake(_demo_wait_answers())) == 0
-    assert capsys.readouterr().out.splitlines() == lines
-
-
-_DEMO_FAIL_CASES: list[tuple[str, dict[str, Any], int, str, int]] = [
-    ("cc-failure", {"statuses": [_st(2, "failure")]}, 0, "confidential-content status", 0),
-    (
-        "cc-shadowed",
-        {"statuses": [_st(1, "failure"), _st(2, "success", login="attacker")]},
-        0,
-        "confidential-content status",
-        0,
-    ),
-    (
-        "other-error",
-        {"statuses": [_st(1, "success"), _st(2, "error", "other", "bot")]},
-        0,
-        "demo commit status 'other' is error",
-        0,
-    ),
-    (
-        "unexpected-status-state",
-        {"statuses": [_st(1, "success"), _st(2, "bogus", "other", "bot")]},
-        0,
-        "unexpected answer:",
-        0,
-    ),
-    ("run-failure", {"runs": [_wrun(1, conclusion="failure")]}, 0, "conclusion 'failure'", 0),
-    (
-        "run-fail-while-cc-pending",
-        {"statuses": [_st(1, "pending")], "runs": [_wrun(1, conclusion="failure")]},
-        0,
-        "conclusion 'failure'",
-        0,
-    ),
-    ("all-skipped", {"runs": [_wrun(1, conclusion="skipped")]}, 0, "timed out", 2),
-    ("timeout-pending", {"runs": [_wrun(1, "in_progress", None)]}, 0, "timed out", 2),
-    ("spoofed-cc-timeout", {"statuses": [_st(1, "success", login="attacker")]}, 0, "timed out", 2),
-    (
-        "null-creator-cc",
-        {
-            "statuses": [
-                {"id": 1, "context": "confidential-content", "state": "success", "creator": None}
-            ]
-        },
-        0,
-        "timed out",
-        2,
-    ),
-    ("wrong-base", {"pr": {"base": {"ref": "develop"}}}, 0, "does not match open repin", 0),
-    ("draft-pr", {"pr": {"draft": True}}, 0, "does not match open repin", 0),
-    (
-        "moved-sha",
-        {
-            "pr": {
-                "head": {
-                    "ref": "repin/booley-1.2.3",
-                    "sha": "e" * 40,
-                    "repo": {"full_name": "boldaxolotl/booley-prj-picorv32"},
-                }
-            }
-        },
-        0,
-        "does not match open repin",
-        0,
-    ),
-    ("closed-pr", {"pr": {"state": "closed"}}, 0, "does not match open repin", 0),
-    ("http-403", {"http_403": True}, 0, "HTTP 403", 0),
-    ("5xx-exhausted", {"http_502": True}, 0, "HTTP 502", 4),
-    ("invalid-pagination", {"bad_pagination": True}, 0, "invalid pagination", 0),
-    ("merge-api-failure", {}, 1, "merge the pull request", 0),
-]
-
-
-def _fail_case_answers(override: dict[str, Any]) -> dict[str, Answer | OSError]:
-    runs_url = f"{_DEMO_API}/actions/runs?head_sha={_DEMO_COMMIT}&per_page=100&page=1"
-    if override.get("http_403"):
-        return {f"{_DEMO_API}/pulls/7": Answer({}, 403)}
-    if override.get("http_502"):
-        return {**_demo_wait_answers(), runs_url: Answer({}, 502)}
-    if override.get("bad_pagination"):
-        bad = Answer({"workflow_runs": [_wrun(1)]}, headers={"Link": '<https://x>; rel="next"'})
-        return {**_demo_wait_answers(), runs_url: bad}
-    return _demo_wait_answers(**override)
-
-
 @pytest.mark.parametrize(
-    ("case_id", "override", "merge_rc", "match", "expected_sleeps"),
-    _DEMO_FAIL_CASES,
-    ids=[case[0] for case in _DEMO_FAIL_CASES],
+    "branch", ["demo-pins/booley-1.2.3", "repin/booley-1.2.3", "release/v1.2.3"]
 )
-def test_wait_and_merge_demo_pr_fails_without_merging_on_failed_or_timed_out_checks(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case_id: str,
-    override: dict[str, Any],
-    merge_rc: int,
-    match: str,
-    expected_sleeps: int,
+def test_delete_branch_refuses_every_branch_but_a_release_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, branch: str
 ) -> None:
-    monkeypatch.setenv("GH_TOKEN", "ghs_test")
-    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
-    gh.answer(
-        "api",
-        "--method",
-        "PUT",
-        "repos/boldaxolotl/booley-prj-picorv32/pulls/7/merge",
-        stdout=json.dumps({"merged": True, "sha": _DEMO_MERGE_COMMIT}) if merge_rc == 0 else "",
-        stderr="" if merge_rc == 0 else "merge conflict\n",
-        returncode=merge_rc,
-        reads_input=True,
-    )
-    fake = HttpsOpenerFake(_fail_case_answers(override))
-    now, sleeps = [0.0], []
-
-    def advance(dt: float) -> None:
-        sleeps.append(dt)
-        now[0] += dt
-
-    timeout = 60.0 if case_id == "5xx-exhausted" else 10.0
-    with pytest.raises(release_github.GitHubWriteError, match=match):
-        release_github.wait_and_merge_demo_pr(
-            tmp_path,
-            7,
-            _DEMO_COMMIT,
-            poll_interval=5.0,
-            timeout_seconds=timeout,
-            opener=fake,
-            clock=lambda: now[0],
-            sleep=advance,
-        )
-    assert len(sleeps) == expected_sleeps
-    assert not any("/check-runs" in req.url for req in fake.requests)
-    assert len(gh.calls()) == (1 if merge_rc else 0)
-
-
-def _run_open_demo_pins(repo: Path, target: str = "1.2.3") -> subprocess.CompletedProcess[str]:
-    return _release(
-        "--repo",
-        str(repo),
-        "open-demo-pins-pr",
-        "--target",
-        target,
-        "--demo-commit",
-        _DEMO_MERGE_COMMIT,
-    )
-
-
-def _fail_pr_create(publisher: _Publisher, api_kwargs: dict[str, Any]) -> None:
-    publisher.gh.rules.clear()
-    publisher.gh.answer("pr", "create", stderr="boom\n", returncode=1, reads_input=True)
-    publisher.gh.answer("api", **api_kwargs)
-    assert _run_open_demo_pins(publisher.repo).returncode == 2
-
-
-def test_open_demo_pins_pr_pushes_scans_and_reconciles_failed_pr_creation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ok_dir = tmp_path / "ok"
-    ok_dir.mkdir()
-    publisher = _publisher(ok_dir, monkeypatch)
-    head, other = (
-        git(publisher.repo, "rev-parse", "HEAD"),
-        git(publisher.repo, "rev-parse", "HEAD~1"),
-    )
-    ref = "refs/heads/demo-pins/booley-1.2.3"
-
-    ok = _run_open_demo_pins(publisher.repo)
-    assert ok.returncode == 0, ok.stderr
-    assert git(publisher.origin, "rev-parse", ref) == head
-    (call,) = publisher.gh.calls()
-    assert call.args[:2] == ["pr", "create"] and "--label" not in call.args
-    assert _kv(ok.stdout) == {
-        "branch": "demo-pins/booley-1.2.3",
-        "commit": head,
-        "pull_request": _PR_URL,
-    }
-
-    # Pre-existing branch refused without deleting.
-    git(publisher.origin, "update-ref", ref, other)
-    assert _run_open_demo_pins(publisher.repo).returncode == 2
-    assert git(publisher.origin, "rev-parse", ref) == other
-    git(publisher.origin, "branch", "-D", "demo-pins/booley-1.2.3")
-
-    # Failed PR creation: no open PR deletes; open PR, lookup error, or moved tip preserves.
-    _fail_pr_create(publisher, {"stdout": "[]"})
-    assert ref not in git(publisher.origin, "for-each-ref")
-
-    open_pr = [
-        {
-            "state": "open",
-            "head": {"ref": "demo-pins/booley-1.2.3", "repo": {"full_name": "boldaxolotl/booley"}},
-        }
-    ]
-    _fail_pr_create(publisher, {"stdout": json.dumps(open_pr)})
-    assert git(publisher.origin, "rev-parse", ref) == head
-    git(publisher.origin, "branch", "-D", "demo-pins/booley-1.2.3")
-
-    _fail_pr_create(publisher, {"stderr": "502\n", "returncode": 1})
-    assert git(publisher.origin, "rev-parse", ref) == head
-
-    git(publisher.origin, "update-ref", ref, other)
-    publisher.gh.rules.clear()
-    publisher.gh.answer("api", stdout="[]")
-    note = release_github._reconcile_failed_demo_pins_pr(
-        publisher.repo, "demo-pins/booley-1.2.3", head
-    )
-    assert "moved" in note and git(publisher.origin, "rev-parse", ref) == other
-
-    # Confidential term is blocked before pushing.
-    blocked_dir = tmp_path / "blocked"
-    blocked_dir.mkdir()
-    blocked_pub = _publisher(blocked_dir, monkeypatch, term="picorv32")
-    blocked_refs = git(blocked_pub.origin, "for-each-ref")
-    blocked = _run_open_demo_pins(blocked_pub.repo)
-    assert blocked.returncode == 2 and "leak guard blocked" in blocked.stderr
-    assert git(blocked_pub.origin, "for-each-ref") == blocked_refs
-
-
-def test_delete_branch_handles_demo_pins_and_demo_repin_branches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+    """#7864 retired the demo repin, so only ``release/X.Y.Z`` is workflow-created."""
     publisher = _publisher(tmp_path, monkeypatch)
-    head, other = (
-        git(publisher.repo, "rev-parse", "HEAD"),
-        git(publisher.repo, "rev-parse", "HEAD~1"),
+    head = git(publisher.repo, "rev-parse", "HEAD")
+    git(publisher.repo, "push", "-q", "origin", f"{head}:refs/heads/{branch}")
+
+    result = _release(
+        *("--repo", str(publisher.repo), "delete-branch", "--pull-request", "42"),
+        *("--branch", branch, "--head-sha", head),
     )
-    demo_remote = repository(tmp_path / "demo-remote")
-    commit_files(demo_remote, {"README.md": "demo\n"})
-    demo_other = git(demo_remote, "rev-parse", "HEAD")
-    commit_files(demo_remote, {"README.md": "demo2\n"})
-    demo_head = git(demo_remote, "rev-parse", "HEAD")
-    git(demo_remote, "branch", "repin/booley-1.2.3", demo_head)
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
-    add_git_command_config(monkeypatch, f"url.{demo_remote.as_posix()}.insteadOf", _DEMO_URL)
-    git(publisher.repo, "push", "-q", "origin", f"{head}:refs/heads/demo-pins/booley-1.2.3")
 
-    def run_del(branch: str, sha: str, *extra: str) -> subprocess.CompletedProcess[str]:
-        return _release(
-            *("--repo", str(publisher.repo), "delete-branch", "--pull-request", "42"),
-            *("--branch", branch, "--head-sha", sha, *extra),
-        )
-
-    demo_repo = "boldaxolotl/booley-prj-picorv32"
-    assert run_del("repin/booley-1.2.3", head).returncode == 2
-    assert run_del("demo-pins/booley-1.2.3", demo_head, "--repository", demo_repo).returncode == 2
-    assert run_del("demo-pins/booley-v1.2.3", head).returncode == 2
+    assert result.returncode == 2
+    assert "refusing to delete non-allowlisted branch" in result.stderr, result.stderr
     assert publisher.gh.calls() == []
-
-    booley_open = _pr_payload(state="open", head_ref="demo-pins/booley-1.2.3", head_sha=head)
-    publisher.gh.answer("api", "repos/boldaxolotl/booley/pulls/42", stdout=booley_open)
-    assert run_del("demo-pins/booley-1.2.3", head, "--allow-open").returncode == 2
-    publisher.gh.rules.clear()
-    booley_closed = _pr_payload(state="closed", head_ref="demo-pins/booley-1.2.3", head_sha=head)
-    publisher.gh.answer("api", "repos/boldaxolotl/booley/pulls/42", stdout=booley_closed)
-    assert _kv(run_del("demo-pins/booley-1.2.3", head).stdout) == {
-        "branch": "demo-pins/booley-1.2.3",
-        "deleted": "true",
-    }
-    assert _kv(run_del("demo-pins/booley-1.2.3", head).stdout) == {
-        "branch": "demo-pins/booley-1.2.3",
-        "deleted": "false",
-    }
-    git(publisher.repo, "push", "-q", "origin", f"{other}:refs/heads/demo-pins/booley-1.2.3")
-    assert run_del("demo-pins/booley-1.2.3", head).returncode == 2
-
-    demo_open = _pr_payload(
-        state="open", head_ref="repin/booley-1.2.3", head_sha=demo_head, head_repo=demo_repo
-    )
-    publisher.gh.rules.clear()
-    publisher.gh.answer("api", f"repos/{demo_repo}/pulls/42", stdout=demo_open)
-    assert run_del("repin/booley-1.2.3", demo_head, "--repository", demo_repo).returncode == 2
-    assert _kv(
-        run_del("repin/booley-1.2.3", demo_head, "--repository", demo_repo, "--allow-open").stdout
-    ) == {"branch": "repin/booley-1.2.3", "deleted": "true"}
-    assert _kv(
-        run_del("repin/booley-1.2.3", demo_head, "--repository", demo_repo, "--allow-open").stdout
-    ) == {"branch": "repin/booley-1.2.3", "deleted": "false"}
-    git(demo_remote, "branch", "repin/booley-1.2.3", demo_other)
-    assert (
-        run_del(
-            "repin/booley-1.2.3", demo_head, "--repository", demo_repo, "--allow-open"
-        ).returncode
-        == 2
-    )
-    assert git(demo_remote, "rev-parse", "refs/heads/repin/booley-1.2.3") == demo_other
+    assert git(publisher.origin, "rev-parse", f"refs/heads/{branch}") == head
