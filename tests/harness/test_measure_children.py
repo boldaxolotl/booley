@@ -660,14 +660,15 @@ def test_measure_tables_plans_one_child_per_table_except_a_targets_sim_and_cover
 
     _prepare_with_stub(monkeypatch, prepare)
 
-    outcome = measure_children.measure_tables(
+    prepared = measure_children.prepare_children(
         tables,
         checkout=tmp_path,
         main_booley_dir=tmp_path,
         report_dir=tmp_path / "reports",
         timeout_s=None,
-        all_tables=True,
-        cancelled=lambda: False,
+    )
+    outcome = measure_children.run_children(
+        prepared, tables, main_booley_dir=tmp_path, all_tables=True, cancelled=lambda: False
     )
 
     assert requests == children

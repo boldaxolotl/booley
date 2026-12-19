@@ -12,6 +12,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
@@ -1165,9 +1166,14 @@ def _register_in_project(
         store.path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
+def _waveform_query(url: str) -> list[tuple[str, str]]:
+    parts = urlsplit(url)
+    assert parts.path == "/waveform"
+    return parse_qsl(parts.query, keep_blank_values=True)
+
+
 def test_gui_view_builds_urls_from_flags(tmp_path, monkeypatch, fake_rust, capsys):
     from booley.bwave import cli as bwave
-    from booley.bwave import view_url as vu
 
     proj = _setup_gui_project(tmp_path, monkeypatch)
     trace = _make_trace(proj)
@@ -1195,29 +1201,29 @@ def test_gui_view_builds_urls_from_flags(tmp_path, monkeypatch, fake_rust, capsy
     assert err == ""
     url = out.strip()
     assert url.startswith("http://127.0.0.1:8090/waveform?")
-    assert vu.parse_view_url(url) == vu.ViewSelection(
-        str(proj.resolve()),
-        str(trace.resolve()),
-        (vu.ViewRow("tb.clk", "h"), vu.ViewRow("tb.dut.fifo.full", "b", "green")),
-        100,
-        200,
-        groups=(vu.ViewGroup("Bus", (vu.ViewRow("tb.dut.fifo.count[3:0]", "d", "blue"),)),),
-        markers=(vu.ViewMarker("end_m", 200), vu.ViewMarker("start_m", 100)),
-        bracket=vu.ViewBracket(100, 200),
-        cursor=1500,
-    )
+    assert _waveform_query(url) == [
+        ("worktree", str(proj.resolve())),
+        ("trace", str(trace.resolve())),
+        ("row", "tb.clk%h"),
+        ("row", "tb.dut.fifo.full%b@green"),
+        ("group", "Bus"),
+        ("row", "tb.dut.fifo.count[3:0]%d@blue"),
+        ("ticks", "100:200"),
+        ("marker", "end_m:200"),
+        ("marker", "start_m:100"),
+        ("bracket", "100:200"),
+        ("cursor", "1500"),
+    ]
 
     # Overlapping groups with --no-clock and on a clockless trace drop empty groups cleanly.
     _gui("@dut", groups=["A=tb.dut.fifo.full", "B=tb.dut.fifo.full"], no_clock=True)
-    parsed_no_clk = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert isinstance(parsed_no_clk, vu.ViewSelection)
-    assert [g.name for g in parsed_no_clk.groups] == ["A"]
+    pairs_no_clk = _waveform_query(capsys.readouterr().out.strip())
+    assert [v for k, v in pairs_no_clk if k == "group"] == ["A"]
 
     fake_rust["clock"] = None
     _gui("@dut", groups=["A=tb.dut.fifo.full", "B=tb.dut.fifo.full"])
-    parsed_clockless = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert isinstance(parsed_clockless, vu.ViewSelection)
-    assert [g.name for g in parsed_clockless.groups] == ["A"]
+    pairs_clockless = _waveform_query(capsys.readouterr().out.strip())
+    assert [v for k, v in pairs_clockless if k == "group"] == ["A"]
 
     # Header-only FST is refused with exit 2.
     bad_fst = proj / "header_only.fst"
@@ -1239,8 +1245,9 @@ def test_gui_view_enforces_256_vs_257_row_boundary(tmp_path, monkeypatch, fake_r
 
     # 255 explicit signals + 1 implicit clock = 256 rows -> allowed (spills to record).
     _gui("@dut", signals=[f"tb.s{i}" for i in range(255)], max_signals=256)
-    ref_256 = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert isinstance(ref_256, vu.ViewRecordRef)
+    params_256 = dict(_waveform_query(capsys.readouterr().out.strip()))
+    assert set(params_256) == {"worktree", "record"}
+    ref_256 = vu.ViewRecordRef(params_256["worktree"], params_256["record"])
     assert len(view_records.load_view_record(proj, ref_256.record).selection.all_rows) == 256
 
     # 256 explicit signals + 1 implicit clock = 257 rows -> refused with exit 2.
@@ -1252,8 +1259,9 @@ def test_gui_view_enforces_256_vs_257_row_boundary(tmp_path, monkeypatch, fake_r
 
     # Same 256 explicit signals with --no-clock = 256 rows -> allowed.
     _gui("@dut", signals=["tb.s*"], max_signals=256, no_clock=True)
-    ref_no_clk = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert isinstance(ref_no_clk, vu.ViewRecordRef)
+    params_no_clk = dict(_waveform_query(capsys.readouterr().out.strip()))
+    assert set(params_no_clk) == {"worktree", "record"}
+    ref_no_clk = vu.ViewRecordRef(params_no_clk["worktree"], params_no_clk["record"])
     assert len(view_records.load_view_record(proj, ref_no_clk.record).selection.all_rows) == 256
 
     # 257 explicit signals with --no-clock -> refused with exit 2.
@@ -1276,27 +1284,29 @@ def test_gui_view_default_selection_with_and_without_clock(
     fake_rust["signals"] = [("dut.z", 1), ("b", 1), ("clk", 1), ("a", 4)]
 
     _gui("@dut")
-    sel = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert sel == vu.ViewSelection(
-        str(proj.resolve()),
-        str(trace.resolve()),
-        (vu.ViewRow("tb.clk", "h"), vu.ViewRow("tb.a", "h"), vu.ViewRow("tb.b", "h")),
-        0,
-        1_000_000,
-    )
+    assert _waveform_query(capsys.readouterr().out.strip()) == [
+        ("worktree", str(proj.resolve())),
+        ("trace", str(trace.resolve())),
+        ("row", "tb.clk%h"),
+        ("row", "tb.a%h"),
+        ("row", "tb.b%h"),
+        ("ticks", "0:1000000"),
+    ]
 
     fake_rust["clock"] = None
     _gui("@dut")
-    sel_no_clk = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert isinstance(sel_no_clk, vu.ViewSelection)
-    assert [r.name for r in sel_no_clk.rows] == ["tb.a", "tb.b", "tb.clk"]
+    pairs_no_clk = _waveform_query(capsys.readouterr().out.strip())
+    assert [vu.parse_row(v).name for k, v in pairs_no_clk if k == "row"] == [
+        "tb.a",
+        "tb.b",
+        "tb.clk",
+    ]
 
     # Complete listing: top-level signal declared after >10,000 nested signals is still found.
     fake_rust["signals"] = [*(f"dut.n{i}" for i in range(10_001)), "top_late"]
     _gui("@dut")
-    sel_late = vu.parse_view_url(capsys.readouterr().out.strip())
-    assert isinstance(sel_late, vu.ViewSelection)
-    assert [r.name for r in sel_late.rows] == ["tb.top_late"]
+    pairs_late = _waveform_query(capsys.readouterr().out.strip())
+    assert [vu.parse_row(v).name for k, v in pairs_late if k == "row"] == ["tb.top_late"]
 
 
 def test_gui_view_refuses_append_lone_time_or_cursor_and_outside_project(
@@ -1432,8 +1442,13 @@ def test_skill_gui_example_executes_cleanly(tmp_path, monkeypatch, fake_rust, ca
     monkeypatch.setattr(sys, "argv", shlex.split(examples[0]))
     cli.main()
     url = capsys.readouterr().out.strip()
-    selection = vu.parse_view_url(url)
-    assert [(g.name, tuple(r.name for r in g.rows)) for g in selection.groups] == [
+    grouped: list[tuple[str, list[str]]] = []
+    for k, v in _waveform_query(url):
+        if k == "group":
+            grouped.append((v, []))
+        elif k == "row" and grouped:
+            grouped[-1][1].append(vu.parse_row(v).name)
+    assert [(name, tuple(rows)) for name, rows in grouped] == [
         ("Control", ("tb.dut.valid", "tb.dut.ready")),
         ("Data", ("tb.dut.data",)),
     ]
