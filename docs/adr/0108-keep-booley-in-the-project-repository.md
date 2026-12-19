@@ -23,10 +23,11 @@ to agree on. Each of those code paths needed its own tests and docs.
 - **Teams that must keep AI or Booley traces out of a shared remote filter
   history at push time** with an external tool. Booley does not build that
   filter: the policy differs per team and belongs to the remote.
-- **Booley refuses `[stealth]` and diagnoses leftovers.** Doctor names each
-  leftover and its fix. Booley never deletes `.booley/.git`: runs
-  measured against its commits cannot be read without it, so the user archives
-  it and removes it by hand. Persisted evidence from that era stays readable.
+- **Booley refuses `[stealth]` and leaves `.booley/.git` intact.** Booley
+  refuses `[stealth]` in `booley.toml` with manual cleanup steps, and never
+  deletes `.booley/.git`: runs measured against its commits cannot be read
+  without it, so the user archives it and removes it by hand. Persisted
+  evidence from that era stays readable.
 
 ## Alternatives rejected
 

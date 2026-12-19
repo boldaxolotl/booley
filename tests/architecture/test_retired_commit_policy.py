@@ -14,6 +14,8 @@ _RETIRED = frozenset(
     {
         "commit_policy",
         "project_git_hook_bundle",
+        "project_git_hook_reconcile",
+        "stealth_retirement",
         "pre_push_hook",
         "commit_msg_hook",
         "validate_commit_msg",
@@ -23,7 +25,13 @@ _RETIRED = frozenset(
 
 
 @pytest.mark.parametrize(
-    "module", ["booley.commit_policy", "booley.harness.setup.project_git_hook_bundle"]
+    "module",
+    [
+        "booley.commit_policy",
+        "booley.harness.setup.project_git_hook_bundle",
+        "booley.harness.setup.project_git_hook_reconcile",
+        "booley.harness.setup.stealth_retirement",
+    ],
 )
 def test_retired_hook_modules_are_gone(module: str) -> None:
     # Not find_spec: an ignored __pycache__/ left by a pull still resolves as a package.

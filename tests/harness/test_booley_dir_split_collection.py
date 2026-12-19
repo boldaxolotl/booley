@@ -19,10 +19,8 @@ _BOOLEY_DIR_DEPENDENTS = (
     "tests/harness/test_cheatsheet.py::TestCheatCommand::test_commands_are_grouped_by_execution_location",
     "tests/harness/test_session_runtime.py::"
     "test_enter_preserves_container_credentials_without_literal_placeholder_overrides",
-    "tests/harness/setup/test_git_repo_policy.py::TestProjectGitHookMigration::"
-    "test_check_only_lists_every_pending_action_without_writing",
-    "tests/harness/setup/test_git_repo_policy.py::TestProjectGitHookRetirement::"
-    "test_exact_shims_retire_and_backup_returns",
+    "tests/harness/setup/test_git_repo_policy.py::"
+    "test_policy_repositories_follow_the_resolved_booley_directory[missing]",
     "tests/harness/test_endpoint_help.py::test_missing_project_error_precedes_host_venue_error",
 )
 

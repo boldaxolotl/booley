@@ -91,13 +91,12 @@ def test_second_project_initialization_changes_nothing(project: Path) -> None:
     # Steady-state reports: these steps record `ok` even when they find nothing to do.
     assert [(result.name, result.status) for result in second if result.status != "current"] == [
         ("agent_config", "skip"),
-        ("stealth_excludes", "ok"),
         ("line_endings", "ok"),
         ("guidance_links", "ok"),
     ]
-    assert [result.detail for result in second if result.name == "stealth_excludes"] == [
-        "0 change(s)"
-    ]
+    assert {"stealth_excludes", "project_git_hooks"}.isdisjoint(
+        {r.name for r in first} | {r.name for r in second}
+    )
 
 
 @pytest.mark.parametrize("directory", ["existing", "new"])
