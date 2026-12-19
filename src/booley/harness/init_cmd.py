@@ -27,8 +27,7 @@ contiguous; identity lives in the ``record`` key, not the number.
     - Pinned Nangate45 download into the per-user cache
     - Docker image build
     - Project sandbox image (bakes repo Python deps) — ADR 0018
-    - Git hooks: retired Project hooks, worktree prune guard,
-      line endings, guidance links
+    - Git hooks: worktree prune guard, line endings, guidance links
     - Sandbox: issued Sandbox spec + egress/reaper objects — ADR 0018
     - Post-setup advisories
 
@@ -79,11 +78,6 @@ from booley.core.booley_dir import (
 )
 from booley.core.boundary import as_dict, as_str, require_dict
 from booley.core.host_shell import quote_arg
-from booley.fusesoc.projected_core_cleanup import (
-    PROJECTED_CORE_GLOB,
-    leftover_paths,
-    sweep_leftovers,
-)
 from booley.harness import image_lifecycle, nangate_pdk
 from booley.harness.bootstrap import (
     BootstrapResult,
@@ -122,9 +116,6 @@ from booley.harness.setup.guidance_links import (
 from booley.harness.setup.line_endings import (
     pending_normalization_paths,
     sample_worktree_cleanliness,
-)
-from booley.harness.setup.project_git_hook_reconcile import (
-    step_project_git_hooks as _step_project_git_hooks,
 )
 from booley.harness.setup.project_origin import read_project_origin
 from booley.harness.setup.scaffold import existing_design_files, step_scaffold
@@ -359,38 +350,6 @@ def _step_booley_dir(ctx: InitContext) -> None:
         "Step 0 (planning). Its Step 2 fills these files."
     )
     ctx.record("booley_dir", "ok", "created with config skeletons")
-
-
-def _step_stealth_excludes(ctx: InitContext) -> None:
-    """Hide Booley's files from Git status and delete what older versions left."""
-    ctx.step_banner("Booley Git excludes")
-    if ctx.check_only:
-        try:
-            leftovers = leftover_paths(ctx.project_root)
-        except OSError as exc:
-            err(f"could not inspect files older Booley versions left: {exc}")
-            ctx.record("stealth_excludes", "err", str(exc))
-            return
-        if leftovers:
-            warn(f"would remove {len(leftovers)} item(s) older Booley versions left")
-            ctx.record("stealth_excludes", "warn", f"{len(leftovers)} change(s)")
-        else:
-            current("no files left by older Booley versions")
-            ctx.record("stealth_excludes", "current", "current")
-        return
-
-    add_git_excludes(ctx.project_root, [PROJECTED_CORE_GLOB])
-    try:
-        removed = sweep_leftovers(ctx.project_root)
-    except OSError as exc:
-        err(f"could not remove files older Booley versions left: {exc}")
-        ctx.record("stealth_excludes", "err", str(exc))
-        return
-    if removed:
-        ok(f"removed {len(removed)} item(s) older Booley versions left")
-    else:
-        current("no files left by older Booley versions")
-    ctx.record("stealth_excludes", "ok", f"{len(removed)} change(s)")
 
 
 # ---------------------------------------------------------------------------
@@ -1987,9 +1946,7 @@ def initialize_project(ctx: InitContext, request: ProjectInitialization) -> bool
     """
     if not _initialize_project_configuration(ctx, request.agent, request.agent_config_path):
         return False
-    _step_stealth_excludes(ctx)
     facts = request.host_facts()
-    _step_project_git_hooks(ctx)
     _step_worktree_policies(ctx, facts)
     _step_line_endings_and_guidance(ctx, request.guidance_plan, request.line_ending_baseline)
     if request.reconcile_interactive_files:
