@@ -24,9 +24,9 @@ from booley.core.booley_dir_parts import (
     BooleyDirPath,
     is_booley_reserved_path,
 )
+from booley.core.booley_toml import BooleyTomlError, read_booley_toml
 from booley.core.boundary import as_dict, as_str
 from booley.core.checkout_role import is_booley_source_checkout
-from booley.core.config_paths import BooleyTomlError, read_booley_toml
 from booley.core.user_paths import config_dir
 
 logger = logging.getLogger(__name__)

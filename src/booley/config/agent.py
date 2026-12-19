@@ -158,6 +158,9 @@ class BackendConfigError(RuntimeError):
     unauthenticated Codex call).
     """
 
+    #: ``[models]`` is invalid, as opposed to ``[agent]`` or the environment.
+    in_models = False
+
     def __init__(self, message: str, *, fix: str = "") -> None:
         super().__init__(message)
         self.fix = fix
@@ -456,10 +459,6 @@ class RetiredAuthError(BackendConfigError):
     """``auth = "auto"`` was read by a loader that does not repair it."""
 
 
-class ModelsConfigError(BackendConfigError):
-    """``[models]`` is invalid, as opposed to ``[agent]`` or the environment."""
-
-
 def _retired_auth_error(where: str) -> BackendConfigError:
     """The load error for ``auth = "auto"``; *where* names the string or table entry."""
     return RetiredAuthError(
@@ -656,7 +655,7 @@ def _recorded_cli_policies() -> dict[str, str]:
     }
 
 
-def _retired_models_error(models: Mapping[str, Any], default_cli: str) -> ModelsConfigError:
+def _retired_models_error(models: Mapping[str, Any], default_cli: str) -> BackendConfigError:
     """The migration error for tier keys and ``[models.roles]``, showing the new entries."""
     tiers = dict(_RETIRED_TIER_MODELS[default_cli])
     tiers.update({t: models[t].strip() for t in tiers if isinstance(models.get(t), str)})
@@ -671,7 +670,7 @@ def _retired_models_error(models: Mapping[str, Any], default_cli: str) -> Models
             notes.append(f"replace the {name} model with a claude-* or gpt-* ID")
     if "heavy" in models or "light" in models:
         notes.append("heavy and light have no equivalent; delete them")
-    return ModelsConfigError(
+    return BackendConfigError(
         "booley.toml [models] tier keys and [models.roles] are retired: each Specialist now "
         "has its own [models] key and its model implies the Agent CLI. Replace them with:\n"
         "[models]\n" + "\n".join(lines) + (f"\n({'; '.join(notes)})" if notes else "")
@@ -682,11 +681,11 @@ def _list_entry_model(name: str, value: Any, index: int) -> str:
     """One fallback-list entry of ``[models] <name>``: a non-empty string with a known prefix."""
     entry = value.strip() if isinstance(value, str) else ""
     if not entry:
-        raise ModelsConfigError(
+        raise BackendConfigError(
             f"booley.toml [models] {name} entry {index} must be a model ID string, not {value!r}."
         )
     if cli_for_model(entry) is None:
-        raise ModelsConfigError(
+        raise BackendConfigError(
             f"booley.toml [models] {name} entry {entry!r} names no known Agent CLI: "
             "claude-* models run on Claude Code and gpt-* models on Codex."
         )
@@ -699,7 +698,7 @@ def _parse_codex_effort(models: Mapping[str, Any]) -> str | None:
         return None
     raw = models[CODEX_EFFORT_KEY]
     if not isinstance(raw, str) or raw not in CODEX_EFFORT_LEVELS:
-        raise ModelsConfigError(
+        raise BackendConfigError(
             f"booley.toml [models] {CODEX_EFFORT_KEY}={raw!r} is invalid; "
             f"use one of {', '.join(repr(level) for level in CODEX_EFFORT_LEVELS)}.",
             fix=(
@@ -720,7 +719,7 @@ def _parse_models(
     if unknown := sorted(set(models) - MODEL_KEYS):
         valid = ", ".join(sorted(MODEL_KEYS))
         keys = ", ".join(f"[models] {key}" for key in unknown)
-        raise ModelsConfigError(
+        raise BackendConfigError(
             unknown_models_key_message(unknown[0]), fix=f"delete {keys}; valid keys are {valid}"
         )
     codex_effort = _parse_codex_effort(models)
@@ -730,7 +729,7 @@ def _parse_models(
             continue
         if isinstance(value, list):
             if not value:
-                raise ModelsConfigError(
+                raise BackendConfigError(
                     f"booley.toml [models] {name} is an empty list; list at least one model ID."
                 )
             pins[name] = tuple(_list_entry_model(name, item, i) for i, item in enumerate(value, 1))
@@ -738,7 +737,7 @@ def _parse_models(
         model = value.strip() if isinstance(value, str) else ""
         cli = cli_for_model(model)
         if cli is None:
-            raise ModelsConfigError(
+            raise BackendConfigError(
                 f"booley.toml [models] {name}={value!r} names no known Agent CLI: "
                 "claude-* models run on Claude Code and gpt-* models on Codex."
             )
@@ -805,7 +804,11 @@ def settings_from_data(
         logger.warning("booley.toml [models] is not a table; ignoring")
         models = {}
     pin = _gateway_pin(offered, policies)
-    specialist_models, codex_effort = _parse_models(models, default_cli)
+    try:
+        specialist_models, codex_effort = _parse_models(models, default_cli)
+    except BackendConfigError as exc:
+        exc.in_models = True
+        raise
     return AgentSettings(
         default_cli=default_cli,
         default_picked_at_launch=True,

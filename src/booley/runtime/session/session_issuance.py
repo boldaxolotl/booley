@@ -39,7 +39,7 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.checkout_role import is_booley_qa_skill_path
-from booley.core.config_paths import BooleyTomlError, resolve_toml, toml_error_line
+from booley.core.config_paths import BooleyTomlError, resolve_toml
 from booley.core.differences import format_differences
 from booley.core.egress_modes import declared_egress
 from booley.core.private_store import PrivateStore, ProjectStore
@@ -2140,7 +2140,7 @@ def _validate_allowed_cli_policies(
         found = project_credential_policies(project, booley_dir=project_data)
     except BackendConfigError as exc:
         parsed = exc.__cause__
-        line = toml_error_line(parsed) if isinstance(parsed, tomllib.TOMLDecodeError) else None
+        line = parsed.line if isinstance(parsed, BooleyTomlError) else None
         raise ProjectConfigError(
             f"booley.toml [agent] is invalid: {exc}", resolve_toml(project_data), line
         ) from exc

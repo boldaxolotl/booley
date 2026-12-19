@@ -9,7 +9,6 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.agent import (
     BackendConfigError,
     DeclaredAgent,
-    ModelsConfigError,
     parse_agent_section,
     retired_cli_keys,
     settings_from_data,
@@ -99,7 +98,7 @@ def audit_models_table(data: Mapping[str, Any]) -> DiagnosticReport:
     except GatewayConfigError:
         return DiagnosticReport()  # the credential-policy check reports the bad gateway variable
     except BackendConfigError as exc:
-        if "agent" in data and not isinstance(exc, ModelsConfigError):
+        if "agent" in data and not exc.in_models:
             return DiagnosticReport()  # the [agent] audit reports it
         fix = exc.fix or "pin each Specialist with a claude-* or gpt-* model ID"
         return DiagnosticReport.failure(str(exc), fix)

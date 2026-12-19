@@ -10,7 +10,6 @@ import pytest
 from tests.subprocess_budget import run_bounded_child
 
 from booley.config import eda, project_config, settings
-from booley.core import config_paths
 from booley.core.config_paths import BooleyTomlError
 from booley.runtime import shared_infra
 
@@ -152,12 +151,14 @@ def test_refused_document_reports_its_path_and_parser_line(document, text, line,
 
 
 def test_toml_error_line_reads_only_the_trailing_location_suffix():
+    from booley.core import booley_toml
+
     class Old(tomllib.TOMLDecodeError):
         lineno = None  # type: ignore[assignment]
 
     quoted = Old("Cannot declare ('at line 9, column 9',) twice (at line 4, column 2)")
-    assert config_paths.toml_error_line(quoted) == 4
-    assert config_paths.toml_error_line(Old("Unclosed array (at end of document)")) is None
+    assert booley_toml.toml_error_line(quoted) == 4
+    assert booley_toml.toml_error_line(Old("Unclosed array (at end of document)")) is None
 
 
 def test_config_readers_read_the_target_project(
