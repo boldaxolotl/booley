@@ -57,6 +57,7 @@ from booley.measurement.run_store import MeasurementStore
 from booley.presentation import colors
 from booley.runtime import agents as runtime_agents
 from booley.runtime import auth_token, doctor_stamp, sandbox_apply, sandbox_spec
+from booley.runtime.commit_export import configured_submodule_paths
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.job_slots import JobLabel
 from booley.runtime.pid import capture_process_identity
@@ -1138,9 +1139,13 @@ class TestKnownTablesMatchLiveConfig:
         }
         assert unknown == {}, f"live booley.toml tables doctor calls ignored: {unknown}"
 
-    def test_submodule_table_is_read_by_python_setup(self):
-        tables = _tables_read_by_production_code()
-        assert "submodules" in tables
+    def test_submodule_table_read_by_commit_export_is_recognized(self, tmp_path):
+        """The commit export reads ``[submodules]`` in a form the scanner above misses."""
+        config = tmp_path / "booley.toml"
+        config.write_text('[submodules]\npaths = ["vendor/ip"]\n', encoding="utf-8")
+
+        assert configured_submodule_paths(config) == ("vendor/ip",)
+        assert "submodules" in project_schema.KNOWN_BOOLEY_TOML_TABLES
 
     @pytest.mark.parametrize("asic", [True, False])
     @pytest.mark.parametrize("fpga_part", [None, "xc7a35tcpg236-1"])
