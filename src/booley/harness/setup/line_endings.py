@@ -1,23 +1,23 @@
 """Project line-ending inspection and reconciliation.
 
-Owns Git discovery, container-safety policy, Git re-checkout of line-ending-only
-files, stale-index refresh, and verification for every repository supplying Project
-files. Project Initialization and Doctor are adapters over this module.
+Owns Git discovery, container-safety policy, native Git clean-tree LF
+renormalization, stale-index refresh, and verification for every repository
+supplying Project files. Project Initialization and Doctor are adapters over
+this module.
 """
 
 from __future__ import annotations
 
-import hashlib
 import os
-import stat
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, NamedTuple
 
 from booley.core.booley_dir import is_leftover_booley_dir_repository
+from booley.core.host_shell import quote_arg
 from booley.runtime import runtime_context
 from booley.runtime.git_environment import inherited_git_environment
 
@@ -77,8 +77,7 @@ class LineEndingRefusalReason(StrEnum):
     DIRTY_TREE = "dirty-tree"
     STATUS_UNREADABLE = "status-unreadable"
     PROTECTED_PATHS = "protected-paths"
-    NOT_LINE_ENDING_ONLY = "not-line-ending-only"
-    SETTING_CHANGED = "setting-changed"
+    CUSTOM_FILTER = "custom-filter"
 
 
 @dataclass(frozen=True)
@@ -154,34 +153,11 @@ class LineEndingReport:
 
 
 @dataclass(frozen=True)
-class _RepositoryPlan:
-    """Private guarded transformation plan for one repository."""
-
-    repository: LineEndingRepository
-    effective_autocrlf: AutocrlfSetting
-    local_autocrlf: AutocrlfSetting
-    local_eol: str
-    crlf_paths: tuple[str, ...]
-    phantom_paths: tuple[str, ...]
-    clean: bool | None
-
-
-class _Refusal(NamedTuple):
-    """A typed refusal: the machine-readable reason and its user-facing text."""
-
-    reason: LineEndingRefusalReason
-    detail: str
-
-
-@dataclass(frozen=True)
 class _IndexEntry:
-    """One stage-annotated ``git ls-files -v -s --eol`` record."""
+    """One ``git ls-files -z -v --eol`` record."""
 
     path: str
     tag: str
-    mode: str
-    oid: str
-    stage: str
     index_eol: str
     worktree_eol: str
     eol_crlf_attr: bool
@@ -202,16 +178,28 @@ class _IndexEntry:
 
 
 @dataclass(frozen=True)
-class _NormalizationResult:
-    """What one Git re-checkout of the line-ending-only files did.
+class _RepositoryPlan:
+    """Private guarded transformation plan for one repository."""
 
-    ``left`` pairs each tracked path the repair did not touch with its cause.
-    """
+    repository: LineEndingRepository
+    effective_autocrlf: AutocrlfSetting
+    local_autocrlf: AutocrlfSetting
+    local_eol: str
+    crlf_entries: tuple[_IndexEntry, ...]
+    phantom_paths: tuple[str, ...]
+    has_baseline: bool = False
+    baseline_clean: bool | None = None
 
-    normalized: tuple[str, ...] = ()
-    left: tuple[tuple[str, str], ...] = ()
-    error: str | None = None
-    refusal: _Refusal | None = None
+    @property
+    def crlf_paths(self) -> tuple[str, ...]:
+        return tuple(entry.path for entry in self.crlf_entries)
+
+
+class _Refusal(NamedTuple):
+    """A typed refusal: the machine-readable reason and its user-facing text."""
+
+    reason: LineEndingRefusalReason
+    detail: str
 
 
 def line_ending_repository_display(role: LineEndingRole, root: Path) -> str:
@@ -270,9 +258,7 @@ def _run_git_worktree_probe(
         )
     except FileNotFoundError:
         return None, "git unavailable"
-    except subprocess.SubprocessError as exc:
-        return None, f"Git probe failed: {exc}"
-    except OSError as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         return None, f"Git probe failed: {exc}"
     return probe, None
 
@@ -360,57 +346,38 @@ def _git_output(
 
 
 def _parse_index_record(record: str) -> _IndexEntry | None:
-    """Parse ``<tag> <mode> <oid> <stage>\\t<i/..> <w/..> <attr/..>\\t<path>``.
-
-    ``-s`` adds a tab before the EOL fields and a POSIX path may itself hold a
-    tab, so only the first two tabs split.
-    """
-    parts = record.split("\t", 2)
-    if len(parts) != 3:
+    """Parse ``<tag> <i/..> <w/..> <attr/...>\\t<path>`` splitting on the first tab only."""
+    parts = record.split("\t", 1)
+    if len(parts) != 2 or not parts[1]:
         return None
-    header, eol_fields = parts[0].split(), parts[1].split()
-    if len(header) != 4 or len(eol_fields) < 2:
+    fields = parts[0].split()
+    if len(fields) < 3 or not fields[1].startswith("i/") or not fields[2].startswith("w/"):
         return None
-    tag, mode, oid, stage = header
     return _IndexEntry(
-        path=parts[2],
-        tag=tag,
-        mode=mode,
-        oid=oid,
-        stage=stage,
-        index_eol=eol_fields[0],
-        worktree_eol=eol_fields[1],
-        eol_crlf_attr=any(field.lower() == "eol=crlf" for field in eol_fields[2:]),
+        path=parts[1],
+        tag=fields[0],
+        index_eol=fields[1],
+        worktree_eol=fields[2],
+        eol_crlf_attr=any(
+            field.removeprefix("attr/").lower() == "eol=crlf" for field in fields[3:]
+        ),
     )
 
 
 def _scan_index(root: Path) -> tuple[tuple[_IndexEntry, ...] | None, str | None]:
-    """Every index entry with its flag tag, object id and line-ending state, in one Git process."""
-    output, error = _git_output(root, ("ls-files", "-z", "-v", "-s", "--eol"))
+    """Every index entry with its flag tag and line-ending state, in one Git process."""
+    output, error = _git_output(root, ("ls-files", "-z", "-v", "--eol"))
     if output is None:
         return None, error
-    entries = (_parse_index_record(os.fsdecode(record)) for record in output.split(b"\0"))
-    return tuple(entry for entry in entries if entry is not None), None
-
-
-def _crlf_worktree_files(project_root: Path) -> list[str] | None:
-    """Return tracked paths that Linux sees modified due only to checkout EOLs."""
-    entries, _error = _scan_index(project_root)
-    if entries is None:
-        return None
-    return [entry.path for entry in entries if entry.crlf_mismatch]
-
-
-def pending_normalization_paths(
-    project_root: Path, booley_dir: Path | None = None
-) -> tuple[Path, ...]:
-    """Absolute tracked paths that a repair run would normalize to LF."""
-    discovery = discover_line_ending_repositories(project_root, booley_dir)
-    paths: list[Path] = []
-    for repository in discovery.repositories:
-        names = _crlf_worktree_files(repository.root) or []
-        paths.extend(repository.root / name for name in names)
-    return tuple(paths)
+    by_path: dict[str, _IndexEntry] = {}
+    for record in output.split(b"\0"):
+        entry = _parse_index_record(os.fsdecode(record))
+        if entry is None:
+            continue
+        existing = by_path.get(entry.path)
+        if existing is None or (entry.git_protected and not existing.git_protected):
+            by_path[entry.path] = entry
+    return tuple(by_path.values()), None
 
 
 def read_autocrlf_setting(project_root: Path, *, local: bool = False) -> AutocrlfSetting | None:
@@ -461,16 +428,7 @@ def read_local_eol(project_root: Path) -> str | None:
 
 
 def _worktree_is_clean(project_root: Path) -> bool | None:
-    """Is the host-side working tree free of tracked uncommitted changes?
-
-    Sampled *before* init touches anything (see
-    :func:`sample_worktree_cleanliness`), because the CRLF fix itself moves
-    this answer: with ``core.autocrlf=true`` the clean filter hides the CRLF
-    from ``git status`` on the host, and flipping the knob can expose those
-    same files as modified. Only the pre-fix reading tells us whether the user
-    has real work in the tree. Untracked files are ignored because normalization
-    re-checks out only exact tracked paths. None = git could not answer.
-    """
+    """Is the host-side working tree free of tracked uncommitted changes?"""
     try:
         proc = subprocess.run(
             ["git", "-C", str(project_root), "status", "--porcelain", "--untracked-files=no"],
@@ -497,11 +455,7 @@ def _name_set(root: Path, *args: str) -> tuple[set[bytes] | None, str | None]:
 
 
 def _tracked_phantom_paths(project_root: Path) -> tuple[list[str] | None, str | None]:
-    """Tracked status entries that have neither staged nor unstaged content diffs.
-
-    A constant three Git processes: one status, plus the unstaged and staged
-    name-only diffs when status lists a modified path at all.
-    """
+    """Tracked status entries that have neither staged nor unstaged content diffs."""
     status, error = _git_output(
         project_root, ("status", "--porcelain", "-z", "--untracked-files=no")
     )
@@ -519,45 +473,12 @@ def _tracked_phantom_paths(project_root: Path) -> tuple[list[str] | None, str | 
     return [os.fsdecode(name) for name in modified if name not in unstaged | staged], None
 
 
-def _staged_paths(project_root: Path, output: bytes) -> dict[str, Path]:
-    staged: dict[str, Path] = {}
-    for record in output.split(b"\0"):
-        temporary, separator, original = record.partition(b"\t")
-        if separator and temporary and original:
-            staged[os.fsdecode(original)] = project_root / os.fsdecode(temporary)
-    return staged
-
-
-def _cleanup_staged_files(paths: dict[str, Path]) -> list[Path]:
-    """Remove Git's temporary files; return those that could not be removed."""
-    stuck: list[Path] = []
-    for path in paths.values():
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            continue
-        except PermissionError:
-            stuck.append(path)
-    return stuck
-
-
-def _c_quote(raw: bytes) -> bytes:
-    """C-quote one path for ``hash-object --stdin-paths``, which reads one path per line."""
-    quoted = bytearray(b'"')
-    for byte in raw:
-        if byte in (0x22, 0x5C) or not 0x20 <= byte < 0x7F:
-            quoted += b"\\%03o" % byte
-        else:
-            quoted.append(byte)
-    return bytes(quoted) + b'"'
-
-
-def _nul_joined(names: list[str]) -> bytes:
+def _nul_joined(names: Sequence[str]) -> bytes:
     return b"".join(os.fsencode(name) + b"\0" for name in names)
 
 
 def _converted_attributes(
-    root: Path, names: list[str]
+    root: Path, names: Sequence[str]
 ) -> tuple[dict[str, set[str]] | None, str | None]:
     """Per path, which of ``filter``/``ident``/``working-tree-encoding`` Git applies on checkout."""
     attributes = ("filter", "ident", "working-tree-encoding")
@@ -575,203 +496,31 @@ def _converted_attributes(
     return converted, None
 
 
-def _mode_changed_paths(root: Path) -> tuple[set[str] | None, str | None]:
-    """Tracked paths whose file mode or type differs from the index (``core.fileMode`` applies)."""
-    output, error = _git_output(root, ("-c", "core.fsmonitor=false", "diff-files", "-z"))
-    if output is None:
-        return None, error
-    # Raw ``-z`` output is strictly ``<header> NUL <path> NUL`` per record, so walk it in pairs: a
-    # path that itself starts with ``:`` is never mistaken for a header.
-    fields = output.split(b"\0")
-    changed: set[str] = set()
-    for header, path in zip(fields[0::2], fields[1::2], strict=False):
-        modes = header[1:].split(b" ")
-        if len(modes) >= 2 and modes[0] != modes[1]:
-            changed.add(os.fsdecode(path))
-    return changed, None
-
-
-def _blob_oid(content: bytes, object_id_length: int) -> str:
-    """The Git object id of ``content`` as a blob; 40 hex digits mean SHA-1, 64 mean SHA-256."""
-    algorithm = "sha256" if object_id_length == 64 else "sha1"
-    header = b"blob %d\0" % len(content)
-    return hashlib.new(algorithm, header + content).hexdigest()
-
-
-def _regular_file_cause(root: Path, name: str) -> str | None:
-    """Why a candidate is not a file to rewrite (a symlink or a directory now); None for a regular file."""
-    try:
-        is_regular = stat.S_ISREG((root / name).lstat().st_mode)
-    except OSError as exc:
-        return f"could not read: {exc}"
-    return None if is_regular else "not a regular file"
-
-
-def _plain_path_cause(root: Path, entry: _IndexEntry) -> str | None:
-    """Why one unconverted candidate must stay as it is; None when only its line endings differ."""
-    try:
-        content = (root / entry.path).read_bytes()
-    except OSError as exc:
-        return f"could not read: {exc}"
-    if _blob_oid(content.replace(b"\r\n", b"\n"), len(entry.oid)) != entry.oid:
-        return "changed"
-    return None
-
-
-def _clean_conversion_oids(
-    root: Path, names: list[str]
-) -> tuple[dict[str, str] | None, str | None]:
-    """Object ids of converted paths hashed through Git's own clean conversion in one process."""
-    payload = b"".join(_c_quote(os.fsencode(name)) + b"\n" for name in names)
+def _dirty_tracked_paths(root: Path) -> tuple[set[str] | None, str | None]:
+    """Tracked paths with staged or unstaged changes, or None when status fails."""
     output, error = _git_output(
-        root, ("-c", "core.autocrlf=input", "hash-object", "--stdin-paths"), stdin=payload
+        root, ("-c", "core.fsmonitor=false", "status", "--porcelain", "-z", "--untracked-files=no")
     )
     if output is None:
         return None, error
-    oids = output.decode("ascii", errors="replace").split()
-    if len(oids) != len(names):
-        return None, "Git returned an unexpected number of object ids"
-    return dict(zip(names, oids, strict=True)), None
-
-
-def _probe_smudge(root: Path, names: list[str]) -> tuple[dict[str, bytes], list[Path], str | None]:
-    """Materialize Git's checkout output for ``names`` beside the tree, touching no tracked file.
-
-    A required smudge filter that fails makes the real checkout unlink the path
-    first, so this probe runs before anything is replaced. Its temporary files
-    are removed even if Git is killed: those it listed, and any ``.merge_file_*``
-    that did not exist before. Returns each path's output, the temporary files
-    that could not be removed, and an error.
-    """
-    existing = {path.name for path in root.glob(".merge_file_*")}
-    staged: dict[str, Path] = {}
-    outputs: dict[str, bytes] = {}
-    error: str | None = None
-    try:
-        proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.autocrlf=false",
-                "-c",
-                "core.eol=lf",
-                "-C",
-                str(root),
-                "checkout-index",
-                "--temp",
-                "-z",
-                "--stdin",
-            ],
-            input=_nul_joined(names),
-            capture_output=True,
-            check=False,
-            timeout=300,
-            env=_read_only_git_env(),
-        )
-        staged = _staged_paths(root, _output_bytes(proc.stdout))
-        if proc.returncode != 0:
-            error = _error_text(proc.stderr) or "git checkout-index failed"
-        outputs = {name: path.read_bytes() for name, path in staged.items()}
-    except subprocess.TimeoutExpired as exc:
-        staged = _staged_paths(root, _output_bytes(exc.stdout))
-        error = f"timed out after {exc.timeout} s"
-    except (subprocess.SubprocessError, OSError) as exc:
-        error = str(exc)
-    finally:
-        leftovers = {path.name: path for path in staged.values()}
-        for path in root.glob(".merge_file_*"):
-            if path.name not in existing:
-                leftovers[path.name] = path
-        stuck = _cleanup_staged_files(leftovers)
-    return outputs, stuck, error
-
-
-def _classify_filtered(root: Path, names: list[str]) -> tuple[list[str], dict[str, str]]:
-    """Split paths with a ``filter`` attribute into those a checkout would reproduce as LF."""
-    outputs, stuck, error = _probe_smudge(root, names)
-    left: dict[str, str] = {}
-    if error is not None:
-        left = dict.fromkeys(names, f"filter failed: {error}")
-    eligible: list[str] = []
-    for name in names:
-        if name in left:
+    tokens = output.split(b"\0")
+    dirty: set[str] = set()
+    index = 0
+    while index < len(tokens):
+        record = tokens[index]
+        index += 1
+        if len(record) < 4:
             continue
-        if name not in outputs:
-            left[name] = "filter failed: incomplete Git output"
-            continue
-        try:
-            worktree = (root / name).read_bytes()
-        except OSError as exc:
-            left[name] = f"could not read: {exc}"
-            continue
-        if outputs[name] == worktree.replace(b"\r\n", b"\n"):
-            eligible.append(name)
-        elif outputs[name] == worktree:
-            left[name] = "checkout reproduces the file; its line endings come from the filter"
-        else:
-            left[name] = "checkout output differs from the file beyond line endings"
-    for path in stuck:
-        left[path.name] = f"temporary file could not be removed: {path.name}"
-    return eligible, left
+        dirty.add(os.fsdecode(record[3:]))
+        if record[0:1] in (b"R", b"C") or record[1:2] in (b"R", b"C"):
+            if index < len(tokens) and tokens[index]:
+                dirty.add(os.fsdecode(tokens[index]))
+            index += 1
+    return dirty, None
 
 
-def _classify_converted(
-    root: Path, entries: dict[str, _IndexEntry], filtered: set[str]
-) -> tuple[list[str], dict[str, str]]:
-    """Judge paths whose checkout bytes differ from the blob by more than line endings."""
-    names = list(entries)
-    oids, error = _clean_conversion_oids(root, names)
-    if oids is None:
-        return [], dict.fromkeys(names, f"clean conversion failed: {error}")
-    candidates = [name for name in names if oids[name] == entries[name].oid]
-    left = {name: "changed" for name in names if name not in candidates}
-    to_probe = [name for name in candidates if name in filtered]
-    eligible = [name for name in candidates if name not in filtered]
-    if to_probe:
-        probed, probe_left = _classify_filtered(root, to_probe)
-        eligible += probed
-        left.update(probe_left)
-    return eligible, left
-
-
-def _classify_candidates(
-    root: Path, candidates: dict[str, _IndexEntry]
-) -> tuple[list[str], dict[str, str], str | None]:
-    """Which candidates differ from Git's copy by line endings alone, and why the rest do not.
-
-    Runs a constant number of Git processes whatever the number of paths.
-    """
-    names = list(candidates)
-    attributes, error = _converted_attributes(root, names)
-    mode_changed, mode_error = _mode_changed_paths(root)
-    if attributes is None or mode_changed is None:
-        return [], {}, error or mode_error
-    left = {name: "changed" for name in names if name in mode_changed}
-    for name in names:
-        if name not in left and (cause := _regular_file_cause(root, name)) is not None:
-            left[name] = cause
-    converted = {
-        name: candidates[name] for name in names if name in attributes and name not in left
-    }
-    eligible: list[str] = []
-    for name in names:
-        if name in left or name in converted:
-            continue
-        cause = _plain_path_cause(root, candidates[name])
-        if cause is None:
-            eligible.append(name)
-        else:
-            left[name] = cause
-    if converted:
-        filtered = {name for name in converted if "filter" in attributes[name]}
-        converted_eligible, converted_left = _classify_converted(root, converted, filtered)
-        eligible += converted_eligible
-        left.update(converted_left)
-    return eligible, left, None
-
-
-def _git_protected_refusal(candidates: dict[str, _IndexEntry]) -> _Refusal | None:
-    protected = [entry.path for entry in candidates.values() if entry.git_protected]
+def _git_protected_refusal(entries: tuple[_IndexEntry, ...]) -> _Refusal | None:
+    protected = [entry.path for entry in entries if entry.git_protected]
     if not protected:
         return None
     names = ", ".join(repr(name) for name in protected[:3])
@@ -783,67 +532,178 @@ def _git_protected_refusal(candidates: dict[str, _IndexEntry]) -> _Refusal | Non
     )
 
 
-def _shift_mtimes(
-    root: Path, names: list[str]
-) -> tuple[dict[str, tuple[int, int]], dict[str, str]]:
-    """Move each file's mtime two seconds on so Git treats even a stat-clean entry as changed.
-
-    Returns ``{name: (original_ns, shifted_ns)}``, where ``shifted_ns`` is what the
-    filesystem stored (coarse timestamps round it), and the paths that could not be shifted.
-    """
-    shifted: dict[str, tuple[int, int]] = {}
-    failed: dict[str, str] = {}
-    for name in names:
-        path = root / name
-        try:
-            metadata = path.stat()
-            os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns + 2_000_000_000))
-            moved = path.stat().st_mtime_ns
-        except OSError as exc:
-            failed[name] = f"could not update mtime: {exc}"
-            continue
-        shifted[name] = (metadata.st_mtime_ns, moved)
-    return shifted, failed
+def _dirty_tree_refusal(root: Path) -> _Refusal:
+    quoted_root = quote_arg(str(root))
+    return _Refusal(
+        LineEndingRefusalReason.DIRTY_TREE,
+        "working tree has uncommitted changes — refusing to normalize tracked files. "
+        f"Inspect with `git -C {quoted_root} status`, commit or stash your changes "
+        f"(for example, `git -C {quoted_root} stash push`), then re-run "
+        f"{runtime_context.booley_init_hint(code=True)}.",
+    )
 
 
-def _restore_mtimes(
-    root: Path, shifted: dict[str, tuple[int, int]]
-) -> tuple[list[str], list[str]]:
-    """Undo the shift for every path Git did not rewrite (its mtime is still the shifted one).
-
-    Returns the paths Git did rewrite and the paths whose mtime could not be restored.
-    """
-    rewritten: list[str] = []
-    unrestored: list[str] = []
-    for name, (original, moved) in shifted.items():
-        path = root / name
-        try:
-            metadata = path.stat()
-            if metadata.st_mtime_ns != moved:
-                rewritten.append(name)
-                continue
-            os.utime(path, ns=(metadata.st_atime_ns, original))
-        except FileNotFoundError:
-            continue  # Git removed it and could not write it back; the failure hint says how to restore
-        except OSError:
-            unrestored.append(name)
-    return rewritten, unrestored
+def _path_args(names: Sequence[str], *, limit: int = 10) -> str:
+    return " ".join(quote_arg(name) for name in names) if len(names) <= limit else "<path>..."
 
 
-def _checkout_index(root: Path, names: list[str]) -> str | None:
-    """Re-check the listed paths out of the index as LF; the error text on failure."""
+def _custom_filter_refusal(
+    root: Path, paths: list[str], *, status_error: str | None = None
+) -> _Refusal:
+    quoted_root = quote_arg(str(root))
+    shown = ", ".join(repr(name) for name in paths[:3])
+    suffix = f", and {len(paths) - 3} more" if len(paths) > 3 else ""
+    path_args = _path_args(paths)
+    status_warning = (
+        f"\nWarning: `git status` failed ({status_error}); "
+        "do not run checkout until `git status` succeeds and confirms a clean working tree."
+        if status_error
+        else ""
+    )
+    list_hint = (
+        f"\n  git -C {quoted_root} ls-files --eol  # list all affected paths"
+        if len(paths) > 10
+        else ""
+    )
+    detail = (
+        "refusing to normalize tracked file(s) with custom Git filters or conversion attributes "
+        f"({shown}{suffix});{status_warning} once the working tree is clean and the filter "
+        "outputs LF, run:\n"
+        f"  git -C {quoted_root} --literal-pathspecs rm --cached -q -- {path_args}\n"
+        f"  git -C {quoted_root} -c core.autocrlf=false -c core.eol=lf "
+        f"--literal-pathspecs checkout HEAD -- {path_args}{list_hint}\n"
+        "If checkout fails, restore the index with:\n"
+        f"  git -C {quoted_root} --literal-pathspecs reset HEAD -- {path_args}\n"
+        f"Then re-run {runtime_context.booley_init_hint(code=True)}."
+    )
+    return _Refusal(LineEndingRefusalReason.CUSTOM_FILTER, detail)
+
+
+def _status_unreadable_refusal(detail: str | None = None) -> _Refusal:
+    suffix = f": {detail}" if detail else ""
+    return _Refusal(
+        LineEndingRefusalReason.STATUS_UNREADABLE,
+        f"could not read `git status` — refusing to normalize tracked files{suffix}",
+    )
+
+
+def _has_dirty_conflict(plan: _RepositoryPlan, dirty: set[str]) -> bool:
+    if plan.has_baseline and plan.baseline_clean is True:
+        return bool(dirty & set(plan.crlf_paths))
+    return bool(dirty)
+
+
+def _live_dirty_refusal(plan: _RepositoryPlan) -> _Refusal | None:
+    if plan.has_baseline and plan.baseline_clean is None:
+        return _status_unreadable_refusal()
+    dirty, status_error = _dirty_tracked_paths(plan.repository.root)
+    if dirty is None:
+        return _status_unreadable_refusal(status_error)
+    if _has_dirty_conflict(plan, dirty):
+        return _dirty_tree_refusal(plan.repository.root)
+    return None
+
+
+def _filter_refusal(plan: _RepositoryPlan) -> _Refusal | None:
+    root = plan.repository.root
+    attributes, attr_error = _converted_attributes(root, plan.crlf_paths)
+    if attributes is None:
+        return _Refusal(
+            LineEndingRefusalReason.STATUS_UNREADABLE,
+            f"could not inspect Git attributes — refusing to normalize tracked files: {attr_error}",
+        )
+    if not attributes:
+        return None
+    dirty, status_error = _dirty_tracked_paths(root)
+    if dirty is not None and _has_dirty_conflict(plan, dirty):
+        return _dirty_tree_refusal(root)
+    unreadable = (
+        status_error
+        if dirty is None
+        else (
+            "pre-init `git status` failed"
+            if plan.has_baseline and plan.baseline_clean is None
+            else None
+        )
+    )
+    return _custom_filter_refusal(root, sorted(attributes), status_error=unreadable)
+
+
+def _check_normalization_refusal(plan: _RepositoryPlan) -> _Refusal | None:
+    """Evaluate all fail-closed refusal gates before any Git write."""
+    if protected := _git_protected_refusal(plan.crlf_entries):
+        return protected
+    if plan.has_baseline and plan.baseline_clean is False:
+        return _dirty_tree_refusal(plan.repository.root)
+    if filtered := _filter_refusal(plan):
+        return filtered
+    return _live_dirty_refusal(plan)
+
+
+def _index_lock_hint(root: Path) -> str:
+    output, _error = _git_output(
+        root, ("rev-parse", "--path-format=absolute", "--git-path", "index.lock"), timeout=10
+    )
+    if not output:
+        return ""
+    lock_path = Path(os.fsdecode(output).strip())
+    if not lock_path.exists():
+        return ""
+    return f"; stale lock file present at {lock_path} — remove it if no Git process is running"
+
+
+def _clear_index_stat_cache(root: Path, names: tuple[str, ...], *, refresh: bool) -> str | None:
+    """Clear index stat metadata for *names* and immediately restore their entries from HEAD."""
+    payload = _nul_joined(names)
+    rm_args = (
+        "-c",
+        "core.fsmonitor=false",
+        "--literal-pathspecs",
+        "rm",
+        "--cached",
+        "-q",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    )
+    reset_args = (
+        "-c",
+        "core.fsmonitor=false",
+        "--literal-pathspecs",
+        "reset",
+        "-q",
+        *([] if refresh else ["--no-refresh"]),
+        "HEAD",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    )
+    _output, rm_error = _git_output(root, rm_args, stdin=payload, timeout=300)
+    if rm_error is not None:
+        return f"{rm_error}{_index_lock_hint(root)}"
+    _output, reset_error = _git_output(root, reset_args, stdin=payload, timeout=300)
+    if reset_error is not None:
+        quoted_root = quote_arg(str(root))
+        return (
+            f"{reset_error}{_index_lock_hint(root)}; "
+            f"restore index entries with `git -C {quoted_root} "
+            f"--literal-pathspecs reset HEAD -- {_path_args(names)}`"
+        )
+    return None
+
+
+def _checkout_index(root: Path, names: tuple[str, ...]) -> str | None:
+    """Re-check the listed paths out of the index as LF without running hooks."""
     try:
         proc = subprocess.run(
             [
                 "git",
+                "-C",
+                str(root),
                 "-c",
                 "core.autocrlf=false",
                 "-c",
                 "core.eol=lf",
                 "-c",
                 "core.fsmonitor=false",
-                "-C",
-                str(root),
                 "checkout-index",
                 "-f",
                 "-u",
@@ -862,96 +722,12 @@ def _checkout_index(root: Path, names: list[str]) -> str | None:
         if proc.returncode == 0:
             return None
         detail = _error_text(proc.stderr) or "git checkout-index failed"
+    quoted_root = quote_arg(str(root))
     return (
-        f"could not re-check out line-ending-only files: {detail}; a file Git removed and "
-        "could not write is restored by `git checkout -- <path>`, otherwise re-run "
-        f"{runtime_context.booley_init_hint(code=True)}"
+        f"could not re-check out line-ending-only files: {detail}{_index_lock_hint(root)}; "
+        f"a file Git removed and could not write is restored by `git -C {quoted_root} "
+        f"checkout -- <path>`, otherwise re-run {runtime_context.booley_init_hint(code=True)}"
     )
-
-
-def _left_detail(normalized: int, left: dict[str, str]) -> str:
-    shown = ", ".join(f"{name!r} ({cause})" for name, cause in list(left.items())[:3])
-    more = f", and {len(left) - 3} more" if len(left) > 3 else ""
-    prefix = f"normalized {normalized} file(s) to LF; " if normalized else ""
-    return f"{prefix}left {len(left)} tracked file(s) untouched: {shown}{more}"
-
-
-def _settle_failed_checkout(root: Path, shifted: dict[str, tuple[int, int]], error: str) -> str:
-    """Leave the tree as a failed ``checkout-index`` left it, without phantom modifications.
-
-    Git rewrites every path it can and writes no index when one fails. The rewritten
-    files are LF with a stale index stat, which ``git status`` reports as modified, so
-    their entries are re-recorded for the next refresh to compare by content.
-    """
-    rewritten, unrestored = _restore_mtimes(root, shifted)
-    notes: list[str] = []
-    stat_error = _reset_index_stat(root, tuple(rewritten)) if rewritten else None
-    # Every shifted path, rewritten or not, now has a changed ctime. autocrlf=input compares an
-    # unrewritten CRLF file by its LF content, so its entry is refreshed as clean even when no
-    # text rule covers it; the file stays CRLF.
-    _output, refresh_error = _git_output(
-        root,
-        (
-            "-c",
-            "core.autocrlf=input",
-            "-c",
-            "core.fsmonitor=false",
-            "update-index",
-            "-q",
-            "--unmerged",
-            "--refresh",
-        ),
-        timeout=300,
-    )
-    if stat_error := stat_error or refresh_error:
-        notes.append(
-            f"could not refresh the index after the failure: {stat_error}; once that is fixed "
-            "run `git -c core.autocrlf=input update-index --refresh`"
-        )
-    if unrestored:
-        notes.append(f"could not restore the mtime of {', '.join(map(repr, unrestored[:3]))}")
-    return "; ".join([error, *notes])
-
-
-def _recheckout_eligible(
-    root: Path, eligible: list[str], left: dict[str, str]
-) -> _NormalizationResult:
-    """Shift, then re-check out the eligible paths in one Git process."""
-    shifted, failed = _shift_mtimes(root, eligible)
-    left.update(failed)
-    names = list(shifted)
-    if names:
-        error = _checkout_index(root, names)
-        if error is not None:
-            error = _settle_failed_checkout(root, shifted, error)
-            return _NormalizationResult(left=tuple(left.items()), error=error)
-    return _NormalizationResult(tuple(names), tuple(left.items()))
-
-
-def _eol_only_recheckout(root: Path, crlf_paths: tuple[str, ...]) -> _NormalizationResult:
-    """Re-check out, as LF, the CRLF paths that differ from Git's copy by line endings alone.
-
-    Classification happens now, from a fresh index scan, so an edit or an index
-    change made after planning keeps its file untouched. Files Git must not
-    rewrite (content or mode edits, ``eol=crlf`` rules, filters that emit CRLF) are
-    reported in ``left`` with their cause.
-    """
-    entries, error = _scan_index(root)
-    if entries is None:
-        return _NormalizationResult(error=error)
-    wanted = set(crlf_paths)
-    candidates = {
-        entry.path: entry
-        for entry in entries
-        if entry.path in wanted and entry.stage == "0" and entry.crlf_mismatch
-    }
-    refusal = _git_protected_refusal(candidates)
-    if refusal is not None or not candidates:
-        return _NormalizationResult(refusal=refusal)
-    eligible, left, error = _classify_candidates(root, candidates)
-    if error is not None:
-        return _NormalizationResult(error=error)
-    return _recheckout_eligible(root, eligible, left)
 
 
 def _observation(
@@ -1001,15 +777,18 @@ def _read_required_policy(
 
 def _read_worktree_observations(
     repository: LineEndingRepository,
-) -> tuple[list[str] | None, list[str] | None, list[LineEndingObservation]]:
+) -> tuple[tuple[_IndexEntry, ...] | None, list[str] | None, list[LineEndingObservation]]:
     observations: list[LineEndingObservation] = []
-    crlf_paths = _crlf_worktree_files(repository.root)
-    if crlf_paths is None:
+    entries, _scan_error = _scan_index(repository.root)
+    crlf_entries: tuple[_IndexEntry, ...] | None = None
+    if entries is None:
         observations.append(_observation(LineEndingObservationCode.EOL_SCAN_UNREADABLE))
-    elif crlf_paths:
-        observations.append(
-            _observation(LineEndingObservationCode.CRLF_MISMATCH, count=len(crlf_paths))
-        )
+    else:
+        crlf_entries = tuple(entry for entry in entries if entry.crlf_mismatch)
+        if crlf_entries:
+            observations.append(
+                _observation(LineEndingObservationCode.CRLF_MISMATCH, count=len(crlf_entries))
+            )
     phantom_paths, error = _tracked_phantom_paths(repository.root)
     if phantom_paths is None:
         observations.append(
@@ -1019,67 +798,43 @@ def _read_worktree_observations(
         observations.append(
             _observation(LineEndingObservationCode.STALE_INDEX, count=len(phantom_paths))
         )
-    return crlf_paths, phantom_paths, observations
+    return crlf_entries, phantom_paths, observations
 
 
 def _plan_repository(
-    repository: LineEndingRepository, baseline_clean: bool | None = None
+    repository: LineEndingRepository,
+    *,
+    has_baseline: bool = False,
+    baseline_clean: bool | None = None,
 ) -> tuple[_RepositoryPlan | None, tuple[LineEndingObservation, ...]]:
     effective, local, local_eol, observations = _read_required_policy(repository)
-    crlf_paths, phantom_paths, worktree_observations = _read_worktree_observations(repository)
+    crlf_entries, phantom_paths, worktree_observations = _read_worktree_observations(repository)
     observations.extend(worktree_observations)
     if (
         effective is None
         or local is None
         or local_eol is None
-        or crlf_paths is None
+        or crlf_entries is None
         or phantom_paths is None
     ):
         return None, tuple(observations)
-
-    if not crlf_paths:
-        clean: bool | None = True
-    elif baseline_clean is not None:
-        clean = baseline_clean
-    else:
-        clean = _worktree_is_clean(repository.root)
     return (
         _RepositoryPlan(
             repository=repository,
             effective_autocrlf=effective,
             local_autocrlf=local,
             local_eol=local_eol,
-            crlf_paths=tuple(crlf_paths),
+            crlf_entries=crlf_entries,
             phantom_paths=tuple(phantom_paths),
-            clean=clean,
+            has_baseline=has_baseline,
+            baseline_clean=baseline_clean,
         ),
         tuple(observations),
     )
 
 
-def _normalization_refusal(plan: _RepositoryPlan) -> _Refusal | None:
-    if plan.clean is None:
-        return _Refusal(
-            LineEndingRefusalReason.STATUS_UNREADABLE,
-            "could not read `git status` — refusing to normalize tracked files",
-        )
-    if not plan.clean:
-        return _Refusal(
-            LineEndingRefusalReason.DIRTY_TREE,
-            "working tree has uncommitted changes — refusing to normalize it "
-            "(normalization re-checks out the affected tracked files). Commit or stash first, "
-            f"then re-run {runtime_context.booley_init_hint(code=True)}.",
-        )
-    return None
-
-
 def _pin_needed(plan: _RepositoryPlan) -> bool:
-    """Whether the repo-local line-ending pin must be written.
-
-    ``core.autocrlf`` unset or true needs it, and so does a ``core.eol`` that is
-    not ``lf`` (Git for Windows' native value is ``crlf``): both decide what the
-    next checkout writes, including in a repository an earlier Booley pinned.
-    """
+    """Whether the repo-local line-ending pin must be written."""
     autocrlf_needed = not plan.local_autocrlf.is_set or plan.local_autocrlf.value
     return autocrlf_needed or plan.local_eol.casefold() != "lf"
 
@@ -1088,14 +843,14 @@ def _planned_actions(plan: _RepositoryPlan) -> tuple[LineEndingActionResult, ...
     actions: list[LineEndingActionResult] = []
     if _pin_needed(plan):
         actions.append(_action(LineEndingActionKind.PIN_AUTOCRLF, LineEndingActionState.PLANNED))
-    if plan.crlf_paths:
-        refusal = _normalization_refusal(plan)
+    if plan.crlf_entries:
+        refusal = _check_normalization_refusal(plan)
         state = LineEndingActionState.REFUSED if refusal else LineEndingActionState.PLANNED
         actions.append(
             _action(
                 LineEndingActionKind.NORMALIZE_FILES,
                 state,
-                count=len(plan.crlf_paths),
+                count=len(plan.crlf_entries),
                 detail=refusal.detail if refusal else None,
                 reason=refusal.reason if refusal else None,
             )
@@ -1135,31 +890,10 @@ def _set_local_config(root: Path, key: str, value: str) -> str | None:
     return None
 
 
-def _pin_changed_setting(plan: _RepositoryPlan) -> str | None:
-    """The key whose value moved since planning, if any."""
-    root = plan.repository.root
-    if (read_autocrlf_setting(root), read_autocrlf_setting(root, local=True)) != (
-        plan.effective_autocrlf,
-        plan.local_autocrlf,
-    ):
-        return "core.autocrlf"
-    if read_local_eol(root) != plan.local_eol:
-        return "core.eol"
-    return None
-
-
 def _pin_line_ending_config(plan: _RepositoryPlan) -> LineEndingActionResult:
-    """Pin ``core.autocrlf=false`` and ``core.eol=lf`` repo-locally, writing only what is not already set."""
+    """Pin ``core.autocrlf=false`` and ``core.eol=lf`` repo-locally, writing only what is needed."""
     kind = LineEndingActionKind.PIN_AUTOCRLF
     root = plan.repository.root
-    changed = _pin_changed_setting(plan)
-    if changed is not None:
-        return _action(
-            kind,
-            LineEndingActionState.REFUSED,
-            detail=f"{changed} changed during line-ending repair",
-            reason=LineEndingRefusalReason.SETTING_CHANGED,
-        )
     writes: list[tuple[str, str]] = []
     if not plan.local_autocrlf.is_set or plan.local_autocrlf.value:
         writes.append(("core.autocrlf", "false"))
@@ -1168,22 +902,14 @@ def _pin_line_ending_config(plan: _RepositoryPlan) -> LineEndingActionResult:
     for key, value in writes:
         if error := _set_local_config(root, key, value):
             return _action(kind, LineEndingActionState.FAILED, detail=error)
-    if read_autocrlf_setting(root, local=True) != AutocrlfSetting(False, is_set=True) or (
-        (read_local_eol(root) or "").casefold() != "lf"
-    ):
-        return _action(
-            kind,
-            LineEndingActionState.FAILED,
-            detail="could not set core.autocrlf/core.eol: repo-local values did not verify",
-        )
     reason = "effective true" if plan.effective_autocrlf.value else "not pinned"
     return _action(kind, LineEndingActionState.COMPLETED, detail=reason)
 
 
 def _normalize_action(plan: _RepositoryPlan) -> LineEndingActionResult:
     kind = LineEndingActionKind.NORMALIZE_FILES
-    total = len(plan.crlf_paths)
-    refusal = _normalization_refusal(plan)
+    total = len(plan.crlf_entries)
+    refusal = _check_normalization_refusal(plan)
     if refusal is not None:
         return _action(
             kind,
@@ -1192,62 +918,18 @@ def _normalize_action(plan: _RepositoryPlan) -> LineEndingActionResult:
             detail=refusal.detail,
             reason=refusal.reason,
         )
-    result = _eol_only_recheckout(plan.repository.root, plan.crlf_paths)
-    if result.refusal is not None:
-        return _action(
-            kind,
-            LineEndingActionState.REFUSED,
-            count=total,
-            detail=result.refusal.detail,
-            reason=result.refusal.reason,
-        )
-    if result.error is not None:
-        return _action(kind, LineEndingActionState.FAILED, count=total, detail=result.error)
-    if result.left:
-        return _action(
-            kind,
-            LineEndingActionState.REFUSED,
-            count=total,
-            detail=_left_detail(len(result.normalized), dict(result.left)),
-            reason=LineEndingRefusalReason.NOT_LINE_ENDING_ONLY,
-        )
-    return _action(kind, LineEndingActionState.COMPLETED, count=len(result.normalized))
-
-
-def _reset_index_stat(root: Path, names: tuple[str, ...]) -> str | None:
-    """Re-record each path's own index entry so Git must re-compare it with the file.
-
-    ``update-index --refresh`` trusts a changed file size without reading the
-    file, so a stale entry from a CRLF checkout never refreshes. An entry written
-    by ``--index-info`` has no recorded size, which makes the next refresh compare
-    content. The object id and mode stay as they are; no file content is staged.
-    """
-    entries, error = _scan_index(root)
-    if entries is None:
-        return error
-    wanted = set(names)
-    payload = b"".join(
-        f"{entry.mode} {entry.oid}\t".encode("ascii") + os.fsencode(entry.path) + b"\0"
-        for entry in entries
-        if entry.path in wanted and entry.stage == "0"
-    )
-    _output, error = _git_output(root, ("update-index", "-z", "--index-info"), stdin=payload)
-    return error
+    root = plan.repository.root
+    error = _clear_index_stat_cache(root, plan.crlf_paths, refresh=False)
+    if error is None:
+        error = _checkout_index(root, plan.crlf_paths)
+    if error is not None:
+        return _action(kind, LineEndingActionState.FAILED, count=total, detail=error)
+    return _action(kind, LineEndingActionState.COMPLETED, count=total)
 
 
 def _refresh_action(plan: _RepositoryPlan) -> LineEndingActionResult:
-    """Refresh stale stat data of paths that show as modified with no content change.
-
-    Only stat data changes: a path whose content really differs stays modified.
-    """
-    root = plan.repository.root
-    error = _reset_index_stat(root, plan.phantom_paths)
-    if error is None:
-        _output, error = _git_output(
-            root,
-            ("-c", "core.fsmonitor=false", "update-index", "-q", "--unmerged", "--refresh"),
-            timeout=300,
-        )
+    """Refresh stale stat data of paths that show as modified with no content change."""
+    error = _clear_index_stat_cache(plan.repository.root, plan.phantom_paths, refresh=True)
     state = LineEndingActionState.COMPLETED if error is None else LineEndingActionState.FAILED
     return _action(
         LineEndingActionKind.REFRESH_INDEX, state, count=len(plan.phantom_paths), detail=error
@@ -1255,14 +937,8 @@ def _refresh_action(plan: _RepositoryPlan) -> LineEndingActionResult:
 
 
 def _repair_settings_actions(plan: _RepositoryPlan) -> tuple[LineEndingActionResult, ...]:
-    """Apply the settings-only subset of a repair and leave the rest planned.
-
-    The ``core.autocrlf`` pin never rewrites a tracked file, but on a tree that
-    already holds CRLF checkouts it would make Git report phantom modifications
-    without normalizing anything, so it waits for a full repair there. Every
-    other action is reported as planned.
-    """
-    crlf_present = bool(plan.crlf_paths)
+    """Apply the settings-only subset of a repair and leave the rest planned."""
+    crlf_present = bool(plan.crlf_entries)
     actions: list[LineEndingActionResult] = []
     for planned in _planned_actions(plan):
         if planned.kind is LineEndingActionKind.PIN_AUTOCRLF and not crlf_present:
@@ -1273,18 +949,10 @@ def _repair_settings_actions(plan: _RepositoryPlan) -> tuple[LineEndingActionRes
 
 
 def _repair_actions(plan: _RepositoryPlan) -> tuple[LineEndingActionResult, ...]:
-    """Normalize CRLF checkouts first; flip ``core.autocrlf`` only once none are left.
-
-    Pinning ``core.autocrlf=false`` over a CRLF checkout that stays (a refused or
-    failed normalization) makes Git report every such file as modified, and
-    nothing masks that now that Booley writes no ``.gitattributes`` rule. The pin
-    stays planned there, as in a settings-only repair, until a later run
-    normalizes the files. A repository whose local ``core.autocrlf`` is already
-    ``false`` has nothing to flip, so a ``core.eol`` pin still applies.
-    """
+    """Normalize CRLF checkouts first; flip ``core.autocrlf`` only once none are left."""
     actions: list[LineEndingActionResult] = []
     normalized: LineEndingActionResult | None = None
-    if plan.crlf_paths:
+    if plan.crlf_entries:
         normalized = _normalize_action(plan)
         actions.append(normalized)
     if _pin_needed(plan):
@@ -1299,18 +967,21 @@ def _repair_actions(plan: _RepositoryPlan) -> tuple[LineEndingActionResult, ...]
             if withheld
             else _pin_line_ending_config(plan)
         )
-    if not plan.crlf_paths and plan.phantom_paths:
+    if not plan.crlf_entries and plan.phantom_paths:
         actions.append(_refresh_action(plan))
     return tuple(actions)
 
 
 def _repair_repository(
     repository: LineEndingRepository,
-    baseline_clean: bool | None = None,
     *,
+    has_baseline: bool = False,
+    baseline_clean: bool | None = None,
     settings_only: bool = False,
 ) -> RepositoryLineEndingReport:
-    plan, initial_observations = _plan_repository(repository, baseline_clean)
+    plan, initial_observations = _plan_repository(
+        repository, has_baseline=has_baseline, baseline_clean=baseline_clean
+    )
     if plan is None:
         return RepositoryLineEndingReport(
             repository, LineEndingStatus.UNSAFE, initial_observations, ()
@@ -1328,14 +999,7 @@ def _repair_repository(
 def sample_worktree_cleanliness(
     project_root: Path, booley_dir: Path | None = None
 ) -> dict[Path, bool | None]:
-    """Record whether each RTL or Booley Directory's repository is clean before init writes anything.
-
-    Init itself edits tracked files in the Booley Directory (for example the ``[agent]``
-    selection in ``booley.toml``) before the line-ending repair runs. Those LF
-    edits are Booley's own, not user work, so the repair judges "uncommitted
-    changes" against this pre-write baseline. A repository dirty here still
-    refuses normalization. None = Git could not answer for that repository.
-    """
+    """Record whether each RTL or Booley Directory's repository is clean before init writes anything."""
     discovery = discover_line_ending_repositories(project_root, booley_dir)
     return {
         repository.root: _worktree_is_clean(repository.root)
@@ -1350,12 +1014,7 @@ def reconcile_project_line_endings(
     mode: LineEndingMode,
     clean_baseline: Mapping[Path, bool | None] | None = None,
 ) -> LineEndingReport:
-    """Inspect or reconcile every distinct repository supplying Project files.
-
-    ``clean_baseline`` comes from :func:`sample_worktree_cleanliness` taken
-    before the caller wrote files in the Booley Directory. Repair uses it instead of the
-    current ``git status`` for each repository it covers.
-    """
+    """Inspect or reconcile every distinct repository supplying Project files."""
     discovery = discover_line_ending_repositories(project_root, booley_dir)
     if not discovery.repositories and not discovery.failures:
         return LineEndingReport(LineEndingStatus.NOT_APPLICABLE, (), ())
@@ -1365,7 +1024,8 @@ def reconcile_project_line_endings(
         if mode is LineEndingMode.INSPECT
         else _repair_repository(
             repository,
-            baseline.get(repository.root),
+            has_baseline=repository.root in baseline,
+            baseline_clean=baseline.get(repository.root),
             settings_only=mode is LineEndingMode.REPAIR_SETTINGS,
         )
         for repository in discovery.repositories
