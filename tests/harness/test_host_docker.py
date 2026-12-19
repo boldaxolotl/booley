@@ -1,4 +1,4 @@
-"""Tests for the Sandbox Docker probes (ADR 0018).
+"""Tests for the Sandbox Docker probes.
 
 The Docker CLI is the shared fake program, so these run without Docker installed.
 The last two tests run real processes through `run_docker`, the CLI boundary itself.

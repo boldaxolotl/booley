@@ -148,7 +148,7 @@ def _answer_git(
     answer("-C", "config", "core.autocrlf", stdout=b"false\n")
     answer("-C", "ls-files", "--eol")
     answer("-C", "status")
-    # Healthy default: the ADR 0028 worktree prune guard is set.
+    # Healthy default: the worktree prune guard is set.
     answer("config", "gc.worktreePruneExpire", stdout=b"never\n")
     answer("config", "worktree.useRelativePaths", stdout=b"true\n")
     answer("config", "extensions.relativeWorktrees", returncode=1)
@@ -184,7 +184,7 @@ def _other_command(cmd, runtime_booley_version: str):  # noqa: PLR0911 - command
         # Strict image listings reject stray output.
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
     if cmd[1:3] == ["image", "inspect"] and "{{json .Config.Env}}" in cmd:
-        # Healthy default: the sandbox image bakes the ADR 0028 runtime marker.
+        # Healthy default: the sandbox image bakes the runtime marker.
         return subprocess.CompletedProcess(cmd, 0, stdout='["BOOLEY_CONTAINER=1"]\n', stderr="")
     if cmd[1:3] == ["image", "inspect"] and "--format" in cmd:
         return subprocess.CompletedProcess(cmd, 0, stdout='"2099-01-01T00:00:00Z"\n', stderr="")
