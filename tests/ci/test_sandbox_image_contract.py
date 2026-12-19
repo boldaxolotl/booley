@@ -26,6 +26,7 @@ from booley.runtime.images import docker_base_contract
 
 _ROOT = Path(__file__).parents[2]
 _WORKFLOWS = _ROOT / ".github/workflows"
+_SUBSTRATE_ACTION = "./.github/actions/build-standard-substrate"
 # The only workflows that push an image or run `imagetools create`.
 _PUBLISH_WORKFLOWS = ("docker-publish.yml", "docker-base-publish.yml", "riscv-tooling-publish.yml")
 # The command that checks the built image before its tag is promoted.
@@ -42,10 +43,27 @@ def _workflow(name: str) -> dict[str, Any]:
     return loaded
 
 
+def _action_steps(uses: str) -> list[dict[str, Any]]:
+    path = _ROOT / uses / "action.yml"
+    steps: list[dict[str, Any]] = yaml.safe_load(path.read_text(encoding="utf-8"))["runs"]["steps"]
+    return steps
+
+
+def _expanded(step: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yield the step, or the steps of the local composite action it calls."""
+    uses = str(step.get("uses", ""))
+    if not uses.startswith("./.github/actions/"):
+        yield step
+        return
+    for inner in _action_steps(uses):
+        yield from _expanded(inner)
+
+
 def _steps(workflow: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
     for job, body in workflow["jobs"].items():
         for step in body.get("steps") or []:
-            yield job, step
+            for inner in _expanded(step):
+                yield job, inner
 
 
 def _pushes_image(step: dict[str, Any]) -> bool:
@@ -300,6 +318,21 @@ def test_shared_docker_cache_is_written_only_from_main() -> None:
                 # The expression yields nothing on any other run.
                 assert re.search(r"\|\| ''\s*\}\}$", expression), name
     assert writers
+    # Only bwave-smoke opts the shared action's substrate build into that write.
+    opted_in = {
+        (name, job): step["with"]["write-cache"]
+        for name, workflow in _pull_request_workflows()
+        for job, body in workflow["jobs"].items()
+        for step in body.get("steps") or []
+        if "write-cache" in (step.get("with") or {})
+    }
+    assert opted_in == {("test.yml", "bwave-smoke"): "true"}
+    gated = [
+        str(step["with"]["cache-to"])
+        for step in _action_steps(_SUBSTRATE_ACTION)
+        if "cache-to" in (step.get("with") or {})
+    ]
+    assert gated and all("inputs.write-cache == 'true' &&" in value for value in gated)
     for _job, step in _steps(_workflow("docker-publish.yml")):
         assert "cache-to" not in (step.get("with") or {})
 
@@ -428,15 +461,14 @@ fi
 echo "error: $FAKE_RESOLVER" >&2
 exit 2
 """
-_SELECTION_CALLERS = (
-    ("test.yml", "bwave-smoke", "Select compatible stable runtime base"),
-    ("test.yml", "riscv-image", "Select compatible stable runtime base"),
-    ("picorv32-demo.yml", "base-plan", "Select compatible stable runtime base"),
-    ("picorv32-demo.yml", "demo-contract", "Select compatible stable runtime base"),
-)
-
-
 _PUBLISHED = "ghcr.io/acme/base:main"
+
+
+def _selection_steps() -> list[tuple[str, dict[str, Any]]]:
+    """Every CI step that runs the stable-base selection, with where it lives."""
+    name = "Select compatible stable runtime base"
+    action = next(step for step in _action_steps(_SUBSTRATE_ACTION) if step.get("name") == name)
+    return [("action", action), ("base-plan", _named_step("picorv32-demo.yml", "base-plan", name))]
 
 
 def _run_selection(
@@ -482,13 +514,12 @@ def test_stable_base_selection(tmp_path: Path) -> None:
     """
     notice = f"::notice title=Stable runtime base built locally::{_PUBLISHED}"
     cases = 0
-    for workflow, job, name in _SELECTION_CALLERS:
-        step = _named_step(workflow, job, name)
+    for caller, step in _selection_steps():
         for flag in (None, "false"):
             env = {"PUBLISHED_BASE": _PUBLISHED, **({"BUILD_STABLE_BASE": flag} if flag else {})}
             for resolver in ("match", "label mismatch", "registry error"):
                 cases += 1
-                where = f"{workflow} {job} {flag} {resolver}"
+                where = f"{caller} {flag} {resolver}"
                 status, lines, log = _run_selection(tmp_path / str(cases), step, resolver, env)
                 assert status == 0, f"{where}: {log}"
                 if resolver == "match":
@@ -587,14 +618,14 @@ def test_consumers_probe_contract_tag_before_main(
         case == "fallback-main",
         case == "contract-mismatch",
     )
-    for wf, job, name in _SELECTION_CALLERS[:3]:
-        step = _named_step(wf, job, name)
-        rc, lines, refs = _run_step(tmp_path, docker, step, {"PUBLISHED_BASE": m_ref}, job)
+    callers = _selection_steps()
+    for caller, step in callers:
+        rc, lines, refs = _run_step(tmp_path, docker, step, {"PUBLISHED_BASE": m_ref}, caller)
         assert rc == 0 and refs[0] == c_ref and (m_ref in refs) is fb
         ok = f"image={repo}@{want}" in lines and "build=false" in lines
         assert lines == ["build=true", "image=booley-runtime-base:ci"] if bad else ok
     if case == "contract-hit":
-        demo = _named_step(*_SELECTION_CALLERS[3])
+        demo = dict(callers)["action"]  # the demo passes base-plan's digest reference
         rc, lines, refs = _run_step(tmp_path, docker, demo, {"PUBLISHED_BASE": d_ref}, "demo")
         assert rc == 0 and refs[0] == d_ref and c_ref not in refs and f"image={d_ref}" in lines
     for wf, job in (
