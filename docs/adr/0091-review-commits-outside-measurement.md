@@ -130,4 +130,4 @@ local only.
   Attaching the Review Report to a pull request is left as a possible later
   enhancement.
 - **The user docs** published when the `reviewed-commits` Feature Flag is
-  deleted state these limits.
+  deleted must state these limits.
