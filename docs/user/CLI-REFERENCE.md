@@ -201,8 +201,8 @@ that Booley hasn't set up yet.
 
 ## Options
 
-Every public command's user options, as `--help` prints them; `-C`/`--project` is in
-[Selecting a Project](#selecting-a-project).
+Every public command's user options, as `--help` prints them;
+`-C`/`--project` is in [Selecting a Project](#selecting-a-project).
 
 <!-- BEGIN GENERATED: cli-options -->
 ### `booley`
