@@ -5,14 +5,11 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-import tempfile
 import tomllib
-from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
-from uuid import uuid4
 
 from booley.core import docker_cli
 from booley.core.booley_dir import BooleyPaths
@@ -39,7 +36,7 @@ from booley.runtime.images.image_build_contracts import (
 )
 from booley.runtime.images.image_contract import (
     IMAGE_SCHEMA,
-    LABEL_IMAGE_PARENT_ID,
+    LABEL_IMAGE_INPUT_HASH,
     LABEL_IMAGE_SCHEMA,
     ImageContractError,
     ImageContractMetadata,
@@ -48,12 +45,14 @@ from booley.runtime.images.image_contract import (
     OwnershipKind,
     ParentIdKind,
     SandboxFlavor,
+    build_contract_labels,
     classify_configured_image,
     collect_context_digests,
     compute_input_hash,
     decode_image_contract,
     packaged_layer_inputs,
     repo_layer_inputs,
+    validate_layer_inputs,
 )
 from booley.runtime.images.image_identity import ImageMetadata
 from booley.runtime.images.image_provenance import (
@@ -63,7 +62,6 @@ from booley.runtime.images.image_provenance import (
     LABEL_WHEEL_SHA256,
     LABEL_WHEEL_SOURCE_FINGERPRINT,
     is_local_image_id,
-    normalize_registry_digest,
 )
 from booley.runtime.paths import docker_data_dir
 from booley.runtime.platform_paths import run_captured_bounded
@@ -201,6 +199,7 @@ class PlanStep:
     reason: Diagnostic
     source_reference: str | None = None
     source_image_id: str | None = None
+    expected_inputs: LayerInputs | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,37 +211,7 @@ class LifecyclePlan:
     selected_reference: str
     project_root: Path | None  # None marks the host plan
     acquisition_policy: ArtifactPolicy = ArtifactPolicy.LOCAL_ONLY
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedImage:
-    """Verified transaction-scoped artifact and its realized ancestry.
-
-    ``source_reference`` is the reference or image ID it was staged or reused as.
-    """
-
-    reference: str
-    source_reference: str
-    image_id: str
-    parent_artifact: str | None
-    wheel_sha256: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class TagSnapshot:
-    """Managed tag identity captured before transaction commit."""
-
-    reference: str
-    image_id: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedConvergence:
-    """Staged or reused images, verified, not yet adopted onto managed tags."""
-
-    plan: LifecyclePlan
-    candidates: tuple[PreparedImage, ...]
-    prior_tags: tuple[TagSnapshot, ...]
+    source_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -268,8 +237,6 @@ class DockerPort(Protocol):
 
     def inspect(self, image: str) -> ImageMetadata | None: ...
 
-    def repo_digests(self, image: str) -> tuple[str, ...]: ...
-
     def image_references(self) -> tuple[ImageReference, ...]: ...
 
     def container_image_ids(self) -> frozenset[str]: ...
@@ -279,23 +246,23 @@ class DockerPort(Protocol):
     def remove_tag(self, image: str) -> None: ...
 
 
-class TransactionBuildPort(Protocol):
-    """Role-aware builder: ``prepare`` stages via ``--iidfile`` and returns an inspectable image ID.
+class BuildPort(Protocol):
+    """Role-aware builder: ``build`` builds and tags ``node.reference`` directly.
 
-    When the daemon indexes an untagged staged image by its manifest digest rather than the
-    ``--iidfile`` config digest, ``prepare`` resolves the inspectable daemon image ID from build
-    metadata. A pull or runtime-base acquisition returns a reference instead. It never writes a
-    managed tag.
+    A release pull returns the pulled registry tag so lifecycle can verify it before
+    tagging ``node.reference``.
     """
 
     source_root: Path | None
 
-    def prepare(self, node: ImageNode, *, parent_reference: str | None, iidfile: Path) -> str: ...
-
-
-def _is_transaction_tag(reference: str) -> bool:
-    """True for a transient ``:parent`` tag held in memory during one transaction."""
-    return reference.startswith("booley-lifecycle-") and reference.endswith(":parent")
+    def build(
+        self,
+        node: ImageNode,
+        *,
+        parent_reference: str | None,
+        parent_id: str | None,
+        contract_labels: tuple[tuple[str, str], ...],
+    ) -> str: ...
 
 
 def _expected_version() -> str:
@@ -745,13 +712,46 @@ def _hybrid_release_graph(
 def _planned_reason(
     node: ImageNode, docker: DockerPort, *, parent_invalid: bool
 ) -> Diagnostic | None:
+    reason, _meta, _inputs, _hash = _inspect_planned_node(
+        node, docker, parent_invalid=parent_invalid, source_root=_planning_source_root()
+    )
+    return reason
+
+
+def _inspect_planned_node(
+    node: ImageNode,
+    docker: DockerPort,
+    *,
+    parent_invalid: bool,
+    source_root: Path | None,
+    cached_inputs: LayerInputs | None = None,
+    cached_hash: str | None = None,
+) -> tuple[Diagnostic | None, ImageMetadata | None, LayerInputs | None, str | None]:
     metadata = docker.inspect(node.reference)
     if metadata is None:
-        return Diagnostic("missing", "managed artifact is missing")
+        return (
+            Diagnostic("missing", "managed artifact is missing"),
+            None,
+            cached_inputs,
+            cached_hash,
+        )
     if parent_invalid:
-        return Diagnostic("parent-changed", "a selected ancestor must be replaced")
+        return (
+            Diagnostic("parent-changed", "a selected ancestor must be replaced"),
+            metadata,
+            cached_inputs,
+            cached_hash,
+        )
     parent = docker.inspect(node.parent) if node.parent is not None else None
-    return _contract_reason(node, metadata, parent, source_root=_planning_source_root())
+    reason, inputs, input_hash = _contract_reason_with_inputs(
+        node,
+        metadata,
+        parent,
+        source_root=source_root,
+        cached_inputs=cached_inputs,
+        cached_hash=cached_hash,
+    )
+    return reason, metadata, inputs, input_hash
 
 
 def _planning_source_root() -> Path | None:
@@ -760,32 +760,43 @@ def _planning_source_root() -> Path | None:
     return booley.version_attribution.source_root
 
 
-def _contract_reason(
+def _contract_reason_with_inputs(
     node: ImageNode,
     metadata: ImageMetadata,
     parent: ImageMetadata | None,
     *,
     source_root: Path | None,
-) -> Diagnostic | None:
+    cached_inputs: LayerInputs | None = None,
+    cached_hash: str | None = None,
+) -> tuple[Diagnostic | None, LayerInputs | None, str | None]:
     """Decide currency from schema ``"1"``, the input hash, the parent ID, and retained metadata."""
     if metadata.label(LABEL_IMAGE_SCHEMA) != IMAGE_SCHEMA:
-        return Diagnostic(
-            "legacy-migration",
-            "image predates the schema-1 Sandbox Image contract (older provenance labels); "
-            "it will be rebuilt",
+        return (
+            Diagnostic(
+                "legacy-migration",
+                "image predates the schema-1 Sandbox Image contract (older provenance labels); "
+                "it will be rebuilt",
+            ),
+            cached_inputs,
+            cached_hash,
         )
     assert node.role is not None
     try:
         decoded = decode_image_contract(metadata, layer=ImageLayer(node.role.value))
     except ImageContractError as exc:
-        return Diagnostic("inputs-changed", f"invalid schema-1 contract: {exc}")
-    return (
-        _parent_id_reason(node, decoded, parent)
-        or _flavor_reason(node, metadata, decoded)
-        or _input_hash_reason(node, decoded, parent, source_root)
-        or _retained_reason(node, decoded)
-        or _descent_reason(parent, metadata)
+        return (
+            Diagnostic("inputs-changed", f"invalid schema-1 contract: {exc}"),
+            cached_inputs,
+            cached_hash,
+        )
+    early = _parent_id_reason(node, decoded, parent) or _flavor_reason(node, metadata, decoded)
+    if early is not None:
+        return early, cached_inputs, cached_hash
+    hash_reason, inputs, input_hash = _input_hash_reason(
+        node, decoded, parent, source_root, cached_inputs=cached_inputs, cached_hash=cached_hash
     )
+    reason = hash_reason or _retained_reason(node, decoded) or _descent_reason(parent, metadata)
+    return reason, inputs, input_hash
 
 
 def _parent_id_reason(
@@ -822,13 +833,30 @@ def _input_hash_reason(
     decoded: ImageContractMetadata,
     parent: ImageMetadata | None,
     source_root: Path | None,
-) -> Diagnostic | None:
-    expected = expected_layer_inputs(
-        node, parent.image_id if parent is not None else None, source_root=source_root
+    *,
+    cached_inputs: LayerInputs | None = None,
+    cached_hash: str | None = None,
+) -> tuple[Diagnostic | None, LayerInputs | None, str | None]:
+    if cached_hash is not None:
+        reason = (
+            Diagnostic("inputs-changed", "layer build inputs changed")
+            if decoded.input_hash != cached_hash
+            else None
+        )
+        return reason, cached_inputs, cached_hash
+    expected = (
+        cached_inputs
+        if cached_inputs is not None
+        else expected_layer_inputs(
+            node, parent.image_id if parent is not None else None, source_root=source_root
+        )
     )
-    if expected is not None and decoded.input_hash != compute_input_hash(expected):
-        return Diagnostic("inputs-changed", "layer build inputs changed")
-    return None
+    if expected is None:
+        return None, None, None
+    expected_hash = compute_input_hash(expected)
+    if decoded.input_hash != expected_hash:
+        return Diagnostic("inputs-changed", "layer build inputs changed"), expected, expected_hash
+    return None, expected, expected_hash
 
 
 def _retained_reason(node: ImageNode, decoded: ImageContractMetadata) -> Diagnostic | None:
@@ -881,7 +909,7 @@ def expected_layer_inputs(
             )
         elif role in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:
             inputs = _project_layer_inputs(node, parent_id)
-            compute_input_hash(inputs)
+            validate_layer_inputs(inputs)
         elif role is ImageRole.RUNTIME_BASE and source_root is not None:
             inputs = repo_layer_inputs(source_root, ImageLayer.RUNTIME_BASE)
         elif (
@@ -953,16 +981,17 @@ def plan(
         raise TypeError("incremental planning requires a ProjectImageScope or HostImageScope")
     root = scope.project_root.resolve()
     selected = _selected_reference(root)
+    source_root = _planning_source_root()
     nodes = _planned_nodes(root, selected, resolved_docker, artifact_policy)
-    steps = _plan_steps(nodes, resolved_docker, intent)
-    return LifecyclePlan(nodes, steps, selected, root, artifact_policy)
+    steps = _plan_steps(nodes, resolved_docker, intent, source_root=source_root)
+    return LifecyclePlan(nodes, steps, selected, root, artifact_policy, source_root=source_root)
 
 
 def _plan_host(docker: DockerPort, intent: Intent, policy: ArtifactPolicy) -> LifecyclePlan:
     nodes = _host_graph(policy)
-    return LifecyclePlan(
-        nodes, _plan_steps(nodes, docker, intent, owns_runtime_base=True), BASE_IMAGE, None, policy
-    )
+    source_root = _planning_source_root()
+    steps = _plan_steps(nodes, docker, intent, owns_runtime_base=True, source_root=source_root)
+    return LifecyclePlan(nodes, steps, BASE_IMAGE, None, policy, source_root=source_root)
 
 
 def _planned_nodes(
@@ -1019,47 +1048,101 @@ def _plan_action(node: ImageNode) -> PlanAction:
     return PlanAction.BUILD
 
 
+def _host_reference_for_node(node: ImageNode, parent_role: ImageRole | None) -> str | None:
+    """Return the single fixed host-owned tag a Project node may reuse, or ``None``."""
+    candidate: str | None = None
+    if node.role is ImageRole.STANDARD_SUBSTRATE:
+        candidate = STANDARD_SUBSTRATE_IMAGE
+    elif node.role is ImageRole.RISCV_SUBSTRATE:
+        candidate = RISCV_SUBSTRATE_IMAGE
+    elif node.role is ImageRole.WHEEL_OVERLAY:
+        if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
+            candidate = node.published_reference
+        elif parent_role is not ImageRole.PROJECT_SUBSTRATE:
+            candidate = (
+                "booley-sandbox-riscv" if node.flavor is SandboxFlavor.RISCV else BASE_IMAGE
+            )
+    return candidate if candidate and candidate != node.reference else None
+
+
+def _plan_single_node(
+    node: ImageNode,
+    parent_role: ImageRole | None,
+    docker: DockerPort,
+    intent: Intent,
+    *,
+    invalid: bool,
+    owns_runtime_base: bool,
+    sources: dict[str, str],
+    source_root: Path | None,
+) -> tuple[PlanStep, bool]:
+    assert node.role is not None
+    if node.role is ImageRole.EXTERNAL:
+        return _external_step(node, docker), invalid
+    if intent is Intent.REFRESH and (node.role is not ImageRole.RUNTIME_BASE or owns_runtime_base):
+        reason = Diagnostic("refresh", "explicit refresh requested")
+        return PlanStep(node.reference, node.role, _plan_action(node), reason), True
+    parent_ref = sources.get(node.parent, node.parent) if node.parent is not None else None
+    observed = replace(node, parent=parent_ref)
+    reason, metadata, inputs, input_hash = _inspect_planned_node(
+        observed, docker, parent_invalid=invalid, source_root=source_root
+    )
+    if node.role is ImageRole.RUNTIME_BASE and not owns_runtime_base and reason is not None:
+        raise ImageLifecycleError(
+            f"Host runtime base {node.reference!r} is missing or stale ({reason.message}); "
+            "run `booley bootstrap --update` on the host before retrying Project initialization"
+        )
+    if reason is not None and not invalid and intent is not Intent.REFRESH:
+        host_ref = _host_reference_for_node(node, parent_role)
+        if host_ref is not None:
+            host_reason, host_meta, inputs, input_hash = _inspect_planned_node(
+                replace(observed, reference=host_ref),
+                docker,
+                parent_invalid=False,
+                source_root=source_root,
+                cached_inputs=inputs,
+                cached_hash=input_hash,
+            )
+            if host_reason is None and host_meta is not None:
+                sources[node.reference] = host_ref
+                return _reuse_step(node, host_meta.image_id, host_ref), False
+    if reason is None and metadata is not None:
+        return _reuse_step(node, metadata.image_id), False
+    assert reason is not None
+    return PlanStep(
+        node.reference, node.role, _plan_action(node), reason, expected_inputs=inputs
+    ), True
+
+
 def _plan_steps(
     nodes: tuple[ImageNode, ...],
     docker: DockerPort,
     intent: Intent,
     *,
     owns_runtime_base: bool = False,
+    source_root: Path | None = None,
 ) -> tuple[PlanStep, ...]:
     invalid = False
     steps: list[PlanStep] = []
     sources: dict[str, str] = {}
+    roles_by_ref = {node.reference: node.role for node in nodes}
     for node in nodes:
-        assert node.role is not None
-        if node.role is ImageRole.EXTERNAL:
-            steps.append(_external_step(node, docker))
-            continue
-        parent = sources.get(node.parent, node.parent) if node.parent is not None else None
-        observed = replace(node, parent=parent)
-        reason = _planned_reason(observed, docker, parent_invalid=invalid)
-        if node.role is ImageRole.RUNTIME_BASE and not owns_runtime_base:
-            if reason is not None:
-                raise ImageLifecycleError(
-                    f"Host runtime base {node.reference!r} is missing or stale ({reason.message}); "
-                    "run `booley bootstrap --update` on the host before retrying Project initialization"
-                )
-        elif intent is Intent.REFRESH:
-            reason = Diagnostic("refresh", "explicit refresh requested")
-        if reason is not None and not invalid and intent is not Intent.REFRESH:
-            reusable = _compatible_reference(observed, docker)
-            if reusable is not None:
-                sources[node.reference] = reusable
-                steps.append(_reuse_step(node, docker, reusable))
-                continue
-        if reason is None:
-            steps.append(_reuse_step(node, docker))
-            continue
-        invalid = True
-        steps.append(PlanStep(node.reference, node.role, _plan_action(node), reason))
+        parent_role = roles_by_ref.get(node.parent) if node.parent is not None else None
+        step, invalid = _plan_single_node(
+            node,
+            parent_role,
+            docker,
+            intent,
+            invalid=invalid,
+            owns_runtime_base=owns_runtime_base,
+            sources=sources,
+            source_root=source_root,
+        )
+        steps.append(step)
     return tuple(steps)
 
 
-def _reuse_step(node: ImageNode, docker: DockerPort, source: str | None = None) -> PlanStep:
+def _reuse_step(node: ImageNode, image_id: str, source: str | None = None) -> PlanStep:
     assert node.role is not None
     return PlanStep(
         node.reference,
@@ -1067,301 +1150,159 @@ def _reuse_step(node: ImageNode, docker: DockerPort, source: str | None = None) 
         PlanAction.REUSE,
         Diagnostic("current", "verified compatible immutable artifact"),
         source,
-        source_image_id=docker.image_id(source or node.reference),
+        source_image_id=image_id,
     )
 
 
-def _compatible_reference(node, docker):
-    for artifact in sorted(docker.image_references(), key=lambda row: row.reference):
-        if artifact.reference.startswith("booley-lifecycle-"):
-            continue
-        candidate = replace(node, reference=artifact.reference)
-        if _planned_reason(candidate, docker, parent_invalid=False) is None:
-            return artifact.reference
-    return None
-
-
-def _parent_tag(transaction_id: str, node: ImageNode) -> str:
-    role = node.role.value if node.role else "image"
-    return f"booley-lifecycle-{transaction_id}-{role}:parent"
-
-
-def _verify_prepared_image(
+def _expected_build_contract(
     node: ImageNode,
-    reference: str,
-    parent_artifact: str | None,
-    docker: DockerPort,
+    step: PlanStep,
+    parent_id: str | None,
     *,
     source_root: Path | None,
-) -> PreparedImage:
+    plan_source_root: Path | None,
+) -> tuple[str | None, tuple[tuple[str, str], ...]]:
+    if step.action is PlanAction.PULL:
+        return None, ()
+    if node.parent is not None and parent_id is None:
+        raise ImageLifecycleError(
+            f"could not resolve prepared parent {node.parent!r} for {node.reference}"
+        )
+    if step.expected_inputs is not None and source_root == plan_source_root:
+        inputs: LayerInputs | None = (
+            step.expected_inputs
+            if step.expected_inputs.parent_id == parent_id
+            else replace(step.expected_inputs, parent_id=parent_id)
+        )
+    else:
+        inputs = expected_layer_inputs(node, parent_id, source_root=source_root)
+    if inputs is None:
+        return None, ()
+    labels = build_contract_labels(inputs)
+    return labels[LABEL_IMAGE_INPUT_HASH], tuple(labels.items())
+
+
+def _verify_built_image(
+    node: ImageNode,
+    reference: str,
+    parent: ImageMetadata | None,
+    docker: DockerPort,
+    *,
+    expected_input_hash: str | None,
+    source_root: Path | None,
+) -> ImageMetadata:
     metadata = docker.inspect(reference)
     if metadata is None:
-        raise ImageLifecycleError(f"{node.reference}: staged image {reference} disappeared")
+        raise ImageLifecycleError(
+            f"{node.reference}: build produced no image ({reference} is missing)"
+        )
     wheel_sha256 = metadata.label(LABEL_WHEEL_SHA256)
     if node.role in {ImageRole.WHEEL_OVERLAY, ImageRole.PROJECT_OVERLAY} and not wheel_sha256:
-        raise ImageLifecycleError(f"prepared wheel overlay {reference!r} has no wheel SHA-256")
-    parent = docker.inspect(parent_artifact) if parent_artifact is not None else None
-    reason = _contract_reason(node, metadata, parent, source_root=source_root)
+        raise ImageLifecycleError(f"built wheel overlay {reference!r} has no wheel SHA-256")
+    reason, _inputs, _hash = _contract_reason_with_inputs(
+        node, metadata, parent, source_root=source_root, cached_hash=expected_input_hash
+    )
     if reason is not None:
         wrong = reason.message == _release_flavor_mismatch(node, metadata)
         kind = "is the wrong image" if wrong else "has invalid provenance"
         raise ImageLifecycleError(
-            f"{node.reference}: staged image {reference} {kind}: {reason.message}"
+            f"{node.reference}: built image {reference} {kind}: {reason.message}"
         )
-    if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
-        parent_artifact = metadata.label(LABEL_IMAGE_PARENT_ID)
-    return PreparedImage(
-        node.reference, reference, metadata.image_id, parent_artifact, wheel_sha256
-    )
+    return metadata
 
 
-def prepare(
-    lifecycle_plan: LifecyclePlan,
-    *,
-    docker: DockerPort | None = None,
-    builder: TransactionBuildPort,
-) -> PreparedConvergence:
-    """Acquire and verify candidates without changing any managed image tag."""
-    resolved_docker = docker or docker_adapter()
-    return _prepare_graph(lifecycle_plan, uuid4().hex, resolved_docker, builder)
-
-
-def _prepare_upstream(
-    lifecycle_plan: LifecyclePlan,
-    transaction_id: str,
-    resolved_docker: DockerPort,
-    resolved_builder: TransactionBuildPort,
-) -> list[PreparedImage]:
-    prepared: list[PreparedImage] = []
-    realized: dict[str, PreparedImage] = {}
-    transient_parents: dict[str, str] = {}
-    pulled: dict[str, str | None] = {}
-    parents = {node.parent for node in lifecycle_plan.nodes}
-    try:
-        for node, step in zip(lifecycle_plan.nodes, lifecycle_plan.steps, strict=True):
-            image = _prepare_node(
-                node,
-                step,
-                transaction_id,
-                realized,
-                resolved_docker,
-                resolved_builder,
-                transient_parents,
-                pulled,
-                is_parent=node.reference in parents,
-            )
-            prepared.append(image)
-            realized[node.reference] = image
-    except BaseException:
-        _release_transient_tags(
-            [*transient_parents, *pulled], resolved_docker, {**pulled, **transient_parents}
+def _execute_reuse_step(
+    node: ImageNode, step: PlanStep, docker: DockerPort
+) -> tuple[ImageMetadata, bool]:
+    source = step.source_reference or node.reference
+    metadata = docker.inspect(source)
+    if metadata is None:
+        if node.role is ImageRole.EXTERNAL:
+            raise ImageLifecycleError("selected external image disappeared before execution")
+        raise ImageLifecycleError(f"{node.reference}: reused image {source} disappeared")
+    if step.source_image_id is not None and metadata.image_id != step.source_image_id:
+        raise ImageLifecycleError(
+            f"{source} changed after planning: {step.source_image_id} -> {metadata.image_id}"
         )
-        raise
-    return prepared
+    if step.source_reference is not None and step.source_reference != node.reference:
+        docker.tag(metadata.image_id, node.reference)
+        return metadata, True
+    return metadata, False
 
 
-def _release_transient_tags(
-    references: Sequence[str], docker: DockerPort, expected: dict[str, str | None]
-) -> None:
-    """Check every transient tag's identity before any mutation, then release *references*."""
-    actual = {ref: docker.image_id(ref) for ref in references}
-    if any(image not in {None, expected.get(ref)} for ref, image in actual.items()):
-        raise ImageLifecycleError("transient reference changed before cleanup; preserved")
-    for reference in references:
-        if actual[reference] is not None:
-            docker.remove_tag(reference)
-
-
-def _prepare_graph(
-    lifecycle_plan: LifecyclePlan,
-    transaction_id: str,
-    resolved_docker: DockerPort,
-    resolved_builder: TransactionBuildPort,
-) -> PreparedConvergence:
-    prior_tags = tuple(
-        TagSnapshot(node.reference, resolved_docker.image_id(node.reference))
-        for node in lifecycle_plan.nodes
-        if node.role not in {ImageRole.RUNTIME_BASE, ImageRole.EXTERNAL}
-    )
-    prepared = _prepare_upstream(lifecycle_plan, transaction_id, resolved_docker, resolved_builder)
-    return PreparedConvergence(lifecycle_plan, tuple(prepared), prior_tags)
-
-
-def _build_untagged(
-    node: ImageNode, parent_reference: str | None, builder: TransactionBuildPort
-) -> str:
-    """Build *node* by ``--iidfile`` without persisting host ownership state."""
-    with tempfile.TemporaryDirectory(prefix="booley-image-id-") as directory:
-        return builder.prepare(
-            node, parent_reference=parent_reference, iidfile=Path(directory) / "iid"
-        )
-
-
-def _prepare_node(
+def _execute_step(
     node: ImageNode,
     step: PlanStep,
-    transaction_id: str,
-    realized: dict[str, PreparedImage],
+    realized: dict[str, ImageMetadata],
     docker: DockerPort,
-    builder: TransactionBuildPort,
-    transient_parents: dict[str, str],
-    pulled: dict[str, str | None],
+    builder: BuildPort,
     *,
-    is_parent: bool,
-) -> PreparedImage:
-    # A reused image was judged current by planning, so verify it by the same inputs.
-    root = builder.source_root if step.action is PlanAction.BUILD else _planning_source_root()
-    parent = realized.get(node.parent or "")
-    parent_reference = parent.source_reference if parent else node.parent
-    parent_artifact = (
-        parent.image_id if parent else docker.image_id(node.parent) if node.parent else None
-    )
+    plan_source_root: Path | None,
+) -> tuple[ImageMetadata, bool]:
     if step.action is PlanAction.REUSE:
-        source = step.source_reference or node.reference
-        if node.role is ImageRole.EXTERNAL:
-            identity = docker.image_id(source)
-            if identity is None:
-                raise ImageLifecycleError("selected external image disappeared before preparation")
-            return PreparedImage(node.reference, source, identity, None)
-        return _verify_prepared_image(node, source, parent_artifact, docker, source_root=root)
-    built = _build_untagged(node, parent_reference, builder)
-    if built != node.reference and not is_local_image_id(built):
-        pulled[built] = docker.image_id(built)  # a registry tag the pull made; failure releases it
-    staged = _verify_prepared_image(node, built, parent_artifact, docker, source_root=root)
-    if not (is_parent and is_local_image_id(built)):
-        return staged
-    # BuildKit cannot read an untagged parent, so a later build gets one in-memory transient tag.
-    # It stays until the run adopts or aborts: removing an image's last tag deletes the image.
-    tag = _parent_tag(transaction_id, node)
-    transient_parents[tag] = staged.image_id
-    docker.tag(staged.image_id, tag)
-    return replace(staged, source_reference=tag)
-
-
-def _graph_signature(nodes: tuple[ImageNode, ...]) -> list[tuple[object, ...]]:
-    return [(n.reference, n.role, n.parent, n.flavor, n.acquisition_policy) for n in nodes]
-
-
-def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> None:
-    """Revalidate inputs and every staged or reused image before external downtime."""
-    resolved_docker = docker or docker_adapter()
-    root = prepared.plan.project_root
-    if root is None:
-        nodes = _host_graph(prepared.plan.acquisition_policy)
-    else:
-        nodes = _planned_nodes(
-            root, _selected_reference(root), resolved_docker, prepared.plan.acquisition_policy
-        )
-    if len(nodes) != len(prepared.candidates) or _graph_signature(nodes) != _graph_signature(
-        prepared.plan.nodes
-    ):
-        raise ImageLifecycleError("image graph changed while candidates were being prepared")
-    realized: dict[str, PreparedImage] = {}
-    for node, step, image in zip(nodes, prepared.plan.steps, prepared.candidates, strict=True):
-        if step.source_image_id is not None:
-            current_id = resolved_docker.image_id(image.source_reference)
-            if step.source_image_id != image.image_id or current_id != step.source_image_id:
-                raise ImageLifecycleError(
-                    f"{image.source_reference} changed while candidates were being prepared: "
-                    f"{step.source_image_id} -> {current_id}"
-                )
-        _revalidate_image(node, image, realized, resolved_docker)
-        realized[node.reference] = image
-
-
-def _revalidate_image(
-    node: ImageNode, image: PreparedImage, realized: dict[str, PreparedImage], docker: DockerPort
-) -> None:
-    source = image.source_reference
-    # A bare image ID cannot be retagged; its disappearance is reported by the verification below.
-    if not is_local_image_id(source) and docker.image_id(source) != image.image_id:
-        raise ImageLifecycleError(f"{source} now names another image; nothing was adopted")
-    if node.role is ImageRole.EXTERNAL:
-        return
-    parent = realized.get(node.parent or "")
-    parent_id = (
-        parent.image_id if parent else docker.image_id(node.parent) if node.parent else None
+        return _execute_reuse_step(node, step, docker)
+    parent_meta = realized.get(node.parent) if node.parent is not None else None
+    if parent_meta is None and node.parent is not None:
+        parent_meta = docker.inspect(node.parent)
+    parent_id = parent_meta.image_id if parent_meta is not None else None
+    expected_hash, contract_labels = _expected_build_contract(
+        node, step, parent_id, source_root=builder.source_root, plan_source_root=plan_source_root
     )
-    _verify_prepared_image(
-        node, image.image_id, parent_id, docker, source_root=_planning_source_root()
+    built_ref = builder.build(
+        node, parent_reference=node.parent, parent_id=parent_id, contract_labels=contract_labels
     )
-
-
-def abort(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> None:
-    """Discard transaction references without disturbing managed tags."""
-    resolved_docker = docker or docker_adapter()
-    expected: dict[str, str | None] = {
-        image.source_reference: image.image_id
-        for image in prepared.candidates
-        if _is_transaction_tag(image.source_reference)
-    }
-    _release_transient_tags(list(expected), resolved_docker, expected)
-
-
-def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> LifecycleResult:
-    """Revalidate, then adopt each staged or reused image onto its managed tag in graph order."""
-    resolved_docker = docker or docker_adapter()
     try:
-        validate(prepared, docker=resolved_docker)
-    except ImageLifecycleError:
-        abort(prepared, docker=resolved_docker)
+        metadata = _verify_built_image(
+            node,
+            built_ref,
+            parent_meta,
+            docker,
+            expected_input_hash=expected_hash,
+            source_root=builder.source_root,
+        )
+    except BaseException:
+        if built_ref != node.reference and docker.image_id(built_ref) is not None:
+            docker.remove_tag(built_ref)
         raise
+    if built_ref != node.reference:
+        docker.tag(metadata.image_id, node.reference)
+    return metadata, True
+
+
+def execute(
+    lifecycle_plan: LifecyclePlan, *, docker: DockerPort | None = None, builder: BuildPort
+) -> LifecycleResult:
+    """Execute *lifecycle_plan* in dependency order using direct build-then-tag."""
+    resolved_docker = docker or docker_adapter()
+    realized: dict[str, ImageMetadata] = {}
     changed: list[str] = []
-    try:
-        for step, image in zip(prepared.plan.steps, prepared.candidates, strict=True):
-            if step.action is PlanAction.REUSE and image.source_reference == image.reference:
-                continue
-            resolved_docker.tag(image.image_id, image.reference)
-            if resolved_docker.image_id(image.reference) != image.image_id:
-                raise ImageLifecycleError(f"managed tag {image.reference!r} changed during commit")
-            changed.append(image.reference)
-    except BaseException as exc:
-        failures = _restore_prior_tags(
-            [(snapshot.reference, snapshot.image_id) for snapshot in prepared.prior_tags],
+    for node, step in zip(lifecycle_plan.nodes, lifecycle_plan.steps, strict=True):
+        metadata, did_change = _execute_step(
+            node,
+            step,
+            realized,
             resolved_docker,
+            builder,
+            plan_source_root=lifecycle_plan.source_root,
         )
-        if failures:
-            raise ImageLifecycleError(
-                "tag adoption failed and prior tags could not be restored: " + "; ".join(failures)
-            ) from exc
-        abort(prepared, docker=resolved_docker)
-        raise
-    final = prepared.candidates[-1]
-    abort(prepared, docker=resolved_docker)
+        realized[node.reference] = metadata
+        if did_change:
+            changed.append(node.reference)
+    final = realized[lifecycle_plan.selected_reference]
     result = LifecycleResult(
-        prepared.plan.selected_reference,
+        lifecycle_plan.selected_reference,
         final.image_id,
         Status.CHANGED if changed else Status.CURRENT,
         changed_images=tuple(changed),
-        payload_fingerprint=prepared.plan.nodes[-1].wheel_source_fingerprint,
-        wheel_source_fingerprint=prepared.plan.nodes[-1].wheel_source_fingerprint,
-        wheel_sha256=final.wheel_sha256,
+        payload_fingerprint=lifecycle_plan.nodes[-1].wheel_source_fingerprint,
+        wheel_source_fingerprint=lifecycle_plan.nodes[-1].wheel_source_fingerprint,
+        wheel_sha256=final.label(LABEL_WHEEL_SHA256),
     )
-    if prepared.plan.project_root is None:
+    if lifecycle_plan.project_root is None:
         return _with_cleanup(
             result, _reconcile_release_tag_cleanup(BASE_IMAGE, Intent.ENSURE, resolved_docker)
         )
     return result
-
-
-def _restore_prior_tags(priors: Sequence[tuple[str, str | None]], docker: DockerPort) -> list[str]:
-    """Restore tags in reverse order and return one message per failed reference.
-
-    Each pair is ``(reference, prior)`` where ``prior`` is the image ID the
-    reference pointed at before the transaction, or ``None`` when it did
-    not exist and must be untagged again.
-    """
-    failures = []
-    for reference, prior in reversed(priors):
-        try:
-            if prior is None:
-                if docker.image_id(reference) is not None:
-                    docker.remove_tag(reference)
-            else:
-                docker.tag(prior, reference)
-        except ImageLifecycleError as exc:
-            failures.append(f"{reference}: {exc}")
-    return failures
 
 
 def _published_release_repository(reference: str) -> str:
@@ -1427,15 +1368,14 @@ def _with_cleanup(result: LifecycleResult, cleanup: ImageCleanup) -> LifecycleRe
     return replace(result, status=status, cleanup=combined)
 
 
-def _step_adopts_tag(step: PlanStep) -> bool:
+def _step_reuses_host_tag(step: PlanStep) -> bool:
     return bool(step.source_reference) and step.source_reference != step.reference
 
 
 def _project_step_diagnostic(step: PlanStep) -> Diagnostic:
-    if _step_adopts_tag(step):
+    if _step_reuses_host_tag(step):
         return Diagnostic(
-            step.reason.code,
-            f"{step.reference}: would adopt the compatible image {step.source_reference}",
+            step.reason.code, f"{step.reference}: would reuse host image {step.source_reference}"
         )
     return step.reason
 
@@ -1447,7 +1387,7 @@ def planned_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> Lifecyc
     stale = tuple(
         step
         for step in lifecycle_plan.steps
-        if step.action is not PlanAction.REUSE or _step_adopts_tag(step)
+        if step.action is not PlanAction.REUSE or _step_reuses_host_tag(step)
     )
     external = lifecycle_plan.nodes[0].role is ImageRole.EXTERNAL
     metadata = docker.inspect(
@@ -1464,18 +1404,18 @@ def planned_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> Lifecyc
 
 
 def _planned_host_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> LifecycleResult:
-    """Name every reference a real host run builds or adopts, and the release tags it removes."""
+    """Name every reference a real host run builds or reuses, and the release tags it removes."""
     pending = tuple(
         Diagnostic(
             step.reason.code,
-            f"{step.reference}: would adopt the compatible image {step.source_reference}"
-            if _step_adopts_tag(step)
+            f"{step.reference}: would reuse host image {step.source_reference}"
+            if _step_reuses_host_tag(step)
             else f"{step.reference}: {step.reason.message}; would pull verified release"
             if step.action is PlanAction.PULL
             else f"{step.reference}: {step.reason.message}; would build locally",
         )
         for step in lifecycle_plan.steps
-        if step.action is not PlanAction.REUSE or _step_adopts_tag(step)
+        if step.action is not PlanAction.REUSE or _step_reuses_host_tag(step)
     )
     metadata = docker.inspect(lifecycle_plan.steps[-1].source_reference or BASE_IMAGE)
     result = LifecycleResult(
@@ -1500,35 +1440,6 @@ class _DockerCli:
             return image_inspection.inspect_image_metadata(image)
         except host_docker.ImageInspectError as exc:
             raise ImageLifecycleError(str(exc)) from exc
-
-    def repo_digests(self, image: str) -> tuple[str, ...]:
-        """Return normalized registry identities attached to a local image."""
-        try:
-            values = docker_cli.inspect_value(
-                _docker,
-                "image",
-                image,
-                timeout=15,
-                template="{{json .RepoDigests}}",
-                require=_repo_digest_values,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ImageLifecycleError(f"could not inspect Docker RepoDigests: {exc}") from exc
-        except docker_cli.InspectError as exc:
-            if exc.result is None:
-                raise ImageLifecycleError(
-                    f"Docker returned invalid RepoDigests for {image!r}: {exc.__cause__}"
-                ) from exc
-            detail = _failure_detail(exc.result)
-            if "no such image" in detail.lower():
-                return ()
-            raise ImageLifecycleError(
-                f"could not inspect Docker RepoDigests on {image!r}: {detail}"
-            ) from exc
-        normalized = tuple(normalize_registry_digest(value) for value in values)
-        if any(value is None for value in normalized):
-            raise ImageLifecycleError(f"Docker returned malformed RepoDigests for {image!r}")
-        return tuple(value for value in normalized if value is not None)
 
     def image_references(self) -> tuple[ImageReference, ...]:
         try:
@@ -1592,14 +1503,6 @@ def _docker(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
 
 def _failure_detail(result: subprocess.CompletedProcess[str]) -> str:
     return docker_cli.failure_detail(result, f"Docker exited {result.returncode}")
-
-
-def _repo_digest_values(value: object, *, field: str) -> list[str]:
-    if value is None:  # Docker prints null for an image with no registry identity
-        return []
-    if not is_str_list(value):
-        raise BoundaryError(f"{field} must be a list of strings, got {value!r}")
-    return value
 
 
 def _local_image_id(value: object, *, field: str) -> str:

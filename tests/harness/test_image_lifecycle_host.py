@@ -33,7 +33,7 @@ def test_recipe_write_never_follows_a_planted_link(
     monkeypatch.setattr(project_image, "is_managed_generated_file", lambda _path: True)
 
     with pytest.raises(lifecycle.ImageLifecycleError, match="symlink"):
-        build_execution.prepare_convergence(planned)
+        build_execution.execute_plan(planned)
 
     assert destination.read_text(encoding="utf-8") == "user file"
     assert recipe.readlink() == planted_target

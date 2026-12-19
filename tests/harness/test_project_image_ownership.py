@@ -9,14 +9,13 @@ import pytest
 
 from booley.config.sandbox import project_image_name
 from booley.runtime.images import image_lifecycle as lifecycle
-from booley.runtime.images.image_contract import LABEL_IMAGE_INPUT_HASH
+from booley.runtime.images.image_contract import LABEL_IMAGE_INPUT_HASH, LABEL_IMAGE_PARENT_ID
 from booley.runtime.images.image_identity import ImageMetadata
 from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.harness.test_image_lifecycle import (
     RISCV_ENVIRONMENT,
+    FakeBuilder,
     FakeDocker,
-    TransactionBuilder,
-    _install_planned_graph,
     _project,
     _stage_registry_candidate,
     _wire,
@@ -47,7 +46,7 @@ def test_local_project_requires_bootstrap_before_any_build(tmp_path, monkeypatch
     assert docker.mutations == []
 
 
-def test_refresh_reuses_base_and_snapshots_only_project_outputs(tmp_path, monkeypatch):
+def test_refresh_reuses_base_and_builds_only_project_outputs(tmp_path, monkeypatch):
     root = _project(tmp_path)
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
@@ -56,11 +55,9 @@ def test_refresh_reuses_base_and_snapshots_only_project_outputs(tmp_path, monkey
     )
     assert planned.steps[0].action is lifecycle.PlanAction.REUSE
     assert all(node.reference.startswith(project_image_name(root)) for node in planned.nodes[1:])
-    prepared = lifecycle.prepare(planned, docker=docker, builder=TransactionBuilder(docker))
-    assert lifecycle.STABLE_RUNTIME_BASE_IMAGE not in {
-        row.reference for row in prepared.prior_tags
-    }
-    assert all(row.reference.startswith(project_image_name(root)) for row in prepared.prior_tags)
+    result = lifecycle.execute(planned, docker=docker, builder=FakeBuilder(docker))
+    assert lifecycle.STABLE_RUNTIME_BASE_IMAGE not in result.changed_images
+    assert all(ref.startswith(project_image_name(root)) for ref in result.changed_images)
 
 
 @pytest.mark.parametrize("image", [None, "booley-sandbox", "booley-sandbox-riscv"])
@@ -76,8 +73,7 @@ def test_project_matrix_never_mutates_shared_tags(tmp_path, monkeypatch, image, 
         assert result.status is lifecycle.Status.STALE
         assert docker.mutations == []
     else:
-        prepared = lifecycle.prepare(planned, docker=docker, builder=TransactionBuilder(docker))
-        lifecycle.commit(prepared, docker=docker)
+        lifecycle.execute(planned, docker=docker, builder=FakeBuilder(docker))
     assert all(docker.images[ref] == value for ref, value in shared.items())
     assert not any(
         row[0] == "tag"
@@ -133,32 +129,27 @@ def test_mismatched_or_false_manual_parent_is_ignored(tmp_path, monkeypatch, cap
     assert recipe.read_text() == body
 
 
-@pytest.mark.parametrize("drift", ["before-prepare", "after-prepare"])
-def test_input_drift_aborts_commit_without_moving_managed_tags(tmp_path, monkeypatch, drift):
+def test_reused_host_tag_replacement_is_rejected_before_tagging(tmp_path, monkeypatch):
     root = _project(tmp_path)
     docker = FakeDocker({})
     _bootstrap_base(monkeypatch, docker)
+    host_plan = lifecycle.plan(lifecycle.HostImageScope(), docker=docker)
+    lifecycle.execute(host_plan, docker=docker, builder=FakeBuilder(docker))
     planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
-    managed = {node.reference: docker.image_id(node.reference) for node in planned.nodes}
+    assert planned.steps[-1].action is lifecycle.PlanAction.REUSE
+    assert planned.steps[-1].source_reference == lifecycle.BASE_IMAGE
 
-    def change_runtime_base():
-        old = docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE]
-        docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = (CHANGED_ID, old[1])
-        managed[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = CHANGED_ID
-
-    if drift == "before-prepare":
-        change_runtime_base()
-    prepared = lifecycle.prepare(planned, docker=docker, builder=TransactionBuilder(docker))
-    if drift == "after-prepare":
-        change_runtime_base()
+    old = docker.images[lifecycle.BASE_IMAGE]
+    docker.images[lifecycle.BASE_IMAGE] = (CHANGED_ID, old[1])
     docker.mutations.clear()
-    with pytest.raises(lifecycle.ImageLifecycleError, match="changed while candidates") as caught:
-        lifecycle.commit(prepared, docker=docker)
-    assert lifecycle.STABLE_RUNTIME_BASE_IMAGE in str(caught.value)
+    with pytest.raises(lifecycle.ImageLifecycleError, match="changed after planning") as caught:
+        lifecycle.execute(planned, docker=docker, builder=FakeBuilder(docker))
+    assert lifecycle.BASE_IMAGE in str(caught.value)
     assert CHANGED_ID in str(caught.value)
-    assert {ref: docker.image_id(ref) for ref in managed} == managed
-    assert not any(row[0] == "tag" and row[-1] in managed for row in docker.mutations)
-    assert not any(ref.startswith("booley-lifecycle-") for ref in docker.images)
+    assert docker.image_id(planned.selected_reference) is None
+    assert not any(
+        row[0] == "tag" and row[-1] == planned.selected_reference for row in docker.mutations
+    )
 
 
 def test_external_selection_does_not_require_local_base(tmp_path):
@@ -167,23 +158,6 @@ def test_external_selection_does_not_require_local_base(tmp_path):
     observed = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     assert lifecycle.planned_result(observed, docker).status is lifecycle.Status.EXTERNAL
     assert docker.mutations == []
-
-
-def test_other_project_compatible_artifact_is_reused_without_shared_retag(tmp_path, monkeypatch):
-    first = _project(tmp_path / "first")
-    second = _project(tmp_path / "second")
-    docker = FakeDocker({})
-    _bootstrap_base(monkeypatch, docker)
-    planned = lifecycle.plan(lifecycle.ProjectImageScope(first), docker=docker)
-    _install_planned_graph(docker, planned.nodes)
-    original = dict(docker.images)
-    other = lifecycle.plan(lifecycle.ProjectImageScope(second), docker=docker)
-    assert all(step.action is lifecycle.PlanAction.REUSE for step in other.steps)
-    builder = TransactionBuilder(docker)
-    prepared = lifecycle.prepare(other, docker=docker, builder=builder)
-    lifecycle.commit(prepared, docker=docker)
-    assert builder.built == []
-    assert all(docker.images[ref] == value for ref, value in original.items())
 
 
 def test_manual_final_scratch_cannot_claim_parent_with_labels(tmp_path, monkeypatch):
@@ -195,7 +169,7 @@ def test_manual_final_scratch_cannot_claim_parent_with_labels(tmp_path, monkeypa
     docker = SimpleNamespace(
         inspect=lambda ref: ImageMetadata(ref, f"sha256:{ref}", {}, {}, layers[ref])
     )
-    adapter = build_execution._IncrementalBuildAdapter(tmp_path, docker, verbose=False)
+    adapter = build_execution._ImageBuildAdapter(tmp_path, docker, verbose=False)
     with pytest.raises(lifecycle.ImageLifecycleError, match="does not descend"):
         adapter._verify_manual_ancestry("child", "parent")
 
@@ -238,74 +212,11 @@ def test_complete_release_adopts_two_private_outputs_without_runtime_base(
         observed = lifecycle.plan(
             lifecycle.ProjectImageScope(project), docker=docker, artifact_policy=policy
         )
-        prepared = lifecycle.prepare(observed, docker=docker, builder=TransactionBuilder(docker))
-        result = lifecycle.commit(prepared, docker=docker)
+        result = lifecycle.execute(observed, docker=docker, builder=FakeBuilder(docker))
         assert result.selected_reference == project_image_name(project)
         assert result.selected_id == RELEASE_ID
     assert docker.images[logical] == (RELEASE_ID, labels)
     assert lifecycle.STABLE_RUNTIME_BASE_IMAGE not in docker.images
-
-
-class FailedTagDocker(FakeDocker):
-    """FakeDocker whose ``tag`` onto ``fail`` raises (once, when ``once`` is set)."""
-
-    fail: str | None = None
-    once = False
-
-    def tag(self, source, target):
-        if target == self.fail:
-            if self.once:
-                self.fail = None
-            raise lifecycle.ImageLifecycleError("adoption failed")
-        super().tag(source, target)
-
-
-def test_failed_private_tag_commit_restores_private_outputs_only(tmp_path, monkeypatch):
-    root = _project(tmp_path)
-    docker = FailedTagDocker({})
-    _bootstrap_base(monkeypatch, docker)
-    planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
-    _install_planned_graph(docker, planned.nodes)
-    original = dict(docker.images)
-    for record in original.values():
-        docker.images[record[0]] = record
-    planned = lifecycle.plan(
-        lifecycle.ProjectImageScope(root), docker=docker, intent=lifecycle.Intent.REFRESH
-    )
-    prepared = lifecycle.prepare(planned, docker=docker, builder=TransactionBuilder(docker))
-    docker.fail = planned.selected_reference
-    docker.once = True  # restoring the prior tags must not fail again
-    docker.mutations.clear()
-    with pytest.raises(lifecycle.ImageLifecycleError, match="adoption failed"):
-        lifecycle.commit(prepared, docker=docker)
-    assert all(docker.images[ref] == value for ref, value in original.items())
-    assert not any(
-        row[0] == "tag" and row[-1] == lifecycle.STABLE_RUNTIME_BASE_IMAGE
-        for row in docker.mutations
-    )
-
-
-def test_failed_commit_untags_references_without_prior_image(tmp_path, monkeypatch):
-    root = _project(tmp_path)
-    docker = FailedTagDocker({})
-    _bootstrap_base(monkeypatch, docker)
-    planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
-    base_id = docker.image_id(lifecycle.STABLE_RUNTIME_BASE_IMAGE)
-    prepared = lifecycle.prepare(planned, docker=docker, builder=TransactionBuilder(docker))
-    docker.fail = planned.selected_reference
-    with pytest.raises(lifecycle.ImageLifecycleError, match="adoption failed"):
-        lifecycle.commit(prepared, docker=docker)
-    project_references = [
-        node.reference
-        for node in planned.nodes
-        if node.role is not lifecycle.ImageRole.RUNTIME_BASE
-    ]
-    assert all(docker.image_id(ref) is None for ref in project_references)
-    assert docker.image_id(lifecycle.STABLE_RUNTIME_BASE_IMAGE) == base_id
-    assert [
-        m[1] for m in docker.mutations if m[0] == "remove_tag" and m[1] in project_references
-    ] == (project_references[-2::-1])
-    assert not [ref for ref in docker.images if ref.startswith("booley-lifecycle-")]
 
 
 def test_stale_base_requires_bootstrap_and_is_never_repaired(tmp_path, monkeypatch):
@@ -366,7 +277,7 @@ def test_run_init_observes_bootstrap_only_and_fails_base_before_project_mutation
     else:
         monkeypatch.setattr(
             docker,
-            "image_id",
+            "inspect",
             lambda _image: (_ for _ in ()).throw(
                 lifecycle.ImageLifecycleError("Docker unavailable")
             ),
@@ -438,19 +349,19 @@ def test_external_node_preserves_layout_parent_provenance(tmp_path):
 
 
 # Private seam: the real adapter's context and ancestry checks run only inside a real `docker build`.
-class _PreservingDependencyBuilder(TransactionBuilder):
+class _PreservingDependencyBuilder(FakeBuilder):
     def __init__(self, root, docker, *, recipe_dir=None):
         super().__init__(docker)
         self.root = root
         self.directory = recipe_dir or root / ".booley/common/docker"
         self.docker_dir = self.directory
 
-    def prepare(self, node, **kwargs):
-        from booley.runtime.images.build_execution import _IncrementalBuildAdapter
+    def build(self, node, **kwargs):
+        from booley.runtime.images.build_execution import _ImageBuildAdapter
 
         directory = self.directory
         before = (directory / "requirements.txt").read_bytes()
-        adapter = _IncrementalBuildAdapter(self.root, self.docker, verbose=False)
+        adapter = _ImageBuildAdapter(self.root, self.docker, verbose=False)
         adapter._materialize_managed_project_recipe(node)
         if node.role in {
             lifecycle.ImageRole.PROJECT_SUBSTRATE,
@@ -465,7 +376,7 @@ class _PreservingDependencyBuilder(TransactionBuilder):
                     f"docker-image://{kwargs['parent_reference']}",
                 ),
             )
-        return super().prepare(node, **kwargs)
+        return super().build(node, **kwargs)
 
 
 @pytest.mark.parametrize("keep", [False, True])
@@ -497,15 +408,17 @@ def test_lone_user_requirements_build_and_remain_current(
     assert requirements.read_bytes() == body
 
     builder = _PreservingDependencyBuilder(root, docker)
-    prepared = lifecycle.prepare(planned, docker=docker, builder=builder)
-    result = lifecycle.commit(prepared, docker=docker)
+    result = lifecycle.execute(planned, docker=docker, builder=builder)
     assert result.selected_reference == project_image_name(root)
     assert requirements.read_bytes() == body
     assert recipe.is_file()
-    dependency = prepared.candidates[-2]
-    wheel = prepared.candidates[-1]
-    assert dependency.parent_artifact == prepared.candidates[-3].image_id
-    assert wheel.parent_artifact == dependency.image_id
+    dep_ref = planned.nodes[-2].reference
+    assert docker.images[dep_ref][1][LABEL_IMAGE_PARENT_ID] == docker.image_id(
+        planned.nodes[-3].reference
+    )
+    assert docker.images[result.selected_reference][1][LABEL_IMAGE_PARENT_ID] == docker.image_id(
+        dep_ref
+    )
     repeated = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     assert lifecycle.planned_result(repeated, docker).status is lifecycle.Status.CURRENT
     assert all(step.action is lifecycle.PlanAction.REUSE for step in repeated.steps)
@@ -527,7 +440,7 @@ def test_linked_worktree_builds_from_main_docker_recipe(tmp_path, monkeypatch):
     planned = lifecycle.plan(lifecycle.ProjectImageScope(worktree), docker=docker)
     assert planned.nodes[-2].role is lifecycle.ImageRole.PROJECT_SUBSTRATE
     builder = _PreservingDependencyBuilder(worktree, docker, recipe_dir=directory)
-    lifecycle.commit(lifecycle.prepare(planned, docker=docker, builder=builder), docker=docker)
+    lifecycle.execute(planned, docker=docker, builder=builder)
 
     assert (directory / "Dockerfile").is_file()
     assert lifecycle.project_image.is_managed_generated_file(directory / "Dockerfile")
@@ -548,13 +461,12 @@ def test_kept_manual_recipe_and_sibling_survive_convergence(tmp_path, monkeypatc
     requirements.write_bytes(requirements_body)
     planned = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     assert planned.nodes[-1].role is lifecycle.ImageRole.PROJECT_OVERLAY
-    prepared = lifecycle.prepare(
-        planned, docker=docker, builder=_PreservingDependencyBuilder(root, docker)
-    )
-    lifecycle.commit(prepared, docker=docker)
+    lifecycle.execute(planned, docker=docker, builder=_PreservingDependencyBuilder(root, docker))
     assert recipe.read_bytes() == recipe_body
     assert requirements.read_bytes() == requirements_body
-    assert prepared.candidates[-1].parent_artifact == prepared.candidates[-2].image_id
+    assert docker.images[planned.nodes[-1].reference][1][LABEL_IMAGE_PARENT_ID] == docker.image_id(
+        planned.nodes[-2].reference
+    )
     repeated = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
     assert lifecycle.planned_result(repeated, docker).status is lifecycle.Status.CURRENT
 
@@ -595,11 +507,8 @@ def test_release_overlay_preserves_lone_user_requirements(tmp_path, monkeypatch)
     # The packaged recipe and the generator must run the same cached pip step.
     packaged_step = _pip_step(packaged.read_text(encoding="utf-8"))
     assert packaged_step == _pip_step(lifecycle.project_image._dockerfile_body())
-    prepared = lifecycle.prepare(
-        planned, docker=docker, builder=_PreservingDependencyBuilder(root, docker)
-    )
-    lifecycle.commit(prepared, docker=docker)
+    lifecycle.execute(planned, docker=docker, builder=_PreservingDependencyBuilder(root, docker))
     assert requirements.read_bytes() == body
-    assert prepared.candidates[-1].parent_artifact == RELEASE_ID
+    assert docker.images[planned.nodes[-1].reference][1][LABEL_IMAGE_PARENT_ID] == RELEASE_ID
     repeated = lifecycle.plan(scope, docker=docker, artifact_policy=policy)
     assert lifecycle.planned_result(repeated, docker).status is lifecycle.Status.CURRENT
