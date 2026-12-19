@@ -16,6 +16,7 @@ from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import safe_rmtree
 from booley.core.file_lock import LockContentionError, acquire_file_lock
+from booley.flows.sim.config import sim_runs_root
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import run_directory as run_directory_module
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
@@ -922,7 +923,7 @@ def test_probe_succeeds_when_booley_dir_is_read_only_and_build_is_writable(tmp_p
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs AF_UNIX sockets")
 def test_claimed_run_directory_removes_leftover_unix_socket(tmp_path: Path) -> None:
     """Immediate Run View cleanup unlinks a closed Unix socket instead of failing the attempt."""
-    template = ".booley/build/sim-runs/{record}/{test}/{attempt}"
+    template = (sim_runs_root(tmp_path) / "{record}" / "{test}" / "{attempt}").as_posix()
     run, identity = _run(tmp_path, "rec", "t", template=template)
     with claimed_run_directory(run, identity=identity) as claimed:
         previous_cwd = Path.cwd()
