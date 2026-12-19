@@ -15,6 +15,14 @@ from pathlib import Path
 from booley.core.booley_dir_parts import BOOLEY_TOML, PIPELINE_TOML
 from booley.core.booley_toml import BooleyTomlError, read_booley_toml
 
+__all__ = [
+    "BooleyTomlError",
+    "main_repository_root",
+    "read_booley_toml",
+    "resolve_booley_toml",
+    "resolve_toml",
+]
+
 
 def resolve_toml(directory: Path) -> Path:
     """Resolve ``booley.toml`` in *directory*, falling back to ``pipeline.toml``.
