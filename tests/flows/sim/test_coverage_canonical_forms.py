@@ -30,7 +30,7 @@ from booley.flows.sim.coverage_reference import (
     CoverageRecordReference,
     encode_coverage_record_reference,
 )
-from booley.flows.sim.coverage_sqlite import load_coverage_record, publish_coverage_record
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query, publish_coverage_record
 from booley.flows.sim.coverage_waivers import (
     CoverageRepositoryRoots,
     CoverageWaiverConfig,
@@ -151,8 +151,8 @@ def test_manifest_golden(tmp_path: Path) -> None:
         _sha256_hex(normalized)
         == "735fd127694353254b51447613800bd4d50ad68d0040ba665281694890cc6478"
     )
-    loaded = load_coverage_record(paths.coverage_record)
-    assert loaded.summary.manifest_sha256 == f"sha256:{_sha256_hex(raw)}"
+    with open_coverage_sqlite_query(paths.coverage_record) as query:
+        assert query.metadata.summary.manifest_sha256 == f"sha256:{_sha256_hex(raw)}"
 
 
 def test_coverage_record_reference_golden() -> None:

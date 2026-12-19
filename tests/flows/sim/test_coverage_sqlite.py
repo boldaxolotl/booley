@@ -36,7 +36,7 @@ from booley.flows.sim.coverage_record import (
 )
 from booley.flows.sim.coverage_record_types import MAX_MANIFEST_BYTES, CoverageRecordStoreError
 from booley.flows.sim.coverage_source_gaps import GAP_CODE
-from booley.flows.sim.coverage_sqlite import load_coverage_record, publish_coverage_record
+from booley.flows.sim.coverage_sqlite import publish_coverage_record
 from booley.flows.sim.coverage_waiver_entries import source_lines_sha256
 from booley.flows.sim.coverage_waivers import (
     CoverageRepositoryRoots,
@@ -397,6 +397,13 @@ def _check_tampers(tmp: Path, rec: CoverageRecord, rich: CoverageRecord) -> None
             "UPDATE points SET disposition_kind='eligible' WHERE source='tb/counter_tb.sv';",
             _VE,
             "COV_SCORED_POINT_OUTSIDE_RTL",
+        ),
+        (
+            "cap",
+            rec,
+            "UPDATE points SET metric='unreported_metric' WHERE ordinal=1;",
+            _VE,
+            "COV_POINT_CAPABILITY_MISSING",
         ),
         (
             "wex",
@@ -775,10 +782,8 @@ def test_legacy_gzip_only_coverage_records_are_refused_with_actionable_directory
     from booley.flows.sim.coverage_analysis_input import (
         CoverageAnalysisError,
         open_coverage_point_query,
-        read_coverage_record,
     )
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
-    from booley.flows.sim.coverage_sqlite import load_coverage_record_bytes
+    from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
     from booley.flows.sim.record.codec import canonical_json_bytes
     from booley.runtime.runtime_context import RuntimeLocation
     from tests.harness.test_coverage_cli import _booley
@@ -788,9 +793,8 @@ def test_legacy_gzip_only_coverage_records_are_refused_with_actionable_directory
         rec_dir = tmp_path / f"standalone_{schema.rsplit('/', 1)[-1]}"
         cjson = _write_legacy_gzip_record(rec_dir, schema)
         for call in (
-            lambda p=cjson: load_coverage_record(p),
-            lambda p=cjson: load_coverage_record_bytes(p, p.read_bytes()),
             lambda p=cjson: sq.open_coverage_sqlite_query(p),
+            lambda p=cjson: sq.open_coverage_sqlite_query_bytes(p, p.read_bytes()),
         ):
             with pytest.raises(_SE) as exc:
                 call()
@@ -832,15 +836,14 @@ def test_legacy_gzip_only_coverage_records_are_refused_with_actionable_directory
     ref_path = target_dir / "coverage.json"
     ref_path.write_bytes(canonical_json_bytes(ref_doc))
     with pytest.raises(_SE) as ref_exc:
-        resolve_coverage_record_reference(ref_path)
+        open_coverage_record_reference_query(ref_path)
     assert ref_exc.value.code == "COV_SCHEMA_VERSION_UNSUPPORTED"
     _assert_legacy_gzip_refused(str(ref_exc.value), nested_dir)
-    for reader in (read_coverage_record, open_coverage_point_query):
-        with pytest.raises(CoverageAnalysisError) as analysis_exc:
-            reader(ref_path)
-        assert isinstance(analysis_exc.value.__cause__, _SE)
-        assert analysis_exc.value.__cause__.code == "COV_SCHEMA_VERSION_UNSUPPORTED"
-        _assert_legacy_gzip_refused(str(analysis_exc.value), nested_dir)
+    with pytest.raises(CoverageAnalysisError) as analysis_exc:
+        open_coverage_point_query(ref_path)
+    assert isinstance(analysis_exc.value.__cause__, _SE)
+    assert analysis_exc.value.__cause__.code == "COV_SCHEMA_VERSION_UNSUPPORTED"
+    _assert_legacy_gzip_refused(str(analysis_exc.value), nested_dir)
     place(monkeypatch, RuntimeLocation.HOST)
     code, _out, err = _booley(monkeypatch, capsys, "coverage", "uncovered", str(ref_path))
     assert code != 0
