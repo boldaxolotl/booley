@@ -15,10 +15,14 @@ tools, thresholds, and CI matrix.
 
 ## Complexity Control
 
-### 1. Functions do one thing and fit on a screen
+### 1. Functions do one thing and stay simple
 
-50 lines max. If you need a comment to separate "sections" inside a
-function, those sections are separate functions.
+Ruff caps each function at McCabe complexity 15 (`C901`), 40 statements
+(`PLR0915`), 12 branches (`PLR0912`), and 6 returns (`PLR0911`), apart from
+commented exceptions (`per-file-ignores` or `noqa`); see `[tool.ruff.lint]`
+in `pyproject.toml`. Aim for about 100 lines at most: that is a readability
+guideline, not a check. If you need a comment to separate "sections" inside
+a function, those sections are separate functions.
 
 ### 2. Deep modules, shallow interfaces
 

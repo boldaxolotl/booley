@@ -1024,7 +1024,8 @@ def _find_signal_by_leaf(
     return None
 
 
-def _make_test_class(design: str, simulator: str) -> type:
+# Ruff counts the generated class's nested test methods toward this factory.
+def _make_test_class(design: str, simulator: str) -> type:  # noqa: C901
     """Dynamically create a test class for a (design, simulator) pair."""
 
     skip_sim = (simulator == "icarus" and not _IVERILOG_AVAILABLE) or (
