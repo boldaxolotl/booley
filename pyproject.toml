@@ -175,6 +175,7 @@ select = [
     "RET",  # flake8-return
     "PTH",  # flake8-use-pathlib
     "PL",   # pylint subset
+    "C90",  # mccabe — function complexity; threshold below
     "RUF",  # ruff-specific
     "BLE",  # flake8-blind-except — broad `except` must be deliberate (use `# noqa: BLE001 — reason`)
     "ARG",  # flake8-unused-arguments
@@ -196,6 +197,9 @@ ignore = [
 
 [tool.ruff.lint.pylint]
 max-statements = 40
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
 
 [tool.ruff.lint.isort]
 known-first-party = ["booley"]

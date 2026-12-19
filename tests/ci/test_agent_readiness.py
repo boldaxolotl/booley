@@ -349,12 +349,7 @@ def test_launcher_resolves_checkout_root_without_bytecode_and_validates_default_
 
 @pytest.mark.parametrize(
     "script_name",
-    [
-        "changed_line_coverage.py",
-        "check_function_length.py",
-        "markdown_line_length.py",
-        "picorv32_demo_contract.py",
-    ],
+    ["changed_line_coverage.py", "markdown_line_length.py", "picorv32_demo_contract.py"],
 )
 def test_relocated_cli_launchers_bootstrap_without_bytecode(
     tmp_path: Path, script_name: str

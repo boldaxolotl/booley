@@ -1400,7 +1400,6 @@ _STALE_DEV_SUPPORT_PATTERN = re.compile(
 _RELOCATED_CI_SCRIPTS = (
     "agent_readiness.py",
     "changed_line_coverage.py",
-    "check_function_length.py",
     "demo_contract_codec.py",
     "dockerfile_syntax.py",
     "flow_specialist_reference.py",
