@@ -77,7 +77,7 @@ from booley.core.booley_dir import (
     init_booley_dir_scope,
     require_supported_layout,
 )
-from booley.core.boundary import require_dict
+from booley.core.boundary import as_dict, as_str, require_dict
 from booley.core.host_shell import quote_arg
 from booley.fusesoc.projected_core_cleanup import (
     PROJECTED_CORE_GLOB,
@@ -1136,10 +1136,9 @@ def _outstanding_setup_steps(project_root: Path, *, is_scaffold: bool) -> list[s
     from booley.targets.flow_names import config_section
 
     data = _load_booley_toml(project_root)
-    raw_project = data.get("project")
-    name = raw_project.get("name", "") if isinstance(raw_project, dict) else ""
-    raw_flows = data.get("flows")
-    flows = raw_flows if isinstance(raw_flows, dict) else {}
+    project = as_dict(data.get("project"), default={}) or {}
+    name = as_str(project.get("name"), "") or ""
+    flows = as_dict(data.get("flows"), default={}) or {}
     enabled_flows = {
         flow
         for flow in SETUP_WIRED_FLOWS
@@ -1154,7 +1153,7 @@ def _outstanding_setup_steps(project_root: Path, *, is_scaffold: bool) -> list[s
         for flow in enabled_flows
     }
     done: dict[str, bool] = {
-        "project": isinstance(name, str) and bool(name.strip()),
+        "project": bool(name.strip()),
         "agents": is_scaffold
         or booley_dir_parts.AGENTS_MD.under(project_root / BOOLEY_DIR_NAME).is_file(),
         **{
