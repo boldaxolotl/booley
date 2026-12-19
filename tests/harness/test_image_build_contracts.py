@@ -308,6 +308,130 @@ def test_installed_wheel_acknowledges_upgrade_from_its_packaged_changelog(
     assert completed.stdout.strip() == "current", completed.stderr
 
 
+_DASHBOARD_TEMPLATE_NAMES = (
+    "base.html",
+    "picker.html",
+    "markdown_report.html",
+    "file_viewer.html",
+    "file_index.html",
+    "job_report.html",
+)
+
+
+def test_official_wheel_and_sdist_package_dashboard_templates(
+    tmp_path: Path, official_build: tuple[Path, Path, Path]
+) -> None:
+    """Sdist and wheel ship the Dashboard Jinja2 templates and render from the installed copy."""
+    checkout, sdist, wheel = official_build
+    expected_wheel = {
+        f"booley/data/dashboard_templates/{name}" for name in _DASHBOARD_TEMPLATE_NAMES
+    }
+    with zipfile.ZipFile(wheel) as archive:
+        wheel_names = set(archive.namelist())
+        assert expected_wheel <= wheel_names, (
+            f"wheel missing dashboard templates: {sorted(expected_wheel - wheel_names)}"
+        )
+
+    expected_sdist = {
+        f"src/booley/data/dashboard_templates/{name}" for name in _DASHBOARD_TEMPLATE_NAMES
+    }
+    with tarfile.open(sdist) as archive:
+        sdist_names = {
+            member.name.split("/", 1)[1] for member in archive.getmembers() if member.isfile()
+        }
+        assert expected_sdist <= sdist_names, (
+            f"sdist missing dashboard templates: {sorted(expected_sdist - sdist_names)}"
+        )
+
+    spec = importlib.util.spec_from_file_location(
+        "validate_installed_artifact_templates_test",
+        SOURCE_ROOT / ".github" / "scripts" / "validate_installed_artifact.py",
+    )
+    assert spec is not None and spec.loader is not None
+    validator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(validator)
+    files = validator._package_files(wheel_names)
+    validator._assert_resources(files)
+    with pytest.raises(validator.ArtifactValidationError) as raised:
+        validator._assert_resources(files - {"booley/data/dashboard_templates/base.html"})
+    assert "booley/data/dashboard_templates/base.html" in str(raised.value)
+
+    installed = tmp_path / "site-packages"
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(installed)
+    marker = "<!-- booley-installed-base-marker -->"
+    base_copy = installed / "booley" / "data" / "dashboard_templates" / "base.html"
+    base_copy.write_text(
+        base_copy.read_text(encoding="utf-8").replace("</body>", f"{marker}\n</body>", 1),
+        encoding="utf-8",
+        newline="\n",
+    )
+    completed = run_bounded_child(
+        [
+            sys.executable,
+            "-P",
+            "-c",
+            _DASHBOARD_TEMPLATES_DRIVER,
+            marker,
+            str(checkout),
+            str(SOURCE_ROOT),
+        ],
+        cwd=tmp_path,
+        env=_installed_environment(installed),
+        check=True,
+    )
+    assert completed.stdout.strip() == "ok", completed.stderr
+
+
+_DASHBOARD_TEMPLATES_DRIVER = """\
+import sys
+from pathlib import Path
+
+marker = sys.argv[1]
+forbidden = [Path(arg).resolve() for arg in sys.argv[2:]]
+def audit(event, args):
+    if event == "open" and args and isinstance(args[0], (str, bytes)):
+        path = Path(args[0]).resolve()
+        if any(path.is_relative_to(root) for root in forbidden):
+            raise RuntimeError(f"forbidden checkout read: {path}")
+sys.addaudithook(audit)
+
+from booley.harness.dashboard import web, web_files, web_job_report, web_report
+from booley.harness.dashboard.jobs import JobView
+from booley.runtime.job_records import JobRecord
+
+wt = Path("/wt")
+job = JobView(
+    root=Path("/jobs"),
+    record=JobRecord(
+        run_id="r1",
+        endpoint="sim",
+        started_at="2026-10-08T10:00:00Z",
+        timeout_s=60,
+        argv=[],
+        status="done",
+        exit_code=0,
+        work_dir=str(wt),
+        ended_at="2026-10-08T10:00:05Z",
+    ),
+    state="done",
+    handle="sim",
+    checkout=str(wt),
+)
+pages = {
+    "picker": web._picker([(wt, "main")]).body.decode("utf-8"),
+    "markdown_report": web_report.render_report_page(wt, "main", "measurement", "# Hi").decode("utf-8"),
+    "file_index": web_files.render_index_response("Transcripts", "/wt/t", wt, (), empty_message="none").body.decode("utf-8"),
+    "job_report": web_job_report.render_report_page(
+        job, b'{"flow":"sim","exit_code":0}', dashboard_url="/?worktree=/wt", raw_report_url="/api/report"
+    ).decode("utf-8"),
+}
+for name, body in pages.items():
+    assert marker in body, f"marker missing in {name}"
+print("ok")
+"""
+
+
 _ACKNOWLEDGE_DRIVER = """\
 import sys
 from pathlib import Path

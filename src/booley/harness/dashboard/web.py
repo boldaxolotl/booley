@@ -54,7 +54,6 @@ guard.
 
 from __future__ import annotations
 
-import html
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Mapping
@@ -89,6 +88,7 @@ from booley.harness.dashboard import (
     web_job_report,
     web_report,
     web_run,
+    web_templates,
     web_waveform,
 )
 from booley.harness.dashboard.git_worktrees import (
@@ -224,35 +224,20 @@ def _page_link(worktree: Path) -> str:
 
 def _picker(choices: list[tuple[Path, str | None]]) -> Response:
     """The page that asks which worktree to show: one styled card link per choice."""
-    cards: list[str] = []
-    for index, (path, branch) in enumerate(choices):
-        branch_cls = "wt-branch" if branch is not None else "wt-branch muted"
-        branch_text = html.escape(branch or "detached HEAD")
-        badge = '<span class="pill pill-neutral">Main checkout</span>' if index == 0 else ""
-        path_text = html.escape(str(path))
-        href = html.escape(_page_link(path))
-        cards.append(
-            f'<a class="card picker-card" href="{href}">'
-            f'<div class="picker-card-hd"><span class="{branch_cls}">{branch_text}</span>{badge}</div>'
-            f'<div class="wt-path mono" title="{path_text}">{path_text}</div></a>\n'
-        )
-    page = (
-        '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "<title>Booley Dashboard</title>\n"
-        '<link rel="stylesheet" href="/assets/dashboard.css">\n'
-        '<script src="/assets/theme.js"></script>\n</head>\n<body>\n'
-        '<header class="topbar"><div class="topbar-inner"><div class="topbar-row">'
-        '<span class="brand">Booley Dashboard</span>'
-        '<div class="topbar-actions">'
-        '<button id="theme-toggle" type="button" data-theme-toggle'
-        ' aria-label="Switch to light theme" title="Switch to light theme">Light</button>'
-        "</div></div></div></header>\n"
-        '<main class="picker">\n<h2>Which worktree?</h2>\n'
-        f'<div class="picker-list">\n{"".join(cards)}</div>\n</main>\n</body>\n</html>\n'
+    cards = [
+        {
+            "href": _page_link(path),
+            "branch_class": "wt-branch" if branch is not None else "wt-branch muted",
+            "branch_text": branch or "detached HEAD",
+            "is_main": index == 0,
+            "path_text": str(path),
+        }
+        for index, (path, branch) in enumerate(choices)
+    ]
+    page = web_templates.render_template(
+        "picker.html", title="Booley Dashboard", main_class="picker", cards=cards
     )
-    # A branch or path that is not UTF-8 shows "?" for what cannot be encoded.
-    return HTMLResponse(page.encode(errors="replace"), headers=_PAGE_HEADERS)
+    return HTMLResponse(page, headers=_PAGE_HEADERS)
 
 
 def _page(main: Path, booley_dir: Path, assets: Path) -> Callable[[Request], Response]:
@@ -636,15 +621,17 @@ def _file_view_response(
     download = _parse_bool_flag(request.query_params, "download")
     with lock:
         jobs = worktree_jobs(reader, worktree)
-    opened = web_files.resolve_and_open_viewable_file(
-        jobs, worktree, registrations, booley_dir, wanted
-    )
-    if opened is None:
+    resolved = web_files.resolve_viewable_file(jobs, worktree, registrations, booley_dir, wanted)
+    if resolved is None:
         raise _RefusalError(404, "no such file in this worktree")
-    pinned, fd, st = opened
-    if raw or download:
-        return web_files.stream_raw_response(pinned, fd, download=download)
-    return web_files.render_file_response(pinned, worktree, fd, st)
+    response = (
+        web_files.file_raw_response(resolved, download=download)
+        if raw or download
+        else web_files.render_file_response(resolved, worktree)
+    )
+    if response is None:
+        raise _RefusalError(404, "no such file in this worktree")
+    return response
 
 
 def _transcript_dir_response(
@@ -679,25 +666,25 @@ def _transcript_entry_response(
     download = _parse_bool_flag(request.query_params, "download")
     with lock:
         jobs = worktree_jobs(reader, worktree)
-    opened = web_files.resolve_and_open_transcript_entry(
-        jobs, worktree, booley_dir, wanted_dir, entry
-    )
-    if opened is None:
+    resolved = web_files.resolve_transcript_entry(jobs, worktree, booley_dir, wanted_dir, entry)
+    if resolved is None:
         raise _RefusalError(404, "no such transcript file in this worktree")
-    pinned, fd, st = opened
-    if raw or download:
-        return web_files.stream_raw_response(pinned, fd, download=download)
-    return web_files.render_file_response(
-        pinned,
-        worktree,
-        fd,
-        st,
-        raw_url=web_files.transcript_entry_url(worktree, wanted_dir, entry, raw=True),
-        dl_url=web_files.transcript_entry_url(
-            worktree, wanted_dir, entry, raw=True, download=True
-        ),
-        extra_back=("Back to Transcripts", web_files.transcript_dir_url(worktree, wanted_dir)),
+    response = (
+        web_files.file_raw_response(resolved, download=download)
+        if raw or download
+        else web_files.render_file_response(
+            resolved,
+            worktree,
+            raw_url=web_files.transcript_entry_url(worktree, wanted_dir, entry, raw=True),
+            dl_url=web_files.transcript_entry_url(
+                worktree, wanted_dir, entry, raw=True, download=True
+            ),
+            extra_back=("Back to Transcripts", web_files.transcript_dir_url(worktree, wanted_dir)),
+        )
     )
+    if response is None:
+        raise _RefusalError(404, "no such transcript file in this worktree")
+    return response
 
 
 def _artifacts_index_response(

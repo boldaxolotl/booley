@@ -9,7 +9,7 @@ from pathlib import Path
 from booley.harness.dashboard.git_worktrees import Registration
 from booley.harness.dashboard.jobs import JobView, bounded_text
 from booley.harness.dashboard.web_files import (
-    PinnedFile,
+    ViewableFile,
     card_key,
     file_view_url,
     job_artifacts_url,
@@ -104,7 +104,7 @@ def _ensure_unique_labels(labels: list[str]) -> list[str]:
     return out
 
 
-def artifact_labels(artifacts: Sequence[PinnedFile]) -> list[str]:
+def artifact_labels(artifacts: Sequence[ViewableFile]) -> list[str]:
     """Build concise, unique, length-bounded labels for *artifacts*."""
     parts_list = [
         [bounded_text(p, limit=256) or "artifact" for p in Path(a.display_path).parts[-6:]]

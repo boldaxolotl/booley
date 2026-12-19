@@ -349,6 +349,37 @@ def _fetch_reports(world_obj: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         return {name: client.get(row["report_url"]) for name, row in rows.items()}
 
 
+def _assert_report_shell_autoescapes(world_obj: Any) -> None:
+    from booley.harness.dashboard import web_job_report
+    from booley.harness.dashboard.jobs import JobView
+
+    quote_job = JobView(
+        root=world_obj.booley / "jobs",
+        record=job_records.JobRecord(
+            "run-quote-xss",
+            "custom'flow",
+            STARTED,
+            60,
+            argv=[],
+            status="done",
+            exit_code=0,
+            work_dir=str(world_obj.wt),
+            ended_at="2026-10-08T10:00:15Z",
+        ),
+        state="done",
+        handle="s'1",
+        checkout=str(world_obj.wt),
+    )
+    quote_page = web_job_report.render_report_page(
+        quote_job,
+        b'{"flow":"sim","exit_code":0}',
+        dashboard_url="/?worktree=/wt's",
+        raw_report_url="/api/report?id=1",
+    ).decode("utf-8")
+    assert "<title>custom&#39;flow" in quote_page
+    assert '<span class="flow-name">custom&#39;flow</span>' in quote_page
+
+
 def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
     xss = '<script>alert(1)</script><img src=x onerror=alert(1)></pre>"'
     _write_raw_job(
@@ -574,6 +605,7 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
             assert "<h2>Additional fields</h2>" not in page.text, name
             for heading in headings[name]:
                 assert heading in page.text, (name, heading)
+    _assert_report_shell_autoescapes(world)
 
 
 def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):

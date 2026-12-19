@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import urlencode
@@ -11,8 +10,10 @@ from markdown_it import MarkdownIt
 from markdown_it.renderer import RendererHTML
 from markdown_it.token import Token
 from markdown_it.utils import EnvType, OptionsDict
+from markupsafe import Markup
 
 from booley.config.feature_flags import feature_enabled, readable_features
+from booley.harness.dashboard import web_templates
 from booley.harness.dashboard.measurement import stored_measurement_status
 from booley.harness.dashboard.reviewed_commit import FLAG as REVIEW_FLAG
 from booley.harness.dashboard.reviewed_commit import read_review_status
@@ -83,28 +84,16 @@ def resolve_markdown_report(
 
 def render_report_page(worktree: Path, branch: str | None, kind: str, markdown_text: str) -> bytes:
     """Render *markdown_text* into a Booley UI-themed HTML page with a link back to *worktree*."""
-    title = REPORT_KINDS[kind]
-    rendered = render_markdown(markdown_text)
-    branch_cls = "wt-branch" if branch is not None else "wt-branch muted"
-    branch_text = html.escape(branch or "detached HEAD")
-    path_text = html.escape(str(worktree))
-    back_href = html.escape("/?" + urlencode({"worktree": str(worktree)}, errors="replace"))
-    page = (
-        '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        f"<title>{html.escape(title)} — Booley Dashboard</title>\n"
-        '<link rel="stylesheet" href="/assets/dashboard.css">\n'
-        '<script src="/assets/theme.js"></script>\n</head>\n<body>\n'
-        '<header class="topbar"><div class="topbar-inner"><div class="topbar-row">'
-        f'<div class="wt-identity"><span class="brand">{html.escape(title)}</span>'
-        f'<span class="wt-path mono" title="{path_text}">'
-        f'<span class="{branch_cls}">{branch_text}</span> · {path_text}</span></div>'
-        '<div class="topbar-actions">'
-        '<button id="theme-toggle" type="button" data-theme-toggle'
-        ' aria-label="Switch to light theme" title="Switch to light theme">Light</button>'
-        f'<a class="btn" href="{back_href}">Back to Dashboard</a>'
-        "</div></div></div></header>\n"
-        f'<main class="report-page"><article class="card markdown-body">{rendered}'
-        "</article></main>\n</body>\n</html>\n"
+    heading = REPORT_KINDS[kind]
+    back_href = "/?" + urlencode({"worktree": str(worktree)}, errors="replace")
+    return web_templates.render_template(
+        "markdown_report.html",
+        title=f"{heading} — Booley Dashboard",
+        heading=heading,
+        branch_class="wt-branch" if branch is not None else "wt-branch muted",
+        branch_text=branch or "detached HEAD",
+        worktree_path=str(worktree),
+        actions=(("Back to Dashboard", back_href),),
+        main_class="report-page",
+        rendered_html=Markup(render_markdown(markdown_text)),
     )
-    return page.encode("utf-8", errors="replace")
