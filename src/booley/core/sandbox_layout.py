@@ -17,8 +17,7 @@ WORK_DIR = "/work"
 BOOLEY_DIR_BASENAME = ".booley"
 # The one in-Sandbox spelling of the Booley Directory (ADR 0073): ``.booley`` mounts
 # here, and BOOLEY_DIR (containerEnv) points at it so in-container tooling — including
-# the Ticket-Mode Runner and its developer agent (ADR 0028) — resolves project config
-# from one place.
+# the Developer Agent — resolves project config from one place.
 PROJECT_DATA_MOUNT_PATH = "/work/.booley"
 # T3 Code's worktrees live in the Booley Directory; the issued policy locks it here.
 T3_WORKTREES_DIR = T3_WORKTREES.under(PurePosixPath(PROJECT_DATA_MOUNT_PATH)).as_posix()

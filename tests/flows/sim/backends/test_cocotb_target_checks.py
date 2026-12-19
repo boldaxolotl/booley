@@ -61,7 +61,7 @@ def _write_project(
     tb_file: str = "tb/test_dut.py",
     tags: str = "tb",
 ) -> None:
-    """A project whose only sim Target is a Cocotb Target (ADR 0034).
+    """A project whose only sim Target is a Cocotb Target.
 
     ``tb_body=None`` leaves the module file off disk.
     """

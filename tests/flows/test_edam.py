@@ -1,4 +1,4 @@
-"""Unit tests for the Edalize invocation layer (booley.flows.edam, ADR 0019).
+"""Unit tests for the Edalize invocation layer (booley.flows.edam).
 
 Two tiers:
   * pure EDAM construction + security (no Edalize import) — always run;

@@ -185,10 +185,10 @@ def required_agent_clis(models: object) -> frozenset[str]:
 class SandboxConfig:
     """Sandbox configuration parsed from booley.toml [sandbox].
 
-    ADR 0028: Booley is container-only — everything runs inside the one
-    Sandbox (devcontainer), so there are no per-Flow containers to
-    size or route. ``memory`` is the single container memory limit fed into
-    the generated devcontainer; the empty default means "no explicit limit"
+    Booley is container-only — everything runs inside the one Sandbox
+    (devcontainer), so there are no per-Flow containers to size or route.
+    ``memory`` is the single container memory limit fed into the generated
+    devcontainer; the empty default means "no explicit limit"
     until a project opts in via ``[sandbox] memory = "8g"`` (ADR 0087).
     """
 
@@ -854,7 +854,7 @@ def _read_toml(path: Path) -> dict[str, Any] | None:
 def parse_sandbox_config(data: dict) -> SandboxConfig:
     """Parse [sandbox] from booley.toml (single container memory limit).
 
-    Legacy pre-ADR-0028 memory tier knobs are warned about and ignored; the
+    Legacy per-Flow memory tier knobs are warned about and ignored; the
     Sandbox has one memory limit.
     """
     section = data.get("sandbox", {})
@@ -870,9 +870,9 @@ def parse_sandbox_config(data: dict) -> SandboxConfig:
     if isinstance(mem_val, str):
         memory = mem_val.strip()
     elif isinstance(mem_val, dict):
-        # Legacy tier table ({default/agent/sim/synth}): per-Flow containers
-        # are gone (ADR 0028), so tiers have nothing to size. Keep a usable
-        # limit when one is derivable, but tell the user to migrate.
+        # Legacy tier table ({default/agent/sim/synth}): there are no per-Flow
+        # containers, so tiers have nothing to size. Keep a usable limit when
+        # one is derivable, but tell the user to migrate.
         logger.warning(
             "[sandbox] memory tier table is retired (Booley runs one container "
             'with one memory limit); use a single string, e.g. memory = "8g"'

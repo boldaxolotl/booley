@@ -1,6 +1,6 @@
 """Cocotb Target diagnostics: the rules Doctor renders, owned next to the backend.
 
-ADR 0034 / F1. A Target that declares ``flow_options.cocotb_module`` is checked
+A Target that declares ``flow_options.cocotb_module`` is checked
 for a tests.toml ``select`` template contradiction, for its module file in a
 ``tb``-tagged fileset, and for tests.toml test names against the module's
 source. The module source is parsed with :mod:`ast` and never imported or
@@ -38,7 +38,7 @@ class CocotbTargetRequest:
 
 
 def project_has_cocotb_target(project_root: Path) -> bool:
-    """True when any selectable Target declares a ``cocotb_module`` (ADR 0034).
+    """True when any selectable Target declares a ``cocotb_module``.
 
     Cheap ``.core`` YAML read; gates the conditional cocotb checks so a
     plain-SV project is never faulted for a capability it doesn't use.
@@ -51,7 +51,7 @@ def project_has_cocotb_target(project_root: Path) -> bool:
 
 
 def inspect_cocotb_targets(request: CocotbTargetRequest) -> DiagnosticReport:
-    """Conditional Cocotb Target checks (ADR 0034 / F1).
+    """Conditional Cocotb Target checks.
 
     Fires only for Targets that declare ``flow_options.cocotb_module``:
 

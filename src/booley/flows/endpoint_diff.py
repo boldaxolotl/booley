@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# Source-directory resolution — now sourced from the .core tags:[tb] partition
-# (ADR 0026 follow-through), no longer from booley.toml [sources.*].
+# Source-directory resolution — sourced from the .core tags:[tb] partition
+# rather than booley.toml [sources.*].
 # ---------------------------------------------------------------------------
 
 

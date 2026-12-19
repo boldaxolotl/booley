@@ -90,14 +90,13 @@ logger = logging.getLogger(__name__)
 
 
 # Valid review focus categories for RTL mode.
-# NOTE: ``spec`` was removed when spec_arbiter took over spec-compliance
-# arbitration (ADR-0014), then re-introduced (ADR 0038) after the arbiter
-# itself was pruned — without it nothing checked RTL against the spec.
+# NOTE: ``spec`` checks RTL against the specification (kept here because no
+# separate spec-compliance arbiter exists).
 # Ordered so the Run form lists the focuses in this order.
 RTL_FOCUSES = ("spec", "bugs", "protocol", "security", "optimization", "code_style")
 RTL_FOCUS_CATEGORIES = frozenset(RTL_FOCUSES)
 
-# Valid review focus categories for TB mode (spec stays RTL-only — ADR 0038).
+# Valid review focus categories for TB mode (spec stays RTL-only).
 # ``quality`` is TB-only: the RTL side splits the same ground into ``bugs``
 # (defects) and ``code_style`` (readability), so the word means one thing here.
 TB_FOCUS_CATEGORIES = frozenset({"quality"})
@@ -180,7 +179,7 @@ def _get_tb_prefixes(work_dir: Path | None = None) -> tuple[str, ...]:
 
 
 # Source suffixes whose presence in a review scope but absence from any
-# ``.core`` fileset is worth surfacing (ADR 0026 follow-through).
+# ``.core`` fileset is worth surfacing.
 _SOURCE_SUFFIXES = (
     ".v",
     ".sv",
@@ -289,7 +288,7 @@ def _load_tb_project_policy(work_dir: Path) -> TbProjectPolicy:
 
 
 # ---------------------------------------------------------------------------
-# Specification resolution (spec focus, ADR 0038)
+# Specification resolution (spec focus)
 # ---------------------------------------------------------------------------
 
 # Max spec content size before truncation (bytes)
@@ -1392,8 +1391,8 @@ match the strength of the evidence.
         sections.append(f"## Focus: {focus_header}")
         sections.append("")
 
-        # Inline the spec for spec focus (ADR 0038, guarded in _run) and for
-        # every TB review: the TB checklist asks whether the testbench encodes
+        # Inline the spec for spec focus (guarded in _run) and for every TB
+        # review: the TB checklist asks whether the testbench encodes
         # the spec's own numbers and whether its expected-value model is
         # independent of the implementation, and neither is answerable without
         # the spec in hand. Absence is not fatal on the TB side — the checks

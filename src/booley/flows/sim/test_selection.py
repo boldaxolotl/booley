@@ -142,8 +142,8 @@ class SimulationTestSelectionMixin:
 
         On a Cocotb Target test selection is the ``COCOTB_TEST_FILTER`` env var
         Booley builds from the ``tests`` list — a plusarg ``select`` template is
-        a config contradiction, rejected up front (a setup-time error, ADR 0034
-        decision 5) rather than silently ignored. ``skip`` works unchanged.
+        a config contradiction, rejected up front as a setup-time error rather
+        than silently ignored. ``skip`` works unchanged.
         Returns an ``EXIT_ERROR`` EndpointOutcome on the first offending target,
         else ``None``.
         """

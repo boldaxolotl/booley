@@ -23,10 +23,10 @@ def _write_core(
     """Author a flat ``.core`` under *work_dir* whose filesets place RTL sources
     under *rtl_dirs* and tb-tagged sources under *tb_dirs*.
 
-    ADR 0026 follow-through: the ``.core`` ``tags:[tb]`` partition (read by
-    ``source_dirs_from_core``) replaces ``[sources.*]`` in ``booley.toml`` as the
-    category-dir source of truth. Each entry is a subdir file, so the derived dir
-    is its parent directory.
+    The ``.core`` ``tags:[tb]`` partition (read by ``source_dirs_from_core``)
+    replaces ``[sources.*]`` in ``booley.toml`` as the category-dir source of
+    truth. Each entry is a subdir file, so the derived dir is its parent
+    directory.
     """
     rtl = rtl_dirs or ["rtl"]
     tb = tb_dirs or ["tb"]

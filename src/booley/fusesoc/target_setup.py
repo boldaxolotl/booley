@@ -1,12 +1,10 @@
-"""Resolve a Target through ``fusesoc run --setup`` (ADR 0022 seam).
+"""Resolve a Target through ``fusesoc run --setup``.
 
 Resolution goes through the FuseSoC program — the ``depends`` graph, fileset
 expansion, and parameter typing are FuseSoC's job, driven through the FuseSoC
-program and **never** the mid-migration Python API (decision 6). FuseSoC
-*generates* the EDAM; Booley only **reads** the resolved ``.eda.yml`` it leaves
-behind (decision 4, superseding the Booley-built EDAM of 0019 decision 3) and
-partitions files RTL-vs-TB by the surviving ``tags: [tb]`` marker
-(decision 13).
+program and **never** the Python API. FuseSoC *generates* the EDAM; Booley only
+**reads** the resolved ``.eda.yml`` it leaves behind (superseding Booley-built
+EDAM) and partitions files RTL-vs-TB by the surviving ``tags: [tb]`` marker.
 
 The organizing line: **list names from data you trust; resolve through the
 FuseSoC program.** This module writes no EDAM-generation code (decision 3) —
@@ -143,11 +141,11 @@ class ResolvedTarget:
     """
 
     cocotb_module: str | None = None
-    """The cocotb Python test module from ``flow_options.cocotb_module``
-    (ADR 0034 decision 2). Non-``None`` marks a **Cocotb Target**: the sim
-    run-half becomes cocotb-aware (env glue + ``results.xml`` verdicts) and
-    Simulation Sentinels are bypassed. Read from the *resolved* EDAM — the
-    run-time authority (the cheap ``.core`` read backs validation only)."""
+    """The cocotb Python test module from ``flow_options.cocotb_module``.
+    Non-``None`` marks a **Cocotb Target**: the sim run-half becomes
+    cocotb-aware (env glue + ``results.xml`` verdicts) and Simulation Sentinels
+    are bypassed. Read from the *resolved* EDAM — the run-time authority (the
+    cheap ``.core`` read backs validation only)."""
 
     @property
     def rtl_files(self) -> tuple[ResolvedFile, ...]:
@@ -184,10 +182,10 @@ class ResolvedTarget:
     def sdc_files(self) -> tuple[ResolvedFile, ...]:
         """Non-TB files tagged ``file_type: SDC`` — per-target STA constraints.
 
-        ADR 0029: a Target carries its ASIC timing intent (clock period, I/O
-        delays, false/multicycle paths) as an SDC fileset. ``asic_synthesize``
-        puts these in the synthesis spec's timing SDC. TB-tagged SDCs are
-        excluded — the same RTL/TB partition Source Isolation uses.
+        A Target carries its ASIC timing intent (clock period, I/O delays,
+        false/multicycle paths) as an SDC fileset. ``asic_synthesize`` puts
+        these in the synthesis spec's timing SDC. TB-tagged SDCs are excluded —
+        the same RTL/TB partition Source Isolation uses.
         """
         return tuple(f for f in self.rtl_files if f.file_type == "SDC")
 
@@ -195,9 +193,9 @@ class ResolvedTarget:
     def xdc_files(self) -> tuple[ResolvedFile, ...]:
         """Non-TB files tagged ``file_type: xdc`` — per-target FPGA constraints.
 
-        ADR 0031: the Xilinx-dialect twin of :attr:`sdc_files`. An XDC carries
-        pin placement *and* ``create_clock``/false-paths — a design constraint,
-        not a board knob — so it travels with the Target as a fileset, the sole
+        The Xilinx-dialect twin of :attr:`sdc_files`. An XDC carries pin
+        placement *and* ``create_clock``/false-paths — a design constraint, not
+        a board knob — so it travels with the Target as a fileset, the sole
         source of FPGA constraints. ``fpga_impl`` feeds these into
         the vivado EDAM (Edalize recognizes ``file_type: xdc`` natively). Matched
         case-insensitively: a ``.core`` may tag it ``xdc`` (Edalize convention)

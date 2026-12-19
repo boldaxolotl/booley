@@ -1,4 +1,4 @@
-"""Parse cocotb's ``results.xml`` into per-test verdicts (ADR 0034 decision 6).
+"""Parse cocotb's ``results.xml`` into per-test verdicts.
 
 A Cocotb Target has no Simulation Sentinel: the canonical verdict source is the
 JUnit-shaped ``results.xml`` cocotb writes at the path Booley pins via
@@ -557,8 +557,8 @@ def reconcile(
 ) -> list[tuple[str, ReconciledVerdict, str]]:
     """Map every *selected* tests.toml name to ``(name, verdict, detail)``.
 
-    The selected-set reconciliation of ADR 0034 decision 7: every name Booley
-    asked for must come back as a real pass/fail from the XML —
+    Selected-set reconciliation: every name Booley asked for must come back as
+    a real pass/fail from the XML —
 
     * empty file (cocotb 2.1 ran no test the filter matched) → every test
       inconclusive, naming the no-match cause and the rendered-ID rule;

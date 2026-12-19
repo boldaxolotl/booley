@@ -1306,7 +1306,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """Refuse a physical Target whose SDC fileset cannot constrain the run."""
         if not synth_mode.runs_openroad:
             return
-        # STA constraints come from the Target's file_type:SDC fileset (ADR 0029).
+        # STA constraints come from the Target's file_type:SDC fileset.
         for sdc_file in resolved.sdc_files:
             path = sdc_file.absolute(resolved.build_root).resolve()
             try:
@@ -1410,7 +1410,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         return self._target_work_root(target) / "synth"
 
     def _configure_synth(self, target: str, planned: _PlannedSynthRecipe) -> Any:
-        """Render *target*'s synth build dir (ADR 0037 §8).
+        """Render *target*'s synth build dir.
 
         The configure half: builds the spec of the resolved Target and renders it
         into scripts. Returns the
@@ -1536,10 +1536,9 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         announce_unit(f"{role}: configure", target=target)
         timeout_s = self._timeout_ms() / 1000.0
 
-        # ADR 0037 §8 configure half: render the yosys/STA scripts into the
-        # build dir. The spec's resolution guards report via
-        # sys.exit("ERROR: ..."); in-process that is a SystemExit to map onto
-        # the infra-error path.
+        # Configure half: render the yosys/STA scripts into the build dir. The
+        # spec's resolution guards report via sys.exit("ERROR: ..."); in-process
+        # that is a SystemExit to map onto the infra-error path.
         try:
             plan = self._configure_synth(target, planned)
         except SystemExit as exc:

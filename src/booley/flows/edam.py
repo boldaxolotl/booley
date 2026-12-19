@@ -1,4 +1,4 @@
-"""Edalize invocation layer for built-in Booley Flows (ADR 0019).
+"""Edalize invocation layer for built-in Booley Flows.
 
 Booley stops hand-writing per-EDA-tool invocation (raw ``verilator``/``yosys``
 command lines, ``.tcl``/``.ys`` templates) and instead resolves each run into
@@ -7,13 +7,12 @@ turns into the EDA-tool-specific command. Edalize owns *how an EDA tool is
 invoked*;
 Booley keeps everything around it:
 
-  * EDAM generation — built here, from a resolved Booley config (0019 dec. 3).
-    Phase 2 (ADR 0022) supersedes this with ``fusesoc run --setup``; the
-    flow-invocation half (``configure`` + command builders) stays.
-  * command execution — via ``BooleyFlow._execute`` inside the Sandbox
-    (0019 dec. 5).
+  * EDAM generation — built here from a resolved Booley config, superseded by
+    ``fusesoc run --setup`` for FuseSoC-backed Flows while the flow-invocation
+    half (``configure`` + command builders) stays.
+  * command execution — via ``BooleyFlow._execute`` inside the Sandbox.
   * result interpretation — sentinel scraping / metric extraction stays in each
-    Flow (0019 dec. 4). This module is invocation only.
+    Flow. This module is invocation only.
 
 Flow-API model (edalize 0.6.8, empirically confirmed):
     edam = {
@@ -27,7 +26,7 @@ Flow-API model (edalize 0.6.8, empirically confirmed):
     # configure() writes <dir>/{Makefile, <name>.vc} — pure file generation,
     # in-process, inside the trust zone. Booley then runs `make` in <dir>.
 
-Security (0019 dec. 6):
+Security:
   * every file entry must resolve **under the workspace root** —
     ``EdamSecurityError`` otherwise;
   * free-form Edalize option fields (``verilator_options`` etc.) pass straight

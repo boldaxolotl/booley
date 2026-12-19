@@ -4,8 +4,8 @@ The generic ``[flows.<name>]`` / ``.core`` / ``tests.toml`` reads that every
 Flow leans on: Flow policy, declared test lists, Target
 enumeration, and the cheap TB-top read. These lived in
 the former project-native adapter module for historical reasons; when the
-project-native adapters were dropped (ADR 0039) the generic readers moved
-here and the adapter dispatch died with its module.
+project-native adapters were retired, the generic readers moved here and the
+adapter dispatch died with its module.
 """
 
 from __future__ import annotations

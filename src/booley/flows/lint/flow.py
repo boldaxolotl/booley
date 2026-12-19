@@ -1,7 +1,7 @@
 """LintFlow вЂ” BooleyFlow running the Target's linter.
 
 Runs the resolved lint Target's EDA tool (Verilator ``--lint-only`` or
-Verible ``verible-verilog-lint``, ADR 0033) per build config, parses
+Verible ``verible-verilog-lint``) per build config, parses
 warnings, names each finding by its Project path, and deduplicates warnings
 across configs.
 
@@ -163,9 +163,8 @@ def lint_error_findings(
 def _lint_eda_tool_family(eda_tool: str | None) -> str:
     """Normalize a Target's ``flow_options.tool`` to the lint parser family.
 
-    Mirrors :func:`booley.flows.simulator_family.normalize_eda_tool` (ADR 0022
-    decision 8: the EDA tool comes from the resolved Target, not the
-    execution configuration).
+    Mirrors :func:`booley.flows.simulator_family.normalize_eda_tool`: the EDA
+    tool comes from the resolved Target, not the execution configuration.
     """
     lowered = str(eda_tool or "").strip().lower()
     if lowered in LINT_EDA_TOOL_FAMILIES:
@@ -223,8 +222,8 @@ class LintConfigResult:
     toplevel_linted: bool = True
     """False when *toplevel* is declared by none of the linted sources — the
     Target's fileset excludes the top module, so the run would lint nothing
-    real and pass vacuously. Hard-fails the Target (same spirit as the ADR
-    0026 doctor hard-fail: an integrity hole must not stay a silent WARN).
+    real and pass vacuously. Hard-fails the Target (like the doctor hard-fail:
+    an integrity hole must not stay a silent WARN).
     Defaults True to avoid false alarms when unknown."""
     error_findings: list[str] = field(default_factory=list[str])
     """Unique error findings in the linter output, one display line each (none when none
@@ -329,7 +328,7 @@ def _project_error_line(line: str, family: str, project_paths: ProjectSourcePath
 
 
 def parse_verible_warnings(output: str, target: str) -> list[LintWarning]:
-    """Parse Verible lint findings from combined stdout+stderr (ADR 0033).
+    """Parse Verible lint findings from combined stdout+stderr.
 
     ``file:line:col: message [rule]`` lines map into the same
     :class:`LintWarning` shape as Verilator's (``rule`` = the Verible rule
@@ -733,7 +732,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         return True
 
     def _no_target_text(self) -> str:
-        """An empty ``--target`` selects nothing rather than linting every core (ADR 0030)."""
+        """An empty ``--target`` selects nothing rather than linting every core."""
         return (
             "lint: no Target selected. Pass --target <name> (or "
             "--target a,b for several); a bare name must be unambiguous, "
@@ -747,19 +746,19 @@ class LintFlow(BuiltinFlow[LintRequest]):
         the resolution already knows — the actual EDA tool, the linted file
         list, and the declared toplevel — instead of discarding it.
 
-        ADR 0022 (decision 4): FuseSoC owns design-description. ``resolve_target_handle``
-        runs ``fusesoc run --setup``, which itself runs Edalize ``configure()``
-        and leaves a ready-to-``make`` build dir — superseding the Booley-built
-        EDAM of 0019. Booley contributes nothing to the design here: sources,
+        FuseSoC owns design-description: ``resolve_target_handle`` runs
+        ``fusesoc run --setup``, which itself runs Edalize ``configure()`` and
+        leaves a ready-to-``make`` build dir — superseding Booley-built EDAM.
+        Booley contributes nothing to the design here: sources,
         ``--lint-only`` (from Edalize's lint flow), any warning switch such
         as ``-Wall`` (only from the Target's ``flow_options.verilator_options``;
         this Flow adds none), the top module, and every define
-        (now a declared ``vlogdefine``, decision 8 — ``-d/--define`` is gone)
+        (declared as ``vlogdefine`` rather than CLI ``-d/--define``)
         all come from the ``.core`` lint Target. Verilator's ``%Warning-``
         output is still parsed downstream by Booley (interpretation stays
-        verification-intent, 0019 dec. 4).
+        verification-intent).
 
-        ``target`` is the already-selected Target handle (decision 10). The
+        ``target`` is the already-selected Target handle. The
         resolved build dir is relocatable (FuseSoC copies sources in and
         references them relatively), so ``make -C <relpath>`` is independent
         of the Runtime's absolute workspace path. Raises on any setup failure
@@ -925,7 +924,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         ``configure()`` runs in-process (pure file generation) to materialize
         the Edalize work dir; the generated ``make`` command runs locally in
         the Sandbox. Warning parsing is keyed off the resolved Target's
-        eda_tool (ADR 0033): Verilator
+        eda_tool: Verilator
         ``%Warning`` lines or Verible ``file:line:col: msg [rule]`` findings —
         everything else (run.log, report, QA-7 error handling) is
         one shared path.
@@ -1030,8 +1029,8 @@ class LintFlow(BuiltinFlow[LintRequest]):
         fileset trimmed of the top module, or a stale ``toplevel`` naming a
         renamed module) would lint against nothing real and pass green — a
         configuration/integrity failure, so it grades ERROR (F-29 taxonomy:
-        the linter reached no verdict about the design), matching the ADR
-        0026 doctor hard-fail spirit rather than a skippable WARN. On the
+        the linter reached no verdict about the design), matching the doctor
+        hard-fail spirit rather than a skippable WARN. On the
         False return the make never runs: its verdict would be untrustworthy
         by construction.
         """

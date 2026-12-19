@@ -1,4 +1,4 @@
-"""SimulateFlow Cocotb Target tests (ADR 0034 — G3, G4, B2, B3, B4, G6).
+"""SimulateFlow Cocotb Target tests.
 
 Host-runnable: the Cocotb Target is simulated through the real record path
 (``SimulateFlow.execute``) with only the process edge faked
@@ -464,7 +464,7 @@ def test_cocotb_build_failure_blocks_every_test(
     The record records every selected test as blocked by the build and rides
     the compile error on each (taxi: an icarus Target whose SV interface ports
     don't parse in iverilog gave 14 phantom FAILs). Nothing is launched, so the
-    build failure can never read as a pass (ADR 0034 dec 6).
+    build failure can never read as a pass.
     """
     build_output = (
         "[cocotb simulation: test_counter on icarus]\n"

@@ -1,4 +1,4 @@
-"""core_security.py — structural ``.core`` security validation (ADR 0022 dec 21).
+"""core_security.py — structural ``.core`` security validation.
 
 Enforces two deterministic structural rules on authored ``.core`` files:
 

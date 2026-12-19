@@ -793,7 +793,7 @@ def _core_relative_path(core_file: Path, root: Path, declared: str) -> str:
     """Normalize a ``.core``-declared fileset path to project-root-relative POSIX.
 
     CAPI2 fileset paths are relative to the ``.core`` file's own directory, not
-    the Project Root. For a flat repo (ADR 0026) the ``.core`` sits at the root
+    the Project Root. For a flat repo the ``.core`` sits at the root
     so the two coincide; for a ``.core`` in a subdir they don't. This joins the
     declared path onto the core's directory, then re-expresses it relative to
     *root* (collapsing any ``..``). An absolute or escaping path that lands
@@ -937,7 +937,7 @@ def source_dirs_from_core(project_root: Path | str) -> tuple[list[str], list[str
     boundaries, workspace staging, fingerprint enumeration roots.
 
     Each entry is the project-relative **parent directory** of a declared file,
-    except a **root-level** file (flat repo, ADR 0026), whose entry is the file
+    except a **root-level** file (flat repo), whose entry is the file
     path itself — exactly what ``[sources.*].source_dirs`` used to list (e.g.
     ``picorv32.v``). This keeps the file-vs-dir mix that :func:`shared_infra
     .source_dir_prefixes` already file-detects, so migrating off ``[sources.*]``
@@ -945,8 +945,8 @@ def source_dirs_from_core(project_root: Path | str) -> tuple[list[str], list[str
     are the parents (or file paths) of ``is_include_file`` entries in TB-tagged
     filesets. Sorted and de-duplicated.
 
-    A resolvable ``.core`` is a precondition for every Booley Flow (ADR 0039):
-    a project with none raises rather than guessing — the old hardcoded
+    A resolvable ``.core`` is a precondition for every Booley Flow: a project
+    with none raises rather than guessing — the old hardcoded
     ``(["rtl", "fw"], ["tb"])`` fallback silently fed a wrong partition into
     the Specialist Source Isolation boundary (Reviewer snapshot / Mutation Flow
     blindness). ``booley doctor`` FAILs the same condition up front.

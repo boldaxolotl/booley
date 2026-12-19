@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run an edalize-built sim of a **Cocotb Target** — the cocotb run-half.
 
-ADR 0034: FuseSoC+Edalize own the *build* (``fusesoc run --setup`` → ``make``
+FuseSoC+Edalize own the *build* (``fusesoc run --setup`` → ``make``
 bakes the VPI linkage from the ``.core`` flow options); Booley owns the *run*.
 This module is the cocotb sibling of :mod:`booley.flows.sim.backends.icarus` /
 :mod:`booley.flows.sim.backends.verilator` — a self-contained subprocess entry-point
@@ -315,7 +315,7 @@ def _adapter_test_results(
 _DEFAULT_VCD_NAME = BOOLEY_DUMP_VCD_NAME
 
 # The results file name, pinned inside the work dir (never guessed —
-# COCOTB_RESULTS_FILE is always set explicitly, ADR 0034 / C1).
+# COCOTB_RESULTS_FILE is always set explicitly).
 RESULTS_XML_NAME = "results.xml"
 FULL_RESULTS_JSON_NAME = "cocotb_results.json"
 
