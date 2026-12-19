@@ -1,14 +1,14 @@
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 
 use crate::format::TriggerMode;
+use crate::output::{DistanceData, DistancePair, EnvelopeMeta};
 use crate::ExtractConfig;
 
-use super::super::config::query_config;
-use super::super::diagnostics::{emit_query_json, record_limit};
-use super::super::grid::{collect_event_ticks, multi_bit_edge_note, run_count, CycleRuns};
-use super::super::{
-    exit_no_signal_match, tick_to_cycle, ColumnCache, EventCollect, SyncGrid, VirtualBank,
-};
+use super::super::config::{query_reset_deassert_tick, resolve_query_config};
+use super::super::diagnostics::{limit_warning, no_signal_match, Diagnostics, QueryError, Shown};
+use super::super::grid::{collect_event_ticks, multi_bit_edge_note, run_count};
+use super::super::render::{print_or_exit, query_meta, write_line_or_panic, QueryResult};
+use super::super::{ColumnCache, EventCollect, SyncGrid, VirtualBank};
 
 /// Consecutive A cycles map either to consecutive B cycles or one fixed B.
 #[derive(Clone, Copy, Debug)]
@@ -187,140 +187,6 @@ fn stopped_pair_sum(segments: &[PairSegment], stops: &[crate::clock::StoppedRang
         .sum()
 }
 
-fn emit_empty_distance(cfg: &ExtractConfig, unit: &str, warnings: Vec<String>) {
-    if cfg.json_format {
-        emit_query_json(
-            cfg,
-            "distance",
-            crate::output::DistanceData {
-                unit: unit.into(),
-                count: 0,
-                pairs: Vec::new(),
-                summary: None,
-                stopped_cycles: 0,
-                truncated: false,
-            },
-            warnings,
-        );
-    }
-}
-
-fn distance_from_runs(
-    cache: &ColumnCache,
-    cfg: &ExtractConfig,
-    grid: &SyncGrid,
-    a: CycleRuns,
-    bank: &VirtualBank,
-) {
-    let (pat_a, val_a) = cfg.distance_a.as_ref().unwrap();
-    let b = if let Some((pattern, value)) = &cfg.distance_b {
-        match collect_event_ticks(cache, pattern, value, grid.base, true, cfg, grid, bank) {
-            EventCollect::Runs(runs) => Some(runs),
-            EventCollect::NoPatternMatch => {
-                exit_no_signal_match(std::slice::from_ref(pattern), cache)
-            }
-            EventCollect::NoEvents { multi_bit_edge } => {
-                let note = multi_bit_edge.then(|| multi_bit_edge_note("distance", pattern, value));
-                emit_empty_distance(cfg, "cycles", note.clone().into_iter().collect());
-                if !cfg.json_format {
-                    match note {
-                        Some(note) => eprintln!("# {note}"),
-                        None => eprintln!("# distance: no events found for {pattern} {value}"),
-                    }
-                }
-                return;
-            }
-            EventCollect::Ticks(_) => unreachable!("sync distance uses runs"),
-        }
-    } else {
-        None
-    };
-    let segments = sampled_pair_segments(&a, b.as_deref());
-    let count = segments.iter().map(|s| s.count).sum::<u64>();
-    let stopped_cycles = stopped_pair_sum(&segments, &cfg.clock_stopped);
-    let summary = (count > 0).then(|| pair_summary(&segments));
-    let mut pairs = Vec::new();
-    if !cfg.stats_mode {
-        for segment in &segments {
-            for offset in 0..segment.count.min((cfg.max_lines - pairs.len()) as u64) {
-                let from = segment.a + offset;
-                let to = segment.b + if segment.consecutive_b { offset } else { 0 };
-                pairs.push(crate::output::DistancePair {
-                    from,
-                    to,
-                    elapsed: to - from,
-                    stopped_cycles: crate::clock::stopped_count(&cfg.clock_stopped, from + 1, to),
-                });
-            }
-            if pairs.len() == cfg.max_lines {
-                break;
-            }
-        }
-    }
-    let truncated = !cfg.stats_mode && count > cfg.max_lines as u64;
-    let warnings = if truncated {
-        record_limit(cfg, cfg.max_lines + 1)
-    } else {
-        Vec::new()
-    };
-    if cfg.json_format {
-        emit_query_json(
-            cfg,
-            "distance",
-            crate::output::DistanceData {
-                unit: "cycles".into(),
-                count,
-                pairs,
-                summary,
-                stopped_cycles,
-                truncated,
-            },
-            warnings,
-        );
-        return;
-    }
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    if let Some((pat, value)) = &cfg.distance_b {
-        let _ = writeln!(out, "# A: {} {} -> B: {} {}", pat_a, val_a, pat, value);
-    } else {
-        let _ = writeln!(out, "# same-signal: {} {}", pat_a, val_a);
-    }
-    if count == 0 {
-        if b.is_some() {
-            let _ = writeln!(out, "# no pairs found");
-        } else {
-            let _ = writeln!(
-                out,
-                "# no pairs found (need at least 2 events, found {})",
-                run_count(&a)
-            );
-        }
-    } else if cfg.stats_mode {
-        let note = if stopped_cycles > 0 {
-            format!("  stopped_cycles={stopped_cycles}")
-        } else {
-            String::new()
-        };
-        let _ = writeln!(out, "{}{}", summary.unwrap(), note);
-    } else {
-        for pair in pairs {
-            let note = if pair.stopped_cycles > 0 {
-                format!(" cycles ({} stopped)", pair.stopped_cycles)
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "@ {} -> @ {}  d={}{}",
-                pair.from, pair.to, pair.elapsed, note
-            );
-        }
-        eprintln!("# {} pairs, unit: cycles", count);
-    }
-    let _ = out.flush();
-}
-
 pub(in crate::cache) fn distance_summary(deltas: &[u64]) -> String {
     let mut sorted = deltas.to_vec();
     sorted.sort_unstable();
@@ -339,276 +205,304 @@ pub(in crate::cache) fn distance_summary(deltas: &[u64]) -> String {
     )
 }
 
-pub fn distance_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
-    let resolved_cfg = query_config(cache, cfg);
-    let cfg = &resolved_cfg;
-    let (ref pat_a, ref val_a) = match cfg.distance_a {
-        Some(ref a) => a,
-        None => return,
-    };
+/// A `distance` query's result, the same for sync and async queries.
+pub(in crate::cache) struct DistanceResult {
+    /// The text header; `None` when an event never occurred, which text mode
+    /// reports only through the diagnostics.
+    header: Option<String>,
+    /// Same-signal mode: the events found, for the no-pairs line.
+    same_signal_events: Option<u64>,
+    stats_mode: bool,
+    /// Text mode: the limit warning, written after the rows.
+    limit: Option<String>,
+    /// JSON mode: the stderr line, after the envelope, for an event A that
+    /// never occurred.
+    json_trailer: Option<String>,
+    data: DistanceData,
+    meta: EnvelopeMeta,
+}
 
-    let sync_mode = !cfg.async_mode && cache.clock_period_ticks > 0;
-
-    let change_query = TriggerMode::classify(val_a) == TriggerMode::Change
-        || cfg
-            .distance_b
-            .as_ref()
-            .is_some_and(|(_, value)| TriggerMode::classify(value) == TriggerMode::Change);
-    let reset_deassert_tick = if !cfg.with_reset && (sync_mode || (change_query && !cfg.async_mode))
-    {
-        cache.reset_deassert_tick()
-    } else {
-        None
-    };
-    let effective_start = reset_deassert_tick.unwrap_or(0);
-    let event_start = |value: &str| {
-        if sync_mode || TriggerMode::classify(value) == TriggerMode::Change {
-            effective_start
-        } else {
-            0
-        }
-    };
-    let grid = SyncGrid::new(cache, cfg, effective_start);
-    let cb = grid.base;
-    let bank = VirtualBank::new(cache, cfg);
-
-    // Resolve event A; report `no signals match` vs `no events found` distinctly
-    // so the caller can tell whether their pattern was the problem.
-    let ticks_a = match collect_event_ticks(
-        cache,
-        pat_a,
-        val_a,
-        event_start(val_a),
-        sync_mode,
-        cfg,
-        &grid,
-        &bank,
-    ) {
-        EventCollect::Runs(runs) => {
-            distance_from_runs(cache, cfg, &grid, runs, &bank);
-            return;
-        }
-        EventCollect::Ticks(t) => t,
-        EventCollect::NoPatternMatch => {
-            exit_no_signal_match(std::slice::from_ref(pat_a), cache);
-        }
-        EventCollect::NoEvents { multi_bit_edge } => {
-            let note = multi_bit_edge.then(|| multi_bit_edge_note("distance", pat_a, val_a));
-            emit_empty_distance(
-                cfg,
-                if sync_mode { "cycles" } else { "ticks" },
-                note.clone().into_iter().collect(),
-            );
-            match note {
-                Some(note) => eprintln!("# {note}"),
-                None => eprintln!(
-                    "# distance: pattern '{}' matched but value '{}' never occurred",
-                    pat_a, val_a
+impl DistanceResult {
+    /// The header, then the no-pairs line, the summary, or the listed pairs.
+    fn write_rows(&self, out: &mut dyn Write, header: &str) -> io::Result<()> {
+        // A failed row does not stop the later ones: stdout may recover.
+        let mut written = writeln!(out, "{header}");
+        let data = &self.data;
+        if data.count == 0 {
+            let row = match self.same_signal_events {
+                Some(events) => writeln!(
+                    out,
+                    "# no pairs found (need at least 2 events, found {events})"
                 ),
+                None => writeln!(out, "# no pairs found"),
+            };
+            written = written.and(row);
+        } else if let Some(summary) = data.summary.as_ref().filter(|_| self.stats_mode) {
+            let note = match data.stopped_cycles {
+                0 => String::new(),
+                stopped => format!("  stopped_cycles={stopped}"),
+            };
+            written = written.and(writeln!(out, "{summary}{note}"));
+        } else {
+            for pair in &data.pairs {
+                let note = match pair.stopped_cycles {
+                    0 => String::new(),
+                    stopped => format!(" cycles ({stopped} stopped)"),
+                };
+                let row = writeln!(
+                    out,
+                    "@ {} -> @ {}  d={}{note}",
+                    pair.from, pair.to, pair.elapsed
+                );
+                written = written.and(row);
             }
-            return;
         }
-    };
+        written
+    }
+}
 
-    if cfg.json_format {
-        let mut warnings: Vec<String> = Vec::new();
-        let b = cfg.distance_b.as_ref().map(|(pattern, value)| {
-            match collect_event_ticks(
-                cache,
-                pattern,
-                value,
-                event_start(value),
-                false,
-                cfg,
-                &grid,
-                &bank,
-            ) {
-                EventCollect::Ticks(t) => t,
-                EventCollect::NoPatternMatch => {
-                    exit_no_signal_match(std::slice::from_ref(pattern), cache)
-                }
-                EventCollect::NoEvents {
-                    multi_bit_edge: true,
-                } => {
-                    warnings.push(multi_bit_edge_note("distance", pattern, value));
-                    Vec::new()
-                }
-                _ => Vec::new(),
-            }
-        });
-        let pairs: Vec<_> = if let Some(b) = b {
-            ticks_a
-                .iter()
-                .filter_map(|&a| b.get(b.partition_point(|&t| t <= a)).map(|&b| (a, b)))
-                .collect()
-        } else {
-            ticks_a.windows(2).map(|w| (w[0], w[1])).collect()
+impl QueryResult for DistanceResult {
+    const COMMAND: &'static str = "distance";
+    type Data = DistanceData;
+    // The pair-count footer never failed a run.
+    const TEXT_STDERR_PANICS: bool = false;
+
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+        let Some(header) = &self.header else {
+            return Ok(());
         };
-        let deltas: Vec<_> = pairs.iter().map(|(a, b)| b - a).collect();
-        let count = pairs.len() as u64;
-        let summary = (!deltas.is_empty()).then(|| distance_summary(&deltas));
-        let truncated = !cfg.stats_mode && pairs.len() > cfg.max_lines;
-        if truncated {
-            warnings.extend(record_limit(cfg, pairs.len()));
+        let written = self.write_rows(out, header);
+        if self.data.count == 0 || self.stats_mode {
+            return written;
         }
-        let pairs = if cfg.stats_mode {
-            Vec::new()
-        } else {
-            pairs
-                .into_iter()
-                .take(cfg.max_lines)
-                .map(|(from, to)| crate::output::DistancePair {
+        if let Some(limit) = &self.limit {
+            // No flush first: when this panics, unwinding flushes the rows.
+            write_line_or_panic(err, limit);
+        }
+        let flushed = out.flush();
+        let _ = writeln!(err, "# {} pairs, unit: {}", self.data.count, self.data.unit);
+        written.and(flushed)
+    }
+
+    fn json_trailer(&self) -> Option<String> {
+        self.json_trailer.clone()
+    }
+
+    fn into_json(self) -> (DistanceData, EnvelopeMeta) {
+        (self.data, self.meta)
+    }
+}
+
+/// Pairs of sampled cycles, from compressed runs.
+fn cycle_data(cfg: &ExtractConfig, a: &[(u64, u64)], b: Option<&[(u64, u64)]>) -> DistanceData {
+    let segments = sampled_pair_segments(a, b);
+    let count = segments.iter().map(|s| s.count).sum::<u64>();
+    let stopped_cycles = stopped_pair_sum(&segments, &cfg.clock_stopped);
+    let summary = (count > 0).then(|| pair_summary(&segments));
+    let mut pairs = Vec::new();
+    if !cfg.stats_mode {
+        for segment in &segments {
+            for offset in 0..segment.count.min((cfg.max_lines - pairs.len()) as u64) {
+                let from = segment.a + offset;
+                let to = segment.b + if segment.consecutive_b { offset } else { 0 };
+                pairs.push(DistancePair {
                     from,
                     to,
                     elapsed: to - from,
-                    stopped_cycles: 0,
-                })
-                .collect()
-        };
-        emit_query_json(
-            cfg,
-            "distance",
-            crate::output::DistanceData {
-                unit: "ticks".into(),
-                count,
-                pairs,
-                summary,
-                stopped_cycles: 0,
-                truncated,
-            },
-            warnings,
-        );
-        return;
-    }
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let stderr = io::stderr();
-    let mut err = BufWriter::new(stderr.lock());
-
-    let tick_to_display = |tick: u64| -> String {
-        if sync_mode && cache.clock_period_ticks > 0 {
-            format!("{}", tick_to_cycle(tick, cb, cache.clock_period_ticks))
-        } else {
-            format!("{}", tick)
-        }
-    };
-    let unit = if sync_mode { "cycles" } else { "ticks" };
-
-    if let Some(ref b) = cfg.distance_b {
-        // Two-event mode: A→B latency
-        let (ref pat_b, ref val_b) = b;
-        let ticks_b = match collect_event_ticks(
-            cache,
-            pat_b,
-            val_b,
-            event_start(val_b),
-            sync_mode,
-            cfg,
-            &grid,
-            &bank,
-        ) {
-            EventCollect::Runs(_) => {
-                unreachable!("synchronous distance handled by compressed runs")
+                    stopped_cycles: crate::clock::stopped_count(&cfg.clock_stopped, from + 1, to),
+                });
             }
-            EventCollect::Ticks(t) => t,
-            EventCollect::NoPatternMatch => {
-                exit_no_signal_match(std::slice::from_ref(pat_b), cache);
-            }
-            EventCollect::NoEvents { multi_bit_edge } => {
-                if multi_bit_edge {
-                    eprintln!("# {}", multi_bit_edge_note("distance", pat_b, val_b));
-                } else {
-                    eprintln!(
-                        "# distance: pattern '{}' matched but value '{}' never occurred",
-                        pat_b, val_b
-                    );
-                }
-                return;
-            }
-        };
-
-        let _ = writeln!(out, "# A: {} {} -> B: {} {}", pat_a, val_a, pat_b, val_b);
-
-        let mut deltas: Vec<u64> = Vec::new();
-        let mut b_idx = 0;
-        for &ta in &ticks_a {
-            // Binary search for first tb > ta
-            while b_idx < ticks_b.len() && ticks_b[b_idx] <= ta {
-                b_idx += 1;
-            }
-            if b_idx >= ticks_b.len() {
+            if pairs.len() == cfg.max_lines {
                 break;
             }
-            let tb = ticks_b[b_idx];
-
-            let delta_ticks = tb - ta;
-            let delta_display = if sync_mode && cache.clock_period_ticks > 0 {
-                delta_ticks / cache.clock_period_ticks
-            } else {
-                delta_ticks
-            };
-            deltas.push(delta_display);
-
-            if !cfg.stats_mode && deltas.len() <= cfg.max_lines {
-                let _ = writeln!(
-                    out,
-                    "@ {} -> @ {}  d={}",
-                    tick_to_display(ta),
-                    tick_to_display(tb),
-                    delta_display
-                );
-            }
-        }
-
-        if deltas.is_empty() {
-            let _ = writeln!(out, "# no pairs found");
-        } else if cfg.stats_mode {
-            let _ = writeln!(out, "{}", distance_summary(&deltas));
-        } else {
-            record_limit(cfg, deltas.len());
-            let _ = writeln!(err, "# {} pairs, unit: {}", deltas.len(), unit);
-        }
-    } else {
-        // Same-signal mode: gaps between consecutive events
-        let _ = writeln!(out, "# same-signal: {} {}", pat_a, val_a);
-
-        if ticks_a.len() < 2 {
-            let _ = writeln!(
-                out,
-                "# no pairs found (need at least 2 events, found {})",
-                ticks_a.len()
-            );
-        } else {
-            let mut deltas: Vec<u64> = Vec::new();
-            for w in ticks_a.windows(2) {
-                let delta_ticks = w[1] - w[0];
-                let delta_display = if sync_mode && cache.clock_period_ticks > 0 {
-                    delta_ticks / cache.clock_period_ticks
-                } else {
-                    delta_ticks
-                };
-                deltas.push(delta_display);
-
-                if !cfg.stats_mode && deltas.len() <= cfg.max_lines {
-                    let _ = writeln!(
-                        out,
-                        "@ {} -> @ {}  d={}",
-                        tick_to_display(w[0]),
-                        tick_to_display(w[1]),
-                        delta_display
-                    );
-                }
-            }
-
-            if cfg.stats_mode {
-                let _ = writeln!(out, "{}", distance_summary(&deltas));
-            } else {
-                record_limit(cfg, deltas.len());
-                let _ = writeln!(err, "# {} pairs, unit: {}", deltas.len(), unit);
-            }
         }
     }
+    DistanceData {
+        unit: "cycles".into(),
+        count,
+        pairs,
+        summary,
+        stopped_cycles,
+        truncated: !cfg.stats_mode && count > cfg.max_lines as u64,
+    }
+}
 
-    let _ = out.flush();
-    let _ = err.flush();
+/// Pairs of event ticks: each A with the first later B, or each A with the
+/// next one.
+fn tick_data(cfg: &ExtractConfig, a: &[u64], b: Option<&[u64]>) -> DistanceData {
+    let pairs: Vec<(u64, u64)> = match b {
+        Some(b) => a
+            .iter()
+            .filter_map(|&a| b.get(b.partition_point(|&t| t <= a)).map(|&b| (a, b)))
+            .collect(),
+        None => a.windows(2).map(|w| (w[0], w[1])).collect(),
+    };
+    let deltas: Vec<_> = pairs.iter().map(|(a, b)| b - a).collect();
+    let count = pairs.len() as u64;
+    let summary = (!deltas.is_empty()).then(|| distance_summary(&deltas));
+    let truncated = !cfg.stats_mode && pairs.len() > cfg.max_lines;
+    let listed = if cfg.stats_mode { 0 } else { cfg.max_lines };
+    let pairs = pairs
+        .into_iter()
+        .take(listed)
+        .map(|(from, to)| DistancePair {
+            from,
+            to,
+            elapsed: to - from,
+            stopped_cycles: 0,
+        })
+        .collect();
+    DistanceData {
+        unit: "ticks".into(),
+        count,
+        pairs,
+        summary,
+        stopped_cycles: 0,
+        truncated,
+    }
+}
+
+pub fn distance_from_cache(cache: &ColumnCache, original: &ExtractConfig) {
+    let mut diagnostics = Diagnostics::default();
+    let result = distance_result(cache, original, &mut diagnostics);
+    print_or_exit(&diagnostics, original.json_format, result);
+}
+
+/// The result when `event` never occurred: its line goes to `diagnostics`, and
+/// for event A also after the JSON envelope.
+fn never_occurred(
+    cfg: &ExtractConfig,
+    event: &(String, String),
+    multi_bit_edge: bool,
+    is_a: bool,
+    sync_mode: bool,
+    diagnostics: &mut Diagnostics,
+) -> DistanceResult {
+    let (pattern, value) = event;
+    let note = multi_bit_edge.then(|| multi_bit_edge_note("distance", pattern, value));
+    let line = match &note {
+        Some(note) => format!("# {note}"),
+        None if sync_mode && !is_a => {
+            format!("# distance: no events found for {pattern} {value}")
+        }
+        None => {
+            format!("# distance: pattern '{pattern}' matched but value '{value}' never occurred")
+        }
+    };
+    diagnostics.push(Shown::Text, line.clone());
+    DistanceResult {
+        header: None,
+        same_signal_events: None,
+        stats_mode: cfg.stats_mode,
+        limit: None,
+        json_trailer: is_a.then_some(line),
+        data: DistanceData {
+            unit: if sync_mode { "cycles" } else { "ticks" }.into(),
+            count: 0,
+            pairs: Vec::new(),
+            summary: None,
+            stopped_cycles: 0,
+            truncated: false,
+        },
+        meta: query_meta(cfg, note.into_iter().collect()),
+    }
+}
+
+/// The result of two collected events, or of one in same-signal mode.
+fn paired(cfg: &ExtractConfig, a: EventCollect, b: Option<EventCollect>) -> DistanceResult {
+    let (data, events) = match (a, b) {
+        (EventCollect::Runs(a), None) => (cycle_data(cfg, &a, None), run_count(&a)),
+        (EventCollect::Runs(a), Some(EventCollect::Runs(b))) => {
+            (cycle_data(cfg, &a, Some(&b)), run_count(&a))
+        }
+        (EventCollect::Ticks(a), None) => (tick_data(cfg, &a, None), a.len() as u64),
+        (EventCollect::Ticks(a), Some(EventCollect::Ticks(b))) => {
+            (tick_data(cfg, &a, Some(&b)), a.len() as u64)
+        }
+        _ => unreachable!("both events are collected in the same mode"),
+    };
+    let (pattern, value) = cfg.distance_a.as_ref().expect("distance needs event A");
+    let header = match &cfg.distance_b {
+        Some((to, to_value)) => format!("# A: {pattern} {value} -> B: {to} {to_value}"),
+        None => format!("# same-signal: {pattern} {value}"),
+    };
+    let limit = data.truncated.then(|| limit_warning(cfg.max_lines));
+    let meta = query_meta(cfg, limit.clone().into_iter().collect());
+    DistanceResult {
+        header: Some(header),
+        same_signal_events: cfg.distance_b.is_none().then_some(events),
+        stats_mode: cfg.stats_mode,
+        limit,
+        json_trailer: None,
+        data,
+        meta,
+    }
+}
+
+/// The tick sync and change-value events start at: the reset deassertion, or 0.
+fn reset_skip_tick(cache: &ColumnCache, cfg: &ExtractConfig, sync_mode: bool) -> u64 {
+    let change_query = [cfg.distance_a.as_ref(), cfg.distance_b.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|(_, value)| TriggerMode::classify(value) == TriggerMode::Change);
+    // The query helper leaves out async and `--with-reset` queries.
+    query_reset_deassert_tick(cache, cfg)
+        .filter(|_| sync_mode || change_query)
+        .unwrap_or(0)
+}
+
+/// Compute a `distance` query without I/O on stdout or stderr: the lines that
+/// precede the result go to `diagnostics`.
+pub(in crate::cache) fn distance_result(
+    cache: &ColumnCache,
+    original: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
+) -> Result<DistanceResult, QueryError> {
+    let cfg = resolve_query_config(cache, original, diagnostics)?;
+    let event_a = cfg.distance_a.as_ref().expect("distance needs event A");
+    let sync_mode = !cfg.async_mode && cache.clock_period_ticks > 0;
+    let effective_start = reset_skip_tick(cache, &cfg, sync_mode);
+    let grid = SyncGrid::new(cache, &cfg, effective_start);
+    let bank = VirtualBank::try_new(cache, &cfg)?;
+    let collect = |(pattern, value): &(String, String)| {
+        let start = if sync_mode || TriggerMode::classify(value) == TriggerMode::Change {
+            effective_start
+        } else {
+            0
+        };
+        match collect_event_ticks(cache, pattern, value, start, sync_mode, &cfg, &grid, &bank) {
+            EventCollect::NoPatternMatch => {
+                Err(no_signal_match(std::slice::from_ref(pattern), cache))
+            }
+            collected => Ok(collected),
+        }
+    };
+    let a = collect(event_a)?;
+    if let EventCollect::NoEvents { multi_bit_edge } = a {
+        return Ok(never_occurred(
+            &cfg,
+            event_a,
+            multi_bit_edge,
+            true,
+            sync_mode,
+            diagnostics,
+        ));
+    }
+    let b = match &cfg.distance_b {
+        Some(event_b) => match collect(event_b)? {
+            EventCollect::NoEvents { multi_bit_edge } => {
+                return Ok(never_occurred(
+                    &cfg,
+                    event_b,
+                    multi_bit_edge,
+                    false,
+                    sync_mode,
+                    diagnostics,
+                ));
+            }
+            collected => Some(collected),
+        },
+        None => None,
+    };
+    Ok(paired(&cfg, a, b))
 }

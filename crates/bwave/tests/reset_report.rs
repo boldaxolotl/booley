@@ -674,6 +674,26 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("list", &[], 0),
         ("list", &["--format", "json"], 0),
         ("list", &["-s", "[oops"], 101),
+        // `data` never rises here; `clk` rises at 5, 15, 25.
+        ("distance", &["clk", "rising", "--async"], 0),
+        (
+            "distance",
+            &["clk", "rising", "--async", "--limit", "1"],
+            101,
+        ),
+        ("distance", &["data", "rising", "--format", "json"], 101),
+        (
+            "distance",
+            &["clk", "rising", "--to", "data", "rising", "--async"],
+            101,
+        ),
+        (
+            "distance",
+            &[
+                "clk", "rising", "--to", "data", "rising", "--async", "--format", "json",
+            ],
+            0,
+        ),
     ] {
         let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
             .args([command, &fst])
@@ -684,4 +704,23 @@ fn unwritable_stderr_keeps_each_exit_code() {
             .unwrap();
         assert_eq!(status.code(), Some(code), "{command} {args:?}");
     }
+
+    // The stdout written before the failed stderr line survives the panic.
+    let stdout_of = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args(["distance", &fst])
+            .args(args)
+            .stderr(full())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        stdout_of(&["clk", "rising", "--async", "--limit", "1"]),
+        "# same-signal: clk rising\n@ 5 -> @ 15  d=10\n"
+    );
+    let empty: Value =
+        serde_json::from_str(&stdout_of(&["data", "rising", "--format", "json"])).unwrap();
+    assert_eq!(empty["data"]["count"], 0);
 }
