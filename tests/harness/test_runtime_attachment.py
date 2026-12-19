@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import sys
@@ -13,12 +14,12 @@ from pathlib import Path
 
 import pytest
 
-from booley.core import sharing_retry
 from booley.runtime import execution_records, job_slots
 from booley.runtime.pid import RUNNING, UNKNOWN, ProcessIdentity, observe_process
 from booley.runtime.session import runtime_attachment
+from tests.execution_test_support import non_zombie_alive, setsid_leader_command
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
-from tests.sharing_error_support import hold_opens, sharing_error
+from tests.sharing_error_support import hold_opens
 from tests.time_budget import hang_guard_s
 
 pytestmark = pytest.mark.skipif(
@@ -189,9 +190,10 @@ def test_second_sigint_forces_cleanup(project: Path, tmp_path: Path) -> None:
     assert second_interrupt_sent.is_set()
     assert result.exit_code == 130
     assert result.tree_terminal is True
-    assert list(
-        (project / ".booley" / "common" / ".runtime" / "executions").glob("*/force-cancel")
-    )
+    executions = project / ".booley" / "common" / ".runtime" / "executions"
+    assert list(executions.glob("*/force-cancel")) == []
+    assert list(executions.glob("*/cancel.json")) == []
+    assert list(executions.glob("*/attachment-heartbeat")) == []
 
 
 def test_sigint_after_root_exit_cancels_surviving_descendant(
@@ -303,7 +305,7 @@ def test_protocol_version_mismatch_fails_closed(
     # The shipped supervisor always writes this Booley's protocol version, so a Sandbox
     # image from another version is simulated by rewriting the record the host reads.
     monkeypatch.setattr(runtime_attachment, "read_json", mismatched_record)
-    result = _attach(project, "import time; time.sleep(120)")
+    result = _attach(project, "pass")
 
     assert result.exit_code == 125
     assert result.tree_terminal is False
@@ -326,6 +328,8 @@ def test_cwd_disappearing_at_startup_is_not_reported_as_image_defect(
 class _ExitedTransport:
     """A transport process that has already exited."""
 
+    stdin = None
+
     def poll(self) -> int:
         return 0
 
@@ -347,11 +351,12 @@ def _drive_with_held_record(tmp_path: Path, monkeypatch, held_opens: int):
             "terminal_cause": "exited",
         },
     )
-    # With no startup grace, reading a held record as absent would fail the run.
-    monkeypatch.setattr(runtime_attachment, "_STARTUP_LIMIT_SECONDS", 0.0)
     hold_opens(monkeypatch, {paths.record: held_opens})
     return runtime_attachment._drive_execution(
-        _ExitedTransport(), paths, runtime_attachment._PendingSignals()
+        _ExitedTransport(),  # type: ignore[arg-type]
+        _ExitedTransport(),  # type: ignore[arg-type]
+        paths,
+        runtime_attachment._PendingSignals(),
     )
 
 
@@ -365,54 +370,6 @@ def test_record_poll_survives_sharing_error(
     result = _drive_with_held_record(tmp_path, monkeypatch, held)
     assert (result.exit_code, result.terminal_cause) == (7, "exited")
     assert ("Cannot read execution record" in caplog.text) is logged
-
-
-@pytest.mark.parametrize("hold_record", [False, True], ids=["heartbeat", "heartbeat-and-record"])
-def test_attached_command_survives_over_two_second_file_hold(
-    project: Path, docker: FakeDocker, tmp_path: Path, monkeypatch, caplog, hold_record: bool
-) -> None:
-    ready, done = tmp_path / "ready", tmp_path / "done"
-    script = (
-        f"import pathlib, time\npathlib.Path({str(ready)!r}).touch()\n"
-        f"done, end = pathlib.Path({str(done)!r}), time.monotonic() + {hang_guard_s()}\n"
-        "while not done.exists() and time.monotonic() < end: time.sleep(0.02)\n"
-    )
-    real_replace, real_open, hold_until, fails = Path.replace, Path.open, [0.0], [0, 0]
-
-    def still_held() -> bool:
-        if not ready.exists():
-            return False
-        now = time.monotonic()
-        hold_until[0] = hold_until[0] or now + 2.6
-        return now < hold_until[0] or fails[0] < 9 or (hold_record and fails[1] < 9)
-
-    def replace_with_hold(self: Path, target: object) -> Path:
-        if "attachment-heartbeat" in str(target) and ready.exists():
-            if still_held():
-                fails[0] += 1
-                raise sharing_error()
-            done.touch()
-        return real_replace(self, target)  # type: ignore[arg-type]
-
-    def open_with_hold(self: Path, *args: object, **kwargs: object):
-        if self.name == "record.json" and still_held():
-            fails[1] += 1
-            raise sharing_error()
-        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(Path, "replace", replace_with_hold)
-    if hold_record:
-        monkeypatch.setattr(Path, "open", open_with_hold)
-    result = _attach(project, script)
-
-    assert (result.exit_code, result.terminal_cause, result.tree_terminal) == (0, "exited", True)
-    assert "Cannot publish attachment heartbeat" in caplog.text
-    assert ("Cannot read execution record" in caplog.text) is hold_record
-    argv = next(call for call in docker.calls if call[0] == "exec")
-    timeout = float(argv[argv.index("--attachment-timeout-seconds") + 1])
-    assert timeout == execution_records.ATTACHMENT_TIMEOUT_SECONDS
-    assert timeout > 2 * sharing_retry.SHARING_RETRY_BUDGET_SECONDS
-    assert timeout < runtime_attachment._RECOVERY_LIMIT_SECONDS
 
 
 # In-Sandbox script tails that lose the command; killing the supervisor also ends the
@@ -498,6 +455,252 @@ def test_lost_execution_names_its_cause(
     assert [call[0] for call in docker.calls].count("ps") == len(inspecting)
 
 
+_TRANSPORT_PROXY = """\
+import os, signal, subprocess, sys
+from pathlib import Path
+pid_file = Path(sys.argv[1])
+child = subprocess.Popen(sys.argv[2:], start_new_session=True)
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+pending = pid_file.with_suffix(".tmp")
+pending.write_text(str(os.getpid()), encoding="utf-8")
+pending.replace(pid_file)
+raise SystemExit(child.wait())
+"""
+
+
+def _install_run_transport_proxy(monkeypatch: pytest.MonkeyPatch, pid_file: Path) -> None:
+    real_exec_argv = runtime_attachment.exec_argv
+
+    def proxied_exec_argv(container: str, command: list[str], **kwargs):
+        argv = real_exec_argv(container, command, **kwargs)
+        if "run" in command and "attach" not in command:
+            return [sys.executable, "-c", _TRANSPORT_PROXY, str(pid_file), *argv]
+        return argv
+
+    monkeypatch.setattr(  # boundary: the docker exec transport process
+        runtime_attachment, "exec_argv", proxied_exec_argv
+    )
+
+
+def test_abrupt_transport_termination_triggers_stdin_eof_cleanup(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wrapper_pid_file = tmp_path / "wrapper.pid"
+    descendant_pid_file = tmp_path / "descendant.pid"
+    _install_run_transport_proxy(monkeypatch, wrapper_pid_file)
+    leader_script = setsid_leader_command(descendant_pid_file)[2]
+    stop = threading.Event()
+
+    def kill_transport() -> None:
+        deadline = time.monotonic() + hang_guard_s()
+        while not stop.is_set() and time.monotonic() < deadline:
+            if wrapper_pid_file.exists() and descendant_pid_file.exists():
+                wrapper_pid = int(wrapper_pid_file.read_text(encoding="utf-8"))
+                os.kill(wrapper_pid, signal.SIGKILL)
+                return
+            stop.wait(0.01)
+
+    killer = threading.Thread(target=kill_transport, daemon=True)
+    killer.start()
+    descendant_alive_after: bool | None = None
+    try:
+        result = _attach(project, leader_script)
+        descendant_pid = int(descendant_pid_file.read_text(encoding="utf-8"))
+        descendant_alive_after = non_zombie_alive(descendant_pid)
+    finally:
+        stop.set()
+        killer.join(timeout=hang_guard_s())
+        if descendant_pid_file.exists():
+            desc_pid = int(descendant_pid_file.read_text(encoding="utf-8"))
+            if non_zombie_alive(desc_pid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(desc_pid, signal.SIGKILL)
+
+    assert result == runtime_attachment.ExecutionResult(143, "terminal", True, "transport_lost")
+    assert descendant_alive_after is False
+    executions = project / ".booley" / "common" / ".runtime" / "executions"
+    assert list(executions.glob("*/attachment-heartbeat")) == []
+    assert list(executions.glob("*/cancel.json")) == []
+
+
+def test_terminal_ctrl_c_hitting_transport_still_cancels_cleanly(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    wrapper_pid_file = tmp_path / "wrapper.pid"
+    ready = tmp_path / "command-ready"
+    _install_run_transport_proxy(monkeypatch, wrapper_pid_file)
+
+    script = (
+        "import signal,sys,time\n"
+        "signal.signal(signal.SIGINT,lambda *_args: sys.exit(0))\n"
+        f"open({str(ready)!r}, 'w').close()\n"
+        "time.sleep(120)\n"
+    )
+    stop = threading.Event()
+
+    def interrupt_both() -> None:
+        deadline = time.monotonic() + hang_guard_s()
+        while not stop.is_set() and time.monotonic() < deadline:
+            if wrapper_pid_file.exists() and ready.exists():
+                wrapper_pid = int(wrapper_pid_file.read_text(encoding="utf-8"))
+                os.kill(os.getpid(), signal.SIGINT)
+                os.kill(wrapper_pid, signal.SIGINT)
+                return
+            stop.wait(0.01)
+
+    interrupter = threading.Thread(target=interrupt_both, daemon=True)
+    interrupter.start()
+    try:
+        result = _attach(project, script)
+    finally:
+        stop.set()
+        interrupter.join(timeout=hang_guard_s())
+
+    assert result == runtime_attachment.ExecutionResult(0, "terminal", True, "cancelled")
+    assert caplog.records == []
+    executions = project / ".booley" / "common" / ".runtime" / "executions"
+    assert list(executions.glob("*/attachment-heartbeat")) == []
+    assert list(executions.glob("*/cancel.json")) == []
+
+
+def test_sigint_before_supervisor_starts_cancels_without_recovery_timeout(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    real_exec_argv = runtime_attachment.exec_argv
+    pid_file = tmp_path / "transport.pid"
+
+    def prestart_exit_argv(container: str, command: list[str], **kwargs):
+        if "run" in command and "attach" not in command:
+            script = (
+                "import os,signal,time\n"
+                "from pathlib import Path\n"
+                "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+                f"p = Path({str(pid_file)!r})\n"
+                "p.with_suffix('.tmp').write_text(str(os.getpid()), encoding='utf-8')\n"
+                "p.with_suffix('.tmp').replace(p)\n"
+                "time.sleep(30)\n"
+            )
+            return [sys.executable, "-c", script]
+        return real_exec_argv(container, command, **kwargs)
+
+    monkeypatch.setattr(  # boundary: docker exec client killed before supervisor starts
+        runtime_attachment, "exec_argv", prestart_exit_argv
+    )
+    stop = threading.Event()
+
+    def send_sigint() -> None:
+        deadline = time.monotonic() + hang_guard_s()
+        while not stop.is_set() and time.monotonic() < deadline:
+            if pid_file.exists():
+                transport_pid = int(pid_file.read_text(encoding="utf-8"))
+                os.kill(os.getpid(), signal.SIGINT)
+                os.kill(transport_pid, signal.SIGINT)
+                return
+            stop.wait(0.01)
+
+    interrupter = threading.Thread(target=send_sigint, daemon=True)
+    interrupter.start()
+    t0 = time.monotonic()
+    try:
+        result = _attach(project, "pass")
+    finally:
+        stop.set()
+        interrupter.join(timeout=hang_guard_s())
+
+    assert result == runtime_attachment.ExecutionResult(
+        128 + signal.SIGINT, "terminal", True, "cancelled"
+    )
+    assert time.monotonic() - t0 < runtime_attachment._RECOVERY_LIMIT_SECONDS / 2
+    assert caplog.records == []
+
+
+def test_normal_execution_writes_no_heartbeat_and_reads_record_once(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_read = runtime_attachment.read_json
+    reads = 0
+
+    def counting_read(path: Path):
+        nonlocal reads
+        reads += 1
+        return real_read(path)
+
+    # Counts post-exit record reads to prove 50ms polling is gone.
+    monkeypatch.setattr(runtime_attachment, "read_json", counting_read)
+    result = _attach(project, "import time; time.sleep(0.4)")
+
+    assert result == runtime_attachment.ExecutionResult(0, "terminal", True, "exited")
+    assert reads == 1
+    executions = project / ".booley" / "common" / ".runtime" / "executions"
+    assert list(executions.glob("*/attachment-heartbeat")) == []
+    assert list(executions.glob("*/force-cancel")) == []
+
+
+def test_stale_sandbox_image_without_attach_subcommand_reports_protocol_unavailable(
+    project: Path, docker: FakeDocker, caplog
+) -> None:
+    docker.answer("exec", "attach", code=2)
+    name = docker.add_headless_session(project)
+
+    result = runtime_attachment.run_command(project, name, ["true"], tty=False)
+
+    assert result == runtime_attachment.ExecutionResult(
+        125, "unrecoverable", False, "protocol_unavailable"
+    )
+    assert [record.getMessage() for record in caplog.records] == [
+        "Sandbox execution protocol is unavailable or incompatible; "
+        "run `booley session refresh` on the host"
+    ]
+
+
+def test_non_tty_attachment_forwards_piped_stdin_past_eof(project: Path, tmp_path: Path) -> None:
+    received = tmp_path / "stdin.txt"
+    script = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "data = sys.stdin.read()\n"
+        "time.sleep(0.1)\n"
+        f"Path({str(received)!r}).write_text(data, encoding='utf-8')\n"
+    )
+    read_fd, write_fd = os.pipe()
+    saved_stdin = os.dup(0)
+    try:
+        os.write(write_fd, b"hello from pipe\n")
+        os.close(write_fd)
+        write_fd = -1
+        os.dup2(read_fd, 0)
+        os.close(read_fd)
+        read_fd = -1
+        result = _attach(project, script)
+    finally:
+        os.dup2(saved_stdin, 0)
+        os.close(saved_stdin)
+        if read_fd >= 0:
+            os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+
+    assert result == runtime_attachment.ExecutionResult(0, "terminal", True, "exited")
+    assert received.read_text(encoding="utf-8") == "hello from pipe\n"
+
+
+def _seed_stale_terminal(booley_dir: Path, execution_id: str) -> Path:
+    paths = execution_records.execution_paths(execution_id, booley_dir=booley_dir)
+    execution_records.atomic_write_json(
+        paths.record,
+        {
+            "schema_version": execution_records.PROTOCOL_VERSION,
+            "state": "terminal",
+            "exit_code": 0,
+            "tree_terminal": True,
+            "terminal_cause": "exited",
+        },
+    )
+    old_mtime = time.time() - execution_records.EXECUTION_RETENTION_SECONDS - 60
+    os.utime(paths.record, (old_mtime, old_mtime))
+    return paths.record
+
+
 def test_run_command_resolution_branches_honor_checkout_and_authoritative_root(
     tmp_path: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -508,22 +711,18 @@ def test_run_command_resolution_branches_honor_checkout_and_authoritative_root(
     uninit_auth = tmp_path / "uninit-auth"
     (ambient_project / ".booley").mkdir(parents=True)
     uninit_checkout.mkdir()
-    (uninit_auth / ".booley").mkdir(parents=True)  # the Booley Directory is never created for it
+    (uninit_auth / ".booley").mkdir(parents=True)
+
+    ambient_stale = _seed_stale_terminal(ambient_project / ".booley", "a" * 32)
+    auth_stale = _seed_stale_terminal(uninit_auth / ".booley", "b" * 32)
 
     monkeypatch.setenv("BOOLEY_DIR", str(ambient_project / ".booley"))
 
     runtime_attachment.run_command(uninit_checkout, "session-name", ["true"], tty=False)
-    assert list(
-        (ambient_project / ".booley" / "common" / ".runtime" / "executions").glob(
-            "*/attachment-heartbeat"
-        )
-    )
+    assert not ambient_stale.exists()
+    assert auth_stale.exists()
 
     runtime_attachment.run_command(
         uninit_auth, "session-name", ["true"], tty=False, cwd=str(tmp_path)
     )
-    assert list(
-        (uninit_auth / ".booley" / "common" / ".runtime" / "executions").glob(
-            "*/attachment-heartbeat"
-        )
-    )
+    assert not auth_stale.exists()
