@@ -218,7 +218,7 @@ def test_large_current_coverage_record_uses_scoped_evidence_tool_without_oversiz
 def test_persisted_current_analysis_does_not_encode_the_complete_coverage_record(
     tmp_path, monkeypatch
 ):
-    from booley.flows.sim.coverage_sqlite import load_coverage_record
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
     from booley.specialists import coverage_analysis
     from booley.specialists.coverage_analysis import CoverageAnalyzer
 
@@ -234,10 +234,10 @@ def test_persisted_current_analysis_does_not_encode_the_complete_coverage_record
     )
 
     assert result.exit_code == 0
-    loaded = load_coverage_record(path)
-    report = CoverageAnalyzer(
-        lambda _prompt: {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
-    ).analyze_coverage_record(loaded.coverage_record, None, "", summary=loaded.summary)
+    with open_coverage_sqlite_query(path) as query:
+        report = CoverageAnalyzer(
+            lambda _prompt: {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
+        ).analyze_coverage_query(query, None, "")
     assert report.to_dict()["$schema"] == "booley.coverage-analysis/v4"
 
 
@@ -1082,22 +1082,6 @@ def test_in_memory_composition_stages_v2_evidence_for_the_scoped_tool(monkeypatc
 
 
 def test_specialist_opens_and_closes_bounded_point_query(tmp_path: Path, monkeypatch) -> None:
-    import ast
-
-    from booley.specialists import coverage_analyst as coverage_analyst_mod
-
-    tree = ast.parse(Path(coverage_analyst_mod.__file__).read_text(encoding="utf-8"))
-    referenced_names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            referenced_names.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.Name):
-            referenced_names.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            referenced_names.add(node.attr)
-    assert "read_coverage_record" not in referenced_names
-    assert "LoadedCoverageRecord" not in referenced_names
-
     path = persist_coverage_record(tmp_path)
     events = _track_point_query_lifecycle(monkeypatch)
 

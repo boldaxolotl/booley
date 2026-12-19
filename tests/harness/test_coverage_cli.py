@@ -541,9 +541,7 @@ def test_uncovered_uses_bounded_query_interface_across_pages(
         ("booley.flows.sim.coverage_analysis_input", "open_coverage_point_query"),
         ("booley.flows.sim.coverage_point_query_contract", "COVERAGE_POINT_QUERY_CONTRACT"),
     } <= imported
-    assert not (
-        {n for _, n in imported} & {"read_coverage_record", "uncovered_points", "UncoveredPoints"}
-    )
+    assert not ({n for _, n in imported} & {"uncovered_points", "UncoveredPoints"})
     run_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run")
     assert any(
         isinstance(n, ast.With)

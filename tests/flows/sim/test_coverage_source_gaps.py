@@ -4,16 +4,17 @@ from dataclasses import replace
 
 from booley.flows.sim.coverage_json import freeze_coverage_mapping
 from booley.flows.sim.coverage_source_gaps import GAP_CODE, source_gap_report_lines
-from booley.flows.sim.coverage_sqlite import load_coverage_record
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 from tests.flows.sim.test_coverage_transaction import NativeExecution, gap_plan, run_target
 
 
 def _gap_paths(outcome):
     """Closure paths named by the published gap findings, resolved from their pointers."""
-    coverage_record = load_coverage_record(outcome.coverage_record_path).coverage_record
-    rtl = coverage_record.source_closure["rtl"]
-    gaps = [f for f in coverage_record.findings if f.code == GAP_CODE]
-    return coverage_record, [rtl[int(f.pointer.split("/")[3])]["path"] for f in gaps]
+    with open_coverage_sqlite_query(outcome.coverage_record_path) as query:
+        metadata = query.metadata
+    rtl = metadata.source_closure["rtl"]
+    gaps = [f for f in metadata.findings if f.code == GAP_CODE]
+    return metadata, [rtl[int(f.pointer.split("/")[3])]["path"] for f in gaps]
 
 
 def test_absent_points_warns_only_for_module_bearing_non_include_rtl(tmp_path):

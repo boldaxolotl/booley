@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.sim.coverage_analysis_input import read_coverage_record
+from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
 from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import collect_pre_sim_firings
@@ -173,7 +173,7 @@ def test_coverage_entry_points_refuse_an_older_layout(reports: Path) -> None:
     coverage_json = invocation / "targets" / "sim_0" / "coverage.json"
 
     with pytest.raises(ValueError) as excinfo:
-        read_coverage_record(coverage_json)
+        open_coverage_point_query(coverage_json)
 
     # The 0.4.0 reference is refused by its schema before its nested path is read.
     _assert_refused(

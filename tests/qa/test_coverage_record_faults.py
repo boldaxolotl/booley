@@ -119,7 +119,7 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
     from booley.flows.sim.coverage_json import MANIFEST_JSON
     from booley.flows.sim.coverage_record import CoverageRecordValidationError
     from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+    from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
     from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 
     for mode, expected_codes in _product_faults().items():
@@ -130,7 +130,8 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
                 continue  # only this mode needs symlinks; keep the others running
         owned = tmp_path / mode
         reference = _product_reference(owned, mode)
-        resolve_coverage_record_reference(reference)
+        with open_coverage_record_reference_query(reference):
+            pass
 
         manifest_before = faults.nested_record(reference, owned)[0].read_bytes()
         reference_before = reference.read_bytes()
@@ -153,7 +154,7 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
                 UnsupportedSimulationRecordFormatError,
             )
         ) as caught:
-            resolve_coverage_record_reference(reference)
+            open_coverage_record_reference_query(reference)
         error = caught.value
         if isinstance(error, UnsupportedSimulationRecordFormatError):
             codes = {_OLDER_BOOLEY}
@@ -165,7 +166,7 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
 
 
 def test_older_layout_reaches_the_older_booley_refusal(tmp_path: Path) -> None:
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+    from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
     from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 
     owned = tmp_path / "older-layout"
@@ -178,7 +179,7 @@ def test_older_layout_reaches_the_older_booley_refusal(tmp_path: Path) -> None:
     assert not (reference.parent / "record").exists()
     assert faults.nested_record(reference, owned)[0].read_bytes() == manifest_before
     with pytest.raises(UnsupportedSimulationRecordFormatError, match="older Booley"):
-        resolve_coverage_record_reference(reference)
+        open_coverage_record_reference_query(reference)
 
 
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink", "outside"])

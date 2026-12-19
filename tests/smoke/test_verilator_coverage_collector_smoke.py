@@ -209,7 +209,7 @@ def _coverage_record_path(reports: Path, detail: Mapping[str, Any]) -> Path:
 def test_real_coverage_flow_publishes_canonical_simulation_record(
     tmp_path: Path, harness: str, trace: bool
 ) -> None:
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+    from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
     from booley.flows.sim.flow import SimulateFlow
     from booley.flows.sim.request import SimRequest
 
@@ -238,13 +238,13 @@ def test_real_coverage_flow_publishes_canonical_simulation_record(
     else:
         assert result.exit_code == 0, result.outcome
     path = _coverage_record_path(tmp_path / "reports", result.outcome.detail)
-    resolved = resolve_coverage_record_reference(path)
-    coverage_record = resolved.loaded.coverage_record
-    assert coverage_record.target.identity == "booley:smoke:coverage:1#sim"
-    assert coverage_record.collection["status"] == "complete"
-    assert coverage_record.evaluation["status"] == "not_requested"
-    assert coverage_record.build["trace"] is trace
-    assert coverage_record.points
+    with open_coverage_record_reference_query(path) as resolved:
+        metadata = resolved.query.metadata
+    assert metadata.target.identity == "booley:smoke:coverage:1#sim"
+    assert metadata.collection["status"] == "complete"
+    assert metadata.evaluation["status"] == "not_requested"
+    assert metadata.build["trace"] is trace
+    assert metadata.total_points > 0
 
 
 def _prepare_cocotb_cache_project(root: Path) -> Path:
@@ -309,14 +309,16 @@ def _assert_python_cache_evidence(root: Path, helper: Path) -> None:
 
 
 def _assert_two_run_coverage_record(root: Path, detail: Mapping[str, Any]) -> None:
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+    from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
 
-    resolved = resolve_coverage_record_reference(_coverage_record_path(root / "reports", detail))
-    coverage_record = resolved.loaded.coverage_record
-    assert len(coverage_record.runs) == 2
-    raw = [artifact for artifact in coverage_record.artifacts if artifact.kind == "raw_native"]
+    with open_coverage_record_reference_query(
+        _coverage_record_path(root / "reports", detail)
+    ) as resolved:
+        metadata = resolved.query.metadata
+    assert len(metadata.runs) == 2
+    raw = [artifact for artifact in metadata.artifacts if artifact.kind == "raw_native"]
     assert len({artifact.path for artifact in raw}) == 2
-    assert {run.test for run in coverage_record.runs} == {"another", "check"}
+    assert {run.test for run in metadata.runs} == {"another", "check"}
 
 
 @pytest.mark.parametrize("coverage", [False, True])
@@ -402,10 +404,7 @@ def _add_module_sources(root: Path) -> None:
 
 def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     from booley.flows.sim.coverage_evidence import CoverageEvidenceSession
-    from booley.flows.sim.coverage_reference import (
-        open_coverage_record_reference_query,
-        resolve_coverage_record_reference,
-    )
+    from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
     from booley.flows.sim.coverage_source_gaps import source_gap_paths
     from booley.flows.sim.flow import SimulateFlow
     from booley.flows.sim.request import SimRequest
@@ -420,12 +419,11 @@ def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     )
     assert result.exit_code == 0, result.outcome.detail
     path = _coverage_record_path(tmp_path / "reports", result.outcome.detail)
-    coverage_record = resolve_coverage_record_reference(path).loaded.coverage_record
-    paths = source_gap_paths(coverage_record)
-    assert paths == ("rtl/conditional.sv", "rtl/unused.sv")
-    assert "RTL sources without coverage points: 2" in result.outcome.report_text
-    assert "rtl/unused.sv" in result.outcome.report_text
     with open_coverage_record_reference_query(path) as resolved:
+        paths = source_gap_paths(resolved.query.metadata)
+        assert paths == ("rtl/conditional.sv", "rtl/unused.sv")
+        assert "RTL sources without coverage points: 2" in result.outcome.report_text
+        assert "rtl/unused.sv" in result.outcome.report_text
         assert CoverageEvidenceSession(resolved.query, None).query({"view": "zero_point_sources"})[
             "paths"
         ] == list(paths)

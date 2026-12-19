@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .coverage_json import FrozenJson
-from .coverage_record import CoveragePoint, CoverageRecord
+from .coverage_record import CoveragePoint
 from .coverage_waiver_entries import point_source_lines_sha256
 
 #: The stored Coverage Record: every run names its Test Run and declared-inputs
@@ -35,14 +35,6 @@ class CoverageRecordSummary:
     document: Mapping[str, FrozenJson]
     manifest_sha256: str
     point_store: CoveragePointStoreReference | None
-
-
-@dataclass(frozen=True)
-class LoadedCoverageRecord:
-    """A complete Coverage Record together with its validated persisted envelope."""
-
-    summary: CoverageRecordSummary
-    coverage_record: CoverageRecord
 
 
 @dataclass(frozen=True)
