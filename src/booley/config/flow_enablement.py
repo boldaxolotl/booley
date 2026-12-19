@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from booley.config import flow_knobs
+from booley.config import flow_knobs, synth_waivers
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError, as_dict, require_dict
 from booley.core.config_paths import (
@@ -17,6 +17,8 @@ from booley.core.config_paths import (
     resolve_toml,
 )
 from booley.targets.flow_names import config_section
+
+PROJECT_KEYS = frozenset({"name"})
 
 
 class FlowConfigError(BooleyTomlError):
@@ -37,47 +39,16 @@ def flow_enabled(flow_name: str, work_dir: Path | None) -> bool:
 
 
 def flow_enabled_from_config(flow_name: str, cfg: object) -> bool:
-    """Resolve enablement from parsed config and reject retired execution keys."""
+    """Resolve enablement from parsed config and reject unknown built-in Flow keys."""
     cfg = as_dict(cfg, default={}) or {}
-    migration = retired_config_error(cfg)
-    if migration:
-        raise FlowConfigError(migration)
     flows = as_dict(cfg.get("flows"), default={}) or {}
     section = config_section(flows, flow_name)
+    ignored = synth_waivers.RETIRED_COUNT_KEYS if flow_name in {"synth", "fpga"} else ()
     try:
+        flow_knobs.validate_flow_keys(flow_name, section, ignore=ignored)
         return flow_knobs.enabled(flow_name, section)
     except BoundaryError as exc:
         raise FlowConfigError(str(exc)) from exc
-
-
-def retired_config_error(raw: Mapping[str, Any]) -> str | None:
-    """Return the first hard-migration error for a removed execution surface."""
-    errors = retired_config_errors(raw)
-    return errors[0] if errors else None
-
-
-def retired_config_errors(raw: Mapping[str, Any]) -> list[str]:
-    """Return every hard-migration error for removed execution surfaces, in order."""
-    errors: list[str] = []
-    flows = raw.get("flows", {})
-    if isinstance(flows, dict):
-        for retired in ("elab", "elaborate"):
-            if retired in flows:
-                errors.append(
-                    f"booley.toml [flows.{retired}] is retired; use "
-                    "`booley flow sim --mode elab-only` and delete "
-                    "standalone_frontend"
-                )
-        for name, section in flows.items():
-            if not isinstance(section, dict):
-                continue
-            if "standalone_frontend" in section:
-                errors.append(
-                    f"booley.toml [flows.{name}].standalone_frontend is retired; "
-                    "delete the key — the standalone module probe now follows "
-                    "each Target's simulator"
-                )
-    return errors
 
 
 def retired_protected_inputs_message(data: Mapping[str, Any]) -> tuple[str, str] | None:
@@ -92,11 +63,16 @@ def retired_protected_inputs_message(data: Mapping[str, Any]) -> tuple[str, str]
 
 
 def refuse_protected_inputs(data: Mapping[str, Any]) -> None:
-    """Validate ``[project]`` is a table when present and refuse ``protected_inputs``."""
-    require_dict(data.get("project", {}), field="[project]")
+    """Validate ``[project]`` is a table, refuse ``protected_inputs``, and reject unknown keys."""
+    project = require_dict(data.get("project", {}), field="[project]")
     refusal = retired_protected_inputs_message(data)
     if refusal is not None:
         raise RetiredConfigError("; ".join(refusal))
+    unknown = sorted(
+        str(key) for key in project if key not in PROJECT_KEYS | {"dir", "protected_inputs"}
+    )
+    if unknown:
+        raise ValueError(f"booley.toml [project] has unknown key(s): {', '.join(unknown)}")
 
 
 def _load_config(work_dir: Path | None) -> tuple[Path | None, dict[str, Any]]:

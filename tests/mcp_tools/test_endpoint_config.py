@@ -95,7 +95,11 @@ def test_invalid_capability_settings_fail_closed(project, config: str, message: 
 @pytest.mark.parametrize(
     ("table", "message", "fix"),
     [
-        ("[mcp_tools.reviewer]", "[mcp_tools] is retired", "[specialists.*]"),
+        (
+            "[mcp_tools.reviewer]",
+            "unknown top-level table/key [mcp_tools]",
+            "delete [mcp_tools] from booley.toml",
+        ),
         ("[specialists.reveiwer]", "reveiwer", "check the Specialist name"),
     ],
     ids=["retired", "misspelled"],

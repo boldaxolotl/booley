@@ -12,7 +12,6 @@ from typing import Any
 
 from mcp.types import TextContent
 
-from booley.config.retired import RetiredConfigError, refuse_retired_config
 from booley.mcp import (
     _endpoint_dispatch,
     _job_dispatch,
@@ -385,12 +384,6 @@ async def dispatch_application_tool(
     bwave_result = await dispatch_bwave(name, arguments, request_context)
     if bwave_result is not None:
         return prepend_changed_health_alert(bwave_result)
-    # Status, poll, cancel and report tools were dispatched above and stay open, so
-    # an agent can still inspect and cancel; running a Flow or Specialist refuses.
-    try:
-        refuse_retired_config(None)
-    except RetiredConfigError as exc:
-        return _subprocess_runner.error_result(f"ERROR: {exc}")
     args = (name, arguments, dict(mcp_tool_def), mcp_tool_call_counts, jobs)
     result = (
         await _endpoint_dispatch.dispatch_booley_mcp_tool(*args, caller=caller)

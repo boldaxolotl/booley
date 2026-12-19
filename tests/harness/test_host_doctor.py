@@ -680,11 +680,8 @@ def test_host_doctor_shares_doctors_report_policy(
 
 @pytest.mark.parametrize(
     ("table", "finding"),
-    [
-        ("[jobs]\nmax_heavy = 2\n", "max_heavy"),
-        ('[features]\nenable = ["no-such-flag"]\n', "unknown Feature Flag 'no-such-flag'"),
-    ],
-    ids=["retired", "features"],
+    [('[features]\nenable = ["no-such-flag"]\n', "unknown Feature Flag 'no-such-flag'")],
+    ids=["features"],
 )
 def test_host_doctor_reports_refused_project_config(
     tmp_path: Path,

@@ -56,6 +56,11 @@ def parse_enabled_features(data: Mapping[str, Any]) -> frozenset[str]:
         table = require_dict(data[FEATURES_TABLE], field="booley.toml [features]")
     except BoundaryError as exc:
         raise FeatureConfigError(str(exc)) from exc
+    unknown = sorted(str(key) for key in table if key != "enable")
+    if unknown:
+        raise FeatureConfigError(
+            f"booley.toml [features] has unknown key(s): {', '.join(unknown)}"
+        )
     names = table.get("enable", [])
     if not is_str_list(names):
         raise FeatureConfigError("booley.toml [features].enable must be a list of strings")

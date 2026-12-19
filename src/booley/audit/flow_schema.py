@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from booley.audit.config_common import (
@@ -12,94 +12,36 @@ from booley.audit.config_common import (
     failure,
     warn_finding,
 )
-from booley.config import flow_knobs
+from booley.config import flow_knobs, synth_waivers
+from booley.config.flow_knobs import SELECTIVE_FLOW_KNOBS
 from booley.core.boundary import BoundaryError, as_dict
-from booley.targets.flow_names import DEFAULT_TARGET_KEY, RETIRED_TARGET_KEY, config_section
-
-# Only the `[flows.<old>]` refusal reads this: the old Flow names are unknown everywhere else.
-RETIRED_FLOW_TABLES: dict[str, str] = {
-    "asic_synthesize": "synth",
-    "fpga_impl": "fpga",
-    "simulate": "sim",
-}
-
-SELECTIVE_FLOW_KNOBS = {
-    "timeout_ms": frozenset({"sim", "lint", "synth", "fpga", "mutation"}),
-    "build_timeout_ms": frozenset({"sim"}),
-    "trace_convert_timeout_ms": frozenset({"sim"}),
-    "pre_run_commands": frozenset({"sim"}),
-    "pre_sim_concurrency": frozenset({"sim"}),
-    "sim_time_grace_s": frozenset({"sim"}),
-    "fail_on_timing_violation": frozenset({"synth"}),
-    "warnings_as_errors": frozenset({"lint"}),
-    "run_cwd": frozenset({"sim"}),
-    "trace_args": frozenset({"sim"}),
-    "trace_files": frozenset({"sim"}),
-    "output_dir": frozenset({"synth"}),
-    "timing_report_paths": frozenset({"synth"}),
-}
-
-# Retired (Flow, key) pair: it never changed a run, so Doctor warns instead of failing.
-_RETIRED_SIM_OUTPUT_DIR = ("sim", "output_dir")
-
-_MOVED_TARGET_RECIPE_KEYS = frozenset(
-    {
-        "base_defines",
-        "advanced_settings_openroad",
-        "advanced_settings_yosys",
-        "flatten",
-        "frontend",
-        "openroad",
-        "out_of_context",
-        "part",
-        "ppa_profile",
-        "sdc",
-        "slang_options",
-        "strategy",
-        "synth_mode",
-        "timing",
-        "timing_engine",
-        "yosys",
-    }
-)
+from booley.targets.flow_names import config_section
 
 
-def audit_flow_tables(data: Mapping[str, Any], required_flows: Sequence[str]) -> ConfigTableAudit:
-    """Audit all configured Flow tables and retired Flow configuration."""
-    if data.get("tools") is not None:
-        return failure(
-            "booley.toml [tools] is retired",
-            "move deterministic settings to [flows.*], move Specialist "
-            "settings to [specialists.*], and use enabled = false "
-            "for opt-outs",
-        )
+def audit_flow_tables(
+    data: Mapping[str, Any],
+    required_flows: Sequence[str],
+    flow_names: Collection[str] | None = None,
+) -> ConfigTableAudit:
+    """Audit all configured Flow tables."""
     flows = as_dict(data.get("flows", {}))
     if flows is None:
         return failure("booley.toml [flows] must be a table", "rewrite [flows] as a TOML table")
-    findings = _retired_flow_findings(flows)
-    findings.extend(_required_flow_findings(flows, required_flows))
-    findings.extend(_additional_flow_findings(flows, required_flows))
-    return ConfigTableAudit(tuple(findings))
-
-
-def _retired_flow_findings(flows: Mapping[str, Any]) -> list[ConfigFinding]:
     findings: list[ConfigFinding] = []
-    for retired in ("builtin", "custom"):
-        if retired in flows:
-            findings.append(
-                fail_finding(
-                    f"booley.toml [flows].{retired} is retired",
-                    "delete the allowlist and use [flows.<name>].enabled = false for opt-outs",
+    unknown_flows: set[str] = set()
+    if flow_names is not None:
+        for name in flows:
+            if name not in flow_names:
+                unknown_flows.add(name)
+                findings.append(
+                    fail_finding(
+                        f"booley.toml [flows.{name}]: {name!r} is not a discovered Flow",
+                        f"delete [flows.{name}] or check the Flow name",
+                    )
                 )
-            )
-    for old, new in RETIRED_FLOW_TABLES.items():
-        if old in flows:
-            findings.append(
-                fail_finding(
-                    f"booley.toml [flows.{old}] is retired", f"rename it to [flows.{new}]"
-                )
-            )
-    return findings
+    findings.extend(_required_flow_findings(flows, required_flows))
+    findings.extend(_additional_flow_findings(flows, required_flows, unknown_flows))
+    return ConfigTableAudit(tuple(findings))
 
 
 def _required_flow_findings(
@@ -122,13 +64,11 @@ def _required_flow_findings(
 
 
 def _additional_flow_findings(
-    flows: Mapping[str, Any], required_flows: Sequence[str]
+    flows: Mapping[str, Any], required_flows: Sequence[str], unknown_flows: Collection[str]
 ) -> list[ConfigFinding]:
     findings: list[ConfigFinding] = []
-    validated = set(required_flows)
+    validated = set(required_flows) | set(unknown_flows)
     for raw_name, section in flows.items():
-        if raw_name in {"builtin", "custom"} or raw_name in RETIRED_FLOW_TABLES:
-            continue
         if raw_name in validated:
             continue
         findings.extend(audit_flow_table(raw_name, section).findings)
@@ -143,75 +83,20 @@ def audit_flow_table(flow_name: str, section: Any) -> ConfigTableAudit:
         return failure(
             f"booley.toml [flows.{flow_name}] must be a table", f"fix [flows.{flow_name}]"
         )
-    findings = _retired_flow_key_findings(flow_name, section_table)
-    findings.extend(_target_recipe_findings(flow_name, section_table))
+    findings = _unknown_flow_key_findings(flow_name, section_table)
     findings.extend(_shared_knob_findings(flow_name, section_table))
     findings.extend(_ignored_flow_knob_findings(flow_name, section_table))
     findings.extend(_pre_sim_mode_findings(flow_name, section_table))
     return ConfigTableAudit(tuple(findings))
 
 
-def _retired_flow_key_findings(flow_name: str, section: Mapping[str, Any]) -> list[ConfigFinding]:
-    findings: list[ConfigFinding] = []
-    if "selftest" in section:
-        findings.append(
-            fail_finding(
-                f"booley.toml [flows.{flow_name}.selftest] is retired",
-                "delete the table; Doctor now discovers simulation's bad-overlay "
-                "and lint's dedicated, doctor_selftest-marked lint_selftest_bad Target "
-                "by convention",
-            )
-        )
-    if "sandbox" in section:
-        findings.append(
-            fail_finding(
-                f"booley.toml [flows.{flow_name}].sandbox is retired",
-                "delete sandbox; all Flows run in the Sandbox",
-            )
-        )
-    if "keep_build_dir" in section:
-        findings.append(
-            fail_finding(
-                f"booley.toml [flows.{flow_name}].keep_build_dir is retired",
-                "delete it; the shared untraced Simulation build cache is always retained",
-            )
-        )
-    retired_flow, retired_key = _RETIRED_SIM_OUTPUT_DIR
-    if flow_name == retired_flow and retired_key in section:
-        findings.append(
-            warn_finding(
-                f"booley.toml [flows.{retired_flow}].{retired_key} is retired and has no effect",
-                "config.flow-key-retired",
-                subject=f"{retired_flow}.{retired_key}",
-                fix=f"delete [flows.{retired_flow}].{retired_key}",
-            )
-        )
-    for retired in (RETIRED_TARGET_KEY, DEFAULT_TARGET_KEY, "calibration_target"):
-        if retired not in section:
-            continue
-        findings.append(
-            fail_finding(
-                f"booley.toml [flows.{flow_name}].{retired} is retired",
-                "delete it; Flow calls require an explicit target, and Doctor selection "
-                "lives in each .core Target's flow_options.booley.doctor list",
-            )
-        )
-    return findings
-
-
-def _target_recipe_findings(flow_name: str, section: Mapping[str, Any]) -> list[ConfigFinding]:
-    if flow_name not in {"synth", "fpga"}:
-        return []
-    moved = sorted(set(section) & _MOVED_TARGET_RECIPE_KEYS)
-    if not moved:
-        return []
-    return [
-        fail_finding(
-            f"booley.toml [flows.{flow_name}] contains Target build input(s): {', '.join(moved)}",
-            "move them to the selected .core Target's flow_options "
-            "(and express defines as vlogdefine parameters)",
-        )
-    ]
+def _unknown_flow_key_findings(flow_name: str, section: Mapping[str, Any]) -> list[ConfigFinding]:
+    ignored = synth_waivers.RETIRED_COUNT_KEYS if flow_name in {"synth", "fpga"} else ()
+    try:
+        flow_knobs.validate_flow_keys(flow_name, section, ignore=ignored)
+    except BoundaryError as exc:
+        return [fail_finding(str(exc), f"delete the unknown key(s) from [flows.{flow_name}]")]
+    return []
 
 
 def _shared_knob_findings(flow_name: str, section: Mapping[str, Any]) -> list[ConfigFinding]:
@@ -245,8 +130,6 @@ def _ignored_flow_knob_findings(flow_name: str, section: Mapping[str, Any]) -> l
     for knob, readers in SELECTIVE_FLOW_KNOBS.items():
         if knob not in section or flow_name in readers:
             continue
-        if (flow_name, knob) == _RETIRED_SIM_OUTPUT_DIR:
-            continue  # already reported as retired
         findings.append(
             warn_finding(
                 f"booley.toml [flows.{flow_name}].{knob} is set but {flow_name} "

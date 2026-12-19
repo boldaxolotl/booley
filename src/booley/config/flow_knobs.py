@@ -6,12 +6,80 @@ and Doctor's FAIL, so a knob is judged the same wherever it is read.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from functools import partial
 from types import MappingProxyType
 from typing import Any
 
 from booley.core.boundary import BoundaryError, is_str_list, require_bool, require_positive_int
+
+SELECTIVE_FLOW_KNOBS: dict[str, frozenset[str]] = {
+    "timeout_ms": frozenset({"sim", "lint", "synth", "fpga", "mutation"}),
+    "build_timeout_ms": frozenset({"sim"}),
+    "trace_convert_timeout_ms": frozenset({"sim"}),
+    "pre_run_commands": frozenset({"sim"}),
+    "pre_sim_concurrency": frozenset({"sim"}),
+    "sim_time_grace_s": frozenset({"sim"}),
+    "fail_on_timing_violation": frozenset({"synth"}),
+    "warnings_as_errors": frozenset({"lint"}),
+    "run_cwd": frozenset({"sim"}),
+    "trace_args": frozenset({"sim"}),
+    "trace_files": frozenset({"sim"}),
+    "output_dir": frozenset({"synth"}),
+    "timing_report_paths": frozenset({"synth"}),
+}
+
+BUILTIN_FLOW_KEYS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "sim": frozenset(
+            {
+                "enabled",
+                "timeout_ms",
+                "build_timeout_ms",
+                "trace_convert_timeout_ms",
+                "pre_run_commands",
+                "pre_sim_concurrency",
+                "pre_sim_build_access",
+                "sim_time_grace_s",
+                "run_cwd",
+                "trace_args",
+                "trace_files",
+                "pass_sentinels",
+                "fail_sentinels",
+                "cycle_sentinels",
+                "max_rundir_bytes",
+                "compiler_cache",
+            }
+        ),
+        "lint": frozenset({"enabled", "timeout_ms", "warnings_as_errors"}),
+        "synth": frozenset(
+            {
+                "enabled",
+                "timeout_ms",
+                "fail_on_timing_violation",
+                "output_dir",
+                "timing_report_paths",
+            }
+        ),
+        "fpga": frozenset({"enabled", "timeout_ms"}),
+        "mutation": frozenset({"enabled", "timeout_ms"}),
+    }
+)
+
+
+def validate_flow_keys(
+    flow_name: str, section: Mapping[str, Any], *, ignore: Collection[str] = ()
+) -> None:
+    """Reject unknown keys in a built-in Flow table."""
+    builtin_keys = BUILTIN_FLOW_KEYS.get(flow_name)
+    if builtin_keys is None:
+        return
+    allowed = builtin_keys | SELECTIVE_FLOW_KNOBS.keys() | set(ignore)
+    unknown = sorted(str(key) for key in section if key not in allowed)
+    if unknown:
+        raise BoundaryError(
+            f"booley.toml [flows.{flow_name}] has unknown key(s): {', '.join(unknown)}"
+        )
 
 
 def _field(flow_name: str, knob: str) -> str:

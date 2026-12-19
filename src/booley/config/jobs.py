@@ -2,31 +2,13 @@
 
 from __future__ import annotations
 
-import logging
-import re
-import tomllib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from booley.config.eda import SUPPORTED_EDA_KINDS
-from booley.config.retired import TABLE_HEADER, normalized_name, opens_multiline_string
 
-logger = logging.getLogger(__name__)
-
-_MEMORY_ADMISSION = "memory admission replaced it"
-
-#: Retired ``[jobs]`` keys and why; ``booley.toml`` may no longer set them.
-RETIRED_JOBS_KEYS: dict[str, str] = {
-    "max_heavy": _MEMORY_ADMISSION,
-    "heavy_memory": _MEMORY_ADMISSION,
-    "max_light": "Specialists and the Mutation Flow are admitted by memory",
-    "queue_max": "the Job queue has no limit: a Job waits until it runs or is cancelled",
-    "memory_budget": (
-        "the Memory Budget is computed from [sandbox].memory: set [sandbox].memory instead"
-    ),
-}
+#: Supported keys in ``booley.toml [jobs]``.
+JOBS_KEYS = frozenset({"seats"})
 
 #: The commercial EDA tools Booley provisions: the ones that take a licence seat.
 #: Open-source tools have no Seat Cap.
@@ -34,7 +16,7 @@ LICENSED_EDA_TOOLS = SUPPORTED_EDA_KINDS
 
 
 class SeatCapError(ValueError):
-    """``[jobs.seats]`` is malformed, or a licensed tool a Job uses has no Seat Cap."""
+    """``[jobs]`` or ``[jobs.seats]`` is malformed, or a licensed tool a Job uses has no Seat Cap."""
 
 
 def seat_cap_fix(tool: str) -> str:
@@ -46,12 +28,19 @@ def parse_seat_caps(data: Mapping[str, Any]) -> dict[str, int]:
     """Parse ``[jobs.seats]``: how many licence seats the user owns, per licensed tool.
 
     Absent reads as no Seat Caps. Raises :class:`SeatCapError` naming the key
-    for a table that is not a table, a key that is not a licensed tool, or a
-    count that is not a whole number of at least one. A non-table ``[jobs]`` has
-    no seats here.
+    for a non-table ``[jobs]``, an unknown ``[jobs]`` key, a ``[jobs.seats]``
+    that is not a table, a key that is not a licensed tool, or a count that is
+    not a whole number of at least one.
     """
     section = data.get("jobs")
-    if not isinstance(section, Mapping) or "seats" not in section:
+    if section is None:
+        return {}
+    if not isinstance(section, Mapping):
+        raise SeatCapError("[jobs] must be a table")
+    unknown = sorted(str(key) for key in section if key not in JOBS_KEYS)
+    if unknown:
+        raise SeatCapError(f"[jobs] has unknown key(s): {', '.join(unknown)}")
+    if "seats" not in section:
         return {}
     table = section["seats"]
     if not isinstance(table, Mapping):
@@ -92,80 +81,3 @@ def required_seats(tools: Iterable[str], data: Mapping[str, Any]) -> tuple[tuple
             "(only you know how many licence seats you own)"
         )
     return tuple((tool, caps[tool]) for tool in used)
-
-
-@dataclass(frozen=True, slots=True)
-class RetiredKey:
-    """A retired ``[jobs]`` key and the 1-based line it sits on."""
-
-    key: str
-    line: int
-
-
-_JOBS_INLINE = re.compile(r"^\s*[\"']?jobs[\"']?\s*=")
-
-
-def _retired_key_lines(text: str) -> dict[str, int]:
-    """Line of each retired key's assignment, plus ``""`` for the ``jobs = {...}`` line.
-
-    A table-aware scan: only ``[jobs]`` keys and dotted ``jobs.<key>`` keys count,
-    and the text of a multi-line string never does.
-    """
-    lines: dict[str, int] = {}
-    table = ""
-    delimiter: str | None = None
-    for number, line in enumerate(text.splitlines(), start=1):
-        if delimiter is not None:
-            if delimiter in line:
-                delimiter = None
-            continue
-        header = TABLE_HEADER.match(line)
-        if header is not None:
-            table = normalized_name(header.group(1))
-            continue
-        name = normalized_name(line.partition("=")[0])
-        if _JOBS_INLINE.match(line):
-            lines.setdefault("", number)
-        for key in RETIRED_JOBS_KEYS:
-            if (name == key and table == "jobs") or (name == f"jobs.{key}" and table == ""):
-                lines.setdefault(key, number)
-        delimiter = opens_multiline_string(line)
-    return lines
-
-
-def retired_jobs_keys(path: Path) -> tuple[RetiredKey, ...]:
-    """The retired ``[jobs]`` keys the ``booley.toml`` at *path* sets, with their lines.
-
-    A missing or unparseable file reports none: its own error surfaces where the
-    file is loaded. An inline ``jobs = {...}`` table reports the line of ``jobs``.
-    """
-    try:
-        text = path.read_text(encoding="utf-8")
-        data = tomllib.loads(text)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return ()
-    section = data.get("jobs")
-    if not isinstance(section, dict):
-        return ()
-    lines = _retired_key_lines(text)
-    return tuple(
-        RetiredKey(key, lines.get(key, lines.get("", 1)))
-        for key in RETIRED_JOBS_KEYS
-        if key in section
-    )
-
-
-def retired_jobs_keys_fix(found: RetiredKey) -> str:
-    """The one-line repair for a retired key (the message, Doctor and ``booley-heal`` say it)."""
-    return f"delete [jobs].{found.key} (line {found.line}); {RETIRED_JOBS_KEYS[found.key]}"
-
-
-def retired_jobs_keys_message(path: Path, found: Iterable[RetiredKey]) -> str:
-    """The refusal text naming each retired key and its line, the edit, and ``booley-heal``."""
-    named = ", ".join(
-        f"{item.key} (line {item.line}: {RETIRED_JOBS_KEYS[item.key]})" for item in found
-    )
-    return (
-        f"booley.toml sets retired [jobs] keys: {named}. "
-        f"Fix: delete these lines from {path} (or type /booley-heal in a Developer Agent chat to remove them)."
-    )

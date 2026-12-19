@@ -36,7 +36,6 @@ from booley.core.booley_dir import (
     resolve_main_checkout_root,
 )
 from booley.core.booley_dir_parts import in_linked_worktree
-from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup import stealth_retirement
@@ -624,13 +623,6 @@ def _check_project_setup(
         return None
 
     valid = _validate_booley_toml(booley_toml, booley_dir, report, init_checkout)
-    # Nothing reads the retired keys any more, so they fail without invalidating
-    # the rest of the Project (Doctor keeps checking). Audit the Main Booley
-    # Directory's file: the one every command's refusal reads, so a linked worktree's
-    # Doctor reports what the refusal names.
-    main_toml = resolve_toml(BooleyPaths.from_ambient(project_root).common_dir)
-    _add_config_audit(project_schema.audit_retired_jobs_keys(main_toml), report)
-    _add_config_audit(project_schema.audit_retired_stealth_table(main_toml), report)
 
     first_target = _first_target(project_root)
 
@@ -685,24 +677,24 @@ def _validate_booley_toml(
     valid &= _add_config_audit(agent_schema.audit_agent_table(data, init=init), report)
     valid &= _add_config_audit(agent_schema.audit_models_table(data), report)
     valid &= _add_config_audit(project_schema.audit_feedback_table(data), report)
-    valid &= _add_config_audit(flow_schema.audit_flow_tables(data, _REQUIRED_FLOW_TABLES), report)
+    from booley.mcp.registry import discover_mcp_tools
+
+    endpoints = discover_mcp_tools(
+        project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(booley_dir)
+    )
+    flows = {endpoint.name for endpoint in endpoints if endpoint.kind == "flow"}
+    specialists = {endpoint.name for endpoint in endpoints if endpoint.kind == "specialist"}
+    valid &= _add_config_audit(
+        flow_schema.audit_flow_tables(data, _REQUIRED_FLOW_TABLES, flow_names=flows), report
+    )
     valid &= _add_config_audit(project_schema.audit_sandbox_table(data), report)
     valid &= _add_config_audit(project_schema.audit_jobs_table(data), report)
+    valid &= _add_config_audit(project_schema.audit_submodules_table(data), report)
     valid &= _add_config_audit(project_schema.audit_retention_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_interactive_table(data), report)
     valid &= _add_config_audit(project_schema.audit_ignored_settings(data), report)
     valid &= _add_config_audit(project_schema.audit_known_tables(data), report)
     valid &= _add_config_audit(project_schema.audit_features_table(data), report)
     valid &= _add_config_audit(project_schema.audit_synth_waivers_table(data), report)
-    from booley.mcp.registry import discover_mcp_tools
-
-    specialists = {
-        endpoint.name
-        for endpoint in discover_mcp_tools(
-            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(booley_dir)
-        )
-        if endpoint.kind == "specialist"
-    }
     valid &= _add_config_audit(project_schema.audit_specialist_table(data, specialists), report)
     # Source RTL/TB layout is validated from the .core tags:[tb] partition (see
     # _run_core_checks → sim_target_has_untagged_tb), not a booley.toml
