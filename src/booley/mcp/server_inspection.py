@@ -1,4 +1,4 @@
-"""Sandbox MCP server inspection: the one owner of its rules (ADR 0018).
+"""Sandbox MCP server inspection: the one owner of its rules.
 
 ``grade_running_mcp_server`` grades the catalog payload a running server reported
 on its catalog route: payload validation, interactive log setup judged against the

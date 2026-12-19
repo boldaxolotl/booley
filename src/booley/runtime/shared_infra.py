@@ -146,13 +146,13 @@ def _core_source_dirs(project_root: Path | None = None) -> tuple[list[str], list
     """``(rtl_dirs, tb_dirs, tb_include_dirs)`` from the project's ``.core`` filesets.
 
     Single delegation point for the source-prefix accessors below:
-    the ``.core`` ``tags:[tb]`` partition is the source of truth (ADR 0026
-    follow-through). Entries are a file-vs-dir mix exactly as ``[sources.*]``
-    used to yield. Falls back to the legacy defaults outside a ``.core``
+    the ``.core`` ``tags:[tb]`` partition is the source of truth. Entries are a
+    file-vs-dir mix exactly as ``[sources.*]`` used to yield. Falls back to the legacy
+    defaults outside a ``.core``
     project; the Source-Isolation-critical consumers
     (the Mutation Flow, diff classification) call
     ``target_sources.source_dirs_from_core`` directly and get the hard
-    ADR 0039 no-``.core`` error instead of a guessed partition.
+    missing-``.core`` error instead of a guessed partition.
     """
     root = project_root or resolve_project_root()
     try:
@@ -166,7 +166,7 @@ def _core_source_dirs(project_root: Path | None = None) -> tuple[list[str], list
 def source_dir_prefixes(names: list[str], base_dir: Path | None) -> tuple[str, ...]:
     """Diff-classification prefixes for ``[sources.*].source_dirs`` entries.
 
-    Each entry may name a *directory* or a *file* (ADR 0026, flat single-file
+    Each entry may name a *directory* or a *file* (flat single-file
     repos). An entry that resolves to a file under *base_dir* contributes its
     verbatim path as an exact-match prefix (no trailing separator) so a flat repo
     like ``picorv32.v`` at the root classifies without an ``rtl/``+``tb/``
@@ -214,8 +214,8 @@ def source_path_matches(path: str, prefixes: Iterable[str]) -> bool:
 def get_rtl_prefixes(project_root: Path | None = None) -> tuple[str, ...]:
     """RTL prefixes for diff classification, from the ``.core`` RTL filesets.
 
-    Directory entries yield trailing '/' and '\\' variants; file entries (ADR
-    0026 flat repos) yield an exact-path prefix. Fallback: ('rtl/', 'rtl\\\\').
+    Directory entries yield trailing '/' and '\\' variants; file entries (flat
+    repos) yield an exact-path prefix. Fallback: ('rtl/', 'rtl\\\\').
     """
     dirs = _core_source_dirs(project_root)[0]
     return source_dir_prefixes(dirs, project_root or resolve_project_root())
@@ -224,8 +224,8 @@ def get_rtl_prefixes(project_root: Path | None = None) -> tuple[str, ...]:
 def get_tb_prefixes(project_root: Path | None = None) -> tuple[str, ...]:
     """TB prefixes for diff classification, from the ``.core`` tb-tagged filesets.
 
-    Directory entries yield trailing '/' and '\\' variants; file entries (ADR
-    0026 flat repos) yield an exact-path prefix. Fallback: ('tb/', 'tb\\\\').
+    Directory entries yield trailing '/' and '\\' variants; file entries (flat
+    repos) yield an exact-path prefix. Fallback: ('tb/', 'tb\\\\').
     """
     return source_dir_prefixes(
         _core_source_dirs(project_root)[1], project_root or resolve_project_root()

@@ -311,7 +311,7 @@ RUN echo ">>> Installing sv2v ${SV2V_VERSION}..." \
     && chmod +x /usr/local/bin/sv2v && rm -rf /tmp/sv2v.zip /tmp/sv2v
 
 # Verible (pinned prebuilt static binary — the sv2v pattern). Bundled
-# lint EDA tool for .core lint Targets with flow_options.tool: verible (ADR 0033).
+# lint EDA tool for .core lint Targets with flow_options.tool: verible.
 # renovate: datasource=github-releases depName=chipsalliance/verible versioning=regex:^v(?<major>\d+)\.(?<minor>\d+)-(?<patch>\d+)-g[0-9a-f]+$
 ARG VERIBLE_VERSION=v0.0-4306-g230db676
 # pin-companion: VERIBLE_VERSION
@@ -509,12 +509,12 @@ RUN python /tmp/booley-build/export_project_dependencies.py \
 ENV PIP_DEFAULT_TIMEOUT=120 \
     PIP_RETRIES=10
 
-# EDA invocation/registry layer (ADR 0019 + 0022) — pinned EXACTLY to the
+# EDA invocation/registry layer — pinned EXACTLY to the
 # flow-API-stable pair. These also arrive transitively via the wheel's
 # dependencies; pinning them explicitly here makes the contract visible in
 # the image and guards against a future loosening of the wheel constraint.
 # Edalize only *invokes* the EDA tools built above; it does not manage their
-# versions (ADR 0019 decision). The exact pins live in
+# versions. The exact pins live in
 # base-python-requirements.txt, applied here as a pip constraints file so the
 # two install layers keep their own --ignore-installed policy; a test holds the
 # edalize/fusesoc copy equal to pyproject.toml.
@@ -524,7 +524,7 @@ RUN python -m pip install --break-system-packages --no-cache-dir \
     --constraint /tmp/booley-build/base-python-requirements.txt \
     edalize fusesoc
 
-# Cocotb verification layer (ADR 0034 decision 10) — cocotb 2.x plus the
+# Cocotb verification layer — cocotb 2.x plus the
 # small curated, pinned Python set a testbench may import (Booley Flows have no
 # network, so anything beyond this set is vendored in the project tree).
 # cocotbext-spi is ABSENT deliberately: no release imports against cocotb 2.x
@@ -557,7 +557,7 @@ RUN mkdir -p /home/agent/.local/lib/python3.14/site-packages /home/agent/.local/
 ENV PATH="/home/agent/.local/bin:${PATH}"
 ENV PYTHONUSERBASE="/home/agent/.local"
 
-# Sandbox detection (ADR 0028): marks every process in this image — including
+# Sandbox detection: marks every process in this image — including
 # bare `docker exec` sessions, which devcontainer remoteEnv cannot reach —
 # as running inside the Booley Sandbox. /.dockerenv is the fallback
 # for containers from images built before this was added.
@@ -570,8 +570,8 @@ ENV BOOLEY_CONTAINER=1
 # itself is the boundary.
 ENV T3CODE_SERVER_BROWSER_SANDBOX=0
 
-# Claude Code kills an MCP tool call at 60s by default (measured on 2.1.205;
-# ADR 0027 amendment 2026-07-09). 2h matches the Codex tool_timeout_sec the
+# Claude Code kills an MCP tool call at 60s by default (measured on 2.1.205
+# on 2026-07-09). 2h matches the Codex tool_timeout_sec the
 # registrar writes. NOTE: the effective ceiling is still ~300s — the client's
 # HTTP layer drops a response whose headers haven't arrived by then, and the
 # booley server (json_response=True) sends headers only on completion — so

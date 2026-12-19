@@ -496,7 +496,7 @@ def _answer_runtime_marker_row(monkeypatch: pytest.MonkeyPatch, row: str) -> Non
 def test_host_doctor_grades_the_runtime_marker_the_image_bakes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str
 ) -> None:
-    """ADR 0028: the Sandbox Image bakes BOOLEY_CONTAINER=1; host doctor says when it cannot tell."""
+    """The Sandbox Image bakes BOOLEY_CONTAINER=1; host doctor says when it cannot tell."""
     _patch_host_environment(monkeypatch, tmp_path, write_project(tmp_path))
     _answer_runtime_marker_row(monkeypatch, row)
 

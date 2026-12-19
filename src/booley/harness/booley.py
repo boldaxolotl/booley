@@ -530,7 +530,7 @@ def _build_parser(features: frozenset[str] = frozenset()) -> argparse.ArgumentPa
     )
     # metavar is the parser's advertised command set, read by the docs guards and
     # argparse's invalid-choice error. Hidden commands (skill adapters, and the
-    # debugging-only `shell`, ADR 0028 Decision 2) are absent from it and from
+    # debugging-only `shell`) are absent from it and from
     # the grouped listing built by `_describe_commands`.
     sub = parser.add_subparsers(
         dest="command",
@@ -1044,7 +1044,7 @@ def _add_shell_subparser(sub) -> None:
     """Add the deliberately undocumented host debugging shell."""
     # `booley shell` is deliberately undocumented (no `help=`, left out of
     # the grouped top-level listing): a host-side debugging hatch, kept working but out
-    # of the advertised Sandbox workflow (ADR 0028).
+    # of the advertised Sandbox workflow.
     shell_p = sub.add_parser(
         "shell",
         description="Open an interactive shell in a fresh sandbox container "
@@ -1099,7 +1099,7 @@ def _cmd_dashboard(args: argparse.Namespace, project_root: Path) -> int:
 
 
 def _add_targets_subparser(sub) -> None:
-    """Add the `booley targets` subparser (ADR 0030 Target listing)."""
+    """Add the `booley targets` subparser (Target listing)."""
     # The positional does double duty: a glob (contains * ? [) filters the
     # listing, anything else selects one Target for the resolved detail view.
     targets_p = sub.add_parser(
@@ -1554,7 +1554,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
     container with the worktree bind-mounted at `/work` and the same security /
     resource flags as the MCP-tool-call path, so a host-side agent (or a person) can
     poke at the toolchain during setup without starting a full Sandbox. It cannot run
-    inside the sandbox — the container has no Docker access (ADR 0016).
+    inside the sandbox — the container has no Docker access.
     """
     if runtime_context.inside_session_runtime():
         print(
@@ -2149,7 +2149,7 @@ def _reject_source_project_command(command: str, project_root: Path) -> int | No
 # ---------------------------------------------------------------------------
 
 
-# Runtime-location table (ADR 0028 Decision 2): where each command may run.
+# Runtime-location table: where each command may run.
 # Container-only commands ARE the Booley workflow — they act on the Session
 # Runtime. Host-only commands create/serve the container boundary itself.
 # `doctor` checks the Project from inside the Sandbox; `host doctor` diagnoses the
@@ -2162,7 +2162,7 @@ _CONTAINER_ONLY_COMMANDS = frozenset(
     if location is CommandLocation.SESSION_RUNTIME
 )
 # `session` drives the Sandbox from outside it: it needs host Docker, and the
-# sandbox has none (ADR 0016). `init` is dual: on the host it is full Project
+# sandbox has none. `init` is dual: on the host it is full Project
 # setup; in a hand-written Sandbox it runs Project Initialization only, and a
 # Booley-issued Sandbox refuses it (see `init_cmd.run_sandbox_init`).
 _HOST_ONLY_COMMANDS = frozenset(
@@ -2173,7 +2173,7 @@ _HOST_ONLY_COMMANDS = frozenset(
 def _enforce_runtime_location(command: str) -> None:
     """Refuse a command invoked on the wrong side of the container boundary.
 
-    One chokepoint before runtime setup (ADR 0028): Project validation may
+    One chokepoint before runtime setup: Project validation may
     reject explicit Project-bound commands first. The venue refusal names
     the fix and precedes runtime mutation.
     """

@@ -141,9 +141,9 @@ def _check_core_files_tracked(root: Path, findings: Findings) -> None:
     clone / CI checkout would lack it and the testbench would fail opaquely. A
     warn with the ``git add -f`` remedy, not a fail: the local run still works.
 
-    Files in a Versioned Booley Directory (ADR 0036 stealth cores) are judged
-    against its own Git repository — ``.booley/`` is invisible to the host repo by
-    design, so asking the host is guaranteed noise. No repo there → skip them
+    Files in a Versioned Booley Directory (cores kept out of the host
+    repository) are judged against its own Git repository — ``.booley/`` is invisible
+    to the host repo by design, so asking the host is guaranteed noise. No repo there → skip them
     (nothing knowable). Tracking is symlink-aware in both zones: a path whose
     ancestor is a tracked symlink (a stealth core's reach-through like
     ``cores/dhrystone -> ../../dhrystone``) arrives with a fresh clone, so it

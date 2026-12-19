@@ -26,7 +26,7 @@ HeartbeatRenderer = Callable[[str, str, str], None]
 
 
 # ---------------------------------------------------------------------------
-# Reaper heartbeat (ADR 0018 WS2/WS4, ADR 0028 Decision 11)
+# Reaper heartbeat
 # ---------------------------------------------------------------------------
 
 # Epoch-seconds file the idle reaper (booley.docker.reaper) reads via

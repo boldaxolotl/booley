@@ -26,9 +26,9 @@ contiguous; identity lives in the ``record`` key, not the number.
     - Skill deployment (system-level ~/.agents/ or ~/.claude/)
     - Pinned Nangate45 download into the per-user cache
     - Docker image build
-    - Project sandbox image (bakes repo Python deps) — ADR 0018
+    - Project sandbox image (bakes repo Python deps)
     - Git integration: worktree prune guard, line endings, guidance links
-    - Sandbox: issued Sandbox spec + egress/reaper objects — ADR 0018
+    - Sandbox: issued Sandbox spec + egress/reaper objects
     - Post-setup advisories
 
 Historical steps, since handled by ``pip install`` or eliminated: venv
@@ -668,7 +668,7 @@ def _report_cli_auth(cli: str, policy: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Init step: project sandbox image (bakes the repo's Python deps) — ADR 0018
+# Init step: project sandbox image (bakes the repo's Python deps)
 # (record key: project_image)
 # ---------------------------------------------------------------------------
 
@@ -992,7 +992,7 @@ def _step_sandbox(
     sandbox_image_available: bool = True,
     sandbox_image_pending: bool = False,
 ) -> None:
-    """Issue the Sandbox spec and ensure the long-lived Docker objects (ADR 0018)."""
+    """Issue the Sandbox spec and ensure the long-lived Docker objects."""
     ctx.step_banner("Sandbox")
     if _sandbox_precondition_failed(
         ctx,
@@ -1086,7 +1086,7 @@ def _setup_step_done(key: str, project_root: Path, data: dict) -> bool:
     exactly the one that needs the list. For a Flow or Specialist line, an **absent**
     ``[flows.<name>]`` section is outstanding but an explicit
     ``enabled = false`` is not — doctor reads that as a deliberate "Flow or Specialist
-    disabled" (ADR 0039), not an unset knob, so nagging about it would tell
+    disabled", not an unset knob, so nagging about it would tell
     the user to undo their own choice.
     """
     if key == "project":

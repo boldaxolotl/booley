@@ -432,7 +432,7 @@ def _text(result: CallToolResult) -> str:
 def _run_id_from(text: str) -> str:
     """Extract the run_id a detach/attach handoff message carries.
 
-    ``_JobManager.active_run_id`` is gone (ADR 0028: no in-server admission
+    ``_JobManager.active_run_id`` is gone (no in-server admission
     slot), so tests recover the id the way an agent does — from the message.
     """
     match = re.search(r"run_id=([A-Za-z0-9_-]+)", text)
@@ -948,7 +948,7 @@ def _custom_flow_definition(tmp_path: Path) -> dict:
 
 @pytest.mark.parametrize("kind", ["lint", "custom_flow"])
 def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp_path, kind):
-    """A Job memory admission can queue hands back a run_id at once (ADR 0087, ADR 0027)."""
+    """A Job memory admission can queue hands back a run_id at once."""
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(_SHORT_POLL_S))
     definitions = None if kind == "lint" else [_custom_flow_definition(tmp_path)]
@@ -1013,7 +1013,7 @@ _FINISHED = {"status": "done", "exit_code": 0}
 def test_startup_reconcile_fails_only_dead_jobs_of_the_outer_server(
     app, monkeypatch, tmp_path, nested, pid, prior, report_s, status, exit_code
 ):
-    """On server start, ghost 'running' records become terminal (ADR 0027)."""
+    """On server start, ghost 'running' records become terminal."""
     if nested:
         monkeypatch.setenv("BOOLEY_MCP_NESTED", "1")
     else:

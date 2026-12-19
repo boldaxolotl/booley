@@ -1,4 +1,4 @@
-"""Tests for the in-container MCP registrar (ADR 0018 WS4, ADR 0023 HTTP)."""
+"""Tests for the in-container MCP registrar (HTTP transport)."""
 
 from __future__ import annotations
 
@@ -607,8 +607,8 @@ def test_no_agent_cli_skips_t3_code(tmp_path, monkeypatch, capsys):
     "servers",
     [
         None,
-        # Pre-ADR-0023 registrations spawned a per-session stdio child that a container
-        # resume never re-spawns: rewritten to the URL.
+        # Registrations from before the HTTP transport spawned a per-session stdio
+        # child that a container resume never re-spawns: rewritten to the URL.
         {"booley": {"command": "python", "args": ["-m", "booley.mcp.server"]}},
         {"other": {"command": "x"}},
     ],

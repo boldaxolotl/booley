@@ -30,7 +30,7 @@ from booley.runtime import pid
 
 is_pid_alive = pid.is_pid_alive
 
-# ADR 0027 / ADR 0087: a Job that memory admission admits can wait in the queue
+# ADR 0087: a Job that memory admission admits can wait in the queue
 # for as long as other Jobs hold the memory, so its MCP call runs as a detached
 # background Job (submit -> poll) and hands back a run_id once the inline wait
 # ends. The catalog derives each definition's ``memory_admitted`` from the
@@ -41,8 +41,8 @@ is_pid_alive = pid.is_pid_alive
 # never times out mid-wait. Short runs finish inside this window and return
 # their full result inline — indistinguishable from the old synchronous path.
 # The historical 50s ceiling came from the clients' default MCP-tool-call caps
-# (Claude Code kills at 60s out of the box — measured on 2.1.205, ADR 0027
-# amendment 2026-07-09). Both sandbox clients now get a 2h cap from the same
+# (Claude Code kills at 60s out of the box — measured on 2.1.205
+# on 2026-07-09). Both sandbox clients now get a 2h cap from the same
 # image this server ships in (Dockerfile ENV MCP_TOOL_TIMEOUT + the
 # registrar's per-server timeout / tool_timeout_sec), so the waits are sized
 # for token economics instead: 240s keeps the polling agent inside the
@@ -59,7 +59,7 @@ DEFAULT_JOB_INLINE_WAIT_SECONDS = schema_extractor.DEFAULT_JOB_INLINE_WAIT_SECON
 # limit is NOT the configured 2h client cap but the HTTP layer beneath it:
 # With json_response=True the response carries no headers until the MCP tool
 # returns, and Node's undici kills a header-less request at ~300s (measured
-# 295s, ADR 0027 amendment 2026-07-09) regardless of MCP_TOOL_TIMEOUT. 270s
+# 295s on 2026-07-09) regardless of MCP_TOOL_TIMEOUT. 270s
 # stays under that with margin — and also inside the Anthropic prompt-cache
 # TTL, so even a max-length poll costs the caller only a cheap cache read.
 # Claude Code's 120s default auto-background limit would cut a poll short too;
