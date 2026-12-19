@@ -309,7 +309,7 @@ class TestFullInitRerun:
     def test_check_only_exits_pending_when_managed_tag_is_missing(
         self, repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        adoption = "proj-booley-sandbox: would adopt the compatible image booley-sandbox"
+        adoption = "proj-booley-sandbox: would reuse host image booley-sandbox"
         stale = LifecycleResult(
             "proj-booley-sandbox",
             "sha256:test-image",
