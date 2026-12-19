@@ -572,7 +572,7 @@ FuseSoC .core checks
   ✗  FuseSoC recursive symlinks: 1 link resolves to ancestor <root> (lib00/self)
      → add a FUSESOC_IGNORE marker in each link's containing directory or an enclosing subtree (excludes all cores there); ensure markers are present in worktrees too, or remove the links
     recursive symlink lib00/self: directory link resolves to ancestor <root>
-  ✗  .core schema design.core: filesets.tb.depend must be array
+  ✗  .core schema design.core: filesets.tb.depend must be array — FuseSoC ignores this whole .core, so none of its Targets resolve
      → fix the .core — FuseSoC's CAPI2 schema requires this (caught here so it does not only surface under --deep)
   ✗  .core schema sec.core: parameters.width.datatype must be one of ['bool', 'file', 'int', 'real', 'str'] — FuseSoC ignores this whole .core, so none of its Targets resolve
      → fix the .core — FuseSoC's CAPI2 schema requires this (caught here so it does not only surface under --deep)

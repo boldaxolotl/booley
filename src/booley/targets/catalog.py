@@ -298,10 +298,15 @@ class TargetCatalog:
             return None
         for handle in handles:
             self._require_handle(handle)
+        manager = (
+            self._state.inspector.prepared_core_manager
+            if self._state.inspector is not None
+            else None
+        )
         # Intentional private adapter seam: handles are authorized above and the
         # walker receives only this catalog's frozen declaration documents.
         closure = target_sources._selectable_core_closure_for_refs(  # pyright: ignore[reportPrivateUsage]
-            self.project_root, handles, documents=self._state.documents
+            self.project_root, handles, documents=self._state.documents, core_manager=manager
         )
         self._require_fresh()
         return closure
@@ -320,9 +325,14 @@ class TargetCatalog:
         """Return ``depend:`` entries in the handle's closure that no Project core provides."""
         self._require_handle(handle)
         self._require_fresh()
+        manager = (
+            self._state.inspector.prepared_core_manager
+            if self._state.inspector is not None
+            else None
+        )
         # Intentional private adapter seam, as in :meth:`core_closure`.
         missing = target_sources._unprovided_dependencies(  # pyright: ignore[reportPrivateUsage]
-            self.project_root, (handle,), documents=self._state.documents
+            self.project_root, (handle,), documents=self._state.documents, core_manager=manager
         )
         self._require_fresh()
         return missing
