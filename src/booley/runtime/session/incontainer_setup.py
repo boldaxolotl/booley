@@ -794,11 +794,8 @@ def _write_claude_config(path: Path, data: dict) -> None:
 
 def _mutate_claude_mcp(config: dict) -> bool:
     """Ensure ``mcpServers.booley`` exists in *config*. Returns True if changed."""
-    servers = config.get("mcpServers")
-    if servers is None:
-        servers = {}
-        config["mcpServers"] = servers
-    elif not isinstance(servers, dict):
+    servers = config.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
         raise ValueError("mcpServers must be an object")
     desired = desired_claude_entry()
     if servers.get(MCP_SERVER_NAME) == desired:
@@ -1015,14 +1012,6 @@ def _publish_codex_config(path: Path, content: str, *, validated: bool = False) 
     if not validated:
         _parse_codex_config(path, content)
     atomic_files.atomic_write_text(path.resolve(), content, mode=0o600, keep_mode=True)
-
-
-def _publish_if_changed(path: Path, existing: str, updated: str, *, validated: bool) -> bool:
-    """Publish *updated* unless it equals *existing*; say whether it wrote."""
-    if updated == existing:
-        return False
-    _publish_codex_config(path, updated, validated=validated)
-    return True
 
 
 def _set_codex_root_keys(document, values: dict) -> None:
@@ -1368,15 +1357,21 @@ def _reconcile_subscription_login(app: str, policy: str, home: Path) -> None:
 
 
 def _prepare_claude_credential(
-    base: Path, settings_path: Path, settings: dict, *, config: dict | None = None
+    base: Path,
+    settings_path: Path,
+    settings: dict,
+    *,
+    config: dict | None = None,
+    policy: str | None = None,
 ) -> tuple[str, bool, bool]:
     """Resolve and apply Claude's stored credential policy in memory."""
     from booley.config.agent import sandbox_cli_policy, unrecorded_cli_policy
     from booley.config.gateway import GATEWAY_AUTH
 
-    policy = sandbox_cli_policy(auth_token.APP_CLAUDE) or unrecorded_cli_policy(
-        auth_token.APP_CLAUDE, Path.cwd()
-    )
+    if policy is None:
+        policy = sandbox_cli_policy(auth_token.APP_CLAUDE) or unrecorded_cli_policy(
+            auth_token.APP_CLAUDE, Path.cwd()
+        )
     if policy == GATEWAY_AUTH:
         return "none", False, False
     _reconcile_subscription_login(auth_token.APP_CLAUDE, policy, base)
@@ -1409,7 +1404,9 @@ def apply_stored_credential(app: str, home: Path | None = None) -> str:
     if app == auth_token.APP_CLAUDE:
         settings_path = claude_settings_path(home)
         settings = _read_json_object(settings_path, "Claude settings")
-        status, changed, _ = _prepare_claude_credential(base, settings_path, settings)
+        status, changed, _ = _prepare_claude_credential(
+            base, settings_path, settings, policy=policy
+        )
         if changed:
             _write_private_json(settings_path, settings)
         return status
@@ -1569,16 +1566,18 @@ def _mutate_codex_trust(document, path: Path, trust: Sequence[str]):
     for key in trust:
         if "trust_level" in document.get("projects", {}).get(key, {}):
             continue
+        candidate: str | None = None
         try:
             _trust_codex_project(document, key)
-            checked = _parse_codex_config(path, document.as_string())[1].unwrap()
+            candidate = document.as_string()
+            checked = _parse_codex_config(path, candidate)[1].unwrap()
             trusted = checked.get("projects", {}).get(key, {}).get("trust_level") == "trusted"
         except (ValueError, codex_editor().exceptions.TOMLKitError):
             trusted = False
-        if trusted:
-            good = document.as_string()
+        if trusted and candidate is not None:
+            good = candidate
             continue
-        if document.as_string() != good:
+        if candidate is None or candidate != good:
             document = _parse_codex_config(path, good)[1]
         print(
             f"warning: Codex trust for {key} skipped: the projects layout in {path} "
@@ -1697,14 +1696,15 @@ def _mutate_codex_gateway(document, path: Path):
         return document, "invalid"
     provider_toml, model_pin = inputs
     before = document.as_string()
+    updated: str | None = None
     try:
         _add_gateway_settings(document, provider_toml, model_pin)
         updated = document.as_string()
         data = _parse_codex_config(path, updated)[1].unwrap()
     except (ValueError, codex_editor().exceptions.TOMLKitError):  # a layout we cannot extend
         data = None
-    if data is None or not _gateway_entries_present(data, provider_toml):
-        if document.as_string() != before:
+    if data is None or updated is None or not _gateway_entries_present(data, provider_toml):
+        if updated is None or updated != before:
             document = _parse_codex_config(path, before)[1]
         print(
             f"warning: Codex gateway provider skipped: the layout in {path} cannot take "
@@ -1767,10 +1767,10 @@ def drop_codex_gateway(home: Path | None = None) -> str:
     Returns ``removed`` or ``off`` (nothing of Booley's to remove).
     """
     path = codex_config_path(home)
-    existing, document = _parse_codex_config(path)
+    _, document = _parse_codex_config(path)
     if not _mutate_codex_drop_gateway(document):
         return "off"
-    _publish_if_changed(path, existing, document.as_string(), validated=False)
+    _publish_codex_config(path, document.as_string(), validated=False)
     return "removed"
 
 
