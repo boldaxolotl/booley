@@ -18,7 +18,7 @@ from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
-from tests.conftest import require_symlinks, running_as_root
+from tests.conftest import require_symlinks
 from tests.flows.sim.simulation_record_boundary import (
     PASS_PROCESS,
     Launch,
@@ -487,25 +487,6 @@ def test_run_views_clean_up_failed_attempts_without_write_watch_or_retention(
         assert "kept_run_directory" not in document
     assert importlib.util.find_spec("booley.flows.sim.record.project_writes") is None
     assert importlib.util.find_spec("booley.flows.sim.record.run_directory_retention") is None
-
-
-def test_probe_succeeds_when_booley_dir_is_read_only_and_build_is_writable(tmp_path: Path) -> None:
-    """Symlink probe uses the deepest existing directory along sim-runs when .booley is 0555."""
-    from booley.flows.sim.record.own_run_directory import probe_run_view_symlinks
-
-    if os.name == "nt" or running_as_root():
-        pytest.skip("POSIX non-root permission test")
-    require_symlinks(tmp_path)
-    booley_dir = tmp_path / ".booley"
-    build_dir = booley_dir / "build"
-    build_dir.mkdir(parents=True)
-    booley_dir.chmod(0o555)
-    build_dir.chmod(0o700)
-    try:
-        assert probe_run_view_symlinks(tmp_path) is None
-        assert not (build_dir / "sim-runs").exists()
-    finally:
-        booley_dir.chmod(0o700)
 
 
 def _install_probe_failure(

@@ -701,9 +701,11 @@ own working directory (plus private paths for `copyto` inputs and declared
 trace files), so a Target's Test Runs run in parallel while their memory
 reservations fit the Memory Budget (`--coverage` runs Tests one at a time).
 
-Files the testbench writes stay inside the attempt's Run View instead of the
-Project Root. Booley removes each Run View once its attempt finishes, while
-attempt logs, reports, and Trace Artifacts remain in the invocation directory.
+Files the testbench writes in its working directory stay inside the attempt's
+Run View instead of the Project Root. Booley removes each Run View once its
+attempt finishes; logs, waveforms, and reports stay in the run's report
+directory (see [Reading results](#reading-results) and
+[Waveforms](#waveforms)).
 
 A testbench that loads vectors or firmware with relative paths (`data/…`,
 `../fw/…`) can point `run_cwd` at the subdirectory those paths are relative to,
@@ -746,13 +748,9 @@ must not rely on:
 
 - Relative paths with `../` that escape above the Run View.
 - Top-level files created in the Project Root by something else during the run,
-    or untracked top-level files (untracked top-level files are not linked into
-    the Run View).
-- Writing through a linked top-level directory: those writes reach the
-    checkout.
-
-Pass `--trace` to capture waveforms, and read attempt logs from the invocation
-report.
+    or untracked top-level files.
+- Isolation for writes inside a linked top-level directory: those writes reach
+    the checkout.
 
 ## Build reuse
 

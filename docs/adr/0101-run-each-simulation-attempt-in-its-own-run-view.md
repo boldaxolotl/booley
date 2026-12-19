@@ -29,12 +29,11 @@ testbench that reads Project files by relative path cannot use it.
 - **Booley adds no cache for Pre-Sim Command output.** A Project that reuses
   it across attempts builds under the Booley Directory and copies what the
   Test reads into `BOOLEY_RUN_CWD`.
-- **Each finished attempt's Run View is removed once the attempt exits**,
-  after its logs, reports, and Trace Artifacts are captured into the
-  invocation directory.
-- **A write through a link reaches the Project.** Booley performs no Project
-  Root write-watching or Doctor stale-output scan, and there is no declaration
-  of private directories.
+- **Each attempt's Run View is removed once the attempt exits**, after its
+  logs, adapter outputs, and Trace Artifacts are captured into the attempt
+  directory.
+- **A write through a link reaches the Project.** There is no declaration of
+  private directories.
 - **Where symlinks cannot be created in the Booley Directory**, as on some
   bind-mounted Windows checkouts, a single symlink probe detects it and the
   run falls back to the shared run directory with a warning, running attempts
@@ -51,10 +50,8 @@ testbench that reads Project files by relative path cannot use it.
   and turns cost a few seconds on a cold cache.
 - A testbench must not rely on top-level files that something else creates
   during the run.
-- A run that falls back to the shared run directory still stages `copyto`
-  files there, so deleting the staged-input ledger and literal-directory
-  staging ([#6411](https://github.com/boldaxolotl/booley/issues/6411)) must
-  keep or replace that staging for it.
+- A run that falls back to the shared run directory stages `copyto` files
+  directly into that directory and removes them on exit.
 
 ## Rejected alternatives
 
@@ -63,5 +60,5 @@ testbench that reads Project files by relative path cannot use it.
 - **A Booley-owned cache directory for Pre-Sim Commands**: Booley cannot tell
   when a hook's output is stale; the Project that writes the hook can.
 - **Building Run Views on a Linux-native filesystem inside the Sandbox** for
-  Windows checkouts: host tools and relative paths would not resolve the same
-  directory tree.
+  Windows checkouts: Run Views belong in Checkout Build Booley State alongside
+  `simulation-run-locks/`, not in unmanaged container-ephemeral storage.

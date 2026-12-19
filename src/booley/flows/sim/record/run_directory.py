@@ -531,10 +531,12 @@ def _remove_owned_tree(root: Path) -> None:
             path.unlink()
         elif path.is_dir():
             path.rmdir()
-        elif path.is_file() or stat.S_ISFIFO(path.lstat().st_mode):
-            path.unlink()
         else:
-            raise SimulationRecordIntegrityError(f"unsafe run-directory entry: {path}")
+            mode = path.lstat().st_mode
+            if path.is_file() or stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+                path.unlink()
+            else:
+                raise SimulationRecordIntegrityError(f"unsafe run-directory entry: {path}")
     root.rmdir()
 
 

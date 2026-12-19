@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -29,7 +30,7 @@ from booley.flows.sim.record.run_directory import (
 from booley.flows.sim.record.run_directory_sweep import remove_dead_invocation
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
-from tests.conftest import require_symlinks, symlink_or_skip
+from tests.conftest import require_symlinks, running_as_root, symlink_or_skip
 from tests.flows.sim.test_simulation_record_resume_diagnostics import (
     _interrupted_simulation_record,
     _resume_until_execution,
@@ -897,3 +898,39 @@ def test_is_owned_run_directory_checks_markers_safely(
 
     monkeypatch.setattr(run_directory_module, "is_report_link", deny_link_check)
     assert run_directory_module.is_owned_run_directory(unowned) is False
+
+
+def test_probe_succeeds_when_booley_dir_is_read_only_and_build_is_writable(tmp_path: Path) -> None:
+    """Symlink probe uses the deepest existing directory along sim-runs when .booley is 0555."""
+    from booley.flows.sim.record.own_run_directory import probe_run_view_symlinks
+
+    if running_as_root():
+        pytest.skip("POSIX non-root permission test")
+    require_symlinks(tmp_path)
+    booley_dir = tmp_path / ".booley"
+    build_dir = booley_dir / "build"
+    build_dir.mkdir(parents=True)
+    booley_dir.chmod(0o555)
+    build_dir.chmod(0o700)
+    try:
+        assert probe_run_view_symlinks(tmp_path) is None
+        assert not (build_dir / "sim-runs").exists()
+    finally:
+        booley_dir.chmod(0o700)
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs AF_UNIX sockets")
+def test_claimed_run_directory_removes_leftover_unix_socket(tmp_path: Path) -> None:
+    """Immediate Run View cleanup unlinks a closed Unix socket instead of failing the attempt."""
+    run, identity = _run(tmp_path, "rec", "t")
+    with claimed_run_directory(run, identity=identity) as claimed:
+        previous_cwd = Path.cwd()
+        os.chdir(claimed)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.bind("ipc.sock")
+        finally:
+            os.chdir(previous_cwd)
+        assert (claimed / "ipc.sock").is_socket()
+
+    assert not run.path.exists()
