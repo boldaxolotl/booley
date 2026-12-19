@@ -101,8 +101,16 @@ def _core(name: str) -> str:
             id="same-vlnv-left-in-booley-cores",
         ),
         pytest.param({".booley/config/cores/s.core": "old"}, "s.core", id="left-in-booley-cores"),
-        # Authored cores under .booley/config/ (including config/cores/tmp/) fail as stranded.
+        # Authored cores under .booley/config/ (including config/cores/tmp/ and nested .git) fail as stranded.
         pytest.param({".booley/config/cores/tmp/s.core": "old"}, "s.core", id="left-in-cores-tmp"),
+        pytest.param(
+            {
+                ".booley/config/cores/.git": "gitdir: ../../../.git\n",
+                ".booley/config/cores/s.core": "old",
+            },
+            "s.core",
+            id="left-in-cores-nested-git",
+        ),
     ],
 )
 def test_booley_dir_cores_are_graded(tmp_path: Path, cores: dict[str, str], failure: str | None):

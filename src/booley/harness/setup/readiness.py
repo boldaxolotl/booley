@@ -788,10 +788,13 @@ def _check_booley_dir_cores(booley_dir: Path, report: Findings) -> None:
         for p in booley_dir.rglob("*.core")
         if (rel := p.relative_to(booley_dir))
         and (
-            p.is_relative_to(config_root) or not _STATE_TRANSIENT_DIR_NAMES.intersection(rel.parts)
+            p.is_relative_to(config_root)
+            or (
+                not _STATE_TRANSIENT_DIR_NAMES.intersection(rel.parts)
+                and not in_linked_worktree(rel)
+                and not _in_nested_git_checkout(rel, booley_dir)
+            )
         )
-        and not in_linked_worktree(rel)
-        and not _in_nested_git_checkout(rel, booley_dir)
     ]
     if stranded:
         names = ", ".join(str(p.relative_to(booley_dir)) for p in sorted(stranded))
