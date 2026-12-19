@@ -182,7 +182,7 @@ def _end_claim(run: RunDirectory, expected: bytes, *, created: bool) -> None:
     """Remove the claimed directory when its marker still matches."""
     marker = run.path / _MARKER
     if marker.is_file() and marker.read_bytes() == expected:
-        _remove_owned_tree(run.path)
+        _remove_owned_tree(run.path, sockets=_is_run_view(run))
         _remove_booley_parents(run)
     elif created:
         raise SimulationRecordIntegrityError(
@@ -219,7 +219,7 @@ def _cleanup_interrupted_run_directory(run: RunDirectory, *, identity: Mapping[s
         marker = run.path / _MARKER
         expected = canonical_json_bytes(dict(identity))
         if marker.is_file() and marker.read_bytes() == expected:
-            _remove_owned_tree(run.path)
+            _remove_owned_tree(run.path, sockets=_is_run_view(run))
         elif not _remove_unmarked_attempt(run, expected):
             raise SimulationRecordIntegrityError(
                 f"refusing to clean unowned run directory: {run.path}; "
@@ -525,7 +525,14 @@ def is_owned_run_directory(run_cwd: Path) -> bool:
     return False
 
 
-def _remove_owned_tree(root: Path) -> None:
+def _is_run_view(run: RunDirectory) -> bool:
+    """Whether *run* lies in the simulation runs root, beside the run locks."""
+    runs = run.lock_path.parent.with_name(Path(booley_dir_parts.SIMULATION_RUNS.pattern).name)
+    return run.path.resolve(strict=False).is_relative_to(runs.resolve(strict=False))
+
+
+def _remove_owned_tree(root: Path, *, sockets: bool) -> None:
+    """Remove *root*; with *sockets*, leftover Unix sockets too (Run Views only)."""
     for path in sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True):
         if is_report_link(path):
             path.unlink()
@@ -533,7 +540,7 @@ def _remove_owned_tree(root: Path) -> None:
             path.rmdir()
         else:
             mode = path.lstat().st_mode
-            if path.is_file() or stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+            if path.is_file() or stat.S_ISFIFO(mode) or (sockets and stat.S_ISSOCK(mode)):
                 path.unlink()
             else:
                 raise SimulationRecordIntegrityError(f"unsafe run-directory entry: {path}")

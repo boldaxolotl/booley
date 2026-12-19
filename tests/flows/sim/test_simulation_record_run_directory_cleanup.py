@@ -922,7 +922,8 @@ def test_probe_succeeds_when_booley_dir_is_read_only_and_build_is_writable(tmp_p
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs AF_UNIX sockets")
 def test_claimed_run_directory_removes_leftover_unix_socket(tmp_path: Path) -> None:
     """Immediate Run View cleanup unlinks a closed Unix socket instead of failing the attempt."""
-    run, identity = _run(tmp_path, "rec", "t")
+    template = ".booley/build/sim-runs/{record}/{test}/{attempt}"
+    run, identity = _run(tmp_path, "rec", "t", template=template)
     with claimed_run_directory(run, identity=identity) as claimed:
         previous_cwd = Path.cwd()
         os.chdir(claimed)
