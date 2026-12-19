@@ -121,7 +121,7 @@ def test_measure_returns_its_run_id_at_once_and_never_attaches(
     async def scenario() -> list[str]:
         texts = []
         for arguments in (full, full, unsupplied):
-            call = app.call_tool(tool.MEASURE_TOOL_NAME, arguments, request_context=_context())
+            call = app(tool.MEASURE_TOOL_NAME, arguments, None, _context())
             texts.append(_text(await asyncio.wait_for(call, timeout=hang_guard_s())))
         release.set()
         for text in texts:
@@ -267,7 +267,7 @@ def test_the_final_result_carries_verdict_failing_rows_paths_and_exit_code(
     mcp_runner_fake.install(monkeypatch, measure_child(monkeypatch, project, capsys))
 
     async def scenario() -> tuple[str, str]:
-        call = app.call_tool(measure_tool().MEASURE_TOOL_NAME, {}, request_context=_context())
+        call = app(measure_tool().MEASURE_TOOL_NAME, {}, None, _context())
         run_id = _run_id_from(_text(await call))
         return run_id, _text(await _booley_poll(app, _context(), run_id=run_id))
 
@@ -436,13 +436,11 @@ def test_cancelled_measure_job_reports_storage_outcome_and_paths(
     )
 
     async def scenario() -> tuple[str, str, str]:
-        call = app.call_tool(measure_tool().MEASURE_TOOL_NAME, {}, request_context=_context())
+        call = app(measure_tool().MEASURE_TOOL_NAME, {}, None, _context())
         run_id = _run_id_from(_text(await call))
         await asyncio.wait_for(started.wait(), timeout=hang_guard_s())
         cancel_text = _text(
-            await app.call_tool(
-                catalog.CANCEL_MCP_TOOL_NAME, {"run_id": run_id}, request_context=_context()
-            )
+            await app(catalog.CANCEL_MCP_TOOL_NAME, {"run_id": run_id}, None, _context())
         )
         return run_id, cancel_text, _text(await _booley_poll(app, _context(), run_id=run_id))
 

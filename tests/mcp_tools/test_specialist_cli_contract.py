@@ -6,11 +6,12 @@ import json
 from unittest.mock import Mock
 
 import pytest
+from mcp.types import CallToolResult
 
 from booley.core.models import AgentResult
 from booley.flows.mutation.flow import MutationFlow
 from booley.harness import booley as cli
-from booley.mcp.application import McpApplication
+from booley.mcp import _bootstrap
 from booley.mcp.base import McpToolResult
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.registry import McpToolInfo
@@ -469,15 +470,15 @@ def test_builtin_specialist_defaults_stay_seconds_for_watchdogs():
 
 
 def invoke_mcp(tmp_path, verdict):
-    async def dispatch(_name, arguments, _source):
+    async def dispatch(_name, arguments, _source, _checkout, _agent):
         assert arguments == {"work_dir": str(tmp_path)}
         assert (
             adapter_call(ProjectSpecialist()).main(["--work-dir", arguments["work_dir"]])
             == verdict
         )
-        return []
+        return CallToolResult(content=[])
 
-    application = McpApplication(
+    tools = _bootstrap.register_tools(
         [
             {
                 "name": ProjectSpecialist.name,
@@ -485,10 +486,13 @@ def invoke_mcp(tmp_path, verdict):
                 "schema": flow_schema(ProjectSpecialist()),
             }
         ],
-        dispatch=dispatch,
         on_discovery_error=lambda _error: None,
     )
-    asyncio.run(application.call_tool(ProjectSpecialist.name, {"work_dir": str(tmp_path)}))
+    asyncio.run(
+        _bootstrap.call_registered_tool(
+            tools, ProjectSpecialist.name, {"work_dir": str(tmp_path)}, dispatch=dispatch
+        )
+    )
 
 
 @pytest.mark.parametrize("alias", ["--work-dir", "--timeout-ms"])

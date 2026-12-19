@@ -12,10 +12,9 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent, Tool
 
 from booley.mcp import _bootstrap, _endpoint_dispatch, server
-from booley.mcp.application import McpApplication, McpDispatchResult, McpRequestContext
 from tests.conftest import symlink_or_skip
 from tests.git_support import git
 
@@ -161,21 +160,29 @@ def test_codex_workspace_with_an_unreadable_git_marker_does_not_hide_a_later_wor
 # --- Routing the call: work_dir injection ---------------------------------------------
 
 
-def capturing_application(*schemas: dict[str, Any]) -> tuple[McpApplication, list[dict[str, Any]]]:
-    """An application whose tools record the arguments they are dispatched with."""
+def capturing_dispatcher(
+    *schemas: dict[str, Any],
+) -> tuple[list[Tool], _bootstrap.ToolInvoker, list[dict[str, Any]]]:
+    """Registered tools and a dispatcher that records the arguments they receive."""
     seen: list[dict[str, Any]] = []
 
-    async def dispatch(_name: str, arguments: dict[str, Any], *_rest: Any) -> McpDispatchResult:
+    async def dispatch(_name: str, arguments: dict[str, Any], *_rest: Any) -> CallToolResult:
         seen.append(arguments)
-        return McpDispatchResult([TextContent(type="text", text="ran")], False)
+        return CallToolResult(content=[TextContent(type="text", text="ran")], is_error=False)
 
-    application = McpApplication(
+    tools = _bootstrap.register_tools(
         [{"name": f"tool{number}", "schema": schema} for number, schema in enumerate(schemas)],
-        dispatch=dispatch,
-        request_dispatch=dispatch,
         on_discovery_error=lambda _: None,
     )
-    return application, seen
+
+    async def call_tool(
+        name: str, arguments: dict[str, Any], checkout: Path | None = None, agent: Any = None
+    ) -> Any:
+        return await _bootstrap.call_registered_tool(
+            tools, name, arguments, dispatch=dispatch, checkout=checkout, agent=agent
+        )
+
+    return [entry.tool for entry in tools.values()], call_tool, seen
 
 
 @pytest.mark.asyncio
@@ -189,14 +196,13 @@ async def test_explicit_work_dir_and_tools_without_work_dir_are_never_rewritten(
     }
     without = {"type": "object", "properties": {}, "additionalProperties": False}
     required = {**with_work_dir, "required": ["work_dir"]}
-    application, seen = capturing_application(with_work_dir, without, required)
-    context = McpRequestContext(checkout=repos.main_wt)
+    _tools, call_tool, seen = capturing_dispatcher(with_work_dir, without, required)
 
-    await application.call_tool("tool0", {"work_dir": "/explicit"}, request_context=context)
-    await application.call_tool("tool0", {}, request_context=context)
-    await application.call_tool("tool0", {"work_dir": ""}, request_context=context)
-    await application.call_tool("tool0", {}, request_context=McpRequestContext())
-    await application.call_tool("tool1", {}, request_context=context)
+    await call_tool("tool0", {"work_dir": "/explicit"}, repos.main_wt, None)
+    await call_tool("tool0", {}, repos.main_wt, None)
+    await call_tool("tool0", {"work_dir": ""}, repos.main_wt, None)
+    await call_tool("tool0", {}, None, None)
+    await call_tool("tool1", {}, repos.main_wt, None)
     assert seen == [
         {"work_dir": "/explicit"},
         {"work_dir": str(repos.main_wt)},
@@ -205,7 +211,7 @@ async def test_explicit_work_dir_and_tools_without_work_dir_are_never_rewritten(
         {},
     ]
     # Validation runs first, so a required work_dir stays required.
-    refused = await application.call_tool("tool2", {}, request_context=context)
+    refused = await call_tool("tool2", {}, repos.main_wt, None)
     assert refused.is_error and len(seen) == 5
 
 
@@ -226,16 +232,15 @@ async def test_routed_caller_is_refused_by_an_endpoint_without_work_dir(
 ) -> None:
     runner = AsyncMock(return_value=(0, "done", "", False))
     monkeypatch.setattr(_endpoint_dispatch, "run_inline_endpoint", runner)
-    application = _bootstrap.build_mcp_application(
+    _tools, call_tool = _bootstrap.build_mcp_dispatch(
         [CUSTOM_DEFINITION], [], server._McpLifetime(None, None)
     )
-    routed = McpRequestContext(checkout=repos.main_wt)
-    refused = await application.call_tool("utility_custom", {}, request_context=routed)
+    refused = await call_tool("utility_custom", {}, repos.main_wt, None)
     assert refused.is_error
     assert "must declare `work_dir`" in refused.content[0].text
     runner.assert_not_awaited()
     # A caller that is not routed runs it on the server cwd as before.
-    ran = await application.call_tool("utility_custom", {}, request_context=McpRequestContext())
+    ran = await call_tool("utility_custom", {}, None, None)
     assert not ran.is_error
     runner.assert_awaited_once()
 
@@ -245,10 +250,10 @@ async def test_routed_caller_is_refused_by_an_endpoint_without_work_dir(
 
 @contextlib.asynccontextmanager
 async def sdk_calls(
-    application: McpApplication, client_name: str = "claude-code"
+    tools: list[Tool], call_tool: _bootstrap.ToolInvoker, client_name: str = "claude-code"
 ) -> AsyncIterator[Callable[..., Awaitable[httpx.Response]]]:
     """Real stateful SDK HTTP transport; ``call(tool, arguments)`` posts one request."""
-    sdk = server._build_sdk_server(application, server._McpLifetime(None, None))
+    sdk = server._build_sdk_server(tools, call_tool, server._McpLifetime(None, None))
     http = sdk.streamable_http_app(
         streamable_http_path="/mcp",
         json_response=True,
@@ -320,10 +325,10 @@ async def test_flow_call_without_work_dir_runs_on_the_callers_worktree(
 ) -> None:
     runner = AsyncMock(return_value=(0, "done", "", False))
     monkeypatch.setattr(_endpoint_dispatch, "run_inline_endpoint", runner)
-    application = _bootstrap.build_mcp_application(
+    tools, call_tool = _bootstrap.build_mcp_dispatch(
         [LINT_DEFINITION], [], server._McpLifetime(None, None)
     )
-    async with sdk_calls(application) as call:
+    async with sdk_calls(tools, call_tool) as call:
         routed = await call("lint", {}, checkout=repos.main_wt)
         main_checkout = await call("lint", {}, checkout=repos.main)
         unexpanded = await call("lint", {}, checkout="${PWD}")
@@ -345,7 +350,7 @@ async def test_codex_call_routes_by_the_workspace_in_its_turn_metadata(
 ) -> None:
     runner = AsyncMock(return_value=(0, "done", "", False))
     monkeypatch.setattr(_endpoint_dispatch, "run_inline_endpoint", runner)
-    application = _bootstrap.build_mcp_application(
+    tools, call_tool = _bootstrap.build_mcp_dispatch(
         [LINT_DEFINITION, CUSTOM_DEFINITION], [], server._McpLifetime(None, None)
     )
 
@@ -353,7 +358,7 @@ async def test_codex_call_routes_by_the_workspace_in_its_turn_metadata(
     def turn(*roots: Path) -> dict[str, Any]:
         return {"x-codex-turn-metadata": {"workspaces": {str(root): {} for root in roots}}}
 
-    async with sdk_calls(application, "codex-mcp-client") as call:
+    async with sdk_calls(tools, call_tool, "codex-mcp-client") as call:
         results = [
             (await call(tool, arguments, meta)).json()["result"]
             for tool, arguments, meta in [
@@ -388,9 +393,9 @@ async def test_status_card_names_the_routed_checkout(
     common.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(common))
     monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-    application = _bootstrap.build_mcp_application([], [], server._McpLifetime(None, None))
+    tools, call_tool = _bootstrap.build_mcp_dispatch([], [], server._McpLifetime(None, None))
     cards: dict[str, str] = {}
-    async with sdk_calls(application) as call:
+    async with sdk_calls(tools, call_tool) as call:
         for name, checkout in (("main", repos.main), ("worktree", repos.main_wt)):
             response = await call("booley_status", {}, checkout=checkout)
             assert response.status_code == 200, response.text
@@ -404,14 +409,14 @@ async def test_status_card_names_the_routed_checkout(
 async def test_boundary_lookup_failure_degrades_to_the_server_cwd(
     repos: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    application, seen = capturing_application(LINT_DEFINITION["schema"])
+    tools, call_tool, seen = capturing_dispatcher(LINT_DEFINITION["schema"])
 
     def broken(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("lookup exploded")
 
     from booley.mcp import caller_checkout
 
-    async with sdk_calls(application) as call:
+    async with sdk_calls(tools, call_tool) as call:
         # No input makes the resolver raise, so only a patched failure reaches the fallback.
         monkeypatch.setattr(caller_checkout, "caller_checkout", broken)
         response = await call("tool0", {}, checkout=repos.main_wt)

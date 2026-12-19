@@ -1,4 +1,4 @@
-"""The one fake of the Booley MCP server's endpoint child process, and the application it serves."""
+"""The one fake of the Booley MCP server's endpoint child process, and the dispatcher it serves."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from mcp.types import CallToolResult
 
-from booley.mcp import catalog, server
-from booley.mcp.application import McpApplication, McpToolPayload
+from booley.mcp import _bootstrap, catalog, server
+from booley.mcp.agent_thread import AgentThread
 from booley.mcp.registry import discover_mcp_tools
 
 
@@ -59,13 +60,13 @@ def install(
     return calls
 
 
-def application(
+def dispatcher(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
     definitions: Sequence[dict[str, Any]] | None = None,
-) -> McpApplication:
-    """The in-process MCP application over the real catalog (or *definitions*).
+) -> _bootstrap.ToolInvoker:
+    """The in-process MCP dispatcher over the real catalog (or *definitions*).
 
     Developer exposure; Job records and reports land under *tmp_path*.
     """
@@ -82,14 +83,23 @@ def application(
             discover_mcp_tools(), catalog.Exposure.from_mapping(os.environ)
         )
         assert errors == []
-    from booley.mcp import _bootstrap
 
-    # Private seam: no public constructor builds the application without serving it;
+    # Private seam: no public constructor builds the dispatcher without serving it;
     # `main()` serves stdio or HTTP until the client leaves.
-    return _bootstrap.build_mcp_application(list(definitions), [], server._McpLifetime(None, None))
+    _tools, call_tool = _bootstrap.build_mcp_dispatch(
+        list(definitions), [], server._McpLifetime(None, None)
+    )
+    return call_tool
 
 
 def call(
-    app: McpApplication, name: str, arguments: dict[str, Any], **kwargs: Any
-) -> McpToolPayload:
-    return asyncio.run(app.call_tool(name, arguments, **kwargs))
+    call_tool: _bootstrap.ToolInvoker,
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    checkout: Path | None = None,
+    agent: AgentThread | None = None,
+) -> CallToolResult:
+    result = asyncio.run(call_tool(name, arguments, checkout, agent))
+    assert isinstance(result, CallToolResult)
+    return result

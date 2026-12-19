@@ -148,7 +148,7 @@ def test_unbound_job_handle_registers_in_main(worktree, monkeypatch):
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tree.parent / "slots"))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")
     mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False))
-    app = mcp_runner_fake.application(monkeypatch, tree)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tree)
 
     payload = mcp_runner_fake.call(app, "reviewer", {})
 
@@ -244,9 +244,7 @@ def _assert_project_b_isolated(
 
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")
     mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False))
-    payload = mcp_runner_fake.call(
-        mcp_runner_fake.application(monkeypatch, proj_b), "reviewer", {}
-    )
+    payload = mcp_runner_fake.call(mcp_runner_fake.dispatcher(monkeypatch, proj_b), "reviewer", {})
     run_id = _run_id_from("\n".join(block.text for block in payload.content))
     assert set(HandleStore(b_dir).load().entries) == {run_id}
     assert not HandleStore(main_a / ".booley").path.exists()

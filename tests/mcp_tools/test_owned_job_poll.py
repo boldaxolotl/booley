@@ -15,18 +15,13 @@ try:
 except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
 
+from mcp.types import CallToolResult
 from starlette.testclient import TestClient
 
 from booley.core.timefmt import utc_now_rfc3339
-from booley.mcp import job_lifecycle, job_ownership
+from booley.mcp import _bootstrap, job_lifecycle, job_ownership
 from booley.mcp import server as mcp_server
 from booley.mcp.agent_thread import AgentThread
-from booley.mcp.application import (
-    McpApplication,
-    McpDispatchResult,
-    McpRequestContext,
-    McpToolPayload,
-)
 from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
@@ -62,10 +57,8 @@ def _caller(thread: str = "t1"):
     return job_ownership.Caller(f"{SERVER}|codex:{thread}")
 
 
-def _all_text(result) -> str:
-    value = result.value if isinstance(result, McpDispatchResult) else result
-    blocks = value[0] if isinstance(value, tuple) else value
-    return "\n".join(block.text for block in blocks)
+def _all_text(result: CallToolResult) -> str:
+    return "\n".join(block.text for block in result.content)
 
 
 def _write(run_id: str, *, owner: str | None, status: str = jobrec.STATUS_DONE, **fields) -> str:
@@ -90,24 +83,24 @@ def _read(run_id: str) -> jobrec.JobRecord:
     return rec
 
 
-def _app(monkeypatch, tmp_path) -> McpApplication:
-    """The real application; Job records land in its ``session_jobs_dir()``."""
+def _app(monkeypatch, tmp_path) -> _bootstrap.ToolInvoker:
+    """The real dispatcher; Job records land in its ``session_jobs_dir()``."""
     from booley.mcp import _job_dispatch
 
     monkeypatch.setattr(_job_dispatch, "is_pid_alive", lambda _pid: True)  # the fake PID
-    return mcp_runner_fake.application(monkeypatch, tmp_path)
+    return mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
 
 
-def _context(thread: str | None = "t1", client: str = "codex") -> McpRequestContext:
-    return McpRequestContext(agent=AgentThread(client, thread))
+def _context(thread: str | None = "t1", client: str = "codex") -> AgentThread:
+    return AgentThread(client, thread)
 
 
-def _owner(context: McpRequestContext) -> str:
-    """The owner the application stamps for *context* (it derives the same identity)."""
-    return job_ownership.caller_for(job_ownership.server_identity(), context).owner
+def _owner(agent: AgentThread) -> str:
+    """The owner the dispatcher stamps for *agent* (it derives the same identity)."""
+    return job_ownership.caller_for(job_ownership.server_identity(), agent).owner
 
 
-def _text(payload: McpToolPayload) -> str:
+def _text(payload: CallToolResult) -> str:
     return "\n".join(block.text for block in payload.content)
 
 
@@ -131,18 +124,21 @@ def _gated(
     mcp_runner_fake.install(monkeypatch, run)
 
 
-async def _submit(app: McpApplication, tag: str, context: McpRequestContext) -> str:
-    out = await app.call_tool("sim", {"target": tag}, request_context=context)
+async def _submit(app: _bootstrap.ToolInvoker, tag: str, agent: AgentThread) -> str:
+    out = await app("sim", {"target": tag}, None, agent)
+    assert isinstance(out, CallToolResult)
     return _run_id_from(_text(out))
 
 
 async def _booley_poll(
-    app: McpApplication, context: McpRequestContext, wait: float = _POLL_WAIT_S, **arguments
-) -> McpToolPayload:
-    return await asyncio.wait_for(
-        app.call_tool("booley_poll", {"wait_seconds": wait, **arguments}, request_context=context),
+    app: _bootstrap.ToolInvoker, agent: AgentThread, wait: float = _POLL_WAIT_S, **arguments
+) -> CallToolResult:
+    result = await asyncio.wait_for(
+        app("booley_poll", {"wait_seconds": wait, **arguments}, None, agent),
         timeout=2 * hang_guard_s(),
     )
+    assert isinstance(result, CallToolResult)
+    return result
 
 
 async def _poll(jobs, caller, wait: float = _POLL_WAIT_S, **arguments):
@@ -227,7 +223,7 @@ def test_inline_completion_counts_as_read(monkeypatch, tmp_path):
     app, me = _app(monkeypatch, tmp_path), _context()
 
     async def scenario():
-        inline = _text(await app.call_tool("sim", {"target": "x"}, request_context=me))
+        inline = _text(await app("sim", {"target": "x"}, None, me))
         return inline, _text(await _booley_poll(app, me, wait=0))
 
     inline, text = asyncio.run(scenario())
