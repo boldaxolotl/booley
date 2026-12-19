@@ -467,7 +467,7 @@ fn strip_real_frame_garbage(list: &mut Vec<(u64, String)>, is_real: bool) {
 
 /// Split a `[0, ..]` change stream into (last value before `tick_min`,
 /// changes within `[tick_min, tick_max]`).
-fn split_window(
+pub(crate) fn split_window(
     stream: &[(u64, String)],
     tick_min: u64,
     tick_max: u64,
