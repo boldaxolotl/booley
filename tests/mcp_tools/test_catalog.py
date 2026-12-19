@@ -7,10 +7,10 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from mcp.types import CallToolResult
 
 from booley.flows.sim.coverage_point_query_contract import COVERAGE_POINT_QUERY_CONTRACT
 from booley.mcp import _bootstrap, catalog, server
-from booley.mcp.application import McpApplication
 from booley.mcp.registry import discover_mcp_tools
 
 MODES = (
@@ -57,8 +57,8 @@ def test_single_catalog_assembly_preserves_modes(monkeypatch):
         assert definitions == sorted(definitions, key=lambda tool: tool["name"])
         # server.py exposes no public builder; main() runs the stdio transport.
         lifetime = server._McpLifetime(None, None)
-        # Same builder as above: the application the stdio transport serves.
-        tools = _bootstrap.build_mcp_application([*endpoints, custom], [], lifetime).list_tools()
+        # Same builder as above: the tool list the stdio transport serves.
+        tools, _ = _bootstrap.build_mcp_dispatch([*endpoints, custom], [], lifetime)
         assert [(t.name, t.input_schema) for t in tools] == [
             (d["name"], d["schema"]) for d in definitions
         ]
@@ -84,12 +84,14 @@ def test_utility_tool_schemas_validate_arguments_before_dispatch(tool, arguments
     definition = next(d for d in catalog.visible_definitions(exposure, []) if d["name"] == tool)
     calls: list[tuple[str, dict]] = []
 
-    async def dispatch(name, received, _source):
+    async def dispatch(name, received, _source, _checkout, _agent):
         calls.append((name, received))
-        return []
+        return CallToolResult(content=[])
 
-    application = McpApplication([definition], dispatch=dispatch, on_discovery_error=pytest.fail)
-    payload = asyncio.run(application.call_tool(tool, arguments))
+    tools = _bootstrap.register_tools([definition], on_discovery_error=pytest.fail)
+    payload = asyncio.run(
+        _bootstrap.call_registered_tool(tools, tool, arguments, dispatch=dispatch)
+    )
 
     assert payload.is_error is not accepted
     if accepted:
@@ -147,10 +149,12 @@ def test_coverage_evidence_tool_def_uses_shared_query_contract() -> None:
         c.max_context_lines,
     )
 
-    async def dispatch(_n: str, _r: dict[str, object], _s: object) -> list[object]:
-        return []
+    async def dispatch(
+        _n: str, _r: dict[str, object], _s: object, _c: object, _a: object
+    ) -> CallToolResult:
+        return CallToolResult(content=[])
 
-    app = McpApplication([tool_def], dispatch=dispatch, on_discovery_error=pytest.fail)
+    tools = _bootstrap.register_tools([tool_def], on_discovery_error=pytest.fail)
     ref = ["point:1"]
     cases: tuple[tuple[dict[str, object], bool], ...] = (
         ({"view": "points", "disposition": "eligible", "limit": c.max_point_limit}, True),
@@ -169,4 +173,8 @@ def test_coverage_evidence_tool_def_uses_shared_query_contract() -> None:
         ({"view": "source", "point_refs": ref, "context_lines": c.max_context_lines + 1}, False),
     )
     for args, ok in cases:
-        assert asyncio.run(app.call_tool("coverage_evidence", args)).is_error is not ok, args
+        result = asyncio.run(
+            _bootstrap.call_registered_tool(tools, "coverage_evidence", args, dispatch=dispatch)
+        )
+        assert isinstance(result, CallToolResult)
+        assert result.is_error is not ok, args

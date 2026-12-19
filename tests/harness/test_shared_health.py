@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.core.timefmt import rfc3339_from_datetime
@@ -92,17 +92,17 @@ def test_same_observations_reach_doctor_and_mcp(project, monkeypatch, severity, 
     from booley.mcp import _protocol_handlers
 
     _isolate_mcp(monkeypatch, root)
-    # private: the status card's only public route, `McpApplication.call_tool("booley_status")`,
-    # needs an application that only the private `_bootstrap.build_mcp_catalog` assembles (see
+    # private: the status card's only public route (`booley_status` dispatch)
+    # needs a dispatcher that only the private `_bootstrap.build_mcp_catalog` assembles (see
     # `tests/mcp_tools/test_startup_catalog.py::build_catalog`), which adds private names.
     assert "Health: " + message in _protocol_handlers.format_status_card([], None)
-    content = [TextContent(type="text", text="Flow result")]
+    content = CallToolResult(content=[TextContent(type="text", text="Flow result")])
     # private: `call_tool` reaches the alert only after dispatching a Flow or bwave tool, on
-    # that same privately built application.
+    # that same privately built dispatcher.
     announced = _protocol_handlers.prepend_changed_health_alert(content)
-    assert len(announced) == (1 if clean else 2)
+    assert len(announced.content) == (1 if clean else 2)
     if not clean:
-        assert announced[0].text == "HEALTH WARNING: " + message
+        assert announced.content[0].text == "HEALTH WARNING: " + message
     # private: see above.
     assert _protocol_handlers.prepend_changed_health_alert(content) == content
 
@@ -301,11 +301,11 @@ def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
     from booley.mcp import _protocol_handlers
 
     # MCP retains full findings.
-    # private: the status card is built only by the private application; see above.
+    # private: the status card is built only by the privately built dispatcher; see above.
     assert "Health: " + message in _protocol_handlers.format_status_card([], None)
     # A Flow result gains no HEALTH WARNING built from stale findings.
-    content = [TextContent(type="text", text="Flow result")]
-    # private: the alert is reached only through the privately built application.
+    content = CallToolResult(content=[TextContent(type="text", text="Flow result")])
+    # private: the alert is reached only through the privately built dispatcher.
     assert _protocol_handlers.prepend_changed_health_alert(content) == content
     assert not (health.state_dir(directory) / "announcements.json").exists()
 

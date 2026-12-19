@@ -11,7 +11,6 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -20,7 +19,6 @@ import pytest
 import tests.mcp_runner_fake as fake
 from booley.flows.lint.flow import LintFlow
 from booley.mcp import catalog, endpoint_process, job_results, report_encoding, server
-from booley.mcp.application import McpRequestContext
 from booley.mcp.report_encoding import ReportEncoder
 from booley.runtime.pid import is_pid_alive
 from tests.target_test_support import write_sim_preview_project
@@ -33,7 +31,7 @@ def test_option_like_values_keep_their_flag(monkeypatch, tmp_path):
     The `=` form keeps it attached to its flag.
     """
     calls = fake.install(monkeypatch)
-    app = fake.application(monkeypatch, tmp_path)
+    app = fake.dispatcher(monkeypatch, tmp_path)
 
     fake.call(app, "sim", {"target": "--meminit=ram,firmware.elf", "test": ["-DFOO", "BAR"]})
 
@@ -484,7 +482,7 @@ def test_tool_call_kill_timer_follows_the_flow_budget(
         (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
         (tmp_path / ".booley" / "config" / "booley.toml").write_text(config, encoding="utf-8")
     calls = fake.install(monkeypatch)
-    app = fake.application(monkeypatch, tmp_path)
+    app = fake.dispatcher(monkeypatch, tmp_path)
     if arguments.get("work_dir") is True or project:
         arguments = {**arguments, "work_dir": str(tmp_path)}
 
@@ -513,7 +511,7 @@ def test_criterion_baseline_ref_never_changes_the_budget(
         encoding="utf-8",
     )
     calls = fake.install(monkeypatch)
-    app = fake.application(monkeypatch, tmp_path)
+    app = fake.dispatcher(monkeypatch, tmp_path)
     monkeypatch.setenv("BOOLEY_STATE_FILE", str(state))
 
     fake.call(app, tool, arguments)
@@ -526,7 +524,7 @@ def test_invalid_build_timeout_is_refused_before_spawn(monkeypatch, tmp_path, va
     rendered = "true" if value is True else repr(value)
     sim_project(tmp_path, f"[flows.sim]\nbuild_timeout_ms = {rendered}\n")
     calls = fake.install(monkeypatch)
-    app = fake.application(monkeypatch, tmp_path)
+    app = fake.dispatcher(monkeypatch, tmp_path)
 
     payload = fake.call(app, "sim", {"target": "a", "work_dir": str(tmp_path)})
 
@@ -538,7 +536,7 @@ def test_invalid_build_timeout_is_refused_before_spawn(monkeypatch, tmp_path, va
 
 def test_legacy_timeout_is_rejected_for_mcp(monkeypatch, tmp_path):
     calls = fake.install(monkeypatch)
-    app = fake.application(monkeypatch, tmp_path)
+    app = fake.dispatcher(monkeypatch, tmp_path)
 
     payload = fake.call(app, "lint", {"target": "core", "timeout": 2000})
 
@@ -570,7 +568,7 @@ _INLINE_LINT = {
 def test_endpoint_without_a_budget_gets_its_default_timeout(monkeypatch, tmp_path):
     """A Flow's name never sizes the kill timer: an undeclared budget is the default."""
     calls = fake.install(monkeypatch)
-    app = fake.application(monkeypatch, tmp_path, definitions=[_INLINE_LINT])
+    app = fake.dispatcher(monkeypatch, tmp_path, definitions=[_INLINE_LINT])
 
     fake.call(app, "lint", {"target": "a,b,c,d,e", "timeout_ms": 900_000})
 
@@ -598,7 +596,7 @@ def test_inline_call_attaches_latest_readable_report(
 ):
     """A dry run that persists nothing shows no historical verdict (e71b16253)."""
     fake.install(monkeypatch, (2, '{"flow": "lint"}', "Dry-run planning failed", False))
-    app = fake.application(monkeypatch, tmp_path, definitions=[_INLINE_LINT])
+    app = fake.dispatcher(monkeypatch, tmp_path, definitions=[_INLINE_LINT])
     step = tmp_path / "runtime" / "flow-reports" / "sim" / "1"
     step.mkdir(parents=True)
     (step / "report.json").write_text(report, encoding="utf-8")
@@ -626,7 +624,7 @@ def test_job_result_shows_a_captured_verdict_once(monkeypatch, tmp_path):
         return 1, "", "RESULT: FAIL\n", False
 
     fake.install(monkeypatch, child)
-    app = fake.application(monkeypatch, tmp_path)
+    app = fake.dispatcher(monkeypatch, tmp_path)
 
     payload = fake.call(app, "lint", {"target": "x"})
 
@@ -645,7 +643,7 @@ def test_job_result_shows_a_captured_verdict_once(monkeypatch, tmp_path):
 
 def test_specialist_calls_get_numbered_transcript_dirs(monkeypatch, tmp_path):
     calls = fake.install(monkeypatch)
-    app = fake.application(monkeypatch, tmp_path)
+    app = fake.dispatcher(monkeypatch, tmp_path)
 
     def transcript_dir() -> Path:
         fake.call(app, "reviewer", {"scope": "a.sv"})
@@ -804,7 +802,7 @@ class TestBooleyStatus:
     def test_format_status_card(self, monkeypatch, tmp_path, case, identity):
         from tests.git_support import git
 
-        app = fake.application(monkeypatch, tmp_path)
+        app = fake.dispatcher(monkeypatch, tmp_path)
         repo = tmp_path / "repo"
         repo.mkdir()
         if case == "unreadable-marker":
@@ -823,8 +821,8 @@ class TestBooleyStatus:
         if case == "server-cwd":
             monkeypatch.chdir(repo)
 
-        context = McpRequestContext(checkout=None if case == "server-cwd" else repo)
-        payload = fake.call(app, "booley_status", {}, request_context=context)
+        checkout = None if case == "server-cwd" else repo
+        payload = fake.call(app, "booley_status", {}, checkout=checkout)
 
         head = "```text\nBooley ready. Sandbox container 4f3c2a1b is running.\n" + identity.format(
             repo=repo
@@ -867,7 +865,7 @@ def test_changed_health_warning_leads_the_result(monkeypatch, tmp_path, tool, an
         '[project]\nname = "health-test"\n', encoding="utf-8"
     )
     fake.install(monkeypatch, answer)
-    app = fake.application(monkeypatch, tmp_path, definitions=[_INLINE_LINT])
+    app = fake.dispatcher(monkeypatch, tmp_path, definitions=[_INLINE_LINT])
     failing = DiagnosticFinding(Severity.FAIL, "probe unavailable", "reviewed", "test.health", "x")
     health.publish_result(
         tmp_path,
@@ -884,17 +882,6 @@ def test_changed_health_warning_leads_the_result(monkeypatch, tmp_path, tool, an
     assert payload.content[0].text.startswith("HEALTH WARNING:")
     assert payload.content[1].text.startswith(f"EXIT_CODE: {exit_code}")
     assert payload.is_error is (exit_code != 0)
-
-
-def test_health_warning_rejects_invalid_content_shape():
-    from booley.mcp import _subprocess_runner
-
-    # Private seam: only a Flow or bwave call carries content, and the application always
-    # builds a list or a tuple; this guards the type no public call produces.
-    block = SimpleNamespace(type="text", text="HEALTH WARNING")
-
-    with pytest.raises(TypeError, match="content that is not a list"):
-        _subprocess_runner.prepend_health_block(object(), block)
 
 
 class TestBooleyTargets:
@@ -928,7 +915,7 @@ class TestBooleyTargets:
 
     @pytest.mark.parametrize("case", ["all", "synth", "fpga-axis", "bad-work-dir"])
     def test_targets_tool(self, monkeypatch, tmp_path, case):
-        app = fake.application(monkeypatch, tmp_path)
+        app = fake.dispatcher(monkeypatch, tmp_path)
         self.targets_project(tmp_path)
         arguments = {
             "all": {},
@@ -965,8 +952,8 @@ class TestBooleyTargets:
 
         result = _protocol_handlers.dispatch_targets({"for_flow": "reviewer"})
 
-        assert result[0].text.startswith("ERROR:")
-        assert "not a target-aware Booley Flow" in result[0].text
+        assert result.content[0].text.startswith("ERROR:")
+        assert "not a target-aware Booley Flow" in result.content[0].text
 
 
 # ---------------------------------------------------------------------------
@@ -979,7 +966,7 @@ def test_tool_calls_route_to_their_command(monkeypatch, tmp_path):
     assert not hasattr(server, "_run_subprocess")
     assert not hasattr(server, "run_subprocess")
     calls = fake.install(monkeypatch)
-    app = fake.application(monkeypatch, tmp_path)
+    app = fake.dispatcher(monkeypatch, tmp_path)
 
     wave = fake.call(app, "bwave", {"extra_args": ["register", "sim/work", "--as", "dut"]})
     fake.call(app, "sim", {"target": "smoke"})
@@ -994,20 +981,20 @@ def test_tool_calls_route_to_their_command(monkeypatch, tmp_path):
 def test_dispatch_without_a_server_identity_runs_the_tool(monkeypatch, tmp_path):
     from booley.mcp import _job_dispatch, _protocol_handlers
 
-    # Private seam: `build_mcp_application` always resolves a server identity, so only a
+    # Private seam: `build_mcp_dispatch` always resolves a server identity, so only a
     # direct call reaches the identity-less arm.
     fake.install(monkeypatch)
-    fake.application(monkeypatch, tmp_path)
+    fake.dispatcher(monkeypatch, tmp_path)
     jobs = _job_dispatch.JobManager(server._McpLifetime(None, None))
     arguments = {"extra_args": ["--help"]}
 
     result = asyncio.run(
-        _protocol_handlers.dispatch_application_tool(
+        _protocol_handlers.dispatch_tool(
             "bwave", arguments, {}, jobs=jobs, status_mcp_tool_names=[], mcp_tool_call_counts={}
         )
     )
 
-    assert "EXIT_CODE: 0" in result[0].text
+    assert "EXIT_CODE: 0" in result.content[0].text
 
 
 @pytest.mark.parametrize(
@@ -1021,7 +1008,7 @@ def test_dispatch_without_a_server_identity_runs_the_tool(monkeypatch, tmp_path)
 def test_bwave_call_returns_the_cli_answer(monkeypatch, tmp_path, answer, exit_code):
     """A spawn failure propagates; an exit code reaches the answer."""
     fake.install(monkeypatch, answer)
-    app = fake.application(monkeypatch, tmp_path)
+    app = fake.dispatcher(monkeypatch, tmp_path)
     arguments = {"extra_args": ["@dut", "wave", "-t", "start:done"]}
 
     if isinstance(answer, OSError):
@@ -1038,7 +1025,7 @@ class TestBwaveDispatch:
         """A routed bwave call resolves `@<alias>` from the caller's checkout store (#3483)."""
         import booley
 
-        app = fake.application(monkeypatch, tmp_path)
+        app = fake.dispatcher(monkeypatch, tmp_path)
         main = tmp_path / "main"
         worktree = tmp_path / "worktree"
         for checkout, marker in ((main, "main_mark"), (worktree, "tree_mark")):
@@ -1054,11 +1041,11 @@ class TestBwaveDispatch:
         monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
         monkeypatch.chdir(main)
 
-        def call(request_context):
+        def call(checkout):
             arguments = {"extra_args": ["markers", "@dut", "list"]}
-            return fake.call(app, "bwave", arguments, request_context=request_context)
+            return fake.call(app, "bwave", arguments, checkout=checkout)
 
-        routed = call(McpRequestContext(checkout=worktree)).content[0].text
+        routed = call(worktree).content[0].text
         unrouted = call(None).content[0].text
 
         assert "tree_mark" in routed and "main_mark" not in routed
@@ -1339,7 +1326,7 @@ def test_cycle_card_fits_exact_stream_boundary_until_completion_append(
 
 
 def test_fetched_simulation_card_never_expands_top_level_counts(monkeypatch, tmp_path):
-    app = fake.application(monkeypatch, tmp_path)
+    app = fake.dispatcher(monkeypatch, tmp_path)
     reports = tmp_path / "runtime" / "flow-reports"
     reports.mkdir(parents=True)
     report = {
@@ -1444,21 +1431,21 @@ async def _live_checkpoint_response(
     from booley.mcp import _bootstrap, _job_dispatch
 
     if response_kind == "handoff":
-        assert isinstance(handoff, tuple), "handoff lost structured checkpoint"
-        structured = handoff[1]
+        assert handoff.structured_content is not None, "handoff lost structured checkpoint"
+        structured = handoff.structured_content
     elif response_kind == "attach":
         attached = await _job_dispatch.dispatch_async_job("sim", [], 60, jobs, context=context)
         assert len(jobs._tasks) == 1
-        assert isinstance(attached, tuple), "idempotent attach lost checkpoint"
-        structured = attached[1]
+        assert attached.structured_content is not None, "idempotent attach lost checkpoint"
+        structured = attached.structured_content
     else:
         selected_jobs = jobs
         if response_kind == "adopted_poll":
             selected_jobs = _job_dispatch.JobManager(server._McpLifetime(None, None))
         monkeypatch.setattr(_job_dispatch, "JobManager", lambda _lifetime: selected_jobs)
-        application = _bootstrap.build_mcp_application([], [], server._McpLifetime(None, None))
-        assert "booley_poll" in [tool.name for tool in application.list_tools()]
-        payload = await application.call_tool("booley_poll", {"run_id": run_id, "wait_seconds": 0})
+        tools, call_tool = _bootstrap.build_mcp_dispatch([], [], server._McpLifetime(None, None))
+        assert "booley_poll" in [tool.name for tool in tools]
+        payload = await call_tool("booley_poll", {"run_id": run_id, "wait_seconds": 0}, None, None)
         assert not payload.is_error
         structured = payload.structured_content
         assert "synthesis verdict" not in payload.content[0].text
@@ -1484,7 +1471,7 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
     from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
 
     run_id = "gated-record-sim"
-    application = fake.application(monkeypatch, tmp_path)
+    call_tool = fake.dispatcher(monkeypatch, tmp_path)
     monkeypatch.setenv("BOOLEY_RUN_ID", run_id)
     entered, release = Event(), Event()
 
@@ -1523,7 +1510,7 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
         try:
             assert entered.wait(hang_guard_s()), "simulator launch was not reached"
             payload = asyncio.run(
-                application.call_tool("booley_poll", {"run_id": run_id, "wait_seconds": 0})
+                call_tool("booley_poll", {"run_id": run_id, "wait_seconds": 0}, None, None)
             )
             report = payload.structured_content["reports"][0]
             assert report["run_id"] == run_id

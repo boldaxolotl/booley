@@ -27,8 +27,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,12 +37,8 @@ from mcp.server.request_state import RequestStateBoundary, RequestStateSecurity
 from mcp.server.stdio import stdio_server
 from mcp.types import (
     INTERNAL_ERROR,
-    INVALID_PARAMS,
     CallToolRequestParams,
     CallToolResult,
-    ElicitRequest,
-    ElicitRequestFormParams,
-    InputRequiredResult,
     ListToolsResult,
     PaginatedRequestParams,
     TextContent,
@@ -71,15 +66,7 @@ from booley.mcp import (
     handle_pruning,
     job_ownership,
 )
-from booley.mcp.agent_thread import resolve_agent_thread
-from booley.mcp.application import (
-    McpApplication,
-    McpInputRequired,
-    McpRequestContext,
-    McpToolDefinition,
-    McpToolPayload,
-    UnknownMcpToolError,
-)
+from booley.mcp.agent_thread import AgentThread, resolve_agent_thread
 from booley.mcp.caller_checkout import CallerCheckout
 from booley.mcp.registry import custom_directory, selected_directory
 from booley.runtime import loopback_http, runtime_context
@@ -220,10 +207,10 @@ def build_mcp_probe_payload() -> dict[str, Any]:
     The log location is resolved and checked, not made.
     """
     _load_agent_settings_from_toml()
-    application, _mcp_tools, discovery_errors = _bootstrap.build_mcp_catalog(
+    tools, _call_tool, _mcp_tools, discovery_errors = _bootstrap.build_mcp_catalog(
         _McpLifetime(None, None)
     )
-    return _catalog_payload(application, discovery_errors, _configured_logs_dir())
+    return _catalog_payload(tools, discovery_errors, _configured_logs_dir())
 
 
 def _configured_logs_dir() -> str:
@@ -232,14 +219,14 @@ def _configured_logs_dir() -> str:
 
 
 def _catalog_payload(
-    application: McpApplication, discovery_errors: list[str], logs_dir: str
+    tools: Sequence[McpSdkTool], discovery_errors: list[str], logs_dir: str
 ) -> dict[str, Any]:
     """Doctor's payload for a built catalog: tools, discovery errors and the log checks.
 
     The log checks run on each call and create nothing.
     """
     return {
-        "tools": [tool.name for tool in application.list_tools()],
+        "tools": [tool.name for tool in tools],
         "errors": discovery_errors,
         "logs_dir": logs_dir,
         "logs_dir_ok": _logs_dir_in_own_booley_dir(logs_dir),
@@ -265,64 +252,31 @@ def _logs_dir_in_own_booley_dir(logs_dir: str) -> bool:
     return f"/{BOOLEY_DIR_NAME}/{JOB_LOGS_DIR_NAME}/" in logs_dir.replace("\\", "/")
 
 
-def _sdk_tool_result(
-    payload: McpToolPayload | McpInputRequired,
-) -> CallToolResult | InputRequiredResult:
-    """Project transport-neutral results at the SDK boundary."""
-    if isinstance(payload, McpInputRequired):
-        return InputRequiredResult(
-            request_state=payload.request_state,
-            input_requests={
-                payload.response_key: ElicitRequest(
-                    method="elicitation/create",
-                    params=ElicitRequestFormParams(
-                        mode="form", message=payload.message, requested_schema=payload.form_schema
-                    ),
-                )
-            },
-        )
-    return CallToolResult(
-        content=[TextContent(type="text", text=block.text) for block in payload.content],
-        structured_content=payload.structured_content,
-        is_error=payload.is_error,
-    )
-
-
 def _tool_refusal(text: str) -> CallToolResult:
     """A refusal the calling agent reads and acts on, such as a layout that names Doctor."""
     return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
 
 
-async def _call_application_tool(
-    application: McpApplication,
+async def _call_tool(
+    call_tool: _bootstrap.ToolInvoker,
     params: CallToolRequestParams,
     context: ServerRequestContext | None = None,
-) -> CallToolResult | InputRequiredResult:
-    """Translate one application result or failure into MCP SDK types."""
+) -> CallToolResult:
+    """Resolve SDK request metadata and invoke the validated tool dispatcher."""
     caller = await _caller_checkout(context, params)
     if caller is not None and caller.refusal is not None:
         return _tool_refusal(caller.refusal)
-    request = await _request_context(context, params, caller)
+    checkout = None if caller is None else caller.checkout
+    agent = _agent_thread(context, params)
     try:
-        if context is None:
-            payload = await application.call_tool(params.name, params.arguments or {})
-        else:
-            payload = await application.call_tool(
-                params.name, params.arguments or {}, request_context=request
-            )
-        # Last, so the notice ends the response.
-        payload = application.finalize(payload, request)
-        return _sdk_tool_result(payload)
-    except UnknownMcpToolError as exc:
-        raise MCPError(INVALID_PARAMS, str(exc)) from None
+        return await call_tool(params.name, params.arguments or {}, checkout, agent)
     except MCPError:
         raise
     except BooleyLayoutError as exc:
         return _tool_refusal(str(exc))
     except Exception as exc:
         logger.exception("Unexpected MCP tool failure for %s", params.name)
-        message = "Internal server error"
-        raise MCPError(INTERNAL_ERROR, message) from exc
+        raise MCPError(INTERNAL_ERROR, "Internal server error") from exc
 
 
 def _client_name_and_meta(
@@ -356,41 +310,13 @@ async def _caller_checkout(
         return None
 
 
-async def _request_context(
-    context: ServerRequestContext | None,
-    params: CallToolRequestParams,
-    caller: CallerCheckout | None,
-) -> McpRequestContext:
-    """The request's verified inputs, its routed checkout and the agent behind it."""
-    request = (
-        McpRequestContext() if context is None else _application_request_context(context, params)
-    )
-    if caller is not None and caller.checkout is not None:
-        request = replace(request, checkout=caller.checkout)
+def _agent_thread(
+    context: ServerRequestContext | None, params: CallToolRequestParams
+) -> AgentThread | None:
+    """The calling agent client and thread, resolved at the SDK boundary."""
     name, meta = _client_name_and_meta(context, params)
     transport = None if context is None else context.request
-    return replace(request, agent=resolve_agent_thread(name, meta, transport))
-
-
-def _application_request_context(
-    context: ServerRequestContext, params: CallToolRequestParams
-) -> McpRequestContext:
-    """Only SDK-boundary-verified request state enters application dispatch."""
-    capabilities = context.session.client_capabilities
-    form = (
-        capabilities is not None
-        and capabilities.elicitation is not None
-        and capabilities.elicitation.form is not None
-    )
-    responses = (
-        None
-        if params.input_responses is None
-        else {
-            key: value.model_dump(mode="json", by_alias=False)
-            for key, value in params.input_responses.items()
-        }
-    )
-    return McpRequestContext(context.protocol_version, form, params.request_state, responses)
+    return resolve_agent_thread(name, meta, transport)
 
 
 _BOUNDARY_EXEMPT_TOOLS = frozenset({catalog.POLL_MCP_TOOL_NAME, catalog.CANCEL_MCP_TOOL_NAME})
@@ -404,20 +330,25 @@ def _validate_project_boundary(validate_project: bool) -> None:
 
 
 def _build_sdk_server(
-    application: McpApplication, lifetime: _McpLifetime, *, validate_project: bool = False
+    tools: Sequence[McpSdkTool],
+    call_tool: _bootstrap.ToolInvoker,
+    lifetime: _McpLifetime,
+    *,
+    validate_project: bool = False,
 ) -> Server:
-    """Adapt the Booley MCP application to the MCP SDK server callbacks."""
+    """Wire the validated MCP tool catalog and dispatcher onto the MCP SDK server."""
+    tool_list = list(tools)
 
     async def handle_list_tools(
         _ctx: ServerRequestContext, _params: PaginatedRequestParams | None
     ) -> ListToolsResult:
         lifetime.mark_activity()
         _validate_project_boundary(validate_project)
-        return ListToolsResult(tools=[_sdk_tool(tool) for tool in application.list_tools()])
+        return ListToolsResult(tools=tool_list)
 
     async def handle_call_tool(
         _ctx: ServerRequestContext, params: CallToolRequestParams
-    ) -> CallToolResult | InputRequiredResult:
+    ) -> CallToolResult:
         lifetime.mark_mcp_endpoint_start()
         try:
             if params.name not in _BOUNDARY_EXEMPT_TOOLS:
@@ -427,7 +358,7 @@ def _build_sdk_server(
                     # Only an old layout names Doctor; every other boundary refusal keeps the
                     # MCPError that list_tools also raises.
                     return _tool_refusal(str(exc))
-            return await _call_application_tool(application, params, _ctx)
+            return await _call_tool(call_tool, params, _ctx)
         finally:
             lifetime.mark_mcp_endpoint_end()
 
@@ -448,7 +379,7 @@ def _build_sdk_server(
 def _build_server(
     lifetime: _McpLifetime | None = None, *, server_identity: str | None = None
 ) -> tuple[Server, Callable[[], dict[str, Any]]]:
-    """Build the MCP v2 adapter around the Booley MCP application.
+    """Build the MCP v2 server from the validated Booley tool catalog.
 
     Also returns a reader of the catalog payload for the catalog just built, its log
     directory made absolute here, so a relative ``BOOLEY_LOGS_DIR`` is reported against
@@ -456,7 +387,7 @@ def _build_server(
     """
     _job_dispatch.reconcile_orphaned_jobs()
     lifetime = lifetime or _McpLifetime(None, None)
-    application, mcp_tools, discovery_errors = _bootstrap.build_mcp_catalog(
+    tools, call_tool, mcp_tools, discovery_errors = _bootstrap.build_mcp_catalog(
         lifetime, server_identity
     )
     if discovery_errors:
@@ -464,21 +395,13 @@ def _build_server(
     project_dir = None
     with contextlib.suppress(SourceCheckoutProjectError):
         project_dir = selected_directory()
-    server = _build_sdk_server(application, lifetime, validate_project=project_dir is not None)
+    server = _build_sdk_server(
+        tools, call_tool, lifetime, validate_project=project_dir is not None
+    )
     logs_dir = _configured_logs_dir()
     if logs_dir:
         logs_dir = str(Path(logs_dir).absolute())
-    return server, functools.partial(_catalog_payload, application, discovery_errors, logs_dir)
-
-
-def _sdk_tool(tool: McpToolDefinition) -> McpSdkTool:
-    """Convert one Booley-owned definition at the MCP SDK seam."""
-    return McpSdkTool(
-        name=tool.name,
-        description=tool.description,
-        input_schema=tool.input_schema,
-        output_schema=tool.output_schema,
-    )
+    return server, functools.partial(_catalog_payload, tools, discovery_errors, logs_dir)
 
 
 def _job_logs_dir(*, create: bool = False) -> Path | None:

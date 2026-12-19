@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import replace
+
+from mcp.types import CallToolResult, TextContent
 
 from booley.mcp import catalog
-from booley.mcp.application import McpTextBlock, McpToolPayload
 from booley.mcp.job_lifecycle import JobLifecycle
 from booley.mcp.job_ownership import Caller
 from booley.presentation.report_results import present_job_report
@@ -59,8 +59,8 @@ class UnreadNotice:
     def __init__(self, jobs: JobLifecycle) -> None:
         self._jobs = jobs
 
-    def append(self, payload: McpToolPayload, caller: Caller) -> McpToolPayload:
-        """Return *payload* with a closing notice block, or unchanged when nothing is unread.
+    def append(self, result: CallToolResult, caller: Caller) -> CallToolResult:
+        """Return *result* with a closing notice block, or unchanged when nothing is unread.
 
         The tool call has already finished and may have had side effects, so a
         failure here is logged and the result is returned as it was.
@@ -69,10 +69,12 @@ class UnreadNotice:
             text = self._notice(caller)
         except Exception:
             logger.warning("Unread Job notice unavailable", exc_info=True)
-            return payload
+            return result
         if not text:
-            return payload
-        return replace(payload, content=(*payload.content, McpTextBlock(text)))
+            return result
+        return result.model_copy(
+            update={"content": [*result.content, TextContent(type="text", text=text)]}
+        )
 
     def _notice(self, caller: Caller) -> str:
         """The notice text for *caller*; empty when it has no unread Job."""

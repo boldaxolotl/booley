@@ -12,7 +12,7 @@ A non-Codex client names its checkout in the ``X-Booley-Checkout`` request heade
 serves every thread and its process cwd names no thread. A Codex call whose
 metadata names no workspace is refused with a retry message.
 
-The result only seeds ``McpRequestContext.checkout``; the application then
+The result only seeds the call's routed checkout; dispatch then
 treats it exactly like an explicit ``work_dir`` argument.
 """
 
