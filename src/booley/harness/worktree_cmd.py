@@ -31,7 +31,7 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
     """Register ``booley worktree`` with its ``prepare`` command."""
     parser = subparsers.add_parser(
         "worktree",
-        help="Prepare a linked worktree made with Git or T3 Code",
+        help="Prepare a linked worktree made with Git or Booley UI",
         description="Prepare a linked Git worktree for this Project.",
     )
     commands = parser.add_subparsers(dest="worktree_command", metavar="{prepare}", required=True)
@@ -41,10 +41,10 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
 def _add_prepare_parser(commands: argparse._SubParsersAction) -> None:
     prepare = commands.add_parser(
         "prepare",
-        help="Give a worktree made with Git or T3 Code its own Booley Directory",
+        help="Give a worktree made with Git or Booley UI its own Booley Directory",
         description=(
             "Prepare the linked worktree at PATH (default: the current directory), made "
-            "by Git or T3 Code. It gets a Snapshot of the Booley Directory, or nothing when "
+            "by Git or Booley UI. It gets a Snapshot of the Booley Directory, or nothing when "
             "Git tracks it. It also applies the worktree Git settings, runs the post-setup hook, "
             "and links the root AGENTS.md and CLAUDE.md to the worktree's own guidance file. "
             "It does nothing outside a Booley Project and refuses the main checkout and "
@@ -59,7 +59,7 @@ def _add_prepare_parser(commands: argparse._SubParsersAction) -> None:
         nargs="?",
         type=Path,
         metavar="PATH",
-        help="a folder in the linked worktree (default: the current directory)",
+        help="A folder in the linked worktree (default: the current directory)",
     )
 
 
