@@ -1007,29 +1007,54 @@ def test_deep_timeout_honors_configured_timeout_ms(
 _ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "load_rtl_config"})
 
 
+def _is_root_load(node: ast.AST) -> bool:
+    """``<root-loader>(...)``, optionally with an ``or {}`` fallback."""
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        node = node.values[0]
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _ROOT_TOML_LOADERS
+    )
+
+
 def _tables_read_by_production_code() -> dict[str, str]:
     """Top-level booley.toml tables that live code reads, found by scanning
-    ``src/booley`` for ``<root-loader>(...).get("<table>", ...)`` chains.
+    ``src/booley`` for ``.get("<table>", ...)`` on a root loader's result,
+    either chained onto the call or through a local of the same function.
 
-    Deliberately a lower bound: consumers that stash the dict in a local first
-    are missed. Every hit, though, is a genuinely live table — enough to prove
-    doctor's allowlist is not lying about one.
+    Deliberately a lower bound: consumers that pass the dict on are missed.
+    Every hit, though, is a genuinely live table — enough to prove doctor's
+    allowlist is not lying about one.
     """
     import booley
 
     found: dict[str, str] = {}
     for path in sorted(Path(booley.__file__).parent.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for scope in ast.walk(tree):
+            if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
                 continue
-            inner = node.func.value
-            if node.func.attr != "get" or not node.args or not isinstance(inner, ast.Call):
-                continue
-            if not isinstance(inner.func, ast.Name) or inner.func.id not in _ROOT_TOML_LOADERS:
-                continue
-            key = node.args[0]
-            if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                found.setdefault(key.value, f"{path.name}:{node.lineno}")
+            nodes = list(ast.walk(scope))
+            roots = {
+                target.id
+                for node in nodes
+                if isinstance(node, ast.Assign) and _is_root_load(node.value)
+                for target in node.targets
+                if isinstance(target, ast.Name) and not isinstance(scope, ast.Module)
+            }
+            for node in nodes:
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                inner = node.func.value
+                if node.func.attr != "get" or not node.args:
+                    continue
+                stashed = isinstance(inner, ast.Name) and inner.id in roots
+                if not (stashed or _is_root_load(inner)):
+                    continue
+                key = node.args[0]
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    found.setdefault(key.value, f"{path.name}:{node.lineno}")
     return found
 
 
