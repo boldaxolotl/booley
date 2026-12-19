@@ -42,12 +42,18 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
     discover = actions.add_parser(
         "discover", help="Remember initialized Projects beneath explicit search roots"
     )
-    discover.add_argument("search_roots", nargs="+", type=Path, metavar="ROOT")
+    discover.add_argument(
+        "search_roots",
+        nargs="+",
+        type=Path,
+        metavar="ROOT",
+        help="Directory to search for initialized Projects",
+    )
     discover.add_argument(
         "--json", action="store_true", default=argparse.SUPPRESS, help="Emit machine-readable JSON"
     )
     forget = actions.add_parser("forget", help="Forget one root with no live Project Grants")
-    forget.add_argument("project", type=Path)
+    forget.add_argument("project", type=Path, help="Project folder to forget")
     forget.add_argument(
         "--purge",
         action="store_true",
@@ -65,8 +71,12 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
             "from the Project Inventory; keep their images and state volumes; with no ROOT, list them"
         ),
     )
-    stamps.add_argument("roots", nargs="*", metavar="ROOT")
-    stamps.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    stamps.add_argument(
+        "roots", nargs="*", metavar="ROOT", help="Deleted Project whose stamps to remove"
+    )
+    stamps.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS, help="Emit machine-readable JSON"
+    )
 
 
 def run(

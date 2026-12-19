@@ -139,13 +139,11 @@ def test_the_host_group_holds_only_doctor() -> None:
 def test_cli_reference_has_the_same_public_inventory() -> None:
     reference = Path(__file__).parents[2] / "docs/user/CLI-REFERENCE.md"
     rows = re.findall(
-        r"^\| (Sandbox|Either|Host-only) \| ([^|]+) \|$", reference.read_text(), re.M
+        r"^\| \[`booley (\w+)`\]\(#[^)]*\) \| ([^|]+) \|",
+        reference.read_text(encoding="utf-8"),
+        re.M,
     )
-    assert [(location, re.findall(r"`(\w+)`", commands)) for location, commands in rows] == [
-        ("Sandbox", PUBLIC_COMMANDS[:6]),
-        ("Either", PUBLIC_COMMANDS[6:12]),
-        ("Host-only", PUBLIC_COMMANDS[12:]),
-    ]
+    assert rows == [(name, heading) for heading, names in GROUPS.items() for name in names]
 
 
 # The boundary audited by ADR 0028.

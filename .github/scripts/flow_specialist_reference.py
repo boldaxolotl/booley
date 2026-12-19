@@ -8,6 +8,8 @@ marker pairs that a pytest keeps byte-identical to this renderer, and
 ``booley cheat`` renders that committed cheatsheet directly. The user docs link
 to their own Flow and Specialist pages instead of embedding a copy. Add, rename,
 or retire a Flow/Specialist and the cheatsheet lists update from this one place.
+``.github/scripts/generate_cli_reference.py`` reuses the marker splicing here for
+the CLI reference.
 
 Regenerate the committed blocks with::
 
@@ -27,11 +29,6 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from booley.mcp.registry import discover_mcp_tools
-
-BEGIN_MARKER = "<!-- BEGIN GENERATED: flows -->"
-END_MARKER = "<!-- END GENERATED: flows -->"
-SPECIALISTS_BEGIN_MARKER = "<!-- BEGIN GENERATED: specialists -->"
-SPECIALISTS_END_MARKER = "<!-- END GENERATED: specialists -->"
 
 # Direct MCP endpoints that are developer-internal plumbing, not a user-facing
 # capability, are omitted from the human reference. The staleness test forbids
@@ -325,11 +322,7 @@ def render_specialists_reference() -> str:
 
 def _generated_markers(name: str) -> tuple[str, str]:
     """Return the marker pair for one generated reference block."""
-    if name == "flows":
-        return BEGIN_MARKER, END_MARKER
-    if name == "specialists":
-        return SPECIALISTS_BEGIN_MARKER, SPECIALISTS_END_MARKER
-    raise ValueError(f"unknown generated reference block: {name}")
+    return f"<!-- BEGIN GENERATED: {name} -->", f"<!-- END GENERATED: {name} -->"
 
 
 def splice_generated(doc_text: str, body: str, *, name: str = "flows") -> str:

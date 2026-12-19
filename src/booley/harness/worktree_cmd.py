@@ -59,7 +59,7 @@ def _add_prepare_parser(commands: argparse._SubParsersAction) -> None:
         nargs="?",
         type=Path,
         metavar="PATH",
-        help="a folder in the linked worktree (default: the current directory)",
+        help="A folder in the linked worktree (default: the current directory)",
     )
 
 

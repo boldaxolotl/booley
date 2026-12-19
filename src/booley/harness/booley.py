@@ -656,7 +656,12 @@ def _add_auth_subparser(sub) -> None:
 def _add_report_mode_arguments(doctor_p) -> None:
     """Add Doctor's output modes."""
     output = doctor_p.add_mutually_exclusive_group()
-    output.add_argument("--verbose", "-v", action="store_true")
+    output.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Show extra detail that the default report omits",
+    )
     output.add_argument(
         "--concise",
         action="store_true",
