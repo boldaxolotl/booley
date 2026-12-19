@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from booley.config.eda import SUPPORTED_EDA_KINDS
+from booley.core.boundary import as_dict
 
 #: Supported keys in ``booley.toml [jobs]``.
 JOBS_KEYS = frozenset({"seats"})
@@ -24,6 +25,20 @@ def seat_cap_fix(tool: str) -> str:
     return f"[jobs.seats] {tool} = <seats you own>"
 
 
+def _validated_jobs_section(data: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Validate ``[jobs]`` is a table with only supported keys, or return ``None`` when absent."""
+    raw = data.get("jobs")
+    if raw is None:
+        return None
+    section = as_dict(raw)
+    if section is None:
+        raise SeatCapError("[jobs] must be a table")
+    unknown = sorted(str(key) for key in section if key not in JOBS_KEYS)
+    if unknown:
+        raise SeatCapError(f"[jobs] has unknown key(s): {', '.join(unknown)}")
+    return section
+
+
 def parse_seat_caps(data: Mapping[str, Any]) -> dict[str, int]:
     """Parse ``[jobs.seats]``: how many licence seats the user owns, per licensed tool.
 
@@ -32,20 +47,13 @@ def parse_seat_caps(data: Mapping[str, Any]) -> dict[str, int]:
     that is not a table, a key that is not a licensed tool, or a count that is
     not a whole number of at least one.
     """
-    section = data.get("jobs")
-    if section is None:
+    section = _validated_jobs_section(data)
+    if section is None or "seats" not in section:
         return {}
-    if not isinstance(section, Mapping):
-        raise SeatCapError("[jobs] must be a table")
-    unknown = sorted(str(key) for key in section if key not in JOBS_KEYS)
-    if unknown:
-        raise SeatCapError(f"[jobs] has unknown key(s): {', '.join(unknown)}")
-    if "seats" not in section:
-        return {}
-    table = section["seats"]
-    if not isinstance(table, Mapping):
+    table = as_dict(section["seats"])
+    if table is None:
         raise SeatCapError(
-            f"[jobs].seats must be a table such as {seat_cap_fix('vivado')}, got {table!r}"
+            f"[jobs].seats must be a table such as {seat_cap_fix('vivado')}, got {section['seats']!r}"
         )
     caps: dict[str, int] = {}
     for tool, count in table.items():
@@ -65,11 +73,13 @@ def parse_seat_caps(data: Mapping[str, Any]) -> dict[str, int]:
 def required_seats(tools: Iterable[str], data: Mapping[str, Any]) -> tuple[tuple[str, int], ...]:
     """The ``(tool, Seat Cap)`` pairs a Job that runs *tools* must hold a seat of.
 
-    A Job that uses no licensed tool needs nothing and never reads the table, so
-    a malformed ``[jobs.seats]`` refuses only Jobs that would use it (the schema
-    audit reports the table itself). Raises :class:`SeatCapError` for the first
-    tool without a Seat Cap: only the user knows how many licence seats they own.
+    Unknown ``[jobs]`` keys and non-table ``[jobs]`` are rejected for every Job.
+    A Job that uses no licensed tool never reads ``[jobs.seats]``, so a malformed
+    ``[jobs.seats]`` refuses only Jobs that would use it (the schema audit
+    reports the table itself). Raises :class:`SeatCapError` for the first tool
+    without a Seat Cap: only the user knows how many licence seats they own.
     """
+    _validated_jobs_section(data)
     used = tuple(tools)
     if not used:
         return ()

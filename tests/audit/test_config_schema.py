@@ -106,27 +106,57 @@ def test_unknown_top_level_tables_fail_validation(table: str) -> None:
         pytest.param(
             "worktree", {"worktree": {"bogus": True}}, "unknown key(s)", id="worktree-bogus"
         ),
+        pytest.param(
+            "worktree",
+            {"worktree": "invalid"},
+            "[worktree] must be a table",
+            id="worktree-non-table",
+        ),
         pytest.param("agent", {"agent": {"bogus": True}}, "unknown key(s)", id="agent-bogus"),
+        pytest.param(
+            "agent",
+            {"agent": {"git": {"emali": "dev@example.com"}}},
+            "unknown key(s)",
+            id="agent-git-bogus",
+        ),
+        pytest.param(
+            "agent",
+            {"agent": {"git": "invalid"}},
+            "[agent.git] must be a table",
+            id="agent-git-non-table",
+        ),
+        pytest.param(
+            "coverage", {"coverage": {"bogus": 1}}, "unknown key(s)", id="coverage-bogus"
+        ),
+        pytest.param(
+            "coverage",
+            {"coverage": "invalid"},
+            "coverage must be a mapping",
+            id="coverage-non-table",
+        ),
+        pytest.param(
+            "coverage",
+            {"coverage": {"waivers": {"bogus": 1}}},
+            "coverage.waivers requires anchor and directory",
+            id="coverage-waivers-bogus",
+        ),
     ],
 )
 def test_unknown_section_keys_fail_validation(
     audit_name: str, data: dict[str, object], expected_fragment: str
 ) -> None:
-    if audit_name == "submodules":
-        audit_fn = getattr(project_schema, "audit_submodules_table", None)
-        assert audit_fn is not None, "project_schema.audit_submodules_table is missing"
-        audit = audit_fn(data)
-    else:
-        auditors = {
-            "jobs": project_schema.audit_jobs_table,
-            "project": project_schema.audit_project_table,
-            "sandbox": project_schema.audit_sandbox_table,
-            "specialists": project_schema.audit_specialist_table,
-            "features": project_schema.audit_features_table,
-            "worktree": project_schema.audit_ignored_settings,
-            "agent": agent_schema.audit_agent_table,
-        }
-        audit = auditors[audit_name](data)
+    auditors = {
+        "jobs": project_schema.audit_jobs_table,
+        "project": project_schema.audit_project_table,
+        "sandbox": project_schema.audit_sandbox_table,
+        "specialists": project_schema.audit_specialist_table,
+        "submodules": project_schema.audit_submodules_table,
+        "coverage": project_schema.audit_coverage_table,
+        "features": project_schema.audit_features_table,
+        "worktree": project_schema.audit_ignored_settings,
+        "agent": agent_schema.audit_agent_table,
+    }
+    audit = auditors[audit_name](data)
 
     assert not audit.is_valid
     fails = [
@@ -307,12 +337,6 @@ def test_flow_collection_reports_required_sections_and_unknown_flows() -> None:
     assert {item.subject for item in missing} == {"sim", "lint", "synth"}
 
 
-def test_sim_rejects_removed_cache_knob() -> None:
-    removed_cache_knob = flow_schema.audit_flow_table("sim", {"keep_build_dir": True})
-
-    assert not removed_cache_knob.is_valid
-
-
 def test_empty_eda_configuration_is_valid() -> None:
     assert project_schema.audit_eda_config({}).is_valid
 
@@ -394,7 +418,6 @@ def test_project_sandbox_accepts_project_fields() -> None:
             "dashboard": "invalid",
         },
         {"memory": " 8g ", "swap": "0"},
-        {"memory": {"default": "6g"}},
         {},
     ):
         assert project_schema.audit_sandbox_table({"sandbox": sandbox}).is_valid, sandbox
@@ -407,7 +430,8 @@ def test_project_sandbox_rejects_unparseable_memory_and_swap() -> None:
         ({"memory": "0"}, "unparseable"),
         ({"memory": "08g"}, "unparseable"),
         ({"memory": 8}, "is not a string"),
-        ({"memory": {"default": "0g"}}, "[sandbox].memory.default"),
+        ({"memory": {"default": "6g"}}, "is not a string"),
+        ({"memory": {"bogus": 1}}, "is not a string"),
         ({"swap": "lots"}, "unparseable"),
         ({"swap": "2 g"}, "unparseable"),
         ({"swap": "00"}, "unparseable"),

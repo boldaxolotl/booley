@@ -129,14 +129,6 @@ def _primary_provider_warning(env: Env) -> str:
     return _logged(lambda: agent_config.settings_from_data({}, lazy=False))
 
 
-def _sandbox_warning(toml: str) -> Callable[[Env], str]:
-    def trigger(env: Env) -> str:
-        directory = _booley_dir(env, toml)
-        return _logged(lambda: agent_config.load_agent_settings(env.tmp, booley_dir=directory))
-
-    return trigger
-
-
 def _project_protected_inputs_load(env: Env) -> str:
     _booley_dir(env, "[project]\nprotected_inputs = []\n")
     env.mp.setenv("BOOLEY_DIR", str(env.tmp / ".booley"))
@@ -252,7 +244,6 @@ _HOST = "src/booley/config/host_config.py"
 _LAYOUT = "src/booley/core/booley_layout.py"
 _YOSYS = "src/booley/flows/synth/backends/yosys/core.py"
 _RECIPE = "src/booley/flows/synth/recipe_migrations.py"
-_SANDBOX_PARSE = f"{_AGENT}::parse_sandbox_config"
 _RETIRED_MODELS = f"{_AGENT}::_retired_models_error"
 _UNKNOWN_MODELS = f"{_AGENT}::unknown_models_key_message"
 _RETIRED_OPTION = f"{_RECIPE}::retired_option_message"
@@ -305,27 +296,6 @@ CASES: list[Refusal] = [
         "auth",
         '"subscription"',
         lambda _env: _raised(lambda: agent_config.parse_agent_section({"auth": "auto"})),
-    ),
-    Refusal(
-        "sandbox-mode-warning",
-        (_SANDBOX_PARSE,),
-        "[sandbox].mode",
-        None,
-        _sandbox_warning('[sandbox]\nmode = "docker"\n'),
-    ),
-    Refusal(
-        "sandbox-memory-table",
-        (_SANDBOX_PARSE,),
-        "memory tier table",
-        "memory =",
-        _sandbox_warning('[sandbox]\nmemory = {default = "6g"}\n'),
-    ),
-    Refusal(
-        "sandbox-memory-tiers",
-        (_SANDBOX_PARSE,),
-        "memory_tiers",
-        "memory =",
-        _sandbox_warning("[sandbox]\nmemory_tiers = {}\n"),
     ),
     Refusal(
         "project-protected-inputs-load",

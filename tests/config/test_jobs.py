@@ -33,8 +33,13 @@ def test_absent_seat_caps_are_empty_and_required_seats_pair_each_tool_with_its_c
     assert parse_seat_caps({"jobs": {}}) == {}
     data = {"jobs": {"seats": {"vivado": 3}}}
     assert required_seats(("vivado",), data) == (("vivado", 3),)
-    # A Job that uses no licensed tool never reads the table, so a bad table refuses nothing.
+    # A Job that uses no licensed tool never reads [jobs.seats], so a bad seats table refuses nothing.
     assert required_seats((), {"jobs": {"seats": {"vivado": 0}}}) == ()
+    # Unknown [jobs] keys and non-table [jobs] are still rejected for open-source Jobs.
+    with pytest.raises(SeatCapError, match=r"\[jobs\] has unknown key\(s\): max_heavy"):
+        required_seats((), {"jobs": {"max_heavy": 1}})
+    with pytest.raises(SeatCapError, match=r"\[jobs\] must be a table"):
+        required_seats((), {"jobs": "many"})
     with pytest.raises(SeatCapError) as raised:
         required_seats(("vivado",), {})
     assert seat_cap_fix("vivado") in str(raised.value)

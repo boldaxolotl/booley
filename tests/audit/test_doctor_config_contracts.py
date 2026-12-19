@@ -11,8 +11,17 @@ import pytest
 from booley.audit import agent_schema, flow_schema, project_schema
 from booley.audit.config_common import ConfigFindingSeverity, ConfigTableAudit
 from booley.audit.diagnostic_results import Severity
-from booley.config import eda, feature_flags, jobs, project_config, settings
+from booley.config import (
+    agent,
+    coverage_waiver_inputs,
+    eda,
+    feature_flags,
+    jobs,
+    project_config,
+    settings,
+)
 from booley.config.flow_enablement import FlowConfigError, flow_enabled, flow_enabled_from_config
+from booley.core.boundary import BoundaryError
 from booley.flows.invocation import resolve_timeout_ms
 from booley.flows.sim.config import (
     resolve_pre_sim_commands,
@@ -20,6 +29,7 @@ from booley.flows.sim.config import (
     resolve_sim_trace_convert_timeout_ms,
 )
 from booley.harness.setup import readiness
+from booley.runtime import incontainer_git_identity
 
 
 def _texts(audit: ConfigTableAudit, severity: ConfigFindingSeverity) -> str:
@@ -189,14 +199,14 @@ def test_unknown_flow_tables_and_keys_fail_validation(
         pytest.param(
             b'[project]\nname = "demo"\npreflight_checks = ["lint"]\n',
             project_config.project_name,
-            ValueError,
+            BoundaryError,
             r"unknown key\(s\)",
             id="project-name-preflight-checks",
         ),
         pytest.param(
             b'[project]\nname = "demo"\nbogus = true\n',
             project_config.project_name,
-            ValueError,
+            BoundaryError,
             r"unknown key\(s\)",
             id="project-name-bogus",
         ),
@@ -213,6 +223,43 @@ def test_unknown_flow_tables_and_keys_fail_validation(
             feature_flags.FeatureConfigError,
             r"unknown key\(s\)",
             id="features-bogus",
+        ),
+        pytest.param(
+            None,
+            lambda _root: jobs.required_seats((), {"jobs": {"max_heavy": 1}}),
+            jobs.SeatCapError,
+            r"unknown key\(s\)",
+            id="jobs-open-source-flow-max-heavy",
+        ),
+        pytest.param(
+            None,
+            lambda _root: coverage_waiver_inputs.parse_coverage_waiver_config(
+                {"coverage": {"bogus": 1}}
+            ),
+            ValueError,
+            r"unknown key\(s\)",
+            id="coverage-bogus",
+        ),
+        pytest.param(
+            None,
+            lambda _root: agent.parse_agent_section({"bogus": True}),
+            agent.BackendConfigError,
+            r"unknown key\(s\)",
+            id="agent-bogus",
+        ),
+        pytest.param(
+            None,
+            lambda _root: agent.parse_agent_section({"git": {"emali": "dev@example.com"}}),
+            agent.BackendConfigError,
+            r"unknown key\(s\)",
+            id="agent-git-parse-bogus",
+        ),
+        pytest.param(
+            b'[agent.git]\nemali = "dev@example.com"\n',
+            lambda root: incontainer_git_identity.load_git_identity(root / ".booley"),
+            incontainer_git_identity.GitIdentityError,
+            r"unknown key\(s\)",
+            id="agent-git-load-bogus",
         ),
     ],
 )

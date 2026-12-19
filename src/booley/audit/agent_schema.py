@@ -23,8 +23,6 @@ from booley.config.agent import (
 from booley.config.gateway import GatewayConfigError
 from booley.core.boundary import as_dict
 
-_AGENT_KEYS = frozenset({"auth", "git", "clis", "default", "provider"})
-
 
 def audit_agent_table(data: Mapping[str, Any], *, init: str = "booley init") -> ConfigTableAudit:
     """Audit ``[agent]``: the authentication selection and the retired CLI keys.
@@ -61,14 +59,6 @@ def audit_agent_table(data: Mapping[str, Any], *, init: str = "booley init") -> 
         )
     if declared.auth is not None:
         findings.append(pass_finding(f"booley.toml [agent] auth: {declared.auth}"))
-    unknown = sorted(str(key) for key in agent if key not in _AGENT_KEYS)
-    if unknown:
-        findings.append(
-            fail_finding(
-                f"booley.toml [agent] has unknown key(s): {', '.join(unknown)}",
-                "delete the unknown key(s) from [agent]; supported keys: auth, git",
-            )
-        )
     return ConfigTableAudit(tuple(findings))
 
 

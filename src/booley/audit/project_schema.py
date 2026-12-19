@@ -337,6 +337,22 @@ def audit_submodules_table(data: Mapping[str, Any]) -> ConfigTableAudit:
     return ConfigTableAudit()
 
 
+def audit_coverage_table(data: Mapping[str, Any]) -> ConfigTableAudit:
+    """Validate ``[coverage]`` and ``[coverage.waivers]``."""
+    if "coverage" not in data:
+        return ConfigTableAudit()
+    from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
+
+    try:
+        parse_coverage_waiver_config(data)
+    except ValueError as exc:
+        return failure(
+            f"booley.toml {exc}",
+            "fix [coverage] in booley.toml; supported keys: waivers (anchor, directory)",
+        )
+    return ConfigTableAudit()
+
+
 def audit_retention_table(data: Mapping[str, Any]) -> ConfigTableAudit:
     """Validate ``[retention]``; an invalid value turns the Flow-start cleanup off."""
     from booley.config.settings import RetentionConfig

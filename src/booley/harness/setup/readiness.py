@@ -690,6 +690,7 @@ def _validate_booley_toml(
     valid &= _add_config_audit(project_schema.audit_sandbox_table(data), report)
     valid &= _add_config_audit(project_schema.audit_jobs_table(data), report)
     valid &= _add_config_audit(project_schema.audit_submodules_table(data), report)
+    valid &= _add_config_audit(project_schema.audit_coverage_table(data), report)
     valid &= _add_config_audit(project_schema.audit_retention_table(data), report)
     valid &= _add_config_audit(project_schema.audit_ignored_settings(data), report)
     valid &= _add_config_audit(project_schema.audit_known_tables(data), report)

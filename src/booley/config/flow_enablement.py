@@ -68,11 +68,9 @@ def refuse_protected_inputs(data: Mapping[str, Any]) -> None:
     refusal = retired_protected_inputs_message(data)
     if refusal is not None:
         raise RetiredConfigError("; ".join(refusal))
-    unknown = sorted(
-        str(key) for key in project if key not in PROJECT_KEYS | {"dir", "protected_inputs"}
-    )
+    unknown = sorted(str(key) for key in project if key not in PROJECT_KEYS | {"dir"})
     if unknown:
-        raise ValueError(f"booley.toml [project] has unknown key(s): {', '.join(unknown)}")
+        raise BoundaryError(f"booley.toml [project] has unknown key(s): {', '.join(unknown)}")
 
 
 def _load_config(work_dir: Path | None) -> tuple[Path | None, dict[str, Any]]:
