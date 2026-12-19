@@ -6,7 +6,7 @@ session routing stripped. The worker stamps its PID and writes the
 terminal state; this module fails the record if the worker dies first.
 
 Inside a ``booley session`` terminal attachment the helper records a release
-token, so the attachment's cleanup leaves the worker running (ADR 0095).
+token, so the attachment's cleanup leaves the worker running (ADR 0113).
 """
 
 from __future__ import annotations
