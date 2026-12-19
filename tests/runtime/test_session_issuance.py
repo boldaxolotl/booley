@@ -622,7 +622,11 @@ _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
             _CONFIG_REMEDY,
             id="unknown-eda-key",
         ),
-        pytest.param(_write_project_toml("[flows.elab]\n"), _CONFIG_REMEDY, id="retired-flow-key"),
+        pytest.param(
+            _write_project_toml("[project]\nprotected_inputs = []\n"),
+            _CONFIG_REMEDY,
+            id="retired-project-key",
+        ),
         pytest.param(
             _write_project_toml('[agent]\nauth = "bogus"\n'), _CONFIG_REMEDY, id="invalid-agent"
         ),

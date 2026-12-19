@@ -253,34 +253,6 @@ def test_a_crashing_flow_gives_error_verdicts_with_an_excerpt_and_exits_two(
 
 
 @linux_only
-@pytest.mark.parametrize(
-    ("retired", "said"), [("max_heavy = 1\n", "max_heavy")], ids=["scheduler-key"]
-)
-def test_retired_config_in_the_commit_does_not_stop_its_measurement(
-    make_world: WorldBuilder,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    retired: str,
-    said: str,
-) -> None:
-    # The commit's own ``booley.toml`` holds *retired*; the live one does not until the end.
-    world = metrics_project(
-        make_world, "[metrics_ok.checkout_stub]\nmarker_max = 10\n", config=ONE_AT_A_TIME + retired
-    )
-    live_settings = world.main / "config" / "booley.toml"
-    live_settings.write_bytes(b"[jobs]\nmax_tickets = 1\n")
-
-    assert measure(monkeypatch, world) == 0
-    assert len(stored_documents(world)) == 1
-
-    live_settings.write_bytes(b"[jobs]\nmax_tickets = 1\n" + retired.encode())
-    capsys.readouterr()
-    assert measure(monkeypatch, world) == 2
-    assert said in capsys.readouterr().err
-    assert len(stored_documents(world)) == 1  # nothing new was stored
-
-
-@linux_only
 def test_live_paths_in_files_no_flow_reads_do_not_stop_the_measurement(
     make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch
 ) -> None:

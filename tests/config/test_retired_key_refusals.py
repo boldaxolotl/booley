@@ -23,19 +23,16 @@ import pytest
 from tests.harness.agent_auth_support import credential_findings
 from tests.source_checkout_support import source_checkout_files
 
-from booley.audit import agent_schema, flow_schema, project_schema
+from booley.audit import agent_schema, project_schema
 from booley.audit.diagnostic_results import DiagnosticReport
 from booley.config import agent as agent_config
 from booley.config.eda import load_eda_config
-from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.flow_knobs import pre_sim_build_access
 from booley.config.host_config import (
     load_host_policy,
     plan_host_egress,
     retired_project_policy_message,
 )
-from booley.config.jobs import RETIRED_JOBS_KEYS
-from booley.config.retired import refuse_retired_config
 from booley.config.synth_waivers import RETIRED_COUNT_KEYS
 from booley.core import booley_layout
 from booley.flows.sim.config import parse_run_cwd_template
@@ -123,18 +120,6 @@ def _booley_dir(env: Env, text: str, name: str = "booley.toml") -> Path:
     return directory
 
 
-def _flow(raw: dict) -> Callable[[Env], str]:
-    return lambda _env: _raised(lambda: flow_enabled_from_config("sim", raw))
-
-
-def _flow_audit(flow: str, section: dict) -> Callable[[Env], str]:
-    return lambda _env: _audit(flow_schema.audit_flow_table(flow, section))
-
-
-def _flows_audit(flows: dict) -> Callable[[Env], str]:
-    return lambda _env: _audit(flow_schema.audit_flow_tables({"flows": flows}, []))
-
-
 def _models(raw: dict) -> Callable[[Env], str]:
     return lambda _env: _raised(lambda: agent_config.parse_models_section(raw, "claude"))
 
@@ -142,36 +127,6 @@ def _models(raw: dict) -> Callable[[Env], str]:
 def _primary_provider_warning(env: Env) -> str:
     env.mp.setenv("BOOLEY_PRIMARY_PROVIDER", "codex")
     return _logged(lambda: agent_config.settings_from_data({}, lazy=False))
-
-
-def _sandbox_warning(toml: str) -> Callable[[Env], str]:
-    def trigger(env: Env) -> str:
-        directory = _booley_dir(env, toml)
-        return _logged(lambda: agent_config.load_agent_settings(env.tmp, booley_dir=directory))
-
-    return trigger
-
-
-def _refuse_config(toml: str) -> Callable[[Env], str]:
-    def trigger(env: Env) -> str:
-        _booley_dir(env, toml)
-        env.mp.setenv("BOOLEY_DIR", str(env.tmp / ".booley"))
-        return _raised(lambda: refuse_retired_config(env.tmp))
-
-    return trigger
-
-
-def _jobs_doctor(toml: str) -> Callable[[Env], str]:
-    def trigger(env: Env) -> str:
-        path = _booley_dir(env, toml) / "config" / "booley.toml"
-        return _audit(project_schema.audit_retired_jobs_keys(path))
-
-    return trigger
-
-
-def _stealth_doctor(env: Env) -> str:
-    path = _booley_dir(env, "[stealth]\nenabled = false\n") / "config" / "booley.toml"
-    return _audit(project_schema.audit_retired_stealth_table(path))
 
 
 def _project_protected_inputs_load(env: Env) -> str:
@@ -283,18 +238,12 @@ def _doctor_auth_auto(env: Env) -> str:
 
 # --- Cases ---
 
-_FLOW_ENABLEMENT = "src/booley/config/flow_enablement.py"
 _PROJECT_SCHEMA = "src/booley/audit/project_schema.py"
-_FLOW_SCHEMA = "src/booley/audit/flow_schema.py"
 _AGENT = "src/booley/config/agent.py"
 _HOST = "src/booley/config/host_config.py"
 _LAYOUT = "src/booley/core/booley_layout.py"
 _YOSYS = "src/booley/flows/synth/backends/yosys/core.py"
 _RECIPE = "src/booley/flows/synth/recipe_migrations.py"
-_RETIRED_FLOW = f"{_FLOW_ENABLEMENT}::retired_config_errors"
-_RETIRED_FLOW_KEYS = f"{_FLOW_SCHEMA}::_retired_flow_key_findings"
-_RETIRED_FLOWS = f"{_FLOW_SCHEMA}::_retired_flow_findings"
-_SANDBOX_PARSE = f"{_AGENT}::parse_sandbox_config"
 _RETIRED_MODELS = f"{_AGENT}::_retired_models_error"
 _UNKNOWN_MODELS = f"{_AGENT}::unknown_models_key_message"
 _RETIRED_OPTION = f"{_RECIPE}::retired_option_message"
@@ -304,25 +253,10 @@ _SYNTH_WAIVERS_COUNT = "src/booley/config/synth_waivers.py::refused_count_key_me
 # A new member of one of these production mappings gets a case with no edit to the cases
 # below, and a new member with no entry here fails with ``KeyError``.
 _MODEL_KEY_FIX = {"heavy": None, "light": None, "standard": "reviewer =", "roles": "reviewer ="}
-_TABLE_FIX = {
-    "mcp_tools": "[specialists.*]",
-    "notifications": None,
-    "tools": "[flows.*]",
-    "fusesoc": None,
-    "sources": None,
-}
 _CONSTRAINT_FIX = "file_type: SDC"
 
 
 def _mapping_cases() -> Iterator[Refusal]:
-    for key in RETIRED_JOBS_KEYS:
-        yield Refusal(
-            f"jobs-{key}",
-            ("src/booley/config/jobs.py::retired_jobs_keys_message",),
-            key,
-            None,
-            _refuse_config(f"[jobs]\n{key} = 1\n"),
-        )
     for key in sorted(agent_config.RETIRED_MODEL_KEYS):
         raw = {"reviewer": "standard"} if key == "roles" else "claude-opus-5-5"
         fix = _MODEL_KEY_FIX[key]
@@ -332,24 +266,6 @@ def _mapping_cases() -> Iterator[Refusal]:
     for name in RETIRED_SPECIALIST_TO_FLOW:
         yield Refusal(
             f"models-{name}", (_UNKNOWN_MODELS,), name, None, _models({name: "claude-opus-5-5"})
-        )
-    literal_fix = {"asic_synthesize": "synth", "fpga_impl": "fpga", "simulate": "sim"}
-    assert literal_fix == flow_schema.RETIRED_FLOW_TABLES
-    for old, new in literal_fix.items():
-        yield Refusal(
-            f"flows-legacy-{old}",
-            (_RETIRED_FLOWS,),
-            f"[flows.{old}]",
-            f"[flows.{new}]",
-            _flows_audit({old: {}}),
-        )
-    for table in project_schema.RETIRED_BOOLEY_TOML_TABLES:
-        yield Refusal(
-            f"table-{table}",
-            (f"{_PROJECT_SCHEMA}::<module>", f"{_PROJECT_SCHEMA}::audit_known_tables"),
-            f"[{table}]",
-            _TABLE_FIX[table],
-            lambda _env, table=table: _audit(project_schema.audit_known_tables({table: {}})),
         )
     for key in RETIRED_COUNT_KEYS:
         for flow in ("synth", "fpga"):
@@ -373,89 +289,13 @@ def _mapping_cases() -> Iterator[Refusal]:
         )
 
 
-def _flow_cases() -> Iterator[Refusal]:
-    flow_keys: dict[str, tuple[str, dict, str | None]] = {
-        "selftest": ("sim", {"selftest": {}}, None),
-        "sandbox": ("sim", {"sandbox": "x"}, None),
-        "keep-build-dir": ("sim", {"keep_build_dir": True}, None),
-        "sim-output-dir": ("sim", {"output_dir": "x"}, None),
-        "target": ("lint", {"target": "x"}, None),
-    }
-    for name, (flow, section, fix) in flow_keys.items():
-        key = next(iter(section))
-        yield Refusal(f"flow-{name}", (_RETIRED_FLOW_KEYS,), key, fix, _flow_audit(flow, section))
-
-
 CASES: list[Refusal] = [
-    Refusal(
-        "flows-elab",
-        (_RETIRED_FLOW,),
-        "[flows.elab]",
-        "--mode elab-only",
-        _flow({"flows": {"elab": {}}}),
-    ),
-    Refusal(
-        "flows-sim-standalone-frontend",
-        (_RETIRED_FLOW,),
-        "standalone_frontend",
-        None,
-        _flow({"flows": {"sim": {"standalone_frontend": "auto"}}}),
-    ),
-    Refusal(
-        "audit-eda-retired",
-        (f"{_PROJECT_SCHEMA}::audit_eda_config",),
-        "[flows.elab]",
-        None,
-        lambda _env: _audit(project_schema.audit_eda_config({"flows": {"elab": {}}})),
-    ),
     Refusal(
         "agent-auth-auto",
         (f"{_AGENT}::_retired_auth_error",),
         "auth",
         '"subscription"',
         lambda _env: _raised(lambda: agent_config.parse_agent_section({"auth": "auto"})),
-    ),
-    Refusal(
-        "sandbox-mode-warning",
-        (_SANDBOX_PARSE,),
-        "[sandbox].mode",
-        None,
-        _sandbox_warning('[sandbox]\nmode = "docker"\n'),
-    ),
-    Refusal(
-        "sandbox-memory-table",
-        (_SANDBOX_PARSE,),
-        "memory tier table",
-        "memory =",
-        _sandbox_warning('[sandbox]\nmemory = {default = "6g"}\n'),
-    ),
-    Refusal(
-        "sandbox-memory-tiers",
-        (_SANDBOX_PARSE,),
-        "memory_tiers",
-        "memory =",
-        _sandbox_warning("[sandbox]\nmemory_tiers = {}\n"),
-    ),
-    Refusal(
-        "jobs-doctor",
-        (f"{_PROJECT_SCHEMA}::audit_retired_jobs_keys",),
-        "max_heavy",
-        None,
-        _jobs_doctor("[jobs]\nmax_heavy = 1\n"),
-    ),
-    Refusal(
-        "stealth-disabled",
-        ("src/booley/config/retired.py::retired_stealth_message",),
-        "[stealth]",
-        None,
-        _refuse_config("[stealth]\nenabled = false\n"),
-    ),
-    Refusal(
-        "stealth-doctor",
-        ("src/booley/config/retired.py::retired_stealth_message",),
-        "[stealth]",
-        None,
-        _stealth_doctor,
     ),
     Refusal(
         "project-protected-inputs-load",
@@ -529,36 +369,6 @@ CASES: list[Refusal] = [
         lambda _env: _audit(project_schema.audit_feedback_table({"feedback": {"mode": "off"}})),
     ),
     Refusal(
-        "sandbox-mode-doctor",
-        (f"{_PROJECT_SCHEMA}::audit_sandbox_table",),
-        "[sandbox].mode",
-        None,
-        lambda _env: _audit(project_schema.audit_sandbox_table({"sandbox": {"mode": "docker"}})),
-    ),
-    Refusal(
-        "interactive-app",
-        (f"{_PROJECT_SCHEMA}::audit_interactive_table",),
-        "[interactive].app",
-        None,
-        lambda _env: _audit(
-            project_schema.audit_interactive_table({"interactive": {"app": "claude"}})
-        ),
-    ),
-    Refusal(
-        "ignored-developer",
-        (f"{_PROJECT_SCHEMA}::audit_ignored_settings",),
-        "[developer]",
-        None,
-        lambda _env: _audit(project_schema.audit_ignored_settings({"developer": {}})),
-    ),
-    Refusal(
-        "ignored-jobs-max-tickets",
-        (f"{_PROJECT_SCHEMA}::audit_ignored_settings",),
-        "max_tickets",
-        None,
-        lambda _env: _audit(project_schema.audit_ignored_settings({"jobs": {"max_tickets": 1}})),
-    ),
-    Refusal(
         "ignored-worktree-chat",
         (f"{_PROJECT_SCHEMA}::audit_ignored_settings",),
         "[worktree].chat",
@@ -615,14 +425,6 @@ CASES: list[Refusal] = [
         None,
         _primary_provider_warning,
     ),
-    Refusal(
-        "flows-tools",
-        (f"{_FLOW_SCHEMA}::audit_flow_tables",),
-        "[tools]",
-        "[flows.*]",
-        lambda _env: _audit(flow_schema.audit_flow_tables({"tools": {}}, [])),
-    ),
-    Refusal("flows-builtin", (_RETIRED_FLOWS,), "builtin", None, _flows_audit({"builtin": []})),
     Refusal(
         "synth-timing-engine",
         (_RETIRED_OPTION,),
@@ -719,7 +521,6 @@ CASES: list[Refusal] = [
         "mcp_tools",
         _mcp_tools_directory,
     ),
-    *_flow_cases(),
     *_mapping_cases(),
 ]
 

@@ -1527,28 +1527,3 @@ def test_server_supervisor_writes_job_log(tmp_path, logged):
         assert list(tmp_path.iterdir()) == []
     else:
         assert log.read_text(encoding="utf-8").splitlines() == ["to-agent"]
-
-
-@pytest.mark.parametrize(
-    ("config", "named"),
-    [
-        pytest.param(
-            b"[jobs]\nmax_heavy = 2\n",
-            ["max_heavy (line 2: memory admission replaced it)"],
-            id="jobs-key",
-        )
-    ],
-)
-def test_flow_tool_call_refuses_retired_config(app, monkeypatch, tmp_path, config, named):
-    """A Flow call refuses while booley.toml holds retired settings; each line is named."""
-    booley_dir = tmp_path / ".booley"
-    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
-    (booley_dir / "config" / "booley.toml").write_bytes(config)
-    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    calls = mcp_runner_fake.install(monkeypatch)
-
-    payload = mcp_runner_fake.call(app, "sim", {"target": "a"})
-
-    assert payload.is_error
-    assert all(part in _text(payload) for part in [*named, "booley-heal"])
-    assert calls == []
