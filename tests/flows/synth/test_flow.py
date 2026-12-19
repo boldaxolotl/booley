@@ -28,7 +28,7 @@ import pytest
 from booley.core.build_paths import work_root_for
 from booley.flows import artifacts, run_evidence
 from booley.flows.base import SubprocessResult
-from booley.flows.edam import try_work_root_lease, work_root_lease
+from booley.flows.edam import work_root_lease
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys import parsing as yosys_parsing
@@ -52,6 +52,7 @@ from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
 from tests.conftest import symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
+from tests.flows.work_root_lease_support import is_work_root_leased
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
@@ -1170,15 +1171,14 @@ def test_resolution_gets_a_clean_isolated_build_root(synth_cli: SynthCli, tmp_pa
 
     def resolve(handle, *, build_root, **_kwargs):
         target = handle.selector
-        with try_work_root_lease(work_roots[target]) as probe:
-            seen[target].append(
-                (
-                    Path(handle.project_root).resolve(),
-                    Path(build_root),
-                    stale_files[target].exists(),
-                    probe is None,
-                )
+        seen[target].append(
+            (
+                Path(handle.project_root).resolve(),
+                Path(build_root),
+                stale_files[target].exists(),
+                is_work_root_leased(work_roots[target]),
             )
+        )
         resolved = _fake_synth_resolved(tmp_path, config=target)
         staged_root = Path(build_root) / "syn_demo_0" / "syn"
         return _staged(
@@ -1239,8 +1239,7 @@ def test_candidate_reuses_planned_setup_without_splitting_rtl_and_evidence(
     def resolve(handle, *, build_root, **kwargs):
         nonlocal corrupted
         if Path(handle.project_root).resolve() == tmp_path.resolve():
-            with try_work_root_lease(work_root) as probe:
-                candidate_calls.append((Path(build_root), probe is None))
+            candidate_calls.append((Path(build_root), is_work_root_leased(work_root)))
         elif not corrupted:
             corrupted = True
             (tmp_path / "rtl" / "dut.sv").write_bytes(v2_rtl)
