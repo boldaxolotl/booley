@@ -25,6 +25,9 @@ class _UncertainMap(NamedTuple):
 
 class _ResolvedFile(Protocol):
     @property
+    def file_type(self) -> str: ...
+
+    @property
     def is_hdl(self) -> bool: ...
 
     @property
@@ -153,30 +156,60 @@ def _vlogparam_overrides(parameters: Mapping[str, object]) -> list[str]:
     return overrides
 
 
-def _build_compilation(
-    pyslang: Any, resolved: ResolvedTargetLike, flow: str
-) -> tuple[Any, Any, Any] | None:
+def _syntax_tree_for_group(
+    pyslang: Any,
+    buffers: list[Any],
+    manager: Any,
+    predefines: list[str],
+    includes: list[str],
+    comp_opts: Any,
+    *,
+    is_verilog: bool,
+) -> Any:
+    pp_opts = pyslang.parsing.PreprocessorOptions()
+    pp_opts.predefines, pp_opts.additionalIncludePaths = predefines, includes
+    options: list[Any] = [pp_opts, comp_opts]
+    if is_verilog:
+        ver = pyslang.LanguageVersion.v1364_2005
+        lex_opts, parse_opts = pyslang.parsing.LexerOptions(), pyslang.parsing.ParserOptions()
+        pp_opts.languageVersion = lex_opts.languageVersion = parse_opts.languageVersion = ver
+        options.extend((lex_opts, parse_opts))
+    return pyslang.syntax.SyntaxTree.fromBuffers(buffers, manager, pyslang.Bag(options))
+
+
+def _hdl_source_groups(
+    resolved: ResolvedTargetLike,
+) -> tuple[list[tuple[bool, list[Path]]], list[str]]:
     root = Path(resolved.build_root)
-    sources = dict.fromkeys(
-        rf.absolute(root) for rf in resolved.files if rf.is_hdl and not rf.is_include
-    )
+    seen_paths: set[Path] = set()
+    groups: list[tuple[bool, list[Path]]] = []
+    for rf in resolved.files:
+        if not rf.is_hdl or rf.is_include:
+            continue
+        path = rf.absolute(root)
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        is_verilog = rf.file_type.startswith("verilogSource")
+        if groups and groups[-1][0] == is_verilog:
+            groups[-1][1].append(path)
+        else:
+            groups.append((is_verilog, [path]))
     includes = list(
         dict.fromkeys(str(rf.absolute(root).parent) for rf in resolved.files if rf.is_include)
     )
-    manager = pyslang.SourceManager()
-    buffers: list[Any] = []
-    for path in sources:
-        try:
-            buffers.append(manager.assignText(str(path), path.read_text("utf-8", "replace")))
-        except OSError:
-            continue
-    if not buffers:
-        return None
+    return groups, includes
+
+
+def _build_compilation(
+    pyslang: Any, resolved: ResolvedTargetLike, flow: str
+) -> tuple[Any, list[Any], Any, set[str]] | None:
+    groups, includes = _hdl_source_groups(resolved)
     predefines = _vlogdefine_predefines(resolved.parameters)
     defined = {entry.partition("=")[0] for entry in predefines}
-    predefines.extend(sorted(_tool_builtin_defines(resolved, flow) - defined))
-    pp_opts = pyslang.parsing.PreprocessorOptions()
-    pp_opts.predefines, pp_opts.additionalIncludePaths = predefines, includes
+    builtins = _tool_builtin_defines(resolved, flow) - defined
+    predefines.extend(sorted(builtins))
+    defined |= builtins
     comp_opts = pyslang.ast.CompilationOptions()
     comp_opts.topModules = set(resolved.toplevel.split())
     comp_opts.paramOverrides = _vlogparam_overrides(resolved.parameters)
@@ -189,13 +222,28 @@ def _build_compilation(
         | f.RelaxEnumConversions
         | f.RelaxStringConversions
     )
-    bag = pyslang.Bag([pp_opts, comp_opts])
-    tree = pyslang.syntax.SyntaxTree.fromBuffers(buffers, manager, bag)
-    if any(diag.isError() for diag in tree.diagnostics):
+    manager, trees = pyslang.SourceManager(), cast(list[Any], [])
+    for is_verilog, paths in groups:
+        buffers: list[Any] = []
+        for path in paths:
+            try:
+                buffers.append(manager.assignText(str(path), path.read_text("utf-8", "replace")))
+            except OSError:
+                continue
+        if not buffers:
+            continue
+        tree = _syntax_tree_for_group(
+            pyslang, buffers, manager, predefines, includes, comp_opts, is_verilog=is_verilog
+        )
+        if any(diag.isError() for diag in tree.diagnostics):
+            return None
+        trees.append(tree)
+    if not trees:
         return None
-    compilation = pyslang.ast.Compilation(bag)
-    compilation.addSyntaxTree(tree)
-    return compilation, tree, manager
+    compilation = pyslang.ast.Compilation(pyslang.Bag([comp_opts]))
+    for tree in trees:
+        compilation.addSyntaxTree(tree)
+    return compilation, trees, manager, defined
 
 
 def _tok_loc(tok: Any) -> _TokenLoc:
@@ -215,61 +263,82 @@ def _iter_tokens(pyslang: Any, root: Any) -> list[Any]:
     return tokens
 
 
+def _directive_cond(
+    pyslang: Any, expr: Any, known: set[str], defined: set[str], *, negate: bool = False
+) -> tuple[bool, bool]:
+    if expr.kind != pyslang.syntax.SyntaxKind.NamedConditionalDirectiveExpression:
+        return False, True
+    name = str(expr.name.valueText)
+    if name not in known:
+        return False, True
+    is_def = name in defined
+    return (not is_def if negate else is_def), False
+
+
 def _apply_directive(
     pyslang: Any,
     directive: Any,
     loc: _TokenLoc,
-    stack: list[bool],
+    stack: list[tuple[bool, bool]],
     known: set[str],
+    defined: set[str],
     skipped: set[_TokenLoc],
 ) -> None:
     sk, kind = pyslang.syntax.SyntaxKind, directive.kind
-    ident_k = pyslang.parsing.TokenKind.Identifier
+    in_uncertain = any(u for _, u in stack)
     if kind in {sk.DefineDirective, sk.UndefDirective}:
-        (known.discard if any(stack) else known.add)(str(directive.name.valueText))
+        name = str(directive.name.valueText)
+        if in_uncertain:
+            known.discard(name)
+            defined.discard(name)
+        else:
+            known.add(name)
+            (defined.add if kind == sk.DefineDirective else defined.discard)(name)
         return
     if kind in {sk.IfDefDirective, sk.IfNDefDirective}:
-        stack.append(
-            any(
-                str(t.valueText) not in known
-                for t in _iter_tokens(pyslang, directive.expr)
-                if t.kind == ident_k
-            )
+        taken, unc = _directive_cond(
+            pyslang, directive.expr, known, defined, negate=(kind == sk.IfNDefDirective)
         )
+        stack.append((taken and not in_uncertain, unc))
     elif kind == sk.ElsIfDirective and stack:
-        stack[-1] = stack[-1] or any(
-            str(t.valueText) not in known
-            for t in _iter_tokens(pyslang, directive.expr)
-            if t.kind == ident_k
-        )
+        prev_taken, prev_unc = stack[-1]
+        if not prev_taken:
+            taken, unc = _directive_cond(pyslang, directive.expr, known, defined)
+            outer_unc = any(u for _, u in stack[:-1])
+            stack[-1] = (taken and not prev_unc and not outer_unc, prev_unc or unc)
     elif kind == sk.EndIfDirective and stack:
         stack.pop()
         return
     disabled = getattr(directive, "disabledTokens", None)
-    if any(stack) and disabled:
+    if any(u for _, u in stack) and disabled:
         skipped.add(loc)
         expect = False
         for tok in disabled:
             raw = str(tok.rawText)
             if expect and raw:
                 known.discard(raw)
+                defined.discard(raw)
                 expect = False
             elif raw in {"`define", "`undef"}:
                 expect = True
 
 
-def _collect_uncertain_locations(pyslang: Any, root: Any, known_macros: set[str]) -> _UncertainMap:
+def _collect_uncertain_locations(
+    pyslang: Any, trees: list[Any], known_macros: set[str], defined_macros: set[str]
+) -> _UncertainMap:
     directive_kind = pyslang.parsing.TriviaKind.Directive
-    known, stack = set(known_macros), cast(list[bool], [])
     active: set[_TokenLoc] = set()
     skipped: set[_TokenLoc] = set()
-    for token in _iter_tokens(pyslang, root):
-        loc = _tok_loc(token)
-        for trivia in token.trivia:
-            if trivia.kind == directive_kind:
-                _apply_directive(pyslang, trivia.syntax(), loc, stack, known, skipped)
-        if any(stack):
-            active.add(loc)
+    for tree in trees:
+        known, defined = set(known_macros), set(defined_macros)
+        stack: list[tuple[bool, bool]] = []
+        for token in _iter_tokens(pyslang, tree.root):
+            loc = _tok_loc(token)
+            for trivia in token.trivia:
+                if trivia.kind == directive_kind:
+                    _apply_directive(pyslang, trivia.syntax(), loc, stack, known, defined, skipped)
+            if any(u for _, u in stack):
+                active.add(loc)
     return _UncertainMap(frozenset(active), frozenset(skipped))
 
 
@@ -297,6 +366,35 @@ def _is_literal_zero_expr(pyslang: Any, expr: Any, manager: Any) -> bool:
     return expr.kind == sk.IdentifierName and str(expr.identifier.valueText).lower() == "false"
 
 
+def _node_has_uncertain_tokens(pyslang: Any, node: Any, uncertain: _UncertainMap) -> bool:
+    return any(
+        _tok_loc(t) in uncertain.active or _tok_loc(t) in uncertain.skipped
+        for t in _iter_tokens(pyslang, node)
+    )
+
+
+def _param_context_is_uncertain(
+    pyslang: Any, inst: Any, syntax: Any, pva: Any, uncertain: _UncertainMap
+) -> bool:
+    if syntax is not None:
+        param_toks = _iter_tokens(pyslang, syntax)
+        if (
+            (
+                syntax.parent is not None
+                and _tok_loc(syntax.parent.getFirstToken()) in uncertain.active
+            )
+            or any(_tok_loc(t) in uncertain.active for t in param_toks)
+            or any(_tok_loc(t) in uncertain.skipped for t in param_toks[1:])
+        ):
+            return True
+    if pva is not None:
+        return _tok_loc(pva.openParen) in uncertain.active or any(
+            _tok_loc(t) in uncertain.active or _tok_loc(t) in uncertain.skipped
+            for t in _iter_tokens(pyslang, pva)[2:]
+        )
+    return inst.syntax is not None and _tok_loc(inst.syntax.getFirstToken()) in uncertain.skipped
+
+
 def _parameter_is_mismatched(
     pyslang: Any, inst: Any, param: Any, port_index: int, manager: Any, uncertain: _UncertainMap
 ) -> bool:
@@ -307,25 +405,13 @@ def _parameter_is_mismatched(
     default_expr = syntax.initializer.expr if (syntax is not None and syntax.initializer) else None
     if not _is_literal_zero_expr(pyslang, default_expr, manager):
         return False
-    if (
-        syntax is not None
-        and syntax.parent is not None
-        and (_tok_loc(syntax.parent.getFirstToken()) in uncertain.active)
-    ):
-        return False
     parent = inst.syntax.parent if inst.syntax is not None else None
     pva = (
         parent.parameters
         if parent is not None and isinstance(parent, pyslang.syntax.HierarchyInstantiationSyntax)
         else None
     )
-    if pva is not None and (
-        _tok_loc(pva.openParen) in uncertain.active
-        or any(
-            _tok_loc(t) in uncertain.active or _tok_loc(t) in uncertain.skipped
-            for t in _iter_tokens(pyslang, pva)[2:]
-        )
-    ):
+    if _param_context_is_uncertain(pyslang, inst, syntax, pva, uncertain):
         return False
     if not param.isOverridden:
         return True
@@ -346,6 +432,26 @@ def _parameter_is_mismatched(
         None,
     )
     return override is not None and _is_literal_zero_expr(pyslang, override, manager)
+
+
+def _generate_is_uncertain(pyslang: Any, sym: Any, uncertain: _UncertainMap) -> bool:
+    syntax = sym.syntax
+    if syntax is None:
+        return False
+    if _tok_loc(syntax.getFirstToken()) in uncertain.active:
+        return True
+    cond_owners = (pyslang.syntax.IfGenerateSyntax, pyslang.syntax.CaseGenerateSyntax)
+    node = syntax.parent
+    for _ in range(4):
+        if node is None:
+            return False
+        if isinstance(node, cond_owners):
+            return (
+                _node_has_uncertain_tokens(pyslang, node.condition, uncertain)
+                or _tok_loc(node.closeParen) in uncertain.skipped
+            )
+        node = node.parent
+    return False
 
 
 def _instance_is_uncertain(pyslang: Any, inst: Any, uncertain: _UncertainMap) -> bool:
@@ -393,7 +499,11 @@ def _mismatched_modules(
             if canonical not in visited_bodies:
                 visited_bodies.add(canonical)
                 stack.extend(reversed(list(sym.body)))
-        elif isinstance(sym, gen_block) and not sym.isUninstantiated:
+        elif (
+            isinstance(sym, gen_block)
+            and not sym.isUninstantiated
+            and not _generate_is_uncertain(pyslang, sym, uncertain)
+        ):
             stack.extend(reversed(list(sym)))
         elif isinstance(sym, gen_array):
             stack.extend(reversed(list(sym.entries)))
@@ -418,9 +528,9 @@ def validate_top_parameter_intent(resolved: ResolvedTargetLike, *, flow: str) ->
     built = _build_compilation(pyslang, resolved, flow)
     if built is None:
         return
-    compilation, tree, manager = built
+    compilation, trees, manager, defined = built
     known = vlogdefine_names(parameters) | _tool_known_macros()
-    uncertain = _collect_uncertain_locations(pyslang, tree.root, known)
+    uncertain = _collect_uncertain_locations(pyslang, trees, known, defined)
     mismatches = _mismatched_modules(pyslang, compilation, manager, enabled, uncertain)
     if not mismatches:
         return
