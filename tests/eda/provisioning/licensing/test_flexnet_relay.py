@@ -8,6 +8,7 @@ import ipaddress
 import logging
 import math
 import socket
+import struct
 from collections.abc import AsyncIterator
 
 import pytest
@@ -297,3 +298,46 @@ def test_relay_that_cannot_listen_logs_the_address_and_exits_2(monkeypatch, capl
             assert flexnet_relay.main([]) == 2
 
     assert any("relay could not listen" in m and str(port) in m for m in caplog.messages)
+
+
+@pytest.mark.asyncio
+async def test_closing_a_running_relay_stops_serve_forever() -> None:
+    relay = FlexNetRelay(_test_config((1, 2)))
+    task = asyncio.create_task(relay.serve_forever())
+    try:
+        async with asyncio.timeout(hang_guard_s()):
+            while relay.health_bound_port is None:
+                await asyncio.sleep(0.01)
+        await relay.close()
+        await asyncio.wait_for(task, timeout=hang_guard_s())
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_reset_logs_error_instead_of_idle(caplog) -> None:
+    async def reset_peer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readexactly(1)
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            linger_fmt = (
+                "HH" if len(sock.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8)) == 4 else "ii"
+            )
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger_fmt, 1, 0))
+        writer.close()
+        await writer.wait_closed()
+
+    caplog.set_level(logging.WARNING)
+    async with _relay_to(reset_peer, idle_timeout=_IDLE_S) as relay:
+        reader, writer = await asyncio.open_connection("127.0.0.1", relay.bound_ports[0])
+        try:
+            writer.write(b"!")
+            await writer.drain()
+            assert await asyncio.wait_for(reader.read(), timeout=hang_guard_s()) == b""
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    assert "error=" in caplog.text
+    assert "reason=idle" not in caplog.text
