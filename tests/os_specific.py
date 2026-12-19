@@ -150,6 +150,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/runtime/test_execution_records_host.py",
     "tests/runtime/test_execution_recovery.py",
     "tests/runtime/test_execution_supervisor.py",
+    "tests/runtime/test_execution_supervisor_edges.py",
     "tests/runtime/test_file_lock.py",
     "tests/runtime/test_gateway_token_command.py",
     "tests/runtime/test_guarded_write.py",
