@@ -18,7 +18,7 @@ import os
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
@@ -136,7 +136,6 @@ from booley.targets.selection import TargetSectionConflictError
 
 if TYPE_CHECKING:
     from booley.config.agent import AgentSettings
-    from booley.targets.domain import TargetInput
 
 _DRY_RUN_TIMEOUT_S = 60
 _DEEP_TIMEOUTS_S = {
@@ -2305,70 +2304,6 @@ def _check_synth_recipe_migrations(refs: dict[str, TargetHandle], warn: Check) -
                 )
 
 
-def _check_target_sources(
-    audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
-) -> None:
-    """Run Target checks that share source partitions."""
-    _check_sim_target_setup(audit.project, inputs, audit.pass_, audit.warn, audit.fail)
-    _check_stale_sim_outputs(audit, refs, inputs)
-
-
-def _sim_target_inputs(
-    refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
-) -> Iterator[tuple[TargetInput, ...]]:
-    """Yield the declared inputs of each sim Target Doctor can inspect."""
-    for name, ref in sorted(refs.items()):
-        if not flow_can_drive("sim", ref):
-            continue
-        try:
-            yield inputs.inspection_for(name).inputs
-        except (FuseSocError, OSError):
-            continue  # Source diagnostics own unavailable inspections.
-
-
-def _declared_target_inputs(inputs: _CoreAuditInputs) -> Iterator[TargetInput]:
-    """Yield the declared inputs of every Target, those that share a name included.
-
-    Raises:
-        RuntimeError: a Target cannot be inspected, so the files it reads are unknown.
-    """
-    for handle in inputs.catalog.list():
-        try:
-            inspection = inputs.inspection_of(handle)
-        except (FuseSocError, OSError) as exc:
-            raise RuntimeError(f"Target '{handle.selector}' cannot be inspected: {exc}") from exc
-        yield from inspection.inputs
-
-
-def _check_stale_sim_outputs(
-    audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
-) -> None:
-    """Name the untracked top-level simulation outputs that can be deleted.
-
-    Silent unless runs use their own Run View, and when no such file exists.
-    """
-    from booley.flows.sim.execution import stale_top_level_outputs
-
-    try:
-        stale = stale_top_level_outputs(
-            audit.root, _sim_target_inputs(refs, inputs), _declared_target_inputs(inputs)
-        )
-    except RuntimeError as exc:
-        audit.skip(f"stale simulation output check skipped - {exc}")
-        return
-    if not stale:
-        return
-    # A file name that is not valid UTF-8 must still print.
-    listed = ", ".join(
-        os.fsencode(name).decode("utf-8", "backslashreplace") for name in sorted(stale)
-    )
-    warning_sink(audit.warn, "sim.stale-output")(
-        "the Project Root holds simulation outputs that no run writes or reads since "
-        f"each attempt runs in its own Run View: {listed}",
-        "delete them: they can be deleted since Git does not track them",
-    )
-
-
 def _run_core_audit(
     project: ProjectAudit,
     _pass: Check,
@@ -2394,7 +2329,7 @@ def _run_core_audit(
     if refs:
         inputs = _CoreAuditInputs(catalog, refs)
         _check_target_metadata(audit, refs, _diagnostics)
-        _check_target_sources(audit, refs, inputs)
+        _check_sim_target_setup(audit.project, inputs, audit.pass_, audit.warn, audit.fail)
         _diagnostics(
             core_repository_hygiene.inspect_core_repository_hygiene(
                 core_repository_hygiene.CoreRepositoryHygieneRequest(project.project_root)

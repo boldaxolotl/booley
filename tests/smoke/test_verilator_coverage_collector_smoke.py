@@ -13,6 +13,8 @@ import pytest
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.verilator_coverage_execution import collect_target_coverage
@@ -304,7 +306,12 @@ def _assert_python_cache_evidence(root: Path, helper: Path) -> None:
     evidence_paths = list((root / "reports").rglob("python-imports.json"))
     assert evidence_paths
     evidence = json.loads(evidence_paths[-1].read_text(encoding="utf-8"))
-    assert Path(evidence["helper"]).resolve() == helper.resolve()
+    # The helper is imported through the attempt's Run View, which is removed afterwards.
+    imported = Path(evidence["helper"])
+    runs = BooleyPaths.for_checkout(root).path(booley_dir_parts.SIMULATION_RUNS)
+    assert imported.name == helper.name
+    assert imported.parent.resolve().is_relative_to(runs.resolve())
+    assert not imported.parent.exists()
     assert Path(evidence["module"]).name == "test_case.py"
 
 

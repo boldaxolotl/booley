@@ -38,7 +38,6 @@ from .engine import (
     simulation_target_slots,
     target_test_plan,
 )
-from .stale_outputs import stale_top_level_outputs
 
 __all__ = [
     "SIM_INFRA_ERROR_PREFIX",
@@ -74,7 +73,6 @@ __all__ = [
     "parse_results_line",
     "resolve_pre_sim_build_access",
     "simulation_target_slots",
-    "stale_top_level_outputs",
     "target_test_plan",
     "unstaged_runtime_input_diagnostic",
 ]

@@ -90,8 +90,8 @@ _FLOW_KEY_CONTROLS: dict[str, str] = {
         "`--coverage` / `--cov` collects a native Coverage Record, "
         "and `--trace` captures waveforms for the simulation run. "
         "Each attempt runs in its own Run View by default so a Target's Test Runs run in "
-        "parallel (`--coverage` stays serial), and kept Run Views appear under `run directories:` "
-        "in the report. Focused Cocotb "
+        "parallel (`--coverage` stays serial), and each Run View is removed once the attempt "
+        "finishes. Focused Cocotb "
         "output summarizes unselected skips; the complete XML and JSON results are always retained"
     ),
     "synth": (
