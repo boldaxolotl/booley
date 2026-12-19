@@ -1257,6 +1257,7 @@ fn signal_result_renders_text_and_json() {
     let (diagnostics, out, err) = run_signal(&cache, &cfg);
     assert!(diagnostics.lines(true).is_empty());
     assert_eq!(err, "");
+    // Pins the public `--format json` bytes, which this renderer must keep.
     let envelope = r##"{
   "$schema": "https://raw.githubusercontent.com/boldaxolotl/booley/v0.6.0/crates/bwave/schema/bwave.json",
   "command": "signal",
@@ -1288,4 +1289,41 @@ fn signal_result_renders_text_and_json() {
     let result = signal_result(&cache, &cfg, &mut diagnostics);
     assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
     assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+}
+
+/// A writer whose first write fails, as on a full nonblocking pipe.
+#[derive(Default)]
+struct FailsOnce {
+    failed: bool,
+    written: Vec<u8>,
+}
+
+impl std::io::Write for FailsOnce {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !std::mem::replace(&mut self.failed, true) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn signal_text_rows_continue_after_a_failed_write() {
+    let cache = build_cache(BASIC_VCD);
+    let cfg = ExtractConfig {
+        patterns: owned(&["data"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = signal_result(&cache, &cfg, &mut diagnostics).expect("valid query");
+    let mut out = FailsOnce::default();
+    let error = render(result, false, &mut out, &mut Vec::new()).expect_err("first row fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(out.written, b"2 data[7:0] A\n");
 }

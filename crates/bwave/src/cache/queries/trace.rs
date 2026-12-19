@@ -27,18 +27,21 @@ impl QueryResult for SignalResult {
             // One write, so the line is not split across stderr writes.
             err.write_all(format!("# sync: period={period}\n").as_bytes())?;
         }
+        // A failed row does not stop the later ones: stdout may recover.
+        let mut written = Ok(());
         for record in &self.data.records {
-            match record {
+            let row = match record {
                 SignalRecord::Value { time, name, value } => {
-                    writeln!(out, "{} {} {}", time, name, value)?;
+                    writeln!(out, "{} {} {}", time, name, value)
                 }
                 SignalRecord::ClockStopped {
                     from_cycle,
                     to_cycle,
-                } => writeln!(out, "# clk stopped {}:{}", from_cycle, to_cycle)?,
-            }
+                } => writeln!(out, "# clk stopped {}:{}", from_cycle, to_cycle),
+            };
+            written = written.and(row);
         }
-        Ok(())
+        written
     }
 
     fn into_json(self) -> (SignalData, EnvelopeMeta) {
