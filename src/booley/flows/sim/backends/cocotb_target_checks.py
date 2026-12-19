@@ -61,7 +61,7 @@ def inspect_cocotb_targets(request: CocotbTargetRequest) -> DiagnosticReport:
       be tagged ``tb`` (Source Isolation) — advisory WARN;
     * plain test functions support advisory static name checks. Generating
       modules defer every registered name, including generating base names,
-      to results.xml at run time (decision 7).
+      to results.xml at run time.
     """
     findings = Findings()
     cocotb_targets = sorted(

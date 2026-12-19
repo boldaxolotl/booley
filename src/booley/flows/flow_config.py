@@ -20,7 +20,7 @@ from booley.targets.flow_names import config_section
 def tb_top_for_target(target: str, work_dir: Path | None = None) -> str:
     """Return the testbench top for one Target — the sim Target's toplevel (.core).
 
-    A sim Target's ``toplevel`` is its TB top (decision 4). It is read
+    A sim Target's ``toplevel`` is its TB top. It is read
     straight from the ``.core`` YAML through the Target Catalog, with no
     ``fusesoc run``, which keeps dry-run and schema discovery cheap. The
     legacy ``configs.toml`` ``tb_top`` source was removed.

@@ -7,7 +7,7 @@ program and **never** the Python API. FuseSoC *generates* the EDAM; Booley only
 EDAM) and partitions files RTL-vs-TB by the surviving ``tags: [tb]`` marker.
 
 The organizing line: **list names from data you trust; resolve through the
-FuseSoC program.** This module writes no EDAM-generation code (decision 3) —
+FuseSoC program.** This module writes no EDAM-generation code —
 ``fusesoc run --setup`` already runs Edalize's ``configure()``, leaving a
 ready-to-``make`` build dir next to the ``.eda.yml``.
 """
@@ -66,7 +66,7 @@ class ResolvedFile:
     """The CAPI2 ``file_type`` (e.g. ``systemVerilogSource``)."""
 
     tags: tuple[str, ...] = ()
-    """CAPI2 fileset tags that survive into the EDAM (decision 13)."""
+    """CAPI2 fileset tags that survive into the EDAM."""
 
     core: str | None = None
     """The VLNV of the core that contributed the file, if recorded."""
@@ -111,7 +111,7 @@ class ResolvedTarget:
 
     eda_tool: str | None
     """The EDA tool from ``flow_options.tool`` — drives criterion-family
-    eligibility (decision 11)."""
+    eligibility."""
 
     files: tuple[ResolvedFile, ...]
     """Every resolved source file, in EDAM order (packages already first)."""
@@ -149,12 +149,12 @@ class ResolvedTarget:
 
     @property
     def rtl_files(self) -> tuple[ResolvedFile, ...]:
-        """Files not tagged ``tb`` — the design under test (decision 13)."""
+        """Files not tagged ``tb`` — the design under test."""
         return tuple(f for f in self.files if not f.is_tb)
 
     @property
     def tb_files(self) -> tuple[ResolvedFile, ...]:
-        """Files tagged ``tb`` — testbench sources (decision 13)."""
+        """Files tagged ``tb`` — testbench sources."""
         return tuple(f for f in self.files if f.is_tb)
 
     @property

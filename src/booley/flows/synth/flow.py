@@ -1517,7 +1517,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if getattr(self, "_recipe_evidence", None) is not None:
             self._recipe_evidence.pop(target, None)
 
-        # FuseSoC resolution happens in-process now (decision 4); a setup failure
+        # FuseSoC resolution happens in-process now; a setup failure
         # becomes an infra error for this target, not an unhandled crash of the
         # whole _run.
         try:

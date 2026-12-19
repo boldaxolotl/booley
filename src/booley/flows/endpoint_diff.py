@@ -4,11 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# Source-directory resolution — sourced from the .core tags:[tb] partition
-# rather than booley.toml [sources.*].
-# ---------------------------------------------------------------------------
-
 
 def read_source_dirs_from_toml(work_dir: Path) -> tuple[list[str], list[str]] | None:
     """RTL/TB source-dir entries for *work_dir*, derived from its ``.core`` filesets.

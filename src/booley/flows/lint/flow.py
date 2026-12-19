@@ -1,7 +1,7 @@
 """LintFlow вЂ” BooleyFlow running the Target's linter.
 
 Runs the resolved lint Target's EDA tool (Verilator ``--lint-only`` or
-Verible ``verible-verilog-lint``) per build config, parses
+Verible ``verible-verilog-lint``) per Target, parses
 warnings, names each finding by its Project path, and deduplicates warnings
 across configs.
 
@@ -753,7 +753,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         ``--lint-only`` (from Edalize's lint flow), any warning switch such
         as ``-Wall`` (only from the Target's ``flow_options.verilator_options``;
         this Flow adds none), the top module, and every define
-        (declared as ``vlogdefine`` rather than CLI ``-d/--define``)
+        (declared as ``vlogdefine`` with no per-call defines)
         all come from the ``.core`` lint Target. Verilator's ``%Warning-``
         output is still parsed downstream by Booley (interpretation stays
         verification-intent).

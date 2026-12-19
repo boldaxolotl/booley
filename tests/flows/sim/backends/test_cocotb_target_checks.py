@@ -106,7 +106,7 @@ def _has_cocotb(root: Path) -> bool:
 
 
 class TestCocotbTestNames:
-    """B6: generated cocotb names cannot be grepped for as `def <name>(`."""
+    """Generated cocotb names cannot be grepped for as `def <name>(`."""
 
     @pytest.mark.parametrize(
         ("body", "base"),

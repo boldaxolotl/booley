@@ -287,10 +287,6 @@ def _load_tb_project_policy(work_dir: Path) -> TbProjectPolicy:
     )
 
 
-# ---------------------------------------------------------------------------
-# Specification resolution (spec focus)
-# ---------------------------------------------------------------------------
-
 # Max spec content size before truncation (bytes)
 _SPEC_MAX_SIZE = 30_000
 

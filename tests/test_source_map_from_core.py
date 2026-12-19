@@ -23,7 +23,7 @@ def _write_core(path: Path, body: str) -> None:
     path.write_text(textwrap.dedent(body), encoding="utf-8")
 
 
-# A flat single-file repo: the .core sits at the Project Root and its fileset
+# A flat single-file Project: the .core sits at the Project Root and its fileset
 # paths are root-relative, so a root file classifies by verbatim path.
 _FLAT_CORE = """\
     CAPI=2:
@@ -162,7 +162,7 @@ def test_no_core_returns_empty(tmp_path: Path):
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
-        # Flat repo: a root-level file appears as its own verbatim path, not ".".
+        # Flat Project: a root-level file appears as its own verbatim path, not ".".
         (_FLAT_CORE, (["picorv32.v"], ["testbench.v"], [])),
         (_STRUCTURED_CORE, (["rtl"], ["tb"], [])),
         (_TB_INCLUDE_CORE, (["rtl"], ["checks", "verif"], ["checks"])),

@@ -192,7 +192,7 @@ class TestEnumerate:
 
     def test_empty_when_no_core(self, tmp_path: Path):
         """No .core authored → no selectable Targets (the legacy configs.toml
-        fallback was removed with decision 23's retirement)."""
+        fallback was removed when single-core auto-fallback was retired)."""
         assert available_targets(tmp_path) == []
 
     def test_doctor_selftest_is_resolvable_but_not_public(self, tmp_path: Path, monkeypatch):
@@ -231,11 +231,6 @@ class TestEnumerate:
 def test_core_target_eda_tool(target: dict[str, object] | None, expected: str | None):
     doc = {"targets": {} if target is None else {"sim": target}}
     assert core_target_eda_tool(doc, "sim") == expected
-
-
-# ---------------------------------------------------------------------------
-# Target selection — bare-unique / vlnv#name / shortest-unambiguous VLNV
-# ---------------------------------------------------------------------------
 
 
 def _min_core(vlnv: str, targets: list[str]) -> str:
@@ -302,7 +297,7 @@ def test_same_vlnv_two_versions_collapse_to_first(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# parse_edam — RTL/TB partition by tag (decision 13)
+# parse_edam — RTL/TB partition by tag
 # ---------------------------------------------------------------------------
 
 
@@ -702,7 +697,7 @@ targets:
 
 
 # ---------------------------------------------------------------------------
-# target_source_files_for_ref — pre-resolve RTL/TB partition from the .core (dec 13)
+# target_source_files_for_ref — pre-resolve RTL/TB partition from the .core
 # ---------------------------------------------------------------------------
 
 

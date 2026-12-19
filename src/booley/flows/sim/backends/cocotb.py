@@ -7,7 +7,7 @@ This module is the cocotb sibling of :mod:`booley.flows.sim.backends.icarus` /
 :mod:`booley.flows.sim.backends.verilator` — a self-contained subprocess entry-point
 (``python -m booley.flows.sim.backends.cocotb …``) supervised wholly inside the Session
 Runtime — with the run-stage glue Edalize's bypassed ``Sim.run()`` would have
-supplied (decision 9):
+supplied:
 
   * env: ``COCOTB_TEST_MODULES`` (+ legacy ``MODULE``), the test-selection
     variable in the dialect the installed cocotb generation speaks —
@@ -29,7 +29,7 @@ supplied (decision 9):
     (edalize forces ``--prefix Vtop`` and compiles cocotb's own
     ``verilator.cpp`` main when ``cocotb_module`` is set).
 
-**Verdict** (decision 6): sentinels do not apply — per-test pass/fail parses
+**Verdict**: sentinels do not apply — per-test pass/fail parses
 from cocotb's ``results.xml`` (:mod:`booley.flows.sim.backends.cocotb_results`), re-emitted
 as a ``[COCOTB_RESULTS]`` line for simulate's per-test fan-out plus the usual
 ``[SIM_SUMMARY]`` batch verdict. Output scanning is retained only for what the
@@ -37,7 +37,7 @@ XML cannot see: ``count_sva_errors`` still runs (the RTL under a cocotb TB can
 ``$fatal``/``$error``), and a missing/truncated XML is **inconclusive, never a
 pass** — the exit code alone decides nothing (a failing cocotb test exits 0).
 
-**Trace** (decision 12, spikes S2/S3): file → postprocess, no FIFO. Icarus
+**Trace**: file → postprocess, no FIFO. Icarus
 reuses Booley's ``booley_vcd_dump`` second top (``+trace`` plusarg →
 ``dump.vcd`` in the run cwd); Verilator uses cocotb's built-in main flags
 (``--trace --trace-file dump.vcd`` — Booley's ``--trace`` build enables
@@ -319,8 +319,8 @@ _DEFAULT_VCD_NAME = BOOLEY_DUMP_VCD_NAME
 RESULTS_XML_NAME = "results.xml"
 FULL_RESULTS_JSON_NAME = "cocotb_results.json"
 
-# D3: the actionable stale-image error when the sandbox predates cocotb
-# support. Named as a constant so simulate's tests can assert the wording.
+# Actionable stale-image error when the Sandbox predates cocotb support.
+# Named as a constant so simulate's tests can assert the wording.
 COCOTB_CONFIG_MISSING_MSG = (
     "cocotb-config not found — the sandbox image predates cocotb support; "
     "run booley bootstrap --update on the host, then refresh the Project Sandbox"
@@ -371,7 +371,7 @@ def _partial_result_publisher(
 
 
 def build_cocotb_test_filter(module: str, names: list[str]) -> str:
-    """Build the anchored ``COCOTB_TEST_FILTER`` regex for the selected set (A3).
+    """Build the anchored ``COCOTB_TEST_FILTER`` regex for the selected set.
 
     cocotb 2.x matches the filter against the fully-qualified
     ``<module>.<test>`` name (spike S4 — an anchored bare-name alternation
@@ -393,7 +393,7 @@ def _cocotb_config(arg_sets: list[list[str]]) -> list[str]:
     """Run ``cocotb-config`` once per arg set; return the stripped outputs.
 
     Raises ``FileNotFoundError`` when the binary is absent — callers surface
-    the D3 stale-image message instead of a raw traceback.
+    the stale-image message instead of a raw traceback.
     """
     outputs: list[str] = []
     for args in arg_sets:
@@ -481,7 +481,7 @@ def _gpi_users(libpython: str, existing: str) -> str:
 def _build_cocotb_env(
     build_dir: Path, module: str, tests: list[str], results_file: Path, seed: int | None = None
 ) -> dict[str, str]:
-    """The cocotb run environment (decision 9's run-stage glue).
+    """The cocotb run environment (run-stage glue).
 
     With a *seed*, exactly one seed variable is set: the one the installed
     cocotb reads. An inherited value of either variable never survives.
@@ -710,7 +710,7 @@ def _evaluate_verdict(
     last item is what the printed ``[COCOTB_RESULTS]`` line carries (``None``
     when it is undecodable). The batch passes iff every
     selected test reconciles to a real XML pass AND the raw output carries no
-    SVA/$fatal errors AND nothing timed out (decision 6 / C2). Sentinel
+    SVA/$fatal errors AND nothing timed out. Sentinel
     scanning (``parse_sim_verdict``) is deliberately absent — sentinels do not
     apply to Cocotb Targets.
     """
@@ -792,7 +792,7 @@ def _prepare_invocation(
 ) -> tuple[dict[str, str], list[str]] | str:
     """Resolve the sim env + command; ``None`` means the failure was reported.
 
-    D3: an image built before the cocotb pip layer has no cocotb-config —
+    An image built before the cocotb pip layer has no cocotb-config —
     name the cause and the fix instead of a raw FileNotFoundError. A
     cocotb-config that exists but errors is surfaced with its own detail.
 

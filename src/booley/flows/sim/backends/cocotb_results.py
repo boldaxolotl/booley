@@ -34,7 +34,7 @@ Empirical XML states this parser is frozen against (spike S4, cocotb 2.0.1 and 2
 * empty — no ``<testcase>``; cocotb 2.1 omits excluded tests, so a filter
   matching nothing writes ``<testsuites name="cocotb tests" />`` at rc=0;
 * absent — a ``tests.toml`` ID not reported by cocotb never appears in the XML
-  (including a generating function's base name; reactive validation, decision 7);
+  (including a generating function's base name; reactive validation);
 * no file — SIGKILL/segfault, ``ModuleNotFoundError`` (also rc=0!), or any
   crash before cocotb's shutdown handler ran.
 """
@@ -257,7 +257,7 @@ def parse_results_xml(path: Path | str) -> CocotbResults:
 
     Missing file, truncated/unparseable XML and an empty testsuite each return
     their explicit non-OK state — the caller maps those to inconclusive
-    (decision 6: the exit code alone decides nothing).
+    (the exit code alone decides nothing).
     """
     path = Path(path)
     if not path.is_file():
