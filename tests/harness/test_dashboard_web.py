@@ -1383,7 +1383,7 @@ def test_page_without_a_worktree_offers_the_main_checkout_and_t3_worktrees(
             },
             tmp_path / "one",
         )
-        git(world.main, "worktree", "add", "-q", "-b", "t3code/a&b", str(t3), "HEAD")
+        git(world.main, "worktree", "add", "-q", "-b", "t3code/a&'b", str(t3), "HEAD")
         git(world.main, "worktree", "add", "-q", "--detach", str(gone), "HEAD")
         gone_picker = client.get("/", params={"worktree": ""}).text
         shutil.rmtree(gone)
@@ -1413,13 +1413,13 @@ def test_page_without_a_worktree_offers_the_main_checkout_and_t3_worktrees(
     assert probe_one["views"][0]["worktree-switch"]["hidden"] is True
     assert picker.status_code == 200
     assert picker.headers["content-security-policy"] == "default-src 'self'"
-    assert "Which worktree?" in picker.text and "t3code/a&amp;b" in picker.text
+    assert "Which worktree?" in picker.text and "t3code/a&amp;&#39;b" in picker.text
     assert "picker-card" in picker.text and "Main checkout" in picker.text
     assert "<ul>" not in picker.text
     assert "detached HEAD" in gone_picker
     assert (picked.status_code, snapshot.status_code) == (200, 200)
     assert 'id="worktree-switch"' in picked.text and 'href="/"' in picked.text
-    assert snapshot.json()["header"]["branch"] == "t3code/a&b"
+    assert snapshot.json()["header"]["branch"] == "t3code/a&'b"
     assert snapshot.json()["header"]["worktree_count"] == 2
     assert probe_two["views"][0]["worktree-switch"]["hidden"] is False
 
@@ -2281,7 +2281,7 @@ def test_file_viewer_renders_logs_text_markdown_json_and_binary(world, monkeypat
         )
 
         for key, needles in (
-            ("txt", ("note_&amp;&#x27;a.txt", "&lt;b&gt;text&lt;/b&gt;")),
+            ("txt", ("note_&amp;&#39;a.txt", "&lt;b&gt;text&lt;/b&gt;")),
             (
                 "md",
                 (
@@ -2290,7 +2290,7 @@ def test_file_viewer_renders_logs_text_markdown_json_and_binary(world, monkeypat
                     "</table></div>",
                 ),
             ),
-            ("json", ("  &quot;k&quot;: &quot;&lt;tag&gt;&quot;",)),
+            ("json", ("  &#34;k&#34;: &#34;&lt;tag&gt;&#34;",)),
             ("bad_json", ("{not json &lt;x&gt;",)),
             ("deep_json", ("[[[[",)),
             ("bin", ("download=1", "Binary")),
@@ -2314,6 +2314,15 @@ def test_file_viewer_renders_logs_text_markdown_json_and_binary(world, monkeypat
             assert r.headers["x-content-type-options"] == "nosniff"
             assert r.headers["content-security-policy"] == "default-src 'none'; sandbox"
             assert r.headers["content-disposition"].startswith(disp)
+            assert r.headers.get("accept-ranges") == "bytes"
+            assert r.headers.get("content-length") == str(len(want_body))
+
+        r_range = client.get(
+            "/view/file",
+            params={"worktree": str(world.main), "path": str(f["txt"]), "raw": "1"},
+            headers={"Range": "bytes=0-4"},
+        )
+        assert r_range.status_code == 206 and r_range.content == b"plain"
 
         for wt_path, art_path, snippet in (
             (world.other, f["nested"], "nested ok"),
@@ -2323,6 +2332,156 @@ def test_file_viewer_renders_logs_text_markdown_json_and_binary(world, monkeypat
                 "/view/file", params={"worktree": str(wt_path), "path": str(art_path)}
             )
             assert r_wt.status_code == 200 and snippet in r_wt.text
+
+
+async def _send_file_response_with_h11(response) -> tuple[int, dict[bytes, bytes], bytes]:
+    import asyncio
+
+    import h11
+
+    conn = h11.Connection(h11.SERVER)
+    conn.receive_data(b"GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    assert isinstance(conn.next_event(), h11.Request)
+    assert isinstance(conn.next_event(), h11.EndOfMessage)
+    status = 0
+    headers: dict[bytes, bytes] = {}
+    chunks: list[bytes] = []
+    done = asyncio.Event()
+
+    async def receive() -> dict[str, object]:
+        await done.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, object]) -> None:
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = int(message["status"])  # type: ignore[arg-type]
+            raw_headers = message["headers"]  # type: ignore[assignment]
+            headers.update({k.lower(): v for k, v in raw_headers})
+            conn.send(h11.Response(status_code=status, headers=raw_headers))
+        elif message["type"] == "http.response.body":
+            body = bytes(message.get("body", b""))  # type: ignore[arg-type]
+            if body:
+                chunks.append(body)
+                conn.send(h11.Data(data=body))
+            if not message.get("more_body", False):
+                conn.send(h11.EndOfMessage())
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/live",
+        "raw_path": b"/live",
+        "query_string": b"",
+        "headers": [(b"host", b"127.0.0.1")],
+    }
+    await response(scope, receive, send)
+    return status, headers, b"".join(chunks)
+
+
+def test_viewer_marks_files_mutable_while_any_job_runs(world):
+    from dataclasses import replace
+
+    from booley.harness.dashboard.jobs import JobView
+    from booley.harness.dashboard.web_files import (
+        resolve_transcript_entry,
+        resolve_viewable_file,
+        trusted_side_artifacts,
+    )
+    from booley.runtime import job_records
+
+    jobs_root, tdir = world.booley / "jobs", world.booley / "shared-transcripts"
+    tdir.mkdir(parents=True)
+    (tdir / "01.md").write_bytes(b"# hi\n")
+    done_art, run_art = world.main / "done.txt", world.main / "running.txt"
+    done_art.write_bytes(b"done\n")
+    run_art.write_bytes(b"run\n")
+    done_log, run_log = jobs_root / "run-done" / "job.log", jobs_root / "run-active" / "job.log"
+    done_log.parent.mkdir(parents=True)
+    run_log.parent.mkdir(parents=True)
+    done_log.write_bytes(b"done log\n")
+    run_log.write_bytes(b"run log\n")
+    done_job = JobView(
+        root=jobs_root,
+        record=job_records.JobRecord(
+            "run-done", "sim", "2026-10-08T10:00:00Z", 60, argv=[], status="done", exit_code=0
+        ),
+        state="completed",
+        log_path=str(done_log),
+        transcript_dir=str(tdir),
+        artifacts=(str(done_art),),
+    )
+    active_job = JobView(
+        root=jobs_root,
+        record=job_records.JobRecord(
+            "run-active", "sim", "2026-10-08T09:59:00Z", 60, argv=[], status="running"
+        ),
+        state="running",
+        log_path=str(run_log),
+        transcript_dir=str(tdir),
+        artifacts=(str(run_art),),
+    )
+    done_f = resolve_viewable_file([done_job], world.main, (), world.booley, str(done_log))
+    active_f = resolve_viewable_file([active_job], world.main, (), world.booley, str(run_log))
+    assert done_f is not None and done_f.mutable is False
+    assert active_f is not None and active_f.mutable is True
+    assert trusted_side_artifacts(done_job, world.main, (), world.booley)[0].mutable is False
+    assert trusted_side_artifacts(active_job, world.main, (), world.booley)[0].mutable is True
+    tr_done = resolve_transcript_entry([done_job], world.main, world.booley, str(tdir), "01.md")
+    tr_shared = resolve_transcript_entry(
+        [done_job, active_job], world.main, world.booley, str(tdir), "01.md"
+    )
+    assert tr_done is not None and tr_done.mutable is False
+    assert tr_shared is not None and tr_shared.mutable is True
+    # A finished Job listed first must not hide a running writer of the same file.
+    for jobs in ([done_job, active_job], [done_job, replace(active_job, artifacts=())]):
+        shared = resolve_viewable_file(jobs, world.main, (), world.booley, str(done_art))
+        assert shared is not None and shared.mutable is True
+
+
+def test_raw_file_response_keeps_http_framing_when_the_file_changes(tmp_path, monkeypatch):
+    import asyncio
+    import tempfile
+
+    from starlette.responses import FileResponse
+
+    from booley.harness.dashboard.web_files import ViewableFile, file_raw_response
+
+    snap_tmp = tmp_path / "snap-tmp"
+    snap_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
+    for mode in ("append", "truncate"):
+        live = tmp_path / f"live-mutable-{mode}.log"
+        initial = b"initial-data\n" * 100
+        live.write_bytes(initial)
+        resp = file_raw_response(
+            ViewableFile(live, str(live), "log", mutable=True), download=False
+        )
+        assert isinstance(resp, FileResponse) and type(resp) is not FileResponse
+        assert len(list(snap_tmp.iterdir())) == 1
+        if mode == "append":
+            with live.open("ab") as fh:
+                fh.write(b"appended-tail\n")
+        else:
+            live.write_bytes(b"short\n")
+        status, headers, body = asyncio.run(_send_file_response_with_h11(resp))
+        assert status == 200 and headers.get(b"content-length") == str(len(body)).encode()
+        assert body == initial and list(snap_tmp.iterdir()) == []
+
+    static = tmp_path / "live-finished.log"
+    static.write_bytes(b"initial-data\n")
+    resp_static = file_raw_response(
+        ViewableFile(static, str(static), "log", mutable=False), download=False
+    )
+    assert type(resp_static) is FileResponse and list(snap_tmp.iterdir()) == []
+    updated = b"initial-data\nupdated-before-send\n"
+    static.write_bytes(updated)
+    status, headers, body = asyncio.run(_send_file_response_with_h11(resp_static))
+    assert status == 200 and headers.get(b"content-length") == str(len(updated)).encode()
+    assert body == updated and list(snap_tmp.iterdir()) == []
 
 
 def test_file_viewer_bounds_large_files_with_utf8_boundary_and_raw_stream(
@@ -2355,39 +2514,46 @@ def test_file_viewer_bounds_large_files_with_utf8_boundary_and_raw_stream(
             "/view/file", params={"worktree": str(world.main), "path": str(big), "raw": "1"}
         )
         assert r_raw.status_code == 200
-        assert "content-length" not in r_raw.headers
+        assert r_raw.headers.get("content-length") == str(len(payload))
+        assert r_raw.headers.get("accept-ranges") == "bytes"
         assert r_raw.content == payload
 
-    from starlette.applications import Starlette
-    from starlette.routing import Route
 
-    from booley.harness.dashboard.web_files import PinnedFile, stream_raw_response
+@pytest.mark.parametrize("failing", ["create", "write"])
+def test_file_viewer_reports_a_failed_snapshot_of_a_running_job_file(
+    world, tmp_path, monkeypatch, failing
+):
+    import tempfile
 
-    for mode in ("append", "truncate"):
-        live = tmp_path / f"live-{mode}.log"
-        live.write_bytes(b"initial-data\n" * 1000)
+    root = _job(world, "run-live", world.main, status="running", exit_code=None, pid=4242)
+    log = root / "run-live" / "job.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_bytes(b"live\n")
+    snap_tmp = tmp_path / "snap-tmp"
+    snap_tmp.mkdir()
+    real = tempfile.NamedTemporaryFile
 
-        def make_endpoint(p: Path = live, m: str = mode):
-            def endpoint(_request):
-                fd = os.open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0))
-                resp = stream_raw_response(
-                    PinnedFile(p.parent, Path(p.name), str(p), "log"), fd, download=False
-                )
-                if m == "append":
-                    with p.open("ab") as fh:
-                        fh.write(b"appended-tail\n")
-                else:
-                    p.write_bytes(b"short\n")
-                return resp
+    def broken(*args, **kwargs):
+        if kwargs.get("prefix") != "booley-raw-":
+            return real(*args, **kwargs)
+        if failing == "create":
+            raise OSError("No space left on device")
+        handle = real(*args, **{**kwargs, "dir": snap_tmp})
 
-            return endpoint
+        def full(_data):
+            raise OSError("No space left on device")
 
-        with TestClient(Starlette(routes=[Route("/live", make_endpoint())])) as live_client:
-            resp = live_client.get("/live")
-            assert resp.status_code == 200
-            assert "content-length" not in resp.headers
-            if mode == "append":
-                assert b"appended-tail\n" in resp.content
+        handle.write = full
+        return handle
+
+    with _client(world, monkeypatch) as client:
+        monkeypatch.setattr(tempfile, "NamedTemporaryFile", broken)
+        reply = client.get(
+            "/view/file", params={"worktree": str(world.main), "path": str(log), "raw": "1"}
+        )
+    assert reply.status_code == 500
+    assert "No space left on device" in reply.json()["error"]
+    assert list(snap_tmp.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -2569,14 +2735,19 @@ def test_file_viewer_rejects_symlink_artifacts_and_ancestors(world, tmp_path, mo
         / "run-sym"
     )
     sym_art, anc_dir = own_dir / "sym.txt", own_dir / "anc"
+    in_root_target, in_root_sym = own_dir / "real.txt", own_dir / "in_root_sym.txt"
     _job(
         world,
         "run-sym",
         world.main,
-        report={"artifacts": [str(sym_art), str(anc_dir / "outside_secret.txt")]},
+        report={
+            "artifacts": [str(sym_art), str(anc_dir / "outside_secret.txt"), str(in_root_sym)]
+        },
     )
+    in_root_target.write_bytes(b"IN_ROOT_OK\n")
     symlink_or_skip(sym_art, outside)
     symlink_or_skip(anc_dir, tmp_path, target_is_directory=True)
+    symlink_or_skip(in_root_sym, in_root_target)
     with _client(world, monkeypatch) as client:
         for bad_path in (sym_art, anc_dir / "outside_secret.txt"):
             for extra in ({}, {"raw": "1"}):
@@ -2586,29 +2757,59 @@ def test_file_viewer_rejects_symlink_artifacts_and_ancestors(world, tmp_path, mo
                 )
                 assert resp.status_code == 404
                 assert "TOP_SECRET" not in resp.text
+        ok_html = client.get(
+            "/view/file", params={"worktree": str(world.main), "path": str(in_root_sym)}
+        )
+        assert ok_html.status_code == 200 and "IN_ROOT_OK" in ok_html.text
+        ok_raw = client.get(
+            "/view/file",
+            params={"worktree": str(world.main), "path": str(in_root_sym), "raw": "1"},
+        )
+        assert ok_raw.status_code == 200 and ok_raw.content == b"IN_ROOT_OK\n"
 
-    if os.name != "nt":
-        from booley.runtime.regular_file import open_from_pinned_root, pin_trusted_root
+    from booley.harness.dashboard.jobs import JobView
+    from booley.harness.dashboard.web_files import resolve_viewable_file, trusted_side_artifacts
+    from booley.runtime import job_records
 
-        real_root = tmp_path / "pin_real"
-        (real_root / "sub").mkdir(parents=True)
-        (real_root / "sub" / "f.txt").write_bytes(b"ok")
-        sym_root = tmp_path / "pin_sym"
-        symlink_or_skip(sym_root, real_root, target_is_directory=True)
-        with pytest.raises(OSError):
-            pin_trusted_root(sym_root)
-        with pytest.raises(OSError):
-            pin_trusted_root(sym_root / "sub")
-        root_fd = pin_trusted_root(real_root)
-        try:
-            fd_ok, _st = open_from_pinned_root(root_fd, Path("sub/f.txt"))
-            os.close(fd_ok)
-            shutil.rmtree(real_root / "sub")
-            symlink_or_skip(real_root / "sub", tmp_path, target_is_directory=True)
-            with pytest.raises(OSError):
-                open_from_pinned_root(root_fd, Path("sub/outside_secret.txt"))
-        finally:
-            os.close(root_fd)
+    jobs_root = world.booley / "jobs"
+    other_secret = world.booley / "config" / "secret.txt"
+    other_secret.parent.mkdir(parents=True, exist_ok=True)
+    other_secret.write_bytes(b"OTHER_BOOLEY_SECRET\n")
+    log_dir = jobs_root / "run-log-escape"
+    log_dir.mkdir(parents=True)
+    log_sym = log_dir / "job.log"
+    symlink_or_skip(log_sym, other_secret)
+    escape_log_job = JobView(
+        root=jobs_root,
+        record=job_records.JobRecord(
+            "run-log-escape",
+            "sim",
+            "2026-10-08T10:00:00Z",
+            60,
+            argv=[],
+            status="done",
+            exit_code=0,
+        ),
+        state="done",
+        log_path=str(log_sym),
+    )
+    assert (
+        resolve_viewable_file([escape_log_job], world.main, (), world.booley, str(log_sym)) is None
+    )
+
+    bad_scope = world.booley / "build" / "flow-reports" / "sim" / "run-scope-sym"
+    bad_scope.parent.mkdir(parents=True, exist_ok=True)
+    symlink_or_skip(bad_scope, other_secret.parent, target_is_directory=True)
+    escape_scope_job = JobView(
+        root=jobs_root,
+        record=job_records.JobRecord(
+            "run-scope-sym", "sim", "2026-10-08T10:00:00Z", 60, argv=[], status="done", exit_code=0
+        ),
+        state="done",
+        report_path=bad_scope / "report.json",
+        artifacts=(str(bad_scope / "secret.txt"),),
+    )
+    assert trusted_side_artifacts(escape_scope_job, world.main, (), world.booley) == ()
 
 
 def test_file_viewer_refuses_files_through_symlinked_booley_dir(tmp_path, monkeypatch):
@@ -2761,17 +2962,15 @@ def test_transcript_directory_and_entry_viewer_render_safely(world, tmp_path, mo
                     "</table></div>",
                 ),
             ),
-            ("03_prompt.json", ("  &quot;k&quot;: &quot;&lt;v&gt;&quot;",)),
+            ("03_prompt.json", ("  &#34;k&#34;: &#34;&lt;v&gt;&#34;",)),
         )
         for entry, needles in checks:
             r = c.get(
                 "/view/transcript", params={"worktree": wt, "dir": str(tdir), "entry": entry}
             )
-            assert (
-                r.status_code == 200
-                and "<script>" not in r.text
-                and all(n in r.text for n in needles)
-            )
+            assert r.status_code == 200 and "<script>" not in r.text
+            for needle in needles:
+                assert needle in r.text, (entry, needle)
         rb = c.get(
             "/view/transcript", params={"worktree": wt, "dir": str(tdir), "entry": "04_big.jsonl"}
         )
@@ -2780,7 +2979,12 @@ def test_transcript_directory_and_entry_viewer_render_safely(world, tmp_path, mo
             "/view/transcript",
             params={"worktree": wt, "dir": str(tdir), "entry": "04_big.jsonl", "raw": "1"},
         )
-        assert rr.status_code == 200 and rr.content == big and "content-length" not in rr.headers
+        assert (
+            rr.status_code == 200
+            and rr.content == big
+            and rr.headers.get("content-length") == str(len(big))
+            and rr.headers.get("accept-ranges") == "bytes"
+        )
         assert rr.headers["content-security-policy"] == "default-src 'none'; sandbox"
         dl = c.get(
             "/view/transcript",
@@ -2989,19 +3193,6 @@ def test_transcript_and_artifact_index_enforce_ownership_and_symlink_safety(
         shutil.rmtree(own_dir)
         symlink_or_skip(own_dir, outside_dir, target_is_directory=True)
         _assert_json_err(c, "/view/artifacts", {"worktree": wt, "job": own_k}, 404)
-    if os.name != "nt":
-        from booley.runtime.regular_file import open_dir_from_pinned_root, pin_trusted_root
-
-        real = tmp_path / "pin_dir"
-        (real / "sub" / "nested").mkdir(parents=True)
-        rfd = pin_trusted_root(real)
-        try:
-            shutil.rmtree(real / "sub")
-            symlink_or_skip(real / "sub", outside_dir, target_is_directory=True)
-            with pytest.raises(OSError):
-                open_dir_from_pinned_root(rfd, Path("sub/nested"))
-        finally:
-            os.close(rfd)
 
 
 def test_snapshot_results_include_card_links_and_overflow(world, tmp_path, monkeypatch):
@@ -3093,13 +3284,13 @@ def test_snapshot_results_include_card_links_and_overflow(world, tmp_path, monke
         assert r_ov.status_code == 200 and r_ov.text.count("viewer-list-row") == 5
 
         from booley.harness.dashboard import card_links
-        from booley.harness.dashboard.web_files import PinnedFile
+        from booley.harness.dashboard.web_files import ViewableFile
 
         colliding = [
-            PinnedFile(Path("/repo"), Path("a"), "/repo/a/d1/d2/d3/d4/d5/out.txt", "artifact"),
-            PinnedFile(Path("/repo"), Path("b"), "/repo/b/d1/d2/d3/d4/d5/out.txt", "artifact"),
-            PinnedFile(Path("/repo"), Path("c"), "/repo/….txt", "artifact"),
-            PinnedFile(Path("/repo"), Path("d"), "/repo/d1/d2/d3/d4/d5/out.txt", "artifact"),
+            ViewableFile(Path("/repo/a"), "/repo/a/d1/d2/d3/d4/d5/out.txt", "artifact"),
+            ViewableFile(Path("/repo/b"), "/repo/b/d1/d2/d3/d4/d5/out.txt", "artifact"),
+            ViewableFile(Path("/repo/c"), "/repo/….txt", "artifact"),
+            ViewableFile(Path("/repo/d"), "/repo/d1/d2/d3/d4/d5/out.txt", "artifact"),
         ]
         clbls = card_links.artifact_labels(colliding)
         assert len(set(clbls)) == 4 and all(len(lbl) <= 40 for lbl in clbls)

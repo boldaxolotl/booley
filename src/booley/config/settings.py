@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.core.boundary import BoundaryError, require_dict, require_int
+from booley.core.boundary import BoundaryError, is_str_list, require_dict, require_int
 from booley.core.config_paths import resolve_booley_toml
 
 logger = logging.getLogger(__name__)
@@ -53,15 +53,35 @@ def _load_booley_toml(project_root: Path) -> dict:
         return {}
     if not isinstance(data, dict):
         return {}
-    from booley.config.eda import EdaConfigError, parse_eda_config
-    from booley.config.flow_enablement import refuse_protected_inputs, retired_config_error
+    from booley.config.eda import parse_eda_config
+    from booley.config.flow_enablement import refuse_protected_inputs
 
-    migration = retired_config_error(data)
-    if migration:
-        raise EdaConfigError(migration)
-    parse_eda_config(data.get("eda"))
     refuse_protected_inputs(data)
+    parse_eda_config(data.get("eda"))
     return data
+
+
+class SubmoduleConfigError(ValueError):
+    """The Project's submodule selection configuration is invalid."""
+
+
+SUBMODULES_KEYS = frozenset({"paths"})
+
+
+def validate_submodule_config(data: Mapping[str, Any]) -> None:
+    """Strictly validate the ``[submodules]`` table of a parsed ``booley.toml``."""
+    raw_section = data.get("submodules")
+    if raw_section is None:
+        return
+    try:
+        section = require_dict(raw_section, field="[submodules]")
+    except BoundaryError as exc:
+        raise SubmoduleConfigError(str(exc)) from exc
+    unknown = sorted(str(key) for key in section if key not in SUBMODULES_KEYS)
+    if unknown:
+        raise SubmoduleConfigError(f"[submodules] has unknown key(s): {', '.join(unknown)}")
+    if "paths" in section and not is_str_list(section["paths"]):
+        raise SubmoduleConfigError("[submodules].paths must be an array of strings")
 
 
 class RetentionConfigError(ValueError):

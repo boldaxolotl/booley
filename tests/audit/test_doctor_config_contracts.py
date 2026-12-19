@@ -10,7 +10,9 @@ import pytest
 
 from booley.audit import agent_schema, flow_schema, project_schema
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
-from booley.config.flow_enablement import FlowConfigError, flow_enabled
+from booley.config import agent, coverage_waiver_inputs, eda, feature_flags, jobs, project_config
+from booley.config.flow_enablement import FlowConfigError, flow_enabled, flow_enabled_from_config
+from booley.core.boundary import BoundaryError
 from booley.flows.invocation import resolve_timeout_ms
 from booley.flows.sim.config import (
     resolve_pre_sim_commands,
@@ -18,6 +20,7 @@ from booley.flows.sim.config import (
     resolve_sim_trace_convert_timeout_ms,
 )
 from booley.harness.setup import readiness
+from booley.runtime import incontainer_git_identity
 
 
 def _texts(audit: DiagnosticReport, severity: Severity) -> str:
@@ -30,50 +33,235 @@ def _texts(audit: DiagnosticReport, severity: Severity) -> str:
 
 
 @pytest.mark.parametrize(
-    ("data", "expected"),
+    ("data", "flow_names", "expected"),
     [
         pytest.param(
-            {"flows": {"lint": {"default_target": "lint_core"}}},
-            ["[flows.lint].default_target is retired"],
-            id="default-target",
-        ),
-        pytest.param(
-            {"flows": {"lint": {"target": "ibex_top#lint"}}},
-            ["[flows.lint].target is retired", "Flow calls require an explicit target"],
-            id="target",
+            {"flows": {"sim": {"keep_build_dir": True}}},
+            None,
+            "unknown key(s)",
+            id="sim-keep-build-dir",
         ),
         pytest.param(
             {"flows": {"sim": {"selftest": {"good": "main", "bad": "known_bad"}}}},
-            ["[flows.sim.selftest] is retired", "bad-overlay"],
-            id="selftest",
-        ),
-        pytest.param({"tools": {"builtin": ["sim"]}}, ["[tools] is retired"], id="tools"),
-        pytest.param(
-            {"flows": {"custom": ["sim"]}},
-            ["[flows].custom is retired", "enabled = false"],
-            id="custom",
+            None,
+            "unknown key(s)",
+            id="sim-selftest",
         ),
         pytest.param(
-            {"flows": {"synth": {"flatten": True}}},
-            ["Target build input(s): flatten", ".core Target"],
-            id="synth-flatten",
+            {"flows": {"sim": {"sandbox": True}}}, None, "unknown key(s)", id="sim-sandbox"
+        ),
+        pytest.param(
+            {"flows": {"lint": {"target": "ibex_top#lint"}}},
+            None,
+            "unknown key(s)",
+            id="lint-target",
+        ),
+        pytest.param(
+            {"flows": {"lint": {"default_target": "lint_core"}}},
+            None,
+            "unknown key(s)",
+            id="lint-default-target",
+        ),
+        pytest.param(
+            {"flows": {"sim": {"calibration_target": "cal"}}},
+            None,
+            "unknown key(s)",
+            id="sim-calibration-target",
+        ),
+        pytest.param(
+            {"flows": {"sim": {"standalone_frontend": "auto"}}},
+            None,
+            "unknown key(s)",
+            id="sim-standalone-frontend",
+        ),
+        pytest.param(
+            {"flows": {"synth": {"flatten": True}}}, None, "unknown key(s)", id="synth-flatten"
         ),
         pytest.param(
             {"flows": {"fpga": {"part": "xc7a35tcsg324-1"}}},
-            ["Target build input(s): part", ".core Target"],
+            None,
+            "unknown key(s)",
             id="fpga-part",
+        ),
+        pytest.param({"flows": {"sim": {"bogus": 1}}}, None, "unknown key(s)", id="sim-bogus"),
+        pytest.param(
+            {"flows": {"elab": {"x": 1}}},
+            ("sim", "lint", "synth"),
+            "is not a discovered Flow",
+            id="unknown-flow-elab",
+        ),
+        pytest.param(
+            {"flows": {"simulate": {}}},
+            ("sim", "lint", "synth"),
+            "is not a discovered Flow",
+            id="unknown-flow-simulate",
+        ),
+        pytest.param(
+            {"flows": {"bogus": {}}},
+            ("sim", "lint", "synth"),
+            "is not a discovered Flow",
+            id="unknown-flow-bogus",
         ),
     ],
 )
-def test_retired_and_target_owned_flow_settings_fail_with_their_migration(
-    data: dict[str, Any], expected: list[str]
+def test_unknown_flow_tables_and_keys_fail_validation(
+    data: dict[str, Any], flow_names: tuple[str, ...] | None, expected: str
 ) -> None:
-    audit = flow_schema.audit_flow_tables(data, ())
+    if flow_names is None:
+        audit = flow_schema.audit_flow_tables(data, ())
+    else:
+        audit = flow_schema.audit_flow_tables(data, (), flow_names=flow_names)
 
     assert audit.health.fail_count > 0
     failures = _texts(audit, Severity.FAIL)
-    for text in expected:
-        assert text in failures
+    assert expected in failures
+
+
+@pytest.mark.parametrize(
+    ("toml_bytes", "invoke", "exc_type", "match"),
+    [
+        pytest.param(
+            None,
+            lambda _root: flow_enabled_from_config(
+                "sim", {"flows": {"sim": {"standalone_frontend": "auto"}}}
+            ),
+            FlowConfigError,
+            r"unknown key\(s\)",
+            id="flow-standalone-frontend",
+        ),
+        pytest.param(
+            None,
+            lambda _root: flow_enabled_from_config(
+                "sim", {"flows": {"sim": {"keep_build_dir": True}}}
+            ),
+            FlowConfigError,
+            r"unknown key\(s\)",
+            id="flow-keep-build-dir",
+        ),
+        pytest.param(
+            None,
+            lambda _root: flow_enabled_from_config("sim", {"flows": {"sim": {"bogus": 1}}}),
+            FlowConfigError,
+            r"unknown key\(s\)",
+            id="flow-bogus",
+        ),
+        pytest.param(
+            None,
+            lambda _root: jobs.parse_seat_caps({"jobs": {"max_heavy": 2}}),
+            jobs.SeatCapError,
+            r"unknown key\(s\)",
+            id="jobs-max-heavy",
+        ),
+        pytest.param(
+            None,
+            lambda _root: jobs.parse_seat_caps({"jobs": {"max_tickets": 2}}),
+            jobs.SeatCapError,
+            r"unknown key\(s\)",
+            id="jobs-max-tickets",
+        ),
+        pytest.param(
+            None,
+            lambda _root: jobs.parse_seat_caps({"jobs": {"bogus": 1}}),
+            jobs.SeatCapError,
+            r"unknown key\(s\)",
+            id="jobs-bogus",
+        ),
+        pytest.param(
+            None,
+            lambda _root: jobs.parse_seat_caps({"jobs": "invalid"}),
+            jobs.SeatCapError,
+            r"\[jobs\] must be a table",
+            id="jobs-non-table",
+        ),
+        pytest.param(
+            b'[project]\nname = "demo"\npreflight_checks = ["lint"]\n',
+            eda.load_eda_config,
+            eda.EdaConfigError,
+            r"unknown key\(s\)",
+            id="eda-project-preflight-checks",
+        ),
+        pytest.param(
+            b'[project]\nname = "demo"\nbogus = true\n',
+            eda.load_eda_config,
+            eda.EdaConfigError,
+            r"unknown key\(s\)",
+            id="eda-project-bogus",
+        ),
+        pytest.param(
+            b'[project]\nname = "demo"\npreflight_checks = ["lint"]\n',
+            project_config.project_name,
+            BoundaryError,
+            r"unknown key\(s\)",
+            id="project-name-preflight-checks",
+        ),
+        pytest.param(
+            b'[project]\nname = "demo"\nbogus = true\n',
+            project_config.project_name,
+            BoundaryError,
+            r"unknown key\(s\)",
+            id="project-name-bogus",
+        ),
+        pytest.param(
+            None,
+            lambda _root: feature_flags.parse_enabled_features({"features": {"bogus": True}}),
+            feature_flags.FeatureConfigError,
+            r"unknown key\(s\)",
+            id="features-bogus",
+        ),
+        pytest.param(
+            None,
+            lambda _root: jobs.required_seats((), {"jobs": {"max_heavy": 1}}),
+            jobs.SeatCapError,
+            r"unknown key\(s\)",
+            id="jobs-open-source-flow-max-heavy",
+        ),
+        pytest.param(
+            None,
+            lambda _root: coverage_waiver_inputs.parse_coverage_waiver_config(
+                {"coverage": {"bogus": 1}}
+            ),
+            ValueError,
+            r"unknown key\(s\)",
+            id="coverage-bogus",
+        ),
+        pytest.param(
+            None,
+            lambda _root: agent.parse_agent_section({"bogus": True}),
+            agent.BackendConfigError,
+            r"unknown key\(s\)",
+            id="agent-bogus",
+        ),
+        pytest.param(
+            None,
+            lambda _root: agent.parse_agent_section({"git": {"emali": "dev@example.com"}}),
+            agent.BackendConfigError,
+            r"unknown key\(s\)",
+            id="agent-git-parse-bogus",
+        ),
+        pytest.param(
+            b'[agent.git]\nemali = "dev@example.com"\n',
+            lambda root: incontainer_git_identity.load_git_identity(root / ".booley"),
+            incontainer_git_identity.GitIdentityError,
+            r"unknown key\(s\)",
+            id="agent-git-load-bogus",
+        ),
+    ],
+)
+def test_runtime_loaders_reject_unknown_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toml_bytes: bytes | None,
+    invoke: Any,
+    exc_type: type[Exception],
+    match: str,
+) -> None:
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    if toml_bytes is not None:
+        config_dir = tmp_path / ".booley" / "config"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "booley.toml").write_bytes(toml_bytes)
+    with pytest.raises(exc_type, match=match):
+        invoke(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -191,8 +379,8 @@ def test_doctor_and_the_flow_agree_on_each_pre_sim_mode(
         assert "FuseSoC generators" in refusal and "build/pre-sim" in refusal
 
 
-def test_sim_output_dir_is_retired_without_failing_doctor() -> None:
-    """``[flows.sim].output_dir`` never changed a run: Doctor warns once, never fails."""
+def test_sim_output_dir_warns_as_ignored_flow_knob() -> None:
+    """``[flows.sim].output_dir`` is a synth-only knob: Doctor warns as ignored, never fails."""
     audit = flow_schema.audit_flow_tables(
         {"flows": {"sim": {"output_dir": "util/sim"}, "lint": {}, "synth": {}}},
         ("sim", "lint", "synth"),
@@ -200,10 +388,9 @@ def test_sim_output_dir_is_retired_without_failing_doctor() -> None:
 
     assert audit.health.fail_count == 0
     (finding,) = [f for f in audit.findings if f.severity is Severity.WARN]
-    assert "[flows.sim].output_dir is retired" in finding.message
-    assert finding.check_id == "config.flow-key-retired"
+    assert "[flows.sim].output_dir" in finding.message
+    assert finding.check_id == "config.flow-knob-ignored"
     assert finding.subject == "sim.output_dir"
-    assert "delete [flows.sim].output_dir" in finding.fix
 
 
 def test_windows_rejects_host_provisioning_during_config_audit(
@@ -271,7 +458,7 @@ def test_agent_table_fails_only_a_present_and_wrong_value(
             assert "add the [models] lines above" in finding.fix
 
 
-def test_doctor_reports_every_retired_flow_key_and_a_command_refuses_with_the_first(
+def test_doctor_reports_unknown_flow_tables_and_keys_and_runtime_refuses_unknown_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -284,14 +471,13 @@ def test_doctor_reports_every_retired_flow_key_and_a_command_refuses_with_the_fi
     result = readiness.load_project(tmp_path)
 
     fails = [f.message for f in result.report.findings if f.severity is Severity.FAIL]
-    assert len(fails) == 2
-    assert fails[0].startswith("booley.toml [flows.elab] is retired")
-    assert fails[1].startswith("booley.toml [flows.sim].standalone_frontend is retired")
+    assert any("[flows.elab]: 'elab' is not a discovered Flow" in msg for msg in fails)
+    assert any("[flows.sim] has unknown key(s): standalone_frontend" in msg for msg in fails)
     assert result.project is None
-    with pytest.raises(FlowConfigError) as refusal:
+    with pytest.raises(
+        FlowConfigError, match=r"\[flows\.sim\] has unknown key\(s\): standalone_frontend"
+    ):
         flow_enabled("sim", tmp_path)
-    assert str(refusal.value).startswith(fails[0])
-    assert "standalone_frontend is retired" not in str(refusal.value)
 
 
 def test_doctor_fails_on_retired_protected_inputs(

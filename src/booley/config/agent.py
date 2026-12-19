@@ -388,6 +388,25 @@ def _checked(
     return str(value)
 
 
+AGENT_KEYS = frozenset({"auth", "git", "clis", "default", "provider"})
+_RETIRED_AGENT_ALIASES = frozenset({"primary", "primary_auth", "secondary", "secondary_auth"})
+AGENT_GIT_KEYS = frozenset({"name", "email"})
+
+
+def validate_agent_git_section(agent: Mapping[str, Any]) -> None:
+    """Validate optional ``[agent.git]`` is a table with only ``name`` and ``email``."""
+    raw_git = agent.get("git")
+    if raw_git is None:
+        return
+    if not isinstance(raw_git, Mapping):
+        raise BackendConfigError("booley.toml [agent.git] must be a table")
+    unknown = sorted(str(key) for key in raw_git if key not in AGENT_GIT_KEYS)
+    if unknown:
+        raise BackendConfigError(
+            f"booley.toml [agent.git] has unknown key(s): {', '.join(unknown)}"
+        )
+
+
 def parse_agent_section(
     agent: Mapping[str, Any], *, keep_retired_auth: bool = False
 ) -> DeclaredAgent:
@@ -400,6 +419,12 @@ def parse_agent_section(
     Environment-free, so every reader agrees on it. ``clis`` and ``default`` are retired:
     :func:`retired_cli_keys` decides whether a load refuses or ignores them.
     """
+    unknown = sorted(
+        str(key) for key in agent if key not in AGENT_KEYS and key not in _RETIRED_AGENT_ALIASES
+    )
+    if unknown:
+        raise BackendConfigError(f"booley.toml [agent] has unknown key(s): {', '.join(unknown)}")
+    validate_agent_git_section(agent)
     raw_clis, clis = agent.get("clis"), None
     if raw_clis is not None:
         if not isinstance(raw_clis, list) or not raw_clis:
@@ -852,14 +877,8 @@ def _read_toml(path: Path) -> dict[str, Any] | None:
 
 
 def parse_sandbox_config(data: dict) -> SandboxConfig:
-    """Parse [sandbox] from booley.toml (single container memory limit).
-
-    Legacy per-Flow memory tier knobs are warned about and ignored; the
-    Sandbox has one memory limit.
-    """
+    """Parse ``[sandbox]`` from ``booley.toml`` (single container memory limit)."""
     section = data.get("sandbox", {})
-    if "mode" in section:
-        logger.warning("[sandbox].mode is retired: the Sandbox is always Docker; delete it")
     image = section.get("image", SANDBOX_IMAGE)
     if not isinstance(image, str) or not image.strip():
         logger.warning("Invalid sandbox image %r; falling back to %r", image, SANDBOX_IMAGE)
@@ -869,24 +888,8 @@ def parse_sandbox_config(data: dict) -> SandboxConfig:
     mem_val = section.get("memory", "")
     if isinstance(mem_val, str):
         memory = mem_val.strip()
-    elif isinstance(mem_val, dict):
-        # Legacy tier table ({default/agent/sim/synth}): there are no per-Flow
-        # containers, so tiers have nothing to size. Keep a usable limit when
-        # one is derivable, but tell the user to migrate.
-        logger.warning(
-            "[sandbox] memory tier table is retired (Booley runs one container "
-            'with one memory limit); use a single string, e.g. memory = "8g"'
-        )
-        legacy_default = mem_val.get("default", "")
-        if isinstance(legacy_default, str):
-            memory = legacy_default.strip()
     elif mem_val:
         logger.warning("Invalid [sandbox] memory %r; ignoring", mem_val)
-    if "memory_tiers" in section:
-        logger.warning(
-            "[sandbox] memory_tiers is retired (Booley runs one container with "
-            'one memory limit); use memory = "8g" — ignoring'
-        )
 
     swap = ""
     swap_val = section.get("swap", "")

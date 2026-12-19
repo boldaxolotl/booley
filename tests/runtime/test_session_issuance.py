@@ -27,7 +27,6 @@ from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import git
 from tests.harness import test_session_runtime as _sr_tests
-from tests.path_tool_fake import PathToolFake
 from tests.session_issuance_support import (
     PREVIOUS_EDITOR_KEYS,
     SANDBOX_IMAGE_ID,
@@ -623,7 +622,11 @@ _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
             _CONFIG_REMEDY,
             id="unknown-eda-key",
         ),
-        pytest.param(_write_project_toml("[flows.elab]\n"), _CONFIG_REMEDY, id="retired-flow-key"),
+        pytest.param(
+            _write_project_toml("[project]\nprotected_inputs = []\n"),
+            _CONFIG_REMEDY,
+            id="retired-project-key",
+        ),
         pytest.param(
             _write_project_toml('[agent]\nauth = "bogus"\n'), _CONFIG_REMEDY, id="invalid-agent"
         ),
@@ -2168,100 +2171,16 @@ def _host_git(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     git(project, "init", "-q")
 
 
-def _racing_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
-    """A Git that tracks nothing and runs *script* in the Project before it answers."""
-    PathToolFake.install(tmp_path / "git-bin", "git", monkeypatch).answer(
-        "ls-files", script=script
-    )
-
-
 def _reissue(project: Path) -> None:
     runtime_spec.issue(runtime_spec.IssuanceRequest(project, None, agent_app="claude"))
 
 
-@pytest.mark.parametrize("sibling", [None, b"edited\n"], ids=["alone", "edited-sibling"])
-def test_v5_reissue_removes_the_v5_spec_file(
-    issued, monkeypatch: pytest.MonkeyPatch, sibling: bytes | None
-) -> None:
-    project = issued[0]
-    path = _v5_spec(issued, monkeypatch)
-    policy = path.with_name("t3code-policy.json")
-    if sibling is not None:
-        policy.write_bytes(sibling)
-    _host_git(project, monkeypatch)
-
-    _reissue(project)
-
-    assert not path.exists()
-    assert path.parent.exists() is (sibling is not None)
-    if sibling is not None:
-        assert policy.read_bytes() == sibling
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "git-missing",
-        "git-fails",
-        "tracked",
-        "tracked-gitlink",
-        "tracked-other-case",
-        "tracked-literal-pathspecs",
-        "hardlinked",
-        "edited",
-        "edited-during-git",
-        "linked-directory",
-        "fifo",
-    ],
-)
-def test_v5_reissue_keeps_an_unproven_spec_file(
-    issued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
-) -> None:
-    project = issued[0]
-    path = _v5_spec(issued, monkeypatch)
-    expected = path.read_bytes()
-    if case == "git-fails":
-        fake = PathToolFake.install(tmp_path / "git-bin", "git", monkeypatch)
-        fake.answer("ls-files", returncode=128, stderr="fatal: not a git repository\n")
-    elif case == "edited-during-git":
-        _racing_git(tmp_path, monkeypatch, f"open({str(path)!r}, 'ab').write(b'\\n')")
-        expected += b"\n"
-    elif case != "git-missing":
-        _host_git(project, monkeypatch)
-    if case in {"tracked", "tracked-literal-pathspecs"}:
-        git(project, "add", "-f", str(path))
-        if case == "tracked-literal-pathspecs":
-            monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
-    elif case in {"tracked-gitlink", "tracked-other-case"}:
-        directory = ".devcontainer" if case == "tracked-gitlink" else ".DevContainer"
-        entry = f"160000,{'a' * 40},{directory}/module"
-        git(project, "update-index", "--add", "--cacheinfo", entry)
-    elif case == "hardlinked":
-        os.link(path, tmp_path / "other-name")
-    elif case == "edited":
-        expected += b"\n"
-        path.write_bytes(expected)
-    elif case == "linked-directory":
-        outside = path.parent.rename(tmp_path / "outside")
-        symlink_or_skip(path.parent, outside, target_is_directory=True)
-    elif case == "fifo":
-        _fifo(project, path)
-
-    _reissue(project)
-
-    if case == "fifo":
-        assert stat.S_ISFIFO(path.lstat().st_mode)
-    else:
-        assert path.read_bytes() == expected
-
-
-def test_a_v6_record_never_removes_the_v5_spec_file(
+def test_v5_reissue_leaves_devcontainer_spec_file_in_place(
     issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = issued[0]
     path = _v5_spec(issued, monkeypatch)
     content = path.read_bytes()
-    _reissue(project)  # no Git yet, so the version-5 file stays
     _host_git(project, monkeypatch)
 
     _reissue(project)
@@ -2801,7 +2720,7 @@ def _setup_codex_token(project: Path, tmp: Path, mp: pytest.MonkeyPatch) -> None
 
 def _setup_pdk_escape(_project: Path, _tmp: Path, _mp: pytest.MonkeyPatch) -> None:
     runtime_spec.stamp_store().private.ensure_directory()  # the private config chain comes first
-    (config_dir() / "pdk").mkdir()
+    (config_dir() / "pdk" / "nangate45-fixture").mkdir(parents=True)
     (config_dir() / "elsewhere").mkdir()
 
 
@@ -2826,6 +2745,27 @@ _GENERATOR_BUGS: dict[str, tuple[Any, Callable[..., sandbox_spec.SandboxSpec], s
         _setup_pdk_escape,
         lambda s, f: _add_bind(s, "/opt/pdk", config_dir() / "pdk" / ".." / "elsewhere"),
         _SOURCE,
+    ),
+    "double-slash-pdk": (
+        _setup_pdk_escape,
+        lambda s, f: _add_bind(s, "//opt/pdk", config_dir() / "pdk" / "nangate45-fixture"),
+        _SOURCE,
+    ),
+    "double-slash-skill": (
+        _skill_mounts_enabled,
+        lambda s, f: replace(
+            s,
+            bind_mounts=tuple(
+                replace(b, target=f"/{_SKILL_TARGET}") if b.target == _SKILL_TARGET else b
+                for b in s.bind_mounts
+            ),
+        ),
+        _SOURCE,
+    ),
+    "unnormalized-forbidden": (
+        _no_setup,
+        lambda s, f: _add_bind(s, "/var/run/../run/docker.sock", f),
+        "forbidden host authority",
     ),
     "skill-nested-target": (
         _skill_mounts_enabled,
@@ -2887,6 +2827,11 @@ _GENERATOR_BUGS: dict[str, tuple[Any, Callable[..., sandbox_spec.SandboxSpec], s
                 sandbox_spec.VolumeMount("booley-other-state", "/home/agent/.other-state"),
             ),
         ),
+        "not scoped to the canonical Project",
+    ),
+    "state-dir-bind-shadow": (
+        _no_setup,
+        lambda s, f: _add_bind(s, f"{sandbox_spec.AGENT_HOME}/.claude/x", f),
         "not scoped to the canonical Project",
     ),
     "host-mcp": (
@@ -3032,10 +2977,13 @@ def test_validate_issued_leaves_spec_shape_to_the_rebuild(
     assert runtime_spec.validate_issued(project).issuance == record.issuance
 
 
-def test_a_fresh_issuance_with_a_nangate_cache_is_current(issuable_project: Path) -> None:
+@pytest.mark.parametrize("cache_name", ["nangate45-fixture", "readonly=false"])
+def test_a_fresh_issuance_with_a_nangate_cache_is_current(
+    issuable_project: Path, cache_name: str
+) -> None:
     """The rebuild reads the cache from the issued bind, so a Nangate Sandbox shows no drift."""
     runtime_spec.stamp_store().private.ensure_directory()  # the private config chain comes first
-    cache = config_dir() / "pdk" / "nangate45-fixture"
+    cache = config_dir() / "pdk" / cache_name
     cache.mkdir(parents=True)
     issue_project(issuable_project, nangate_pdk_root=cache)
 
@@ -3191,57 +3139,3 @@ def test_issuance_refuses_a_symlinked_t3_code_policy(issued, monkeypatch):
     with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
         issue_project(project, agent_app="claude")
     assert link.is_symlink()
-
-
-@pytest.mark.parametrize("case", ["fsmonitor", "grown-huge", "no-dir-fd"])
-def test_v5_spec_cleanup_host_hazards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    project = tmp_path.resolve() / "project"
-    path = devcontainer_path(project)
-    path.parent.mkdir(parents=True)
-    path.write_bytes(b"{}\n")
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    git(project, "init", "-q")
-    marker = tmp_path / "monitor-ran"
-    if case == "fsmonitor":
-        monitor = tmp_path / "monitor.sh"
-        monitor.write_bytes(f"#!/bin/sh\ntouch '{marker}'\n".encode())
-        monitor.chmod(0o755)
-        git(project, "config", "core.fsmonitor", str(monitor))
-    elif case == "grown-huge":
-        os.truncate(path, 1 << 40)  # sparse; reading it whole raises MemoryError
-    else:  # what Windows reports
-        monkeypatch.setattr(os, "supports_dir_fd", frozenset())
-
-    # Imported here so the base, which lacks the module, still collects this file.
-    from booley.runtime.session import legacy_spec_file
-
-    legacy_spec_file.remove_v5_spec_file(project, digest)
-
-    assert path.exists() is (case != "fsmonitor")
-    assert not marker.exists()
-
-
-def test_v5_spec_cleanup_removes_only_from_the_held_directory(
-    issued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    project = issued[0]
-    path = _v5_spec(issued, monkeypatch)
-    content = path.read_bytes()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / path.name).write_bytes(content)
-    # The swap lands between the hash and the removal.
-    _racing_git(
-        tmp_path,
-        monkeypatch,
-        "import os; os.rename('.devcontainer', '.devcontainer-held'); "
-        f"os.symlink({str(outside)!r}, '.devcontainer')",
-    )
-
-    _reissue(project)
-
-    assert (outside / path.name).read_bytes() == content
-    assert path.parent.is_symlink()
-    assert list((project / ".devcontainer-held").iterdir()) == []

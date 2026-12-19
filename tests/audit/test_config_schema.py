@@ -1,79 +1,174 @@
 """Focused regression tests for project configuration schema audits."""
 
 import ast
+import importlib.util
 from pathlib import Path
 
 import pytest
 
 from booley.audit import agent_schema, flow_schema, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+from booley.config import flow_enablement, jobs
 from booley.config.host_config import host_config_path
 
 _ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_retired_lexer_and_pre05_refusal_blocks_are_removed() -> None:
+    assert importlib.util.find_spec("booley.config.retired") is None
+    for module, name in (
+        (jobs, "retired_jobs_keys"),
+        (jobs, "RETIRED_JOBS_KEYS"),
+        (flow_enablement, "retired_config_error"),
+        (flow_enablement, "retired_config_errors"),
+        (project_schema, "audit_retired_jobs_keys"),
+        (project_schema, "audit_retired_stealth_table"),
+        (project_schema, "audit_interactive_table"),
+        (project_schema, "RETIRED_BOOLEY_TOML_TABLES"),
+        (project_schema, "IGNORED_BOOLEY_TOML_TABLES"),
+        (flow_schema, "RETIRED_FLOW_TABLES"),
+    ):
+        assert not hasattr(module, name), f"{module.__name__}.{name} should be removed"
+
+
 @pytest.mark.parametrize(
-    ("data", "expected"),
+    "table",
     [
+        "stealth",
+        "tools",
+        "mcp_tools",
+        "interactive",
+        "developer",
+        "fusesoc",
+        "sources",
+        "notifications",
+        "toolz",
+    ],
+)
+def test_unknown_top_level_tables_fail_validation(table: str) -> None:
+    audit = project_schema.audit_known_tables({table: {}})
+
+    assert audit.health.fail_count > 0
+    (finding,) = audit.findings
+    assert finding.severity is Severity.FAIL
+    assert finding.message == f"booley.toml has unknown top-level table/key [{table}]"
+    assert finding.fix == f"delete [{table}] from booley.toml"
+
+
+@pytest.mark.parametrize(
+    ("audit_name", "data", "expected_fragment"),
+    [
+        pytest.param("jobs", {"jobs": {"max_heavy": 2}}, "unknown key(s)", id="jobs-max-heavy"),
         pytest.param(
-            {"fusesoc": {}, "toolz": {}},
-            [
-                ("fusesoc", "Target scoping now lives in .core files"),
-                ("toolz", "settings are ignored"),
-            ],
-            id="fusesoc-toolz",
+            "jobs", {"jobs": {"max_tickets": 2}}, "unknown key(s)", id="jobs-max-tickets"
+        ),
+        pytest.param("jobs", {"jobs": {"bogus": 1}}, "unknown key(s)", id="jobs-bogus"),
+        pytest.param("jobs", {"jobs": "invalid"}, "[jobs] must be a table", id="jobs-non-table"),
+        pytest.param(
+            "project",
+            {"project": {"name": "demo", "preflight_checks": ["lint"]}},
+            "unknown key(s)",
+            id="project-preflight-checks",
         ),
         pytest.param(
-            {"sources": {"testbench": {"source_dirs": ["tb"]}}},
-            [("sources", "[sources] is no longer used")],
-            id="sources",
+            "project",
+            {"project": {"name": "demo", "description": "dup"}},
+            "unknown key(s)",
+            id="project-description",
         ),
         pytest.param(
-            {"notifications": {"ntfy_topic": "probe"}},
-            [("notifications", "delete this table")],
-            id="notifications",
+            "project",
+            {"project": {"name": "demo", "bogus": True}},
+            "unknown key(s)",
+            id="project-bogus",
+        ),
+        pytest.param(
+            "sandbox", {"sandbox": {"mode": "docker"}}, "unknown key(s)", id="sandbox-mode"
+        ),
+        pytest.param(
+            "sandbox",
+            {"sandbox": {"memory_tiers": {}}},
+            "unknown key(s)",
+            id="sandbox-memory-tiers",
+        ),
+        pytest.param("sandbox", {"sandbox": {"bogus": 1}}, "unknown key(s)", id="sandbox-bogus"),
+        pytest.param(
+            "specialists",
+            {"specialists": {"reviewer": {"bogus": True}}},
+            "unknown key(s)",
+            id="specialist-bogus",
+        ),
+        pytest.param(
+            "submodules", {"submodules": {"bogus": []}}, "unknown key(s)", id="submodules-bogus"
+        ),
+        pytest.param(
+            "features", {"features": {"bogus": True}}, "unknown key(s)", id="features-bogus"
+        ),
+        pytest.param(
+            "worktree", {"worktree": {"bogus": True}}, "unknown key(s)", id="worktree-bogus"
+        ),
+        pytest.param(
+            "worktree",
+            {"worktree": "invalid"},
+            "[worktree] must be a table",
+            id="worktree-non-table",
+        ),
+        pytest.param("agent", {"agent": {"bogus": True}}, "unknown key(s)", id="agent-bogus"),
+        pytest.param(
+            "agent",
+            {"agent": {"git": {"emali": "dev@example.com"}}},
+            "unknown key(s)",
+            id="agent-git-bogus",
+        ),
+        pytest.param(
+            "agent",
+            {"agent": {"git": "invalid"}},
+            "[agent.git] must be a table",
+            id="agent-git-non-table",
+        ),
+        pytest.param(
+            "coverage", {"coverage": {"bogus": 1}}, "unknown key(s)", id="coverage-bogus"
+        ),
+        pytest.param(
+            "coverage",
+            {"coverage": "invalid"},
+            "coverage must be a mapping",
+            id="coverage-non-table",
+        ),
+        pytest.param(
+            "coverage",
+            {"coverage": {"waivers": {"bogus": 1}}},
+            "coverage.waivers requires anchor and directory",
+            id="coverage-waivers-bogus",
         ),
     ],
 )
-def test_unknown_or_retired_tables_warn_with_their_hints(
-    data: dict[str, object], expected: list[tuple[str, str]]
+def test_unknown_section_keys_fail_validation(
+    audit_name: str, data: dict[str, object], expected_fragment: str
 ) -> None:
-    audit = project_schema.audit_known_tables(data)
+    auditors = {
+        "jobs": project_schema.audit_jobs_table,
+        "project": project_schema.audit_project_table,
+        "sandbox": project_schema.audit_sandbox_table,
+        "specialists": project_schema.audit_specialist_table,
+        "submodules": project_schema.audit_submodules_table,
+        "coverage": project_schema.audit_coverage_table,
+        "features": project_schema.audit_features_table,
+        "worktree": project_schema.audit_ignored_settings,
+        "agent": agent_schema.audit_agent_table,
+    }
+    audit = auditors[audit_name](data)
 
-    assert audit.health.fail_count == 0
-    assert all(
-        finding.severity is Severity.WARN and finding.check_id == "config.unknown-table"
-        for finding in audit.findings
-    )
-    assert [finding.subject for finding in audit.findings] == [subject for subject, _ in expected]
-    for finding, (_, hint) in zip(audit.findings, expected, strict=True):
-        assert hint in finding.message
-
-
-def test_project_preflight_checks_warns_as_unused() -> None:
-    """`[project].preflight_checks` has no reader; warn on it, and only on it."""
-    audit = project_schema.audit_project_table(
-        {"project": {"name": "demo", "preflight_checks": ["lint"]}}
-    )
-
-    assert audit.health.fail_count == 0
-    warnings = [finding for finding in audit.findings if finding.severity is Severity.WARN]
-    assert len(warnings) == 1
-    assert warnings[0].check_id == "config.project-metadata"
-    assert warnings[0].subject == "project.preflight_checks"
-    assert "[project].preflight_checks is unused" in warnings[0].message
-
-    clean = project_schema.audit_project_table({"project": {"name": "demo"}})
-    assert not [finding for finding in clean.findings if finding.severity is Severity.WARN]
+    assert audit.health.fail_count > 0
+    fails = [f.message for f in audit.findings if f.severity is Severity.FAIL]
+    assert any(expected_fragment in msg for msg in fails), fails
 
 
 def test_project_metadata_is_advisory_and_preserves_warning_identity() -> None:
-    audit = project_schema.audit_project_table(
-        {"project": {"name": "  ", "description": "duplicate"}}
-    )
+    audit = project_schema.audit_project_table({"project": {"name": "  "}})
 
     assert audit.health.fail_count == 0
-    assert [finding.severity for finding in audit.findings] == [Severity.WARN, Severity.WARN]
+    assert [finding.severity for finding in audit.findings] == [Severity.WARN]
     assert {finding.check_id for finding in audit.findings} == {"config.project-metadata"}
 
 
@@ -138,30 +233,6 @@ def test_feedback_audit_warns_softly_for_table_and_scalar(raw: dict[str, object]
             subject="feedback",
         ),
     )
-
-
-def test_retired_structural_controls_have_actionable_failures() -> None:
-    audits = (
-        project_schema.audit_sandbox_table({"sandbox": {"mode": "docker"}}),
-        project_schema.audit_interactive_table({"interactive": {"app": "claude"}}),
-    )
-
-    assert all(audit.health.fail_count > 0 for audit in audits)
-    assert [audit.findings[0].fix for audit in audits] == [
-        "delete [sandbox].mode",
-        "delete it; every Sandbox offers both Agent CLIs",
-    ]
-
-
-def test_retired_project_interactive_policy_names_host_replacement() -> None:
-    audit = project_schema.audit_interactive_table(
-        {"interactive": {"idle_timeout_seconds": 600, "max_sessions": 2}}
-    )
-    assert audit.health.fail_count > 0
-    finding = audit.findings[0]
-    assert "~/.config" not in finding.message  # the diagnostic uses the actionable absolute path
-    assert str(host_config_path()) in finding.message
-    assert "[sandbox]\nidle_timeout_seconds = 600\nmax_sessions = 2" in finding.message
 
 
 def test_agent_audit_uses_authoritative_agent_parser() -> None:
@@ -235,21 +306,20 @@ def test_flow_audit_collects_shape_failures_and_ignored_knob_warning() -> None:
     assert {item.subject for item in warnings} == {"lint.pre_run_commands"}
 
 
-def test_flow_collection_reports_required_sections_and_retired_tables() -> None:
+def test_flow_collection_reports_required_sections_and_unknown_flows() -> None:
     audit = flow_schema.audit_flow_tables(
-        {"flows": {"simulate": {"default_target": "sim_fast"}}}, ("sim", "lint", "synth")
+        {"flows": {"simulate": {"default_target": "sim_fast"}}},
+        ("sim", "lint", "synth"),
+        flow_names=("sim", "lint", "synth"),
     )
 
     assert audit.health.fail_count > 0
-    assert any("[flows.simulate] is retired" in item.message for item in audit.findings)
+    assert any(
+        "[flows.simulate]: 'simulate' is not a discovered Flow" in item.message
+        for item in audit.findings
+    )
     missing = [item for item in audit.findings if item.check_id == "config.flow-section-missing"]
     assert {item.subject for item in missing} == {"sim", "lint", "synth"}
-
-
-def test_sim_rejects_removed_cache_knob() -> None:
-    removed_cache_knob = flow_schema.audit_flow_table("sim", {"keep_build_dir": True})
-
-    assert removed_cache_knob.health.fail_count > 0
 
 
 def test_empty_eda_configuration_is_valid() -> None:
@@ -333,7 +403,6 @@ def test_project_sandbox_accepts_project_fields() -> None:
             "dashboard": "invalid",
         },
         {"memory": " 8g ", "swap": "0"},
-        {"memory": {"default": "6g"}},
         {},
     ):
         assert project_schema.audit_sandbox_table({"sandbox": sandbox}).health.fail_count == 0, (
@@ -348,7 +417,8 @@ def test_project_sandbox_rejects_unparseable_memory_and_swap() -> None:
         ({"memory": "0"}, "unparseable"),
         ({"memory": "08g"}, "unparseable"),
         ({"memory": 8}, "is not a string"),
-        ({"memory": {"default": "0g"}}, "[sandbox].memory.default"),
+        ({"memory": {"default": "6g"}}, "is not a string"),
+        ({"memory": {"bogus": 1}}, "is not a string"),
         ({"swap": "lots"}, "unparseable"),
         ({"swap": "2 g"}, "unparseable"),
         ({"swap": "00"}, "unparseable"),
@@ -384,12 +454,6 @@ def test_project_sandbox_rejects_invalid_mask_paths() -> None:
 @pytest.mark.parametrize(
     ("data", "check_id", "fix"),
     [
-        ({"developer": {}}, "config.ignored-table", "delete [developer] from booley.toml"),
-        (
-            {"jobs": {"max_tickets": 0}},
-            "config.ignored-key",
-            "delete max_tickets from [jobs] in booley.toml",
-        ),
         *(
             (
                 {"sandbox": {"dashboard": value}},
@@ -397,7 +461,7 @@ def test_project_sandbox_rejects_invalid_mask_paths() -> None:
                 "delete dashboard from [sandbox] in booley.toml",
             )
             for value in (False, "invalid")
-        ),
+        )
     ],
 )
 def test_ignored_settings_warn_with_a_delete_fix(

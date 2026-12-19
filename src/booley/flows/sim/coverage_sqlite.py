@@ -72,7 +72,6 @@ from .coverage_record_types import (
     CoverageRecordStoreError,
     CoverageRecordSummary,
     CoverageSourceClosure,
-    LoadedCoverageRecord,
 )
 from .coverage_source_gaps import source_gap_paths
 from .record_reports import report_link_ancestor
@@ -638,7 +637,7 @@ def _validate_manifest_bytes(
             if expected_target is None
             else expected_target
         )
-        return doc, ref, decode_manifest(doc, [], target)
+        return doc, ref, decode_manifest(doc, target)
     except (CoverageRecordValidationError, CoverageRecordStoreError):
         raise
     except (ValueError, UnicodeError, BoundaryError) as exc:
@@ -1167,71 +1166,3 @@ def open_coverage_sqlite_query_bytes(
     return _open_validated_sqlite(
         _canonical_path(path), raw, expected_target, max_manifest_bytes=max_manifest_bytes
     )
-
-
-def hydrate_coverage_sqlite_record(query: SqliteCoveragePointQuery) -> LoadedCoverageRecord:
-    """Materialize a full ``LoadedCoverageRecord`` from an open SQLite query."""
-    conn = query._require_open()
-    meta = query.metadata
-    summary = meta.summary
-    assert summary is not None
-    hits_by_ord: dict[int, dict[str, int]] = {}
-    try:
-        for ord_id, run_id, hits in conn.execute(
-            "SELECT ordinal, run_id, hits FROM point_hits ORDER BY ordinal, run_id"
-        ):
-            hits_by_ord.setdefault(ord_id, {})[run_id] = hits
-        rows = conn.execute(f"{_POINT_SELECT} ORDER BY p.ordinal ASC").fetchall()
-    except sqlite3.Error as exc:
-        raise CoverageRecordStoreError(
-            "COV_POINT_FORMAT", f"SQLite hydration failed: {exc}"
-        ) from exc
-    points = tuple(_hydrate_one_point(r, hits_by_ord.get(int(str(r[0])), {})).point for r in rows)
-    record = CoverageRecord(
-        coverage_record_id=meta.coverage_record_id,
-        invocation=meta.invocation,
-        target=meta.target,
-        collector=meta.collector,
-        build=meta.build,
-        coverage_window=meta.coverage_window,
-        fingerprints=meta.fingerprints,
-        source_closure=meta.source_closure,
-        declared_tests=meta.declared_tests,
-        selected_tests=meta.selected_tests,
-        runs=meta.runs,
-        artifacts=meta.artifacts,
-        normalization=meta.normalization,
-        points=points,
-        rollups=meta.rollups,
-        collection=meta.collection,
-        findings=meta.findings,
-        evaluation=meta.evaluation,
-    )
-    return LoadedCoverageRecord(summary, record)
-
-
-def load_coverage_record(
-    path: Path,
-    expected_target: DurableTargetIdentity | None = None,
-    *,
-    max_manifest_bytes: int | None = None,
-) -> LoadedCoverageRecord:
-    """Validate, hydrate, and close one ``coverage.sqlite`` Coverage Record."""
-    with open_coverage_sqlite_query(
-        path, expected_target, max_manifest_bytes=max_manifest_bytes
-    ) as query:
-        return hydrate_coverage_sqlite_record(query)
-
-
-def load_coverage_record_bytes(
-    path: Path,
-    raw: bytes,
-    expected_target: DurableTargetIdentity | None = None,
-    *,
-    max_manifest_bytes: int | None = None,
-) -> LoadedCoverageRecord:
-    """Validate, hydrate, and close one ``coverage.sqlite`` Coverage Record from bytes."""
-    with open_coverage_sqlite_query_bytes(
-        path, raw, expected_target, max_manifest_bytes=max_manifest_bytes
-    ) as query:
-        return hydrate_coverage_sqlite_record(query)

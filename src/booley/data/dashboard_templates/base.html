@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }}</title>
+<link rel="stylesheet" href="/assets/dashboard.css">
+{% for href in extra_stylesheets | default(()) -%}
+<link rel="stylesheet" href="{{ href }}">
+{% endfor -%}
+<script src="/assets/theme.js"></script>
+{% for src in extra_scripts | default(()) -%}
+<script src="{{ src }}" defer></script>
+{% endfor -%}
+</head>
+<body>
+<header class="topbar"><div class="topbar-inner"><div class="topbar-row">
+{% block topbar_left %}{% endblock -%}
+<div class="topbar-actions"><button id="theme-toggle" type="button" data-theme-toggle aria-label="Switch to light theme" title="Switch to light theme">Light</button>{% for label, href in actions | default(()) %}<a class="btn" href="{{ href }}">{{ label }}</a>{% endfor %}</div>
+</div></div></header>
+<main{% if main_class | default('') %} class="{{ main_class }}"{% endif %}>
+{% block main %}{% endblock -%}
+</main>
+</body>
+</html>

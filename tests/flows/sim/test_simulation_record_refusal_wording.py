@@ -141,7 +141,7 @@ def test_projection_publication_refuses_a_foreign_outcome() -> None:
 
 
 def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Private seams: the public read (read_coverage_record) rejects a tampered
+    # Private seams: the public read (open_coverage_point_query) rejects a tampered
     # projection, pointer or manifest earlier, through hash and schema checks,
     # so these branches are reachable only by calling _reference_projection with
     # facts that disagree.

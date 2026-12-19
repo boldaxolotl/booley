@@ -38,7 +38,7 @@ from booley.config.feature_flags import (
     feature_enabled,
     readable_features,
 )
-from booley.config.retired import RetiredConfigError, refuse_retired_config
+from booley.config.flow_enablement import RetiredConfigError
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.egress_modes import EGRESS_MODES
@@ -656,7 +656,12 @@ def _add_auth_subparser(sub) -> None:
 def _add_report_mode_arguments(doctor_p) -> None:
     """Add Doctor's output modes."""
     output = doctor_p.add_mutually_exclusive_group()
-    output.add_argument("--verbose", "-v", action="store_true")
+    output.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Show extra detail that the default report omits",
+    )
     output.add_argument(
         "--concise",
         action="store_true",
@@ -682,7 +687,7 @@ def _add_doctor_subparser(sub) -> None:
     """Add setup and environment diagnostics."""
     doctor_p = sub.add_parser(
         "doctor",
-        help="Run setup and environment health checks [may invoke provider probe]",
+        help="Run setup and environment health checks",
         description="Check setup and environment health. Deep checks may invoke a Specialist provider authorization and memory probe unless skipped.",
     )
     _add_report_mode_arguments(doctor_p)
@@ -792,7 +797,7 @@ def _add_init_subparser(sub) -> None:
     init_p.add_argument(
         "--fix-line-endings",
         action="store_true",
-        help="Compatibility option; clean CRLF checkouts are repaired automatically",
+        help=argparse.SUPPRESS,  # accepted for compatibility; repair is automatic
     )
     init_p.add_argument(
         "--seed",
@@ -2471,14 +2476,6 @@ def _dispatch_main() -> int:
     if binding is ProjectBinding.REQUIRED:
         assert project_root is not None, "a REQUIRED command resolves a Project Root"
         _require_command_project(command, project_root)
-    # Doctor reports retired config as a FAIL; upgrade and session open the
-    # Developer Agent chat where booley-heal removes it. Flows and MCP tools refuse.
-    exempt = (
-        command in {*_DOCTOR_COMMANDS, "upgrade", "session"}
-        or binding is ProjectBinding.INDEPENDENT
-    )
-    if project_root is not None and not exempt:
-        refuse_retired_config(project_root)
     if project_root is not None and binding is not ProjectBinding.INDEPENDENT:
         _refuse_gated_command(command, project_root)
 

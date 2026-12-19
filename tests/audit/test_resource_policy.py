@@ -62,11 +62,11 @@ def test_format_memory() -> None:
         assert resource_policy.format_memory(byte_count) == expected, byte_count
 
 
-def test_configured_sandbox_memory_accepts_current_and_legacy_shapes() -> None:
+def test_configured_sandbox_memory_reads_string_only() -> None:
     assert resource_policy.configured_sandbox_memory({"sandbox": {"memory": " 8g "}}) == "8g"
     assert (
         resource_policy.configured_sandbox_memory({"sandbox": {"memory": {"default": "12g"}}})
-        == "12g"
+        == ""
     )
     assert resource_policy.configured_sandbox_memory({"sandbox": "invalid"}) == ""
 

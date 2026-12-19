@@ -36,6 +36,7 @@ from booley.harness.review_support import (
     resolve_base_of,
     resolve_commit,
     run_reviewer,
+    stored_runs_of,
 )
 from booley.review.declared_reviews import review_rules_changes
 from booley.review.review_report import markdown_report, terminal_report
@@ -49,14 +50,13 @@ from booley.review.review_run import (
     ReviewResult,
     VerifiedReview,
     VerifyFacts,
+    deciding_run,
     exit_code_of,
-    load_review_runs,
     new_run_id,
     open_finding_ids,
     plan_reviews,
     review_declarations,
     review_declarations_of,
-    reviewed_by,
     store_review_run,
     verify_document,
 )
@@ -77,13 +77,6 @@ def _is_ancestor(project_root: Path, commit: str, descendant: str) -> bool:
     return True
 
 
-def _runs_of(main: Path, commit: str) -> list[tuple[Path, dict[str, Any]]]:
-    try:
-        return load_review_runs(main, commit)
-    except ValueError as exc:
-        raise ReviewRefusedError(str(exc)) from exc
-
-
 def _history(project_root: Path, main: Path, sha: str) -> list[dict[str, Any]]:
     """Every stored run of *sha* or an ancestor, by commit folder."""
     folder = booley_dir_parts.REVIEW_RUNS.under(main)
@@ -92,7 +85,7 @@ def _history(project_root: Path, main: Path, sha: str) -> list[dict[str, Any]]:
         document
         for name in names
         if _COMMIT_NAME.fullmatch(name) and _is_ancestor(project_root, name, sha)
-        for _, document in _runs_of(main, name)
+        for _, document in stored_runs_of(main, name)
     ]
 
 
@@ -314,22 +307,23 @@ def _print_report(chain: list[dict[str, Any]], stored: Path, *, as_json: bool) -
 
 
 def review_status(project_root: Path, request: ReviewRequest) -> int:
-    """Print whether ``<sha>`` is a Reviewed Commit; exit 0 when it is, 1 when it is not."""
+    """Print whether ``<sha>`` is a Reviewed Commit; exit 0 when it is, 1 when it is not.
+
+    The commit's latest Review Run decides and is named, with its Review Report.
+    """
     sha = resolve_commit(project_root, request.revision)
-    runs = [
-        document
-        for _, document in _runs_of(BooleyPaths.for_checkout(project_root).common_dir, sha)
-    ]
-    reviewer = reviewed_by(runs)
+    main = BooleyPaths.for_checkout(project_root).common_dir
+    decided = deciding_run(stored_runs_of(main, sha))
     short = sha[:_SHORT]
-    if reviewer is not None:
-        print(f"{short}: Reviewed ({reviewer['kind']} Review Run {reviewer['run_id']})")
-        return 0
-    if not runs:
-        reason = "no Review Run"
-    elif latest := [run for run in runs if run["kind"] != DISCOVERY_KIND]:
-        reason = f"latest verify Review Run {latest[-1]['run_id']} is {latest[-1]['outcome']}"
-    else:
-        reason = "no Review Run leaves nothing open"
-    print(f"{short}: not Reviewed ({reason})")
-    return 1
+    if decided is None:
+        print(f"{short}: not Reviewed (no Review Run)")
+        return 1
+    path, run, verdict = decided
+    named = f"{run['kind']} Review Run {run['run_id']}"
+    said = (
+        f"Reviewed ({named})" if verdict else f"not Reviewed (latest {named} is {run['outcome']})"
+    )
+    print(f"{short}: {said}")
+    if (report := path.with_suffix(".md")).is_file():
+        print(f"Review Report: {report}")
+    return 0 if verdict else 1

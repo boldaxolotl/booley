@@ -126,6 +126,7 @@ def _write_review(
         "schema_version": SCHEMA_VERSION,
         "kind": DISCOVERY_KIND,
         "run_id": run_id,
+        "finished_at": "2026-12-19T00:00:00Z",
         "commit": commit,
         "outcome": outcome,
         "reviews": [],
@@ -299,6 +300,7 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
     anc = _commit(world.wt, "a.sv", b"module a; endmodule\n", "anc")
     head = _commit(world.wt, "b.sv", b"module b; endmodule\n", "head")
     _write_review(world.booley, pre_base, "r0", PASS)
+    _write_review(world.booley, head, "r-a-pass", PASS)
     _write_review(world.booley, head, "r-open", OPEN, older=True)
     _write_review(world.booley, head, "r-err", ERROR)
 
@@ -309,7 +311,7 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         # Unparsable booley.toml -> omitted
         (world.wt / ".booley" / "config" / "booley.toml").write_bytes(b"[broken\n")
         assert "review" not in _snapshot(client, world.wt)["header"]
-        # Flag on, but only pre-base or non-passing runs if anc run removed
+        # Flag on, but HEAD's latest run is open and only pre-base runs are clean
         (world.wt / ".booley" / "config" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
         anc_md.with_suffix(".json").unlink()
         assert "review" not in _snapshot(client, world.wt)["header"]
@@ -318,7 +320,10 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         (world.booley / "common" / "reviews" / head / "r-bad.json").write_bytes(b"{bad json")
         review = _snapshot(client, world.wt)["header"].get("review")
         assert review is not None, "review status missing from header"
-        assert (review["text"], review["state"]) == (f"Reviewed {anc[:7]}", "reviewed")
+        assert (review["text"], review["state"]) == (
+            f"Reviewed {anc[:7]} (discovery Review Run r2)",
+            "reviewed",
+        )
         parsed = urlparse(review["report_url"])
         assert parsed.path == "/report"
         assert parse_qs(parsed.query) == {
@@ -330,6 +335,25 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         anc_md.unlink()
         review_no_md = _snapshot(client, world.wt)["header"]["review"]
         assert review_no_md["report_url"] is None
+
+
+def test_reviewed_commit_links_the_run_that_finished_last(world, monkeypatch):
+    """#7928: not the last file decides; a run with an unorderable time is not Reviewed."""
+    anc = _commit(world.wt, "a.sv", b"module a; endmodule\n", "anc")
+    head = _commit(world.wt, "b.sv", b"module b; endmodule\n", "head")
+    slow = _write_review(world.booley, anc, "r-a-slow", PASS)
+    quick = _write_review(world.booley, anc, "r-b-quick", OPEN).with_suffix(".json")
+    quick.write_bytes(quick.read_bytes().replace(b"2026-12-19", b"2026-12-18"))
+    _write_review(world.booley, head, "r-a", PASS)
+    bad = _write_review(world.booley, head, "r-b", PASS).with_suffix(".json")
+    bad.write_bytes(bad.read_bytes().replace(b'"2026-12-19T00:00:00Z"', b"null"))
+    (world.wt / ".booley" / "config" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
+
+    with _client(world, monkeypatch) as client:
+        review = _snapshot(client, world.wt)["header"]["review"]
+
+    assert review["text"] == f"Reviewed {anc[:7]} (discovery Review Run r-a-slow)"
+    assert parse_qs(urlparse(review["report_url"]).query)["report"] == [str(slow.resolve())]
 
 
 def _css_block(css: str, selector: str) -> str:
@@ -362,6 +386,7 @@ def _assert_markdown_report_css(css: str) -> None:
 
 
 def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeypatch):
+    git(world.wt, "checkout", "-q", "-b", "booley/wt's")
     wt_head = _commit_metrics(world.wt, REVIEW_FLAG_TOML)
     other_head = _commit_metrics(world.other)
     digest = "a" * 64
@@ -403,6 +428,7 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
         for fragment in (
             "/assets/dashboard.css",
             "Back to Dashboard",
+            "booley/wt&#39;s",
             '<article class="card markdown-body">',
             "<h1>Heading One</h1>",
             "<h2>Subheading</h2>",
@@ -555,7 +581,9 @@ def test_dashboard_status_and_jobs_in_linked_worktree(
     def _check_status(wt: Path) -> None:
         statuses = (stored_measurement_status(wt), read_measurement_status(wt, (), 0.0))
         assert [s.text for s in statuses if s] == [f"Measured {short}"] * 2
-        assert (rev := read_review_status(wt)) is not None and rev.text == f"Reviewed {short}"
+        assert (
+            rev := read_review_status(wt)
+        ) is not None and rev.text == f"Reviewed {short} (discovery Review Run r-pass)"
 
     _check_status(world.wt)
     (world.booley / "config" / "metrics.toml").write_bytes(METRICS_TOML)

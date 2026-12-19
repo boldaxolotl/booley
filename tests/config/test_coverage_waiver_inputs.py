@@ -35,6 +35,7 @@ def test_parse_optional_and_valid_coverage_waiver_config() -> None:
     ("config", "message"),
     [
         ({"coverage": []}, "coverage must be a mapping"),
+        ({"coverage": {"bogus": 1}}, r"\[coverage\] has unknown key\(s\): bogus"),
         ({"coverage": {"waivers": []}}, "requires anchor and directory"),
         (_waivers(anchor="rtl_repository"), "requires anchor and directory"),
         (
