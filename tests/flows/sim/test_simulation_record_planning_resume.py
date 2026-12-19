@@ -249,10 +249,6 @@ def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path, via_bat
     }
     replanned = create_simulation_record_plan(finalize_manifest(document))
     simulation = store.root.parent / "simulation.json"
-    envelope = json.loads(simulation.read_bytes())
-    # The checkpoint was first written inside a v4 envelope.
-    envelope |= {"$schema": "booley.simulation-projection/v4", "simulation_record_manifest": {}}
-    atomic_write_json(simulation, envelope)
 
     for number, ran in ((2, 2), (3, 0)):
         executor = _NoEdaExecutor()

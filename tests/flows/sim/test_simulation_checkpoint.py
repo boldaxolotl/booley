@@ -722,7 +722,9 @@ def test_checkpoint_decode_and_projection_guards(
         "complete": True,
         "checkpoint": {"$schema": "bad"},
     }
-    with pytest.raises(ValueError, match="checkpoint schema is invalid"):
+    with pytest.raises(
+        ValueError, match=r"unsupported Simulation projection checkpoint \$schema 'bad'"
+    ):
         projection.decode_simulation_projection(valid_proj, coverage_expected=False)
     uni = tmp_path / "uni.json"
     record_reports.write_simulation_record_json(uni, {"label": "αβγ"})
@@ -867,15 +869,15 @@ def _assert_required_evidence_and_diagnostics_retained(
 
 
 def test_publish_new_refuses_a_complete_checkpoint_free_v4_file(tmp_path: Path) -> None:
-    """A complete Booley 0.5 projection has no checkpoint: it is refused and left untouched."""
+    """A complete checkpoint-free projection or unsupported v4 file is refused and left untouched."""
     checkout, inv = tmp_path / "w/repo", tmp_path / "w/reports/sim/1"
     manifest = support._manifest_for(("only",))
     sim_json = _sim_path(inv, manifest)
     req = _req(checkout, inv, manifest)
 
     coordinator.SimulationRecord(support._NoEdaExecutor()).run(req)
-    legacy_complete = {
-        "$schema": "booley.simulation-projection/v4",
+    checkpoint_free_v5 = {
+        "$schema": "booley.simulation-projection/v5",
         "flow": "sim",
         "mode": "simulate",
         "target": "sim",
@@ -885,10 +887,9 @@ def test_publish_new_refuses_a_complete_checkpoint_free_v4_file(tmp_path: Path) 
         "tests": [{"name": "only", "passed": True}],
         "test_runs": [{"test_run_id": "tr-1", "grade": "pass"}],
         "simulation_record_id": manifest.document["simulation_record_id"],
-        "simulation_record_manifest": {},
         "complete": True,
     }
-    sim_json.write_bytes((json.dumps(legacy_complete) + "\n").encode("utf-8"))
+    sim_json.write_bytes((json.dumps(checkpoint_free_v5) + "\n").encode("utf-8"))
     with pytest.raises(codec.SimulationRecordIntegrityError, match="no versioned checkpoint"):
         coordinator.SimulationRecord(support._NoEdaExecutor()).run(req)
 
@@ -896,6 +897,14 @@ def test_publish_new_refuses_a_complete_checkpoint_free_v4_file(tmp_path: Path) 
     with pytest.raises(codec.SimulationRecordIntegrityError, match="no versioned checkpoint"):
         coordinator.SimulationRecord().publish_new(req)
     assert sim_json.read_bytes() == raw
+
+    v4_doc = {**checkpoint_free_v5, "$schema": "booley.simulation-projection/v4"}
+    sim_json.write_bytes((json.dumps(v4_doc) + "\n").encode("utf-8"))
+    with pytest.raises(
+        codec.SimulationRecordIntegrityError,
+        match=r"unsupported simulation\.json \$schema 'booley\.simulation-projection/v4'",
+    ):
+        coordinator.SimulationRecord().publish_new(req)
 
     # An elab_only simulation.json must be rejected by publish_new.
     sim_json.write_bytes(
@@ -1001,7 +1010,6 @@ def _assert_probe_elab_only_and_invalid_paths(
         assert cp_mod.probe_simulation_checkpoint(tmp_path / "absent.json") is None
         for name, payload in (
             ("complete_v5.json", {"$schema": "booley.simulation-projection/v5", "complete": True}),
-            ("complete_v4.json", {"$schema": "booley.simulation-projection/v4", "complete": True}),
             ("elab.json", {"flow": "sim", "mode": "elab_only", "target": "sim", "passed": True}),
             (
                 "elab_standalone.json",
@@ -1033,14 +1041,15 @@ def _assert_probe_elab_only_and_invalid_paths(
         with pytest.raises(codec.SimulationRecordIntegrityError):
             cp_mod.probe_simulation_checkpoint(bad_path)
 
-    retired = tmp_path / "retired_v3.json"
-    retired.write_bytes(
-        json.dumps({"$schema": "booley.simulation-projection/v3", "complete": True}).encode(
-            "utf-8"
-        )
-    )
-    with pytest.raises(codec.OlderBooleyRecordError):
-        cp_mod.probe_simulation_checkpoint(retired)
+    for version in ("v3", "v4"):
+        retired = tmp_path / f"retired_{version}.json"
+        schema = f"booley.simulation-projection/{version}"
+        retired.write_bytes(json.dumps({"$schema": schema, "complete": True}).encode("utf-8"))
+        with pytest.raises(
+            codec.SimulationRecordIntegrityError,
+            match=rf"unsupported simulation\.json \$schema '{schema}'",
+        ):
+            cp_mod.probe_simulation_checkpoint(retired)
 
 
 def test_checkpoint_writer_ceiling_rollback_and_incomplete_acceptance_projection(

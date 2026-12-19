@@ -13,11 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from booley.flows.sim.record_files import read_bounded
-from booley.flows.sim.record_layout import (
-    RECORD_DIRECTORY,
-    refuse_older_manifest_path,
-    refuse_older_target_directory,
-)
+from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.sim.record_reports import report_link_ancestor
 
 from .checkpoint import (
@@ -50,10 +46,8 @@ def collect_pre_sim_firings(*simulation_reports: Path) -> tuple[PreSimFiring, ..
 @reads_simulation_record_documents
 def _report_firings(report: Path) -> list[PreSimFiring]:
     """The firings of every attempt the checkpoint at *report* counts."""
-    refuse_older_manifest_path(report)
     if report.name != "simulation.json":
         raise SimulationRecordIntegrityError("expected a Target's simulation.json")
-    refuse_older_target_directory(report.parent)
     recovery = recover_simulation_checkpoint(report)
     return [
         firing
