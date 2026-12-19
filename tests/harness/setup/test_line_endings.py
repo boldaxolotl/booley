@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.host_shell import quote_arg
 from booley.harness.setup import line_endings
 from booley.harness.setup.line_endings import (
     LineEndingActionKind,
@@ -950,7 +951,7 @@ def test_stale_index_reset_failure_recovery_advice_is_path_scoped(
     refresh = _action(report, LineEndingActionKind.REFRESH_INDEX)
     detail = refresh.detail or ""
     assert refresh.state is LineEndingActionState.FAILED
-    assert "--literal-pathspecs reset HEAD -- a.v" in detail
+    assert f"--literal-pathspecs reset HEAD -- {quote_arg('a.v')}" in detail
     assert "b.v" not in detail
 
 
