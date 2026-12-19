@@ -2,8 +2,7 @@
 
 Extracted from ``init_cmd.py`` (Single Responsibility): reconciles Project line
 endings and worktree Git configuration (``gc.worktreePruneExpire``,
-``worktree.useRelativePaths``). The ``project_git_hooks`` step lives in
-``project_git_hook_reconcile``. Steps are named by their record key, never by a
+``worktree.useRelativePaths``). Steps are named by their record key, never by a
 display number — the banner numbers are allocated at print time from the steps
 that actually run (see :meth:`InitContext.step_banner`), so a hardcoded display
 number in a comment drifts the moment a step is added or skipped (fpu F-12).
@@ -106,10 +105,6 @@ def _render_line_ending_action(action: LineEndingActionResult) -> None:
         and not action.count
     ):
         return
-    if action.reason is LineEndingRefusalReason.NOT_LINE_ENDING_ONLY:
-        # Some files were already normalized, so "would leave untouched" would be false.
-        warn(action.detail or "left tracked files untouched")
-        return
     lines = _ACTION_LINES.get((action.state, action.kind))
     if lines is not None:
         if (
@@ -121,12 +116,7 @@ def _render_line_ending_action(action: LineEndingActionResult) -> None:
         for emit, template in lines:
             emit(template.format(count=action.count))
     elif action.detail:
-        prefix = (
-            "would leave tracked files untouched: "
-            if action.state is LineEndingActionState.REFUSED
-            else ""
-        )
-        warn(f"{prefix}{action.detail}")
+        warn(action.detail)
 
 
 def _unreadable_line_ending_detail(
@@ -180,6 +170,8 @@ def _line_ending_result_detail(report: RepositoryLineEndingReport) -> str:
         )
         if refused.reason is LineEndingRefusalReason.DIRTY_TREE:
             detail = "dirty tree"
+        elif refused.reason is LineEndingRefusalReason.CUSTOM_FILTER:
+            detail = "custom Git filter"
         return detail
     observation_detail = _unsafe_line_ending_observation_detail(report)
     if observation_detail:
@@ -219,11 +211,12 @@ def _step_line_endings(
     booley_dir: Path | None = None,
     *,
     clean_baseline: Mapping[Path, bool | None] | None = None,
-) -> None:
+) -> bool:
     """Render the shared line-ending report for Project Initialization.
 
     ``clean_baseline`` is the per-repository cleanliness sampled before init
     wrote any files in the Booley Directory, so Booley's own earlier edits do not block repair.
+    Returns whether any repository attempted tracked-file normalization.
     """
     ctx.step_banner("line endings")
     mode = _line_ending_mode(ctx)
@@ -233,7 +226,7 @@ def _step_line_endings(
     if report.status is LineEndingStatus.NOT_APPLICABLE:
         skip("Project Root is not a git repo — line-endings check skipped")
         ctx.record("line_endings", "skip", "not a git repo")
-        return
+        return False
     details: list[str] = []
     for repository_report in report.repositories:
         detail = _render_repository_line_endings(repository_report)
@@ -244,6 +237,12 @@ def _step_line_endings(
         warn(f"could not inspect {display}: {failure.detail}")
         details.append(f"{failure.role}: {failure.detail}")
     _record_line_ending_summary(ctx, report, details, mode)
+    return any(
+        action.kind is LineEndingActionKind.NORMALIZE_FILES
+        and action.state in (LineEndingActionState.COMPLETED, LineEndingActionState.FAILED)
+        for repository_report in report.repositories
+        for action in repository_report.actions
+    )
 
 
 def _render_repository_line_endings(report: RepositoryLineEndingReport) -> str | None:

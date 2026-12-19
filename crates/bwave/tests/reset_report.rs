@@ -647,3 +647,33 @@ fn deassert_time_does_not_saturate_for_large_ticks() {
     assert_eq!(json["reset"]["deassert_tick"], 200000000000000000u64);
     assert_eq!(json["reset"]["deassert_time"], "20000000000000000000fs");
 }
+
+/// Stderr lines a text query prints fail the run when stderr is unwritable;
+/// lines shown in both output modes are dropped instead.
+#[cfg(target_os = "linux")]
+#[test]
+fn unwritable_stderr_keeps_each_exit_code() {
+    let (_dir, fst) = store(&[("data", 1)], &[(0, "0 data")], 30);
+    let full = || {
+        std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    for (args, code) in [
+        (&["-s", "data"][..], 101),
+        (&["-s", "data", "--async"], 101),
+        (&["-s", "[oops", "--format", "json"], 101),
+        (&["-s", "data", "-s", "nomatch", "--format", "json"], 0),
+        (&["-s", "nomatch", "--format", "json"], 2),
+    ] {
+        let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args(["signal", &fst])
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(full())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{args:?}");
+    }
+}

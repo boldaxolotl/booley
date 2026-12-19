@@ -1,6 +1,6 @@
 //! JSON envelope + per-command data shapes for `--format json`.
 //!
-//! Every JSON emission goes through `emit_json`, which wraps a typed
+//! Every JSON emission goes through `write_json`, which wraps a typed
 //! payload in the canonical `{$schema, command, data, warnings}` envelope.
 //! The schema URL is pinned to the release tag; the schema itself lives at
 //! `schema/bwave.json` and is served by the `bwave schema` subcommand.
@@ -134,10 +134,7 @@ pub fn emit_clock_json<T: Serialize>(
     clock_stopped: Vec<crate::clock::StoppedRange>,
     reset: Option<crate::reset::ResetReport>,
 ) {
-    let env = JsonEnvelope {
-        schema: SCHEMA_URL,
-        command,
-        data,
+    let meta = EnvelopeMeta {
         warnings,
         clock_regularity,
         clock_stopped,
@@ -145,9 +142,36 @@ pub fn emit_clock_json<T: Serialize>(
     };
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let _ = serde_json::to_writer_pretty(&mut out, &env);
-    let _ = writeln!(out);
+    let _ = write_json(&mut out, command, data, meta);
     let _ = out.flush();
+}
+
+/// The envelope fields besides `command` and `data`.
+pub struct EnvelopeMeta {
+    pub warnings: Vec<String>,
+    pub clock_regularity: Option<crate::clock::ClockVerdict>,
+    pub clock_stopped: Vec<crate::clock::StoppedRange>,
+    pub reset: Option<crate::reset::ResetReport>,
+}
+
+/// Write the envelope to `out`: pretty-printed JSON and a trailing newline.
+pub fn write_json<W: Write + ?Sized, T: Serialize>(
+    out: &mut W,
+    command: &str,
+    data: T,
+    meta: EnvelopeMeta,
+) -> io::Result<()> {
+    let env = JsonEnvelope {
+        schema: SCHEMA_URL,
+        command,
+        data,
+        warnings: meta.warnings,
+        clock_regularity: meta.clock_regularity,
+        clock_stopped: meta.clock_stopped,
+        reset: meta.reset,
+    };
+    serde_json::to_writer_pretty(&mut *out, &env)?;
+    writeln!(out)
 }
 
 // -- Per-command data shapes ----------------------------------------

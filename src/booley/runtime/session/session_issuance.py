@@ -11,7 +11,7 @@ import re
 import stat
 import tempfile
 import tomllib
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import NoReturn
@@ -67,7 +67,6 @@ from booley.runtime.incontainer_git_identity import (
 )
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
-from booley.runtime.session import legacy_spec_file
 from booley.runtime.session.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy_with_status
 
@@ -695,7 +694,6 @@ def issue(
     """
     project = request.project_root.resolve(strict=True)
     reject_external_booley_dir(project)
-    v5_spec_digest = _prior_v5_spec_digest(project)
     try:
         with eda_requirements.lease_requirements(
             project, vivado_enabled=flow_enabled("fpga", project)
@@ -716,8 +714,6 @@ def issue(
             issuance = _persist_prepared(project, prepared, requirements=requirements)
     except (BooleyLayoutError, FlowConfigError, eda_requirements.SessionRequirementsError) as exc:
         raise RuntimeSpecError(str(exc)) from exc
-    if v5_spec_digest is not None:
-        legacy_spec_file.remove_v5_spec_file(project, v5_spec_digest)
     return IssuedSandbox(issuance, _mounts(sources))
 
 
@@ -1114,34 +1110,16 @@ def _issuance(
     )
 
 
-def expected_vivado_mount(installation: authority.Installation) -> str:
-    """Fixed read-only bind for the built-in Vivado policy."""
-    return f"source={installation.source},target={CONTAINER_TARGET},type=bind,readonly"
-
-
-def expected_t3_policy_mount(policy_sha256: str) -> str:
-    """Read-only bind of the Sandbox's digest-addressed T3 Code policy over the image's own."""
-    source = docker_mount_path(t3_policy_file(policy_sha256))
-    return f"source={source},target={T3_POLICY_TARGET},type=bind,readonly"
-
-
-def _require_t3_policy_mount(mounts: list[str], policy_sha256: str) -> None:
-    """Require the read-only digest-addressed policy bind."""
-    _require_exact_readonly_mount(mounts, expected_t3_policy_mount(policy_sha256))
-
-
-def _writable_bind_sources(mounts: list[str]) -> list[Path]:
+def _writable_bind_sources(bind_mounts: Sequence[sandbox_spec.BindMount]) -> list[Path]:
     sources: list[Path] = []
-    for raw in mounts:
-        parsed = _mount_fields(raw)
-        if parsed.get("type") != "bind" or (
-            raw.endswith(",readonly") and "readonly=false" not in raw
-        ):
+    for bind in bind_mounts:
+        if bind.readonly:
             continue
-        source = parsed.get("source", "")
-        host = host_path_from_docker_mount(source)
+        host = host_path_from_docker_mount(bind.source)
         if host is None:
-            raise RuntimeSpecError(f"writable bind source has no native host mapping: {source}")
+            raise RuntimeSpecError(
+                f"writable bind source has no native host mapping: {bind.source}"
+            )
         sources.append(host)
     return sources
 
@@ -1162,7 +1140,9 @@ def _pin_git_identity(
     return replace(spec, env={**spec.env, **_project_identity_environment(project_data)})
 
 
-def _validate_seed_targets(mounts: list[str], record: dict[str, str]) -> None:
+def _validate_seed_targets(
+    bind_mounts: Sequence[sandbox_spec.BindMount], record: Mapping[str, str]
+) -> None:
     """Refuse any bind mount under ``AGENT_HOME`` except host skills and Codex's API-key seed."""
     codex_token_allowed = auth_token.APP_CODEX in record and auth_token.uses_stored_credential(
         auth_token.APP_CODEX, record[auth_token.APP_CODEX]
@@ -1170,11 +1150,8 @@ def _validate_seed_targets(mounts: list[str], record: dict[str, str]) -> None:
     codex_token_target = sandbox_spec.APP_TOKEN_SEED_TARGET[auth_token.APP_CODEX]
     skills_prefix = f"{sandbox_spec.HOST_SKILLS_SIDECAR}/"
     home_prefix = f"{sandbox_spec.AGENT_HOME}/"
-    for raw in mounts:
-        fields = _mount_fields(raw)
-        if fields.get("type") != "bind":
-            continue
-        target = fields.get("target", "")
+    for bind in bind_mounts:
+        target = _norm_target(bind.target)
         if target != sandbox_spec.AGENT_HOME and not target.startswith(home_prefix):
             continue
         if target.startswith(skills_prefix):
@@ -1186,58 +1163,51 @@ def _validate_seed_targets(mounts: list[str], record: dict[str, str]) -> None:
         )
 
 
-def _validate_overlaps(mounts: list[str]) -> None:
-    for raw in mounts:
-        target = _mount_target(raw)
+def _validate_overlaps(
+    mounts: Iterable[sandbox_spec.BindMount | sandbox_spec.VolumeMount],
+) -> None:
+    for mount in mounts:
+        target = _norm_target(mount.target)
         if target.startswith(f"{CONTAINER_TARGET}/"):
             raise RuntimeSpecError(f"mount overlaps protected target: {target}")
 
 
-def _validate_mount_surfaces(mounts: list[str]) -> None:
+def _validate_mount_surfaces(spec: sandbox_spec.SandboxSpec) -> None:
     """Reject broad authority mounts and writable host binds outside fixed state."""
     writable_targets = {PROJECT_DATA_MOUNT_PATH}
     forbidden = {"/", "/var/run/docker.sock", "/run/docker.sock", "/root", "/home"}
-    for raw in mounts:
-        fields = _mount_fields(raw)
-        target = fields.get("target", "")
-        kind = fields.get("type")
+    for mount in (*spec.bind_mounts, *spec.volume_mounts):
+        target = _norm_target(mount.target)
         if target in forbidden or target.startswith("/root/"):
             raise RuntimeSpecError(
                 f"issued Sandbox spec exposes forbidden host authority: {target}"
             )
-        if kind == "bind" and target not in writable_targets and not raw.endswith(",readonly"):
+    # Precondition: _validate_workspace_and_targets already verified bind_mounts[0] is /work.
+    for bind in spec.bind_mounts[1:]:
+        target = _norm_target(bind.target)
+        if not bind.readonly and target not in writable_targets:
             raise RuntimeSpecError(f"host bind must be read-only: {target}")
-        if "readonly=false" in raw:
-            raise RuntimeSpecError(f"host bind explicitly disables read-only policy: {target}")
 
 
-def _validate_bind_sources(mounts: list[str]) -> None:
+def _validate_bind_sources(bind_mounts: Sequence[sandbox_spec.BindMount]) -> None:
     """Reject an issued spec that Docker cannot instantiate on this host."""
-    for raw in mounts:
-        fields = _mount_fields(raw)
-        if fields.get("type") != "bind":
-            continue
-        source = fields.get("source", "")
-        target = fields.get("target", "")
-        if not source:
-            raise RuntimeSpecError(f"generated bind source for {target} is missing: {source!r}")
-        if not target:
-            raise RuntimeSpecError(f"generated bind target for {source} is missing: {target!r}")
-        host_path = host_path_from_docker_mount(source)
+    for bind in bind_mounts:
+        target = _norm_target(bind.target)
+        host_path = host_path_from_docker_mount(bind.source)
         if host_path is None:
             raise RuntimeSpecError(
-                f"generated bind source for {target} is unavailable: {source}: "
+                f"generated bind source for {target} is unavailable: {bind.source}: "
                 "Docker path has no native host mapping"
             )
         try:
             host_path.stat()
         except FileNotFoundError:
             raise RuntimeSpecError(
-                f"generated bind source for {target} is missing: {source}"
+                f"generated bind source for {target} is missing: {bind.source}"
             ) from None
         except OSError as exc:
             raise RuntimeSpecError(
-                f"generated bind source for {target} is unavailable: {source}: {exc}"
+                f"generated bind source for {target} is unavailable: {bind.source}: {exc}"
             ) from exc
 
 
@@ -1478,6 +1448,18 @@ class SandboxSpecSources:
             raise RuntimeSpecError(f"cannot build typed SandboxSpec: {exc}") from exc
 
 
+def _legacy_volume_clis(
+    volumes: Sequence[sandbox_spec.VolumeMount], project_id: str
+) -> frozenset[str]:
+    return frozenset(
+        app
+        for app, target in sandbox_spec.APP_STATE_DIR.items()
+        if (name := sandbox_spec.state_volume_name(app, project_id, "subscription", legacy=True))
+        is not None
+        and sandbox_spec.VolumeMount(name, target) in volumes
+    )
+
+
 def _legacy_subscription_clis(project_root: Path) -> frozenset[str]:
     """The CLIs that keep this Project's pre-shared ``-subscription`` state volume.
 
@@ -1489,18 +1471,15 @@ def _legacy_subscription_clis(project_root: Path) -> frozenset[str]:
         raw = stamp_store().read(str(root))
         if raw is None:
             return frozenset()
+        project_id = sandbox_spec.canonical_project_id(project_root)
         if raw.get("version") == STAMP_VERSION:
-            mounts = [
-                f"source={volume.source},target={volume.target},type=volume"
-                for volume in _issued_record_from_document(raw).spec.volume_mounts
-            ]
-        else:
-            mounts = _v5_spec_mounts(raw, root)
+            return _legacy_volume_clis(
+                _issued_record_from_document(raw).spec.volume_mounts, project_id
+            )
+        mounts = _v5_spec_mounts(raw, root)
     except RuntimeSpecError:
         return frozenset()
-    return sandbox_spec.legacy_subscription_clis(
-        mounts, sandbox_spec.canonical_project_id(project_root)
-    )
+    return sandbox_spec.legacy_subscription_clis(mounts, project_id)
 
 
 def _v5_spec_file_digest(record: Mapping[str, object]) -> str | None:
@@ -1513,15 +1492,6 @@ def _v5_spec_file_digest(record: Mapping[str, object]) -> str | None:
     ):
         return None
     return digest
-
-
-def _prior_v5_spec_digest(project: Path) -> str | None:
-    """The spec-file digest of the Project's version-5 record, before issuance replaces it."""
-    try:
-        record = stamp_store().read(str(project))
-    except RuntimeSpecError:
-        return None
-    return None if record is None else _v5_spec_file_digest(record)
 
 
 def _v5_spec_mounts(record: Mapping[str, object], project: Path) -> list[str]:
@@ -1728,83 +1698,72 @@ def _require_project_data_source(source: str | None) -> Path:
     return Path(source)
 
 
-def _require_project_data_mount(mounts: list[str], source: str | None, project_root: Path) -> None:
+def _require_project_data_mount(
+    spec: sandbox_spec.SandboxSpec, source: str | None, project_root: Path
+) -> None:
     project = _require_project_data_source(source)
     canonical = _validate_project_data_bind_source(project_root, project)
     if canonical != project:
         raise RuntimeSpecError("issued Booley Directory mount source is no longer canonical")
-    expected = f"source={docker_mount_path(project)},target={PROJECT_DATA_MOUNT_PATH},type=bind"
-    matches = [item for item in mounts if _mount_target(item) == PROJECT_DATA_MOUNT_PATH]
+    expected = sandbox_spec.BindMount(docker_mount_path(project), PROJECT_DATA_MOUNT_PATH, False)
+    matches = [
+        mount
+        for mount in (*spec.bind_mounts, *spec.volume_mounts)
+        if _norm_target(mount.target) == PROJECT_DATA_MOUNT_PATH
+    ]
     if matches != [expected]:
         raise RuntimeSpecError("Booley Directory target must have one exact host-authorized bind")
 
 
-def _validate_state_volume(mounts: list[str], record: dict[str, str], project: Path) -> None:
+def _validate_state_volume(spec: sandbox_spec.SandboxSpec, project: Path) -> None:
     """One state volume per allowed CLI, in record order, then T3 Code's when any is allowed.
 
     No other volume is mounted, and nothing else at or under a state dir.
     """
     project_id = sandbox_spec.canonical_project_id(project)
-    legacy = sandbox_spec.legacy_subscription_clis(mounts, project_id)
-    expected = [
-        str(sandbox_spec.state_volume_mount(cli, project_id, policy, legacy=cli in legacy))
-        for cli, policy in record.items()
-    ]
-    targets = {
+    legacy = _legacy_volume_clis(spec.volume_mounts, project_id)
+    expected: list[sandbox_spec.VolumeMount] = []
+    for cli, policy in spec.cli_policies.items():
+        name = sandbox_spec.state_volume_name(cli, project_id, policy, legacy=cli in legacy)
+        target = sandbox_spec.APP_STATE_DIR.get(cli)
+        if name is None or target is None:
+            raise RuntimeSpecError("persistent agent state is not scoped to the canonical Project")
+        expected.append(sandbox_spec.VolumeMount(name, target))
+    if spec.cli_policies:
+        expected.append(
+            sandbox_spec.VolumeMount(sandbox_spec.t3_state_volume_name(project_id), T3_BASE_DIR)
+        )
+    targets = (
         f"{sandbox_spec.AGENT_HOME}/.claude",
         f"{sandbox_spec.AGENT_HOME}/.codex",
         T3_BASE_DIR,
-    }
-    if record:
-        expected.append(sandbox_spec.t3_state_volume_mount(project_id))
+    )
     # A volume other than an expected one may hold a login copied for a dropped CLI or
     # another Project; a bind at or under a state dir would shadow what the volume owns.
-    stray = [
-        raw
-        for raw in mounts
-        if raw not in expected
-        and (
-            # ``docker run --mount`` treats a mount with no type as a volume.
-            _mount_fields(raw).get("type", "volume") == "volume"
-            or any(_mount_target(raw).startswith(f"{t}/") for t in targets)
-        )
-    ]
-    actual = [raw for raw in mounts if _mount_target(raw) in targets]
-    if actual != expected or stray:
+    shadowed = any(
+        (norm := _norm_target(bind.target)) in targets
+        or any(norm.startswith(f"{t}/") for t in targets)
+        for bind in spec.bind_mounts
+    )
+    if list(spec.volume_mounts) != expected or shadowed:
         raise RuntimeSpecError("persistent agent state is not scoped to the canonical Project")
 
 
-def _require_exact_readonly_mount(mounts: list[str], expected: str) -> None:
-    target = _mount_target(expected)
-    matches = [item for item in mounts if _mount_target(item) == target]
-    if matches != [expected] or "readonly=false" in expected:
+def _require_exact_readonly_bind(
+    spec: sandbox_spec.SandboxSpec, expected: sandbox_spec.BindMount
+) -> None:
+    target = _norm_target(expected.target)
+    matches = [
+        mount
+        for mount in (*spec.bind_mounts, *spec.volume_mounts)
+        if _norm_target(mount.target) == target
+    ]
+    if not expected.readonly or matches != [expected]:
         raise RuntimeSpecError(f"trusted target {target} must have one exact read-only bind")
 
 
-def _mount_target(raw: str) -> str:
-    return _mount_fields(raw).get("target", "")
-
-
-def _mount_fields(raw: str) -> dict[str, str]:
-    """Parse Booley's unquoted lowercase Docker mount grammar without ambiguity."""
-    fields = {}
-    for field in raw.split(","):
-        key, separator, value = field.partition("=")
-        if '"' in field or key != key.lower():
-            raise RuntimeSpecError("mount fields must use canonical lowercase unquoted grammar")
-        if not separator:
-            continue
-        if key == "src":
-            key = "source"
-        if key in {"target", "dst", "destination"}:
-            key = "target"
-            value = posixpath.normpath("/" + value.lstrip("/")) if value.startswith("/") else value
-        if key in fields:
-            raise RuntimeSpecError("mount has conflicting or repeated fields")
-        fields[key] = value
-    if fields.get("type", "") != fields.get("type", "").lower():
-        raise RuntimeSpecError("mount type must use canonical lowercase grammar")
-    return fields
+def _norm_target(target: str) -> str:
+    return posixpath.normpath("/" + target.lstrip("/"))
 
 
 def _create_mask_source(spec: sandbox_spec.SandboxSpec) -> None:
@@ -2016,10 +1975,10 @@ def _normalize_typed_mount_target(source: str, target: str) -> str:
         raise RuntimeSpecError("issued SandboxSpec mount contains forbidden characters")
     if not target.startswith("/"):
         raise RuntimeSpecError(f"issued SandboxSpec mount target must be absolute: {target!r}")
-    return posixpath.normpath("/" + target.lstrip("/"))
+    return _norm_target(target)
 
 
-def _typed_mounts_to_raw(project: Path, spec: sandbox_spec.SandboxSpec) -> list[str]:
+def _validate_workspace_and_targets(project: Path, spec: sandbox_spec.SandboxSpec) -> None:
     expected_work = sandbox_spec.BindMount(docker_mount_path(project), "/work", False)
     if not spec.bind_mounts or spec.bind_mounts[0] != expected_work:
         raise RuntimeSpecError("issued SandboxSpec workspace bind has drifted")
@@ -2029,12 +1988,6 @@ def _typed_mounts_to_raw(project: Path, spec: sandbox_spec.SandboxSpec) -> list[
         if norm in seen:
             raise RuntimeSpecError(f"issued SandboxSpec has duplicate mount target: {norm}")
         seen.add(norm)
-    raw_mounts = [f"source={v.source},target={v.target},type=volume" for v in spec.volume_mounts]
-    raw_mounts.extend(
-        f"source={b.source},target={b.target},type=bind{',readonly' if b.readonly else ''}"
-        for b in spec.bind_mounts[1:]
-    )
-    return raw_mounts
 
 
 def _bind_source_authorized(target: str, source: str) -> bool:
@@ -2128,29 +2081,38 @@ def _validate_typed_mounts(
     *,
     published: bool,
 ) -> None:
-    raw_mounts = _typed_mounts_to_raw(project, spec)
-    _require_project_data_mount(raw_mounts, stamp.project_data_source, project)
+    _validate_workspace_and_targets(project, spec)
+    # _validate_workspace_and_targets pinned bind_mounts[0] to /work; [1:] is all other binds.
+    _require_project_data_mount(spec, stamp.project_data_source, project)
     assert stamp.project_data_source is not None
     _validate_allowed_cli_policies(project, Path(stamp.project_data_source), spec)
-    _validate_state_volume(raw_mounts, dict(spec.cli_policies), project)
-    _validate_seed_targets(raw_mounts, dict(spec.cli_policies))
-    if requirements.installation_mount is not None:
-        _require_exact_readonly_mount(raw_mounts, requirements.installation_mount)
-    elif any(_mount_target(m) == CONTAINER_TARGET for m in raw_mounts):
+    _validate_state_volume(spec, project)
+    _validate_seed_targets(spec.bind_mounts[1:], spec.cli_policies)
+    all_mounts = (*spec.bind_mounts, *spec.volume_mounts)
+    if requirements.installation is not None:
+        _require_exact_readonly_bind(
+            spec, sandbox_spec.BindMount(requirements.installation.source, CONTAINER_TARGET, True)
+        )
+    elif any(_norm_target(m.target) == CONTAINER_TARGET for m in all_mounts):
         raise RuntimeSpecError("issued SandboxSpec exposes Vivado without host authorization")
     policy, _changed = t3_policy or _narrowed_t3_policy_for_record(spec.image, spec.cli_policies)
     if policy is not None:
         digest = hashlib.sha256(policy).hexdigest()
-        _require_t3_policy_mount(raw_mounts, digest)
+        _require_exact_readonly_bind(
+            spec,
+            sandbox_spec.BindMount(
+                docker_mount_path(t3_policy_file(digest)), T3_POLICY_TARGET, True
+            ),
+        )
         if published:
             _validate_t3_policy_artifact(t3_policy_file(digest), policy)
-    elif any(_mount_target(m) == T3_POLICY_TARGET for m in raw_mounts):
+    elif any(_norm_target(m.target) == T3_POLICY_TARGET for m in all_mounts):
         raise RuntimeSpecError("unexpected T3 Code policy mount without allowed Agent CLIs")
-    _validate_overlaps(raw_mounts)
-    _validate_mount_surfaces(raw_mounts)
-    _validate_physical_disjointness((project, *_writable_bind_sources(raw_mounts)))
+    _validate_overlaps(all_mounts)
+    _validate_mount_surfaces(spec)
+    _validate_physical_disjointness((project, *_writable_bind_sources(spec.bind_mounts[1:])))
     if published:
-        _validate_bind_sources(raw_mounts)
+        _validate_bind_sources(spec.bind_mounts[1:])
     _validate_bind_source_authority(
         spec, frozenset({"/work", PROJECT_DATA_MOUNT_PATH, CONTAINER_TARGET, T3_POLICY_TARGET})
     )

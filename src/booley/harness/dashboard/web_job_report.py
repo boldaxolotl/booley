@@ -8,8 +8,11 @@ from collections.abc import Mapping, Sequence
 from time import time as wall_clock
 from typing import Any
 
+from markupsafe import Markup
+
 from booley.core.boundary import as_dict, as_float, as_int, as_str_list, require_dict
 from booley.core.timefmt import format_duration, format_human_datetime_safe
+from booley.harness.dashboard import web_templates
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.harness.dashboard.web_job_report_flows import render_flow_sections
 from booley.harness.dashboard.web_job_report_runs import RootReportView, render_root_report
@@ -430,55 +433,18 @@ def _valid_body(
     return banner + overview + content + raw_section
 
 
-def _topbar_html(
-    job: JobView,
-    report: Mapping[str, Any] | None,
-    *,
-    word: str,
-    pill_cls: str,
-    handle: str,
-    duration_s: float | None,
-    dashboard_url: str,
-    raw_report_url: str,
-) -> str:
+def _topbar_meta(
+    job: JobView, report: Mapping[str, Any] | None, duration_s: float | None
+) -> list[str]:
     raw_ts = (
         job.record.ended_at
         or (report.get("timestamp") if report else None)
         or job.record.started_at
     )
     ts_text = format_human_datetime_safe(raw_ts) if isinstance(raw_ts, str) and raw_ts else None
-    meta = [
+    return [
         p for p in (ts_text, format_duration(duration_s) if duration_s is not None else None) if p
     ]
-    meta_html = (
-        f'<div class="report-meta muted">{" · ".join(_esc(p) for p in meta)}</div>' if meta else ""
-    )
-    return (
-        '<header class="topbar"><div class="topbar-inner"><div class="topbar-row">'
-        f'<a class="btn back-link" href="{_esc(dashboard_url)}">Back to Dashboard</a>'
-        f'<div class="report-identity"><div class="card-hd"><span class="pill {pill_cls}">{_esc(word)}</span>'
-        f'<span class="flow-name">{_esc(job.record.endpoint)}</span>'
-        f'<span class="mono handle">{_esc(handle)}</span></div>{meta_html}</div>'
-        '<div class="topbar-actions">'
-        '<button id="theme-toggle" type="button" data-theme-toggle'
-        ' aria-label="Switch to light theme" title="Switch to light theme">Light</button>'
-        f'<a class="btn" href="{_esc(raw_report_url)}">Raw JSON</a></div>'
-        "</div></div></header>"
-    )
-
-
-def _page_shell(title: str, topbar: str, body: str) -> bytes:
-    page = (
-        '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        f"<title>{_esc(title)}</title>\n"
-        '<link rel="stylesheet" href="/assets/dashboard.css">\n'
-        '<link rel="stylesheet" href="/assets/report.css">\n'
-        '<script src="/assets/theme.js"></script>\n'
-        '<script src="/assets/report.js" defer></script>\n'
-        f"</head>\n<body>\n{topbar}\n<main>\n{body}\n</main>\n</body>\n</html>\n"
-    )
-    return page.encode("utf-8", errors="replace")
 
 
 def _report_summary_fields(
@@ -493,6 +459,14 @@ def _report_summary_fields(
         argv=job.record.argv,
     )
     return pres.flow_word.value, pres.flow_word.semantic, pres.flow_result.value
+
+
+def _unreadable_body(parse_error: str | None, decoded: str, raw_report_url: str) -> str:
+    return (
+        f'<section class="card report-warning" role="alert"><strong>Unreadable report</strong>'
+        f"<p>{_esc(parse_error or '')}</p></section>"
+        f'<section class="card"><h2>Raw report text</h2>{_raw_preview(decoded, raw_report_url)}</section>'
+    )
 
 
 def render_report_page(
@@ -517,20 +491,8 @@ def render_report_page(
     if duration_s is None and report is not None:
         cand = as_float(report.get("elapsed_s"))
         duration_s = cand if cand is not None and cand >= 0 else None
-    topbar = _topbar_html(
-        job,
-        report,
-        word=word,
-        pill_cls=pill_cls,
-        handle=handle,
-        duration_s=duration_s,
-        dashboard_url=dashboard_url,
-        raw_report_url=raw_report_url,
-    )
     body = (
-        f'<section class="card report-warning" role="alert"><strong>Unreadable report</strong>'
-        f"<p>{_esc(parse_error)}</p></section>"
-        f'<section class="card"><h2>Raw report text</h2>{_raw_preview(decoded, raw_report_url)}</section>'
+        _unreadable_body(parse_error, decoded, raw_report_url)
         if report is None
         else _valid_body(
             job,
@@ -544,4 +506,17 @@ def render_report_page(
             root_view=root_view,
         )
     )
-    return _page_shell(f"{job.record.endpoint} · {handle} · Booley Report", topbar, body)
+    return web_templates.render_template(
+        "job_report.html",
+        title=f"{job.record.endpoint} · {handle} · Booley Report",
+        extra_stylesheets=("/assets/report.css",),
+        extra_scripts=("/assets/report.js",),
+        dashboard_url=dashboard_url,
+        pill_class=pill_cls,
+        word=word,
+        endpoint=job.record.endpoint,
+        handle=handle,
+        meta_items=_topbar_meta(job, report, duration_s),
+        actions=(("Raw JSON", raw_report_url),),
+        body_html=Markup(body),
+    )

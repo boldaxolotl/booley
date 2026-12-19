@@ -653,37 +653,3 @@ def run_children(
     position = {(table.identity, table.flow): rank for rank, table in enumerate(tables)}
     ranked = sorted(outcome.tables, key=lambda t: position[(t.run.identity, t.run.flow)])
     return ChildrenOutcome(outcome.status, tuple(ranked))
-
-
-def measure_tables(
-    tables: Sequence[TableRules],
-    *,
-    checkout: Path,
-    main_booley_dir: Path,
-    report_dir: Path,
-    timeout_s: float | None,
-    all_tables: bool,
-    cancelled: Callable[[], bool],
-) -> ChildrenOutcome:
-    """Measure every table in *checkout*, cheapest cost tier first, within the admission queue.
-
-    Every table is preflighted before any child starts, so a refusal for any of them starts
-    none (:func:`prepare_children`, then :func:`run_children`).
-
-    Raises:
-        CheckoutFlowError: a table was refused or could not be started; it names the table.
-    """
-    prepared = prepare_children(
-        tables,
-        checkout=checkout,
-        main_booley_dir=main_booley_dir,
-        report_dir=report_dir,
-        timeout_s=timeout_s,
-    )
-    return run_children(
-        prepared,
-        tables,
-        main_booley_dir=main_booley_dir,
-        all_tables=all_tables,
-        cancelled=cancelled,
-    )

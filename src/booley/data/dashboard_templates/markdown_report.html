@@ -1,0 +1,3 @@
+{% extends "base.html" %}
+{% block topbar_left %}<div class="wt-identity"><span class="brand">{{ heading }}</span><span class="wt-path mono" title="{{ worktree_path }}"><span class="{{ branch_class }}">{{ branch_text }}</span> · {{ worktree_path }}</span></div>{% endblock %}
+{% block main %}<article class="card markdown-body">{{ rendered_html }}</article>{% endblock %}

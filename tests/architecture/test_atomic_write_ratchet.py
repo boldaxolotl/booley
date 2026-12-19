@@ -29,7 +29,7 @@ _WRITES = frozenset(
 )
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
-STAGED_WRITE_CEILING = 22
+STAGED_WRITE_CEILING = 20
 RAW_STAGED_RENAME_CEILING = 6
 
 

@@ -4,7 +4,7 @@
 Subcommands:
     worktree  Prepare a linked worktree made with Git or T3 Code
     cheat     Print quick-reference cheatsheet
-    coverage  List uncovered coverage points or convert waiver files
+    coverage  List uncovered coverage points
     doctor    Run environment health checks
     bootstrap Prepare Project-independent host resources
     init      Initialize a Project
@@ -38,7 +38,7 @@ from booley.config.feature_flags import (
     feature_enabled,
     readable_features,
 )
-from booley.config.retired import RetiredConfigError, refuse_retired_config
+from booley.config.flow_enablement import RetiredConfigError
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.egress_modes import EGRESS_MODES
@@ -2471,14 +2471,6 @@ def _dispatch_main() -> int:
     if binding is ProjectBinding.REQUIRED:
         assert project_root is not None, "a REQUIRED command resolves a Project Root"
         _require_command_project(command, project_root)
-    # Doctor reports retired config as a FAIL; upgrade and session open the
-    # Developer Agent chat where booley-heal removes it. Flows and MCP tools refuse.
-    exempt = (
-        command in {*_DOCTOR_COMMANDS, "upgrade", "session"}
-        or binding is ProjectBinding.INDEPENDENT
-    )
-    if project_root is not None and not exempt:
-        refuse_retired_config(project_root)
     if project_root is not None and binding is not ProjectBinding.INDEPENDENT:
         _refuse_gated_command(command, project_root)
 

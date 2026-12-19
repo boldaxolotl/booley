@@ -2,7 +2,6 @@
 //!
 //! Generates in-memory VCD data at various scales and measures:
 //! - Header parsing throughput
-//! - Streaming event parsing throughput
 //! - Store build (full VCD -> .fst)
 //! - Store read + query (transition decode, grid build, virtual signals)
 
@@ -11,12 +10,12 @@ use std::hint::black_box;
 use std::io::{BufReader, Cursor, Write};
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use bwave::cache::ColumnCache;
 use bwave::format::{format_value_with_radix, Radix};
 use bwave::fst::{scan_vcd_bytes, FstBuildHandler, VcdByteSink, VcdIdLookup};
-use bwave::parser::{parse_header, parse_streaming, VcdHandler};
+use bwave::parser::parse_header;
 use bwave::vcd_chunk::VcdChunkSource;
 use bwave::virtual_signal::{build_virtual_transitions, parse_virtual_def, resolve_virtual};
 
@@ -303,38 +302,6 @@ fn write_width_value(output: &mut Vec<u8>, width: usize, id: &str, cycle: usize,
     output.push(b'\n');
 }
 
-// -- Null handler (measures pure parsing overhead) ---------------------------
-
-struct NullHandler {
-    timestamp_count: u64,
-    scalar_count: u64,
-    vector_count: u64,
-}
-
-impl NullHandler {
-    fn new() -> Self {
-        NullHandler {
-            timestamp_count: 0,
-            scalar_count: 0,
-            vector_count: 0,
-        }
-    }
-}
-
-impl VcdHandler for NullHandler {
-    fn on_timestamp(&mut self, _time: u64) -> std::ops::ControlFlow<()> {
-        self.timestamp_count += 1;
-        std::ops::ControlFlow::Continue(())
-    }
-    fn on_time_update(&mut self, _time: u64, _byte_offset: u64) {}
-    fn on_scalar(&mut self, _id: &str, _value: u8) {
-        self.scalar_count += 1;
-    }
-    fn on_vector(&mut self, _id: &str, _bits: &str) {
-        self.vector_count += 1;
-    }
-}
-
 #[derive(Default)]
 struct ByteNullSink(u64);
 
@@ -543,31 +510,6 @@ fn bench_parse_header(c: &mut Criterion) {
                 });
             },
         );
-    }
-
-    group.finish();
-}
-
-fn bench_parse_streaming(c: &mut Criterion) {
-    let mut group = c.benchmark_group("parse_streaming");
-    group.sample_size(20);
-
-    for (num_signals, num_cycles) in [(10, 1_000), (10, 10_000), (50, 10_000), (100, 10_000)] {
-        let vcd = gen_vcd(num_signals, num_cycles);
-        let label = format!("{num_signals}sig_{num_cycles}cyc");
-
-        group.throughput(Throughput::Bytes(vcd.len() as u64));
-        group.bench_with_input(BenchmarkId::from_parameter(&label), &vcd, |b, vcd| {
-            b.iter(|| {
-                let mut reader = BufReader::new(Cursor::new(black_box(vcd)));
-                let header = parse_header(&mut reader);
-                let all_ids: FxHashSet<String> =
-                    header.signals.iter().map(|s| s.id.clone()).collect();
-                let mut handler = NullHandler::new();
-                parse_streaming(&mut reader, &all_ids, &mut handler);
-                handler.timestamp_count
-            });
-        });
     }
 
     group.finish();
@@ -1043,7 +985,6 @@ fn bench_virtual_eval(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_parse_header,
-    bench_parse_streaming,
     bench_specialized_scanner,
     bench_vcd_chunk_source,
     bench_bwave_build,

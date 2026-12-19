@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import time
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,14 +14,8 @@ from typing import Any
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import STAGED_SUFFIX, atomic_write_json
 from booley.core.booley_dir import BooleyPaths, common_path
-from booley.core.directories import make_directories
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
-from booley.core.sharing_retry import (
-    is_transient_read_error,
-    read_file_bytes,
-    replace_file,
-    unlink_file,
-)
+from booley.core.sharing_retry import is_transient_read_error, read_file_bytes, unlink_file
 from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime import admission_db
 from booley.runtime.pid import RUNNING, ProcessIdentity, ProcessObservation, observe_process
@@ -33,20 +25,16 @@ PROTOCOL_VERSION = 1
 RUNTIME_EXECUTION_ENV = "BOOLEY_RUNTIME_EXECUTION_ID"
 RELEASE_TOKEN_ENV = "BOOLEY_RELEASE_TOKEN"
 EXECUTION_RETENTION_SECONDS = 7 * 24 * 60 * 60
-# Well above the sequential host loop's combined heartbeat-write and record-read
-# sharing-retry budgets (~2.26 s) plus concurrent supervisor reads, while staying
-# strictly below the host attachment recovery ceiling (12.0 s).
-ATTACHMENT_TIMEOUT_SECONDS = 10.0
-logger = logging.getLogger(__name__)
 _EXECUTION_ID_RE = re.compile(r"[0-9a-f]{32}")
 _PROTOCOL_FILENAMES = {
     "record.json",
     "cancel.json",
-    "force-cancel",
-    "attachment-heartbeat",
     "context.json",
     "record.lock",
     "release-tokens",
+    # Retired Booley <= 0.6.0 filenames kept only so GC can remove legacy directories.
+    "attachment-heartbeat",
+    "force-cancel",
 }
 _RECORD_LOCK_TIMEOUT_SECONDS = 30.0
 _TERMINAL_FIELDS = {
@@ -79,8 +67,6 @@ class ExecutionPaths:
     record: Path
     lock: Path
     cancel: Path
-    force: Path
-    heartbeat: Path
     context: Path
     release_tokens: Path
 
@@ -101,8 +87,6 @@ def execution_paths(
         record=root / "record.json",
         lock=root / "record.lock",
         cancel=root / "cancel.json",
-        force=root / "force-cancel",
-        heartbeat=root / "attachment-heartbeat",
         context=root / "context.json",
         release_tokens=root / "release-tokens",
     )
@@ -280,68 +264,22 @@ def read_release_tokens(paths: ExecutionPaths) -> frozenset[str]:
     return frozenset(line for line in lines if _EXECUTION_ID_RE.fullmatch(line))
 
 
-def write_attachment_heartbeat(paths: ExecutionPaths, *, generation: int) -> None:
-    """Publish a monotonically changing attachment generation."""
-    make_directories(paths.root)
-    tmp = paths.heartbeat.with_name(f".{paths.heartbeat.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(f"{generation}\n", encoding="ascii")
-        replace_file(tmp, paths.heartbeat)
-    except PermissionError as exc:
-        logger.warning(
-            "Cannot publish attachment heartbeat %s (generation %d): %s",
-            paths.heartbeat,
-            generation,
-            exc,
-        )
-        with suppress(OSError):
-            tmp.unlink()
-
-
-def read_attachment_heartbeat(paths: ExecutionPaths) -> int | None:
-    """Read the current attachment generation without comparing host clocks.
-
-    A sharing error (including Linux host-remapped bind-mount ``EACCES``) that
-    outlasts the retry budget raises ``PermissionError``.
-    """
-    try:
-        raw = read_file_bytes(paths.heartbeat)
-    except OSError as exc:
-        if is_transient_read_error(exc, paths.heartbeat):
-            raise
-        return None
-    try:
-        generation = int(raw.decode("ascii").strip())
-    except ValueError:
-        return None
-    return generation if generation >= 0 else None
-
-
 def request_cancellation(
     paths: ExecutionPaths, *, force: bool = False, signum: int = 2, reason: str = "cancelled"
 ) -> None:
     """Durably and idempotently request cancellation of one execution."""
-    if force:
-        make_directories(paths.root)
-        paths.force.touch(exist_ok=True)
     try:
         current = read_json(paths.cancel)
     except OSError:
         # A sharing error that outlasted the read retries: the request is
         # idempotent, so write it again rather than abort a cancellation loop.
         current = None
-    force = force or paths.force.exists()
     if current is not None and (not force or current.get("force") is True):
         return
     atomic_write_json(
         paths.cancel,
         {"force": force, "reason": reason, "signum": signum, "requested_at": utc_now_rfc3339()},
     )
-
-
-def force_cancellation_requested(paths: ExecutionPaths) -> bool:
-    """Return whether any writer durably escalated this cancellation."""
-    return paths.force.exists()
 
 
 def _referenced_execution_ids(booley_dir: Path) -> set[str] | None:

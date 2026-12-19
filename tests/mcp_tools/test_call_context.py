@@ -21,8 +21,9 @@ from tests.time_budget import hang_guard_s
 
 pytest.importorskip("mcp", reason="mcp package not installed")
 
-from booley.mcp import _endpoint_dispatch, _job_dispatch
-from booley.mcp.application import McpApplication, McpToolPayload
+from mcp.types import CallToolResult
+
+from booley.mcp import _bootstrap, _endpoint_dispatch, _job_dispatch
 from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 
 _CALL_ENV = ("BOOLEY_LOGS_DIR", "BOOLEY_RUNTIME_DIR")
@@ -38,19 +39,19 @@ def bare_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> McpApplication:
-    """The MCP application with its own slot store; a started Job is handed off at once."""
+def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _bootstrap.ToolInvoker:
+    """The MCP dispatcher with its own slot store; a started Job is handed off at once."""
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "slots"))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")
     monkeypatch.delenv("BOOLEY_TICKET_FILE", raising=False)
-    return mcp_runner_fake.application(monkeypatch, tmp_path)
+    return mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
 
 
 def _deleted_cwd() -> Path:
     raise FileNotFoundError("server cwd was deleted")
 
 
-def _text(payload: McpToolPayload) -> str:
+def _text(payload: CallToolResult) -> str:
     return "\n".join(block.text for block in payload.content)
 
 
@@ -152,7 +153,7 @@ def test_environment_facts(
     ],
 )
 def test_poll_by_run_id_reads_the_record_where_it_is_written(
-    app: McpApplication, monkeypatch: pytest.MonkeyPatch, case: str, answer: str
+    app: _bootstrap.ToolInvoker, monkeypatch: pytest.MonkeyPatch, case: str, answer: str
 ) -> None:
     record = jobrec.JobRecord(
         run_id="sim-20261005T000000Z-1",
@@ -178,7 +179,7 @@ def test_poll_by_run_id_reads_the_record_where_it_is_written(
 
 
 def test_endpoint_child_env_keeps_the_server_env_and_marks_the_transport(
-    app: McpApplication, monkeypatch: pytest.MonkeyPatch
+    app: _bootstrap.ToolInvoker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("BOOLEY_R1_PROBE", "server")
     calls = mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False))
@@ -191,7 +192,7 @@ def test_endpoint_child_env_keeps_the_server_env_and_marks_the_transport(
 
 
 def test_call_without_work_dir_runs_with_the_cwd_gone(
-    app: McpApplication, monkeypatch: pytest.MonkeyPatch
+    app: _bootstrap.ToolInvoker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A deleted cwd must not stop a work_dir-less Specialist call: the
     # transcript dir, timeout, and attach scan come from the environment.
@@ -200,8 +201,8 @@ def test_call_without_work_dir_runs_with_the_cwd_gone(
     monkeypatch.setattr(Path, "cwd", staticmethod(_deleted_cwd))
 
     async def scenario() -> tuple[str, str]:
-        first = await app.call_tool("reviewer", {})
-        second = await app.call_tool("reviewer", {})
+        first = await app("reviewer", {}, None, None)
+        second = await app("reviewer", {}, None, None)
         release.set()
         return _text(first), _text(second)
 
@@ -214,7 +215,7 @@ def test_call_without_work_dir_runs_with_the_cwd_gone(
 
 
 def test_poll_and_cancel_use_the_submit_root_after_the_env_moves(
-    app: McpApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    app: _bootstrap.ToolInvoker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A run the server started is read where it is written, whatever the env says now."""
     gates = {"done": asyncio.Event(), "live": asyncio.Event()}
@@ -239,16 +240,16 @@ def test_poll_and_cancel_use_the_submit_root_after_the_env_moves(
             await asyncio.sleep(0.01)
 
     async def scenario() -> tuple[str, str, str]:
-        done_id = _run_id_from(_text(await app.call_tool("sim", {"target": "done"})))
+        done_id = _run_id_from(_text(await app("sim", {"target": "done"}, None, None)))
         gates["done"].set()
-        live_id = _run_id_from(_text(await app.call_tool("sim", {"target": "live"})))
+        live_id = _run_id_from(_text(await app("sim", {"target": "live"}, None, None)))
         await asyncio.wait_for(
             asyncio.gather(started.wait(), finished(done_id)), timeout=hang_guard_s()
         )
         monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "other-runtime"))
         monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "other-logs"))
-        polled = await app.call_tool("booley_poll", {"run_id": done_id, "wait_seconds": 0})
-        cancelled = await app.call_tool("booley_cancel", {"run_id": live_id})
+        polled = await app("booley_poll", {"run_id": done_id, "wait_seconds": 0}, None, None)
+        cancelled = await app("booley_cancel", {"run_id": live_id}, None, None)
         return live_id, _text(polled), _text(cancelled)
 
     live_id, polled, cancelled = asyncio.run(scenario())

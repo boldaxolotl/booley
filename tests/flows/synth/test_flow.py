@@ -28,7 +28,7 @@ import pytest
 from booley.core.build_paths import work_root_for
 from booley.flows import artifacts, run_evidence
 from booley.flows.base import SubprocessResult
-from booley.flows.edam import try_work_root_lease, work_root_lease
+from booley.flows.edam import work_root_lease
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys import parsing as yosys_parsing
@@ -52,6 +52,7 @@ from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
 from tests.conftest import symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
+from tests.flows.work_root_lease_support import is_work_root_leased
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
@@ -143,11 +144,71 @@ def flow_and_state(state_file: Path, tmp_path: Path):
     return flow, state_file
 
 
+_FAKE_RECIPE_KEYS = frozenset(
+    {
+        "flatten",
+        "frontend",
+        "advanced_settings_openroad",
+        "advanced_settings_yosys",
+        "openroad",
+        "ppa_profile",
+        "sdc",
+        "slang_options",
+        "synth_mode",
+        "timing_engine",
+        "yosys",
+    }
+)
+_FAKE_RECIPE_FILE = "_fake_target_recipe.json"
+
+
+def _strip_fake_recipe_lines(body: str) -> str:
+    """Drop fake Target recipe keys and subtables from a ``[flows.synth]`` TOML body."""
+    kept: list[str] = []
+    section = "flows.synth"
+    skip_section = False
+    for line in body.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            header = stripped.strip("[]").strip()
+            section = header
+            subkey = (
+                header.removeprefix("flows.synth.") if header.startswith("flows.synth.") else ""
+            )
+            skip_section = subkey in _FAKE_RECIPE_KEYS
+            if not skip_section:
+                kept.append(line)
+            continue
+        if skip_section:
+            continue
+        if section == "flows.synth" and "=" in stripped and not stripped.startswith("#"):
+            key = stripped.split("=", 1)[0].strip()
+            if key in _FAKE_RECIPE_KEYS:
+                continue
+        kept.append(line)
+    return "".join(kept)
+
+
 def _write_execution_config(tmp_path: Path, body: str) -> None:
-    """Write a ``[flows.synth]`` booley.toml with *body* lines."""
+    """Write ``[flows.synth]`` policy to ``booley.toml`` and fake Target recipe keys beside it."""
     booley_dir = tmp_path / ".booley"
-    (booley_dir / "config").mkdir(parents=True, exist_ok=True)
-    (booley_dir / "config" / "booley.toml").write_text(f"[flows.synth]\n{body}", encoding="utf-8")
+    config_dir = booley_dir / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    parsed = tomllib.loads(f"[flows.synth]\n{body}")
+    synth_cfg = parsed.get("flows", {}).get("synth", {})
+    fake_recipe = {
+        key: synth_cfg[key]
+        for key in _FAKE_RECIPE_KEYS
+        if isinstance(synth_cfg, dict) and key in synth_cfg
+    }
+    recipe_path = config_dir / _FAKE_RECIPE_FILE
+    if fake_recipe:
+        recipe_path.write_text(json.dumps(fake_recipe), encoding="utf-8")
+        booley_body = _strip_fake_recipe_lines(body)
+    else:
+        recipe_path.unlink(missing_ok=True)
+        booley_body = body
+    (config_dir / "booley.toml").write_text(f"[flows.synth]\n{booley_body}", encoding="utf-8")
 
 
 # A minimal synth `.core` for the real-fusesoc resolution e2e. The `arch`
@@ -230,31 +291,16 @@ def _fake_synth_resolved(
         "WIDTH": {"datatype": "int", "paramtype": "vlogparam", "default": 8},
         "SYNTHESIS": {"datatype": "bool", "paramtype": "vlogdefine", "default": True},
     }
-    # Many boundary tests use booley.toml as a compact way to author the fake
-    # Target recipe. Production never reads these keys there; Doctor has
-    # separate migration tests that reject them in booley.toml.
+    # Many boundary tests use SynthCli.config() as a compact way to author the
+    # fake Target recipe; _write_execution_config writes those Target-owned keys
+    # to _FAKE_RECIPE_FILE so booley.toml keeps only valid [flows.synth] policy.
     recipe: dict = {
         "tool": "yosys",
         "synth_mode": "logical",
     }  # upstream FuseSoC flow_options fields
-    config_path = Path(work_dir) / ".booley" / "config" / "booley.toml"
-    if config_path.is_file():
-        with config_path.open("rb") as config_file:
-            flow_cfg = tomllib.load(config_file).get("flows", {}).get("synth", {})
-        for key in (
-            "flatten",
-            "frontend",
-            "advanced_settings_openroad",
-            "advanced_settings_yosys",
-            "openroad",
-            "ppa_profile",
-            "slang_options",
-            "synth_mode",
-            "timing_engine",
-            "yosys",
-        ):
-            if key in flow_cfg:
-                recipe[key] = flow_cfg[key]
+    recipe_path = Path(work_dir) / ".booley" / "config" / _FAKE_RECIPE_FILE
+    if recipe_path.is_file():
+        recipe.update(json.loads(recipe_path.read_text(encoding="utf-8")))
     return target_setup.ResolvedTarget(
         name=config,
         vlnv="::syn_demo:0",
@@ -1170,15 +1216,14 @@ def test_resolution_gets_a_clean_isolated_build_root(synth_cli: SynthCli, tmp_pa
 
     def resolve(handle, *, build_root, **_kwargs):
         target = handle.selector
-        with try_work_root_lease(work_roots[target]) as probe:
-            seen[target].append(
-                (
-                    Path(handle.project_root).resolve(),
-                    Path(build_root),
-                    stale_files[target].exists(),
-                    probe is None,
-                )
+        seen[target].append(
+            (
+                Path(handle.project_root).resolve(),
+                Path(build_root),
+                stale_files[target].exists(),
+                is_work_root_leased(work_roots[target]),
             )
+        )
         resolved = _fake_synth_resolved(tmp_path, config=target)
         staged_root = Path(build_root) / "syn_demo_0" / "syn"
         return _staged(
@@ -1239,8 +1284,7 @@ def test_candidate_reuses_planned_setup_without_splitting_rtl_and_evidence(
     def resolve(handle, *, build_root, **kwargs):
         nonlocal corrupted
         if Path(handle.project_root).resolve() == tmp_path.resolve():
-            with try_work_root_lease(work_root) as probe:
-                candidate_calls.append((Path(build_root), probe is None))
+            candidate_calls.append((Path(build_root), is_work_root_leased(work_root)))
         elif not corrupted:
             corrupted = True
             (tmp_path / "rtl" / "dut.sv").write_bytes(v2_rtl)

@@ -1,15 +1,15 @@
-"""Reusable Result card link builder and per-Flow link contributor registry."""
+"""Reusable Result card link builder."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from booley.harness.dashboard.git_worktrees import Registration
 from booley.harness.dashboard.jobs import JobView, bounded_text
 from booley.harness.dashboard.web_files import (
-    PinnedFile,
+    ViewableFile,
     card_key,
     file_view_url,
     job_artifacts_url,
@@ -35,22 +35,12 @@ class CardLink:
 
 @dataclass(frozen=True)
 class CardLinkContext:
-    """Inputs available to a per-Flow card-link contributor."""
+    """Inputs for building Result card links for one Job."""
 
     job: JobView
     worktree: Path
     booley_dir: Path
     registrations: tuple[Registration, ...] = ()
-    features: frozenset[str] = frozenset()
-
-
-FlowLinkContributor = Callable[[CardLinkContext], Sequence[CardLink]]
-_CONTRIBUTORS: dict[str, list[FlowLinkContributor]] = {}
-
-
-def register_flow_link_contributor(endpoint: str, contributor: FlowLinkContributor) -> None:
-    """Register *contributor* to append extra Result card links for *endpoint*."""
-    _CONTRIBUTORS.setdefault(endpoint, []).append(contributor)
 
 
 def _middle_elide(text: str, limit: int) -> str:
@@ -104,7 +94,7 @@ def _ensure_unique_labels(labels: list[str]) -> list[str]:
     return out
 
 
-def artifact_labels(artifacts: Sequence[PinnedFile]) -> list[str]:
+def artifact_labels(artifacts: Sequence[ViewableFile]) -> list[str]:
     """Build concise, unique, length-bounded labels for *artifacts*."""
     parts_list = [
         [bounded_text(p, limit=256) or "artifact" for p in Path(a.display_path).parts[-6:]]
@@ -136,11 +126,7 @@ def artifact_labels(artifacts: Sequence[PinnedFile]) -> list[str]:
     return _ensure_unique_labels(short)
 
 
-def build_job_card_links(
-    context: CardLinkContext,
-    *,
-    contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
-) -> list[dict[str, str]]:
+def build_job_card_links(context: CardLinkContext) -> list[dict[str, str]]:
     """Build the ordered list of Result card links for *context.job*."""
     job, wt = context.job, context.worktree
     links: list[CardLink] = []
@@ -157,12 +143,4 @@ def build_job_card_links(
         links.append(
             CardLink("Transcripts", transcript_dir_url(wt, job.transcript_dir), "transcripts")
         )
-    seen_urls = {item.url for item in links}
-    reg = _CONTRIBUTORS if contributors is None else contributors
-    for contributor in reg.get(job.record.endpoint, ()):
-        for item in contributor(context):
-            lbl = bounded_text(item.label, limit=ARTIFACT_LABEL_LIMIT)
-            if lbl and item.url and item.url not in seen_urls:
-                seen_urls.add(item.url)
-                links.append(CardLink(lbl, item.url, item.kind))
     return [item.to_dict() for item in links]

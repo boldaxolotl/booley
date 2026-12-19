@@ -53,14 +53,11 @@ def _load_booley_toml(project_root: Path) -> dict:
         return {}
     if not isinstance(data, dict):
         return {}
-    from booley.config.eda import EdaConfigError, parse_eda_config
-    from booley.config.flow_enablement import refuse_protected_inputs, retired_config_error
+    from booley.config.eda import parse_eda_config
+    from booley.config.flow_enablement import refuse_protected_inputs
 
-    migration = retired_config_error(data)
-    if migration:
-        raise EdaConfigError(migration)
-    parse_eda_config(data.get("eda"))
     refuse_protected_inputs(data)
+    parse_eda_config(data.get("eda"))
     return data
 
 
@@ -68,28 +65,23 @@ class SubmoduleConfigError(ValueError):
     """The Project's submodule selection configuration is invalid."""
 
 
-@dataclass(frozen=True)
-class SubmoduleConfig:
-    """Configured top-level submodule allowlist; ``None`` selects every gitlink."""
-
-    paths: tuple[str, ...] | None = None
+SUBMODULES_KEYS = frozenset({"paths"})
 
 
-def load_submodule_config(project_root: Path) -> SubmoduleConfig:
-    """Load and strictly validate the Project's ``[submodules]`` configuration."""
-    raw_section = _load_booley_toml(project_root).get("submodules")
+def validate_submodule_config(data: Mapping[str, Any]) -> None:
+    """Strictly validate the ``[submodules]`` table of a parsed ``booley.toml``."""
+    raw_section = data.get("submodules")
     if raw_section is None:
-        return SubmoduleConfig()
+        return
     try:
         section = require_dict(raw_section, field="[submodules]")
     except BoundaryError as exc:
         raise SubmoduleConfigError(str(exc)) from exc
-    if "paths" not in section:
-        return SubmoduleConfig()
-    raw_paths = section["paths"]
-    if not is_str_list(raw_paths):
+    unknown = sorted(str(key) for key in section if key not in SUBMODULES_KEYS)
+    if unknown:
+        raise SubmoduleConfigError(f"[submodules] has unknown key(s): {', '.join(unknown)}")
+    if "paths" in section and not is_str_list(section["paths"]):
         raise SubmoduleConfigError("[submodules].paths must be an array of strings")
-    return SubmoduleConfig(paths=tuple(raw_paths))
 
 
 class RetentionConfigError(ValueError):
@@ -154,10 +146,3 @@ class RetentionConfig:
         except (OSError, tomllib.TOMLDecodeError) as exc:
             raise RetentionConfigError(f"cannot read {toml_path}: {exc}") from exc
         return cls.parse(data)
-
-
-# --- Host-owned [sandbox] config compatibility exports ---
-
-from .host_config import DEFAULT_IDLE_TIMEOUT_SECONDS as DEFAULT_INTERACTIVE_IDLE_TIMEOUT_S  # noqa: F401 - compatibility re-export
-from .host_config import DEFAULT_MAX_SESSIONS as DEFAULT_INTERACTIVE_MAX_SESSIONS  # noqa: F401 - compatibility re-export
-from .host_config import SandboxHostPolicy as InteractiveConfig  # noqa: F401 - compatibility re-export

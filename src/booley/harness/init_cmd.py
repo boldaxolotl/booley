@@ -27,8 +27,7 @@ contiguous; identity lives in the ``record`` key, not the number.
     - Pinned Nangate45 download into the per-user cache
     - Docker image build
     - Project sandbox image (bakes repo Python deps) — ADR 0018
-    - Git hooks: retired Project hooks, worktree prune guard,
-      line endings, guidance links
+    - Git integration: worktree prune guard, line endings, guidance links
     - Sandbox: issued Sandbox spec + egress/reaper objects — ADR 0018
     - Post-setup advisories
 
@@ -78,12 +77,8 @@ from booley.core.booley_dir import (
     require_supported_layout,
 )
 from booley.core.boundary import as_dict, as_str, require_dict
+from booley.core.file_hash import file_sha256_or_none
 from booley.core.host_shell import quote_arg
-from booley.fusesoc.projected_core_cleanup import (
-    PROJECTED_CORE_GLOB,
-    leftover_paths,
-    sweep_leftovers,
-)
 from booley.harness import image_lifecycle, nangate_pdk
 from booley.harness.bootstrap import (
     BootstrapResult,
@@ -113,19 +108,8 @@ from booley.harness.setup.git_repo_policy import (
     _step_worktree_link_policy,
     _step_worktree_prune_guard,
 )
-from booley.harness.setup.guidance_links import (
-    detach_guidance_hardlinks,
-    ensure_guidance_links,
-    plan_guidance_links,
-    remaining_guidance_hardlinks,
-)
-from booley.harness.setup.line_endings import (
-    pending_normalization_paths,
-    sample_worktree_cleanliness,
-)
-from booley.harness.setup.project_git_hook_reconcile import (
-    step_project_git_hooks as _step_project_git_hooks,
-)
+from booley.harness.setup.guidance_links import ensure_guidance_links, plan_guidance_links
+from booley.harness.setup.line_endings import sample_worktree_cleanliness
 from booley.harness.setup.project_origin import read_project_origin
 from booley.harness.setup.scaffold import existing_design_files, step_scaffold
 from booley.harness.terminal_status import LineStatus, section_header, status_line
@@ -359,38 +343,6 @@ def _step_booley_dir(ctx: InitContext) -> None:
         "Step 0 (planning). Its Step 2 fills these files."
     )
     ctx.record("booley_dir", "ok", "created with config skeletons")
-
-
-def _step_stealth_excludes(ctx: InitContext) -> None:
-    """Hide Booley's files from Git status and delete what older versions left."""
-    ctx.step_banner("Booley Git excludes")
-    if ctx.check_only:
-        try:
-            leftovers = leftover_paths(ctx.project_root)
-        except OSError as exc:
-            err(f"could not inspect files older Booley versions left: {exc}")
-            ctx.record("stealth_excludes", "err", str(exc))
-            return
-        if leftovers:
-            warn(f"would remove {len(leftovers)} item(s) older Booley versions left")
-            ctx.record("stealth_excludes", "warn", f"{len(leftovers)} change(s)")
-        else:
-            current("no files left by older Booley versions")
-            ctx.record("stealth_excludes", "current", "current")
-        return
-
-    add_git_excludes(ctx.project_root, [PROJECTED_CORE_GLOB])
-    try:
-        removed = sweep_leftovers(ctx.project_root)
-    except OSError as exc:
-        err(f"could not remove files older Booley versions left: {exc}")
-        ctx.record("stealth_excludes", "err", str(exc))
-        return
-    if removed:
-        ok(f"removed {len(removed)} item(s) older Booley versions left")
-    else:
-        current("no files left by older Booley versions")
-    ctx.record("stealth_excludes", "ok", f"{len(removed)} change(s)")
 
 
 # ---------------------------------------------------------------------------
@@ -1760,46 +1712,6 @@ def _line_ending_booley_dir(project_root: Path) -> Path | None:
         return None
 
 
-@dataclass(frozen=True)
-class _GuidanceRelease:
-    """What releasing Booley's guidance hardlinks did before a line-ending repair."""
-
-    detached: bool
-    stuck: tuple[Path, ...] = ()
-
-
-def _release_guidance_for_line_endings(
-    ctx: InitContext, booley_dir: Path | None
-) -> _GuidanceRelease:
-    """Detach Booley's own guidance hardlinks when the canonical file needs LF.
-
-    The Windows guidance fallback hardlinks the root ``AGENTS.md``/``CLAUDE.md``
-    to the canonical file. Git's re-checkout replaces the canonical file's inode,
-    which would leave those links on the old CRLF bytes. They are Booley's, so
-    release them first; the guidance step right after line endings recreates them
-    against the normalized file. Other hardlinks do not block the repair; they keep
-    their bytes. A Booley link that could not be released is returned as ``stuck``:
-    the repair must wait for it, or the link would stay on stale bytes.
-    """
-    if ctx.check_only or booley_dir is None:
-        return _GuidanceRelease(False)
-    canon = booley_dir_parts.AGENTS_MD.under(booley_dir)
-    try:
-        if not canon.is_file() or canon.stat().st_nlink < 2:
-            return _GuidanceRelease(False)
-        pending = pending_normalization_paths(ctx.project_root, booley_dir)
-        if not any(path.is_file() and path.samefile(canon) for path in pending):
-            return _GuidanceRelease(False)
-        detached = detach_guidance_hardlinks(ctx.project_root, booley_dir)
-        stuck = remaining_guidance_hardlinks(ctx.project_root, booley_dir)
-    except OSError as exc:
-        warn(f"could not release guidance hardlinks for line-ending repair: {exc}")
-        return _GuidanceRelease(False)
-    for link in detached:
-        info(f"released guidance hardlink {link.name} for line-ending repair")
-    return _GuidanceRelease(bool(detached), stuck)
-
-
 def _sample_line_ending_baseline(ctx: InitContext) -> dict[Path, bool | None] | None:
     """Record repository cleanliness before init writes Booley configuration.
 
@@ -1825,23 +1737,18 @@ def _step_line_endings_and_guidance(
     still refusing a tree the user had left dirty.
     """
     booley_dir = _line_ending_booley_dir(ctx.project_root)
-    # Detaching hardlinks only serves a normalization, which this mode never runs.
-    if not ctx.preserve_tracked_content:
-        release = _release_guidance_for_line_endings(ctx, booley_dir)
-        if release.detached:
-            guidance_plan = None  # the preflight plan observed the detached links
-        if release.stuck:
-            ctx.step_banner("line endings")
-            names = ", ".join(link.name for link in release.stuck)
-            err(
-                f"refusing the line-ending repair: could not release guidance hardlink(s) {names} "
-                "(held open by another program, or their Git tracking could not be read); "
-                f"fix that, then re-run {runtime_context.booley_init_hint(code=True)}"
+    guidance_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
+    canon = booley_dir_parts.AGENTS_MD.under(guidance_dir)
+    pre_digest = file_sha256_or_none(canon) if canon.is_file() else None
+    attempted = _step_line_endings(ctx, booley_dir, clean_baseline=clean_baseline)
+    if attempted:
+        extra = (pre_digest,) if pre_digest is not None else ()
+        try:
+            guidance_plan = plan_guidance_links(
+                ctx.project_root, guidance_dir, extra_legacy_digests=extra
             )
-            ctx.record("line_endings", "err", "guidance hardlink not released")
-            _step_guidance_links(ctx, guidance_plan)
-            return
-    _step_line_endings(ctx, booley_dir, clean_baseline=clean_baseline)
+        except (OSError, ValueError):
+            guidance_plan = None
     _step_guidance_links(ctx, guidance_plan)
 
 
@@ -1987,9 +1894,7 @@ def initialize_project(ctx: InitContext, request: ProjectInitialization) -> bool
     """
     if not _initialize_project_configuration(ctx, request.agent, request.agent_config_path):
         return False
-    _step_stealth_excludes(ctx)
     facts = request.host_facts()
-    _step_project_git_hooks(ctx)
     _step_worktree_policies(ctx, facts)
     _step_line_endings_and_guidance(ctx, request.guidance_plan, request.line_ending_baseline)
     if request.reconcile_interactive_files:

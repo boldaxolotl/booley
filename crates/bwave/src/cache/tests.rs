@@ -1,9 +1,14 @@
 use std::path::Path;
 
+use crate::format::Radix;
 use crate::format::TriggerMode;
 use crate::ExtractConfig;
 
-use super::diagnostics::{beyond_range_message, did_you_mean, no_match_message};
+use super::config::resolve_query_config;
+use super::diagnostics::{
+    beyond_range_message, did_you_mean, limit_warnings, no_match_message, no_signal_match,
+    Diagnostics, QueryError,
+};
 use super::grid::{
     checked_cycle_base, edge_on_multi_bit_only, sampled_event_runs, sampled_events,
     union_cycle_runs, value_at_tick,
@@ -11,7 +16,9 @@ use super::grid::{
 use super::queries::diff::resolve_time_to_tick;
 use super::queries::distance::{distance_summary, pair_summary, sampled_pair_segments};
 use super::queries::stats::scan_stats;
-use super::streams::stored_scope_prefix;
+use super::queries::trace::{signal_result, SignalResult};
+use super::render::render;
+use super::streams::{resolve_radix_map, stored_scope_prefix};
 use super::*;
 #[test]
 fn time_token_phase_checked_grid_overflow() {
@@ -1002,4 +1009,321 @@ bzzzz !
     );
     // Point queries must never materialize full virtual transition vectors.
     assert!(bank.entries.get().is_none());
+}
+
+const RESET_LINE: &str = "# reset: tb.rstn (active-low by name, auto) deasserts @ 15ns; \
+     1 cycle skipped (--with-reset to include)";
+const MEM_HINT: &str = "(indexed element: simulators do not dump unpacked array/memory elements \
+     by default — probe the element into a wire, or check `bwave list -s '*mem*'` for what was \
+     dumped)";
+
+fn owned(patterns: &[&str]) -> Vec<String> {
+    patterns.iter().map(|p| p.to_string()).collect()
+}
+
+#[test]
+fn query_context_diagnostics_show_in_text_mode_only() {
+    let cache = build_cache(BASIC_VCD);
+    let cfg = ExtractConfig {
+        patterns: owned(&["data"]),
+        window_flag: Some("-t 99:100".into()),
+        time_min: 99,
+        time_max: Some(100),
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let resolved = resolve_query_config(&cache, &cfg, &mut diagnostics).expect("valid query");
+    let window = "-t 99:100 lies outside the trace: counted cycles are 1..2 (counted after \
+                  reset), and the trace ends at 30ns";
+    assert_eq!(
+        diagnostics.lines(false),
+        [format!("# WARNING: {window}").as_str(), RESET_LINE]
+    );
+    assert!(diagnostics.lines(true).is_empty());
+    assert_eq!(resolved.warnings, [window]);
+    assert!(resolved.reset_report.is_some());
+}
+
+#[test]
+fn selection_reports_misses_in_both_modes() {
+    let cache = build_cache(BASIC_VCD);
+    let mut diagnostics = Diagnostics::default();
+    let selection = cache
+        .select_signals(
+            &owned(&["data", "nomatch", "mem[3]", "mem[4]"]),
+            &[],
+            &mut diagnostics,
+        )
+        .expect("partial miss");
+    assert_eq!(selection.stored, [2]);
+    let hint = format!("#   {MEM_HINT}");
+    let expected = [
+        "# WARNING: no signals match 'nomatch' — filter dropped",
+        "# WARNING: no signals match 'mem[3]' — filter dropped",
+        hint.as_str(),
+        "# WARNING: no signals match 'mem[4]' — filter dropped",
+        "# 3 of 4 -s patterns matched nothing",
+        "# rows for these patterns are missing from the result; the signal may never have \
+         been dumped — check `bwave list`",
+    ];
+    assert_eq!(diagnostics.lines(false), expected);
+    assert_eq!(diagnostics.lines(true), expected);
+}
+
+#[test]
+fn bad_glob_and_total_miss_are_query_errors() {
+    let cache = build_cache(BASIC_VCD);
+    let bad_glob = "ERROR: invalid glob pattern '[oops': error parsing glob '[oops': unclosed \
+                    character class; missing ']'";
+    let error = cache
+        .select_signals(&owned(&["[oops"]), &[], &mut Diagnostics::default())
+        .err()
+        .expect("bad glob");
+    assert!(matches!(error, QueryError::BadPattern(_)));
+    assert_eq!(error.lines(), [bad_glob]);
+
+    let miss = no_signal_match(&owned(&["mem[3]", "mem[4]"]), &cache);
+    assert_eq!(
+        miss.lines(),
+        [
+            "ERROR: no signals match pattern(s) 'mem[3]', 'mem[4]' (3 signals in store; try \
+             `bwave list` or a broader -s glob); bare names match the end of the full path; \
+             use `*name*` to match a substring"
+                .to_string(),
+            format!("  {MEM_HINT}"),
+        ]
+    );
+
+    let cfg = ExtractConfig {
+        patterns: owned(&["[oops"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let error = resolve_query_config(&cache, &cfg, &mut diagnostics)
+        .err()
+        .expect("bad glob");
+    assert!(matches!(error, QueryError::BadPattern(_)));
+    assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+}
+
+#[test]
+fn radix_collision_and_limit_diagnostics() {
+    let cache = build_cache(BASIC_VCD);
+    let cfg = ExtractConfig {
+        patterns: owned(&["data", "data"]),
+        signal_radixes: vec![("data".into(), Radix::Hex), ("data".into(), Radix::Dec)],
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let (radixes, warnings) = resolve_radix_map(&cache, &[2], &cfg, &mut diagnostics);
+    let collision = "signal 'tb.data[7:0]' matched by multiple -s patterns with different \
+                     radixes ([Hex, Dec]); using last: Dec";
+    assert_eq!(radixes.get(&2), Some(&Radix::Dec));
+    assert_eq!(warnings, [collision]);
+    let line = format!("# WARNING: {collision}");
+    assert_eq!(diagnostics.lines(false), [line.as_str()]);
+    assert_eq!(diagnostics.lines(true), [line.as_str()]);
+
+    let cfg = ExtractConfig {
+        max_lines: 1,
+        ..Default::default()
+    };
+    let limit = "# WARNING: limit (1) reached, output truncated";
+    let mut diagnostics = Diagnostics::default();
+    assert!(limit_warnings(&cfg, 1, &mut diagnostics).is_empty());
+    assert!(diagnostics.lines(false).is_empty());
+    assert_eq!(limit_warnings(&cfg, 2, &mut diagnostics), [limit]);
+    assert_eq!(diagnostics.lines(false), [limit]);
+    assert!(diagnostics.lines(true).is_empty());
+}
+
+#[test]
+fn clock_stopped_lines_show_in_text_mode_only() {
+    // Period 10, then no edge between ticks 15 and 55.
+    let cache = build_cache(
+        "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n\
+         $upscope $end\n$enddefinitions $end\n\
+         #0\n0!\n#5\n1!\n#10\n0!\n#15\n1!\n#20\n0!\n#55\n1!\n#60\n0!\n",
+    );
+    for (cfg, line) in [
+        (
+            ExtractConfig {
+                find_pattern: Some("clk".into()),
+                ..Default::default()
+            },
+            "# clk stopped 3:5 (excluded from level matching)",
+        ),
+        (
+            ExtractConfig {
+                diff_points: Some((0, 6)),
+                ..Default::default()
+            },
+            "# clk stopped 3:5",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::default();
+        resolve_query_config(&cache, &cfg, &mut diagnostics).expect("valid query");
+        assert!(diagnostics.lines(false).contains(&line), "{diagnostics:?}");
+        assert!(diagnostics.lines(true).is_empty());
+    }
+}
+
+/// Run `signal` in process: its diagnostics, then what the renderer writes to
+/// stdout and stderr in the output mode.
+fn run_signal(cache: &ColumnCache, cfg: &ExtractConfig) -> (Diagnostics, String, String) {
+    let mut diagnostics = Diagnostics::default();
+    let result: SignalResult = signal_result(cache, cfg, &mut diagnostics).expect("valid query");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    render(result, cfg.json_format, &mut out, &mut err).expect("in-memory writers");
+    let text = |bytes| String::from_utf8(bytes).expect("UTF-8 output");
+    (diagnostics, text(out), text(err))
+}
+
+#[test]
+fn signal_result_renders_text_and_json() {
+    let cache = build_cache(BASIC_VCD);
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["data", "nomatch"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let misses = [
+        "# WARNING: no signals match 'nomatch' — filter dropped",
+        "# 1 of 2 -s patterns matched nothing",
+        "# rows for these patterns are missing from the result; the signal may never have \
+         been dumped — check `bwave list`",
+    ];
+
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    let mut lines = vec![RESET_LINE];
+    lines.extend(misses);
+    lines.push("# scope: tb");
+    assert_eq!(diagnostics.lines(false), lines);
+    assert_eq!(out, "0 data[7:0] 0\n2 data[7:0] A\n");
+    assert_eq!(err, "# sync: period=10ns\n");
+
+    cfg.json_format = true;
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    assert_eq!(diagnostics.lines(true), misses);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(json["command"], "signal");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "mode": "sync",
+            "records": [
+                {"kind": "value", "time": 0, "name": "data[7:0]", "value": "0"},
+                {"kind": "value", "time": 2, "name": "data[7:0]", "value": "A"},
+            ],
+            "truncated": false,
+        })
+    );
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!([
+            "no signals match 'nomatch' — filter dropped",
+            "rows for these patterns are missing from the result; the signal may never have \
+             been dumped — check `bwave list`",
+        ])
+    );
+    assert_eq!(json["reset"]["signal"], "tb.rstn");
+    assert_eq!(json["clock_regularity"]["clock"], "tb.clk");
+
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["*"]),
+        explicit_selectors: true,
+        async_mode: true,
+        time_min: 1,
+        time_max: Some(2),
+        max_lines: 1,
+        ..Default::default()
+    };
+    let limit = "# WARNING: limit (1) reached, output truncated";
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    assert_eq!(
+        diagnostics.lines(false),
+        [
+            "# scope: tb",
+            "# no transitions in range — showing held values at time 1",
+            limit,
+        ]
+    );
+    assert_eq!(out, "1 clk 0\n");
+    assert_eq!(err, "");
+
+    cfg.json_format = true;
+    let (diagnostics, out, err) = run_signal(&cache, &cfg);
+    assert!(diagnostics.lines(true).is_empty());
+    assert_eq!(err, "");
+    // Pins the public `--format json` bytes, which this renderer must keep.
+    let envelope = r##"{
+  "$schema": "https://raw.githubusercontent.com/boldaxolotl/booley/v0.6.0/crates/bwave/schema/bwave.json",
+  "command": "signal",
+  "data": {
+    "mode": "async",
+    "records": [
+      {
+        "kind": "value",
+        "time": 1,
+        "name": "clk",
+        "value": "0"
+      }
+    ],
+    "truncated": true
+  },
+  "warnings": [
+    "# WARNING: limit (1) reached, output truncated"
+  ]
+}
+"##;
+    assert_eq!(out, envelope);
+
+    let cfg = ExtractConfig {
+        patterns: owned(&["nomatch"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = signal_result(&cache, &cfg, &mut diagnostics);
+    assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+    assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+}
+
+/// A writer whose first write fails, as on a full nonblocking pipe.
+#[derive(Default)]
+struct FailsOnce {
+    failed: bool,
+    written: Vec<u8>,
+}
+
+impl std::io::Write for FailsOnce {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !std::mem::replace(&mut self.failed, true) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn signal_text_rows_continue_after_a_failed_write() {
+    let cache = build_cache(BASIC_VCD);
+    let cfg = ExtractConfig {
+        patterns: owned(&["data"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = signal_result(&cache, &cfg, &mut diagnostics).expect("valid query");
+    let mut out = FailsOnce::default();
+    let error = render(result, false, &mut out, &mut Vec::new()).expect_err("first row fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(out.written, b"2 data[7:0] A\n");
 }

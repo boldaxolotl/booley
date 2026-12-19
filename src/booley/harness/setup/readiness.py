@@ -28,17 +28,10 @@ from booley.audit import (
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.eda import EdaConfig, parse_eda_config
 from booley.core import booley_dir_parts
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    BooleyPaths,
-    linked_worktree_main,
-    resolve_main_checkout_root,
-)
+from booley.core.booley_dir import BooleyPaths, linked_worktree_main, resolve_main_checkout_root
 from booley.core.booley_dir_parts import in_linked_worktree
-from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
-from booley.harness.setup import stealth_retirement
 from booley.harness.setup.git_repo_policy import (
     WORKTREE_RELATIVE_KEY,
     read_local_config,
@@ -134,11 +127,6 @@ def check_booley_dir_cores(project: ProjectAudit) -> DiagnosticReport:
     report = Findings()
     _check_booley_dir_cores(project.booley_dir, report)
     return report.report()
-
-
-def inspect_stealth_leftovers(project_root: Path) -> DiagnosticReport:
-    """Report what Stealth Mode left on disk; never repairs."""
-    return stealth_retirement.inspect_stealth_leftovers(project_root)
 
 
 def inspect_installation() -> DiagnosticReport:
@@ -605,13 +593,6 @@ def _check_project_setup(
         return None
 
     valid = _validate_booley_toml(booley_toml, booley_dir, report, init_checkout)
-    # Nothing reads the retired keys any more, so they fail without invalidating
-    # the rest of the Project (Doctor keeps checking). Audit the Main Booley
-    # Directory's file: the one every command's refusal reads, so a linked worktree's
-    # Doctor reports what the refusal names.
-    main_toml = resolve_toml(BooleyPaths.from_ambient(project_root).common_dir)
-    report.extend(project_schema.audit_retired_jobs_keys(main_toml))
-    report.extend(project_schema.audit_retired_stealth_table(main_toml))
 
     first_target = _first_target(project_root)
 
@@ -664,31 +645,30 @@ def _validate_booley_toml(
     if eda.health.fail_count:
         return False
     init = runtime_context.booley_init_command(init_checkout)
+    from booley.mcp.registry import discover_mcp_tools
+
+    endpoints = discover_mcp_tools(
+        project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(booley_dir)
+    )
+    flows = {endpoint.name for endpoint in endpoints if endpoint.kind == "flow"}
+    specialists = {endpoint.name for endpoint in endpoints if endpoint.kind == "specialist"}
     tables = DiagnosticReport.merge(
         project_schema.audit_project_table(data),
         agent_schema.audit_agent_table(data, init=init),
         agent_schema.audit_models_table(data),
         project_schema.audit_feedback_table(data),
-        flow_schema.audit_flow_tables(data, _REQUIRED_FLOW_TABLES),
+        flow_schema.audit_flow_tables(data, _REQUIRED_FLOW_TABLES, flow_names=flows),
         project_schema.audit_sandbox_table(data),
         project_schema.audit_jobs_table(data),
+        project_schema.audit_submodules_table(data),
+        project_schema.audit_coverage_table(data),
         project_schema.audit_retention_table(data),
-        project_schema.audit_interactive_table(data),
         project_schema.audit_ignored_settings(data),
         project_schema.audit_known_tables(data),
         project_schema.audit_features_table(data),
         project_schema.audit_synth_waivers_table(data),
     )
     report.extend(tables)
-    from booley.mcp.registry import discover_mcp_tools
-
-    specialists = {
-        endpoint.name
-        for endpoint in discover_mcp_tools(
-            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(booley_dir)
-        )
-        if endpoint.kind == "specialist"
-    }
     specialist_audit = project_schema.audit_specialist_table(data, specialists)
     report.extend(specialist_audit)
     valid = tables.health.fail_count == 0 and specialist_audit.health.fail_count == 0
@@ -766,32 +746,20 @@ def _in_nested_git_checkout(relative: Path, booley_dir: Path) -> bool:
 
 
 def _check_booley_dir_cores(booley_dir: Path, report: Findings) -> None:
-    """Diagnose leftover and stranded authored cores."""
-    cores_root = booley_dir_parts.CORES.under(booley_dir)
-    # Unfiltered: Booley reads no core here, so report every one, ``cores/tmp`` included.
-    leftover = sorted(cores_root.rglob("*.core"))
-    if leftover:
-        cores_display = f"{BOOLEY_DIR_NAME}/{booley_dir_parts.CORES.pattern.rstrip('/')}"
-        names = ", ".join(p.relative_to(cores_root).as_posix() for p in leftover)
-        report.warn(
-            f"{len(leftover)} authored core(s) left in {cores_display} by an older "
-            f"Stealth setup: {names}",
-            "move each core, with the files only it uses, into the RTL repository "
-            "(at the repository root its fileset paths, written relative to the Project "
-            "Root, stay valid), commit them, then run booley targets to check that "
-            "every Target still resolves",
-            check_id="stealth.booley-dir-cores",
-            subject=cores_display,
-        )
-
+    """Diagnose stranded authored cores inside the Booley Directory."""
+    config_root = booley_dir_parts.CONFIG_FOLDER.under(booley_dir)
     stranded = [
         p
         for p in booley_dir.rglob("*.core")
-        if not p.is_relative_to(cores_root)
-        and (rel := p.relative_to(booley_dir))
-        and not _STATE_TRANSIENT_DIR_NAMES.intersection(rel.parts)
-        and not in_linked_worktree(rel)
-        and not _in_nested_git_checkout(rel, booley_dir)
+        if (rel := p.relative_to(booley_dir))
+        and (
+            p.is_relative_to(config_root)
+            or (
+                not _STATE_TRANSIENT_DIR_NAMES.intersection(rel.parts)
+                and not in_linked_worktree(rel)
+                and not _in_nested_git_checkout(rel, booley_dir)
+            )
+        )
     ]
     if stranded:
         names = ", ".join(str(p.relative_to(booley_dir)) for p in sorted(stranded))

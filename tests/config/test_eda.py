@@ -55,7 +55,7 @@ def test_eda_loader_absent_and_malformed_documents(document):
 
 def test_readers_preserve_different_malformed_document_behavior(document, caplog):
     document.write_text("[broken")
-    assert settings.load_submodule_config(document.parents[2]) == settings.SubmoduleConfig()
+    assert settings._load_booley_toml(document.parents[2]) == {}
     assert "Failed to load" in caplog.text
     with pytest.raises(tomllib.TOMLDecodeError):
         project_config.project_name()
@@ -63,21 +63,20 @@ def test_readers_preserve_different_malformed_document_behavior(document, caplog
 
 @pytest.mark.parametrize(
     "reader",
-    [
-        eda.load_eda_config,
-        settings.load_submodule_config,
-        lambda _root: project_config.project_name(),
-    ],
+    [eda.load_eda_config, settings._load_booley_toml, lambda _root: project_config.project_name()],
     ids=["eda", "settings", "project"],
 )
 @pytest.mark.parametrize(
     ("text", "match"),
-    [("[flows.elab]\n[eda.unknown]\n", "elab-only"), ("[eda.unknown]\n", "unsupported EDA kind")],
-    ids=["retired-key-first", "invalid-eda"],
+    [
+        ("[project]\nprotected_inputs = []\n[eda.unknown]\n", "protected_inputs"),
+        ("[eda.unknown]\n", "unsupported EDA kind"),
+    ],
+    ids=["retired-protected-inputs", "invalid-eda"],
 )
 def test_migration_diagnostic_precedes_invalid_eda(document, reader, text, match):
     document.write_text(text)
-    with pytest.raises(eda.EdaConfigError, match=match):
+    with pytest.raises(ValueError, match=match):
         reader(document.parents[2])
 
 
@@ -116,7 +115,9 @@ def test_host_policy_is_only_applied_by_eda_loaders(document, monkeypatch):
 
     monkeypatch.setattr(configuration, "sys", SimpleNamespace(platform="win32"))
     assert eda.load_eda_config(document.parents[1]) == {"vivado": eda.EdaConfig("vivado", "host")}
-    assert settings.load_submodule_config(document.parents[1]) == settings.SubmoduleConfig()
+    assert settings._load_booley_toml(document.parents[2]) == {
+        "eda": {"vivado": {"provisioning": "host"}}
+    }
     assert project_config.project_name() == "rtl_project"
     for loader in (configuration.load_eda_config, public_eda.load_eda_config):
         with pytest.raises(eda.EdaConfigError, match="unsupported on Windows") as raised:
@@ -129,7 +130,7 @@ def test_host_policy_is_only_applied_by_eda_loaders(document, monkeypatch):
     [
         (b"[a]\n[a]\n", 2, "cannot read"),
         (b"x = [1,\n", 2 if sys.version_info >= (3, 14) else None, "cannot read"),
-        (b"[flows.elab]\n", None, "retired"),
+        (b"[project]\nprotected_inputs = []\n", None, "retired"),
         pytest.param(
             b'[eda.vivado]\ninstallation = "x"\n',
             None,
@@ -158,7 +159,7 @@ def test_toml_error_line_reads_only_the_trailing_location_suffix():
 def test_config_readers_read_the_target_project(
     document: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.config import feature_flags, flow_enablement, retired, sandbox
+    from booley.config import feature_flags, flow_enablement, sandbox
 
     del document
     target = tmp_path / "target"
@@ -176,7 +177,6 @@ def test_config_readers_read_the_target_project(
     monkeypatch.chdir(target)
 
     assert eda.load_eda_config(target) == {"vivado": eda.EdaConfig("vivado", "image")}
-    retired.refuse_retired_config(target)
     assert flow_enablement.flow_enabled("sim", None) is True
     assert project_config.project_name() == "target"
     assert sandbox.project_sandbox_image(nested) == "target-img"
@@ -188,7 +188,7 @@ def test_config_readers_read_the_target_project(
     "reader",
     [
         eda.load_eda_config,
-        settings.load_submodule_config,
+        settings._load_booley_toml,
         lambda _root: project_config.project_name(),
         project_config.project_name,
         shared_infra.load_rtl_config,
@@ -227,7 +227,7 @@ def test_retired_protected_inputs_is_refused_by_project_loaders(
     "reader",
     [
         eda.load_eda_config,
-        settings.load_submodule_config,
+        settings._load_booley_toml,
         lambda _root: project_config.project_name(),
         project_config.project_name,
         shared_infra.load_rtl_config,
