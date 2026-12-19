@@ -1,11 +1,10 @@
-"""Enumerate Target declarations from ``.core`` YAML (ADR 0022 seam).
+"""Enumerate Target declarations from ``.core`` YAML.
 
-ADR 0022 makes FuseSoC the home for *design-description* — files, parameters,
+FuseSoC is the home for *design-description* — files, parameters,
 top modules, build targets. Enumeration reads Target *names* straight from
 ``.core`` YAML — data Booley already owns and parses, so it crosses no trust
 boundary and need not scrape the brittle human-formatted ``fusesoc
-list-cores`` text (decision 6). A name may be declared by several cores
-(ADR 0030, retiring decision 10's global uniqueness);
+list-cores`` text. A name may be declared by several cores;
 :class:`~booley.targets.catalog.TargetCatalog` disambiguates selection. These
 names power ``--target`` validation and per-Target criteria expansion.
 """
@@ -61,13 +60,13 @@ def _declarations_from_documents(
 
 
 def _enumerate_all(project_root: Path | str) -> dict[str, list[TargetRef]]:
-    """Map selectable Target names to all declaring cores (ADR 0030).
+    """Map selectable Target names to all declaring cores.
 
-    Read core YAML directly without CLI/trust boundaries (decision 6). Keep
-    distinct cores in deterministic discover_cores order; versions of the same
+    Read core YAML directly without CLI/trust boundaries. Keep distinct cores
+    in deterministic discover_cores order; versions of the same
     vendor:library:name collapse to the first discovered for runtime resolution.
     Exclude the implicit default. Name clashes are legal: selection resolves
-    them, replacing retired global uniqueness (ADR 0022 decision 10).
+    them rather than enforcing global uniqueness.
     """
     root = Path(project_root)
     documents: dict[Path, Mapping[str, Any]] = {}
@@ -85,7 +84,7 @@ def _enumerate_all(project_root: Path | str) -> dict[str, list[TargetRef]]:
 def _target_declarations(
     project_root: Path | str, *, documents: Mapping[Path, Mapping[str, Any]] | None = None
 ) -> dict[str, list[TargetRef]]:
-    """Map every selectable Target name to ALL cores that declare it (ADR 0030).
+    """Map every selectable Target name to ALL cores that declare it.
 
     The multi-core companion of :func:`enumerate_targets`: instead of the
     first-wins direct-lookup view, every declaring core's ref is kept, in

@@ -24,9 +24,9 @@ from tests.harness.agent_auth_support import credential_findings
 from tests.source_checkout_support import source_checkout_files
 
 from booley.audit import agent_schema, flow_schema, project_schema
-from booley.audit.config_common import ConfigTableAudit
+from booley.audit.diagnostic_results import DiagnosticReport
 from booley.config import agent as agent_config
-from booley.config import settings
+from booley.config.eda import load_eda_config
 from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.flow_knobs import pre_sim_build_access
 from booley.config.host_config import (
@@ -89,7 +89,7 @@ def _raised(call: Callable[[], object]) -> str:
     pytest.fail("the call did not refuse")
 
 
-def _audit(result: ConfigTableAudit) -> str:
+def _audit(result: DiagnosticReport) -> str:
     return "\n".join(f"{item.message}\n{item.fix or ''}" for item in result.findings)
 
 
@@ -177,7 +177,7 @@ def _stealth_doctor(env: Env) -> str:
 def _project_protected_inputs_load(env: Env) -> str:
     _booley_dir(env, "[project]\nprotected_inputs = []\n")
     env.mp.setenv("BOOLEY_DIR", str(env.tmp / ".booley"))
-    return _raised(lambda: settings.load_submodule_config(env.tmp))
+    return _raised(lambda: load_eda_config(env.tmp))
 
 
 def _host_file(toml: str) -> Callable[[Env], Path]:
@@ -745,9 +745,6 @@ NOT_A_KEY: dict[str, str] = {
     ),
     "src/booley/flows/synth/warnings.py::<module>": "a pattern for OpenROAD's own warning text",
     "src/booley/harness/auth_cmd.py::_clear": "reports a removed credential",
-    "src/booley/harness/coverage_cli.py::_apply_conversion#proof file no longer used": (
-        "lists a proof file left on disk after waiver conversion, not a retired key"
-    ),
     "src/booley/harness/auth_cmd.py::_host_policy": (
         "an environment hand-off outside a Sandbox, not a retired key"
     ),

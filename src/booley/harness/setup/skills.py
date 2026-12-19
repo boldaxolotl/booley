@@ -5,8 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.harness.setup.common import InitContext, warn
-from booley.runtime.host_install import host_install_error
 from booley.runtime.skill_links import (
     MANIFEST_FILENAME,
     QA_MANIFEST_FILENAME,
@@ -82,35 +80,3 @@ def reconcile_host_qa_skills(
         desired_names=names,
         adopt_unrecorded=False,
     )
-
-
-def _deploy_skills(ctx: InitContext) -> None:
-    """Compatibility adapter for the superseding host-skill reconciler."""
-    from booley.runtime.paths import skills_dir
-
-    ctx.step_banner("skill deployment")
-    source = skills_dir()
-    if not source.is_dir():
-        warn(f"package skills directory not found: {source}")
-        ctx.record("skills", "warn", "skills dir missing")
-        return
-    if error := host_install_error(source):
-        warn(error)
-        ctx.record("skills", "err", error)
-        return
-
-    reconciliations = reconcile_host_skills(
-        source, dry_run=ctx.check_only, allow_retarget=ctx.force
-    )
-    failures = sum(
-        sum(event.failed for event in item.report.events)
-        + len(item.report.diagnostics)
-        + int(item.report.fatal is not None)
-        for item in reconciliations
-    )
-    if failures:
-        ctx.record("skills", "err", f"{failures} reconciliation issue(s)")
-    elif ctx.check_only:
-        ctx.record("skills", "warn", f"checked {len(reconciliations)} target(s)")
-    else:
-        ctx.record("skills", "ok", f"deployed to {len(reconciliations)} target(s)")

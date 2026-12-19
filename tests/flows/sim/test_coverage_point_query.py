@@ -343,11 +343,19 @@ def _persist_record(tmp_path: Path, record: CoverageRecord) -> Path:
     target_dir = invocation / "targets" / record.target.selector
     paths = publish_coverage_record(target_dir, record)
     projection = {
+        "$schema": "booley.simulation-projection/v5",
         "flow": "sim",
+        "mode": "simulate",
+        "passed": True,
+        "inconclusive": False,
+        "tests": [],
+        "test_runs": [],
+        "simulation_record_id": "12345678-1234-4234-9234-123456789abc",
         "target": record.target.selector,
         "target_identity": record.target.identity,
         "collection": record.collection["status"],
         "evaluation": record.evaluation["status"],
+        "coverage_record": "coverage.json",
         "complete": True,
     }
     (target_dir / "simulation.json").write_bytes(

@@ -2,8 +2,7 @@
 
 Extracted from ``init_cmd.py`` (Single Responsibility): reconciles Project line
 endings and worktree Git configuration (``gc.worktreePruneExpire``,
-``worktree.useRelativePaths``). The ``project_git_hooks`` step lives in
-``project_git_hook_reconcile``. Steps are named by their record key, never by a
+``worktree.useRelativePaths``). Steps are named by their record key, never by a
 display number — the banner numbers are allocated at print time from the steps
 that actually run (see :meth:`InitContext.step_banner`), so a hardcoded display
 number in a comment drifts the moment a step is added or skipped (fpu F-12).

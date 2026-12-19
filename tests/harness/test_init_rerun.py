@@ -284,7 +284,9 @@ class TestFullInitRerun:
         assert init_cmd.run_init(args, repo) == 0
 
         output = capsys.readouterr().out
-        assert "project_git_hooks — current" in output
+        assert "worktree_prune_guard — already set" in output
+        assert "project_git_hooks" not in output
+        assert "stealth_excludes" not in output
         assert "interactive — current" in output
         assert _filesystem_snapshot(repo) == before
 
@@ -309,7 +311,7 @@ class TestFullInitRerun:
     def test_check_only_exits_pending_when_managed_tag_is_missing(
         self, repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        adoption = "proj-booley-sandbox: would adopt the compatible image booley-sandbox"
+        adoption = "proj-booley-sandbox: would reuse host image booley-sandbox"
         stale = LifecycleResult(
             "proj-booley-sandbox",
             "sha256:test-image",
@@ -891,58 +893,12 @@ def test_init_mode_headings_are_sequential(repo, monkeypatch, capsys, mode):
     assert intents or "seed" not in flags
 
 
-def test_excludes_step_hides_projected_cores_and_sweeps_leftovers(tmp_path, monkeypatch):
-    """The step hides projected cores, never `.booley`, and sweeps leftovers."""
-    root = tmp_path / "proj"
-    root.mkdir()
-    run_bounded_child(["git", "init", "-q", str(root)], check=True)
-    project = root / ".booley"
-    project.mkdir(parents=True)
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-
-    # private: `initialize_project` also adds these exclusions from later steps, which would
-    # mask this step dropping them.
-    owned = root / ".booley-projected-old.core"
-    owned.write_bytes(
-        b"CAPI=2:\n# Booley stealth core projection: .booley/config/cores/old.core\n"
-    )
-    registry = project / "tmp" / "fusesoc-isolated-cores"
-    registry.mkdir(parents=True)
-    init_cmd._step_stealth_excludes(InitContext(project_root=root, check_only=True))
-    assert owned.exists()
-    assert registry.exists()
-    init_cmd._step_stealth_excludes(InitContext(project_root=root))
-
-    exclude = (root / ".git/info/exclude").read_text(encoding="utf-8").splitlines()
-    assert "/.booley" not in exclude
-    assert "/.booley-projected-*.core" in exclude
-    assert not owned.exists()
-    assert not registry.exists()
-
-
-@pytest.mark.parametrize("check_only", [True, False])
-def test_stealth_step_reports_a_leftover_sweep_that_fails(tmp_path, monkeypatch, check_only):
-    def refuse(_root):
-        raise PermissionError("sharing violation")
-
-    monkeypatch.setattr(init_cmd, "leftover_paths", refuse)  # boundary: file lock
-    monkeypatch.setattr(init_cmd, "sweep_leftovers", refuse)  # boundary: file lock
-    (tmp_path / ".git").mkdir()
-    ctx = InitContext(project_root=tmp_path, check_only=check_only)
-
-    init_cmd._step_stealth_excludes(ctx)
-
-    assert [r.status for r in ctx.results] == ["err"]
-
-
 EXPECTED_FRESH_INIT = (
     [
         "Host Bootstrap",
         "Booley Directory",
         "agent authentication policy",
-        "Booley Git excludes",
         "Sandbox Image lifecycle",
-        "Project Git-hook retirement",
         "worktree prune guard",
         "worktree link policy",
         "line endings",
@@ -955,10 +911,8 @@ EXPECTED_FRESH_INIT = (
     [
         ("booley_dir", "current"),
         ("agent_config", "skip"),
-        ("stealth_excludes", "ok"),
         ("auth", "skip"),
         ("docker_image", "current"),
-        ("project_git_hooks", "current"),
         ("worktree_prune_guard", "ok"),
         ("worktree_link_policy", "warn"),
         ("line_endings", "ok"),
@@ -975,9 +929,7 @@ EXPECTED_RERUN_INIT = (
         "Host Bootstrap",
         "Booley Directory",
         "agent authentication policy",
-        "Booley Git excludes",
         "Sandbox Image lifecycle",
-        "Project Git-hook retirement",
         "worktree prune guard",
         "worktree link policy",
         "line endings",
@@ -990,10 +942,8 @@ EXPECTED_RERUN_INIT = (
     [
         ("booley_dir", "current"),
         ("agent_config", "skip"),
-        ("stealth_excludes", "ok"),
         ("auth", "skip"),
         ("docker_image", "current"),
-        ("project_git_hooks", "current"),
         ("worktree_prune_guard", "current"),
         ("worktree_link_policy", "current"),
         ("line_endings", "ok"),

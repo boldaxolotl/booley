@@ -54,6 +54,7 @@ def run_bounded_child(
     timeout: float = SUBPROCESS_TIMEOUT_S,
     cwd: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
+    stdin: int | None = None,
     check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run *argv* capturing text output, killing its whole process tree after *timeout*.
@@ -66,7 +67,7 @@ def run_bounded_child(
     """
     started = time.monotonic()
     try:
-        result = run_captured_bounded(argv, timeout=timeout, cwd=cwd, env=env)
+        result = run_captured_bounded(argv, timeout=timeout, cwd=cwd, env=env, stdin=stdin)
     except subprocess.TimeoutExpired as expired:
         elapsed = time.monotonic() - started
         pytest.fail(

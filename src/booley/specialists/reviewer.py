@@ -90,14 +90,13 @@ logger = logging.getLogger(__name__)
 
 
 # Valid review focus categories for RTL mode.
-# NOTE: ``spec`` was removed when spec_arbiter took over spec-compliance
-# arbitration (ADR-0014), then re-introduced (ADR 0038) after the arbiter
-# itself was pruned — without it nothing checked RTL against the spec.
+# NOTE: ``spec`` checks RTL against the specification (kept here because no
+# separate spec-compliance arbiter exists).
 # Ordered so the Run form lists the focuses in this order.
 RTL_FOCUSES = ("spec", "bugs", "protocol", "security", "optimization", "code_style")
 RTL_FOCUS_CATEGORIES = frozenset(RTL_FOCUSES)
 
-# Valid review focus categories for TB mode (spec stays RTL-only — ADR 0038).
+# Valid review focus categories for TB mode (spec stays RTL-only).
 # ``quality`` is TB-only: the RTL side splits the same ground into ``bugs``
 # (defects) and ``code_style`` (readability), so the word means one thing here.
 TB_FOCUS_CATEGORIES = frozenset({"quality"})
@@ -180,7 +179,7 @@ def _get_tb_prefixes(work_dir: Path | None = None) -> tuple[str, ...]:
 
 
 # Source suffixes whose presence in a review scope but absence from any
-# ``.core`` fileset is worth surfacing (ADR 0026 follow-through).
+# ``.core`` fileset is worth surfacing.
 _SOURCE_SUFFIXES = (
     ".v",
     ".sv",
@@ -287,10 +286,6 @@ def _load_tb_project_policy(work_dir: Path) -> TbProjectPolicy:
         trace_files=tuple(as_str_list(sim.get("trace_files"))),
     )
 
-
-# ---------------------------------------------------------------------------
-# Specification resolution (spec focus, ADR 0038)
-# ---------------------------------------------------------------------------
 
 # Max spec content size before truncation (bytes)
 _SPEC_MAX_SIZE = 30_000
@@ -1203,15 +1198,6 @@ class ReviewerSpecialist(Specialist):
         groups = self._guide_calls(focus, category, contract=contract)
         return max(1, len(groups))
 
-    def _criterion_base_key(self) -> str:
-        """Derive the criterion base key from category and focus.
-
-        Returns the base key without the _done suffix.
-        Produces e.g. ``review_rtl_spec``, ``review_tb_quality``.
-        """
-        focus = self._primary_focus() or ""
-        return f"review_{self.args.category}_{focus}"
-
     def _resolve_scope_contract(self) -> str | None:
         """Resolve source-language-specific review behavior once per invocation."""
         if self._scope_contract is not None:
@@ -1392,8 +1378,8 @@ match the strength of the evidence.
         sections.append(f"## Focus: {focus_header}")
         sections.append("")
 
-        # Inline the spec for spec focus (ADR 0038, guarded in _run) and for
-        # every TB review: the TB checklist asks whether the testbench encodes
+        # Inline the spec for spec focus (guarded in _run) and for every TB
+        # review: the TB checklist asks whether the testbench encodes
         # the spec's own numbers and whether its expected-value model is
         # independent of the implementation, and neither is answerable without
         # the spec in hand. Absence is not fatal on the TB side — the checks
@@ -1635,12 +1621,6 @@ finding in that one call. A ``ReportFindings`` call with an empty
 this final message does. Always end your final message with the JSON
 object, even after calling the capability.
 """
-
-    # --- Mode detection helpers ---
-
-    def _criterion_key(self) -> str:
-        """Return the full criterion key: ``{base}_done``."""
-        return f"{self._criterion_base_key()}_done"
 
     # --- Main execution override ---
 
@@ -2434,17 +2414,13 @@ object, even after calling the capability.
         for issue in all_issues:
             if not issue.disposition:
                 issue.disposition = DISPOSITION_CURRENT
-        current_records = [
-            _finding_record(issue) for issue in [*all_issues, *self._non_corrective_issues]
-        ]
-        crit_key = self._criterion_key()
-        records = current_records
-        from booley.evidence.review_dispositions import corrective_done_findings
-
-        corrective_records = corrective_done_findings(
-            {crit_key: {"detail": {"issue_list": records}}}
-        )
-        return records, corrective_records
+        records = [_finding_record(issue) for issue in [*all_issues, *self._non_corrective_issues]]
+        corrective_by_id: dict[str, dict[str, Any]] = {}
+        for row in records:
+            # _finding_record marks pre-existing findings "reported", never current.
+            if row["status"] == DISPOSITION_CURRENT:
+                corrective_by_id.setdefault(row["finding_id"], row)
+        return records, list(corrective_by_id.values())
 
     def _done_detail(self, outcome: _DoneReviewOutcome, *, elapsed: float) -> dict[str, Any]:
         return {

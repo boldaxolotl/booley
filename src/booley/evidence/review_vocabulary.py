@@ -1,7 +1,4 @@
-"""Reviewer-authored, persisted lifecycle, and package disposition vocabularies."""
-
-from collections.abc import Mapping
-from types import MappingProxyType
+"""Reviewer-authored and persisted lifecycle disposition vocabularies."""
 
 # Where a finding of a diff-scoped (``--base``) review comes from: the change
 # under review, or code that was already faulty at the merge-base.
@@ -26,16 +23,4 @@ STATUS_CANT_TELL = "cant_tell"
 # The statuses a re-check sends to the model; every other status is carried over unchanged.
 OPEN_STATUSES: frozenset[str] = frozenset(
     {DISPOSITION_CURRENT, STATUS_STILL_OPEN, STATUS_CANT_TELL}
-)
-REVIEW_DISPOSITIONS: frozenset[str] = frozenset(
-    {"reported", "open", "fixed", "waived", "excluded"}
-)
-REVIEWER_TO_PACKAGE: Mapping[str, str] = MappingProxyType(
-    {
-        DISPOSITION_CURRENT: "open",
-        DISPOSITION_ADVISORY: "reported",
-        DISPOSITION_DEFERRED: "reported",
-        DISPOSITION_OUT_OF_SCOPE: "reported",
-        DISPOSITION_SUPERSEDED: "reported",
-    }
 )

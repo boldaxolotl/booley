@@ -98,9 +98,9 @@ class SubprocessResult:
     stderr: str = ""
     timed_out: bool = False
     duration_s: float = 0.0
-    # Wall-clock (unix) time the command was dispatched. File-based results
-    # (ADR 0037 contract clause d) are age-gated against this so a leftover
-    # artifact from an earlier run is never parsed as a fresh result.
+    # Wall-clock (unix) time the command was dispatched. File-based results are
+    # age-gated against this so a leftover artifact from an earlier run is never
+    # parsed as a fresh result.
     dispatched_unix: float = 0.0
     # Peak resident memory of the locally-executed process tree.  ``None``
     # means the platform could not measure it (not zero usage).
@@ -477,7 +477,7 @@ class FlowMechanics:
         cwd: Path | None = None,
         child: ChildIo | None = None,
     ) -> SubprocessResult:
-        """Run a subprocess locally (inside the Sandbox, ADR 0028)."""
+        """Run a subprocess locally inside the Sandbox."""
         directory = child.directory if child is not None else cwd
         logger.info(
             "Running: %s (timeout=%ds, cwd=%s)",

@@ -1,19 +1,16 @@
-"""Edalize invocation layer for built-in Booley Flows (ADR 0019).
+"""Edalize invocation layer for built-in Booley Flows.
 
-Booley stops hand-writing per-EDA-tool invocation (raw ``verilator``/``yosys``
-command lines, ``.tcl``/``.ys`` templates) and instead resolves each run into
-an **EDAM** (EDA Metadata) description that an ``edalize.flows.*`` backend
-turns into the EDA-tool-specific command. Edalize owns *how an EDA tool is
-invoked*;
-Booley keeps everything around it:
+Booley resolves Vivado FPGA runs into an **EDAM** (EDA Metadata) description
+that ``edalize.flows.vivado.Vivado`` turns into the Vivado project files and
+commands, and shares work-root leasing and ``make`` command helpers across
+implementation Flows. Edalize owns *how an EDA tool is invoked*; Booley keeps
+everything around it:
 
-  * EDAM generation — built here, from a resolved Booley config (0019 dec. 3).
-    Phase 2 (ADR 0022) supersedes this with ``fusesoc run --setup``; the
-    flow-invocation half (``configure`` + command builders) stays.
-  * command execution — via ``BooleyFlow._execute`` inside the Sandbox
-    (0019 dec. 5).
+  * EDAM generation — built here from a resolved Booley config for Vivado,
+    while FuseSoC-backed Flows generate EDAM via ``fusesoc run --setup``.
+  * command execution — via ``BooleyFlow._execute`` inside the Sandbox.
   * result interpretation — sentinel scraping / metric extraction stays in each
-    Flow (0019 dec. 4). This module is invocation only.
+    Flow. This module is invocation only.
 
 Flow-API model (edalize 0.6.8, empirically confirmed):
     edam = {
@@ -21,17 +18,17 @@ Flow-API model (edalize 0.6.8, empirically confirmed):
         "files": [{"name": <abs path>, "file_type": <CAPI2 type>}, ...],
         "toplevel": <top module>,
         "parameters": {<name>: {"datatype", "paramtype", "default"}, ...},
-        "flow_options": {"tool": <eda_tool>, "<eda_tool>_options": [...], ...},
+        "flow_options": {"tool": "vivado", "part": <part>, ...},
     }
-    flow = Sim(edam=edam, work_root=<dir>); flow.configure()
-    # configure() writes <dir>/{Makefile, <name>.vc} — pure file generation,
+    flow = Vivado(edam=edam, work_root=<dir>); flow.configure()
+    # configure() writes <dir>/{Makefile, <name>.tcl} — pure file generation,
     # in-process, inside the trust zone. Booley then runs `make` in <dir>.
 
-Security (0019 dec. 6):
+Security:
   * every file entry must resolve **under the workspace root** —
     ``EdamSecurityError`` otherwise;
-  * free-form Edalize option fields (``verilator_options`` etc.) pass straight
-    to the EDA tool, so only **whitelisted** ``flow_options`` keys are accepted.
+  * free-form Edalize option fields pass straight to the EDA tool, so only
+    **whitelisted** ``flow_options`` keys are accepted.
 """
 
 from __future__ import annotations
@@ -41,7 +38,7 @@ import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import IO, Any, NamedTuple
+from typing import Any, NamedTuple
 
 from booley.core.build_paths import (
     WORK_ROOT_STAMP_SUFFIX,
@@ -49,12 +46,7 @@ from booley.core.build_paths import (
     write_build_tree_stamp,
 )
 from booley.core.directories import make_directories
-from booley.core.file_lock import (
-    LockContentionError,
-    acquire_file_lock,
-    release_file_lock,
-    wait_for_file_lock,
-)
+from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.flows.target_parameters import ParameterValue
 from booley.runtime.platform_paths import posix_relpath
 
@@ -95,39 +87,12 @@ class EdamFile(NamedTuple):
 # flow_options whitelist (free-form pass-through is the watch-point)
 # ---------------------------------------------------------------------------
 
-# Only these keys may appear in a Target's ``flow_options``. The upstream
-# literal ``tool`` selects the Edalize EDA tool; the ``*_options`` lists pass
-# straight through to that EDA tool
-# and so are the security-sensitive surface — anything not listed here is
-# rejected rather than forwarded blindly.
+# Only these keys may appear in a Target's ``flow_options``. Free-form
+# Edalize option fields pass straight to the EDA tool and are the
+# security-sensitive surface — anything not listed here is rejected rather
+# than forwarded blindly.
 _ALLOWED_FLOW_OPTIONS: dict[str, frozenset[str]] = {
-    "sim": frozenset(
-        {
-            "tool",
-            "verilator_options",
-            "iverilog_options",
-            "vlog_options",
-            "vsim_options",
-            "run_options",
-            "make_options",
-            "timescale",
-        }
-    ),
-    "lint": frozenset({"tool", "verilator_options"}),
-    "vivado": frozenset({"tool", "part", "pnr", "synth", "jobs", "vivado-settings"}),
-    # Yosys ASIC-synth has no dedicated flow in edalize 0.6.8 → generic flow
-    # with a custom node graph (Phase-0 residual). Kept permissive but bounded.
-    "generic": frozenset(
-        {
-            "tool",
-            "yosys_synth_options",
-            "yosys_template",
-            "yosys_as_subtool",
-            "arch",
-            "output_format",
-            "make_options",
-        }
-    ),
+    "vivado": frozenset({"tool", "part", "pnr", "synth", "jobs", "vivado-settings"})
 }
 
 
@@ -167,10 +132,6 @@ def _confined_path(path: Path, workspace_root: Path, relative_to: Path | None) -
         return posix_relpath(resolved, Path(relative_to).resolve())
     return str(resolved)
 
-
-# ---------------------------------------------------------------------------
-# Parameter encoding (defines / vlogparams / plusargs → EDAM parameters)
-# ---------------------------------------------------------------------------
 
 _INT_RE = re.compile(r"^[+-]?\d+$")
 
@@ -215,19 +176,6 @@ def _vlogparam(value: Any) -> dict[str, Any]:
     return {"datatype": datatype, "paramtype": "vlogparam", "default": val}
 
 
-def _plusarg(value: Any) -> dict[str, Any]:
-    """Map a run-time plusarg to an EDAM ``plusarg`` parameter (``+NAME=v``).
-
-    A value of ``None`` declares the plusarg without a default (the Target
-    surface advertises it; the run stage supplies the value). Otherwise the
-    value is baked in — re-``configure()`` per test is cheap (no recompile).
-    """
-    if value is None:
-        return {"datatype": "str", "paramtype": "plusarg"}
-    datatype, val = _infer_datatype(value)
-    return {"datatype": datatype, "paramtype": "plusarg", "default": val}
-
-
 _NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_]+")
 
 
@@ -249,11 +197,10 @@ def build_edam(
     toplevel: str,
     eda_tool: str,
     workspace_root: Path | str,
-    flow: str = "sim",
+    flow: str = "vivado",
     include_dirs: list[Path | str] | None = None,
     defines: list[str] | None = None,
     vlogparams: dict[str, Any] | None = None,
-    plusargs: dict[str, Any] | None = None,
     eda_tool_options: dict[str, Any] | None = None,
     relative_to: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -264,19 +211,15 @@ def build_edam(
         files: Source and constraint files with their declared CAPI2 types;
             each is confined to the workspace.
         toplevel: Top module name.
-        eda_tool: EDA tool selected through Edalize
-            (``verilator``/``icarus``/``yosys``/``vivado``).
+        eda_tool: EDA tool selected through Edalize (``vivado``).
         workspace_root: Confinement root for every file entry.
-        flow: Edalize flow selecting the option whitelist (``sim``/``lint``/
-            ``vivado``/``generic``).
+        flow: Edalize flow selecting the option whitelist (``vivado``).
         include_dirs: Verilog include directories (emitted as include files).
         defines: ``NAME`` / ``NAME=VALUE`` vlogdefines.
         vlogparams: ``name -> value`` Verilog parameter overrides (``-G``).
-        plusargs: ``name -> value`` run-time plusargs (``None`` value =
-            declare-only).
         eda_tool_options: EDA-tool-specific Edalize options (e.g.
-            ``{"verilator_options": [...]}``); merged into ``flow_options`` and
-            validated against the whitelist.
+            ``{"part": "xc7a35ticsg324-1L"}``); merged into ``flow_options``
+            and validated against the whitelist.
         relative_to: When set (the Edalize ``work_root``), file ``name`` entries
             are emitted relative to it so the generated work dir is relocatable
             inside the Sandbox workspace. See :func:`_confined_path`.
@@ -320,8 +263,6 @@ def build_edam(
         parameters[pname] = pspec
     for pname, pvalue in (vlogparams or {}).items():
         parameters[pname] = _vlogparam(pvalue)
-    for pname, pvalue in (plusargs or {}).items():
-        parameters[pname] = _plusarg(pvalue)
 
     flow_options: dict[str, Any] = {"tool": eda_tool, **(eda_tool_options or {})}
     flow_options = _validate_flow_options(flow, flow_options)
@@ -346,22 +287,10 @@ def _flow_class(flow: str) -> type:
     Lazy so importing this module never hard-requires Edalize (it is only
     needed when a built-in actually invokes a flow, in-sandbox).
     """
-    if flow == "sim":
-        from edalize.flows.sim import Sim
-
-        return Sim
-    if flow == "lint":
-        from edalize.flows.lint import Lint
-
-        return Lint
     if flow == "vivado":
         from edalize.flows.vivado import Vivado
 
         return Vivado
-    if flow == "generic":
-        from edalize.flows.generic import Generic
-
-        return Generic
     raise ValueError(f"unsupported edalize flow {flow!r}")
 
 
@@ -382,10 +311,10 @@ def configure(flow: str, edam: dict[str, Any], work_root: Path | str) -> Path:
 
 
 @contextmanager
-def _work_root_lease_context(
-    work_root: Path | str, acquire: Callable[[IO[Any]], bool]
-) -> Iterator[Path | None]:
-    """Apply one acquisition policy to a safely managed work-root lock."""
+def work_root_lease(
+    work_root: Path | str, *, timeout_s: float, on_wait: Callable[[], None] | None = None
+) -> Iterator[Path]:
+    """Own one mutable Edalize work root for the protected operation."""
     root = Path(work_root).resolve()
     lock_path = work_root_lock_path(root)
     try:
@@ -395,12 +324,9 @@ def _work_root_lease_context(
         raise WorkRootLeaseError(root, lock_path, exc) from exc
     with handle:
         try:
-            acquired = acquire(handle)
+            wait_for_file_lock(handle, timeout_s=timeout_s, on_wait=on_wait)
         except OSError as exc:
             raise WorkRootLeaseError(root, lock_path, exc) from exc
-        if not acquired:
-            yield None
-            return
         write_build_tree_stamp(lock_path.with_name(f"{root.name}{WORK_ROOT_STAMP_SUFFIX}"))
         try:
             yield root
@@ -409,36 +335,6 @@ def _work_root_lease_context(
                 release_file_lock(handle)
             except OSError as exc:
                 raise WorkRootLeaseError(root, lock_path, exc) from exc
-
-
-def _try_acquire_file_lock(handle: IO[Any]) -> bool:
-    try:
-        acquire_file_lock(handle)
-    except LockContentionError:
-        return False
-    return True
-
-
-@contextmanager
-def try_work_root_lease(work_root: Path | str) -> Iterator[Path | None]:
-    """Try to own one mutable Edalize work root without waiting."""
-    with _work_root_lease_context(work_root, _try_acquire_file_lock) as root:
-        yield root
-
-
-@contextmanager
-def work_root_lease(
-    work_root: Path | str, *, timeout_s: float, on_wait: Callable[[], None] | None = None
-) -> Iterator[Path]:
-    """Own one mutable Edalize work root for the protected operation."""
-
-    def acquire(handle: IO[Any]) -> bool:
-        wait_for_file_lock(handle, timeout_s=timeout_s, on_wait=on_wait)
-        return True
-
-    with _work_root_lease_context(work_root, acquire) as root:
-        assert root is not None
-        yield root
 
 
 def relpath_for_make(work_root: Path | str, work_dir: Path | str) -> str:

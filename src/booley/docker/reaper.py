@@ -1,8 +1,8 @@
 """Idle reaper for Sandboxes.
 
-ADR 0018 makes this mandatory: Sandboxes survive terminal and browser
-disconnects, and an orphaned Sandbox is an orphaned copy of the repo with
-forwarded git credentials. This runs as the long-lived ``booley-reaper`` container (the only
+Mandatory because Sandboxes survive terminal and browser disconnects, and an
+orphaned Sandbox is an orphaned copy of the Project with forwarded git credentials.
+This runs as the long-lived ``booley-reaper`` container (the only
 container that mounts the docker socket; Sandboxes keep none) and
 periodically stops Sandboxes (label ``booley.role=interactive``) that
 are idle past a timeout.

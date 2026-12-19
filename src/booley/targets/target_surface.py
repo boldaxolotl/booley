@@ -6,7 +6,7 @@ JSON payloads; the terminal views of those payloads live in
 :mod:`booley.harness.targets_view`.
 
 Vocabulary (docs/GLOSSARY.md): a **Target** is a named FuseSoC ``.core`` build
-target, identified by ``(VLNV, name)`` (ADR 0030). "Doctor" means the Target
+target, identified by ``(VLNV, name)``. "Doctor" means the Target
 selects a smoke Flow in ``flow_options.booley.doctor``; "drivable" means the
 Booley Flow *could* run it (Flow/EDA-tool compatibility), selected or not. Health auditing
 (missing ``tags:[tb]``, …) stays in doctor —

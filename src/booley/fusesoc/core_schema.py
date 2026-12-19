@@ -8,78 +8,34 @@ rejection in Booley's words.
 from __future__ import annotations
 
 import functools
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
+from fusesoc.capi2 import exprs
 from fusesoc.capi2.coreparser import Core2Parser
+from fusesoc.capi2.schema.fileset import FileAttributes
 from fusesoc.core import Core as FuseSocCore
-from fusesoc.coremanager import CoreDB, DependencyError
+from fusesoc.coremanager import DependencyError
+from fusesoc.librarymanager import Library, LibraryManager
 
 from booley.core.boundary import is_str_list
 from booley.fusesoc import core_discovery
+from booley.fusesoc.launcher import IgnoringCoreManager
 from booley.targets.domain import FuseSocError
 
 _RETIRED_DOCTOR_FLOW_NAMES = frozenset({"elab", "elaborate"})
+_CLASSIFICATION_FILE_ATTR_KEYS = ("tags", "file_type", "is_include_file")
 
 
-# CAPI2 fields FuseSoC's schema requires to be YAML sequences (arrays). Booley's
-# own reader (``read_core``) is more permissive than the FuseSoC pinned in
-# the sandbox image, so a scalar — or a bare ``depend:`` that parses to ``None`` —
-# where an array belongs passes Booley's cheap host-side audit and only explodes
-# at ``--deep`` resolution with FuseSoC's ``... must be array`` verdict. These
-# tables let the cheap pass reproduce that verdict host-side (no subprocess).
-_CAPI2_FILESET_ARRAY_FIELDS = ("files", "depend", "tags")
-# ``filesets_append`` MUST stay in this table: target_fileset_names() splats it
-# (``[*td.get("filesets_append")]``), so a malformed scalar such as
-# ``filesets_append: rtl`` that slipped past the audit would explode into
-# per-character fileset names ["r", "t", "l"]. The golden schema test pins
-# every key that reader consumes to an entry here.
-_CAPI2_TARGET_ARRAY_FIELDS = (
-    "filesets",
-    "filesets_append",
-    "depend",
-    "parameters",
-    "parameters_append",
-    "flags",
-)
-
-# The ONLY per-file attribute keys FuseSoC's CAPI2 schema permits inside a
-# ``{path: {attrs}}`` file entry. Verbatim from fusesoc 2.4.6's authoritative
-# json_schema.py (the ``files`` ``$def`` — ``additionalProperties: false``), so
-# any other key makes real fusesoc reject the whole core at schema validation.
-# Booley's tolerant ``read_core`` swallows a stray key (e.g. ``vendored``)
-# and greenlights a core that only explodes under ``--deep``; this set lets the
-# cheap host-side pass reproduce fusesoc's ``additionalProperties`` verdict.
-_CAPI2_FILE_ATTR_KEYS = frozenset(
-    ("define", "is_include_file", "include_path", "file_type", "logical_name", "tags", "copyto")
-)
-
-
-def _check_file_attr_keys(fileset: Mapping[str, Any], fs_label: str, errors: list[str]) -> None:
-    """Append an error for every non-CAPI2 per-file attribute key in a fileset.
-
-    A file entry may be a bare path string (no attrs) or a single-key
-    ``{path: {attrs}}`` map; only the map form can carry attributes. FuseSoC's
-    schema pins those attribute keys with ``additionalProperties: false``
-    (:data:`_CAPI2_FILE_ATTR_KEYS`), so a stray key such as ``vendored`` makes
-    real fusesoc drop the entire core. Reproduce that host-side.
-    """
-    files = fileset.get("files")
-    if not isinstance(files, list):
-        return  # non-list ``files`` is already flagged by the array-field check
-    for entry in files:
-        if not isinstance(entry, Mapping) or len(entry) != 1:
-            continue  # bare-string path, or a malformed entry other checks own
-        ((path, attrs),) = entry.items()
-        if not isinstance(attrs, Mapping):
-            continue
-        for key in attrs:
-            if key not in _CAPI2_FILE_ATTR_KEYS:
-                errors.append(f"{fs_label}.files[{path}].{key} is not a valid CAPI2 per-file key")
+@dataclass(frozen=True)
+class _CoreManagerConfig:
+    cache_root: str = ""
+    library_root: str = ""
+    resolve_env_vars_early: bool = False
+    allow_additional_properties: bool = False
 
 
 def _check_booley_target_metadata(
@@ -180,65 +136,44 @@ def core_target_coverage_errors(core_file: Path | str, target_name: str) -> list
     )
 
 
-def core_schema_errors(core_file: Path | str) -> list[str]:
-    """Return the CAPI2 array-field schema violations in a single ``.core``.
+def booley_metadata_errors(core_doc: Mapping[str, Any]) -> list[str]:
+    """Return Booley-owned Target metadata and Doctor self-test layout errors."""
+    errors: list[str] = []
+    targets = core_doc.get("targets")
+    if not isinstance(targets, Mapping):
+        return errors
+    for tg_name, tg in targets.items():
+        if isinstance(tg, Mapping):
+            _check_booley_target_metadata(tg, f"targets.{tg_name}", errors)
+    selectable = core_discovery.core_target_names(core_doc)
+    selftests = [
+        name
+        for name in selectable
+        if core_discovery.core_target_is_doctor_selftest(core_doc, name)
+    ]
+    public = [name for name in selectable if name not in selftests]
+    if selftests and public:
+        errors.append(
+            "Doctor self-test Targets "
+            f"({', '.join(selftests)}) must live in a dedicated .core without "
+            f"public Targets ({', '.join(public)})"
+        )
+    return errors
 
-    A host-side subset of FuseSoC's capi2 schema, focused on the ``must be array``
-    class of error that Booley's tolerant ``read_core`` silently accepts but
-    the pinned FuseSoC rejects at resolution (decision 6). Messages mirror
-    FuseSoC's own phrasing (``filesets.<name>.depend must be array``) so the cheap
-    pass fails with the same reason the deep resolve would. Empty list = clean.
-    """
+
+def core_schema_errors(core_file: Path | str) -> list[str]:
+    """Return CAPI2 schema violations (via FuseSoC's parser) and Booley metadata errors."""
     path = Path(core_file)
     try:
         doc = core_discovery.read_core(path)
     except FuseSocError as exc:
         # An unreadable / non-mapping .core is itself a schema violation to report.
         return [str(exc)]
-
     errors: list[str] = []
-
-    def _check_array_fields(container: Any, container_label: str, fields: tuple[str, ...]) -> None:
-        for field_name in fields:
-            # Absent field is fine; a present field that isn't a YAML list is not.
-            # ``depend:`` with no value parses to ``None`` — FuseSoC still rejects it.
-            if field_name in container and not isinstance(container[field_name], list):
-                errors.append(f"{container_label}.{field_name} must be array")
-
-    filesets = doc.get("filesets")
-    if filesets is not None and not isinstance(filesets, Mapping):
-        errors.append("filesets must be a mapping")
-    elif isinstance(filesets, Mapping):
-        for fs_name, fs in filesets.items():
-            if not isinstance(fs, Mapping):
-                errors.append(f"filesets.{fs_name} must be a mapping")
-                continue
-            _check_array_fields(fs, f"filesets.{fs_name}", _CAPI2_FILESET_ARRAY_FIELDS)
-            _check_file_attr_keys(fs, f"filesets.{fs_name}", errors)
-
-    targets = doc.get("targets")
-    if targets is not None and not isinstance(targets, Mapping):
-        errors.append("targets must be a mapping")
-    elif isinstance(targets, Mapping):
-        for tg_name, tg in targets.items():
-            if not isinstance(tg, Mapping):
-                errors.append(f"targets.{tg_name} must be a mapping")
-                continue
-            _check_array_fields(tg, f"targets.{tg_name}", _CAPI2_TARGET_ARRAY_FIELDS)
-            _check_booley_target_metadata(tg, f"targets.{tg_name}", errors)
-
-        selectable = core_discovery.core_target_names(doc)
-        selftests = [
-            name for name in selectable if core_discovery.core_target_is_doctor_selftest(doc, name)
-        ]
-        public = [name for name in selectable if name not in selftests]
-        if selftests and public:
-            errors.append(
-                "Doctor self-test Targets "
-                f"({', '.join(selftests)}) must live in a dedicated .core without "
-                f"public Targets ({', '.join(public)})"
-            )
-
+    rejection = fusesoc_core_rejection(path)
+    if rejection is not None:
+        errors.append(rejection.message)
+    errors.extend(booley_metadata_errors(doc))
     return errors
 
 
@@ -248,18 +183,30 @@ def portable_core_data(data: Any) -> Mapping[str, Any]:
         return data
     filesets = dict(data["filesets"])
     for name, fileset in filesets.items():
-        if not isinstance(fileset, Mapping) or not isinstance(fileset.get("files"), list):
+        if not isinstance(fileset, Mapping):
             continue
-        entries: list[Any] = []
-        for entry in fileset["files"]:
-            if isinstance(entry, str):
-                entries.append(entry.replace("\\", "/"))
-            elif isinstance(entry, Mapping) and len(entry) == 1:
-                path, attributes = next(iter(entry.items()))
-                entries.append({str(path).replace("\\", "/"): attributes})
-            else:
-                entries.append(entry)
-        filesets[name] = {**fileset, "files": entries}
+        updated = dict(fileset)
+        changed = False
+        for key in ("files", "files_append"):
+            raw = fileset.get(key)
+            if not isinstance(raw, list):
+                continue
+            updated[key] = [
+                entry.replace("\\", "/")
+                if isinstance(entry, str)
+                else (
+                    {pair[0].replace("\\", "/"): pair[1]}
+                    if isinstance(entry, Mapping)
+                    and len(entry) == 1
+                    and (pair := next(iter(entry.items())))
+                    and isinstance(pair[0], str)
+                    else entry
+                )
+                for entry in raw
+            ]
+            changed = True
+        if changed:
+            filesets[name] = updated
     return {**data, "filesets": filesets}
 
 
@@ -322,6 +269,25 @@ def _fusesoc_rejection_message(raw: str) -> str:
     return message.removeprefix("data.")
 
 
+def _unknown_per_file_key_message(path: list[Any], violation: Any) -> str | None:
+    """Enrich FuseSoC's ``oneOf`` error when a per-file entry has an unknown key."""
+    if len(path) != 5 or path[1] != "filesets" or path[3] != "files":
+        return None
+    val = getattr(violation, "value", None)
+    if (
+        getattr(violation, "rule", None) != "oneOf"
+        or not isinstance(val, Mapping)
+        or len(val) != 1
+    ):
+        return None
+    ((file_path, attrs),) = val.items()
+    if isinstance(attrs, Mapping):
+        for key in attrs:
+            if key not in FileAttributes.model_fields:
+                return f"filesets.{path[2]}.files[{file_path}].{key} is not a valid CAPI2 per-file key"
+    return None
+
+
 def _rejection_from(exc: BaseException) -> FuseSocCoreRejection:
     """Describe a FuseSoC parse failure, reading the schema violation if present."""
     message = _fusesoc_rejection_message(str(getattr(exc, "msg", None) or exc))
@@ -334,6 +300,9 @@ def _rejection_from(exc: BaseException) -> FuseSocCoreRejection:
     if isinstance(path, list) and path[:1] == ["data"] and path[1:2]:
         section = path[1:3]  # ["targets", "u"] or ["filesets"]
         entry = ".".join(section)
+        enriched = _unknown_per_file_key_message(path, violation)
+        if enriched is not None:
+            message = enriched
         if path[1] == "targets" and len(path) >= 3:
             target = path[2]
             offenders = getattr(violation, "value", None)
@@ -379,7 +348,118 @@ def _load_fusesoc_core(
     return True, core, None
 
 
-def _target_dependency_flags(core: Any, target_name: str) -> dict[str, Any]:
+def _project_classification_fileset(fileset: Any) -> Any:
+    if not isinstance(fileset, Mapping):
+        return fileset
+    out: dict[str, Any] = {k: fileset[k] for k in ("tags", "file_type") if k in fileset}
+    for key in ("files", "files_append"):
+        if key not in fileset:
+            continue
+        raw = fileset[key]
+        if not isinstance(raw, list):
+            out[key] = raw
+        elif raw:
+            out[key] = [
+                {p: {k: a[k] for k in _CLASSIFICATION_FILE_ATTR_KEYS if k in a}}
+                if isinstance(e, Mapping)
+                and len(e) == 1
+                and isinstance((pair := next(iter(e.items())))[1], Mapping)
+                and isinstance((p := pair[0]), str)
+                and (a := pair[1]) is not None
+                else e
+                for e in raw
+            ]
+    return out
+
+
+def validate_capi2_classification(core_doc: Mapping[str, Any]) -> None:
+    """Validate classification-relevant CAPI2 fields via FuseSoC's ``Core2Parser``."""
+    projected: dict[str, Any] = {"name": "::_:0"}
+    if "filesets" in core_doc:
+        raw_fs = core_doc["filesets"]
+        projected["filesets"] = (
+            {k: _project_classification_fileset(v) for k, v in raw_fs.items()}
+            if isinstance(raw_fs, Mapping)
+            else raw_fs
+        )
+    if "targets" in core_doc:
+        raw_tg = core_doc["targets"]
+        projected["targets"] = (
+            {
+                k: (
+                    {f: v[f] for f in ("filesets", "filesets_append") if f in v}
+                    if isinstance(v, Mapping)
+                    else v
+                )
+                for k, v in raw_tg.items()
+            }
+            if isinstance(raw_tg, Mapping)
+            else raw_tg
+        )
+    fusesoc_core_parser().validate(portable_core_data(projected))
+
+
+def capi2_expr_values(value: str) -> list[str]:
+    """Return every leaf value a CAPI2 conditional expression can select."""
+    try:
+        ast = exprs.parse(value)
+    except ValueError:
+        return [value]
+    values: list[str] = []
+
+    def _walk(nodes: list[Any]) -> None:
+        for node in nodes:
+            if isinstance(node, str):
+                values.append(node)
+            elif isinstance(node, tuple) and len(node) == 3 and isinstance(node[2], list):
+                _walk(node[2])
+
+    _walk(ast)
+    return values
+
+
+def capi2_expr_flags(
+    value: str, *, include_negated: bool = False, recursive: bool = True
+) -> set[str]:
+    """Return condition flag names referenced by a CAPI2 expression."""
+    if "?" not in value:
+        return set()
+    try:
+        ast = exprs.parse(value)
+    except ValueError:
+        return set()
+    flags: set[str] = set()
+
+    def _walk(nodes: list[Any]) -> None:
+        for node in nodes:
+            if isinstance(node, tuple) and len(node) == 3:
+                negated, flag_name, body = node
+                if isinstance(flag_name, str) and (include_negated or not negated):
+                    flags.add(flag_name)
+                if recursive and isinstance(body, list):
+                    _walk(body)
+
+    _walk(ast)
+    return flags
+
+
+def project_core_manager(
+    project_root: Path | str,
+) -> tuple[core_discovery.CoreLibraryPlan, IgnoringCoreManager]:
+    """Build an ``IgnoringCoreManager`` over a Project's core libraries."""
+    plan = core_discovery.prepare_core_library_plan(Path(project_root))
+    manager = IgnoringCoreManager(_CoreManagerConfig(), library_manager=LibraryManager())
+    manager.core2parser = fusesoc_core_parser()
+    for index, (library_root, ignored_dirs) in enumerate(
+        zip(plan.roots, plan.ignored_dirs, strict=True)
+    ):
+        manager.add_library(
+            Library(f"project-{index}", str(library_root)), ignored_dirs=set(ignored_dirs)
+        )
+    return plan, manager
+
+
+def target_dependency_flags(core: Any, target_name: str) -> dict[str, Any]:
     """Build FuseSoC's dependency-evaluation flags for one Target in *core*."""
     targets = core.get_data({}).targets
     if target_name == "default":
@@ -399,15 +479,15 @@ def _target_dependency_flags(core: Any, target_name: str) -> dict[str, Any]:
     return flags
 
 
-_CONDITIONAL_FLAG_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*\?\s*\(")
-
-
 def _default_resolvable_with_conditional_flags(core: Any, flags: Mapping[str, Any]) -> bool:
     """Return whether a ``default`` target resolves once conditional fileset flags are enabled."""
     raw = getattr(getattr(core, "handle", None), "_raw", None)
     raw_filesets: Mapping[str, Any] = raw.filesets if raw is not None else {}
     extra = {
-        match.group(1): True for key in raw_filesets if (match := _CONDITIONAL_FLAG_RE.match(key))
+        flag: True
+        for key in raw_filesets
+        if isinstance(key, str)
+        for flag in capi2_expr_flags(key, include_negated=False, recursive=False)
     }
     if not extra:
         return False
@@ -422,7 +502,7 @@ def _target_rejections(core: Any) -> tuple[FuseSocTargetRejection, ...]:
     """Return FuseSoC dependency/fileset rejections across every Target in *core*."""
     rejections: list[FuseSocTargetRejection] = []
     for target_name in sorted(core.get_data({}).targets):
-        flags = _target_dependency_flags(core, target_name)
+        flags = target_dependency_flags(core, target_name)
         try:
             core.get_depends(flags)
         except (SyntaxError, ValueError) as exc:
@@ -435,24 +515,16 @@ def _target_rejections(core: Any) -> tuple[FuseSocTargetRejection, ...]:
     return tuple(rejections)
 
 
-def _dependency_graph_resolvable(
-    top_core: Any, flags: Mapping[str, Any], project_cores: Mapping[Path, Any]
+def _manager_resolves_target(
+    manager: IgnoringCoreManager, core: Any, core_file: Path, flags: Mapping[str, Any]
 ) -> bool:
-    """Return whether FuseSoC's CoreDB solves *top_core*'s transitive dependency graph."""
-    db = CoreDB()
-    db.add(top_core, None)
-    dep_flags = {**flags, "is_toplevel": False}
-    for core in project_cores.values():
-        if core is top_core or core.name == top_core.name:
-            continue
-        try:
-            core.get_depends(dep_flags)
-        except (SyntaxError, ValueError):
-            continue
-        db.add(core, None)
+    """Return whether *manager* solves *core*'s transitive dependency graph."""
     try:
-        db.solve(top_core.name, dict(flags))
-    except (DependencyError, SyntaxError, ValueError, RuntimeError):
+        loaded: Any = manager.get_core(core.name)
+        if Path(loaded.core_file).resolve() != core_file.resolve():
+            return False
+        manager.get_depends(loaded.name, dict(flags))
+    except (DependencyError, OSError, RuntimeError, SyntaxError, ValueError):
         return False
     return True
 
@@ -470,7 +542,7 @@ def first_resolvable_fusesoc_target(
 ) -> str:
     """Return the selector of the first candidate Target FuseSoC accepts and resolves."""
     loaded: dict[Path, Any | None] = {}
-    all_loaded = False
+    manager: IgnoringCoreManager | None = None
 
     def _core_for(path: Path) -> Any | None:
         resolved = path.resolve()
@@ -484,18 +556,15 @@ def first_resolvable_fusesoc_target(
         if core is None:
             continue
         try:
-            flags = _target_dependency_flags(core, target_name)
+            flags = target_dependency_flags(core, target_name)
             deps = core.get_depends(flags)
         except (RuntimeError, SyntaxError, ValueError):
             continue
         if not deps:
             return selector
-        if not all_loaded:
-            for discovered in core_discovery.discover_cores(project_root):
-                _core_for(discovered)
-            all_loaded = True
-        project_cores = {path: item for path, item in loaded.items() if item is not None}
-        if _dependency_graph_resolvable(core, flags, project_cores):
+        if manager is None:
+            _plan, manager = project_core_manager(project_root)
+        if _manager_resolves_target(manager, core, core_file, flags):
             return selector
     return ""
 

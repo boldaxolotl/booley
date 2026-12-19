@@ -55,7 +55,7 @@ def test_init_check_warns_once_through_real_planning(
     monkeypatch.setattr(
         booley,
         "version_attribution",
-        SimpleNamespace(origin=VersionOrigin.DISTRIBUTION, version="0.2.6"),
+        SimpleNamespace(origin=VersionOrigin.DISTRIBUTION, version="0.2.6", source_root=None),
     )
     monkeypatch.setattr(build_execution, "embedded_official_release", lambda: True)
     pin_image_inputs(monkeypatch, contracts=lifecycle.ImageBuildContracts("a" * 64, "b" * 64))

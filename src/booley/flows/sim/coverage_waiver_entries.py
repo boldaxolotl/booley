@@ -24,8 +24,6 @@ from booley.flows.sim.coverage_record import (
 )
 
 ENTRY_SCHEMA = "booley.coverage-waivers/v2"
-_RECORD_SCHEMA = "booley.coverage-waivers/v1"
-UNCONVERTED_CODE = "COV_WAIVER_FORMAT_UNCONVERTED"
 _REQUIRED_FIELDS = ("point_id", "reason", "justification", "source_lines_sha256")
 _ENTRY_FIELDS = frozenset({*_REQUIRED_FIELDS, "target"})
 
@@ -101,13 +99,6 @@ def _schema_finding(document: Mapping[str, object], waiver_file: str) -> Coverag
     schema = as_str(document.get("schema"))
     if schema == ENTRY_SCHEMA:
         return None
-    if schema == _RECORD_SCHEMA:
-        return _error(
-            waiver_file,
-            UNCONVERTED_CODE,
-            "/schema",
-            f"{_RECORD_SCHEMA} is not read; convert it with `booley coverage convert-waivers`.",
-        )
     return _error(
         waiver_file, "COV_WAIVER_SCHEMA_UNSUPPORTED", "/schema", f"Expected {ENTRY_SCHEMA}."
     )

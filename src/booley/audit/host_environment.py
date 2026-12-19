@@ -9,30 +9,12 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
+
+from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 
 CLOCK_SKEW_WARN_SECONDS = 120
 CLOCK_REFERENCE_URLS = ("https://www.google.com", "https://one.one.one.one")
-
-
-class EnvironmentSeverity(StrEnum):
-    """Presentation-independent host finding severity."""
-
-    PASS = "pass"
-    WARN = "warn"
-    SKIP = "skip"
-    FAIL = "fail"
-
-
-@dataclass(frozen=True, slots=True)
-class EnvironmentFinding:
-    """One host-environment finding and its stable warning identity."""
-
-    severity: EnvironmentSeverity
-    message: str
-    fix: str = ""
-    check_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,18 +36,18 @@ def inspect_agent_installation(provider: str) -> AgentInstallation:
     return AgentInstallation((Path.home() / f".{provider}").is_dir(), shutil.which(provider))
 
 
-def audit_python_version(current: tuple[int, int], minimum: tuple[int, int]) -> EnvironmentFinding:
+def audit_python_version(current: tuple[int, int], minimum: tuple[int, int]) -> DiagnosticFinding:
     """Assess the interpreter version against Booley's supported minimum."""
     if current >= minimum:
-        return EnvironmentFinding(EnvironmentSeverity.PASS, f"Python {current[0]}.{current[1]}")
-    return EnvironmentFinding(
-        EnvironmentSeverity.FAIL,
+        return DiagnosticFinding(Severity.PASS, f"Python {current[0]}.{current[1]}")
+    return DiagnosticFinding(
+        Severity.FAIL,
         f"Python {current[0]}.{current[1]} (need >= {minimum[0]}.{minimum[1]})",
         f"install python{minimum[0]}.{minimum[1]}+",
     )
 
 
-def audit_legacy_distribution() -> EnvironmentFinding:
+def audit_legacy_distribution() -> DiagnosticFinding:
     """Detect the pre-rename distribution that can shadow ``booley-rtl``."""
     from importlib.metadata import PackageNotFoundError, distribution
 
@@ -74,8 +56,8 @@ def audit_legacy_distribution() -> EnvironmentFinding:
     try:
         legacy = distribution("booley")
     except PackageNotFoundError:
-        return EnvironmentFinding(
-            EnvironmentSeverity.PASS, "no legacy `booley` distribution shadowing `booley-rtl`"
+        return DiagnosticFinding(
+            Severity.PASS, "no legacy `booley` distribution shadowing `booley-rtl`"
         )
 
     resolved = Path(booley.__file__ or "?").resolve().parent
@@ -88,15 +70,15 @@ def audit_legacy_distribution() -> EnvironmentFinding:
     if booley.__dist_name__ == "booley" and not current_installed:
         return _legacy_only_finding(legacy_version, resolved)
     if booley.version_attribution.source_root is not None:
-        return EnvironmentFinding(
-            EnvironmentSeverity.FAIL,
+        return DiagnosticFinding(
+            Severity.FAIL,
             f"legacy `booley` distribution ({legacy_version}) is installed, but the "
             f"active import resolves to the source checkout at {resolved}; stale "
             "metadata can shadow a checkout on sys.path",
             "pip uninstall -y booley  # then re-run doctor to confirm the stale metadata is gone",
         )
-    return EnvironmentFinding(
-        EnvironmentSeverity.FAIL,
+    return DiagnosticFinding(
+        Severity.FAIL,
         f"both `booley` ({legacy_version}) and `booley-rtl` are installed; the "
         f"legacy distribution can shadow the newer one on sys.path "
         f"(`import booley` currently resolves to {resolved})",
@@ -104,9 +86,9 @@ def audit_legacy_distribution() -> EnvironmentFinding:
     )
 
 
-def _legacy_only_finding(version: str, resolved: Path) -> EnvironmentFinding:
-    return EnvironmentFinding(
-        EnvironmentSeverity.FAIL,
+def _legacy_only_finding(version: str, resolved: Path) -> DiagnosticFinding:
+    return DiagnosticFinding(
+        Severity.FAIL,
         f"the pre-rename `booley` distribution ({version}) is installed "
         f"and is the one supplying `import booley` (from {resolved}); "
         "`booley-rtl` is not installed at all",
@@ -114,7 +96,7 @@ def _legacy_only_finding(version: str, resolved: Path) -> EnvironmentFinding:
     )
 
 
-def probe_host_clock(*, now: Callable[[], datetime] | None = None) -> EnvironmentFinding:
+def probe_host_clock(*, now: Callable[[], datetime] | None = None) -> DiagnosticFinding:
     """Compare the host clock with reachable HTTP Date references."""
     current_time = now or (lambda: datetime.now(UTC))
     for url in CLOCK_REFERENCE_URLS:
@@ -123,13 +105,12 @@ def probe_host_clock(*, now: Callable[[], datetime] | None = None) -> Environmen
             continue
         skew = (current_time() - remote).total_seconds()
         if abs(skew) <= CLOCK_SKEW_WARN_SECONDS:
-            return EnvironmentFinding(
-                EnvironmentSeverity.PASS, f"host clock agrees with true UTC (skew {skew:+.0f}s)"
+            return DiagnosticFinding(
+                Severity.PASS, f"host clock agrees with true UTC (skew {skew:+.0f}s)"
             )
         return _clock_skew_finding(url, skew)
-    return EnvironmentFinding(
-        EnvironmentSeverity.SKIP,
-        "host clock check skipped - no reference time reachable (offline?)",
+    return DiagnosticFinding(
+        Severity.SKIP, "host clock check skipped - no reference time reachable (offline?)"
     )
 
 
@@ -144,11 +125,11 @@ def _remote_http_time(url: str) -> datetime | None:
     return remote if remote.tzinfo is not None else None
 
 
-def _clock_skew_finding(url: str, skew: float) -> EnvironmentFinding:
+def _clock_skew_finding(url: str, skew: float) -> DiagnosticFinding:
     direction = "behind" if skew < 0 else "ahead of"
     hours = abs(skew) / 3600
-    return EnvironmentFinding(
-        EnvironmentSeverity.WARN,
+    return DiagnosticFinding(
+        Severity.WARN,
         f"host clock is {hours:.1f}h {direction} true UTC (vs HTTP Date "
         f"from {url}) — sandbox image builds and TLS can fail on this; "
         "dual-boot machines often read the RTC as local time. Fix: "

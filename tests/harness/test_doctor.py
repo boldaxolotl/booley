@@ -38,7 +38,7 @@ from booley.evidence.measurement_runs import resolve_measurement_key
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.sim.execution import stale_outputs
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc import target_inspection
+from booley.fusesoc import core_schema
 from booley.harness import (
     developer_probe,
     doctor,
@@ -57,6 +57,7 @@ from booley.measurement.run_store import MeasurementStore
 from booley.presentation import colors
 from booley.runtime import agents as runtime_agents
 from booley.runtime import auth_token, doctor_stamp, sandbox_apply, sandbox_spec
+from booley.runtime.commit_export import configured_submodule_paths
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.job_slots import JobLabel
 from booley.runtime.pid import capture_process_identity
@@ -104,7 +105,6 @@ from tests.harness.doctor_run_support import (
     write_bad_overlay,
     write_project,
 )
-from tests.harness.setup.hook_shim_support import install_old_hooks, write_hook
 from tests.host_platform_fake import use_python_311_windows_paths
 from tests.mcp_server_launch_fake import McpServerLaunchFake
 from tests.sandbox_venue_fake import mount_booley_dir, place
@@ -1138,9 +1138,13 @@ class TestKnownTablesMatchLiveConfig:
         }
         assert unknown == {}, f"live booley.toml tables doctor calls ignored: {unknown}"
 
-    def test_submodule_table_is_read_by_python_setup(self):
-        tables = _tables_read_by_production_code()
-        assert "submodules" in tables
+    def test_submodule_table_read_by_commit_export_is_recognized(self, tmp_path):
+        """The commit export reads ``[submodules]`` in a form the scanner above misses."""
+        config = tmp_path / "booley.toml"
+        config.write_text('[submodules]\npaths = ["vendor/ip"]\n', encoding="utf-8")
+
+        assert configured_submodule_paths(config) == ("vendor/ip",)
+        assert "submodules" in project_schema.KNOWN_BOOLEY_TOML_TABLES
 
     @pytest.mark.parametrize("asic", [True, False])
     @pytest.mark.parametrize("fpga_part", [None, "xc7a35tcpg236-1"])
@@ -1327,28 +1331,6 @@ def _warnings(result: doctor.DoctorRunResult, check_id: str) -> dict[str, str]:
         for f in result.findings
         if f.severity is Severity.WARN and f.check_id == check_id
     }
-
-
-def test_cores_left_in_booley_cores_warn_with_migration_steps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Cores an older Stealth setup left in .booley/cores warn once and say how to move them."""
-    _core_project(
-        tmp_path,
-        monkeypatch,
-        {
-            ".booley/config/cores/legacy.core": "CAPI=2:\nname: ::legacy:0\n",
-            ".booley/config/cores/sub/other.core": "CAPI=2:\nname: ::other:0\n",
-        },
-    )
-
-    result = run_doctor(tmp_path)
-
-    (message,) = _warnings(result, "stealth.booley-dir-cores").values()
-    assert "legacy.core" in message and "sub/other.core" in message
-    (fix,) = _fixes(result, message)
-    assert "booley targets" in fix
-    assert not _rows(result, Severity.FAIL, ".booley/config/cores")
 
 
 class TestCoreAudit:
@@ -3132,7 +3114,7 @@ def test_doctor_reuses_one_target_source_inspector(
     refs = {handle.name: handle for handle in catalog.list()}
     managers: list[object] = []
     resolutions = 0
-    real_manager = target_inspection.CoreManager
+    real_manager = core_schema.IgnoringCoreManager
     real_get_depends = real_manager.get_depends
 
     def counting_manager(*args, **kwargs):
@@ -3145,7 +3127,7 @@ def test_doctor_reuses_one_target_source_inspector(
         resolutions += 1
         return real_get_depends(self, *args, **kwargs)
 
-    monkeypatch.setattr(target_inspection, "CoreManager", counting_manager)  # boundary: FuseSoC
+    monkeypatch.setattr(core_schema, "IgnoringCoreManager", counting_manager)  # boundary: FuseSoC
     monkeypatch.setattr(real_manager, "get_depends", counting_get_depends)
 
     # Private: it counts CoreManager instances and dependency resolutions per
@@ -4905,47 +4887,6 @@ def test_slot_store_probe_verifies_sqlite_wal_writability(
     assert len(passes) == 1 and len(fails) == 1
     assert "database invalid" in str(fails[0][0])
     assert "corrupt admission database" in str(fails[0][1])
-
-
-@pytest.mark.parametrize("inner", ["git-dir", "git-file"])
-def test_doctor_reports_stealth_leftovers_in_one_run(tmp_path, monkeypatch, inner):
-    booley_dir = write_project(tmp_path)
-    git_init(tmp_path)
-    with (booley_dir / "config" / "booley.toml").open(
-        "a", encoding="utf-8", newline="\n"
-    ) as stream:
-        stream.write("\n[stealth]\nenabled = false\n")
-    if inner == "git-dir":
-        (booley_dir / ".git").mkdir()
-        (booley_dir / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
-    else:
-        (booley_dir / ".git").write_bytes(b"gitdir: ../elsewhere\n")
-    exclude = tmp_path / ".git" / "info" / "exclude"
-    exclude.write_bytes(b"/.devcontainer\n# mine\n/.booley\n")
-    hooks = install_old_hooks(tmp_path)
-    write_hook(hooks / "commit-msg.pre-booley", b"#!/bin/sh\nexit 0\n")
-    watched = [exclude, *hooks.iterdir(), booley_dir / ".managed" / "project-git-hooks.pyz"]
-    watched += [booley_dir / ".git" / "HEAD" if inner == "git-dir" else booley_dir / ".git"]
-    before = {path: path.read_bytes() for path in watched}
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    forward_to_git(monkeypatch, "--git-path")
-
-    result = run_doctor(tmp_path)
-
-    assert any("[stealth]" in text for text in finding_messages(result, Severity.FAIL))
-    found = {
-        (finding.check_id, finding.subject)
-        for finding in result.findings
-        if (finding.check_id or "").startswith("stealth.")
-    }
-    assert found == {
-        ("stealth.booley-dir-repository", ".booley/.git"),
-        ("stealth.booley-dir-excluded", ".booley"),
-        ("stealth.project-git-hooks", "commit-msg"),
-        ("stealth.project-git-hooks", "pre-push"),
-        ("stealth.project-git-hooks", "project-git-hooks.pyz"),
-    }
-    assert {path: path.read_bytes() for path in watched} == before
 
 
 def _assert_symlink_refusal_text(text: str, entry: Path, target: Path) -> None:

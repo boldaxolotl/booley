@@ -8,7 +8,6 @@ import json
 import pytest
 
 from booley.mcp.report_encoding import ReportEncoder
-from booley.runtime.endpoint_execution import OOM_KILL_NOTE
 
 STRUCTURED_LIMIT = 64 * 1024
 
@@ -70,6 +69,13 @@ def test_report_starting_with_an_indented_table_header_is_deduplicated():
 
     assert shown.count("RESULT: PASS") == 1
     assert echoed.count("RESULT: FAIL") == 2, "an indented echo is not the verdict"
+
+
+def test_truncated_mid_line_match_does_not_deduplicate_report_text(monkeypatch):
+    monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", "8")
+    text = ReportEncoder().text_result(1, "prefixBLOCKED\n", "", {"report_text": "BLOCKED"})
+    assert "report_text: BLOCKED" in text
+    assert text.count("BLOCKED") == 2
 
 
 def test_unicode_text_retains_historical_character_tail(monkeypatch):
@@ -332,86 +338,3 @@ def test_absent_or_unserializable_report_falls_back_to_text(report):
     encoder = ReportEncoder()
     assert encoder.structured_report(report) is None
     assert encoder.text_result(2, "", "launch failed").endswith("launch failed")
-
-
-_FAIL_TABLE = "  Target   Status\n  top      FAIL\n\nRESULT: FAIL"
-_MEM_WARN = "Memory warning: running alone"
-_COMP_LINE = "Completion failure (publish report.json): OSError: disk full"
-_OOM_LINE = f"{OOM_KILL_NOTE}: the Sandbox reached its [sandbox].memory limit."
-
-
-@pytest.mark.parametrize(
-    ("stderr", "report_text", "extra_detail"),
-    [
-        pytest.param(
-            f"{_MEM_WARN}\n", f"{_FAIL_TABLE}\n{_MEM_WARN}", {}, id="failure-with-memory-warning"
-        ),
-        pytest.param(
-            f"{_MEM_WARN}\n{_COMP_LINE}\n",
-            f"{_FAIL_TABLE}\n{_MEM_WARN}\n{_COMP_LINE}",
-            {
-                "completion_error": {
-                    "operation": "publish report.json",
-                    "type": "OSError",
-                    "message": "disk full",
-                }
-            },
-            id="memory-warning-and-completion-failure",
-        ),
-        pytest.param(
-            f"{_OOM_LINE}\n{_MEM_WARN}\n",
-            f"{_OOM_LINE}\n{_FAIL_TABLE}\n{_MEM_WARN}",
-            {},
-            id="oom-kill-and-memory-warning",
-        ),
-    ],
-)
-def test_split_stream_report_text_is_deduplicated(
-    stderr: str, report_text: str, extra_detail: dict
-) -> None:
-    """Base verdict on stdout plus post-run notes on stderr is not repeated under report."""
-    report = {
-        "report_text": report_text,
-        "detail": {"memory_admission_warning": _MEM_WARN, **extra_detail},
-    }
-    text = ReportEncoder().text_result(1, f"{_FAIL_TABLE}\n", stderr, report)
-    assert "report_text:" not in text and text.count("RESULT: FAIL") == 1
-
-
-def test_split_report_keeps_report_text_when_warning_absent_from_stderr() -> None:
-    """If stderr omitted the memory warning, report_text stays in the report section."""
-    report = {
-        "report_text": f"{_FAIL_TABLE}\n{_MEM_WARN}",
-        "detail": {"memory_admission_warning": _MEM_WARN},
-    }
-    text = ReportEncoder().text_result(1, f"{_FAIL_TABLE}\n", "", report)
-    assert "report_text:" in text and _MEM_WARN in text
-
-
-@pytest.mark.parametrize(
-    ("stdout", "stderr", "report_text", "detail"),
-    [
-        pytest.param(
-            f"{_FAIL_TABLE}\n",
-            f"{_OOM_LINE}\n",
-            f"{_OOM_LINE}\n{_FAIL_TABLE}",
-            {},
-            id="oom-kill-only",
-        ),
-        pytest.param(
-            f"{_FAIL_TABLE}\nintervening line\n{_MEM_WARN}\n",
-            "",
-            f"{_FAIL_TABLE}\n{_MEM_WARN}",
-            {"memory_admission_warning": _MEM_WARN},
-            id="noncontiguous-stdout-memory-warning",
-        ),
-    ],
-)
-def test_split_stream_oom_only_and_noncontiguous_stdout_are_deduplicated(
-    stdout: str, stderr: str, report_text: str, detail: dict[str, str]
-) -> None:
-    """OOM-only split streams and non-contiguous stdout suffixes avoid repeating report_text."""
-    text = ReportEncoder().text_result(
-        1, stdout, stderr, {"report_text": report_text, "detail": detail}
-    )
-    assert "report_text:" not in text and text.count("RESULT: FAIL") == 1
