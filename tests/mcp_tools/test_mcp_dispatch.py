@@ -16,15 +16,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from mcp import MCPError
+from mcp.types import INVALID_PARAMS, CallToolResult
 
 from booley.flows import progress_lifecycle
-from booley.mcp import catalog, catalog_worker, endpoint_process, job_lifecycle
-from booley.mcp.application import (
-    McpApplication,
-    McpDispatchResult,
-    McpToolPayload,
-    UnknownMcpToolError,
-)
+from booley.mcp import _bootstrap, catalog, catalog_worker, endpoint_process, job_lifecycle
 from booley.mcp.base import McpTool
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.job_lifecycle import JobPoll
@@ -116,7 +112,7 @@ _INLINE_TOOL = {
 def test_inline_call_forwards_arguments_and_exit_status(monkeypatch, tmp_path, exit_code):
     """Any nonzero exit is an MCP error (#734)."""
     calls = mcp_runner_fake.install(monkeypatch, (exit_code, "done", "", False))
-    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
     arguments = {"target": "sim", "count": 42, "trace": True, "waves": False, "tb_top": "tb"}
 
     payload = mcp_runner_fake.call(app, "probe", {**arguments, "tag": ["a", "b"]})
@@ -148,7 +144,7 @@ def test_work_dir_must_be_the_workspace_or_a_linked_worktree_root(
     isolate_git(tmp_path, monkeypatch)
     snapshot(main_project(tmp_path))
     calls = mcp_runner_fake.install(monkeypatch)
-    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
     arguments = {"work_dir": work_dir.format(root=tmp_path)}
 
     run = mcp_runner_fake.call(app, "probe", arguments)
@@ -164,10 +160,10 @@ def test_work_dir_must_be_the_workspace_or_a_linked_worktree_root(
 
 @pytest.mark.parametrize("name", ["asic_synthesize", "fpga_impl", "simulate"])
 def test_retired_flow_name_is_an_unknown_tool(monkeypatch, tmp_path, name):
-    app = mcp_runner_fake.application(monkeypatch, tmp_path)
-    with pytest.raises(UnknownMcpToolError) as raised:
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
+    with pytest.raises(MCPError) as raised:
         mcp_runner_fake.call(app, name, {"unexpected": 1})
-    assert raised.value.name == name
+    assert raised.value.error.code == INVALID_PARAMS
     assert re.fullmatch(
         rf"Unknown MCP tool: {name}\. Available tools: (?=.*\bsim\b)(?=.*\bsynth\b)(?=.*\bfpga\b).*",
         str(raised.value),
@@ -178,7 +174,7 @@ def test_flow_timeout_error_is_refused_before_spawn(monkeypatch, tmp_path):
     """A budget the planner rejects is an MCP error result, not a protocol error (#734)."""
     calls = mcp_runner_fake.install(monkeypatch)
     tool = {**_INLINE_TOOL, "default_timeout": "soon"}  # the planner raises ValueError
-    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[tool])
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=[tool])
 
     payload = mcp_runner_fake.call(app, "probe", {})
 
@@ -191,10 +187,10 @@ def test_inline_flow_publishes_a_running_job_record(monkeypatch, tmp_path):
     started, gate = asyncio.Event(), asyncio.Event()
     mcp_runner_fake.install(monkeypatch, pid=os.getpid(), started=started, gate=gate)
     flow = {**_INLINE_TOOL, "is_flow": True}
-    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[flow])
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=[flow])
 
     async def scenario():
-        task = asyncio.create_task(app.call_tool("probe", {}))
+        task = asyncio.create_task(app("probe", {}, None, None))
         await asyncio.wait_for(started.wait(), hang_guard_s())
         active = jobrec.list_records(session_jobs_dir())
         gate.set()
@@ -244,7 +240,7 @@ _SIM_FOUND = {"reports": [_SIM_REPORT], "passed": False}
 def test_report_tool_fetches_the_latest_report(
     monkeypatch, tmp_path, seeded, arguments, card, structured
 ):
-    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
     if seeded:
         lint = _seed_report(tmp_path / "runtime", "lint", {"flow": "lint"})
         os.utime(lint / "lint" / "1" / "report.json", (0, 0))  # older than the sim report
@@ -283,7 +279,7 @@ def test_job_result_attaches_only_its_own_report(
 
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
     mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
-    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
 
     payload = mcp_runner_fake.call(app, tool, arguments)
 
@@ -428,13 +424,9 @@ class _FakeLifetime:
         self.inflight -= 1
 
 
-def _text(result) -> str:
-    """First text block of an MCP tool call's payload or of a dispatch result."""
-    if isinstance(result, McpToolPayload):
-        return result.content[0].text
-    if isinstance(result, McpDispatchResult):
-        result = result.value
-    return (result[0] if isinstance(result, tuple) else result)[0].text
+def _text(result: CallToolResult) -> str:
+    """First text block of an MCP tool call's result."""
+    return result.content[0].text
 
 
 def _run_id_from(text: str) -> str:
@@ -449,15 +441,15 @@ def _run_id_from(text: str) -> str:
 
 
 @pytest.fixture()
-def app(monkeypatch, tmp_path) -> McpApplication:
-    """The MCP application over a Job slot store; a memory-admitted call detaches at once."""
+def app(monkeypatch, tmp_path) -> _bootstrap.ToolInvoker:
+    """The MCP dispatcher over a Job slot store; a memory-admitted call detaches at once."""
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")
-    return mcp_runner_fake.application(monkeypatch, tmp_path)
+    return mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
 
 
 def _write_job(run_id: str, *, started_s: float = -10.0, **fields) -> None:
-    """Persist a ``sim`` Job record the application reads from disk, as after a restart."""
+    """Persist a ``sim`` Job record the dispatcher reads from disk, as after a restart."""
     defaults = {"endpoint": "sim", "timeout_s": 600, "status": jobrec.STATUS_RUNNING}
     record = jobrec.JobRecord(run_id=run_id, started_at=_utc_stamp(started_s), **defaults)
     for name, value in fields.items():
@@ -465,8 +457,8 @@ def _write_job(run_id: str, *, started_s: float = -10.0, **fields) -> None:
     jobrec.write_record(record, root=session_jobs_dir())
 
 
-def _poll(app: McpApplication, run_id: str, wait_seconds: int = 0):
-    return app.call_tool("booley_poll", {"run_id": run_id, "wait_seconds": wait_seconds})
+def _poll(app: _bootstrap.ToolInvoker, run_id: str, wait_seconds: int = 0):
+    return app("booley_poll", {"run_id": run_id, "wait_seconds": wait_seconds}, None, None)
 
 
 @pytest.mark.parametrize(
@@ -494,10 +486,10 @@ def test_detached_job_is_polled_to_its_result(
     mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
 
     async def scenario():
-        handoff = _text(await app.call_tool("synth", {"target": "lite"}))
+        handoff = _text(await app("synth", {"target": "lite"}, None, None))
         run_id = _run_id_from(handoff)
         asyncio.get_running_loop().call_later(scaled(0.2), release.set)
-        polled = await app.call_tool("booley_poll", {"run_id": run_id, **wait})
+        polled = await app("booley_poll", {"run_id": run_id, **wait}, None, None)
         release.set()
         await _poll(app, run_id, hang_guard_s())  # the Job finishes before the loop closes
         return handoff, polled
@@ -571,14 +563,16 @@ def test_resubmit_joins_only_an_identical_live_job(
 
     async def scenario():
         if concurrent_first:
-            first_task = asyncio.create_task(app.call_tool(tool, first_args))
+            first_task = asyncio.create_task(app(tool, first_args, None, None))
             await asyncio.wait_for(started.wait(), hang_guard_s())
-            again_payload = await asyncio.wait_for(app.call_tool(tool, again_args), hang_guard_s())
+            again_payload = await asyncio.wait_for(
+                app(tool, again_args, None, None), hang_guard_s()
+            )
             release.set()
             first_payload = await asyncio.wait_for(first_task, hang_guard_s())
             return first_payload, again_payload
-        first_payload = await asyncio.wait_for(app.call_tool(tool, first_args), hang_guard_s())
-        again_payload = await asyncio.wait_for(app.call_tool(tool, again_args), hang_guard_s())
+        first_payload = await asyncio.wait_for(app(tool, first_args, None, None), hang_guard_s())
+        again_payload = await asyncio.wait_for(app(tool, again_args, None, None), hang_guard_s())
         release.set()
         for payload in (first_payload, again_payload):
             await _poll(app, _run_id_from(_text(payload)), hang_guard_s())
@@ -831,13 +825,13 @@ def test_memory_admitted_wait_seconds_controls_inline_wait_and_strips_argv(
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
     definitions = [_custom_flow_definition(tmp_path)] if kind == "custom_flow" else None
     name = definitions[0]["name"] if definitions is not None else kind
-    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=definitions)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=definitions)
     gate = asyncio.Event()
     calls = mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False), gate=gate)
 
     async def detach_zero():
         payload = await asyncio.wait_for(
-            app.call_tool(name, {**base_args, "wait_seconds": 0}), hang_guard_s()
+            app(name, {**base_args, "wait_seconds": 0}, None, None), hang_guard_s()
         )
         assert not payload.is_error
         run_id = _run_id_from(_text(payload))
@@ -864,7 +858,7 @@ def test_memory_admitted_wait_seconds_controls_inline_wait_and_strips_argv(
         mcp_runner_fake.install(
             monkeypatch, (0, "INLINE DONE", "", False), started=started, gate=release
         )
-        task = asyncio.create_task(app.call_tool("sim", args))
+        task = asyncio.create_task(app("sim", args, None, None))
         await asyncio.wait_for(started.wait(), hang_guard_s())
         release.set()
         return await asyncio.wait_for(task, hang_guard_s())
@@ -880,7 +874,7 @@ def test_memory_admitted_wait_seconds_controls_inline_wait_and_strips_argv(
 
     async def detach_short():
         payload = await asyncio.wait_for(
-            app.call_tool("sim", {"target": "a", "wait_seconds": _SHORT_POLL_S}), hang_guard_s()
+            app("sim", {"target": "a", "wait_seconds": _SHORT_POLL_S}, None, None), hang_guard_s()
         )
         short_gate.set()
         await _poll(app, _run_id_from(_text(payload)), hang_guard_s())
@@ -894,7 +888,7 @@ def test_wait_seconds_validation_and_clamping(monkeypatch, tmp_path):
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
     calls = mcp_runner_fake.install(monkeypatch, (0, "OK", "", False))
-    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
 
     for bad in (-1, 271, True, "5"):
         res = mcp_runner_fake.call(app, "sim", {"target": "a", "wait_seconds": bad})
@@ -959,7 +953,7 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(_SHORT_POLL_S))
     definitions = None if kind == "lint" else [_custom_flow_definition(tmp_path)]
     name = "lint" if definitions is None else definitions[0]["name"]
-    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=definitions)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=definitions)
     release = asyncio.Event()
     answer = (0, "CHILD DONE", "", False)
     calls = mcp_runner_fake.install(monkeypatch, answer, pid=os.getpid(), gate=release)
@@ -969,7 +963,7 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
 
     async def scenario():
         # Inline dispatch would block on the gate, so bound the call.
-        call = app.call_tool(name, {"target": "a"})
+        call = app(name, {"target": "a"}, None, None)
         handoff = _text(await asyncio.wait_for(call, hang_guard_s()))
         run_id = _run_id_from(handoff)
         first = _text(await _poll(app, run_id))
@@ -1133,7 +1127,7 @@ def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypat
     wt = snapshot(main_project(tmp_path))
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
-    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
 
     # No git binary on PATH during submit/poll: proves zero Git subprocess calls.
     monkeypatch.setenv("PATH", "")
@@ -1144,7 +1138,7 @@ def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypat
 
     async def scenario():
         handoff = await asyncio.wait_for(
-            app.call_tool("sim", {"work_dir": str(wt), "target": "a,b", "wait_seconds": 0}),
+            app("sim", {"work_dir": str(wt), "target": "a,b", "wait_seconds": 0}, None, None),
             hang_guard_s(),
         )
         sim_id = _run_id_from(_text(handoff))
@@ -1169,13 +1163,15 @@ def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypat
         lint_id = _run_id_from(
             _text(
                 await asyncio.wait_for(
-                    app.call_tool(
+                    app(
                         "lint",
                         {
                             "work_dir": str(wt),
                             "scope": "booley.specialists.foo",
                             "wait_seconds": 0,
                         },
+                        None,
+                        None,
                     ),
                     hang_guard_s(),
                 )
@@ -1207,7 +1203,7 @@ def test_unpersisted_queued_job_keeps_queued_phase_and_context(monkeypatch, tmp_
     slots_root, unpersisted_rt = tmp_path / "slots", tmp_path / "unpersisted-rt"
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(slots_root))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
-    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
     monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(unpersisted_rt))
     started, gate = asyncio.Event(), asyncio.Event()
@@ -1220,7 +1216,7 @@ def test_unpersisted_queued_job_keeps_queued_phase_and_context(monkeypatch, tmp_
     async def scenario():
         handoff = _text(
             await asyncio.wait_for(
-                app.call_tool("sim", {"target": "a", "wait_seconds": 0}), hang_guard_s()
+                app("sim", {"target": "a", "wait_seconds": 0}, None, None), hang_guard_s()
             )
         )
         run_id = _run_id_from(handoff)
@@ -1258,14 +1254,14 @@ def test_memory_admitted_mcp_tool_uses_mcp_tool_reports(monkeypatch, tmp_path):
         "is_builtin_flow": False,
         "memory_admitted": True,
     }
-    tool_app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[mem_tool])
+    tool_app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=[mem_tool])
     gate = asyncio.Event()
     mcp_runner_fake.install(monkeypatch, (0, "TOOL DONE", "", False), gate=gate)
 
     async def scenario():
         handoff = _text(
             await asyncio.wait_for(
-                tool_app.call_tool("mem_tool", {"wait_seconds": 0}), hang_guard_s()
+                tool_app("mem_tool", {"wait_seconds": 0}, None, None), hang_guard_s()
             )
         )
         rid = _run_id_from(handoff)
@@ -1303,7 +1299,7 @@ def test_late_interactive_logging_and_job_completion_keep_the_selected_root(tmp_
         return 0, "done", "", False
 
     mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
-    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
     # Track the variable even when empty: setup writes it directly.
     monkeypatch.setenv("BOOLEY_LOGS_DIR", "")
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR")
@@ -1319,7 +1315,7 @@ def test_late_interactive_logging_and_job_completion_keep_the_selected_root(tmp_
     (record,) = jobrec.list_records(root)
     assert record.status == jobrec.STATUS_DONE
     assert not (tmp_path / "other-runtime" / "jobs").exists()
-    restarted = mcp_runner_fake.application(monkeypatch, tmp_path)
+    restarted = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR")
     monkeypatch.setenv("BOOLEY_LOGS_DIR", logs)
     polled = mcp_runner_fake.call(restarted, "booley_poll", {"run_id": record.run_id})
@@ -1365,7 +1361,7 @@ def test_endpoint_child_relocates_initial_import_and_direct_run_caches(
         return done.returncode, done.stdout, done.stderr, False
 
     mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
-    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[definition])
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=[definition])
 
     payload = mcp_runner_fake.call(app, definition["name"], {"target": "a"})
 
@@ -1382,7 +1378,7 @@ def test_endpoint_environment_without_project_uses_runtime_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project: bool
 ) -> None:
     calls = mcp_runner_fake.install(monkeypatch)
-    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
     for name in ("BOOLEY_RUNTIME_DIR", "BOOLEY_LOGS_DIR"):
         monkeypatch.delenv(name)
     if project:
@@ -1468,7 +1464,7 @@ def test_running_handoff_notes_unreadable_progress(app, monkeypatch, tmp_path):
     mcp_runner_fake.install(monkeypatch, gate=release)
 
     async def scenario():
-        handoff = await app.call_tool("sim", {"target": "a"})
+        handoff = await app("sim", {"target": "a"}, None, None)
         release.set()
         await _poll(app, _run_id_from(_text(handoff)), hang_guard_s())
         return handoff
@@ -1482,7 +1478,7 @@ def test_running_handoff_notes_unreadable_progress(app, monkeypatch, tmp_path):
 
 def test_inline_result_keeps_verdict_and_notes_unreadable_report(monkeypatch, tmp_path):
     mcp_runner_fake.install(monkeypatch, (0, "done", "", False))
-    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
     reports = _seed_report(tmp_path / "runtime", "probe", {"flow": "probe"})
     files = [reports / "probe.json", reports / "probe" / "1" / "report.json"]
     hold_opens(monkeypatch, dict.fromkeys(files, 100))
@@ -1510,8 +1506,8 @@ def test_attached_untracked_poll_with_held_progress_is_an_error_result(monkeypat
     result = asyncio.run(
         _job_dispatch.dispatch_async_job("sim", [], 60, jobs, context=_call_ctx())  # type: ignore[arg-type]
     )
-    assert isinstance(result, McpDispatchResult) and result.is_error
-    assert "run-1" in result.value[0].text
+    assert isinstance(result, CallToolResult) and result.is_error
+    assert "run-1" in result.content[0].text
 
 
 @pytest.mark.parametrize("logged", [True, False], ids=["log", "no-log"])

@@ -435,11 +435,11 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
         definition = catalog.mcp_tool_def_from_endpoint(
             LintFlow(), flow_schema(LintFlow()), "lint", module_path="booley.flows.lint"
         )
-        content = await _endpoint_dispatch.dispatch_booley_mcp_tool(
+        result = await _endpoint_dispatch.dispatch_booley_mcp_tool(
             "lint", {"target": "lite"}, definition, {}, jobs
         )
-        assert isinstance(content, tuple), content
-        return content[1]["reports"][0]
+        assert result.structured_content is not None, result
+        return result.structured_content["reports"][0]
 
     # The inline wait above is the only budget: a hang guard on the scaled policy,
     # since the child is a real Python process whose CPU-bound start-up slows on a

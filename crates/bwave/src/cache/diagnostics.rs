@@ -3,6 +3,7 @@ use std::io::{self, BufWriter, Write};
 use crate::ExtractConfig;
 
 use super::grid::cycle_base;
+use super::render::query_meta;
 use super::ColumnCache;
 
 /// The output modes whose stderr shows a diagnostic line.
@@ -134,13 +135,14 @@ pub(super) fn emit_query_json<T: serde::Serialize>(
     data: T,
     warnings: Vec<String>,
 ) {
+    let meta = query_meta(cfg, warnings);
     crate::output::emit_clock_json(
         command,
         data,
-        crate::output::merge_warnings(warnings, &cfg.warnings),
-        cfg.clock_regularity.clone(),
-        cfg.clock_stopped.clone(),
-        cfg.reset_report.clone(),
+        meta.warnings,
+        meta.clock_regularity,
+        meta.clock_stopped,
+        meta.reset,
     );
 }
 

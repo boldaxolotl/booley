@@ -17,13 +17,13 @@ in the wrong place stops and prints how to run it in the right one.
 | Command | Where | What it does |
 |---|---|---|
 | [`booley dashboard`](#booley-dashboard) | Sandbox | Serve the web Dashboard |
-| [`booley doctor`](#booley-doctor) | Sandbox | Run setup and environment health checks [may invoke provider probe] |
+| [`booley doctor`](#booley-doctor) | Sandbox | Run setup and environment health checks |
 | [`booley flow`](#booley-flow) | Sandbox | Run a Booley Flow directly (e.g. `booley flow lint --target lint_soc`) |
 | [`booley measure`](#booley-measure) | Sandbox | Measure a commit against the Target Metrics rules in metrics.toml |
 | [`booley specialist`](#booley-specialist) | Sandbox | Run a Specialist directly inside the Sandbox |
-| [`booley worktree`](#booley-worktree) | Sandbox | Prepare a linked worktree made with Git or T3 Code |
+| [`booley worktree`](#booley-worktree) | Sandbox | Prepare a linked worktree made with Git or Booley UI |
 | [`booley cheat`](#booley-cheat) | Host or Sandbox | Print quick-reference cheatsheet |
-| [`booley coverage`](#booley-coverage) | Host or Sandbox | List uncovered coverage points or convert waiver files |
+| [`booley coverage`](#booley-coverage) | Host or Sandbox | List uncovered coverage points |
 | [`booley help`](#booley-help) | Host or Sandbox | Show top-level help and exit (same as --help) |
 | [`booley init`](#booley-init) | Host or Sandbox | Set up a Booley project (in a Sandbox: Project files only) |
 | [`booley resources`](#booley-resources) | Host or Sandbox | Show measured peak memory and run time per Target and Job phase |
@@ -132,7 +132,6 @@ booley cheat                      # list the cheatsheet sections
 booley cheat --all                # the whole cheatsheet
 booley cheat --metrics            # the measuring rules, then each Target's metrics as metrics.toml text (needs a Project)
 booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
-booley coverage convert-waivers   # convert v1 approval-record waiver files to v2 entries
 booley targets                    # list Targets
 booley targets <name>             # one Target in detail (Sandbox)
 booley resources                  # peak memory and run time per Target and Job phase
@@ -194,16 +193,15 @@ booley session -C ../other status
 ```
 
 Give it once, before or after the command name. Every command that works on a
-Project accepts it except `coverage` (run `coverage convert-waivers` and
-`coverage uncovered --waiver-entries` from inside the Project checkout);
-`bootstrap`, `projects`, and `eda` don't, because they work on the whole
-machine. Inside the Sandbox, `booley -C <path>` picks the Project the Developer
-Agent opens in. The directory must exist; only `booley init` accepts one that
-Booley hasn't set up yet.
+Project accepts it except `coverage` (run `coverage uncovered --waiver-entries`
+from inside the Project Root) and `worktree prepare` (pass the path
+positionally); `bootstrap`, `projects`, and `eda` don't, because they work on
+the whole machine. The directory must exist; only `booley init` accepts one
+that Booley hasn't set up yet.
 
 ## Options
 
-Every public command's options, as `--help` prints them; `-C`/`--project` is in
+Every public command's user options, as `--help` prints them; `-C`/`--project` is in
 [Selecting a Project](#selecting-a-project).
 
 <!-- BEGIN GENERATED: cli-options -->
@@ -385,9 +383,11 @@ Have an AI reviewer discover findings in the --scope files with one review focus
 
 ### `booley worktree`
 
+Prepare a linked worktree made with Git or Booley UI
+
 ### `booley worktree prepare`
 
-Give a worktree made with Git or T3 Code its own Booley Directory
+Give a worktree made with Git or Booley UI its own Booley Directory
 
 | Option | Description |
 |---|---|
@@ -410,6 +410,8 @@ Give a worktree made with Git or T3 Code its own Booley Directory
 
 ### `booley coverage`
 
+List uncovered coverage points
+
 ### `booley coverage uncovered`
 
 List every uncovered scored point of one Coverage Record
@@ -421,11 +423,9 @@ List every uncovered scored point of one Coverage Record
 | `--source PATH` | List only this Project-relative source (exact match) |
 | `--waiver-entries` | Print each point as a waiver entry with its source-line digest |
 
-### `booley coverage convert-waivers`
-
-Convert approval-record waiver files to per-point entries
-
 ### `booley help`
+
+Show top-level help and exit (same as --help)
 
 ### `booley init`
 
@@ -435,7 +435,6 @@ Convert approval-record waiver files to per-point entries
 | `--skip-credentials` | Skip agent credential inspection; --auth api-key is still recorded |
 | `--force` | Refresh Booley-managed host and Project resources; preserve user-owned files and caches |
 | `--verbose, -v` | Enable verbose logging output |
-| `--fix-line-endings` | Compatibility option; clean CRLF checkouts are repaired automatically |
 | `--seed` | Issue or re-issue the Sandbox spec for the Project in this folder or worktree, without scaffolding; run once per worktree |
 | `--auth {subscription,api-key}` | Bill every Agent CLI through its API key (api-key) or its subscription; a fresh init records only api-key, since a missing policy bills the subscription |
 | `--scaffold IP_NAME` | Scaffold a new IP from scratch in a fresh repo: starter RTL, testbench, .core, and populated config, then run the regular init steps. Asks nothing: a missing flag below takes the default init reports, and `/booley-setup new` runs this with your answers. May follow a plain `booley init` |
@@ -479,12 +478,11 @@ Convert approval-record waiver files to per-point entries
 | `--force` | Refresh Booley-managed host resources even when they are current |
 | `--update, --upgrade` | Update Host Bootstrap after upgrading Booley |
 | `--egress {proxy,unproxied}` | Record the Sandbox egress mode in the host config, then bootstrap under it |
-| `--with-qa-skills` | Persist and reconcile maintainer QA skills from this primary source checkout |
-| `--without-qa-skills` | Disable QA skills and remove only Booley-managed QA links |
-| `--source-checkout PATH` | Clean Booley source checkout matching an unpublished installed wheel for local Sandbox Image builds (or set BOOLEY_SOURCE_CHECKOUT) |
 | `--verbose, -v` | Show detailed reconciliation output |
 
 ### `booley eda`
+
+Manage host commercial-EDA authority
 
 ### `booley eda installation`
 
@@ -598,6 +596,8 @@ Revoke a Project's Grant
 
 ### `booley host`
 
+Check host readiness for the Sandbox without changing it
+
 ### `booley host doctor`
 
 Check host readiness for the Sandbox without changing it
@@ -629,7 +629,7 @@ Forget one root with no live Project Grants
 | Option | Description |
 |---|---|
 | `project` | Project folder to forget |
-| `--purge` | Also remove the Project's unused managed image tags and state volumes (agent login and history, T3 Code threads) |
+| `--purge` | Also remove the Project's unused managed image tags and state volumes (agent login and history, Booley UI threads) |
 | `--json` | Emit machine-readable JSON |
 
 ### `booley projects prune-stamps`

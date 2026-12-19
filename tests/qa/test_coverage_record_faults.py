@@ -91,8 +91,6 @@ def _product_reference(owned: Path, mode: str) -> Path:
     return reference
 
 
-#: Stands in for the error code of a refusal that has none: the older-Booley refusal.
-_OLDER_BOOLEY = "OLDER_BOOLEY"
 _PRODUCT_FAULTS = {
     "missing-points": {"COV_PATH_UNSAFE"},
     "truncated-sqlite": {"COV_POINT_FORMAT"},
@@ -108,8 +106,9 @@ def _product_faults() -> dict[str, set[str]]:
     """Every retired schema version gets a mode alongside the SQLite fault modes."""
     assert faults.RETIRED_SCHEMAS
     faults_by_mode = dict(_PRODUCT_FAULTS)
-    # Booley 0.4.0 and earlier wrote these; the product refuses them as an older Booley's.
-    faults_by_mode.update({mode: {_OLDER_BOOLEY} for mode in sorted(faults.RETIRED_SCHEMAS)})
+    faults_by_mode.update(
+        {mode: {"COV_SCHEMA_VERSION_UNSUPPORTED"} for mode in sorted(faults.RETIRED_SCHEMAS)}
+    )
     return faults_by_mode
 
 
@@ -120,7 +119,6 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
     from booley.flows.sim.coverage_record import CoverageRecordValidationError
     from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
     from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
-    from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 
     for mode, expected_codes in _product_faults().items():
         if mode == "symlink":
@@ -146,27 +144,21 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
             # A manifest fault keeps the product's manifest layout.
             assert manifest_after == MANIFEST_JSON.encode(json.loads(manifest_after))
 
-        with pytest.raises(
-            (
-                CoverageRecordValidationError,
-                CoverageRecordStoreError,
-                UnsupportedSimulationRecordFormatError,
-            )
-        ) as caught:
+        with pytest.raises((CoverageRecordValidationError, CoverageRecordStoreError)) as caught:
             resolve_coverage_record_reference(reference)
         error = caught.value
-        if isinstance(error, UnsupportedSimulationRecordFormatError):
-            codes = {_OLDER_BOOLEY}
-        elif isinstance(error, CoverageRecordValidationError):
+        if isinstance(error, CoverageRecordValidationError):
             codes = {finding.code for finding in error.findings}
         else:
             codes = {error.code}
         assert expected_codes <= codes
 
 
-def test_older_layout_reaches_the_older_booley_refusal(tmp_path: Path) -> None:
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
-    from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
+def test_older_layout_is_refused_with_invalid_path_error(tmp_path: Path) -> None:
+    from booley.flows.sim.coverage_reference import (
+        CoverageRecordReferenceError,
+        resolve_coverage_record_reference,
+    )
 
     owned = tmp_path / "older-layout"
     reference = _product_reference(owned, "older-layout")
@@ -177,7 +169,7 @@ def test_older_layout_reaches_the_older_booley_refusal(tmp_path: Path) -> None:
     # Only the 0.4.0 directory name differs; the manifest bytes are the published ones.
     assert not (reference.parent / "record").exists()
     assert faults.nested_record(reference, owned)[0].read_bytes() == manifest_before
-    with pytest.raises(UnsupportedSimulationRecordFormatError, match="older Booley"):
+    with pytest.raises(CoverageRecordReferenceError, match="attempt-scoped Coverage Record path"):
         resolve_coverage_record_reference(reference)
 
 

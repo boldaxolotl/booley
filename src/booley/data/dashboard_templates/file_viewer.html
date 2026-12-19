@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block topbar_left %}<div class="wt-identity"><span class="brand">{{ heading }}</span><span class="wt-path mono" title="{{ subtitle }}">{{ subtitle }}</span></div>{% endblock %}
+{% block main %}
+{% if truncated_notice is not none -%}
+<div class="card viewer-warn">{{ truncated_notice }} <a href="{{ raw_href }}">View raw</a> · <a href="{{ dl_href }}">Download</a></div>
+{% endif -%}
+{% if binary_size_text is not none -%}
+<div class="card viewer-notice"><p>Binary or non-UTF-8 file ({{ binary_size_text }}). Inline preview is unavailable.</p><p><a class="btn" href="{{ dl_href }}">Download file</a></p></div>
+{% elif markdown_html is not none -%}
+<article class="card markdown-body">{{ markdown_html }}</article>
+{% else -%}
+<pre class="card viewer-pre"><code>{{ text }}</code></pre>
+{% endif -%}
+{% endblock %}

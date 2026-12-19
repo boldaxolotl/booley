@@ -4,7 +4,7 @@
 Subcommands:
     worktree  Prepare a linked worktree made with Git or T3 Code
     cheat     Print quick-reference cheatsheet
-    coverage  List uncovered coverage points or convert waiver files
+    coverage  List uncovered coverage points
     doctor    Run environment health checks
     bootstrap Prepare Project-independent host resources
     init      Initialize a Project

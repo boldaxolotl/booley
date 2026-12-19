@@ -95,7 +95,10 @@ def write_project(root: Path, booley_dir: Path) -> None:
 def project(tmp_path, monkeypatch):
     """A Project in a Sandbox, with its Booley Directory and a shell run outside any Job."""
     for name in ("BOOLEY_DIR", "BOOLEY_RUN_ID", "RTL_PROJECT_ROOT"):
-        monkeypatch.delenv(name, raising=False)
+        # ``setenv`` first: ``delenv`` of an unset variable records nothing to restore, and a
+        # Job a test leaves prepared keeps its run id exported.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
@@ -548,3 +551,11 @@ def test_a_standalone_jobs_default_report_is_observed_below_build(monkeypatch, p
     assert view.record.report_root == str(build)
     assert view.report_path is not None
     assert view.report_path.resolve() == build / "flow-reports" / "stub" / "1" / "report.json"
+
+
+def test_the_project_fixture_takes_back_the_run_id_a_job_exports(monkeypatch, project):
+    """A test that leaves its Job's run id exported does not hand it to the next test."""
+    job = prepare(project)
+    assert job is not None
+    monkeypatch.undo()  # what the fixture's teardown does
+    assert os.environ.get("BOOLEY_RUN_ID") != job.run_id

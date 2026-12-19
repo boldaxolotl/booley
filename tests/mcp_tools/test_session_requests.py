@@ -5,16 +5,15 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent
 
-from booley.mcp import server
-from booley.mcp.application import McpApplication, McpDispatchResult
+from booley.mcp import _bootstrap, server
 
 T3_THREAD_HEADER = "X-Booley-T3-Thread"  # The header contract, not the constant under test.
 
 
-def _thread(context):
-    return None if context.agent is None else context.agent.thread
+def _thread(agent):
+    return None if agent is None else agent.thread
 
 
 @pytest.mark.asyncio
@@ -22,22 +21,25 @@ def _thread(context):
 async def test_each_http_post_uses_its_own_thread_header_in_one_sdk_session(tmp_path, stateless):
     seen = []
 
-    async def dispatch(_name, _arguments, _source, context):
-        seen.append(_thread(context))
-        return McpDispatchResult([TextContent(type="text", text="ready")], False)
+    async def dispatch(_name, _arguments, _source, _checkout, agent):
+        seen.append(_thread(agent))
+        return CallToolResult(content=[TextContent(type="text", text="ready")], is_error=False)
 
-    application = McpApplication(
-        [{"name": "probe", "schema": {"type": "object"}}],
-        dispatch=dispatch,
-        request_dispatch=dispatch,
-        on_discovery_error=lambda _: None,
+    tools = _bootstrap.register_tools(
+        [{"name": "probe", "schema": {"type": "object"}}], on_discovery_error=lambda _: None
     )
+
+    async def call_tool(name, arguments, checkout=None, agent=None):
+        return await _bootstrap.call_registered_tool(
+            tools, name, arguments, dispatch=dispatch, checkout=checkout, agent=agent
+        )
+
     lifetime = SimpleNamespace(
         mark_activity=lambda: None,
         mark_mcp_endpoint_start=lambda: None,
         mark_mcp_endpoint_end=lambda: None,
     )
-    sdk = server._build_sdk_server(application, lifetime)
+    sdk = server._build_sdk_server([entry.tool for entry in tools.values()], call_tool, lifetime)
     http = sdk.streamable_http_app(
         streamable_http_path="/mcp",
         json_response=True,
@@ -112,7 +114,7 @@ async def test_reused_sdk_handler_task_reads_message_request_not_inherited_heade
                 request=metadata.request_context,
             )
             params = CallToolRequestParams(name="probe", arguments={"work_dir": str(tmp_path)})
-            seen.append(_thread(await server._request_context(ctx, params, None)))
+            seen.append(_thread(server._agent_thread(ctx, params)))
 
     task = None
 

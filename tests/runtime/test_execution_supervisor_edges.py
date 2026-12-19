@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import select
@@ -10,6 +11,7 @@ import socket
 import subprocess
 import sys
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -30,6 +32,22 @@ def _execution_paths(tmp_path: Path) -> ExecutionPaths:
     booley_dir = tmp_path / ".booley"
     booley_dir.mkdir(parents=True, exist_ok=True)
     return execution_paths(_unique_execution_id(), booley_dir=booley_dir)
+
+
+@pytest.fixture
+def restore_child_subreaper() -> Iterator[None]:
+    """Undo ``supervise`` making this pytest process a child subreaper.
+
+    Left set, orphans of later tests in this worker become unreaped zombies
+    that still look alive to ``os.kill(pid, 0)``.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    unused = ctypes.c_ulong(0)
+    previous = ctypes.c_int()
+    # PR_GET_CHILD_SUBREAPER = 37, PR_SET_CHILD_SUBREAPER = 36.
+    assert libc.prctl(37, ctypes.byref(previous), unused, unused, unused) == 0
+    yield
+    assert libc.prctl(36, ctypes.c_ulong(previous.value), unused, unused, unused) == 0
 
 
 def test_parse_attach_line_rejects_malformed_lines() -> None:
@@ -264,6 +282,7 @@ def test_wait_until_stop_reports_transport_lost_on_signaled_child_and_runtime_si
         os.close(wake_w)
 
 
+@pytest.mark.usefixtures("restore_child_subreaper")
 def test_supervise_prestart_disconnect_and_missing_attach_socket(tmp_path: Path) -> None:
     paths = _execution_paths(tmp_path)
 

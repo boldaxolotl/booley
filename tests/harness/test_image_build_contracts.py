@@ -280,7 +280,7 @@ def test_installed_wheel_plans_and_prepares_hybrid_graph_without_checkout_access
     assert observed["references"] == [selected + "-release", selected]
     assert observed["roles"] == ["wheel-overlay", "project-overlay"]
     assert observed["actions"] == ["pull", "build"]
-    assert observed["prepared"] == 2
+    assert observed["changed"] == 2
 
 
 def test_installed_wheel_acknowledges_upgrade_from_its_packaged_changelog(
@@ -306,6 +306,128 @@ def test_installed_wheel_acknowledges_upgrade_from_its_packaged_changelog(
     )
 
     assert completed.stdout.strip() == "current", completed.stderr
+
+
+def test_official_wheel_and_sdist_package_dashboard_templates(
+    tmp_path: Path, official_build: tuple[Path, Path, Path]
+) -> None:
+    """Sdist and wheel ship the Dashboard Jinja2 templates and render from the installed copy."""
+    from booley.harness.dashboard.web_templates import DASHBOARD_TEMPLATES
+
+    checkout, sdist, wheel = official_build
+    template_dir = checkout / "src" / "booley" / "data" / "dashboard_templates"
+    template_names = sorted(p.name for p in template_dir.glob("*.html"))
+    assert template_names and set(DASHBOARD_TEMPLATES) == set(template_names)
+    expected_wheel = {f"booley/data/dashboard_templates/{name}" for name in template_names}
+    with zipfile.ZipFile(wheel) as archive:
+        wheel_names = set(archive.namelist())
+        assert expected_wheel <= wheel_names, (
+            f"wheel missing dashboard templates: {sorted(expected_wheel - wheel_names)}"
+        )
+
+    expected_sdist = {f"src/booley/data/dashboard_templates/{name}" for name in template_names}
+    with tarfile.open(sdist) as archive:
+        sdist_names = {
+            member.name.split("/", 1)[1] for member in archive.getmembers() if member.isfile()
+        }
+        assert expected_sdist <= sdist_names, (
+            f"sdist missing dashboard templates: {sorted(expected_sdist - sdist_names)}"
+        )
+
+    spec = importlib.util.spec_from_file_location(
+        "validate_installed_artifact_templates_test",
+        SOURCE_ROOT / ".github" / "scripts" / "validate_installed_artifact.py",
+    )
+    assert spec is not None and spec.loader is not None
+    validator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(validator)
+    files = validator._package_files(wheel_names)
+    validator._assert_resources(files)
+    with pytest.raises(validator.ArtifactValidationError) as raised:
+        validator._assert_resources(files - {"booley/data/dashboard_templates/base.html"})
+    assert "booley/data/dashboard_templates/base.html" in str(raised.value)
+
+    installed = tmp_path / "site-packages"
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(installed)
+    marker = "<!-- booley-installed-base-marker -->"
+    base_copy = installed / "booley" / "data" / "dashboard_templates" / "base.html"
+    base_copy.write_text(
+        base_copy.read_text(encoding="utf-8").replace("</body>", f"{marker}\n</body>", 1),
+        encoding="utf-8",
+        newline="\n",
+    )
+    completed = run_bounded_child(
+        [
+            sys.executable,
+            "-P",
+            "-c",
+            _DASHBOARD_TEMPLATES_DRIVER,
+            marker,
+            str(checkout),
+            str(SOURCE_ROOT),
+        ],
+        cwd=tmp_path,
+        env=_installed_environment(installed),
+        check=True,
+    )
+    assert completed.stdout.strip() == "ok", completed.stderr
+
+
+_DASHBOARD_TEMPLATES_DRIVER = """\
+import sys
+from pathlib import Path
+
+marker = sys.argv[1]
+forbidden = [Path(arg).resolve() for arg in sys.argv[2:]]
+def audit(event, args):
+    if event == "open" and args and isinstance(args[0], (str, bytes)):
+        path = Path(args[0]).resolve()
+        if any(path.is_relative_to(root) for root in forbidden):
+            raise RuntimeError(f"forbidden checkout read: {path}")
+sys.addaudithook(audit)
+
+from booley.harness.dashboard import web, web_files, web_job_report, web_report
+from booley.harness.dashboard.jobs import JobView
+from booley.runtime.job_records import JobRecord
+
+wt = Path("/wt")
+job = JobView(
+    root=Path("/jobs"),
+    record=JobRecord(
+        run_id="r1",
+        endpoint="sim",
+        started_at="2026-10-08T10:00:00Z",
+        timeout_s=60,
+        argv=[],
+        status="done",
+        exit_code=0,
+        work_dir=str(wt),
+        ended_at="2026-10-08T10:00:05Z",
+    ),
+    state="done",
+    handle="sim",
+    checkout=str(wt),
+)
+sample = Path.cwd() / "sample.txt"
+sample.write_bytes(b"hello\\n")
+file_page = web_files.render_file_response(
+    web_files.ViewableFile(sample, str(sample), "artifact"), wt
+)
+assert file_page is not None
+pages = {
+    "picker": web._picker([(wt, "main")]).body.decode("utf-8"),
+    "markdown_report": web_report.render_report_page(wt, "main", "measurement", "# Hi").decode("utf-8"),
+    "file_viewer": file_page.body.decode("utf-8"),
+    "file_index": web_files.render_index_response("Transcripts", "/wt/t", wt, (), empty_message="none").body.decode("utf-8"),
+    "job_report": web_job_report.render_report_page(
+        job, b'{"flow":"sim","exit_code":0}', dashboard_url="/?worktree=/wt", raw_report_url="/api/report"
+    ).decode("utf-8"),
+}
+for name, body in pages.items():
+    assert marker in body, f"marker missing in {name}"
+print("ok")
+"""
 
 
 _ACKNOWLEDGE_DRIVER = """\
@@ -362,8 +484,8 @@ from booley.runtime.images.image_contract import (
 )
 from booley.runtime.images.image_identity import ImageMetadata
 
-# DockerPort and TransactionBuildPort stand-ins: the logic above them under test is planning and
-# preparing the hybrid image graph from an installed wheel.
+# DockerPort and BuildPort stand-ins: the logic above them under test is planning and
+# executing the hybrid image graph from an installed wheel.
 class Docker:
     def __init__(self): self.images = {}
     def image_id(self, ref): return self.images.get(ref, (None, {}))[0]
@@ -377,7 +499,6 @@ class Docker:
         if record is None: return ()
         parent = record[1].get(IMAGE_PARENT_ID_LABEL)
         return (*self._layers(parent), record[0]) if parent and parent.startswith("sha256:") else (record[0],)
-    def repo_digests(self, ref): return ()
     def image_references(self): return ()
     def container_image_ids(self): return frozenset()
     def tag(self, source, target): self.images[target] = self.images[source]
@@ -395,7 +516,7 @@ class Builder:
     source_root = None  # an installed wheel has no verified checkout
 
     def __init__(self, docker, project): self.docker, self.project = docker, project
-    def prepare(self, node, *, parent_reference, iidfile):
+    def build(self, node, *, parent_reference, parent_id, contract_labels):
         labels = _retained_labels(node)
         if node.acquisition_policy is lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY:
             labels.update({
@@ -405,28 +526,16 @@ class Builder:
                 lifecycle.LABEL_WHEEL_SHA256: "e" * 64,
             })
         else:
-            parent_id = self.docker.image_id(parent_reference)
-            generated = {name: body.encode() for name, body in node.generated_files}
-            digests = collect_context_digests(lifecycle._project_docker_dir(self.project), overrides=generated)
-            inputs = LayerInputs(
-                ImageLayer.PROJECT_OVERLAY, SandboxFlavor.STANDARD, file_sha256(node.recipe),
-                context_file_digests=digests, parent_id=parent_id,
-                requirements_sha256=digests["requirements.txt"],
-            )
-            labels.update(build_contract_labels(inputs))
+            labels.update(dict(contract_labels))
             labels[lifecycle.LABEL_WHEEL_SHA256] = self.docker.images[parent_reference][1].get(lifecycle.LABEL_WHEEL_SHA256)
         built = "sha256:" + f"{len(self.docker.images) + 1:064x}"
-        if node.acquisition_policy is lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY:
-            self.docker.images[node.reference] = (built, labels)
-            return node.reference
-        self.docker.images[built] = (built, labels)
-        iidfile.write_text(built, encoding="utf-8")
-        return built
+        self.docker.images[node.reference] = (built, labels)
+        return node.reference
 
 docker = Docker()
 build_execution._docker_adapter = lambda: docker
 plan = harness_lifecycle.plan(lifecycle.ProjectImageScope(Path(sys.argv[1])))
-prepared = lifecycle.prepare(plan, docker=docker, builder=Builder(docker, Path(sys.argv[1])))
+result = lifecycle.execute(plan, docker=docker, builder=Builder(docker, Path(sys.argv[1])))
 image_contracts = expected_image_build_contracts(booley.version_attribution)
 print(json.dumps({
     "origin": booley.version_attribution.origin.value,
@@ -434,6 +543,6 @@ print(json.dumps({
     "references": [node.reference for node in plan.nodes],
     "roles": [node.role.value for node in plan.nodes],
     "actions": [step.action.value for step in plan.steps],
-    "prepared": len(prepared.candidates),
+    "changed": len(result.changed_images),
 }))
 """

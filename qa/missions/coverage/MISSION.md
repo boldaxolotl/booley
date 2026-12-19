@@ -203,23 +203,9 @@ Try:
   old Coverage Record unchanged; Target-scoped waiver for one Target never
   leaks to another.
 - In separate copies, test file-level errors (invalid anchor, absolute or `../`
-  directory, symlink, bad schema, duplicate scope, unknown field, bad reason,
-  unconverted v1 file naming `booley coverage convert-waivers`) → blocked with
-  exit 2, neither entry applied.
-- Point `[coverage.waivers]` at a disposable waiver directory populated per
-  RUNBOOK.md "Fixture waivers" (matching-digest v1 file with two valid
-  `sim_waiver` bit-zero entries plus one invalid-point sibling, changed-digest
-  v1 file, missing-RTL v1 file, and a non-TOML file) and run
-  `booley coverage convert-waivers`. Verify exit 0: the two valid entries
-  rewrite as `booley.coverage-waivers/v2` with fresh `source_lines_sha256`
-  while the invalid sibling is dropped and printed; the changed-digest and
-  missing-RTL files have their dropped entries printed and both all-dropped
-  files are deleted (`deleted <path>: no entry carried`); the non-TOML file is
-  untouched byte-for-byte and printed as
-  `proof file no longer used: proofs/waiver-note.md`. Recollect `sim_waiver`
-  `run` with `--coverage` against the converted directory → both converted v2
-  waivers apply cleanly (two bit-zero points waived, no waiver errors or
-  warnings, non-TOML file ignored), then restore and clean up per RUNBOOK.md.
+  directory, symlink, bad schema such as `booley.coverage-waivers/v1`,
+  duplicate scope, unknown field, bad reason) → blocked with exit 2, neither
+  entry applied.
 - In separate copies, keep one valid entry and stale the other (changed source
   lines, unknown Target identity, missing point, TB point) → valid sibling still
   applies, stale entry warns and is ignored.
@@ -227,8 +213,7 @@ Try:
   diagnostics, and a `--no-waivers` hint. The same run with `--no-waivers` → no
   reads, `not_requested`, dir unchanged.
 Look for: partial file-error application, stale entry blocking valid siblings,
-v1 conversion carrying stale entries, leaving all-dropped files behind, or
-altering non-TOML files, symlink/path escapes, hardcoded Booley Directory path.
+symlink/path escapes, hardcoded Booley Directory path.
 Depends on: baseline.waiver.
 
 ### 5. cov-storage — Coverage Record layout, integrity and publication faults (~45 min)
@@ -247,14 +232,13 @@ Try:
   unchanged), then run the Analyst CLI on that reference → rejected before the
   model: v1, v2, v3, v4, v5, missing points, truncated-sqlite, trailing-data,
   wal-sidecar, symlink, legacy-gzip, wrong-evaluation (forged pass).
-- Older Booley (#3684): `older-layout` (0.4.0's `campaign/` Record
-  directory) and `v5` (0.4.0's `booley.coverage-campaign/v5`) copies → the
-  Analyst CLI and `booley coverage uncovered` on each copy, and
-  `booley flow sim --resume-from` on the `older-layout` copy's
-  `targets/<Target>/campaign/manifest.json`, each say an older Booley wrote it
-  and is no longer supported, name the Simulation invocation directory to
-  delete, and never call it corrupt. When the 0.4.0 wheel is at hand, a real
-  0.4.0 `--coverage` run in a separate disposable Project beats the copies.
+- Unsupported schemas and invalid paths (#3684): `older-layout` (0.4.0's
+  `campaign/` directory) and `v5` (0.4.0's `booley.coverage-campaign/v5`) copies
+  → the Analyst CLI and `booley coverage uncovered` on each copy refuse with an
+  unsupported-schema or invalid-path error, and
+  `booley flow sim --resume-from` passed `targets/<Target>/campaign/manifest.json`
+  under the `older-layout` copy (the file need not exist) refuses with exit 2
+  without mutating the directory.
 - Publication faults with `../../shared/coverage/faults/filesystem.py` (table in RUNBOOK.md): fail `link …/coverage-record/coverage.json`, `rename
   …/simulation.json` and terminal `progress.json`; shared
   abort across three Targets; `--gate interrupt` then reap the producer → no complete claim, lock released;
