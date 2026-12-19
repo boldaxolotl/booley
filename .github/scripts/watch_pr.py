@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import quote
 
 from booley.core.boundary import (
@@ -83,6 +83,14 @@ class WatchError(RuntimeError):
 
 class CancelledWatchError(WatchError):
     """The caller requested cancellation."""
+
+
+class Transport(Protocol):
+    query_count: int
+
+    def ci_snapshot(self, repo: str, pr: int, deadline: float) -> Snapshot: ...
+
+    def queue_snapshot(self, repo: str, pr: int, deadline: float) -> Snapshot: ...
 
 
 @dataclass(frozen=True)
@@ -855,7 +863,7 @@ def _resolve_expected_head(expected_head: str, observed_head: str | None) -> str
 
 
 def _watch_ci(
-    transport: Any,
+    transport: Transport,
     monotonic: Callable[[], float],
     sleep: Callable[[float], None],
     repo: str,
@@ -906,7 +914,7 @@ def _watch_ci(
 
 
 def _watch_queue(
-    transport: Any,
+    transport: Transport,
     monotonic: Callable[[], float],
     sleep: Callable[[float], None],
     repo: str,
@@ -938,7 +946,7 @@ def _watch_queue(
 
 
 def watch(
-    transport: Any,
+    transport: Transport,
     *,
     mode: str,
     repo: str,
@@ -1071,7 +1079,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = _build_result(
             Outcome.TIMEOUT, None, started, time.monotonic, transport.query_count
         )
-    except (WatchError, BoundaryError):
+    except WatchError:
         result = _build_result(
             Outcome.OBSERVATION_ERROR, None, started, time.monotonic, transport.query_count
         )

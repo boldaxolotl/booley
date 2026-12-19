@@ -826,13 +826,27 @@ CONFIDENTIAL_RUN = run_json(
         (["--mode", "queue"], {"pull": "{"}, None, 2, {"outcome": "observation_error"}),
         (
             ["--mode", "queue"],
+            {"pull": open_pull(statusCheckRollup={"bad": True})},
+            None,
+            2,
+            {"outcome": "observation_error"},
+        ),
+        (
+            ["--mode", "queue"],
             {"pull": open_pull(labels=[{"name": "queued"}])},
             1,
             124,
             {"outcome": "timeout"},
         ),
     ],
-    ids=["passing-ci", "missing-producers", "queue-ignores-grace", "observation-error", "timeout"],
+    ids=[
+        "passing-ci",
+        "missing-producers",
+        "queue-ignores-grace",
+        "observation-error",
+        "malformed-schema",
+        "timeout",
+    ],
 )
 def test_cli_scenarios(
     gh: PathToolFake,
