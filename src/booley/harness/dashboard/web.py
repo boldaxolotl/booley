@@ -610,6 +610,13 @@ def _clean_abs_param(query: Mapping[str, str], name: str, meaning: str) -> str:
     return wanted
 
 
+def _raw_file_response(target: web_files.ViewableFile, *, download: bool) -> Response | None:
+    try:
+        return web_files.file_raw_response(target, download=download)
+    except OSError as exc:
+        raise _RefusalError(500, f"Could not copy the running Job's file: {exc}") from exc
+
+
 def _file_view_response(
     main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
 ) -> Response:
@@ -625,7 +632,7 @@ def _file_view_response(
     if resolved is None:
         raise _RefusalError(404, "no such file in this worktree")
     response = (
-        web_files.file_raw_response(resolved, download=download)
+        _raw_file_response(resolved, download=download)
         if raw or download
         else web_files.render_file_response(resolved, worktree)
     )
@@ -670,7 +677,7 @@ def _transcript_entry_response(
     if resolved is None:
         raise _RefusalError(404, "no such transcript file in this worktree")
     response = (
-        web_files.file_raw_response(resolved, download=download)
+        _raw_file_response(resolved, download=download)
         if raw or download
         else web_files.render_file_response(
             resolved,

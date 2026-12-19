@@ -11,7 +11,7 @@ import re
 import stat
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -72,7 +72,11 @@ class IndexRow:
 
 
 class _SnapshotFileResponse(FileResponse):
-    """Serve a temporary snapshot via ``FileResponse`` and delete it once the transfer ends."""
+    """Serve a temporary snapshot via ``FileResponse`` and delete it once the transfer ends.
+
+    ``FileResponse`` declares ``Content-Length`` from a stat, so a file that a Job
+    changes during the transfer would break the HTTP framing.
+    """
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
@@ -400,7 +404,9 @@ def resolve_viewable_file(
             job, wanted_path, worktree, registrations, booley_dir, booley_pair
         )
         if resolved is not None:
-            return resolved
+            # Any unfinished Job may be rewriting a shared file, listed or not.
+            running = any(other.state not in FINISHED_JOB_STATES for other in jobs)
+            return replace(resolved, mutable=running)
     return None
 
 
@@ -683,7 +689,7 @@ def render_artifacts_index_response(
     )
 
 
-def _write_bounded_snapshot(source: Path) -> Path | None:
+def _write_bounded_snapshot(source: Path) -> Path:
     tmp_path: Path | None = None
     try:
         with (
@@ -702,12 +708,16 @@ def _write_bounded_snapshot(source: Path) -> Path | None:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
-        return None
+        raise
     return tmp_path
 
 
 def file_raw_response(target: ViewableFile, *, download: bool) -> FileResponse | None:
-    """Serve *target* as raw or download bytes via Starlette ``FileResponse``."""
+    """Serve *target* as raw or download bytes via Starlette ``FileResponse``.
+
+    Returns ``None`` when the file cannot be read and raises ``OSError`` when a
+    running Job's file cannot be copied to its snapshot.
+    """
     try:
         st = target.path.stat()
         if not stat.S_ISREG(st.st_mode):
@@ -722,8 +732,6 @@ def file_raw_response(target: ViewableFile, *, download: bool) -> FileResponse |
     as_attachment = download or is_binary
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(target.display_path).name) or "file"
     path = _write_bounded_snapshot(target.path) if target.mutable else target.path
-    if path is None:
-        return None
     response_cls = _SnapshotFileResponse if target.mutable else FileResponse
     return response_cls(
         path=path,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import cache
 from pathlib import Path
 
-from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from booley.core.resources import package_data_dir
 
@@ -24,9 +24,7 @@ DASHBOARD_TEMPLATES = (
 def _environment(template_dir: Path) -> Environment:
     return Environment(
         loader=FileSystemLoader(str(template_dir)),
-        autoescape=select_autoescape(
-            enabled_extensions=("html", "htm", "xml"), default_for_string=True, default=True
-        ),
+        autoescape=True,
         undefined=StrictUndefined,
         keep_trailing_newline=True,
     )

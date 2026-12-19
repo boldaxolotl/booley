@@ -2382,7 +2382,9 @@ async def _send_file_response_with_h11(response) -> tuple[int, dict[bytes, bytes
     return status, headers, b"".join(chunks)
 
 
-def _assert_resolver_mutable_flags(world) -> None:
+def test_viewer_marks_files_mutable_while_any_job_runs(world):
+    from dataclasses import replace
+
     from booley.harness.dashboard.jobs import JobView
     from booley.harness.dashboard.web_files import (
         resolve_transcript_entry,
@@ -2434,9 +2436,13 @@ def _assert_resolver_mutable_flags(world) -> None:
     )
     assert tr_done is not None and tr_done.mutable is False
     assert tr_shared is not None and tr_shared.mutable is True
+    # A finished Job listed first must not hide a running writer of the same file.
+    for jobs in ([done_job, active_job], [done_job, replace(active_job, artifacts=())]):
+        shared = resolve_viewable_file(jobs, world.main, (), world.booley, str(done_art))
+        assert shared is not None and shared.mutable is True
 
 
-def _assert_file_raw_response_framing(tmp_path: Path, monkeypatch) -> None:
+def test_raw_file_response_keeps_http_framing_when_the_file_changes(tmp_path, monkeypatch):
     import asyncio
     import tempfile
 
@@ -2512,8 +2518,42 @@ def test_file_viewer_bounds_large_files_with_utf8_boundary_and_raw_stream(
         assert r_raw.headers.get("accept-ranges") == "bytes"
         assert r_raw.content == payload
 
-    _assert_file_raw_response_framing(tmp_path, monkeypatch)
-    _assert_resolver_mutable_flags(world)
+
+@pytest.mark.parametrize("failing", ["create", "write"])
+def test_file_viewer_reports_a_failed_snapshot_of_a_running_job_file(
+    world, tmp_path, monkeypatch, failing
+):
+    import tempfile
+
+    root = _job(world, "run-live", world.main, status="running", exit_code=None, pid=4242)
+    log = root / "run-live" / "job.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_bytes(b"live\n")
+    snap_tmp = tmp_path / "snap-tmp"
+    snap_tmp.mkdir()
+    real = tempfile.NamedTemporaryFile
+
+    def broken(*args, **kwargs):
+        if kwargs.get("prefix") != "booley-raw-":
+            return real(*args, **kwargs)
+        if failing == "create":
+            raise OSError("No space left on device")
+        handle = real(*args, **{**kwargs, "dir": snap_tmp})
+
+        def full(_data):
+            raise OSError("No space left on device")
+
+        handle.write = full
+        return handle
+
+    with _client(world, monkeypatch) as client:
+        monkeypatch.setattr(tempfile, "NamedTemporaryFile", broken)
+        reply = client.get(
+            "/view/file", params={"worktree": str(world.main), "path": str(log), "raw": "1"}
+        )
+    assert reply.status_code == 500
+    assert "No space left on device" in reply.json()["error"]
+    assert list(snap_tmp.iterdir()) == []
 
 
 @pytest.mark.parametrize(
