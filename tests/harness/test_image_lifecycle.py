@@ -1073,7 +1073,7 @@ def test_prepare_refuses_inconsistent_build_output(
     if knobs.pop("preserve_stamp_drift", False):
         source_root = booley.version_attribution.source_root
         assert source_root is not None
-        monkeypatch.setattr(
+        monkeypatch.setattr(  # boundary: the installed distribution
             booley,
             "version_attribution",
             replace(
@@ -1083,7 +1083,7 @@ def test_prepare_refuses_inconsistent_build_output(
                 distribution_name="booley-rtl",
             ),
         )
-        monkeypatch.setattr(
+        monkeypatch.setattr(  # boundary: verified source checkout
             build_execution,
             "verified_source_checkout_context",
             lambda _pointer: nullcontext(source_root),
