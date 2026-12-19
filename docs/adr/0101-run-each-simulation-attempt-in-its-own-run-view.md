@@ -29,20 +29,16 @@ testbench that reads Project files by relative path cannot use it.
 - **Booley adds no cache for Pre-Sim Command output.** A Project that reuses
   it across attempts builds under the Booley Directory and copies what the
   Test reads into `BOOLEY_RUN_CWD`.
-- **Booley keeps the Run Views of a Target's last Simulation Flow run, and of
-  the failed attempts of the run before it** (with `run_cwd` unset), and
-  names them in the report; starting a run removes every older one, and a
-  cancelled run keeps none. A finished attempt's Run View is removed only
-  after its evidence is captured.
-- **A write through a link reaches the Project.** After a run of several
-  Test Runs, Booley warns when a file under a linked top-level directory
-  changed, naming the file and the Test Runs that could have written it; the
-  warning is advisory. Doctor names stale top-level outputs. There is no
-  declaration of private directories.
+- **Each attempt's Run View is removed once the attempt exits**, after its
+  logs, adapter outputs, and Trace Artifacts are captured into the attempt
+  directory.
+- **A write through a link reaches the Project.** There is no declaration of
+  private directories.
 - **Where symlinks cannot be created in the Booley Directory**, as on some
-  bind-mounted Windows checkouts, the run falls back to the shared run
-  directory with a warning, and its attempts take turns. The Simulation
-  Record freezes the choice, so a resume keeps it.
+  bind-mounted Windows checkouts, a single symlink probe detects it and the
+  run falls back to the shared run directory with a warning, running attempts
+  one at a time. The Simulation Record freezes the choice, so a resume keeps
+  it.
 
 ## Consequences
 
@@ -54,10 +50,8 @@ testbench that reads Project files by relative path cannot use it.
   and turns cost a few seconds on a cold cache.
 - A testbench must not rely on top-level files that something else creates
   during the run.
-- A run that falls back to the shared run directory still stages `copyto`
-  files there, so deleting the staged-input ledger and literal-directory
-  staging ([#6411](https://github.com/boldaxolotl/booley/issues/6411)) must
-  keep or replace that staging for it.
+- A run that falls back to the shared run directory stages `copyto` files
+  directly into that directory and removes them on exit.
 
 ## Rejected alternatives
 
@@ -66,4 +60,5 @@ testbench that reads Project files by relative path cannot use it.
 - **A Booley-owned cache directory for Pre-Sim Commands**: Booley cannot tell
   when a hook's output is stale; the Project that writes the hook can.
 - **Building Run Views on a Linux-native filesystem inside the Sandbox** for
-  Windows checkouts: kept outputs would not be readable from the host.
+  Windows checkouts: Run Views belong in Checkout Build Booley State alongside
+  `simulation-run-locks/`, not in unmanaged container-ephemeral storage.
