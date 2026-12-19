@@ -39,7 +39,6 @@ from mcp.types import (
     INTERNAL_ERROR,
     CallToolRequestParams,
     CallToolResult,
-    InputRequiredResult,
     ListToolsResult,
     PaginatedRequestParams,
     TextContent,
@@ -262,7 +261,7 @@ async def _call_tool(
     call_tool: _bootstrap.ToolInvoker,
     params: CallToolRequestParams,
     context: ServerRequestContext | None = None,
-) -> CallToolResult | InputRequiredResult:
+) -> CallToolResult:
     """Resolve SDK request metadata and invoke the validated tool dispatcher."""
     caller = await _caller_checkout(context, params)
     if caller is not None and caller.refusal is not None:
@@ -349,7 +348,7 @@ def _build_sdk_server(
 
     async def handle_call_tool(
         _ctx: ServerRequestContext, params: CallToolRequestParams
-    ) -> CallToolResult | InputRequiredResult:
+    ) -> CallToolResult:
         lifetime.mark_mcp_endpoint_start()
         try:
             if params.name not in _BOUNDARY_EXEMPT_TOOLS:

@@ -126,19 +126,16 @@ def _gated(
 
 async def _submit(app: _bootstrap.ToolInvoker, tag: str, agent: AgentThread) -> str:
     out = await app("sim", {"target": tag}, None, agent)
-    assert isinstance(out, CallToolResult)
     return _run_id_from(_text(out))
 
 
 async def _booley_poll(
     app: _bootstrap.ToolInvoker, agent: AgentThread, wait: float = _POLL_WAIT_S, **arguments
 ) -> CallToolResult:
-    result = await asyncio.wait_for(
+    return await asyncio.wait_for(
         app("booley_poll", {"wait_seconds": wait, **arguments}, None, agent),
         timeout=2 * hang_guard_s(),
     )
-    assert isinstance(result, CallToolResult)
-    return result
 
 
 async def _poll(jobs, caller, wait: float = _POLL_WAIT_S, **arguments):

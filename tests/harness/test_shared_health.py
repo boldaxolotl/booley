@@ -301,7 +301,7 @@ def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
     from booley.mcp import _protocol_handlers
 
     # MCP retains full findings.
-    # private: the status card is built only by the private application; see above.
+    # private: the status card is built only by the privately built dispatcher; see above.
     assert "Health: " + message in _protocol_handlers.format_status_card([], None)
     # A Flow result gains no HEALTH WARNING built from stale findings.
     content = CallToolResult(content=[TextContent(type="text", text="Flow result")])

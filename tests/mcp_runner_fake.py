@@ -100,6 +100,4 @@ def call(
     checkout: Path | None = None,
     agent: AgentThread | None = None,
 ) -> CallToolResult:
-    result = asyncio.run(call_tool(name, arguments, checkout, agent))
-    assert isinstance(result, CallToolResult)
-    return result
+    return asyncio.run(call_tool(name, arguments, checkout, agent))

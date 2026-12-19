@@ -14,14 +14,7 @@ from typing import Any
 import pytest
 
 try:
-    from mcp.types import (
-        CallToolRequestParams,
-        CallToolResult,
-        ElicitRequest,
-        ElicitRequestFormParams,
-        InputRequiredResult,
-        TextContent,
-    )
+    from mcp.types import CallToolRequestParams, CallToolResult, TextContent
 except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
 
@@ -75,9 +68,7 @@ async def _call(
         name=name, arguments=arguments or {}, _meta={"threadId": thread} if thread else None
     )
     # Private seam: the SDK adapter resolves the thread and invokes the dispatcher.
-    result = await server._call_tool(call_tool, params, _context() if thread else None)
-    assert isinstance(result, CallToolResult)
-    return result
+    return await server._call_tool(call_tool, params, _context() if thread else None)
 
 
 def _texts(result: CallToolResult) -> list[str]:
@@ -325,47 +316,3 @@ async def test_first_read_time_is_recorded_once():
     await _call(application, "booley_poll", {"run_id": "mine-job"})
     # The second poll did not move the first-read time.
     assert _read("mine-job").read_at == rec.read_at
-
-
-@pytest.mark.asyncio
-async def test_form_request_is_returned_unchanged():
-    """A form is shown to the human, not a tool result: the hook never sees it."""
-    _write("mine-job")
-
-    async def form(*_args):
-        return InputRequiredResult(
-            request_state="opaque-state",
-            input_requests={
-                "answer": ElicitRequest(
-                    method="elicitation/create",
-                    params=ElicitRequestFormParams(
-                        mode="form", message="human form", requested_schema={"type": "object"}
-                    ),
-                )
-            },
-        )
-
-    def forbidden(_payload, _agent):
-        raise AssertionError("the response hook ran on a form request")
-
-    tools = _bootstrap.register_tools(
-        [{"name": "probe", "schema": {"type": "object"}}], on_discovery_error=lambda _: None
-    )
-
-    async def call_tool(name, arguments, checkout=None, agent=None):
-        return await _bootstrap.call_registered_tool(
-            tools,
-            name,
-            arguments,
-            dispatch=form,
-            checkout=checkout,
-            agent=agent,
-            finalize=forbidden,
-        )
-
-    params = CallToolRequestParams(name="probe", _meta={"threadId": "t1"})
-
-    # Private seam: invokes the SDK boundary around the registered tool dispatcher.
-    result = await server._call_tool(call_tool, params, _context())
-
-    assert result.request_state == "opaque-state"

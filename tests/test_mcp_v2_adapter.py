@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from starlette.requests import Request
 import tests.mcp_runner_fake as fake
 from booley.mcp import _bootstrap
 from booley.mcp import server as mcp_server
+from tests.time_budget import hang_guard_s
 
 
 def _built(tmp_path, monkeypatch, logs_dir=None):
@@ -258,9 +260,31 @@ _PARITY_INIT = {
 }
 
 
+async def _recv_wire_reply(
+    out_lines: asyncio.Queue[str], server_task: asyncio.Task[None], timeout: float
+) -> dict:
+    get_task = asyncio.create_task(out_lines.get())
+    try:
+        done, _ = await asyncio.wait(
+            {get_task, server_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        if not done:
+            raise TimeoutError(f"stdio MCP server did not reply within {timeout}s")
+        if server_task in done and get_task not in done:
+            server_task.result()
+            raise RuntimeError("stdio MCP server exited before replying")
+        return json.loads(get_task.result())
+    finally:
+        if not get_task.done():
+            get_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await get_task
+
+
 async def _stdio_wire_calls(sdk, calls: list[dict]) -> list[dict]:
     in_lines: asyncio.Queue[str | None] = asyncio.Queue()
     out_lines: asyncio.Queue[str] = asyncio.Queue()
+    timeout = hang_guard_s()
 
     class _Stdin:
         def __aiter__(self):
@@ -282,25 +306,29 @@ async def _stdio_wire_calls(sdk, calls: list[dict]) -> list[dict]:
     async def send(msg: dict) -> None:
         await in_lines.put(json.dumps(msg) + "\n")
 
-    async def recv() -> dict:
-        return json.loads(await out_lines.get())
-
     async with stdio_server(stdin=_Stdin(), stdout=_Stdout()) as (read_stream, write_stream):
         server_task = asyncio.create_task(
             sdk.run(read_stream, write_stream, sdk.create_initialization_options())
         )
-        await send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _PARITY_INIT})
-        assert (await recv())["id"] == 1
-        await send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        results = []
-        for idx, params in enumerate(calls, start=2):
-            await send({"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": params})
-            reply = await recv()
-            assert reply["id"] == idx
-            results.append(reply["result"])
-        await in_lines.put(None)
-        await server_task
-    return results
+        try:
+            await send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _PARITY_INIT})
+            assert (await _recv_wire_reply(out_lines, server_task, timeout))["id"] == 1
+            await send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            results = []
+            for idx, params in enumerate(calls, start=2):
+                await send({"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": params})
+                reply = await _recv_wire_reply(out_lines, server_task, timeout)
+                assert reply["id"] == idx
+                results.append(reply["result"])
+            await in_lines.put(None)
+            await asyncio.wait_for(server_task, timeout=timeout)
+            return results
+        finally:
+            if not server_task.done():
+                in_lines.put_nowait(None)
+                server_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait_for(server_task, timeout=timeout)
 
 
 async def _http_wire_calls(sdk, catalog, calls: list[dict]) -> list[dict]:

@@ -8,14 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from mcp.shared.exceptions import MCPError
-from mcp.types import (
-    CallToolRequestParams,
-    CallToolResult,
-    ElicitRequest,
-    ElicitRequestFormParams,
-    InputRequiredResult,
-    TextContent,
-)
+from mcp.types import CallToolRequestParams, CallToolResult, TextContent
 
 from booley.mcp import (
     _bootstrap,
@@ -78,20 +71,12 @@ async def test_all_application_dispatch_paths_get_same_explicit_identity(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_validation_unknown_input_required_and_stdio_outcomes(monkeypatch):
+async def test_validation_unknown_and_context_free_outcomes():
+    dispatched: list[tuple[str, dict[str, object], Path | None, object]] = []
 
-    async def dispatch(*_args):
-        return InputRequiredResult(
-            request_state="opaque-state",
-            input_requests={
-                "answer": ElicitRequest(
-                    method="elicitation/create",
-                    params=ElicitRequestFormParams(
-                        mode="form", message="human form", requested_schema={"type": "object"}
-                    ),
-                )
-            },
-        )
+    async def dispatch(tool_name, arguments, _source, checkout, agent):
+        dispatched.append((tool_name, arguments, checkout, agent))
+        return _subprocess_runner.text_result("ok")
 
     tools = _bootstrap.register_tools(
         [{"name": "probe", "schema": {"type": "object", "required": ["work_dir"]}}],
@@ -105,13 +90,14 @@ async def test_validation_unknown_input_required_and_stdio_outcomes(monkeypatch)
 
     invalid = await server._call_tool(call_tool, CallToolRequestParams(name="probe"))
     assert invalid.is_error
+    assert dispatched == []
     with pytest.raises(MCPError):
         await server._call_tool(call_tool, CallToolRequestParams(name="unknown"))
-    form = await server._call_tool(
+    ok = await server._call_tool(
         call_tool, CallToolRequestParams(name="probe", arguments={"work_dir": "/fixture"})
     )
-    assert form.request_state == "opaque-state"
-    assert form.input_requests["answer"].params.message == "human form"
+    assert not ok.is_error
+    assert dispatched == [("probe", {"work_dir": "/fixture"}, None, None)]
 
 
 @pytest.mark.parametrize("explicit", [Path("/fixture"), None], ids=["explicit", "server-cwd"])

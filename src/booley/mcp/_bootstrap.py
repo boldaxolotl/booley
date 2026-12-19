@@ -18,7 +18,7 @@ from jsonschema.exceptions import SchemaError, ValidationError
 from jsonschema.protocols import Validator
 from jsonschema.validators import validator_for
 from mcp import MCPError
-from mcp.types import INVALID_PARAMS, CallToolResult, InputRequiredResult, Tool
+from mcp.types import INVALID_PARAMS, CallToolResult, Tool
 
 from booley.config.feature_flags import enabled_features, readable_features
 from booley.core.booley_layout import BooleyLayoutError
@@ -50,12 +50,11 @@ class RegisteredTool:
 
 ToolDispatch = Callable[
     [str, dict[str, Any], Mapping[str, Any], Path | None, AgentThread | None],
-    Awaitable[CallToolResult | InputRequiredResult],
+    Awaitable[CallToolResult],
 ]
 ToolFinalize = Callable[[CallToolResult, AgentThread | None], CallToolResult]
 ToolInvoker = Callable[
-    [str, dict[str, Any], Path | None, AgentThread | None],
-    Awaitable[CallToolResult | InputRequiredResult],
+    [str, dict[str, Any], Path | None, AgentThread | None], Awaitable[CallToolResult]
 ]
 
 
@@ -247,7 +246,7 @@ async def call_registered_tool(
     checkout: Path | None = None,
     agent: AgentThread | None = None,
     finalize: ToolFinalize | None = None,
-) -> CallToolResult | InputRequiredResult:
+) -> CallToolResult:
     """Validate and dispatch one tool call through the registered catalog."""
     entry = tools.get(name)
     if entry is None:
@@ -256,14 +255,12 @@ async def call_registered_tool(
         )
     error = next(entry.validator.iter_errors(arguments), None)
     if error is not None:
-        result: CallToolResult | InputRequiredResult = _subprocess_runner.error_result(
-            _format_validation_error(error)
-        )
+        result = _subprocess_runner.error_result(_format_validation_error(error))
     else:
         if checkout is not None:
             arguments = _with_routed_work_dir(arguments, entry.tool.input_schema, checkout)
         result = await dispatch(name, arguments, entry.source, checkout, agent)
-    if finalize is not None and isinstance(result, CallToolResult):
+    if finalize is not None:
         return finalize(result, agent)
     return result
 
@@ -328,7 +325,7 @@ def build_mcp_dispatch(
         arguments: dict[str, Any],
         checkout: Path | None = None,
         agent: AgentThread | None = None,
-    ) -> CallToolResult | InputRequiredResult:
+    ) -> CallToolResult:
         return await call_registered_tool(
             tools,
             name,
