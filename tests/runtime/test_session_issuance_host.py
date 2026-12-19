@@ -227,12 +227,12 @@ def test_real_git_issued_environment_preserves_host_identity(issued) -> None:  #
 
 
 def test_runtime_directory_mount_requires_host_source_authority(issued) -> None:  # noqa: F811 -- shared fixture keeps its required name
-    project, _spec, _stamp = issued
+    project, spec, _stamp = issued
     with pytest.raises(
         runtime_spec.RuntimeSpecError, match="lacks an authorized Booley Directory"
     ):
         # private: the stamp schema refuses an empty source, so no issuance carries one here.
-        runtime_spec._require_project_data_mount([], None, project)
+        runtime_spec._require_project_data_mount(spec, None, project)
 
 
 def test_physical_disjointness_refuses_private_store_and_t3_policy_overlap(
