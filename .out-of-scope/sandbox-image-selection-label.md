@@ -3,15 +3,15 @@
 The image publish workflow does not stamp a selection label on published
 Sandbox Images, and the image lifecycle does not require one. For a release
 image, the lifecycle identifies the selected flavor from the
-`BOOLEY_SANDBOX_FLAVOR` environment marker baked into the image (#5192). It
-still compares a selection label whenever an image happens to carry one.
+`BOOLEY_SANDBOX_FLAVOR` environment marker (#5192): the RISC-V image sets it,
+and the base image leaves it unset.
 
 ## Why this is out of scope
 
 For a given wheel, the selection label is a function of facts the lifecycle
-already compares (the wheel-source fingerprint, contract labels, and recipe
-fingerprint) plus the flavor that the environment marker carries. Stamping
-it would detect nothing new.
+already compares (the release version, the wheel-source fingerprint, and
+the contract labels) plus the flavor that the environment marker carries.
+Stamping it would detect nothing new.
 
 It would add a failure mode. The workflow and the installed wheel would both
 compute the same fingerprint. Any drift between the two computations would
