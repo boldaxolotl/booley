@@ -1883,20 +1883,33 @@ def audit_main(
 _ADVISORY_REPORT_HELP = "append outside-PR advisory term findings (JSON lines) to this file"
 
 
+_PR_PUBLISH_ACTIONS = {
+    "create": "open a pull request",
+    "edit": "replace the title, the body, or both; give at least one draft",
+    "comment": "add a comment",
+    "review": "submit a review",
+}
+
+
 def _add_pr_publish_parser(subparsers: argparse._SubParsersAction) -> None:
     publish_parser = subparsers.add_parser(
-        "publish-pr", help="scan and submit PR text in one operation"
+        "publish-pr",
+        help="scan and submit PR text in one operation",
+        description=(
+            "Scan draft files and pass the same bytes to gh. "
+            "When gh reports the written URL, print `GitHub reference: <url>`."
+        ),
     )
     publish_actions = publish_parser.add_subparsers(dest="pr_action", required=True)
-    for action in ("create", "edit", "comment", "review"):
-        action_parser = publish_actions.add_parser(action)
+    for action, summary in _PR_PUBLISH_ACTIONS.items():
+        action_parser = publish_actions.add_parser(action, help=summary, description=summary)
         action_parser.add_argument("--repo", dest="repo_name")
         if action == "create":
             action_parser.add_argument("--title-file", required=True, type=Path)
             action_parser.add_argument("--body-file", required=True, type=Path)
             action_parser.add_argument("--base", required=True)
             action_parser.add_argument("--head", required=True)
-            action_parser.add_argument("--draft", action="store_true")
+            action_parser.add_argument("--draft", action="store_true", help="open it as a draft")
         else:
             action_parser.add_argument("--pr", required=True)
             if action == "edit":
@@ -1909,9 +1922,14 @@ def _add_pr_publish_parser(subparsers: argparse._SubParsersAction) -> None:
                         "--verdict",
                         required=True,
                         choices=("approve", "comment", "request-changes"),
+                        help="review verdict",
                     )
                 else:
-                    action_parser.add_argument("--edit-last", action="store_true")
+                    action_parser.add_argument(
+                        "--edit-last",
+                        action="store_true",
+                        help="edit your last comment instead of adding one",
+                    )
 
 
 def self_test_main() -> int:

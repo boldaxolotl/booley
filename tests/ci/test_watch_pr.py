@@ -923,6 +923,16 @@ def test_cli_rejects_invalid_arguments(
     assert all(len(line) <= watch_pr.MAX_OUTPUT_LINE_LENGTH for line in stderr.splitlines())
 
 
+def test_cli_help_states_option_rules(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        watch_pr.main(["--help"])
+
+    text = " ".join(capsys.readouterr().out.split())
+    assert raised.value.code == 0
+    for phrase in ("required in ci mode", "default: 300", "at most 31 days"):
+        assert phrase in text
+
+
 def test_cancel_terminates_active_child_process(gh: PathToolFake) -> None:
     gh.answer("pr", "view", hang_s=4 * hang_guard_s())
     transport = watch_pr.GhTransport(executable=str(gh.executable))

@@ -1007,11 +1007,27 @@ def _exit_code(outcome: Outcome, *, signal_number: int | None = None) -> int:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="OWNER/REPO")
-    parser.add_argument("--pr", required=True, type=int)
-    parser.add_argument("--mode", required=True, choices=("ci", "queue"))
-    parser.add_argument("--expected-head")
-    parser.add_argument("--timeout-seconds", required=True, type=int)
-    parser.add_argument("--producer-registration-grace-seconds", type=int, default=300)
+    parser.add_argument("--pr", required=True, type=int, help="pull request number")
+    parser.add_argument(
+        "--mode",
+        required=True,
+        choices=("ci", "queue"),
+        help="ci: wait for every required check at --expected-head; "
+        "queue: wait for Mergify to merge or dequeue the PR",
+    )
+    parser.add_argument(
+        "--expected-head", help="PR head SHA, 7 to 64 hex digits; required in ci mode"
+    )
+    parser.add_argument(
+        "--timeout-seconds", required=True, type=int, help="overall deadline, at most 31 days"
+    )
+    parser.add_argument(
+        "--producer-registration-grace-seconds",
+        type=int,
+        default=300,
+        help="ci mode: how long a required check may lack a producer run before "
+        "required_checks_missing (default: %(default)s, at most one hour and --timeout-seconds)",
+    )
     return parser
 
 
