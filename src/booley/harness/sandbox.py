@@ -1,6 +1,6 @@
 """Docker sandbox infrastructure for host-side debug shells.
 
-ADR 0028 made Booley container-only: EDA tools, Flows, Specialists, and agents run as plain
+Booley is container-only: EDA tools, Flows, Specialists, and agents run as plain
 subprocesses inside the one Sandbox (devcontainer), so the old
 per-MCP-tool-call container spawning (``run``/``run_sync``) is gone. What
 remains backs ``booley shell`` — a throwaway sandbox container spawned
@@ -147,7 +147,8 @@ def _append_env_vars(
 class DockerRunner:
     """Builds throwaway sandbox containers with the worktree bind-mounted.
 
-    Post ADR 0028 this backs only ``booley shell``: the per-MCP-tool-call
+    Since Booley became container-only, this backs only
+    ``booley shell``: the per-MCP-tool-call
     ``run``/``run_sync`` execution paths were demolished with the split-runtime
     architecture.
     """

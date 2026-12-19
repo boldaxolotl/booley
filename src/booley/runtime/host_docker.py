@@ -1,4 +1,4 @@
-"""Host-side Docker probes and inventory for Sandboxes (ADR 0018).
+"""Host-side Docker probes and inventory for Sandboxes.
 
 This module shells out to ``docker`` to inspect networks, containers, images,
 and per-project state volumes, and creates the unproxied

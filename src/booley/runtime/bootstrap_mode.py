@@ -47,7 +47,7 @@ class BootstrapMode(enum.Enum):
 def should_run_outer_bookkeeping() -> bool:
     """True iff this process owns outer-harness durable-record hygiene.
 
-    Admission itself lives in the shared slot store (ADR 0028) and never
+    Admission itself lives in the shared slot store and never
     consults bootstrap mode. This remains the chokepoint for:
 
     * ``mcp.handle_pruning.prune_at_start`` and

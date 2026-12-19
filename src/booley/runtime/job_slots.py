@@ -1,4 +1,4 @@
-"""Shared SQLite WAL slot store for Job admission (ADR 0028, ADR 0087).
+"""Shared SQLite WAL slot store for Job admission (ADR 0087).
 
 Sessions and Flow/Specialist subprocesses share one Sandbox. Admission
 ("may this Job run now, or must it wait?") uses the shared SQLite WAL
@@ -71,14 +71,14 @@ __all__ = ["MemoryClaim"]
 
 logger = logging.getLogger(__name__)
 
-# The one Job class (ADR 0028 Decision 5): admitted by Memory Reservation against a budget (ADR 0087).
+# The one Job class: admitted by Memory Reservation against a budget (ADR 0087).
 CLASS_MEMORY = "memory"
 
 # Requester roles → queue priority (lower sorts first). Interactive work
 # goes ahead of other queued work; holders are never displaced.
 ROLE_INTERACTIVE = "interactive"
 # Background baseline Jobs: queued interactive claims overtake them, and a
-# holder is never displaced (ADR 0028 Decision 6).
+# holder is never displaced.
 ROLE_BACKGROUND = "background"
 _ROLE_PRIORITY = {ROLE_INTERACTIVE: 0, ROLE_BACKGROUND: 1}
 

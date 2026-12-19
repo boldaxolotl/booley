@@ -100,13 +100,13 @@ class JobSubmission:
 class JobLifecycle:
     """In-process registry for detached endpoint jobs. Narrates; never enforces.
 
-    Admission moved out of this class (ADR 0028): the spawned endpoint child
+    Admission moved out of this class: the spawned endpoint child
     claims its own slot in the shared on-disk store (``booley.runtime.job_slots``)
     from inside ``McpTool.main``, so concurrency is governed identically for MCP
     dispatch, Developer Agents, Specialists, and bare CLI invocations — this
     server included. A submit therefore always spawns the child immediately;
     a child over its class cap idles in the queue (a live process holding its
-    claim — the cost ADR 0028 accepts for PID-native claim identity), and
+    claim — the accepted cost of PID-native claim identity), and
     submit/poll render QUEUED/RUNNING/result from the claim + record state.
     """
 

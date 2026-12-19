@@ -674,7 +674,7 @@ def _validate_booley_toml(
     valid = tables.health.fail_count == 0 and specialist_audit.health.fail_count == 0
     # Source RTL/TB layout is validated from the .core tags:[tb] partition (see
     # _run_core_checks → sim_target_has_untagged_tb), not a booley.toml
-    # [sources.*] table — those fields were retired (ADR 0026 follow-through).
+    # [sources.*] table — those fields were retired.
 
     if not booley_dir.exists():
         report.fail(f"Booley Directory missing: {booley_dir}", runtime_context.booley_init_hint())

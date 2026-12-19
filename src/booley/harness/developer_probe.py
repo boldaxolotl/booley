@@ -1,4 +1,4 @@
-"""Doctor's developer memory probe (ADR 0028 Decision 12).
+"""Doctor's developer memory probe.
 
 ``booley doctor --deep`` spawns the cheapest real agent call (the internal
 model, one turn, no Booley MCP server and no tools), reports the child

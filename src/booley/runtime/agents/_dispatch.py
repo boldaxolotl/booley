@@ -69,7 +69,7 @@ async def call_agent(
     default CLI unless ``params.agent_cli`` names another) with the caller-provided model.
 
     The backend runs the agent CLI/SDK as a plain subprocess — Booley is
-    container-only (ADR 0028), so specialists already execute inside the
+    container-only, so specialists already execute inside the
     Sandbox and the old per-call DockerSandboxBackend wrap is gone.
     """
     cfg = _config.get_backend_config() if get_config is None else get_config()

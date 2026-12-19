@@ -1,4 +1,4 @@
-"""Tests for the durable job-record store (ADR 0027 async submit/poll)."""
+"""Tests for the durable job-record store (async submit/poll)."""
 
 from __future__ import annotations
 
@@ -105,7 +105,7 @@ def _status_case(
         _status_case(
             "unreadable-cmdline", _NAMED, jobrec.STATUS_RUNNING, read_cmdline=lambda _pid: None
         ),
-        # Queue wait (ADR 0028) must not count against the deadline: this is well
+        # Queue wait must not count against the deadline: this is well
         # past submit + budget + slack but inside run start + budget.
         _status_case(
             "run-anchored-within", _QUEUED, jobrec.STATUS_RUNNING, now=_after(_RUN_STARTED, 30)

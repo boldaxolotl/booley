@@ -1,4 +1,4 @@
-"""--deep fail-path self-test must run on the BUILTIN flow (ADR 0039).
+"""--deep fail-path self-test must run on the BUILTIN flow.
 
 The QA-4/QA-5 fixture mechanism was gated `is_project_native`, so a builtin
 project's conventional fail-path fixtures silently never ran. This was found

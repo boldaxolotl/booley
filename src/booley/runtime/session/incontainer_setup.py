@@ -1,6 +1,6 @@
 """Mechanisms for registering and starting Booley inside a container.
 
-ADR 0018/0023: the MCP server lives inside the Sandbox and serves
+The MCP server lives inside the Sandbox and serves
 the Sandbox over **streamable HTTP on loopback**. This module, run from
 the devcontainer ``postCreateCommand``/``postStartCommand`` as ``python -m
 booley.harness.incontainer_register``, does two things on every container start:
@@ -740,8 +740,8 @@ def desired_claude_entry() -> dict:
     # "http" is Claude Code's streamable-HTTP transport type; localhost URLs
     # are supported at user scope. NO_PROXY in the devcontainer spec keeps
     # this off the egress proxy. "timeout" (ms) is the per-server MCP-tool-call
-    # cap — without it Claude Code kills a call at 60s (measured on 2.1.205,
-    # ADR 0027 amendment 2026-07-09), which is what forced 50s poll waits.
+    # cap — without it Claude Code kills a call at 60s (measured on 2.1.205
+    # on 2026-07-09), which is what forced 50s poll waits.
     # Belt-and-braces with the image-level MCP_TOOL_TIMEOUT ENV; same 2h as
     # the Codex tool_timeout_sec below. It also raises Claude Code's 300s
     # no-progress idle timeout for HTTP servers. It cannot stop Claude Code
@@ -1233,8 +1233,8 @@ def _apply_codex_credential(token: str | None, home: Path | None = None) -> str:
 # "session not launched in bypassPermissions mode"). Left alone, an
 # in-container session therefore tops out at "auto" and charges a prompt for
 # every write inside a cap-dropped, no-new-privileges, egress-proxied
-# container — the opposite of why the Sandbox runs in a container at all
-# (ADR 0028), and out of step with Booley's own headless agent sessions, which
+# container — the opposite of why the Sandbox runs in a container at all,
+# and out of step with Booley's own headless agent sessions, which
 # already run ``permission_mode="bypassPermissions"``.
 #
 # Two keys are needed, and both are written container-side only, onto the
