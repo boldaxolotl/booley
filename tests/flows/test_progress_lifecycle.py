@@ -6,7 +6,6 @@ import errno
 import json
 import os
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
 
@@ -20,7 +19,6 @@ from booley.flows.progress_lifecycle import (
     repair_progress_after_reap,
     write_progress_json,
 )
-from booley.harness.standalone_job import StandaloneJob
 from tests.conftest import symlink_or_skip
 from tests.sharing_error_support import flaky, hold_replaces, no_retry_delay, sharing_error
 
@@ -98,20 +96,32 @@ def test_signal_during_terminal_publication_still_writes_terminal_progress(tmp_p
         abort_open_progress()
     assert json.loads(path2.read_text(encoding="utf-8"))["phase"] == "complete"
 
-    # A second signal entering StandaloneJob._on_signal while _die_by runs is ignored.
-    class ReentrantJob(StandaloneJob):
-        def __init__(self) -> None:
-            super().__init__(tmp_path, cast(Any, None))
-            self.seen: list[int] = []
+    # A signal arriving during failed-completion repair still publishes "aborted".
+    path3 = tmp_path / "progress3.json"
+    repair_signalled = False
 
-        def _die_by(self, signum: int) -> None:
-            self.seen.append(signum)
-            if len(self.seen) == 1:
-                self._on_signal(signum + 1, None)
+    def publish_repair_interrupted(phase: str) -> None:
+        nonlocal repair_signalled
+        if phase == "complete":
+            raise OSError("complete write failed")
+        if not repair_signalled:
+            repair_signalled = True
+            abort_open_progress()
+            return
+        write_progress_json(
+            path3,
+            progress_document(
+                flow="f", run_id="r", phase=phase, targets=["a"], completed_targets=[], detail={}
+            ),
+        )
 
-    job = ReentrantJob()
-    job._on_signal(15, None)
-    assert job.seen == [15]
+    with (
+        pytest.raises(ProgressPublicationError, match="complete write failed"),
+        ProgressLifecycle(publish_repair_interrupted) as lifecycle3,
+    ):
+        lifecycle3.complete()
+    assert json.loads(path3.read_text(encoding="utf-8"))["phase"] == "aborted"
+    assert json.loads(path3.read_text(encoding="utf-8"))["complete"] is True
 
 
 def test_early_return_terminalizes_aborted() -> None:

@@ -195,13 +195,15 @@ def test_terminal_retry_remains_possible_after_event_admission_closes(tmp_path, 
     assert "active" not in json.loads(path.read_text())
 
 
-def test_advisory_lock_failures_retry_without_changing_checkpoint_authority(tmp_path, monkeypatch):
+def test_advisory_write_failures_retry_without_changing_checkpoint_authority(
+    tmp_path, monkeypatch
+):
     from booley.flows.sim import live_progress
 
     path = tmp_path / "progress.json"
     sink = LiveProgressSink(path, tmp_path, "current-run")
     original = live_progress.write_progress_json
-    errors = iter([TimeoutError("contended"), ValueError("nonregular lock"), OSError("full")])
+    errors = iter([TimeoutError("timed out"), ValueError("invalid progress"), OSError("full")])
 
     def publish(path, document):
         if "active" in document:
@@ -345,7 +347,7 @@ def test_coverage_build_and_launch_stages_survive_observation_failure(tmp_path, 
 
             def failing_write(path, document):
                 if "active" in document:
-                    raise ValueError("nonregular observational lock")
+                    raise ValueError("advisory progress write failed")
                 original_write(path, document)
 
             monkeypatch.setattr(live_progress, "write_progress_json", failing_write)

@@ -807,7 +807,7 @@ def test_specialist_result_and_evidence_record_model_and_fallback(
     assert "Ran on gpt-6-luna instead of claude-opus-5-5" in result.report_text
 
 
-def test_specialist_fallback_note_does_not_duplicate_self_printed_verdict(
+def test_specialist_fallback_note_publishes_once_with_verdict(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], per_cli_backends, logins
 ) -> None:
     """A Specialist verdict plus its fallback note publishes once on stdout."""

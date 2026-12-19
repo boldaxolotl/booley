@@ -4853,6 +4853,29 @@ class TestSummaryTable:
         typed = capsys.readouterr()
         assert "RESULT:" not in typed.out and "RESULT:" not in typed.err
 
+    def test_passing_tty_table_is_coloured_on_stdout_and_record_is_plain(
+        self,
+        synth_cli: SynthCli,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from booley.presentation.colors import strip_ansi
+
+        self._force_color(monkeypatch)
+        out = _TtyOut()
+        monkeypatch.setattr("sys.stdout", out)
+        _by_target(synth_cli, {"lite": _PASS_OUTPUT})
+
+        outcome = synth_cli.run(target="lite")
+
+        printed = out.getvalue()
+        assert capsys.readouterr().err == ""
+        assert outcome.exit_code == 0
+        assert printed.count("RESULT: PASS") == 1
+        assert f"{_GREEN}PASS\x1b[0m" in printed
+        assert "\x1b" not in outcome.report_text
+        assert strip_ansi(printed).rstrip() == outcome.report_text.rstrip()
+
     def test_tty_table_is_coloured_once_and_record_is_plain(
         self,
         synth_cli: SynthCli,

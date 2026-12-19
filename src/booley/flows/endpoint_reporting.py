@@ -312,8 +312,7 @@ def warn_no_report_artifact(endpoint: ReportingEndpoint) -> None:
 
     One channel, deliberately. ``logger.warning`` also lands on stderr (via
     ``cli()``'s basicConfig, or logging's last-resort handler when nothing
-    configured it), so emitting both printed this same sentence twice —
-    the exact defect the F-28 work above set out to remove. The plain
+    configured it), so emitting both printed this same sentence twice. The plain
     ``print`` wins because it carries the operator wording verbatim and
     does not depend on how logging happens to be configured.
     """

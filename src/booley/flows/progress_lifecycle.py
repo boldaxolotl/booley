@@ -69,10 +69,12 @@ class ProgressLifecycle:
         try:
             self._publish("complete")
         except Exception as first:
-            self._terminal_attempted = True
-            _OPEN.discard(self)
-            with suppress(Exception):
-                self._publish("aborted")
+            try:
+                with suppress(Exception):
+                    self._publish("aborted")
+            finally:
+                self._terminal_attempted = True
+                _OPEN.discard(self)
             raise ProgressPublicationError(str(first)) from first
         self._terminal_attempted = True
         _OPEN.discard(self)

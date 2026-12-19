@@ -71,6 +71,13 @@ def test_report_starting_with_an_indented_table_header_is_deduplicated():
     assert echoed.count("RESULT: FAIL") == 2, "an indented echo is not the verdict"
 
 
+def test_truncated_mid_line_match_does_not_deduplicate_report_text(monkeypatch):
+    monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", "8")
+    text = ReportEncoder().text_result(1, "prefixBLOCKED\n", "", {"report_text": "BLOCKED"})
+    assert "report_text: BLOCKED" in text
+    assert text.count("BLOCKED") == 2
+
+
 def test_unicode_text_retains_historical_character_tail(monkeypatch):
     monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", "3")
     text = ReportEncoder().text_result(0, "αβγδ", "")
