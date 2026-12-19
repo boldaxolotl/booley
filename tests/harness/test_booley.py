@@ -697,7 +697,7 @@ def test_top_level_help_drops_per_command_location_tags(monkeypatch, capsys):
 
 
 # ===========================================================================
-# `booley shell` -- host-only fresh-sandbox shell (ADR 0016)
+# `booley shell` -- host-only fresh-sandbox shell
 # ===========================================================================
 
 

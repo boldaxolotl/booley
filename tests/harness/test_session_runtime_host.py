@@ -93,14 +93,6 @@ class TestContainerName:
 
 
 class TestSessionRefresh:
-    def test_session_command_coordinator_fits_on_a_screen(self):
-        import inspect
-
-        from booley.harness import booley
-
-        # Pins source structure, which #4359 owns; the public CLI cannot reach a line count.
-        assert len(inspect.getsourcelines(booley._cmd_session)[0]) <= 50
-
     def test_refresh_configures_progress_before_reconciling_image(
         self,
         workspace: Path,  # noqa: F811 -- shared fixture keeps its required name

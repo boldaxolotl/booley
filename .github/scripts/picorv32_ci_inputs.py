@@ -22,6 +22,7 @@ PICORV32_INPUT_FILES = frozenset(
 )
 
 RISCV_IMAGE_PREFIXES = (
+    ".github/actions/build-standard-substrate/",
     ".github/actions/prepare-picorv32-demo/",
     "demo/",
     "src/booley/review/",

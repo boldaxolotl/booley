@@ -2,7 +2,7 @@
 # edalize/fusesoc: visible copy of the pyproject.toml pins; a test holds them equal.
 edalize==0.6.8
 fusesoc==2.4.7
-# Cocotb verification layer (ADR 0034 decision 10).
+# Cocotb verification layer.
 cocotb==2.1.0
 numpy==2.5.5
 cocotbext-axi==0.1.28

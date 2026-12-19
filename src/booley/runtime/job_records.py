@@ -101,7 +101,7 @@ class JobRecord:
     display_scope: DisplayScope = DisplayScope.DEVELOPER
     # When the child was first observed actually RUNNING (holding its slot),
     # stamped by the supervising server. ``started_at`` is submit time; with
-    # queued admission (ADR 0028) the two can differ by the whole queue wait,
+    # queued admission the two can differ by the whole queue wait,
     # and every deadline must anchor here when available. None while queued,
     # or forever if the server died before the job left the queue.
     run_started_at: str | None = None
@@ -400,7 +400,8 @@ def derive_status(
 
     A bare "PID is alive" is not proof the *job* is alive, and a false RUNNING
     here is the worst outcome — the caller polls a ghost forever, the exact
-    burned-attempts cascade ADR 0027 exists to kill.  Two guards close it:
+    burned-attempts cascade asynchronous submit/poll exists to
+    prevent.  Two guards close it:
 
     * **Deadline**: a record still non-terminal past ``started_at + timeout_s +
       DEADLINE_SLACK_SECONDS`` is failed regardless of the PID.  The watchdog
@@ -420,7 +421,7 @@ def derive_status(
         return STATUS_FAILED
 
     # Deadline anchors at the observed run start when the supervisor stamped
-    # one — queue wait (ADR 0028) must not count against the run budget. A
+    # one — queue wait must not count against the run budget. A
     # record with no run_started_at (still queued, or its server died first)
     # conservatively falls back to submit time: strictly no worse than the
     # pre-stamp behavior, and the PID/argv guards still apply.

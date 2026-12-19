@@ -394,8 +394,8 @@ class TestFullInitRerun:
         pdir = repo / ".booley"
 
         # --- user-owned scaffolding: init must never touch these again -----
-        # NB: no adapters/ here — init scaffolds no adapter stubs (ADR 0039
-        # dropped the project-native path; every Booley Flow uses built-in orchestration).
+        # NB: no adapters/ here — init scaffolds no adapter stubs (the
+        # project-native path is retired; every Booley Flow uses built-in orchestration).
         user_owned = [
             pdir / "config" / "booley.toml",
             pdir / "config" / "tests.toml",

@@ -1,4 +1,4 @@
-"""Generate the managed recipe of a project sandbox image that bakes Python deps (ADR 0018).
+"""Generate the managed recipe of a project sandbox image that bakes Python deps.
 
 The base ``booley-sandbox`` image is project-agnostic and never installs a
 project's ``requirements.txt`` — and the sandbox's runtime egress is locked to
@@ -52,7 +52,7 @@ def is_managed_sandbox_image(project_root: Path, image: str) -> bool:
     )
 
 
-# Packages the base sandbox image pins and manages (ADR 0019). A project
+# Packages the base sandbox image pins and manages. A project
 # requirements pin on any of these shadows the image's version at build time
 # (Ibex's ``fusesoc==2.4.3`` silently downgraded the managed 2.4.6, breaking the
 # driver), so such pins are dropped-and-warned rather than baked (SETUP-5).

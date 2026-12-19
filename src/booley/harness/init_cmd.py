@@ -26,9 +26,9 @@ contiguous; identity lives in the ``record`` key, not the number.
     - Skill deployment (system-level ~/.agents/ or ~/.claude/)
     - Pinned Nangate45 download into the per-user cache
     - Docker image build
-    - Project sandbox image (bakes repo Python deps) — ADR 0018
+    - Project sandbox image (bakes repo Python deps)
     - Git integration: worktree prune guard, line endings, guidance links
-    - Sandbox: issued Sandbox spec + egress/reaper objects — ADR 0018
+    - Sandbox: issued Sandbox spec + egress/reaper objects
     - Post-setup advisories
 
 Historical steps, since handled by ``pip install`` or eliminated: venv
@@ -668,7 +668,7 @@ def _report_cli_auth(cli: str, policy: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Init step: project sandbox image (bakes the repo's Python deps) — ADR 0018
+# Init step: project sandbox image (bakes the repo's Python deps)
 # (record key: project_image)
 # ---------------------------------------------------------------------------
 
@@ -992,7 +992,7 @@ def _step_sandbox(
     sandbox_image_available: bool = True,
     sandbox_image_pending: bool = False,
 ) -> None:
-    """Issue the Sandbox spec and ensure the long-lived Docker objects (ADR 0018)."""
+    """Issue the Sandbox spec and ensure the long-lived Docker objects."""
     ctx.step_banner("Sandbox")
     if _sandbox_precondition_failed(
         ctx,
@@ -1081,7 +1081,7 @@ def _outstanding_setup_steps(project_root: Path, *, is_scaffold: bool) -> list[s
     """The booley-setup step lines this project has not satisfied yet.
 
     An absent ``[flows.<name>]`` section is outstanding, whereas ``enabled = false``
-    is a deliberate disable (ADR 0039) and counts as satisfied.
+    is a deliberate disable and counts as satisfied.
     """
     from booley.config.settings import _load_booley_toml
     from booley.targets.catalog import TargetCatalog
