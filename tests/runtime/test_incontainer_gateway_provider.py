@@ -221,10 +221,7 @@ def test_gateway_writers_parse_config_once(tmp_path, gateway_env, monkeypatch, w
         source = _read(reg.codex_config_path(home))
     with count_parses(monkeypatch, source) as parses:
         if writer == "add":
-            # Private on purpose: ``register`` parses the same file in its MCP, permission and
-            # trust writers first, so only the gateway writer itself shows the one parse
-            # #1735 requires.
-            assert reg._apply_codex_gateway(home) == "written"
+            assert "gateway:written" in reg.register("codex", home=home)
         else:
             assert reg.drop_codex_gateway(home) == "removed"
     assert parses() == 1

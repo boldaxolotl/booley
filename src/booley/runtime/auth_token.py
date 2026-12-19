@@ -545,6 +545,18 @@ class CredentialPlan:
             )
 
 
+def inspect_config_data(data: object, policy: str) -> None:
+    """Refuse ambiguous auth-bearing Claude config data."""
+    if defers_to_cli(policy):
+        return
+    if not isinstance(data, dict) or any(
+        data.get(key) for key in ("primaryApiKey", "apiKeyHelper", "customApiKeyResponses")
+    ):
+        raise ValueError(
+            "Claude config seed contains ambiguous credential state; use a config without credential fields"
+        )
+
+
 def inspect_config_seed(path: Path, policy: str) -> None:
     """Refuse ambiguous auth-bearing Claude config; never edit host config."""
     if defers_to_cli(policy) or not path.exists():
@@ -555,12 +567,7 @@ def inspect_config_seed(path: Path, policy: str) -> None:
         raise ValueError(
             "cannot inspect Claude config seed; remove the seed or use an inspected config"
         ) from exc
-    if not isinstance(data, dict) or any(
-        data.get(key) for key in ("primaryApiKey", "apiKeyHelper", "customApiKeyResponses")
-    ):
-        raise ValueError(
-            "Claude config seed contains ambiguous credential state; use a config without credential fields"
-        )
+    inspect_config_data(data, policy)
 
 
 def uses_stored_credential(app: str, policy: str) -> bool:
