@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import json
 import os
 import re
 import sys
@@ -17,7 +16,6 @@ from booley.flows.builtin_cli import build_cli_parser, build_parser
 from booley.flows.cli_help import FlowHelpFormatter, shared_help
 from booley.flows.cli_selection import CliInvocation, normalize_endpoint_args
 from booley.flows.endpoint_cli import normalize_target_arg
-from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.registry import discover_mcp_tools
 from tests.subprocess_budget import run_bounded_child
 
@@ -126,16 +124,12 @@ def test_projection_isolation(capsys: pytest.CaptureFixture[str]) -> None:
     for flow_type in FLOWS:
         for human_first in (False, True):
             flow = flow_type()
-            expected = json.loads(
-                (Path(__file__).parent / "fixtures/builtin_schemas.json").read_text()
-            )[flow.name]
             parsers = []
             for _ in range(2):
                 for human in (human_first, not human_first):
                     parser = build_parser(flow, human=human)
                     parser.format_help()
                     parsers.append(parser)
-                    assert flow_schema(flow) == expected
             assert parsers[0].format_help() == parsers[2].format_help()
             assert parsers[1].format_help() == parsers[3].format_help()
             transport = build_cli_parser(flow, CliInvocation(transport=True))

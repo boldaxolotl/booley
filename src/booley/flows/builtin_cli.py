@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
-from booley.flows.cli_help import SurfaceHelp
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.endpoint_cli import (
     ReportDirError,
@@ -53,19 +52,11 @@ def build_parser(
     parser = argparse.ArgumentParser(
         prog=flow.name, description=flow.description, allow_abbrev=False
     )
-    target_help = flow.target_help
-    if flow.name == "sim":
-        resume_help = " For sim resume, the manifest owns selection."
-        target_help = (
-            SurfaceHelp(str(target_help) + resume_help, cli=target_help.cli)
-            if isinstance(target_help, SurfaceHelp)
-            else target_help + resume_help
-        )
     add_common_args(
         parser,
         target_required=flow.target_required,
         accepts_target=flow.accepts_target,
-        target_help=target_help,
+        target_help=flow.target_help,
         target_metavar=flow.target_metavar,
         human=human,
     )

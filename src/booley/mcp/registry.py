@@ -26,7 +26,6 @@ from __future__ import annotations
 import ast
 import importlib
 import logging
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -53,7 +52,7 @@ class McpToolInfo:
     # non-Flow MCP endpoint.
     kind: str = "mcp_tool"
     # "module:Class" of the Pydantic input model behind the MCP schema. A string,
-    # so listing endpoints imports neither pydantic nor the Specialist.
+    # so listing endpoints imports neither pydantic nor the endpoint.
     input_model: str = ""
 
 
@@ -87,6 +86,7 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "for debugging via the B-Wave (`bwave`) MCP tool."
         ),
         kind="flow",
+        input_model="booley.flows.flow_inputs:SimInput",
     ),
     McpToolInfo(
         name="lint",
@@ -96,6 +96,7 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "resolved Target's flow_options.tool (Verilator or Verible)."
         ),
         kind="flow",
+        input_model="booley.flows.flow_inputs:LintInput",
     ),
     McpToolInfo(
         name="synth",
@@ -121,6 +122,7 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "timing_report_paths."
         ),
         kind="flow",
+        input_model="booley.flows.flow_inputs:SynthInput",
     ),
     McpToolInfo(
         name="fpga",
@@ -129,6 +131,7 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "Run FPGA implementation for one or more Targets with optional baseline comparison"
         ),
         kind="flow",
+        input_model="booley.flows.flow_inputs:FpgaInput",
     ),
     McpToolInfo(
         name="mutation",
@@ -138,6 +141,7 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "Operators, each built and tested in isolation"
         ),
         kind="flow",
+        input_model="booley.flows.flow_inputs:MutationInput",
     ),
     McpToolInfo(
         name="coverage_analyst",
@@ -201,9 +205,10 @@ def builtin_input_model(endpoint_class: type) -> type[BaseModel] | None:
     """
     name = getattr(endpoint_class, "name", None)
     for entry in BUILTIN_ENDPOINTS:
-        module, _, class_name = entry.input_model.partition(":")
-        if entry.name == name and module == endpoint_class.__module__:
-            return getattr(sys.modules[module], class_name)
+        own_module = "booley." + entry.path.removesuffix(".py").replace("/", ".")
+        if entry.name == name and own_module == endpoint_class.__module__:
+            module, _, class_name = entry.input_model.partition(":")
+            return getattr(importlib.import_module(module), class_name)
     return None
 
 
