@@ -29,6 +29,8 @@ UNARY_REPLACEMENTS = {
     "^": "(|({}))",
     "~&": "(&({}))",
 }
+# The identity a dropped logical operand takes -> the operator it belongs to.
+LOGICAL_IDENTITIES = {"1'b0": "||", "1'b1": "&&"}
 DELETION_PLACEHOLDERS = {"/* deleted */", "begin end"}
 FILE_TAGS = {"tb", "vendored", "generated"}
 
@@ -66,10 +68,13 @@ def _section(name: str) -> dict[str, Any]:
     return oracle if name == "main" else oracle["kinds"]
 
 
-def _is_arithmetic_form(site: str, replacement: str) -> bool:
-    """True if ``site -> replacement`` is a kind the doc lists under `arithmetic-logical`."""
-    if replacement in ARITHMETIC_SWAPS | {"1'b0", "1'b1"}:
-        return True  # an operator swap, the `>>>` exchange, or a dropped `&&`/`||` operand
+def _is_arithmetic_form(site: str, replacement: str, line: str) -> bool:
+    """True if ``site -> replacement`` on ``line`` is a kind the doc lists under `arithmetic-logical`."""
+    if replacement in ARITHMETIC_SWAPS:
+        return True  # an operator swap or the `>>>` exchange
+    if replacement in LOGICAL_IDENTITIES:
+        # A dropped operand of the logical operator on its line takes that operator's identity.
+        return f" {LOGICAL_IDENTITIES[replacement]} " in line
     if replacement in {f"(({site}) | ~({site}))", f"(({site}) & ~({site}))"}:
         return True  # a dropped `&` or `|` operand
     if (site, replacement) == ("$signed", "$unsigned"):
@@ -103,7 +108,7 @@ def test_oracle_candidates_anchor_to_fixture_text(section: str) -> None:
         if operator == "relational":
             assert replacement in RELATIONAL_SWAPS, key
         elif operator == "arithmetic-logical":
-            assert _is_arithmetic_form(site, replacement), key
+            assert _is_arithmetic_form(site, replacement, line), key
         elif operator == "condition":
             assert replacement in {f"!({site})", "1'b1", "1'b0"}, key
         elif operator == "constant":
@@ -115,9 +120,11 @@ def test_oracle_candidates_anchor_to_fixture_text(section: str) -> None:
             assert not set("[]") & set(site + replacement), key
         else:
             assert site.endswith(";") and replacement in DELETION_PLACEHOLDERS, key
-    if section == "kinds":
-        return  # no area sizes the kinds Targets with `--count auto`
+
+
+def test_auto_scope_lines_match_the_main_scope() -> None:
     # `--count auto` sizes from the scope's line count: keep it equal to the files.
+    oracle = _oracle()
     lines = 0
     for name in oracle["default_scope"]:
         data = (PROJECT / name).read_bytes()
