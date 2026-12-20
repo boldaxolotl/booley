@@ -44,6 +44,7 @@ from booley.runtime.supervised_execution import (
     supervised_execution_scope,
 )
 from tests.flows.sim.fault_point_support import inject_faults
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.simulation_record_test_support import (
     _executor,
     _failed_shared_outcome,
@@ -252,5 +253,7 @@ def test_forwarding_wrappers_between_executors_and_store_records_are_gone(tmp_pa
     build_dir, attempt = store_records.publish_shared_build_attempt(req)
     seen: list[str] = []
     with inject_faults(seen.append):
-        store_records.publish_ready_build_result(req, build_dir, attempt, [], None, 0.1)
+        store_records.publish_ready_build_result(
+            req, build_dir, attempt, [], None, 0.1, generation=FAKE_GENERATION
+        )
     assert seen == ["before:build_result", "after:build_result"]

@@ -37,6 +37,7 @@ already waiting on the lock holds a valid one. A slot with a live pin
 from __future__ import annotations
 
 import errno
+import json
 import logging
 import os
 import re
@@ -900,14 +901,16 @@ def _first_sight(stamps: _Directory, name: str, now: float) -> None:
 def pin_text(holder: Path, slot: Path) -> str:
     """The text of a pin on *slot* held by the folder *holder*.
 
-    Relative to the slot, so a moved checkout and another view of it still find the
-    holder; absolute only where no relative path exists (another Windows drive).
+    A JSON list of paths to the holder. The one relative to the slot still finds it
+    in a moved checkout and in another view of one; the absolute one still finds a
+    holder outside a checkout that moved. No relative path exists to another Windows
+    drive.
     """
     target = holder.resolve()
-    try:
-        return os.path.relpath(target, slot.resolve())
-    except ValueError:
-        return str(target)
+    paths = [str(target)]
+    with suppress(ValueError):
+        paths.insert(0, os.path.relpath(target, slot.resolve()))
+    return json.dumps(paths)
 
 
 def pinned_generations(slot: Path) -> frozenset[str]:
@@ -920,28 +923,35 @@ def pinned_generations(slot: Path) -> frozenset[str]:
         generations = list((slot / SLOT_PINS).iterdir())
     except FileNotFoundError:
         return frozenset()
-    return frozenset(
-        folder.name
-        for folder in generations
-        if any(
-            _PIN_NAME.fullmatch(pin.name) and _pin_is_live(slot, pin) for pin in folder.iterdir()
-        )
-    )
+    return frozenset(folder.name for folder in generations if _has_live_pin(slot, folder))
+
+
+def _has_live_pin(slot: Path, folder: Path) -> bool:
+    """Whether *folder* of ``pins/`` holds a pin whose holder still exists."""
+    try:
+        pins = list(folder.iterdir())
+    except NotADirectoryError:  # a stray file, not a generation's pins
+        return False
+    return any(_PIN_NAME.fullmatch(pin.name) and _pin_is_live(slot, pin) for pin in pins)
 
 
 def _pin_is_live(slot: Path, pin: Path) -> bool:
-    """Whether the folder *pin* names still exists."""
+    """Whether a folder *pin* names still exists."""
     try:
-        text = os.fsdecode(pin.read_bytes())
-        return stat.S_ISDIR((slot / text).stat().st_mode)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except ValueError as exc:  # a damaged pin: not evidence that its holder is gone
+        return any(_names_folder(slot / path) for path in json.loads(pin.read_bytes()))
+    except (ValueError, TypeError) as exc:  # damaged: no evidence that the holder is gone
         raise OSError(f"unreadable Simulation generation pin {pin}: {exc}") from exc
 
 
+def _names_folder(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def _retire_slot(sim: _Directory, name: str, sweep: _Sweep, now: float) -> None:
-    """Retire slot *name* when its stamp is old and nobody holds its lease.
+    """Retire slot *name* when its stamp is old, its lease is free and no pin is live.
 
     Every step tolerates its target being gone, so a retry after a partial retirement
     completes. The stamp goes last: a slot that still has it stays a candidate.

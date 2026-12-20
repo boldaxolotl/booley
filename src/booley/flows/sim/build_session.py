@@ -723,7 +723,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             else:
                 key = file_sha256(manifest_path)
             generation = prepared.work_root.name
-            pin = os.fsencode(state_retention.pin_text(holder, self.slot))
+            pin = state_retention.pin_text(holder, self.slot).encode("ascii")
             pins = self.slot / state_retention.SLOT_PINS / generation
             make_directories(pins)
             atomic_write_once(pins / hashlib.sha256(pin).hexdigest(), pin)
@@ -784,7 +784,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             logger.warning("cannot list Simulation generation pins in %s: %s", self.slot, exc)
             return
         for folder in folders:
-            if folder.name in pinned:
+            if folder.name in pinned or not folder.is_dir():
                 continue
             try:
                 shutil.rmtree(folder)

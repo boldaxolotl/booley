@@ -709,7 +709,7 @@ def publish_ready_build_result(
     execution_ref: dict[str, object] | None,
     elapsed: float,
     *,
-    generation: Mapping[str, str] | None = None,
+    generation: Mapping[str, str],
 ) -> tuple[BundleBuildResult, SimulatorBundle]:
     """Publish the Simulator Bundle and ready build result of *build_attempt*.
 
@@ -725,8 +725,7 @@ def publish_ready_build_result(
     document = _ready_result_document(
         request, build_directory, build_attempt, bundle, bundle_raw, execution_ref, elapsed
     )
-    if generation is not None:
-        document["build_generation"] = dict(generation)
+    document["build_generation"] = dict(generation)
     # freeze_json checks the values when the document is constructed.
     result = BundleBuildResult(cast(Mapping[str, FrozenJson], document))
     request.bundle_store.publish_build_result(build_directory, result)

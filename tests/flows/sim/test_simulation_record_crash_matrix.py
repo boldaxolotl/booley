@@ -37,6 +37,7 @@ from booley.flows.sim.record.model import SimulationRecordManifest, create_simul
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.record_reports import write_compatibility_projection
 from tests.flows.sim.fault_point_support import inject_faults
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
     _coverage_simulation_record_plan,
@@ -146,7 +147,7 @@ class _CrashGroup:
         return self
 
     def pin_generation(self, holder):
-        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+        return dict(FAKE_GENERATION)
 
     def build_recovery_document(self):
         return _build_execution()

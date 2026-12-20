@@ -80,6 +80,7 @@ from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore, SlotT
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 from tests.booley_checkouts_support import commit_all, init_repo
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import (
@@ -602,7 +603,7 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
             return SimpleNamespace(passed=True)
 
         def pin_generation(self, holder):
-            return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+            return dict(FAKE_GENERATION)
 
         def build_recovery_document(self):
             return _build_execution()
@@ -677,7 +678,7 @@ class _TestGroup:
         return SimpleNamespace(passed=True)
 
     def pin_generation(self, holder):
-        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+        return dict(FAKE_GENERATION)
 
     def build_recovery_document(self) -> dict[str, object]:
         return {
@@ -888,7 +889,7 @@ class _Group:
         return SimpleNamespace(passed=True)
 
     def pin_generation(self, holder):
-        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+        return dict(FAKE_GENERATION)
 
     def build_recovery_document(self):
         return _build_execution()
@@ -1277,7 +1278,7 @@ class _ParallelGroup:
         return SimpleNamespace(passed=True)
 
     def pin_generation(self, holder):
-        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+        return dict(FAKE_GENERATION)
 
     def build_recovery_document(self):
         return _build_execution()

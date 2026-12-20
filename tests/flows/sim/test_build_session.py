@@ -175,6 +175,51 @@ def test_a_pinned_generation_outlives_its_lease_until_its_holder_is_gone(
     assert list((slot / "pins").iterdir()) == []
 
 
+def test_a_holder_outside_a_moved_checkout_keeps_its_generation(tmp_path: Path) -> None:
+    before = tmp_path / "a"
+    before.mkdir()
+    holder = tmp_path / "reports" / "held"
+    holder.mkdir(parents=True)
+    generation, _identity = pinned_generation(_handle(before), holder)
+    slot_name = simulation_build_slot(_handle(before)).relative_to(before.resolve())
+    deeper = tmp_path / "x" / "y"  # another depth, so a relative path cannot resolve
+    deeper.mkdir(parents=True)
+    moved = before.rename(deeper / "b").resolve()
+    with SimulationBuildSession(_handle(moved), wait_s=60):
+        pass
+    assert (moved / slot_name / "g" / generation.name).is_dir()
+
+
+def test_a_pin_without_a_relative_path_names_the_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def other_drive(*_args: object) -> str:
+        raise ValueError("path is on another drive")
+
+    monkeypatch.setattr(os.path, "relpath", other_drive)
+    handle = _handle(tmp_path)
+    holder = tmp_path / "holder"
+    holder.mkdir()
+    generation, _identity = pinned_generation(handle, holder)
+    with SimulationBuildSession(handle, wait_s=60):
+        pass
+    assert generation.is_dir()
+
+
+def test_a_stray_file_among_the_pins_does_not_stop_pruning(tmp_path: Path) -> None:
+    handle = _handle(tmp_path)
+    holder = tmp_path / "holder"
+    holder.mkdir()
+    kept, _identity = pinned_generation(handle, holder)
+    stray = simulation_build_slot(handle) / "pins" / ".DS_Store"
+    stray.write_bytes(b"stray")
+    with SimulationBuildSession(handle, wait_s=60) as session:
+        unpinned = session.new_generation()
+    assert kept.is_dir()
+    assert not unpinned.exists()
+    assert stray.is_file()
+
+
 def test_pinning_needs_a_lease_and_a_build_manifest(tmp_path: Path) -> None:
     session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
     prepared = cast(Any, SimpleNamespace(work_root=tmp_path, build_root=tmp_path))

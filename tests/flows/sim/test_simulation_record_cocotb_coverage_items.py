@@ -47,6 +47,7 @@ from booley.targets.domain import TargetHandle, TargetInspection
 from tests.booley_checkouts_support import isolate_git
 from tests.conftest import require_symlinks
 from tests.flows.sim.fault_point_support import inject_faults
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
     _build_execution,
@@ -583,7 +584,7 @@ class _CocotbGroup:
         return SimpleNamespace(passed=True)
 
     def pin_generation(self, holder):
-        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+        return dict(FAKE_GENERATION)
 
     def build_recovery_document(self):
         return _build_execution()

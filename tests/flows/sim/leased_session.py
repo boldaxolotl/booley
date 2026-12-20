@@ -30,6 +30,9 @@ UNKEYED_MANIFEST = b'{"reusable": false}'
 # SHA-256 of UNKEYED_MANIFEST: the build identity key of an unreusable build.
 UNKEYED_KEY = "7459166c5cd126a1bf9856d1d526da1b55fece28b9d5510fff26ddf24b002266"
 
+#: What a fake group's ``pin_generation`` reports.
+FAKE_GENERATION = {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+
 Invoker = Callable[..., SubprocessResult]
 
 
