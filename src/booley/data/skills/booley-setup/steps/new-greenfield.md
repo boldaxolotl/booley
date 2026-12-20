@@ -15,7 +15,8 @@
 > the grill below and take that branch at the end of this file.
 
 In the initial scaffold, every flow is green by construction, including
-conventional simulation and lint fail-path fixtures that let deep Doctor prove known-bad inputs fail, so there is
+a conventional simulation fail-path fixture. With lint's known-bad file, which
+Booley ships, it lets deep Doctor prove that known-bad inputs fail, so there is
 **no feasibility triage**. But
 the choices still get made deliberately: run a **lightweight, dependency-aware
 grill** in the **onboarding voice** (SKILL.md). Map the choices below as a

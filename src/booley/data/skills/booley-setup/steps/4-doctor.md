@@ -83,15 +83,12 @@ over that severity bug with a project waiver.
   source-inspection path and probes Vivado. Deep Doctor runs a full
   implementation on each marked Target, which can take a long time; tell the
   user before launching it, and fix a failure like any other deep failure.
-- **fail-path self-test**: each verification Flow WARNs
-  `fail-path unvalidated` until its conventional project-owned bad fixture
-  exists. Doctor infers the good case from the first marked Doctor Target and
-  adds two lines — `good` must pass, `bad` must be *graded a failure*. For lint,
-  author a `lint_selftest_bad` Target in its own `.core`, mark it
-  `flow_options.booley.doctor_selftest: true`, and use an undeclared **RHS**
-  reference (an undeclared LHS is only an implicit-net warning). The marker
-  keeps the bad Target out of public listings and ordinary Flow selection while
-  Doctor retains access. For simulation, mirror deliberately faulty staged RTL,
+- **fail-path self-test**: Doctor infers the good case from the first marked
+  Doctor Target and adds two lines per verification Flow — `good` must pass,
+  `bad` must be *graded a failure*. Lint's bad case is built into Booley:
+  nothing to author. Simulation WARNs `fail-path unvalidated` until its
+  conventional project-owned bad fixture exists. For simulation, mirror
+  deliberately faulty staged RTL,
   firmware, or vectors under `.booley/config/selftest/sim/bad-overlay/` using
   each file's staged FuseSoC build-tree path (see
   [Step 2](2-project-config.md) for the `copyto` vs non-`copyto` path mapping);
@@ -164,7 +161,7 @@ Fix those. A waiver is for a warning whose risk is understood and deliberately
 accepted by this project.
 
 Every warning ends with a dimmed, stable identity such as
-`flow.fail-path-unvalidated:lint`. Copy the check ID and, when shown, the exact
+`flow.fail-path-unvalidated:sim`. Copy the check ID and, when shown, the exact
 subject into one `[[waiver]]` entry:
 
 ```toml
@@ -172,8 +169,8 @@ version = 1
 
 [[waiver]]
 check = "flow.fail-path-unvalidated"
-subject = "lint"
-reason = "The lint fail path was proven by hand; the self-test fixture lands next sprint."
+subject = "sim"
+reason = "The sim fail path was proven by hand; the self-test fixture lands next sprint."
 expires = 2026-11-01
 ```
 

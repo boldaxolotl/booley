@@ -74,7 +74,7 @@ Each line starts with a glyph:
 | `·` | Note or skipped check; read it, usually no action needed |
 
 A problem line is followed by a `→` line with the suggested fix. Warnings
-also print an ID such as `flow.fail-path-unvalidated:lint`; you need it only to
+also print an ID such as `flow.fail-path-unvalidated:sim`; you need it only to
 write a waiver. The **Summary** at the end lists every open failure and warning.
 
 The exit code is 1 when anything failed and 0 otherwise, so a run with only
@@ -157,14 +157,17 @@ warning.
 
 ## Self-test fixtures
 
-A check that never fails proves nothing. With self-test fixtures,
-`booley doctor --deep` runs simulation and lint on a known-bad input as well as
-a good one, and fails if the bad input passes. Without them, Doctor warns
-`flow.fail-path-unvalidated`.
+A check that never fails proves nothing. `booley doctor --deep` runs simulation
+and lint on a known-bad input as well as a good one, and fails if the bad input
+passes.
 
-Ask the agent to add them; Project Setup normally does. They put deliberately
-broken files under `.booley/config/selftest/` and in a lint Target that
-`booley targets` hides. Only deep Doctor uses them.
+Lint needs nothing from you: Doctor lints a built-in known-bad file with the
+linter of the first Target it lint-checks and your `[flows.lint]` settings.
+
+Simulation needs a fixture from your Project, and Doctor warns
+`flow.fail-path-unvalidated` without one. Ask the agent to add it; Project Setup
+normally does. It puts deliberately broken files under
+`.booley/config/selftest/`. Only deep Doctor uses them.
 
 For simulation, each file under `.booley/config/selftest/sim/bad-overlay/` must
 match a staged file in the Target's FuseSoC build tree: the `copyto` path for
@@ -172,7 +175,8 @@ scaffold or `copyto` entries (such as `<top>.sv`), or
 `src/<sanitized_core>/<path>` for non-scaffold `.core` entries without `copyto`.
 An unmatched path fails staging and names the path to fix.
 
-Without them, deep checks can't become current, even if you waive the warning.
+Without the fixture, deep checks can't become current, even if you waive the
+warning.
 
 ## Upgrade review
 
@@ -190,16 +194,16 @@ self-test fixture yet. Record that choice in
 with your reason, but don't count as problems. Failures can't be waived.
 
 Copy the `check` and `subject` from the warning's ID: in
-`flow.fail-path-unvalidated:lint`, the check is `flow.fail-path-unvalidated`
-and the subject is `lint`.
+`flow.fail-path-unvalidated:sim`, the check is `flow.fail-path-unvalidated`
+and the subject is `sim`.
 
 ```toml
 version = 1
 
 [[waiver]]
 check = "flow.fail-path-unvalidated"
-subject = "lint"
-reason = "The lint fail path was proven by hand; the self-test fixture lands next sprint."
+subject = "sim"
+reason = "The sim fail path was proven by hand; the self-test fixture lands next sprint."
 expires = 2026-12-01
 
 [[waiver]]
