@@ -67,7 +67,6 @@ def flow_schema(endpoint: Any) -> dict[str, Any]:
     if getattr(endpoint, "endpoint_kind", None) == "specialist":
         model = builtin_input_model(type(endpoint))
         if model is not None:
-            # input_schema already adds wait_seconds.
             return input_schema(model)
         return _with_wait_seconds(_specialist_schema(endpoint), endpoint)
     if not isinstance(endpoint, BuiltinFlow):

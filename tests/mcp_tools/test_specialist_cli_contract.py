@@ -535,7 +535,10 @@ _JSON_TYPES: dict[object, dict[str, Any]] = {
 def _option_shape(action: argparse.Action) -> dict[str, Any] | None:
     """The JSON shape *action* accepts, or None for one this contract cannot judge."""
     if action.nargs == 0:
-        return {"type": "boolean", "default": action.default}
+        # Only an off-by-default switch is a JSON boolean; other valueless actions are not.
+        if not isinstance(action, argparse._StoreTrueAction) or action.default is not False:
+            return None
+        return {"type": "boolean", "default": False}
     if action.type not in _JSON_TYPES or not isinstance(action.nargs, int | None):
         return None
     shape = dict(_JSON_TYPES[action.type])
@@ -568,6 +571,11 @@ def _input_drift(
     drift += [f"{name}: stale CLI-only" for name in cli_only - (options.keys() - fields.keys())]
     drift += [f"{name}: model only" for name in fields.keys() - options.keys() - mcp_only]
     drift += [f"{name}: CLI only" for name in options.keys() - fields.keys() - cli_only]
+    drift += [
+        f"{action.dest}: no long flag"
+        for action in parser._actions
+        if not any(flag.startswith("--") for flag in action.option_strings)
+    ]
     for name in fields.keys() & options.keys():
         field = {key: value for key, value in fields[name].items() if key != "description"}
         if field != _option_shape(options[name]):
@@ -622,6 +630,14 @@ _Options = dict[str, dict[str, Any]]
         pytest.param(
             lambda o: o.update({"--extra": {}}), (), (), "extra", id="unlisted-cli-option"
         ),
+        pytest.param(lambda o: o.update({"extra": {}}), (), (), "extra", id="positional"),
+        pytest.param(
+            lambda o: o["--force"].update(action="store_const", const="yes", default=False),
+            (),
+            (),
+            "force",
+            id="store-const",
+        ),
         pytest.param(lambda _: None, ("ghost",), (), "ghost", id="stale-mcp-only"),
         pytest.param(lambda _: None, (), ("ghost",), "ghost", id="stale-cli-only"),
     ],
@@ -637,6 +653,7 @@ def test_input_drift_is_reported(
     class Sample(BaseModel):
         label: str = ""
         mode: Literal["a", "b"] | None = None
+        force: bool = False
 
     def parser_for(options: _Options) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser()
@@ -644,7 +661,11 @@ def test_input_drift_is_reported(
             parser.add_argument(flag, **settings)
         return parser
 
-    options: _Options = {"--label": {"default": ""}, "--mode": {"choices": ["a", "b"]}}
+    options: _Options = {
+        "--label": {"default": ""},
+        "--mode": {"choices": ["a", "b"]},
+        "--force": {"action": "store_true"},
+    }
     schema = input_schema(Sample)
     assert _input_drift(schema, parser_for(options), MCP_ONLY, frozenset()) == []
 
