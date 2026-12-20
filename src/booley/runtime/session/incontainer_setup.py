@@ -337,7 +337,7 @@ def ensure_dashboard_server(project_root: Path) -> str:
     """Start the web Dashboard on loopback unless its port already answers.
 
     Returns ``"running"`` (the port answers: nothing is started), ``"started"`` or
-    ``"failed"``. Never raises, so MCP registration still runs.
+    ``"failed"``. Never raises, so the rest of the start still runs.
     """
     if _port_is_serving(DASHBOARD_PORT):
         return "running"
@@ -536,7 +536,7 @@ def ensure_t3_server(project_root: Path) -> str:
     ``"started"``, ``"unregistered"`` (serving, whether newly started or already
     running, but Project registration did not complete), ``"policy-rejected"``
     (``t3 policy check`` did not accept the policy, so nothing is started), or
-    ``"failed"``. Never raises, so MCP registration still runs. Just before T3
+    ``"failed"``. Never raises, so the rest of the start still runs. Just before T3
     Code starts, its logs are pruned and the image's headless Chrome is linked
     where it looks for its preview browser.
     """

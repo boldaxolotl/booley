@@ -265,10 +265,12 @@ def main() -> None:
     invalidation = _invalidate_health() if choice_changed else ""
     clis = agent.sandbox_agent_clis()
     server = session.ensure_http_server() if clis else "skipped"
-    ui = start_ui(clis)
     trust = sandbox_trust_paths(hook_start_directory()) if clis else ()
     status = _hide_issued_gateway(_register_clis(clis, trust))
     status = _drop_unchosen_gateway(status, choice)
+    # T3 Code checks each Agent CLI's auth once, as it starts: a gateway provider written
+    # later leaves that CLI unauthenticated until a manual refresh (#7953).
+    ui = start_ui(clis)
     upgrade = observe_upgrade()
     doctor_launch = launch_auto_doctor()
     print(
