@@ -103,7 +103,7 @@ with a `--test` that already names a seed, with an elaboration check, or with
 The report lists Tests in the order you name them; with `--coverage`, by Test
 name. When Tests run in parallel, those whose recent runs took longest (median
 wall-clock time in the [Job resource history](CONFIG.md#job-resource-history))
-start first, so a long Test named last does not finish alone.
+start first, which can shorten a run that names a long Test last.
 By default each attempt runs in its own
 [Run View](#sim-working-directory-flowssimrun_cwd), so a Target's Test Runs run
 in parallel, up to one per CPU core, while their memory reservations fit the
