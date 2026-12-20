@@ -94,14 +94,11 @@ def test_complete_builtin_schema_is_compatible(monkeypatch):
     # MCP sends ``false`` for these as the negative flag.
     pairs = {
         "synth": {
-            name: "--no-" + name.replace("_", "-")
-            for name in (
-                "flatten",
-                "generic_abc_before_mapping",
-                "repair_setup",
-                "repair_hold",
-                "gate_cloning",
-            )
+            "flatten": "--no-flatten",
+            "generic_abc_before_mapping": "--no-generic-abc-before-mapping",
+            "repair_setup": "--no-repair-setup",
+            "repair_hold": "--no-repair-hold",
+            "gate_cloning": "--no-gate-cloning",
         }
     }
 

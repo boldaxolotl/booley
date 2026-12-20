@@ -94,7 +94,6 @@ class SimInput(FlowInput):
     test: list[Annotated[str, Field(min_length=1)]] | None = Field(
         None, min_length=1, description=str(SIM_TEST_HELP), json_schema_extra={"uniqueItems": True}
     )
-    # One seed for every selected Test Run, or a fresh draw per Test Run.
     seed: Annotated[
         int | Literal["random"] | None,
         WithJsonSchema(
