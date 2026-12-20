@@ -287,7 +287,7 @@ def test_specialist_examples_use_connected_session_arguments_without_cli_flags()
     assert "booley specialist <name> [args...]" in rendered
     assert "Goal" not in rendered
     assert "--diagnostic" not in rendered  # only current common options are named
-    assert "CLI-only controls" in rendered
+    assert "`--timeout` is a CLI-only control." in rendered
     for name in ("coverage_analyst", "reviewer"):
         assert f"Ask your Developer Agent to call the `{name}` Specialist" in rendered
     assert "booley specialist <name> --help" in rendered
