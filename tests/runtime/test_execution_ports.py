@@ -19,7 +19,7 @@ from booley.core.models import AgentArtifactPaths, AgentCallParams
 from booley.runtime.agents import UsageLimitError
 from booley.runtime.agents import _claude_backend as claude
 from booley.runtime.agents import _codex_backend as codex
-from booley.runtime.agents._prompt_artifacts import write_prompt_artifacts
+from booley.runtime.agents._artifacts import write_prompt_artifacts
 
 
 def test_prompt_writer_writes_only_the_requested_record(tmp_path):
