@@ -26,6 +26,7 @@ from booley.core.booley_dir_parts import SPECIALIST_SESSIONS
 from booley.core.boundary import parse_positive_int_arg
 from booley.core.directories import make_directories
 from booley.core.models import AgentCallParams
+from booley.flows import endpoint_cli
 from booley.flows.cli_arguments import HumanParser, add_timeout_args
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.job_estimates import JobRequest
@@ -213,6 +214,28 @@ class Specialist(McpTool):
             help_text=self._timeout_help_text(),
         )
         self._add_agent_args(parser)
+
+    def transport_arguments(
+        self, values: dict[str, Any], *, work_dir: str | None, transcript_dir: Path | None
+    ) -> argparse.Namespace:
+        """The arguments the parser yields for an MCP call with the input *values*.
+
+        Only for the built-in Specialists, whose input models name parser dests
+        and which take no ``--target``.
+        """
+        args = argparse.Namespace(
+            **{
+                "work_dir": Path.cwd() if work_dir is None else Path(work_dir),
+                "report_dir": None,
+                "instruction": "",
+                "transcript_dir": transcript_dir,
+                "max_turns": self.default_max_turns,
+                "timeout_ms": self.default_timeout * 1000,
+                **values,
+            }
+        )
+        endpoint_cli.collapse_steer(args)
+        return args
 
     def _max_turns_explicit(self) -> bool:
         return bool(getattr(self._args, "_max_turns_explicit", False))

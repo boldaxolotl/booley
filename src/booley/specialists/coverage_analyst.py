@@ -270,7 +270,7 @@ class CoverageAnalystSpecialist(Specialist):
 
     def _run(self) -> McpToolResult:
         try:
-            report = self._analyze_path(self.args.record, self.args.instruction)
+            report = self._analyze_path(Path(self.args.record), self.args.instruction)
         except ContextExhaustedError as exc:
             return McpToolResult(
                 exit_code=EXIT_ERROR,

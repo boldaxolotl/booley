@@ -8,10 +8,12 @@ synth's options and ``synth/cli.py`` imports it.
 
 from __future__ import annotations
 
+import argparse
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, WithJsonSchema
+from pydantic import BaseModel, Field, WithJsonSchema, field_validator
 
+from booley.core.boundary import parse_positive_int_arg
 from booley.flows.cli_arguments import DRY_RUN_HELP, TIMEOUT_HELP
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.test_runs import MAX_SEED, SEED_REQUEST_RANDOM
@@ -59,6 +61,16 @@ _PpaProfile = Literal["compact", "balanced", "max_frequency"] | None
 def field_help(model: type[BaseModel], name: str) -> str:
     """The description of one input field, which its CLI option shows as help."""
     return str(model.model_fields[name].description)
+
+
+def mutant_count(value: str) -> int | Literal["auto"]:
+    """Read a Mutant count: ``auto`` in any case, or a positive integer."""
+    if value.strip().lower() == "auto":
+        return "auto"
+    try:
+        return parse_positive_int_arg(value)
+    except argparse.ArgumentTypeError:
+        raise ValueError("must be a positive integer or 'auto'") from None
 
 
 class FlowInput(BaseModel):
@@ -215,3 +227,10 @@ class MutationInput(FlowInput):
         description="Non-negative integer that selects the Mutants (default: 0). "
         "The same RTL, --count and --seed give the same Mutants.",
     )
+
+    @field_validator("count")
+    @classmethod
+    def _check_count(cls, value: str | None) -> str | None:
+        if value is not None:
+            mutant_count(value)
+        return value

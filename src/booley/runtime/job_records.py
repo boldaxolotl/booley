@@ -25,6 +25,7 @@ Async here means "don't block the MCP call", never "run endpoints concurrently".
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import logging
 import os
@@ -150,6 +151,24 @@ def _validate_envelope(data: dict[str, Any]) -> None:
             require_str(data, key)
 
 
+# Precedes the JSON input in a built-in MCP call's command.
+MCP_INPUT_OPTION = "--mcp-input"
+
+
+def call_input(argv: list[str]) -> dict[str, Any]:
+    """The input a built-in MCP call's *argv* carries; empty for any other argv.
+
+    For display only: an unreadable input reads as empty.
+    """
+    for option, value in itertools.pairwise(argv):
+        if option == MCP_INPUT_OPTION:
+            try:
+                return require_dict(json.loads(value), field=MCP_INPUT_OPTION)
+            except ValueError:
+                return {}
+    return {}
+
+
 def target_arg(argv: list[str]) -> str | None:
     """Read the producer's Target once, without inventing one for legacy records."""
     for index, word in enumerate(argv):
@@ -157,7 +176,8 @@ def target_arg(argv: list[str]) -> str | None:
             return argv[index + 1] if index + 1 < len(argv) else None
         if word.startswith("--target="):
             return word.removeprefix("--target=")
-    return None
+    target = call_input(argv).get("target")
+    return target if isinstance(target, str) else None
 
 
 def terminal_status(exit_code: int, timed_out: bool) -> str:

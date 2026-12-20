@@ -107,7 +107,7 @@ def _text(payload: CallToolResult) -> str:
 def _gated(
     monkeypatch, gates: dict[str, asyncio.Event], spawned: asyncio.Event | None = None
 ) -> None:
-    """Fake Job child: finishes once the gate named by its ``--target`` is set.
+    """Fake Job child: finishes once the gate named by its Target is set.
 
     ``spawned``, when given, is set right after the child reports its PID, so a
     test can wait for the PID to be persisted instead of relying on loop order.
@@ -117,7 +117,7 @@ def _gated(
         on_spawn(_FAKE_CHILD_PID)
         if spawned is not None:
             spawned.set()
-        target = cmd[cmd.index("--target") + 1]
+        target = jobrec.target_arg(cmd)
         await gates[target].wait()
         return (0, f"OUT-{target}", "", False)
 
