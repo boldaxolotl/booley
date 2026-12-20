@@ -4,47 +4,113 @@ use std::io::{self, BufWriter, Write};
 use crate::format::{values_match, TriggerMode};
 use crate::ExtractConfig;
 
-use super::super::config::query_config;
+use super::super::config::resolve_query_config;
+use super::super::diagnostics::{no_signal_match, Diagnostics, QueryError};
 use super::super::grid::{
     edge_on_multi_bit_only, multi_bit_edge_note, run_count, sampled_event_runs, sampled_value,
     union_cycle_runs, value_at_tick,
 };
-use super::super::streams::{build_radix_map_for_streams, stored_scope_prefix};
-use super::super::{
-    exit_no_signal_match, select_streams, ColumnCache, SignalStream, SyncGrid, VirtualBank,
-};
+use super::super::render::{print_text_or_exit, TextResult};
+use super::super::streams::{resolve_stream_radix_map, resolve_streams, stored_scope_prefix};
+use super::super::{ColumnCache, SignalStream, SyncGrid, VirtualBank};
+
+/// A `sample` query's result.
+pub(in crate::cache) struct SampleResult {
+    /// The common scope of the stored watched signals without its trailing
+    /// `.`; empty for none.
+    scope: String,
+    /// Trigger signals after alias deduplication.
+    triggers: usize,
+    /// Watched rows in order, at most `limit`: trigger tick label (cycle in
+    /// sync mode), display name, formatted value.
+    rows: Vec<(String, String, String)>,
+    /// A trigger event had a row beyond `limit`.
+    truncated: bool,
+    limit: usize,
+    /// Trigger events counted, including the one whose rows the limit cut.
+    events: u64,
+    /// `--count`: `events` goes to stdout instead of the event line.
+    count_only: bool,
+    /// The multi-bit edge note, without its `# `.
+    edge_note: Option<String>,
+}
+
+impl TextResult for SampleResult {
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+        // Every stderr line is buffered, written after stdout, and its failure
+        // ignored. A `BufWriter` flushes before a fragment that does not fit,
+        // so preformatting a line would move bytes across stdout when both
+        // share one stream.
+        let mut quiet = BufWriter::new(err);
+        if !self.scope.is_empty() {
+            let _ = writeln!(quiet, "# scope: {}", self.scope);
+        }
+        let _ = writeln!(quiet, "# sample: {} trigger signal(s)", self.triggers);
+        let mut written = Ok(());
+        for (time_label, name, value) in &self.rows {
+            written = written.and(writeln!(out, "{} {} {}", time_label, name, value));
+        }
+        if self.truncated {
+            let _ = writeln!(
+                quiet,
+                "# WARNING: limit ({}) reached, output truncated",
+                self.limit
+            );
+        }
+        if self.count_only {
+            written = written.and(writeln!(out, "{}", self.events));
+        } else {
+            let _ = writeln!(quiet, "# {} trigger events", self.events);
+        }
+        if let Some(note) = &self.edge_note {
+            let _ = writeln!(quiet, "# {}", note);
+        }
+        written = written.and(out.flush());
+        let _ = quiet.flush();
+        written
+    }
+}
 
 /// Run sample-at query from cache.
 pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
-    let resolved_cfg = query_config(cache, cfg);
-    let cfg = &resolved_cfg;
-    let sa_pattern = match cfg.sample_at_pattern.as_ref() {
-        Some(p) => p,
-        None => return,
+    let Some(trigger) = cfg.sample_at_pattern.as_deref() else {
+        return;
     };
+    let mut diagnostics = Diagnostics::default();
+    let result = sample_result(cache, cfg, trigger, &mut diagnostics);
+    print_text_or_exit(&diagnostics, result);
+}
+
+/// Sample the watched signals at each tick where `trigger` fires, without
+/// terminal I/O: the stderr lines that precede the result go to `diagnostics`.
+pub(in crate::cache) fn sample_result(
+    cache: &ColumnCache,
+    original: &ExtractConfig,
+    trigger: &str,
+    diagnostics: &mut Diagnostics,
+) -> Result<SampleResult, QueryError> {
+    let cfg = &resolve_query_config(cache, original, diagnostics)?;
     let sa_value = cfg.sample_at_value.as_deref().unwrap_or("");
 
-    let bank = VirtualBank::new(cache, cfg);
-    let mut triggers = select_streams(cache, &bank, std::slice::from_ref(sa_pattern), true).streams;
+    let bank = VirtualBank::try_new(cache, cfg)?;
+    let trigger_patterns = [trigger.to_string()];
+    let mut triggers = resolve_streams(cache, &bank, &trigger_patterns, diagnostics)?.streams;
     let mut trigger_groups = std::collections::HashSet::new();
     triggers.retain(|stream| match stream.stored_index() {
         Some(idx) => trigger_groups.insert(cache.signals[idx].group_id),
         None => true,
     });
-    let watched = select_streams(cache, &bank, &cfg.patterns, true).streams;
+    let watched = resolve_streams(cache, &bank, &cfg.patterns, diagnostics)?.streams;
 
     if triggers.is_empty() {
-        // Same class of failure as the other total-miss exits — unified to 2
-        // (was 1) so every "your pattern matched nothing" ends the same way.
-        eprintln!(
-            "ERROR: --sample: no signals match trigger pattern '{}'",
-            sa_pattern
-        );
-        std::process::exit(2);
+        // A total miss, so it exits 2 like the watched-signal miss.
+        return Err(QueryError::InvalidInput(format!(
+            "--sample: no signals match trigger pattern '{trigger}'"
+        )));
     }
 
     if !cfg.count_only && watched.is_empty() {
-        exit_no_signal_match(&cfg.patterns, cache);
+        return Err(no_signal_match(&cfg.patterns, cache));
     }
 
     let mode = TriggerMode::classify(sa_value);
@@ -166,24 +232,15 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     }
 
     // For each trigger tick, sample all watched signals
-    let (radix_map, _) = build_radix_map_for_streams(cache, &watched, cfg);
+    let (radix_map, _) = resolve_stream_radix_map(cache, &watched, cfg, diagnostics);
     let prefix = stored_scope_prefix(&watched);
 
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let stderr = io::stderr();
-    let mut err = BufWriter::new(stderr.lock());
-
-    if !prefix.is_empty() {
-        let _ = writeln!(err, "# scope: {}", &prefix[..prefix.len() - 1]);
-    }
-    let _ = writeln!(err, "# sample: {} trigger signal(s)", triggers.len());
-
-    let mut sample_count = compressed_sample_count.unwrap_or(0u64);
-    let mut line_count: usize = 0;
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    let mut events = compressed_sample_count.unwrap_or(0u64);
 
     'samples: for &trigger_tick in &trigger_ticks {
-        sample_count += 1;
+        events += 1;
         if cfg.count_only {
             continue;
         }
@@ -191,39 +248,28 @@ pub fn sample_at_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         let time_label = trigger_tick.to_string();
 
         for (stream, transitions) in watched.iter().zip(&watched_transitions) {
-            if line_count >= cfg.max_lines {
-                let _ = writeln!(
-                    err,
-                    "# WARNING: limit ({}) reached, output truncated",
-                    cfg.max_lines
-                );
+            if rows.len() >= cfg.max_lines {
+                truncated = true;
                 break 'samples;
             }
             let val = read(transitions, trigger_tick);
-            let dval = stream.format_value(&val, &radix_map);
-            let _ = writeln!(
-                out,
-                "{} {} {}",
-                time_label,
-                stream.display_name(&prefix),
-                dval
-            );
-            line_count += 1;
+            rows.push((
+                time_label.clone(),
+                stream.display_name(&prefix).to_string(),
+                stream.format_value(&val, &radix_map),
+            ));
         }
     }
 
-    if cfg.count_only {
-        let _ = writeln!(out, "{}", sample_count);
-    } else {
-        let _ = writeln!(err, "# {} trigger events", sample_count);
-    }
-    if edge_on_multi_bit_only(&triggers, mode) {
-        let _ = writeln!(
-            err,
-            "# {}",
-            multi_bit_edge_note("sample", sa_pattern, sa_value)
-        );
-    }
-    let _ = out.flush();
-    let _ = err.flush();
+    Ok(SampleResult {
+        scope: prefix.strip_suffix('.').unwrap_or(&prefix).to_string(),
+        triggers: triggers.len(),
+        rows,
+        truncated,
+        limit: cfg.max_lines,
+        events,
+        count_only: cfg.count_only,
+        edge_note: edge_on_multi_bit_only(&triggers, mode)
+            .then(|| multi_bit_edge_note("sample", trigger, sa_value)),
+    })
 }
