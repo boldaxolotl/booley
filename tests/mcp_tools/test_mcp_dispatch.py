@@ -1114,8 +1114,6 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, f
         assert "EXIT_CODE:" not in text
         assert f"work_dir: {tmp_path / 'wt'}" in lines
         assert f"report_root: {tmp_path / 'runtime' / 'flow-reports'}" in lines
-        assert payload.structured_content is None
-        return
     if shown is None:
         assert payload.structured_content is None
         return
