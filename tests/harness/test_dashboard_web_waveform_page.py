@@ -58,6 +58,48 @@ def _run_probe(
     return json.loads(done.stdout)
 
 
+def _hatches(ops: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each stroked clip region: its rects, stroke colour, and line properties."""
+    found = []
+    for i, op in enumerate(ops):
+        if op["op"] != "clip":
+            continue
+        end = next(j for j in range(i, len(ops)) if ops[j]["op"] == "restore")
+        block = ops[i:end]
+        strokes = [o["stroke"] for o in block if o["op"] == "stroke"]
+        if not strokes:
+            continue
+        begin = next(j for j in range(i, -1, -1) if ops[j]["op"] == "beginPath")
+        rects = [o["args"] for o in ops[begin:i] if o["op"] == "rect"]
+        starts = [o["args"] for o in block if o["op"] == "moveTo"]
+        ends = [o["args"] for o in block if o["op"] == "lineTo"]
+        left, right = min(r[0] for r in rects), max(r[0] + r[2] for r in rects)
+        height = rects[0][3]
+        found.append(
+            {
+                "rects": rects,
+                "stroke": strokes[0],
+                "plain": not any(o["op"] in ("setLineDash", "fill", "fillRect") for o in block),
+                "diagonal": all(
+                    b[0] - a[0] == height and a[1] - b[1] == height
+                    for a, b in zip(starts, ends, strict=True)
+                ),
+                "covers": starts[0][0] <= left - height + 5 and starts[-1][0] >= right - 5,
+            }
+        )
+    return found
+
+
+def _hatch(stroke: str, *rect: int) -> dict[str, Any]:
+    return {
+        "rects": [list(rect)],
+        "stroke": stroke,
+        "plain": True,
+        "diagonal": True,
+        "covers": True,
+    }
+
+
 def test_page_parses_the_shared_url_contract_fixture(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
@@ -256,16 +298,17 @@ def test_drawing_data_covers_bit_bus_xz_and_many_changes_columns(world, tmp_path
     light_fills = {o["fill"] for o in out["renders"]["light"]}
     light_strokes = {o["stroke"] for o in out["renders"]["light"]}
     dark_fills = {o["fill"] for o in out["renders"]["dark"]}
-    assert {
-        "oklch(99.2% 0 0)",
-        "oklch(63.7% 0.237 25.331 / 0.14)",
-        "oklch(48.8% 0.217 264 / 0.35)",
-    } <= light_fills
-    assert {
-        "#000",
-        "oklch(63.7% 0.237 25.331 / 0.24)",
-        "oklch(57.1% 0.21 264 / 0.45)",
-    } <= dark_fills
+    assert {"oklch(99.2% 0 0)", "oklch(63.7% 0.237 25.331 / 0.14)"} <= light_fills
+    assert {"#000", "oklch(63.7% 0.237 25.331 / 0.24)"} <= dark_fills
+    # Dense stretches are unfilled, undashed row-colour diagonals, unlike steady, X, and Z.
+    for theme, known in (
+        ("light", "oklch(50.8% 0.118 165.612)"),
+        ("dark", "oklch(76.5% 0.177 163.223)"),
+    ):
+        assert _hatches(out["renders"][theme]) == [
+            _hatch(known, 350, 34, 50, 20),
+            _hatch(known, 400, 66, 50, 20),
+        ]
     assert {"oklch(63.7% 0.237 25.331)", "oklch(58% 0.16 70)"} <= light_strokes
     assert any(
         o["op"] == "setLineDash" and o["args"][0] == [4, 3] for o in out["renders"]["light"]
@@ -491,6 +534,14 @@ def _assert_rich_theme_renders(renders: dict[str, list[dict[str, object]]]) -> N
     assert "oklch(58% 0.20 55)" in light_strokes and "oklch(80% 0.18 75)" in dark_strokes
     assert "oklch(55% 0.16 255 / 0.11)" in {o["fill"] for o in renders["light"]}
     assert "oklch(70% 0.16 250 / 0.16)" in {o["fill"] for o in renders["dark"]}
+    for theme, green, blue in (
+        ("light", "oklch(49% 0.15 148)", "oklch(50% 0.19 255)"),
+        ("dark", "oklch(75% 0.18 148)", "oklch(73% 0.17 250)"),
+    ):
+        assert _hatches(renders[theme]) == [
+            _hatch(green, 350, 54, 50, 20),
+            _hatch(blue, 400, 110, 50, 20),
+        ]
 
 
 def test_drawing_data_covers_groups_colors_markers_bracket_and_cursor(world, tmp_path):
@@ -926,6 +977,47 @@ def _ok(body: dict[str, Any], **extra: Any) -> dict[str, Any]:
 
 def _big(val: int | str) -> dict[str, str]:
     return {"$big": str(val)}
+
+
+def test_hovering_a_dense_stretch_shows_its_change_count_and_drag_still_pans(world, tmp_path):
+    with wf._client(world) as client:
+        assets = _waveform_assets(client)
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
+    dense = _win_range(0, 100, cols=4, val="0")
+    dense["rows"][0]["changes"] = [{"tick": 25, "count": 7, "bits": "1", "value": "1"}]
+    over_dense, over_steady = {"x": 50, "y": 44}, {"x": 250, "y": 44}
+    steps: list[dict[str, Any]] = [
+        {"hover": over_dense},
+        {"hover": over_steady},
+        {"hover": over_dense},
+        {"leave": True},
+        {"hover": over_dense},
+        {"drag": {"fromX": 50, "toX": -50}},
+    ]
+    out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:100",
+            "width": 400,
+            "steps": steps,
+            "routes": {
+                "/api/waveform/info": [_ok(info)],
+                "/api/waveform/window": [_ok(dense), _ok(_win_range(25, 125))],
+            },
+        },
+        tmp_path / "hover",
+    )
+    tips = [view["tip"] for view in out["views"][1:]]
+    shown = {"hidden": False, "text": "7 changes here; zoom in to see them"}
+    assert [tips[0], tips[2], tips[4]] == [shown, shown, shown]
+    assert [tips[1]["hidden"], tips[3]["hidden"], tips[5]["hidden"]] == [True, True, True]
+    windows = [
+        parse_qs(urlsplit(f["url"]).query)["ticks"][0]
+        for f in out["fetches"]
+        if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
+    assert windows == ["0:100", "25:125"]
 
 
 def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url(world, tmp_path):

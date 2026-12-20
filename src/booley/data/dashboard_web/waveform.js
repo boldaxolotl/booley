@@ -360,11 +360,26 @@ function drawBusSegment(ctx, seg, yTop, yBot, width, p) {
   }
 }
 
-function drawTransitionSegment(ctx, seg, yTop, yBot, p) {
-  const w = Math.max(1, seg.x1 - seg.x0);
-  ctx.fillStyle = w <= 2 ? p.transition : p.transitionFill;
-  ctx.fillRect(seg.x0, yTop, w, yBot - yTop);
-  if (w > 2) { ctx.strokeStyle = p.transition; ctx.lineWidth = 1; ctx.strokeRect(seg.x0 + 0.5, yTop + 0.5, w - 1, yBot - yTop - 1); }
+const HATCH_GAP = 5;
+// The diagonals sit on a grid anchored to the canvas, not to each segment, so a
+// run of one-pixel dense columns reads as one hatched stretch.
+function drawDenseHatch(ctx, segs, yTop, yBot, p) {
+  if (!segs.length) return;
+  const h = yBot - yTop;
+  ctx.save(); ctx.beginPath();
+  for (const s of segs) ctx.rect(s.x0, yTop, Math.max(1, s.x1 - s.x0), h);
+  ctx.clip();
+  ctx.strokeStyle = p.known; ctx.lineWidth = 1; ctx.beginPath();
+  for (let x = Math.floor((segs[0].x0 - h) / HATCH_GAP) * HATCH_GAP; x < segs[segs.length - 1].x1; x += HATCH_GAP) {
+    ctx.moveTo(x, yBot); ctx.lineTo(x + h, yTop);
+  }
+  ctx.stroke(); ctx.restore();
+}
+
+function denseTipAt(drawing, x, y) {
+  const row = drawing.rows.find((r) => y >= r.y && y < r.y + r.height);
+  const seg = row?.segments.find((s) => s.kind === 'transition' && x >= s.x0 && x < Math.max(s.x1, s.x0 + 1));
+  return seg ? `${seg.count} changes here; zoom in to see them` : null;
 }
 
 const strokeX = (x, width) => Math.max(0.5, Math.min(width - 0.5, Math.round(x) + 0.5));
@@ -400,8 +415,8 @@ function renderWaveform(ctx, drawing, p) {
     row.segments.forEach((seg, i) => {
       if (seg.kind === 'bit') drawBitSegment(ctx, seg, row.segments[i - 1], yTop, yBot, rp);
       else if (seg.kind === 'bus') drawBusSegment(ctx, seg, yTop, yBot, width, rp);
-      else drawTransitionSegment(ctx, seg, yTop, yBot, p);
     });
+    drawDenseHatch(ctx, row.segments.filter((seg) => seg.kind === 'transition'), yTop, yBot, rp);
   });
   const byTick = new Map();
   for (const m of drawing.markers || []) (byTick.get(m.tick) || byTick.set(m.tick, { x: m.x, names: [] }).get(m.tick)).names.push(m.name);
@@ -425,7 +440,7 @@ function readPalette() {
     bg: g('--wave-bg'), grid: g('--wave-grid'), axis: g('--wave-axis'), text: g('--wave-text'),
     known: g('--wave-known'), knownFill: g('--wave-known-fill'), x: g('--wave-x'),
     xFill: g('--wave-x-fill'), xText: g('--wave-x-text'), z: g('--wave-z'),
-    zFill: g('--wave-z-fill'), transition: g('--wave-transition'), transitionFill: g('--wave-transition-fill'),
+    zFill: g('--wave-z-fill'),
     colors: { red: c('red'), blue: c('blue'), green: c('green') }, groupBg: g('--wave-group-bg'),
     bracketFill: g('--wave-bracket-fill'), bracketEdge: g('--wave-bracket-edge'), marker: g('--wave-marker'),
     markerBg: g('--wave-marker-bg'), cursor: g('--wave-cursor'),
@@ -659,6 +674,11 @@ function boot() {
   };
   const onFail = (err) => showError(errorMessage(err));
   const currentWidth = () => Math.max(1, Math.floor(plotEl.clientWidth));
+  const tipEl = Object.assign(document.createElement('div'), { id: 'wave-tip', className: 'wave-tip', hidden: true });
+  tipEl.setAttribute('role', 'tooltip');
+  plotEl.appendChild(tipEl);
+  let shown = null;
+  const hideTip = () => { tipEl.hidden = true; };
   function fetchCursor(tick) {
     const target = committed || { sel: selection, seq: selSeq, recordId: activeRecordId };
     const cSeq = ++cursorSeq;
@@ -695,6 +715,8 @@ function boot() {
     canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderWaveform(ctx, drawing, readPalette());
+    shown = drawing;
+    hideTip();
     if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
   }
   function fetchWindow(width) {
@@ -818,7 +840,20 @@ function boot() {
     if (canvasEl.hasPointerCapture && canvasEl.hasPointerCapture(pid)) canvasEl.releasePointerCapture(pid);
     drag = null; delete canvasEl.dataset.dragging;
   };
-  const canvasX = (clientX) => clientX - (canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect().left : 0);
+  const canvasPoint = (e) => {
+    const box = canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect() : { left: 0, top: 0 };
+    return { x: e.clientX - box.left, y: e.clientY - box.top };
+  };
+  function showTip(e) {
+    const { x, y } = canvasPoint(e);
+    const text = !drag && shown ? denseTipAt(shown, x, y) : null;
+    if (text === null) { hideTip(); return; }
+    // Measured at the left edge so its width is not squeezed by the right one.
+    tipEl.textContent = text; tipEl.style.left = '0px'; tipEl.hidden = false;
+    const [tw, th] = [Number(tipEl.offsetWidth) || 0, Number(tipEl.offsetHeight) || 0];
+    tipEl.style.left = `${Math.max(0, Math.min(x + 12, shown.width - tw))}px`;
+    tipEl.style.top = `${y + 12 + th <= shown.height ? y + 12 : Math.max(0, y - 12 - th)}px`;
+  }
 
   function startSelection(sel, notices) {
     selection = sel; parseNotices = notices; selSeq += 1; activeRecordId = recordId; committed = null; pendingRecordForSeq = null;
@@ -854,11 +889,13 @@ function boot() {
     if (!isReady() || !e.deltaY) return;
     e.preventDefault();
     const w = currentWidth();
-    navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, canvasX(e.clientX) / w, e.deltaY < 0 ? 0.5 : 2));
+    navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, canvasPoint(e).x / w, e.deltaY < 0 ? 0.5 : 2));
   }, { passive: false });
   zoomInBtn.addEventListener('click', () => { if (isReady()) navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 0.5)); });
   zoomOutBtn.addEventListener('click', () => { if (isReady()) navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 2)); });
   fitBtn.addEventListener('click', () => { if (isReady()) navigateTo(fitWindow(latestInfo.end_tick)); });
+  canvasEl.addEventListener('pointermove', showTip);
+  canvasEl.addEventListener('pointerleave', hideTip);
   canvasEl.addEventListener('pointerdown', (e) => {
     if (!isReady() || e.button !== 0) return;
     drag = { pointerId: e.pointerId, startX: e.clientX, startRange: { start: viewStart, end: viewEnd }, width: currentWidth(), moved: false };
@@ -869,6 +906,7 @@ function boot() {
     const dx = e.clientX - drag.startX;
     if (!drag.moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return;
     drag.moved = true; canvasEl.dataset.dragging = 'true';
+    hideTip();
     navigateTo(panWindow(drag.startRange.start, drag.startRange.end, latestInfo.end_tick, dragDeltaTicks(dx, drag.startRange.start, drag.startRange.end, drag.width)));
   });
   window.addEventListener('pointerup', (e) => {
@@ -876,7 +914,7 @@ function boot() {
     const wasDrag = drag.moved;
     endDrag(e.pointerId);
     if (!wasDrag && isReady()) {
-      const raw = xToTick(canvasX(e.clientX), latestWindow.start, latestWindow.end, currentWidth());
+      const raw = xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth());
       const maxTick = BigInt(latestInfo.end_tick);
       placeCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw));
     }
