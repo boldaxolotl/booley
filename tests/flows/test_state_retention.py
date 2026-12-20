@@ -1565,8 +1565,6 @@ def test_read_only_file_stays_where_chmod_cannot_spare_a_link(
 def test_a_pinned_slot_stays_while_its_record_exists(
     tmp_path: Path, record_days: int, readable: bool
 ) -> None:
-    if not readable and (os.name == "nt" or os.geteuid() == 0):
-        pytest.skip("needs POSIX permission bits that root ignores")
     now = time.time()
     booley_dir = _booley_dir(tmp_path)
     handle = _handle(tmp_path)
@@ -1578,9 +1576,11 @@ def test_a_pinned_slot_stays_while_its_record_exists(
     slot = simulation_build_slot(handle)
     _stamp(slot / "last-used", 400, now)
 
-    if not readable:
-        (slot / "pins").chmod(0o000)
     try:
+        if not readable:
+            (slot / "pins").chmod(0o000)
+            if os.access(slot / "pins", os.R_OK):  # root, and Windows
+                pytest.skip("this host does not enforce permission bits")
         _clean(tmp_path, booley_dir, now)
     finally:
         if not readable:
