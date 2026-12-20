@@ -980,8 +980,9 @@ def test_relative_coverage_record_resolves_against_selected_work_dir(tmp_path):
 
 def test_default_wrapper_keeps_role_usage_and_exposes_only_evidence_tool(tmp_path, monkeypatch):
     from booley.config.agent import AgentSettings
-    from booley.runtime.agents import BackendConfig, _claude_backend, set_backend_config
+    from booley.runtime.agents import _claude_backend
     from booley.runtime.agents._claude_backend import ClaudeSDKBackend
+    from booley.runtime.agents._composition import BackendConfig, set_backend_config
 
     path = persist_coverage_record(tmp_path)
     options_seen = []
@@ -1124,7 +1125,7 @@ def test_specialist_opens_and_closes_bounded_point_query(tmp_path: Path, monkeyp
 
 def test_codex_coverage_analyst_passes_configured_effort(tmp_path: Path, monkeypatch) -> None:
     from booley.config.agent import set_agent_settings
-    from booley.runtime.agents import set_backend_config
+    from booley.runtime.agents._composition import set_backend_config
 
     path = persist_coverage_record(tmp_path)
     (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
