@@ -27,11 +27,8 @@ from booley.flows.base import SubprocessResult
 from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.sim import build_reuse
 from booley.flows.sim.build_session import simulation_build_slot
-from booley.flows.sim.execution import (
-    SimulationExecution,
-    SimulationOptions,
-    SimulationTargetOutcome,
-)
+from booley.flows.sim.execution import SimulationExecution, SimulationOptions
+from booley.flows.sim.execution.contract import SimulationTargetOutcome
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.launched_work import launched_work

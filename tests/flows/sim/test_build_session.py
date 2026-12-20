@@ -205,12 +205,12 @@ def test_lease_exit_never_prunes_through_a_linked_generations_directory(
 @pytest.mark.skipif(
     sys.platform == "win32", reason="symlinks require elevated privileges on Windows"
 )
-def test_projected_core_shadow_is_not_a_generated_build_input(tmp_path: Path) -> None:
+def test_root_core_shadow_is_not_a_generated_build_input(tmp_path: Path) -> None:
     session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
     overlay = selftest_overlay.bad_overlay_dir(tmp_path / ".booley", "sim") / "fixture.hex"
     overlay.parent.mkdir(parents=True)
     overlay.write_text("bad\n", encoding="utf-8")
-    (tmp_path / ".booley-projected-demo.core").write_text("core\n", encoding="utf-8")
+    (tmp_path / "demo.core").write_text("core\n", encoding="utf-8")
     with session:
         generation = session.new_generation()
         build_input = generation / "input.sv"
@@ -218,7 +218,7 @@ def test_projected_core_shadow_is_not_a_generated_build_input(tmp_path: Path) ->
         shadow = selftest_overlay.doctor_runtime_view_path(tmp_path, generation.parent, "a" * 32)
         selftest_overlay.stage_bad_run_overlay(tmp_path / ".booley", "sim", tmp_path, shadow)
 
-        assert (shadow / ".booley-projected-demo.core").is_symlink()
+        assert (shadow / "demo.core").is_symlink()
         assert session.capture_inputs(SimpleNamespace(work_root=generation)) == {
             "input.sv": hashlib.sha256(build_input.read_bytes()).hexdigest()
         }

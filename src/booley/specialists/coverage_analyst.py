@@ -31,7 +31,7 @@ from booley.flows.sim.coverage_evidence import decode_coverage_evidence_audit
 from booley.flows.sim.coverage_point_query_contract import CoveragePointQuery
 from booley.flows.sim.coverage_record import CoverageRecord
 from booley.flows.sim.coverage_sqlite import publish_coverage_record
-from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+from booley.flows.sim.record import SIMULATION_PROJECTION_SCHEMA
 from booley.flows.sim.record_reports import target_report_directory
 from booley.flows.terminal_progress import sanitize
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS, McpToolResult

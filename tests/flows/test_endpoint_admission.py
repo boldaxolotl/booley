@@ -128,8 +128,10 @@ def _build_harness(kind: str, runtime: Path, monkeypatch: pytest.MonkeyPatch) ->
         monkeypatch.setattr(flow, "run_prepared_simulation", run_prepared_simulation)
 
         def prepare() -> None:
-            from booley.flows.sim.flow import PreparedSimulationEndpoint
-            from booley.flows.sim.record_invocation import SimulationRecordInvocation
+            from booley.flows.sim.flow import (
+                PreparedSimulationEndpoint,
+                SimulationRecordInvocation,
+            )
             from tests.flows.invocation_doubles import prepare_as
 
             invocation = SimulationRecordInvocation(
@@ -646,7 +648,7 @@ def test_over_budget_job_result_carries_the_memory_warning(
 ) -> None:
     from booley.flows.base import TargetSelectionInvocation
     from booley.flows.job_estimates import JobRequest
-    from booley.flows.sim.record_invocation import SimulationRecordInvocation
+    from booley.flows.sim.flow import SimulationRecordInvocation
 
     # A 2,000 MiB peak is a 2,500 MiB estimate against the 1,000 MiB budget.
     _seed_history(memory_runtime, ("a", 2000))
@@ -1131,7 +1133,7 @@ def _sized_harness(
     """A harness whose Job is sized from the Resource History: 400 MiB, reserving 500 MiB."""
     from booley.flows.base import TargetSelectionInvocation
     from booley.flows.job_estimates import JobRequest
-    from booley.flows.sim.record_invocation import SimulationRecordInvocation
+    from booley.flows.sim.flow import SimulationRecordInvocation
 
     _seed_history(memory_runtime, ("demo", 400))
     sized = lambda _self: (JobRequest(flow="synth", target="demo"),)  # noqa: E731

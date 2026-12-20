@@ -1,15 +1,22 @@
-"""One Target's ordered collection, evaluation and durable Coverage Record publication."""
+"""Coverage Record collection, evaluation and durable publication.
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+Each Target's steps run in order. The module also builds the Test Run rows and
+grades of the collected runs, and tracks progress over one invocation's Targets.
+"""
+
+import os
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast
 
 from booley.core.directories import make_directories
 from booley.core.timefmt import utc_now_rfc3339
+from booley.flows.progress_lifecycle import progress_document
+from booley.flows.sim.record.test_run_report import test_run_grade, test_run_row
+from booley.flows.test_runs import TestRun, build_test_run
 
 from . import faults
-from .coverage_acceptance import coverage_test_run_rows
 from .coverage_invocation import CoverageTargetPlan
 from .coverage_json import FrozenJson, coverage_mapping_document, freeze_coverage_mapping
 from .coverage_policy import coverage_metrics, evaluate_coverage_record, threshold_number
@@ -27,6 +34,7 @@ from .coverage_source_gaps import source_gap_findings
 from .coverage_sqlite import SQLITE_POINT_STORE_NAME, publish_coverage_record
 from .coverage_waivers import CoverageWaiverValidationError, WaiverSet, load_approved_waiver_set
 from .execution.contract import PreSimStatus, pre_sim_failure_message
+from .live_progress import publish_checkpoint
 from .verilator_coverage import CoverageCollectionResult, SimulationExecutionPort, collect
 
 
@@ -37,6 +45,86 @@ class CoverageTargetOutcome:
     coverage_record_path: Path
     detail: Mapping[str, FrozenJson]
     abort_remaining: bool = False
+
+
+@dataclass
+class CoverageProgress:
+    """Observational progress for one sequential Coverage Record invocation."""
+
+    invocation_dir: Path
+    targets: tuple[str, ...]
+    outcomes: list[CoverageTargetOutcome] = field(default_factory=list)
+
+    def checkpoint(self, *, complete: bool = False, phase: str | None = None) -> None:
+        done = [outcome.target for outcome in self.outcomes]
+        resolved_phase = phase or (
+            "aborted"
+            if complete and len(done) != len(self.targets)
+            else ("complete" if complete else "running")
+        )
+        if complete != (resolved_phase in {"complete", "aborted", "superseded"}):
+            raise ValueError("coverage progress complete and phase disagree")
+        publish_checkpoint(
+            self.invocation_dir / "progress.json",
+            progress_document(
+                flow="sim",
+                run_id=os.environ.get("BOOLEY_RUN_ID", ""),
+                phase=resolved_phase,
+                targets=self.targets,
+                completed_targets=done,
+                detail={
+                    outcome.target: {
+                        **coverage_mapping_document(outcome.detail),
+                        "exit_code": outcome.exit_code,
+                    }
+                    for outcome in self.outcomes
+                },
+                extra={"coverage": True},
+            ),
+        )
+
+
+def coverage_test_run_rows(
+    test_runs: Sequence[TestRun], runs: Sequence[CoverageRun]
+) -> list[dict[str, object]]:
+    """One row per collected run: the Test Run it is, and how it ended.
+
+    *test_runs* are the Test Runs the invocation froze before collection; a
+    row takes its Test Variant, seed, arguments and environment from there,
+    never from the current ``tests.toml``. A run collected without frozen
+    Test Runs is the bare Test with no declared inputs. A run whose recorded
+    fingerprint is not the frozen Test Run's has no row.
+    """
+    frozen = {run.name: run for run in test_runs}
+    rows: list[dict[str, object]] = []
+    for run in runs:
+        test_run = frozen.get(run.test_run) or _bare_test_run(run)
+        if test_run is None or test_run.fingerprint != run.fingerprint:
+            continue
+        rows.append(test_run_row(test_run, coverage_run_grade(run)))
+    return rows
+
+
+def _bare_test_run(run: CoverageRun) -> TestRun | None:
+    """The Test Run of a run that names only its Test, when that is a Test name."""
+    if run.test_run != run.test:
+        return None
+    try:
+        return build_test_run(run.test)
+    except ValueError:
+        return None
+
+
+def coverage_run_grade(run: CoverageRun) -> str:
+    """Grade a coverage run."""
+    return test_run_grade(
+        passed=run.simulation_verdict == "pass",
+        infrastructure=(
+            run.attributes.get("failure_kind") == "infrastructure"
+            or run.attributes.get("execution") == "blocked_by_build"
+        ),
+        inconclusive=run.simulation_verdict == "inconclusive",
+    )
 
 
 def _runs_with_provenance(
@@ -499,7 +587,7 @@ def coverage_test_projection(run: CoverageRun) -> dict[str, object]:
         "passed": run.simulation_verdict == "pass",
         "collection": run.collection,
     }
-    for field in (
+    for attribute in (
         "execution",
         "termination",
         "failure_kind",
@@ -507,11 +595,11 @@ def coverage_test_projection(run: CoverageRun) -> dict[str, object]:
         "simulator_returncode",
         "cycle_count",
     ):
-        value = run.attributes.get(field)
+        value = run.attributes.get(attribute)
         if (isinstance(value, str) and value) or (
-            field in {"simulator_returncode", "cycle_count"} and isinstance(value, int)
+            attribute in {"simulator_returncode", "cycle_count"} and isinstance(value, int)
         ):
-            entry[field] = value
+            entry[attribute] = value
     custom_metrics = run.attributes.get("custom_metrics")
     if isinstance(custom_metrics, Mapping) and custom_metrics:
         entry["custom_metrics"] = coverage_mapping_document(custom_metrics)

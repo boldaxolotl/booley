@@ -207,6 +207,17 @@ def test_fresh_init_keeps_booley_dir_trackable(repo):
 
     assert not (repo / ".booley/.git").exists()
     assert "/.booley" not in _info_exclude(repo)
+    assert "/.booley-projected-*.core" not in _info_exclude(repo)
+
+
+@pytest.mark.timeout(120)
+def test_init_keeps_an_exclude_line_older_versions_wrote(repo):
+    """A root-projection exclude line from an older init survives a rerun untouched."""
+    add_git_excludes(repo, [".booley-projected-*.core"])
+
+    assert _run_full_init(repo) == 0
+
+    assert _info_exclude(repo).count("/.booley-projected-*.core") == 1
 
 
 @pytest.mark.timeout(120)

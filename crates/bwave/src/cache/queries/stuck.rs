@@ -1,22 +1,71 @@
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 
 use crate::format::values_match;
 use crate::ExtractConfig;
 
-use super::super::config::{query_config, query_reset_deassert_tick};
-use super::super::diagnostics::record_limit;
-use super::super::streams::{build_radix_map, fmt_val};
-use super::super::{exit_no_signal_match, ColumnCache};
+use super::super::config::{query_reset_deassert_tick, resolve_query_config};
+use super::super::diagnostics::{limit_warning, no_signal_match, Diagnostics, QueryError};
+use super::super::render::{print_text_or_exit, write_line_or_panic, TextResult};
+use super::super::streams::{fmt_val, resolve_radix_map};
+use super::super::ColumnCache;
 
-/// Run find-stuck query from cache (signals with 0 transitions).
-pub fn find_stuck_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
-    let resolved_cfg = query_config(cache, cfg);
-    let cfg = &resolved_cfg;
-    let matched = cache.match_signals(&cfg.patterns);
+/// A `stuck` query's result.
+pub(in crate::cache) struct StuckResult {
+    /// The number of selected signals.
+    analyzed: usize,
+    /// The value filter, when given and non-empty.
+    filter: Option<String>,
+    /// The number of stuck signals before the limit.
+    stuck: usize,
+    /// Sorted by display name, at most `limit`: name, width, formatted value.
+    rows: Vec<(String, u32, String)>,
+    /// More signals are stuck than `rows` holds.
+    truncated: bool,
+    limit: usize,
+    /// `N cycles` in sync mode with a clock, else the formatted time.
+    duration: String,
+}
+
+impl TextResult for StuckResult {
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+        let filter = self
+            .filter
+            .as_ref()
+            .map_or_else(String::new, |f| format!(" (filter: {f})"));
+        let mut written = writeln!(
+            out,
+            "# Stuck signals: {} of {} analyzed{}",
+            self.stuck, self.analyzed, filter
+        );
+        // After the header: if this panics, unwinding still flushes it.
+        if self.truncated {
+            write_line_or_panic(err, &limit_warning(self.limit));
+        }
+        for (name, width, value) in &self.rows {
+            written = written.and(writeln!(
+                out,
+                "  {name}  {width}-bit  stuck at {value}  (100%, {})",
+                self.duration
+            ));
+        }
+        written.and(out.flush())
+    }
+}
+
+/// The selected signals with no transitions.
+pub(in crate::cache) fn stuck_result(
+    cache: &ColumnCache,
+    original: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
+) -> Result<StuckResult, QueryError> {
+    let cfg = &resolve_query_config(cache, original, diagnostics)?;
+    let matched = cache
+        .select_signals(&cfg.patterns, &[], diagnostics)?
+        .stored;
     if matched.is_empty() {
         // A stuck-scan over zero signals would report "nothing stuck" — a
         // false all-clear. Total miss is the same hard error as elsewhere.
-        exit_no_signal_match(&cfg.patterns, cache);
+        return Err(no_signal_match(&cfg.patterns, cache));
     }
     let sync_mode = !cfg.async_mode;
 
@@ -24,11 +73,14 @@ pub fn find_stuck_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let effective_start = reset_deassert_tick.unwrap_or(0);
     let total_ticks = cache.sim_end_tick.saturating_sub(effective_start);
 
-    let (radix_map, _) = build_radix_map(cache, &matched, cfg);
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
+    let (radix_map, _) = resolve_radix_map(cache, &matched, cfg, diagnostics);
+    let all_names: Vec<String> = matched
+        .iter()
+        .map(|&i| cache.signals[i].name.clone())
+        .collect();
+    let prefix = crate::signal::common_scope_prefix(&all_names);
 
-    let mut stuck: Vec<(String, String, String, usize)> = Vec::new(); // +sig_idx
+    let mut stuck: Vec<(String, u32, String, usize)> = Vec::new(); // +sig_idx
     for &sig_idx in &matched {
         let transitions = cache.read_transitions(sig_idx);
         let sig = &cache.signals[sig_idx];
@@ -54,22 +106,12 @@ pub fn find_stuck_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
             continue;
         }
 
-        let all_names: Vec<String> = matched
-            .iter()
-            .map(|&i| cache.signals[i].name.clone())
-            .collect();
-        let prefix = crate::signal::common_scope_prefix(&all_names);
         let dname = if !prefix.is_empty() && sig.name.starts_with(&prefix) {
             sig.name[prefix.len()..].to_string()
         } else {
             sig.name.clone()
         };
-        let width_str = if sig.width == 1 {
-            "1-bit".to_string()
-        } else {
-            format!("{}-bit", sig.width)
-        };
-        stuck.push((dname, width_str, stuck_value, sig_idx));
+        stuck.push((dname, sig.width, stuck_value, sig_idx));
     }
 
     // Apply value filter
@@ -94,35 +136,31 @@ pub fn find_stuck_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         crate::format::format_tick_time(total_ticks, cache.timescale_exponent)
     };
 
-    let filter_str = match &cfg.find_stuck {
-        Some(f) if !f.is_empty() => format!(" (filter: {})", f),
-        _ => String::new(),
-    };
-    let _ = writeln!(
-        out,
-        "# Stuck signals: {} of {} analyzed{}",
-        stuck.len(),
-        matched.len(),
-        filter_str
-    );
-    if stuck.is_empty() {
-        let _ = out.flush();
-        return;
-    }
+    let count = stuck.len();
     stuck.sort_by(|a, b| a.0.cmp(&b.0));
-    record_limit(cfg, stuck.len());
-    for (name, width_str, stuck_val, sig_idx) in stuck.iter().take(cfg.max_lines) {
-        let dval = fmt_val(
-            stuck_val,
-            *sig_idx,
-            cache.signals[*sig_idx].width,
-            &radix_map,
-        );
-        let _ = writeln!(
-            out,
-            "  {}  {}  stuck at {}  (100%, {})",
-            name, width_str, dval, duration_str
-        );
-    }
-    let _ = out.flush();
+    let rows = stuck
+        .into_iter()
+        .take(cfg.max_lines)
+        .map(|(name, width, value, sig_idx)| {
+            let value = fmt_val(&value, sig_idx, width, &radix_map);
+            (name, width, value)
+        })
+        .collect();
+
+    Ok(StuckResult {
+        analyzed: matched.len(),
+        filter: cfg.find_stuck.clone().filter(|f| !f.is_empty()),
+        stuck: count,
+        rows,
+        truncated: count > cfg.max_lines,
+        limit: cfg.max_lines,
+        duration: duration_str,
+    })
+}
+
+/// Run find-stuck query from cache.
+pub fn find_stuck_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
+    let mut diagnostics = Diagnostics::default();
+    let result = stuck_result(cache, cfg, &mut diagnostics);
+    print_text_or_exit(&diagnostics, result);
 }

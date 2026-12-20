@@ -190,7 +190,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/test_platform_paths.py",
     "tests/test_project_inventory_cli_host.py",
     "tests/test_project_inventory_host.py",
-    "tests/test_projected_core_cleanup.py",
     "tests/test_pytest_configuration_host.py",
     "tests/test_python_command_support.py",
     "tests/test_run_command.py",

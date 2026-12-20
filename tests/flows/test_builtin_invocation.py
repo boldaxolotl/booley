@@ -25,8 +25,11 @@ from booley.flows.lint.request import LintRequest
 from booley.flows.mutation.flow import MutationFlow
 from booley.flows.plan import FlowPlan, WorkUnitPlan
 from booley.flows.request import FlowRequest
-from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulateFlow
-from booley.flows.sim.record_invocation import SimulationRecordInvocation
+from booley.flows.sim.flow import (
+    PreparedSimulationEndpoint,
+    SimulateFlow,
+    SimulationRecordInvocation,
+)
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.flows.synth.request import SynthRequest
 from booley.mcp.base import EXIT_ERROR
@@ -568,46 +571,3 @@ def test_direct_dry_run_uses_project_data_default_without_numbering(
     assert not (report_root / "dry_contract/1").exists()
     assert not (report_root / "dry_contract.json").exists()
     assert not any(path.name == "report.json" for path in report_root.rglob("*"))
-
-
-def test_flow_start_sweeps_what_older_versions_left(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
-    _write_config(tmp_path, "[stealth]\nenabled = true\n")
-    owned = tmp_path / ".booley-projected-old.core"
-    owned.write_bytes(
-        b"CAPI=2:\n# Booley stealth core projection: .booley/config/cores/old.core\n"
-    )
-    foreign = tmp_path / ".booley-projected-x.core"
-    foreign.write_bytes(b"CAPI=2:\nname: ::x:0\n")
-    registry = tmp_path / ".booley" / "tmp" / "fusesoc-isolated-cores" / "booley-isolated-a.core"
-    mirror = tmp_path / ".booley" / "build" / "edalize" / "lint" / "demo" / "core-mirror"
-    for leftover in (registry, mirror / "a.sv"):
-        leftover.parent.mkdir(parents=True, exist_ok=True)
-        leftover.write_bytes(b"x\n")
-
-    # The unknown Target fails after the gate, so only the gate's sweep can remove these.
-    adapter_call(LintFlow()).execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
-
-    assert not owned.exists()
-    assert not registry.parent.exists()
-    assert not mirror.exists()
-    assert foreign.read_bytes() == b"CAPI=2:\nname: ::x:0\n"
-
-
-def test_flow_start_survives_a_sweep_that_cannot_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
-    _write_config(tmp_path, "[stealth]\nenabled = true\n")
-
-    def refuse(_root: Path) -> tuple[Path, ...]:
-        raise PermissionError("sharing violation")
-
-    monkeypatch.setattr("booley.flows.base.sweep_leftovers", refuse)  # boundary: file lock
-
-    with caplog.at_level("WARNING"):
-        adapter_call(LintFlow()).execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
-
-    assert "Could not remove files older Booley versions left" in caplog.text

@@ -17,7 +17,7 @@ import shutil
 import threading
 from collections.abc import Callable, Coroutine, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import anyio
 
@@ -46,23 +46,19 @@ from ._artifacts import (
     write_codex_markdown,
     write_prompt_artifacts,
 )
+from ._backend_shared import (
+    call_with_retries,
+    classify_provider_failure,
+    credential_problem,
+    recover_structured_output,
+)
 from ._policy import (
-    MAX_API_RETRIES,
     AgentAuthError,
     AgentProviderError,
     AgentTimeoutError,
-    ContextExhaustedError,
-    TransientAPIError,
-    UsageLimitError,
-    compute_backoff,
-    extract_json,
     format_usage_log,
     is_auth_failure,
-    is_context_exhausted,
-    is_model_refusal,
-    is_transient_error,
     is_usage_limit,
-    model_unavailable_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -171,35 +167,6 @@ def _codex_transcript_prompt(params: AgentCallParams) -> str | None:
     )
 
 
-def _codex_extract_structured(output: str) -> tuple[dict | None, bool]:
-    """Extract structured JSON from Codex output, preferring the last message.
-
-    Multi-turn Codex sessions may emit intermediate agent_messages before the
-    final corrected answer.  When multiple segments exist, try the last one
-    first (the final answer), then fall back to earlier segments.
-
-    Returns (structured_dict_or_None, is_fallback).
-    """
-    try:
-        return json.loads(output), False
-    except (json.JSONDecodeError, ValueError):
-        pass
-
-    segments = [s.strip() for s in output.split("\n\n") if s.strip()]
-    if len(segments) > 1:
-        for segment in reversed(segments):
-            try:
-                return json.loads(segment), True
-            except (json.JSONDecodeError, ValueError):
-                pass
-            extracted = extract_json(segment)
-            if extracted is not None:
-                return extracted, True
-
-    extracted = extract_json(output)
-    return extracted, True
-
-
 def _codex_write_transcript(events: list[dict], transcript_path: Path | None) -> None:
     """Write raw JSONL events to transcript file."""
     if transcript_path is None or not events:
@@ -208,9 +175,6 @@ def _codex_write_transcript(events: list[dict], transcript_path: Path | None) ->
     with transcript_path.open("w", encoding="utf-8") as f:
         for event in events:
             f.write(json.dumps(event, default=str) + "\n")
-
-
-_transcript_path_for_attempt = transcript_path_for_attempt
 
 
 class CodexBackend:
@@ -244,9 +208,15 @@ class CodexBackend:
         return "Codex"
 
     def health_check(self) -> str | None:
-        from booley.runtime import auth_token
-
-        plan = auth_token.credential_plan(auth_token.APP_CODEX, self._auth_mode)
+        # Resolved before the PATH check, so a failing credential lookup is never hidden.
+        problem = credential_problem(
+            "codex",
+            self._auth_mode,
+            api_key_message=(
+                "[agent] auth = 'api_key' but no OPENAI_API_KEY is exported or stored — "
+                "export it, run `booley auth --cli codex`, or switch auth"
+            ),
+        )
         codex_bin = shutil.which("codex")
         if codex_bin is None:
             return "Codex CLI not found on PATH (npm i -g @openai/codex)"
@@ -256,18 +226,7 @@ class CodexBackend:
             except GatewayConfigError as exc:
                 return str(exc)
             return None
-        if self._auth_mode == "api_key" and plan.selected is None:
-            return (
-                "[agent] auth = 'api_key' but no OPENAI_API_KEY is exported or stored — "
-                "export it, run `booley auth --cli codex`, or switch auth"
-            )
-        if self._auth_mode == "subscription" and plan.selected is None:
-            fix = auth_token.missing_credential_fix(auth_token.APP_CODEX, self._auth_mode)
-            return (
-                "[agent] auth = 'subscription' but codex is not signed in inside the Sandbox "
-                f"— {fix}"
-            )
-        return None
+        return problem
 
     async def call(self, params: AgentCallParams, **kwargs: Any) -> AgentResult:
         on_event = kwargs.pop("on_event", None)
@@ -277,45 +236,25 @@ class CodexBackend:
             params.prompt, params.system_prompt, params.disallowed_agent_capabilities
         )
 
-        last_exc: Exception | None = None
-        transient_failures = 0
-        refresh_available = self._auth_mode == GATEWAY_AUTH and _gateway_token_command_active()
-        # One launch slot beyond MAX_API_RETRIES is reserved for the token refresh.
-        for launch in range(1, MAX_API_RETRIES + 2):
-            try:
-                result = await self._call_once(
-                    params,
-                    full_prompt=full_prompt,
-                    transcript_path=_transcript_path_for_attempt(params.transcript_path, launch),
-                    on_event=on_event,
-                    on_start=on_start,
-                )
-            except (UsageLimitError, ContextExhaustedError):
-                raise
-            except AgentAuthError as exc:
-                if not refresh_available:
-                    raise
-                refresh_available = False
-                last_exc = exc
-                logger.warning(
-                    "Codex gateway rejected the token; re-running %s once",
-                    GATEWAY_TOKEN_COMMAND_ENV,
-                )
-                # Off the event loop: the cache lock may be held by a running command.
-                await anyio.to_thread.run_sync(refresh_gateway_token)
-            except TransientAPIError as exc:
-                last_exc = exc
-                transient_failures += 1
-                if transient_failures >= MAX_API_RETRIES:
-                    break
-                backoff = compute_backoff(transient_failures)
-                _log_transient_retry(transient_failures, exc, backoff)
-                await anyio.sleep(backoff)
-            else:
-                _log_agent_done(tag, result)
-                return result
+        async def attempt_once(launch: int) -> AgentResult:
+            return await self._call_once(
+                params,
+                full_prompt=full_prompt,
+                transcript_path=transcript_path_for_attempt(params.transcript_path, launch),
+                on_event=on_event,
+                on_start=on_start,
+            )
 
-        raise last_exc or AgentProviderError("Codex agent exhausted retries", provider="codex")
+        refresh = (
+            _rerun_token_command
+            if self._auth_mode == GATEWAY_AUTH and _gateway_token_command_active()
+            else None
+        )
+        result = await call_with_retries(
+            attempt_once, provider="Codex", honor_retry_after=False, refresh_credential=refresh
+        )
+        _log_agent_done(tag, result)
+        return result
 
     async def _call_once(
         self,
@@ -596,23 +535,21 @@ def _log_agent_done(tag: str, result: AgentResult) -> None:
     )
 
 
-def _log_transient_retry(failures: int, exc: Exception, backoff: float) -> None:
-    """Log a transient Codex failure that will be retried after *backoff* seconds."""
-    logger.warning(
-        "Codex transient error (attempt %d/%d): %s -- retrying in %.0fs",
-        failures,
-        MAX_API_RETRIES,
-        exc,
-        backoff,
-    )
-
-
 def _gateway_token_command_active() -> bool:
     """Whether the gateway's token comes from ``BOOLEY_GATEWAY_TOKEN_COMMAND``."""
     try:
         return gateway_settings_from_env().token_command is not None
     except GatewayConfigError:
         return False
+
+
+async def _rerun_token_command() -> None:
+    """Refresh the gateway token after the gateway rejected it."""
+    logger.warning(
+        "Codex gateway rejected the token; re-running %s once", GATEWAY_TOKEN_COMMAND_ENV
+    )
+    # Off the event loop: the cache lock may be held by a running command.
+    await anyio.to_thread.run_sync(refresh_gateway_token)
 
 
 def _with_command_token(env: dict[str, str] | None, token: str) -> dict[str, str]:
@@ -920,34 +857,46 @@ def _codex_check_errors(
             _raise_for_codex_detail(detail, prefix=f"Codex exit code {returncode}", model=model)
 
 
-def _raise_for_codex_detail(detail: str, *, prefix: str, model: str) -> None:
+def _raise_for_codex_detail(detail: str, *, prefix: str, model: str) -> NoReturn:
     """Classify an error string and raise the appropriate exception."""
-    if is_usage_limit(detail):
-        raise UsageLimitError(detail, provider="codex")
-    if is_context_exhausted(detail):
-        raise ContextExhaustedError(detail, provider="codex")
-    # Before the transient check: a refusal body can contain digits like "500".
-    if is_model_refusal(detail):
-        raise model_unavailable_error(model, "codex", detail)
-    if is_auth_failure(detail) and _gateway_token_command_active():
-        raise AgentAuthError(f"{prefix}: {detail}", provider="codex")
-    if is_transient_error(RuntimeError(detail)):
-        raise TransientAPIError(f"{prefix}: {detail}", retry_after=10)
-    raise AgentProviderError(f"{prefix}: {detail}", provider="codex")
+    message = f"{prefix}: {detail}"
+
+    def gateway_auth_error(text: str) -> AgentAuthError | None:
+        if is_auth_failure(text) and _gateway_token_command_active():
+            return AgentAuthError(message, provider="codex")
+        return None
+
+    error = classify_provider_failure(
+        detail,
+        provider="codex",
+        model=model,
+        transient_message=message,
+        transient_retry_after=10,
+        provider_check=gateway_auth_error,
+    )
+    raise error or AgentProviderError(message, provider="codex")
 
 
 def _codex_resolve_structured(
     output_format: dict[str, Any] | None, output: str
 ) -> tuple[dict | None, bool]:
-    """Resolve structured output from Codex response."""
+    """Resolve structured output from Codex response.
+
+    Multi-turn sessions may emit intermediate agent_messages before the final
+    answer, so when the whole output is not JSON its messages are tried last to
+    first, then the whole text.
+    """
     if output_format is None or not output:
         return None, False
-    structured, structured_fallback = _codex_extract_structured(output)
-    if structured_fallback and structured is not None:
-        logger.info("Codex structured output recovered via last-segment extraction")
-    elif structured is None:
-        logger.warning("Codex structured output: JSON extraction failed")
-    return structured, structured_fallback
+    try:
+        return json.loads(output), False
+    except (json.JSONDecodeError, ValueError):
+        pass
+    segments = [s.strip() for s in output.split("\n\n") if s.strip()]
+    candidates = segments[::-1] if len(segments) > 1 else []
+    return recover_structured_output(
+        [*candidates, output], provider="Codex", whole_json_first=True
+    )
 
 
 # ----------------------------------------------------------------------------

@@ -1,15 +1,11 @@
 # Built-in Flow reports
 
 Where the built-in `sim`, `lint`, `synth`, `fpga`, and `mutation` Flows write
-their reports, how a Simulation Record is laid out, and the few rules a reader
-of those files must know. The JSON is self-describing: read a report to see its
-fields. User docs ([FLOW_REFERENCE.md](../user/FLOW_REFERENCE.md) and the
-per-Flow pages) say how to run each Flow and read its verdict.
-
-The reports are evidence that resume and the Coverage Analyst
-read later, often in another process. So every run gets its own numbered
-directory, and files point at each other by relative path plus size and
-SHA-256.
+their reports, and the rules a reader of those files must know. The JSON is
+self-describing; [FLOW_REFERENCE.md](../user/FLOW_REFERENCE.md) says how to run
+each Flow and read its verdict. Resume and the Coverage Analyst read reports
+later, so every run gets its own numbered directory, and files point at each
+other by relative path plus size and SHA-256.
 
 ## Where reports go
 
@@ -44,51 +40,36 @@ numbered paths.
 
 ## Invocation report
 
-`<flow>/<N>/report.json` covers the whole invocation. Specialists write the
-same report, with `mcp_tool` in place of `flow`. Its `$schema` is
-`booley.simulation-report/v3` for `sim`, `booley.flow-report/v1` for the other
-Flows, and `booley.specialist-report/v1` for Specialists.
-
-- `passed` means exit `0`.
-- `resources` (`cpu_user_s`, `cpu_sys_s`, `peak_rss_mb`) is a process-lifetime
-  snapshot. Repeated calls inside one process include earlier work, and a
-  resumed run counts only the resuming process. When the platform cannot
-  measure, the field is missing: treat that as unknown, never as zero.
-
-`synth` and `fpga` also carry a shared `implementation` envelope: the grade,
-QoR metrics, baseline deltas, and artifact pointers.
+`<flow>/<N>/report.json` covers the whole invocation, with `$schema`
+`booley.simulation-report/v3` (`sim`), `booley.flow-report/v1` (other Flows), or
+`booley.specialist-report/v1` (Specialists, with `mcp_tool` in place of
+`flow`). `passed` means exit `0`. `resources` is a process-lifetime snapshot
+(earlier work in the same process is included; a resumed run counts only the
+resuming process); a missing field means unknown, never zero. `synth` and `fpga`
+add an `implementation` envelope with the grade, QoR metrics, deltas, and
+artifacts.
 
 ## Progress
 
 `sim`, `synth`, and `fpga` keep `<flow>/<N>/progress.json` current while they
-run, so you can watch a run or see where an interrupted one stopped. `lint` and
-`mutation` write none. Every update carries `run_id` and `timestamp`.
-
-- `complete: true` means the run has stopped, not that it passed.
-- `phase: complete`: every planned Target was processed.
-- `phase: aborted`: the run stopped early; `pending_targets` lists the Targets
-  that did not finish.
-- `phase: superseded`: a report an older Booley wrote for a Job attempt killed
-  for running out of memory and run again. Booley no longer writes it; readers
-  still accept it.
+run. `complete: true` means the run has stopped, not that it passed.
+`phase: aborted` means it stopped early, with unfinished Targets in
+`pending_targets`. Readers still accept `phase: superseded` from older reports.
 
 ## Dry-run plan
 
-`--dry-run` prints a JSON `FlowPlan` and writes it to
-`<report-root>/<flow>/flow_plan.json`, without a numbered directory, and runs no
-EDA tool. The plan's commands are templates (`template: true`): each command's
-`cwd` is relative to `work_dir`, paths in its `argv` are relative to that `cwd`,
-and the environment is left out. For `sim`, only the Elaboration Check prints
-this plan; an ordinary or coverage dry run prints its Record preview instead.
+`--dry-run` writes `<report-root>/<flow>/flow_plan.json`, without a numbered
+directory and without running an EDA tool. Its commands are templates: each
+`cwd` is relative to `work_dir`, paths in `argv` are relative to that `cwd`, and
+the environment is left out. For `sim`, only the Elaboration Check writes this
+plan.
 
 ## `sim`
 
 ### Simulation Record layout
 
-Every `sim` run uses one layout, whatever the testbench (HDL or cocotb) and
-whether it collects coverage. Each Target gets its own directory, named by its
-percent-encoded selector (so `vendor:ip:core:1.0#sim_core` stays one path
-component):
+Every `sim` run uses one layout. Each Target gets its own directory, named by
+its percent-encoded selector:
 
 ```text
 <report-root>/sim/<N>/
@@ -101,8 +82,6 @@ component):
     simulation.json                    versioned checkpoint, resume authority, and final Target results
     coverage.json                      coverage runs only: the Coverage Record reference
 ```
-
-Two cases add to this layout:
 
 - **Coverage** nests a Coverage Record inside one attempt (see
   [Coverage Record files](#coverage-record-files)).
@@ -124,23 +103,14 @@ pre-sim/               pre-sim command evidence
 coverage-record/       coverage runs only
 ```
 
-`execution-evidence/run.log` is the file the live pointer in `progress.json`
-names, so a reader tailing it during the run finds the final log there
-afterwards. The work-item result references the log, the trace and the adapter
-result at `execution-evidence/<name>`. `evidence/` holds the Cocotb transport
-and infrastructure-failure documents Booley derives, plus a copy of any trace
-or adapter file the simulator wrote outside the attempt (for example in a
-configured run directory) whose original is removed with that directory.
+The log that `progress.json` points at while the run is live stays at
+`execution-evidence/run.log`.
 
 The versioned `simulation.json` checkpoint (`booley.simulation-checkpoint/v2`)
 is the sole authority for `--resume-from`, public `coverage.json` validation,
-and Measurement coverage reading. Its top-level plan fields are the frozen plan,
-covered by the canonical `manifest_sha256`; run state (active-attempt ownership
-and committed work-item results) is in `work_item_states`. Every reader checks
-the plan digest when it decodes the checkpoint. Resume also checks the Target's
-current sources and test suite before it runs anything, and refuses when the
-suite or sources changed.
-`simulation.json` itself is `booley.simulation-projection/v5`.
+and Measurement coverage reading. Resume checks the plan digest, the Target's
+current sources, and the test suite, and refuses when the sources or suite
+changed. `simulation.json` itself is `booley.simulation-projection/v5`.
 
 A typed reference stores a relative `path` and names its base in `path_base`:
 
@@ -153,9 +123,8 @@ A typed reference stores a relative `path` and names its base in `path_base`:
   `coverage.json`).
 
 Copying a whole run directory, or the whole report root, keeps every reference
-valid. Copying only a resumed run does not: its report points back into the
-original run. Existing files are never migrated to a newer schema; documents
-with an unsupported `$schema` are refused, not read.
+valid; copying only a resumed run does not. Documents with an unsupported
+`$schema` are refused.
 
 If writing the final report fails, the run exits `2` with
 `detail.completion_error`; results already written stay.
@@ -177,62 +146,44 @@ the attempt it measured:
     hooks/                    hook evidence, when collected
 ```
 
-The reference's `coverage_record` object has `path`, `path_base`, `schema`,
-`coverage_record_id`, `bytes`, and `sha256`. Its `path_base: origin_target`
-resolves `path` against the Target directory to the nested manifest.
-Identities bind the reference to that manifest; `bytes` and `sha256` are
-recorded but not re-hashed on read. Native paths inside the manifest resolve
-from the **Coverage Record directory**, not the Target directory.
+The reference's `coverage_record.path_base: origin_target` resolves its `path`
+against the Target directory. Native paths inside the manifest resolve from the
+**Coverage Record directory**.
 
 Give the Coverage Analyst the numbered Target-level `coverage.json`: it
 resolves the reference and authenticates against the completed sibling
 `simulation.json` checkpoint, so the nested path alone is not a valid input.
 Booley code reads a Coverage Record through
 `booley.flows.sim.coverage_analysis_input` or
-`booley.flows.sim.coverage_sqlite`, which authenticate the SQLite point store's
-size, header, and digest; never open the point store directly. Keep the
-reference, the attempt, and the sibling `simulation.json` together.
+`booley.flows.sim.coverage_sqlite`; never open the point store directly. Keep
+the reference, the attempt, and the sibling `simulation.json` together.
 
-In `report.json`, `detail.targets[<target>]` keeps each Target's results and a
-`coverage_record` reference to the Target-level `coverage.json`.
-`coverage_metrics` maps each native metric to `{percent, threshold, met}`. A
-threshold miss on a run that executed cleanly still exits `0`.
+In `report.json`, `detail.targets[<target>]` holds each Target's results and
+its `coverage_record` reference. A coverage threshold miss on a clean run still
+exits `0`.
 
 ## `lint`
 
-`lint_report.json` is the full record. `report.json` `detail` holds a bounded
-findings preview: `findings` (up to 20), `findings_total`,
-`findings_truncated`, and, with several Targets, `findings_by_target`.
-
-- A warning reported by several Targets shows its first Target in the preview
-  but counts toward each of them in `findings_by_target`, so per-Target counts
-  can sum past `findings_total`. Errors count once per Target.
-- `passed` in `lint_report.json` is false whenever there are findings, even when
-  `warnings_as_errors = false` lets the CLI exit `0`.
+`lint_report.json` is the full record; `report.json` `detail` holds a preview of
+up to 20 findings plus totals. A warning reported by several Targets counts
+toward each in `findings_by_target`, so those counts can sum past
+`findings_total`. `passed` in `lint_report.json` is false whenever
+there are findings, even when `warnings_as_errors = false` lets the CLI exit
+`0`.
 
 ## `synth`
 
-`synth_<slug>.json`, also published as `synth/<N>/targets/<slug>.json`, is the
-per-Target report. Its `artifacts.live_dirs` are mutable work directories that
-the next run overwrites; read the numbered copies of the STA reports
-(`artifacts/synth_<slug>/timing/`) instead.
-
-Actionable warnings (disposition `advisory`) set
-`implementation.status.grade` to `warn` but keep `passed: true`. Located
-frontend warnings are counted too and never set `warn`.
-
-Loop and multi-driven warnings are `informational`: the structure check
-fails each multi-driven net and each latch or loop no Synth Waiver accepts.
-One from an earlier pass that the completed structural checks no longer find
-also carries a `rationale`: optimization removed the structure, and the
-structure check judges the design before optimization.
+`synth_<slug>.json` (also `synth/<N>/targets/<slug>.json`) is the per-Target
+report. Its `artifacts.live_dirs` are overwritten by the next run, so read the
+numbered STA copies under `artifacts/synth_<slug>/timing/`. Advisory warnings
+set the grade to `warn` but keep `passed: true`. `informational` (loop and
+multi-driven) warnings never set `warn`; the structure check judges them.
 
 ## `fpga`
 
-`fpga_<slug>.json`, also published as `fpga/<N>/targets/<slug>.json`, is the
-per-Target report; the tool is always Vivado. On an implementation-cache hit
-(`cached: true`), `run_evidence` describes the run that produced the cached
-results, and `cache_consumer_run_id` is this run's ID.
+`fpga_<slug>.json` (also `fpga/<N>/targets/<slug>.json`) is the per-Target
+report. On a cache hit (`cached: true`), `run_evidence` describes the run that
+produced the results, and `cache_consumer_run_id` is this run.
 
 ## `mutation`
 
@@ -252,6 +203,5 @@ durable evidence of the one campaign:
     variants/mutant_<i>/...  the mutated source of each Mutant
 ```
 
-A run without a report directory keeps the variants only under the Booley
-Directory's `build/mutation/` scratch tree. A run passes when
-`detected >= min_detected`.
+A run without a report directory keeps the variants only under
+`build/mutation/`. A run passes when `detected >= min_detected`.
