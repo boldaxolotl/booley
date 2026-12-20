@@ -28,6 +28,7 @@ from booley.harness.review_support import (
     ReviewProgress,
     ReviewRefusedError,
     ReviewRequest,
+    base_reviews,
     changed_paths,
     exported_commit,
     failure_text,
@@ -55,8 +56,10 @@ from booley.review.review_run import (
     ReviewResult,
     VerifiedReview,
     VerifyFacts,
+    coverage_reason,
     deciding_run,
     exit_code_of,
+    lost_coverage,
     new_run_id,
     open_finding_ids,
     plan_reviews,
@@ -273,11 +276,13 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
     with exported_commit(project_root, sha, main, run_id) as checkout:
         keyed = key_of(project_root, sha)
         declared = load_reviews(checkout, None)
+        old, base_error = base_reviews(project_root, base_commit, main, run_id, None)
         planned = plan_reviews(declared, frozenset(), checkout)
         _refuse_changed_declarations(discovery, planned, sha)
         rules_changed = review_rules_changes(project_root, sha, base_commit)
         changes = changed_files(project_root, base_commit, sha)
         changed, _ = changed_paths(changes, checkout, declared)
+        lost = lost_coverage(old, declared, changed)
         since = changed_files(project_root, discovery["commit"], sha)
         since_listed = listed_paths(since, changed_paths(since, checkout, declared)[0])
         path = str(
@@ -301,6 +306,8 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         listed_paths(changes, changed),
         since_listed,
         frozenset(f for review in planned for target in review.targets for f in target.files),
+        lost,
+        base_error,
     )
     document = verify_document(facts)
     chain = _chain(history, discovery, document)
@@ -350,20 +357,22 @@ def review_status(project_root: Path, request: ReviewRequest) -> int:
         print(f"{short}: not Reviewed ({why})")
         return 1
     path, run, verdict = decided
-    if run["outcome"] == NOTHING_TO_REVIEW:
+    lacking = coverage_reason(run)
+    if run["outcome"] == NOTHING_TO_REVIEW and not lacking:
         # No link: an older release's report of such a run says Reviewed.
         print(f"{short}: not Reviewed (nothing to review)")
         return 1
     named = f"{run['kind']} Review Run {run['run_id']}"
-    if why := unread_reason(run):
+    if why := unread_reason(run) or lacking:
         said = f"not Reviewed ({why})"
     elif verdict:
         said = f"Reviewed ({named})"
     else:
         said = f"not Reviewed (latest {named} is {run['outcome']})"
     print(f"{short}: {said}")
-    # No link for a passing run that is not Reviewed: its stored report says Reviewed.
-    stale = run["outcome"] == PASS and not verdict
+    # No link for a passing run that is not Reviewed: its stored report says Reviewed, unless
+    # it lost review coverage, which its report says.
+    stale = run["outcome"] == PASS and not verdict and not run.get("lost_coverage")
     if not stale and (report := path.with_suffix(".md")).is_file():
         print(f"Review Report: {report}")
     return 0 if verdict else 1

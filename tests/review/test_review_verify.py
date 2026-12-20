@@ -564,6 +564,13 @@ def test_the_run_stored_last_decides_when_runs_overlap() -> None:
 
     assert decided == (Path("1-slow.json"), slow, False)
     assert deciding_run([]) is None
+    # #7936: a pass run counts only when it records its review coverage, and none was lost.
+    lone = (Path("2-quick.json"), quick)
+    assert deciding_run([lone]) == (*lone, False)
+    quick["lost_coverage"] = []
+    assert deciding_run([lone]) == (*lone, True)
+    quick["lost_coverage"] = [{"path": "rtl/a.sv"}]
+    assert deciding_run([lone]) == (*lone, False)
 
 
 def test_the_report_chains_earlier_verify_runs_of_ancestors_only(
@@ -866,6 +873,8 @@ def test_a_finding_file_counts_only_for_the_path_it_names(written: str) -> None:
         (),
         since_discovery=("a.sv", "checkout/rtl/a.sv", "rtl/a.sv"),
         covered=frozenset({"a.sv", "checkout/rtl/a.sv", "rtl/a.sv"}),
+        lost_coverage=(),
+        base_error=None,
     )
 
     document = verify_document(facts)
@@ -876,3 +885,41 @@ def test_a_finding_file_counts_only_for_the_path_it_names(written: str) -> None:
         {"path": "rtl/a.sv", "read": "re-checked"},
     ]
     assert document["outcome"] == "unreviewed-changes"
+
+
+def test_a_verify_run_keeps_lost_coverage_from_making_a_reviewed_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#7936: a fix whose rules loosen the review of a changed file is not Reviewed."""
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    write(root / "rtl" / "a.sv", A_V2)
+    write(root / ".booley" / "config" / "reviews.toml", BUGS.format(resolve="critical"))
+    first = commit_paths(root, "Edit", "rtl/a.sv", ".booley/config/reviews.toml")
+    agent.answer({"issues": [finding(summary=RESET, severity="critical")]})
+    assert review(monkeypatch, root) == 1
+    (run,) = stored_runs(root, first)
+    fix = commit_source(root, FIX_1, "Fix")
+    agent.answer([{"verdicts": [verdict(ids_of(run)[RESET], "fixed")]}])
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--verify") == 0
+
+    shown = capsys.readouterr().out
+    assert shown.splitlines()[1] == "Not Reviewed: review coverage reduced"
+    assert "rtl/a.sv lost rtl bugs, resolve major; now resolve critical" in shown
+    assert review(monkeypatch, root, "--status") == 1
+    said = capsys.readouterr().out
+    assert said.startswith(f"{fix[:12]}: not Reviewed (review coverage reduced)\nReview Report:")
+    assert read_review_status(root) is None
+    (stored,) = stored_runs(root, fix)
+    older = {k: v for k, v in stored.items() if k != "lost_coverage"}
+    store = root / ".booley" / "common" / "reviews" / fix
+    (store / f"{stored['run_id']}.json").write_bytes(json.dumps(older).encode())
+    assert review(monkeypatch, root, "--status") == 1
+    assert "does not record review coverage; run booley review --verify again" in (
+        capsys.readouterr().out
+    )

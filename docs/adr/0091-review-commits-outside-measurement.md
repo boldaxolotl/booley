@@ -47,12 +47,16 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
   otherwise a new loop on the fix commit is the user's call. A run in which no
   review ran (no Declared Review, or none has a changed file since the Base)
   never makes a Reviewed Commit, because nothing was read; it is stored and
-  `booley review` exits 0. An earlier run never decides: discovery is not
-  reproducible, so a later open run outweighs an earlier clean one. A run with a
-  requested Base (`--base`, or the MCP `base` argument) is stored and reported
-  but never decides, since the Base is a scope choice; so a commit with no
-  default Base cannot become a Reviewed Commit. It records what happened on
-  that sha, never gates CI and is independent of Measured Commit.
+  `booley review` exits 0. Nor does a run in which a changed file lost a
+  Declared Review it had at the Base (no longer covered, or only at a laxer
+  `resolve`), both resolved as a Review Run resolves them; a Base that cannot be
+  resolved covers nothing, and spec text is not judged. An earlier run never
+  decides: discovery is not reproducible, so a later open run outweighs an
+  earlier clean one. A run with a requested Base (`--base`, or the MCP `base`
+  argument) is stored and reported but never decides, since the Base is a scope
+  choice; so a commit with no default Base cannot become a Reviewed Commit. It
+  records what happened on that sha, never gates CI and is independent of
+  Measured Commit.
 - **Local and exact.** Each Review Run is stored per commit in Common Booley
   State in the Main Booley Directory of the clone that ran it, shared by its
   linked worktrees; other clones, pull request reviewers and CI cannot check
