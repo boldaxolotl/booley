@@ -11,6 +11,7 @@ no Reviewer and prints nothing.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
@@ -40,6 +41,9 @@ UNREVIEWED_CHANGES = "unreviewed-changes"  # a verify run's outcome
 RECHECKED = "re-checked"
 UNREVIEWED = "unreviewed"
 UNCOVERED = "uncovered"
+# The temporary roots a Reviewer may spell in an absolute finding path: the exported
+# commit, and the Specialist's snapshot of it.
+_EXPORT_ROOT = re.compile(r"^.*?/booley-(?:review-[^/]+/checkout|specialist-ro-[^/]+/workspace)/")
 
 
 @dataclass(frozen=True)
@@ -155,7 +159,7 @@ def run_outcome(results: Collection[ReviewResult]) -> str:
 def exit_code_of(outcome: str) -> int:
     """0 when nothing is open, 2 when a review errored.
 
-    1 when a finding is open or a fix commit changed a file no review read.
+    1 when a finding is open or a fix commit changed a covered file no review read.
     """
     return {ERROR: 2, OPEN: 1, UNREVIEWED_CHANGES: 1}.get(outcome, 0)
 
@@ -166,17 +170,14 @@ def _since_discovery(
     """Each path of *changed*, sorted, with how the verify run read it.
 
     *findings* holds the files of the re-checked findings as the Reviewer wrote them: with
-    ``./``, backslashes, or absolute inside an export that no longer exists (so an absolute
-    path names the longest known path it ends with). Any other file of *covered* (the
+    ``./``, backslashes, or absolute inside an export that no longer exists. An absolute
+    path outside such an export names no changed file. Any other file of *covered* (the
     Declared Reviews' files) is unreviewed.
     """
-    known = {*changed, *covered}
-    rechecked: set[str] = set()
-    for written in findings:
-        path = str(PurePosixPath(written.replace("\\", "/")))
-        if path.startswith("/") or path[1:3] == ":/":
-            path = max((k for k in known if path.endswith(f"/{k}")), key=len, default=path)
-        rechecked.add(path)
+    rechecked = {
+        _EXPORT_ROOT.sub("", str(PurePosixPath(written.replace("\\", "/"))))
+        for written in findings
+    }
 
     def mark(path: str) -> str:
         if path in rechecked:

@@ -841,11 +841,15 @@ def test_verify_names_the_files_fix_commits_changed_that_no_review_read(
 
 @pytest.mark.parametrize(
     "written",
-    ["/gone/export/rtl/a.sv", "C:\\\\gone\\\\export\\\\rtl\\\\a.sv", "rtl\\\\a.sv"],
+    [
+        "/gone/booley-review-x1/checkout/rtl/a.sv",
+        "C:\\gone\\booley-specialist-ro-x1\\workspace\\rtl\\a.sv",
+        "rtl\\a.sv",
+    ],
     ids=["absolute", "windows-absolute", "backslashes"],
 )
 def test_a_finding_file_counts_only_for_the_path_it_names(written: str) -> None:
-    """#7925: the Reviewer's spelling is re-checked; a shorter path it ends with is not."""
+    """#7925: the Reviewer's spelling is re-checked; no other path it ends with or in is."""
     row = {"file": written, "status": "current"}
     discovery = {"commit": "a" * 40, "run_id": "1", "reviews": [{"introduced": [row]}]}
     facts = VerifyFacts(
@@ -860,14 +864,15 @@ def test_a_finding_file_counts_only_for_the_path_it_names(written: str) -> None:
         "",
         (),
         (),
-        since_discovery=("a.sv", "rtl/a.sv"),
-        covered=frozenset({"a.sv", "rtl/a.sv"}),
+        since_discovery=("a.sv", "checkout/rtl/a.sv", "rtl/a.sv"),
+        covered=frozenset({"a.sv", "checkout/rtl/a.sv", "rtl/a.sv"}),
     )
 
     document = verify_document(facts)
 
     assert document["since_discovery"] == [
         {"path": "a.sv", "read": "unreviewed"},
+        {"path": "checkout/rtl/a.sv", "read": "unreviewed"},
         {"path": "rtl/a.sv", "read": "re-checked"},
     ]
     assert document["outcome"] == "unreviewed-changes"

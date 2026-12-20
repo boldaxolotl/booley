@@ -42,13 +42,13 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
   What remains open is reported to the human.
 - **Reviewed Commit:** the commit whose latest Review Run against the default
   Base, discovery or verify, leaves nothing open at or above `resolve` and had
-  no failed review. A verify run also needs every changed file a Declared Review
-  covers to have been read; otherwise a new loop on the fix commit is the user's
-  call. A run in which no review ran (no Declared Review, or none
-  has a changed file since the Base) never makes a Reviewed Commit, because
-  nothing was read; it is stored and `booley review` exits 0. An earlier run
-  never decides: discovery is not reproducible, so a later open run outweighs
-  an earlier clean one. A run with a
+  no failed review. A verify run must also record the files changed since the
+  discovery commit and have re-checked each one a Declared Review covers;
+  otherwise a new loop on the fix commit is the user's call. A run in which no
+  review ran (no Declared Review, or none has a changed file since the Base)
+  never makes a Reviewed Commit, because nothing was read; it is stored and
+  `booley review` exits 0. An earlier run never decides: discovery is not
+  reproducible, so a later open run outweighs an earlier clean one. A run with a
   requested Base (`--base`, or the MCP `base` argument) is stored and reported
   but never decides, since the Base is a scope choice; so a commit with no
   default Base cannot become a Reviewed Commit. It records what happened on

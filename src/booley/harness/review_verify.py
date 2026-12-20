@@ -6,8 +6,9 @@ the Reviewer only judges each open finding fixed, waived or still open. The resu
 as a verify Review Run that links to its discovery run. ``--status`` reads the stored runs.
 
 Exit status: 0 when nothing is open (verify) or the commit is Reviewed (status), 1 when a
-finding is open, the fix commits changed a file no review read, or the commit is not
-Reviewed, 2 when a Reviewer run failed or the command was refused (nothing is stored for a refusal).
+finding is open, the fix commits changed a covered file no review read, or the commit is not
+Reviewed, 2 when a Reviewer run failed or the command was refused (nothing is stored for a
+refusal).
 """
 
 from __future__ import annotations

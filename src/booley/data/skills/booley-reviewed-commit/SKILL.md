@@ -35,8 +35,9 @@ a linked worktree, pass its root as `work_dir`.
 4. **Commit the fixes and run verify once.** Keep the fix commits to what the
    findings need. Call `booley_review` with `verify` set and `waive` listing
    each waiver. On `Not Reviewed: fix commits changed files no review read`,
-   name those files to the user and stop: never run discovery again on your
-   own. A new reviewed-commit loop on the fix commit is the user's call.
+   name those files, and any finding still open, to the user and stop: never
+   run discovery again on your own. A new reviewed-commit loop on the fix
+   commit is the user's call.
 5. **Measure, when asked.** When the user also asked for a measured commit,
    run `booley measure` on the final commit (the `booley_measure` MCP tool).
    A commit the measurement forces after verify is not reviewed: say so in
