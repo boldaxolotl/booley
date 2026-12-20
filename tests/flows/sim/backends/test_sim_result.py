@@ -158,6 +158,22 @@ class TestHarnessInfraLines:
     """F-30: Booley's own ERROR: markers are not DUT assertion failures."""
 
     @pytest.mark.parametrize(
+        ("output", "reason"),
+        [
+            (
+                f"ERROR: no Vtop binary\n{sr.format_infra_error('no Vtop binary')}\n",
+                "no Vtop binary",
+            ),
+            # A marker with an empty reason is still a marker.
+            ("[SIM_INFRA_ERROR]\n", ""),
+            ("ERROR: reference mismatch at vector 12\n", None),
+        ],
+        ids=["reason", "empty-reason", "no-marker"],
+    )
+    def test_infra_error_reason_reads_back_the_marker(self, output, reason):
+        assert sr.infra_error_reason(output) == reason
+
+    @pytest.mark.parametrize(
         "line",
         [
             "ERROR: Verilator elaboration failed (rc=2)",

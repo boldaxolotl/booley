@@ -82,7 +82,6 @@ from booley.flows.plan import FlowPlan, WorkUnitPlan, normalize_plan_path, stabl
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.flows.run_log import persist_run_log
 from booley.flows.sim.execution import (
-    SIM_INFRA_ERROR_PREFIX,
     STATE_OK,
     TIMEOUT_ACTIVE_DETAIL,
     VERDICT_FAIL,
@@ -95,8 +94,8 @@ from booley.flows.sim.execution import (
     SimulationExecution,
     SimulationLaunch,
     SimulationOptions,
-    has_infra_error,
     has_simulation_timeout,
+    infra_error_reason,
     literal_run_cwd_problem,
     parse_results_line,
     resolve_pre_sim_build_access,
@@ -250,14 +249,11 @@ def _infra_failure_reason(proc: SubprocessResult) -> str:
     first and treat a non-empty answer as "no observation" (SETUP-F-41).
     """
     combined = proc.stdout + proc.stderr
-    if not has_infra_error(combined):
+    if (reason := infra_error_reason(combined)) is None:
         # A declared copyto input the TB could not open is the same "no
         # observation" the Simulation Flow classifies as infrastructure.
         return unstaged_runtime_input_diagnostic(combined)
-    for line in combined.splitlines():
-        if SIM_INFRA_ERROR_PREFIX in line:
-            return line.split(SIM_INFRA_ERROR_PREFIX, 1)[1].strip()
-    return "simulation harness failure"  # pragma: no cover - marker without a line
+    return reason
 
 
 # Marker files (under the build dir) record the edalize binary dir relative to
@@ -426,6 +422,11 @@ class MutationTestRun:
     oom_kill: str = ""
     #: Unit was not launched because an earlier unit already conclusively detected the Mutant.
     not_run: bool = False
+
+    @functools.cached_property
+    def cocotb_results(self) -> CocotbResults | None:
+        """The cocotb results line of ``output``; ``None`` when absent or malformed."""
+        return parse_results_line(self.output)
 
 
 @dataclass(frozen=True)
@@ -1503,7 +1504,51 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     # ------------------------------------------------------------------
 
     def _run_campaign(self, plan: MutationRunPlan) -> EndpointOutcome:
+        """Run the campaign, keeping the staged logs of a run that does not publish."""
+        staging = self._campaign_staging(plan)
+        try:
+            return self._campaign_outcome(plan)
+        finally:
+            self._keep_unpublished_logs(staging)
+
+    def _campaign_staging(self, plan: MutationRunPlan) -> Path | None:
+        """The folder a report-directory run publishes its campaign from, else ``None``."""
+        invocation_dir = self.reserve_invocation_dir() if plan.report_dir else None
+        return None if invocation_dir is None else invocation_dir / ".campaign.tmp"
+
+    def _keep_unpublished_logs(self, staging: Path | None) -> None:
+        """Move an unpublished campaign's logs to the runtime workspace.
+
+        A failed move is logged and leaves the staging folder, the only complete copy.
+        """
+        if staging is None or not staging.exists():
+            return
+        try:
+            if (staging / "baseline.log").is_file():
+                make_directories(workspace.baseline_log_path().parent)
+                shutil.move(staging / "baseline.log", workspace.baseline_log_path())
+            if (staging / "mutant-logs").is_dir():
+                self._reset_mutant_logs()
+                # Merge: a folder the reset could not remove must not nest this one.
+                shutil.copytree(
+                    staging / "mutant-logs", workspace.mutant_logs_dir(), dirs_exist_ok=True
+                )
+        except OSError as exc:
+            logger.warning(
+                "failed to move unpublished campaign logs from %s to %s: %s; keeping them in %s",
+                staging,
+                workspace.workspace_dir(),
+                exc,
+                staging,
+            )
+            return
+        shutil.rmtree(staging, ignore_errors=True)
+
+    def _campaign_outcome(self, plan: MutationRunPlan) -> EndpointOutcome:
         """Generate the Mutants, build and run the baseline, then sweep every Mutant."""
+        # An earlier run's baseline log must not pass for this run's.
+        with contextlib.suppress(OSError):
+            workspace.baseline_log_path().unlink(missing_ok=True)
         # A smaller --count than the last run must not leave its extra builds behind.
         shutil.rmtree(workspace.builds_dir(), ignore_errors=True)
         self._builds = {}
@@ -1728,26 +1773,30 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         cpp, version = self._baseline_verilator_build(plan.work_dir, build_path)
         runs = self._run_target_test_suite(plan.target, plan.work_dir, build_path)
         output = self._suite_output(runs)
+        staging = self._campaign_staging(plan)
         persist_run_log(
-            workspace.baseline_log_path(),
+            workspace.baseline_log_path() if staging is None else staging / "baseline.log",
             output,
             root=self.args.work_dir,
             max_bytes=_MUTANT_LOG_MAX_BYTES,
         )
         paths = self._baseline_project_paths()
         output = paths.project_text(output)
-        inconclusive = self._suite_inconclusive_reason(runs)
+        verdicts = [self._classify_mutation_run(run, timeout_is_inconclusive=True) for run in runs]
+        inconclusive = next((v.inconclusive_reason for v in verdicts if v.inconclusive_reason), "")
         if inconclusive:
             return _error_outcome(
                 "baseline",
-                "; ".join(self._baseline_problems(runs)),
+                "; ".join(self._baseline_problems(runs, verdicts)),
                 report_text=f"mutation baseline was inconclusive: {paths.project_text(inconclusive)}\n"
                 + tail(output, 50),
             )
-        if not self._baseline_suite_passed(runs):
+        if not all_campaign_results_match(
+            runs, lambda run: run.process is not None and run.process.returncode == 0
+        ):
             return _error_outcome(
                 "baseline",
-                "; ".join(self._baseline_problems(runs)),
+                "; ".join(self._baseline_problems(runs, verdicts)),
                 report_text="mutation baseline failed on pristine source\n" + tail(output, 50),
             )
         time_limits = {
@@ -2351,15 +2400,6 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         return "\n".join(f"===== {run.test_name} =====\n{run.output or run.error}" for run in runs)
 
     @staticmethod
-    def _suite_inconclusive_reason(runs: list[MutationTestRun]) -> str:
-        """Reject outcomes that cannot establish pass or fail for every test."""
-        for run in runs:
-            verdict = MutationFlow._classify_mutation_run(run, timeout_is_inconclusive=True)
-            if verdict.inconclusive_reason:
-                return verdict.inconclusive_reason
-        return ""
-
-    @staticmethod
     def _classify_mutation_run(
         run: MutationTestRun, *, timeout_is_inconclusive: bool
     ) -> VariantSuiteVerdict:
@@ -2369,7 +2409,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         if early is not None:
             return early
         assert run.process is not None
-        parsed = parse_results_line(run.output)
+        parsed = run.cocotb_results
         if parsed is not None:
             return MutationFlow._classify_cocotb_run(run.test_name, run.process.returncode, parsed)
         if run.requires_cocotb_results:
@@ -2384,7 +2424,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     @staticmethod
     def _timed_out_test_name(run: MutationTestRun) -> str:
         """Name the cocotb test running at the timeout, else the campaign unit."""
-        parsed = parse_results_line(run.output) if run.requires_cocotb_results else None
+        parsed = run.cocotb_results if run.requires_cocotb_results else None
         return next(
             (
                 test.name
@@ -2468,38 +2508,21 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         return replace(verdict, detecting_run=run)
 
     @staticmethod
-    def _baseline_run_passed(run: MutationTestRun) -> bool:
-        """One baseline run completed successfully."""
-        return (
-            not run.timed_out
-            and not run.error
-            and run.process is not None
-            and not _infra_failure_reason(run.process)
-            and run.process.returncode == 0
-        )
-
-    @staticmethod
-    def _baseline_suite_passed(runs: list[MutationTestRun]) -> bool:
-        """A baseline passes only when every Target test completes successfully."""
-        return all_campaign_results_match(runs, MutationFlow._baseline_run_passed)
-
-    @staticmethod
-    def _baseline_problems(runs: list[MutationTestRun]) -> list[str]:
+    def _baseline_problems(
+        runs: list[MutationTestRun], verdicts: list[VariantSuiteVerdict]
+    ) -> list[str]:
         """Each failing or inconclusive baseline test, in run order, for the ``RESULT:`` line.
 
-        A cocotb run is a batch of tests, so its failing tests come from the parsed
-        results line; any other run is one test.
+        *verdicts* holds each run's classification.  A cocotb run is a batch of tests, so its
+        failing tests come from the parsed results line; any other run is one test.
         """
         problems: list[str] = []
-        for run in runs:
-            inconclusive = MutationFlow._classify_mutation_run(
-                run, timeout_is_inconclusive=True
-            ).inconclusive_reason
-            if inconclusive:
+        for run, verdict in zip(runs, verdicts, strict=True):
+            if inconclusive := verdict.inconclusive_reason:
                 why = " ".join(inconclusive.removeprefix(f"{run.test_name}: ").split())
                 problems.append(f"test '{run.test_name}' inconclusive: {why}")
-            elif not MutationFlow._baseline_run_passed(run):
-                parsed = parse_results_line(run.output)
+            elif run.process is not None and run.process.returncode != 0:
+                parsed = run.cocotb_results
                 failed = [
                     test.name
                     for test in (parsed.tests if parsed is not None else ())
@@ -2508,14 +2531,24 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 problems.extend(f"test '{name}' failed on pristine source" for name in failed)
         return problems
 
-    def _persist_mutant_log(self, index: int, output: str) -> str:
-        """Write one isolated variant's simulator output."""
-        return persist_run_log(
-            workspace.mutant_logs_dir() / f"mutant_{index}.log",
-            output,
-            root=self.args.work_dir,
-            max_bytes=_MUTANT_LOG_MAX_BYTES,
+    def _persist_mutant_log(self, plan: MutationRunPlan, index: int, output: str) -> str:
+        """Write one Mutant's simulator output; return the log path the report cites.
+
+        A report-directory run writes into the campaign staging folder and cites where
+        publication puts the log.
+        """
+        name = f"mutant_{index}.log"
+        staging = self._campaign_staging(plan)
+        folder = workspace.mutant_logs_dir() if staging is None else staging / "mutant-logs"
+        written = persist_run_log(
+            folder / name, output, root=self.args.work_dir, max_bytes=_MUTANT_LOG_MAX_BYTES
         )
+        if staging is None:
+            return written
+        if not (folder / name).is_file():
+            return ""
+        published = staging.with_name("campaign") / "mutant-logs" / name
+        return posix_relpath(published, plan.work_dir)
 
     def _reset_mutant_logs(self) -> None:
         """Drop the previous sweep's mutant logs before this one writes any.
@@ -2661,7 +2694,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 index=spec.index,
                 inconclusive_reason=f"build: {oom_kill}",
                 sim_output_snippet=f"sim outcome inconclusive: build: {oom_kill}",
-                log_path=self._persist_mutant_log(spec.index, elab.output),
+                log_path=self._persist_mutant_log(plan, spec.index, elab.output),
                 built=False,
             )
         if not elab.passed:
@@ -2687,7 +2720,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             inconclusive_reason=verdict.inconclusive_reason,
             detected=verdict.detected,
             sim_output_snippet=snippet,
-            log_path=self._persist_mutant_log(spec.index, combined),
+            log_path=self._persist_mutant_log(plan, spec.index, combined),
             first_killing_test=verdict.first_killing_test,
             timed_out=verdict.timed_out,
         )
@@ -2833,8 +2866,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     def _attach_campaign_artifacts(
         self, plan: MutationRunPlan, inputs: RunResultInputs, detail: dict[str, Any]
     ) -> None:
-        invocation_dir = self.reserve_invocation_dir() if plan.report_dir else None
-        if invocation_dir is None:
+        staging_dir = self._campaign_staging(plan)
+        if staging_dir is None:
             variant_root = workspace.variants_dir()
             shutil.rmtree(variant_root, ignore_errors=True)
             variants = inputs.variants.write_variants(variant_root)
@@ -2843,17 +2876,15 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             self._attach_failed_build_artifacts(plan, inputs.failed_builds_dir, detail)
             return
 
-        staging_dir = invocation_dir / ".campaign.tmp"
-        campaign_dir = invocation_dir / "campaign"
-        staging_dir.mkdir()
+        campaign_dir = staging_dir.with_name("campaign")
+        make_directories(staging_dir)
         variants = inputs.variants.write_variants(staging_dir / "variants")
         specs_path = staging_dir / "mutation-specs.md"
         specs_path.write_text(generate_specs_markdown(inputs.summary.specs), encoding="utf-8")
-        files = self._stage_campaign_files(plan, inputs, staging_dir, campaign_dir, variants)
+        files = self._stage_campaign_files(plan, inputs, staging_dir, variants)
         self._write_campaign_manifest(plan, inputs, staging_dir, **files)
         replace_file(staging_dir, campaign_dir)
         detail["variant_files"] = self._variant_detail(variants, staging_dir, campaign_dir)
-        detail["classified"] = inputs.summary.classify()
         self._attach_campaign_directories(detail, campaign_dir)
         _artifacts.merge_artifacts(
             detail,
@@ -2871,20 +2902,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         plan: MutationRunPlan,
         inputs: RunResultInputs,
         staging_dir: Path,
-        campaign_dir: Path,
         variants: dict[int, Path],
     ) -> dict[str, Path | None]:
         if plan.source_size_budget:
             (staging_dir / "source-size-budget.json").write_text(
                 json.dumps(plan.source_size_budget, indent=2), encoding="utf-8"
             )
-        baseline_log = self._copy_campaign_file(
-            workspace.baseline_log_path(), staging_dir / "baseline.log"
-        )
-        mutant_logs = self._copy_campaign_dir(
-            workspace.mutant_logs_dir(), staging_dir / "mutant-logs"
-        )
-        self._retarget_log_paths(inputs.summary, mutant_logs, campaign_dir, plan.work_dir)
         links = {index: posix_relpath(path, staging_dir) for index, path in variants.items()}
         (staging_dir / "mutation-results.md").write_text(
             generate_results_markdown(
@@ -2897,20 +2920,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             ),
             encoding="utf-8",
         )
-        return {"baseline_log": baseline_log, "mutant_log_dir": mutant_logs}
-
-    @staticmethod
-    def _retarget_log_paths(
-        summary: MutationSummary, log_dir: Path | None, campaign_dir: Path, work_dir: Path
-    ) -> None:
-        if log_dir is None:
-            return
-        for result in summary.results:
-            staged = log_dir / Path(result.log_path).name if result.log_path else None
-            if staged is not None and staged.is_file():
-                result.log_path = posix_relpath(
-                    campaign_dir / "mutant-logs" / staged.name, work_dir
-                )
+        baseline_log = staging_dir / "baseline.log"
+        mutant_logs = staging_dir / "mutant-logs"
+        return {
+            "baseline_log": baseline_log if baseline_log.is_file() else None,
+            "mutant_log_dir": mutant_logs if mutant_logs.is_dir() else None,
+        }
 
     def _write_campaign_manifest(
         self,
@@ -2923,22 +2938,6 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         temporary = staging_dir / ".manifest.json.tmp"
         temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         replace_file(temporary, staging_dir / "manifest.json")
-
-    @staticmethod
-    def _copy_campaign_file(source: Path, destination: Path) -> Path | None:
-        if not source.is_file():
-            return None
-        make_directories(destination.parent)
-        shutil.copy2(source, destination)
-        return destination
-
-    @staticmethod
-    def _copy_campaign_dir(source: Path, destination: Path) -> Path | None:
-        if not source.is_dir():
-            return None
-        make_directories(destination.parent)
-        shutil.copytree(source, destination)
-        return destination
 
     def _campaign_manifest(
         self,
