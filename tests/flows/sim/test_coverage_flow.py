@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shlex
@@ -11,6 +12,7 @@ import pytest
 
 from booley.core.directories import safe_rmtree
 from booley.flows.progress_lifecycle import abort_open_progress
+from booley.flows.sim.coverage_analysis_input import coverage_sources
 from booley.flows.sim.coverage_reference import (
     REFERENCE_SCHEMA,
     open_coverage_record_reference_query,
@@ -2172,3 +2174,109 @@ def test_coverage_progress_rejects_inconsistent_terminal_phase(tmp_path):
 
     with pytest.raises(ValueError, match="complete and phase disagree"):
         progress.checkpoint(phase="complete")
+
+
+def _drift_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A coverage Project with an RTL source, a testbench source and a dependency core."""
+    _coverage_project(root, monkeypatch)
+    (root / "tb").mkdir()
+    (root / "tb/check.sv").write_bytes(b"module check; endmodule\n")
+    (root / "dep.sv").write_bytes(b"module dep; endmodule\n")
+    (root / "dep.core").write_bytes(
+        b"CAPI=2:\nname: acme:demo:dep:1\nfilesets:\n  rtl:\n"
+        b"    files: [dep.sv]\n    file_type: systemVerilogSource\n"
+        b"targets:\n  default:\n    filesets: [rtl]\n"
+    )
+    core = root / "counter.core"
+    text = core.read_text(encoding="utf-8").replace(
+        "file_type: systemVerilogSource\n",
+        "file_type: systemVerilogSource\n    depend: ['acme:demo:dep:1']\n"
+        "  tb:\n    files: [tb/check.sv: {tags: [tb]}]\n"
+        "    file_type: systemVerilogSource\n",
+        1,
+    )
+    core.write_text(text.replace("filesets: [rtl]", "filesets: [rtl, tb]"), encoding="utf-8")
+
+
+def _append_comment(path: Path) -> None:
+    mark = b"# edited\n" if path.suffix == ".core" else b"// edited\n"
+    path.write_bytes(path.read_bytes() + mark)
+
+
+@pytest.mark.parametrize(
+    ("edited", "verdict", "exit_code"),
+    [
+        pytest.param("rtl/counter.sv", "pass", 0, id="rtl-pass"),
+        pytest.param("tb/check.sv", "fail", 1, id="testbench-fail"),
+    ],
+)
+def test_source_edited_while_simulating_keeps_the_coverage_record(
+    tmp_path, monkeypatch, edited, verdict, exit_code
+):
+    _drift_project(tmp_path, monkeypatch)
+    original = (tmp_path / edited).read_bytes()
+
+    class EditWhileRunning(NativeExecution):
+        def run(self, request):
+            if not self.runs:
+                _append_comment(tmp_path / edited)
+            return super().run(request)
+
+    execution = EditWhileRunning(verdict=verdict)
+    result = _coverage(tmp_path, execution)
+
+    assert result.exit_code == exit_code, result.outcome.report_text
+    assert execution.runs
+    (manifest,) = (tmp_path / "reports").rglob("coverage-record/coverage.json")
+    with open_coverage_record_reference_query(
+        tmp_path / "reports/sim/1/targets/sim_0/coverage.json"
+    ) as resolved:
+        metadata = resolved.query.metadata
+    closure = {
+        item["path"]: item["sha256"]
+        for category in ("rtl", "testbench")
+        for item in json.loads(manifest.read_text(encoding="utf-8"))["source_closure"][category]
+    }
+    assert closure[edited] == "sha256:" + hashlib.sha256(original).hexdigest()
+    assert coverage_sources(metadata, tmp_path) is None
+    (tmp_path / edited).write_bytes(original)
+    assert coverage_sources(metadata, tmp_path) is not None
+
+
+@pytest.mark.parametrize(
+    ("when", "edited", "builds"),
+    [
+        pytest.param("queue", "rtl/counter.sv", 0, id="queue-rtl"),
+        pytest.param("compile", "rtl/counter.sv", 1, id="compile-rtl"),
+        pytest.param("compile", "counter.core", 1, id="compile-core"),
+        pytest.param("compile", "dep.core", 1, id="compile-dep-core"),
+    ],
+)
+def test_source_edited_before_compile_refuses_the_run(tmp_path, monkeypatch, when, edited, builds):
+    _drift_project(tmp_path, monkeypatch)
+    queued: list[str] = []
+
+    class EditWhileCompiling(NativeExecution):
+        def build(self, request):
+            if when == "compile":
+                _append_comment(tmp_path / edited)
+            return super().build(request)
+
+    def edit_in_queue(boundary: str) -> None:
+        if when == "queue" and boundary == "before:simulation_attempt" and not queued:
+            queued.append(boundary)
+            _append_comment(tmp_path / edited)
+
+    execution = EditWhileCompiling()
+    result = _coverage(tmp_path, execution, checkpoint=edit_in_queue)
+
+    assert result.exit_code == 2, result.outcome.report_text
+    assert execution.runs == [] and execution.builds == builds
+    assert not list((tmp_path / "reports").rglob("coverage-record/coverage.json"))
+    detail = result.outcome.detail["targets"]["sim_0"]
+    assert detail["changed_source"] == edited
+    assert (detail["simulation"], detail["passed"]) == ("not_run", None)
+    assert detail["collection"] == "infrastructure_error"
+    kind = "Target definition" if edited.endswith(".core") else "source"
+    assert detail["error"].startswith(f"Coverage {kind} changed after Preflight")
+    assert "Rerun" in detail["error"]

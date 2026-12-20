@@ -20,7 +20,7 @@ from . import faults
 from .coverage_invocation import CoverageTargetPlan
 from .coverage_json import FrozenJson, coverage_mapping_document, freeze_coverage_mapping
 from .coverage_policy import coverage_metrics, evaluate_coverage_record, threshold_number
-from .coverage_provenance import coverage_digest, validate_coverage_sources
+from .coverage_provenance import coverage_digest
 from .coverage_record import (
     CoverageCollector,
     CoverageFinding,
@@ -285,10 +285,8 @@ def _execute_coverage_transaction(
         coverage_record_published = True
 
     try:
-        validate_coverage_sources(plan)
         _start_target(root)
         result = collect(replace(request, artifact_root=root), execution)
-        validate_coverage_sources(plan)
         coverage_record = _evaluate(
             plan, _coverage_record(plan, result, run_provenance=run_provenance)
         )

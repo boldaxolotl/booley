@@ -813,6 +813,29 @@ def _mutate_resumed_build_for_scenario(sim_json: Path, scenario: str) -> None:
         br_path.write_text(json.dumps(br_doc), encoding="utf-8")
 
 
+@pytest.mark.parametrize("edited", ["rtl/counter.sv", "counter.core"], ids=["rtl", "core"])
+def test_flagged_coverage_resume_refuses_sources_changed_since_its_build(
+    tmp_path, monkeypatch, edited
+):
+    _setup_flagged_project(tmp_path, monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(tmp_path, _StopAfterRuns(1), test=("reset", "wrap"))
+    sim_json = _sim_json(tmp_path)
+    mark = b"# edited\n" if edited.endswith(".core") else b"// edited\n"
+    (tmp_path / edited).write_bytes((tmp_path / edited).read_bytes() + mark)
+    frozen = sim_json.read_bytes()
+
+    execution = NativeExecution()
+    resumed = _coverage(tmp_path, execution, resume_from=sim_json)
+
+    assert resumed.exit_code == 2, resumed.outcome.report_text
+    assert "Target recipe" in resumed.outcome.report_text
+    assert "booley flow sim --target sim_0" in resumed.outcome.report_text
+    assert execution.builds == 0 and execution.runs == []
+    assert sim_json.read_bytes() == frozen
+    assert not list((tmp_path / "reports").rglob("coverage-record/coverage.json"))
+
+
 @pytest.mark.parametrize(
     ("scenario", "expected_error"),
     [
