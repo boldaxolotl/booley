@@ -8,11 +8,14 @@ names a retired client or omits the T3 Code relay.
 
 import html
 import importlib.util
+import json
 import re
 from pathlib import Path
 
+import pytest
+
 from booley.runtime.docs_links import SITE_URL
-from tests.docs.test_links import _destination_failure, _repository_path
+from tests.docs.test_links import _destination_failure, _markdown_anchors, _repository_path
 
 ROOT = Path(__file__).resolve().parent.parent
 WEBSITE = ROOT / "website"
@@ -255,13 +258,62 @@ def test_site_workflow_runs_when_a_published_doc_changes():
         assert not uncovered, f"pages.yml {event} paths miss {uncovered}"
 
 
-def test_goal_mode_url_redirects_to_the_metric_driven_development_guide():
-    """The retired /docs/goal-mode/ URL still resolves: a static page sends readers to the guide."""
+@pytest.mark.parametrize(
+    ("slug", "file", "default", "expected"),
+    [
+        ("goal-mode", "METRIC-DRIVEN-DEVELOPMENT.md", "../metric-driven-development/", {}),
+        (
+            "features",
+            None,
+            "../../",
+            {
+                "#windows-support": "../install/#windows-support",
+                "#job-admission": "../config/#jobs--concurrency-jobs",
+                "#independent-specialists": "../flow-reference/#specialists",
+            },
+        ),
+        (
+            "specialists",
+            "FLOW_REFERENCE.md",
+            "../flow-reference/#specialists",
+            {
+                "#running-a-specialist": "../flow-reference/#running-a-specialist",
+                "#configuring-specialists": "../flow-reference/#configuring-specialists",
+            },
+        ),
+        (
+            "worktrees",
+            "USAGE.md",
+            "../usage/#worktrees",
+            {
+                "#preparing-a-worktree": "../usage/#preparing-a-worktree",
+                "#removing-a-worktree": "../usage/#removing-a-worktree",
+            },
+        ),
+    ],
+    ids=["goal-mode", "features", "specialists", "worktrees"],
+)
+def test_retired_doc_url_redirects_to_its_new_home(slug, file, default, expected):
+    """A retired /docs/<slug>/ URL still resolves, and an old heading link lands on that heading."""
     from booley.runtime.docs_links import SITE_DOCS, docs_url
 
-    redirect = (WEBSITE / "docs/docs/goal-mode/index.html").read_text(encoding="utf-8")
-    assert '<meta http-equiv="refresh" content="0; url=../metric-driven-development/">' in redirect
-    canonical = docs_url("METRIC-DRIVEN-DEVELOPMENT.md")
+    redirect = (WEBSITE / f"docs/docs/{slug}/index.html").read_text(encoding="utf-8")
+    assert f'<meta http-equiv="refresh" content="0; url={default}">' in redirect
+    canonical = docs_url(file) if file else SITE_URL
     assert f'<link rel="canonical" href="{canonical}">' in redirect
-    assert "metric-driven-development" in {doc.slug for doc in SITE_DOCS}
-    assert "goal-mode" not in {doc.slug for doc in SITE_DOCS}
+    assert slug not in {doc.slug for doc in SITE_DOCS}
+    script = re.search(
+        r'const moved = (\{.*?\});\s*location\.replace\(moved\[location\.hash\] \|\| "([^"]+)"\)',
+        redirect,
+        re.S,
+    )
+    moved = json.loads(script.group(1)) if script else {}
+    assert moved == expected
+    assert script is None or script.group(2) == default
+    docs = {doc.slug: doc for doc in SITE_DOCS}
+    for target in (default, *moved.values()):
+        page, _, anchor = target.partition("#")
+        if page == "../../":
+            continue  # the home page
+        doc = docs[page.removeprefix("../").strip("/")]
+        assert not anchor or anchor in _markdown_anchors(ROOT / doc.path), target

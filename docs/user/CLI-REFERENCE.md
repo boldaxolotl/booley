@@ -105,7 +105,7 @@ booley worktree prepare [PATH]           # give a worktree made with Git or Bool
 ```
 
 Run it in a container terminal. What it creates, checks, and keeps is in
-[Worktrees](WORKTREES.md).
+[Worktrees](USAGE.md#worktrees).
 
 ### Run a Flow or a Specialist · container
 
@@ -121,7 +121,7 @@ booley specialist reviewer --recheck <evidence.json> --waive <finding-id> "<reas
 
 Targets, options, exit codes, and results are in
 [Running Flows](FLOW_REFERENCE.md). Specialists are in
-[Specialists](SPECIALISTS.md), [Reviewer](REVIEWER.md), and
+[Specialists](FLOW_REFERENCE.md#specialists), [Reviewer](REVIEWER.md), and
 [Analyzing a Coverage Record](COVERAGE.md#analyzing-a-coverage-record). `booley cheat --flows`
 and `booley cheat --specialists` print both lists with their main options.
 
