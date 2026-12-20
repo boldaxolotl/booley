@@ -267,8 +267,20 @@ def test_prepare_warns_when_a_root_guidance_link_cannot_be_made(project: Path, c
 
     assert _prepare(worktree) == 0
 
-    assert "WARNING: root guidance links not created:" in capsys.readouterr().err
+    assert "WARNING: root guidance file kept: CLAUDE.md differs" in capsys.readouterr().err
     assert (worktree / "CLAUDE.md").read_text(encoding="utf-8") == "tracked, differs\n"
+
+
+def test_prepare_warns_when_the_git_exclude_cannot_be_written(project: Path, capsys) -> None:
+    _write(project / ".booley" / "config" / "AGENTS.md", "# Guidance\n")
+    worktree = _git_worktree(project, "t3-exclude")
+    exclude = project / ".git" / "info" / "exclude"
+    exclude.unlink(missing_ok=True)
+    exclude.mkdir(parents=True)
+
+    assert _prepare(worktree) == 0
+
+    assert "WARNING: root guidance links not created:" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("git_repository", [False, True], ids=["plain-folder", "git-repository"])

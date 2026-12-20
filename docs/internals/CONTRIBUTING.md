@@ -124,13 +124,14 @@ Booley Flow with its own verdict shape, not a `lint` EDA tool; **Jasper
 Superlint** could fit under `lint`. CDC/RDC apps (SpyGlass CDC, Questa CDC)
 also need their own Flow.
 
-Booley never distributes proprietary code: an integration drives the EDA
-tool's own CLI inside the Sandbox. Booley doesn't trust Project configuration
-with host access, so a commercial integration needs a reviewed, built-in
-provisioning and licensing policy like Vivado's: a host-owned
-[EDA Installation Registration](../GLOSSARY.md#configuration), a
-[Project Grant](../GLOSSARY.md#configuration), and one fixed read-only mount
-point (Vivado's is `/opt/booley-eda/vivado`). Only the host source path the
+Booley never distributes proprietary code: an integration drives the EDA tool's
+own CLI inside the Sandbox. Booley doesn't trust Project configuration with
+host access: it cannot supply host paths, commands, mounts, or arbitrary
+environment values. So a commercial integration needs a reviewed, built-in
+provisioning and licensing policy like Vivado's: a host-owned [EDA Installation
+Registration](../GLOSSARY.md#configuration), a [Project
+Grant](../GLOSSARY.md#configuration), and one fixed read-only mount point
+(Vivado's is `/opt/booley-eda/vivado`). Only the host source path the
 administrator registers may vary.
 
 ### How a port works: two moving parts

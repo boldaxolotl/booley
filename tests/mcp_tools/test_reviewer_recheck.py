@@ -22,7 +22,7 @@ from booley.core.booley_dir import BooleyPaths
 from booley.core.models import AgentCallParams
 from booley.mcp._endpoint_dispatch import params_to_argv
 from booley.mcp.base import McpToolResult
-from booley.runtime.agents import model_unavailable_error
+from booley.runtime.agents._policy import model_unavailable_error
 from booley.specialists.reviewer import ReviewerSpecialist
 from tests.adapter_call_support import adapter_call
 from tests.agent_call_fake import install_agent
@@ -1127,7 +1127,7 @@ def test_developer_agent_supplied_severity_is_rejected() -> None:
 def test_reviewer_and_recheck_pass_configured_codex_effort(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime.agents import set_backend_config
+    from booley.runtime.agents._composition import set_backend_config
 
     (project / ".booley" / "config").mkdir(parents=True, exist_ok=True)
     (project / ".booley" / "config" / "booley.toml").write_bytes(

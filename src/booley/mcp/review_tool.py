@@ -56,7 +56,11 @@ def review_tool_def() -> dict[str, Any]:
                     "description": "The commit to review (default: HEAD); uncommitted work "
                     "is never reviewed.",
                 },
-                "base": {"type": "string", "description": "Compare with this commit."},
+                "base": {
+                    "type": "string",
+                    "description": "Compare with this commit; the run is stored but never "
+                    "makes a Reviewed Commit.",
+                },
                 "target": {
                     "type": "string",
                     "description": "Review only this Target's reviews; the run is printed "

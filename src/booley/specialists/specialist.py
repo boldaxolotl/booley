@@ -96,9 +96,10 @@ class Specialist(McpTool):
     Subclasses implement ``_add_agent_args``, ``_build_prompt``, and
     ``_interpret_output``. The base handles model selection, agent invocation,
     and transcript capture. Do not override ``_add_args``: it registers
-    ``--instruction``, ``--transcript-dir``, ``--max-turns``, and ``--timeout``,
-    then calls ``_add_agent_args``. ``--max-turns`` and ``--timeout`` are human
-    CLI controls that never appear in the MCP schema.
+    ``--instruction``, ``--transcript-dir``, ``--max-turns``, and the timeout
+    (``--timeout-ms``; ``--timeout`` on the human CLI), then calls
+    ``_add_agent_args``. The turn and timeout controls never appear in the MCP
+    schema.
 
     Class attributes:
 
@@ -112,7 +113,8 @@ class Specialist(McpTool):
       runs the model on a disposable snapshot of the tracked and ordinary
       untracked files, uncommitted edits included (Git-ignored files and
       symlinks that point outside the worktree are left out). The snapshot is
-      the write boundary for both Agent CLIs.
+      the write boundary for both Agent CLIs: the model's writes are discarded
+      with it, and snapshot paths in the result are mapped back to the worktree.
 
     A Specialist whose ``_workspace_isolation_category()`` returns a category
     works on a copy without the opposite category's sources (Specialist Source

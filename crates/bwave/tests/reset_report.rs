@@ -674,6 +674,30 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("list", &[], 0),
         ("list", &["--format", "json"], 0),
         ("list", &["-s", "[oops"], 101),
+        // `data` never rises here; `clk` rises at 5, 15, 25.
+        ("distance", &["clk", "rising", "--async"], 0),
+        (
+            "distance",
+            &["clk", "rising", "--async", "--limit", "1"],
+            101,
+        ),
+        ("distance", &["data", "rising", "--format", "json"], 101),
+        (
+            "distance",
+            &["clk", "rising", "--to", "data", "rising", "--async"],
+            101,
+        ),
+        (
+            "distance",
+            &[
+                "clk", "rising", "--to", "data", "rising", "--async", "--format", "json",
+            ],
+            0,
+        ),
+        // The `stats` scope line is dropped; its reset line panics.
+        ("stats", &[], 101),
+        ("stats", &["--async"], 0),
+        ("stats", &["-s", "nomatch", "--format", "json"], 2),
     ] {
         let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
             .args([command, &fst])
@@ -684,4 +708,57 @@ fn unwritable_stderr_keeps_each_exit_code() {
             .unwrap();
         assert_eq!(status.code(), Some(code), "{command} {args:?}");
     }
+
+    // The stdout written before the failed stderr line survives the panic.
+    let stdout_of = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args(["distance", &fst])
+            .args(args)
+            .stderr(full())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        stdout_of(&["clk", "rising", "--async", "--limit", "1"]),
+        "# same-signal: clk rising\n@ 5 -> @ 15  d=10\n"
+    );
+    let empty: Value =
+        serde_json::from_str(&stdout_of(&["data", "rising", "--format", "json"])).unwrap();
+    assert_eq!(empty["data"]["count"], 0);
+}
+
+#[test]
+fn sync_distance_reports_on_stderr_before_its_rows() {
+    let (_dir, fst) = store(
+        &[("data", 1)],
+        &[
+            (0, "0 data"),
+            (10, "1 data"),
+            (20, "0 data"),
+            (30, "1 data"),
+            (40, "0 data"),
+            (50, "1 data"),
+        ],
+        60,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("combined.txt");
+    let combined = std::fs::File::create(&path).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+        .args(["distance", &fst, "data", "rising", "--limit", "1"])
+        .stdout(combined.try_clone().unwrap())
+        .stderr(combined)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# reset: none detected; no cycles skipped\n\
+         # WARNING: limit (1) reached, output truncated\n\
+         # 2 pairs, unit: cycles\n\
+         # same-signal: data rising\n\
+         @ 2 -> @ 4  d=2\n"
+    );
 }

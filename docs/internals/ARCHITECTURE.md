@@ -78,7 +78,8 @@ customization is in
 LLM agents run real EDA flows against the user's RTL and should not run loose
 on the user's machine. Docker gives the boundary, though an agent can still
 damage the working copy it was handed, so review stays essential. It also ships
-one pinned toolchain, so users install no EDA tools.
+one pinned toolchain, so users install no open-source EDA tools; a vendor tool
+such as Vivado is mounted from the host.
 
 In a controlled Ibex comparison of 190 measured legs, the container cost no
 measurable EDA runtime.
@@ -152,10 +153,10 @@ reserves its estimated peak and waits, QUEUED, until that fits in the Memory
 Budget ([ADR 0087](../adr/0087-admit-jobs-against-a-measured-memory-budget.md)).
 Running Jobs are never preempted, and an out-of-memory kill fails the Job with
 a diagnostic. Reservations live in SQLite (see
-[Why plain files](#why-plain-files)). A `booley session` terminal command ends
-every process it started, except a detached Standalone Job
-([ADR 0113](
-../adr/0113-release-detached-job-workers-from-terminal-attachment-cleanup.md)).
+[Why plain files](#why-plain-files)) and are freed only when the processes that
+used them are provably gone. A `booley session` terminal command ends
+every process it started, except a detached Standalone Job. See
+[ADR 0113](../adr/0113-release-detached-job-workers-from-terminal-attachment-cleanup.md).
 
 ## Booley Flows
 

@@ -46,9 +46,7 @@ pub(super) fn observation_boundaries(
     boundaries
 }
 
-/// Collect event ticks for a (pattern, value) pair.
-/// Returns sorted vec of ticks where the event occurs within the time window.
-/// Outcome of an event-tick collection — lets `distance_from_cache` give
+/// Outcome of an event-tick collection — lets `distance_result` give
 /// callers a precise diagnostic instead of the old "match-or-events" blob.
 pub(crate) enum EventCollect {
     /// Pattern didn't match any signal in the cache.
@@ -64,6 +62,8 @@ pub(crate) enum EventCollect {
     Runs(CycleRuns),
 }
 
+/// Collect event ticks for a (pattern, value) pair.
+/// Returns sorted vec of ticks where the event occurs within the time window.
 pub(super) fn collect_event_ticks(
     cache: &ColumnCache,
     pattern: &str,

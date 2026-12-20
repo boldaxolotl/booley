@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::output::{merge_warnings, write_json, EnvelopeMeta};
 use crate::ExtractConfig;
 
-use super::diagnostics::{report_or_exit, Diagnostics, QueryError};
+use super::diagnostics::{exit_with, Diagnostics, QueryError};
 
 /// A typed query result the shared renderers write.
 pub(super) trait QueryResult {
@@ -23,6 +23,10 @@ pub(super) trait QueryResult {
     /// JSON mode: the stderr lines written before the envelope.
     fn write_json_err(&self, _err: &mut dyn Write) -> io::Result<()> {
         Ok(())
+    }
+    /// JSON mode: a stderr line written after the envelope.
+    fn json_trailer(&self) -> Option<String> {
+        None
     }
     /// JSON mode: the `data` and the envelope metadata.
     fn into_json(self) -> (Self::Data, EnvelopeMeta);
@@ -49,22 +53,62 @@ pub(super) fn render<R: QueryResult>(
 ) -> io::Result<()> {
     if json_format {
         let written = result.write_json_err(err);
+        let trailer = result.json_trailer();
         let (data, meta) = result.into_json();
-        let envelope = write_json(out, R::COMMAND, data, meta);
+        let mut envelope = write_json(out, R::COMMAND, data, meta);
+        if let Some(line) = trailer {
+            // The envelope is out before a failing stderr can end the run.
+            let flushed = out.flush();
+            envelope = envelope.and(flushed).and(writeln!(err, "{line}"));
+        }
         written.and(envelope)
     } else {
         result.write_text(out, err)
     }
 }
 
+/// Write `line` to `err`, panicking on failure as `eprintln!` does, for a
+/// writer whose failures are otherwise ignored.
+pub(super) fn write_line_or_panic(err: &mut dyn Write, line: &str) {
+    if let Err(error) = writeln!(err, "{line}") {
+        panic!("failed printing to stderr: {error}");
+    }
+}
+
+/// A query error, with the result JSON consumers still get on stdout before
+/// it.
+pub(super) struct Failed<R> {
+    pub(super) error: QueryError,
+    pub(super) json: Option<Box<R>>,
+}
+
+impl<R> From<QueryError> for Failed<R> {
+    fn from(error: QueryError) -> Self {
+        Self { error, json: None }
+    }
+}
+
 /// CLI facade: write the collected diagnostics for the mode, then render the
-/// result to stdout and stderr, or report the error and exit 2.
-pub(super) fn print_or_exit<R: QueryResult>(
+/// result to stdout and stderr; on an error, render its JSON result in JSON
+/// mode, then report the error and exit 2.
+pub(super) fn print_or_exit<R: QueryResult, E: Into<Failed<R>>>(
     diagnostics: &Diagnostics,
     json_format: bool,
-    result: Result<R, QueryError>,
+    result: Result<R, E>,
 ) {
-    let result = report_or_exit(diagnostics, json_format, result);
+    diagnostics.print(json_format);
+    let Failed { error, json } = match result {
+        Ok(result) => return print(result, json_format),
+        Err(failed) => failed.into(),
+    };
+    if let Some(result) = json.filter(|_| json_format) {
+        print(*result, json_format);
+    }
+    exit_with(&error);
+}
+
+/// Render `result` to stdout and stderr.
+fn print<R: QueryResult>(result: R, json_format: bool) {
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     // A failed stdout write is ignored; a failed stderr write panics, except

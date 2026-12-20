@@ -320,7 +320,7 @@ _CLI_VERSION_ALLOWED = (
     "src/booley/data/docker/agent-clis-package.json",
     "src/booley/data/docker/agent-clis-package-lock.json",
     "src/booley/config/gateway.py",
-    "src/booley/runtime/agents/_text_only.py",
+    "src/booley/runtime/agents/_codex_backend.py",
     "docs/internals/GATEWAY.md",
     "CHANGELOG.md",
     "changelog.d/",  # entries become CHANGELOG.md text at release

@@ -33,7 +33,7 @@ from booley.presentation.report_blocks import (
     paint,
     terminal_sections,
 )
-from booley.review.review_run import ERROR, NOT_NEEDED, NOTHING_TO_REVIEW
+from booley.review.review_run import ERROR, NOT_NEEDED, NOTHING_TO_REVIEW, requested_base
 from booley.specialists.reviewer import at_or_above
 
 _SHORT = 12  # hex digits of a commit shown in the report
@@ -124,6 +124,8 @@ def _state(chain: Sequence[_Run], findings: Sequence[_Finding], *, stored: bool)
         return Text(f"Not Reviewed: {_count(needs, 'finding')} {verb} you", "fail")
     if not stored:
         return Text("Not Reviewed: not stored (--target)", "warn")
+    if base := requested_base(run):
+        return Text(f"Not Reviewed: requested Base {_short(base)}", "warn")
     if run["outcome"] == NOTHING_TO_REVIEW:
         return Text(
             "Reviewed: nothing to review: no Declared Review has a changed file since the Base",

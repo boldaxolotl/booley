@@ -42,6 +42,8 @@ class McpTool(EndpointContext):
     ``description`` class attributes, and ``code_modifying = True`` if the
     endpoint edits sources: its report then carries ``lines_added`` and
     ``lines_removed``, counted from the commits the run made.
+    ``target_required`` defaults to ``False`` here and on ``Specialist``
+    (``BooleyFlow`` sets it).
 
     Every endpoint inherits ``-C``/``--project`` on the human CLI (MCP and the
     internal parser use ``work_dir``), ``--report-dir`` (where ``report.json``
@@ -52,7 +54,6 @@ class McpTool(EndpointContext):
     is unusable from a linked worktree. ``wait_seconds`` is reserved: the server
     adds and strips it on memory-admitted endpoints.
 
-    On the ``booley flow`` CLI, put shared options such as ``-C`` before the
-    endpoint name. An option the endpoint defines under the same spelling as a
+    An option the endpoint defines under the same spelling as a
     shared one keeps the endpoint's meaning.
     """

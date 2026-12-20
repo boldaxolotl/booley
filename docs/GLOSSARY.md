@@ -69,8 +69,9 @@ It is distinct from **EDA Provisioning**.
 _Avoid_: Session Runtime Issuance, EDA runtime spec, provisioning issuance
 
 **Protected Input**:
-A file that decides how evidence is produced, such as Booley configuration and
-coverage waivers.
+A file that decides how evidence is produced: Booley configuration
+(`booley.toml`, `tests.toml`, `metrics.toml`, `reviews.toml`) and coverage
+waivers.
 _Avoid_: frozen file, locked config, Scope
 
 **Session**:
@@ -111,7 +112,8 @@ Booley Dashboard.
 _Avoid_: human run, dashboard job, manual job
 
 **Job admission**:
-How a Job starts once its memory reservation fits the Memory Budget ([ADR
+How a Job starts once its memory reservation fits the Memory Budget, the
+Sandbox's memory limit less a reserve for the agents ([ADR
 0087](adr/0087-admit-jobs-against-a-measured-memory-budget.md)).
 _Avoid_: Job class, Job type, Job kind, queue
 
@@ -164,8 +166,8 @@ _Avoid_: Project registry, workspace list, filesystem scan
 
 **License Profile**:
 A host-owned record of one approved commercial-license topology. A Sandbox
-reaches it through a **FlexNet License Relay**, by its **FlexNet SERVER Host
-Identifier**.
+reaches it through a **FlexNet License Relay**, a fixed-destination raw-TCP
+gateway, by its **FlexNet SERVER Host Identifier**.
 _Avoid_: project license config, license server setting; license proxy, server hostname (for the relay)
 
 **Project Grant**:
@@ -225,7 +227,8 @@ other side's sources.
 _Avoid_: agentic MCP tool, agent, worker; optional blindness, reviewer independence (for Specialist Source Isolation)
 
 **Custom Flow**:
-A project-authored Booley Flow, added alongside the built-ins.
+A project-authored Booley Flow, added alongside the built-ins; it does not
+replace the EDA tool an existing Flow drives.
 _Avoid_: Custom Tool, plugin, user tool, project tool
 
 **Mutation Flow**:
@@ -261,7 +264,8 @@ _Avoid_: test config, preset, profile, flavor, plusarg override, build variant
 
 **Test Run**:
 One **Test Variant** simulated with one seed, written `test+variant@seed`; with
-no seed named it uses the **Default Seed**.
+no seed named it uses the **Default Seed**, a Booley-wide constant a Target may
+override.
 _Avoid_: run (bare), iteration, seed run, QA Run; random seed (for the Default Seed)
 
 **Simulation Record**:
@@ -340,19 +344,21 @@ _Avoid_: signed-off commit, passing commit, green commit; Sign-off run, Sign-off
 
 **Base**:
 The commit a measured or reviewed commit is compared with, by default its
-merge-base with the default branch.
+merge-base with the default branch. A Base the caller names (`--base`, or the
+MCP `base` argument) is a requested Base.
 _Avoid_: baseline (a Booley Flow's `--baseline` compares one Target with another revision), reference commit
 
 **Declared Review**:
 A Reviewer focus a Target declares in `reviews.toml` for one source role (RTL or
-testbench).
+testbench), with the severity at which findings must be resolved.
 _Avoid_: review kind, review type, Review Goal
 
 **Reviewed Commit**:
 A commit whose latest **Review Run** (one stored run of its Declared Reviews,
-discovery or verify) left no finding open at or above their threshold and had no
-failed review ([ADR 0091](adr/0091-review-commits-outside-measurement.md)). It
-is independent of being a **Measured Commit**.
+discovery or verify) against the default **Base** left no finding open at or
+above their threshold and had no failed review ([ADR
+0091](adr/0091-review-commits-outside-measurement.md)). It is independent of
+being a **Measured Commit**.
 _Avoid_: approved commit, signed-off commit, clean review; review session, review receipt (for a Review Run)
 
 ## Retired and ambiguous terminology

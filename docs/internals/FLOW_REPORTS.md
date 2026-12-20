@@ -43,9 +43,11 @@ numbered paths.
 `<flow>/<N>/report.json` covers the whole invocation, with `$schema`
 `booley.simulation-report/v3` (`sim`), `booley.flow-report/v1` (other Flows), or
 `booley.specialist-report/v1` (Specialists, with `mcp_tool` in place of
-`flow`). `passed` means exit `0`. `resources` is a process-lifetime snapshot; a
-missing field means unknown, never zero. `synth` and `fpga` add an
-`implementation` envelope with the grade, QoR metrics, deltas, and artifacts.
+`flow`). `passed` means exit `0`. `resources` is a process-lifetime snapshot
+(earlier work in the same process is included; a resumed run counts only the
+resuming process); a missing field means unknown, never zero. `synth` and `fpga`
+add an `implementation` envelope with the grade, QoR metrics, deltas, and
+artifacts.
 
 ## Progress
 
@@ -57,8 +59,10 @@ run. `complete: true` means the run has stopped, not that it passed.
 ## Dry-run plan
 
 `--dry-run` writes `<report-root>/<flow>/flow_plan.json`, without a numbered
-directory and without running an EDA tool. Its commands are templates; for
-`sim`, only the Elaboration Check writes this plan.
+directory and without running an EDA tool. Its commands are templates: each
+`cwd` is relative to `work_dir`, paths in `argv` are relative to that `cwd`, and
+the environment is left out. For `sim`, only the Elaboration Check writes this
+plan.
 
 ## `sim`
 
@@ -161,7 +165,9 @@ exits `0`.
 ## `lint`
 
 `lint_report.json` is the full record; `report.json` `detail` holds a preview of
-up to 20 findings plus totals. `passed` in `lint_report.json` is false whenever
+up to 20 findings plus totals. A warning reported by several Targets counts
+toward each in `findings_by_target`, so those counts can sum past
+`findings_total`. `passed` in `lint_report.json` is false whenever
 there are findings, even when `warnings_as_errors = false` lets the CLI exit
 `0`.
 
@@ -170,7 +176,8 @@ there are findings, even when `warnings_as_errors = false` lets the CLI exit
 `synth_<slug>.json` (also `synth/<N>/targets/<slug>.json`) is the per-Target
 report. Its `artifacts.live_dirs` are overwritten by the next run, so read the
 numbered STA copies under `artifacts/synth_<slug>/timing/`. Advisory warnings
-set the grade to `warn` but keep `passed: true`; `informational` ones do not.
+set the grade to `warn` but keep `passed: true`. `informational` (loop and
+multi-driven) warnings never set `warn`; the structure check judges them.
 
 ## `fpga`
 

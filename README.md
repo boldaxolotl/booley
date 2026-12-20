@@ -187,8 +187,14 @@ For suspected vulnerabilities, follow the private reporting process in [SECURITY
 
 Booley stands on a lot of other people's work. Thank you to:
 
-- **The authors of [T3 Code](https://github.com/pingdotgg/t3code)**, for the
-  open-source agent control plane that powers Booley UI.
+- **[Theo Browne](https://t3.gg) and the team at
+  [Ping](https://github.com/pingdotgg)**, for
+  [T3 Code](https://github.com/pingdotgg/t3code), the open-source agent
+  control plane that powers Booley UI. T3 Code handles the agent
+  orchestration: worktree management, one interface across agent CLIs such as
+  Claude Code and Codex, terminals, and the preview panel that holds the
+  dashboard. Its managed policy lets Booley lock it down for the Sandbox. Thank
+  you for building it in the open.
 - **The authors of [Edalize](https://github.com/olofk/edalize) and [FuseSoC](https://github.com/olofk/fusesoc)**, and especially their lead maintainer, Olof Kindgren, for the framework that makes Booley's whole idea of a simple, unified CLI-over-EDA interface possible.
 - **The author of [vcdvcd](https://github.com/cirosantilli/vcdvcd), Ciro Santilli**, for the VCD-parsing work that seeded the `bwave` idea.
 - **The author of [wavepeek](https://github.com/kleverhq/wavepeek)**, another neat waveform-to-CLI EDA tool, for the clean top-level CLI interface that inspired `bwave`'s top-level CLI (the internals started well before wavepeek and are quite different).
