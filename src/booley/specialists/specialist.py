@@ -39,6 +39,7 @@ from booley.runtime.agents import (
     configure_agent_call,
     entry_skip_reason,
     get_backend_config,
+    launch_credential_refusal,
 )
 from booley.runtime.exception_diagnostics import (
     exception_report_text,
@@ -284,7 +285,7 @@ class Specialist(McpTool):
         return super().prepare_endpoint_invocation()
 
     def _pre_state_gate(self) -> McpToolResult | None:
-        """Refuse host or disabled execution before loading state or admission."""
+        """Refuse host, disabled, or credential-less execution before state or admission."""
         from booley.mcp.endpoint_config import (
             EndpointConfigError,
             endpoint_is_enabled,
@@ -303,7 +304,20 @@ class Specialist(McpTool):
             return McpToolResult(
                 exit_code=EXIT_ERROR, report_text=f"Specialist {self.name!r} is disabled."
             )
-        return None
+        return self._credential_gate()
+
+    def _credential_gate(self) -> McpToolResult | None:
+        """Refuse a run whose Agent CLI has no credential; a dry run needs none."""
+        if getattr(self.args, "dry_run", False):
+            return None
+        try:
+            settings = self._settings()
+        except BackendConfigError:
+            return None  # the run reports invalid agent settings itself
+        refusal = launch_credential_refusal(settings, self.name)
+        if refusal is None:
+            return None
+        return McpToolResult(exit_code=EXIT_ERROR, report_text=refusal)
 
     def model_call_timeout_ms(self, asked_ms: int) -> int:
         """The timeout a model call really gets: *asked_ms*, raised to this Specialist's minimum."""

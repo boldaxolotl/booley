@@ -1611,6 +1611,7 @@ def _rev_entry(
         "outcome": outcome,
         "introduced": intro or [],
         "error": error,
+        "targets": [],
     }
     if pre is not None:
         entry["pre_existing"] = pre
@@ -1967,6 +1968,7 @@ def _review_discovery_doc(
         "base": {"commit": "b" * 40, "choice": "merge-base", "requested": requested},
         "message": f"Edit alu{s}\n\nBody detail{s}.",
         "rules_changed": [],
+        "changed_files": [],
         "reviews": reviews,
         "outcome": "pass" if clean else "error",
     }
@@ -2106,8 +2108,8 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
     assert "rules Base" in older_html and "protected edits in the Booley Directory" in older_html
 
 
-def test_report_page_marks_clean_requested_base_reviews_not_reviewed(world, monkeypatch):
-    """#7927: a clean run against a requested Base never shows Reviewed."""
+def test_report_page_never_marks_a_requested_base_or_empty_review_reviewed(world, monkeypatch):
+    """#7927, #7935: neither a requested-Base run nor one that reviewed nothing shows Reviewed."""
     asked = "b" * 40
     _write_root_job(
         world, "rev-disc-req", "review", _review_discovery_doc(clean=True, requested=asked)
@@ -2115,10 +2117,18 @@ def test_report_page_marks_clean_requested_base_reviews_not_reviewed(world, monk
     _write_root_job(
         world, "rev-ver-req", "review", _review_verify_doc(clean=True, requested=asked)
     )
+    empty = _review_discovery_doc(clean=True)
+    empty.update(reviews=[], outcome="nothing-to-review", changed_files=["rtl/alu.sv"])
+    _write_root_job(world, "rev-disc-none", "review", empty)
 
-    for name, page in _fetch_reports(world, monkeypatch).items():
+    pages = _fetch_reports(world, monkeypatch)
+    for name, page in pages.items():
         assert "report-banner-warn" in page.text and ">REVIEWED<" not in page.text, name
-        assert f"Not Reviewed: requested Base {asked[:12]}" in page.text, name
+        if name != "rev-disc-none":
+            assert f"Not Reviewed: requested Base {asked[:12]}" in page.text, name
+    page = pages["rev-disc-none"].text
+    assert "Not Reviewed: nothing to review: no Declared Review" in page
+    assert "rtl/alu.sv" in page.split("Changed files no Declared Review covers", 1)[1]
 
 
 def test_report_page_renders_review_reports(world, monkeypatch):

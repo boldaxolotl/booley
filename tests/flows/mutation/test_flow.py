@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -1047,6 +1048,13 @@ def _assert_durable_campaign(tmp_path: Path, result: EndpointOutcome) -> None:
     assert not any(path.name.endswith(".tmp") for path in manifest_path.parents[1].iterdir())
 
 
+def _assert_logs_kept_unpublished(tmp_path: Path) -> None:
+    """An unpublished run leaves its baseline log in the workspace and no staging folder."""
+    runtime = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
+    assert (runtime / "baseline.log").is_file()
+    assert not list((tmp_path / "reports" / "mutation").glob("*/.campaign.tmp"))
+
+
 # ---------------------------------------------------------------------------
 # Deterministic campaign: real generator, fake builds and simulator runs
 # ---------------------------------------------------------------------------
@@ -1193,7 +1201,7 @@ def test_leftover_lock_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
 def test_a_smaller_count_drops_what_an_earlier_larger_run_left(
     tmp_path: Path, monkeypatch
 ) -> None:
-    _campaign(tmp_path, monkeypatch, count=3, min_detected=0)
+    _campaign(tmp_path, monkeypatch, count=3, min_detected=0, report_dir=False)
     campaign = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
     logs = campaign / "mutant_logs"
     assert sorted(path.name for path in logs.iterdir()) == [f"mutant_{i}.log" for i in (1, 2, 3)]
@@ -1201,7 +1209,7 @@ def test_a_smaller_count_drops_what_an_earlier_larger_run_left(
     stale.mkdir(parents=True)
     (stale / "image").write_bytes(b"stale")
 
-    _, result, _ = _campaign(tmp_path, monkeypatch, count=1, min_detected=0)
+    _, result, _ = _campaign(tmp_path, monkeypatch, count=1, min_detected=0, report_dir=False)
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     assert not stale.exists()
@@ -1489,6 +1497,100 @@ def test_timed_out_mutant_build_ends_the_run_without_a_replacement(
         endpoint.run_with_claims(CampaignClaims())
 
     assert fake.builds == [None, 1]
+    _assert_logs_kept_unpublished(tmp_path)
+
+
+def test_a_run_that_ends_mid_sweep_keeps_its_mutant_logs_in_the_workspace(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        if index == 2:
+            raise subprocess.TimeoutExpired(["make"], 900)
+        return _fake_proc(rc=0)
+
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    _patch_fake_simulation(monkeypatch, build=build)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=2, min_detected=0)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        endpoint.run_with_claims(CampaignClaims())
+
+    runtime = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
+    assert [path.name for path in (runtime / "mutant_logs").iterdir()] == ["mutant_1.log"]
+    _assert_logs_kept_unpublished(tmp_path)
+
+
+def test_unpublished_logs_merge_into_a_log_folder_the_reset_could_not_remove(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        if index == 2:
+            raise subprocess.TimeoutExpired(["make"], 900)
+        return _fake_proc(rc=0)
+
+    logs = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign" / "mutant_logs"
+    logs.mkdir(parents=True)
+    (logs / "held.log").write_bytes(b"held open")
+    real_rmtree = shutil.rmtree
+
+    def keep_held_folder(path: Path, *args: Any, **kwargs: Any) -> None:
+        if Path(path) != logs:
+            real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", keep_held_folder)
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    _patch_fake_simulation(monkeypatch, build=build)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=2, min_detected=0)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        endpoint.run_with_claims(CampaignClaims())
+
+    assert sorted(path.name for path in logs.iterdir()) == ["held.log", "mutant_1.log"]
+
+
+def test_logs_that_cannot_be_moved_stay_in_the_staging_folder(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        if index == 2:
+            raise subprocess.TimeoutExpired(["make"], 900)
+        return _fake_proc(rc=0)
+
+    def full_disk(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    _patch_fake_simulation(monkeypatch, build=build)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=2, min_detected=0)
+    monkeypatch.setattr("booley.flows.mutation.flow.shutil.move", full_disk)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        endpoint.run_with_claims(CampaignClaims())
+
+    [staging] = (tmp_path / "reports" / "mutation").glob("*/.campaign.tmp")
+    assert (staging / "baseline.log").is_file()
+    assert (staging / "mutant-logs" / "mutant_1.log").is_file()
+    assert "disk full" in caplog.text
+
+
+def test_a_baseline_build_failure_leaves_no_earlier_baseline_log(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _campaign(tmp_path, monkeypatch, count=1, min_detected=0, report_dir=False)
+    log = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign" / "baseline.log"
+    assert log.is_file()
+
+    _, result, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=1,
+        min_detected=0,
+        report_dir=False,
+        build=lambda index: _fake_proc(rc=2),
+    )
+
+    assert result.exit_code != EXIT_SUCCESS
+    assert not log.exists()
 
 
 @pytest.mark.parametrize("min_detected", [None, 3], ids=["default", "explicit"])
@@ -2047,6 +2149,7 @@ def test_baseline_failure_result_names_each_failing_test(
 
     assert result.exit_code == EXIT_ERROR
     assert result.report_text.splitlines()[-1] == last_line
+    _assert_logs_kept_unpublished(tmp_path)
 
 
 def test_error_result_line_says_no_detail_for_a_blank_reason(tmp_path: Path, monkeypatch) -> None:
@@ -2193,6 +2296,10 @@ def test_happy_path_publishes_campaign_artifacts(tmp_path: Path, monkeypatch) ->
     campaign = (tmp_path / result.detail["artifacts"]["manifest"]).parent
     assert "# Mutation Specifications" in (campaign / "mutation-specs.md").read_text("utf-8")
     assert "mutation variant: reports/mutation/1/campaign/variants/" in result.report_text
+    # The logs are written into the campaign, never first into the runtime workspace.
+    runtime = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
+    assert not (runtime / "mutant_logs").exists()
+    assert not (runtime / "baseline.log").exists()
 
 
 def test_auto_count_publishes_source_size_budget(tmp_path: Path, monkeypatch) -> None:
@@ -3218,6 +3325,7 @@ def test_run_whose_every_candidate_builds_the_baseline_has_nothing_to_score(
     assert "failed_build_specs" not in result.detail.get("artifacts", {})
     assert result.detail["equivalent_dropped"] == [m.id for m in ranked]
     assert fake.runs == [None]  # no Mutant was simulated
+    _assert_logs_kept_unpublished(tmp_path)
 
 
 def test_run_with_mixed_build_failures_and_equivalents_reports_both(

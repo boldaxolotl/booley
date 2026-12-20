@@ -19,6 +19,7 @@ use super::queries::distance::{
 };
 use super::queries::find::{find_result, FindResult};
 use super::queries::list::{list_result, ListResult};
+use super::queries::sample::sample_result;
 use super::queries::snapshot::{value_result, ValueResult};
 use super::queries::stats::{scan_stats, stats_result};
 use super::queries::stuck::stuck_result;
@@ -2246,6 +2247,112 @@ fn stuck_result_renders_text() {
     };
     let result = stuck_result(&cache, &miss, &mut Diagnostics::default());
     assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+}
+
+#[test]
+fn sample_result_renders_text() {
+    let cache = build_cache(STUCK_VCD);
+    let cfg = |patterns: &[&str], count_only| ExtractConfig {
+        patterns: owned(patterns),
+        sample_at_value: Some("1".into()),
+        max_lines: 1,
+        count_only,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = sample_result(&cache, &cfg(&["a", "b"], false), "c", &mut diagnostics)
+        .expect("valid query");
+    assert_eq!(diagnostics.lines(false), [NO_RESET]);
+    let out = "1 a 0\n";
+    // The event cut by the limit is counted.
+    let head = "# scope: tb\n# sample: 1 trigger signal(s)\n";
+    let err = format!("{head}{LIMIT_ONE}# 1 trigger events\n");
+    assert_eq!(rendered_text(&result), (out.to_string(), err.clone()));
+
+    // A failed stdout write is returned, and the stderr lines are still written.
+    let mut lines = Vec::new();
+    let error = result
+        .write_text(&mut FailsOnce::default(), &mut lines)
+        .expect_err("row fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(lines, err.as_bytes());
+
+    let count = sample_result(&cache, &cfg(&["a"], true), "c", &mut Diagnostics::default())
+        .expect("valid query");
+    assert_eq!(rendered_text(&count), ("3\n".to_string(), head.to_string()));
+
+    // Under --count a watched miss is no error.
+    let count = sample_result(
+        &cache,
+        &cfg(&["nomatch"], true),
+        "c",
+        &mut Diagnostics::default(),
+    )
+    .expect("valid query");
+    assert_eq!(
+        rendered_text(&count),
+        (
+            "3\n".to_string(),
+            "# sample: 1 trigger signal(s)\n".to_string()
+        )
+    );
+
+    let mut diagnostics = Diagnostics::default();
+    let Err(error) = sample_result(&cache, &cfg(&["a"], false), "nomatch", &mut diagnostics) else {
+        panic!("no trigger signal matches");
+    };
+    assert!(matches!(error, QueryError::InvalidInput(_)), "{error:?}");
+    assert_eq!(
+        error.lines(),
+        ["ERROR: --sample: no signals match trigger pattern 'nomatch'"]
+    );
+    assert_eq!(diagnostics.lines(false), [NO_RESET]);
+
+    let result = sample_result(
+        &cache,
+        &cfg(&["nomatch"], false),
+        "c",
+        &mut Diagnostics::default(),
+    );
+    assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+
+    let bad_virtual = ExtractConfig {
+        virtual_defs: owned(&["v=nosuch"]),
+        ..cfg(&["a"], false)
+    };
+    let result = sample_result(&cache, &bad_virtual, "v", &mut Diagnostics::default());
+    let Err(error) = result else {
+        panic!("the virtual definition is bad");
+    };
+    assert_eq!(
+        error.lines(),
+        ["ERROR: --virtual 'v=nosuch': virtual 'v': no signal matches 'nosuch'"]
+    );
+
+    // An edge keyword on a multi-bit trigger ends with a note.
+    let multi_bit = ExtractConfig {
+        patterns: owned(&["clk"]),
+        sample_at_value: Some("rising".into()),
+        async_mode: true,
+        ..Default::default()
+    };
+    let result = sample_result(
+        &build_cache(BASIC_VCD),
+        &multi_bit,
+        "data",
+        &mut Diagnostics::default(),
+    )
+    .expect("valid query");
+    let (out, err) = rendered_text(&result);
+    assert_eq!(out, "");
+    assert!(
+        err.ends_with(
+            "# 0 trigger events\n# sample: signal(s) matched 'data' but edge keyword \
+             'rising' only fires on 1-bit signals; use a Verilog literal value \
+             ('hN / 'dN / 'bN) for multi-bit signals.\n"
+        ),
+        "{err}"
+    );
 }
 
 /// The radix collision line goes to stderr around the `diff` scope line's
