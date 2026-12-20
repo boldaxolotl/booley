@@ -40,7 +40,7 @@ from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import GATEWAY_AUTH
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
-from booley.core import booley_dir_parts
+from booley.core import booley_dir_parts, doctor_selftest
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.boundary import (
     BoundaryError,
@@ -50,11 +50,6 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.checkout_role import SourceCheckoutProjectError
-from booley.core.doctor_selftest import (
-    INTERNAL_KIND_ENV,
-    LINT_FIXTURE_KIND,
-    LINT_FIXTURE_SELECTORS,
-)
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
@@ -2628,7 +2623,7 @@ def _lint_selftest_plan(project: ProjectAudit, target: str, _note: Check) -> _Se
         )
     return _SelftestPlan(
         good=_SelftestCase(target, None, target),
-        bad=_SelftestCase(LINT_FIXTURE_SELECTORS[family], None, f"built-in fixture ({family})"),
+        bad=_SelftestCase(doctor_selftest.LINT_FIXTURE_SELECTORS[family], None, f"built-in fixture ({family})"),
     )
 
 
@@ -2699,7 +2694,7 @@ def _prepare_selftest_invocation(
     )
     env = _doctor_subprocess_env(project)
     lint_bad = flow_name == "lint" and kind == "bad"
-    env[INTERNAL_KIND_ENV] = LINT_FIXTURE_KIND if lint_bad else kind
+    env[doctor_selftest.INTERNAL_KIND_ENV] = doctor_selftest.LINT_FIXTURE_KIND if lint_bad else kind
     timeout_s = _deep_timeout_s(project, flow_name)
     return cmd, env, timeout_s
 
