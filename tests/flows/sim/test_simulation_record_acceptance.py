@@ -11,13 +11,13 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim.acceptance import publish_simulation_record_projections
+from booley.flows.sim.record import AcceptanceFacts
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordPolicy,
 )
-from booley.flows.sim.record.facts import AcceptanceFacts
 from booley.flows.sim.record.model import create_simulation_record_plan
 from tests.flows.sim.simulation_record_test_support import (
     _admission,

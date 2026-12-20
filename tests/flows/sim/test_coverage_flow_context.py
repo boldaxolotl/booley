@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.booley_dir import BooleyPaths
-from booley.flows.sim import coverage_flow_context
+from booley.flows.sim import coverage_invocation
 
 
 def test_context_uses_checkout_local_legacy_config_over_env_override(
@@ -24,9 +24,9 @@ def test_context_uses_checkout_local_legacy_config_over_env_override(
     )
     monkeypatch.setenv("BOOLEY_DIR", str(override))
     assert BooleyPaths.from_ambient().checkout_dir == override
-    monkeypatch.setattr(coverage_flow_context, "load_test_configuration_field", lambda *_args: {})
+    monkeypatch.setattr(coverage_invocation, "load_test_configuration_field", lambda *_args: {})
 
-    context = coverage_flow_context.coverage_project_context(root)
+    context = coverage_invocation.coverage_project_context(root)
 
     assert context.project_data_repository == local / "config"
     assert context.waiver_config is not None
