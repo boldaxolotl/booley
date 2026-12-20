@@ -329,6 +329,7 @@ def running_progress(run_id: str) -> dict[str, Any] | None:
 def _running_handoff_content(text: str, run_id: str) -> CallToolResult:
     """Running handoff text only; an unreadable checkpoint is noted, not fatal."""
     try:
+        # Read only so that an unreadable checkpoint is reported.
         running_progress(run_id)
     except jobrec.JobRecordError as exc:
         return _subprocess_runner.text_result(f"{text}\nProgress unavailable: {exc}")
