@@ -85,7 +85,7 @@ def test_the_one_grade_table(passed, infrastructure, inconclusive, grade):
 
 def test_coverage_runs_are_graded_by_the_simulation_record_table():
     """An infrastructure failure is an error on the coverage path, even when inconclusive."""
-    from booley.flows.sim.coverage_acceptance import coverage_run_grade
+    from booley.flows.sim.coverage_transaction import coverage_run_grade
 
     coverage = SimpleNamespace(
         simulation_verdict="inconclusive", attributes={"failure_kind": "infrastructure"}

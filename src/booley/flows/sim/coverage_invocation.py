@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from booley.config.project_config import TargetFieldMap, lookup_target_section
+from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
+from booley.config.project_config import (
+    TargetFieldMap,
+    load_test_configuration_field,
+    lookup_target_section,
+)
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
+from booley.core.boundary import require_dict
+from booley.core.config_paths import resolve_toml
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.test_runs import TestRun
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
@@ -68,6 +78,27 @@ class CoverageProjectContext:
             "skipped_tests",
             _keep_keys(self.skipped_tests, lambda f: {key: tuple(v) for key, v in f.items()}),
         )
+
+
+def coverage_project_context(root: Path) -> CoverageProjectContext:
+    data = BooleyPaths.for_checkout(root).checkout_dir
+    config_path = resolve_toml(data)
+    config = tomllib.loads(config_path.read_text()) if config_path.exists() else {}
+    flows = require_dict(config.get("flows", {}), field="flows")
+    sim = require_dict(flows.get("sim", {}), field="flows.sim")
+    if "coverage" in sim or "reset_included" in sim or "custom_main_hooks" in sim:
+        raise ValueError(
+            "Coverage Window/hook controls belong to Target flow_options.booley.coverage"
+        )
+    require_dict(config.get("coverage", {}), field="coverage")
+    waivers = parse_coverage_waiver_config(config)
+    return CoverageProjectContext(
+        root,
+        booley_dir_parts.CONFIG_FOLDER.under(data),
+        load_test_configuration_field(root, "tests"),
+        waiver_config=waivers,
+        skipped_tests=load_test_configuration_field(root, "skip"),
+    )
 
 
 @dataclass(frozen=True)
