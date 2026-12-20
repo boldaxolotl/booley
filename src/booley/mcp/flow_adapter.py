@@ -6,6 +6,8 @@ from typing import Any
 from booley.flows.base import BuiltinFlow
 from booley.flows.builtin_cli import build_parser
 from booley.flows.test_runs import MAX_SEED, SEED_REQUEST_RANDOM
+from booley.mcp.input_models import input_schema
+from booley.mcp.registry import builtin_input_model
 from booley.mcp.schema_extractor import (
     JOB_WAIT_SECONDS_PROPERTY,
     SPECIALIST_CLI_ONLY_DESTS,
@@ -63,6 +65,9 @@ def _with_wait_seconds(schema: dict[str, Any], endpoint: Any) -> dict[str, Any]:
 def flow_schema(endpoint: Any) -> dict[str, Any]:
     """Keep MCP schema policy out of deterministic Flow implementations."""
     if getattr(endpoint, "endpoint_kind", None) == "specialist":
+        model = builtin_input_model(type(endpoint))
+        if model is not None:
+            return input_schema(model)
         return _with_wait_seconds(_specialist_schema(endpoint), endpoint)
     if not isinstance(endpoint, BuiltinFlow):
         hook: _SchemaHook | None = getattr(endpoint, "mcp_schema", None)

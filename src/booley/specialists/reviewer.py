@@ -25,8 +25,10 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Annotated, Any, ClassVar, Literal, cast
 from uuid import uuid4
+
+from pydantic import BaseModel, Field
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_json
@@ -83,7 +85,7 @@ from .review_recheck import (
     validate_waivers,
 )
 from .review_simulators import render_simulation_context, resolve_scope_simulators
-from .specialist import Specialist, UnsupportedAgentOptionError
+from .specialist import DRY_RUN_HELP, Specialist, UnsupportedAgentOptionError, steer_help
 from .specialist_workspace import MERGE_BASE_DIR_NAME, MergeBaseSnapshot
 
 logger = logging.getLogger(__name__)
@@ -896,6 +898,66 @@ def group_review_guides(guides: Sequence[ReviewGuide]) -> tuple[tuple[ReviewGuid
     return tuple(tuple(guide for guide in guides if guide.kind == kind) for kind in kinds)
 
 
+_SCOPE_HELP = (
+    "Comma-separated review files. "
+    f"RTL: {accepted_scope_kinds('rtl')}. TB: {accepted_scope_kinds('tb')}."
+)
+_BASE_HELP = (
+    "Review only the change to --scope files since the merge-base of COMMIT and HEAD "
+    "(uncommitted changes included), rather than whole files; any pre-existing issues "
+    "encountered in the changed code are listed separately as non-blocking observations"
+)
+_CATEGORY_HELP = "Review category: rtl or tb"
+_FOCUS_HELP = (
+    "Review focus category. "
+    f"RTL: {', '.join(sorted(RTL_FOCUS_CATEGORIES))}. "
+    f"TB: {', '.join(sorted(TB_FOCUS_CATEGORIES))}."
+)
+_STEER_HELP = "Developer Agent context and steering instructions."
+_SPEC_HELP = (
+    "Path to the specification the review checks. Required for spec-focused "
+    "reviews unless --spec-text is given; pass the Project specification path."
+)
+_SPEC_TEXT_HELP = "Specification text the review checks, instead of a --spec file."
+_FAIL_ON_HELP = (
+    "Exit with failure when an open finding is at or above this severity; "
+    "without it a completed review exits 0."
+)
+_RECHECK_HELP = (
+    "Re-check the open findings of the Reviewer evidence file at PATH, which an "
+    "earlier review or re-check wrote, against the current sources: each becomes "
+    "fixed, still open or can't tell, and no new finding is reported. Category, "
+    "focus and scope come from the file."
+)
+_WAIVE_HELP = SurfaceHelp(
+    "Propose waiving the open finding FINDING_ID for REASON, only with --recheck; "
+    "repeatable. The Reviewer may refuse a waiver. Over MCP, pass [finding ID, "
+    "reason] pairs.",
+    cli=(
+        "Propose waiving the open finding FINDING_ID for REASON, only with "
+        "--recheck; repeatable. The Reviewer may refuse a waiver."
+    ),
+)
+
+_WaivePair = Annotated[list[str], Field(min_length=2, max_length=2)]
+
+
+class ReviewerInput(BaseModel):
+    """The ``reviewer`` inputs served over MCP."""
+
+    scope: str | None = Field(None, description=_SCOPE_HELP)
+    base: str | None = Field(None, description=_BASE_HELP)
+    category: Literal["rtl", "tb"] | None = Field(None, description=_CATEGORY_HELP)
+    focus: str | None = Field(None, description=_FOCUS_HELP)
+    steer: list[str] | None = Field(None, description=str(steer_help(_STEER_HELP)))
+    spec: str | None = Field(None, description=_SPEC_HELP)
+    spec_text: str | None = Field(None, description=_SPEC_TEXT_HELP)
+    fail_on: Literal["critical", "major", "minor"] | None = Field(None, description=_FAIL_ON_HELP)
+    recheck: str | None = Field(None, description=_RECHECK_HELP)
+    waive: list[_WaivePair] | None = Field(None, description=str(_WAIVE_HELP))
+    dry_run: bool = Field(False, description=DRY_RUN_HELP)
+
+
 class ReviewerSpecialist(Specialist):
     """Single-focus code review: reports issues by severity."""
 
@@ -1034,47 +1096,14 @@ class ReviewerSpecialist(Specialist):
         return self._review_change is not None
 
     def _add_agent_args(self, parser: argparse.ArgumentParser) -> None:
-        parser.add_argument(
-            "--scope",
-            default=None,
-            help=(
-                "Comma-separated review files. "
-                f"RTL: {accepted_scope_kinds('rtl')}. TB: {accepted_scope_kinds('tb')}."
-            ),
-        )
-        parser.add_argument(
-            "--base",
-            default=None,
-            metavar="COMMIT",
-            help=(
-                "Review only the change to --scope files since the merge-base of COMMIT and HEAD "
-                "(uncommitted changes included), rather than whole files; any pre-existing issues "
-                "encountered in the changed code are listed separately as non-blocking "
-                "observations"
-            ),
-        )
-        parser.add_argument(
-            "--category", default=None, choices=["rtl", "tb"], help="Review category: rtl or tb"
-        )
-        parser.add_argument(
-            "--focus",
-            default=None,
-            help=(
-                "Review focus category. "
-                f"RTL: {', '.join(sorted(RTL_FOCUS_CATEGORIES))}. "
-                f"TB: {', '.join(sorted(TB_FOCUS_CATEGORIES))}."
-            ),
-        )
-        self._add_steer_arg(parser, help_text="Developer Agent context and steering instructions.")
+        parser.add_argument("--scope", default=None, help=_SCOPE_HELP)
+        parser.add_argument("--base", default=None, metavar="COMMIT", help=_BASE_HELP)
+        parser.add_argument("--category", default=None, choices=["rtl", "tb"], help=_CATEGORY_HELP)
+        parser.add_argument("--focus", default=None, help=_FOCUS_HELP)
+        self._add_steer_arg(parser, help_text=_STEER_HELP)
         self._add_spec_args(parser)
         parser.add_argument(
-            "--fail-on",
-            default=None,
-            choices=["critical", "major", "minor"],
-            help=(
-                "Exit with failure when an open finding is at or above this severity; "
-                "without it a completed review exits 0."
-            ),
+            "--fail-on", default=None, choices=["critical", "major", "minor"], help=_FAIL_ON_HELP
         )
         self._add_recheck_arg(parser)
         self._add_dry_run_arg(parser)
@@ -1082,49 +1111,19 @@ class ReviewerSpecialist(Specialist):
     @staticmethod
     def _add_spec_args(parser: argparse.ArgumentParser) -> None:
         spec_source = parser.add_mutually_exclusive_group()
-        spec_source.add_argument(
-            "--spec",
-            default=None,
-            help=(
-                "Path to the specification the review checks. Required for spec-focused "
-                "reviews unless --spec-text is given; pass the Project specification path."
-            ),
-        )
-        spec_source.add_argument(
-            "--spec-text",
-            default=None,
-            metavar="TEXT",
-            help="Specification text the review checks, instead of a --spec file.",
-        )
+        spec_source.add_argument("--spec", default=None, help=_SPEC_HELP)
+        spec_source.add_argument("--spec-text", default=None, metavar="TEXT", help=_SPEC_TEXT_HELP)
 
     @staticmethod
     def _add_recheck_arg(parser: argparse.ArgumentParser) -> None:
-        parser.add_argument(
-            "--recheck",
-            default=None,
-            metavar="PATH",
-            help=(
-                "Re-check the open findings of the Reviewer evidence file at PATH, which an "
-                "earlier review or re-check wrote, against the current sources: each becomes "
-                "fixed, still open or can't tell, and no new finding is reported. Category, "
-                "focus and scope come from the file."
-            ),
-        )
+        parser.add_argument("--recheck", default=None, metavar="PATH", help=_RECHECK_HELP)
         parser.add_argument(
             "--waive",
             nargs=2,
             action="append",
             default=None,
             metavar=("FINDING_ID", "REASON"),
-            help=SurfaceHelp(
-                "Propose waiving the open finding FINDING_ID for REASON, only with --recheck; "
-                "repeatable. The Reviewer may refuse a waiver. Over MCP, pass [finding ID, "
-                "reason] pairs.",
-                cli=(
-                    "Propose waiving the open finding FINDING_ID for REASON, only with "
-                    "--recheck; repeatable. The Reviewer may refuse a waiver."
-                ),
-            ),
+            help=_WAIVE_HELP,
         )
 
     # --- Validation ---

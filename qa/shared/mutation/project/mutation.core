@@ -29,6 +29,17 @@ filesets:
     file_type: systemVerilogSource
     tags:
     - tb
+  kinds:
+    files:
+    - rtl/kinds_top.sv
+    - rtl/kinds.sv
+    file_type: systemVerilogSource
+  kinds_tb:
+    files:
+    - tb/kinds_tb.sv
+    file_type: systemVerilogSource
+    tags:
+    - tb
   cocotb:
     files:
     - tb/test_mutation.py:
@@ -65,3 +76,26 @@ targets:
       - -Werror-USERERROR
       cocotb_module: test_mutation
       timescale: 1ns/1ps
+  kinds_icarus:
+    flow: sim
+    filesets:
+    - kinds
+    - kinds_tb
+    toplevel: kinds_tb
+    flow_options:
+      tool: icarus
+      iverilog_options:
+      - -g2012
+  kinds_verilator:
+    flow: sim
+    filesets:
+    - kinds
+    - kinds_tb
+    toplevel: kinds_tb
+    flow_options:
+      tool: verilator
+      verilator_options:
+      - --timing
+      - --main
+      - --exe
+      - -Wno-fatal

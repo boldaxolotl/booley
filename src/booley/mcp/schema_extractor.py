@@ -39,7 +39,7 @@ SPECIALIST_CLI_ONLY_DESTS = frozenset(
 # in — and the CLI help text lacks the worktree guidance agents need. Omitting
 # the property runs the endpoint on the server cwd for a caller outside a linked
 # worktree and is refused for one inside (`_endpoint_dispatch.unroutable_endpoint_error`).
-_WORK_DIR_PROPERTY: dict[str, Any] = {
+WORK_DIR_PROPERTY: dict[str, Any] = {
     "type": "string",
     "description": (
         "Run the endpoint against this checkout instead of the session "
@@ -172,17 +172,13 @@ def extract_schema(parser: argparse.ArgumentParser) -> dict[str, Any]:
             continue
 
         dest = action.dest
-        # Exact Coverage Record analysis makes instruction part of its public contract.
-        public_instruction = parser.prog == "coverage_analyst" and dest == "instruction"
-        if (dest in _FILTERED_DESTS and not public_instruction) or (
-            is_specialist and dest in SPECIALIST_CLI_ONLY_DESTS
-        ):
+        if dest in _FILTERED_DESTS or (is_specialist and dest in SPECIALIST_CLI_ONLY_DESTS):
             continue
 
         if dest == "work_dir":
-            # Curated schema (see _WORK_DIR_PROPERTY) — the extracted default
+            # Curated schema (see WORK_DIR_PROPERTY) — the extracted default
             # would leak the server's import-time cwd as a Path object.
-            properties[dest] = dict(_WORK_DIR_PROPERTY)
+            properties[dest] = dict(WORK_DIR_PROPERTY)
             continue
 
         # CLI repetition is normalized back to the public comma-separated

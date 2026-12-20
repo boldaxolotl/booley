@@ -140,8 +140,9 @@ control which MCP tools each agent sees. The MCP extension model is in
 Agent CLIs call MCP tools natively, so a Flow is a typed function call rather
 than prose turned into a shell command. It also gives Booley:
 
-- **Schemas with no drift**, derived from each command-line parser (`bwave`'s
-  is written by hand).
+- **Schemas with no drift**, derived from each command-line parser. A built-in
+  Specialist's comes from a Pydantic input model that a contract test keeps in
+  step with its CLI options; `bwave`'s is written by hand.
 - **Curated results**: exit code, output tails, and main report fields.
 - **Hidden tools stay hidden**: allowlists remove them from the agent's list.
 
