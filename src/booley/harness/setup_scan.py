@@ -3,9 +3,10 @@
 The scan is read-only. It reads the files ``git ls-files`` reports as tracked or
 untracked and not ignored, outside any Booley Directory. It reads no symlink and
 nothing outside the repository.
-It opens only filelists, build and flow scripts, and ``.core`` files, each at
-most :data:`MAX_READ_BYTES` long. It reports what the files say, with no
-resolution and no confidence verdict.
+It opens only filelists, build and flow scripts, ``.core`` files, Verilog and
+SystemVerilog sources, Python requirement files, and the top-level
+``.gitmodules``, each at most :data:`MAX_READ_BYTES` long. It reports what the
+files say, with no resolution and no confidence verdict.
 
 Output is one JSON object. ``path`` is relative to the repository top with ``/``
 separators, ``line`` starts at 1, and lists are sorted by ``(path, line)``
@@ -22,7 +23,12 @@ separators, ``line`` starts at 1, and lists are sorted by ``(path, line)``
       "eda_tools": [{"tool", "path", "line"}],
       "native_synthesis": [{"tool", "path", "line"}],
       "toplevels": [{"name", "source", "path", "line"}],
-      "skipped": [{"path", "bytes"}]
+      "skipped": [{"path", "bytes"}],
+      "testbenches": [{"flavor", "path", "line"}],
+      "sentinels": [{"kind", "text", "path", "line"}],
+      "python_requirements": [{"path", "line"}],
+      "submodules": [{"dir", "path", "line"}],
+      "firmware": [{"name", "source", "path", "line"}]
     }
 
 An ``eda_tools`` item's ``tool`` is the word as written: a tool name, or a
@@ -33,6 +39,22 @@ command. ``cores`` are those core discovery finds, so none from build trees or
 ``skipped`` lists files that would be opened but are too large or unreadable.
 A core's ``line`` is that of its ``name`` key; a key the file does not spell out
 (inherited through ``<<:``) takes the line of its parent key, or 1.
+
+``testbenches`` lists each file once per ``flavor``, at its first signal:
+``cocotb`` or ``pytest`` for a Python line that imports it, ``hdl`` for a
+Verilog or SystemVerilog line with ``$finish`` or ``run_test(`` outside
+comments.
+``sentinels`` are the string literals outside comments of ``hdl`` testbenches
+that name a ``pass``, ``fail``, or ``timeout``, as written; a string naming
+several is listed once per kind.
+``python_requirements`` are ``*requirements*.txt`` files, at their first
+requirement line or line 1, and ``pyproject.toml`` files with a ``dependencies``
+key or table, at the first one.
+``submodules`` are the ``path`` entries of ``.gitmodules``.
+``firmware`` lists each ``$readmemh`` or ``$readmemb`` call (``source``) with its
+file argument as written (``name``), and each outermost ``firmware``, ``fw``,
+``sw``, ``software``, ``rom``, or ``bootrom`` directory holding firmware sources
+or memory images (``source`` ``directory``), at line 1 of its first such file.
 """
 
 from __future__ import annotations
@@ -43,7 +65,8 @@ import re
 import stat
 import sys
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
@@ -88,6 +111,35 @@ _TOP_FLAGS = tuple(
     )
 )
 _IVERILOG_TOP = re.compile(rf"(?<![\w-])-s\s+(?!-){_ARGUMENT}")
+_VERILOG_SUFFIXES = frozenset({".v", ".sv", ".vh", ".svh"})
+# A string literal (group 1, so that it is kept) or a comment.
+_VERILOG_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*|/\*.*?(?:\*/|\Z)', re.DOTALL)
+_STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+_HDL_TESTBENCH = re.compile(r"\$finish\b|\brun_test\s*\(")
+# The first argument, which may hold a string, a concatenation, or a call.
+_READMEM = re.compile(
+    r'\$(readmem[hb])\s*\(((?:"(?:[^"\\\n]|\\.)*"|\{[^{}]*\}|\([^()]*\)|[^,;(){}"])+),'
+)
+_QUOTED = re.compile(r'"([^"]*)"')
+_PYTHON_TESTBENCH = re.compile(r"^\s*(?:from|import)\s+(cocotb|pytest)\b")
+# No letter before the word, so TEST_FAILED counts and bypass does not.
+_SENTINEL_KINDS = tuple(
+    (kind, re.compile(rf"(?<![a-z])(?:{words})", re.IGNORECASE))
+    for kind, words in (
+        ("fail", "fail|error|mismatch|fatal"),
+        ("pass", "pass|success"),
+        ("timeout", r"time[\s_-]*out|timed[\s_-]+out|watchdog"),
+    )
+)
+_DEPENDENCIES_KEY = re.compile(r"^\s*(?:dependencies\s*=|\[[^\]]*dependencies[^\]]*\])")
+# A Git config value: double-quoted or bare, before an optional # or ; comment.
+_SUBMODULE_PATH = re.compile(
+    r'^\s*path\s*=\s*(?:"([^"]*)"|([^#;]*?))\s*(?:[#;].*)?$', re.IGNORECASE
+)
+_FIRMWARE_DIRS = frozenset({"firmware", "fw", "sw", "software", "rom", "bootrom"})
+_FIRMWARE_SUFFIXES = frozenset(
+    {".c", ".s", ".asm", ".ld", ".hex", ".mem", ".bin", ".elf", ".vmem"}
+)
 _MAKE_TOP = re.compile(
     rf"^\s*(?:(?:export|override)\s+)?(TOPLEVEL|TOP|TOP_MODULE)\s*(?:[:?]?=)\s*{_ARGUMENT}"
 )
@@ -109,6 +161,12 @@ class _Scan:
         self.eda_tools: set[tuple[str, int, str]] = set()
         self.toplevels: set[tuple[str, int, str, str]] = set()
         self.skipped: dict[str, int] = {}
+        self.testbenches: set[tuple[str, int, str]] = set()
+        self.sentinels: set[tuple[str, int, str, str]] = set()
+        self.python_requirements: list[dict[str, object]] = []
+        self.submodules: set[tuple[str, int, str]] = set()
+        self.memory_loads: set[tuple[str, int, str, str]] = set()
+        self.firmware_dirs: dict[str, str] = {}
 
     def read(self, path: str) -> str | None:
         """The text of *path*, or ``None``: it is gone, or it is listed as skipped."""
@@ -169,6 +227,76 @@ class _Scan:
 
     def _tops(self, path: str, number: int, source: str, names: list[str]) -> None:
         self.toplevels.update((path, number, name, source) for name in names)
+
+    def python(self, path: str, text: str) -> None:
+        firsts: dict[str, int] = {}
+        for number, line in enumerate(text.removeprefix("\ufeff").split("\n"), 1):
+            if found := _PYTHON_TESTBENCH.match(line):
+                firsts.setdefault(found[1], number)
+        self.testbenches.update((path, line, flavor) for flavor, line in firsts.items())
+
+    def hdl(self, path: str, text: str) -> None:
+        code = _VERILOG_COMMENT.sub(_blank_comment, text)
+        for match in _READMEM.finditer(code):
+            number = code.count("\n", 0, match.start()) + 1
+            argument = match[2].strip()
+            if quoted := _QUOTED.fullmatch(argument):
+                argument = quoted[1]
+            if argument:
+                self.memory_loads.add((path, number, argument, f"${match[1]}"))
+        lines = list(enumerate(code.split("\n"), 1))
+        first = next((number for number, line in lines if _HDL_TESTBENCH.search(line)), None)
+        if first is None:
+            return
+        self.testbenches.add((path, first, "hdl"))
+        for number, line in lines:
+            for string in _STRING.findall(line):
+                # An escape such as \n would otherwise run into the next word.
+                words = re.sub(r"\\.", " ", string)
+                self.sentinels.update(
+                    (path, number, kind, string)
+                    for kind, pattern in _SENTINEL_KINDS
+                    if pattern.search(words)
+                )
+
+    def requirements(self, path: str, text: str) -> None:
+        lines = enumerate(text.removeprefix("\ufeff").split("\n"), 1)
+        stripped = ((number, line.strip()) for number, line in lines)
+        first = next(
+            (number for number, line in stripped if line and not line.startswith(("#", "-"))), 1
+        )
+        self.python_requirements.append({"path": path, "line": first})
+
+    def pyproject(self, path: str, text: str) -> None:
+        for number, line in enumerate(text.removeprefix("\ufeff").split("\n"), 1):
+            if _DEPENDENCIES_KEY.match(line):
+                self.python_requirements.append({"path": path, "line": number})
+                return
+
+    def gitmodules(self, path: str, text: str) -> None:
+        for number, line in enumerate(text.split("\n"), 1):
+            found = _SUBMODULE_PATH.match(line)
+            if found and (directory := "".join(found.groups(""))):
+                self.submodules.add((path, number, directory))
+
+    def firmware_file(self, path: str) -> None:
+        """Note the firmware or ROM directory holding *path*, by name only."""
+        name = PurePosixPath(path)
+        if name.suffix.lower() not in _FIRMWARE_SUFFIXES:
+            return
+        for index, part in enumerate(name.parts[:-1]):
+            if part.lower() in _FIRMWARE_DIRS:
+                self.firmware_dirs.setdefault("/".join(name.parts[: index + 1]), path)
+                return
+
+    def _firmware(self) -> list[dict[str, object]]:
+        directories = {
+            (first, 1, directory, "directory") for directory, first in self.firmware_dirs.items()
+        }
+        return [
+            {"name": name, "source": source, "path": path, "line": line}
+            for path, line, name, source in sorted(self.memory_loads | directories)
+        ]
 
     def core(self, path: str) -> None:
         text = self.read(path)
@@ -260,12 +388,31 @@ class _Scan:
             "skipped": [
                 {"path": path, "bytes": size} for path, size in sorted(self.skipped.items())
             ],
+            "testbenches": [
+                {"flavor": flavor, "path": path, "line": line}
+                for path, line, flavor in sorted(self.testbenches)
+            ],
+            "sentinels": [
+                {"kind": kind, "text": text, "path": path, "line": line}
+                for path, line, kind, text in sorted(self.sentinels)
+            ],
+            "python_requirements": self.python_requirements,
+            "submodules": [
+                {"dir": directory, "path": path, "line": line}
+                for path, line, directory in sorted(self.submodules)
+            ],
+            "firmware": self._firmware(),
         }
 
 
 def _arguments(pattern: re.Pattern[str], line: str) -> list[str]:
     """Each match's value, whichever of the quoted or bare groups holds it."""
     return ["".join(match.groups("")) for match in pattern.finditer(line)]
+
+
+def _blank_comment(match: re.Match[str]) -> str:
+    """A string literal as it is; a comment as its line breaks."""
+    return match[1] or " " + "\n" * match[0].count("\n")
 
 
 def _entry(node: yaml.Node | None, name: str) -> tuple[yaml.Node, yaml.Node] | None:
@@ -321,6 +468,33 @@ def _repository_files(top: Path) -> list[str]:
     ]
 
 
+def _scan_file(scan: _Scan, path: str) -> None:
+    """Read *path* and collect its evidence, if its name makes it one the scan opens."""
+    name = PurePosixPath(path)
+    suffix = name.suffix.lower()
+    makefile = name.name in _MAKEFILE_NAMES or suffix in _MAKEFILE_SUFFIXES
+    handle: Callable[[str, str], None]
+    if suffix in _FILELIST_SUFFIXES:
+        handle = scan.filelist
+    elif makefile or suffix in _SCRIPT_SUFFIXES:
+        handle = partial(scan.script, makefile=makefile)
+    elif suffix in _VERILOG_SUFFIXES:
+        handle = scan.hdl
+    elif name.name == "pyproject.toml":
+        handle = scan.pyproject
+    elif suffix == ".txt" and "requirements" in name.name.lower():
+        handle = scan.requirements
+    elif path == ".gitmodules":
+        handle = scan.gitmodules
+    else:
+        return
+    if (text := scan.read(path)) is None:
+        return
+    handle(path, text)
+    if suffix == ".py":
+        scan.python(path, text)
+
+
 def scan_repository(start: Path) -> dict[str, object]:
     """The candidates of the Git repository holding *start*; writes nothing."""
     top = _repository_top(start)
@@ -332,16 +506,8 @@ def scan_repository(start: Path) -> dict[str, object]:
         suffix = name.suffix.lower()
         if suffix in scaffold.RTL_SUFFIXES:
             hdl_sources[suffix] += 1
-        makefile = name.name in _MAKEFILE_NAMES or suffix in _MAKEFILE_SUFFIXES
-        filelist = suffix in _FILELIST_SUFFIXES
-        if not (filelist or makefile or suffix in _SCRIPT_SUFFIXES):
-            continue
-        if (text := scan.read(path)) is None:
-            continue
-        if filelist:
-            scan.filelist(path, text)
-        else:
-            scan.script(path, text, makefile=makefile)
+        scan.firmware_file(path)
+        _scan_file(scan, path)
     listed = set(files)
     for core_file in core_discovery.discover_cores(top):
         path = core_file.relative_to(top).as_posix()
