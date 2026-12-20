@@ -360,6 +360,14 @@ def test_doctor_deep_in_claude_session_skips_gateway_developer_probe(claude_sess
         (kind, check_id) for kind, _, check_id in _deep_probe_failure(project, monkeypatch)
     ] == [("fail", "agent.developer-probe")]
 
+    # A launch runs the internal model on the usable CLI: only Codex's is on the gateway.
+    for usable, graded in (("claude", "fail"), ("codex", "skip")):
+        with monkeypatch.context() as one_login:
+            one_login.setattr(  # boundary: host login credential files
+                auth_token, "cli_logged_in", lambda cli, *_a, only=usable, **_kw: cli == only
+            )
+            assert [kind for kind, _, _ in _deep_probe_failure(project, monkeypatch)] == [graded]
+
     # An unreadable Project config is graded by its own check, not hidden behind the note.
     def unreadable(*_args, **_kwargs):
         raise agent_config.BackendConfigError("cannot read booley.toml")
