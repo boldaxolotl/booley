@@ -6,8 +6,8 @@ the Reviewer only judges each open finding fixed, waived or still open. The resu
 as a verify Review Run that links to its discovery run. ``--status`` reads the stored runs.
 
 Exit status: 0 when nothing is open (verify) or the commit is Reviewed (status), 1 when a
-finding is open or the commit is not Reviewed, 2 when a Reviewer run failed or the command
-was refused (nothing is stored for a refusal).
+finding is open, the fix commits changed a file no review read, or the commit is not
+Reviewed, 2 when a Reviewer run failed or the command was refused (nothing is stored for a refusal).
 """
 
 from __future__ import annotations
@@ -62,6 +62,7 @@ from booley.review.review_run import (
     review_declarations,
     review_declarations_of,
     store_review_run,
+    unread_reason,
     verify_document,
 )
 from booley.runtime.pinned_history import FileCommitError, raw_git
@@ -276,6 +277,8 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         rules_changed = review_rules_changes(project_root, sha, base_commit)
         changes = changed_files(project_root, base_commit, sha)
         changed, _ = changed_paths(changes, checkout, declared)
+        since = changed_files(project_root, discovery["commit"], sha)
+        since_listed = listed_paths(since, changed_paths(since, checkout, declared)[0])
         path = str(
             booley_dir_parts.REVIEW_RUNS.under(main)
             / discovery["commit"]
@@ -295,6 +298,8 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         keyed.message,
         rules_changed,
         listed_paths(changes, changed),
+        since_listed,
+        frozenset(f for review in planned for target in review.targets for f in target.files),
     )
     document = verify_document(facts)
     chain = _chain(history, discovery, document)
@@ -349,10 +354,15 @@ def review_status(project_root: Path, request: ReviewRequest) -> int:
         print(f"{short}: not Reviewed (nothing to review)")
         return 1
     named = f"{run['kind']} Review Run {run['run_id']}"
-    said = (
-        f"Reviewed ({named})" if verdict else f"not Reviewed (latest {named} is {run['outcome']})"
-    )
+    if why := unread_reason(run):
+        said = f"not Reviewed ({why})"
+    elif verdict:
+        said = f"Reviewed ({named})"
+    else:
+        said = f"not Reviewed (latest {named} is {run['outcome']})"
     print(f"{short}: {said}")
-    if (report := path.with_suffix(".md")).is_file():
+    # No link for a passing run that is not Reviewed: its stored report says Reviewed.
+    stale = run["outcome"] == PASS and not verdict
+    if not stale and (report := path.with_suffix(".md")).is_file():
         print(f"Review Report: {report}")
     return 0 if verdict else 1

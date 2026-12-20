@@ -13,6 +13,9 @@ from typing import Any
 
 import pytest
 
+from booley.harness.dashboard.reviewed_commit import read_review_status
+from booley.measurement.base import Base
+from booley.review.review_run import VerifyFacts, verify_document
 from tests.conftest import FeatureFlagHelper
 from tests.mcp_tools.reviewer_support import ScriptedAgent
 from tests.review.test_review_command import (
@@ -199,7 +202,11 @@ def test_verify_rechecks_open_findings_and_links_its_discovery_run(
     assert PRE not in prompt
     assert seen[-1] == FIX_2
     (verify,) = stored_runs(root, second_fix)
-    assert (verify["kind"], "booley_commit" in verify) == ("verify", False)
+    assert (
+        verify["kind"],
+        "booley_commit" in verify,
+        [e["read"] for e in verify["since_discovery"] if "rtl/" in e["path"]],
+    ) == ("verify", False, ["re-checked"])
     assert verify["discovery"] == {"commit": first, "run_id": run["run_id"]}
     assert verify["commits"] == [first_fix, second_fix]
     assert verify["outcome"] == {0: "pass", 1: "open", 2: "error"}[exit_code]
@@ -700,6 +707,7 @@ def test_verify_regrade_updates_blocking_and_reports(
         "actor": "reviewer",
     }
     report = stored_markdown(root, child, stored)
+    assert "changed since discovery, no Declared Review covers: fw/fix.c" in report
     assert "## Re-grades" in report
     assert "## Changed files no Declared Review covers\n\n" in report
     uncovered = report.split("## Changed files no Declared Review covers\n\n", 1)[1]
@@ -714,3 +722,152 @@ def test_verify_regrade_updates_blocking_and_reports(
     capsys.readouterr()
     assert review(monkeypatch, root, "--status", child) == expected_exit
     assert ("not Reviewed" in capsys.readouterr().out) == bool(expected_exit)
+
+
+def commit_paths(root: Path, message: str, *paths: str) -> str:
+    """Commit only *paths*: the stored Review Runs stay out of the branch."""
+    git(root, "add", "-f", *paths)
+    return commit_all(root, message, staged_only=True)
+
+
+def fixed_source(name: str, round_: int) -> str:
+    """A new version of one HDL file."""
+    return f"module {name}; // fix {round_}\nendmodule\n"
+
+
+def fix_after_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    case: str,
+) -> tuple[Path, str, list[dict[str, Any]], list[str]]:
+    """Discovery, then one fix commit and the answer of its re-check.
+
+    Returns ``(root, fix commit, verdicts, --waive arguments)``.
+    """
+    waived = case == "waived-other-file"
+    reviews = BUGS.format(resolve="major") + 'tb = ["quality"]\n'
+    root = project_on_main(tmp_path, flags, reviews)
+    write(root / "rtl" / "a.sv", A_V2)
+    paths, answer = ["rtl/a.sv"], [finding(summary=RESET)]
+    if waived:
+        write(root / "rtl" / "b.sv", fixed_source("b", 0))
+        paths.append("rtl/b.sv")
+        answer.append(finding(summary=ENABLE, file="./rtl/b.sv", line=1))
+    first = commit_paths(root, "Edit", *paths)
+    agent.answer({"issues": answer})
+    review(monkeypatch, root)
+    (run,) = stored_runs(root, first)
+    ids = {row["summary"]: row["finding_id"] for row in run["reviews"][0]["introduced"]}
+
+    changed = {"rtl/a.sv": "a", "rtl/b.sv": "b"}
+    if case == "covered-files":
+        changed["tb/tb.sv"] = "tb"
+    for path, name in changed.items():
+        write(root / path, fixed_source(name, 1))
+    fix = commit_paths(root, "Fix finding", *changed)
+    verdicts = [verdict(ids[RESET], "fixed")]
+    waive: list[str] = []
+    if waived:
+        verdicts.append(verdict(ids[ENABLE], "waived", "the reason holds"))
+        waive = ["--waive", ids[ENABLE], "intended"]
+    agent.answer([{"verdicts": verdicts}])
+    return root, fix, verdicts, waive
+
+
+def assert_reviewed_until_the_run_forgets_its_changes(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fix: str
+) -> None:
+    """A run stored by an earlier release does not say what its fix commits changed."""
+    assert review(monkeypatch, root, "--status") == 0
+    reviewed = read_review_status(root)
+    assert reviewed is not None
+    assert reviewed.text.startswith(f"Reviewed {fix[:7]}")
+    (verify,) = stored_runs(root, fix)
+    older = {k: v for k, v in verify.items() if k != "since_discovery"}
+    store = root / ".booley" / "common" / "reviews" / fix
+    (store / f"{verify['run_id']}.json").write_bytes(json.dumps(older).encode())
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--status") == 1
+
+    said = capsys.readouterr().out
+    assert "does not record what its fix commits changed" in said
+    assert "Review Report:" not in said
+    assert read_review_status(root) is None
+
+
+@pytest.mark.parametrize("case", ["covered-files", "earlier-fix-commit", "waived-other-file"])
+def test_verify_names_the_files_fix_commits_changed_that_no_review_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    """#7925: a covered file changed after discovery and not re-checked blocks Reviewed."""
+    root, fix, verdicts, waive = fix_after_discovery(
+        tmp_path, monkeypatch, feature_flags, agent, case
+    )
+    capsys.readouterr()
+
+    exit_code = review(monkeypatch, root, "--verify", *waive)
+
+    shown = capsys.readouterr().out
+    if case == "waived-other-file":
+        assert "changed since discovery, re-checked: rtl/a.sv, rtl/b.sv" in shown
+        assert exit_code == 0
+        assert_reviewed_until_the_run_forgets_its_changes(root, monkeypatch, capsys, fix)
+        return
+    unread = "rtl/b.sv, tb/tb.sv" if case == "covered-files" else "rtl/b.sv"
+    blocked = f"fix commits changed files no review read: {unread}"
+    assert exit_code == 1
+    assert shown.splitlines()[1] == f"Not Reviewed: {blocked}"
+    assert "changed since discovery, re-checked: rtl/a.sv" in shown
+    assert f"changed since discovery, unreviewed: {unread}" in shown
+    assert stored_runs(root, fix)[0]["outcome"] == "unreviewed-changes"
+    if case == "earlier-fix-commit":
+        write(root / "rtl" / "a.sv", fixed_source("a", 2))
+        fix = commit_paths(root, "Fix again", "rtl/a.sv")
+        agent.answer([{"verdicts": verdicts}])
+        assert review(monkeypatch, root, "--verify") == 1
+        assert f"Not Reviewed: {blocked}" in capsys.readouterr().out
+    assert review(monkeypatch, root, "--status") == 1
+    assert f"{fix[:12]}: not Reviewed ({blocked})" in capsys.readouterr().out
+    assert read_review_status(root) is None
+
+
+@pytest.mark.parametrize(
+    "written",
+    ["/gone/export/rtl/a.sv", "C:\\\\gone\\\\export\\\\rtl\\\\a.sv", "rtl\\\\a.sv"],
+    ids=["absolute", "windows-absolute", "backslashes"],
+)
+def test_a_finding_file_counts_only_for_the_path_it_names(written: str) -> None:
+    """#7925: the Reviewer's spelling is re-checked; a shorter path it ends with is not."""
+    row = {"file": written, "status": "current"}
+    discovery = {"commit": "a" * 40, "run_id": "1", "reviews": [{"introduced": [row]}]}
+    facts = VerifyFacts(
+        "2",
+        "",
+        "",
+        "c" * 40,
+        Base("b" * 40, "merge-base with local main", None, None),
+        discovery,
+        (),
+        (),
+        "",
+        (),
+        (),
+        since_discovery=("a.sv", "rtl/a.sv"),
+        covered=frozenset({"a.sv", "rtl/a.sv"}),
+    )
+
+    document = verify_document(facts)
+
+    assert document["since_discovery"] == [
+        {"path": "a.sv", "read": "unreviewed"},
+        {"path": "rtl/a.sv", "read": "re-checked"},
+    ]
+    assert document["outcome"] == "unreviewed-changes"

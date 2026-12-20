@@ -499,7 +499,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.measurement": InterfaceCeiling(52, 15),
     "booley.presentation": InterfaceCeiling(32, 6),
     "booley.projects": InterfaceCeiling(9, 3),
-    "booley.review": InterfaceCeiling(30, 4),
+    "booley.review": InterfaceCeiling(32, 4),
     "booley.runtime": InterfaceCeiling(308, 65),
     "booley.runtime.agents": InterfaceCeiling(16, 1),
     "booley.runtime.images": InterfaceCeiling(34, 1),
