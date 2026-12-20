@@ -578,21 +578,23 @@ _UNTOUCHED = f"{_NONE_DECLARED} has a changed file since the Base"
 
 
 @pytest.mark.parametrize(
-    ("changes", "state", "uncovered"),
+    ("declared", "changes", "state", "uncovered"),
     [
-        ({"rtl/a.sv": A_V2}, _NONE_DECLARED, ["rtl/a.sv"]),
+        (False, {"rtl/a.sv": A_V2}, _NONE_DECLARED, ["rtl/a.sv"]),
         (
+            True,
             {"rtl/new_block.sv": A_V2, "fw/boot.c": "x\n"},
             _UNTOUCHED,
             ["fw/boot.c", "rtl/new_block.sv"],
         ),
         (
+            True,
             {"rtl/a.sv": A_V2, ".booley/config/reviews.toml": ""},
             _NONE_DECLARED,
             [".booley/config/reviews.toml", "rtl/a.sv"],
         ),
-        ({"rtl/a.sv": A_V2, "fw/boot.c": "x\n"}, "Reviewed", ["fw/boot.c"]),
-        ({"fw/old.c": None}, _UNTOUCHED, ["fw/old.c"]),
+        (True, {"rtl/a.sv": A_V2, "fw/boot.c": "x\n"}, "Reviewed", ["fw/boot.c"]),
+        (True, {"fw/old.c": None}, _UNTOUCHED, ["fw/old.c"]),
     ],
     ids=[
         "no-reviews-toml",
@@ -608,15 +610,14 @@ def test_only_a_run_that_reviewed_something_makes_a_reviewed_commit(
     feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,
     capsys: pytest.CaptureFixture[str],
-    request: pytest.FixtureRequest,
+    declared: bool,
     changes: dict[str, str | None],
     state: str,
     uncovered: list[str],
 ) -> None:
     """#7935: a run that called no Reviewer is not Reviewed; every report names uncovered files."""
-    case = request.node.callspec.id
     root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
-    if case == "no-reviews-toml":
+    if not declared:
         git(root, "rm", "-q", ".booley/config/reviews.toml")
         git(root, "branch", "-f", "main", commit_all(root, "No reviews", staged_only=True))
     for name, text in changes.items():
