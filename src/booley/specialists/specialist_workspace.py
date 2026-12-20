@@ -154,9 +154,6 @@ def restore_result_paths(result: AgentResult, snapshot: WorkspaceSnapshot) -> Ag
         result,
         output=_replace_path(result.output, old, new),
         structured=_replace_path(result.structured, old, new),
-        captured_agent_capability_calls=_replace_path(
-            result.captured_agent_capability_calls, old, new
-        ),
     )
 
 

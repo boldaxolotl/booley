@@ -76,7 +76,11 @@ def _reviewer(root: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], outp
     reviewer = adapter_call(ReviewerSpecialist())
     reviewer.parse_args(["--work-dir", str(root), *args])
     invoke = MagicMock(
-        return_value=SimpleNamespace(output=output, captured_agent_capability_calls={})
+        side_effect=lambda params: SimpleNamespace(
+            output=output,
+            # As a backend does: structured output only when the call asks for a schema.
+            structured=json.loads(output) if params.output_format else None,
+        )
     )
     monkeypatch.setattr(reviewer, "_invoke_agent", invoke)
     return reviewer, invoke

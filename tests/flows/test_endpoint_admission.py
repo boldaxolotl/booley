@@ -713,10 +713,10 @@ def test_mutation_coordinator_holds_a_zero_ordinary_claim(memory_runtime: Path) 
         assert context.memory_sizing.warnings == []
 
 
-def test_reviewer_reserves_fixed_memory_scaled_by_guide_fanout(
+def test_reviewer_reserves_fixed_memory_for_one_call(
     memory_runtime: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Reviewer reserves 512 MiB times guide fan-out as an ordinary claim before execution (AC1)."""
+    """Reviewer reserves 512 MiB, for its one call, as an ordinary claim before execution."""
     from booley.specialists.reviewer import ReviewerSpecialist
     from tests.memory_budget_support import pin_budget
 
@@ -728,8 +728,8 @@ def test_reviewer_reserves_fixed_memory_scaled_by_guide_fanout(
 
     cases = [
         (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "spec"], 512.0),
-        (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"], 1024.0),
-        (["--scope", "tb/tb.sv", "--category", "tb", "--focus", "quality"], 1024.0),
+        (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"], 512.0),
+        (["--scope", "tb/tb.sv", "--category", "tb", "--focus", "quality"], 512.0),
         (["--recheck", "prior.json"], 512.0),
     ]
     for args, expected_mb in cases:

@@ -215,19 +215,17 @@ def test_a_review_job_polls_progress_then_the_cli_result(
     root = project_on_main(tmp_path, feature_flags, TWO_REVIEWS)
     write(root / "rtl" / "a.sv", A_V2)
     commit = commit_all(root, "Edit a")
-    agent.answer({"bugs-hunt": {"issues": [finding()]}, "*": {"issues": []}})
+    agent.answer({"bugs-checklist+bugs-hunt": {"issues": [finding()]}, "*": {"issues": []}})
     dashboard_session(monkeypatch, root)
 
     code, seen = run_as_job(monkeypatch, agent, root, "review-1", {})
 
     captured = capsys.readouterr()
     assert code == 1  # a finding the commit introduced is open
-    *bugs, code_style = seen  # the bugs review asks the model twice, code_style once
-    assert bugs
-    for polls in bugs:
-        assert all("0 of 2 reviews finished; running: rtl bugs" in text for text in polls)
+    bugs, code_style = seen  # one model call per review
+    assert all("0 of 2 reviews finished; running: rtl bugs" in text for text in bugs)
     assert all("1 of 2 reviews finished; running: rtl code_style" in text for text in code_style)
-    assert "Still running" in bugs[0][1]  # the argument-free poll
+    assert "Still running" in bugs[1]  # the argument-free poll
     finalize("review-1", code, 1)
     jobs = JobManager(_FakeLifetime())
     jobs._results["review-1"] = (code, captured.out, captured.err, False)  # as the server holds it

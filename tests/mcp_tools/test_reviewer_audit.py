@@ -20,8 +20,6 @@ from tests.mcp_tools.reviewer_support import (
     run_review,
 )
 
-GUIDES = ("bugs-checklist", "bugs-hunt")  # rtl/bugs runs one call per guide, same canned answer
-
 
 @pytest.fixture
 def agent(monkeypatch: pytest.MonkeyPatch) -> ScriptedAgent:
@@ -49,11 +47,6 @@ def argv(
     ]
 
 
-def by_guide(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """Group audit rows by the guide call that produced them."""
-    return {guide: [row for row in rows if row["guide"] == guide] for guide in GUIDES}
-
-
 def evidence(result: EndpointOutcome) -> dict[str, Any]:
     return json.loads(Path(result.detail["audit_evidence"]).read_text(encoding="utf-8"))["detail"]
 
@@ -77,12 +70,10 @@ def test_mixed_rows_preserve_raw_ordinals_and_duplicate_source_proposals(
     assert result.exit_code == 0
     assert len(open_findings(result.detail)) == 1
     assert result.detail["MAJOR"] == 1
-    # Each guide call audits the same canned answer: rows are per call, ordinals stay raw.
-    for guide, rows in by_guide(result.detail["filtered"]).items():
-        assert [row["ordinal"] for row in rows] == [3, 4], guide
-        assert rows[0]["finding_id"] == rows[1]["finding_id"], guide
-    for guide, rows in by_guide(result.detail["rejected"]).items():
-        assert [row["raw"] for row in rows] == malformed, guide
+    filtered = result.detail["filtered"]
+    assert [row["ordinal"] for row in filtered] == [3, 4]
+    assert filtered[0]["finding_id"] == filtered[1]["finding_id"]
+    assert [row["raw"] for row in result.detail["rejected"]] == malformed
     assert evidence(result) == result.detail
 
 
@@ -97,21 +88,12 @@ def test_invalid_initial_wrapper_is_durable_error(
     assert evidence(result)["rejected"] == result.detail["rejected"]
 
 
-def test_all_invalid_and_malformed_mirror_persist_on_error(
-    project: Path, agent: ScriptedAgent
-) -> None:
-    mirror = agent.reported(
-        {"findings": [None, {}]},
-        {"findings": None},
-        output=json.dumps({"issues": [False, {"line": "bad"}]}),
-    )
-    agent.answer(mirror)
+def test_all_invalid_rows_persist_on_error(project: Path, agent: ScriptedAgent) -> None:
+    agent.answer({"issues": [False, {"line": "bad"}]})
     result, _ = run_review(argv(project))
     assert result.exit_code == 2
-    # 5 rows per attempt, two attempts per guide call
-    assert len(result.detail["rejected"]) == 5 * 2 * len(GUIDES)
-    channels = {row["channel"] for row in result.detail["rejected"]}
-    assert channels == {"canonical", "ReportFindings mirror"}
+    assert [row["ordinal"] for row in result.detail["rejected"]] == [1, 2]
+    assert {row["channel"] for row in result.detail["rejected"]} == {"canonical"}
     assert evidence(result)["review_error"] is True
 
 
@@ -122,7 +104,7 @@ def test_source_only_audit_is_non_gating_and_surfaces_in_mcp(
     result, _ = run_review(argv(project))
     assert result.exit_code == 0
     assert open_findings(result.detail) == []
-    assert [len(rows) for rows in by_guide(result.detail["filtered"]).values()] == [1, 1]
+    assert len(result.detail["filtered"]) == 1
     assert result.detail["rejected"] == []
     report = {"mcp_tool": "reviewer", "exit_code": 0, "detail": result.detail}
     payload = ReportEncoder.structured_report(report)
@@ -150,7 +132,7 @@ def test_explicit_disposition_survives_deferred_headings(
 
 
 def test_parser_preserves_canonical_ordinal_without_changing_identity() -> None:
-    parsed = parse_review_output(json.dumps({"issues": [False, issue()]}), "bugs")
+    parsed = parse_review_output({"issues": [False, issue()]}, "bugs")
     assert parsed.issues[0].proposal_ordinal == 2
     assert "proposal_ordinal" not in parsed.issues[0].to_dict()
 
@@ -172,19 +154,6 @@ def test_missing_json_remains_error_with_durable_empty_audit(
     assert result.exit_code == 2
     assert result.detail["rejected"] == []
     assert evidence(result)["review_error"] is True
-
-
-def test_disagreeing_mirror_keeps_rejections_on_error(project: Path, agent: ScriptedAgent) -> None:
-    mirror_rows = {"findings": [None, {"file": "rtl/dut.sv", "summary": "bug"}]}
-    agent.answer(agent.reported(mirror_rows, output=json.dumps({"issues": [False]})))
-    result, _ = run_review(argv(project))
-    assert result.exit_code == 2
-    # 2 rows per attempt, two attempts per guide call
-    assert len(result.detail["rejected"]) == 2 * 2 * len(GUIDES)
-    agent.answer(agent.reported(mirror_rows, output=json.dumps({"issues": []})))
-    result, _ = run_review(argv(project))
-    assert result.exit_code == 2
-    assert "leaves out or rates lower" in result.report_text
 
 
 def test_reused_specialist_starts_audit_history_for_new_contract(
