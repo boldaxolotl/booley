@@ -295,6 +295,10 @@ class AuthenticatedSimulationExecutionPort(SimulationExecutionPort, Protocol):
         """
         ...
 
+    def pin_generation(self, holder: Path) -> Mapping[str, str]:
+        """Pin the built generation to *holder*; return its name and build identity key."""
+        ...
+
     def build_recovery_document(self) -> Mapping[str, object]:
         """Return the ``booley.simulation-build-execution/v1`` evidence of the last build."""
         ...

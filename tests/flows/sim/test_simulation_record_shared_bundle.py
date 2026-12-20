@@ -28,7 +28,7 @@ from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, SimulationBuildSlotError
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import SimulationCheckpointWriter
+from booley.flows.sim.record import SimulationCheckpointWriter, store_records
 from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
@@ -155,6 +155,23 @@ def _run_new_simulation_record(
         )
     )
     return outcome, SimulatorBundleStore(invocation / "targets/sim/record")
+
+
+def test_a_build_that_authorized_no_image_is_refused_before_it_is_pinned(tmp_path: Path) -> None:
+    project, build_root = _project_with_build(tmp_path)
+    manifest = _manifest_for(("alpha",))
+    store = publish_record(tmp_path / "record", manifest, tmp_path)
+    request = _request(store, manifest, manifest.document["work_items"][0], project, invocation=1)
+    directory, attempt = store_records.publish_shared_build_attempt(request)
+    executor = _shared_executor(build_root, build_root / "run.log", _handle(project), [], [0], [])
+    group: Any = SimpleNamespace(
+        compile=lambda: SimpleNamespace(passed=True),
+        build_recovery_document=_build_execution,
+        artifact_paths=(),
+        build_root=build_root,
+    )
+    with pytest.raises(SimulationRecordIntegrityError, match="no authenticated image"):
+        executor._compile_and_capture(directory, attempt, group, {"runtime_inputs": ()})
 
 
 def _assert_one_shared_failure(store: SimulatorBundleStore, results: list[Any]) -> None:

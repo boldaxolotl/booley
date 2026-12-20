@@ -31,6 +31,7 @@ from booley.flows.sim.verilator_coverage import (
 )
 from booley.flows.sim.verilator_coverage_execution import VerilatorCoverageExecution
 from tests.flows.sim.fault_point_support import inject_faults
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.test_coverage_invocation import project
 
 
@@ -65,6 +66,9 @@ class NativeExecution:
     def build(self, request):
         self.builds += 1
         return SimulationBuildResult(True, collector=PINNED_VERILATOR)
+
+    def pin_generation(self, holder):
+        return dict(FAKE_GENERATION)
 
     def build_recovery_document(self):
         return {

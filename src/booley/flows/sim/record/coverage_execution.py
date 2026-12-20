@@ -805,7 +805,13 @@ def _capture_shared_coverage_ready(
     )
     artifacts = capture_bundle_evidence(paths, source_root, directory, request_workload(request))
     result, bundle = publish_ready_build_result(
-        request, directory, attempt, artifacts, execution_ref, elapsed
+        request,
+        directory,
+        attempt,
+        artifacts,
+        execution_ref,
+        elapsed,
+        generation=execution.pin_generation(directory),
     )
     return _Launch(verified_before_launch(directory, result, bundle), ())
 

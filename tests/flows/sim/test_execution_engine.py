@@ -2023,6 +2023,16 @@ def test_hook_editing_authored_core_cannot_launch_image(stale_icarus: _StaleIcar
     assert _non_setup_commands(stale_icarus) == []
 
 
+def test_group_cannot_pin_its_generation_after_the_lease_ends(
+    stale_icarus: _StaleIcarus, tmp_path: Path
+) -> None:
+    handle = stale_icarus.select()
+    with stale_icarus.execution().ordinary_group(handle, ("smoke",)) as group:
+        pass
+    with pytest.raises(SimulationBuildSlotError, match="lease has ended"):
+        group.pin_generation(tmp_path)
+
+
 class _StopBeforeBuildError(Exception):
     """Raised by the patched build session to end a group right after its variant is chosen."""
 

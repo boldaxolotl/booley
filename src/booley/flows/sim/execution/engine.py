@@ -672,6 +672,12 @@ class PreparedOrdinaryGroup:
             self._started,
         )
 
+    def pin_generation(self, holder: Path) -> dict[str, str]:
+        """Pin this group's generation to *holder* while the build lease is held."""
+        if not self._lease_active:
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
+        return self._session.pin_generation(self._attempt.prepared, holder)
+
     def build_recovery_document(self) -> dict[str, object]:
         """Return the exact compiler process and normalized build for durability."""
         process, build = self._compiled()
