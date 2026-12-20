@@ -18,6 +18,7 @@ use super::queries::distance::{
     distance_result, distance_summary, pair_summary, sampled_pair_segments, DistanceResult,
 };
 use super::queries::list::{list_result, ListResult};
+use super::queries::snapshot::{value_result, ValueResult};
 use super::queries::stats::{scan_stats, stats_result};
 use super::queries::stuck::stuck_result;
 use super::queries::trace::{signal_result, SignalResult};
@@ -1343,6 +1344,123 @@ fn list_result_renders_text_and_json() {
         &mut Diagnostics::default(),
     );
     assert!(matches!(bad, Err(QueryError::BadPattern(_))));
+}
+
+#[test]
+fn value_result_renders_text_and_json() {
+    let cache = build_cache(BASIC_VCD);
+    let run = |cfg: &ExtractConfig| {
+        let mut diagnostics = Diagnostics::default();
+        let result: Result<ValueResult, Failed<ValueResult>> =
+            value_result(&cache, cfg, &mut diagnostics);
+        (diagnostics, result)
+    };
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["data", "clk"]),
+        signal_radixes: vec![("data".to_string(), Radix::Dec)],
+        at_time: Some(2),
+        at_str: Some("2".to_string()),
+        at_time_is_cycle: true,
+        ..Default::default()
+    };
+    let (diagnostics, result) = run(&cfg);
+    assert_eq!(diagnostics.lines(false), [RESET_LINE, "# scope: tb"]);
+    assert!(diagnostics.lines(true).is_empty());
+    let result = result.ok().expect("valid query");
+    let rows = format!(
+        "# Snapshot at cycle 2\n{:<40} = 1\n{:<40} = 10\n",
+        "clk", "data[7:0]"
+    );
+    assert_eq!(rendered(result, false), (rows, String::new()));
+
+    cfg.json_format = true;
+    let (out, err) = rendered(run(&cfg).1.ok().expect("valid query"), true);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(json["command"], "value");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "scope_prefix": "tb",
+            "mode": "sync",
+            "at": 2,
+            "at_unit": "cycle",
+            "target_tick": 25,
+            "sample_tick": 25,
+            "time_label": "cycle 2",
+            "signals": [
+                {"name": "clk", "value": "1"},
+                {"name": "data[7:0]", "value": "A"},
+            ],
+        })
+    );
+    assert_eq!(json["warnings"], serde_json::json!([]));
+    assert_eq!(json["reset"]["signal"], "tb.rstn");
+    assert_eq!(json["clock_regularity"]["clock"], "tb.clk");
+
+    cfg.patterns = owned(&["nomatch"]);
+    cfg.at_time = Some(1);
+    cfg.at_str = Some("1".to_string());
+    // A total miss is an error that still carries the empty JSON result.
+    let Err(Failed {
+        error,
+        json: Some(empty),
+    }) = run(&cfg).1
+    else {
+        panic!("total miss");
+    };
+    assert!(matches!(error, QueryError::NoSignalMatch { .. }));
+    let (out, err) = rendered(*empty, true);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "scope_prefix": "",
+            "mode": "sync",
+            "at": 1,
+            "at_unit": "cycle",
+            "target_tick": 0,
+            "sample_tick": null,
+            "time_label": "",
+            "signals": [],
+        })
+    );
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!(["no signals match pattern"])
+    );
+    cfg.patterns = owned(&["data"]);
+    cfg.at_time = Some(9);
+    cfg.at_str = Some("9".to_string());
+    let (diagnostics, result) = run(&cfg);
+    assert_eq!(diagnostics.lines(false), [RESET_LINE, "# scope: tb"]);
+    assert_eq!(
+        result.err().expect("past the end").error.lines(),
+        [
+            "ERROR: value time 9 is beyond simulation range",
+            "HINT: did you mean --at 9t --async? In sync mode, --at selects a clock cycle \
+             (0..2). Simulation time range: 15ns..30ns",
+        ]
+    );
+
+    cfg.async_mode = true;
+    cfg.at_time_is_cycle = false;
+    let error_lines = |cfg: &ExtractConfig| run(cfg).1.err().expect("query error").error.lines();
+    for (time, line) in [
+        (-1, "ERROR: value time -1 is outside simulation range"),
+        (99, "ERROR: value time 99 is beyond simulation range"),
+    ] {
+        cfg.at_time = Some(time);
+        cfg.at_str = Some(time.to_string());
+        assert_eq!(error_lines(&cfg), [line]);
+    }
+
+    cfg.virtual_defs = owned(&["v=nosuch"]);
+    assert_eq!(
+        error_lines(&cfg),
+        ["ERROR: --virtual 'v=nosuch': virtual 'v': no signal matches 'nosuch'"]
+    );
 }
 
 #[test]
