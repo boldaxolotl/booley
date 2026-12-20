@@ -96,7 +96,7 @@ class BootstrapResult:
 def inspect_bootstrap(*, verbose: bool = False, include_images: bool = True) -> BootstrapResult:
     """Collect complete read-only readiness for the Bootstrap CLI."""
     findings: list[BootstrapFinding] = []
-    policy = _inspect_bootstrap_policy(findings)
+    policy = _policy_finding(findings)
     installation = _inspect_installation()
     findings.append(installation)
     prerequisites = _prerequisite_findings()
@@ -109,22 +109,26 @@ def inspect_bootstrap(*, verbose: bool = False, include_images: bool = True) -> 
             remedy="",
         )
         if installation.state is BootstrapState.ERROR
-        else _inspect_skills()
+        else _reconcile_skills(Intent.CHECK)
     )
     if qa := _reconcile_qa_skills(Intent.CHECK, opt_out=False):
         findings.append(qa)
-    findings.append(_inspect_nangate())
+    findings.append(_reconcile_nangate(Intent.CHECK))
     if not include_images:
         return BootstrapResult(Intent.CHECK, tuple(findings), policy)
     docker = next(item for item in prerequisites if item.resource == "docker")
     return _inspect_bootstrap_images(findings, policy, docker, verbose=verbose)
 
 
-def _inspect_bootstrap_policy(findings: list[BootstrapFinding]) -> SandboxHostPolicy | None:
+def _policy_finding(findings: list[BootstrapFinding]) -> SandboxHostPolicy | None:
+    """Load the host policy, recording its deprecations and validity."""
+
+    def record_deprecation(message: str) -> None:
+        findings.append(BootstrapFinding("host-config", BootstrapState.WARNING, message))
+
     try:
-        policy = _load_bootstrap_policy(findings)
+        policy = load_host_policy(on_deprecation=record_deprecation)
     except (HostConfigError, OSError, UnicodeError) as exc:
-        policy = None
         findings.append(
             BootstrapFinding(
                 "host-config",
@@ -132,10 +136,10 @@ def _inspect_bootstrap_policy(findings: list[BootstrapFinding]) -> SandboxHostPo
                 f"cannot inspect host config {host_config_path()} as UTF-8 TOML: {exc}",
             )
         )
-    else:
-        findings.append(
-            BootstrapFinding("host-config", BootstrapState.CURRENT, "host policy is valid")
-        )
+        return None
+    findings.append(
+        BootstrapFinding("host-config", BootstrapState.CURRENT, "host policy is valid")
+    )
     return policy
 
 
@@ -159,37 +163,6 @@ def _inspect_installation() -> BootstrapFinding:
         ),
         remedy="",
     )
-
-
-def _inspect_skills() -> BootstrapFinding:
-    source = skills_dir()
-    try:
-        if not source.is_dir():
-            return BootstrapFinding(
-                "skills", BootstrapState.ERROR, f"packaged skills missing: {source}"
-            )
-        reconciliations = reconcile_host_skills(source, dry_run=True, allow_retarget=True)
-    except OSError as exc:
-        return BootstrapFinding(
-            "skills", BootstrapState.ERROR, f"cannot read skills at {source}: {exc}"
-        )
-    return _skill_reconciliation_finding(Intent.CHECK, reconciliations, qa=False)
-
-
-def _inspect_nangate() -> BootstrapFinding:
-    root = nangate_pdk.cache_root()
-    inspection = nangate_pdk.inspect_cache(root)
-    if inspection.errors:
-        return BootstrapFinding(
-            "nangate45", BootstrapState.ERROR, "; ".join((*inspection.errors, *inspection.pending))
-        )
-    if inspection.pending:
-        return BootstrapFinding(
-            "nangate45",
-            BootstrapState.PENDING,
-            _nangate_license_notice() + " " + "; ".join(inspection.pending),
-        )
-    return BootstrapFinding("nangate45", BootstrapState.CURRENT, f"verified cache at {root}")
 
 
 def _inspect_bootstrap_images(
@@ -240,15 +213,9 @@ def reconcile_bootstrap(  # noqa: PLR0911 - fixed-order failures stop dependent 
     """Inspect or converge Host Bootstrap resources in their fixed order."""
     findings: list[BootstrapFinding] = []
 
-    try:
-        policy = _load_bootstrap_policy(findings)
-    except HostConfigError as exc:
-        return BootstrapResult(
-            intent, (BootstrapFinding("host-config", BootstrapState.ERROR, str(exc)),)
-        )
-    findings.append(
-        BootstrapFinding("host-config", BootstrapState.CURRENT, "host policy is valid")
-    )
+    policy = _policy_finding(findings)
+    if policy is None:
+        return BootstrapResult(intent, tuple(findings))
 
     if error := host_install_error(skills_dir()):
         findings.append(BootstrapFinding("host-install", BootstrapState.ERROR, error))
@@ -279,13 +246,6 @@ def reconcile_bootstrap(  # noqa: PLR0911 - fixed-order failures stop dependent 
     return _reconcile_bootstrap_images(
         intent, findings, policy, verbose=verbose, source_checkout=source_checkout
     )
-
-
-def _load_bootstrap_policy(findings: list[BootstrapFinding]) -> SandboxHostPolicy:
-    def record_deprecation(message: str) -> None:
-        findings.append(BootstrapFinding("host-config", BootstrapState.WARNING, message))
-
-    return load_host_policy(on_deprecation=record_deprecation)
 
 
 def _wheel_build_findings(intent: Intent) -> tuple[BootstrapFinding, ...]:
@@ -444,13 +404,18 @@ def _docker_daemon_error() -> str | None:
 
 def _reconcile_skills(intent: Intent) -> BootstrapFinding:
     source = skills_dir()
-    if not source.is_dir():
-        return BootstrapFinding(
-            "skills", BootstrapState.ERROR, f"packaged skills missing: {source}"
+    try:
+        if not source.is_dir():
+            return BootstrapFinding(
+                "skills", BootstrapState.ERROR, f"packaged skills missing: {source}"
+            )
+        reconciliations = reconcile_host_skills(
+            source, dry_run=intent is Intent.CHECK, allow_retarget=True
         )
-    reconciliations = reconcile_host_skills(
-        source, dry_run=intent is Intent.CHECK, allow_retarget=True
-    )
+    except OSError as exc:
+        return BootstrapFinding(
+            "skills", BootstrapState.ERROR, f"cannot read skills at {source}: {exc}"
+        )
     return _skill_reconciliation_finding(intent, reconciliations, qa=False)
 
 
@@ -552,13 +517,16 @@ def _reconcile_nangate(intent: Intent) -> BootstrapFinding:
             secured = nangate_pdk.secure_config_dir_for_cache(root)
         except nangate_pdk.NangatePdkError as exc:
             return BootstrapFinding("nangate45", BootstrapState.ERROR, str(exc))
-    issues = nangate_pdk.validation_errors(root)
+    inspection = nangate_pdk.inspect_cache(root)
+    issues = (*inspection.errors, *inspection.pending)
     if not issues:
         state = BootstrapState.CHANGED if secured else BootstrapState.CURRENT
         action = "secured config root and verified" if secured else "verified"
         return BootstrapFinding("nangate45", state, f"{action} cache at {root}")
     license_notice = _nangate_license_notice()
     if intent is Intent.CHECK:
+        if inspection.errors:
+            return BootstrapFinding("nangate45", BootstrapState.ERROR, "; ".join(issues))
         detail = f"{license_notice} " + "; ".join(issues)
         return BootstrapFinding("nangate45", BootstrapState.PENDING, detail)
     try:
