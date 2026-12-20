@@ -17,7 +17,5 @@ def test_unhandled_interrupt_ends_the_process_as_the_host_reports_it() -> None:
         "result = ra.ExecutionResult(130, 'terminal', True, 'cancelled', signal.SIGINT)\n"
         "sys.exit(ra.exit_like_command(result))\n"
     )
-
     ended = subprocess.run([sys.executable, "-c", script], timeout=hang_guard_s(), check=False)
-
     assert ended.returncode == (130 if os.name == "nt" else -signal.SIGINT)
