@@ -122,9 +122,6 @@ code { font: 0.88em var(--mono); background: var(--fill-2); padding: 0.05em 0.3e
 .mast__part { margin: 0; font: 850 clamp(72px, 13vw, 168px)/0.8 var(--sans); font-stretch: 62%;
   letter-spacing: -0.01em; color: var(--ink); }
 .mast__title { margin: 0 0 4px; font: 500 clamp(22px, 2.4vw, 31px)/1.2 var(--sans); font-stretch: 88%; max-width: 26ch; text-wrap: balance; }
-.mast__sub { grid-column: 1 / -1; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px 24px;
-  font: 400 14px/1.4 var(--sans); color: var(--ink-2); padding-top: 18px; }
-.mast__sub strong { color: var(--ink); font-weight: 600; }
 
 /* ---- Datasheet section headings ---- */
 h2.sec { font: 700 22px/1.2 var(--sans); font-stretch: 90%; margin: 52px 0 14px; display: flex; gap: 14px; align-items: baseline; }

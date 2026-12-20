@@ -8,9 +8,6 @@ document: Booley product datasheet
   <section class="mast" aria-labelledby="part">
     <h1 class="mast__part" id="part">BOOLEY</h1>
     <p class="mast__title">Open-source Agentic Development Environment (ADE) for RTL design and verification</p>
-    <div class="mast__sub">
-      <span>Package <strong>booley-rtl</strong> on PyPI. Works with Claude Code or Codex.</span>
-    </div>
   </section>
 
   <div class="front">
