@@ -51,16 +51,22 @@ pub(in crate::cache) struct DiffResult {
     limit: usize,
     /// The common scope without its trailing `.`; empty for none.
     scope: String,
+    /// The radix collision lines; they follow the scope line on stderr.
+    radix_lines: Vec<String>,
 }
 
 impl TextResult for DiffResult {
     fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
         // The scope line and the count are buffered and their failures
-        // ignored; the limit warning goes around the buffer and must be
-        // written.
+        // ignored. The radix lines (failures ignored) and the limit warning
+        // (must be written) go around the buffer, so a scope that overflows it
+        // reaches the stream before them.
         let mut quiet = BufWriter::new(err);
         if !self.scope.is_empty() {
             let _ = writeln!(quiet, "# scope: {}", self.scope);
+        }
+        for line in &self.radix_lines {
+            let _ = writeln!(quiet.get_mut(), "{line}");
         }
         let (t1, t2) = self.points;
         let mut written = writeln!(out, "# diff {} {} vs {}", self.label, t1, t2);
@@ -120,7 +126,9 @@ pub(in crate::cache) fn diff_result(
         .collect();
     let prefix = crate::signal::common_scope_prefix(&all_names);
 
-    let (radix_map, _) = resolve_radix_map(cache, &matched, cfg, diagnostics);
+    // Not `diagnostics`: these lines print after the scope line.
+    let mut radix = Diagnostics::default();
+    let (radix_map, _) = resolve_radix_map(cache, &matched, cfg, &mut radix);
     cache.prefetch_window(&matched, tick1.0.max(tick2.0));
     let values: Vec<(String, String)> = matched
         .par_iter()
@@ -163,6 +171,7 @@ pub(in crate::cache) fn diff_result(
         truncated,
         limit: cfg.max_lines,
         scope: prefix.strip_suffix('.').unwrap_or(&prefix).to_string(),
+        radix_lines: radix.lines(false).into_iter().map(String::from).collect(),
     })
 }
 

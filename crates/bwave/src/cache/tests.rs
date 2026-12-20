@@ -1608,3 +1608,42 @@ fn stuck_result_renders_text() {
     let result = stuck_result(&cache, &miss, &mut Diagnostics::default());
     assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
 }
+
+/// The radix collision line goes to stderr around the `diff` scope line's
+/// buffer: a scope that overflows the buffer gets there first, without its
+/// newline, which `writeln!` leaves buffered.
+#[test]
+fn diff_radix_warning_keeps_its_place_around_the_scope() {
+    // One FST scope name is short, so the long scope is a deep hierarchy.
+    for depth in [1, 30] {
+        let name = "t".repeat(400);
+        let vcd = STUCK_VCD
+            .replace(
+                "$scope module tb $end\n",
+                &format!("$scope module {name} $end\n").repeat(depth),
+            )
+            .replace("$upscope $end\n", &"$upscope $end\n".repeat(depth));
+        let cache = build_cache(&vcd);
+        let scope = vec![name; depth].join(".");
+        let cfg = ExtractConfig {
+            patterns: owned(&["c"]),
+            signal_radixes: vec![("c".into(), Radix::Hex), ("c".into(), Radix::Dec)],
+            ..Default::default()
+        };
+        let result =
+            diff_result(&cache, &cfg, (0, 2), &mut Diagnostics::default()).expect("valid query");
+
+        let scope_line = format!("# scope: {scope}");
+        let collision = format!(
+            "# WARNING: signal '{scope}.c' matched by multiple -s patterns with different \
+             radixes ([Hex, Dec]); using last: Dec\n"
+        );
+        let ordered = if depth == 1 {
+            format!("{collision}{scope_line}\n")
+        } else {
+            format!("{scope_line}{collision}\n")
+        };
+        let (_, err) = rendered_text(&result);
+        assert_eq!(err, format!("{ordered}# 1 signal(s) differ\n"));
+    }
+}
