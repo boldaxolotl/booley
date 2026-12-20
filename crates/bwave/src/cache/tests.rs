@@ -16,10 +16,10 @@ use super::grid::{
 use super::queries::diff::{diff_result, resolve_time_to_tick};
 use super::queries::distance::{distance_summary, pair_summary, sampled_pair_segments};
 use super::queries::list::{list_result, ListResult};
-use super::queries::stats::scan_stats;
+use super::queries::stats::{scan_stats, stats_result};
 use super::queries::stuck::stuck_result;
 use super::queries::trace::{signal_result, SignalResult};
-use super::render::{render, QueryResult, TextResult};
+use super::render::{render, Failed, QueryResult, TextResult};
 use super::streams::{resolve_radix_map, stored_scope_prefix};
 use super::*;
 #[test]
@@ -1489,6 +1489,133 @@ fn signal_text_rows_continue_after_a_failed_write() {
     let error = render(result, false, &mut out, &mut Vec::new()).expect_err("first row fails");
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(out.written, b"2 data[7:0] A\n");
+}
+
+#[test]
+fn stats_result_renders_text_and_json() {
+    let cache = build_cache(BASIC_VCD);
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["data", "nomatch"]),
+        signal_radixes: vec![("data".into(), Radix::Dec)],
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = stats_result(&cache, &cfg, &mut diagnostics)
+        .ok()
+        .expect("valid query");
+    assert_eq!(diagnostics.lines(false)[0], RESET_LINE);
+    let (out, err) = rendered(result, false);
+    assert!(out.starts_with("# clock: tb.clk (auto-detected"), "{out}");
+    assert!(
+        out.ends_with(
+            "# Simulation: 15ns, 3 cycles (10ns period)\n# 1 signals analyzed\n\n\
+             data[7:0]  8-bit;  1 transitions;  2 unique values;\n\n\
+             Toggle coverage: 25%\nValue coverage: 1%\n\n\
+             0: 67% (2 clocked, 0 stopped cycles)\n\
+             10: 33% (1 clocked, 0 stopped cycles)\n\n"
+        ),
+        "{out}"
+    );
+    assert_eq!(err, "# scope: tb\n");
+
+    cfg.json_format = true;
+    let result = stats_result(&cache, &cfg, &mut Diagnostics::default())
+        .ok()
+        .expect("valid query");
+    let (out, err) = rendered(result, true);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(json["command"], "stats");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "simulation_ns": 15,
+            "total_ticks": 15,
+            "total_cycles": 3,
+            "clock_period_ns": 10,
+            "signals": [{
+                "name": "tb.data[7:0]",
+                "width": 8,
+                "transitions": 1,
+                "toggle_pct": 25.0,
+                "value_pct": 0.78125,
+                "value_hist": {"'d0": 1, "'d10": 1},
+                "time_in_state_ticks": {"'d0": 10, "'d10": 5},
+                "time_in_state_ns": {"'d0": 10, "'d10": 5},
+                "time_in_state_clocked_cycles": {"'d0": 2, "'d10": 1},
+                "time_in_state_stopped_cycles": {},
+            }],
+        })
+    );
+    assert_eq!(
+        json["warnings"][0],
+        "no signals match 'nomatch' — filter dropped"
+    );
+    assert_eq!(json["reset"]["signal"], "tb.rstn");
+
+    // Async: durations instead of cycles; the limit line is text-only.
+    let cfg = ExtractConfig {
+        patterns: owned(&["*"]),
+        explicit_selectors: true,
+        async_mode: true,
+        max_lines: 1,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = stats_result(&cache, &cfg, &mut diagnostics)
+        .ok()
+        .expect("valid query");
+    assert!(diagnostics.lines(false).is_empty());
+    assert_eq!(
+        rendered(result, false),
+        (
+            "# Simulation: 30ns\n# 3 signals analyzed\n\n\
+             clk  1-bit;  6 transitions;  2 unique values;\n\n\
+             Toggle coverage: 100%\nValue coverage: 100%\n\n\
+             0: 50% (15ns)\n1: 50% (15ns)\n\n"
+                .to_string(),
+            "# WARNING: limit (1) reached, output truncated\n# scope: tb\n".to_string()
+        )
+    );
+
+    // A bad virtual definition is an error after the collected context lines.
+    let cfg = ExtractConfig {
+        virtual_defs: owned(&["bad"]),
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let Err(Failed { error, json: None }) = stats_result(&cache, &cfg, &mut diagnostics) else {
+        panic!("bad virtual");
+    };
+    assert!(matches!(error, QueryError::BadVirtual { .. }));
+    assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+
+    // A total miss is an error that still carries the empty JSON result.
+    let cfg = ExtractConfig {
+        patterns: owned(&["nomatch"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let Err(Failed {
+        error,
+        json: Some(empty),
+    }) = stats_result(&cache, &cfg, &mut Diagnostics::default())
+    else {
+        panic!("total miss");
+    };
+    assert!(matches!(error, QueryError::NoSignalMatch { .. }));
+    let json: serde_json::Value = serde_json::from_str(&rendered(*empty, true).0).expect("JSON");
+    assert_eq!(json["data"]["signals"], serde_json::json!([]));
+    assert_eq!(json["data"]["total_cycles"], 3);
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!([
+            "no signals match pattern(s) 'nomatch' (3 signals in store; try `bwave list` \
+             or a broader -s glob); bare names match the end of the full path; use \
+             `*name*` to match a substring"
+        ])
+    );
 }
 
 /// `clk` toggles every 5ns to 30; `a` and `b` stay 0; `c` and `d` rise at 5.

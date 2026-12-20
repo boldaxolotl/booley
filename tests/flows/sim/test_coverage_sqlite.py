@@ -537,6 +537,21 @@ def test_sqlite_validation_and_single_rescoring_semantics(
     _check_tampers(tmp_path, rec, rich)
 
 
+def test_sqlite_manifest_read_refusals_keep_their_texts(tmp_path: Path) -> None:
+    from booley.flows.sim import coverage_sqlite as sq
+
+    missing = tmp_path / "coverage.json"
+    with pytest.raises(CoverageRecordStoreError) as unopened:
+        sq.open_coverage_sqlite_query(missing)
+    assert str(unopened.value) == f"COV_PATH_UNSAFE: Cannot open retained regular file: {missing}"
+    missing.write_bytes(b"{}\n")
+    with pytest.raises(CoverageRecordStoreError) as oversized:
+        sq.open_coverage_sqlite_query(missing, max_manifest_bytes=1)
+    assert str(oversized.value) == (
+        "COV_MANIFEST_LIMIT: Coverage Record manifest exceeds its size limit"
+    )
+
+
 def test_sqlite_rejects_symlink_paths_on_posix(tmp_path: Path) -> None:
     from booley.flows.sim import coverage_sqlite as sq
 

@@ -72,56 +72,23 @@ def test_adopts_exact_current_link_without_replacing_it(packaged: Path, target: 
     assert link.readlink() == original
 
 
-@pytest.mark.parametrize(
-    ("lookalike", "allow_retarget", "outcome"),
-    [
-        ("same", False, "equivalent"),
-        ("same", True, "retargeted"),
-        ("edited", True, "conflict"),
-        ("holds-a-symlink", False, "conflict"),
-        ("unreadable", False, "conflict"),
-    ],
-)
-def test_cross_checkout_link_is_relinked_only_when_equivalent_and_authorized(
-    tmp_path: Path,
-    packaged: Path,
-    target: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    lookalike: str,
-    allow_retarget: bool,
-    outcome: str,
+@pytest.mark.parametrize("allow_retarget", [False, True])
+def test_unrecorded_link_to_another_skill_source_is_never_taken_over(
+    tmp_path: Path, packaged: Path, target: Path, allow_retarget: bool
 ) -> None:
     require_symlinks(tmp_path)
-    desired = _skill(packaged)
-    other = _skill(tmp_path / "other-checkout" / "skills")
-    for skill in (desired, other):
-        (skill / "nested").mkdir()
-    if lookalike == "edited":
-        (other / "SKILL.md").write_text("# Team skill\n", encoding="utf-8")
-    if lookalike == "holds-a-symlink":  # same content, but through a link
-        (tmp_path / "outside.md").write_text("# Test skill\n", encoding="utf-8")
-        (other / "SKILL.md").unlink()
-        (other / "SKILL.md").symlink_to(tmp_path / "outside.md")
-    if lookalike == "unreadable":
-        original_rglob = Path.rglob
-
-        def fail_rglob(path: Path, pattern: str):
-            if path == other:
-                raise PermissionError("identity denied")
-            return original_rglob(path, pattern)
-
-        monkeypatch.setattr(Path, "rglob", fail_rglob)
+    _skill(packaged)
+    other = _skill(tmp_path / "other-checkout" / "skills")  # same content, another source
     target.mkdir(parents=True)
     link = target / "booley-setup"
     link.symlink_to(other)
 
     report = reconcile_skill_links(target, packaged, allow_retarget=allow_retarget)
 
-    assert _outcomes(report) == {"booley-setup": outcome}
-    assert report.failed is (outcome == "conflict")
-    relinked = outcome == "retargeted"
-    assert link.resolve(strict=True) == (desired if relinked else other).resolve()
-    assert (target / MANIFEST_FILENAME).exists() is relinked
+    assert _outcomes(report) == {"booley-setup": "conflict"}
+    assert report.failed is True
+    assert link.resolve(strict=True) == other.resolve()
+    assert not (target / MANIFEST_FILENAME).exists()
 
 
 @pytest.mark.parametrize("host", ["posix", "windows"])
@@ -154,19 +121,23 @@ def test_manifest_owned_link_retargets_only_with_authority(
     assert {path.name for path in target.iterdir()} == {"booley-setup", MANIFEST_FILENAME}
 
 
-@pytest.mark.parametrize("link_present", [True, False])
+@pytest.mark.parametrize(
+    ("link_present", "cause"), [(True, "deleted"), (False, "deleted"), (True, "withheld")]
+)
 def test_skill_gone_from_source_retires_its_link_and_record(
-    packaged: Path, target: Path, link_present: bool
+    packaged: Path, target: Path, link_present: bool, cause: str
 ) -> None:
     require_symlinks(target.parent.parent)
     skill = _skill(packaged, "booley-gone")
     reconcile_skill_links(target, packaged)
     if not link_present:
         (target / "booley-gone").unlink()
-    (skill / "SKILL.md").unlink()
-    skill.rmdir()
+    withheld = frozenset({"booley-gone"}) if cause == "withheld" else frozenset()
+    if cause == "deleted":
+        (skill / "SKILL.md").unlink()
+        skill.rmdir()
 
-    report = reconcile_skill_links(target, packaged)
+    report = reconcile_skill_links(target, packaged, withheld=withheld)
 
     assert _outcomes(report) == {"booley-gone": "removed"}
     assert not (target / "booley-gone").is_symlink()
@@ -371,54 +342,29 @@ def test_windows_mklink_failure_is_reported_per_skill(
     assert not os.path.lexists(target / "booley-setup")
 
 
-@pytest.mark.parametrize("fails", ["install", "backup cleanup"])
-def test_windows_retarget_failure_keeps_one_working_link(
-    tmp_path: Path, target: Path, monkeypatch: pytest.MonkeyPatch, windows_host: None, fails: str
+@pytest.mark.skipif(os.name == "nt", reason="Windows runs the real mklink")
+def test_windows_retarget_failure_keeps_the_record_and_relinks_next_run(
+    tmp_path: Path, target: Path, monkeypatch: pytest.MonkeyPatch, windows_host: None
 ) -> None:
     old_skill = _skill(tmp_path / "old" / "skills")
     new_skill = _skill(tmp_path / "new" / "skills")
     reconcile_skill_links(target, old_skill.parent)
-    link = target / "booley-setup"
-    original_rename = Path.rename
-    original_unlink = Path.unlink
-    original_rmdir = Path.rmdir
-    installs = 0
-
-    def fail_install(path: Path, destination: Path):
-        nonlocal installs
-        if destination == link:
-            installs += 1
-            if installs == 1:
-                raise PermissionError("install denied")
-        return original_rename(path, destination)
-
-    def failing_cleanup(original):
-        def fail_cleanup(path: Path, *args, **kwargs):
-            if path.parent == target and path != link:
-                raise PermissionError("backup busy")
-            return original(path, *args, **kwargs)
-
-        return fail_cleanup
-
-    if fails == "install":
-        monkeypatch.setattr(Path, "rename", fail_install)
-    else:  # POSIX removes the emulated junction with unlink, Windows with rmdir
-        monkeypatch.setattr(Path, "unlink", failing_cleanup(original_unlink))
-        monkeypatch.setattr(Path, "rmdir", failing_cleanup(original_rmdir))
+    record = _manifest_links(target)
+    mklink_fake.fail(monkeypatch, "junction denied")
 
     report = reconcile_skill_links(target, new_skill.parent, allow_retarget=True)
 
-    leftovers = {path.name for path in target.iterdir()} - {"booley-setup", MANIFEST_FILENAME}
-    if fails == "install":
-        assert _outcomes(report) == {"booley-setup": "error"}
-        assert "could not install replacement junction" in report.events[0].detail
-        assert link.resolve(strict=True) == old_skill.resolve()
-        assert leftovers == set()
-    else:
-        assert _outcomes(report) == {"booley-setup": "retargeted"}
-        assert "backup remains" in report.diagnostics[0]
-        assert link.resolve(strict=True) == new_skill.resolve()
-        assert len(leftovers) == 1
+    assert _outcomes(report) == {"booley-setup": "error"}
+    assert "junction denied" in report.events[0].detail
+    names = {path.name for path in target.iterdir()}
+    assert names == {MANIFEST_FILENAME}, "no old, temporary or backup link remains"
+    assert _manifest_links(target) == record
+
+    monkeypatch.delenv("MKLINK_FAKE_ERROR")
+    rerun = reconcile_skill_links(target, new_skill.parent)
+
+    assert _outcomes(rerun) == {"booley-setup": "created"}
+    assert (target / "booley-setup").resolve(strict=True) == new_skill.resolve()
 
 
 def test_manifest_temporary_cleanup_failure_is_diagnostic(

@@ -1479,6 +1479,7 @@ _AGENTS_TEST_INTERNAL_ALLOWLIST = frozenset(
     {
         "claude_cli_fake.py",
         "codex_cli_fake.py",
+        "conftest.py",
         "harness/test_agent.py",
         "harness/test_agent_backend.py",
         "harness/test_auth_policy.py",
@@ -1487,17 +1488,25 @@ _AGENTS_TEST_INTERNAL_ALLOWLIST = frozenset(
         "harness/test_cost.py",
         "harness/test_developer_probe_isolation.py",
         "harness/test_doctor.py",
+        "harness/test_doctor_deep_execution.py",
         "harness/test_gateway_auth_reporting.py",
+        "harness/test_gateway_model_pin.py",
+        "harness/test_mcp_config.py",
         "harness/test_prompt_artifacts.py",
         "harness/test_text_only_agent.py",
         "harness/test_transcript_rotation.py",
         "harness/test_web_isolation.py",
         "mcp_tools/test_coverage_analyst.py",
+        "mcp_tools/test_reviewer_recheck.py",
         "mcp_tools/test_specialist.py",
+        "runtime/test_agent_errors.py",
+        "runtime/test_agent_execution.py",
         "runtime/test_codex_gateway_per_cli.py",
         "runtime/test_codex_gateway_spawn.py",
         "runtime/test_execution_ports.py",
         "runtime/test_private_codex_home_contract.py",
+        "smoke/test_codex_text_only_smoke.py",
+        "test_mcp_server.py",
     }
 )
 
@@ -1532,6 +1541,19 @@ def test_agents_subpackage_owns_agent_modules_behind_narrow_facade(
     ]
     assert not external_internal_imports, (
         f"Production code imports internal {_AGENTS_PREFIX} submodules: {external_internal_imports}"
+    )
+
+    used_outside = {
+        name
+        for dep in production_source.dependencies
+        if not (dep.source == _AGENTS_PREFIX or dep.source.startswith(f"{_AGENTS_PREFIX}."))
+        and dep.target == _AGENTS_PREFIX
+        for name in dep.names
+    }
+    assert set(exported) == used_outside, (
+        f"{_AGENTS_PREFIX} __all__ must list exactly the names production code outside it imports: "
+        f"unused={sorted(set(exported) - used_outside)}, "
+        f"missing={sorted(used_outside - set(exported))}"
     )
 
     test_internal = _files_importing_internal_subpackage_submodules(_TESTS_ROOT, _AGENTS_PREFIX)

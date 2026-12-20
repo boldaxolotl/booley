@@ -89,7 +89,10 @@ def resolve_base_of(project_root: Path, commit: str, requested: str | None) -> t
     except (FileCommitError, BaseError) as exc:
         raise ReviewRefusedError(f"--base {requested!r} cannot be used: {exc}") from exc
     if base.commit is None:
-        raise ReviewRefusedError(f"no Base: {base.no_base}; pass --base <sha>")
+        raise ReviewRefusedError(
+            f"no Base: {base.no_base}; pass --base <sha> "
+            "(a run against a requested Base never makes a Reviewed Commit)"
+        )
     return base, base.commit
 
 

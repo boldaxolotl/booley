@@ -21,6 +21,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from booley.core.path_links import is_link_or_junction
+from booley.flows.sim.record_files import normalized_relative
 
 PathProblemKind = Literal["missing", "symlink", "invalid", "unreadable"]
 PathEntryKind = Literal["directory", "file"]
@@ -68,14 +69,12 @@ class SecurePathError(OSError):
 
 
 def _parts(relative: str, entry_kind: PathEntryKind) -> tuple[str, ...]:
-    if not relative or "\\" in relative or "\x00" in relative:
+    parts = normalized_relative(
+        relative, error=lambda _message: SecurePathError(relative, "invalid", entry_kind)
+    ).parts
+    if any(PureWindowsPath(part).drive for part in parts):
         raise SecurePathError(relative, "invalid", entry_kind)
-    path = PurePosixPath(relative)
-    if not path.parts or path.is_absolute() or path.as_posix() != relative:
-        raise SecurePathError(relative, "invalid", entry_kind)
-    if any(part in {"", ".", ".."} or bool(PureWindowsPath(part).drive) for part in path.parts):
-        raise SecurePathError(relative, "invalid", entry_kind)
-    return path.parts
+    return parts
 
 
 def _problem_kind(exc: OSError) -> PathProblemKind:

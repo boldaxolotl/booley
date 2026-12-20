@@ -27,8 +27,8 @@ from booley.runtime.agents._codex_backend import (
     _codex_ensure_additional_properties,
     _codex_run_subprocess,
 )
-from booley.runtime.agents._dispatch import announce_agent_dispatch
-from booley.runtime.agents._json_extract import extract_json
+from booley.runtime.agents._composition import announce_agent_dispatch
+from booley.runtime.agents._policy import extract_json
 from tests.claude_cli_fake import replay_sdk_stream, sdk_message, sdk_result
 from tests.codex_cli_fake import replay_codex_run
 from tests.path_tool_fake import PathToolFake
@@ -389,8 +389,8 @@ class TestCallAgent:
     def _disable_docker_sandbox(self):
         """Disable Docker sandbox so call_agent routes through ClaudeSDKBackend."""
         from booley.config.agent import AgentSettings
-        from booley.runtime.agents import BackendConfig, set_backend_config
         from booley.runtime.agents._claude_backend import ClaudeSDKBackend
+        from booley.runtime.agents._composition import BackendConfig, set_backend_config
 
         cfg = BackendConfig(
             settings=AgentSettings(), active_backend=ClaudeSDKBackend(auth_mode="visitor")
@@ -624,8 +624,8 @@ class TestCallAgent:
     def _use_codex_backend():
         """Switch the class fixture's Claude backend to a real Codex backend."""
         from booley.config.agent import AgentSettings
-        from booley.runtime.agents import BackendConfig, set_backend_config
         from booley.runtime.agents._codex_backend import CodexBackend
+        from booley.runtime.agents._composition import BackendConfig, set_backend_config
 
         set_backend_config(
             BackendConfig(
@@ -740,7 +740,7 @@ class TestCallAgent:
 
     @pytest.mark.asyncio
     async def test_codex_spawn_failure_prints_no_start_notice(self, tmp_path: Path, capsys):
-        from booley.runtime.agents import AgentAuthError
+        from booley.runtime.agents._policy import AgentAuthError
 
         self._use_codex_backend()
         params = AgentCallParams(prompt="task", model="gpt-5", cwd=tmp_path, label="reviewer")

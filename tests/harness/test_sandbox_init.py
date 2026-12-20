@@ -334,16 +334,17 @@ def test_sandbox_init_reports_unreadable_agent_settings(
     assert not (project / ".vscode").exists()
 
 
-def test_sandbox_init_stops_at_a_guidance_conflict(
+def test_sandbox_init_keeps_a_differing_tracked_guidance_file(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (project / "AGENTS.md").write_bytes(b"# my own guide\n")
+    _git(project, "add", "-f", "AGENTS.md")
 
-    assert _booley_init(project, monkeypatch) == 2
+    assert _booley_init(project, monkeypatch) == 0
 
     assert (project / "AGENTS.md").read_bytes() == b"# my own guide\n"
-    assert not (project / ".vscode").exists()
-    assert "initialization blocked" in capsys.readouterr().out
+    assert (project / "CLAUDE.md").is_symlink()
+    assert "AGENTS.md: kept, differs" in capsys.readouterr().out
 
 
 def test_sandbox_init_reports_filesystem_errors(
