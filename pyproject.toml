@@ -31,11 +31,11 @@ dependencies = [
     "claude-agent-sdk>=0.2.140",
     "click>=8.0",
     "colorama>=0.4",
-    # EDA invocation/registry layer (ADR 0019 + 0022). Pinned EXACTLY — the
+    # EDA invocation/registry layer. Pinned EXACTLY — the
     # repo convention is >=, but FuseSoC/Edalize's tool-vs-flow API is
     # mid-migration, so we pin to the flow-API-stable pair (edalize 0.6.x
     # pairs with fusesoc 2.4.x). Tool *versions* stay the sandbox image's;
-    # Edalize only invokes them (ADR 0019 decision: it does not manage versions).
+    # Edalize only invokes them (it does not manage tool versions).
     "edalize==0.6.8",
     "fusesoc==2.4.7",
     "httpx>=0.28",
@@ -175,6 +175,7 @@ select = [
     "RET",  # flake8-return
     "PTH",  # flake8-use-pathlib
     "PL",   # pylint subset
+    "C90",  # mccabe — function complexity; threshold below
     "RUF",  # ruff-specific
     "BLE",  # flake8-blind-except — broad `except` must be deliberate (use `# noqa: BLE001 — reason`)
     "ARG",  # flake8-unused-arguments
@@ -196,6 +197,9 @@ ignore = [
 
 [tool.ruff.lint.pylint]
 max-statements = 40
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
 
 [tool.ruff.lint.isort]
 known-first-party = ["booley"]
@@ -227,7 +231,7 @@ split-on-trailing-comma = false
 #   RUF012/PLR0912/RUF005 (data/edalize/verible.py) — vendored Edalize tool
 #             node written in upstream Edalize idiom (mutable TOOL_OPTIONS
 #             class attr, one linear setup(), list concatenation) so the
-#             upstream PR ships the file byte-identical (ADR 0033).
+#             upstream PR ships the file byte-identical.
 #   ARG (test code) — pytest fixtures requested for their side effects and stub
 #             signatures that mirror a replaced interface; unused arguments in
 #             tests are out of scope (#5837).
@@ -246,7 +250,7 @@ quote-style = "double"
 indent-style = "space"
 docstring-code-format = true
 skip-magic-trailing-comma = true
-# Vendored Edalize tool node stays in upstream style (ADR 0033).
+# Vendored Edalize tool node stays in upstream style.
 exclude = ["src/booley/data/edalize/verible.py"]
 
 # ---------------------------------------------------------------------------

@@ -17,6 +17,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from tests.builtin_source_guard import forbid_builtin_source_parsing
 from tests.harness.booley_cli_support import actions, endpoint_class, root_parser, routes
 from tests.shipped_docs_support import rendered_docs_outside_user_docs
 from tests.source_checkout_support import copy_source_checkout, source_checkout_files
@@ -54,8 +55,9 @@ def _reference_module() -> ModuleType:
     return _script_module("flow_specialist_reference")
 
 
-def test_cheatsheet_blocks_match_registry() -> None:
+def test_cheatsheet_blocks_match_registry(monkeypatch) -> None:
     """The committed cheatsheet blocks are byte-identical to the registry render."""
+    forbid_builtin_source_parsing(monkeypatch)
     ref = _reference_module()
     text = cheatsheet_path().read_text(encoding="utf-8")
     assert "--diagnostic" not in text

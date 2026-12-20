@@ -109,8 +109,8 @@ def test_lifetime_from_env(
 
     assert (lifetime.idle_timeout_seconds is not None) is idle_set
     assert (lifetime.max_age_seconds is not None) is max_age_set
-    # ADR 0018 WS4: wall-clock heartbeat for the external reaper, written at construction
-    # and refreshed on activity; ADR 0023: the HTTP server keeps it while never self-exiting.
+    # Wall-clock heartbeat for the external reaper, written at construction
+    # and refreshed on activity; the HTTP server keeps it while never self-exiting.
     assert float(heartbeat.read_text(encoding="utf-8").strip()) > 1_000_000_000
     heartbeat.unlink()
     lifetime.mark_activity()

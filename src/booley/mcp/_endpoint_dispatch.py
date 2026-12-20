@@ -254,7 +254,7 @@ async def dispatch_booley_mcp_tool(
     """Run a Booley Flow subprocess and return an MCP result.
 
     Memory-admitted endpoints (``memory_admitted`` in the definition) go through
-    the submit/poll job model (ADR 0027): admission can queue them past the MCP
+    the submit/poll job model: admission can queue them past the MCP
     client's call cap, so holding the call open orphans the subprocess and BLOCKs
     the next call. Everything else stays synchronous and returns its full result
     inline.

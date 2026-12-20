@@ -69,6 +69,7 @@ from booley.targets.domain import FuseSocError
 from tests.adapter_call_support import adapter_call
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, linked_worktree
+from tests.builtin_source_guard import forbid_builtin_source_parsing
 from tests.conftest import symlink_or_skip
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import (
@@ -927,7 +928,7 @@ def test_deep_sim_smoke_pins_one_runnable_tests_toml_test(tmp_path, monkeypatch)
         _flow_argv_target(argv): argv[argv.index("--test") + 1] if "--test" in argv else None
         for argv, _env in launches
     }
-    # Two cores share `sim_core`, so their selectors are VLNV-qualified (ADR 0030) while
+    # Two cores share `sim_core`, so their selectors are VLNV-qualified while
     # tests.toml keys stay bare; an all-skip list still smokes its declared head.
     assert smoke_tests == {
         "c910#sim_core": "shared",
@@ -1272,7 +1273,7 @@ def test_doctor_sim_dry_run_follows_tb_top_resolution(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# .core audit (ADR 0022 Phases 6-7), driven through a whole Doctor run
+# .core audit, driven through a whole Doctor run
 # ---------------------------------------------------------------------------
 
 
@@ -1346,7 +1347,7 @@ def _warnings(result: doctor.DoctorRunResult, check_id: str) -> dict[str, str]:
 
 class TestCoreAudit:
     def test_project_without_a_core_fails(self, tmp_path, monkeypatch):
-        # ADR 0039: a resolvable .core Target is a precondition, so a Project
+        # A resolvable .core Target is a precondition, so a Project
         # without one is a setup failure, not a skip.
         _core_project(tmp_path, monkeypatch, {"unit.core": None})
 
@@ -1681,7 +1682,7 @@ def _write_project_dockerfile(proj: Path, mtime: float) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Worktree prune guard (ADR 0028 Decision 10) — _check_worktree_prune_guard
+# Worktree prune guard — _check_worktree_prune_guard
 # ---------------------------------------------------------------------------
 
 
@@ -1726,7 +1727,7 @@ def test_worktree_prune_guard(row, tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# ADR 0028 Decision 12 — memory invariant, runtime checks, developer probe
+# Memory invariant, runtime checks, developer probe
 # ---------------------------------------------------------------------------
 
 _GIB = 1024**3
@@ -2012,7 +2013,7 @@ def test_runtime_marker_fix_for_a_hand_written_sandbox(tmp_path, monkeypatch):
     "row", ["inside-marker", "inside-fallback", "inside-unwritable", "inside-no-project"]
 )
 def test_runtime_location(row, tmp_path, monkeypatch):
-    """ADR 0028: the BOOLEY_CONTAINER marker and the slot store in the Sandbox."""
+    """The BOOLEY_CONTAINER marker and the slot store in the Sandbox."""
     options = {
         "inside-marker": {"app": "claude"},
         "inside-fallback": {"marker": False},
@@ -2153,6 +2154,7 @@ _CUSTOM_FLOW = (
 @pytest.mark.parametrize("row", ["custom-and-specialist", "none", "builtin-only"])
 def test_disabled_endpoints_note(row, tmp_path, monkeypatch):
     """One NOTE names disabled Specialists and custom Flows, never a built-in Flow."""
+    forbid_builtin_source_parsing(monkeypatch)
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     disabled = {
@@ -2440,7 +2442,7 @@ def test_selftest_infra_error_hint_formats_lint_and_sim_causes(
 
 
 def test_deep_selftest_runs_in_place_inside_the_sandbox(tmp_path, monkeypatch, capsys):
-    """F-17 / ADR 0028: inside the Sandbox the self-test runs this interpreter, not Docker."""
+    """F-17: inside the Sandbox the self-test runs this interpreter, not Docker."""
     ticket_vars = {
         "BOOLEY_SLUG": "active-ticket",
         "BOOLEY_TICKET_FILE": "/ticket.md",
@@ -2477,7 +2479,7 @@ def _rusage(*kib: int):
 
 
 class TestDeveloperProbe:
-    """doctor --deep measures the developer memory term (ADR 0028 D12)."""
+    """doctor --deep measures the developer memory term."""
 
     @pytest.fixture
     def probe_backend(self, monkeypatch):

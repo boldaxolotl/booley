@@ -1,4 +1,4 @@
-"""Tests for the project sandbox image recipe generator (ADR 0018)."""
+"""Tests for the project sandbox image recipe generator."""
 
 from __future__ import annotations
 

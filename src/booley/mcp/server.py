@@ -100,12 +100,12 @@ _DEFAULT_MCP_IDLE_TIMEOUT_SECONDS = 2 * 60 * 60
 _DEFAULT_MCP_MAX_AGE_SECONDS = 12 * 60 * 60
 _MCP_WATCHDOG_POLL_SECONDS = 30.0
 
-# HTTP transport (the Sandbox, ADR 0023). Loopback only — the URL is
+# HTTP transport (the Sandbox). Loopback only — the URL is
 # reachable from agent apps inside the same container, never from the host.
 _HTTP_HOST = "127.0.0.1"
 
 # The reaper (booley.docker.reaper) reads this epoch-seconds heartbeat via
-# ``docker exec`` to decide if a Sandbox is idle (ADR 0018 WS2/WS4).
+# ``docker exec`` to decide if a Sandbox is idle.
 # Canonical path + touch helper live in booley.runtime.heartbeat; the module-level
 # alias stays monkeypatchable for tests.
 _MCP_HEARTBEAT_PATH = REAPER_HEARTBEAT_PATH
@@ -140,13 +140,12 @@ class _McpLifetime:
         disables the idle/max-age self-exit: the HTTP server must stay up for
         the whole container lifetime — clients reconnect to its URL on demand,
         and a self-exited server would recreate the dead-endpoint bug the HTTP
-        transport exists to fix. Container-level idle reaping (ADR 0018 WS2)
+        transport exists to fix. Container-level idle reaping
         remains the resource backstop.
         """
         if os.environ.get(DEVELOPER_AGENT_ENV) != "1":
             # Client-owned server lifetime: no self-exit, but MCP activity feeds
-            # the Sandbox reaper heartbeat so active work does not read as idle
-            # (ADR 0028 Decision 11).
+            # the Sandbox reaper heartbeat so active work does not read as idle.
             return cls(None, None, heartbeat_path=_MCP_HEARTBEAT_PATH)
         if not self_exit:
             return cls(None, None, heartbeat_path=_MCP_HEARTBEAT_PATH)
@@ -513,7 +512,7 @@ async def _main() -> None:
 def _run_http(port: int) -> None:
     """Serve the MCP tools over protected streamable HTTP on loopback.
 
-    The Sandbox transport (ADR 0023): started by the devcontainer's
+    The Sandbox transport: started by the devcontainer's
     ``postStartCommand`` (via ``incontainer_register.ensure_http_server``), so
     a container stop→start transparently brings the endpoint back — the agent
     apps hold only a URL, not a child process.
@@ -599,7 +598,7 @@ def main() -> None:
 
     from booley.mcp.endpoint_config import EndpointConfigError
 
-    # Runtime-location guard (ADR 0028): the Booley MCP server serves the Session
+    # Runtime-location guard: the Booley MCP server serves the Session
     # Runtime's MCP-tool stack — it has no meaning host-side.
     location_error = runtime_context.container_only_error("booley-mcp")
     if location_error is not None:

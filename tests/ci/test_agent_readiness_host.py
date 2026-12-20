@@ -51,7 +51,7 @@ def test_develop_reports_verification_commands(checkout, capsys):  # noqa: F811 
     commands = {command["id"]: command for command in document["commands"]}
     assert " ".join(command["id"] for command in document["commands"]) == (
         "python.bootstrap-agent-tools readiness.rerun-develop ruff.ci-check "
-        "ruff.ci-format pyright.ci-check markdown.line-length function-length.check "
+        "ruff.ci-format pyright.ci-check markdown.line-length "
         "patch-count.check architecture.dependency-contract pytest.broad coverage.changed-lines"
     )
     options = ["-n", "auto", "--maxprocesses=8", "--dist=loadscope"]
@@ -65,7 +65,6 @@ def test_develop_reports_verification_commands(checkout, capsys):  # noqa: F811 
         # CI's bare `pyright` step, with imports resolved in the shared environment.
         "pyright.ci-check": [*tool, "pyright", "--pythonpath", python],
         "markdown.line-length": [*launcher, str(scripts / "markdown_line_length.py")],
-        "function-length.check": [*launcher, str(scripts / "check_function_length.py")],
         "patch-count.check": [*launcher, str(scripts / "ci_patch_count.py"), "--repo", str(root)],
         "architecture.dependency-contract": [
             *tool,

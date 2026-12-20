@@ -19,6 +19,7 @@ from booley.harness.dashboard.specialist_form import NO_COVERAGE_RECORDS
 from booley.harness.dashboard.targets import TargetsReader
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.runtime import job_records
+from tests.builtin_source_guard import forbid_builtin_source_parsing
 from tests.fusesoc_test_support import edit_while_read
 from tests.harness import test_dashboard_run as run_tests
 from tests.harness import test_dashboard_run_specialist as specialist_tests
@@ -94,7 +95,8 @@ def _get(client, route, worktree, **params):
     return response.json()
 
 
-def test_entries_list_the_flows_and_specialists_the_worktree_enables(world):
+def test_entries_list_the_flows_and_specialists_the_worktree_enables(world, monkeypatch):
+    forbid_builtin_source_parsing(monkeypatch)
     write_config(
         world.wt,
         "[flows.fpga]\nenabled = false\n[specialists.coverage_analyst]\nenabled = false\n",

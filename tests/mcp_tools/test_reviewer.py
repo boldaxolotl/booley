@@ -708,7 +708,7 @@ class _Arguments(NamedTuple):
         _Arguments(BUGS, None),
         _Arguments(_argv("rtl", "spec", None, "--spec-text", "o_valid pulses once."), None),
         _Arguments(_argv("tb", "quality"), None),
-        # Every RTL focus together (reinstated spec focus, ADR 0038).
+        # Every RTL focus together (reinstated spec focus).
         _Arguments(
             _argv(
                 "rtl",
@@ -721,7 +721,7 @@ class _Arguments(NamedTuple):
         ),
         _Arguments(["--scope", "rtl/mod_a.sv", "--category", "rtl"], "--focus"),
         _Arguments(_argv("rtl", "bogus"), "Invalid RTL focus"),
-        # The spec focus is RTL-only (ADR 0038).
+        # The spec focus is RTL-only.
         _Arguments(_argv("tb", "spec"), "Invalid TB focus"),
         _Arguments(_argv("tb", "bugs"), "Invalid TB focus"),
         _Arguments(_argv("rtl", "bugs", "tb/mod_a_tb.sv"), "doesn't match RTL"),
@@ -1084,7 +1084,7 @@ class TestSchemaExampleMatchesCategory:
 
 
 # ---------------------------------------------------------------------------
-# RTL spec focus (reinstated -- ADR 0038)
+# RTL spec focus (reinstated)
 # ---------------------------------------------------------------------------
 
 
