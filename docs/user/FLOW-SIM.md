@@ -100,7 +100,10 @@ Test Runs of one Target (999 with `--coverage`), or it asks for a seed on an
 with a `--test` that already names a seed, with an elaboration check, or with
 `--resume-from`.
 
-Tests run in the order you name them; with `--coverage`, in order of Test name.
+The report lists Tests in the order you name them; with `--coverage`, by Test
+name. When Tests run in parallel, those whose recent runs took longest (median
+wall-clock time in the [Job resource history](CONFIG.md#job-resource-history))
+start first, so a long Test named last does not finish alone.
 By default each attempt runs in its own
 [Run View](#sim-working-directory-flowssimrun_cwd), so a Target's Test Runs run
 in parallel, up to one per CPU core, while their memory reservations fit the

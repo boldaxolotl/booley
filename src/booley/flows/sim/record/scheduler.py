@@ -1,4 +1,4 @@
-"""Manifest-order bounded scheduling for Simulation Record work items."""
+"""Bounded scheduling of Simulation Record work items in the order the record hands them over."""
 
 from __future__ import annotations
 
@@ -88,8 +88,9 @@ def _take_turn(lock: threading.Lock, seconds: float) -> bool:
 class _StartTurn:
     """Lets one lane at a time take the next item and get its claim admitted.
 
-    Items then start in manifest order, and the Simulation Record has at most one item
-    claim waiting in the slot store at any time.
+    Items then start in the order given (longest expected first when the record runs
+    several lanes), and the Simulation Record has at most one item claim waiting in the
+    slot store at any time.
     """
 
     def __init__(
