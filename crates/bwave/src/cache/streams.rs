@@ -87,15 +87,19 @@ pub(crate) struct VirtualBank {
 impl VirtualBank {
     /// `resolve`, printing the error and exiting 2.
     pub(crate) fn new(cache: &ColumnCache, cfg: &ExtractConfig) -> Self {
-        Self::resolve(cache, cfg).unwrap_or_else(|error| exit_with(&error))
+        Self::try_new(cache, cfg).unwrap_or_else(|error| exit_with(&error))
     }
 
-    pub(super) fn resolve(cache: &ColumnCache, cfg: &ExtractConfig) -> Result<Self, QueryError> {
-        let resolved = if cfg.virtual_defs.is_empty() {
-            Vec::new()
-        } else {
-            resolve_virtuals(cache, cfg)?
-        };
+    /// `new` without exiting: a bad definition is returned.
+    pub(super) fn try_new(cache: &ColumnCache, cfg: &ExtractConfig) -> Result<Self, QueryError> {
+        if cfg.virtual_defs.is_empty() {
+            return Ok(Self {
+                resolved: Vec::new(),
+                names: Vec::new(),
+                entries: OnceLock::new(),
+            });
+        }
+        let resolved = resolve_virtuals(cache, cfg)?;
         let names = resolved.iter().map(|v| v.name.clone()).collect();
         Ok(Self {
             resolved,

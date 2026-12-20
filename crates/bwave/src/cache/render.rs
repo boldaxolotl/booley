@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::output::{merge_warnings, write_json, EnvelopeMeta};
 use crate::ExtractConfig;
 
-use super::diagnostics::{exit_with, report_or_exit, Diagnostics, QueryError};
+use super::diagnostics::{exit_with, Diagnostics, QueryError};
 
 /// A typed query result the shared renderers write.
 pub(super) trait QueryResult {
@@ -23,11 +23,6 @@ pub(super) trait QueryResult {
     /// JSON mode: the stderr lines written before the envelope.
     fn write_json_err(&self, _err: &mut dyn Write) -> io::Result<()> {
         Ok(())
-    }
-    /// A total miss the result still renders (JSON consumers get the
-    /// envelope); the CLI exits 2 with it afterwards.
-    fn miss(&self) -> Option<&QueryError> {
-        None
     }
     /// JSON mode: the `data` and the envelope metadata.
     fn into_json(self) -> (Self::Data, EnvelopeMeta);
@@ -62,16 +57,40 @@ pub(super) fn render<R: QueryResult>(
     }
 }
 
+/// A query error, with the result JSON consumers still get on stdout before
+/// it.
+pub(super) struct Failed<R> {
+    pub(super) error: QueryError,
+    pub(super) json: Option<Box<R>>,
+}
+
+impl<R> From<QueryError> for Failed<R> {
+    fn from(error: QueryError) -> Self {
+        Self { error, json: None }
+    }
+}
+
 /// CLI facade: write the collected diagnostics for the mode, then render the
-/// result to stdout and stderr, or report the error and exit 2. A result with a
-/// `miss` is rendered first, then reported.
-pub(super) fn print_or_exit<R: QueryResult>(
+/// result to stdout and stderr; on an error, render its JSON result in JSON
+/// mode, then report the error and exit 2.
+pub(super) fn print_or_exit<R: QueryResult, E: Into<Failed<R>>>(
     diagnostics: &Diagnostics,
     json_format: bool,
-    result: Result<R, QueryError>,
+    result: Result<R, E>,
 ) {
-    let result = report_or_exit(diagnostics, json_format, result);
-    let miss = result.miss().cloned();
+    diagnostics.print(json_format);
+    let Failed { error, json } = match result {
+        Ok(result) => return print(result, json_format),
+        Err(failed) => failed.into(),
+    };
+    if let Some(result) = json.filter(|_| json_format) {
+        print(*result, json_format);
+    }
+    exit_with(&error);
+}
+
+/// Render `result` to stdout and stderr.
+fn print<R: QueryResult>(result: R, json_format: bool) {
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     // A failed stdout write is ignored; a failed stderr write panics, except
@@ -83,9 +102,6 @@ pub(super) fn print_or_exit<R: QueryResult>(
     };
     let _ = render(result, json_format, &mut out, &mut err);
     let _ = out.flush();
-    if let Some(error) = miss {
-        exit_with(&error);
-    }
 }
 
 /// Stderr whose failed write panics, as `eprintln!` does, so a query that

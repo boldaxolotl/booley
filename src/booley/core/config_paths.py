@@ -1,10 +1,10 @@
-"""Canonical booley.toml path resolution.
+"""Canonical booley.toml path resolution and reading.
 
 One home for the two path-resolution shapes that were previously copy-pasted
 across ``project_config``, ``shared_infra``, ``harness.config`` and
 ``harness._backend_config`` (Issue #4/#7: ~4 loaders, two functions both named
-``_resolve_booley_toml``). It imports only the stdlib-only Booley Directory
-table, so it sits at the bottom of the import graph with no cycle risk.
+``_resolve_booley_toml``). At import time it loads only the stdlib-only Booley
+Directory table and ``booley_toml`` reader, which it re-exports.
 """
 
 from __future__ import annotations
@@ -13,19 +13,15 @@ import os
 from pathlib import Path
 
 from booley.core.booley_dir_parts import BOOLEY_TOML, PIPELINE_TOML
+from booley.core.booley_toml import BooleyTomlError, read_booley_toml
 
-
-class BooleyTomlError(ValueError):
-    """A ``booley.toml`` read or validation failure.
-
-    ``path`` names the file when the reader knows which one it read; ``line`` is
-    the parser's line when it reported one.
-    """
-
-    def __init__(self, message: str, *, path: Path | None = None, line: int | None = None) -> None:
-        super().__init__(message)
-        self.path = path
-        self.line = line
+__all__ = [
+    "BooleyTomlError",
+    "main_repository_root",
+    "read_booley_toml",
+    "resolve_booley_toml",
+    "resolve_toml",
+]
 
 
 def resolve_toml(directory: Path) -> Path:

@@ -490,7 +490,7 @@ class ProjectEndpoint(BASE):
         return EndpointOutcome(detail={"configured": self.configured, "timeout": self.args.timeout, "report_dir": str(self.args.report_dir) if self.args.report_dir else None})
 """.replace("BASE", base)
     extension.write_text(source)
-    metadata = extract_mcp_tool_info(extension, builtin=False)
+    metadata = extract_mcp_tool_info(extension)
     assert metadata is not None
     cls = _load_mcp_tool_class(metadata)
     assert cls is not None

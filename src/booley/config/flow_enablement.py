@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -13,6 +12,7 @@ from booley.core.boundary import BoundaryError, as_dict, require_dict
 from booley.core.config_paths import (
     BooleyTomlError,
     main_repository_root,
+    read_booley_toml,
     resolve_booley_toml,
     resolve_toml,
 )
@@ -77,16 +77,16 @@ def _load_config(work_dir: Path | None) -> tuple[Path | None, dict[str, Any]]:
     try:
         if work_dir is None:
             path = resolve_toml(BooleyPaths.from_ambient().checkout_dir)
-            return _parsed(path, _read_toml(path))
+            return _parsed(path, read_booley_toml(path))
         root = work_dir.resolve()
         path = resolve_booley_toml(root)
-        config = _read_toml(path)
+        config = read_booley_toml(path)
         if config is not None:
             return path, config
         main_root = main_repository_root(root)
         if main_root is not None:
             path = resolve_booley_toml(main_root)
-            return _parsed(path, _read_toml(path))
+            return _parsed(path, read_booley_toml(path))
     except (OSError, ValueError):
         # Compatibility contract: unreadable or malformed documents are
         # absent, so only an explicit parsed ``false`` disables a Flow.
@@ -96,10 +96,3 @@ def _load_config(work_dir: Path | None) -> tuple[Path | None, dict[str, Any]]:
 
 def _parsed(path: Path, config: dict[str, Any] | None) -> tuple[Path | None, dict[str, Any]]:
     return (path, config) if config is not None else (None, {})
-
-
-def _read_toml(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    with path.open("rb") as stream:
-        return tomllib.load(stream)

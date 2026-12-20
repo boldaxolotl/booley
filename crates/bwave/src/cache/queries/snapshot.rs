@@ -8,7 +8,7 @@ use super::super::diagnostics::{
     beyond_range_message, limit_warnings, no_signal_match, sync_range_hint, Diagnostics,
     QueryError, Shown,
 };
-use super::super::render::{print_or_exit, query_meta, QueryResult};
+use super::super::render::{print_or_exit, query_meta, Failed, QueryResult};
 use super::super::streams::{resolve_stream_radix_map, resolve_streams, stored_scope_prefix};
 use super::super::{evaluate_streams_at_tick, ColumnCache, SyncGrid, VirtualBank};
 
@@ -18,7 +18,6 @@ pub(in crate::cache) struct ValueResult {
     /// The radix-formatted text values, beside the raw ones in `data.signals`.
     shown: Vec<String>,
     meta: EnvelopeMeta,
-    miss: Option<QueryError>,
 }
 
 impl QueryResult for ValueResult {
@@ -26,19 +25,12 @@ impl QueryResult for ValueResult {
     type Data = ValueData;
 
     fn write_text(&self, out: &mut dyn Write, _err: &mut dyn Write) -> io::Result<()> {
-        if self.miss.is_some() {
-            return Ok(());
-        }
         // A failed row does not stop the later ones: stdout may recover.
         let mut written = writeln!(out, "# Snapshot at {}", self.data.time_label);
         for (signal, value) in self.data.signals.iter().zip(&self.shown) {
             written = written.and(writeln!(out, "{:<40} = {}", signal.name, value));
         }
         written
-    }
-
-    fn miss(&self) -> Option<&QueryError> {
-        self.miss.as_ref()
     }
 
     fn into_json(self) -> (ValueData, EnvelopeMeta) {
@@ -53,12 +45,13 @@ pub fn snapshot_from_cache(cache: &ColumnCache, original: &ExtractConfig) {
 }
 
 /// Compute a `value` query without I/O on stdout or stderr: the lines that
-/// precede the result go to `diagnostics`.
+/// precede the result go to `diagnostics`. A total miss still owes JSON
+/// consumers the empty result.
 pub(in crate::cache) fn value_result(
     cache: &ColumnCache,
     original: &ExtractConfig,
     diagnostics: &mut Diagnostics,
-) -> Result<ValueResult, QueryError> {
+) -> Result<ValueResult, Failed<ValueResult>> {
     let cfg = resolve_query_config(cache, original, diagnostics)?;
     let at_time = cfg.at_time.expect("`value` is dispatched only with --at");
     // Errors show the token as typed ("500ns"), not the resolved number.
@@ -67,11 +60,11 @@ pub(in crate::cache) fn value_result(
         .as_deref()
         .map_or_else(|| at_time.to_string(), |s| s.trim().to_string());
 
-    let bank = VirtualBank::resolve(cache, &cfg)?;
+    let bank = VirtualBank::try_new(cache, &cfg)?;
     let selection = resolve_streams(cache, &bank, &cfg.patterns, diagnostics)?;
     let streams = selection.streams;
     if streams.is_empty() {
-        return Ok(total_miss(cache, &cfg, at_time));
+        return Err(total_miss(cache, &cfg, at_time));
     }
 
     // Sync mode requires both --at-cycle flag AND a detected clock
@@ -149,14 +142,13 @@ pub(in crate::cache) fn value_result(
         },
         shown,
         meta: query_meta(&cfg, warnings),
-        miss: None,
     })
 }
 
 /// Every pattern matched nothing: the empty envelope and the error.
-fn total_miss(cache: &ColumnCache, cfg: &ExtractConfig, at_time: i64) -> ValueResult {
+fn total_miss(cache: &ColumnCache, cfg: &ExtractConfig, at_time: i64) -> Failed<ValueResult> {
     let mode = if cfg.async_mode { "async" } else { "sync" };
-    ValueResult {
+    let empty = ValueResult {
         data: ValueData {
             scope_prefix: String::new(),
             mode: mode.to_string(),
@@ -169,7 +161,10 @@ fn total_miss(cache: &ColumnCache, cfg: &ExtractConfig, at_time: i64) -> ValueRe
         },
         shown: Vec::new(),
         meta: query_meta(cfg, vec!["no signals match pattern".to_string()]),
-        miss: Some(no_signal_match(&cfg.patterns, cache)),
+    };
+    Failed {
+        error: no_signal_match(&cfg.patterns, cache),
+        json: Some(Box::new(empty)),
     }
 }
 

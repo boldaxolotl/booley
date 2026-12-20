@@ -14,6 +14,7 @@ from mcp import Client, MCPError
 
 from booley.mcp import _bootstrap, _job_dispatch, server
 from tests import mcp_runner_fake
+from tests.builtin_source_guard import forbid_builtin_source_parsing
 from tests.time_budget import hang_guard_s, scaled
 
 
@@ -213,7 +214,10 @@ def test_duplicate_custom_names_reject_startup(project: Path) -> None:
         build_catalog()
 
 
-def test_disabled_duplicate_custom_flows_do_not_reject_startup(project: Path) -> None:
+def test_disabled_duplicate_custom_flows_do_not_reject_startup(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    forbid_builtin_source_parsing(monkeypatch)
     for name in ("one", "two"):
         path = write_endpoint(project, name, family="BooleyFlow")
         path.write_text(
@@ -244,6 +248,13 @@ def test_server_start_refuses_an_invalid_features_table(project: Path, feature_f
     with pytest.raises(FeatureConfigError, match="ghost"):
         _bootstrap.validate_features()
     assert _bootstrap.exposure().features == frozenset()
+
+
+def test_server_start_tolerates_an_unparsable_booley_toml(project: Path) -> None:
+    (project / "config").mkdir(parents=True, exist_ok=True)
+    (project / "config" / "booley.toml").write_bytes(b"[broken")
+
+    _bootstrap.validate_features()
 
 
 def test_startup_refuses_retired_custom_directory(project: Path) -> None:

@@ -60,7 +60,7 @@ fn print_lines<S: AsRef<str>>(lines: &[S]) {
 }
 
 /// A query input error; the CLI exits with code 2 for each.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum QueryError {
     /// A glob pattern that does not compile.
     BadPattern(String),
@@ -71,7 +71,7 @@ pub(super) enum QueryError {
         message: String,
         hint: Option<String>,
     },
-    /// A `--virtual` definition that does not resolve.
+    /// A `--virtual` definition that does not resolve: the definition and why.
     BadVirtual { definition: String, message: String },
 }
 
@@ -81,16 +81,16 @@ impl QueryError {
     pub(super) fn lines(&self) -> Vec<String> {
         match self {
             Self::BadPattern(error) => vec![format!("ERROR: {error}")],
+            Self::BadVirtual {
+                definition,
+                message,
+            } => vec![format!("ERROR: --virtual '{definition}': {message}")],
             Self::NoSignalMatch { message, hints } => std::iter::once(format!("ERROR: {message}"))
                 .chain(hints.iter().map(|hint| format!("  {hint}")))
                 .collect(),
             Self::TimeOutOfRange { message, hint } => std::iter::once(format!("ERROR: {message}"))
                 .chain(hint.iter().map(|hint| format!("HINT: {hint}")))
                 .collect(),
-            Self::BadVirtual {
-                definition,
-                message,
-            } => vec![format!("ERROR: --virtual '{definition}': {message}")],
         }
     }
 }

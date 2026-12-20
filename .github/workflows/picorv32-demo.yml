@@ -8,6 +8,7 @@ on:
     # nightly, and manual validation unconditional below.
     paths:
       - ".dockerignore"
+      - ".github/actions/build-standard-substrate/**"
       - ".github/actions/free-runner-disk/**"
       - ".github/actions/prepare-picorv32-demo/**"
       - ".github/actions/packaging-tools/**"
@@ -198,85 +199,12 @@ jobs:
         shell: bash
         run: .github/scripts/riscv_candidate.sh resolve-tooling "${RUNNER_TEMP}/picorv32-image-evidence/tooling-source.json"
 
-      # The standard-substrate steps below mirror the Tests workflow's
-      # riscv-image job.
-      - name: Compute stable-base compatibility contract
-        id: base-contract
-        shell: bash
-        run: |
-          python .github/scripts/docker_base_contract.py \
-            --repo . --github-output "${GITHUB_OUTPUT}"
-          image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
-          {
-            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "image_input_hash=${image_input_hash}"
-          } >> "${GITHUB_OUTPUT}"
-
-      - name: Select compatible stable runtime base
+      - name: Build standard substrate
         id: runtime-base
-        shell: bash
-        env:
-          BUILD_STABLE_BASE: ${{ needs.base-plan.outputs.build == 'true' }}
-          PUBLISHED_BASE: ${{ needs.base-plan.outputs.image }}
-        run: bash .github/scripts/select_runtime_base.sh "${PUBLISHED_BASE}"
-
-      - name: Build changed stable runtime base locally
-        if: steps.runtime-base.outputs.build == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        uses: ./.github/actions/build-standard-substrate # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
-          context: .
-          file: src/booley/data/docker/Dockerfile.base
-          load: true
-          tags: booley-runtime-base:ci
-          build-args: |
-            BOOLEY_BASE_SOURCE_REVISION=${{ github.sha }}
-            BOOLEY_BASE_CONTRACT=${{ steps.base-contract.outputs.contract }}
-            BOOLEY_BASE_BUILT_AT=${{ steps.base-contract.outputs.built_at }}
-            BOOLEY_IMAGE_SCHEMA=1
-            BOOLEY_IMAGE_INPUT_HASH=${{ steps.base-contract.outputs.image_input_hash }}
-          cache-from: type=gha,scope=sandbox-runtime-base
-
-      - name: Build candidate from changed stable base
-        if: steps.runtime-base.outputs.build == 'true'
-        shell: bash
-        run: |
-          parent_id="$(docker image inspect booley-runtime-base:ci --format '{{.Id}}')"
-          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${parent_id}")"
-          docker buildx build --builder default --load \
-            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
-            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
-            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
-            --file src/booley/data/docker/Dockerfile.substrate \
-            --tag booley-standard-substrate:ci \
-            --build-context booley-runtime-base=docker-image://booley-runtime-base:ci .
-
-      - name: Compute standard substrate schema-1 input hash
-        id: substrate-contract
-        if: steps.runtime-base.outputs.build != 'true'
-        shell: bash
-        env:
-          RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
-        run: |
-          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
-            --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
-          echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
-
-      # Restores the trusted main-branch cache; this job never writes it.
-      - name: Build candidate from published stable base
-        if: steps.runtime-base.outputs.build != 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: src/booley/data/docker/Dockerfile.substrate
-          build-contexts: |
-            booley-runtime-base=docker-image://${{ steps.runtime-base.outputs.image }}
-          build-args: |
-            BOOLEY_IMAGE_SCHEMA=1
-            BOOLEY_IMAGE_INPUT_HASH=${{ steps.substrate-contract.outputs.input_hash }}
-            BOOLEY_IMAGE_PARENT_ID=${{ steps.runtime-base.outputs.image }}
-          load: true
-          tags: booley-standard-substrate:ci
-          cache-from: type=gha,scope=sandbox-substrate
+          build-stable-base: ${{ needs.base-plan.outputs.build == 'true' }}
+          published-base: ${{ needs.base-plan.outputs.image }}
 
       - name: Build RISC-V Sandbox candidate
         id: candidate

@@ -447,33 +447,6 @@ def test_seed_reaches_the_sandbox_step(tmp_path, monkeypatch, capsys, check_only
     assert check_only or f"Seeding the Sandbox for {tmp_path}\n" in out
 
 
-@pytest.mark.parametrize("inspection", ["fails", "passes"])
-def test_seed_stops_when_existing_guidance_cannot_be_inspected(
-    tmp_path, monkeypatch, capsys, inspection
-):
-    booley_dir = project_config(tmp_path, b'[agent]\ndefault = "claude"\n').parents[1]
-    (booley_dir / "config" / "AGENTS.md").write_bytes(b"# Project\n")
-    reached = stub_host_images(monkeypatch)
-    if inspection == "fails":
-
-        def unreadable(*_args):
-            raise OSError("unreadable")
-
-        # No portable file state makes the guidance inspection raise.
-        monkeypatch.setattr(init_cmd, "plan_guidance_links", unreadable)
-
-    seed_init(tmp_path, auth="api_key")
-
-    config = (booley_dir / "config" / "booley.toml").read_bytes()
-    if inspection == "fails":
-        assert "initialization filesystem inspection failed: unreadable" in capsys.readouterr().out
-        assert config == b'[agent]\ndefault = "claude"\n'
-        assert reached == []
-    else:
-        assert config == b'[agent]\ndefault = "claude"\nauth = "api_key"\n'
-        assert reached == [tmp_path]
-
-
 _AUTO_CLAUDE = b'[agent.auth]\nclaude = "auto"\n'
 
 

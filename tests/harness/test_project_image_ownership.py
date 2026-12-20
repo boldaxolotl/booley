@@ -246,7 +246,6 @@ def _wire_init_to_image_step(monkeypatch, docker) -> list[lifecycle.Intent]:
     monkeypatch.setattr(
         init_cmd, "_resolve_agent_selection", lambda *_args: SimpleNamespace(provider="codex")
     )
-    monkeypatch.setattr(init_cmd, "_plan_existing_guidance", lambda _ctx: (None, True))
     monkeypatch.setattr(init_cmd, "init_booley_dir_scope", lambda _root: nullcontext())
     monkeypatch.setattr(
         init_cmd,

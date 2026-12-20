@@ -18,7 +18,6 @@ from typing import NoReturn
 
 from booley.audit import resource_policy
 from booley.config.agent import AGENT_CLIS, SandboxConfig
-from booley.config.eda import toml_error_line
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.config.gateway import (
     GATEWAY_AUTH,
@@ -2141,7 +2140,7 @@ def _validate_allowed_cli_policies(
         found = project_credential_policies(project, booley_dir=project_data)
     except BackendConfigError as exc:
         parsed = exc.__cause__
-        line = toml_error_line(parsed) if isinstance(parsed, tomllib.TOMLDecodeError) else None
+        line = parsed.line if isinstance(parsed, BooleyTomlError) else None
         raise ProjectConfigError(
             f"booley.toml [agent] is invalid: {exc}", resolve_toml(project_data), line
         ) from exc

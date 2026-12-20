@@ -498,7 +498,7 @@ def test_prefetch_pulls_the_published_digest_in_the_background(tmp_path: Path) -
 
     assert step["if"] == "steps.riscv-tooling.outputs.source == 'registry'"
     assert steps.index(_step("Resolve RISC-V tooling source")) < steps.index(step)
-    assert steps.index(step) < steps.index(_step("Build candidate from published stable base"))
+    assert steps.index(step) < steps.index(_step("Build standard substrate"))
     result, _ = _run(tmp_path, step, {"TOOLING_CONTEXT": _CONTEXT})
     assert result.returncode == 0, result.stderr
     _wait_for_exit(int((tmp_path / "runner/riscv-tooling-prefetch.pid").read_text()))
