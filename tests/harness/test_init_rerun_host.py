@@ -122,13 +122,13 @@ class TestWindowsProjectDataLineEndings:
     Nothing that writes files is stubbed: init creates the Booley Directory, the
     guidance links, and runs the line-ending repair against real Git. Only
     host services (bootstrap, image, auth, Runtime) are stubbed by ``repo``.
-    ``force_hardlink_fallback`` makes the guidance symlink attempt fail the way
+    ``force_copy_fallback`` makes the guidance symlink attempt fail the way
     it does without Developer Mode (CI runners are admin, so symlinks would
-    otherwise succeed) and exercises the hardlink fallback from #609.
+    otherwise succeed) and exercises the copy fallback.
     """
 
-    @pytest.fixture(params=[True, False], ids=["hardlink-fallback", "native-links"])
-    def force_hardlink_fallback(
+    @pytest.fixture(params=[True, False], ids=["copy-fallback", "native-links"])
+    def force_copy_fallback(
         self,
         request: pytest.FixtureRequest,
         repo: Path,  # noqa: F811 -- shared fixture keeps its required name
@@ -151,25 +151,22 @@ class TestWindowsProjectDataLineEndings:
 
         return request.param
 
-    def _assert_safe_and_linked(self, repo: Path, *, hardlink: bool) -> None:  # noqa: F811 -- shared fixture keeps its required name
+    def _assert_safe_and_linked(self, repo: Path, *, copied: bool) -> None:  # noqa: F811 -- shared fixture keeps its required name
         booley_dir = repo / ".booley"
         canonical = booley_dir / "config" / "AGENTS.md"
         assert b"\r" not in canonical.read_bytes()
         assert _crlf_project_data(booley_dir) == []
         for name in ("AGENTS.md", "CLAUDE.md"):
             entry = repo / name
-            assert entry.samefile(canonical), name
-            if hardlink:
-                assert not entry.is_symlink(), name
-        if hardlink:
-            assert canonical.stat().st_nlink == 3
+            assert entry.read_bytes() == canonical.read_bytes(), name
+            assert entry.is_symlink() is not copied, name
         assert _check_only(repo) == 0
 
     @pytest.mark.timeout(240)
     def test_clean_windows_init_writes_lf_project_data_and_passes_check_only(
         self,
         repo: Path,  # noqa: F811 -- shared fixture keeps its required name
-        force_hardlink_fallback: bool,
+        force_copy_fallback: bool,
     ) -> None:
         booley_dir = repo / ".booley"
         (booley_dir / "config").mkdir(parents=True, exist_ok=True)
@@ -177,7 +174,7 @@ class TestWindowsProjectDataLineEndings:
         (booley_dir / "config" / "AGENTS.md").write_bytes(_GUIDANCE)
 
         assert _run_full_init(repo) == 0
-        self._assert_safe_and_linked(repo, hardlink=force_hardlink_fallback)
+        self._assert_safe_and_linked(repo, copied=force_copy_fallback)
 
         # Committing the scaffolds keeps them LF in the index and worktree.
         _git(booley_dir, "add", "-A")
@@ -185,14 +182,14 @@ class TestWindowsProjectDataLineEndings:
         eol = _git(booley_dir, "ls-files", "--eol")
         assert "booley.toml" in eol
         assert "i/crlf" not in eol
-        self._assert_safe_and_linked(repo, hardlink=force_hardlink_fallback)
+        self._assert_safe_and_linked(repo, copied=force_copy_fallback)
 
     # Windows CI measured 73.8s; 3x rounded up to 30s requires 240s.
     @pytest.mark.timeout(240)
     def test_crlf_project_data_behind_guidance_links_is_repaired(
         self,
         repo: Path,  # noqa: F811 -- shared fixture keeps its required name
-        force_hardlink_fallback: bool,
+        force_copy_fallback: bool,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         booley_dir = repo / ".booley"
@@ -216,25 +213,22 @@ class TestWindowsProjectDataLineEndings:
         assert "refusing to normalize" in capsys.readouterr().out
         canonical = booley_dir / "config" / "AGENTS.md"
         assert b"\r\n" in canonical.read_bytes()
-        assert (repo / "AGENTS.md").samefile(canonical)
-        if force_hardlink_fallback:
-            assert not (repo / "AGENTS.md").is_symlink()
-            assert canonical.stat().st_nlink == 3
+        assert (repo / "AGENTS.md").read_bytes() == canonical.read_bytes()
         assert _check_only(repo) != 0
 
         # 3. The user commits the edit and re-runs init, as init instructs. The
-        #    Booley-created hardlinks no longer block the repair (#609).
+        #    Booley-created root entries do not block the repair (#609).
         _git(booley_dir, "add", "notes.md")
         _git(booley_dir, *_IDENTITY, "commit", "-qm", "notes")
         capsys.readouterr()
         assert _run_full_init(repo) == 0
         assert _git(booley_dir, "config", "--local", "core.autocrlf").strip() == "false"
-        self._assert_safe_and_linked(repo, hardlink=force_hardlink_fallback)
+        self._assert_safe_and_linked(repo, copied=force_copy_fallback)
 
     def test_agent_selection_write_on_crlf_project_data_passes_check_only(
         self,
         repo: Path,  # noqa: F811 -- shared fixture keeps its required name
-        force_hardlink_fallback: bool,
+        force_copy_fallback: bool,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """A tracked booley.toml without [agent]: init edits it, then repairs."""
@@ -247,7 +241,7 @@ class TestWindowsProjectDataLineEndings:
         assert _run_full_init(repo, auth="api_key") == 0
         assert "refusing to normalize" not in capsys.readouterr().out
         assert (booley_dir / "config" / "booley.toml").read_bytes().endswith(_AGENT_TABLE)
-        self._assert_safe_and_linked(repo, hardlink=force_hardlink_fallback)
+        self._assert_safe_and_linked(repo, copied=force_copy_fallback)
 
 
 def _assert_backfill_report(output: str) -> None:

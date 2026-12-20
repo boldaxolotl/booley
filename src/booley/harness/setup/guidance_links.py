@@ -4,36 +4,26 @@ The canonical project guidance file (``AGENTS.md``) lives in the Booley
 Directory (``.booley/``), so it is versioned alongside the rest of the
 Project configuration. The Project Root normally carries generated links —
 ``AGENTS.md`` (for Codex / Booley) and ``CLAUDE.md`` (for Claude Code) — that
-point at the canonical file. An open-source repo may instead track a regular
-root guidance file so fresh clones receive it before Booley is initialized;
-Booley preserves that file when its content matches the canonical copy.
+point at the canonical file, or copies of it where the host refuses links.
+A root guidance file that Git tracks is never written.
 
-This module creates and repairs those root links cross-platform.
+This module inspects, creates and repairs those root entries.
 """
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import os
 import shutil
 import subprocess
-import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.git import add_git_excludes
-from booley.runtime.init_plan import (
-    InitAction,
-    InitFilesystemRequest,
-    InitPlan,
-    InitPlanBlockedError,
-    InitTarget,
-    Ownership,
-    apply_init_plan,
-    plan_init_filesystem,
-)
+from booley.runtime.git_environment import inherited_git_environment
 
 logger = logging.getLogger(__name__)
 
@@ -45,122 +35,108 @@ LINK_NAMES = ("AGENTS.md", "CLAUDE.md")
 
 _EXCLUDE_HEADER = "# Booley guidance links (generated; canonical file in project dir)"
 
+#: ``current``: Booley's untracked link or copy. ``tracked``: Git's file, already
+#: matching the canon. ``pending``: safe to (re)create. ``conflict``: kept as is.
+GuidanceState = Literal["current", "tracked", "pending", "conflict"]
 
-def ensure_guidance_links(
-    project_root: Path, booley_dir: Path, *, plan: InitPlan | None = None
-) -> list[Path]:
-    """Point ``<project_root>/{AGENTS,CLAUDE}.md`` at ``<booley_dir>/AGENTS.md``.
 
-    Idempotent: a link already resolving to the canonical file is left
-    untouched. A git-tracked regular file with identical content is also left
-    untouched; a tracked stale file raises instead of destroying repository
-    content. The canonical file must exist. Link names are added to the RTL
-    repo's ``.git/info/exclude`` so generated entries stay out of its history.
+@dataclass(frozen=True)
+class GuidanceEntry:
+    """One root guidance name and what Booley may do with it."""
 
-    Returns the link paths that now exist. Raises ``FileNotFoundError`` when
-    the canonical guidance file is missing.
+    path: Path
+    state: GuidanceState
+
+
+def inspect_guidance_links(project_root: Path, booley_dir: Path) -> tuple[GuidanceEntry, ...]:
+    """Classify every root guidance entry without changing any of them.
+
+    Raises ``FileNotFoundError`` when the canonical guidance file is missing.
     """
-    selected_plan = plan or plan_guidance_links(project_root, booley_dir)
-    if selected_plan.request.root.resolve() != project_root.resolve():
-        raise ValueError("guidance plan belongs to a different Project Root")
-    conflicts = [
-        action for action in selected_plan.blockers if action.ownership is Ownership.CONFLICT
-    ]
-    if conflicts:
-        raise OSError(
-            f"tracked root guidance file differs from canonical copy: {conflicts[0].path}"
-        )
-    try:
-        apply_init_plan(selected_plan, _apply_guidance_action)
-    except InitPlanBlockedError as exc:
-        raise OSError(str(exc)) from exc
-    add_git_excludes(project_root, LINK_NAMES, header=_EXCLUDE_HEADER)
-    return [project_root / name for name in LINK_NAMES]
-
-
-class _GuidanceHostProbe:
-    def is_tracked(self, root: Path, path: Path) -> bool:
-        return _is_git_tracked(root, path)
-
-
-def _legacy_guidance_link_targets(
-    project_root: Path, booley_dir: Path, link_parent: Path, expected_relative: str
-) -> tuple[str, ...]:
-    """Recognized relative symlink targets, including pre-move ``AGENTS.md`` paths."""
-    candidates: list[str] = [expected_relative]
-    old_patterns = [
-        old
-        for old, row in booley_dir_parts.MOVED_BOOLEY_DIR_PATHS.items()
-        if row == booley_dir_parts.AGENTS_MD
-    ]
-    for old in old_patterns:
-        for base in (project_root / BOOLEY_DIR_NAME, booley_dir):
-            try:
-                rel = os.path.relpath(base / old, link_parent)
-            except ValueError:
-                continue
-            candidates.append(rel)
-            candidates.append(rel.replace("\\", "/"))
-    return tuple(dict.fromkeys(candidates))
-
-
-def plan_guidance_links(
-    project_root: Path, booley_dir: Path, *, extra_legacy_digests: tuple[str, ...] = ()
-) -> InitPlan:
-    """Inspect every root guidance entry without changing any of them."""
-    canon = booley_dir_parts.AGENTS_MD.under(booley_dir).resolve()
-    if not canon.is_file():
-        raise FileNotFoundError(f"canonical guidance file not found: {canon}")
-    portable_target = _portable_target(project_root, canon)
-    canon_bytes = canon.read_bytes()
-    digests = [hashlib.sha256(canon_bytes).hexdigest()]
-    if b"\n" in canon_bytes and b"\r" not in canon_bytes:
-        digests.append(hashlib.sha256(canon_bytes.replace(b"\n", b"\r\n")).hexdigest())
-    recognized_digests = tuple(dict.fromkeys((*digests, *extra_legacy_digests)))
-    targets = []
-    for name in LINK_NAMES:
-        link = project_root / name
-        expected_relative = os.path.relpath(portable_target, link.parent)
-        legacy_targets = _legacy_guidance_link_targets(
-            project_root, booley_dir, link.parent, expected_relative
-        )
-        targets.append(
-            InitTarget.link_file(
-                link,
-                canon,
-                portable_target,
-                reason="point root guidance at the canonical project guidance",
-                recognized_legacy_digests=recognized_digests,
-                recognized_legacy_link_targets=legacy_targets,
-            )
-        )
-    return plan_init_filesystem(
-        InitFilesystemRequest(root=project_root, targets=tuple(targets)), _GuidanceHostProbe()
+    canon = _canonical_file(booley_dir)
+    content = canon.read_bytes()
+    return tuple(
+        GuidanceEntry(path, _entry_state(project_root, path, canon, content))
+        for path in (project_root / name for name in LINK_NAMES)
     )
 
 
-def _apply_guidance_action(action: InitAction) -> None:
-    target = action.target
-    assert target.desired_identity is not None
-    assert target.link_target is not None
-    _link_file(target.path, target.desired_identity, target.link_target)
+def ensure_guidance_links(project_root: Path, booley_dir: Path) -> tuple[GuidanceEntry, ...]:
+    """Point ``<project_root>/{AGENTS,CLAUDE}.md`` at ``<booley_dir>/AGENTS.md``.
+
+    Replaces each ``pending`` entry with a relative symlink, or a copy where a
+    link cannot be made, and adds Booley's untracked entries to the RTL repo's
+    ``.git/info/exclude``. Returns the entries in their resulting states.
+    Raises ``FileNotFoundError`` when the canonical guidance file is missing.
+    """
+    canon = _canonical_file(booley_dir)
+    target = _portable_target(project_root, canon)
+    entries: list[GuidanceEntry] = []
+    for entry in inspect_guidance_links(project_root, booley_dir):
+        state = entry.state
+        if state == "pending":
+            _link_or_copy(entry.path, canon, target)
+            state = "current"
+        entries.append(GuidanceEntry(entry.path, state))
+    add_git_excludes(
+        project_root,
+        [entry.path.name for entry in entries if entry.state == "current"],
+        header=_EXCLUDE_HEADER,
+    )
+    return tuple(entries)
 
 
-def guidance_entry_current(project_root: Path, entry: Path, canon: Path) -> bool:
-    """Whether a root guidance entry is a live link or matching tracked file."""
-    if _points_to(entry, canon):
-        return True
-    if not _is_git_tracked(project_root, entry) or not entry.is_file():
-        return False
+def guidance_links_current(project_root: Path, booley_dir: Path) -> bool:
+    """True when every root entry is a link to, or a copy of, the canonical file."""
     try:
-        return entry.read_bytes() == canon.read_bytes()
+        entries = inspect_guidance_links(project_root, booley_dir)
+    except OSError:
+        return False
+    return all(entry.state in ("current", "tracked") for entry in entries)
+
+
+def _canonical_file(booley_dir: Path) -> Path:
+    canon = booley_dir_parts.AGENTS_MD.under(booley_dir).resolve()
+    if not canon.is_file():
+        raise FileNotFoundError(f"canonical guidance file not found: {canon}")
+    return canon
+
+
+def _entry_state(project_root: Path, path: Path, canon: Path, content: bytes) -> GuidanceState:
+    tracked = _read_tracking_status(project_root, path)
+    if _holds_canon(path, canon, content):
+        return "tracked" if tracked else "current"
+    if tracked:
+        return "conflict"
+    # Replacing a link loses no content. A regular file is replaced only when Git
+    # says it is untracked: it may otherwise hold a tracked file's uncommitted edits.
+    if path.is_symlink() or not os.path.lexists(path):
+        return "pending"
+    return "pending" if tracked is False and path.is_file() else "conflict"
+
+
+def _holds_canon(path: Path, canon: Path, content: bytes) -> bool:
+    """Whether *path* is the canonical file (by link) or a copy of its bytes."""
+    try:
+        if path.samefile(canon):
+            return True
+        return not path.is_symlink() and path.is_file() and path.read_bytes() == content
     except OSError:
         return False
 
 
-def _is_git_tracked(project_root: Path, entry: Path) -> bool:
-    """Whether an entry is tracked, including guidance in non-Git directories."""
-    return _read_tracking_status(project_root, entry) is True
+def _link_or_copy(link: Path, canon: Path, target: Path) -> None:
+    """Replace *link* with a relative symlink to *target*, else a copy of *canon*."""
+    link.unlink(missing_ok=True)
+    try:
+        link.symlink_to(os.path.relpath(target, link.parent))
+    except (OSError, ValueError):  # no symlink privilege, or another Windows drive
+        shutil.copy2(canon, link)
+        logger.warning(
+            "guidance link %s copied (symlink unavailable); edits to the canonical "
+            "file will not propagate",
+            link,
+        )
 
 
 def _read_tracking_status(project_root: Path, entry: Path) -> bool | None:
@@ -171,8 +147,10 @@ def _read_tracking_status(project_root: Path, entry: Path) -> bool | None:
         return False
     try:
         result = subprocess.run(
-            ["git", "ls-files", "--stage", "--", rel],
+            # Any spelling: a case-insensitive filesystem gives them one file.
+            ["git", "ls-files", "-z", "--", f":(icase){rel}"],
             cwd=project_root,
+            env={**inherited_git_environment(), "GIT_LITERAL_PATHSPECS": "0"},
             capture_output=True,
             text=True,
             timeout=10,
@@ -182,7 +160,19 @@ def _read_tracking_status(project_root: Path, entry: Path) -> bool | None:
         return None
     if result.returncode != 0:
         return None
-    return bool(result.stdout.strip())
+    return any(
+        name == rel or _same_entry(project_root / name, entry)
+        for name in result.stdout.split("\0")
+        if name
+    )
+
+
+def _same_entry(first: Path, second: Path) -> bool:
+    """Whether two spellings name one directory entry, without following links."""
+    try:
+        return os.path.samestat(first.lstat(), second.lstat())
+    except OSError:
+        return False
 
 
 def _portable_target(project_root: Path, canon: Path) -> Path:
@@ -199,111 +189,3 @@ def _portable_target(project_root: Path, canon: Path) -> Path:
     """
     repo_local = booley_dir_parts.AGENTS_MD.under(project_root / BOOLEY_DIR_NAME)
     return repo_local if repo_local.is_file() else canon
-
-
-def _points_to(link: Path, canon: Path) -> bool:
-    """True iff *link* exists and refers to the canonical file.
-
-    A symlink answers by path; a hardlink (the Windows fallback when Developer
-    Mode is off) resolves to *itself*, so it is recognized by identity instead —
-    otherwise every run would tear down and rebuild a perfectly good link. A
-    plain copy matches neither test and is deliberately replaced: it silently
-    goes stale.
-    """
-    try:
-        if link.resolve(strict=True) == canon:
-            return True
-    except OSError:
-        return False
-    try:
-        return link.samefile(canon)
-    except OSError:
-        return False
-
-
-def _exists_nofollow(p: Path) -> bool:
-    """Entry exists at *p* without following a (possibly broken) link."""
-    try:
-        p.lstat()
-        return True
-    except OSError:
-        return False
-
-
-def _link_file(link: Path, canon: Path, target: Path) -> None:
-    """Create or repair a single root link.
-
-    *canon* is the resolved canonical file (used to test whether the link is
-    already correct, and as the source for a hardlink/copy); *target* is the
-    path the symlink should name — see :func:`_portable_target`.
-    """
-    if _points_to(link, canon):
-        return
-    _remove(link)
-    if sys.platform == "win32":
-        _link_file_windows(link, canon, target)
-    else:
-        link.symlink_to(os.path.relpath(target, link.parent))
-
-
-def _remove(link: Path) -> None:
-    """Remove any file, symlink, hardlink, copy, or junction at *link*."""
-    if not _exists_nofollow(link):
-        return
-    if link.is_symlink():
-        link.unlink()
-        return
-    if sys.platform == "win32":
-        try:
-            link.unlink()
-        except OSError:
-            # A directory junction (shouldn't happen for a file link) needs rmdir.
-            subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True, check=False)
-        return
-    link.unlink()
-
-
-def _link_file_windows(link: Path, canon: Path, target: Path) -> None:
-    """Windows file link: symlink (Dev Mode) -> hardlink (same volume) -> copy.
-
-    ``mklink /J`` is not usable here: junctions are directory-only. A real file
-    symlink needs Developer Mode or admin; a hardlink needs neither but only
-    works on the same volume; a copy is the last resort and does not stay in
-    sync with edits to the canonical file.
-    """
-    rel = os.path.relpath(target, link.parent)
-    try:
-        link.symlink_to(rel)
-        return
-    except OSError:
-        pass
-    try:
-        os.link(canon, link)
-        return
-    except OSError:
-        shutil.copy2(canon, link)
-        logger.warning(
-            "guidance link %s copied (symlink and hardlink unavailable); edits "
-            "to the canonical file will not propagate",
-            link,
-        )
-
-
-# Exclude writing lives in ``harness.git_utils.add_git_excludes`` (worktree-aware:
-# writes to ``$GIT_COMMON_DIR/info/exclude``, the file git actually honors).
-
-
-def guidance_links_current(project_root: Path, canon: Path) -> bool:
-    """True when every root entry is a live link or matching tracked file."""
-    try:
-        resolved_canon = canon.resolve(strict=True)
-    except OSError:
-        return False
-    for name in LINK_NAMES:
-        link = project_root / name
-        try:
-            if not guidance_entry_current(project_root, link, resolved_canon):
-                return False
-        except OSError:
-            return False
-    return True
