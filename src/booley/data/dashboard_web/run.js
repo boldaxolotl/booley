@@ -3,7 +3,9 @@
 
   var button = document.getElementById('run-button');
   var panel = document.getElementById('run');
-  var entrySelect = document.getElementById('run-entry');
+  var picker = document.getElementById('run-entry');
+  var listEl = document.getElementById('run-entry-list');
+  var blurbEl = document.getElementById('run-entry-blurb');
   var problemEl = document.getElementById('run-problem');
   var rereadButton = document.getElementById('run-reread');
   var fieldsEl = document.getElementById('run-fields');
@@ -31,6 +33,15 @@
   var extra = '';
   var targets = [];
   var runs = [];
+  // The entry picker: its options in listed order, the chosen value, the open list's active option
+  // (-1 while closed) and the type-ahead buffer with the time of its last key.
+  var GROUPS = [['flow', 'Booley Flows'], ['specialist', 'Specialists']];
+  var TYPE_AHEAD_MS = 500;
+  var choices = [];
+  var chosen = '';
+  var active = -1;
+  var typed = '';
+  var typedAt = 0;
 
   function escapeHtml(value) {
     return String(value).replace(/[&<>"']/g, function (c) {
@@ -80,14 +91,176 @@
   }
 
   function showEntries(body) {
-    function group(label, kind, items) {
-      return '<optgroup label="' + label + '">' + items.map(function (item) {
-        return option(kind + ':' + item.name, item.name + ' — ' + item.blurb, false);
-      }).join('') + '</optgroup>';
+    closeList();
+    function choice(kind) {
+      return function (item) {
+        return { kind: kind, value: kind + ':' + item.name, name: item.name, blurb: item.blurb };
+      };
     }
-    entrySelect.innerHTML = option('', 'Choose a Flow or Specialist', true) +
-      group('Booley Flows', 'flow', body.flows) + group('Specialists', 'specialist', body.specialists);
+    choices = body.flows.map(choice('flow')).concat(body.specialists.map(choice('specialist')));
+    chosen = '';
+    picker.innerHTML = '<span class="muted">Choose a Flow or Specialist</span>';
+    show(blurbEl, '');
+    renderList();
     show(problemEl, body.specialists_problem);
+  }
+
+  function optionId(index) {
+    return 'run-entry-opt-' + index;
+  }
+
+  function optionHtml(item, index) {
+    return '<div role="option" id="' + optionId(index) + '" class="run-entry-option' +
+      (index === active ? ' is-active' : '') + '" data-value="' + escapeHtml(item.value) +
+      '" aria-selected="' + (item.value === chosen) + '"><span class="run-entry-name">' +
+      escapeHtml(item.name) + '</span><span class="run-entry-desc">' + escapeHtml(item.blurb) + '</span></div>';
+  }
+
+  function renderList() {
+    listEl.innerHTML = GROUPS.map(function (group) {
+      var options = choices.map(function (item, index) {
+        return item.kind === group[0] ? optionHtml(item, index) : '';
+      }).join('');
+      var label = 'run-entry-group-' + group[0];
+      return options && '<div role="group" aria-labelledby="' + label + '"><div id="' + label +
+        '" class="run-entry-group" role="presentation">' + group[1] + '</div>' + options + '</div>';
+    }).join('');
+  }
+
+  function chosenIndex() {
+    return choices.map(function (item) {
+      return item.value;
+    }).indexOf(chosen);
+  }
+
+  // Opens the list, or keeps it open, with option `index` active and in view.
+  function openList(index) {
+    if (!choices.length) {
+      return;
+    }
+    active = index;
+    listEl.hidden = false;
+    picker.setAttribute('aria-expanded', 'true');
+    picker.setAttribute('aria-activedescendant', optionId(active));
+    renderList();
+    document.getElementById(optionId(active)).scrollIntoView({ block: 'nearest' });
+  }
+
+  function closeList() {
+    listEl.hidden = true;
+    picker.setAttribute('aria-expanded', 'false');
+    picker.removeAttribute('aria-activedescendant');
+    active = -1;
+    typed = '';
+  }
+
+  // Choosing the chosen entry again keeps the form, as a select fires no `change` then.
+  function commit(index) {
+    var item = choices[index];
+    closeList();
+    if (item.value === chosen) {
+      return;
+    }
+    chosen = item.value;
+    picker.innerHTML = escapeHtml(item.name);
+    show(blurbEl, item.blurb);
+    chooseEntry(item);
+  }
+
+  function expireTyped() {
+    if (Date.now() - typedAt > TYPE_AHEAD_MS) {
+      typed = '';
+    }
+  }
+
+  // Makes the next name starting with the typed prefix active; a repeated letter cycles.
+  function typeAhead(char) {
+    typed += char.toLowerCase();
+    typedAt = Date.now();
+    var from = active === -1 ? chosenIndex() : active;
+    var repeated = typed.split(typed[0]).join('') === '';
+    var prefix = repeated ? typed[0] : typed;
+    var start = repeated ? from + 1 : Math.max(from, 0);
+    for (var step = 0; step < choices.length; step += 1) {
+      var index = (start + step) % choices.length;
+      if (choices[index].name.toLowerCase().indexOf(prefix) === 0) {
+        openList(index);
+        return;
+      }
+    }
+  }
+
+  // The keys of a select-only combobox; false leaves the key to the browser.
+  function openKey(key, altKey) {
+    if (key === 'Enter' || (key === ' ' && !typed) || (key === 'ArrowUp' && altKey)) {
+      commit(active);
+    } else if (key === 'ArrowDown') {
+      openList(Math.min(active + 1, choices.length - 1));
+    } else if (key === 'ArrowUp') {
+      openList(Math.max(active - 1, 0));
+    } else if (key === 'Home') {
+      openList(0);
+    } else if (key === 'End') {
+      openList(choices.length - 1);
+    } else if (key === 'Escape') {
+      closeList();
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  function closedKey(key) {
+    if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Enter' || (key === ' ' && !typed)) {
+      openList(Math.max(chosenIndex(), 0));
+    } else if (key === 'Home') {
+      openList(0);
+    } else if (key === 'End') {
+      openList(choices.length - 1);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  function onPickerKey(event) {
+    var key = event.key;
+    expireTyped();
+    // Browser and system shortcuts pass through.
+    if (event.ctrlKey || event.metaKey || (event.altKey && key !== 'ArrowDown' && key !== 'ArrowUp')) {
+      return;
+    }
+    if (key === 'Tab') {
+      closeList(); // focus moves on, and nothing is chosen
+      return;
+    }
+    var open = active !== -1;
+    if (open ? openKey(key, event.altKey) : closedKey(key)) {
+      event.preventDefault();
+      if (open && key === 'Escape') {
+        event.stopPropagation(); // the document's Escape would close the whole form
+      }
+    } else if (key.length === 1) {
+      event.preventDefault();
+      typeAhead(key);
+    }
+  }
+
+  function togglePicker() {
+    if (active === -1) {
+      openList(Math.max(chosenIndex(), 0));
+    } else {
+      closeList();
+    }
+  }
+
+  function onListClick(event) {
+    var clicked = event.target.closest('[role="option"]');
+    if (clicked) {
+      commit(choices.map(function (item) {
+        return item.value;
+      }).indexOf(clicked.dataset.value));
+    }
   }
 
   function openForm() {
@@ -103,7 +276,7 @@
         showEntries(body);
       }
     }).catch(problemUnless(mine));
-    entrySelect.focus();
+    picker.focus();
   }
 
   function reset() {
@@ -123,7 +296,11 @@
   function closeForm() {
     reset();
     panel.hidden = true;
-    entrySelect.innerHTML = '';
+    closeList();
+    choices = [];
+    chosen = '';
+    picker.innerHTML = listEl.innerHTML = '';
+    show(blurbEl, '');
     button.setAttribute('aria-expanded', 'false');
     button.focus();
   }
@@ -353,13 +530,9 @@
     dependentRead('/api/run/targets', { flow: entry.name }, showTargets);
   }
 
-  function chooseEntry(value) {
+  function chooseEntry(item) {
     reset();
-    var at = value.indexOf(':');
-    if (at === -1) {
-      return;
-    }
-    entry = { kind: value.slice(0, at), name: value.slice(at + 1) };
+    entry = { kind: item.kind, name: item.name };
     var mine = gen;
     var reads = [read('/api/run/form', entry)];
     if (entry.kind === 'flow') {
@@ -463,9 +636,14 @@
   rereadButton.addEventListener('click', rereadTargets);
   checkButton.addEventListener('click', review);
   submitButton.addEventListener('click', submit);
-  entrySelect.addEventListener('change', function (event) {
-    chooseEntry(event.target.value);
+  picker.addEventListener('keydown', onPickerKey);
+  picker.addEventListener('click', togglePicker);
+  picker.addEventListener('blur', closeList);
+  // The control keeps the focus, so the list stays open, while the mouse is on it.
+  listEl.addEventListener('mousedown', function (event) {
+    event.preventDefault();
   });
+  listEl.addEventListener('click', onListClick);
   fieldsEl.addEventListener('change', onEdit);
   fieldsEl.addEventListener('input', onEdit);
   document.addEventListener('keydown', function (event) {

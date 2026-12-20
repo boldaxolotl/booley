@@ -655,7 +655,32 @@ def _edit(dest, value, kind="text", **target):
 
 
 def _choose(entry):
-    return {"change": "run-entry", "target": {"value": entry}}
+    return {"pick": entry}
+
+
+def _key(key):
+    return {"key": key, "on": "run-entry"}
+
+
+def _entry_values(markup):
+    return re.findall(r'<div role="option"[^>]*data-value="([^"]*)"', markup)
+
+
+def _active_entry(view):
+    """The value of the open picker's active option, the one its control points at."""
+    listbox = view["run-entry-list"]
+    assert listbox["hidden"] is False
+    assert view["run-entry"]["attributes"]["aria-expanded"] == "true"
+    assert listbox["html"].count("is-active") == 1
+    active = view["run-entry"]["attributes"]["aria-activedescendant"]
+    option = f'id="{active}" class="run-entry-option is-active" data-value="([^"]*)"'
+    return re.search(option, listbox["html"])[1]
+
+
+def _assert_closed(view):
+    assert view["run-entry-list"]["hidden"] is True
+    assert view["run-entry"]["attributes"]["aria-expanded"] == "false"
+    assert "aria-activedescendant" not in view["run-entry"]["attributes"]
 
 
 def _option_values(markup, dest=None):
@@ -704,15 +729,126 @@ def test_run_button_is_always_visible_in_the_top_bar_without_probing(world, tmp_
     body = answers[0].get("body", {})
     expected_problem = "refused" if case == "unanswered" else body.get("error", "")
     assert opened["run-problem"]["text"] == expected_problem
-    assert _option_values(opened["run-entry"]["html"]) == (
+    assert "run-entry-list" in opened, "the page has no entry picker listbox"
+    listbox = opened["run-entry-list"]["html"]
+    assert _entry_values(listbox) == (
         [
-            "",
             *(f"flow:{flow['name']}" for flow in body["flows"]),
             *(f"specialist:{item['name']}" for item in body["specialists"]),
         ]
         if case == "ready"
         else []
     )
+    combobox = re.search(r'<div id="run-entry"[^>]*>', page)[0]
+    for attribute in (
+        'role="combobox"',
+        'tabindex="0"',
+        'aria-haspopup="listbox"',
+        'aria-controls="run-entry-list"',
+        'aria-labelledby="run-entry-label"',
+        'aria-describedby="run-entry-blurb"',
+    ):
+        assert attribute in combobox
+    assert re.search(r'<div id="run-entry-list"[^>]*role="listbox"', page)
+    assert '<select id="run-entry"' not in page
+    if case == "ready":
+        groups = re.findall(
+            r'<div role="group" aria-labelledby="([^"]+)"><div id="\1"[^>]*>([^<]+)</div>', listbox
+        )
+        assert [label for _id, label in groups] == ["Booley Flows", "Specialists"]
+        for item in (*body["flows"], *body["specialists"]):
+            assert (
+                f'<span class="run-entry-name">{item["name"]}</span>'
+                f'<span class="run-entry-desc">{escape(item["blurb"])}</span>'
+            ) in listbox.replace("&#39;", "&#x27;")
+    rules = re.findall(r"^(\.run-entry[^{]*)\{([^}]*)\}", css, re.M)
+    assert not re.search(r"#[0-9a-fA-F]{3}|rgba?\(", "".join(rule for _selector, rule in rules))
+    styles = {name.strip(): rule for selector, rule in rules for name in selector.split(",")}
+    assert "background: var(--card)" in styles[".run-entry-list"]
+    assert "font-weight: 600" in styles[".run-entry-name"]
+    for name in (".run-entry-desc", ".run-entry-blurb"):
+        assert "color: var(--muted-foreground)" in styles[name]
+        assert "white-space: normal" in styles[name]
+
+
+def test_entry_picker_works_from_the_keyboard_and_closes_without_choosing(world, tmp_path):
+    write_picker_project(world.wt)
+    calls = [ENTRIES]
+    for name in ("lint", "synth", "lint"):
+        calls += [
+            ("form", {"kind": "flow", "name": name}, None),
+            ("targets", {"flow": name}, None),
+            ("command", {}, _run(name, values={}, extra="")),
+        ]
+    steps = [
+        RUN,
+        _key("ArrowDown"),
+        _key("End"),
+        _key("Home"),
+        _key("ArrowDown"),
+        _key("Escape"),
+        _key("s"),
+        _key("y"),
+        _key("Tab"),
+        _key("Enter"),
+        _key("l"),
+        _key(" "),
+        {"wait": 600},
+        _key(" "),
+        _key("ArrowDown"),
+        _key("s"),
+        _key("s"),
+        _key("Enter"),
+        _key("ArrowDown"),
+        {"blur": "run-entry"},
+        _choose("flow:lint"),
+        _key("Escape"),
+    ]
+    with _client(world) as client:
+        probe, answers = _probe(client, world.wt, tmp_path, calls, steps)
+
+    views = probe["views"]
+    blurbs = {flow["name"]: flow["blurb"] for flow in answers[0]["body"]["flows"]}
+    _assert_closed(views[1])
+    assert _active_entry(views[2]) == "flow:fpga"
+    assert 'aria-selected="true"' not in views[2]["run-entry-list"]["html"]
+    assert [_active_entry(views[i]) for i in (3, 4, 5)] == [
+        "specialist:reviewer",
+        "flow:fpga",
+        "flow:lint",
+    ]
+    # Escape closes the list only: the form stays open and nothing is chosen.
+    _assert_closed(views[6])
+    assert views[6]["run"]["hidden"] is False
+    assert "Choose a Flow or Specialist" in views[6]["run-entry"]["html"]
+    assert [_active_entry(views[i]) for i in (7, 8)] == ["flow:sim", "flow:synth"]
+    _assert_closed(views[9])
+    assert [_active_entry(views[i]) for i in (10, 11, 12)] == [
+        "flow:fpga",
+        "flow:lint",
+        "flow:lint",
+    ]
+    assert "Choose a Flow or Specialist" in views[12]["run-entry"]["html"]
+    _assert_closed(views[14])
+    assert views[14]["run-entry"]["html"] == "lint"
+    assert views[14]["run-entry-blurb"]["hidden"] is False
+    assert views[14]["run-entry-blurb"]["text"] == blurbs["lint"]
+    assert _active_entry(views[15]) == "flow:lint"
+    assert 'data-value="flow:lint" aria-selected="true"' in views[15]["run-entry-list"]["html"]
+    assert [_active_entry(views[i]) for i in (16, 17)] == ["flow:sim", "flow:synth"]
+    _assert_closed(views[18])
+    assert views[18]["run-entry"]["html"] == "synth"
+    assert views[18]["run-entry-blurb"]["text"] == blurbs["synth"]
+    assert _active_entry(views[19]) == "flow:synth"
+    _assert_closed(views[20])
+    assert views[20]["run-entry"]["html"] == "synth"
+    assert views[21]["run-entry"]["html"] == "lint"
+    assert views[22]["run"]["hidden"] is True
+    keys = probe["keys"]
+    assert keys[4] == {"key": "Escape", "prevented": True, "stopped": True}
+    assert keys[7] == {"key": "Tab", "prevented": False, "stopped": False}
+    assert keys[-1] == {"key": "Escape", "prevented": False, "stopped": False}
+    assert all(key["prevented"] for key in keys[:7])
 
 
 @pytest.mark.parametrize("reviewed", [False, True], ids=["form", "reviewed"])
@@ -753,15 +889,18 @@ def test_run_form_opens_in_place_survives_polls_and_closes_without_side_effects(
     assert [view["run-review"]["hidden"] for view in shown] == [False] * reviewed
     assert "t_new" not in typing["results"]["html"]
     assert "t_new" in polled["results"]["html"]
-    assert all(polled[id_]["html"] == typing[id_]["html"] for id_ in ("run-entry", "run-fields"))
+    for id_ in ("run-entry", "run-entry-list", "run-entry-blurb", "run-fields"):
+        assert polled[id_] == typing[id_]
     assert not any(view["live"]["hidden"] for view in probe["views"])
     assert closed["run"]["hidden"] is True
     assert closed["run-button"]["attributes"]["aria-expanded"] == "false"
     assert closed["run-fields"]["html"] == closed["run-entry"]["html"] == ""
+    assert closed["run-entry-list"]["html"] == ""
+    assert closed["run-entry-blurb"]["hidden"] is True
     assert (closed["run-review"]["html"], closed["run-review"]["hidden"]) == ("", True)
     assert closed["run-submit"]["disabled"] is True
     assert probe["focused"][-2:] == ["run-button", "run-entry"]
-    assert reopened["run-entry"]["html"].startswith('<option value="" selected>')
+    assert "Choose a Flow or Specialist" in reopened["run-entry"]["html"]
     assert reopened["run-fields"]["html"] == ""
 
 
@@ -1163,11 +1302,17 @@ def test_a_failed_target_listing_advises_and_its_reread_keeps_the_typed_values(
     monkeypatch.setattr(TargetsReader, "listing", listing)
     sim = _run("sim", values={}, extra="")
     seeded = {**sim, "values": {"seed": "3"}}
+    other = [
+        ("form", {"kind": "specialist", "name": "reviewer"}, None),
+        ("command", {}, _run("reviewer", values={"category": "rtl"}, extra="")),
+    ]
     targets = ("targets", {"flow": "sim"}, None)
     opened = [("form", {"kind": "flow", "name": "sim"}, None), targets, ("command", {}, sim)]
     calls = [
         ENTRIES,
-        *opened * 2,
+        *opened,
+        *other,
+        *opened,
         ("command", {}, seeded),
         ("command", {}, {**seeded, "extra": "--no-kill"}),
         targets,
@@ -1175,7 +1320,7 @@ def test_a_failed_target_listing_advises_and_its_reread_keeps_the_typed_values(
     steps = [
         RUN,
         _choose("flow:sim"),
-        _choose(""),
+        _choose("specialist:reviewer"),
         _choose("flow:sim"),
         _edit("seed", "3"),
         _edit("extra", "--no-kill"),
