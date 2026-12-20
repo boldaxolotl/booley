@@ -80,6 +80,7 @@ def _reviewer(root: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], outp
             output=output,
             # As a backend does: structured output only when the call asks for a schema.
             structured=json.loads(output) if params.output_format else None,
+            structured_fallback=False,
         )
     )
     monkeypatch.setattr(reviewer, "_invoke_agent", invoke)

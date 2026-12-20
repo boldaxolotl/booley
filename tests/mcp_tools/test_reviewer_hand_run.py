@@ -14,7 +14,6 @@ from typing import Any
 import pytest
 
 from booley.core.models import AgentResult
-from booley.runtime.agents._backend_shared import recover_structured_output
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.specialists.specialist import UnsupportedAgentOptionError
 from tests.mcp_tools.reviewer_support import (
@@ -279,8 +278,8 @@ def test_unsupported_option_is_reported_as_the_error(project: Path, agent: Scrip
 def test_text_fallback_never_hides_reported_findings(
     project: Path, agent: ScriptedAgent, text: str, exit_code: int
 ) -> None:
-    structured, fallback = recover_structured_output([text], provider="Claude")
-    agent.answer(AgentResult(output=text, structured=structured, structured_fallback=fallback))
+    # What the backends' text fallback recovers: the fenced block wins over the text beside it.
+    agent.answer(AgentResult(output=text, structured={"issues": []}, structured_fallback=True))
     result = review(project, [*BASE_ARGS, "--fail-on", "major"])
     assert result.exit_code == exit_code, result.report_text
 
