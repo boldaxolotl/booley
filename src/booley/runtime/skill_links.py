@@ -8,7 +8,6 @@ only choose roots and render the returned report.
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import os
 import stat
@@ -26,13 +25,9 @@ from booley.runtime.platform_paths import IS_WINDOWS
 MANIFEST_FILENAME = ".booley-skill-links.json"
 QA_MANIFEST_FILENAME = ".booley-qa-skill-links.json"
 _MANIFEST_VERSION = 1
-_TEMP_PREFIX = ".booley-skill-link-tmp-"
-_BACKUP_PREFIX = ".booley-skill-link-backup-"
 
 SourceKind = Literal["packaged"]
-Outcome = Literal[
-    "created", "adopted", "equivalent", "retargeted", "removed", "unchanged", "conflict", "error"
-]
+Outcome = Literal["created", "adopted", "retargeted", "removed", "unchanged", "conflict", "error"]
 
 
 @dataclass(frozen=True)
@@ -132,38 +127,6 @@ def _normalize_target(value: str | Path, *, parent: Path | None = None) -> str:
     if parent is not None and not Path(raw).is_absolute():
         raw = os.path.join(str(parent), raw)  # noqa: PTH118 - lexical path handling
     return os.path.normcase(os.path.abspath(os.path.normpath(raw)))  # noqa: PTH100
-
-
-def _skill_tree_identity(root: Path) -> bytes | None:
-    """Return a content identity for a regular, self-contained skill tree."""
-    try:
-        if not _regular_directory(root):
-            return None
-        identity = hashlib.sha256()
-        children = sorted(root.rglob("*"), key=lambda path: path.relative_to(root).as_posix())
-        for child in children:
-            relative = child.relative_to(root).as_posix().encode()
-            metadata = child.lstat()
-            if is_link_or_junction(metadata):
-                return None
-            if stat.S_ISDIR(metadata.st_mode):
-                identity.update(b"D\0" + relative + b"\0")
-                continue
-            if not stat.S_ISREG(metadata.st_mode):
-                return None
-            content = hashlib.sha256()
-            with child.open("rb") as source:
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    content.update(chunk)
-            identity.update(b"F\0" + relative + b"\0" + content.digest())
-        return identity.digest()
-    except (OSError, ValueError):
-        return None
-
-
-def _equivalent_skill(existing_target: str, desired: Path) -> bool:
-    existing_identity = _skill_tree_identity(Path(existing_target))
-    return existing_identity is not None and existing_identity == _skill_tree_identity(desired)
 
 
 def _occupied(path: Path) -> bool:
@@ -415,7 +378,6 @@ def _plan_unrecorded(
     entry_name: str,
     entry: _Entry,
     *,
-    allow_retarget: bool,
     adopt_unrecorded: bool,
 ) -> _Action | None:
     if desired is None:
@@ -423,23 +385,9 @@ def _plan_unrecorded(
     if entry.kind == "missing":
         event = _event(desired.name, "created", target_dir, desired, entry)
         return _Action(event, "create", entry, _record_for(desired), None)
-    if adopt_unrecorded and entry.kind == "link":
-        if entry.target == desired.target:
-            event = _event(desired.name, "adopted", target_dir, desired, entry)
-            return _Action(event, "none", entry, _record_for(desired), None)
-        if entry.target and _equivalent_skill(entry.target, desired.path):
-            if allow_retarget:
-                event = _event(desired.name, "retargeted", target_dir, desired, entry)
-                return _Action(event, "replace", entry, _record_for(desired), None)
-            event = _event(
-                desired.name,
-                "equivalent",
-                target_dir,
-                desired,
-                entry,
-                "equivalent packaged skill accepted without mutation; use --force to relink",
-            )
-            return _Action(event, "none", entry, None, None)
+    if adopt_unrecorded and entry.kind == "link" and entry.target == desired.target:
+        event = _event(desired.name, "adopted", target_dir, desired, entry)
+        return _Action(event, "none", entry, _record_for(desired), None)
     event = _event(
         entry_name, "conflict", target_dir, desired, entry, _not_booleys(target_dir / entry_name)
     )
@@ -465,12 +413,7 @@ def _plan_actions(
             _plan_recorded(target_dir, record, wanted, entry, allow_retarget=allow_retarget)
             if record
             else _plan_unrecorded(
-                target_dir,
-                wanted,
-                entry_name,
-                entry,
-                allow_retarget=allow_retarget,
-                adopt_unrecorded=adopt_unrecorded,
+                target_dir, wanted, entry_name, entry, adopt_unrecorded=adopt_unrecorded
             )
         )
         if action is not None:
@@ -507,58 +450,7 @@ def _unique_path(parent: Path, prefix: str) -> Path:
     raise OSError(f"could not allocate temporary skill-link path under {parent}")
 
 
-def _replace_link_windows(link: Path, desired: Path, diagnostics: list[str]) -> None:
-    temporary = _unique_path(link.parent, _TEMP_PREFIX)
-    backup = _unique_path(link.parent, _BACKUP_PREFIX)
-    _make_link(temporary, desired)
-    try:
-        link.rename(backup)
-        temporary.rename(link)
-    except OSError as exc:
-        _restore_windows_link(link, temporary, backup, diagnostics)
-        raise OSError(f"could not install replacement junction {link}: {exc}") from exc
-    try:
-        _remove_link(backup)
-    except OSError as exc:
-        diagnostics.append(f"replacement succeeded but backup remains at {backup}: {exc}")
-
-
-def _restore_windows_link(
-    link: Path, temporary: Path, backup: Path, diagnostics: list[str]
-) -> None:
-    try:
-        if _occupied(link):
-            _remove_link(link)
-        if _occupied(backup):
-            backup.rename(link)
-        if _occupied(temporary):
-            _remove_link(temporary)
-    except OSError as exc:
-        diagnostics.append(
-            f"junction rollback needs manual recovery: link={link}, temporary={temporary}, "
-            f"backup={backup}: {exc}"
-        )
-
-
-def _replace_link(link: Path, desired: Path, diagnostics: list[str]) -> None:
-    if IS_WINDOWS:
-        _replace_link_windows(link, desired, diagnostics)
-        return
-    temporary = _unique_path(link.parent, _TEMP_PREFIX)
-    try:
-        _make_link(temporary, desired)
-        temporary.replace(link)
-    finally:
-        if _occupied(temporary):
-            try:
-                _remove_link(temporary)
-            except OSError as exc:
-                diagnostics.append(f"temporary skill link remains at {temporary}: {exc}")
-
-
-def _apply_action(
-    action: _Action, diagnostics: list[str]
-) -> tuple[SkillLinkEvent, _Record | None]:
+def _apply_action(action: _Action) -> tuple[SkillLinkEvent, _Record | None]:
     if action.operation == "none":
         return action.event, action.record_after
     try:
@@ -575,13 +467,13 @@ def _apply_action(
         )
         return event, None
     try:
-        _perform_action(action, diagnostics)
+        _perform_action(action)
     except OSError as exc:
         return _error_event(action, str(exc)), action.record_on_failure
     return action.event, action.record_after
 
 
-def _perform_action(action: _Action, diagnostics: list[str]) -> None:
+def _perform_action(action: _Action) -> None:
     link = action.event.entry_path
     desired = action.event.desired_target
     if action.operation == "create":
@@ -589,7 +481,8 @@ def _perform_action(action: _Action, diagnostics: list[str]) -> None:
         _make_link(link, Path(desired))
     elif action.operation == "replace":
         assert desired is not None
-        _replace_link(link, Path(desired), diagnostics)
+        _remove_link(link)
+        _make_link(link, Path(desired))
     else:
         _remove_link(link)
 
@@ -668,10 +561,9 @@ def reconcile_skill_links(
 ) -> SkillLinkReport:
     """Converge one agent skills directory while preserving foreign entries.
 
-    ``allow_retarget`` is explicit authority to replace a manifest-owned link or
-    a content-equivalent packaged skill link. A *withheld* name is not desired, so
-    a manifest-owned link to it is removed. A fatal report guarantees that no
-    filesystem mutation occurred.
+    ``allow_retarget`` is explicit authority to replace a manifest-owned link.
+    A *withheld* name is not desired, so a manifest-owned link to it is removed.
+    A fatal report guarantees that no filesystem mutation occurred.
     """
     desired, records, entries, fatal = _preflight(
         target_dir,
@@ -712,7 +604,7 @@ def _apply_actions(
     diagnostics: list[str] = []
     events: list[SkillLinkEvent] = []
     for action in actions:
-        event, record_after = _apply_action(action, diagnostics)
+        event, record_after = _apply_action(action)
         events.append(event)
         key = _name_key(event.name)
         if record_after is None:

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import stat
-from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -30,7 +28,6 @@ class FilesystemMutation(Enum):
 
     NONE = "none"
     WRITE_FILE = "write_file"
-    LINK_FILE = "link_file"
 
 
 class NodeKind(Enum):
@@ -63,10 +60,7 @@ class InitTarget:
     reason: str
     content: bytes = b""
     owner_marker: bytes | None = None
-    desired_identity: Path | None = None
-    link_target: Path | None = None
     recognized_legacy_digests: tuple[str, ...] = ()
-    recognized_legacy_link_targets: tuple[str, ...] = ()
 
     @classmethod
     def write_file(
@@ -85,27 +79,6 @@ class InitTarget:
             content=content,
             owner_marker=owner_marker,
             recognized_legacy_digests=recognized_legacy_digests,
-        )
-
-    @classmethod
-    def link_file(
-        cls,
-        path: Path,
-        desired_identity: Path,
-        link_target: Path,
-        *,
-        reason: str,
-        recognized_legacy_digests: tuple[str, ...] = (),
-        recognized_legacy_link_targets: tuple[str, ...] = (),
-    ) -> InitTarget:
-        return cls(
-            path=path,
-            mutation=FilesystemMutation.LINK_FILE,
-            reason=reason,
-            desired_identity=desired_identity,
-            link_target=link_target,
-            recognized_legacy_digests=recognized_legacy_digests,
-            recognized_legacy_link_targets=recognized_legacy_link_targets,
         )
 
 
@@ -160,9 +133,6 @@ class InitPreconditionError(RuntimeError):
     """A target changed between inspection and application."""
 
 
-ActionApplier = Callable[[InitAction], None]
-
-
 def plan_init_filesystem(request: InitFilesystemRequest, host_probe: HostProbe) -> InitPlan:
     """Classify every target without mutating the filesystem."""
     root = request.root.resolve()
@@ -180,7 +150,7 @@ def plan_init_filesystem(request: InitFilesystemRequest, host_probe: HostProbe) 
     return InitPlan(request=request, actions=tuple(actions), host_probe=host_probe)
 
 
-def apply_init_plan(plan: InitPlan, apply_action: ActionApplier | None = None) -> None:
+def apply_init_plan(plan: InitPlan) -> None:
     """Revalidate the complete plan, then apply its non-blocked mutations."""
     if plan.blockers:
         details = "; ".join(f"{action.path}: {action.blocker}" for action in plan.blockers)
@@ -192,10 +162,9 @@ def apply_init_plan(plan: InitPlan, apply_action: ActionApplier | None = None) -
             raise InitPreconditionError(
                 f"initialization target changed after planning: {action.path}"
             )
-    applier = apply_action or _apply_action
     for action in plan.actions:
         if action.mutation is not FilesystemMutation.NONE:
-            applier(action)
+            _apply_action(action)
 
 
 def _classify(target: InitTarget, observed: ObservedPrecondition) -> InitAction:
@@ -203,8 +172,6 @@ def _classify(target: InitTarget, observed: ObservedPrecondition) -> InitAction:
         return InitAction(target, Ownership.ABSENT, observed, target.mutation, target.reason)
     if target.mutation is FilesystemMutation.WRITE_FILE:
         return _classify_write(target, observed)
-    if target.mutation is FilesystemMutation.LINK_FILE:
-        return _classify_link(target, observed)
     raise ValueError(f"unsupported desired mutation: {target.mutation.value}")
 
 
@@ -246,41 +213,6 @@ def _classify_write(target: InitTarget, observed: ObservedPrecondition) -> InitA
     )
 
 
-def _classify_link(target: InitTarget, observed: ObservedPrecondition) -> InitAction:
-    assert target.desired_identity is not None
-    if _points_to(target.path, target.desired_identity):
-        return InitAction(
-            target, Ownership.MANAGED_CURRENT, observed, FilesystemMutation.NONE, target.reason
-        )
-    identity_digest = file_sha256(target.desired_identity)
-    if observed.tracked:
-        ownership = (
-            Ownership.TRACKED_MATCH
-            if observed.kind is NodeKind.FILE and observed.digest == identity_digest
-            else Ownership.CONFLICT
-        )
-        blocker = "" if ownership is Ownership.TRACKED_MATCH else "tracked file differs"
-        return InitAction(
-            target, ownership, observed, FilesystemMutation.NONE, target.reason, blocker
-        )
-    recognized_link = (
-        observed.kind is NodeKind.SYMLINK
-        and observed.link_target in target.recognized_legacy_link_targets
-    )
-    if recognized_link or observed.digest in target.recognized_legacy_digests:
-        return InitAction(
-            target, Ownership.MANAGED_STALE, observed, target.mutation, target.reason
-        )
-    return InitAction(
-        target,
-        Ownership.USER_OWNED,
-        observed,
-        FilesystemMutation.NONE,
-        target.reason,
-        "foreign untracked guidance entry",
-    )
-
-
 def _observe(root: Path, path: Path, host_probe: HostProbe) -> ObservedPrecondition:
     tracked = host_probe.is_tracked(root, path)
     try:
@@ -307,25 +239,7 @@ def _apply_action(action: InitAction) -> None:
     if action.mutation is FilesystemMutation.WRITE_FILE:
         target.path.write_bytes(target.content)
         return
-    if action.mutation is FilesystemMutation.LINK_FILE:
-        assert target.link_target is not None
-        if target.path.is_symlink() or target.path.exists():
-            target.path.unlink()
-        target.path.symlink_to(os.path.relpath(target.link_target, target.path.parent))
-        return
     raise ValueError(f"unsupported filesystem mutation: {action.mutation.value}")
-
-
-def _points_to(path: Path, identity: Path) -> bool:
-    try:
-        if path.resolve(strict=True) == identity.resolve(strict=True):
-            return True
-    except OSError:
-        return False
-    try:
-        return path.samefile(identity)
-    except OSError:
-        return False
 
 
 def _digest(content: bytes) -> str:
