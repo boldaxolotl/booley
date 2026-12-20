@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import cast
 
 from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.record_files import read_bounded
-from booley.flows.sim.record_reports import is_report_link
-
-_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+from booley.flows.sim.record_files import contained_path, read_bounded
 
 
 class ArtifactReferenceError(ValueError):
@@ -49,7 +45,7 @@ def build_artifact_reference(
         relative = absolute.relative_to(base).as_posix()
     except ValueError as exc:
         raise ArtifactReferenceError("artifact is outside its declared base") from exc
-    contained = _contained_path(base, relative)
+    contained = contained_path(base, relative, error=ArtifactReferenceError)
     raw = read_bounded(contained, limit=maximum, error=ArtifactReferenceError)
     return _artifact_reference(
         path_base=base_name,
@@ -113,50 +109,14 @@ def resolve_artifact_reference(
 
 
 def _artifact_reference(
-    *, path_base: object, path: object, bytes_: object, sha256: object, kind: object, owner: object
+    *, path_base: object, path: str, bytes_: object, sha256: str, kind: object, owner: object
 ) -> ArtifactReference:
     base = _nonempty(path_base, "path_base")
-    relative = str(path) if isinstance(path, str) else ""
-    _relative(relative)
     if type(bytes_) is not int or bytes_ < 1:
         raise ArtifactReferenceError("artifact byte count is invalid")
-    if not isinstance(sha256, str) or not _DIGEST.fullmatch(sha256):
-        raise ArtifactReferenceError("artifact digest is invalid")
     return ArtifactReference(
-        base, relative, bytes_, sha256, _nonempty(kind, "kind"), _nonempty(owner, "owner")
+        base, path, bytes_, sha256, _nonempty(kind, "kind"), _nonempty(owner, "owner")
     )
-
-
-def _relative(value: str) -> PurePosixPath:
-    path = PurePosixPath(value)
-    if (
-        not value
-        or "\\" in value
-        or "\x00" in value
-        or path.is_absolute()
-        or any(part in {"", ".", ".."} for part in path.parts)
-        or path.as_posix() != value
-    ):
-        raise ArtifactReferenceError("artifact path is not normalized")
-    return path
-
-
-def _contained_path(base: Path, relative: str) -> Path:
-    path = base.joinpath(*_relative(relative).parts)
-    try:
-        path.resolve().relative_to(base.resolve())
-    except ValueError as exc:
-        raise ArtifactReferenceError("artifact path escapes its declared base") from exc
-    current = path
-    while True:
-        if is_report_link(current):
-            raise ArtifactReferenceError("artifact path contains a link")
-        if current == base:
-            break
-        if current == current.parent:
-            raise ArtifactReferenceError("artifact path does not reach its declared base")
-        current = current.parent
-    return path
 
 
 def _nonempty(value: object, field: str) -> str:
