@@ -888,8 +888,8 @@ def _under_coverage_and_trace(
     ("variant", "reservation", "run_alone"),
     [
         pytest.param(_as_coverage_test_run, 500.0, False, id="coverage-test-run-builds"),
-        # No history under the coverage and trace flags: the item runs alone.
-        pytest.param(_under_coverage_and_trace, None, True, id="no-history-runs-alone"),
+        # Built already, but its unmeasured coverage merge stands in on the build (#8020).
+        pytest.param(_under_coverage_and_trace, 500.0, False, id="coverage-merge-stand-in"),
     ],
 )
 def test_item_reserves_its_build_when_the_shared_build_does_not_cover_it(
