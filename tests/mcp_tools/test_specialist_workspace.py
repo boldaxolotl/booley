@@ -190,17 +190,12 @@ def test_result_paths_are_restored(tmp_path: Path) -> None:
     with isolated_agent_workspace(params, "read_only") as (_, snapshot):
         assert snapshot is not None
         temporary = str(snapshot.snapshot_root / "tracked.sv")
-        result = AgentResult(
-            output=f"issue in {temporary}",
-            structured={"path": temporary},
-            captured_agent_capability_calls={"ReportFindings": [{"path": temporary}]},
-        )
+        result = AgentResult(output=f"issue in {temporary}", structured={"path": temporary})
         restored = restore_result_paths(result, snapshot)
 
     expected = str(repo / "tracked.sv")
     assert expected in restored.output
     assert restored.structured == {"path": expected}
-    assert restored.captured_agent_capability_calls["ReportFindings"] == [{"path": expected}]
 
 
 def test_reviewer_invokes_agent_in_snapshot(
@@ -215,7 +210,7 @@ def test_reviewer_invokes_agent_in_snapshot(
     (repo / "out/keep.md").write_text("authored support\n", encoding="utf-8")
     monkeypatch.chdir(caller)
 
-    scripts: dict[str, Any] = {}  # per guide, so concurrent calls never share a snapshot path
+    scripts: dict[str, Any] = {}  # filled inside the call with its snapshot's paths
     seen: list[dict[str, bool]] = []
 
     def inside_the_call(params: AgentCallParams) -> None:
@@ -619,8 +614,7 @@ def _assert_cpp_review_snapshot(params, repo, visible, hidden, category):
             != 0
         )
     if category == "tb":
-        if "(tb-hunt)" not in params.system_prompt:  # the checklist call; the hunt call has none
-            assert "C/C++ testbench" in params.system_prompt
+        assert "C/C++ testbench" in params.system_prompt
         assert "Canonical style guide for SystemVerilog" not in params.system_prompt
         assert "Cocotb" not in params.system_prompt
         assert "shared/helper.CPP" in params.prompt
@@ -663,7 +657,7 @@ def test_interactive_cpp_review_uses_real_snapshot(
         visible = ["shared/dut.sv", "shared/rtl.c", "shared/helper.CPP"]
     scope = visible if category == "tb" else ["shared/dut.sv"]
     finding_path = "shared/api.hpp" if category == "tb" else "shared/dut.sv"
-    scripts: dict[str, Any] = {}  # per guide, so concurrent calls never share a snapshot path
+    scripts: dict[str, Any] = {}  # filled inside the call with its snapshot's paths
     problems: list[AssertionError] = []
 
     def inside_the_call(params: AgentCallParams) -> None:
@@ -877,7 +871,7 @@ def test_the_callers_event_callback_reaches_the_agent_call_unchanged(
     agent = install_agent(monkeypatch)
     endpoint = adapter_call(ReviewerSpecialist())
     endpoint.parse_args(_review_argv(tmp_path, "rtl", "bugs", "rtl/dut.sv"))
-    params = endpoint._single_review_params("bugs", None)
+    params = endpoint._review_params("bugs")
 
     # Private seam: no Booley Specialist passes its own callback, so only a direct call
     # shows that a caller's callback, or none, reaches the agent unchanged.

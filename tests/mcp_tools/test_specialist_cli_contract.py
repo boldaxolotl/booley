@@ -423,7 +423,7 @@ def test_reviewer_review_call_rounds_up(tmp_path, monkeypatch):
     for hook in ["_build_prompt", "_build_system_prompt"]:
         monkeypatch.setattr(endpoint, hook, lambda *_args, **_kwargs: "fixture")
     # The rounding at this call site; a public review run needs a full agent run.
-    assert endpoint._single_review_params("bugs").timeout_seconds == 601
+    assert endpoint._review_params("bugs").timeout_seconds == 601
 
 
 @pytest.mark.parametrize("route", ["flow", "specialist"])
