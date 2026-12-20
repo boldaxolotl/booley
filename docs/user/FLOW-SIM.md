@@ -489,7 +489,7 @@ booley flow sim --resume-from <simulation.json>
   intact.
 - On a [Cocotb Target](#cocotb-targets-python-testbenches) outside coverage,
   the unit of work is the whole batch (every test that shares a seed and Test
-  Variant): finished batches are skipped; an interrupted batch reruns all its
+  Variant). Finished batches are skipped; an interrupted batch reruns all its
   tests. Under `--coverage`, each Cocotb Test Run runs and resumes on its own.
 
 ## Pre-Sim Commands (`[flows.sim].pre_run_commands`)
