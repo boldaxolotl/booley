@@ -145,6 +145,9 @@ class _CrashGroup:
     def for_work_item(self, _names, _test_runs):
         return self
 
+    def pin_generation(self, holder):
+        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+
     def build_recovery_document(self):
         return _build_execution()
 

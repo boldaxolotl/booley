@@ -66,6 +66,9 @@ class NativeExecution:
         self.builds += 1
         return SimulationBuildResult(True, collector=PINNED_VERILATOR)
 
+    def pin_generation(self, holder):
+        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+
     def build_recovery_document(self):
         return {
             "$schema": "booley.simulation-build-execution/v1",

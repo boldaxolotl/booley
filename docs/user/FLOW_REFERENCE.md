@@ -256,7 +256,9 @@ never deleted.
 Simulation keeps each Target's latest reusable build under
 `.booley/build/edalize/sim/` in the checkout for
 [build reuse](FLOW-SIM.md#build-reuse). Within a Target's folder, Booley
-deletes a build once a newer one replaces it or nothing can reuse it.
+deletes a build once a newer one replaces it or nothing can reuse it, but a
+build a kept Simulation run used stays until that run's report folder is
+deleted.
 
 When a Flow starts, Booley also deletes the Simulation, FPGA, Synthesis, Lint
 and `booley targets <name>` build folders under `.booley/build/edalize/` in the
@@ -267,6 +269,7 @@ them. On Windows, Booley keeps the Lint and `booley targets <name>` folders.
 Booley always keeps:
 
 - a folder a run is using;
+- a build a kept Simulation run used, and the folder holding it;
 - the folders of the Targets the starting Flow is about to run;
 - a folder it has not seen used before, which counts from the first Flow start
   that finds it.

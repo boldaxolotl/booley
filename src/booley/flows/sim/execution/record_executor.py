@@ -94,6 +94,7 @@ class _CapturedBuild:
     artifacts: list[dict[str, object]]
     execution_ref: dict[str, object]
     build_execution: Mapping[str, object]
+    generation: Mapping[str, str]
 
 
 class SimulationRecordExecutor(RecordWorkExecutor):
@@ -209,6 +210,7 @@ class SimulationRecordExecutor(RecordWorkExecutor):
             captured.artifacts,
             captured.execution_ref,
             time.monotonic() - started,
+            generation=captured.generation,
         )
         cache = BundleVerificationCache()
         verify_bundle_in_place(bundle, result, directory, cache)
@@ -226,6 +228,7 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         """Compile *group* and capture its evidence; ``None`` when the compile failed."""
         if not group.compile().passed:
             return None
+        generation = group.pin_generation(directory)
         build_execution = group.build_recovery_document()
         execution_ref = capture_build_execution(
             directory, cast(str, attempt.document["build_attempt_id"]), build_execution
@@ -233,7 +236,7 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         artifacts = capture_bundle_evidence(
             group.artifact_paths, group.build_root, directory, workload
         )
-        return _CapturedBuild(artifacts, execution_ref, build_execution)
+        return _CapturedBuild(artifacts, execution_ref, build_execution, generation)
 
     @staticmethod
     def _prepare_shared_launch(

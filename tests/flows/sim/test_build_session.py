@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -28,6 +29,7 @@ from booley.flows.sim.build_session import (
 )
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
+from tests.flows.sim.leased_session import UNKEYED_KEY, pinned_generation
 from tests.flows.sim.test_build_reuse import _handle
 from tests.flows.sim.test_coverage_invocation import project
 from tests.time_budget import hang_guard_s, scaled
@@ -142,6 +144,79 @@ def test_discard_candidate_removes_only_its_generation(tmp_path: Path) -> None:
         assert retained.is_dir()
 
 
+@pytest.mark.parametrize(
+    ("input_key", "expected_key"),
+    [("ab" * 32, "ab" * 32), (None, UNKEYED_KEY)],
+    ids=["keyed", "unkeyed"],
+)
+def test_a_pinned_generation_outlives_its_lease_until_its_holder_is_gone(
+    tmp_path: Path, input_key: str | None, expected_key: str
+) -> None:
+    before = tmp_path / "a"
+    before.mkdir()
+    handle = _handle(before)
+    holder = before / ".booley" / "build" / "flow-reports" / "sim" / "1" / "held"
+    holder.mkdir(parents=True)
+    generation, identity = pinned_generation(handle, holder, input_key=input_key)
+    assert identity == {"generation": generation.name, "build_identity_key": expected_key}
+    slot_name = simulation_build_slot(handle).relative_to(before.resolve())
+
+    moved = before.rename(tmp_path / "b")  # a moved checkout keeps its pins
+    after = _handle(moved)
+    slot = moved / slot_name
+    with SimulationBuildSession(after, wait_s=60):
+        pass
+    assert (slot / "g" / generation.name).is_dir()
+
+    shutil.rmtree(moved / holder.relative_to(before))
+    with SimulationBuildSession(after, wait_s=60):
+        pass
+    assert not (slot / "g" / generation.name).exists()
+    assert list((slot / "pins").iterdir()) == []
+
+
+def test_pinning_needs_a_lease_and_a_build_manifest(tmp_path: Path) -> None:
+    session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
+    prepared = cast(Any, SimpleNamespace(work_root=tmp_path, build_root=tmp_path))
+    with pytest.raises(SimulationBuildSlotError, match="not leased"):
+        session.pin_generation(prepared, tmp_path)
+    with session, pytest.raises(SimulationBuildSlotError, match="cannot pin"):
+        session.pin_generation(prepared, tmp_path)
+    assert not (session.slot / "pins").exists()
+
+
+def test_a_damaged_pin_prunes_nothing(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    handle = _handle(tmp_path)
+    holder = tmp_path / "holder"
+    holder.mkdir()
+    generation, _identity = pinned_generation(handle, holder)
+    (pin,) = (simulation_build_slot(handle) / "pins" / generation.name).iterdir()
+    pin.write_bytes(b"\0")
+    with SimulationBuildSession(handle, wait_s=60):
+        pass
+    assert generation.is_dir()
+    assert str(pin) in caplog.text
+
+
+def _assert_unreadable_pins_prune_nothing(
+    handle: TargetHandle, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    holder = tmp_path / "holder"
+    holder.mkdir()
+    kept, _identity = pinned_generation(handle, holder)
+    pins = simulation_build_slot(handle) / "pins"
+    caplog.clear()
+    try:
+        with SimulationBuildSession(handle, wait_s=60) as unreadable:
+            unpinned = unreadable.new_generation()
+            pins.chmod(0o000)
+    finally:
+        pins.chmod(0o700)
+    assert kept.is_dir()
+    assert unpinned.is_dir()
+    assert str(pins) in caplog.text
+
+
 @pytest.mark.skipif(
     sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
     reason="needs POSIX permission bits that root ignores",
@@ -184,6 +259,7 @@ def test_lease_exit_prunes_unpromoted_generations_and_survives_a_failed_delete(
         pass
     assert not stuck.exists()
     assert view.is_dir()
+    _assert_unreadable_pins_prune_nothing(handle, tmp_path, caplog)
 
 
 @pytest.mark.skipif(

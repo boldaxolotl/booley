@@ -582,6 +582,9 @@ class _CocotbGroup:
     def compile(self):
         return SimpleNamespace(passed=True)
 
+    def pin_generation(self, holder):
+        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+
     def build_recovery_document(self):
         return _build_execution()
 

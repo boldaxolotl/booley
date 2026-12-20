@@ -21,7 +21,8 @@ from typing import IO, Any
 
 import yaml
 
-from booley.core.boundary import as_dict
+from booley.core.atomic_files import atomic_write_once
+from booley.core.boundary import as_dict, require_dict
 from booley.core.build_paths import prepare_work_roots, work_root_for, write_build_tree_stamp
 from booley.core.directories import make_directories
 from booley.core.doctor_selftest import bad_selftest_requested
@@ -472,7 +473,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
     """Hold one Target slot across preparation, selected tests, and artifact capture."""
 
     def __init__(self, handle: TargetHandle, variant: str = "", *, wait_s: float) -> None:
-        """Lease one slot; leaving the lease deletes every generation the pointer does not name."""
+        """Lease one slot; leaving it deletes generations no pointer names and no pin holds."""
         self.handle = handle
         self.variant = variant
         self.slot = simulation_build_slot(handle, variant)
@@ -705,6 +706,31 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         temporary.write_text(json.dumps(pointer, sort_keys=True), encoding="utf-8")
         replace_file(temporary, self.slot / "current.json")
 
+    def pin_generation(self, prepared: PreparedSimulationBuild, holder: Path) -> dict[str, str]:
+        """Keep *prepared*'s generation while the folder *holder* exists; return its identity.
+
+        The build identity key is the manifest's reuse input key when the build is
+        reusable, else the digest of the manifest.
+        """
+        if not self._leased:
+            raise SimulationBuildSlotError("Simulation build slot is not leased")
+        manifest_path = prepared.build_root / ".booley-build-manifest.json"
+        try:
+            text = manifest_path.read_text(encoding="utf-8")
+            manifest = require_dict(json.loads(text), field="build manifest")
+            if manifest["reusable"] is True:
+                key = str(manifest["input_key"])
+            else:
+                key = file_sha256(manifest_path)
+            generation = prepared.work_root.name
+            pin = os.fsencode(state_retention.pin_text(holder, self.slot))
+            pins = self.slot / state_retention.SLOT_PINS / generation
+            make_directories(pins)
+            atomic_write_once(pins / hashlib.sha256(pin).hexdigest(), pin)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SimulationBuildSlotError(f"cannot pin Simulation generation: {exc}") from exc
+        return {"generation": generation, "build_identity_key": key}
+
     def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
         if self._leased:
             self._leased = False
@@ -714,7 +740,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
                 self._lease.__exit__(None, None, None)
 
     def _prune_generations(self) -> None:
-        """Delete every generation ``current.json`` does not name; log what cannot go."""
+        """Delete every unpinned generation ``current.json`` does not name; log what cannot go."""
         try:
             pointer = json.loads((self.slot / "current.json").read_text(encoding="utf-8"))
             current = pointer["generation"]
@@ -725,6 +751,12 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             logger.warning("not pruning Simulation generations through the link %s", generations)
             return
         try:
+            pinned = state_retention.pinned_generations(self.slot)
+        except OSError as exc:
+            pins = self.slot / state_retention.SLOT_PINS
+            logger.warning("not pruning Simulation generations; cannot read %s: %s", pins, exc)
+            return
+        try:
             entries = list(generations.iterdir())
         except FileNotFoundError:
             return
@@ -732,12 +764,32 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             logger.warning("cannot list Simulation generations in %s: %s", generations, exc)
             return
         for entry in entries:
-            if entry.name == current or not _GENERATION_NAME.fullmatch(entry.name):
+            if entry.name == current or entry.name in pinned:
+                continue
+            if not _GENERATION_NAME.fullmatch(entry.name):
                 continue
             try:
                 shutil.rmtree(entry)
             except OSError as exc:
                 logger.warning("cannot delete unused Simulation generation %s: %s", entry, exc)
+        self._prune_dead_pins(pinned)
+
+    def _prune_dead_pins(self, pinned: frozenset[str]) -> None:
+        """Delete the pins of generations no pin with an existing holder keeps."""
+        try:
+            folders = list((self.slot / state_retention.SLOT_PINS).iterdir())
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.warning("cannot list Simulation generation pins in %s: %s", self.slot, exc)
+            return
+        for folder in folders:
+            if folder.name in pinned:
+                continue
+            try:
+                shutil.rmtree(folder)
+            except OSError as exc:
+                logger.warning("cannot delete dead Simulation generation pins %s: %s", folder, exc)
 
 
 __all__ = [

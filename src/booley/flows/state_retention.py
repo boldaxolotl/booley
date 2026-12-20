@@ -30,7 +30,8 @@ inside the slot or beside the lock, and the stamp, not a file time, gives the tr
 tree is retired only under its lease lock, taken without waiting, and never when the
 starting Flow names it among its own. A tree without a readable stamp is stamped as used
 now and kept. A retired slot keeps its (now empty) folder and lock file, so a lessee
-already waiting on the lock holds a valid one.
+already waiting on the lock holds a valid one. A slot with a live pin
+(:func:`pinned_generations`) is kept.
 """
 
 from __future__ import annotations
@@ -80,6 +81,9 @@ _STAMP_LIMIT = 64
 _SLOT_NAME = re.compile(r"[0-9a-f]{20}")
 _SIMULATION_SLOTS = "sim"
 _SLOT_LEASE = "lease.lock"
+# A Simulation slot's pins: ``pins/<generation>/<SHA-256 of the holder text>``.
+SLOT_PINS = "pins"
+_PIN_NAME = re.compile(r"[0-9a-f]{64}")
 _WORK_ROOT_LOCKS = ".locks"
 _SHARED_LEASE_FLOWS = frozenset({"lint", "targets"})
 _ROOT_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -893,6 +897,49 @@ def _first_sight(stamps: _Directory, name: str, now: float) -> None:
         stamps.create_file(name, f"{rfc3339_from_epoch(now)}\n".encode("ascii"))
 
 
+def pin_text(holder: Path, slot: Path) -> str:
+    """The text of a pin on *slot* held by the folder *holder*.
+
+    Relative to the slot, so a moved checkout and another view of it still find the
+    holder; absolute only where no relative path exists (another Windows drive).
+    """
+    target = holder.resolve()
+    try:
+        return os.path.relpath(target, slot.resolve())
+    except ValueError:
+        return str(target)
+
+
+def pinned_generations(slot: Path) -> frozenset[str]:
+    """The generations of *slot* that at least one pin with an existing holder keeps.
+
+    Call under the slot lease. An ``OSError`` means the pins cannot be judged, so the
+    caller must delete nothing.
+    """
+    try:
+        generations = list((slot / SLOT_PINS).iterdir())
+    except FileNotFoundError:
+        return frozenset()
+    return frozenset(
+        folder.name
+        for folder in generations
+        if any(
+            _PIN_NAME.fullmatch(pin.name) and _pin_is_live(slot, pin) for pin in folder.iterdir()
+        )
+    )
+
+
+def _pin_is_live(slot: Path, pin: Path) -> bool:
+    """Whether the folder *pin* names still exists."""
+    try:
+        text = os.fsdecode(pin.read_bytes())
+        return stat.S_ISDIR((slot / text).stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except ValueError as exc:  # a damaged pin: not evidence that its holder is gone
+        raise OSError(f"unreadable Simulation generation pin {pin}: {exc}") from exc
+
+
 def _retire_slot(sim: _Directory, name: str, sweep: _Sweep, now: float) -> None:
     """Retire slot *name* when its stamp is old and nobody holds its lease.
 
@@ -917,13 +964,18 @@ def _retire_slot(sim: _Directory, name: str, sweep: _Sweep, now: float) -> None:
         with _taken(slot, _SLOT_LEASE, required=True) as taken:
             if not taken or _used_since(slot, SLOT_STAMP, sweep):
                 return
+            if pinned_generations(slot.path):
+                return  # the stamp stays, so the slot remains a candidate
             with suppress(FileNotFoundError):
                 slot.unlink("current.json")
             with suppress(FileNotFoundError):
                 slot.move_to("g", sim, tombstone)
+            with suppress(FileNotFoundError):
+                slot.move_to(SLOT_PINS, sim, f"{tombstone}-{SLOT_PINS}")
             slot.unlink(SLOT_STAMP)
-    if sim.exists(tombstone):
-        _attempt(sim, tombstone, lambda dead: _drop(sim, dead, sweep))
+    for dead_name in (tombstone, f"{tombstone}-{SLOT_PINS}"):
+        if sim.exists(dead_name):
+            _attempt(sim, dead_name, lambda dead: _drop(sim, dead, sweep))
 
 
 def _used_since(stamps: _Directory, name: str, sweep: _Sweep) -> bool:

@@ -601,6 +601,9 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
             compile_count[0] += 1
             return SimpleNamespace(passed=True)
 
+        def pin_generation(self, holder):
+            return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
+
         def build_recovery_document(self):
             return _build_execution()
 
@@ -672,6 +675,9 @@ class _TestGroup:
 
     def compile(self) -> SimpleNamespace:
         return SimpleNamespace(passed=True)
+
+    def pin_generation(self, holder):
+        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
 
     def build_recovery_document(self) -> dict[str, object]:
         return {
@@ -880,6 +886,9 @@ class _Group:
     def compile(self):
         self._counters["compile"] += 1
         return SimpleNamespace(passed=True)
+
+    def pin_generation(self, holder):
+        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
 
     def build_recovery_document(self):
         return _build_execution()
@@ -1266,6 +1275,9 @@ class _ParallelGroup:
     def compile(self):
         self.state.compile_count += 1
         return SimpleNamespace(passed=True)
+
+    def pin_generation(self, holder):
+        return {"generation": "0123456789abcdef", "build_identity_key": "ab" * 32}
 
     def build_recovery_document(self):
         return _build_execution()
