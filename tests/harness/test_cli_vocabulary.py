@@ -465,6 +465,9 @@ def test_complete_specialist_schemas_are_compatible():
         assert flow_schema(endpoint) == expected[info.name]
         human_endpoint_parser(endpoint)
         assert flow_schema(endpoint) == expected[info.name]
+        # A built-in schema comes from its input model, not from the parser.
+        endpoint._parser.add_argument("--parser-only")
+        assert flow_schema(endpoint) == expected[info.name]
 
 
 def test_cheat_help_advertises_path_and_new_section_only(monkeypatch, capsys):
