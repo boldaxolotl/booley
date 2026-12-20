@@ -288,7 +288,7 @@ def gather_scaffold_choices(args) -> ScaffoldChoices | None:
 # Refusal gate — scaffold only ever runs in a design-free repo
 # ---------------------------------------------------------------------------
 
-_RTL_SUFFIXES = {".sv", ".svh", ".v", ".vh", ".vhd", ".vhdl"}
+RTL_SUFFIXES = frozenset({".sv", ".svh", ".v", ".vh", ".vhd", ".vhdl"})
 
 
 def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
@@ -309,7 +309,7 @@ def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
             continue
         if not path.is_file() or rel.name.startswith("."):
             continue
-        if path.suffix == ".core" or path.suffix.lower() in _RTL_SUFFIXES:
+        if path.suffix == ".core" or path.suffix.lower() in RTL_SUFFIXES:
             found.append(rel)
             if len(found) >= limit:
                 break

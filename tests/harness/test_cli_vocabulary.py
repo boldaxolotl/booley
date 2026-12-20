@@ -140,6 +140,7 @@ def test_recursive_command_inventory():
         "cleanup": {"prepare", "preview", "apply"},
         "upgrade": {"status", "acknowledge"},
         "worktree": {"prepare"},
+        "setup": {"scan"},
     }
     actual = {route for route, _ in found if len(route) > 1 and route[0] in nested}
     expected = {
