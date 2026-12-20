@@ -275,18 +275,19 @@ class _Maxima:
     def estimate(self, key: HistoryKey, stand_in: HistoryKey | None = None) -> Estimate:
         """Own, else the Target's, else the Project's largest for *key*'s phase.
 
-        A phase in :data:`_TARGET_ONLY_PHASES` skips the Project step. A key
-        with a *stand_in* skips it too: with no record of its own or the
-        Target's, the stand-in's estimate stands in (Pre-Sim Commands use the
-        Target's ``sim_build``, a split synthesis phase its ``synth``). A
-        coverage merge keeps the Project step and takes ``sim_build`` after it.
+        A phase in :data:`_TARGET_ONLY_PHASES` skips the Project step. So do
+        Pre-Sim Commands and a caller's *stand_in* (a split synthesis phase's
+        ``synth``): with no record of their own or the Target's, they take the
+        stand-in's estimate, which for Pre-Sim Commands is the Target's
+        ``sim_build``. A coverage merge keeps the Project step and takes
+        ``sim_build`` after it.
         """
         skip_project = stand_in is not None or key.phase in {_PRE_SIM_PHASE, *_TARGET_ONLY_PHASES}
         # A Custom Flow may take the merge's phase name; only a coverage key is the merge.
         if key.phase == _PRE_SIM_PHASE or (
             key.phase == _MERGE_PHASE and _COVERAGE_FLAG in key.flags
         ):
-            stand_in = key._replace(phase=_BUILD_PHASE)
+            stand_in = stand_in or key._replace(phase=_BUILD_PHASE)
         project = None if skip_project else self._project.get(key.phase)
         for source, found in (
             (Source.OWN, self._own.get(key)),
