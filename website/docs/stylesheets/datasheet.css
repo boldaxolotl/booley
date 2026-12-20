@@ -141,8 +141,7 @@ p { margin: 0 0 14px; }
 .feat > div { display: grid; grid-template-columns: 236px minmax(0, 1fr); gap: 0 32px; align-items: baseline;
   border-top: 1px solid var(--rule-soft); padding: 13px 0 14px; }
 .feat > div:first-child { border-top-color: var(--rule); }
-/* the masthead's heavy condensed cut */
-.feat dt { font: 800 19px/1.3 var(--sans); font-stretch: 68%; letter-spacing: 0.005em; word-spacing: 0.14em; }
+.feat dt { font: 700 17px/1.5 var(--serif); }
 .feat dd { margin: 0; font-size: 16.5px; line-height: 1.55; }
 
 /* ordering information box */
