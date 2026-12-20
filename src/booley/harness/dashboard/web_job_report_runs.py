@@ -19,15 +19,7 @@ from booley.measurement.mcp_job import MEASURE_ENDPOINT, REVIEW_ENDPOINT
 from booley.measurement.report import report_sections as measurement_report_sections
 from booley.presentation.report_blocks import Block, Code, Rows, Section, Text, Tone
 from booley.review.review_report import report_sections as review_report_sections
-from booley.review.review_run import (
-    DISCOVERY_KIND,
-    ERROR,
-    NOT_NEEDED,
-    NOTHING_TO_REVIEW,
-    OPEN,
-    PASS,
-    VERIFY_KIND,
-)
+from booley.review.review_run import DISCOVERY_KIND, ERROR, NOT_NEEDED, OPEN, PASS, VERIFY_KIND
 from booley.specialists.reviewer import at_or_above
 
 _MAX_ROWS, _MAX_CODE, _MAX_COMMITS, _SHORT = 200, 16 * 1024, 20, 12
@@ -525,8 +517,6 @@ def _verify_state(
         state = ("NOT REVIEWED", "warn", "Not Reviewed: not stored (--target)")
     elif requested:
         state = ("NOT REVIEWED", "warn", f"Not Reviewed: requested Base {requested[:_SHORT]}")
-    elif outcome == NOTHING_TO_REVIEW:
-        state = ("REVIEWED", "pass", "Reviewed: nothing to review")
     elif outcome == PASS:
         state = ("REVIEWED", "pass", "Reviewed")
     elif not outcome:

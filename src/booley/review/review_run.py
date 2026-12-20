@@ -86,7 +86,7 @@ class RunFacts:
     finished_at: str
     commit: str
     base: Base
-    changed_files: tuple[str, ...]
+    changed_files: tuple[str, ...]  # paths changed since the Base, deleted files included
     reviews: tuple[tuple[PlannedReview, ReviewResult], ...]
     message: str  # the commit message
     rules_changed: tuple[str, ...]  # review rules changed since the Base, as declared
@@ -274,6 +274,7 @@ class VerifyFacts:
     reviews: tuple[VerifiedReview, ...]
     message: str  # the commit message
     rules_changed: tuple[str, ...]  # review rules changed since the Base, as declared
+    changed_files: tuple[str, ...]  # paths changed since the Base, up to ``commit``
 
 
 def verify_document(facts: VerifyFacts) -> dict[str, Any]:
@@ -287,6 +288,7 @@ def verify_document(facts: VerifyFacts) -> dict[str, Any]:
         "commit": facts.commit,
         "message": facts.message,
         "rules_changed": list(facts.rules_changed),
+        "changed_files": list(facts.changed_files),
         "base": asdict(facts.base),
         "discovery": {"commit": facts.discovery["commit"], "run_id": facts.discovery["run_id"]},
         "commits": list(facts.commits),
@@ -339,7 +341,8 @@ def deciding_run(
     its Base is a scope choice (ADR 0091). A run is stored as it finishes; the run id (its
     start) breaks a tie. With *of_requested_base* it picks among the requested-Base runs
     instead, only so that the caller can name one: such a run is never a Reviewed verdict.
-    Returns its file, its document, and whether the commit is Reviewed: it left nothing open.
+    Returns its file, its document, and whether the commit is Reviewed: a review ran and left
+    nothing open.
     """
     eligible = [
         item for item in runs if (requested_base(item[1]) is not None) == of_requested_base
@@ -347,5 +350,5 @@ def deciding_run(
     if not eligible:
         return None
     path, run = max(eligible, key=lambda item: (item[1]["finished_at"], item[1]["run_id"]))
-    reviewed = not of_requested_base and run["outcome"] in (PASS, NOTHING_TO_REVIEW)
+    reviewed = not of_requested_base and run["outcome"] == PASS
     return path, run, reviewed

@@ -50,6 +50,7 @@ def review(
         "pre_existing": [],
         "waivers": [],
         "error": None,
+        "targets": [],
         **extra,
     }
 
@@ -64,6 +65,7 @@ def run(kind: str, run_id: str, commit: str, reviews: list[dict[str, Any]], **ex
         "base": {"commit": BASE, "choice": "merge-base with local main", "requested": None},
         "message": "Edit a\n",
         "rules_changed": [],
+        "changed_files": [],
         "reviews": reviews,
         "outcome": outcome,
         **extra,
@@ -200,7 +202,7 @@ def test_report_matches_its_golden_files(case: str, monkeypatch: pytest.MonkeyPa
     ("case", "state"),
     [
         ("passed", "Reviewed"),
-        ("nothing", "Reviewed: nothing to review: no Declared Review has a changed file"),
+        ("nothing", "Not Reviewed: nothing to review: no Declared Review has a changed file"),
         ("target", "Not Reviewed: not stored (--target)"),
         ("failed", "Not Reviewed: a review failed"),
         ("one-open", "Not Reviewed: 1 finding needs you"),
