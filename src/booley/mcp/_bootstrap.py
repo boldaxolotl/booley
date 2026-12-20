@@ -167,10 +167,8 @@ def build_mcp_tool_index(mcp_tools: list[dict[str, Any]]) -> dict[str, dict[str,
     index: dict[str, dict[str, Any]] = {}
     for t in mcp_tools:
         index[t["name"]] = t
-    for t in [
-        tool for tool in catalog.BWAVE_MCP_TOOLS if catalog.tool_visible(tool["name"], exposure())
-    ]:
-        index[t["name"]] = t
+    if catalog.tool_visible(catalog.BWAVE_MCP_TOOL_NAME, exposure()):
+        index[catalog.BWAVE_MCP_TOOL_NAME] = catalog.utility_tool_def(catalog.BWAVE_MCP_TOOL_NAME)
     return index
 
 

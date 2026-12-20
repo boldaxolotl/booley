@@ -1,4 +1,4 @@
-"""Static MCP schemas and pure exposure policy, independent of server transport."""
+"""MCP tool definitions and pure exposure policy, independent of server transport."""
 
 from __future__ import annotations
 
@@ -9,8 +9,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.mcp.schema_extractor import WAIT_SECONDS_MAX
-
 logger = logging.getLogger(__name__)
 DEFAULT_JOB_POLL_WAIT_SECONDS = 240.0
 STATUS_MCP_TOOL_NAME = "booley_status"
@@ -18,62 +16,9 @@ COVERAGE_EVIDENCE_TOOL_NAME = "coverage_evidence"
 REPORT_MCP_TOOL_NAME = "booley_report"
 POLL_MCP_TOOL_NAME = "booley_poll"
 
-_POLL_MCP_TOOL_DESCRIPTION = (
-    "Wait for long-running endpoints (sim / fpga / synth / lint / reviewer / mutation / "
-    "coverage_analyst / measure / Custom Flows) that were started in the background. When such an endpoint takes "
-    "longer than the inline wait, its call returns a 'run_id' instead of the result. With "
-    "several Jobs running, call with no run_id: it returns the full result of the first of "
-    "your Jobs to finish (or one that finished but whose result you have not read), lists "
-    "your other still-running Jobs, and answers at once when there is nothing to wait for. Pass a run_id "
-    "only to wait for one specific Job. Pass 'wait_seconds' (0-270) to long-poll: the call "
-    "blocks up to that long, turning a poll-loop into one blocking call; if nothing has "
-    "finished afterwards it returns 'RUNNING' — call again to keep waiting. Claude and "
-    "Codex: omit 'wait_seconds' to use the Sandbox's configured poll window. Codex: if its "
-    "programmatic exec yields while this MCP call is still running, keep waiting on the same "
-    "running cell in short slices; do not start another booley_poll call. A finished Job "
-    "returns the full result (EXIT_CODE + report), exactly as the original call would have. "
-    "Safe to call across a server restart: Jobs are tracked on disk, so a poll always "
-    "returns a definite answer."
-)
 CANCEL_MCP_TOOL_NAME = "booley_cancel"
 TARGETS_MCP_TOOL_NAME = "booley_targets"
-
-
-BWAVE_MCP_TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "bwave",
-        "description": (
-            "RTL debug helper for simulation traces: investigate with it, not just confirm "
-            "fixes. If the sim report does not localize a failure, or a reproducer "
-            "unexpectedly passes, query a current trace (or rerun `sim` with `trace: true`) "
-            "before acting on an RTL hypothesis. Walk the wrong value backwards cycle by "
-            "cycle through its data, valid, select, and handshake drivers to the first "
-            "divergent signal; for a passing reproducer, verify the suspected trigger "
-            "actually occurred. Confirm the mechanism in the trace before editing RTL. "
-            "Prefer B-Wave over $display prints; use prints only if B-Wave cannot capture "
-            "the evidence, and say why. Diagnose compile errors from compiler output. "
-            "Queries need no GUI; for humans, compose a scoped, grouped view and relay "
-            "omitted-signal warnings. `bwave gui` prints a Waveform Viewer URL served by "
-            "the Sandbox's Dashboard. Open that URL with T3 Code's `preview_open` when "
-            "that MCP tool is offered. Otherwise, give the engineer the link and say it "
-            "opens only in T3 Code's preview panel, because the server listens on the "
-            "Sandbox's loopback and the host's browser cannot reach it. To change a view, "
-            'repeat the full selection. First call extra_args=["skill"], then '
-            'extra_args=["--help"] for syntax.'
-        ),
-        "schema": {
-            "type": "object",
-            "properties": {
-                "extra_args": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Arguments after `bwave`, as documented by CLI help.",
-                }
-            },
-            "required": ["extra_args"],
-        },
-    }
-]
+BWAVE_MCP_TOOL_NAME = "bwave"
 
 
 def find_mcp_tool_class_in_module(
@@ -183,195 +128,13 @@ def _import_and_extract(
     )
 
 
-def _status_mcp_tool_def() -> dict[str, Any]:
-    """Return the synthetic Sandbox status MCP tool definition."""
-    return {
-        "name": STATUS_MCP_TOOL_NAME,
-        "description": (
-            "Show whether Booley is ready, and the branch and checkout (main checkout or "
-            "worktree) this caller's calls run in."
-        ),
-        "schema": {"type": "object", "properties": {}, "additionalProperties": False},
-    }
+def utility_tool_def(name: str) -> dict[str, Any]:
+    """Return the definition of the utility tool *name*, generated from its input model."""
+    from booley.mcp.input_models import tool_schema
+    from booley.mcp.registry import utility_tool_model
 
-
-def _report_mcp_tool_def() -> dict[str, Any]:
-    """Return the synthetic report-fetch MCP tool definition."""
-    return {
-        "name": REPORT_MCP_TOOL_NAME,
-        "description": (
-            "Fetch the most recent completed run report for a Booley endpoint (e.g. sim) from disk —"
-            " including after a client-side timeout, when the inline MCP result was lost but the run"
-            " finished server-side. Pass the optional 'endpoint' argument to target a specific "
-            "endpoint's latest report; omit it for the most recent report across all endpoints."
-        ),
-        "schema": {
-            "type": "object",
-            "properties": {
-                "work_dir": {
-                    "type": "string",
-                    "description": "Worktree whose reports to fetch. Omit to use the session workspace.",
-                },
-                "endpoint": {
-                    "type": "string",
-                    "description": (
-                        "Endpoint name to fetch the latest report for (e.g. 'sim'). Omit for"
-                        " the most recent report across all endpoints."
-                    ),
-                },
-            },
-            "additionalProperties": False,
-        },
-    }
-
-
-def _poll_mcp_tool_def() -> dict[str, Any]:
-    """Return the synthetic poll MCP tool definition."""
-    return {
-        "name": POLL_MCP_TOOL_NAME,
-        "description": _POLL_MCP_TOOL_DESCRIPTION,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "run_id": {
-                    "type": "string",
-                    "description": (
-                        "Optional. The run_id returned by an endpoint that reported RUNNING, "
-                        "to wait for that one Job. Omit to wait for the first of your Jobs "
-                        "to finish."
-                    ),
-                },
-                "wait_seconds": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": WAIT_SECONDS_MAX,
-                    "description": (
-                        "Long-poll: block up to this many seconds for the run to finish "
-                        "before answering (clamped to 0-270; longer would die at the HTTP "
-                        "layer's ~300s cap). 0 answers with the current status immediately. "
-                        "Omit to use the server default wait "
-                        f"(BOOLEY_MCP_JOB_POLL_WAIT_SECONDS, "
-                        f"{DEFAULT_JOB_POLL_WAIT_SECONDS:g}s)."
-                    ),
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-    }
-
-
-def _cancel_mcp_tool_def() -> dict[str, Any]:
-    """Return the job cancellation tool, exposed wherever polling is available."""
-    return {
-        "name": CANCEL_MCP_TOOL_NAME,
-        "description": (
-            "Cancel a QUEUED or RUNNING background job (pass the run_id a submit or poll reported). "
-            "Running process groups receive SIGTERM, then SIGKILL after a bounded grace period. "
-            "Polling the run_id afterwards reports the distinct CANCELLED terminal outcome."
-        ),
-        "schema": {
-            "type": "object",
-            "properties": {
-                "run_id": {
-                    "type": "string",
-                    "description": "The run_id of the queued or running job to cancel.",
-                }
-            },
-            "required": ["run_id"],
-            "additionalProperties": False,
-        },
-    }
-
-
-def _targets_mcp_tool_def() -> dict[str, Any]:
-    """Return the synthetic targets-listing MCP tool definition."""
-    from booley.targets.target_surface import TARGET_AWARE_FLOWS
-
-    return {
-        "name": TARGETS_MCP_TOOL_NAME,
-        "description": (
-            "List the project's FuseSoC .core Targets — the values a Booley Flow's 'target' argument"
-            " accepts. Cheap .core-YAML enumeration, no fusesoc run: per Target it "
-            "reports the copy-pasteable selector (vlnv#name when the bare name is ambiguous), flow "
-            "(sim/lint/generic), declared EDA tool, the EDA tools it runs in order (eda_tools), for synth "
-            "Targets the effective synth_mode and RTL frontend, cocotb module, declared toplevel, which Doctor "
-            "Flows the Target selects via flow_options.booley.doctor, and which Booley Flows could "
-            "drive it. Optional filters: 'for_flow' (one of synth, fpga, sim, lint) keeps only "
-            "Targets that Flow could drive; 'glob' matches the bare name or "
-            "vendor:library:name#target (e.g. 'soc*', '*#lint'). Returns JSON."
-        ),
-        "schema": {
-            "type": "object",
-            "properties": {
-                "for_flow": {
-                    "type": "string",
-                    "enum": list(TARGET_AWARE_FLOWS),
-                    "description": (
-                        "Only Targets this Booley Flow could drive (compatibility, not wiring)."
-                    ),
-                },
-                "glob": {
-                    "type": "string",
-                    "description": (
-                        "Case-sensitive glob over the bare Target name or "
-                        "vendor:library:name#target, e.g. 'soc*' or '*#lint'."
-                    ),
-                },
-                "work_dir": {
-                    "type": "string",
-                    "description": (
-                        "Optional worktree root to enumerate instead of the session "
-                        "workspace (same validation as the Booley Flows' work_dir)."
-                    ),
-                },
-            },
-            "additionalProperties": False,
-        },
-    }
-
-
-def _coverage_evidence_tool_def() -> dict[str, Any]:
-    """Return the bound Coverage Analyst evidence-tool definition."""
-    from booley.flows.sim.coverage_evidence import COVERAGE_POINT_REFERENCE_PATTERN
-    from booley.flows.sim.coverage_point_query_contract import COVERAGE_POINT_QUERY_CONTRACT
-
-    contract = COVERAGE_POINT_QUERY_CONTRACT
-    return {
-        "name": COVERAGE_EVIDENCE_TOOL_NAME,
-        "description": (
-            "Query bounded, read-only evidence from the validated Coverage Record bound to this "
-            "Coverage Analyst. Start with view='overview'; use view='zero_point_sources' to page "
-            "through RTL sources with no native records, and view='points' for filtered exact "
-            "Coverage Points and view='source' for verified excerpts associated with previously "
-            "returned point_refs."
-        ),
-        "schema": {
-            "type": "object",
-            "properties": {
-                "view": {"type": "string", "enum": list(contract.views)},
-                "metric": {"type": "string"},
-                "source": {"type": "string"},
-                "covered": {"type": "boolean"},
-                "disposition": {"type": "string", "enum": list(contract.dispositions)},
-                "point_refs": {
-                    "type": "array",
-                    "items": {"type": "string", "pattern": COVERAGE_POINT_REFERENCE_PATTERN},
-                    "minItems": 1,
-                    "maxItems": contract.max_source_points,
-                },
-                "cursor": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": contract.max_point_limit},
-                "context_lines": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": contract.max_context_lines,
-                },
-            },
-            "required": ["view"],
-            "additionalProperties": False,
-        },
-    }
+    model: Any = utility_tool_model(name)
+    return {"name": name, "description": model.tool_description, "schema": tool_schema(model)}
 
 
 # Canonical tool name -> the Feature Flag that hides it (ADR 0095).
@@ -434,23 +197,11 @@ def measure_visible(exposure: Exposure) -> bool:
     return _interactive_utility_visible(MEASURE_TOOL_NAME, exposure)
 
 
-def _measure_mcp_tool_def() -> dict[str, Any]:
-    from booley.mcp.measure_tool import measure_tool_def
-
-    return measure_tool_def()
-
-
 def review_visible(exposure: Exposure) -> bool:
     """The Developer Agent's interactive server, or one naming ``booley_review``."""
     from booley.mcp.review_tool import REVIEW_TOOL_NAME
 
     return _interactive_utility_visible(REVIEW_TOOL_NAME, exposure)
-
-
-def _review_mcp_tool_def() -> dict[str, Any]:
-    from booley.mcp.review_tool import review_tool_def
-
-    return review_tool_def()
 
 
 def report_visible(exposure: Exposure) -> bool:
@@ -500,22 +251,23 @@ def visible_definitions(
     exposure: Exposure, endpoint_definitions: Sequence[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Assemble supplemental tools with already-filtered endpoints, preserving objects."""
-    definitions = [
-        *endpoint_definitions,
-        *(tool for tool in BWAVE_MCP_TOOLS if tool_visible(tool["name"], exposure)),
-    ]
-    for visible, builder in (
-        (status_visible(exposure), _status_mcp_tool_def),
-        (report_visible(exposure), _report_mcp_tool_def),
-        (measure_visible(exposure), _measure_mcp_tool_def),
-        (review_visible(exposure), _review_mcp_tool_def),
-        (utilities_visible(exposure), _poll_mcp_tool_def),
-        (utilities_visible(exposure), _cancel_mcp_tool_def),
-        (utilities_visible(exposure), _targets_mcp_tool_def),
-        (coverage_visible(exposure), _coverage_evidence_tool_def),
+    from booley.mcp.measure_tool import MEASURE_TOOL_NAME
+    from booley.mcp.review_tool import REVIEW_TOOL_NAME
+
+    definitions = list(endpoint_definitions)
+    for visible, name in (
+        (tool_visible(BWAVE_MCP_TOOL_NAME, exposure), BWAVE_MCP_TOOL_NAME),
+        (status_visible(exposure), STATUS_MCP_TOOL_NAME),
+        (report_visible(exposure), REPORT_MCP_TOOL_NAME),
+        (measure_visible(exposure), MEASURE_TOOL_NAME),
+        (review_visible(exposure), REVIEW_TOOL_NAME),
+        (utilities_visible(exposure), POLL_MCP_TOOL_NAME),
+        (utilities_visible(exposure), CANCEL_MCP_TOOL_NAME),
+        (utilities_visible(exposure), TARGETS_MCP_TOOL_NAME),
+        (coverage_visible(exposure), COVERAGE_EVIDENCE_TOOL_NAME),
     ):
         if visible:
-            definitions.append(builder())
+            definitions.append(utility_tool_def(name))
     return sorted(
         (item for item in definitions if not gated_off(item["name"], exposure.features)),
         key=lambda item: item["name"],

@@ -1,15 +1,16 @@
-"""MCP schemas of the built-in Specialists' Pydantic input models.
+"""MCP schemas of the built-in Pydantic input models.
 
-Each model sits beside the CLI options it mirrors and declares what both surfaces
-share; tests/mcp_tools/test_specialist_cli_contract.py keeps the two in step.
+A model that mirrors CLI options declares what both surfaces share. The contract
+tests keep the two in step: tests/mcp_tools/test_specialist_cli_contract.py for
+Specialists, tests/mcp_tools/test_utility_tool_contract.py for utility tools.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel
-from pydantic.json_schema import GenerateJsonSchema, JsonSchemaMode, JsonSchemaValue
+from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema
 
 from booley.mcp.schema_extractor import JOB_WAIT_SECONDS_PROPERTY, WORK_DIR_PROPERTY
@@ -30,19 +31,37 @@ class _McpJsonSchema(GenerateJsonSchema):
             return self.generate_inner(schema["schema"])
         return super().default_schema(schema)
 
-    def generate(
-        self, schema: core_schema.CoreSchema, mode: JsonSchemaMode = "validation"
-    ) -> JsonSchemaValue:
-        generated = super().generate(schema, mode)
-        # The model's own title and docstring are not part of the tool's inputs.
+    def model_schema(self, schema: core_schema.ModelSchema) -> JsonSchemaValue:
+        generated = super().model_schema(schema)
+        # A model's own title and docstring are not part of the tool's inputs.
         generated.pop("title", None)
         generated.pop("description", None)
         return generated
 
 
+def _inline_refs(node: Any, definitions: dict[str, Any]) -> Any:
+    """Replace each ``$ref`` in *node* with the definition it names."""
+    if isinstance(node, list):
+        return [_inline_refs(item, definitions) for item in cast("list[Any]", node)]
+    if not isinstance(node, dict):
+        return node
+    mapping = cast("dict[str, Any]", node)
+    if "$ref" in mapping:
+        name = str(mapping["$ref"]).rsplit("/", 1)[-1]
+        return _inline_refs(definitions[name], definitions)
+    return {key: _inline_refs(value, definitions) for key, value in mapping.items()}
+
+
+def tool_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """Return the self-contained MCP input schema of *model*."""
+    schema = model.model_json_schema(schema_generator=_McpJsonSchema)
+    definitions = schema.pop("$defs", {})
+    return _inline_refs(schema, definitions)
+
+
 def input_schema(model: type[BaseModel]) -> dict[str, Any]:
     """Return the MCP input schema of *model*, with the MCP-only fields added."""
-    schema = model.model_json_schema(schema_generator=_McpJsonSchema)
+    schema = tool_schema(model)
     schema["properties"]["work_dir"] = dict(WORK_DIR_PROPERTY)
     schema["properties"]["wait_seconds"] = dict(JOB_WAIT_SECONDS_PROPERTY)
     schema["additionalProperties"] = False
