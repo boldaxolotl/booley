@@ -698,6 +698,13 @@ fn queries_keep_stream_order() {
                  {limit}# 1 trigger events\n"
             ),
         ),
+        (
+            "wave",
+            &["--async", "--limit", "1"],
+            format!(
+                "time  0\n clk  0\n   a  0\n   b  0\n   c  0\n   d  0\n# scope: tb\n{limit}# 5 signals, 1 columns\n"
+            ),
+        ),
     ] {
         let path = dir.path().join(format!("{command}.log"));
         let file = std::fs::File::create(&path).unwrap();
@@ -758,6 +765,14 @@ fn unwritable_stderr_keeps_each_exit_code() {
     };
     for (command, args, code) in [
         ("signal", &["-s", "data"][..], 101),
+        // The `wave` scope and footer lines are dropped; its reset line and
+        // `--virtual` error are not.
+        ("wave", &[], 101),
+        ("wave", &["--async"], 0),
+        ("wave", &["--format", "json"], 0),
+        ("wave", &["--async", "--limit", "1", "--format", "json"], 0),
+        ("wave", &["-s", "nomatch", "--format", "json"], 2),
+        ("wave", &["--virtual", "v=nosuch"], 101),
         ("signal", &["-s", "data", "--async"], 101),
         ("signal", &["-s", "[oops", "--format", "json"], 101),
         (

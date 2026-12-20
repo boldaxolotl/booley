@@ -6,8 +6,8 @@ use crate::signal::{anchored_form, compile_patterns, match_signal};
 use crate::slice::SliceOf;
 
 use super::diagnostics::{
-    at_scope_boundary, exit_with, explicit_glob, scope_depth_note, selection_diagnostics,
-    selection_warnings, Diagnostics, QueryError,
+    at_scope_boundary, explicit_glob, scope_depth_note, selection_diagnostics, selection_warnings,
+    Diagnostics, QueryError,
 };
 
 /// Clock entry for the multi-clock table (re-derived at FST load).
@@ -511,22 +511,16 @@ impl ColumnCache {
     /// Preserves every exact alias selection. Globs keep the last matching
     /// alias per group unless an exact selection already retains that group.
     ///
-    /// Exits with code 2 on glob-syntax errors. Used to silently return an
-    /// empty match list, which made `list -s "[oops"` look like "no signals
-    /// matched" instead of "bad pattern" — and erased the exit-code signal
-    /// for scripts and CI.
-    pub fn match_signals(&self, patterns: &[String]) -> Vec<usize> {
-        let mut diagnostics = Diagnostics::default();
-        let result = self.select_signals(patterns, &[], &mut diagnostics);
-        let selection = result.unwrap_or_else(|error| exit_with(&error));
-        // The selection collects only lines shown in both modes, so the mode
-        // passed here does not matter.
-        diagnostics.print(false);
-        selection.stored
+    /// A glob-syntax error is returned as its message, so a bad pattern does
+    /// not look like "no signals matched".
+    pub fn match_signals(&self, patterns: &[String]) -> Result<Vec<usize>, String> {
+        self.select_signals(patterns, &[], &mut Diagnostics::default())
+            .map(|selection| selection.stored)
+            .map_err(|error| error.lines().join("\n"))
     }
 
-    /// `match_signals` without side effects, also matching `extra_names`: the
-    /// stderr lines go to `diagnostics` and a bad glob is returned.
+    /// `match_signals`, also matching `extra_names`: the stderr lines go to
+    /// `diagnostics` and a bad glob is returned.
     pub(super) fn select_signals(
         &self,
         patterns: &[String],
