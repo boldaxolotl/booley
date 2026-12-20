@@ -103,13 +103,6 @@ def _stub_sources(
     )
 
 
-def _stub_which(monkeypatch: pytest.MonkeyPatch, present: bool) -> None:
-    """Make ``shutil.which("verilator")`` report Verilator present or absent."""
-    monkeypatch.setattr(
-        standalone_mod.shutil, "which", lambda name: f"/usr/bin/{name}" if present else None
-    )
-
-
 def _stub_probes(
     monkeypatch: pytest.MonkeyPatch,
     flow: SimulateFlow,
@@ -162,14 +155,14 @@ class TestDeclarationScan:
         assert has_shared is False
 
 
-def _run_sweep(flow: SimulateFlow, targets: list[str], *, primary_ok: bool = True):
+def _run_sweep(flow: SimulateFlow, targets: list[str]):
     """Run the sweep over *targets* and return its outcome.
 
     Private seam: the public mode first builds every Target with a real simulator; the sweep is
     the unit under test.
     """
     with flow.publication_resources:
-        return flow._run_standalone_check(targets, primary_ok=primary_ok)
+        return flow._run_standalone_check(targets)
 
 
 class TestStandaloneSweep:
@@ -194,7 +187,6 @@ class TestStandaloneSweep:
             {
                 "frontend": "iverilog",
                 "dialect_flags": [],
-                "fallback": False,
                 "modules": [
                     {"module": "alu", "file": "rtl/alu.sv"},
                     {"module": "top", "file": "rtl/top.sv"},
@@ -254,7 +246,7 @@ class TestStandaloneSweep:
         recipe = standalone_mod.StandalonePlanRecipe(
             probes=(
                 standalone_mod._StandaloneProbe(
-                    "top", "rtl/top.sv", "iverilog", (), False, ("rtl/pkg.sv",)
+                    "top", "rtl/top.sv", "iverilog", (), ("rtl/pkg.sv",)
                 ),
             ),
             shared=("rtl/pkg.sv",),
@@ -314,7 +306,6 @@ class TestStandaloneSweep:
         assert "top (rtl/top.sv) via iverilog" in console and gist in console
         assert (rc == 0) == ("truncated to last 2000 chars" in console)
         assert outcome.detail["failures"][0]["frontend"] == "iverilog"
-        assert outcome.detail["failures"][0]["fallback"] is False
         log_text = (tmp_path / outcome.detail["log"]).read_text(encoding="utf-8")
         expected_log = f"{stdout}\n{stderr.strip()}" if stdout else stderr.strip()
         assert "$ iverilog" in log_text and expected_log in log_text
@@ -386,57 +377,6 @@ class TestStandaloneSweep:
         assert outcome.eda_tool_failed
         assert message in "\n".join(outcome.lines)
 
-    def test_parse_gap_is_no_verdict(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
-        _stub_sources(monkeypatch, ["rtl/alu.sv"], eda_tool="xcelium")
-        _stub_which(monkeypatch, True)
-        flow = _make_flow(tmp_path)
-        _stub_probes(
-            monkeypatch,
-            flow,
-            {"alu": SubprocessResult(returncode=1, stderr="rtl/alu.sv:1: syntax error\n")},
-        )
-
-        outcome = _run_sweep(flow, ["sim_dut"])
-
-        assert outcome.eda_tool_failed
-        assert outcome.detail["unparsed"][0]["module"] == "alu"
-        assert outcome.detail["unparsed"][0]["fallback"] is True
-        assert "not a design defect" in "\n".join(outcome.lines)
-
-    def test_real_failure_and_parse_gap_are_both_retained(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _write_sources(
-            tmp_path,
-            {
-                "rtl/gapped.sv": "module gapped; endmodule\n",
-                "rtl/broken.sv": "module broken; endmodule\n",
-            },
-        )
-        _stub_sources(monkeypatch, ["rtl/gapped.sv", "rtl/broken.sv"], eda_tool="xcelium")
-        _stub_which(monkeypatch, True)
-        flow = _make_flow(tmp_path)
-        _stub_probes(
-            monkeypatch,
-            flow,
-            {
-                "gapped": SubprocessResult(returncode=1, stderr="rtl/gapped.sv:1: syntax error\n"),
-                "broken": SubprocessResult(
-                    returncode=1,
-                    stderr="rtl/broken.sv:1: error: Unknown module type: missing_sub\n",
-                ),
-            },
-        )
-
-        outcome = _run_sweep(flow, ["sim_dut"])
-
-        assert [item["module"] for item in outcome.detail["failures"]] == ["broken"]
-        assert [item["module"] for item in outcome.detail["unparsed"]] == ["gapped"]
-        assert "ungraded" in "\n".join(outcome.lines)
-
     def test_standalone_sweep_leases_and_stamps_its_tree(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -488,20 +428,17 @@ class TestProbeFrontendSelection:
     """ADR 0089: each module is probed with the simulator of the Targets using it."""
 
     @pytest.mark.parametrize(
-        ("eda_tool", "compiler", "verilator_on_path"),
+        ("eda_tool", "compiler"),
         [
-            pytest.param("icarus", "iverilog", True, id="icarus-verilator_on_path"),
-            pytest.param(
-                "verilator", "verilator", False, id="verilator-verilator_absent_from_path"
-            ),
+            pytest.param("icarus", "iverilog", id="icarus"),
+            pytest.param("verilator", "verilator", id="verilator"),
         ],
     )
     def test_target_simulator_selects_probe_frontend(
-        self, tmp_path, monkeypatch, eda_tool, compiler, verilator_on_path
+        self, tmp_path, monkeypatch, eda_tool, compiler
     ) -> None:
         _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
         _stub_sources(monkeypatch, ["rtl/alu.sv"], eda_tool=eda_tool)
-        _stub_which(monkeypatch, verilator_on_path)
         flow = _make_flow(tmp_path)
         commands = _stub_probes(monkeypatch, flow)
 
@@ -523,7 +460,6 @@ class TestProbeFrontendSelection:
         _stub_sources(
             monkeypatch, [], targets={"ice": (ice_rtl, "icarus"), "ver": (ver_rtl, "verilator")}
         )
-        _stub_which(monkeypatch, True)
         return _make_flow(tmp_path)
 
     def test_module_shared_by_icarus_and_verilator_targets_is_probed_by_both(
@@ -586,19 +522,12 @@ class TestProbeFrontendSelection:
         # The detail's shared list stays the union.
         assert outcome.detail["shared_files"] == ["rtl/pkg_i.sv", "rtl/pkg_v.sv"]
 
-    @pytest.mark.parametrize(
-        ("eda_tool", "verilator_on_path"),
-        [
-            pytest.param("icarus", True, id="icarus-verilator_on_path"),
-            pytest.param("verilator", False, id="verilator-verilator_absent_from_path"),
-        ],
-    )
+    @pytest.mark.parametrize("eda_tool", ["icarus", "verilator"])
     def test_single_simulator_parse_error_is_a_finding(
-        self, tmp_path, monkeypatch, eda_tool, verilator_on_path
+        self, tmp_path, monkeypatch, eda_tool
     ) -> None:
         _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
         _stub_sources(monkeypatch, ["rtl/alu.sv"], eda_tool=eda_tool)
-        _stub_which(monkeypatch, verilator_on_path)
         flow = _make_flow(tmp_path)
         _stub_probes(monkeypatch, flow, {"alu": _SYNTAX})
 
@@ -606,56 +535,6 @@ class TestProbeFrontendSelection:
 
         assert not outcome.eda_tool_failed
         assert [f["module"] for f in outcome.detail["failures"]] == ["alu"]
-        assert "unparsed" not in outcome.detail
-
-    @pytest.mark.parametrize(
-        ("verilator_on_path", "primary_ok", "compiler"),
-        [
-            pytest.param(True, True, "verilator", id="verilator_on_path"),
-            pytest.param(False, True, "iverilog", id="verilator_absent_from_path"),
-            pytest.param(True, False, "verilator", id="primary_failed"),
-        ],
-    )
-    def test_commercial_only_module_uses_fallback_and_grades_parse_gap(
-        self, tmp_path, monkeypatch, verilator_on_path, primary_ok, compiler
-    ) -> None:
-        _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
-        _stub_sources(monkeypatch, ["rtl/alu.sv"], eda_tool="xcelium")
-        _stub_which(monkeypatch, verilator_on_path)
-        flow = _make_flow(tmp_path)
-        commands = _stub_probes(monkeypatch, flow, {"alu": _SYNTAX})
-
-        outcome = _run_sweep(flow, ["sim_dut"], primary_ok=primary_ok)
-
-        assert [command[0] for command in commands] == [compiler]
-        # A fallback probe keeps its own defaults, never a Target's flags.
-        assert commands[0][1] == ("-g2012" if compiler == "iverilog" else "--lint-only")
-        if primary_ok:
-            assert outcome.eda_tool_failed
-            assert outcome.detail["unparsed"][0]["fallback"] is True
-        else:
-            # The Target build itself failed: a syntax error is a finding.
-            assert not outcome.eda_tool_failed
-            assert outcome.detail["failures"][0]["fallback"] is True
-
-    def test_fallback_matching_a_native_frontend_runs_once_and_is_graded(
-        self, tmp_path, monkeypatch
-    ) -> None:
-        _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
-        _stub_sources(
-            monkeypatch,
-            [],
-            targets={"ver": (["rtl/alu.sv"], "verilator"), "xcel": (["rtl/alu.sv"], "xcelium")},
-        )
-        _stub_which(monkeypatch, True)
-        flow = _make_flow(tmp_path)
-        commands = _stub_probes(monkeypatch, flow, {"alu": _SYNTAX})
-
-        outcome = _run_sweep(flow, ["ver", "xcel"])
-
-        assert [command[0] for command in commands] == ["verilator"]
-        assert not outcome.eda_tool_failed
-        assert outcome.detail["failures"][0]["fallback"] is False
 
     def test_dry_run_plan_shows_per_module_frontend(self, tmp_path, monkeypatch) -> None:
         # Private seam: the per-module unit is planned inside the dry run; no public result lists it.
@@ -668,35 +547,18 @@ class TestProbeFrontendSelection:
         assert unit.eda_tool == "iverilog+verilator"
         assert unit.recipe["frontends"] == ["iverilog", "verilator"]
         sources = unit.recipe["module_sources"]
-        assert {(entry["module"], entry["frontend"], entry["fallback"]) for entry in sources} == {
-            ("alu", "iverilog", False),
-            ("alu", "verilator", False),
-        }
+        assert sources == [
+            {
+                "module": "alu",
+                "source": "rtl/alu.sv",
+                "frontend": frontend,
+                "dialect_flags": [],
+                "shared_sources": [package],
+            }
+            for frontend, package in (("iverilog", "rtl/pkg_i.sv"), ("verilator", "rtl/pkg_v.sv"))
+        ]
         assert len(unit.commands) == len(sources) == 2
         assert {command.argv[0] for command in unit.commands} == {"iverilog", "verilator"}
-
-    def test_run_log_records_probe_frontend_and_fallback(self, tmp_path, monkeypatch) -> None:
-        _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
-        _stub_sources(monkeypatch, ["rtl/alu.sv"], eda_tool="xcelium")
-        _stub_which(monkeypatch, True)
-        flow = _make_flow(tmp_path)
-        _stub_probes(monkeypatch, flow)
-
-        outcome = _run_sweep(flow, ["sim_dut"])
-
-        log = (tmp_path / outcome.detail["log"]).read_text(encoding="utf-8")
-        assert (
-            "# standalone probe: alu (rtl/alu.sv) via verilator (default dialect) (fallback)"
-            in log
-        )
-        assert outcome.detail["probes"] == [
-            {
-                "frontend": "verilator",
-                "dialect_flags": [],
-                "fallback": True,
-                "modules": [{"module": "alu", "file": "rtl/alu.sv"}],
-            }
-        ]
 
 
 # SystemVerilog keywords used as plain Verilog-2005 identifiers: valid under
@@ -747,7 +609,6 @@ def _dialect_project(
     """A project whose ``rtl/kw.v`` keyword-identifier module is shared by *targets*."""
     _write_sources(tmp_path, {"rtl/kw.v": _KEYWORD_IDENTIFIER_RTL, **(extra_files or {})})
     _stub_sources(monkeypatch, [], targets=targets)
-    _stub_which(monkeypatch, True)
     return _make_flow(tmp_path)
 
 
@@ -793,12 +654,6 @@ class TestDialectFlagExtraction:
         assert standalone_mod._target_dialect(inspection) == standalone_mod._ProbeDialect(
             "iverilog", ("-g2005", "-g2012")
         )
-
-    def test_undrivable_simulator_has_no_dialect(self) -> None:
-        # Private seam: the dialect rule is the unit; the sweep only reports its flags.
-        inspection = SimpleNamespace(eda_tool="xcelium", flow_options={}, tool_options={})
-
-        assert standalone_mod._target_dialect(inspection) is None
 
 
 class TestProbeDialectFlags:
@@ -991,11 +846,10 @@ class TestProbeDialectFlags:
 def test_optional_standalone_exit_codes_for_single_simulator_project(
     tmp_path, monkeypatch, kind, expected_exit
 ) -> None:
-    """Icarus-only project with Verilator on PATH: verdict and exit code unchanged."""
+    """Icarus-only project: verdict and exit code unchanged."""
     # Private seam: the optional sweep is called by the elaboration path only after a real build.
     _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
     _stub_sources(monkeypatch, ["rtl/alu.sv"])
-    _stub_which(monkeypatch, True)
     flow = _make_flow(tmp_path)
     results = {
         "pass": SubprocessResult(returncode=0),

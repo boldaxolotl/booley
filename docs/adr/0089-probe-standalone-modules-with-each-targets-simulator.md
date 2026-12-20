@@ -28,12 +28,10 @@ graded "ungraded" (exit 2), hiding real findings.
   sweep and names the frontend.
 - **Same compiler means a finding.** A same-compiler parse error is a design
   finding (exit 1), never "ungraded".
-- **Fallback for other simulators.** A module used only by a Target whose
-  simulator the probe cannot drive is probed with Verilator, or Icarus if
-  Verilator is absent. Only there, and only when the per-Target builds passed,
-  a parse error is graded "ungraded". The sim Flow can select only Icarus and
-  Verilator Targets today, so this rule is kept for future commercial
-  simulator Targets and is exercised by stubbed tests only.
+- **Only the Targets' own compilers.** The sim Flow selects only Icarus and
+  Verilator Targets, so every probe runs a covering Target's compiler and every
+  parse error is a finding. Probing for another simulator arrives with sim Flow
+  support for it.
 - **Per-probe prerequisites.** A probe compiles only the shared package and
   interface files of the Targets that contribute its frontend.
 - **Retired key.** `[flows.<flow>].standalone_frontend` is a hard migration
@@ -75,10 +73,8 @@ builds it with, not under a fixed `-g2012`.
   "N/M modules FAIL".
 - **Per-probe prerequisites** are refined from per frontend to per
   (frontend, dialect flags).
-- **Fallback probes keep their defaults:** Icarus `-g2012`, Verilator none,
-  since the Target's flags belong to a compiler it does not use.
-- **Reporting.** Plan recipes, `detail.standalone.probes` groups, `failures` and
-  `unparsed` entries add `dialect_flags`; the console failure lines and
+- **Reporting.** Plan recipes, `detail.standalone.probes` groups and `failures`
+  entries add `dialect_flags`; the console failure lines and
   `run.log` probe headers name the dialect (`via iverilog -g2005`, or
   `via verilator (default dialect)`). Additive keys only; no schema bump.
 - **Cost.** One probe per distinct (frontend, dialect flags) means a module
