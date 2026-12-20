@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -1530,7 +1531,13 @@ def test_unpublished_logs_merge_into_a_log_folder_the_reset_could_not_remove(
     logs = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign" / "mutant_logs"
     logs.mkdir(parents=True)
     (logs / "held.log").write_bytes(b"held open")
-    monkeypatch.setattr(MutationFlow, "_reset_mutant_logs", lambda self: None)
+    real_rmtree = shutil.rmtree
+
+    def keep_held_folder(path: Path, *args: Any, **kwargs: Any) -> None:
+        if Path(path) != logs:
+            real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", keep_held_folder)
     _prepare_scope_files(tmp_path, [_SCOPE])
     _patch_fake_simulation(monkeypatch, build=build)
     endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=2, min_detected=0)
