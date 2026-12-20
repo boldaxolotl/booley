@@ -160,6 +160,7 @@ _RELEASE_SENSITIVE_PREFIXES = (
     ".github/scripts/",
     ".github/workflows/",
     "demo/",
+    "src/booley/data/scaffold/",
     "src/booley/eda/provisioning/",
     "src/booley/flows/sim/",
     "src/booley/flows/synth/",

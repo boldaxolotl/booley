@@ -13,6 +13,7 @@ from pathlib import Path
 
 import booley
 from booley.harness.dashboard.web_templates import DASHBOARD_TEMPLATES
+from booley.harness.setup.scaffold import SCAFFOLD_TEMPLATES
 from booley.runtime.images.image_build_contracts import embedded_image_build_contracts
 from booley.runtime.images.packaged_docs import SHIPPED_DOCS
 
@@ -32,6 +33,7 @@ EXPECTED_RESOURCES = {
     # The Sandbox links /booley-docs to these packaged copies of the shipped docs.
     *(f"booley/data/docs/{Path(source).name}" for source in SHIPPED_DOCS),
     *(f"booley/data/dashboard_templates/{name}" for name in DASHBOARD_TEMPLATES),
+    *(f"booley/data/scaffold/{name}" for name in SCAFFOLD_TEMPLATES),
 }
 
 
