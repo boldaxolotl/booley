@@ -605,6 +605,11 @@ def _v4_simulation_artifact(simulation_record: dict, invocation: Path) -> None:
             "counts differ from preview",
             id="counts-differ",
         ),
+        pytest.param(
+            _detail(lambda value: (value.pop("observations"), value.update(grade="fail"))),
+            "preview is missing",
+            id="non-passing-without-preview",
+        ),
     ],
 )
 def test_taxi_mcp_validator_rejects_unauthenticated_or_inconsistent_response(
