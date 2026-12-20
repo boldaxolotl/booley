@@ -1609,6 +1609,10 @@ fn stats_result_renders_text_and_json() {
     assert_eq!(json["data"]["total_cycles"], 3);
     assert_eq!(
         json["warnings"],
-        serde_json::json!([no_match_message(&cfg.patterns, &cache)])
+        serde_json::json!([
+            "no signals match pattern(s) 'nomatch' (3 signals in store; try `bwave list` \
+             or a broader -s glob); bare names match the end of the full path; use \
+             `*name*` to match a substring"
+        ])
     );
 }

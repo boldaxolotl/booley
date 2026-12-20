@@ -374,9 +374,8 @@ fn scan_rows(
         .collect()
 }
 
-// Histogram keys are Verilog literals, matching the text-mode rendering, and
-// the duration map names its unit (`time_in_state_ticks`, with a companion
-// `_ns` map).
+// JSON histogram keys are Verilog literals (hex unless `-s` sets a radix), so
+// each key names its own radix.
 fn json_entry(result: &StatsResult, row: &StatsRow) -> JsonStatsEntry {
     let e = &row.entry;
     let radix = row.radix.unwrap_or(crate::format::Radix::Hex);
