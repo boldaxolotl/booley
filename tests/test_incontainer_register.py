@@ -107,6 +107,9 @@ def _t3_code_answers(monkeypatch):
     monkeypatch.setattr(reg, "ensure_dashboard_server", lambda _root: "running", raising=False)
 
 
+_MIGRATING = "ServerOwnsDatabaseError"  # `t3 serve` still migrates its new database
+
+
 def _t3_code(monkeypatch, **kwargs):
     """Run the real T3 Code and Dashboard starts against the T3 Code fake; return the fake."""
     monkeypatch.setattr(reg, "ensure_t3_server", _REAL_ENSURE_T3_SERVER)
@@ -218,8 +221,8 @@ def test_hook_without_an_agent_cli_starts_and_writes_nothing(first_run, monkeypa
         pytest.param(
             None,
             None,
-            {"add_replies": [(78, "not ready"), (0, "Added")]},
-            ("started", 2, 0, None, 0),
+            {"add_replies": [(78, "not ready"), (1, _MIGRATING), (1, "", _MIGRATING), (0, "")]},
+            ("started", 4, 0, None, 0),
             id="server-not-ready",
         ),
         pytest.param(
@@ -282,6 +285,23 @@ def test_ensure_t3_server_registers_the_project_under_its_name(
     assert t3.checked == [["t3", "policy", "check", "/etc/t3code/policy.json"]]
     err = capsys.readouterr().err
     assert "boom" not in err and err.count("\n") == lines
+
+
+def test_t3_code_registration_stops_at_its_deadline_while_t3_serve_migrates(
+    first_run, tmp_path, monkeypatch
+):
+    now = [0.0]
+    # a real sleep overruns its pause a little
+    clock = SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda s: now.append(now.pop() + s + 0.01)
+    )
+    monkeypatch.setattr(reg, "time", clock)  # boundary: the clock registration waits on
+    replies = [(1, _MIGRATING)] * 999
+    t3 = _t3_code(monkeypatch, running=True, volume=tmp_path / "t3", add_replies=replies)
+
+    assert reg.ensure_t3_server(first_run.project) == "unregistered"
+    timeouts = t3.add_timeouts  # every attempt started, and was bounded, within the deadline
+    assert now[0] >= 29.6 and min(timeouts) > 0 and now[0] + timeouts[-1] <= 30 + 1e-9
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the Sandbox's base directory is a symlink")
