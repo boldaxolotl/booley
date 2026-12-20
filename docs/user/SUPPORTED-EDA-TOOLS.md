@@ -6,7 +6,7 @@ see which tool versions changed. To run the Flows, see
 [Running Flows](FLOW_REFERENCE.md).
 
 **Booley handles Verilog and SystemVerilog only.** No Flow accepts VHDL or
-SystemC ([VHDL is on the roadmap](../internals/ROADMAP.md#vhdl-and-ghdl-support)).
+SystemC.
 
 ## Built-in flows
 
@@ -35,8 +35,7 @@ from one of two places:
 **Simulation.** Waveform setup differs per simulator; see
 [FLOW-SIM.md](FLOW-SIM.md#waveforms).
 Coverage needs Verilator; see [COVERAGE.md](COVERAGE.md#collecting-coverage).
-Other simulators, such as Xcelium, VCS, or Questa, are not supported yet; see
-the [roadmap](../internals/ROADMAP.md#commercial-eda-tools).
+Other simulators, such as Xcelium, VCS, or Questa, are not supported.
 
 <details markdown>
 <summary>With a cocotb testbench</summary>
@@ -112,8 +111,7 @@ python -m pip list    # Python packages
 
 ## Missing a tool?
 
-Commercial simulators and synthesis tools are planned; the
-[roadmap](../internals/ROADMAP.md#commercial-eda-tools) says which and why
-they wait. To ask for a tool or report one that misbehaves, type
-`/booley-feedback` in the Developer Agent chat; see
+Booley drives no commercial simulator or ASIC synthesis tool. To ask for a
+tool or report one that misbehaves, type `/booley-feedback` in the Developer
+Agent chat; see
 [When Booley itself misbehaves](USAGE.md#when-booley-itself-misbehaves).
