@@ -24,6 +24,7 @@ from booley.flows.sim import build_reuse
 from booley.flows.sim.build_session import simulation_build_slot
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.request import SimRequest
 from tests.flows.sim.simulation_record_test_support import recorded_manifest
@@ -101,6 +102,17 @@ def _generations(project: Path) -> list[Path]:
     return sorted((simulation_build_slot(_select(project)) / "g").iterdir())
 
 
+def _recorded_build(project: Path, report_root: Path, run: int) -> str:
+    """The generation run *run* records, checked against that generation's manifest."""
+    path = report_root / "sim" / str(run) / "targets" / "sim" / "simulation.json"
+    checkpoint = recover_simulation_checkpoint(path).document
+    (entry,) = checkpoint["build_generations"].values()
+    generation = simulation_build_slot(_select(project)) / "g" / entry["generation"]
+    (manifest,) = generation.rglob(".booley-build-manifest.json")
+    assert entry["build_identity_key"] == json.loads(manifest.read_bytes())["input_key"]
+    return str(entry["generation"])
+
+
 def _current_generation(project: Path) -> str:
     slot = simulation_build_slot(_select(project))
     return str(json.loads((slot / "current.json").read_text(encoding="utf-8"))["generation"])
@@ -148,10 +160,10 @@ def test_flow_sim_input_edit_misses_then_hits(
     edit(flow_project)
     _assert_built(_flow_sim(flow_project, reports, "first"), "changed source, recipe, or tool")
     _assert_hit(_flow_sim(flow_project, reports, "first"))
-    # The rebuild superseded the first generation, which was deleted.
-    assert [path.name for path in _generations(flow_project)] == [
-        _current_generation(flow_project)
-    ]
+    # The rebuild superseded the first generation, which its record still pins.
+    first, rebuilt, hit = (_recorded_build(flow_project, reports, run) for run in (1, 2, 3))
+    assert rebuilt == hit == _current_generation(flow_project)
+    assert [path.name for path in _generations(flow_project)] == sorted({first, rebuilt})
 
 
 def test_flow_sim_unlisted_header_edit_is_not_an_input(flow_project: Path, tmp_path: Path) -> None:
@@ -178,6 +190,7 @@ def test_flow_sim_pre_sim_firmware_in_run_cwd_keeps_reuse(
     _assert_hit(_flow_sim(flow_project, reports, "second"))
     # The hit discarded its candidate; only the first, retained build exists.
     assert [path.name for path in _generations(flow_project)] == [retained]
+    assert [_recorded_build(flow_project, reports, run) for run in (1, 2)] == [retained] * 2
 
 
 def test_declared_source_under_booley_directory_stays_in_the_project(
