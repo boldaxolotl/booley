@@ -444,18 +444,6 @@ pub(crate) fn value_in_window<'a>(
     }
 }
 
-/// `resolve_radix_map` with its collision lines printed to stderr.
-pub(super) fn build_radix_map(
-    cache: &ColumnCache,
-    matched: &[usize],
-    cfg: &ExtractConfig,
-) -> (HashMap<usize, Radix>, Vec<String>) {
-    let mut diagnostics = Diagnostics::default();
-    let resolved = resolve_radix_map(cache, matched, cfg, &mut diagnostics);
-    diagnostics.print(cfg.json_format);
-    resolved
-}
-
 /// Build a radix map: signal_index → Radix, from cfg.signal_radixes.
 /// Each (pattern, radix) in signal_radixes is matched against signal names.
 ///

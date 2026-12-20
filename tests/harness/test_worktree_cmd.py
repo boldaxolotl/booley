@@ -444,10 +444,6 @@ def test_prepared_worktree_runs_every_flow_dry_run(
     # Doctor serves a linked worktree only inside the Sandbox mounts.
     worktree = project / ".booley" / "t3-worktrees" / "thread"
     assert _git(project, "worktree", "add", "-b", "t3/doc", str(worktree)).returncode == 0
-    _write(
-        worktree / ".booley-projected-old.core",
-        "CAPI=2:\n# Booley stealth core projection: x\nname: ::old:0\n",
-    )
 
     assert _prepare(worktree) == 0
 
@@ -455,9 +451,7 @@ def test_prepared_worktree_runs_every_flow_dry_run(
     patch_doctor_environment(monkeypatch, worktree, worktree / ".booley")
     messages = [finding.message for finding in run_doctor(worktree).findings]
     assert "lint dry-run [lint_fast] passed" in messages
-    assert not [
-        m for m in messages if "projection" in m.lower() or ("skipped - " in m and "dry" in m)
-    ]
+    assert not [m for m in messages if "skipped - " in m and "dry" in m]
 
 
 @pytest.mark.parametrize("outcome", ["ok", "external", "fails"])

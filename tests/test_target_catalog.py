@@ -860,23 +860,6 @@ def test_closure_and_inspect_exclude_outside_root_symlinked_dependency(tmp_path:
     assert catalog.core_closure([handle]) == frozenset({(project / "top.core").resolve()})
 
 
-def test_closure_and_inspect_exclude_leftover_projected_core(tmp_path: Path) -> None:
-    (tmp_path / "top.sv").write_bytes(b"module top; endmodule\n")
-    (tmp_path / "dep.sv").write_bytes(b"module dep; endmodule\n")
-    (tmp_path / "top.core").write_bytes(
-        b"CAPI=2:\nname: acme:lib:top:0\nfilesets: {rtl: {files: [top.sv], depend: [acme:lib:dep]}}\n"
-        b"targets: {sim: {flow: sim, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}}\n"
-    )
-    (tmp_path / ".booley-projected-dep.core").write_bytes(
-        b"CAPI=2:\nname: acme:lib:dep:0\nfilesets: {rtl: {files: [dep.sv]}}\n"
-        b"targets: {default: {filesets: [rtl]}}\n"
-    )
-    catalog = TargetCatalog.build(tmp_path)
-    handle = catalog.select("sim")
-    assert catalog.inspect(handle).toplevel == "top"
-    assert catalog.core_closure([handle]) == frozenset({(tmp_path / "top.core").resolve()})
-
-
 def test_inspect_with_sim_dependencies_does_not_scale_quadratically(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

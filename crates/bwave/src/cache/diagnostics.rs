@@ -71,6 +71,8 @@ pub(super) enum QueryError {
         message: String,
         hint: Option<String>,
     },
+    /// An input the query rejects, with its message.
+    InvalidInput(String),
     /// A `--virtual` definition that does not resolve: the definition and why.
     BadVirtual { definition: String, message: String },
 }
@@ -80,7 +82,9 @@ impl QueryError {
     /// total miss, a `HINT:` line for a time error.
     pub(super) fn lines(&self) -> Vec<String> {
         match self {
-            Self::BadPattern(error) => vec![format!("ERROR: {error}")],
+            Self::BadPattern(error) | Self::InvalidInput(error) => {
+                vec![format!("ERROR: {error}")]
+            }
             Self::BadVirtual {
                 definition,
                 message,
@@ -103,6 +107,7 @@ pub(super) fn exit_with(error: &QueryError) -> ! {
     match error {
         QueryError::NoSignalMatch { .. } => print_lines(&lines),
         QueryError::BadPattern(_)
+        | QueryError::InvalidInput(_)
         | QueryError::TimeOutOfRange { .. }
         | QueryError::BadVirtual { .. } => lines.iter().for_each(|line| eprintln!("{line}")),
     }

@@ -7,9 +7,10 @@ import json
 import os
 import shlex
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -145,6 +146,26 @@ class SidecarError(RuntimeError):
     """Docker state could not be proven safe or reconciled."""
 
 
+def _nothing() -> None:
+    """Stand in for a resource with no replacement guard or nothing to apply."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Drift:
+    """One resource compared with its desired state.
+
+    ``pending`` is None when the resource is current. ``blocker`` names a missing
+    dependency: inspection reports the resource as pending, reconciliation as an error.
+    ``guard`` raises SidecarError when replacing the resource is unsafe.
+    """
+
+    name: str
+    pending: str | None = None
+    blocker: str | None = None
+    guard: Callable[[], None] = _nothing
+    apply: Callable[[], None] = _nothing
+
+
 class _DockerPort(Protocol):
     def run(self, args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]: ...
 
@@ -180,32 +201,70 @@ def reconcile_sidecars(
     policy: SandboxHostPolicy, intent: Intent, *, booley_root: Path | None = None
 ) -> SidecarResult:
     """Inspect or converge all global Docker objects in dependency order."""
-    docker = _docker_adapter()
-    specs = _required_image_specs(booley_root, policy.egress)
-    if policy.egress == _UNPROXIED:
-        return _reconcile_unproxied(policy, intent, specs, docker)
-    findings = list(_reconcile_images(specs, intent, docker))
-    if findings and findings[-1].state is SidecarState.ERROR:
-        return SidecarResult(tuple(findings))
-    network = _reconcile_network(intent, docker)
-    findings.append(network)
-    if network.state is SidecarState.ERROR:
-        return SidecarResult(tuple(findings))
-    findings.extend(_reconcile_containers(policy, intent, docker))
-    return SidecarResult(tuple(findings))
+    return _sidecar_rows(policy, intent, booley_root, inspect=False)
 
 
 def inspect_sidecars(
     policy: SandboxHostPolicy | None, *, booley_root: Path | None = None
 ) -> SidecarResult:
     """Inspect every independent sidecar resource for Bootstrap CLI only."""
+    return _sidecar_rows(policy, Intent.CHECK, booley_root, inspect=True)
+
+
+def _sidecar_rows(
+    policy: SandboxHostPolicy | None, intent: Intent, booley_root: Path | None, *, inspect: bool
+) -> SidecarResult:
+    """Build the ordered rows of the host egress mode.
+
+    Inspection reports every row. Reconciliation stops on the first error, except
+    that a retirement error under unproxied egress does not stop the reaper, which
+    depends on neither the proxy nor its network.
+    """
     docker = _docker_adapter()
-    if policy is not None and policy.egress == _UNPROXIED:
-        return _inspect_unproxied(policy, booley_root, docker)
-    findings = _inspect_images(booley_root, _PROXY, docker)
-    findings.append(_inspect_bootstrap_network(docker))
+    egress = _PROXY if policy is None else policy.egress
+    findings = _image_rows(booley_root, egress, intent, docker, inspect=inspect)
+    if policy is not None and egress == _UNPROXIED:
+        if findings[0].resource != "sidecar-images":
+            findings.insert(0, _proxy_image_not_required())
+        if not _stopped(findings, inspect=inspect):
+            findings.extend(_retire_egress(intent, docker, inspect=inspect))
+            findings.append(_reaper_finding(policy, intent, docker, inspect=inspect))
+    elif not _stopped(findings, inspect=inspect):
+        observe = partial(_network_drift, docker)
+        findings.append(_settle("network", observe, intent, inspect=inspect))
+        if not _stopped(findings, inspect=inspect):
+            findings.extend(_container_rows(policy, intent, docker, inspect=inspect))
+    return SidecarResult(tuple(findings))
+
+
+def _stopped(findings: list[SidecarFinding], *, inspect: bool) -> bool:
+    """Whether the last row forbids reconciliation from touching later resources."""
+    return not inspect and findings[-1].state is SidecarState.ERROR
+
+
+def _image_rows(
+    booley_root: Path | None, egress: str, intent: Intent, docker: _DockerPort, *, inspect: bool
+) -> list[SidecarFinding]:
+    """Settle the required sidecar images, or report why their recipes are unusable."""
+    try:
+        specs = _required_image_specs(booley_root, egress)
+    except (SidecarError, OSError) as exc:
+        return [SidecarFinding("sidecar-images", SidecarState.ERROR, str(exc))]
+    findings: list[SidecarFinding] = []
+    for spec in specs:
+        observe = partial(_image_drift, spec, intent, docker)
+        findings.append(_settle(spec.resource, observe, intent, inspect=inspect))
+        if _stopped(findings, inspect=inspect):
+            break
+    return findings
+
+
+def _container_rows(
+    policy: SandboxHostPolicy | None, intent: Intent, docker: _DockerPort, *, inspect: bool
+) -> list[SidecarFinding]:
+    """Settle the proxy and reaper, whose desired state needs a valid host policy."""
     if policy is None:
-        findings.extend(
+        return [
             SidecarFinding(
                 resource,
                 SidecarState.ERROR,
@@ -213,52 +272,36 @@ def inspect_sidecars(
                 remedy="repair host config",
             )
             for resource in ("proxy", "reaper")
-        )
-    else:
-        findings.append(_inspect_bootstrap_container(_proxy_spec(policy), docker))
-        findings.append(_reaper_finding(policy, Intent.CHECK, docker, inspect=True))
-    return SidecarResult(tuple(findings))
+        ]
+    observe = partial(_container_drift, _proxy_spec(policy), docker)
+    findings = [_settle("proxy", observe, intent, inspect=inspect)]
+    if not _stopped(findings, inspect=inspect):
+        findings.append(_reaper_finding(policy, intent, docker, inspect=inspect))
+    return findings
 
 
-def _inspect_images(
-    booley_root: Path | None, egress: str, docker: _DockerPort
-) -> list[SidecarFinding]:
-    """Inspect the required sidecar images, or report why their recipes are unusable."""
-    try:
-        specs = _required_image_specs(booley_root, egress)
-    except (SidecarError, OSError) as exc:
-        return [SidecarFinding("sidecar-images", SidecarState.ERROR, str(exc))]
-    return [_reconcile_image(spec, Intent.CHECK, docker) for spec in specs]
+def _settle(
+    resource: str, observe: Callable[[], _Drift], intent: Intent, *, inspect: bool
+) -> SidecarFinding:
+    """Report one resource's drift, converging it under a mutating intent.
 
-
-def _reconcile_unproxied(
-    policy: SandboxHostPolicy, intent: Intent, specs: tuple[_ImageSpec, ...], docker: _DockerPort
-) -> SidecarResult:
-    """Converge the reaper and retire the proxy-mode egress resources.
-
-    The reaper does not depend on the proxy or its network, so a retirement
-    error never stops reaper reconciliation; a reaper-image error still stops
-    before any retirement mutation.
+    Inspection and mutating intents run the replacement guard; the readiness check
+    (``CHECK`` without ``inspect``) does not.
     """
-    findings = [_proxy_image_not_required()]
-    findings.extend(_reconcile_images(specs, intent, docker))
-    if findings[-1].state is SidecarState.ERROR:
-        return SidecarResult(tuple(findings))
-    findings.extend(_retire_egress(intent, docker, inspect=False))
-    findings.append(_reaper_finding(policy, intent, docker, inspect=False))
-    return SidecarResult(tuple(findings))
-
-
-def _inspect_unproxied(
-    policy: SandboxHostPolicy, booley_root: Path | None, docker: _DockerPort
-) -> SidecarResult:
-    """Inspect every unproxied-mode sidecar row for check-only Bootstrap."""
-    findings = _inspect_images(booley_root, _UNPROXIED, docker)
-    if findings[0].resource != "sidecar-images":
-        findings.insert(0, _proxy_image_not_required())
-    findings.extend(_retire_egress(Intent.CHECK, docker, inspect=True))
-    findings.append(_reaper_finding(policy, Intent.CHECK, docker, inspect=True))
-    return SidecarResult(tuple(findings))
+    try:
+        drift = observe()
+        if drift.pending is None:
+            return SidecarFinding(resource, SidecarState.CURRENT, f"{drift.name} is current")
+        if drift.blocker is not None and not inspect:
+            raise SidecarError(drift.blocker)
+        if inspect or intent is not Intent.CHECK:
+            drift.guard()
+        if intent is Intent.CHECK:
+            return SidecarFinding(resource, SidecarState.PENDING, drift.pending)
+        drift.apply()
+        return SidecarFinding(resource, SidecarState.CHANGED, f"reconciled {drift.name}")
+    except (OSError, SidecarError, ValueError) as exc:
+        return SidecarFinding(resource, SidecarState.ERROR, str(exc))
 
 
 def _proxy_image_not_required() -> SidecarFinding:
@@ -502,9 +545,8 @@ def _reaper_finding(
     """Inspect or converge the reaper, then prove it reaches Booley's Docker daemon."""
     try:
         spec = _reaper_spec(policy, docker)
-        if inspect:
-            return _inspect_bootstrap_container(spec, docker)
-        finding = _reconcile_container(spec, intent, docker)
+        observe = partial(_container_drift, spec, docker)
+        finding = _settle("reaper", observe, intent, inspect=inspect)
         if intent is not Intent.CHECK and finding.state in {
             SidecarState.CURRENT,
             SidecarState.CHANGED,
@@ -513,30 +555,6 @@ def _reaper_finding(
         return finding
     except SidecarError as exc:
         return SidecarFinding("reaper", SidecarState.ERROR, str(exc))
-
-
-def _inspect_bootstrap_container(spec: _ContainerSpec, docker: _DockerPort) -> SidecarFinding:
-    try:
-        state = _inspect_container(spec.name, docker)
-        _verify_container_ownership(spec.name, spec.role, state)
-        image = _inspect_image(spec.image, docker)
-        current = image is not None and _container_matches(state, image[0], spec.fingerprint)
-        if state.exists and not current:
-            _require_idle_sessions(spec.name, docker)
-        if image is None:
-            return SidecarFinding(
-                spec.resource,
-                SidecarState.PENDING,
-                f"{spec.name} needs missing image {spec.image}",
-            )
-        network_ready = spec.required_network is None or spec.required_network in state.networks
-        if current and state.running and network_ready:
-            return SidecarFinding(spec.resource, SidecarState.CURRENT, f"{spec.name} is current")
-        return SidecarFinding(
-            spec.resource, SidecarState.PENDING, _container_pending_detail(spec, state, image[0])
-        )
-    except SidecarError as exc:
-        return SidecarFinding(spec.resource, SidecarState.ERROR, str(exc))
 
 
 def _require_idle_sessions(resource: str, docker: _DockerPort) -> None:
@@ -549,54 +567,6 @@ def _require_idle_sessions(resource: str, docker: _DockerPort) -> None:
         )
 
 
-def _inspect_bootstrap_network(docker: _DockerPort) -> SidecarFinding:
-    try:
-        state = _inspect_network(docker)
-        if state.current:
-            return SidecarFinding(
-                "network", SidecarState.CURRENT, f"{legacy.EGRESS_NETWORK} is current"
-            )
-        if state.exists:
-            _require_idle_sessions(legacy.EGRESS_NETWORK, docker)
-            foreign = tuple(
-                name for name in state.attached_names if name != legacy.PROXY_CONTAINER
-            )
-            if foreign:
-                raise SidecarError(
-                    f"cannot replace stale {legacy.EGRESS_NETWORK}; detach foreign containers "
-                    f"after checking ownership: {', '.join(foreign)}"
-                )
-            proxy = _inspect_container(legacy.PROXY_CONTAINER, docker)
-            _verify_container_ownership(legacy.PROXY_CONTAINER, "egress-proxy", proxy)
-        detail = "has stale routing policy" if state.exists else "is missing"
-        return SidecarFinding("network", SidecarState.PENDING, f"{legacy.EGRESS_NETWORK} {detail}")
-    except SidecarError as exc:
-        return SidecarFinding("network", SidecarState.ERROR, str(exc))
-
-
-def _reconcile_containers(
-    policy: SandboxHostPolicy, intent: Intent, docker: _DockerPort
-) -> tuple[SidecarFinding, ...]:
-    """Reconcile the proxy/reaper container suffix after images and network."""
-    proxy = _reconcile_container(_proxy_spec(policy), intent, docker)
-    if proxy.state is SidecarState.ERROR:
-        return (proxy,)
-    return proxy, _reaper_finding(policy, intent, docker, inspect=False)
-
-
-def _reconcile_images(
-    specs: tuple[_ImageSpec, ...], intent: Intent, docker: _DockerPort
-) -> tuple[SidecarFinding, ...]:
-    """Reconcile the ordered sidecar image prefix, stopping on its first error."""
-    findings = []
-    for spec in specs:
-        finding = _reconcile_image(spec, intent, docker)
-        findings.append(finding)
-        if finding.state is SidecarState.ERROR:
-            break
-    return tuple(findings)
-
-
 def plan_image_builds(
     intent: Intent,
     *,
@@ -606,17 +576,11 @@ def plan_image_builds(
 ) -> tuple[str, ...]:
     """Inspect the sidecar images ``egress`` requires and return references needing builds."""
     resolved_docker = docker or _docker_adapter()
-    builds: list[str] = []
-    for spec in _required_image_specs(booley_root, egress):
-        current = _inspect_image(spec.reference, resolved_docker)
-        _verify_image_ownership(spec, current)
-        labels = _image_labels(spec)
-        is_current = current is not None and all(
-            current[1].get(key) == value for key, value in labels.items()
-        )
-        if not is_current or intent is Intent.REFRESH:
-            builds.append(spec.reference)
-    return tuple(builds)
+    return tuple(
+        spec.reference
+        for spec in _required_image_specs(booley_root, egress)
+        if _image_drift(spec, intent, resolved_docker).pending is not None
+    )
 
 
 def _required_image_specs(booley_root: Path | None, egress: str) -> tuple[_ImageSpec, ...]:
@@ -671,41 +635,37 @@ def _image_labels(spec: _ImageSpec) -> dict[str, str]:
     }
 
 
-def _reconcile_image(spec: _ImageSpec, intent: Intent, docker: _DockerPort) -> SidecarFinding:
-    try:
-        current = _inspect_image(spec.reference, docker)
-        _verify_image_ownership(spec, current)
-        expected = _image_labels(spec)
-        is_current = current is not None and all(
-            current[1].get(key) == value for key, value in expected.items()
+def _image_drift(spec: _ImageSpec, intent: Intent, docker: _DockerPort) -> _Drift:
+    """Compare one sidecar image with the provenance its recipe requires."""
+    current = _inspect_image(spec.reference, docker)
+    _verify_image_ownership(spec, current)
+    expected = _image_labels(spec)
+    actual = {} if current is None else {key: current[1].get(key) for key in expected}
+    if current is None:
+        pending = f"{spec.reference} is missing"
+    elif actual != expected:
+        pending = f"{spec.reference} is stale: {format_differences(expected, actual)}"
+    elif intent is Intent.REFRESH:
+        pending = f"{spec.reference} refresh requested"
+    else:
+        pending = None
+    return _Drift(
+        spec.reference, pending, apply=partial(_build_verified_image, spec, expected, docker)
+    )
+
+
+def _build_verified_image(spec: _ImageSpec, expected: dict[str, str], docker: _DockerPort) -> None:
+    """Build one sidecar image and prove the result carries its provenance labels."""
+    _build_image(spec, expected, docker)
+    verified = _inspect_image(spec.reference, docker)
+    if verified is None:
+        raise SidecarError(f"{spec.reference} build completed but the image is missing")
+    actual = {key: verified[1].get(key) for key in expected}
+    if actual != expected:
+        raise SidecarError(
+            f"{spec.reference} build completed without expected provenance labels: "
+            + format_differences(expected, actual)
         )
-        needs_build = not is_current or intent is Intent.REFRESH
-        if not needs_build:
-            return SidecarFinding(
-                spec.resource, SidecarState.CURRENT, f"{spec.reference} is current"
-            )
-        if current is None:
-            detail = f"{spec.reference} is missing"
-        elif not is_current:
-            actual = {key: current[1].get(key) for key in expected}
-            detail = f"{spec.reference} is stale: {format_differences(expected, actual)}"
-        else:
-            detail = f"{spec.reference} refresh requested"
-        if intent is Intent.CHECK:
-            return SidecarFinding(spec.resource, SidecarState.PENDING, detail)
-        _build_image(spec, expected, docker)
-        verified = _inspect_image(spec.reference, docker)
-        if verified is None:
-            raise SidecarError(f"{spec.reference} build completed but the image is missing")
-        actual = {key: verified[1].get(key) for key in expected}
-        if actual != expected:
-            raise SidecarError(
-                f"{spec.reference} build completed without expected provenance labels: "
-                + format_differences(expected, actual)
-            )
-        return SidecarFinding(spec.resource, SidecarState.CHANGED, f"reconciled {spec.reference}")
-    except (OSError, SidecarError, ValueError) as exc:
-        return SidecarFinding(spec.resource, SidecarState.ERROR, str(exc))
 
 
 def _verify_image_ownership(spec: _ImageSpec, current: tuple[str, dict[str, str]] | None) -> None:
@@ -748,27 +708,20 @@ def _inspect_image(reference: str, docker: _DockerPort) -> tuple[str, dict[str, 
     return image_id, _string_labels(config.get("Labels"), f"image {reference}")
 
 
-def _reconcile_network(intent: Intent, docker: _DockerPort) -> SidecarFinding:
-    try:
-        state = _inspect_network(docker)
-        if state.current:
-            return SidecarFinding(
-                "network", SidecarState.CURRENT, f"{legacy.EGRESS_NETWORK} is current"
-            )
-        detail = "missing" if not state.exists else "has stale routing policy"
-        if intent is Intent.CHECK:
-            return SidecarFinding(
-                "network", SidecarState.PENDING, f"{legacy.EGRESS_NETWORK} {detail}"
-            )
-        if state.exists:
-            _replace_stale_network(state, docker)
-        else:
-            _create_network(docker)
-        return SidecarFinding(
-            "network", SidecarState.CHANGED, f"reconciled {legacy.EGRESS_NETWORK}"
-        )
-    except SidecarError as exc:
-        return SidecarFinding("network", SidecarState.ERROR, str(exc))
+def _network_drift(docker: _DockerPort) -> _Drift:
+    """Compare the egress network with the isolated internal bridge policy."""
+    state = _inspect_network(docker)
+    name = legacy.EGRESS_NETWORK
+    if state.current:
+        return _Drift(name)
+    if not state.exists:
+        return _Drift(name, f"{name} is missing", apply=partial(_create_network, docker))
+    return _Drift(
+        name,
+        f"{name} has stale routing policy",
+        guard=partial(_require_replaceable_network, state, docker),
+        apply=partial(_replace_stale_network, docker),
+    )
 
 
 def _create_network(docker: _DockerPort) -> None:
@@ -788,23 +741,26 @@ def _create_network(docker: _DockerPort) -> None:
         raise SidecarError(f"failed to create {legacy.EGRESS_NETWORK}: {_failure_detail(result)}")
 
 
-def _replace_stale_network(state: _NetworkState, docker: _DockerPort) -> None:
-    active = _active_sessions(docker)
-    if active:
-        raise SidecarError(
-            f"cannot replace stale {legacy.EGRESS_NETWORK} while active Booley Sessions "
-            f"exist: {_active_session_summary(active)}; shut down each listed "
-            "Project and retry `booley bootstrap`"
-        )
+def _require_replaceable_network(state: _NetworkState, docker: _DockerPort) -> None:
+    """Refuse replacement while a Session or foreign container could still need the network."""
+    _require_idle_sessions(legacy.EGRESS_NETWORK, docker)
     foreign = tuple(name for name in state.attached_names if name != legacy.PROXY_CONTAINER)
     if foreign:
         raise SidecarError(
             f"cannot replace stale {legacy.EGRESS_NETWORK}; attached foreign containers were "
-            f"not modified: {', '.join(foreign)}"
+            f"not modified; detach them after checking ownership: {', '.join(foreign)}"
         )
+    _inspect_owned_proxy(docker)
+
+
+def _inspect_owned_proxy(docker: _DockerPort) -> _ContainerState:
     proxy = _inspect_container(legacy.PROXY_CONTAINER, docker)
     _verify_container_ownership(legacy.PROXY_CONTAINER, "egress-proxy", proxy)
-    if proxy.exists:
+    return proxy
+
+
+def _replace_stale_network(docker: _DockerPort) -> None:
+    if _inspect_owned_proxy(docker).exists:
         removed_proxy = docker.run(["rm", "-f", legacy.PROXY_CONTAINER])
         if removed_proxy.returncode:
             raise SidecarError(
@@ -850,32 +806,32 @@ def _network_container_names(containers: dict[Any, Any]) -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
-def _reconcile_container(
-    spec: _ContainerSpec, intent: Intent, docker: _DockerPort
-) -> SidecarFinding:
-    try:
-        state = _inspect_container(spec.name, docker)
-        image_state = _inspect_image(spec.image, docker)
-        if image_state is None:
-            raise SidecarError(f"cannot reconcile {spec.name}: image {spec.image} is missing")
-        _verify_container_ownership(spec.name, spec.role, state)
-        current = _container_matches(state, image_state[0], spec.fingerprint)
-        network_missing = (
-            spec.required_network is not None and spec.required_network not in state.networks
+def _container_drift(spec: _ContainerSpec, docker: _DockerPort) -> _Drift:
+    """Compare one sidecar container with its image, policy, and network."""
+    state = _inspect_container(spec.name, docker)
+    _verify_container_ownership(spec.name, spec.role, state)
+    image = _inspect_image(spec.image, docker)
+    current = image is not None and _container_matches(state, image[0], spec.fingerprint)
+    guard: Callable[[], None] = _nothing
+    if state.exists and not current:
+        guard = partial(_require_idle_sessions, spec.name, docker)
+    if image is None:
+        return _Drift(
+            spec.name,
+            f"{spec.name} needs missing image {spec.image}",
+            blocker=f"cannot reconcile {spec.name}: image {spec.image} is missing",
+            guard=guard,
         )
-        if current and state.running and not network_missing:
-            return SidecarFinding(spec.resource, SidecarState.CURRENT, f"{spec.name} is current")
-        if intent is Intent.CHECK:
-            return SidecarFinding(
-                spec.resource,
-                SidecarState.PENDING,
-                _container_pending_detail(spec, state, image_state[0]),
-            )
+    network_ready = spec.required_network is None or spec.required_network in state.networks
+    if current and state.running and network_ready:
+        return _Drift(spec.name)
+
+    def apply() -> None:
         _apply_container(spec.name, state, current, list(spec.run_args), docker)
         _ensure_container_network(spec.name, spec.required_network, docker)
-        return SidecarFinding(spec.resource, SidecarState.CHANGED, f"reconciled {spec.name}")
-    except SidecarError as exc:
-        return SidecarFinding(spec.resource, SidecarState.ERROR, str(exc))
+
+    pending = _container_pending_detail(spec, state, image[0])
+    return _Drift(spec.name, pending, guard=guard, apply=apply)
 
 
 def _verify_container_ownership(name: str, role: str, state: _ContainerState) -> None:
@@ -936,13 +892,6 @@ def _apply_container(
 
 
 def _replace_stale_container(name: str, run_args: list[str], docker: _DockerPort) -> None:
-    active = _active_sessions(docker)
-    if active:
-        raise SidecarError(
-            f"cannot replace stale {name} while active Booley Sessions exist: "
-            f"{_active_session_summary(active)}; shut down each listed Project "
-            "and retry `booley bootstrap`"
-        )
     removed = docker.run(["rm", "-f", name])
     if removed.returncode:
         raise SidecarError(f"failed to replace {name}: {_failure_detail(removed)}")

@@ -58,6 +58,18 @@ from .specialist_workspace import (
 
 logger = logging.getLogger(__name__)
 
+# Help shared by the CLI options and the built-in Specialists' MCP input models.
+INSTRUCTION_HELP = "Freeform instruction for the Specialist (e.g. distilled plan)"
+DRY_RUN_HELP = "Validate inputs and preview planned work without invoking Specialists or EDA tools"
+
+
+def steer_help(help_text: str) -> SurfaceHelp:
+    """Help for ``--steer``, worded for MCP with a CLI variant."""
+    return SurfaceHelp(
+        f"{help_text} Repeatable; over MCP pass an array of strings, not a bare string.",
+        cli=f"{help_text} Repeat the flag to add more.",
+    )
+
 
 def _format_timeout_ms(milliseconds: int) -> str:
     """Format a timeout in milliseconds for CLI help and clamp notices."""
@@ -167,11 +179,7 @@ class Specialist(McpTool):
 
     def _add_args(self, parser: argparse.ArgumentParser) -> None:
         """Add agent-specific arguments."""
-        parser.add_argument(
-            "--instruction",
-            default="",
-            help="Freeform instruction for the Specialist (e.g. distilled plan)",
-        )
+        parser.add_argument("--instruction", default="", help=INSTRUCTION_HELP)
         parser.add_argument(
             "--transcript-dir",
             type=Path,
@@ -288,24 +296,12 @@ class Specialist(McpTool):
     @staticmethod
     def _add_steer_arg(parser: argparse.ArgumentParser, *, help_text: str) -> None:
         """Register repeatable caller context with one MCP array shape."""
-        parser.add_argument(
-            "--steer",
-            action="append",
-            default=None,
-            help=SurfaceHelp(
-                f"{help_text} Repeatable; over MCP pass an array of strings, not a bare string.",
-                cli=f"{help_text} Repeat the flag to add more.",
-            ),
-        )
+        parser.add_argument("--steer", action="append", default=None, help=steer_help(help_text))
 
     @staticmethod
     def _add_dry_run_arg(parser: argparse.ArgumentParser) -> None:
         """Register the common non-executing specialist preview mode."""
-        parser.add_argument(
-            "--dry-run",
-            action="store_true",
-            help="Validate inputs and preview planned work without invoking Specialists or EDA tools",
-        )
+        parser.add_argument("--dry-run", action="store_true", help=DRY_RUN_HELP)
 
     def _dry_run_result(self, *, summary: str, detail: dict[str, Any]) -> McpToolResult:
         """Build the common successful, non-acceptance dry-run result."""
