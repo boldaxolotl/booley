@@ -597,8 +597,12 @@ def _read_manifest_bytes(path: Path, *, max_manifest_bytes: int | None = None) -
     return read_bounded(
         path,
         limit=limit,
-        error=lambda message: CoverageRecordStoreError("COV_PATH_UNSAFE", message),
-        oversize=lambda message: CoverageRecordStoreError("COV_MANIFEST_LIMIT", message),
+        error=lambda _: CoverageRecordStoreError(
+            "COV_PATH_UNSAFE", f"Cannot open retained regular file: {path}"
+        ),
+        oversize=lambda _: CoverageRecordStoreError(
+            "COV_MANIFEST_LIMIT", "Coverage Record manifest exceeds its size limit"
+        ),
     )
 
 
