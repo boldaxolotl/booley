@@ -31,10 +31,10 @@ fn resolve_virtuals(
     let signal_names: Vec<String> = stored.iter().map(|s| s.name.clone()).collect();
     let signal_widths: Vec<u32> = stored.iter().map(|s| s.width).collect();
     resolve_virtual_definitions(&cfg.virtual_defs, &signal_names, &signal_widths).map_err(|error| {
-        QueryError::BadVirtual(format!(
-            "--virtual '{}': {}",
-            error.definition, error.message
-        ))
+        QueryError::BadVirtual {
+            definition: error.definition,
+            message: error.message,
+        }
     })
 }
 
@@ -90,6 +90,7 @@ impl VirtualBank {
         Self::try_new(cache, cfg).unwrap_or_else(|error| exit_with(&error))
     }
 
+    /// `new` without exiting: a bad definition is returned.
     pub(super) fn try_new(cache: &ColumnCache, cfg: &ExtractConfig) -> Result<Self, QueryError> {
         if cfg.virtual_defs.is_empty() {
             return Ok(Self {

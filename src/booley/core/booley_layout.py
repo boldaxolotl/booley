@@ -6,7 +6,6 @@ import hashlib
 import logging
 import os
 import re
-import tomllib
 import unicodedata
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
@@ -25,6 +24,7 @@ from booley.core.booley_dir_parts import (
     BooleyDirPath,
     is_booley_reserved_path,
 )
+from booley.core.booley_toml import BooleyTomlError, read_booley_toml
 from booley.core.boundary import as_dict, as_str
 from booley.core.checkout_role import is_booley_source_checkout
 from booley.core.user_paths import config_dir
@@ -251,9 +251,8 @@ def configured_project_data_waiver_dirs(booley_dir: Path) -> tuple[str, ...]:
         if chosen is None:
             continue
         try:
-            with chosen.open("rb") as handle:
-                data = tomllib.load(handle)
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            data = read_booley_toml(chosen) or {}
+        except (OSError, BooleyTomlError):
             continue
         coverage = as_dict(data.get("coverage"))
         waivers = as_dict(coverage.get("waivers")) if coverage is not None else None
@@ -407,11 +406,8 @@ def project_dir_refusal_message(toml_path: Path) -> str:
 def reject_project_dir_key(toml_path: Path) -> None:
     """Refuse a ``booley.toml`` that sets the removed ``[project].dir`` key."""
     try:
-        if not toml_path.is_file():
-            return
-        with toml_path.open("rb") as f:
-            data = tomllib.load(f)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        data = read_booley_toml(toml_path) or {}
+    except (OSError, BooleyTomlError):
         return
     project = as_dict(data.get("project"))
     if project is not None and "dir" in project:

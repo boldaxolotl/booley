@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import re
-import tomllib
 from pathlib import Path
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_dict
+from booley.core.config_paths import BooleyTomlError, read_booley_toml
 
 SANDBOX_IMAGE = "booley-sandbox"
 
@@ -33,12 +33,11 @@ def project_sandbox_image(project_root: Path) -> str:
     except FileNotFoundError:
         return project_image_name(project_root)
     toml_path = booley_dir_parts.BOOLEY_TOML.under(booley_dir)
-    if not toml_path.is_file():
-        return project_image_name(project_root)
     try:
-        with toml_path.open("rb") as handle:
-            data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
+        data = read_booley_toml(toml_path)
+    except (OSError, BooleyTomlError):
+        return project_image_name(project_root)
+    if data is None:
         return project_image_name(project_root)
     sandbox = as_dict(data.get("sandbox"), default={}) or {}
     return _selected_from_config(project_root, sandbox)
