@@ -183,5 +183,108 @@
       "message_source": "code",
       "threshold_by_doc": "ceil(0.8 x 40) = 32 (an unset --min-detected follows the number scored; the 3 candidates that do not build are replaced, and no candidate is left to replace them), which 35 detected reaches: PASS, exit 0; a FAIL or a label naming 80% of --count is a finding to record"
     }
+  },
+  "kinds": {
+    "derivation": "Written by hand from rtl/kinds.sv, rtl/kinds_top.sv and docs/user/FLOW-MUTATION.md, like the main oracle. Every Mutant was then applied by hand and checked in the Sandbox image (Icarus 13.0, Verilator 5.054): the baselines pass, every Mutant but the `MASK` drop fails `full` on both simulators, and the Verilator C++ of each Mutant was compared with the baseline's and with every other Mutant's (see RUNBOOK.md, Hand-checked simulator behavior).",
+    "targets": {"icarus": "kinds_icarus", "verilator": "kinds_verilator"},
+    "default_scope": ["rtl/kinds_top.sv", "rtl/kinds.sv"],
+    "unmutated": [
+      {"path": "tb/kinds_tb.sv", "tag": "tb", "rule": "default scope skips testbench files"}
+    ],
+    "operators": {
+      "relational": {
+        "count": 0,
+        "candidates": []
+      },
+      "arithmetic-logical": {
+        "count": 15,
+        "candidates": [
+          {"file": "rtl/kinds.sv", "line": 32, "site": "~m", "replacement": "(m)", "rule": "arithmetic-logical: removes a unary `~` (`~a` -> `(a)`)"},
+          {"file": "rtl/kinds.sv", "line": 33, "site": "-s", "replacement": "(s)", "rule": "arithmetic-logical: removes a unary `-`"},
+          {"file": "rtl/kinds.sv", "line": 34, "site": "!m", "replacement": "((m) != 0)", "rule": "arithmetic-logical: removes a unary `!`; `!x` becomes `x != 0` (`!b` -> `((b) != 0)`); not a whole `if` or `?:` condition"},
+          {"file": "rtl/kinds.sv", "line": 35, "site": "^m", "replacement": "(|(m))", "rule": "arithmetic-logical: reduction swap, `^` becomes `|`"},
+          {"file": "rtl/kinds.sv", "line": 36, "site": "~&m", "replacement": "(&(m))", "rule": "arithmetic-logical: a reduction `~&` loses its `~` (`~^a` -> `(^(a))`)"},
+          {"file": "rtl/kinds.sv", "line": 37, "site": "||", "replacement": "&&", "rule": "arithmetic-logical: swaps a logical operator"},
+          {"file": "rtl/kinds.sv", "line": 37, "site": "p", "replacement": "1'b0", "rule": "arithmetic-logical: drops one operand of `||` by putting the operator's identity there (`1'b0`, code: the doc names the identity of `&&` and `&` only)"},
+          {"file": "rtl/kinds.sv", "line": 37, "site": "c", "replacement": "1'b0", "rule": "arithmetic-logical: drops the other operand of `||` the same way"},
+          {"file": "rtl/kinds.sv", "line": 38, "site": ">>>", "replacement": ">>", "rule": "arithmetic-logical: exchanges `>>>` and `>>` where the shifted operand is signed (`s >>> 1` -> `s >> 1`)"},
+          {"file": "rtl/kinds.sv", "line": 38, "site": ">>>", "replacement": "<<<", "rule": "arithmetic-logical: swaps a shift operator (code: the doc gives no swap table)"},
+          {"file": "rtl/kinds.sv", "line": 39, "site": "$signed", "replacement": "$unsigned", "rule": "arithmetic-logical: turns a signed cast into an unsigned one (`$signed(x)` -> `$unsigned(x)`)"},
+          {"file": "rtl/kinds.sv", "line": 46, "site": "&", "replacement": "|", "rule": "arithmetic-logical: `a & b` -> `a | b`"},
+          {"file": "rtl/kinds.sv", "line": 46, "site": "m", "replacement": "((m) | ~(m))", "rule": "arithmetic-logical: drops one operand of `&` by putting all ones there (`a & b` -> `((a) | ~(a)) & b`)"},
+          {"file": "rtl/kinds.sv", "line": 46, "site": "MASK", "replacement": "((MASK) | ~(MASK))", "rule": "arithmetic-logical: drops the other operand of `&`; equivalent, because `m & 4'hF` is `m`"},
+          {"file": "rtl/kinds_top.sv", "line": 26, "site": "~k", "replacement": "(k)", "rule": "arithmetic-logical: removes a unary `~`; mutations reach the expressions in the port connections of module instances"}
+        ]
+      },
+      "condition": {
+        "count": 0,
+        "candidates": []
+      },
+      "constant": {
+        "count": 4,
+        "candidates": [
+          {"file": "rtl/kinds.sv", "line": 30, "site": "6", "replacement": "7", "rule": "constant: changes a literal in the initializer of a module-level variable; lowest bit flipped (`4'd6` -> `4'd7`; plus one gives the same value, so it is one Mutant)"},
+          {"file": "rtl/kinds.sv", "line": 30, "site": "6", "replacement": "5", "rule": "constant: the same initializer minus one (`4'd6` -> `4'd5`)"},
+          {"file": "rtl/kinds.sv", "line": 40, "site": "DONE", "replacement": "RUN", "rule": "constant: replaces an enum member with the previous member of its enum"},
+          {"file": "rtl/kinds.sv", "line": 40, "site": "DONE", "replacement": "IDLE", "rule": "constant: replaces an enum member with the next member, wrapping around: `DONE` is last, so the next is `IDLE`"}
+        ]
+      },
+      "bit-select": {
+        "count": 1,
+        "candidates": [
+          {"file": "rtl/kinds.sv", "line": 41, "site": "m, k", "replacement": "k, m", "rule": "bit-select: swaps two neighbouring operands of a concatenation (`{hi, lo}` -> `{lo, hi}`; site: the two operands, code)"}
+        ]
+      },
+      "deletion": {
+        "count": 14,
+        "candidates": [
+          {"file": "rtl/kinds.sv", "line": 32, "site": "assign inv = ~m;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 33, "site": "assign neg = -s;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 34, "site": "assign nz = !m;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 35, "site": "assign par = ^m;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 36, "site": "assign nall = ~&m;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 37, "site": "assign either = p || c;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 38, "site": "assign sra = s >>> n;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 39, "site": "assign ext = $signed(m);", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 40, "site": "assign mode = DONE;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 41, "site": "assign cat = {m, k};", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 43, "site": "assign dup = {m, m};", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 46, "site": "assign masked = m & MASK;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 47, "site": "assign seeded = seed;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"},
+          {"file": "rtl/kinds.sv", "line": 49, "site": "assign tog = p + c;", "replacement": "/* deleted */", "rule": "deletion: removes one assignment"}
+        ]
+      }
+    },
+    "decoys": [
+      {"file": "rtl/kinds.sv", "line": 28, "text": "IDLE, RUN, DONE", "never": "*", "reason": "an enum declaration is not a reference to a member"},
+      {"file": "rtl/kinds.sv", "line": 29, "text": "4'hF", "never": "*", "reason": "parameter default"},
+      {"file": "rtl/kinds.sv", "line": 30, "text": "logic [3:0] seed = 4'd6;", "never": "/* deleted */", "reason": "deletion removes a net initializer; `seed` is a variable, whose initializer only `constant` changes"},
+      {"file": "rtl/kinds.sv", "line": 43, "text": "m, m", "never": "m, m", "reason": "a concatenation swap skips equal neighbours (the line's deletion is a candidate)"},
+      {"file": "rtl/kinds.sv", "line": 49, "text": "+", "never": "-", "reason": "`+` and `-` are not swapped where both give the same result at the expression's width: one bit wide, `p + c` equals `p - c`"},
+      {"file": "rtl/kinds_top.sv", "line": 26, "text": "1:0", "never": "2:1", "reason": "every bit-select move in a connection is skipped, and `.m(m)` is a bare-name connection; the `~k` connection on this line is a candidate"}
+    ],
+    "outcomes": {
+      "note": "Keys are `file:line:site->replacement`. `full` checks every output exhaustively, so every Mutant but the equivalent `MASK` drop fails it on both Targets. No Mutant hangs or fails to build.",
+      "equivalent": ["rtl/kinds.sv:46:MASK->((MASK) | ~(MASK))"],
+      "icarus": {
+        "survivors": ["rtl/kinds.sv:46:MASK->((MASK) | ~(MASK))"],
+        "equivalent_dropped": [],
+        "duplicate_pairs": []
+      },
+      "verilator": {
+        "survivors": [],
+        "equivalent_dropped": ["rtl/kinds.sv:46:MASK->((MASK) | ~(MASK))"],
+        "duplicate_pairs": [
+          ["rtl/kinds.sv:30:6->7", "rtl/kinds.sv:30:6->5"],
+          ["rtl/kinds.sv:40:DONE->RUN", "rtl/kinds.sv:40:DONE->IDLE"]
+        ],
+        "note": "Checked on Verilator 5.054. Verilator folds the constant `seeded` and `mode` into the testbench's checks, so both Mutants of each pair build the same C++: the one picked later is recorded in `duplicate_dropped` against the other, and which one is seed-dependent. The other 30 build C++ different from the baseline's and from each other's. Read the Verilator version from the manifest; another version may drop different Mutants, which is something to confirm by hand, not a certain bug."
+      }
+    },
+    "totals": {
+      "candidates": 34,
+      "icarus_exhaustive": {"command_count": 34, "scored": 34, "detected": 33, "detected_by_timeout": 0, "not_detected": 1, "does_not_build": 0, "threshold": 28, "verdict": "PASS", "exit": 0, "equivalent_note": true},
+      "verilator_exhaustive": {"command_count": 34, "scored": 31, "detected": 31, "detected_by_timeout": 0, "not_detected": 0, "does_not_build": 0, "threshold": 25, "verdict": "PASS", "exit": 0, "equivalent_note": false, "shortfall": "only 31 Mutants could be scored (34 requested)"}
+    }
   }
 }
