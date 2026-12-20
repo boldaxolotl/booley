@@ -59,11 +59,11 @@ _EXTERNAL_AND_FENCED = (
             id="shipped-docs-become-sibling-links",
         ),
         pytest.param(
-            "[Setup](SETUP.md#first) [roadmap](../internals/ROADMAP.md) "
+            "[Setup](SETUP.md#first) [gateway](../internals/GATEWAY.md) "
             "[doctor](https://booley.dev/docs/doctor/#checks) "
             "[Windows support](FEATURES.md#windows-support) "
             '[`[models]`](SPECIALISTS.md "Specialists") done',
-            f"Setup {MARKER} roadmap {MARKER} doctor {MARKER} "
+            f"Setup {MARKER} gateway {MARKER} doctor {MARKER} "
             f"Windows support {MARKER} `[models]` {MARKER} done",
             id="unshipped-docs-become-marked-plain-text",
         ),
@@ -85,6 +85,7 @@ def test_render_rewrites_links(text: str, expected: str) -> None:
     ("text", "fragment"),
     [
         ("[x](NEW.md)", "docs/user/NEW.md"),
+        ("[x](../internals/ROADMAP.md)", "docs/internals/ROADMAP.md"),
         ("[x](https://booley.dev/docs/nope/)", "not a user doc"),
         ("[x](https://booley.dev/blog/)", "not a user doc"),
         (

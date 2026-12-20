@@ -2212,29 +2212,35 @@ fn total_miss_query_exits_2() {
 }
 
 #[test]
-fn total_miss_stats_json_keeps_envelope() {
+fn total_miss_json_keeps_envelope() {
     // JSON consumers (booley's coverage_analyst) still get a parseable empty
     // envelope on stdout; the exit code carries the failure.
     let bwave = build_bwave("test_wide_signals.vcd", "total_miss_json");
     let bp = bwave.to_string_lossy().to_string();
-    let (stdout, stderr, code) = run(&["stats", &bp, "-s", "no_such_signal", "--format", "json"]);
+    let runs = [("stats", &[][..]), ("value", &["--at", "1"][..])].map(|(command, extra)| {
+        let mut args = vec![command, &bp, "-s", "no_such_signal", "--format", "json"];
+        args.extend_from_slice(extra);
+        (command, run(&args))
+    });
     let _ = std::fs::remove_file(&bwave);
-    assert_eq!(code, 2, "stderr: {}", stderr);
-    assert!(
-        stdout.contains("\"command\": \"stats\""),
-        "stdout: {}",
-        stdout
-    );
-    assert!(
-        stdout.contains("no signals match"),
-        "warning must ride in the envelope: {}",
-        stdout
-    );
-    assert!(
-        stderr.contains("ERROR: no signals match"),
-        "stderr: {}",
-        stderr
-    );
+    for (command, (stdout, stderr, code)) in runs {
+        assert_eq!(code, 2, "stderr: {}", stderr);
+        assert!(
+            stdout.contains(&format!("\"command\": \"{command}\"")),
+            "stdout: {}",
+            stdout
+        );
+        assert!(
+            stdout.contains("no signals match"),
+            "warning must ride in the envelope: {}",
+            stdout
+        );
+        assert!(
+            stderr.contains("ERROR: no signals match"),
+            "stderr: {}",
+            stderr
+        );
+    }
 }
 
 #[test]

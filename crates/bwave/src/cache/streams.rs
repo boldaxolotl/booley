@@ -273,7 +273,23 @@ pub(crate) fn select_streams<'a>(
     patterns: &[String],
     report: bool,
 ) -> StreamSelection<'a> {
-    let selection = cache.select_signals_with_names(patterns, bank.names(), report);
+    let mut diagnostics = Diagnostics::default();
+    let result = resolve_streams(cache, bank, patterns, &mut diagnostics);
+    if report {
+        // Selection lines are all shown in both modes.
+        diagnostics.print(false);
+    }
+    result.unwrap_or_else(|error| exit_with(&error))
+}
+
+/// `select_streams` without I/O: its lines go to `diagnostics`.
+pub(super) fn resolve_streams<'a>(
+    cache: &'a ColumnCache,
+    bank: &'a VirtualBank,
+    patterns: &[String],
+    diagnostics: &mut Diagnostics,
+) -> Result<StreamSelection<'a>, QueryError> {
+    let selection = cache.select_signals(patterns, bank.names(), diagnostics)?;
     let mut streams = Vec::with_capacity(selection.stored.len() + selection.extra.len());
     streams.extend(
         selection
@@ -287,10 +303,10 @@ pub(crate) fn select_streams<'a>(
             .into_iter()
             .map(|idx| SignalStream::virtual_signal(cache, bank, idx)),
     );
-    StreamSelection {
+    Ok(StreamSelection {
         streams,
         warnings: selection.warnings,
-    }
+    })
 }
 
 pub(crate) fn select_target_streams<'a>(
@@ -338,11 +354,24 @@ pub(super) fn build_radix_map_for_streams(
     streams: &[SignalStream<'_>],
     cfg: &ExtractConfig,
 ) -> (HashMap<usize, Radix>, Vec<String>) {
+    let mut diagnostics = Diagnostics::default();
+    let resolved = resolve_stream_radix_map(cache, streams, cfg, &mut diagnostics);
+    diagnostics.print(cfg.json_format);
+    resolved
+}
+
+/// `resolve_radix_map` over the stored signals among `streams`.
+pub(super) fn resolve_stream_radix_map(
+    cache: &ColumnCache,
+    streams: &[SignalStream<'_>],
+    cfg: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
+) -> (HashMap<usize, Radix>, Vec<String>) {
     let stored: Vec<usize> = streams
         .iter()
         .filter_map(SignalStream::stored_index)
         .collect();
-    build_radix_map(cache, &stored, cfg)
+    resolve_radix_map(cache, &stored, cfg, diagnostics)
 }
 
 pub(super) fn prefetch_streams(cache: &ColumnCache, streams: &[SignalStream<'_>], tick_max: u64) {
@@ -413,18 +442,6 @@ pub(crate) fn value_in_window<'a>(
     } else {
         &transitions[end - 1].1
     }
-}
-
-/// `resolve_radix_map` with its collision lines printed to stderr.
-pub(super) fn build_radix_map(
-    cache: &ColumnCache,
-    matched: &[usize],
-    cfg: &ExtractConfig,
-) -> (HashMap<usize, Radix>, Vec<String>) {
-    let mut diagnostics = Diagnostics::default();
-    let resolved = resolve_radix_map(cache, matched, cfg, &mut diagnostics);
-    diagnostics.print(cfg.json_format);
-    resolved
 }
 
 /// Build a radix map: signal_index → Radix, from cfg.signal_radixes.

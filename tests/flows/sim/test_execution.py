@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from booley.flows.sim.execution import InvalidSimulationRequestError, NamedTests, SimulationOptions
+from booley.flows.sim.execution import SimulationOptions
+from booley.flows.sim.execution.contract import InvalidSimulationRequestError, NamedTests
 
 
 @pytest.mark.parametrize("names", [(), ("reset", "reset"), ("",)])

@@ -48,8 +48,7 @@ def _inline_refs(node: Any, definitions: dict[str, Any]) -> Any:
     mapping = cast("dict[str, Any]", node)
     if "$ref" in mapping:
         name = str(mapping["$ref"]).rsplit("/", 1)[-1]
-        rest = {key: value for key, value in mapping.items() if key != "$ref"}
-        return _inline_refs({**definitions[name], **rest}, definitions)
+        return _inline_refs(definitions[name], definitions)
     return {key: _inline_refs(value, definitions) for key, value in mapping.items()}
 
 

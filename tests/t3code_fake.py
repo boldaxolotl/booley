@@ -39,12 +39,15 @@ class T3CodeFake:
     volume: Path | None = None  # this host's stand-in for the T3 state volume
     environment_id: str | None = None  # None: the listener on the port is not T3 Code
     replaced_records: list[bytes] = field(default_factory=list)
-    add_replies: list[tuple[int, str] | OSError] = field(default_factory=list)
+    add_replies: list[tuple[int, str] | tuple[int, str, str] | OSError] = field(
+        default_factory=list
+    )
     spawn_error: OSError | None = None
     check_reply: tuple[int, str] | OSError = (0, "")
     checked: list[list[str]] = field(default_factory=list)
     served: list[list[str]] = field(default_factory=list)
     added: list[list[str]] = field(default_factory=list)
+    add_timeouts: list[float] = field(default_factory=list)
     paired: list[list[str]] = field(default_factory=list)
     projects: dict[str, str] = field(default_factory=dict)
     renamed: list[list[str]] = field(default_factory=list)
@@ -91,7 +94,7 @@ class T3CodeFake:
         self.sinks += [s.name for s in (kwargs["stdout"], kwargs["stderr"]) if hasattr(s, "name")]
         return SimpleNamespace(poll=lambda: None)
 
-    def run(self, cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def run(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if cmd[1:3] == ["auth", "pairing"]:
             self.paired.append(cmd)
             url = f"{cmd[cmd.index('--base-url') + 1]}/pair#token={TOKEN}-{len(self.paired)}"
@@ -104,13 +107,14 @@ class T3CodeFake:
         if cmd[1:3] == ["project", "rename"]:
             return self._rename(cmd)
         self.added.append(cmd)
+        self.add_timeouts.append(kwargs["timeout"])
         if not self.running:  # `t3 project add` talks to a running server
             return subprocess.CompletedProcess(cmd, 78, "no server", "")
         reply = self.add_replies.pop(0) if self.add_replies else self._add(cmd)
         if isinstance(reply, OSError):
             raise reply
-        code, out = reply
-        return subprocess.CompletedProcess(cmd, code, out, "")
+        code, out, *err = reply  # (exit, stdout) or (exit, stdout, stderr)
+        return subprocess.CompletedProcess(cmd, code, out, "".join(err))
 
     def _add(self, cmd: list[str]) -> tuple[int, str]:
         root = cmd[-1]
@@ -139,7 +143,7 @@ def serve_t3_code(
     running: bool = False,
     real_probes: bool = False,
     volume: Path | None = None,
-    add_replies: list[tuple[int, str] | OSError] | None = None,
+    add_replies: list[tuple[int, str] | tuple[int, str, str] | OSError] | None = None,
     check_reply: tuple[int, str] | OSError = (0, ""),
     projects: dict[str, str] | None = None,
     rename_reply: tuple[int, str] | OSError | None = None,
@@ -186,6 +190,19 @@ def serve_t3_code(
     monkeypatch.setattr(incontainer_setup, "subprocess", process)
     _route_preview_browser(monkeypatch, fake)
     return fake
+
+
+def step_t3_clock(monkeypatch: pytest.MonkeyPatch, *, overrun: float) -> list[float]:
+    """Make `incontainer_setup`'s clock advance only when it sleeps; return `[now]`.
+
+    A real sleep wakes a little late, so each sleep lasts *overrun* longer than asked.
+    """
+    now = [0.0]
+    clock = SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda s: now.append(now.pop() + s + overrun)
+    )
+    monkeypatch.setattr(incontainer_setup, "time", clock)  # boundary: the clock
+    return now
 
 
 def _route_preview_browser(monkeypatch: pytest.MonkeyPatch, fake: T3CodeFake) -> None:

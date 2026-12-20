@@ -3,6 +3,22 @@
 Built-in endpoints come from the static ``BUILTIN_ENDPOINTS`` table. Project
 endpoint metadata is read from source via AST parsing (no imports). Applies
 endpoint enablement and returns metadata for prompt construction.
+
+Built-ins come from the table without reading or importing their classes; a
+test compares each entry with its class. Project endpoints are
+``config/mcp_tools/*.py`` in the selected Booley Directory, listed after the
+built-ins. They are read with ``ast`` and never imported. Files whose name
+starts with ``_`` and the ``SKIP_MODULES`` names are skipped. A file registers
+the first class with a direct base named ``BooleyFlow``, ``Specialist``, or
+``McpTool`` (or a built-in Flow base) and literal ``name`` and ``description``
+strings; a class that reaches those bases only through a base of your own is
+not found. The protocol utilities (``booley_status`` and the like) are not
+endpoints: ``UTILITY_TOOLS`` names them with their Pydantic input models, and
+``booley.mcp.catalog`` decides which are visible. The MCP server evaluates
+discovery and visibility once at startup, and ``ensure_unique_names`` refuses two enabled
+endpoints of one name, so a custom endpoint that reuses a built-in name blocks
+server startup until it is renamed and the server restarts. A
+``[specialists.<name>]`` table that names no discovered Specialist is rejected.
 """
 
 from __future__ import annotations

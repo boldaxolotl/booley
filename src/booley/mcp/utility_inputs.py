@@ -22,7 +22,7 @@ from booley.targets.domain import TargetAwareFlow
 
 _CONTRACT = COVERAGE_POINT_QUERY_CONTRACT
 _CLOSED = ConfigDict(extra="forbid")
-# Pydantic omits an empty ``required`` list; these tools have always exposed it.
+# Pydantic omits an empty ``required`` list; ``booley_poll`` has always exposed it.
 _NONE_REQUIRED = ConfigDict(extra="forbid", json_schema_extra={"required": []})
 
 

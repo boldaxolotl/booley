@@ -727,6 +727,28 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("list", &[], 0),
         ("list", &["--format", "json"], 0),
         ("list", &["-s", "[oops"], 101),
+        // The `value` scope line and total-miss error are dropped; its other
+        // errors are not.
+        ("value", &["-s", "data", "--at", "1t", "--async"], 0),
+        ("value", &["-s", "data", "--at", "99t", "--async"], 101),
+        (
+            "value",
+            &["-s", "nomatch", "--at", "1t", "--async", "--format", "json"],
+            2,
+        ),
+        (
+            "value",
+            &[
+                "-s",
+                "data",
+                "--at",
+                "1t",
+                "--async",
+                "--virtual",
+                "v=nosuch",
+            ],
+            101,
+        ),
         // `data` never rises here; `clk` rises at 5, 15, 25.
         ("distance", &["clk", "rising", "--async"], 0),
         (

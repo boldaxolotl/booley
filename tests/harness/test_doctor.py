@@ -5506,7 +5506,7 @@ def test_doctor_config_migration_relocates_configured_waiver_directory(
     tmp_path, monkeypatch, case
 ):
     """Doctor relocates or flags configured project_data_repository waiver directories."""
-    from booley.flows.sim.coverage_flow_context import coverage_project_context
+    from booley.flows.sim.coverage_invocation import coverage_project_context
     from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots, load_approved_waiver_set
 
     root = _layout_project(tmp_path, monkeypatch)

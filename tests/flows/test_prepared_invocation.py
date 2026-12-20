@@ -126,7 +126,7 @@ def test_prepared_invocation_kind_drives_lifecycle(
     runtime = session_runtime
     from booley.flows.base import TargetSelectionInvocation
     from booley.flows.prepared_invocation import OrdinaryRunInvocation
-    from booley.flows.sim.record_invocation import SimulationRecordInvocation
+    from booley.flows.sim.flow import SimulationRecordInvocation
 
     expected_type = {
         "ordinary": OrdinaryRunInvocation,

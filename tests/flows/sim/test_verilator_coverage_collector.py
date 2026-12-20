@@ -1138,7 +1138,7 @@ def test_build_failure_reports_elaboration_truth_for_every_selected_test(tmp_pat
         "blocked_by_build",
         "blocked_by_build",
     ]
-    from booley.flows.sim.coverage_acceptance import coverage_run_grade
+    from booley.flows.sim.coverage_transaction import coverage_run_grade
 
     assert [coverage_run_grade(run) for run in result.runs] == ["error", "error"]
     assert "Hint:" not in result.findings[0].message
