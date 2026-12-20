@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -41,6 +42,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import (
     _session_ops,
     issuance_invalidation,
+    runtime_attachment,
     sandbox_up,
     session_argv,
     session_refresh,
@@ -2913,6 +2915,44 @@ class TestRunProjectCommand:
 
         with pytest.raises(sr.SessionError, match=r"could not attach.*docker disappeared"):
             sr.run_project_command(workspace, self.COMMAND)
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+    @pytest.mark.parametrize(
+        ("signum_name", "exit_code", "tree_terminal", "status_name"),
+        [
+            pytest.param("SIGINT", 130, True, "SIGINT", id="unhandled-sigint"),
+            pytest.param("SIGTERM", 143, True, "SIGTERM", id="unhandled-sigterm"),
+            pytest.param("SIGINT", 0, True, None, id="handled-sigint-exits-zero"),
+            pytest.param("SIGTERM", 143, False, None, id="unfinished-cleanup-exits"),
+        ],
+    )
+    def test_forwarded_signal_the_command_did_not_handle_ends_the_process_by_it(
+        self,
+        workspace: Path,
+        attached: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        signum_name: str,
+        exit_code: int,
+        tree_terminal: bool,
+        status_name: str | None,
+    ) -> None:
+        _running_headless(attached.docker, workspace)
+        state = "terminal" if tree_terminal else "unrecoverable"
+        result = runtime_attachment.ExecutionResult(
+            exit_code, state, tree_terminal, "cancelled", getattr(signal, signum_name)
+        )
+        attach_commands(monkeypatch, result=result)
+
+        pid = os.fork()
+        if pid == 0:  # the `session enter` process: its parent observes how it ends
+            try:
+                os._exit(sr.run_project_command(workspace, self.COMMAND, tty=False))
+            finally:
+                os._exit(99)
+        _, status = os.waitpid(pid, 0)
+
+        expected = exit_code if status_name is None else -getattr(signal, status_name)
+        assert os.waitstatus_to_exitcode(status) == expected
 
     @pytest.mark.parametrize(
         ("command", "warns"),

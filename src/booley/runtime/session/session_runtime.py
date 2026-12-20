@@ -562,7 +562,7 @@ def run_project_command(
         selected, command_env = _select_or_start_project_runtime(workspace)
     _warn_on_mangled_args(command)
     try:
-        return runtime_attachment.run_command(
+        result = runtime_attachment.run_command(
             workspace,
             selected.container_id,
             list(command),
@@ -570,11 +570,12 @@ def run_project_command(
             env=command_env,
             cwd=cwd,
             sandbox_name=selected.name,
-        ).exit_code
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise SessionError(
             f"could not attach to Sandbox {selected.container_id!r}: {exc}"
         ) from exc
+    return runtime_attachment.exit_like_command(result)
 
 
 def enter(
@@ -584,7 +585,8 @@ def enter(
 
     With no *command*, opens an interactive login shell. Starts the container
     first if it exists but is stopped, so this is the one entry point a script
-    needs.
+    needs. A forwarded host signal the command did not handle ends this process
+    by that signal.
     """
     return run_project_command(workspace, command or ["/bin/bash", "-l"], tty=tty, cwd=cwd)
 

@@ -153,10 +153,11 @@ def test_host_signal_cancels_command_keeping_its_exit_status(
     interrupter.join(timeout=hang_guard_s())
 
     assert ready.exists()
-    assert (result.exit_code, result.terminal_cause, result.tree_terminal) == (
+    assert (result.exit_code, result.terminal_cause, result.tree_terminal, result.host_signal) == (
         exit_code,
         "cancelled",
         True,
+        signum,
     )
 
 
@@ -556,7 +557,9 @@ def test_terminal_ctrl_c_hitting_transport_still_cancels_cleanly(
         stop.set()
         interrupter.join(timeout=hang_guard_s())
 
-    assert result == runtime_attachment.ExecutionResult(0, "terminal", True, "cancelled")
+    assert result == runtime_attachment.ExecutionResult(
+        0, "terminal", True, "cancelled", signal.SIGINT
+    )
     assert caplog.records == []
     executions = project / ".booley" / "common" / ".runtime" / "executions"
     assert list(executions.glob("*/attachment-heartbeat")) == []
@@ -608,7 +611,7 @@ def test_sigint_before_supervisor_starts_cancels_without_recovery_timeout(
         interrupter.join(timeout=hang_guard_s())
 
     assert result == runtime_attachment.ExecutionResult(
-        128 + signal.SIGINT, "terminal", True, "cancelled"
+        128 + signal.SIGINT, "terminal", True, "cancelled", signal.SIGINT
     )
     assert time.monotonic() - t0 < runtime_attachment._RECOVERY_LIMIT_SECONDS / 2
     assert caplog.records == []
