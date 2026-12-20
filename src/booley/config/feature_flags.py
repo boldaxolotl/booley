@@ -8,7 +8,6 @@ enables one. ``feature_enabled`` is the one query every gate uses.
 
 from __future__ import annotations
 
-import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +17,7 @@ from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import BoundaryError, is_str_list, require_dict
 from booley.core.checkout_role import SourceCheckoutProjectError
-from booley.core.config_paths import resolve_toml
+from booley.core.config_paths import read_booley_toml, resolve_toml
 
 FEATURES_TABLE = "features"
 
@@ -94,12 +93,8 @@ def enabled_features(project_root: Path | None = None) -> frozenset[str]:
 
 def directory_features(directory: Path) -> frozenset[str]:
     """The flags the ``booley.toml`` of Booley Directory *directory* enables; none without one."""
-    try:
-        with resolve_toml(directory).open("rb") as handle:
-            data = tomllib.load(handle)
-    except FileNotFoundError:
-        return frozenset()
-    return parse_enabled_features(data)
+    data = read_booley_toml(resolve_toml(directory))
+    return frozenset() if data is None else parse_enabled_features(data)
 
 
 def readable_features(project_root: Path | None = None) -> frozenset[str]:
@@ -110,7 +105,7 @@ def readable_features(project_root: Path | None = None) -> frozenset[str]:
     """
     try:
         return enabled_features(project_root)
-    # FeatureConfigError and tomllib.TOMLDecodeError are ValueErrors; a pin error is a layout error.
+    # FeatureConfigError and BooleyTomlError are ValueErrors; a pin error is a layout error.
     except (BooleyLayoutError, OSError, ValueError):
         return frozenset()
 

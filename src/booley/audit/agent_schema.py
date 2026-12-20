@@ -98,7 +98,7 @@ def audit_models_table(data: Mapping[str, Any]) -> DiagnosticReport:
     except GatewayConfigError:
         return DiagnosticReport()  # the credential-policy check reports the bad gateway variable
     except BackendConfigError as exc:
-        if "agent" in data and _agent_section_fails(data):
+        if "agent" in data and not exc.in_models:
             return DiagnosticReport()  # the [agent] audit reports it
         fix = exc.fix or "pin each Specialist with a claude-* or gpt-* model ID"
         return DiagnosticReport.failure(str(exc), fix)
@@ -112,16 +112,3 @@ def audit_models_table(data: Mapping[str, Any]) -> DiagnosticReport:
     if settings.codex_effort is not None:
         findings.pass_(f"booley.toml [models] codex_effort: {settings.codex_effort}")
     return findings.report()
-
-
-def _agent_section_fails(data: Mapping[str, Any]) -> bool:
-    """Whether ``[agent]`` is invalid even without ``[models]``."""
-    try:
-        settings_from_data(
-            {k: v for k, v in data.items() if k != "models"}, lazy=False, keep_retired_auth=True
-        )
-    except BackendConfigError:
-        return True
-    except GatewayConfigError:
-        return False
-    return False

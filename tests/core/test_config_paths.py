@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.core import config_paths
 from booley.core.config_paths import main_repository_root
 
 
@@ -35,3 +36,24 @@ def test_main_checkout_and_plain_directory_have_no_main_root(tmp_path: Path) -> 
     assert main_repository_root(tmp_path) is None
     (tmp_path / ".git").mkdir()
     assert main_repository_root(tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    ("content", "line"),
+    [(b"[a]\n[a]\n", 2), (b"\xff\xfe", None)],
+    ids=["duplicate-table", "not-utf-8"],
+)
+def test_booley_toml_reader_reports_absent_and_malformed_documents(
+    tmp_path: Path, content: bytes, line: int | None
+) -> None:
+    path = tmp_path / "booley.toml"
+    assert config_paths.read_booley_toml(path) is None
+    assert config_paths.read_booley_toml(tmp_path) is None  # not a regular file
+
+    path.write_bytes(content)
+    with pytest.raises(config_paths.BooleyTomlError) as raised:
+        config_paths.read_booley_toml(path)
+    assert (raised.value.path, raised.value.line) == (path, line)
+
+    path.write_bytes(b'[project]\nname = "demo"\n')
+    assert config_paths.read_booley_toml(path) == {"project": {"name": "demo"}}
