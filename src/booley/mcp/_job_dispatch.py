@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from mcp.types import CallToolResult, TextContent
 
 from booley.core.boundary import BoundaryError, require_finite_number
+from booley.core.timefmt import rfc3339_from_datetime
 from booley.mcp import (
     _subprocess_runner,
     call_context,
@@ -293,7 +295,12 @@ def format_job_running_poll(
         f"a poll with no run_id covers only Jobs you started."
     )
     rec = job_record(run_id) or record
-    message = f"{_phase_for_job(run_id, rec)}: job {run_id} is still in progress. {advice}"
+    # The poll time keeps unchanged progress from reading as a stalled Job.
+    polled_at = rfc3339_from_datetime(datetime.now(UTC), microseconds=True)
+    message = (
+        f"{_phase_for_job(run_id, rec)}: job {run_id} is still in progress. "
+        f"Polled at {polled_at}. {advice}"
+    )
     progress = running_progress(run_id)
     if progress is None:
         return _with_execution_context(message, run_id, rec, is_flow=is_flow)
@@ -320,14 +327,13 @@ def running_progress(run_id: str) -> dict[str, Any] | None:
 
 
 def _running_handoff_content(text: str, run_id: str) -> CallToolResult:
-    """Running handoff text plus progress; an unreadable checkpoint is noted, not fatal."""
+    """Running handoff text only; an unreadable checkpoint is noted, not fatal."""
     try:
-        progress = running_progress(run_id)
+        # Read only so that an unreadable checkpoint is reported.
+        running_progress(run_id)
     except jobrec.JobRecordError as exc:
         return _subprocess_runner.text_result(f"{text}\nProgress unavailable: {exc}")
-    return _subprocess_runner.with_structured_report(
-        [TextContent(type="text", text=text)], progress
-    )
+    return _subprocess_runner.text_result(text)
 
 
 def _running_poll_content(
@@ -337,15 +343,13 @@ def _running_poll_content(
     record: jobrec.JobRecord | None = None,
     is_flow: bool | None = None,
 ) -> CallToolResult:
-    """Running poll card enriched with the latest durable matrix checkpoint."""
+    """Running poll card, text only, summarizing the latest durable checkpoint."""
     rec = job_record(run_id) or record
     owned = caller is None or rec is None or job_ownership.owns(rec, caller)
-    content = [
-        TextContent(
-            type="text", text=format_job_running_poll(run_id, owned, record=rec, is_flow=is_flow)
-        )
-    ]
-    return _subprocess_runner.with_structured_report(content, running_progress(run_id))
+    # No structuredContent: Claude Code would show only that and hide the next action.
+    return _subprocess_runner.text_result(
+        format_job_running_poll(run_id, owned, record=rec, is_flow=is_flow)
+    )
 
 
 class JobManager(JobLifecycle):
