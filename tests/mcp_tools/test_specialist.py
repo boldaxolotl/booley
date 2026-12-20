@@ -14,12 +14,8 @@ import pytest
 
 from booley.core.models import AgentCallParams
 from booley.mcp.base import EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
-from booley.runtime.agents import (
-    AgentAuthError,
-    AgentTimeoutError,
-    TransientAPIError,
-    UsageLimitError,
-)
+from booley.runtime.agents import AgentTimeoutError, TransientAPIError, UsageLimitError
+from booley.runtime.agents._policy import AgentAuthError
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.specialist import Specialist
 from tests.adapter_call_support import adapter_call
@@ -150,7 +146,7 @@ def per_cli_backends(monkeypatch):
     ``respond(params)`` replaces the default approving reply (it may raise).
     """
     from booley.core.models import AgentResult
-    from booley.runtime.agents import _config as agent_config
+    from booley.runtime.agents import _composition as agent_config
 
     built: list[tuple[str, str]] = []
     calls: list[tuple[str, AgentCallParams]] = []
@@ -516,7 +512,7 @@ def test_refused_model_raises_refusal_and_tries_no_other_model(
     tmp_path: Path, per_cli_backends, pinned: bool
 ) -> None:
     from booley.config.agent import AgentSettings
-    from booley.runtime.agents import model_unavailable_error
+    from booley.runtime.agents._policy import model_unavailable_error
 
     refused = "gpt-6-luna" if pinned else "gpt-built-in"  # no `[models]` key selects the latter
 
@@ -564,7 +560,7 @@ def _refusal_memory() -> dict:
     fixture setup, on a base that predates the list form.
     """
     try:
-        from booley.runtime.agents import _fallback as model_fallback
+        from booley.runtime.agents import _composition as model_fallback
     except ImportError:
         return {}
     # The module-global refusal memory has no public reset; each test must start it empty.
@@ -602,7 +598,7 @@ def _list_settings(models=_OPUS_THEN_LUNA, *, codex_effort: str | None = None):
 def _refuse_model(refused: str):
     """A backend reply that refuses *refused* as the real backends do, else approves."""
     from booley.core.models import AgentResult
-    from booley.runtime.agents import model_unavailable_error
+    from booley.runtime.agents._policy import model_unavailable_error
 
     def respond(params: AgentCallParams):
         if params.model == refused:

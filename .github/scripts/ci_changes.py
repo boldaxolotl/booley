@@ -167,7 +167,7 @@ _RELEASE_SENSITIVE_PREFIXES = (
     "src/booley/mcp/",
     "src/booley/runtime/",
     "src/booley/review/",
-    "src/booley/runtime/agents/_execution.py",
+    "src/booley/runtime/agents/_artifacts.py",
     "tests/runtime/test_agent_execution.py",
     "tests/eda/provisioning/",
     "tests/docker/",

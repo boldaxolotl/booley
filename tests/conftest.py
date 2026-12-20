@@ -652,7 +652,7 @@ def _fresh_agent_settings() -> Iterator[None]:
     earlier test in the same worker installed (a host-side ``booley doctor`` loads
     them) would decide a later test's Agent CLI.
     """
-    from booley.runtime.agents import set_backend_config
+    from booley.runtime.agents._composition import set_backend_config
 
     set_backend_config(None)
     yield
