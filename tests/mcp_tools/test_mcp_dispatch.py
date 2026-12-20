@@ -1590,10 +1590,11 @@ _LEGACY_SIM = ["python", "-m", "booley.flows.sim.flow", "--target", "a"]
 )
 def test_call_attaches_to_a_live_job_of_either_command_form(app, monkeypatch, recorded, arguments):
     calls = mcp_runner_fake.install(monkeypatch)
-    # Boundary patch: the process table. No /proc entry owns this PID, so the
-    # record's argv cannot be contradicted and the Job reads as live.
+    # No /proc entry owns this PID, so the record's argv cannot be contradicted
+    # and the Job reads as live.
     for module in (job_results, _job_dispatch):
-        monkeypatch.setattr(module, "is_pid_alive", lambda pid: pid == _FAKE_CHILD_PID)
+        alive = lambda pid: pid == _FAKE_CHILD_PID  # noqa: E731 — keeps the patch on one line
+        monkeypatch.setattr(module, "is_pid_alive", alive)  # boundary: process table
     _write_job("live-job", argv=recorded, pid=_FAKE_CHILD_PID)
 
     text = _text(asyncio.run(app("sim", arguments, None, None)))
