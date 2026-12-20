@@ -402,7 +402,7 @@ def _validate_mcp_passing_counts(value: dict[str, object]) -> int:
     _need(
         set(counts["execution"]) == {"completed"}
         and set(counts["functional"]) == {"pass"}
-        and "dirty" not in counts["assertions"],
+        and set(counts["assertions"]) <= {"clean", "not_observed"},
         "MCP passing counts contradict the grade",
     )
     return _mcp_observation_total(counts)

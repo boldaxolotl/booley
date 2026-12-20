@@ -637,6 +637,9 @@ def test_taxi_mcp_validator_binds_a_passing_stub(taxi, tmp_path: Path) -> None:
 
     for counts, message in (
         ({"functional": {"fail": 2}}, "contradict the grade"),
+        ({"execution": {"timeout": 2}}, "contradict the grade"),
+        ({"assertions": {"dirty": 2}}, "contradict the grade"),
+        ({"assertions": {"typo": 2}}, "contradict the grade"),
         ({"functional": {"pass": 1}}, "totals disagree"),
         (
             {key: {name: 3} for key, name in _PASSING_AXES.items()},
