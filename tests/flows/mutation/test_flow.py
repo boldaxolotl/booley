@@ -1519,6 +1519,73 @@ def test_a_run_that_ends_mid_sweep_keeps_its_mutant_logs_in_the_workspace(
     _assert_logs_kept_unpublished(tmp_path)
 
 
+def test_unpublished_logs_merge_into_a_log_folder_the_reset_could_not_remove(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        if index == 2:
+            raise subprocess.TimeoutExpired(["make"], 900)
+        return _fake_proc(rc=0)
+
+    logs = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign" / "mutant_logs"
+    logs.mkdir(parents=True)
+    (logs / "held.log").write_bytes(b"held open")
+    monkeypatch.setattr(MutationFlow, "_reset_mutant_logs", lambda self: None)
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    _patch_fake_simulation(monkeypatch, build=build)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=2, min_detected=0)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        endpoint.run_with_claims(CampaignClaims())
+
+    assert sorted(path.name for path in logs.iterdir()) == ["held.log", "mutant_1.log"]
+
+
+def test_logs_that_cannot_be_moved_stay_in_the_staging_folder(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        if index == 2:
+            raise subprocess.TimeoutExpired(["make"], 900)
+        return _fake_proc(rc=0)
+
+    def full_disk(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    _patch_fake_simulation(monkeypatch, build=build)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=2, min_detected=0)
+    monkeypatch.setattr("booley.flows.mutation.flow.shutil.move", full_disk)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        endpoint.run_with_claims(CampaignClaims())
+
+    [staging] = (tmp_path / "reports" / "mutation").glob("*/.campaign.tmp")
+    assert (staging / "baseline.log").is_file()
+    assert (staging / "mutant-logs" / "mutant_1.log").is_file()
+    assert "disk full" in caplog.text
+
+
+def test_a_baseline_build_failure_leaves_no_earlier_baseline_log(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _campaign(tmp_path, monkeypatch, count=1, min_detected=0, report_dir=False)
+    log = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign" / "baseline.log"
+    assert log.is_file()
+
+    _, result, _ = _campaign(
+        tmp_path,
+        monkeypatch,
+        count=1,
+        min_detected=0,
+        report_dir=False,
+        build=lambda index: _fake_proc(rc=2),
+    )
+
+    assert result.exit_code != EXIT_SUCCESS
+    assert not log.exists()
+
+
 @pytest.mark.parametrize("min_detected", [None, 3], ids=["default", "explicit"])
 def test_build_failure_cap_scores_the_kept_mutants(
     tmp_path: Path, monkeypatch, min_detected: int | None
@@ -2075,6 +2142,7 @@ def test_baseline_failure_result_names_each_failing_test(
 
     assert result.exit_code == EXIT_ERROR
     assert result.report_text.splitlines()[-1] == last_line
+    _assert_logs_kept_unpublished(tmp_path)
 
 
 def test_error_result_line_says_no_detail_for_a_blank_reason(tmp_path: Path, monkeypatch) -> None:

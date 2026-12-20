@@ -1517,18 +1517,31 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         return None if invocation_dir is None else invocation_dir / ".campaign.tmp"
 
     def _keep_unpublished_logs(self, staging: Path | None) -> None:
-        """Move an unpublished campaign's logs to the runtime workspace, best-effort."""
+        """Move an unpublished campaign's logs to the runtime workspace.
+
+        A failed move is logged and leaves the staging folder, the only complete copy.
+        """
         if staging is None or not staging.exists():
             return
-        with contextlib.suppress(OSError):
+        try:
             if (staging / "baseline.log").is_file():
                 make_directories(workspace.baseline_log_path().parent)
                 shutil.move(staging / "baseline.log", workspace.baseline_log_path())
-        with contextlib.suppress(OSError):
             if (staging / "mutant-logs").is_dir():
                 self._reset_mutant_logs()
-                make_directories(workspace.mutant_logs_dir().parent)
-                shutil.move(staging / "mutant-logs", workspace.mutant_logs_dir())
+                # Merge: a folder the reset could not remove must not nest this one.
+                shutil.copytree(
+                    staging / "mutant-logs", workspace.mutant_logs_dir(), dirs_exist_ok=True
+                )
+        except OSError as exc:
+            logger.warning(
+                "failed to move unpublished campaign logs from %s to %s: %s; keeping them in %s",
+                staging,
+                workspace.workspace_dir(),
+                exc,
+                staging,
+            )
+            return
         shutil.rmtree(staging, ignore_errors=True)
 
     def _campaign_outcome(self, plan: MutationRunPlan) -> EndpointOutcome:
