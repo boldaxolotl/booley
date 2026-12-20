@@ -96,15 +96,27 @@ def first_run(tmp_path_factory, monkeypatch):
         )
 
 
+def _agent_configs():
+    """The bytes of each Agent CLI config T3 Code's provider checks read; ``None`` when absent."""
+    home = reg.agent_home()
+    paths = (reg.claude_config_path, reg.claude_settings_path, reg.codex_config_path)
+    return tuple(p.read_bytes() if (p := where(home)).is_file() else None for where in paths)
+
+
 @pytest.fixture(autouse=True)
 def _t3_code_answers(monkeypatch):
     """No test here starts the real `t3` or `booley dashboard`: both already answer.
 
     The T3 Code fake replaces the port and descriptor probes and the `subprocess` that the
     MCP server launch fake drives, so only the T3 Code start tests install it, through `_t3_code`.
+    Returns what each stubbed T3 Code start found in the Agent CLI configs.
     """
-    monkeypatch.setattr(reg, "ensure_t3_server", lambda _root: "running")
+    found = []
+    monkeypatch.setattr(
+        reg, "ensure_t3_server", lambda _root: found.append(_agent_configs()) or "running"
+    )
     monkeypatch.setattr(reg, "ensure_dashboard_server", lambda _root: "running", raising=False)
+    return found
 
 
 _MIGRATING = "ServerOwnsDatabaseError"  # `t3 serve` still migrates its new database
@@ -1656,7 +1668,7 @@ def test_unreadable_claude_settings_refuses_a_gateway_start(first_run, monkeypat
     ids=["claude", "codex"],
 )
 def test_a_refused_registration_still_hides_the_gateway(
-    first_run, monkeypatch, capsys, where, broken
+    first_run, _t3_code_answers, monkeypatch, capsys, where, broken
 ):
     _gateway_start(monkeypatch, app="claude", record=_ISSUED_RECORD)
     path = where(first_run.home)
@@ -1667,6 +1679,36 @@ def test_a_refused_registration_still_hides_the_gateway(
 
     assert code == 1 and "registration refused" in err
     _assert_gateway_hidden(first_run.home)
+    # The Booley UI started once, after every registration and gateway step (#7953).
+    assert _t3_code_answers == [_agent_configs()]
+
+
+def test_an_auto_start_writes_or_drops_the_codex_gateway_before_t3_code(
+    first_run, _t3_code_answers, monkeypatch
+):
+    """T3 Code checks Codex's auth once, as it starts (#7953)."""
+    _gateway_start(monkeypatch, app="auto", record=None)
+    entry.main()
+    codex = reg.codex_config_path(first_run.home)
+    assert b"booley_gateway" in (_t3_code_answers[0][2] or b"")
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")  # `auto` now skips Codex
+    entry.main()
+
+    assert b"booley_gateway" not in codex.read_bytes()
+    assert _t3_code_answers[1:] == [_agent_configs()]
+
+
+def test_an_unexpected_registration_error_fails_the_start_before_t3_code(
+    first_run, _t3_code_answers, monkeypatch
+):
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
+    (first_run.home / ".agents").write_bytes(b"")  # a file where Codex's skills go
+
+    with pytest.raises(NotADirectoryError):
+        entry.main()
+
+    assert _t3_code_answers == []
 
 
 def test_handwritten_gateway_start_leaves_claude_settings_alone(first_run, monkeypatch):

@@ -630,7 +630,7 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
         model_calls.append(model)
         return developer_probe.ProbeUsage(1, 0, 1, 0.0)
 
-    monkeypatch.setattr(developer_probe, "probe_model_access", probe)
+    monkeypatch.setattr(developer_probe, "probe_model_access", probe)  # boundary: provider call
     run_doctor(tmp_path, deep=deep)
     output = capsys.readouterr().out
     assert ("run `booley doctor --deep`" in output) is not deep
@@ -2230,7 +2230,7 @@ _INFRA_STDERR = (
                 (Severity.FAIL, f"{_BAD_CASE} FALSE-PASSED (exit 0) on a known-bad design"),
             ],
             (),
-            ("{overlay_dir}", "verdict"),
+            ("{overlay_dir}", "verdict", "`file_type: user` entry with `copyto`"),
             ("QA-4", "QA-5", "stale artifact"),
         ),
         (
@@ -2558,7 +2558,9 @@ class TestDeveloperProbe:
                 raise errors[row]
             return developer_probe.ProbeUsage(1234, 1000, 56, 0.0031)
 
-        monkeypatch.setattr(developer_probe, "probe_model_access", probe)
+        monkeypatch.setattr(
+            developer_probe, "probe_model_access", probe
+        )  # boundary: provider call
 
         result = run_doctor(tmp_path, deep=True, record_clean=True)
 

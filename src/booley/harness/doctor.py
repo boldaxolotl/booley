@@ -980,11 +980,14 @@ def _check_slot_store_writable(_pass: Check, _fail: Fail) -> None:
 def _probe_runs_on_hidden_gateway(project: ProjectAudit) -> bool:
     """Whether the internal model's Agent CLI is Codex on the gateway, hidden from this session."""
     from booley.config.agent import BackendConfigError, load_agent_settings
+    from booley.runtime.agents import launch_settings
 
     if not doctor_agent_credentials.gateway_hidden_here():
         return False
     try:
-        settings = load_agent_settings(project.project_root, booley_dir=project.booley_dir)
+        settings = launch_settings(
+            load_agent_settings(project.project_root, booley_dir=project.booley_dir)
+        )
         cli = settings.cli_for_model_id(settings.internal_model())
     except (
         ValueError,
@@ -1092,6 +1095,7 @@ def _run_model_access_probes(
     """
     from booley.config.agent import SPECIALISTS, load_agent_settings
     from booley.harness import developer_probe
+    from booley.runtime.agents import launch_settings
 
     if internal_record is None:
         return
@@ -1100,7 +1104,9 @@ def _run_model_access_probes(
     ):
         reporter.skip_("Specialist model access probes skipped - the provider probe failed")
         return
-    settings = load_agent_settings(project.project_root, booley_dir=project.booley_dir)
+    settings = launch_settings(
+        load_agent_settings(project.project_root, booley_dir=project.booley_dir)
+    )
     probed_all = True
     # model -> verdict; one probe per model even when several [models] lists share it.
     verdicts: dict[str, _ModelProbe] = {}
@@ -2869,7 +2875,8 @@ def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str], overlay_dis
     if result.returncode == _TOOL_EXIT_PASS:
         return (
             f"check that the bad overlay under {overlay_display} "
-            "injects a defect the selected smoke Test catches; if the bad design did fail "
+            "injects a defect the selected smoke Test catches (a data file read at run time "
+            "must be a `file_type: user` entry with `copyto`); if the bad design did fail "
             "in the log, fix the Simulation Flow's verdict or sentinel configuration"
         )
     output = f"{result.stderr or ''}\n{result.stdout or ''}"

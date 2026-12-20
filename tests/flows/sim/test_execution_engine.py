@@ -1439,7 +1439,7 @@ def test_non_root_runtime_bad_overlay_reaches_design_failure(
     assert sibling.read_text(encoding="utf-8") == "unchanged\n"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Doctor runtime shadow requires symlinks")
+@pytest.mark.skipif(sys.platform == "win32", reason="the Run View requires symlinks")
 def test_build_tree_rtl_bad_overlay_reaches_design_failure_with_top_level_src(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
