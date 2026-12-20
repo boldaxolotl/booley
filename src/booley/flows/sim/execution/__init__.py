@@ -1,7 +1,7 @@
 """Deep Simulation execution interface.
 
-The package exports what other packages use (D42: Mutation Flow). Simulation
-imports its own modules directly.
+The package exports only the names that packages outside Simulation import:
+Mutation Flow (D42) and Doctor.
 """
 
 from booley.flows.sim.backends.cocotb_results import (

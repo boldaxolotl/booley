@@ -1,4 +1,7 @@
-"""Deep execution boundary for one selected Simulation Target."""
+"""Deep execution boundary for one selected Simulation Target.
+
+It also parses the simulation wrapper's telemetry lines.
+"""
 
 from __future__ import annotations
 

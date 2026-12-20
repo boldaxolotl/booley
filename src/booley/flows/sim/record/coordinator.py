@@ -1,4 +1,7 @@
-"""Serial durable coordinator behind the small Simulation Record seam."""
+"""Serial durable coordinator behind the small Simulation Record seam.
+
+It also owns the immutable acceptance facts it builds from Simulation Records.
+"""
 
 from __future__ import annotations
 

@@ -1,4 +1,8 @@
-"""One Target's ordered collection, evaluation and durable Coverage Record publication."""
+"""Coverage Record collection, evaluation and durable publication.
+
+Each Target's steps run in order. The module also builds the Test Run rows and
+grades of the collected runs, and tracks progress over one invocation's Targets.
+"""
 
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -45,6 +49,8 @@ class CoverageTargetOutcome:
 
 @dataclass
 class CoverageProgress:
+    """Observational progress for one sequential Coverage Record invocation."""
+
     invocation_dir: Path
     targets: tuple[str, ...]
     outcomes: list[CoverageTargetOutcome] = field(default_factory=list)

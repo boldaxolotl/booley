@@ -711,7 +711,7 @@ def test_simulation_record_package_exports_only_names_something_imports(
 def test_simulation_execution_package_exports_only_what_other_packages_import(
     production_source: SourceTreeAnalysis,
 ) -> None:
-    """D42 makes the package the interface other packages use: Simulation imports its modules."""
+    """D42 makes the package the interface other packages use; an export needs such a user."""
     imported = set(production_source.findings(_EXECUTION_PACKAGE_IMPORT_SCAN))
 
     assert sorted(set(execution.__all__) - imported) == []
