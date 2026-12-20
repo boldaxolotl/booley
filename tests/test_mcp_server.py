@@ -766,9 +766,6 @@ def test_bwave_definition_states_the_investigation_contract():
 
 class TestBooleyStatus:
     def test_status_mcp_tool_list_entry_is_appended(self, monkeypatch):
-        # Empties the B-Wave list so the listing shows only meta tools and Flows;
-        # the list is module data with no public setter or environment switch.
-        monkeypatch.setattr(catalog, "BWAVE_MCP_TOOLS", [])
         monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
         monkeypatch.delenv("BOOLEY_MCP_TOOLS", raising=False)
         monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
@@ -785,6 +782,7 @@ class TestBooleyStatus:
             "booley_report",
             "booley_status",
             "booley_targets",
+            "bwave",
             "sim",
         ]
 
