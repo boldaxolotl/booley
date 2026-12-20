@@ -97,7 +97,7 @@
 .wave-plot { min-width: 0; overflow: hidden; }
 #wave-canvas { display: block; width: 100%; cursor: grab; user-select: none; touch-action: none; }
 #wave-canvas[data-dragging="true"] { cursor: grabbing; }
-.wave-readout { grid-column: 1 / -1; display: flex; gap: 0.75rem; padding: 0.15rem 0.6rem; border-top: 1px solid var(--border); background: var(--card); color: var(--muted-foreground); font: 12px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
+.wave-readout { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 0.1rem 0.75rem; padding: 0.15rem 0.6rem; border-top: 1px solid var(--border); background: var(--card); color: var(--muted-foreground); font: 12px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
 
 .wave-main[data-picker-open="true"] { display: grid; grid-template-columns: minmax(13rem, 17rem) minmax(0, 1fr); gap: 0.6rem; align-items: start; }
 .wave-main[data-picker-open="true"] > :not(#wave-picker):not(#wave-view) { grid-column: 1 / -1; }
