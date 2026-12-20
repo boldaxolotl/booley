@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -67,6 +68,10 @@ _NATIVE_SYNTHESIS: dict[str, str | None] = {
     ),
     "syn.tcl": "synth_design -top top -part xc7a35t\n",
     "flow/synth.py": 'import subprocess\n\nsubprocess.run(["yosys", "-s", "syn.ys"])\n',
+    # Quoted arguments, and scripts that synthesize without naming their tool.
+    "flow/quoted.sh": """verilator --top-module "tb" -I'inc' +incdir+"a+b"\n""",
+    "flow/args.py": 'cmd = ["verilator", "-I", "rtl"]\n',
+    "syn.ys": "# synth later\nread_verilog rtl/top.sv; synth_xilinx\n",
 }
 
 # Files written after the commit: untracked ones count, ignored ones do not.
@@ -142,18 +147,32 @@ _CASES = {
     "native-synthesis": (
         _NATIVE_SYNTHESIS,
         _document(
+            include_dirs=[
+                {"dir": directory, "path": "flow/quoted.sh", "line": 1}
+                for directory in ("a", "b", "inc")
+            ],
             hdl_sources={".sv": 1},
             eda_tools=[
                 _tool("yosys", "Makefile", 2),
                 _tool("vivado", "Makefile", 3),
+                _tool("verilator", "flow/args.py", 1),
+                _tool("verilator", "flow/quoted.sh", 1),
                 _tool("yosys", "flow/synth.py", 3),
+                _tool("synth_design", "syn.tcl", 1),
+                _tool("synth_xilinx", "syn.ys", 2),
             ],
             native_synthesis=[
                 _tool("yosys", "Makefile", 2),
                 _tool("vivado", "Makefile", 3),
                 _tool("yosys", "flow/synth.py", 3),
+                _tool("synth_design", "syn.tcl", 1),
+                _tool("synth_xilinx", "syn.ys", 2),
             ],
-            toplevels=[_top("top", "-top", "Makefile", 2), _top("top", "-top", "syn.tcl", 1)],
+            toplevels=[
+                _top("top", "-top", "Makefile", 2),
+                _top("tb", "--top-module", "flow/quoted.sh", 1),
+                _top("top", "-top", "syn.tcl", 1),
+            ],
         ),
     ),
 }
@@ -303,6 +322,32 @@ def test_setup_scan_lists_an_unreadable_file_as_skipped(
     document = _scan(monkeypatch, capsys)
 
     assert document["skipped"] == [{"path": "a.mk", "bytes": 6}]
+    assert document["eda_tools"] == []
+
+
+def test_setup_scan_survives_files_changing_while_it_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    feature_flags,
+) -> None:
+    files: dict[str, str | None] = {"gone.mk": "yosys\n", "grown.mk": "yosys\n"}
+    _enabled_repository(tmp_path, monkeypatch, feature_flags, files)
+    real_open = Path.open
+
+    def changing_open(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if mode == "rb" and path.name == "gone.mk":
+            path.unlink()
+        if mode == "rb" and path.name == "grown.mk":
+            with real_open(path, "wb") as handle:
+                handle.write(b"#" * (2 * _OVERSIZE))
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", changing_open)
+
+    document = _scan(monkeypatch, capsys)
+
+    assert document["skipped"] == [{"path": "grown.mk", "bytes": _OVERSIZE}]
     assert document["eda_tools"] == []
 
 
