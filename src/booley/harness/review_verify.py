@@ -31,6 +31,7 @@ from booley.harness.review_support import (
     exported_commit,
     failure_text,
     key_of,
+    listed_paths,
     load_live_settings,
     load_reviews,
     publish_review_report,
@@ -273,9 +274,8 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         planned = plan_reviews(declared, frozenset(), checkout)
         _refuse_changed_declarations(discovery, planned, sha)
         rules_changed = review_rules_changes(project_root, sha, base_commit)
-        changed, _ = changed_paths(
-            changed_files(project_root, base_commit, sha), checkout, declared
-        )
+        changes = changed_files(project_root, base_commit, sha)
+        changed, _ = changed_paths(changes, checkout, declared)
         path = str(
             booley_dir_parts.REVIEW_RUNS.under(main)
             / discovery["commit"]
@@ -294,7 +294,7 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         reviews,
         keyed.message,
         rules_changed,
-        tuple(sorted(changed)),
+        listed_paths(changes, changed),
     )
     document = verify_document(facts)
     chain = _chain(history, discovery, document)
@@ -324,8 +324,8 @@ def _print_report(chain: list[dict[str, Any]], stored: Path, *, as_json: bool) -
 def review_status(project_root: Path, request: ReviewRequest) -> int:
     """Print whether ``<sha>`` is a Reviewed Commit; exit 0 when it is, 1 when it is not.
 
-    The commit's latest Review Run against the default Base decides and is named, with its
-    Review Report.
+    The commit's latest Review Run against the default Base decides. It is named, with its
+    Review Report, unless it reviewed nothing.
     """
     sha = resolve_commit(project_root, request.revision)
     main = BooleyPaths.for_checkout(project_root).common_dir

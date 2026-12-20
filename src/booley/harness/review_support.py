@@ -152,6 +152,16 @@ def changed_paths(
     return frozenset(changed), tuple(folders)
 
 
+def listed_paths(changes: ChangedFiles, changed: frozenset[str]) -> tuple[str, ...]:
+    """What a Review Run records as changed: *changed*, and what no review can read.
+
+    That is a deleted file, and a submodule whose changed files are unknown.
+    """
+    deleted = (file.path for file in changes.files if file.status == "D")
+    unknown = (sub.path for sub in changes.submodules if sub.files is None)
+    return tuple(sorted(changed.union(deleted, unknown)))
+
+
 def run_reviewer(reviewer: ReviewerSpecialist, argv: list[str]) -> EndpointOutcome:
     """Run *reviewer* with *argv* in this process and return its outcome.
 

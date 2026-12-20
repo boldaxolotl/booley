@@ -40,6 +40,7 @@ from booley.harness.review_support import (
     exported_commit,
     failure_text,
     key_of,
+    listed_paths,
     load_live_settings,
     load_reviews,
     publish_review_report,
@@ -208,9 +209,8 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
     with exported_commit(project_root, commit, main, run_id) as checkout:
         keyed = key_of(project_root, commit)
         declared = load_reviews(checkout, request.target)
-        changed, folders = changed_paths(
-            changed_files(project_root, base_commit, commit), checkout, declared
-        )
+        changes = changed_files(project_root, base_commit, commit)
+        changed, folders = changed_paths(changes, checkout, declared)
         under = _Commit(project_root, checkout, base_commit, commit, changed, folders)
         plans = plan_reviews(declared, changed, checkout)
         progress = ReviewProgress(sum(planned.needed for planned in plans))
@@ -222,7 +222,7 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
         rfc3339_from_datetime(datetime.now(UTC)),
         commit,
         base,
-        tuple(sorted(changed)),
+        listed_paths(changes, changed),
         results,
         keyed.message,
         rules_changed,

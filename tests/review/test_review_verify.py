@@ -701,7 +701,9 @@ def test_verify_regrade_updates_blocking_and_reports(
     }
     report = stored_markdown(root, child, stored)
     assert "## Re-grades" in report
-    assert "## Changed files no Declared Review covers\n\n- fw/fix.c\n" in report
+    assert "## Changed files no Declared Review covers\n\n" in report
+    uncovered = report.split("## Changed files no Declared Review covers\n\n", 1)[1]
+    assert uncovered.split("\n\n## ")[0].splitlines() == ["- fw/fix.c"]
     assert (
         f"`{fid}` rtl/a.sv:2 MAJOR → {new_severity} re-graded: {RESET}; "
         f"reason: {reason}; verify Review Run {stored['run_id']}"

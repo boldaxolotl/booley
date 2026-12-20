@@ -371,7 +371,7 @@ def test_a_submodule_with_unknown_changes_reviews_every_declared_file_under_it(
     assert review(monkeypatch, parent) == 0
 
     (run,) = stored_runs(parent, commit)
-    assert run["changed_files"] == ["sub/lib.v"]
+    assert run["changed_files"] == ["sub", "sub/lib.v"]
     assert len(agent.calls) >= 1
 
 
@@ -592,8 +592,15 @@ _UNTOUCHED = f"{_NONE_DECLARED} has a changed file since the Base"
             [".booley/config/reviews.toml", "rtl/a.sv"],
         ),
         ({"rtl/a.sv": A_V2, "fw/boot.c": "x\n"}, "Reviewed", ["fw/boot.c"]),
+        ({"fw/old.c": None}, _UNTOUCHED, ["fw/old.c"]),
     ],
-    ids=["no-reviews-toml", "uncovered-files", "reviews-toml-emptied", "one-review-passed"],
+    ids=[
+        "no-reviews-toml",
+        "uncovered-files",
+        "reviews-toml-emptied",
+        "one-review-passed",
+        "only-a-deletion",
+    ],
 )
 def test_only_a_run_that_reviewed_something_makes_a_reviewed_commit(
     tmp_path: Path,
@@ -602,7 +609,7 @@ def test_only_a_run_that_reviewed_something_makes_a_reviewed_commit(
     agent: ScriptedAgent,
     capsys: pytest.CaptureFixture[str],
     request: pytest.FixtureRequest,
-    changes: dict[str, str],
+    changes: dict[str, str | None],
     state: str,
     uncovered: list[str],
 ) -> None:
@@ -613,8 +620,14 @@ def test_only_a_run_that_reviewed_something_makes_a_reviewed_commit(
         git(root, "rm", "-q", ".booley/config/reviews.toml")
         git(root, "branch", "-f", "main", commit_all(root, "No reviews", staged_only=True))
     for name, text in changes.items():
-        write(root / name, text)
-    git(root, "add", "-f", *changes)
+        if text is None:  # deleted by the commit: put it on main first
+            write(root / name, "x\n")
+            git(root, "add", name)
+            git(root, "branch", "-f", "main", commit_all(root, "Old", staged_only=True))
+            git(root, "rm", "-q", name)
+        else:
+            write(root / name, text)
+            git(root, "add", "-f", name)
     sha = commit_all(root, "Change", staged_only=True)
     agent.answer({"issues": []})
 

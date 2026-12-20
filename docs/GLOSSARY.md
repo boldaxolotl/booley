@@ -423,9 +423,9 @@ _Avoid_: review kind, review type, Review Goal
 
 **Reviewed Commit**:
 A commit whose latest **Review Run** against the default **Base**, discovery or
-verify, ran at least one review, left no finding open at or above the Declared
-Reviews' threshold and had no failed review; a run that reviewed nothing never
-makes one, and an earlier run never decides. A **Review Run** is one stored
+verify, left no finding open at or above the Declared Reviews' threshold and had
+no failed review; a run that reviewed nothing never makes one, and an earlier
+run never decides. A **Review Run** is one stored
 run of its Declared Reviews:
 the discovery pass over changes since the **Base**, or the verify pass
 re-checking open findings. It is not reproducible, never gates CI, and is

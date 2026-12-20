@@ -86,7 +86,7 @@ class RunFacts:
     finished_at: str
     commit: str
     base: Base
-    changed_files: tuple[str, ...]
+    changed_files: tuple[str, ...]  # paths changed since the Base, deleted files included
     reviews: tuple[tuple[PlannedReview, ReviewResult], ...]
     message: str  # the commit message
     rules_changed: tuple[str, ...]  # review rules changed since the Base, as declared
@@ -274,7 +274,7 @@ class VerifyFacts:
     reviews: tuple[VerifiedReview, ...]
     message: str  # the commit message
     rules_changed: tuple[str, ...]  # review rules changed since the Base, as declared
-    changed_files: tuple[str, ...]  # reviewable files changed since the Base, up to ``commit``
+    changed_files: tuple[str, ...]  # paths changed since the Base, up to ``commit``
 
 
 def verify_document(facts: VerifyFacts) -> dict[str, Any]:
