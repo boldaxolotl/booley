@@ -998,6 +998,48 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
 
 _FINISHED = {"status": "done", "exit_code": 0}
 
+_PRE_SIM_COUNTS = {"pre_sim_total": 1, "pre_sim_current": 1, "pre_sim_preview_truncated": False}
+_SIM_STUB = {"grade": "pass", "simulation_record_id": "record-1"}
+_FULL_SIM = {
+    "flow": "sim",
+    "passed": True,
+    "detail": {
+        **_PRE_SIM_COUNTS,
+        "pre_sim_lines": ["PRE-SIM ok"],
+        "pre_sim_runs": [{"output": "ok"}],
+        "records": {"sim": {**_SIM_STUB, "observations": [{"test": "t"}]}},
+    },
+}
+
+
+@pytest.mark.parametrize("entry", ["sim", "booley_poll"])
+def test_sim_completion_sends_the_trimmed_report(app, monkeypatch, tmp_path, entry):
+    """The completion is trimmed; the report on disk stays whole."""
+    reports = tmp_path / "runtime" / "flow-reports"
+    stored = reports / "sim" / "1" / "report.json"
+
+    def store(run_id: str) -> None:
+        _write_report_files(reports, {"sim/1/report.json": {**_FULL_SIM, "run_id": run_id}})
+
+    async def child(_cmd, *, env, **_kwargs):
+        store(env["BOOLEY_RUN_ID"])
+        return (0, "DONE", "", False)
+
+    if entry == "sim":
+        monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+        mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
+        payload = mcp_runner_fake.call(app, "sim", {"target": "sim"})
+    else:
+        _write_job("sim-i", **_FINISHED)
+        store("sim-i")
+        payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-i"})
+
+    assert payload.structured_content["reports"][0]["detail"] == {
+        **_PRE_SIM_COUNTS,
+        "records": {"sim": _SIM_STUB},
+    }
+    assert json.loads(stored.read_text(encoding="utf-8"))["detail"] == _FULL_SIM["detail"]
+
 
 @pytest.mark.parametrize(
     ("nested", "pid", "prior", "report_s", "status", "exit_code"),

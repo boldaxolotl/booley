@@ -440,9 +440,11 @@ Try:
   <...>/targets/<Target>/simulation.json` → one new attempt rerunning the
   whole batch (cross-check `validate_phase5.py` with that `simulation.json`
   after the resume and the copy). The same ordered
-  `test` array over MCP → authenticated artifact references, ≤32 observations, exact truncation
-  metadata, same exit code; keep the MCP run's report invocation directory and pass it to
-  `validate_phase5.py`.
+  `test` array over MCP → a passing Target's record carries authenticated
+  artifact references and observation counts matching the selected tests; a
+  non-passing Target's record carries ≤32 observations with exact truncation
+  metadata; same exit code. Keep the MCP run's report invocation directory and
+  pass it to `validate_phase5.py`.
 Look for: per-test rebuilds, cap overshoot, cross-attempt files, fail-fast omissions.
 
 ### 13. final-regression — Final state (~20 min)
