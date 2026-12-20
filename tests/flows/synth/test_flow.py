@@ -27,6 +27,7 @@ import pytest
 
 from booley.core.build_paths import work_root_for
 from booley.flows import artifacts, run_evidence
+from booley.flows import base as flow_base
 from booley.flows.base import SubprocessResult
 from booley.flows.edam import work_root_lease
 from booley.flows.progress_lifecycle import abort_open_progress
@@ -4235,11 +4236,9 @@ def _run_generated_latch_case(
         )
         return syn_make.configure_synthesis(spec, stub.build_dir)
 
-    def run_tool(cmd: list[str]) -> SubprocessResult:
+    def run_tool(cmd: list[str]) -> _Run:
         if tuple(cmd) == STRUCTURE_ARGV:  # real Yosys 0.71 output for a latch
-            report = _only_structure(_SV2V_STRUCTURE, "icg_wrap/")
-            (synth_cli.child.directory / "structure_dut.txt").write_text(report, encoding="utf-8")
-            return SubprocessResult(returncode=0)
+            return _ok(), {"structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/")}
         process = run_bounded_child(
             cmd,
             cwd=synth_cli.child.directory,
@@ -4261,7 +4260,10 @@ def _run_generated_latch_case(
 @pytest.mark.skipif(os.name == "nt", reason="the stage fakes are POSIX shell scripts")
 @pytest.mark.parametrize("frontend", ["sv2v", "slang"])
 @pytest.mark.parametrize("mode", ["logical", "physical"])
-def test_public_generated_latch_failure(synth_cli: SynthCli, frontend, mode):
+def test_public_generated_latch_failure(synth_cli: SynthCli, frontend, mode, monkeypatch):
+    # A runner's file clock can lag its dispatch clock; the fakes' outputs must still be fresh.
+    lagging = SimpleNamespace(time=lambda: time.time() + 0.02, monotonic=time.monotonic)
+    monkeypatch.setattr(flow_base, "time", lagging)
     result, report = _run_generated_latch_case(synth_cli, frontend, mode)
     assert result.exit_code == EXIT_FAILURE
     assert report["returncode"] == 1
