@@ -26,7 +26,7 @@ from booley.runtime.session import incontainer_setup as reg
 from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
 from tests.mcp_server_launch_fake import McpServerLaunchFake
-from tests.t3code_fake import serve_t3_code, t3_listener, write_t3_runtime
+from tests.t3code_fake import serve_t3_code, step_t3_clock, t3_listener, write_t3_runtime
 from tests.time_budget import scaled
 
 _GATEWAY_KEYS = (
@@ -105,6 +105,9 @@ def _t3_code_answers(monkeypatch):
     """
     monkeypatch.setattr(reg, "ensure_t3_server", lambda _root: "running")
     monkeypatch.setattr(reg, "ensure_dashboard_server", lambda _root: "running", raising=False)
+
+
+_MIGRATING = "ServerOwnsDatabaseError"  # `t3 serve` still migrates its new database
 
 
 def _t3_code(monkeypatch, **kwargs):
@@ -218,8 +221,8 @@ def test_hook_without_an_agent_cli_starts_and_writes_nothing(first_run, monkeypa
         pytest.param(
             None,
             None,
-            {"add_replies": [(78, "not ready"), (0, "Added")]},
-            ("started", 2, 0, None, 0),
+            {"add_replies": [(78, "not ready"), (1, _MIGRATING), (1, "", _MIGRATING), (0, "")]},
+            ("started", 4, 0, None, 0),
             id="server-not-ready",
         ),
         pytest.param(
@@ -282,6 +285,24 @@ def test_ensure_t3_server_registers_the_project_under_its_name(
     assert t3.checked == [["t3", "policy", "check", "/etc/t3code/policy.json"]]
     err = capsys.readouterr().err
     assert "boom" not in err and err.count("\n") == lines
+
+
+@pytest.mark.parametrize(
+    "overrun",
+    [pytest.param(0.01, id="pause-reaches-deadline"), pytest.param(0.05, id="sleep-wakes-late")],
+)
+def test_t3_code_registration_stops_at_its_deadline_while_t3_serve_migrates(
+    first_run, tmp_path, monkeypatch, capsys, overrun
+):
+    now = step_t3_clock(monkeypatch, overrun=overrun)
+    replies = [(1, _MIGRATING)] * 999
+    t3 = _t3_code(monkeypatch, running=True, volume=tmp_path / "t3", add_replies=replies)
+
+    assert reg.ensure_t3_server(first_run.project) == "unregistered"
+    assert capsys.readouterr().err == "T3 Code project registration failed (exit 1)\n"
+    timeouts = t3.add_timeouts  # every attempt started, and was bounded, within the deadline
+    assert now[0] >= 29.6 and min(timeouts) > 0
+    assert all(i * (0.2 + overrun) + left <= 30 + 1e-9 for i, left in enumerate(timeouts))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the Sandbox's base directory is a symlink")
