@@ -162,9 +162,7 @@ and lint on a known-bad input as well as a good one, and fails if the bad input
 passes.
 
 Lint needs nothing from you: Doctor lints a built-in known-bad file with the
-linter of the first Target it lint-checks and your `[flows.lint]` settings. If
-your Project still has a `lint_selftest_bad` Target, it is unused and Doctor
-notes that you can remove it.
+linter of the first Target it lint-checks and your `[flows.lint]` settings.
 
 Simulation needs a fixture from your Project, and Doctor warns
 `flow.fail-path-unvalidated` without one. Ask the agent to add it; Project Setup

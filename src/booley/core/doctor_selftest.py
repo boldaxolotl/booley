@@ -1,4 +1,4 @@
-"""The request for Doctor's fail-path self-test, as carried in the environment."""
+"""Doctor's fail-path self-test request and Booley's packaged known-bad lint fixture."""
 
 from __future__ import annotations
 

@@ -413,12 +413,13 @@ def test_missing_fail_path_fixture_warns_and_keeps_deep_due(tmp_path, monkeypatc
 @pytest.mark.parametrize(
     ("tool", "legacy", "bad_exit"),
     [
-        ("verilator", False, 1),
-        ("verible", False, 1),
-        ("verilator", True, 1),
-        ("verilator", False, 0),
+        ("verilator", None, 1),
+        ("verible", None, 1),
+        ("verilator", ", booley: {doctor_selftest: true}", 1),
+        ("verilator", "", 1),
+        ("verilator", None, 0),
     ],
-    ids=["verilator", "verible", "legacy-target", "false-pass"],
+    ids=["verilator", "verible", "legacy-target", "legacy-unmarked", "false-pass"],
 )
 def test_lint_selftest_runs_the_built_in_fixture(tmp_path, monkeypatch, tool, legacy, bad_exit):
     """Lint needs no Project fixture: the bad case is Booley's, in the Target's tool family."""
@@ -432,11 +433,11 @@ def test_lint_selftest_runs_the_built_in_fixture(tmp_path, monkeypatch, tool, le
             head + "  lint_fast:" + lint.replace("tool: verilator", "tool: verible", 1),
             encoding="utf-8",
         )
-    if legacy:
+    if legacy is not None:
         (tmp_path / "doctor-selftest.core").write_text(
             "CAPI=2:\nname: booley::doctor-selftest:0\ntargets:\n  lint_selftest_bad:\n"
             "    flow: lint\n"
-            "    flow_options: {tool: verilator, booley: {doctor_selftest: true}}\n",
+            f"    flow_options: {{tool: verilator{legacy}}}\n",
             encoding="utf-8",
         )
 
@@ -456,7 +457,7 @@ def test_lint_selftest_runs_the_built_in_fixture(tmp_path, monkeypatch, tool, le
         for f in result.findings
         if f.severity.value == "note" and "lint_selftest_bad" in f.message
     ]
-    assert len(notes) == int(legacy)
+    assert len(notes) == int(legacy is not None)
     assert all("remove" in note for note in notes)
     assert not [
         f
@@ -492,7 +493,8 @@ def test_lint_target_without_a_tool_family_skips_the_self_test(tmp_path, monkeyp
         encoding="utf-8",
     )
 
-    _result, launches = _deep_run(booley_dir, monkeypatch)
+    result, launches = _deep_run(booley_dir, monkeypatch)
 
     assert not [launch for launch in launches if launch[0] == "lint"]
+    assert [f for f in result.findings if f.severity.value == "fail" and "lint_fast" in f.message]
     assert {"lint.selftest.good", "lint.selftest.bad"} <= set(_reasons(booley_dir))

@@ -2616,7 +2616,7 @@ def _lint_selftest_plan(project: ProjectAudit, target: str, _note: Check) -> _Se
     if family is None:
         return None  # The Target compatibility check fails this Target.
     name = _LEGACY_LINT_SELFTEST_TARGET
-    if catalog.declaration_count(name, include_private=True) > catalog.declaration_count(name):
+    if catalog.declaration_count(name, include_private=True):
         _note(
             "lint self-test uses Booley's built-in known-bad fixture; the committed "
             f"{name!r} Target is unused - remove it, its .core and its known-bad source"
