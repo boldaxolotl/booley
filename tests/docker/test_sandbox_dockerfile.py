@@ -407,7 +407,6 @@ case "$1" in
 esac
 # {browser}
 """
-# Newer T3 Code releases hold the preview browser version as a minified constant.
 _MINIFIED_BROWSER = "WK=`1.2.3.4`,bbe={linux64:{bytes:0x7df8ec9}}"
 _SANDBOX_PATHS = re.compile(r"(?<![\w.:-])(?=/(?:tmp/|opt/|usr/local/|etc/t3code))")
 _AGENT_CLI_PATHS = re.compile(r"(?<![\w.:-])(?=/(?:tmp/|opt/|usr/local(?:/|\b)|var/lib/|root/))")
