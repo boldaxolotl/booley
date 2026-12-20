@@ -211,7 +211,10 @@ it cost about 40 times the tokens. The MCP surface also gives Booley:
   command-line parser, so the agent never needs a `--help` round-trip and no
   prompt doc can fall out of date. A built-in Specialist's schema comes from a
   Pydantic input model that a contract test keeps in step with its CLI options.
-  `bwave` is the exception: its schema is written by hand.
+  The other built-in MCP tools (`bwave`, the Job, status, report and Target
+  tools, and coverage evidence) also declare their inputs as Pydantic models;
+  the schemas of `booley_measure` and `booley_review` are checked against their
+  CLI commands.
 - **Curated results.** The server returns the exit code, the tail of stdout
   (12,000 characters by default) and stderr, and the main report fields; the
   full report travels as structured content. Through a shell the agent gets raw

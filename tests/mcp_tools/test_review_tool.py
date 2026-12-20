@@ -20,9 +20,9 @@ from typing import Any
 
 import pytest
 
-from booley.mcp import _protocol_handlers
+from booley.mcp import _protocol_handlers, catalog
 from booley.mcp._job_dispatch import JobManager
-from booley.mcp.review_tool import REVIEW_TOOL_NAME, review_tool_def
+from booley.mcp.review_tool import REVIEW_TOOL_NAME
 from booley.runtime import job_records as jobrec
 from booley.runtime.paths import skills_dir
 from booley.runtime.session_paths import session_jobs_dir
@@ -362,7 +362,7 @@ def _alive(pid: int) -> bool:
 def test_reviewed_commit_skill_drives_booley_review() -> None:
     folder = skills_dir() / "booley-reviewed-commit"
     text = " ".join((folder / "SKILL.md").read_text(encoding="utf-8").split())
-    schema = review_tool_def()["schema"]["properties"]
+    schema = catalog.utility_tool_def(REVIEW_TOOL_NAME)["schema"]["properties"]
     assert f"`{REVIEW_TOOL_NAME}`" in text
     assert {"verify", "waive", "work_dir"} <= schema.keys()
     assert {"finding_id", "justification"} <= schema["waive"]["items"]["properties"].keys()

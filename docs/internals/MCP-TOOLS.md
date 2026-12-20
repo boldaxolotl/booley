@@ -101,9 +101,11 @@ A Project file registers the first class whose direct base is named `BooleyFlow`
 `Specialist`, or `McpTool` and whose `name` and `description` are string
 literals. A class that inherits through your own intermediate base is not
 found. The protocol utilities (`booley_status`, `booley_poll`,
-`booley_cancel`, `booley_targets`, `booley_report`, `booley_measure`, `bwave`,
-and `coverage_evidence`) are defined in `booley.mcp.catalog` rather than
-discovered.
+`booley_cancel`, `booley_targets`, `booley_report`, `booley_measure`,
+`booley_review`, `bwave`, and `coverage_evidence`) are listed in `UTILITY_TOOLS`
+in `booley.mcp.registry` rather than discovered. Each has a Pydantic input model
+that its schema is generated from, and `booley.mcp.catalog` decides which are
+visible.
 
 Discovery is inclusive: every valid implementation is enabled unless
 configuration turns it off.
