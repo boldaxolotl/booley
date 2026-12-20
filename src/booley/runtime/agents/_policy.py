@@ -1,13 +1,97 @@
-"""Agent-runtime errors and terminal limit classification."""
+"""Shared agent-runtime policy used by every backend.
+
+Retry constants and transient-error detection, error types and limit
+classification, JSON extraction from agent prose, and usage-log formatting.
+"""
 
 from __future__ import annotations
 
+import json
 import logging
+import random
 import re
+from typing import Any
 
 from booley.config.gateway import GATEWAY_MODEL_ENV
 
 logger = logging.getLogger(__name__)
+
+
+# --- API resilience constants ---
+# Exponential backoff with jitter: base 30s → 60s → 120s → 240s → 300s,
+# each randomized by ±JITTER_FRACTION to avoid lockstep retries.
+MAX_API_RETRIES = 5
+API_RETRY_INITIAL_BACKOFF_S = 30
+API_RETRY_MAX_BACKOFF_S = 300
+API_RETRY_BACKOFF_MULTIPLIER = 2.0
+API_RETRY_JITTER_FRACTION = 0.25
+RATE_LIMIT_SLEEP_BUFFER_S = 60
+RATE_LIMIT_FALLBACK_BACKOFF_S = 300
+
+# Provider HTTP statuses count only as whole tokens, so "1500 bytes",
+# "max_tokens 2500", "500.5" and a request ID like "req_015003" do not match.
+_TRANSIENT_STATUS_RE = re.compile(r"(?<![\w-])(?<!\d\.)(?:500|502|503|529)(?![\w-])(?!\.\d)")
+_TRANSIENT_PHRASES = (
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "overloaded",
+    "econnreset",
+    "etimedout",
+    # Codex mid-stream drop after its own reconnect ladder is exhausted —
+    # transient once the proxy env is in place (mcp_config forwards it).
+    "stream disconnected",
+)
+# A failed connection, not any text that mentions one ("Invalid connection string").
+# A failure word within a few words of "connection", in either order, covers the
+# reset/refused/closed/lost/timed-out wordings of Python, httpx, urllib3 and Windows.
+_CONNECTION_FAILURE_WORD = (
+    r"(?:reset|refus|clos|abort|time(?:d ?| )?out|error|lost|terminat|fail|broken|disconnect)"
+)
+_CONNECTION_FAILURE_RE = re.compile(
+    rf"\bconnect(?:ion)?\b(?! string).{{0,60}}?\b{_CONNECTION_FAILURE_WORD}"
+    rf"|\b{_CONNECTION_FAILURE_WORD}.{{0,40}}?\bconnection\b(?! string)"
+    r"|\bconnection(?:reset|refused|aborted|error)"
+)
+# The Claude SDK's ProcessError text when the CLI exits nonzero and reports no
+# provider message: the cause is unknown, so it gets the transient retry budget.
+_BARE_CLI_EXIT_PREFIX = "command failed with exit code"
+
+
+def _is_bare_cli_exit(text: str) -> bool:
+    """Return whether lowercased *text* is a nonzero CLI exit with no provider message."""
+    return text.startswith(_BARE_CLI_EXIT_PREFIX)
+
+
+def is_transient_error(exc: Exception) -> bool:
+    """Check if an exception represents a transient API/network error."""
+    text = str(exc).lower()
+    return (
+        _TRANSIENT_STATUS_RE.search(text) is not None
+        or any(phrase in text for phrase in _TRANSIENT_PHRASES)
+        or _CONNECTION_FAILURE_RE.search(text) is not None
+        or _is_bare_cli_exit(text)
+    )
+
+
+def compute_backoff(attempt: int, retry_after: float | None = None) -> float:
+    """Calculate backoff duration for a retry attempt.
+
+    If retry_after is provided and > 0, uses it directly.
+    If retry_after is None, computes exponential backoff with jitter.
+    If retry_after is 0, returns 0.
+    """
+    if retry_after is not None and retry_after > 0:
+        return retry_after
+    if retry_after is not None:
+        return 0.0
+    base = min(
+        API_RETRY_INITIAL_BACKOFF_S * (API_RETRY_BACKOFF_MULTIPLIER ** (attempt - 1)),
+        API_RETRY_MAX_BACKOFF_S,
+    )
+    jitter_span = base * API_RETRY_JITTER_FRACTION
+    return base + random.uniform(-jitter_span, jitter_span)
+
 
 LIMIT_PATTERNS = [
     re.compile(r"you.?ve hit your limit", re.IGNORECASE),
@@ -107,7 +191,7 @@ class ModelUnavailableError(AgentProviderError):
     the raw provider text, which stays out of the message shown to people.
 
     ``attempts`` is set only by a ``[models]`` fallback list that ran out of entries
-    (``booley.runtime.agents._fallback``): every ``(model, reason)`` it skipped or saw
+    (``booley.runtime.agents._composition``): every ``(model, reason)`` it skipped or saw
     refused, in list order. ``model`` is then the list's first entry.
     """
 
@@ -179,3 +263,63 @@ class ContextExhaustedError(Exception):
     def __init__(self, message: str, provider: str) -> None:
         self.provider = provider
         super().__init__(message)
+
+
+def _extract_fenced_json(text: str) -> dict[str, Any] | None:
+    fence_match = re.search(r"```(?:json)?\s*\n([\s\S]*?)\n```", text)
+    if not fence_match:
+        return None
+    fenced = fence_match.group(1).strip()
+    if not fenced.startswith("{"):
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(fenced)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _extract_bare_json(text: str) -> dict[str, Any] | None:
+    decoder = json.JSONDecoder()
+    search_from = 0
+    while search_from < len(text):
+        start = text.find("{", search_from)
+        if start == -1:
+            break
+        try:
+            obj, _end_idx = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            pass
+        else:
+            if isinstance(obj, dict):
+                return obj
+        search_from = start + 1
+    return None
+
+
+def extract_json(text: str) -> dict[str, Any] | None:
+    """Extract first JSON object from agent output text.
+
+    Tries markdown code fences first, then bare JSON objects.
+    """
+    extracted = _extract_fenced_json(text)
+    if extracted is not None:
+        return extracted
+    extracted = _extract_bare_json(text)
+    if extracted is not None:
+        return extracted
+    logger.warning("Could not extract JSON from agent output")
+    return None
+
+
+def format_usage_log(
+    input_tokens: int, cached_tokens: int, output_tokens: int, cost_usd: float
+) -> str:
+    """Format a compact usage string for log lines."""
+    parts = [f"{input_tokens // 1000}k in"]
+    if cached_tokens:
+        parts.append(f"{cached_tokens // 1000}k cached")
+    parts.append(f"{output_tokens // 1000}k out")
+    if cost_usd > 0:
+        parts.append(f"~${cost_usd:.1f}")
+    return ", ".join(parts)
