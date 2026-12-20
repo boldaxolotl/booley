@@ -1601,6 +1601,10 @@ fn wave_result_renders_text_and_json() {
         )
     );
     assert_eq!(err, format!("# scope: tb\n{note}# 2 signals, 3 columns\n"));
+    // JSON ignores RLE: every column, raw values.
+    let data = &json(&cache, &rle).0["data"];
+    assert_eq!(data["columns"].as_array().map(Vec::len), Some(8));
+    assert_eq!(data["values"][1][0], "F".repeat(25));
 
     // An async marker adds a column where nothing changes.
     let marked = ExtractConfig {

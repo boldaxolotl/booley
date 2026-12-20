@@ -751,6 +751,30 @@ fn queries_keep_stream_order() {
     );
 }
 
+/// A `wave` elision note larger than the 8 KiB stderr buffer goes out before
+/// the grid.
+#[test]
+fn oversized_wave_note_precedes_the_grid() {
+    let names: Vec<String> = (0..90).map(|i| format!("bus{i:0>100}")).collect();
+    let vars: Vec<(&str, u32)> = names.iter().map(|n| (n.as_str(), 100)).collect();
+    let high = format!("b{}", "1".repeat(100));
+    let events: Vec<String> = names.iter().map(|n| format!("{high} {n}")).collect();
+    let events: Vec<(u64, &str)> = events.iter().map(|e| (0, e.as_str())).collect();
+    let (dir, fst) = store(&vars, &events, 15);
+    let path = dir.path().join("wave.log");
+    let file = std::fs::File::create(&path).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+        .args(["wave", &fst])
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let head = "# reset: none detected; no cycles skipped\n# scope: tb\n# NOTE: values elided";
+    assert!(text.starts_with(head), "{text:.300}");
+}
+
 /// Stderr lines a text query prints fail the run when stderr is unwritable;
 /// lines shown in both output modes are dropped instead.
 #[cfg(target_os = "linux")]
