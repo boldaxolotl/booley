@@ -313,7 +313,7 @@ _MCP_ARGUMENTS: dict[str, dict[str, Any]] = {
         "steer": ["one"],
         "fail_on": "major",
         "recheck": "evidence.json",
-        "waive": [["F1", "-why"]],
+        "waive": [["F1", "why"]],
     },
     "coverage_analyst": {"record": "coverage.json", "instruction": "-summarize"},
 }
