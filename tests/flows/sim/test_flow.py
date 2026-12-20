@@ -14,8 +14,8 @@ from booley.flows.eda_failures import find_missing_executable
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.build import SimulationBuildPreparationError
 from booley.flows.sim.execution import SimulationExecution
-from booley.flows.sim.execution.engine import TRACE_CLEANUP_MARGIN_S
-from booley.flows.sim.execution.telemetry import (
+from booley.flows.sim.execution.engine import (
+    TRACE_CLEANUP_MARGIN_S,
     parse_build_seconds,
     parse_run_seconds,
     parse_sim_cpu_seconds,

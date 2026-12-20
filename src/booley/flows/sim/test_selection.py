@@ -20,7 +20,7 @@ from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
 
-from .execution import DefaultSelection, NamedTests, SelectedTestRuns
+from .execution.contract import DefaultSelection, NamedTests, SelectedTestRuns
 from .execution.engine import target_test_plan
 
 if TYPE_CHECKING:

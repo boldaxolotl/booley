@@ -1,4 +1,8 @@
-"""Deep Simulation execution interface."""
+"""Deep Simulation execution interface.
+
+The package exports what other packages use (D42: Mutation Flow). Simulation
+imports its own modules directly.
+"""
 
 from booley.flows.sim.backends.cocotb_results import (
     STATE_OK,
@@ -14,25 +18,9 @@ from booley.flows.sim.result import SIM_INFRA_ERROR_PREFIX, has_infra_error, has
 from booley.flows.sim.run_guard import unstaged_runtime_input_diagnostic
 
 from .attempt import ProcessInvoker
-from .contract import (
-    DefaultSelection,
-    InvalidSimulationRequestError,
-    NamedTests,
-    PreSimEvidence,
-    SelectedTestRuns,
-    SimulationArtifactEvidence,
-    SimulationInfrastructureFailure,
-    SimulationOptions,
-    SimulationPreview,
-    SimulationSelection,
-    SimulationTargetOutcome,
-    SimulationTestOutcome,
-    SimulationVerdict,
-)
+from .contract import SimulationOptions
 from .engine import (
-    PreparedOrdinaryGroup,
     SimulationBuildHandle,
-    SimulationBuildResult,
     SimulationExecution,
     SimulationLaunch,
     simulation_target_slots,
@@ -46,27 +34,13 @@ __all__ = [
     "VERDICT_FAIL",
     "VERDICT_PASS",
     "CocotbResults",
-    "DefaultSelection",
-    "InvalidSimulationRequestError",
-    "NamedTests",
-    "PreSimEvidence",
-    "PreparedOrdinaryGroup",
     "PreparedSimulationBuild",
     "ProcessInvoker",
-    "SelectedTestRuns",
-    "SimulationArtifactEvidence",
     "SimulationBuildHandle",
     "SimulationBuildPreparationError",
-    "SimulationBuildResult",
     "SimulationExecution",
-    "SimulationInfrastructureFailure",
     "SimulationLaunch",
     "SimulationOptions",
-    "SimulationPreview",
-    "SimulationSelection",
-    "SimulationTargetOutcome",
-    "SimulationTestOutcome",
-    "SimulationVerdict",
     "has_infra_error",
     "has_simulation_timeout",
     "literal_run_cwd_problem",

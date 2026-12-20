@@ -62,14 +62,26 @@ def pre_sim_integrity_failure(
     return result
 
 
+def pre_sim_report_line(selector: str, evidence: Mapping[str, object]) -> str:
+    """Render the same line for durable and coverage execution."""
+    names = evidence["test_names"]
+    assert isinstance(
+        names, list | tuple
+    )  # a fresh document holds a list, a stored record a tuple
+    label = ",".join(names) if names else "default"
+    rc = evidence.get("returncode")
+    return (
+        f"pre_run_commands ({evidence['command_count']} line(s)) for {selector}/{label}: "
+        f"rc={rc if rc is not None else 'unavailable'} in {evidence['elapsed_s']:.1f}s"
+    )
+
+
 def pre_sim_lines(firings: _Firings, current_keys: _Keys) -> tuple[list[str], list[str]]:
     """Render each current firing once: ``(flat, card)``.
 
     *flat* keeps firing order (sim.json); *card* groups the same lines by role, with
     role headings only when several roles are current.
     """
-    from .execution.pre_sim_reporting import pre_sim_report_line
-
     groups: dict[str, list[str]] = {}
     flat: list[str] = []
     for key, firing in firings.items():

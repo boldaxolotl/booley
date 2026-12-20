@@ -18,6 +18,7 @@ from .checkpoint import (
 )
 from .codec import SimulationRecordIntegrityError
 from .coordinator import (
+    AcceptanceFacts,
     NewSimulationRecordPreview,
     NewSimulationRecordPreviewRequest,
     NewSimulationRecordRunRequest,
@@ -28,11 +29,10 @@ from .coordinator import (
     SimulationRecordPolicy,
     SimulationRecordRecoveryStatus,
 )
-from .facts import AcceptanceFacts
 from .manifest_view import ManifestTarget, SimulationRecordManifestView
 from .model import SimulationRecordManifest, SimulationRecordPlan
 from .outcome_view import OutcomeObservation, SimulationRecordOutcomeView
-from .pre_sim_collection import collect_pre_sim_firings
+from .pre_sim_evidence import collect_pre_sim_firings
 from .projection import (
     SIMULATION_PROJECTION_SCHEMA,
     SimulationProjection,

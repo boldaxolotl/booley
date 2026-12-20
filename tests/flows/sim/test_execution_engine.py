@@ -55,12 +55,8 @@ from booley.flows.sim.build_session import (
     preview_generation_root,
     simulation_build_slot,
 )
-from booley.flows.sim.execution import (
-    NamedTests,
-    SimulationExecution,
-    SimulationOptions,
-    SimulationTargetOutcome,
-)
+from booley.flows.sim.execution import SimulationExecution, SimulationOptions
+from booley.flows.sim.execution.contract import NamedTests, SimulationTargetOutcome
 from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, target_test_plan
 from booley.flows.sim.execution.freshness import ArtifactValidationError
 from booley.flows.sim.live_progress import LiveProgressSink, install_progress
