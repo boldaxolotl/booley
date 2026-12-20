@@ -311,7 +311,7 @@ fn literal_fit_warnings(
     let stored = &cache.signals[..cache.stored];
     let signal_names: Vec<String> = stored.iter().map(|s| s.name.clone()).collect();
     let signal_widths: Vec<u32> = stored.iter().map(|s| s.width).collect();
-    // A bad definition is reported, with exit code 2, by `resolve_virtuals`.
+    // A bad definition is rejected, with exit code 2, where `VirtualBank` is built.
     let resolved = resolve_virtual_definitions(&cfg.virtual_defs, &signal_names, &signal_widths)
         .unwrap_or_default();
     let virtual_names: Vec<String> = resolved.iter().map(|v| v.name.clone()).collect();
