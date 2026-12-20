@@ -763,10 +763,11 @@ What goes here:
   `booley.toml` refuses them. Step 4 sizes `[sandbox].memory` from the real
   heaviest-target synthesis. For a Project that uses Vivado, write `[jobs.seats] vivado = <seats>`
   from the license; Doctor fails without it.
-- **Author fail-path self-tests now, before Step 4.** Every enabled verification
-  Flow needs a conventional deliberately bad fixture that the Flow grades as a
-  design failure; Doctor infers each known-good case from the Flow's configured
-  first Doctor Target. For simulation, mirror replacement build-tree files
+- **Author the Simulation fail-path self-test now, before Step 4.** Simulation
+  needs a conventional deliberately bad fixture that the Flow grades as a
+  design failure; Doctor infers the known-good case from the Flow's configured
+  first Doctor Target. Lint needs no fixture. For simulation, mirror
+  replacement build-tree files
   beneath `.booley/config/selftest/sim/bad-overlay/` (Project input: commit it
   with the rest of the Booley Directory); every overlay file must match an
   existing staged file in the Target's resolved FuseSoC build tree (an
@@ -784,16 +785,8 @@ What goes here:
   the selected smoke Test behaviorally — a compile-only failure is insufficient.
   Doctor applies the overlay only
   to its bad run, so do not leak this internal fixture through a
-  `pre_run_commands` branch. Lint uses a Target named `lint_selftest_bad` in a
-  dedicated `.core`, marked `flow_options.booley.doctor_selftest: true`, with a
-  tiny tracked source containing an undeclared RHS (an undeclared LHS is only
-  an implicit-net warning). Keep this core separate from every public design
-  Target; Booley hides the marked Target from `booley targets`, its MCP
-  equivalent, and ordinary Flow selection. The bad source is genuine project
-  verification input, so keep it in the tracked RTL/TB tree and reference it
-  from the dedicated `.core`—never hide the source under `.booley/`.
-  Use the Target self-test conventions in Step 4, which
-  consumes these fixtures; it must not be the first step to discover they were
+  `pre_run_commands` branch. Use the self-test conventions in Step 4, which
+  consumes this fixture; it must not be the first step to discover it was
   omitted.
 - **Sentinels** (SV Targets; the plan's row 5): make sure a run's verdict is
   legible — either the TB emits `[SIM_RESULT] PASSED`/`FAILED`, or set
