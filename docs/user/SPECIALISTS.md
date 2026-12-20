@@ -33,10 +33,10 @@ booley specialist reviewer --help             # its options
 ```
 
 Specialists accept `-C/--project`, `--report-dir`, and, where
-it applies, `--target`. One option exists only on the command line:
-`--timeout DURATION` limits each model call, not the whole run, in the
-format of a Flow's [`--timeout`](FLOW_REFERENCE.md#common-options). A value
-below the Specialist's minimum of 10 minutes is raised to it.
+it applies, `--target`. The command-line option `--timeout DURATION` limits
+each model call, not the whole run, in the format of a Flow's
+[`--timeout`](FLOW_REFERENCE.md#common-options). A value below the Specialist's
+minimum of 10 minutes is raised to it.
 
 Reports go to `build/mcp-tool-reports/` in the Booley Directory, or under
 `--report-dir`.
