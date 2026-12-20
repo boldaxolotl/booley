@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -41,6 +42,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import (
     _session_ops,
     issuance_invalidation,
+    runtime_attachment,
     sandbox_up,
     session_argv,
     session_refresh,
@@ -2913,6 +2915,42 @@ class TestRunProjectCommand:
 
         with pytest.raises(sr.SessionError, match=r"could not attach.*docker disappeared"):
             sr.run_project_command(workspace, self.COMMAND)
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+    @pytest.mark.parametrize(
+        ("signum", "exit_code", "tree_terminal", "ends_with"),
+        [
+            pytest.param(signal.SIGINT, 130, True, -signal.SIGINT, id="unhandled-sigint"),
+            pytest.param(signal.SIGTERM, 143, True, -signal.SIGTERM, id="unhandled-sigterm"),
+            pytest.param(signal.SIGINT, 0, True, 0, id="handled-sigint-exits-zero"),
+            pytest.param(signal.SIGTERM, 143, False, 143, id="unfinished-cleanup-exits"),
+        ],
+    )
+    def test_forwarded_signal_the_command_did_not_handle_ends_the_process_by_it(
+        self,
+        workspace: Path,
+        attached: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        signum: int,
+        exit_code: int,
+        tree_terminal: bool,
+        ends_with: int,
+    ) -> None:
+        _running_headless(attached.docker, workspace)
+        result = runtime_attachment.ExecutionResult(
+            exit_code, "terminal", tree_terminal, "cancelled", signum
+        )
+        attach_commands(monkeypatch, result=result)
+
+        pid = os.fork()
+        if pid == 0:  # the `session enter` process: its parent observes how it ends
+            try:
+                os._exit(sr.run_project_command(workspace, self.COMMAND, tty=False))
+            finally:
+                os._exit(99)
+        _, status = os.waitpid(pid, 0)
+
+        assert os.waitstatus_to_exitcode(status) == ends_with
 
     @pytest.mark.parametrize(
         ("command", "warns"),
