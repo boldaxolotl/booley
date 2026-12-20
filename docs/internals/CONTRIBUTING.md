@@ -1,27 +1,19 @@
 # Contributing to Booley
 
-This guide is for anyone changing Booley itself, human or agent: how to set up
-a development environment, which contributions help most, and how a change
-reaches `main`. Read the [README](../../README.md) first for what Booley is.
-Neighboring docs own the rest: [ARCHITECTURE.md](ARCHITECTURE.md) for how the
-pieces fit, [CODING_PRINCIPLES.md](CODING_PRINCIPLES.md) for Python code,
-[DOCS_PRINCIPLES.md](DOCS_PRINCIPLES.md) for docs,
-[`.github/ci/README.md`](../../.github/ci/README.md) for CI policy, and
-[`AGENTS.md`](../../AGENTS.md) for the repository rules agents follow. The
-[glossary map](../../GLOSSARY-MAP.md) points to the glossary for each part of
-Booley; keep the relevant one open.
+For anyone changing Booley itself, human or agent: the development
+environment, the most useful contributions, and how a change reaches `main`.
+Read the [README](../../README.md) first;
+[ARCHITECTURE.md](ARCHITECTURE.md),
+[CODING_PRINCIPLES.md](CODING_PRINCIPLES.md),
+[DOCS_PRINCIPLES.md](DOCS_PRINCIPLES.md),
+[`.github/ci/README.md`](../../.github/ci/README.md) (CI policy),
+[`AGENTS.md`](../../AGENTS.md), and the
+[glossary map](../../GLOSSARY-MAP.md) own the rest.
 
-There are three ways to help:
-
-- **Port a commercial EDA tool.** The highest-priority work. It needs access
-  to a real licensed installation for validation.
-- **Improve the framework.** Architecture review, custom MCP tools,
-  Specialists, tests, and focused code fixes.
-- **Improve the experience.** Bug reports, documentation corrections, setup
-  feedback, and feature requests, none of which need a code change.
-
-Any code change starts with [Getting set up](#getting-set-up): you can't
-validate a change without a working environment and a green test suite.
+You can port a commercial EDA tool (the highest priority), improve the
+framework (architecture review, custom MCP tools, Specialists, tests, fixes), or
+improve the experience without code (bug reports, docs, setup feedback,
+requests). A code change starts with [Getting set up](#getting-set-up).
 
 ## Getting set up
 
@@ -36,8 +28,8 @@ pip install -e ".[dev]"     # editable install plus test and lint tools (pytest,
 pytest                      # tests/ serially; pass a path or -k for a fast subset
 ```
 
-Tests that need the native B-Wave binary skip
-until you build it (see [Agent source-development checks](#agent-source-development-checks)).
+Native B-Wave tests skip until you build the binary
+([Agent source-development checks](#agent-source-development-checks)).
 
 CI installs with `-c .github/ci/constraints.txt`, a committed file that pins
 every dependency version. The plain install above always works; to reproduce
@@ -51,11 +43,9 @@ uv pip compile pyproject.toml --all-extras --universal --python-version 3.11 -o 
 
 ### Building a candidate wheel
 
-Build a candidate wheel when you need an installed Booley made from your
-checkout, for example to test Host Bootstrap or a Sandbox Image built from
-your changes. Commit your changes first so the checkout is clean: Sandbox
-Image verification rejects `+dirty` stamps and dirty source checkouts. From
-the root of a clean, complete checkout, with the editable environment active:
+To test an installed Booley made from your checkout, commit first (Sandbox
+Image verification rejects `+dirty` stamps and dirty checkouts), then from the
+checkout root, with the editable environment active:
 
 ```bash
 python3 -m pip install build
@@ -68,9 +58,8 @@ rm -rf build/ dist/
 )
 ```
 
-Clearing `build/` avoids packing stale modules, and the `trap` removes
-`src/booley/_build_commit.py` even when the build fails. To check the wheel
-without touching your editable install:
+Clearing `build/` avoids packing stale modules. To check the wheel without
+touching your editable install:
 
 ```bash
 wheel=$(ls dist/booley_rtl-*.whl)
@@ -81,62 +70,41 @@ python3 -m venv "$wheel_env/venv"
 rm -rf -- "$wheel_env"
 ```
 
-Host commands such as `booley bootstrap` refuse this throwaway environment. One
-installed wheel per machine owns the host integrations (the skills under
-`~/.agents` and `~/.claude`). Booley records it in
-`~/.config/booley/host-installation.json` and refuses host commands from any
-other installation, so a stray test install can't rewrite them. Only a wheel
-installed in a persistent environment qualifies: editable installs and
-packages under the system temporary directory, `.worktrees`, `.runtime`, or
-`qa-runs` never do. To make your candidate wheel the host installation on
-purpose, install it in a persistent environment and run
-`booley bootstrap --update --source-checkout <checkout>` from it; set
-`BOOLEY_SOURCE_CHECKOUT=<checkout>` when running Project image builds from that
-wheel. For isolated QA Host testing, see the
+Host commands such as `booley bootstrap` refuse this throwaway environment:
+each machine has one host installation, which owns the skills under `~/.agents`
+and `~/.claude`, and only a wheel in a persistent environment qualifies. To
+make your candidate wheel that installation, install it in a persistent
+environment and run `booley bootstrap --update --source-checkout <checkout>`
+from it, and set `BOOLEY_SOURCE_CHECKOUT=<checkout>` for Project image builds.
+Host Bootstrap needs `ensurepip` or `virtualenv`; on Debian and Ubuntu, install
+`pythonX.Y-venv`. For isolated testing, see the
 [QA Host runbook](../../qa/shared/qa-host/RUNBOOK.md).
-
-Host Bootstrap from a candidate wheel builds the wheel again with that
-environment's Python, which needs `ensurepip` or `virtualenv` importable.
-Debian and Ubuntu ship `ensurepip` separately: install `pythonX.Y-venv` for
-that Python's version, or reinstall Booley on a uv-managed Python. Host
-Bootstrap checks this before it builds any image.
 
 ### Agent source-development checks
 
 Agents don't use the `.venv` workflow above. They run the read-only Agent
 Readiness Check, `.github/scripts/agent_readiness.py`, at the points
-[`AGENTS.md`](../../AGENTS.md) names; its output lists each command and when to
-run it. It never installs Booley and runs every command from one shared
-tools-only environment against the active worktree's source, so parallel
-worktrees can't test each other's code. Rules the output doesn't spell out:
+[`AGENTS.md`](../../AGENTS.md) names; its output lists each command. It never
+installs Booley and runs commands from a shared tools-only environment against
+the active worktree's source. Rules the output doesn't spell out:
 
-- The default `python` test profile leaves out every `native_bwave` test.
-  `--test-profile full` adds them, and a `full` run must collect all of
-  `tests/` with no marker, keyword, ignore, deselect, last-failed, or stepwise
-  filter. A skipped native test counts as a failure.
-- Native tests always use this checkout's debug build,
-  `crates/bwave/target/debug/bwave`, never a release build or an installed
-  binary. Readiness never builds it; when it is missing, it reports `blocked`
-  and gives the build command. Rebuilding or deleting the binary during a run
-  invalidates the run.
+- The default `python` test profile skips `native_bwave` tests.
+  `--test-profile full` adds them and must collect all of `tests/`, unfiltered;
+  a skipped native test counts as a failure.
+- Native tests use this checkout's `crates/bwave/target/debug/bwave` only.
+  Readiness never builds it, and rebuilding it during a run invalidates the run.
 - Readiness output contains local paths; don't publish it.
 
 ## The #1 priority: port commercial EDA tools
 
-Booley's biggest gap isn't code quality or features: it's **EDA tool
-coverage**. The open-source stack (Verilator, Icarus, Verible, Yosys,
-OpenROAD) runs inside the Sandbox Image today. The one supported commercial
-EDA tool is **AMD Vivado 2025.2**, a
-[Host-Provisioned Sandbox EDA Tool](../GLOSSARY.md#execution): the host
-supplies its installation files read-only, and Vivado still runs inside the
-Sandbox. Synopsys, Cadence, and Siemens tools are on the
-[roadmap](ROADMAP.md#commercial-eda-tools).
-
-The reason is blunt: **the maintainer has no license for these EDA tools and
-cannot develop or validate an integration without one.** If you have access
-to a licensed installation of any of them, porting it is the most valuable
-thing you can contribute. The last column says whether Edalize 0.6.8, the
-version Booley pins, already has a node for its flow API (see below):
+Booley's biggest gap is **EDA tool coverage**. The open-source stack
+(Verilator, Icarus, Verible, Yosys, OpenROAD) runs in the Sandbox Image; the
+one supported commercial EDA tool is **AMD Vivado 2025.2**, a
+[Host-Provisioned Sandbox EDA Tool](../GLOSSARY.md#execution). Synopsys,
+Cadence, and Siemens tools are not supported yet. **The maintainer has no
+license for them**, so porting one from a licensed installation is the most
+valuable contribution. The last column says whether Edalize 0.6.8, the version
+Booley pins, already has a node for its flow API:
 
 | Vendor | EDA tool | Edalize |
 |---|---|---|
@@ -149,28 +117,21 @@ version Booley pins, already has a node for its flow API (see below):
 | Siemens | **Questa / ModelSim** (sim) | Legacy API only (`modelsim`) |
 | Siemens | **Questa Lint / AutoCheck** (lint) | None |
 
-**Lint is the cheapest high-value port.** Booley's `lint` Flow already turns
-the findings of two EDA tools (Verilator, Verible) into one structured
-verdict, so a third linter reuses the whole result path.
-
-Formal is a separate item. **JasperGold**, Questa Formal, and VC Formal check
-properties; they don't lint. They need a new Booley Flow with its own verdict
-shape (the "Formal verification" line on the
-[roadmap](ROADMAP.md#additional-booley-flows)), not a `lint` EDA tool. The
-exception is **Jasper Superlint**, which wraps formal engines behind a
-lint-style report and could fit under `lint`. The CDC/RDC apps (SpyGlass CDC,
-Questa CDC) are related but also a separate roadmap line.
+**Lint is the cheapest high-value port:** the `lint` Flow already turns the
+findings of Verilator and Verible into one verdict. Formal EDA tools
+(**JasperGold**, Questa Formal, VC Formal) check properties and need a new
+Booley Flow with its own verdict shape, not a `lint` EDA tool; **Jasper
+Superlint** could fit under `lint`. CDC/RDC apps (SpyGlass CDC, Questa CDC)
+also need their own Flow.
 
 Booley never distributes proprietary code: an integration drives the EDA
-tool's own CLI inside the Sandbox. Project configuration comes from the
-repository being worked on, so Booley doesn't trust it with host access: it
-cannot supply host paths, commands, mounts, or arbitrary environment values.
-A commercial integration therefore needs a reviewed, built-in provisioning and
-licensing policy like Vivado's: a host-owned
-[EDA Installation Registration](../GLOSSARY.md#configuration) and
+tool's own CLI inside the Sandbox. Booley doesn't trust Project configuration
+with host access, so a commercial integration needs a reviewed, built-in
+provisioning and licensing policy like Vivado's: a host-owned
+[EDA Installation Registration](../GLOSSARY.md#configuration), a
 [Project Grant](../GLOSSARY.md#configuration), and one fixed read-only mount
-point in the container (Vivado's is `/opt/booley-eda/vivado`). Only the host
-source path the administrator registers may vary.
+point (Vivado's is `/opt/booley-eda/vivado`). Only the host source path the
+administrator registers may vary.
 
 ### How a port works: two moving parts
 
@@ -178,127 +139,84 @@ A port is almost always these two steps, in order.
 
 **1. Invocation: does FuseSoC/Edalize already drive it?**
 
-Booley resolves and builds designs through FuseSoC and Edalize; Edalize is the
-layer that runs the EDA tool. Edalize has two interfaces. Booley uses the
-newer **flow API**, where each EDA tool is a node in a named Edalize flow
-such as `sim`, `lint`, or `generic`. A **legacy-API** backend (one class per EDA tool)
-must be ported to a flow-API node before Booley can drive it. For a linter,
-the Verible node Booley ships (`src/booley/data/edalize/verible.py`) is the
-worked example; Edalize's legacy
+Edalize runs the EDA tool. Booley uses its **flow API**, where each EDA tool is
+a node in a flow such as `sim` or `lint`; a **legacy-API** backend must be
+ported to a flow-API node first. The Verible node Booley ships
+(`src/booley/data/edalize/verible.py`) is the worked example, and Edalize's
+legacy
 [SpyGlass backend](https://github.com/olofk/edalize/blob/main/edalize/spyglass.py)
 gives SpyGlass a head start.
 
-- **Edalize has a flow-API node:** a Target's `flow_options.tool` selects the
-  EDA tool that builds it ([TARGETS.md](../user/TARGETS.md)); wire the new
-  value through the built-in Booley Flow. The `fpga` Flow is the exception: it
-  always builds with Vivado.
-- **Edalize has no node:** contribute one upstream to Edalize first.
-  Booley has no Project-defined escape hatch for host commands.
+- **Edalize has a flow-API node:** wire the Target's `flow_options.tool` value
+  ([TARGETS.md](../user/TARGETS.md)) through the built-in Booley Flow. The
+  `fpga` Flow always builds with Vivado.
+- **Edalize has no node:** contribute one upstream first. Booley has no
+  Project-defined escape hatch for host commands.
 
-Either way, a commercial EDA tool also needs the provisioning, licensing,
-security, Doctor, and end-to-end validation policy described above; an
-Edalize node is necessary but not enough. See
-[SUPPORTED-EDA-TOOLS.md](../user/SUPPORTED-EDA-TOOLS.md) for how Vivado is set
-up today; the built-in Flows live in `src/booley/flows/`.
+Either way, the provisioning, licensing, security, Doctor, and end-to-end
+validation policy above applies; a node is necessary but not enough.
+[SUPPORTED-EDA-TOOLS.md](../user/SUPPORTED-EDA-TOOLS.md) shows how Vivado is
+set up; built-in Flows live in `src/booley/flows/`.
 
 **2. Interpretation: Booley needs the result parsing.**
 
-Getting the EDA tool to run is half the port. Booley's value is turning raw
-EDA-tool output into a structured verdict plus extracted metrics, so the
-Developer Agent doesn't have to read raw logs. That parsing lives in Booley
-and is written per EDA tool:
+Getting the EDA tool to run is half the port. The other half turns its raw
+output into a structured verdict plus metrics, written per EDA tool:
 
-- **Simulators** parse raw output into the structured simulation result. See
-  the adapters in [`src/booley/flows/sim/backends/`](../../src/booley/flows/sim/backends/)
-  (`cocotb.py`, `icarus.py`, `verilator.py`).
-  A new adapter can start as a sibling module, but users can't select it until
-  the full runtime policy and real licensed end-to-end evidence land with it.
-- **Synthesis, timing, and implementation** parse vendor report files into
-  QoR (quality of results: area, timing, power) metrics. The `fpga` Flow's
-  Vivado reports (`src/booley/flows/fpga/`) and the `synth` Flow's
-  Yosys/OpenROAD timing (`src/booley/flows/synth/`) are the examples.
+- **Simulators:** see the adapters in
+  [`src/booley/flows/sim/backends/`](../../src/booley/flows/sim/backends/).
+  Users can't select a new one until the full runtime policy and licensed
+  end-to-end evidence land with it.
+- **Synthesis, timing, implementation:** parse vendor reports into QoR (quality
+  of results: area, timing, power); see `src/booley/flows/fpga/` and
+  `src/booley/flows/synth/`.
 - **Waveform tools** (such as Verdi with FSDB) would feed B-Wave, Booley's
   waveform debug tool: the harder, more valuable end.
 
-Build the parsers against **real logs from a real licensed run**, then commit
-a sanitized fixture (see the IP rule below). A parser checked only against
-made-up output is provisional at best.
+Build parsers against **real logs from a licensed run**; a parser checked only
+against made-up output is provisional.
 
 ### Before you start a port
 
-- **Open an issue first** describing the EDA tool, your license and host
-  situation, and whether Edalize already covers invocation. The maintainer
-  can't reproduce your environment, so a port is a collaboration: the more of
-  the real-tool validation you carry, the faster it lands.
+- **Open an issue first** naming the EDA tool, your license and host
+  situation, and whether Edalize covers invocation. The maintainer can't
+  reproduce your environment, so a port is a collaboration.
 - **IP rule: don't commit proprietary output.** Vendor logs, reports, and
-  VCD/FSDB headers can leak design details and even EDA-tool internals.
-  Commit a *synthetic* fixture in the EDA tool's output format and keep real
-  dumps out of the repository entirely.
+  VCD/FSDB headers can leak design and EDA-tool internals. Commit a
+  *synthetic* fixture in the tool's output format.
 
 ## Other welcome contributions
 
-- **Architecture review.** Booley is "hardware engineer writing software", and
-  the parts most likely to be wrong are the load-bearing ones: the Booley Flow
-  boundary, the split between Sandbox and host authority, the Job model, and
-  where state lives. If you've built and maintained software at this size,
-  read [ARCHITECTURE.md](ARCHITECTURE.md) and tell the maintainer what's going
-  to hurt in a year. An issue arguing that a decision is wrong, with the
-  reasoning, is worth more than a PR that tidies the code implementing it.
-- **Custom MCP tools and Custom Flows**: see [MCP-TOOLS.md](MCP-TOOLS.md).
-- **Bug reports and reproductions**, especially from setting up new projects.
-  You don't need this repository, a GitHub account, or a PR. Tell the
-  `/booley-feedback` skill in your own project while the evidence is still on
-  screen. It gathers Booley version and environment details, omits private
-  project names and paths, and drafts a report you can file on GitHub or email
-  privately to the maintainer
-  ([USAGE.md](../user/USAGE.md#when-booley-itself-misbehaves)).
-- **Telling us what you think.** Tell the same `/booley-feedback` skill what
-  you'd want built, what you liked, what you gave up on, or whether Booley
-  earned its setup cost on a real project. Bug reports say what is broken,
-  never whether the thing is worth using, and that second question is what
-  the roadmap turns on. One sentence is a complete report.
-- **Docs**: corrections, gaps, and clearer onboarding. A doc that lies is a
-  bug. Give `/booley-feedback` the contradiction and the file; it needs no
-  reproduction.
+- **Architecture review:** say what in [ARCHITECTURE.md](ARCHITECTURE.md) is
+  wrong and why; an argued issue beats a tidy-up PR.
+- **Custom MCP tools and Custom Flows:** see [MCP-TOOLS.md](MCP-TOOLS.md).
+- **Bug reports and feedback:** tell the `/booley-feedback` skill in your own
+  project; no GitHub account or PR needed
+  ([USAGE.md](../user/USAGE.md#when-booley-itself-misbehaves)). Saying whether
+  Booley earned its setup cost helps decide what gets built next.
+- **Docs:** corrections, gaps, and clearer onboarding.
 
 ## Development basics
 
-- **Run the test suite before opening a PR**; a change that breaks tests is
-  yours to fix. Design and test rules are in
+- **Run the tests before opening a PR**; design and test rules are in
   [CODING_PRINCIPLES.md](CODING_PRINCIPLES.md).
-- **One concern per PR.** An EDA-tool port, a refactor, and a doc fix are
-  three PRs. Size caps are in
+- **One concern per PR**, within the size caps of
   [coding principle 18](CODING_PRINCIPLES.md#18-pull-requests-stay-small).
-- **Record a user-visible change as a changelog fragment** in `changelog.d/`,
-  and never edit `CHANGELOG.md`. The name, the kinds, and when to hold a
-  fragment for the next minor release are in
-  [changelog.d/README.md](../../changelog.d/README.md).
-- **Pyright exclusions and test timeouts** are documented where they are
-  configured: `[tool.pyright] exclude` in `pyproject.toml`, and the timeout
-  budget in `tests/timeout_headroom.py` and `tests/conftest.py`.
-- **Register tests of Sandbox-only code** in `tests/sandbox_only.py`; see
-  [Sandbox-only tests](../../.github/ci/README.md#sandbox-only-tests).
-- **Register OS-specific tests** in `tests/os_specific.py`: modules whose
-  subject depends on OS behavior; see
-  [OS-specific tests](../../.github/ci/README.md#os-specific-tests).
-- **Keep assertions out of `contextlib.suppress`.** CI runs
-  `.github/scripts/check_suppressed_assertions.py`; its docstring and messages
-  explain each rule.
+- **Add a changelog fragment** in `changelog.d/` for a user-visible change;
+  never edit `CHANGELOG.md` ([rules](../../changelog.d/README.md)).
+- **Pyright exclusions** live in `[tool.pyright] exclude`; **test timeouts** in
+  `tests/timeout_headroom.py` and `tests/conftest.py`.
+- **Register** Sandbox-only tests in `tests/sandbox_only.py`
+  ([why](../../.github/ci/README.md#sandbox-only-tests)) and OS-specific tests
+  in `tests/os_specific.py`
+  ([why](../../.github/ci/README.md#os-specific-tests)).
+- **Keep assertions out of `contextlib.suppress`**;
+  `.github/scripts/check_suppressed_assertions.py` enforces it.
 
 ## Feature Flags and releases
 
 [ADR 0095](../adr/0095-gate-major-features-behind-feature-flags.md) sets the
-policy:
-
-- Automated weekly releases are patch releases; a minor release is the
-  maintainer's decision.
-- A patch needs no manual upgrade action, removes or renames no user-facing
-  surface, and changes no default.
-- A major feature merges behind a Feature Flag. A breaking change is gated with
-  the old behavior as the default, or merges only while a minor release is
-  prepared.
-- A flag is enabled by deleting it, only in a minor release.
-- Flags are maintainer-only: no environment variable and no user opt-in.
+policy for what a patch release may carry and when a Feature Flag is needed.
 
 To gate a feature:
 
@@ -317,10 +235,9 @@ To gate a feature:
 
 ## Writing docs
 
-Follow [DOCS_PRINCIPLES.md](DOCS_PRINCIPLES.md) when you write, edit, or
-review a doc. A PR that changes docs gets the label `docs-premerge` or
-`docs-postreview`; [doc-change-classes.md](agents/doc-change-classes.md) says
-what each means.
+Follow [DOCS_PRINCIPLES.md](DOCS_PRINCIPLES.md). A docs PR gets the label
+`docs-premerge` or `docs-postreview`
+([doc-change-classes.md](agents/doc-change-classes.md)).
 
 Docs the Developer Agent reads in the Sandbox ship inside the package: edit
 only the sources listed in `SHIPPED_DOCS` in `src/booley/runtime/images/packaged_docs.py`,
@@ -330,12 +247,10 @@ explains the render and the link rules.
 ## From branch to `main`
 
 Branch, pull request, and merge-queue rules are in
-[`AGENTS.md`](../../AGENTS.md) and [merge-queue.md](agents/merge-queue.md). A
-pull request from a fork needs no setup; the `confidential-content` check
-treats findings on commits you authored and on your PR text as advisory (see
-[confidential-content.md](agents/confidential-content.md)). Merging into `main`
-doesn't publish a release: a release is a versioned commit on `main` tagged
-`v*`, and the tag triggers the publishing workflows.
+[`AGENTS.md`](../../AGENTS.md) and [merge-queue.md](agents/merge-queue.md);
+fork PRs need no setup
+([confidential-content.md](agents/confidential-content.md)). Merging doesn't
+publish: a release is a versioned commit on `main` tagged `v*`.
 
 Questions? Open an issue, especially if it starts with "I have a licensed copy
 of…".

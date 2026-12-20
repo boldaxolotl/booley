@@ -8,6 +8,14 @@ Exit code contract:
 Every MCP tool:
   - Parses CLI args via argparse
   - Writes a structured JSON report to the stage log directory
+
+Extensions import from the defining modules; the package ``__init__`` files do
+not re-export the bases:
+
+  ``booley.flows.base``             ``BooleyFlow``
+  ``booley.specialists.specialist`` ``Specialist``
+  ``booley.mcp.base``               ``McpTool``, ``McpToolResult``, ``EXIT_ERROR``,
+                                    ``EXIT_FAILURE``
 """
 
 from __future__ import annotations
@@ -27,4 +35,24 @@ McpToolResult = EndpointOutcome
 
 
 class McpTool(EndpointContext):
-    """Legacy MCP endpoint extension; execution services are transport independent."""
+    """Legacy MCP endpoint extension; execution services are transport independent.
+
+    A direct subclass implements ``_add_args`` and ``_run``; prefer
+    ``BooleyFlow`` for a deterministic subprocess. Declare literal ``name`` and
+    ``description`` class attributes, and ``code_modifying = True`` if the
+    endpoint edits sources: its report then carries ``lines_added`` and
+    ``lines_removed``, counted from the commits the run made.
+
+    Every endpoint inherits ``-C``/``--project`` on the human CLI (MCP and the
+    internal parser use ``work_dir``), ``--report-dir`` (where ``report.json``
+    lands), and, unless ``accepts_target`` is ``False``, ``--target``: repeat it
+    or pass a comma-separated list; ``self.args.target`` is one comma-separated
+    string, ``""`` when omitted. The MCP schema is generated from the argparse
+    parser. An ``mcp_schema()`` override must keep ``work_dir``, or the endpoint
+    is unusable from a linked worktree. ``wait_seconds`` is reserved: the server
+    adds and strips it on memory-admitted endpoints.
+
+    On the ``booley flow`` CLI, put shared options such as ``-C`` before the
+    endpoint name. An option the endpoint defines under the same spelling as a
+    shared one keeps the endpoint's meaning.
+    """

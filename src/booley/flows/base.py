@@ -575,8 +575,29 @@ class FlowMechanics:
 class BooleyFlow(FlowMechanics, EndpointContext):
     """Source-compatible Custom Flow extension with its historical CLI hooks.
 
-    A Custom Flow implements ``_build_command`` and ``_interpret_result``, or
-    overrides ``_run``.
+    A Custom Flow registers its arguments in ``_add_args`` and implements
+    ``_build_command`` and ``_interpret_result``; one that needs more than one
+    subprocess overrides ``_run`` instead. An empty command fails with
+    ``EXIT_ERROR``, "No command to execute". The base owns the timeout,
+    process-tree cleanup, and output capture, and points Python bytecode and
+    pytest caches at runtime storage, so a Flow must not depend on cache files
+    in the source checkout. ``booley.flows.flow_config.flow_section(name,
+    work_dir)`` returns the ``[flows.<name>]`` table.
+
+    Class attributes:
+
+    - ``target_required`` (default ``True``): require ``--target`` on the CLI and
+      ``target`` in the MCP schema. Set ``False`` when the Flow runs both with and
+      without a Target; ``self.args.target`` is then ``""`` when omitted.
+    - ``accepts_target`` (default ``True``): register ``--target``. Set ``False``
+      for a Flow that never operates on a Target, so callers cannot pass a stray
+      one; ``self.args`` then has no ``target``.
+    - ``non_persisting_dry_run`` (default ``False``): when ``True`` and
+      ``self.args.dry_run`` is truthy, skip Job admission, ``build/`` creation,
+      Flow-start state cleanup, and ``report.json``.
+
+    ``--dry-run`` is not inherited. Register it in ``_add_args`` (it then appears
+    over MCP as ``dry_run``) and handle it in ``_build_command`` or ``_run``.
     """
 
     def _memory_admitted(self) -> bool:

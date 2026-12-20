@@ -93,8 +93,32 @@ class _MaxTurnsAction(argparse.Action):
 class Specialist(McpTool):
     """Base for Specialists that invoke an LLM agent.
 
-    Subclasses implement ``_build_prompt`` and ``_interpret_output``.
-    The base handles model selection, agent invocation, and transcript capture.
+    Subclasses implement ``_add_agent_args``, ``_build_prompt``, and
+    ``_interpret_output``. The base handles model selection, agent invocation,
+    and transcript capture. Do not override ``_add_args``: it registers
+    ``--instruction``, ``--transcript-dir``, ``--max-turns``, and ``--timeout``,
+    then calls ``_add_agent_args``. ``--max-turns`` and ``--timeout`` are human
+    CLI controls that never appear in the MCP schema.
+
+    Class attributes:
+
+    - ``default_timeout``, ``min_timeout``: default and minimum model-call
+      timeout in seconds. ``self.args.timeout_ms`` holds the parsed value in
+      milliseconds; ``timeout_seconds()`` rounds it up for ``AgentCallParams``.
+    - ``agent_capabilities``: Agent CLI capabilities the model may use, such as
+      ``["Read", "Grep"]``. It shapes Claude's agent loop and does not enforce
+      file access; Codex has no equivalent.
+    - ``workspace_access``: ``"read_write"`` (default) or ``"read_only"``, which
+      runs the model on a disposable snapshot of the tracked and ordinary
+      untracked files, uncommitted edits included (Git-ignored files and
+      symlinks that point outside the worktree are left out). The snapshot is
+      the write boundary for both Agent CLIs.
+
+    A Specialist whose ``_workspace_isolation_category()`` returns a category
+    works on a copy without the opposite category's sources (Specialist Source
+    Isolation); ``read_only`` alone hides nothing. A Project Specialist runs on
+    the built-in Specialist model of the first usable Agent CLI, because
+    ``[models]`` accepts only built-in Specialist names.
 
     Token/cost tracking: each call via _invoke_agent() accumulates into
     _total_* counters. Subclasses that override _run() and make multiple

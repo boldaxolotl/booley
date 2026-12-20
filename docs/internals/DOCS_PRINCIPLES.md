@@ -142,7 +142,7 @@ such as `CONFIG.md` lists only the current keys, and
 ### 15. Credit sources and mark temporary designs
 
 Name the project an idea or implementation comes from. Say when a design is
-temporary and link the roadmap.
+temporary and link the issue that tracks its replacement.
 
 ### 16. Explain why
 

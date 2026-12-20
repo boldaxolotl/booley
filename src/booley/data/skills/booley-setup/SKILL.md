@@ -379,7 +379,6 @@ fileset/target, `tests.toml`, sentinels, or an advanced setup, it links to
 the Booley user docs: `/booley-docs/CONFIG.md` for Project-wide `booley.toml`
 settings, `/booley-docs/TARGETS.md` for `.core` files, `/booley-docs/TESTS.md`
 for `tests.toml`, the per-Flow pages (`/booley-docs/FLOW-SIM.md` for sentinels),
-and `/booley-docs/SANDBOX.md` for the Sandbox image. Bundled templates live at this skill's root:
-`../SETUP_PLAN_TEMPLATE.md`, `../BOOLEY_TEMPLATE.toml`,
-`../TESTS_TEMPLATE.toml`, `../CORE_TEMPLATE.yaml`, `../AGENTS_TEMPLATE.md`
-(paths relative to the step files in `steps/`).
+and `/booley-docs/SANDBOX.md` for the Sandbox image. Bundled templates live at
+this skill's root: `SETUP_PLAN_TEMPLATE.md`, `BOOLEY_TEMPLATE.toml`,
+`TESTS_TEMPLATE.toml`, `CORE_TEMPLATE.yaml`, `AGENTS_TEMPLATE.md`.
