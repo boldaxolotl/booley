@@ -2,12 +2,17 @@
 # to a verified standard, RISC-V, or Project substrate.
 # The native B-Wave binary is compiled on a bookworm builder on purpose: its
 # glibc (2.36) is older than the final image's Ubuntu 26.04 (2.43), so the
-# binary's symbol requirements resolve there.  Identical to the legacy
-# Dockerfile stage so BuildKit shares the cache between the two recipes.
+# binary's symbol requirements resolve there.
 FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS bwave-builder
 COPY crates/bwave/ /build/bwave/
-RUN CARGO_NET_RETRY=20 CARGO_TARGET_DIR=/build/target cargo build --release --locked \
-        --manifest-path /build/bwave/Cargo.toml
+# One job per CPU, but at most one per 2 GiB of build-machine memory (issue #7754).
+RUN cpus="$(nproc)" \
+    && mem_jobs="$(($(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' /proc/meminfo) / 2097152))" \
+    && jobs="$((mem_jobs < cpus ? mem_jobs : cpus))" \
+    && jobs="$((jobs < 1 ? 1 : jobs))" \
+    && echo ">>> Using $jobs compiler jobs ($cpus CPUs; MemTotal allows $mem_jobs at 2 GiB each)" \
+    && CARGO_NET_RETRY=20 CARGO_TARGET_DIR=/build/target cargo build --release --locked \
+        --manifest-path /build/bwave/Cargo.toml --jobs "$jobs"
 
 FROM booley-substrate
 USER root
