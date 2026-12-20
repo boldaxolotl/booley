@@ -192,6 +192,19 @@ def serve_t3_code(
     return fake
 
 
+def step_t3_clock(monkeypatch: pytest.MonkeyPatch, *, overrun: float) -> list[float]:
+    """Make `incontainer_setup`'s clock advance only when it sleeps; return `[now]`.
+
+    A real sleep wakes a little late, so each sleep lasts *overrun* longer than asked.
+    """
+    now = [0.0]
+    clock = SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda s: now.append(now.pop() + s + overrun)
+    )
+    monkeypatch.setattr(incontainer_setup, "time", clock)  # boundary: the clock
+    return now
+
+
 def _route_preview_browser(monkeypatch: pytest.MonkeyPatch, fake: T3CodeFake) -> None:
     """Stand in for the Sandbox Image's headless Chrome and version records beside the volume.
 

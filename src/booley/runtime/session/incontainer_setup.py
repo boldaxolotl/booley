@@ -697,15 +697,12 @@ def _register_t3_project(project_root: Path, title: str | None) -> bool:
                 _rename_t3_project(project_root, title)
             return True
         # the next attempt must start before the deadline, and its timeout ends there
-        if (
-            not _t3_server_not_ready(result)
-            or time.monotonic() + _T3_RETRY_PAUSE_SECONDS >= deadline
-        ):
-            print(
-                f"T3 Code project registration failed (exit {result.returncode})", file=sys.stderr
-            )
-            return False
-        time.sleep(_T3_RETRY_PAUSE_SECONDS)
+        if _t3_server_not_ready(result) and time.monotonic() + _T3_RETRY_PAUSE_SECONDS < deadline:
+            time.sleep(_T3_RETRY_PAUSE_SECONDS)
+            if time.monotonic() < deadline:  # a sleep may wake late
+                continue
+        print(f"T3 Code project registration failed (exit {result.returncode})", file=sys.stderr)
+        return False
 
 
 def _t3_server_not_ready(result: subprocess.CompletedProcess[str]) -> bool:
