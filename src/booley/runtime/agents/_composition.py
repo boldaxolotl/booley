@@ -259,11 +259,15 @@ def _check_usable(settings: AgentSettings, name: str, model: str, cli: str) -> N
         raise AgentAuthError(
             f"No Agent CLI can run {name}: this Sandbox offers no Agent CLI.", cli
         )
-    fixes = "; ".join(
-        f"{each}: {auth_token.missing_credential_fix(each, settings.auth_for(each))}"
-        for each in offered
-    )
+    fixes = _sign_in_fixes(settings, offered)
     raise AgentAuthError(f"No Agent CLI is signed in to run {name}: {fixes}.", cli)
+
+
+def _sign_in_fixes(settings: AgentSettings, clis: tuple[str, ...]) -> str:
+    """What each of *clis* needs to sign in, for a missing-credential message."""
+    return "; ".join(
+        f"{cli}: {auth_token.missing_credential_fix(cli, settings.auth_for(cli))}" for cli in clis
+    )
 
 
 def launch_credential_refusal(settings: AgentSettings, name: str) -> str | None:
@@ -286,12 +290,11 @@ def launch_credential_refusal(settings: AgentSettings, name: str) -> str | None:
         for cli in clis
     ):
         return None
-    fixes = "; ".join(
-        f"{cli}: {auth_token.missing_credential_fix(cli, settings.auth_for(cli))}" for cli in clis
-    )
+    entry = settings.specialist_models.get(name)
+    needed_by = "" if entry is None else f", which `[models] {name}` = {entry!r} needs"
     return (
         f"Specialist {name!r} cannot start: no usable credential for the "
-        f"{' or '.join(clis)} Agent CLI ({fixes})."
+        f"{' or '.join(clis)} Agent CLI{needed_by} ({_sign_in_fixes(settings, clis)})."
     )
 
 

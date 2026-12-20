@@ -235,6 +235,7 @@ def test_reviewer_dry_run_prints_timeout_clamp_notice_once(
     from booley.specialists.reviewer import ReviewerSpecialist
 
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # offers a CLI a real run would refuse
     (tmp_path / ".booley").mkdir()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
@@ -430,6 +431,7 @@ def test_unpinned_specialist_runs_on_the_first_usable_cli(
 _CLAUDE_SIGN_IN = "claude: run 'Sign in to Claude' in T3 Code"
 _CODEX_SIGN_IN = "codex: run 'Sign in to Codex' in T3 Code"
 _CODEX_PIN = {"reviewer": "gpt-6.1-sol"}
+_CODEX_PIN_NAMED = "`[models] reviewer` = 'gpt-6.1-sol'"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -452,7 +454,7 @@ class _Launch:
             id="named-claude-subscription",
         ),
         pytest.param(
-            _Launch(("codex Agent CLI", _CODEX_SIGN_IN), models=_CODEX_PIN),
+            _Launch(("codex Agent CLI", _CODEX_PIN_NAMED, _CODEX_SIGN_IN), models=_CODEX_PIN),
             id="pinned-codex-subscription",
         ),
         pytest.param(_Launch((_CLAUDE_SIGN_IN, _CODEX_SIGN_IN)), id="nothing-usable"),
@@ -467,7 +469,7 @@ class _Launch:
         pytest.param(
             # A list entry whose CLI this Sandbox does not offer never counts, signed in or not.
             _Launch(
-                (_CLAUDE_SIGN_IN,),
+                ("`[models] reviewer` = ('claude-opus-5-5', 'gpt-6-luna')", _CLAUDE_SIGN_IN),
                 models={"reviewer": ("claude-opus-5-5", "gpt-6-luna")},
                 logged_in=frozenset({"codex"}),
                 venue=RuntimeLocation.HAND_WRITTEN_SANDBOX,
@@ -514,7 +516,7 @@ def test_launch_credential_check_runs_before_admission(
     assert "codex login" not in result.report_text
 
 
-def test_unusable_cli_fails_the_launch_before_any_call(
+def test_no_offered_cli_still_fails_at_the_call(
     tmp_path: Path, monkeypatch, per_cli_backends, logins
 ) -> None:
     """A Sandbox offering no Agent CLI is no credential failure: it still fails at the call."""
