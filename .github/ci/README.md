@@ -169,10 +169,10 @@ measured times into the `pytest-durations` artifact, unless that run picked one
 complete-suite Ubuntu job. Coverage shards record none: tracing would inflate
 them. Each run takes the newest such artifact of this repository's `main` once
 (`ci_durations.py`) and stages it for all its shards; `flake-stress` estimates
-a changed module's run time from the same files. With no artifact, or for a test
-it does not list, `pytest-split` weighs tests equally (an unlisted test gets the
-mean of the listed ones), so every collected test still runs. `flake-stress`
-then charges one second per test function.
+a changed module's run time from the same files. With no artifact, or for a
+test it does not list, `pytest-split` weighs tests equally (an unlisted test
+gets the mean of the listed tests it collected), so every collected test still
+runs. `flake-stress` then charges one second per test function.
 
 ## Shard counts and benchmarks
 

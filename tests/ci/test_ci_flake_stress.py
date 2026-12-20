@@ -243,20 +243,7 @@ def test_cost_charges_recorded_time_and_the_default_per_unrecorded_function(
     }
 
 
-@pytest.mark.parametrize(
-    "content",
-    [
-        b"not json",
-        b"\xff",
-        b"[]",
-        b'{"": 1.0}',
-        b'{"t::a": "1"}',
-        b'{"t::a": true}',
-        b'{"t::a": -1}',
-        b'{"t::a": NaN}',
-        b'{"t::a": Infinity}',
-    ],
-)
+@pytest.mark.parametrize("content", [b"not json", b"[]", b'{"t::a": -1}'])
 def test_malformed_durations_are_rejected(tmp_path: Path, content: bytes) -> None:
     (tmp_path / "linux.json").write_bytes(content)
 

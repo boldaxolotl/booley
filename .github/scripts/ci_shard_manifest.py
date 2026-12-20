@@ -8,7 +8,6 @@ with ``-p`` so that it registers before pytest-split's splitter.
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 
 import pytest
@@ -26,11 +25,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     if config.getoption("--ci-shard-manifest") is None:
         return
+    # Imported here: -p loads this module before pytest has set up the import path.
+    from booley.core.file_hash import file_sha256_or_none
+
     # Hashed before any test runs: --store-durations overwrites the file at session end.
-    durations = Path(config.option.durations_path)
-    config.stash[_DIGEST] = (
-        hashlib.sha256(durations.read_bytes()).hexdigest() if durations.is_file() else None
-    )
+    config.stash[_DIGEST] = file_sha256_or_none(Path(config.option.durations_path))
 
 
 # pluggy calls trylast hooks in registration order, and pytest-split registers its

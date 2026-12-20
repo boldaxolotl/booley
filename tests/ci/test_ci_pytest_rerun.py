@@ -155,7 +155,7 @@ def _run(
     }
     env.update(
         CASE_DIR=str(work),
-        PYTHONPATH=os.pathsep.join([str(_SCRIPTS), str(work)]),
+        PYTHONPATH=os.pathsep.join([str(_SCRIPTS), str(_ROOT / "src"), str(work)]),
         GITHUB_STEP_SUMMARY=str(work / "summary.md"),
         COVERAGE_FILE=str(work / ".coverage.1"),
     )
