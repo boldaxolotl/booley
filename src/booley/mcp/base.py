@@ -50,9 +50,11 @@ class McpTool(EndpointContext):
     lands), and, unless ``accepts_target`` is ``False``, ``--target``: repeat it
     or pass a comma-separated list; ``self.args.target`` is one comma-separated
     string, ``""`` when omitted. The MCP schema is generated from the argparse
-    parser. An ``mcp_schema()`` override must keep ``work_dir``, or the endpoint
-    is unusable from a linked worktree. ``wait_seconds`` is reserved: the server
-    adds and strips it on memory-admitted endpoints.
+    parser; a built-in Specialist's comes from its Pydantic input model instead
+    (``booley.mcp.input_models``). An ``mcp_schema()`` override must keep
+    ``work_dir``, or the endpoint is unusable from a linked worktree.
+    ``wait_seconds`` is reserved: the server adds and strips it on
+    memory-admitted endpoints.
 
     An option the endpoint defines under the same spelling as a
     shared one keeps the endpoint's meaning.
