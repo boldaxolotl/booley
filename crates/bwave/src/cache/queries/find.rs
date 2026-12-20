@@ -1,83 +1,173 @@
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 
 use crate::format::{values_match, TriggerMode};
+use crate::output::{EnvelopeMeta, FindData, FindMatch};
 use crate::signal::compile_patterns;
 use crate::ExtractConfig;
 
-use super::super::config::query_config;
-use super::super::diagnostics::{emit_query_json, limit_warning};
+use super::super::config::resolve_query_config;
+use super::super::diagnostics::{limit_warning, no_signal_match, Diagnostics};
 use super::super::grid::{
     edge_on_multi_bit_only, multi_bit_edge_note, run_count, sampled_cycle_window,
     sampled_event_runs, window_outside_trace,
 };
-use super::super::streams::build_radix_map_for_streams;
-use super::super::{
-    exit_no_signal_match, select_target_streams, ColumnCache, SignalStream, SyncGrid, VirtualBank,
-};
+use super::super::render::{print_or_exit, query_meta, write_line_or_panic, Failed, QueryResult};
+use super::super::streams::{resolve_stream_radix_map, resolve_target_streams};
+use super::super::{ColumnCache, SignalStream, SyncGrid, VirtualBank};
+
+/// The typed result of a `find` query.
+pub(in crate::cache) struct FindResult {
+    data: FindData,
+    /// The radix-formatted text values, beside the raw ones in `data.matches`.
+    shown: Vec<String>,
+    /// The `--limit` the text limit warning names.
+    limit: usize,
+    /// The stderr line saying why nothing matched, `#` prefix included.
+    note: Option<String>,
+    meta: EnvelopeMeta,
+}
+
+impl QueryResult for FindResult {
+    const COMMAND: &'static str = "find";
+    type Data = FindData;
+    // Only the limit warning fails the run; the other lines are dropped.
+    const TEXT_STDERR_PANICS: bool = false;
+
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+        let data = &self.data;
+        let row_prefix = if data.unit == "cycle" { "cycle " } else { "" };
+        // A failed row does not stop the later ones: stdout may recover.
+        let mut written = Ok(());
+        for (m, value) in data.matches.iter().zip(&self.shown) {
+            written = written.and(writeln!(out, "{row_prefix}{} {} {}", m.time, m.name, value));
+        }
+        // Written while the last rows are still buffered, so in a combined
+        // stream it precedes them.
+        if data.truncated {
+            write_line_or_panic(err, &limit_warning(self.limit));
+        }
+        if data.count_only {
+            written = written.and(writeln!(out, "{}", data.count));
+        }
+        written = written.and(out.flush());
+
+        if !data.scope_prefix.is_empty() {
+            let _ = writeln!(err, "# scope: {}", data.scope_prefix);
+        }
+        if !data.count_only && data.count > 0 && !data.first_only && !data.last_only {
+            let _ = writeln!(err, "# {} matches found", data.count);
+        } else if !data.count_only && data.count == 0 {
+            match self.meta.reset.as_ref().map(|r| r.skipped_cycles) {
+                Some(n) if n > 0 => {
+                    let unit = if n == 1 { "cycle" } else { "cycles" };
+                    let _ = writeln!(
+                        err,
+                        "# No matches found; {n} {unit} skipped before reset deasserts (--with-reset to include)"
+                    );
+                }
+                _ => {
+                    let _ = writeln!(err, "# No matches found");
+                }
+            }
+        }
+        if let Some(note) = &self.note {
+            let _ = writeln!(err, "{note}");
+        }
+        written
+    }
+
+    fn into_json(self) -> (FindData, EnvelopeMeta) {
+        (self.data, self.meta)
+    }
+}
+
+/// The matches the walk has recorded so far.
+struct Matches<'c> {
+    cfg: &'c ExtractConfig,
+    count: usize,
+    found: Vec<FindMatch>,
+    /// The text values beside `found`.
+    shown: Vec<String>,
+    /// The latest match and its text value, for `--last`.
+    last: Option<(FindMatch, String)>,
+    truncated: bool,
+}
+
+impl Matches<'_> {
+    /// Record one match with its raw cache value and its text value.
+    fn record(&mut self, time: u64, name: &str, raw: &str, shown: String) {
+        let cfg = self.cfg;
+        if !cfg.count_only && !cfg.last_match && self.found.len() >= cfg.max_lines {
+            self.truncated = true;
+            return;
+        }
+        self.count += 1;
+        let matched = || FindMatch {
+            time,
+            name: name.to_string(),
+            value: raw.to_string(),
+        };
+        if cfg.last_match {
+            self.last = Some((matched(), shown));
+        } else if !cfg.count_only {
+            self.found.push(matched());
+            self.shown.push(shown);
+        }
+    }
+}
 
 /// Run find-value query from cache.
-pub fn find_value_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
-    let resolved_cfg = query_config(cache, cfg);
-    let cfg = &resolved_cfg;
-    let find_pattern = match cfg.find_pattern.as_ref() {
-        Some(p) => p,
-        None => return,
-    };
-    let find_value_str = match cfg.find_value.as_ref() {
-        Some(v) => v,
-        None => return,
-    };
+pub fn find_value_from_cache(cache: &ColumnCache, original: &ExtractConfig) {
+    let mut diagnostics = Diagnostics::default();
+    let result = find_result(cache, original, &mut diagnostics);
+    print_or_exit(&diagnostics, original.json_format, result);
+}
 
-    let bank = VirtualBank::new(cache, cfg);
-    let streams = select_target_streams(cache, &bank, find_pattern);
+/// Compute a `find` query without I/O on stdout or stderr: the lines that
+/// precede the result go to `diagnostics`. A total miss still owes JSON
+/// consumers the empty result.
+pub(in crate::cache) fn find_result(
+    cache: &ColumnCache,
+    original: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
+) -> Result<FindResult, Failed<FindResult>> {
+    let cfg = resolve_query_config(cache, original, diagnostics)?;
+    let find_pattern = cfg
+        .find_pattern
+        .as_ref()
+        .expect("`find` is dispatched only with a pattern");
+    let find_value_str = cfg
+        .find_value
+        .as_ref()
+        .expect("`find` is dispatched only with a value");
+
+    let bank = VirtualBank::try_new(cache, &cfg)?;
+    let streams = resolve_target_streams(cache, &bank, find_pattern)?;
 
     // A missing target historically emits its error envelope before validating
     // watched selectors unless query_config already validated explicit selectors.
-    let target_empty = streams.is_empty();
-    let mut json_warnings = if cfg.json_format
-        && (!target_empty || compile_patterns(&cfg.patterns, cache.scope_prefix()).is_ok())
+    let mut warnings = if cfg.json_format
+        && (!streams.is_empty() || compile_patterns(&cfg.patterns, cache.scope_prefix()).is_ok())
     {
+        // The selection lines are reported with the watched selection below.
         cache
-            .select_signals_with_names(&cfg.patterns, bank.names(), false)
+            .select_signals(&cfg.patterns, bank.names(), &mut Diagnostics::default())?
             .warnings
     } else {
         Vec::new()
     };
-
     if streams.is_empty() {
-        if cfg.json_format {
-            // Emit an empty envelope so consumers get valid JSON to parse.
-            let mode = if cfg.async_mode { "async" } else { "sync" };
-            emit_query_json(
-                cfg,
-                "find",
-                crate::output::FindData {
-                    scope_prefix: String::new(),
-                    pattern: find_pattern.clone(),
-                    value: find_value_str.clone(),
-                    mode: mode.to_string(),
-                    unit: "tick".to_string(),
-                    count: 0,
-                    matches: Vec::new(),
-                    truncated: false,
-                    first_only: cfg.first_match,
-                    last_only: cfg.last_match,
-                    count_only: cfg.count_only,
-                },
-                {
-                    let mut warnings = vec![format!("no signals match pattern '{}'", find_pattern)];
-                    warnings.extend(json_warnings);
-                    warnings
-                },
-            );
-        }
-        // Total miss is a hard error either way; JSON consumers got their
-        // envelope above, the exit code says the pattern was wrong.
-        exit_no_signal_match(std::slice::from_ref(find_pattern), cache);
+        return Err(total_miss(
+            cache,
+            &cfg,
+            find_pattern,
+            find_value_str,
+            warnings,
+        ));
     }
 
-    let (radix_map, radix_warnings) = build_radix_map_for_streams(cache, &streams, cfg);
-    json_warnings.extend(radix_warnings);
+    let (radix_map, radix_warnings) = resolve_stream_radix_map(cache, &streams, &cfg, diagnostics);
+    warnings.extend(radix_warnings);
     let mode = TriggerMode::classify(find_value_str);
     let sync_mode = !cfg.async_mode;
 
@@ -89,87 +179,29 @@ pub fn find_value_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let effective_start = reset_deassert_tick.unwrap_or(0);
 
     // Strip the common scope prefix from matched names for display.
-    let watched = cache.match_signals(&cfg.patterns);
+    let watched = cache
+        .select_signals(&cfg.patterns, &[], diagnostics)?
+        .stored;
     let all_names: Vec<String> = watched
         .iter()
         .map(|&i| cache.signals[i].name.clone())
         .collect();
     let prefix = crate::signal::common_scope_prefix(&all_names);
 
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let stderr = io::stderr();
-    let mut err = BufWriter::new(stderr.lock());
-
-    let json_format = cfg.json_format;
-    if !prefix.is_empty() && !json_format {
-        let _ = writeln!(err, "# scope: {}", &prefix[..prefix.len() - 1]);
-    }
-
-    let mut find_count: usize = 0;
-    let mut line_count: usize = 0;
-    let mut last_result: Option<String> = None;
-    let mut json_matches: Vec<crate::output::FindMatch> = Vec::new();
-    let mut last_json: Option<crate::output::FindMatch> = None;
-    let mut truncated = false;
-    let grid = SyncGrid::new(cache, cfg, effective_start);
+    let mut matches = Matches {
+        cfg: &cfg,
+        count: 0,
+        found: Vec::new(),
+        shown: Vec::new(),
+        last: None,
+        truncated: false,
+    };
+    let grid = SyncGrid::new(cache, &cfg, effective_start);
 
     let use_cycle_walk = sync_mode && cache.clock_period_ticks > 0;
-    let held_window = (mode == TriggerMode::Literal && window_outside_trace(cache, cfg).is_none())
-        .then(|| find_window_ticks(cache, cfg, &grid, effective_start, use_cycle_walk));
+    let held_window = (mode == TriggerMode::Literal && window_outside_trace(cache, &cfg).is_none())
+        .then(|| find_window_ticks(cache, &cfg, &grid, effective_start, use_cycle_walk));
     let mut held = false;
-
-    // Closure that records one match. In JSON mode it pushes to `json_matches`
-    // (or `last_json` for --last); in text mode it streams writeln. `raw_val`
-    // is the unformatted cache value (used for JSON); `dval` is the
-    // radix-formatted display string (used for text).
-    //
-    // Returns true if the caller should break the outer signal loop because
-    // the line limit was reached. (`first_match` short-circuit is handled by
-    // the caller — it has additional flush/return logic.)
-    macro_rules! record_match {
-        ($time:expr, $dname:expr, $raw_val:expr, $dval:expr) => {{
-            if !cfg.count_only && !cfg.last_match && line_count >= cfg.max_lines {
-                truncated = true;
-                if !json_format {
-                    eprintln!("{}", limit_warning(cfg.max_lines));
-                }
-            } else {
-                find_count += 1;
-                let time_u64: u64 = $time;
-                let name_str: String = $dname.to_string();
-                let raw_str: String = $raw_val;
-                if cfg.last_match {
-                    if json_format {
-                        last_json = Some(crate::output::FindMatch {
-                            time: time_u64,
-                            name: name_str.clone(),
-                            value: raw_str.clone(),
-                        });
-                    }
-                    let line = if sync_mode && cache.clock_period_ticks > 0 {
-                        format!("cycle {} {} {}", time_u64, &name_str, $dval)
-                    } else {
-                        format!("{} {} {}", time_u64, &name_str, $dval)
-                    };
-                    last_result = Some(line);
-                } else if !cfg.count_only {
-                    if json_format {
-                        json_matches.push(crate::output::FindMatch {
-                            time: time_u64,
-                            name: name_str.clone(),
-                            value: raw_str.clone(),
-                        });
-                    } else if sync_mode && cache.clock_period_ticks > 0 {
-                        let _ = writeln!(out, "cycle {} {} {}", time_u64, &name_str, $dval);
-                    } else {
-                        let _ = writeln!(out, "{} {} {}", time_u64, &name_str, $dval);
-                    }
-                    line_count += 1;
-                }
-            }
-        }};
-    }
 
     'outer: for stream in &streams {
         let transitions = stream.transitions();
@@ -178,152 +210,146 @@ pub fn find_value_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         if use_cycle_walk {
             let runs = sampled_event_runs(
                 cache,
-                cfg,
+                &cfg,
                 &grid,
                 &transitions,
                 stream.width(),
                 find_value_str,
             );
-            let (omitted, cycles) = find_run_selection(&runs, cfg, line_count);
-            find_count = find_count
+            let (omitted, cycles) = find_run_selection(&runs, &cfg, matches.found.len());
+            matches.count = matches
+                .count
                 .checked_add(omitted)
                 .expect("find count overflow");
             for cycle in cycles {
                 let val = grid.value(&transitions, cycle);
                 let dval = stream.format_value(&val, &radix_map);
-                record_match!(cycle, dname, val.clone(), dval);
-                if truncated || cfg.first_match {
+                matches.record(cycle, dname, &val, dval);
+                if matches.truncated || cfg.first_match {
                     break 'outer;
                 }
             }
         } else {
             // Edge mode or async: walk transitions only
             for (tick, val) in tick_window_matches(
-                cfg,
+                &cfg,
                 &transitions,
                 effective_start,
                 stream.width(),
                 find_value_str,
             ) {
                 let dval = stream.format_value(val, &radix_map);
-                record_match!(tick, dname, val.to_string(), dval);
-                if truncated || cfg.first_match {
+                matches.record(tick, dname, val, dval);
+                if matches.truncated || cfg.first_match {
                     break 'outer;
                 }
             }
         }
-        if let (0, Some(window)) = (find_count, held_window) {
+        if let (0, Some(window)) = (matches.count, held_window) {
             held |= holds_in_window(&transitions, window, find_value_str);
         }
     }
 
-    // Why nothing matched, when it can be told.
-    let no_match_note = if find_count > 0 {
+    let Matches {
+        count,
+        mut found,
+        mut shown,
+        last,
+        truncated,
+        ..
+    } = matches;
+    // `--last` publishes its single match in `matches`.
+    if let Some((matched, value)) = last {
+        found.push(matched);
+        shown.push(value);
+    }
+
+    // Why nothing matched, when it can be told: the JSON warning and the
+    // stderr line.
+    let note = if count > 0 {
         None
     } else if edge_on_multi_bit_only(&streams, mode) {
-        Some((
-            multi_bit_edge_note("find", find_pattern, find_value_str),
-            false,
-        ))
+        let note = multi_bit_edge_note("find", find_pattern, find_value_str);
+        let line = format!("# {note}");
+        Some((note, line))
     } else {
         find_no_match_note(
-            cfg,
+            &cfg,
             &streams,
             held_window,
             held,
             use_cycle_walk,
             find_value_str,
         )
-        .map(|note| (note, true))
+        .map(|note| {
+            let line = format!("# NOTE: {note}");
+            (note, line)
+        })
     };
-    if let (Some((note, _)), true) = (&no_match_note, json_format) {
-        json_warnings.push(note.clone());
+    let note = note.map(|(warning, line)| {
+        warnings.push(warning);
+        line
+    });
+    if truncated {
+        warnings.push(limit_warning(cfg.max_lines));
     }
 
-    // Emit results.
-    if json_format {
-        let scope_prefix = if prefix.is_empty() {
-            String::new()
-        } else {
-            prefix[..prefix.len() - 1].to_string()
-        };
-        let mode = if sync_mode { "sync" } else { "async" };
-        let unit = if sync_mode && cache.clock_period_ticks > 0 {
-            "cycle"
-        } else {
-            "tick"
-        };
+    let data = FindData {
+        scope_prefix: prefix.strip_suffix('.').unwrap_or(&prefix).to_string(),
+        pattern: find_pattern.clone(),
+        value: find_value_str.clone(),
+        mode: if sync_mode { "sync" } else { "async" }.to_string(),
+        unit: if use_cycle_walk { "cycle" } else { "tick" }.to_string(),
+        count,
+        matches: found,
+        truncated,
+        first_only: cfg.first_match,
+        last_only: cfg.last_match,
+        count_only: cfg.count_only,
+    };
+    Ok(FindResult {
+        data,
+        shown,
+        limit: cfg.max_lines,
+        note,
+        meta: query_meta(&cfg, warnings),
+    })
+}
 
-        // For --last we still publish the single best match (if any) in
-        // `matches`; downstream consumers don't need to special-case last_only.
-        let mut final_matches = json_matches;
-        if cfg.last_match {
-            if let Some(m) = last_json.take() {
-                final_matches.push(m);
-            }
-        }
-
-        emit_query_json(
-            cfg,
-            "find",
-            crate::output::FindData {
-                scope_prefix,
-                pattern: find_pattern.clone(),
-                value: find_value_str.clone(),
-                mode: mode.to_string(),
-                unit: unit.to_string(),
-                count: find_count,
-                matches: final_matches,
-                truncated,
-                first_only: cfg.first_match,
-                last_only: cfg.last_match,
-                count_only: cfg.count_only,
-            },
-            {
-                if truncated {
-                    json_warnings.push(limit_warning(cfg.max_lines));
-                }
-                json_warnings
-            },
-        );
-        return;
+/// The target matched nothing: the empty envelope and the error.
+fn total_miss(
+    cache: &ColumnCache,
+    cfg: &ExtractConfig,
+    pattern: &str,
+    value: &str,
+    selection_warnings: Vec<String>,
+) -> Failed<FindResult> {
+    let mut warnings = vec![format!("no signals match pattern '{pattern}'")];
+    warnings.extend(selection_warnings);
+    let mode = if cfg.async_mode { "async" } else { "sync" };
+    let empty = FindResult {
+        data: FindData {
+            scope_prefix: String::new(),
+            pattern: pattern.to_string(),
+            value: value.to_string(),
+            mode: mode.to_string(),
+            unit: "tick".to_string(),
+            count: 0,
+            matches: Vec::new(),
+            truncated: false,
+            first_only: cfg.first_match,
+            last_only: cfg.last_match,
+            count_only: cfg.count_only,
+        },
+        shown: Vec::new(),
+        limit: cfg.max_lines,
+        note: None,
+        meta: query_meta(cfg, warnings),
+    };
+    Failed {
+        error: no_signal_match(&[pattern.to_string()], cache),
+        json: Some(Box::new(empty)),
     }
-
-    if cfg.last_match {
-        if let Some(line) = last_result {
-            let _ = writeln!(out, "{}", line);
-        }
-    }
-
-    if cfg.count_only {
-        let _ = writeln!(out, "{}", find_count);
-    } else if find_count > 0 && !cfg.first_match && !cfg.last_match {
-        let _ = writeln!(err, "# {} matches found", find_count);
-    } else if find_count == 0 {
-        match cfg.reset_report.as_ref().map(|r| r.skipped_cycles) {
-            Some(n) if n > 0 => {
-                let unit = if n == 1 { "cycle" } else { "cycles" };
-                let _ = writeln!(
-                    err,
-                    "# No matches found; {n} {unit} skipped before reset deasserts (--with-reset to include)"
-                );
-            }
-            _ => {
-                let _ = writeln!(err, "# No matches found");
-            }
-        }
-    }
-    match no_match_note {
-        Some((note, true)) => {
-            let _ = writeln!(err, "# NOTE: {note}");
-        }
-        Some((note, false)) => {
-            let _ = writeln!(err, "# {note}");
-        }
-        None => {}
-    }
-    let _ = out.flush();
-    let _ = err.flush();
 }
 
 /// Matches of `value` inside the query window for walks off the cycle grid

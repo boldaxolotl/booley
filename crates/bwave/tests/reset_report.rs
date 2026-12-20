@@ -664,10 +664,10 @@ fn stuck_store() -> (tempfile::TempDir, String) {
     )
 }
 
-/// `diff` and `stuck` interleave stdout and stderr in a fixed order when both
-/// go to one stream.
+/// `diff`, `stuck` and `find` interleave stdout and stderr in a fixed order when
+/// both go to one stream.
 #[test]
-fn diff_and_stuck_keep_stream_order() {
+fn queries_keep_stream_order() {
     let (dir, fst) = stuck_store();
     let reset = "# reset: none detected; no cycles skipped\n";
     let limit = "# WARNING: limit (1) reached, output truncated\n";
@@ -699,6 +699,35 @@ fn diff_and_stuck_keep_stream_order() {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, format!("{reset}{limit}{rest}"), "{command}");
     }
+
+    // A short truncated `find` output: the warning precedes the buffered rows.
+    let combined = |fst: &str, limit: &str| {
+        let path = dir.path().join("find.log");
+        let file = std::fs::File::create(&path).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args(["find", fst, "clk", "rising", "--async", "--limit", limit])
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "find --limit {limit}");
+        std::fs::read_to_string(&path).unwrap()
+    };
+    assert_eq!(
+        combined(&fst, "1"),
+        format!("{limit}5 clk 1\n# scope: tb\n# 1 matches found\n")
+    );
+    // A long one: the warning lands where the row buffer stood, between the
+    // flushed rows and the buffered tail.
+    let (_long_dir, long) = store(&[("data", 1)], &[(0, "0 data")], 30000);
+    let mut rows: String = (0..1500)
+        .map(|i| format!("{} clk 1\n", 5 + 10 * i))
+        .collect();
+    rows.insert_str(16373, "# WARNING: limit (1500) reached, output truncated\n");
+    assert_eq!(
+        combined(&long, "1500"),
+        format!("{rows}# scope: tb\n# 1500 matches found\n")
+    );
 }
 
 /// Stderr lines a text query prints fail the run when stderr is unwritable;
@@ -773,6 +802,18 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("stats", &[], 101),
         ("stats", &["--async"], 0),
         ("stats", &["-s", "nomatch", "--format", "json"], 2),
+        // `find` drops its scope line and summary; the text limit warning and
+        // the reset line panic.
+        ("find", &["clk", "rising", "--async"], 0),
+        (
+            "find",
+            &[
+                "clk", "rising", "--async", "--limit", "1", "--format", "json",
+            ],
+            0,
+        ),
+        ("find", &["data", "1"], 101),
+        ("find", &["nomatch", "1", "--async", "--format", "json"], 2),
     ] {
         let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
             .args([command, &fst])
@@ -806,6 +847,12 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("diff", &["0t", "999t", "--async"], 101, ""),
         ("stuck", &["--async"], 0, &stuck),
         ("stuck", &["--async", "--limit", "1"], 101, header),
+        (
+            "find",
+            &["clk", "rising", "--async", "--limit", "1"],
+            101,
+            "5 clk 1\n",
+        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_bwave"))
             .args([command, &stuck_fst])

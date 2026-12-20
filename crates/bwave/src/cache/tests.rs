@@ -17,6 +17,7 @@ use super::queries::diff::{diff_result, resolve_time_to_tick};
 use super::queries::distance::{
     distance_result, distance_summary, pair_summary, sampled_pair_segments, DistanceResult,
 };
+use super::queries::find::{find_result, FindResult};
 use super::queries::list::{list_result, ListResult};
 use super::queries::snapshot::{value_result, ValueResult};
 use super::queries::stats::{scan_stats, stats_result};
@@ -1460,6 +1461,171 @@ fn value_result_renders_text_and_json() {
     assert_eq!(
         error_lines(&cfg),
         ["ERROR: --virtual 'v=nosuch': virtual 'v': no signal matches 'nosuch'"]
+    );
+}
+
+#[test]
+fn find_result_renders_text_and_json() {
+    let cache = build_cache(BASIC_VCD);
+    let run = |cfg: &ExtractConfig| {
+        let mut diagnostics = Diagnostics::default();
+        let result: Result<FindResult, Failed<FindResult>> =
+            find_result(&cache, cfg, &mut diagnostics);
+        (diagnostics, result)
+    };
+    let text = |cfg: &ExtractConfig| rendered(run(cfg).1.ok().expect("valid query"), false);
+    let json = |cfg: &ExtractConfig| {
+        let cfg = ExtractConfig {
+            json_format: true,
+            ..cfg.clone()
+        };
+        let (out, err) = rendered(run(&cfg).1.ok().expect("valid query"), true);
+        assert_eq!(err, "");
+        let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+        assert_eq!(json["command"], "find");
+        json
+    };
+    let pair = |out: &str, err: &str| (out.to_string(), err.to_string());
+
+    let rising = ExtractConfig {
+        find_pattern: Some("clk".to_string()),
+        find_value: Some("rising".to_string()),
+        async_mode: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        text(&rising),
+        pair(
+            "5 clk 1\n15 clk 1\n25 clk 1\n",
+            "# scope: tb\n# 3 matches found\n"
+        )
+    );
+    let first = ExtractConfig {
+        first_match: true,
+        ..rising.clone()
+    };
+    assert_eq!(text(&first), pair("5 clk 1\n", "# scope: tb\n"));
+    let count = ExtractConfig {
+        count_only: true,
+        ..rising.clone()
+    };
+    assert_eq!(text(&count), pair("3\n", "# scope: tb\n"));
+    let data = json(&count)["data"].clone();
+    assert_eq!(data["count"], 3);
+    assert_eq!(data["matches"], serde_json::json!([]));
+    assert_eq!(data["count_only"], true);
+
+    let truncated = ExtractConfig {
+        max_lines: 1,
+        ..rising.clone()
+    };
+    assert_eq!(
+        text(&truncated),
+        pair(
+            "5 clk 1\n",
+            "# WARNING: limit (1) reached, output truncated\n\
+             # scope: tb\n# 1 matches found\n"
+        )
+    );
+    let envelope = json(&truncated);
+    assert_eq!(
+        envelope["data"],
+        serde_json::json!({
+            "scope_prefix": "tb",
+            "pattern": "clk",
+            "value": "rising",
+            "mode": "async",
+            "unit": "tick",
+            "count": 1,
+            "matches": [{"time": 5, "name": "clk", "value": "1"}],
+            "truncated": true,
+            "first_only": false,
+            "last_only": false,
+            "count_only": false,
+        })
+    );
+    assert_eq!(
+        envelope["warnings"],
+        serde_json::json!(["# WARNING: limit (1) reached, output truncated"])
+    );
+
+    // Text shows the chosen radix, JSON the raw value.
+    let last = ExtractConfig {
+        find_pattern: Some("data".to_string()),
+        find_value: Some("A".to_string()),
+        signal_radixes: vec![("data".to_string(), Radix::Dec)],
+        last_match: true,
+        ..Default::default()
+    };
+    assert_eq!(run(&last).0.lines(false), [RESET_LINE]);
+    assert_eq!(text(&last), pair("cycle 2 data[7:0] 10\n", "# scope: tb\n"));
+    let data = json(&last)["data"].clone();
+    assert_eq!(
+        data["matches"],
+        serde_json::json!([{"time": 2, "name": "data[7:0]", "value": "A"}])
+    );
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["unit"], "cycle");
+    assert_eq!(data["last_only"], true);
+
+    let none = ExtractConfig {
+        find_pattern: Some("data".to_string()),
+        find_value: Some("C8".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        text(&none),
+        pair(
+            "",
+            "# scope: tb\n# No matches found; 1 cycle skipped before reset deasserts \
+             (--with-reset to include)\n# NOTE: C8 was never held in this window\n"
+        )
+    );
+    let envelope = json(&none);
+    assert_eq!(envelope["data"]["count"], 0);
+    assert_eq!(envelope["data"]["matches"], serde_json::json!([]));
+    assert_eq!(
+        envelope["warnings"],
+        serde_json::json!(["C8 was never held in this window"])
+    );
+
+    // A total miss is an error that still carries the empty JSON result.
+    let miss = ExtractConfig {
+        find_pattern: Some("nosuch".to_string()),
+        find_value: Some("1".to_string()),
+        json_format: true,
+        ..Default::default()
+    };
+    let Err(Failed {
+        error,
+        json: Some(empty),
+    }) = run(&miss).1
+    else {
+        panic!("total miss");
+    };
+    assert!(matches!(error, QueryError::NoSignalMatch { .. }));
+    let (out, err) = rendered(*empty, true);
+    assert_eq!(err, "");
+    let envelope: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(
+        envelope["data"],
+        serde_json::json!({
+            "scope_prefix": "",
+            "pattern": "nosuch",
+            "value": "1",
+            "mode": "sync",
+            "unit": "tick",
+            "count": 0,
+            "matches": [],
+            "truncated": false,
+            "first_only": false,
+            "last_only": false,
+            "count_only": false,
+        })
+    );
+    assert_eq!(
+        envelope["warnings"],
+        serde_json::json!(["no signals match pattern 'nosuch'"])
     );
 }
 
