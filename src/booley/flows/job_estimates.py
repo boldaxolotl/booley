@@ -17,7 +17,9 @@ estimated from the retained records:
 
 Pre-Sim Commands (``sim_pre_run``) are the exception to the Project borrowing:
 they run per Target, so with no record of their own and none for the Target they
-take the Target's ``sim_build`` estimate instead.
+take the Target's ``sim_build`` estimate instead. A coverage merge
+(``sim_postprocess``) borrows as usual and takes that estimate only when the
+Project has no record of it, so a coverage Job need not run alone.
 
 A record's memory value counts what the Job swapped out. Every outcome counts:
 an OOM-killed or timed-out run is a lower bound, so it can raise an estimate
@@ -56,6 +58,7 @@ _SINGLE_PHASE_FLOWS = {"lint": "lint", "fpga": "fpga_impl", "synth": "synth"}
 _COVERAGE_FLAG = "coverage"
 _PRE_SIM_PHASE = "sim_pre_run"
 _BUILD_PHASE = "sim_build"
+_MERGE_PHASE = "sim_postprocess"
 
 #: Phases that borrow only within a Target: their memory grows with the design, so
 #: another Target's peak can be an order of magnitude off (ADR 0087). The split
@@ -161,7 +164,7 @@ def phase_occurrences(request: JobRequest) -> tuple[HistoryKey, ...]:
             keys.append(key(_PRE_SIM_PHASE))
         keys.extend(key("sim_run", name) for name in request.test_runs)
         if coverage:
-            keys.append(key("sim_postprocess"))
+            keys.append(key(_MERGE_PHASE))
     else:
         # A Custom Flow's unlabelled command is keyed by the Flow's name.
         keys = [key(phase) for phase in request.split_phases] or [
@@ -275,12 +278,15 @@ class _Maxima:
         A phase in :data:`_TARGET_ONLY_PHASES` skips the Project step. A key
         with a *stand_in* skips it too: with no record of its own or the
         Target's, the stand-in's estimate stands in (Pre-Sim Commands use the
-        Target's ``sim_build``, a split synthesis phase its ``synth``).
+        Target's ``sim_build``, a split synthesis phase its ``synth``). A
+        coverage merge keeps the Project step and takes ``sim_build`` after it.
         """
-        stand_in = stand_in or (
-            key._replace(phase=_BUILD_PHASE) if key.phase == _PRE_SIM_PHASE else None
-        )
-        skip_project = stand_in is not None or key.phase in _TARGET_ONLY_PHASES
+        skip_project = stand_in is not None or key.phase in {_PRE_SIM_PHASE, *_TARGET_ONLY_PHASES}
+        # A Custom Flow may take the merge's phase name; only a coverage key is the merge.
+        if key.phase == _PRE_SIM_PHASE or (
+            key.phase == _MERGE_PHASE and _COVERAGE_FLAG in key.flags
+        ):
+            stand_in = key._replace(phase=_BUILD_PHASE)
         project = None if skip_project else self._project.get(key.phase)
         for source, found in (
             (Source.OWN, self._own.get(key)),

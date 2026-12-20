@@ -25,9 +25,10 @@ filesystem is read-only, and delegating it would loosen the hardening.
   key plus a margin. Keys ignore RTL edits, which would otherwise serialize
   the Developer Agent's runs. An unmeasured phase borrows its Target's
   estimate, then the Project's; ASIC synthesis and FPGA implementation borrow
-  only within their Target, and Pre-Sim Commands take their Target's build
-  estimate. A Job with a phase left without an estimate, or above the budget,
-  runs alone once nothing else holds memory; memory never refuses it.
+  only within their Target. Pre-Sim Commands take their Target's build estimate
+  in place of the Project's, and a coverage merge takes it after the Project's.
+  A Job with a phase left without an estimate, or above the budget, runs alone
+  once nothing else holds memory; memory never refuses it.
 - A reservation shrinks as phases finish and never grows, so a running Job
   never waits partway through. Synthesis phases are its EDA tools (sv2v,
   Yosys, OpenROAD); a Custom Flow or FPGA implementation run is one phase.
