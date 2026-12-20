@@ -47,7 +47,7 @@ def _criterion(tests: tuple[str, ...] | None) -> CoverageCriterion:
 
 def test_coverage_context_prefers_checkout_local_project_data(tmp_path, monkeypatch):
     from booley.core.booley_dir import BooleyPaths
-    from booley.flows.sim import coverage_flow_context
+    from booley.flows.sim import coverage_invocation
 
     checkout = tmp_path / "checkout"
     local_project_data = checkout / ".booley"
@@ -56,9 +56,9 @@ def test_coverage_context_prefers_checkout_local_project_data(tmp_path, monkeypa
     unrelated.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(unrelated))
     assert BooleyPaths.from_ambient().checkout_dir == unrelated.resolve()
-    monkeypatch.setattr(coverage_flow_context, "load_test_configuration_field", lambda *_args: {})
+    monkeypatch.setattr(coverage_invocation, "load_test_configuration_field", lambda *_args: {})
 
-    context = coverage_flow_context.coverage_project_context(checkout)
+    context = coverage_invocation.coverage_project_context(checkout)
 
     assert context.project_data_repository == local_project_data / "config"
 

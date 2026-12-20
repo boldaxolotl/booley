@@ -68,7 +68,7 @@ def test_coverage_reports_a_request_the_target_cannot_run(tmp_path, monkeypatch)
         flow, "_selected_target_selection", lambda: SimpleNamespace(handles=(handle,))
     )
     monkeypatch.setattr(
-        "booley.flows.sim.coverage_flow_context.coverage_project_context", lambda *_args: None
+        "booley.flows.sim.coverage_invocation.coverage_project_context", lambda *_args: None
     )
     outcome = flow._prepare_coverage()
     assert outcome is not None and outcome.exit_code == 2

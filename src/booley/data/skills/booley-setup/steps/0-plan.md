@@ -161,8 +161,9 @@ leaves all of this on a blank slate:
   untracked in the RTL repo until Step 4 commits it;
 - the issued Sandbox specification;
 - one generated block in `.git/info/exclude` under the header
-  `# Booley (generated; local, uncommitted)`: `/.claude`,
-  `/.booley-projected-*.core`, and the issued Sandbox specification's folder.
+  `# Booley (generated; local, uncommitted)`: `/.claude` and the issued
+  Sandbox specification's folder. A Project initialized by an older Booley may
+  also hold a `/.booley-projected-*.core` line; it is harmless.
   Init consolidates repeated headers.
 
 Tell-tales of a **prior setup** are therefore only things init never writes:

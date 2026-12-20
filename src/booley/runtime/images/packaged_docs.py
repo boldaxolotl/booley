@@ -73,7 +73,6 @@ PLAIN_TEXT_TARGETS: frozenset[str] = frozenset(
         "docs/user/INSTALL.md",
         "docs/internals/GATEWAY.md",
         "docs/internals/MCP-TOOLS.md",
-        "docs/internals/ROADMAP.md",
     }
 )
 

@@ -414,7 +414,9 @@ RUN agent_cli_pin() { python3 -I -c 'import json, sys; print(json.load(open(sys.
 # its child processes, NODE_USE_ENV_PROXY=1 (Node's fetch ignores HTTPS_PROXY
 # without it); an image-level ENV would reach every other Node program too.
 # T3 Code names no preview browser version in its CLI, so the build reads it
-# from the executable; a release that holds none or several fails here.
+# from the executable; a release that holds none or several fails here. Up to
+# 0.1.14 the executable holds it as VERSION = "x.y.z.w"; from 0.1.16 as a
+# minified `x.y.z.w` constant just before the download table {linux64:{bytes:.
 RUN t3code_pin() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["t3code"][sys.argv[2]])' /opt/agent-clis/package.json "$1"; } \
     && T3CODE_VERSION="$(t3code_pin version)" \
     && T3CODE_SHA256="$(t3code_pin sha256)" \
@@ -434,8 +436,8 @@ RUN t3code_pin() { python3 -I -c 'import json, sys; print(json.load(open(sys.arg
         > /usr/local/bin/t3 \
     && chmod 0755 /usr/local/bin/t3 \
     && test "$(t3 --version)" = "t3 v${T3CODE_VERSION}" \
-    && LC_ALL=C grep -aoE 'VERSION = "[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' /opt/t3code/t3 \
-        | cut -d'"' -f2 | sort -u > /opt/t3code/preview-browser-version \
+    && LC_ALL=C grep -aoE '(VERSION = "|`)[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+("|`,[A-Za-z0-9_$]+=\{linux64:\{bytes:)' /opt/t3code/t3 \
+        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u > /opt/t3code/preview-browser-version \
     && test "$(wc -l < /opt/t3code/preview-browser-version)" -eq 1
 
 # The container's network namespace is not the whole agent boundary: both

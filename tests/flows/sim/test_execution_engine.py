@@ -55,12 +55,8 @@ from booley.flows.sim.build_session import (
     preview_generation_root,
     simulation_build_slot,
 )
-from booley.flows.sim.execution import (
-    NamedTests,
-    SimulationExecution,
-    SimulationOptions,
-    SimulationTargetOutcome,
-)
+from booley.flows.sim.execution import SimulationExecution, SimulationOptions
+from booley.flows.sim.execution.contract import NamedTests, SimulationTargetOutcome
 from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, target_test_plan
 from booley.flows.sim.execution.freshness import ArtifactValidationError
 from booley.flows.sim.live_progress import LiveProgressSink, install_progress
@@ -1415,7 +1411,7 @@ def test_preparation_rejects_missing_or_unknown_configured_simulator(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Doctor runtime shadow requires symlinks")
-def test_projected_core_bad_overlay_reaches_design_failure(
+def test_non_root_runtime_bad_overlay_reaches_design_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("fusesoc")
@@ -1424,9 +1420,6 @@ def test_projected_core_bad_overlay_reaches_design_failure(
     state = _write_runtime_input_project(project)
     runtime_file, sibling = _configure_non_root_doctor_runtime(project, state)
     (state / "config" / "tests.toml").write_text('[sim]\ntests = ["dhry"]\n', encoding="utf-8")
-    (project / ".booley-projected-demo.core").write_text(
-        "CAPI=2:\nname: acme:lib:projected:1\n", encoding="utf-8"
-    )
     overlay = selftest_overlay.bad_overlay_dir(state, "sim") / "firmware.hex"
     overlay.parent.mkdir(parents=True)
     overlay.write_text("broken\n", encoding="utf-8")

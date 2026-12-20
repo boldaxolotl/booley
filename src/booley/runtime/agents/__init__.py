@@ -15,6 +15,7 @@ from ._composition import (
     ModelRun,
     call_with_fallback,
     entry_skip_reason,
+    launch_credential_refusal,
     launch_settings,
 )
 from ._policy import (
@@ -58,6 +59,7 @@ __all__ = [
     "configure_agent_call",
     "entry_skip_reason",
     "get_backend_config",
+    "launch_credential_refusal",
     "launch_settings",
     "load_backend_config",
 ]

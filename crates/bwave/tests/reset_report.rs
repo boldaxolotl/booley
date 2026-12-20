@@ -648,6 +648,59 @@ fn deassert_time_does_not_saturate_for_large_ticks() {
     assert_eq!(json["reset"]["deassert_time"], "20000000000000000000fs");
 }
 
+/// `a` and `b` stay 0; `c` and `d` rise at tick 5.
+fn stuck_store() -> (tempfile::TempDir, String) {
+    store(
+        &[("a", 1), ("b", 1), ("c", 1), ("d", 1)],
+        &[
+            (0, "0 a"),
+            (0, "0 b"),
+            (0, "0 c"),
+            (0, "0 d"),
+            (5, "1 c"),
+            (5, "1 d"),
+        ],
+        30,
+    )
+}
+
+/// `diff` and `stuck` interleave stdout and stderr in a fixed order when both
+/// go to one stream.
+#[test]
+fn diff_and_stuck_keep_stream_order() {
+    let (dir, fst) = stuck_store();
+    let reset = "# reset: none detected; no cycles skipped\n";
+    let limit = "# WARNING: limit (1) reached, output truncated\n";
+    for (command, args, rest) in [
+        (
+            "diff",
+            &["0", "2", "--limit", "1"][..],
+            "# diff cycle 0 vs 2\n\
+             clk                                      @0=x            @2=1\n\
+             # scope: tb\n\
+             # 1 signal(s) differ\n",
+        ),
+        (
+            "stuck",
+            &["--limit", "1"],
+            "# Stuck signals: 2 of 5 analyzed\n  a  1-bit  stuck at 0  (100%, 3 cycles)\n",
+        ),
+    ] {
+        let path = dir.path().join(format!("{command}.log"));
+        let file = std::fs::File::create(&path).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args([command, &fst])
+            .args(args)
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{command}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{reset}{limit}{rest}"), "{command}");
+    }
+}
+
 /// Stderr lines a text query prints fail the run when stderr is unwritable;
 /// lines shown in both output modes are dropped instead.
 #[cfg(target_os = "linux")]
@@ -674,6 +727,48 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("list", &[], 0),
         ("list", &["--format", "json"], 0),
         ("list", &["-s", "[oops"], 101),
+        // The `value` scope line and total-miss error are dropped; its other
+        // errors are not.
+        ("value", &["-s", "data", "--at", "1t", "--async"], 0),
+        ("value", &["-s", "data", "--at", "99t", "--async"], 101),
+        (
+            "value",
+            &["-s", "nomatch", "--at", "1t", "--async", "--format", "json"],
+            2,
+        ),
+        (
+            "value",
+            &[
+                "-s",
+                "data",
+                "--at",
+                "1t",
+                "--async",
+                "--virtual",
+                "v=nosuch",
+            ],
+            101,
+        ),
+        // `data` never rises here; `clk` rises at 5, 15, 25.
+        ("distance", &["clk", "rising", "--async"], 0),
+        (
+            "distance",
+            &["clk", "rising", "--async", "--limit", "1"],
+            101,
+        ),
+        ("distance", &["data", "rising", "--format", "json"], 101),
+        (
+            "distance",
+            &["clk", "rising", "--to", "data", "rising", "--async"],
+            101,
+        ),
+        (
+            "distance",
+            &[
+                "clk", "rising", "--to", "data", "rising", "--async", "--format", "json",
+            ],
+            0,
+        ),
         // The `stats` scope line is dropped; its reset line panics.
         ("stats", &[], 101),
         ("stats", &["--async"], 0),
@@ -688,4 +783,94 @@ fn unwritable_stderr_keeps_each_exit_code() {
             .unwrap();
         assert_eq!(status.code(), Some(code), "{command} {args:?}");
     }
+    // `diff` and `stuck` keep the stdout written before a failed stderr line.
+    let (_stuck_dir, stuck_fst) = stuck_store();
+    let clk = "clk                                      @0=0            @5=1\n";
+    let row = |name: &str| {
+        format!("{name}                                        @0=0            @5=1\n")
+    };
+    let diff = format!("# diff time 0 vs 5\n{clk}{}{}", row("c"), row("d"));
+    let truncated = format!("# diff time 0 vs 5\n{clk}");
+    let header = "# Stuck signals: 2 of 5 analyzed\n";
+    let stuck = format!(
+        "{header}  a  1-bit  stuck at 0  (100%, 30ns)\n  b  1-bit  stuck at 0  (100%, 30ns)\n"
+    );
+    for (command, args, code, stdout) in [
+        ("diff", &["0t", "5t", "--async"][..], 0, diff.as_str()),
+        (
+            "diff",
+            &["0t", "5t", "--async", "--limit", "1"],
+            101,
+            &truncated,
+        ),
+        ("diff", &["0t", "999t", "--async"], 101, ""),
+        ("stuck", &["--async"], 0, &stuck),
+        ("stuck", &["--async", "--limit", "1"], 101, header),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args([command, &stuck_fst])
+            .args(args)
+            .stderr(full())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{command} {args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            stdout,
+            "{command} {args:?}"
+        );
+    }
+
+    // The stdout written before the failed stderr line survives the panic.
+    let stdout_of = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args(["distance", &fst])
+            .args(args)
+            .stderr(full())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        stdout_of(&["clk", "rising", "--async", "--limit", "1"]),
+        "# same-signal: clk rising\n@ 5 -> @ 15  d=10\n"
+    );
+    let empty: Value =
+        serde_json::from_str(&stdout_of(&["data", "rising", "--format", "json"])).unwrap();
+    assert_eq!(empty["data"]["count"], 0);
+}
+
+#[test]
+fn sync_distance_reports_on_stderr_before_its_rows() {
+    let (_dir, fst) = store(
+        &[("data", 1)],
+        &[
+            (0, "0 data"),
+            (10, "1 data"),
+            (20, "0 data"),
+            (30, "1 data"),
+            (40, "0 data"),
+            (50, "1 data"),
+        ],
+        60,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("combined.txt");
+    let combined = std::fs::File::create(&path).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+        .args(["distance", &fst, "data", "rising", "--limit", "1"])
+        .stdout(combined.try_clone().unwrap())
+        .stderr(combined)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# reset: none detected; no cycles skipped\n\
+         # WARNING: limit (1) reached, output truncated\n\
+         # 2 pairs, unit: cycles\n\
+         # same-signal: data rising\n\
+         @ 2 -> @ 4  d=2\n"
+    );
 }

@@ -11,11 +11,11 @@ import pytest
 
 from booley.core.directories import safe_rmtree
 from booley.flows.progress_lifecycle import abort_open_progress
-from booley.flows.sim.coverage_progress import CoverageProgress
 from booley.flows.sim.coverage_reference import (
     REFERENCE_SCHEMA,
     open_coverage_record_reference_query,
 )
+from booley.flows.sim.coverage_transaction import CoverageProgress
 from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.flow import SimulateFlow
@@ -1923,8 +1923,7 @@ def test_owned_coverage_sink_crash_preserves_actual_hook_before_adapter_launch(
 
 
 def test_coverage_next_stage_keeps_returned_target_and_coverage_flag(tmp_path: Path) -> None:
-    from booley.flows.sim.coverage_progress import CoverageProgress
-    from booley.flows.sim.coverage_transaction import CoverageTargetOutcome
+    from booley.flows.sim.coverage_transaction import CoverageProgress, CoverageTargetOutcome
     from booley.flows.sim.live_progress import LiveProgressSink, attempt_scope, install_progress
 
     path = tmp_path / "progress.json"

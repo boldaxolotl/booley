@@ -753,8 +753,7 @@ def _public_cycle_flow(simulation_record, monkeypatch):
     # Private seams kept: the run is stubbed at the prepared boundary, so the real
     # state gate has no Project to read.
     monkeypatch.setattr(flow, "_pre_state_gate", lambda: None)
-    from booley.flows.sim.flow import PreparedSimulationEndpoint
-    from booley.flows.sim.record_invocation import SimulationRecordInvocation
+    from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulationRecordInvocation
     from tests.flows.invocation_doubles import prepare_as
 
     prepared = PreparedSimulationEndpoint((), None, (), {})
@@ -1085,7 +1084,7 @@ def test_coverage_target_fault_keeps_completed_targets(tmp_path, monkeypatch, ca
     A finished Target's Coverage Record is readable before the next Target starts, and a
     Target whose projection cannot be published stays pending.
     """
-    from booley.flows.sim.coverage_progress import CoverageProgress
+    from booley.flows.sim.coverage_transaction import CoverageProgress
     from booley.flows.sim.record.coordinator import (
         SimulationRecord,
         SimulationRecordCancellationError,
@@ -1510,12 +1509,12 @@ def _faulty_kind_run(tmp_path, monkeypatch, kind, fault):
     ``completion``: the work finishes and only the terminal progress write fails.
     Returns the result, the manifest ``--resume-from`` needs, and the terminal phases tried.
     """
-    from booley.flows.sim import coverage_progress, live_progress
+    from booley.flows.sim import coverage_transaction, live_progress
     from booley.flows.sim import flow as flow_module
     from booley.flows.sim.record.coordinator import SimulationRecord
 
     flow, request, manifest = _kind_request(tmp_path, monkeypatch, kind)
-    modules = (coverage_progress if kind == "coverage" else flow_module,)
+    modules = (coverage_transaction if kind == "coverage" else flow_module,)
     original_checkpoint = live_progress.publish_checkpoint
     original_publish_new = SimulationRecord.publish_new
     terminal_phases = []

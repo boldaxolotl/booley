@@ -849,7 +849,7 @@ def test_a_waiting_firing_stops_with_its_scope_without_running(
 
 
 def test_a_large_batch_holds_a_bounded_number_of_turn_locks(tmp_path: Path) -> None:
-    from booley.flows.sim.execution.pre_sim_turn import _lock_keys
+    from booley.flows.sim.execution.pre_sim import _lock_keys
 
     handle = _turn_handle(tmp_path)
     names = tuple(f"test_{index}" for index in range(500))

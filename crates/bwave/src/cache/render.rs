@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::output::{merge_warnings, write_json, EnvelopeMeta};
 use crate::ExtractConfig;
 
-use super::diagnostics::{exit_with, Diagnostics, QueryError};
+use super::diagnostics::{exit_with, report_or_exit, Diagnostics, QueryError};
 
 /// A typed query result the shared renderers write.
 pub(super) trait QueryResult {
@@ -24,8 +24,34 @@ pub(super) trait QueryResult {
     fn write_json_err(&self, _err: &mut dyn Write) -> io::Result<()> {
         Ok(())
     }
+    /// JSON mode: a stderr line written after the envelope.
+    fn json_trailer(&self) -> Option<String> {
+        None
+    }
     /// JSON mode: the `data` and the envelope metadata.
     fn into_json(self) -> (Self::Data, EnvelopeMeta);
+}
+
+/// A typed query result with a text form only.
+pub(super) trait TextResult {
+    /// The rows to `out`, the stderr lines that belong to them to `err`.
+    /// A failed stdout write does not stop the later writes and is returned.
+    /// Each implementation picks, per stderr line, whether a failed write
+    /// panics ([`write_line_or_panic`]) or is ignored.
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()>;
+}
+
+/// CLI facade: write the collected text diagnostics, then the result to
+/// stdout (buffered) and stderr, or report the error and exit 2.
+pub(super) fn print_text_or_exit<R: TextResult>(
+    diagnostics: &Diagnostics,
+    result: Result<R, QueryError>,
+) {
+    let result = report_or_exit(diagnostics, false, result);
+    let mut out = BufWriter::new(io::stdout().lock());
+    // A failed stdout write is ignored.
+    let _ = result.write_text(&mut out, &mut io::stderr());
+    let _ = out.flush();
 }
 
 /// The envelope metadata of a query: `warnings` first, then the query
@@ -49,11 +75,25 @@ pub(super) fn render<R: QueryResult>(
 ) -> io::Result<()> {
     if json_format {
         let written = result.write_json_err(err);
+        let trailer = result.json_trailer();
         let (data, meta) = result.into_json();
-        let envelope = write_json(out, R::COMMAND, data, meta);
+        let mut envelope = write_json(out, R::COMMAND, data, meta);
+        if let Some(line) = trailer {
+            // The envelope is out before a failing stderr can end the run.
+            let flushed = out.flush();
+            envelope = envelope.and(flushed).and(writeln!(err, "{line}"));
+        }
         written.and(envelope)
     } else {
         result.write_text(out, err)
+    }
+}
+
+/// Write `line` to `err`, panicking on failure as `eprintln!` does, for a
+/// writer whose failures are otherwise ignored.
+pub(super) fn write_line_or_panic(err: &mut dyn Write, line: &str) {
+    if let Err(error) = writeln!(err, "{line}") {
+        panic!("failed printing to stderr: {error}");
     }
 }
 

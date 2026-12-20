@@ -100,7 +100,7 @@ def test_hook_bridge_is_compiled_when_the_target_needs_it(
 
 
 def test_coverage_patch_rejects_non_verilator_sim_target(tmp_path: Path) -> None:
-    from booley.flows.sim.coverage_patch import coverage_option_patch
+    from booley.flows.sim.trace_patch import coverage_option_patch
 
     core = CORE_TEXT.replace("tool: verilator", "tool: icarus").replace(
         "default_tool: verilator", "default_tool: icarus"

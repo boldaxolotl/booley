@@ -10,6 +10,8 @@ use super::ColumnCache;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Shown {
     Text,
+    /// Text mode only, and a failed write is ignored, as for `Both`.
+    TextUnchecked,
     Both,
 }
 
@@ -33,9 +35,9 @@ impl Diagnostics {
 
     /// Transitional: write `lines(json_format)` to stderr.
     ///
-    /// A failed write panics on a text-only line and is ignored on a line
-    /// shown in both modes, so a query with an unwritable stderr keeps its
-    /// exit code.
+    /// A failed write panics on a `Text` line and is ignored on a
+    /// `TextUnchecked` or `Both` line, so a query with an unwritable stderr
+    /// keeps its exit code.
     pub(super) fn print(&self, json_format: bool) {
         if json_format {
             return print_lines(&self.lines(json_format));
@@ -43,7 +45,7 @@ impl Diagnostics {
         for (shown, line) in &self.0 {
             match shown {
                 Shown::Text => eprintln!("{line}"),
-                Shown::Both => print_lines(&[line]),
+                Shown::TextUnchecked | Shown::Both => print_lines(&[line]),
             }
         }
     }
@@ -64,15 +66,25 @@ pub(super) enum QueryError {
     BadPattern(String),
     /// Every pattern matched nothing: the message and its array hints.
     NoSignalMatch { message: String, hints: Vec<String> },
+    /// A requested time the trace cannot answer, with an optional hint.
+    TimeOutOfRange {
+        message: String,
+        hint: Option<String>,
+    },
+    /// An input the query rejects, with its message.
+    InvalidInput(String),
     /// A `--virtual` definition that does not resolve: the definition and why.
     BadVirtual { definition: String, message: String },
 }
 
 impl QueryError {
-    /// The stderr lines: `ERROR: ...`, then one indented line per hint.
+    /// The stderr lines: `ERROR: ...`, then any hints: indented lines for a
+    /// total miss, a `HINT:` line for a time error.
     pub(super) fn lines(&self) -> Vec<String> {
         match self {
-            Self::BadPattern(error) => vec![format!("ERROR: {error}")],
+            Self::BadPattern(error) | Self::InvalidInput(error) => {
+                vec![format!("ERROR: {error}")]
+            }
             Self::BadVirtual {
                 definition,
                 message,
@@ -80,21 +92,24 @@ impl QueryError {
             Self::NoSignalMatch { message, hints } => std::iter::once(format!("ERROR: {message}"))
                 .chain(hints.iter().map(|hint| format!("  {hint}")))
                 .collect(),
+            Self::TimeOutOfRange { message, hint } => std::iter::once(format!("ERROR: {message}"))
+                .chain(hint.iter().map(|hint| format!("HINT: {hint}")))
+                .collect(),
         }
     }
 }
 
 /// Transitional: print the error's lines and exit 2.
 ///
-/// A failed write panics on a bad pattern or virtual definition and is
-/// ignored on a total miss.
+/// A failed write is ignored on a total miss and panics on every other error.
 pub(super) fn exit_with(error: &QueryError) -> ! {
     let lines = error.lines();
     match error {
-        QueryError::BadPattern(_) | QueryError::BadVirtual { .. } => {
-            lines.iter().for_each(|line| eprintln!("{line}"))
-        }
         QueryError::NoSignalMatch { .. } => print_lines(&lines),
+        QueryError::BadPattern(_)
+        | QueryError::InvalidInput(_)
+        | QueryError::TimeOutOfRange { .. }
+        | QueryError::BadVirtual { .. } => lines.iter().for_each(|line| eprintln!("{line}")),
     }
     std::process::exit(2);
 }
