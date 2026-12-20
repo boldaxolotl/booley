@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -30,7 +31,7 @@ from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_json
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict, as_str_list
-from booley.core.models import AgentCallParams
+from booley.core.models import AgentCallParams, AgentResult
 from booley.evidence.review_guides import REVIEW_GUIDES, ReviewGuide, review_guides_root
 from booley.evidence.review_receipt import (
     REVIEW_DETAIL_VERSION,
@@ -577,6 +578,25 @@ def parse_review_output(
     return ReviewParseResult(
         issues=issues, json_present=json_present, rejected=rejected, diagnostics=diagnostics
     )
+
+
+def _fallback_hides_findings(result: AgentResult) -> bool:
+    """True when a text fallback chose an empty issues list but the answer also reports issues.
+
+    The fallback prefers a fenced block, so an empty example there would otherwise
+    turn the findings printed beside it into a clean review.
+    """
+    if not result.structured_fallback or result.structured != {"issues": []}:
+        return False
+    decoder = json.JSONDecoder()
+    for brace in re.finditer(r"\{", result.output):
+        try:
+            candidate, _end = decoder.raw_decode(result.output, brace.start())
+        except json.JSONDecodeError:
+            continue
+        if (as_dict(candidate, default={}) or {}).get("issues"):
+            return True
+    return False
 
 
 def _issues_output_schema(focus: str, *, diff_scoped: bool) -> dict[str, Any]:
@@ -1759,6 +1779,12 @@ LOW confidence — downgrade to MINOR or omit.
         self.emit_progress(f"invoking Reviewer Specialist ({self.args.category}/{focus})")
         try:
             result = self._invoke_agent(params)
+            if _fallback_hides_findings(result):
+                output_lines.append(
+                    "ERROR: Specialist answer holds both an empty and a non-empty issues JSON"
+                    " — not a clean pass"
+                )
+                return None, output_lines
             issues = self._interpret_review_parse(result.structured, focus, output_lines)
             if issues is None:
                 return None, output_lines
@@ -1834,8 +1860,8 @@ LOW confidence — downgrade to MINOR or omit.
     def _done_finding_records(
         self, all_issues: list[ReviewIssue]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        # Schema-3 rows state whether they are corrective. Fail closed if a
-        # non-canonical channel somehow reaches persistence without metadata.
+        # Schema-3 rows state whether they are corrective. Fail closed if an
+        # issue somehow reaches persistence without a disposition.
         for issue in all_issues:
             if not issue.disposition:
                 issue.disposition = DISPOSITION_CURRENT

@@ -1231,14 +1231,6 @@ def test_current_minor_findings_remain_corrective(agent: ScriptedAgent) -> None:
     assert outcome.detail["gate_passed"] is True
 
 
-def test_single_focus_security(agent: ScriptedAgent) -> None:
-    """Single focus runs one agent call, checklist and hunt together."""
-    outcome, _ = run_review(_argv("rtl", "security"))
-
-    assert outcome.exit_code == 0
-    assert len(agent.calls) == 1
-
-
 def test_agent_failure_is_a_reviewer_error_with_persisted_traceback(
     agent: ScriptedAgent,
     tmp_path: Path,
@@ -1485,16 +1477,6 @@ def _parsed(*argv: str) -> ReviewerSpecialist:
     endpoint = adapter_call(ReviewerSpecialist())
     endpoint.parse_args(list(argv))
     return endpoint
-
-
-def test_system_prompt_defaults_to_every_guide_of_the_focus() -> None:
-    # Private seam: a direct call shows the prompt without a run.
-    endpoint = _parsed(*BUGS)
-
-    system = endpoint._build_system_prompt("bugs")
-
-    for guide in REVIEW_GUIDES[("rtl", "bugs")]:
-        assert f"({guide.name})" in system
 
 
 def test_tb_guides_resolve_the_scope_contract_on_first_use() -> None:

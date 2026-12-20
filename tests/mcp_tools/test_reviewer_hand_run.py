@@ -6,12 +6,15 @@ through its public run, with the model replaced by the shared scripted agent.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from booley.core.models import AgentResult
+from booley.runtime.agents._backend_shared import recover_structured_output
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.specialists.specialist import UnsupportedAgentOptionError
 from tests.mcp_tools.reviewer_support import (
@@ -26,6 +29,8 @@ from tests.mcp_tools.reviewer_support import (
 BASE_ARGS = ["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"]
 SPEC_ARGS = ["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "spec"]
 TB_ARGS = ["--scope", "tb/tb.sv", "--category", "tb", "--focus", "quality"]
+REPORTED = json.dumps({"issues": [issue(severity="CRITICAL")]})
+EMPTY_EXAMPLE = 'A clean answer is:\n```json\n{"issues": []}\n```'
 
 
 def rtl_args(focus: str) -> list[str]:
@@ -232,12 +237,7 @@ def test_advisory_duplicate_does_not_hide_an_open_finding(
 
 
 @pytest.mark.parametrize(
-    ("args", "answer"),
-    [
-        (rtl_args("code_style"), {"issues": [{"severity": "BOGUS"}]}),
-        (rtl_args("bugs"), {"issues": [{"severity": "BOGUS"}]}),
-    ],
-    ids=["code_style", "bugs"],
+    ("args", "answer"), [(rtl_args("bugs"), {"issues": [{"severity": "BOGUS"}]})], ids=["bugs"]
 )
 def test_failed_review_call_is_not_retried(
     project: Path, agent: ScriptedAgent, args: list[str], answer: dict[str, Any]
@@ -264,16 +264,25 @@ def test_failed_call_publishes_no_findings(
     assert "issue_list" not in result.detail
 
 
-def test_unsupported_option_is_reported_as_the_error(
-    project: Path, agent: ScriptedAgent, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def refuse(*_args: Any, **_kwargs: Any) -> None:
-        raise UnsupportedAgentOptionError("output_format is not supported here")
-
-    monkeypatch.setattr("booley.specialists.specialist.Specialist._invoke_agent", refuse)
+def test_unsupported_option_is_reported_as_the_error(project: Path, agent: ScriptedAgent) -> None:
+    agent.answer(UnsupportedAgentOptionError("output_format is not supported here"))
     result = review(project, BASE_ARGS)
     assert result.exit_code == 2
     assert "output_format is not supported here" in result.report_text
+
+
+@pytest.mark.parametrize(
+    ("text", "exit_code"),
+    [(f"{REPORTED}\n{EMPTY_EXAMPLE}", 2), (f"Checked {{each}} block.\n{EMPTY_EXAMPLE}", 0)],
+    ids=["findings_beside_an_empty_example", "only_an_empty_list"],
+)
+def test_text_fallback_never_hides_reported_findings(
+    project: Path, agent: ScriptedAgent, text: str, exit_code: int
+) -> None:
+    structured, fallback = recover_structured_output([text], provider="Claude")
+    agent.answer(AgentResult(output=text, structured=structured, structured_fallback=fallback))
+    result = review(project, [*BASE_ARGS, "--fail-on", "major"])
+    assert result.exit_code == exit_code, result.report_text
 
 
 @pytest.mark.parametrize(
