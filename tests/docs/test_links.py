@@ -295,6 +295,47 @@ def test_agent_instruction_document_paths_resolve() -> None:
     assert not missing, f"missing documents referenced by AGENTS.md: {missing}"
 
 
+# Markdown files the skills name in the user's Project or in Booley's package
+# data, not in the skill itself.
+_PROJECT_FILES = {
+    "AGENTS.md",
+    "CLAUDE.md",
+    "README.md",
+    "README.booley.md",
+    "SETUP-PLAN.md",
+    "SETUP-REPORT.md",
+    "PARITY-REPORT.md",
+    "INDEX.md",
+    "GLOSSARY-MAP.md",
+    "docs/GLOSSARY.md",
+    "common/SETUP-PLAN.md",
+    "refs/cocotb_tb_style_guide.md",
+    "tb_style_guide.md",
+}
+
+
+def test_skill_local_markdown_references_resolve() -> None:
+    """A skill's ``*.md`` code spans resolve from the citing file or the skill root."""
+    missing: list[str] = []
+    skills = REPO_ROOT / "src/booley/data/skills"
+    for document in sorted(skills.rglob("*.md")):
+        skill = skills / document.relative_to(skills).parts[0]
+        for span in _code_spans(document):
+            if (
+                not span.endswith(".md")
+                or any(char in span for char in " *{<")
+                or span.startswith(("/", "$", ".booley/"))
+                or span in _PROJECT_FILES
+            ):
+                continue
+            candidates = [(base / span).resolve() for base in (document.parent, skill)]
+            if not any(
+                path.is_file() and path.is_relative_to(skill.resolve()) for path in candidates
+            ):
+                missing.append(f"{document.relative_to(skills).as_posix()}: {span}")
+    assert not missing, f"unresolved skill-local references: {missing}"
+
+
 # The site moved from GitHub's project-site host to its own domain. GitHub
 # redirects the old URLs, but new text must name SITE_URL so that links do not
 # depend on that redirect. The Codespaces demo and the site's demo pages are

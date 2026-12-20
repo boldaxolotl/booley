@@ -97,10 +97,6 @@ Dashboard — each worktree's Jobs, a **Run** button for launching enabled
 built-in Booley Flows or Specialists as Standalone Jobs, and scoped waveform
 views ([The dashboard](USAGE.md#the-dashboard),
 [Viewing waveforms](USAGE.md#viewing-waveforms)).
-Native agent-supervision UI (evidence status, Flow dashboards, one-click
-review) is on the
-[roadmap](../internals/ROADMAP.md#native-ade-surface), and the long-term
-direction is Booley as a **standalone ADE**.
 
 ### LLM Backend Selection
 
@@ -184,9 +180,8 @@ gets interrupted resumes where it stopped, with the same seeds, without
 rerunning the tests that already finished. See [FLOW-SIM.md](FLOW-SIM.md) and
 [TESTS.md](TESTS.md).
 
-Each run stands alone today: named and scheduled regressions, results compared
-across runs, and grouping of related failures are on the
-[roadmap](../internals/ROADMAP.md#verification-engineering).
+Each run stands alone: Booley does not name or schedule regressions, compare
+results across runs, or group related failures.
 
 ### Job Admission
 

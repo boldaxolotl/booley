@@ -156,8 +156,6 @@ Current integrations:
 
 For exact versions, provisioning, trace support, and platform constraints, see
 **[Supported EDA tools](https://booley.dev/docs/supported-eda-tools/)**.
-Support for additional commercial EDA tools is coming soon; see the
-[roadmap](https://github.com/boldaxolotl/Booley/blob/main/docs/internals/ROADMAP.md#commercial-eda-tools).
 
 ## Documentation
 
