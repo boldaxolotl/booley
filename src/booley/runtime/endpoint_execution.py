@@ -44,7 +44,15 @@ class LimitOomContext:
 
 @dataclass
 class EndpointOutcome:
-    """Verdict and evidence returned by an endpoint implementation."""
+    """Verdict and evidence returned by an endpoint implementation.
+
+    Project extensions know it as ``McpToolResult``. ``exit_code`` is 0 when the
+    criterion is met, 1 (``EXIT_FAILURE``) when the check ran and is unmet, and
+    2 (``EXIT_ERROR``) when it could not reach a verdict; only 1 counts against
+    the design. ``detail`` is structured evidence written into ``report.json``,
+    and ``report_text`` is the human-readable output, usually a log tail. The
+    ``Specialist`` base fills the token and cost fields.
+    """
 
     exit_code: int = EXIT_SUCCESS
     detail: dict[str, Any] = field(default_factory=dict)
