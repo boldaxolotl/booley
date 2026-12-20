@@ -17,13 +17,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from booley.flows.sim.execution import (
-    DefaultSelection,
-    NamedTests,
-    SelectedTestRuns,
-    SimulationExecution,
-    SimulationOptions,
-)
+from booley.flows.sim.execution import SimulationExecution, SimulationOptions
+from booley.flows.sim.execution.contract import DefaultSelection, NamedTests, SelectedTestRuns
 from booley.flows.sim.execution.engine import launch_environment, target_test_plan
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.launched_work import launched_work

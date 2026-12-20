@@ -572,6 +572,8 @@ async def test_codex_no_output_provider_failure_retries_only_transient_text(
     assert detail in str(raised.value)
     assert len(launches) == (MAX_API_RETRIES if retried else 1)
     assert sleep.await_count == len(launches) - 1
+    # Exponential backoff, never a fixed provider delay: 30 s, jittered by at most a quarter.
+    assert all(call.args[0] >= 22.5 for call in sleep.await_args_list)
     if not retried:
         assert raised.value.provider == "codex"
 

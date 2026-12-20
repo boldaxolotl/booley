@@ -1,4 +1,7 @@
-"""Serial durable coordinator behind the small Simulation Record seam."""
+"""Serial durable coordinator behind the small Simulation Record seam.
+
+It also owns the immutable acceptance facts it builds from Simulation Records.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +15,7 @@ from typing import Literal, Protocol, cast
 
 from booley.core import boundary
 from booley.core.booley_dir import BooleyPaths
+from booley.evidence.fields import ACCEPTANCE_FACTS_SCHEMA_V2
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.sim import faults
 from booley.flows.sim.build_session import SimulationBuildLeaseStoppedError
@@ -27,6 +31,7 @@ from booley.flows.sim.coverage_reference import (
 )
 from booley.flows.sim.custom_metrics import validate_observation_custom_metrics
 from booley.flows.sim.execution.contract import PreSimEvidence, PreSimScopeStoppedError
+from booley.flows.sim.record_files import document_digest
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 from booley.flows.sim.record_reports import (
     report_link_ancestor,
@@ -55,7 +60,6 @@ from .codec import (
     canonical_json_bytes,
     reads_simulation_record_documents,
 )
-from .facts import ACCEPTANCE_FACTS_SCHEMA, AcceptanceFacts
 from .flow_claim import FlowClaim, WorkItemRequest
 from .model import (
     AssertionObservation,
@@ -69,13 +73,14 @@ from .model import (
     SimulationResult,
     StrictGrade,
     aggregate_grade,
+    freeze_json,
     grade_observations,
 )
 from .planning import manifest_digest, verify_workload
-from .pre_sim_collection import collect_pre_sim_firings
 from .pre_sim_evidence import (
     PreSimFiring,
     PreSimFiringDecoder,
+    collect_pre_sim_firings,
     encode_pre_sim_firing,
     pre_sim_reference,
 )
@@ -90,6 +95,35 @@ from .run_directory import (
 )
 from .scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt, work_item_label
 from .test_run_binding import observation_test_runs
+
+# v2 names the Test Run and its fingerprint of every observation and of every
+# prerequisite's baseline ``cycle_observation`` (ADR 0072). It is the only
+# version written.
+ACCEPTANCE_FACTS_SCHEMA = ACCEPTANCE_FACTS_SCHEMA_V2
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptanceFacts:
+    """Facts built from records checked at their read boundaries and use sites.
+
+    The document is deep-frozen once; nothing re-validates or decodes it.
+    """
+
+    document: Mapping[str, object]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "document", cast(Mapping[str, object], freeze_json(self.document))
+        )
+
+    @property
+    def sha256(self) -> str:
+        """``sha256:`` digest of the canonical bytes without their trailing newline."""
+        return document_digest(self.document)
+
+    def canonical_bytes(self) -> bytes:
+        """Sorted, compact UTF-8 JSON with one trailing newline."""
+        return canonical_json_bytes(self.document)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1395,6 +1429,7 @@ def _new_uuid() -> str:
 
 
 __all__ = [
+    "AcceptanceFacts",
     "NewSimulationRecordPreview",
     "NewSimulationRecordPreviewRequest",
     "NewSimulationRecordRunRequest",

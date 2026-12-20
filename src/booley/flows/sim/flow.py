@@ -50,7 +50,6 @@ from booley.flows.sim.config import (
     resolve_sim_trace_convert_timeout_ms,
 )
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
-from booley.flows.sim.coverage_progress import CoverageProgress
 from booley.flows.sim.custom_metrics import CustomSimMetric, load_custom_sim_metrics
 from booley.flows.sim.live_progress import (
     LiveProgressSink,
@@ -59,7 +58,6 @@ from booley.flows.sim.live_progress import (
     publish_checkpoint,
 )
 from booley.flows.sim.record.run_directory_sweep import sweep_dead_run_directories
-from booley.flows.sim.record_invocation import SimulationRecordInvocation
 from booley.flows.sim.record_reports import sim_result_card_links
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import AuthenticatedSimulationExecutionPort
@@ -82,15 +80,14 @@ from ..base import BuiltinFlow
 from ..baseline_worktree import git_full_sha
 from ..invocation import default_timeout_ms
 from .build import SimulationBuildPreparationError
-from .coverage_transaction import coverage_evaluation_digest, freeze_coverage_evaluation
-from .elab_only import ElabOnlyMixin
-from .execution import (
-    SelectedTestRuns,
-    SimulationExecution,
-    SimulationOptions,
-    SimulationPreview,
-    SimulationSelection,
+from .coverage_transaction import (
+    CoverageProgress,
+    coverage_evaluation_digest,
+    freeze_coverage_evaluation,
 )
+from .elab_only import ElabOnlyMixin
+from .execution import SimulationExecution, SimulationOptions
+from .execution.contract import SelectedTestRuns, SimulationPreview, SimulationSelection
 from .execution.engine import TRACE_CLEANUP_MARGIN_S, simulation_target_slots
 from .execution.record_executor import SimulationRecordExecutor
 from .flow_resume import SimulationRecordResumeMixin
@@ -227,6 +224,22 @@ class OrdinarySimulationRecordPlanning:
 
 
 _DEFAULT_TIMEOUT_MS = default_timeout_ms("sim")
+
+
+@dataclass(frozen=True)
+class SimulationRecordInvocation(PreparedInvocation):
+    """A Simulation run whose Targets were prepared and authorized before admission."""
+
+    flow: SimulateFlow
+    prepared: PreparedSimulationEndpoint
+
+    borrows_admission: ClassVar[bool] = True
+
+    def run(self, admission: object | None) -> EndpointOutcome:
+        return self.flow.run_prepared_simulation(self.prepared, admission)
+
+    def job_requests(self) -> tuple[JobRequest, ...] | None:
+        return self.flow.simulation_record_job_requests(self.prepared)
 
 
 class SimulateFlow(
@@ -766,9 +779,9 @@ class SimulateFlow(
         return result
 
     def _prepare_coverage(self) -> EndpointOutcome | None:
-        from booley.flows.sim.coverage_flow_context import coverage_project_context
         from booley.flows.sim.coverage_invocation import (
             CoverageInvocationRequest,
+            coverage_project_context,
             prepare_coverage_invocation,
         )
 

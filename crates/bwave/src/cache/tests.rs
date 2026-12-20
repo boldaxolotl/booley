@@ -18,6 +18,8 @@ use super::queries::distance::{
     distance_result, distance_summary, pair_summary, sampled_pair_segments, DistanceResult,
 };
 use super::queries::list::{list_result, ListResult};
+use super::queries::sample::sample_result;
+use super::queries::snapshot::{value_result, ValueResult};
 use super::queries::stats::{scan_stats, stats_result};
 use super::queries::stuck::stuck_result;
 use super::queries::trace::{signal_result, SignalResult};
@@ -1346,6 +1348,123 @@ fn list_result_renders_text_and_json() {
 }
 
 #[test]
+fn value_result_renders_text_and_json() {
+    let cache = build_cache(BASIC_VCD);
+    let run = |cfg: &ExtractConfig| {
+        let mut diagnostics = Diagnostics::default();
+        let result: Result<ValueResult, Failed<ValueResult>> =
+            value_result(&cache, cfg, &mut diagnostics);
+        (diagnostics, result)
+    };
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["data", "clk"]),
+        signal_radixes: vec![("data".to_string(), Radix::Dec)],
+        at_time: Some(2),
+        at_str: Some("2".to_string()),
+        at_time_is_cycle: true,
+        ..Default::default()
+    };
+    let (diagnostics, result) = run(&cfg);
+    assert_eq!(diagnostics.lines(false), [RESET_LINE, "# scope: tb"]);
+    assert!(diagnostics.lines(true).is_empty());
+    let result = result.ok().expect("valid query");
+    let rows = format!(
+        "# Snapshot at cycle 2\n{:<40} = 1\n{:<40} = 10\n",
+        "clk", "data[7:0]"
+    );
+    assert_eq!(rendered(result, false), (rows, String::new()));
+
+    cfg.json_format = true;
+    let (out, err) = rendered(run(&cfg).1.ok().expect("valid query"), true);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(json["command"], "value");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "scope_prefix": "tb",
+            "mode": "sync",
+            "at": 2,
+            "at_unit": "cycle",
+            "target_tick": 25,
+            "sample_tick": 25,
+            "time_label": "cycle 2",
+            "signals": [
+                {"name": "clk", "value": "1"},
+                {"name": "data[7:0]", "value": "A"},
+            ],
+        })
+    );
+    assert_eq!(json["warnings"], serde_json::json!([]));
+    assert_eq!(json["reset"]["signal"], "tb.rstn");
+    assert_eq!(json["clock_regularity"]["clock"], "tb.clk");
+
+    cfg.patterns = owned(&["nomatch"]);
+    cfg.at_time = Some(1);
+    cfg.at_str = Some("1".to_string());
+    // A total miss is an error that still carries the empty JSON result.
+    let Err(Failed {
+        error,
+        json: Some(empty),
+    }) = run(&cfg).1
+    else {
+        panic!("total miss");
+    };
+    assert!(matches!(error, QueryError::NoSignalMatch { .. }));
+    let (out, err) = rendered(*empty, true);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "scope_prefix": "",
+            "mode": "sync",
+            "at": 1,
+            "at_unit": "cycle",
+            "target_tick": 0,
+            "sample_tick": null,
+            "time_label": "",
+            "signals": [],
+        })
+    );
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!(["no signals match pattern"])
+    );
+    cfg.patterns = owned(&["data"]);
+    cfg.at_time = Some(9);
+    cfg.at_str = Some("9".to_string());
+    let (diagnostics, result) = run(&cfg);
+    assert_eq!(diagnostics.lines(false), [RESET_LINE, "# scope: tb"]);
+    assert_eq!(
+        result.err().expect("past the end").error.lines(),
+        [
+            "ERROR: value time 9 is beyond simulation range",
+            "HINT: did you mean --at 9t --async? In sync mode, --at selects a clock cycle \
+             (0..2). Simulation time range: 15ns..30ns",
+        ]
+    );
+
+    cfg.async_mode = true;
+    cfg.at_time_is_cycle = false;
+    let error_lines = |cfg: &ExtractConfig| run(cfg).1.err().expect("query error").error.lines();
+    for (time, line) in [
+        (-1, "ERROR: value time -1 is outside simulation range"),
+        (99, "ERROR: value time 99 is beyond simulation range"),
+    ] {
+        cfg.at_time = Some(time);
+        cfg.at_str = Some(time.to_string());
+        assert_eq!(error_lines(&cfg), [line]);
+    }
+
+    cfg.virtual_defs = owned(&["v=nosuch"]);
+    assert_eq!(
+        error_lines(&cfg),
+        ["ERROR: --virtual 'v=nosuch': virtual 'v': no signal matches 'nosuch'"]
+    );
+}
+
+#[test]
 fn signal_result_renders_text_and_json() {
     let cache = build_cache(BASIC_VCD);
     let mut cfg = ExtractConfig {
@@ -1955,6 +2074,112 @@ fn stuck_result_renders_text() {
     };
     let result = stuck_result(&cache, &miss, &mut Diagnostics::default());
     assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+}
+
+#[test]
+fn sample_result_renders_text() {
+    let cache = build_cache(STUCK_VCD);
+    let cfg = |patterns: &[&str], count_only| ExtractConfig {
+        patterns: owned(patterns),
+        sample_at_value: Some("1".into()),
+        max_lines: 1,
+        count_only,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = sample_result(&cache, &cfg(&["a", "b"], false), "c", &mut diagnostics)
+        .expect("valid query");
+    assert_eq!(diagnostics.lines(false), [NO_RESET]);
+    let out = "1 a 0\n";
+    // The event cut by the limit is counted.
+    let head = "# scope: tb\n# sample: 1 trigger signal(s)\n";
+    let err = format!("{head}{LIMIT_ONE}# 1 trigger events\n");
+    assert_eq!(rendered_text(&result), (out.to_string(), err.clone()));
+
+    // A failed stdout write is returned, and the stderr lines are still written.
+    let mut lines = Vec::new();
+    let error = result
+        .write_text(&mut FailsOnce::default(), &mut lines)
+        .expect_err("row fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(lines, err.as_bytes());
+
+    let count = sample_result(&cache, &cfg(&["a"], true), "c", &mut Diagnostics::default())
+        .expect("valid query");
+    assert_eq!(rendered_text(&count), ("3\n".to_string(), head.to_string()));
+
+    // Under --count a watched miss is no error.
+    let count = sample_result(
+        &cache,
+        &cfg(&["nomatch"], true),
+        "c",
+        &mut Diagnostics::default(),
+    )
+    .expect("valid query");
+    assert_eq!(
+        rendered_text(&count),
+        (
+            "3\n".to_string(),
+            "# sample: 1 trigger signal(s)\n".to_string()
+        )
+    );
+
+    let mut diagnostics = Diagnostics::default();
+    let Err(error) = sample_result(&cache, &cfg(&["a"], false), "nomatch", &mut diagnostics) else {
+        panic!("no trigger signal matches");
+    };
+    assert!(matches!(error, QueryError::InvalidInput(_)), "{error:?}");
+    assert_eq!(
+        error.lines(),
+        ["ERROR: --sample: no signals match trigger pattern 'nomatch'"]
+    );
+    assert_eq!(diagnostics.lines(false), [NO_RESET]);
+
+    let result = sample_result(
+        &cache,
+        &cfg(&["nomatch"], false),
+        "c",
+        &mut Diagnostics::default(),
+    );
+    assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+
+    let bad_virtual = ExtractConfig {
+        virtual_defs: owned(&["v=nosuch"]),
+        ..cfg(&["a"], false)
+    };
+    let result = sample_result(&cache, &bad_virtual, "v", &mut Diagnostics::default());
+    let Err(error) = result else {
+        panic!("the virtual definition is bad");
+    };
+    assert_eq!(
+        error.lines(),
+        ["ERROR: --virtual 'v=nosuch': virtual 'v': no signal matches 'nosuch'"]
+    );
+
+    // An edge keyword on a multi-bit trigger ends with a note.
+    let multi_bit = ExtractConfig {
+        patterns: owned(&["clk"]),
+        sample_at_value: Some("rising".into()),
+        async_mode: true,
+        ..Default::default()
+    };
+    let result = sample_result(
+        &build_cache(BASIC_VCD),
+        &multi_bit,
+        "data",
+        &mut Diagnostics::default(),
+    )
+    .expect("valid query");
+    let (out, err) = rendered_text(&result);
+    assert_eq!(out, "");
+    assert!(
+        err.ends_with(
+            "# 0 trigger events\n# sample: signal(s) matched 'data' but edge keyword \
+             'rising' only fires on 1-bit signals; use a Verilog literal value \
+             ('hN / 'dN / 'bN) for multi-bit signals.\n"
+        ),
+        "{err}"
+    );
 }
 
 /// The radix collision line goes to stderr around the `diff` scope line's

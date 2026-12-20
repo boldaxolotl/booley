@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from booley.config.project_config import normalize_tests_toml
-from booley.flows.sim.execution import DefaultSelection
+from booley.flows.sim.execution.contract import DefaultSelection
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
