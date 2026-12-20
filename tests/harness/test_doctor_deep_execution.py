@@ -346,7 +346,9 @@ def _model_probe_run(
     ):
         monkeypatch.delenv(name, raising=False)
     # Only *logged_in* have a login, as launch settings and model fallback lists see it.
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in)
+    monkeypatch.setattr(  # boundary: host login credential files
+        auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in
+    )
     # An issued Sandbox: it offers both Agent CLIs, Claude first.
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     codex_policy = "gateway" if gateway else "subscription"
