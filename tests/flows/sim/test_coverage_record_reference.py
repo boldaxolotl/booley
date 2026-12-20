@@ -133,6 +133,10 @@ def test_building_and_encoding_a_built_reference_never_decodes(
         (("coverage_record", "path_base"), "report_root"),
         (("coverage_record", "path"), "/record/coverage.json"),
         (("coverage_record", "path"), "record/../coverage.json"),
+        (
+            ("coverage_record", "path"),
+            "record/./work-items/0001-0123456789abcdef/attempts/0001-x/coverage-record/coverage.json",
+        ),
         (("coverage_record", "path"), "record/work-items/\0/coverage.json"),
         (("coverage_record", "path"), "elsewhere/coverage.json"),
         (("coverage_record", "bytes"), True),

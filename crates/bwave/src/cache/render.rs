@@ -24,6 +24,10 @@ pub(super) trait QueryResult {
     fn write_json_err(&self, _err: &mut dyn Write) -> io::Result<()> {
         Ok(())
     }
+    /// JSON mode: a stderr line written after the envelope.
+    fn json_trailer(&self) -> Option<String> {
+        None
+    }
     /// JSON mode: the `data` and the envelope metadata.
     fn into_json(self) -> (Self::Data, EnvelopeMeta);
 }
@@ -49,11 +53,25 @@ pub(super) fn render<R: QueryResult>(
 ) -> io::Result<()> {
     if json_format {
         let written = result.write_json_err(err);
+        let trailer = result.json_trailer();
         let (data, meta) = result.into_json();
-        let envelope = write_json(out, R::COMMAND, data, meta);
+        let mut envelope = write_json(out, R::COMMAND, data, meta);
+        if let Some(line) = trailer {
+            // The envelope is out before a failing stderr can end the run.
+            let flushed = out.flush();
+            envelope = envelope.and(flushed).and(writeln!(err, "{line}"));
+        }
         written.and(envelope)
     } else {
         result.write_text(out, err)
+    }
+}
+
+/// Write `line` to `err`, panicking on failure as `eprintln!` does, for a
+/// writer whose failures are otherwise ignored.
+pub(super) fn write_line_or_panic(err: &mut dyn Write, line: &str) {
+    if let Err(error) = writeln!(err, "{line}") {
+        panic!("failed printing to stderr: {error}");
     }
 }
 

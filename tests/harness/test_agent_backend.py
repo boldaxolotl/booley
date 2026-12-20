@@ -19,16 +19,15 @@ from booley.config.settings import BackendConfigError
 from booley.core.models import AgentCallParams
 from booley.runtime.agents import (
     AgentProviderError,
-    BackendConfig,
     TransientAPIError,
     UsageLimitError,
     get_backend_config,
     load_backend_config,
-    set_backend_config,
 )
 from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 from booley.runtime.agents._codex_backend import CodexBackend
-from booley.runtime.agents._retry import MAX_API_RETRIES
+from booley.runtime.agents._composition import BackendConfig, set_backend_config
+from booley.runtime.agents._policy import MAX_API_RETRIES
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.claude_cli_fake import record_sdk_options, replay_sdk_stream, sdk_message, sdk_result
 from tests.codex_cli_fake import (

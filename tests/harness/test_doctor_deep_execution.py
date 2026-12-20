@@ -21,7 +21,8 @@ from booley.harness import doctor, doctor_shared
 from booley.harness import doctor_deep as deep
 from booley.harness.doctor_check_reports import DoctorReportFolders
 from booley.runtime import auth_token, health
-from booley.runtime.agents import UsageLimitError, model_unavailable_error
+from booley.runtime.agents import UsageLimitError
+from booley.runtime.agents._policy import model_unavailable_error
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import SANDBOX_IMAGE_ID_ENV, session_runtime
 from tests.agent_call_fake import install_agent

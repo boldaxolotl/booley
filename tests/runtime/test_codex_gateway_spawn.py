@@ -21,6 +21,7 @@ from booley.config import agent as agent_config
 from booley.runtime import agents as agent_errors
 from booley.runtime import gateway_token
 from booley.runtime.agents import _codex_backend as cb
+from booley.runtime.agents._policy import AgentAuthError
 from booley.specialists.coverage_analysis_schema import coverage_analysis_model_schema
 
 _URL = "https://gateway.example/v1"
@@ -263,7 +264,7 @@ async def test_gateway_stale_token_is_an_auth_failure_only_for_a_token_command(
     with pytest.raises(agent_errors.AgentProviderError) as failure:
         await codex_report(tmp_path, auth_mode="gateway", prompt=_LARGE_PROMPT)
 
-    assert isinstance(failure.value, agent_errors.AgentAuthError) is (source == "command")
+    assert isinstance(failure.value, AgentAuthError) is (source == "command")
     assert count_runs(launches) == (2 if source == "command" else 1)
     if source == "command":
         assert count_runs(command_runs) == 2

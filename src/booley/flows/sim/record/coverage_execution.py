@@ -19,7 +19,6 @@ from typing import Any, Protocol, cast
 
 from booley.core.atomic_files import atomic_write_once
 from booley.core.directories import make_directories
-from booley.core.file_hash import file_sha256
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
 from booley.flows.sim.build_session import (
@@ -53,7 +52,7 @@ from booley.flows.sim.execution.freshness import (
     ArtifactValidationError,
     validate_fresh_artifact,
 )
-from booley.flows.sim.record_files import record_reference
+from booley.flows.sim.record_files import record_reference, stream_digest
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY
 from booley.flows.sim.runtime_inputs import RuntimeInputBinding
 from booley.flows.sim.verilator_coverage import (
@@ -1144,7 +1143,7 @@ def _verified_kept_file(root: Path, relative: str, digest: str) -> Path:
     except ArtifactValidationError as exc:
         error.__cause__ = exc
         raise _LaunchCarrierError(str(error)) from error
-    if f"sha256:{file_sha256(evidence.path)}" != digest:
+    if stream_digest(evidence.path)[1] != digest:
         raise _LaunchCarrierError(str(error)) from error
     return evidence.path
 

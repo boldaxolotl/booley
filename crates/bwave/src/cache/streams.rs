@@ -75,8 +75,8 @@ fn build_virtual_entries(cache: &ColumnCache, resolved: &[ResolvedVirtual]) -> V
 
 /// Query-scoped store for resolved virtual signals.
 ///
-/// Validates `--virtual` definitions eagerly (so invalid expressions fail
-/// before any query output) while deferring full transition materialization
+/// Validates `--virtual` definitions eagerly (so an invalid expression is
+/// reported before any query output) while deferring full transition materialization
 /// until a stream-based traversal actually requests transitions.
 pub(crate) struct VirtualBank {
     resolved: Vec<ResolvedVirtual>,
@@ -85,7 +85,7 @@ pub(crate) struct VirtualBank {
 }
 
 impl VirtualBank {
-    /// `resolve`, printing the error and exiting 2.
+    /// `try_new`, exiting 2 on a bad definition.
     pub(crate) fn new(cache: &ColumnCache, cfg: &ExtractConfig) -> Self {
         Self::try_new(cache, cfg).unwrap_or_else(|error| exit_with(&error))
     }
