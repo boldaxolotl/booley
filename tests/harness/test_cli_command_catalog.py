@@ -149,7 +149,7 @@ def test_cli_reference_has_the_same_public_inventory() -> None:
 # Where each command may run: the Sandbox or the host.
 COMMAND_LOCATION_TABLE = {
     "Sandbox": "dashboard doctor flow specialist measure review worktree",
-    "either": "cheat coverage help cleanup upgrade resources targets init",
+    "either": "cheat coverage help cleanup upgrade resources targets init setup",
     "host": "auth bootstrap eda host projects session",
 }
 
