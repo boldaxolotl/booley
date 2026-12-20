@@ -36,6 +36,7 @@ from booley.harness.review_support import (
     ReviewProgress,
     ReviewRefusedError,
     ReviewRequest,
+    changed_paths,
     exported_commit,
     failure_text,
     key_of,
@@ -48,10 +49,9 @@ from booley.harness.review_support import (
     stored_runs_of,
 )
 from booley.harness.review_verify import review_status, verify_review
-from booley.measurement.base import ChangedFiles, changed_files
+from booley.measurement.base import changed_files
 from booley.review.declared_reviews import review_rules_changes
 from booley.review.review_report import markdown_report, terminal_report
-from booley.review.review_resolution import DeclaredReview
 from booley.review.review_run import (
     DISCOVERY_KIND,
     ERROR,
@@ -67,7 +67,7 @@ from booley.review.review_run import (
     review_document,
     store_review_run,
 )
-from booley.specialists.review_change import committed_review_change, under_folder
+from booley.specialists.review_change import committed_review_change
 from booley.specialists.reviewer import ReviewerSpecialist
 
 _EXIT_REFUSED = 2
@@ -134,29 +134,6 @@ def _refuse_conflicts(request: ReviewRequest) -> None:
         for option, given in (("--base", request.base is not None), ("--json", request.as_json)):
             if given:
                 raise ReviewRefusedError(f"{option} cannot be used with --status")
-
-
-def _changed_paths(
-    changes: ChangedFiles, checkout: Path, declared: dict[str, frozenset[DeclaredReview]]
-) -> tuple[frozenset[str], tuple[str, ...]]:
-    """What the commit changed that can be reviewed, and the submodules it moved.
-
-    A submodule is one entry in the superproject, so the files changed inside it count. Where
-    they are unknown (the Base's pin is not in the initialized submodule) or are themselves a
-    nested submodule's pin, every declared file under that folder counts as changed.
-    """
-    changed = {file.path for file in changes.files if file.status != "D"}
-    folders = [sub.path for sub in changes.submodules]
-    opaque = [sub.path for sub in changes.submodules if sub.files is None]
-    for sub in changes.submodules:
-        changed.update(sub.files or ())
-    nested = [path for path in changed if (checkout / path).is_dir()]
-    opaque += nested
-    folders += nested
-    for reviews in declared.values():
-        for review in reviews:
-            changed.update(f for f in review.files if any(under_folder(f, o) for o in opaque))
-    return frozenset(changed), tuple(folders)
 
 
 @dataclass(frozen=True)
@@ -231,7 +208,7 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
     with exported_commit(project_root, commit, main, run_id) as checkout:
         keyed = key_of(project_root, commit)
         declared = load_reviews(checkout, request.target)
-        changed, folders = _changed_paths(
+        changed, folders = changed_paths(
             changed_files(project_root, base_commit, commit), checkout, declared
         )
         under = _Commit(project_root, checkout, base_commit, commit, changed, folders)

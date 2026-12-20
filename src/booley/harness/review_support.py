@@ -16,7 +16,7 @@ from booley.flows.cli_selection import CliInvocation
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.harness.checkout_flow import run_post_setup_hook
 from booley.harness.standalone_job import standalone_log_root
-from booley.measurement.base import Base, BaseError, resolve_base
+from booley.measurement.base import Base, BaseError, ChangedFiles, resolve_base
 from booley.measurement.mcp_job import REVIEW_ENDPOINT, McpCommandJob
 from booley.measurement.run_key import KeyedCommit, RulesNotVersionedError, resolve_measurement_key
 from booley.review.declared_reviews import ReviewsFileError
@@ -25,6 +25,7 @@ from booley.review.review_run import load_review_runs
 from booley.runtime.commit_export import CommitExportError, export_commit
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.pinned_history import FileCommitError, raw_git
+from booley.specialists.review_change import under_folder
 from booley.specialists.reviewer import ReviewerSpecialist
 from booley.specialists.specialist_workspace import initialize_snapshot_git
 from booley.targets.catalog import TargetCatalog
@@ -126,6 +127,29 @@ def load_reviews(checkout: Path, target: str | None) -> dict[str, frozenset[Decl
     except FuseSocError as exc:
         raise ReviewRefusedError(f"the Declared Reviews cannot be read: {exc}") from exc
     return {key: value for key, value in declared.items() if identity in (None, key)}
+
+
+def changed_paths(
+    changes: ChangedFiles, checkout: Path, declared: dict[str, frozenset[DeclaredReview]]
+) -> tuple[frozenset[str], tuple[str, ...]]:
+    """What the commit changed that can be reviewed, and the submodules it moved.
+
+    A submodule is one entry in the superproject, so the files changed inside it count. Where
+    they are unknown (the Base's pin is not in the initialized submodule) or are themselves a
+    nested submodule's pin, every declared file under that folder counts as changed.
+    """
+    changed = {file.path for file in changes.files if file.status != "D"}
+    folders = [sub.path for sub in changes.submodules]
+    opaque = [sub.path for sub in changes.submodules if sub.files is None]
+    for sub in changes.submodules:
+        changed.update(sub.files or ())
+    nested = [path for path in changed if (checkout / path).is_dir()]
+    opaque += nested
+    folders += nested
+    for reviews in declared.values():
+        for review in reviews:
+            changed.update(f for f in review.files if any(under_folder(f, o) for o in opaque))
+    return frozenset(changed), tuple(folders)
 
 
 def run_reviewer(reviewer: ReviewerSpecialist, argv: list[str]) -> EndpointOutcome:

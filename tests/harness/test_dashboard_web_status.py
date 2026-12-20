@@ -20,6 +20,7 @@ from booley.measurement.run_document import SCHEMA
 from booley.review.review_run import (
     DISCOVERY_KIND,
     ERROR,
+    NOTHING_TO_REVIEW,
     OPEN,
     PASS,
     SCHEMA_VERSION,
@@ -317,6 +318,7 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         (world.wt / ".booley" / "config" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
         anc_md.with_suffix(".json").unlink()
         _write_review(world.booley, anc, "r3-req", PASS, requested="b" * 40)
+        _write_review(world.booley, anc, "r1-none", NOTHING_TO_REVIEW)
         assert "review" not in _snapshot(client, world.wt)["header"]
         # Flag on + passing anc + damaged JSON on head (skipped) -> Reviewed <anc>
         anc_md = _write_review(world.booley, anc, "r2", PASS, markdown="# Review 2\n", older=True)

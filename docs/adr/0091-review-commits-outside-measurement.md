@@ -40,8 +40,11 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
   What remains open is reported to the human.
 - **Reviewed Commit:** the commit whose latest Review Run against the default
   Base, discovery or verify, leaves nothing open at or above `resolve` and had
-  no failed review. An earlier run never decides: discovery is not
-  reproducible, so a later open run outweighs an earlier clean one. A run with a
+  no failed review. A run in which no review ran (no Declared Review, or none
+  has a changed file since the Base) never makes a Reviewed Commit, because
+  nothing was read; it is stored and `booley review` exits 0. An earlier run
+  never decides: discovery is not reproducible, so a later open run outweighs
+  an earlier clean one. A run with a
   requested Base (`--base`, or the MCP `base` argument) is stored and reported
   but never decides, since the Base is a scope choice; so a commit with no
   default Base cannot become a Reviewed Commit. It records what happened on
@@ -53,7 +56,8 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
   no trusted CI form, and the user docs must state these limits when the
   `reviewed-commits` Feature Flag is deleted.
 - A verify run links to the discovery run it checked. The report lists waivers
-  first and every fix made for a finding.
+  first, every fix made for a finding, and every changed file no Declared
+  Review covers.
 - **Readable context.** Category membership comes only from `.core` filesets.
   Every project file outside a Reviewer's opposite category, firmware included
   but not undeclared HDL, is readable; findings outside the review never count.

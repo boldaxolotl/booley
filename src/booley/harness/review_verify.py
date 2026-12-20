@@ -27,6 +27,7 @@ from booley.harness.review_support import (
     ReviewProgress,
     ReviewRefusedError,
     ReviewRequest,
+    changed_paths,
     exported_commit,
     failure_text,
     key_of,
@@ -38,11 +39,13 @@ from booley.harness.review_support import (
     run_reviewer,
     stored_runs_of,
 )
+from booley.measurement.base import changed_files
 from booley.review.declared_reviews import review_rules_changes
 from booley.review.review_report import markdown_report, terminal_report
 from booley.review.review_run import (
     DISCOVERY_KIND,
     ERROR,
+    NOTHING_TO_REVIEW,
     OPEN,
     PASS,
     VERIFY_KIND,
@@ -270,6 +273,9 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         planned = plan_reviews(declared, frozenset(), checkout)
         _refuse_changed_declarations(discovery, planned, sha)
         rules_changed = review_rules_changes(project_root, sha, base_commit)
+        changed, _ = changed_paths(
+            changed_files(project_root, base_commit, sha), checkout, declared
+        )
         path = str(
             booley_dir_parts.REVIEW_RUNS.under(main)
             / discovery["commit"]
@@ -288,6 +294,7 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         reviews,
         keyed.message,
         rules_changed,
+        tuple(sorted(changed)),
     )
     document = verify_document(facts)
     chain = _chain(history, discovery, document)
@@ -337,6 +344,10 @@ def review_status(project_root: Path, request: ReviewRequest) -> int:
         print(f"{short}: not Reviewed ({why})")
         return 1
     path, run, verdict = decided
+    if run["outcome"] == NOTHING_TO_REVIEW:
+        # No link: an older release's report of such a run says Reviewed.
+        print(f"{short}: not Reviewed (nothing to review)")
+        return 1
     named = f"{run['kind']} Review Run {run['run_id']}"
     said = (
         f"Reviewed ({named})" if verdict else f"not Reviewed (latest {named} is {run['outcome']})"

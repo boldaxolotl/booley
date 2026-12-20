@@ -570,3 +570,68 @@ def test_review_is_absent_while_its_flag_is_off(
 
     assert "invalid choice: 'review'" in capsys.readouterr().err
     assert agent.calls == []
+
+
+_UNCOVERED = "Changed files no Declared Review covers"
+_NONE_DECLARED = "Not Reviewed: nothing to review: no Declared Review"
+_UNTOUCHED = f"{_NONE_DECLARED} has a changed file since the Base"
+
+
+@pytest.mark.parametrize(
+    ("changes", "state", "uncovered"),
+    [
+        ({"rtl/a.sv": A_V2}, _NONE_DECLARED, ["rtl/a.sv"]),
+        (
+            {"rtl/new_block.sv": A_V2, "fw/boot.c": "x\n"},
+            _UNTOUCHED,
+            ["fw/boot.c", "rtl/new_block.sv"],
+        ),
+        (
+            {"rtl/a.sv": A_V2, ".booley/config/reviews.toml": ""},
+            _NONE_DECLARED,
+            [".booley/config/reviews.toml", "rtl/a.sv"],
+        ),
+        ({"rtl/a.sv": A_V2, "fw/boot.c": "x\n"}, "Reviewed", ["fw/boot.c"]),
+    ],
+    ids=["no-reviews-toml", "uncovered-files", "reviews-toml-emptied", "one-review-passed"],
+)
+def test_only_a_run_that_reviewed_something_makes_a_reviewed_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,
+    capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
+    changes: dict[str, str],
+    state: str,
+    uncovered: list[str],
+) -> None:
+    """#7935: a run that called no Reviewer is not Reviewed; every report names uncovered files."""
+    case = request.node.callspec.id
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    if case == "no-reviews-toml":
+        git(root, "rm", "-q", ".booley/config/reviews.toml")
+        git(root, "branch", "-f", "main", commit_all(root, "No reviews", staged_only=True))
+    for name, text in changes.items():
+        write(root / name, text)
+    git(root, "add", "-f", *changes)
+    sha = commit_all(root, "Change", staged_only=True)
+    agent.answer({"issues": []})
+
+    assert review(monkeypatch, root) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[lines.index("Review Report") + 1] == state
+    listed = lines[lines.index(_UNCOVERED) + 1 :]
+    assert listed[: len(uncovered)] == [f"  {name}" for name in uncovered]
+    assert listed[len(uncovered)] == ""
+    (run,) = stored_runs(root)
+    assert f"**{state}**" in stored_report(root, sha, run)
+    reviewed = state == "Reviewed"
+    assert bool(agent.calls) == reviewed
+    assert review(monkeypatch, root, "--status") == (0 if reviewed else 1)
+    said = capsys.readouterr().out
+    if reviewed:
+        assert said.startswith(f"{sha[:12]}: Reviewed (discovery Review Run")
+    else:
+        assert said == f"{sha[:12]}: not Reviewed (nothing to review)\n"
