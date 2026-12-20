@@ -306,8 +306,6 @@ _MODEL_LIST_CONFIG = _MODEL_CONFIG.replace(
     'coverage_analyst = "claude-opus-5-5"', 'coverage_analyst = ["claude-opus-5-5", "gpt-6-luna"]'
 )
 _INTERNAL = "claude-sonnet-5-5"
-# No [models] pins: every model follows the launch-picked Agent CLI.
-_UNPINNED_CONFIG = '[agent]\nauth = "subscription"\n'
 _ACCEPTED = AgentResult(input_tokens=5, output_tokens=1, cost_usd=0.001)
 
 
@@ -345,7 +343,6 @@ def _model_probe_run(
         "BOOLEY_GATEWAY_EFFORT",
     ):
         monkeypatch.delenv(name, raising=False)
-    # Only *logged_in* have a login, as launch settings and model fallback lists see it.
     monkeypatch.setattr(  # boundary: host login credential files
         auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in
     )
@@ -428,7 +425,7 @@ def _messages(result, severity, text):
 def test_deep_probes_each_specialist_model(
     tmp_path, monkeypatch, request, row, probed, failures, incomplete
 ):
-    config = _UNPINNED_CONFIG if row == "codex-only" else _MODEL_CONFIG
+    config = '[agent]\nauth = "subscription"\n' if row == "codex-only" else _MODEL_CONFIG
     logged_in = ("codex",) if row == "codex-only" else ("claude", "codex")
     refused, failing = (), ()
     if row == "refused":
