@@ -4,8 +4,8 @@ The chain is a discovery Review Run, the verify Review Runs of it that lead to t
 commit (oldest first), and the reported run last; a discovery run alone is its own chain.
 Both views render from the runs' JSON alone (no store, repository or clock) out of one
 content model, so they hold the same facts in the same order: the state, the Run, the
-Waivers, the Re-grades, what Needs you, what is Fixed, what is non-blocking, and the reviews not
-needed.
+Waivers, the Re-grades, what Needs you, what is Fixed, what is non-blocking, the reviews not
+needed, and the changed files no Declared Review covers.
 
 A finding is blocking exactly when it was introduced, is still open in the reported run and
 is at or above its review's ``resolve`` (:func:`booley.specialists.reviewer.at_or_above`,
@@ -127,10 +127,8 @@ def _state(chain: Sequence[_Run], findings: Sequence[_Finding], *, stored: bool)
     if base := requested_base(run):
         return Text(f"Not Reviewed: requested Base {_short(base)}", "warn")
     if run["outcome"] == NOTHING_TO_REVIEW:
-        return Text(
-            "Reviewed: nothing to review: no Declared Review has a changed file since the Base",
-            "met",
-        )
+        why = " has a changed file since the Base" if run["reviews"] else ""
+        return Text(f"Not Reviewed: nothing to review: no Declared Review{why}", "warn")
     return Text("Reviewed", "met")
 
 
@@ -253,6 +251,17 @@ def _non_blocking_line(finding: _Finding) -> Text:
     )
 
 
+def _uncovered(chain: Sequence[_Run]) -> list[Block]:
+    """The reported run's changed files that no review of the discovery run lists."""
+    covered = {
+        file
+        for review in chain[0]["reviews"]
+        for target in review["targets"]
+        for file in target["files"]
+    }
+    return [Text(path, "warn") for path in chain[-1]["changed_files"] if path not in covered]
+
+
 def _sections(chain: Sequence[_Run], findings: Sequence[_Finding]) -> list[Section]:
     """Every section in the report's order; one with nothing to say is left out."""
     reviews = chain[0]["reviews"]
@@ -287,6 +296,7 @@ def _sections(chain: Sequence[_Run], findings: Sequence[_Finding]) -> list[Secti
                 if review["outcome"] == NOT_NEEDED
             ],
         ),
+        ("Changed files no Declared Review covers", _uncovered(chain)),
     ]
     return [section for section in sections if section[1]]
 
