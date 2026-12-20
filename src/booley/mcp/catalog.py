@@ -60,8 +60,10 @@ def mcp_tool_def_from_endpoint(
     endpoint, which decides whether its MCP call runs as a background Job.
     """
     from booley.flows.base import BuiltinFlow, FlowMechanics
+    from booley.mcp.registry import builtin_input_model
 
     cls = type(endpoint)
+    model = builtin_input_model(cls)
     result = {
         "name": cls.name,
         "module": module_name,
@@ -73,7 +75,11 @@ def mcp_tool_def_from_endpoint(
         "is_builtin_flow": issubclass(cls, BuiltinFlow),
         "non_persisting_dry_run": bool(getattr(cls, "non_persisting_dry_run", False)),
         "memory_admitted": endpoint._memory_admitted(),
+        # A built-in's call is validated by its model and reaches it without argv.
+        "input_model": model,
     }
+    if model is not None and issubclass(cls, BuiltinFlow):
+        result["request_type"] = cls.request_type
     result.update(extra)
     return result
 

@@ -439,6 +439,22 @@ def test_simulation_record_result_rows_and_failure_axes():
     assert job.args == (ResultLine("Target", "top"),)
 
 
+def test_only_the_mcp_input_value_is_read_as_call_input():
+    spec_text = ["--spec-text", '{"target":"x","mode":"elab_only"}']
+    presented = present_job_report(
+        report_of("sim", {}), endpoint="sim", exit_code=0, argv=spec_text
+    )
+    assert presented.args == ()
+    presented = present_job_report(
+        report_of("sim", {}), endpoint="sim", exit_code=0, argv=["--mcp-input", "[1]"]
+    )
+    assert presented.args == ()
+    presented = present_job_report(
+        report_of("sim", {}), endpoint="sim", exit_code=0, argv=["--mcp-input", "{"]
+    )
+    assert presented.args == ()
+
+
 def test_coverage_result_rows_and_metrics():
     detail = {
         "coverage": True,

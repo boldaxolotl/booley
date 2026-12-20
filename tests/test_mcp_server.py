@@ -21,27 +21,36 @@ import tests.mcp_runner_fake as fake
 from booley.flows.lint.flow import LintFlow
 from booley.mcp import catalog, endpoint_process, job_results, report_encoding, server
 from booley.mcp.report_encoding import ReportEncoder
+from booley.runtime import job_records as jobrec
 from booley.runtime.pid import is_pid_alive
 from tests.target_test_support import write_sim_preview_project
 from tests.time_budget import hang_guard_s, scaled
 
 
 def test_option_like_values_keep_their_flag(monkeypatch, tmp_path):
-    """F-12: as the next argv item, argparse would read a selector as a new option and drop it.
+    """F-12: a value that looks like an option reaches the child verbatim.
 
-    The `=` form keeps it attached to its flag.
+    A built-in call carries its input as JSON, so argparse never reads the value.
     """
     calls = fake.install(monkeypatch)
     app = fake.dispatcher(monkeypatch, tmp_path)
+    arguments = {"target": "--meminit=ram,firmware.elf", "scope": "-DFOO"}
 
-    fake.call(app, "sim", {"target": "--meminit=ram,firmware.elf", "test": ["-DFOO", "BAR"]})
+    fake.call(app, "lint", arguments)
 
-    assert calls[0].cmd[3:] == [
-        "--target=--meminit=ram,firmware.elf",
-        "--test=-DFOO",
-        "--test",
-        "BAR",
-    ]
+    assert jobrec.call_input(calls[0].cmd) == arguments
+
+
+def test_equal_calls_give_equal_commands(monkeypatch, tmp_path):
+    """An empty list and an explicit default say the same as omission."""
+    calls = fake.install(monkeypatch)
+    app = fake.dispatcher(monkeypatch, tmp_path)
+
+    fake.call(app, "reviewer", {"scope": "a.v"})
+    fake.call(app, "reviewer", {"scope": "a.v", "steer": [], "dry_run": False})
+
+    first, second = (jobrec.call_input(call.cmd) for call in calls)
+    assert first == second == {"scope": "a.v"}
 
 
 # id: (idle timeout, max age, steps, expected: "" keeps serving, else the exit reason's fragment)
@@ -973,7 +982,7 @@ def test_tool_calls_route_to_their_command(monkeypatch, tmp_path):
     assert "EXIT_CODE: 0" in wave.content[0].text
     assert [call.cmd for call in calls] == [
         [sys.executable, "-m", "booley.bwave.cli", "register", "sim/work", "--as", "dut"],
-        ["python", "-m", "booley.flows.sim.flow", "--target", "smoke"],
+        ["python", "-m", "booley.mcp.builtin_call", "sim", "--mcp-input", '{"target":"smoke"}'],
     ]
 
 

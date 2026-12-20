@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.endpoint_cli import (
@@ -88,6 +89,16 @@ def build_cli_parser(
     return parser
 
 
+def request_from_input(
+    request_type: type[FlowRequest], values: Mapping[str, Any], work_dir: str | None
+) -> FlowRequest:
+    """Build the typed request from the field values of a Flow's validated input model."""
+    fields: dict[str, Any] = {**values, "target": values.get("target") or ""}
+    if work_dir is not None:
+        fields["work_dir"] = Path(work_dir)
+    return request_type(**fields)
+
+
 def _cli_flag(field: str) -> str:
     """Spell a request field as its long CLI flag."""
     return "--" + field.replace("_", "-")
@@ -133,15 +144,29 @@ def parse_request(flow: BuiltinCliFlow, argv: list[str] | None = None) -> FlowRe
 def execute_cli(flow: BuiltinCliFlow, argv: list[str] | None = None) -> ExecutionResult:
     invocation = CliInvocation.of(flow)
     request, quiet = _parse_cli(flow, argv, invocation)
+    return _run_request(
+        flow,
+        request,
+        argv if argv is not None else sys.argv[1:],
+        plain=quiet or invocation.transport,
+    )
+
+
+def execute_request(
+    flow: BuiltinCliFlow, request: FlowRequest, raw_argv: list[str]
+) -> ExecutionResult:
+    """Run a request built outside the CLI parser, as the server's child process does."""
+    apply_environment(request, flow.endpoint_kind)
+    return _run_request(flow, request, raw_argv, plain=True)
+
+
+def _run_request(
+    flow: BuiltinCliFlow, request: FlowRequest, raw_argv: list[str], *, plain: bool
+) -> ExecutionResult:
     flow._start_invocation(request)
-    flow._raw_argv = argv if argv is not None else sys.argv[1:]
+    flow._raw_argv = raw_argv
     flow._console_publication_requested = True
-    if (
-        quiet
-        or invocation.transport
-        or os.environ.get("BOOLEY_RUNTIME_DIR")
-        or getattr(request, "dry_run", False)
-    ):
+    if plain or os.environ.get("BOOLEY_RUNTIME_DIR") or getattr(request, "dry_run", False):
         return flow.execute_prepared()
     from booley.flows.terminal_progress import TerminalProgress
 
