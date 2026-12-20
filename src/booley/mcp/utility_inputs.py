@@ -11,11 +11,7 @@ from typing import Annotated, ClassVar
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from booley.flows.sim.coverage_evidence import COVERAGE_POINT_REFERENCE_PATTERN
-from booley.flows.sim.coverage_point_query_contract import (
-    COVERAGE_POINT_QUERY_CONTRACT,
-    CoverageDisposition,
-    CoverageView,
-)
+from booley.flows.sim.coverage_point_query_contract import COVERAGE_POINT_QUERY_CONTRACT
 from booley.mcp.catalog import DEFAULT_JOB_POLL_WAIT_SECONDS
 from booley.mcp.schema_extractor import WAIT_SECONDS_MAX
 from booley.targets.domain import TargetAwareFlow
@@ -198,11 +194,11 @@ class CoverageEvidenceInput(BaseModel):
         "returned point_refs."
     )
 
-    view: CoverageView
+    view: str = Field(json_schema_extra={"enum": list(_CONTRACT.views)})
     metric: str | None = None
     source: str | None = None
     covered: bool | None = None
-    disposition: CoverageDisposition | None = None
+    disposition: str | None = Field(None, json_schema_extra={"enum": list(_CONTRACT.dispositions)})
     point_refs: (
         list[Annotated[str, StringConstraints(pattern=COVERAGE_POINT_REFERENCE_PATTERN)]] | None
     ) = Field(None, min_length=1, max_length=_CONTRACT.max_source_points)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Literal, Protocol, Self, TypeAlias, cast, get_args
+from typing import Literal, Protocol, Self, TypeAlias, cast
 
 from booley.core.boundary import BoundaryError, require_int
 
@@ -15,8 +15,6 @@ from .coverage_record import CoveragePoint
 from .coverage_record_types import CoverageRecordSummary, CoverageSourceClosure
 
 CoveragePointOrder: TypeAlias = Literal["id", "listing"]
-CoverageView: TypeAlias = Literal["overview", "points", "source", "zero_point_sources"]
-CoverageDisposition: TypeAlias = Literal["eligible", "waived", "unscored"]
 SourceAccess: TypeAlias = Literal["verified", "report_only"]
 _ExcType: TypeAlias = type[BaseException] | None
 _Exc: TypeAlias = BaseException | None
@@ -31,8 +29,8 @@ class CoveragePointQueryError(ValueError):
 class CoveragePointQueryContract:
     """Shared bounded views, dispositions, query limits, and byte budgets (ADR 0063)."""
 
-    views: tuple[str, ...] = get_args(CoverageView)
-    dispositions: tuple[str, ...] = get_args(CoverageDisposition)
+    views: tuple[str, ...] = ("overview", "points", "source", "zero_point_sources")
+    dispositions: tuple[str, ...] = ("eligible", "waived", "unscored")
     max_point_limit: int = 100
     max_source_points: int = 10
     max_context_lines: int = 20
