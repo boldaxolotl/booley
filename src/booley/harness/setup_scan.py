@@ -43,13 +43,13 @@ A core's ``line`` is that of its ``name`` key; a key the file does not spell out
 ``testbenches`` lists each file once per ``flavor``, at its first signal:
 ``cocotb`` or ``pytest`` for a Python line that imports it, ``hdl`` for a
 Verilog or SystemVerilog line with ``$finish`` or ``run_test(`` outside
-comments.
+comments and strings.
 ``sentinels`` are the string literals outside comments of ``hdl`` testbenches
 that name a ``pass``, ``fail``, or ``timeout``, as written; a string naming
 several is listed once per kind.
 ``python_requirements`` are ``*requirements*.txt`` files, at their first
-requirement line or line 1, and ``pyproject.toml`` files with a ``dependencies``
-key or table, at the first one.
+requirement line or line 1, and ``pyproject.toml`` files with a key or table
+named ``*dependencies`` or ``dependency-groups``, at the first one or line 1.
 ``submodules`` are the ``path`` entries of ``.gitmodules``.
 ``firmware`` lists each ``$readmemh`` or ``$readmemb`` call (``source``) with its
 file argument as written (``name``), and each outermost ``firmware``, ``fw``,
@@ -64,6 +64,7 @@ import os
 import re
 import stat
 import sys
+import tomllib
 from collections import Counter
 from collections.abc import Callable, Mapping
 from functools import partial
@@ -112,29 +113,37 @@ _TOP_FLAGS = tuple(
 )
 _IVERILOG_TOP = re.compile(rf"(?<![\w-])-s\s+(?!-){_ARGUMENT}")
 _VERILOG_SUFFIXES = frozenset({".v", ".sv", ".vh", ".svh"})
-# A string literal (group 1, so that it is kept) or a comment.
-_VERILOG_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*|/\*.*?(?:\*/|\Z)', re.DOTALL)
-_STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+# A string literal (group 1, so that it is kept) or a comment. The closing quote
+# is optional, so an unterminated string is consumed once and never rescanned.
+_VERILOG_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*"?)|//[^\n]*|/\*.*?(?:\*/|\Z)', re.DOTALL)
+# Group 1 is the content, group 2 the closing quote, empty when unterminated.
+_STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)("?)', re.DOTALL)
 _HDL_TESTBENCH = re.compile(r"\$finish\b|\brun_test\s*\(")
-# The first argument, which may hold a string, a concatenation, or a call.
-_READMEM = re.compile(
-    r'\$(readmem[hb])\s*\(((?:"(?:[^"\\\n]|\\.)*"|\{[^{}]*\}|\([^()]*\)|[^,;(){}"])+),'
-)
+_READMEM = re.compile(r"\$(readmem[hb])\s*\(")
+_DELIMITER = re.compile(r"[(){},;]")
+# The longest first argument of a memory load that is looked for.
+_MAX_ARGUMENT = 1000
 _QUOTED = re.compile(r'"([^"]*)"')
-_PYTHON_TESTBENCH = re.compile(r"^\s*(?:from|import)\s+(cocotb|pytest)\b")
+_PYTHON_TESTBENCH = re.compile(r"^\s*(?:from\s+(cocotb|pytest)\b|import\s+([^#;]+))")
+_TESTBENCH_MODULES = frozenset({"cocotb", "pytest"})
 # No letter before the word, so TEST_FAILED counts and bypass does not.
 _SENTINEL_KINDS = tuple(
     (kind, re.compile(rf"(?<![a-z])(?:{words})", re.IGNORECASE))
     for kind, words in (
         ("fail", "fail|error|mismatch|fatal"),
-        ("pass", "pass|success"),
+        ("pass", "pass(?:ed|es|ing)?(?![a-z])|success"),
         ("timeout", r"time[\s_-]*out|timed[\s_-]+out|watchdog"),
     )
 )
-_DEPENDENCIES_KEY = re.compile(r"^\s*(?:dependencies\s*=|\[[^\]]*dependencies[^\]]*\])")
+# The line declaring dependencies: a key or table header whose last or an
+# inner part is *dependencies or dependency-groups.
+_DEPENDENCIES_KEY = re.compile(
+    r"""^\s*(?:\[{1,2}\s*)?(?:["']?[\w-]+["']?\s*\.\s*)*["']?(?:[\w-]*-)?"""
+    r"""(?:dependencies|dependency-groups)["']?\s*[\].=]"""
+)
 # A Git config value: double-quoted or bare, before an optional # or ; comment.
 _SUBMODULE_PATH = re.compile(
-    r'^\s*path\s*=\s*(?:"([^"]*)"|([^#;]*?))\s*(?:[#;].*)?$', re.IGNORECASE
+    r'^\s*path\s*=\s*(?:"([^"]*)"\s*(?:[#;].*)?$|([^#;]*))', re.IGNORECASE
 )
 _FIRMWARE_DIRS = frozenset({"firmware", "fw", "sw", "software", "rom", "bootrom"})
 _FIRMWARE_SUFFIXES = frozenset(
@@ -232,25 +241,30 @@ class _Scan:
         firsts: dict[str, int] = {}
         for number, line in enumerate(text.removeprefix("\ufeff").split("\n"), 1):
             if found := _PYTHON_TESTBENCH.match(line):
-                firsts.setdefault(found[1], number)
+                for module in _imported_modules(found):
+                    firsts.setdefault(module, number)
         self.testbenches.update((path, line, flavor) for flavor, line in firsts.items())
 
     def hdl(self, path: str, text: str) -> None:
         code = _VERILOG_COMMENT.sub(_blank_comment, text)
-        for match in _READMEM.finditer(code):
-            number = code.count("\n", 0, match.start()) + 1
-            argument = match[2].strip()
+        # The same text without its strings, offset for offset.
+        bare = _STRING.sub(_blank_string, code)
+        for match in _READMEM.finditer(bare):
+            argument = _first_argument(code, bare, match.end())
             if quoted := _QUOTED.fullmatch(argument):
                 argument = quoted[1]
             if argument:
+                number = code.count("\n", 0, match.start()) + 1
                 self.memory_loads.add((path, number, argument, f"${match[1]}"))
-        lines = list(enumerate(code.split("\n"), 1))
-        first = next((number for number, line in lines if _HDL_TESTBENCH.search(line)), None)
+        signals = enumerate(bare.split("\n"), 1)
+        first = next((number for number, line in signals if _HDL_TESTBENCH.search(line)), None)
         if first is None:
             return
         self.testbenches.add((path, first, "hdl"))
-        for number, line in lines:
-            for string in _STRING.findall(line):
+        for number, line in enumerate(code.split("\n"), 1):
+            for string, closed in _STRING.findall(line):
+                if not closed:
+                    continue
                 # An escape such as \n would otherwise run into the next word.
                 words = re.sub(r"\\.", " ", string)
                 self.sentinels.update(
@@ -268,15 +282,21 @@ class _Scan:
         self.python_requirements.append({"path": path, "line": first})
 
     def pyproject(self, path: str, text: str) -> None:
-        for number, line in enumerate(text.removeprefix("\ufeff").split("\n"), 1):
-            if _DEPENDENCIES_KEY.match(line):
-                self.python_requirements.append({"path": path, "line": number})
-                return
+        text = text.removeprefix("\ufeff")
+        lines = enumerate(text.split("\n"), 1)
+        number = next((number for number, line in lines if _DEPENDENCIES_KEY.match(line)), None)
+        try:
+            declared = _declares_dependencies(tomllib.loads(text))
+        except (ValueError, RecursionError):
+            # Not TOML that can be read: the line is all the evidence there is.
+            declared = number is not None
+        if declared:
+            self.python_requirements.append({"path": path, "line": number or 1})
 
     def gitmodules(self, path: str, text: str) -> None:
         for number, line in enumerate(text.split("\n"), 1):
             found = _SUBMODULE_PATH.match(line)
-            if found and (directory := "".join(found.groups(""))):
+            if found and (directory := "".join(found.groups("")).strip()):
                 self.submodules.add((path, number, directory))
 
     def firmware_file(self, path: str) -> None:
@@ -413,6 +433,48 @@ def _arguments(pattern: re.Pattern[str], line: str) -> list[str]:
 def _blank_comment(match: re.Match[str]) -> str:
     """A string literal as it is; a comment as its line breaks."""
     return match[1] or " " + "\n" * match[0].count("\n")
+
+
+def _blank_string(match: re.Match[str]) -> str:
+    """A string literal as spaces of its length, keeping its line breaks."""
+    return "\n".join(" " * len(part) for part in match[0].split("\n"))
+
+
+def _first_argument(code: str, bare: str, start: int) -> str:
+    """The first argument of a call whose ``(`` ends at *start*, or ``""``.
+
+    *bare* is *code* with its strings blanked, so no delimiter is read from one.
+    """
+    depth = 0
+    for found in _DELIMITER.finditer(bare, start, start + _MAX_ARGUMENT):
+        delimiter = found[0]
+        if delimiter == "," and depth == 0:
+            return code[start : found.start()].strip()
+        if delimiter in "({":
+            depth += 1
+        elif delimiter in ")}":
+            depth -= 1
+        if depth < 0 or delimiter == ";":
+            break
+    return ""
+
+
+def _imported_modules(found: re.Match[str]) -> list[str]:
+    """The testbench packages a ``_PYTHON_TESTBENCH`` line imports."""
+    if found[1]:
+        return [found[1]]
+    names = (part.split()[0].split(".")[0] for part in found[2].split(",") if part.split())
+    return [name for name in names if name in _TESTBENCH_MODULES]
+
+
+def _declares_dependencies(table: Mapping[str, object]) -> bool:
+    """Whether a TOML table holds a dependency key or table at any depth."""
+    return any(
+        key == "dependency-groups"
+        or key.endswith("dependencies")
+        or (isinstance(value, dict) and _declares_dependencies(cast("dict[str, object]", value)))
+        for key, value in table.items()
+    )
 
 
 def _entry(node: yaml.Node | None, name: str) -> tuple[yaml.Node, yaml.Node] | None:

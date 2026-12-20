@@ -79,12 +79,20 @@ _COCOTB_PYTEST: dict[str, str | None] = {
     "docs/requirements-dev.txt": "# nothing pinned\n-r ../requirements.txt\n",
     "pyproject.toml": '[project]\nname = "adder"\ndependencies = ["cocotb"]\n',
     "tools/pyproject.toml": "[tool.ruff]\nline-length = 99\n",
+    "poetry/pyproject.toml": "[tool.poetry.dependencies]\n",
+    "dotted/pyproject.toml": '\ufeffproject.name = "x"\nproject."dependencies" = []\n',
+    "groups/pyproject.toml": '[dependency-groups]\ndev = ["pytest"]\n',
+    "inline/pyproject.toml": 'project = { dependencies = ["cocotb"] }\n',
+    "dynamic/pyproject.toml": '[project]\ndynamic = ["dependencies"]\n',
+    "broken/pyproject.toml": "[project\ndependencies = [\n",
+    "junk/pyproject.toml": "[project\n",
     "rtl/adder.sv": "module adder; endmodule\n",
     "tests/test_adder.py": (
         "import os\n\nimport cocotb\nimport pytest\nfrom cocotb.triggers import Timer\n"
     ),
     "tests/test_bom.py": "\ufefffrom cocotb.clock import Clock\n",
     "tests/runner.py": "from cocotb_test.simulator import run\n",
+    "tests/test_list.py": "import os, cocotb.handle as h, pytest  # both\n",
 }
 
 _SV_SENTINELS: dict[str, str | None] = {
@@ -102,6 +110,7 @@ _SV_SENTINELS: dict[str, str | None] = {
         '  initial x = "a // b"; // $display("PASS in a trailing comment");\n'
         r'  initial $display("\nALL_TESTS_PASSED");'
         "\n"
+        '  initial $display("bypass password passive");\n'
         "endmodule\n"
     ),
     "tb/uvm_top.sv": "module uvm_top;\n  initial run_test();\nendmodule\n",
@@ -109,6 +118,9 @@ _SV_SENTINELS: dict[str, str | None] = {
         "module core; // the testbench calls $finish\n"
         "/* run_test() */\n"
         '  initial $display("error-free");\n'
+        '  initial $display("call $finish or run_test() to stop, $readmemh(x, y)");\n'
+        # Unterminated and full of escaped quotes: scanned once, not once per quote.
+        '  initial $display("' + '\\"' * 100_000 + "\n"
         "endmodule\n"
     ),
 }
@@ -135,6 +147,12 @@ _SUBMODULES_FIRMWARE: dict[str, str | None] = {
         "endmodule\n"
     ),
     "docs/sw/notes.md": "software notes\n",
+    "sw/rom/x.c": "int x;\n",
+    "rtl/nested.sv": (
+        '  initial $readmemh($sformatf("%s/a,).hex", get_root()), mem);\n'
+        "  initial $readmemh(mem_file);\n"
+        "  initial $readmemh(broken(, mem;\n"
+    ),
 }
 
 # Files written after the commit: untracked ones count, ignored ones do not.
@@ -266,9 +284,16 @@ _CASES = {
                 _testbench("cocotb", "tests/test_adder.py", 3),
                 _testbench("pytest", "tests/test_adder.py", 4),
                 _testbench("cocotb", "tests/test_bom.py", 1),
+                _testbench("cocotb", "tests/test_list.py", 1),
+                _testbench("pytest", "tests/test_list.py", 1),
             ],
             python_requirements=[
+                {"path": "broken/pyproject.toml", "line": 2},
                 {"path": "docs/requirements-dev.txt", "line": 1},
+                {"path": "dotted/pyproject.toml", "line": 2},
+                {"path": "groups/pyproject.toml", "line": 1},
+                {"path": "inline/pyproject.toml", "line": 1},
+                {"path": "poetry/pyproject.toml", "line": 1},
                 {"path": "pyproject.toml", "line": 3},
                 {"path": "requirements.txt", "line": 2},
             ],
@@ -293,16 +318,18 @@ _CASES = {
     "submodules-firmware": (
         _SUBMODULES_FIRMWARE,
         _document(
-            hdl_sources={".sv": 1},
+            hdl_sources={".sv": 2},
             submodules=[
                 {"dir": "vendor/riscv-tests", "path": ".gitmodules", "line": 2},
                 {"dir": "vendor/fpu", "path": ".gitmodules", "line": 5},
             ],
             firmware=[
                 _firmware("firmware", "directory", "firmware/main.c", 1),
+                _firmware('$sformatf("%s/a,).hex", get_root())', "$readmemh", "rtl/nested.sv", 1),
                 _firmware("firmware/firmware.hex", "$readmemh", "rtl/rom.sv", 3),
                 _firmware("rom/boot.mem", "$readmemb", "rtl/rom.sv", 4),
                 _firmware('{`DIR, "data.hex"}', "$readmemh", "rtl/rom.sv", 7),
+                _firmware("sw", "directory", "sw/rom/x.c", 1),
             ],
         ),
     ),
