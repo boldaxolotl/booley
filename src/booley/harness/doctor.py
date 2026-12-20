@@ -777,7 +777,7 @@ def _check_worktree_core_shadow_guard(
 
 
 # ---------------------------------------------------------------------------
-# ADR 0087 Sandbox memory + ADR 0028 runtime detection health
+# Sandbox memory (ADR 0087) + runtime detection health
 # ---------------------------------------------------------------------------
 
 
@@ -956,7 +956,7 @@ def _check_sandbox_swap(
 
 
 def _check_runtime_location(reporter: Reporter) -> None:
-    """ADR 0028: runtime detection inside the Sandbox must be authoritative."""
+    """Runtime detection inside the Sandbox must be authoritative."""
     if os.environ.get("BOOLEY_CONTAINER") == "1":
         reporter.pass_("BOOLEY_CONTAINER=1 set (authoritative runtime detection)")
     else:
@@ -976,7 +976,7 @@ def _check_runtime_location(reporter: Reporter) -> None:
 
 
 def _check_slot_store_writable(_pass: Check, _fail: Fail) -> None:
-    """The shared admission store (ADR 0028 Decision 4) must accept claims."""
+    """The shared admission store must accept claims."""
     from booley.runtime import job_slots
 
     root = job_slots.slots_dir()
@@ -1055,7 +1055,7 @@ def _run_developer_probe(
     *,
     completeness: doctor_deep.DeepCheckTracker | None = None,
 ) -> AgentCallRecord | None:
-    """ADR 0028 Decision 12: measure the provider CLI's peak RSS.
+    """Measure the provider CLI's peak RSS.
 
     ``--deep``-only and in-container-only: the number that matters is the
     agent CLI's footprint *inside* the Sandbox. Fail-soft for probe LIMITATIONS (no process accounting, no RSS
@@ -1330,7 +1330,7 @@ def _check_sandbox_uid(
 
 
 def _project_declares_verible_lint(project: ProjectAudit | None) -> bool:
-    """True when some ``.core`` lint Target selects the Verible EDA tool (ADR 0033).
+    """True when some ``.core`` lint Target selects the Verible EDA tool.
 
     A cheap ``.core`` YAML read (no subprocess) — the same enumeration the
     Booley Flows' ``--target`` validation drives off. Gates the container check for
@@ -1574,7 +1574,7 @@ def _run_container_tool_checks(
     _container_check("yosys", ["yosys", "-V"], "rebuild sandbox image")
     _container_check("iverilog", ["iverilog", "-V"], "rebuild sandbox image")
     _container_check("sv2v", ["sv2v", "--version"], "rebuild sandbox image")
-    # Conditional (ADR 0033 decision 8): only a project whose .core declares a
+    # Conditional: only a project whose .core declares a
     # Verible lint Target needs the binary — an unconditional check would nag
     # every project that doesn't use it, so absent that Target there is no
     # check and no output at all.
@@ -1594,7 +1594,7 @@ def _run_container_tool_checks(
     #     keeps working — exactly the asymmetry this check makes visible.
     _check_container_runtime_payload(_container_check, web_policy)
 
-    # Conditional (ADR 0034 / F1): only a project with a Cocotb Target needs
+    # Conditional: only a project with a Cocotb Target needs
     # cocotb in the image — the vanilla SV project is never faulted for it.
     if project is not None and cocotb_target_checks.project_has_cocotb_target(
         project.project_root
@@ -1630,7 +1630,7 @@ def _run_mcp_checks(
     project: ProjectAudit | None, sandbox: ProjectAudit | None, image: str, reporter: Reporter
 ) -> None:
     """Validate the Sandbox: its runtime, interactive Git, agent credentials and
-    the running MCP server (ADR 0018)."""
+    the running MCP server."""
     doctor_shared.section("Sandbox setup checks")
     _check_sandbox_mcp_server(reporter, sandbox)
     if project is None or sandbox is None:
@@ -1957,7 +1957,7 @@ def _check_disabled_endpoints(project: ProjectAudit, _note: Check) -> None:
     Invalid endpoint configuration is reported by the custom-endpoint check instead.
     """
     from booley.mcp.endpoint_config import EndpointConfigError, parse_endpoint_config
-    from booley.mcp.registry import BUILTIN_FLOW_PACKAGES, discover_mcp_inventory, filter_mcp_tools
+    from booley.mcp.registry import BUILTIN_ENDPOINTS, discover_mcp_inventory, filter_mcp_tools
 
     try:
         specialists, flows = parse_endpoint_config(project.booley_toml)
@@ -1968,12 +1968,13 @@ def _check_disabled_endpoints(project: ProjectAudit, _note: Check) -> None:
     except EndpointConfigError:
         return
     enabled_names = {info.name for info in enabled}
+    builtin_flows = {entry.name for entry in BUILTIN_ENDPOINTS if entry.kind == "flow"}
     disabled = sorted(
         {
             info.name
             for info in inventory
             if info.name not in enabled_names
-            and not (info.kind == "flow" and info.name in BUILTIN_FLOW_PACKAGES)
+            and not (info.kind == "flow" and info.name in builtin_flows)
         }
     )
     if disabled:
@@ -2076,7 +2077,7 @@ def _run_flow_audit(
             _skip("fpga not applicable - no [flows.fpga] table or marked Doctor Target")
             continue
         _pass(f"{flow_name} executes in the Sandbox")
-        # Pre-Sim Commands (ADR 0039): a true observation about healthy config —
+        # Pre-Sim Commands: a true observation about healthy config —
         # the lines run inside the Sandbox before every sim run, so their
         # cost and side effects are worth a heads-up in the audit.
         if flow_name == "sim":
@@ -2357,7 +2358,7 @@ def _check_sim_target_tb_staging(
     verdict, caught at setup time instead of as a runtime error blamed on
     the design:
 
-    - files staged but none tagged ``tags:[tb]`` (ADR 0022 dec 13): Source
+    - files staged but none tagged ``tags:[tb]``: Source
       Isolation would mis-classify the TB as RTL (the Mutation Flow would
       mutate it).
     - ZERO files staged at all: the untagged-TB predicate needs RTL files to
@@ -2663,9 +2664,9 @@ def _run_selftest_checks(
     for flow_name in _SELFTEST_FLOWS:
         if not _flow_enabled(project, flow_name):
             continue  # disabled Flow — nothing to prove
-        # Backend-agnostic since ADR 0039: the fixture mechanism proves the
-        # fail path of the BUILT-IN flow exactly as it did the adapters'
-        # (the C910 re-port gate found this check silently skipping builtin).
+        # Backend-agnostic since project-native adapters were retired: the fixture
+        # mechanism proves the fail path of the BUILT-IN flow exactly as it did the
+        # adapters' (the C910 re-port gate found this check silently skipping builtin).
         tracker.require(f"{flow_name}.selftest.good")
         tracker.require(f"{flow_name}.selftest.bad")
         plan = _selftest_plan(project, flow_name, _warn)

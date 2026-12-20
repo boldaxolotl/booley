@@ -62,7 +62,7 @@ UNPROXIED_NETWORK = "booley-unproxied-v1"
 
 # Label the idle reaper matches to find/own Sandboxes.
 INTERACTIVE_ROLE_LABEL = f"{docker_cli.ROLE_LABEL}=interactive"
-# Fork-bomb ceiling (ADR 0028), not a tuning knob; hosts editor, agent, and EDA tools.
+# Fork-bomb ceiling, not a tuning knob; hosts editor, agent, and EDA tools.
 SESSION_PIDS_LIMIT = 4096
 AGENT_HOME = "/home/agent"  # non-root ``agent`` user (see data/docker/Dockerfile.base)
 
@@ -241,7 +241,7 @@ def mcp_post_start_command() -> str:
 
     The registrar starts the loopback streamable-HTTP MCP server (unless one is
     already serving) and writes the URL registration to the agent's
-    container-side config (ADR 0023). Because the hook re-runs on every
+    container-side config. Because the hook re-runs on every
     container start — including a plain stop→start resume — the endpoint is
     always back before the agent app needs it; the app holds only the URL, so
     it reconnects instead of being stranded with a dead stdio child. The CLIs

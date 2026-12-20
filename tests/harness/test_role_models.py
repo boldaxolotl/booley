@@ -371,17 +371,11 @@ def test_specialists_match_registered_specialist_names():
 
     The config layer can't import the MCP tool registry (bare Specialist
     subprocesses import it at startup), so the vocabulary is a literal. This
-    test keeps it honest, including for Specialists hidden via registry.SKIP_MODULES.
+    test keeps it honest against the registry's built-in endpoints.
     """
-    from booley.mcp.registry import extract_mcp_tool_info
+    from booley.mcp.registry import BUILTIN_ENDPOINTS
 
-    specialists_dir = Path(bc.__file__).resolve().parent.parent / "specialists"
-    specialists = {
-        info.name
-        for py_file in sorted(specialists_dir.glob("*.py"))
-        if (info := extract_mcp_tool_info(py_file, builtin=True)) and info.kind == "specialist"
-    }
-    assert specialists, "no specialists discovered — the AST probe broke, not the vocabulary"
+    specialists = {entry.name for entry in BUILTIN_ENDPOINTS if entry.kind == "specialist"}
     assert specialists == bc.SPECIALISTS
 
 

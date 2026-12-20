@@ -1,4 +1,4 @@
-"""Developer Agent session smoke tests — Phase 1.3 of ADR 0012.
+"""Developer Agent session smoke tests.
 
 These tests exercise Booley Flows and MCP server entry points from a "no ticket"
 context: no ``BOOLEY_SLUG``, no ``BOOLEY_STATE_FILE``, no development
@@ -211,7 +211,7 @@ def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> Non
     assert not seen_work_dirs[0].exists()
 
 
-# booley init: the Sandbox step (ADR 0018), with Sandbox Issuance run for real against
+# booley init: the Sandbox step, with Sandbox Issuance run for real against
 # the shared Docker CLI fake of `tests/fake_docker_executable.py`.
 
 

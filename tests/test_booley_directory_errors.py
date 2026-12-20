@@ -13,7 +13,7 @@ from booley.core.booley_layout import BooleyLayoutError
 from booley.core.host_shell import quote_arg
 from booley.eda.provisioning.authority import AuthorityError, grant_project_identity
 from booley.harness import init_cmd
-from booley.harness.setup import guidance_links, readiness
+from booley.harness.setup import readiness
 from booley.harness.setup.common import InitContext
 from booley.projects import inventory
 from booley.runtime.worktrees import prepare_worktree
@@ -23,7 +23,6 @@ from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import run_doctor, write_project
 from tests.harness.init_agent_support import empty_host, seed_init, stub_host_images
 from tests.project_runtime_git_support import git
-from tests.test_guidance_links import _make_project
 
 
 def test_authority_refuses_unavailable_project_root(tmp_path):
@@ -87,17 +86,6 @@ def test_interactive_init_banner_names_selected_project_root(tmp_path, monkeypat
     seed_init(root)
 
     assert f"Project Root  : {root}" in capsys.readouterr().out
-
-
-def test_guidance_rejects_another_project_roots_plan_before_writing(tmp_path):
-    first, directory, _canon = _make_project(tmp_path / "first")
-    second, second_directory, second_canon = _make_project(tmp_path / "second")
-    plan = guidance_links.plan_guidance_links(first, directory)
-    original = second_canon.read_bytes()
-    with pytest.raises(ValueError, match="different Project Root"):
-        guidance_links.ensure_guidance_links(second, second_directory, plan=plan)
-    assert second_canon.read_bytes() == original
-    assert not (second / "AGENTS.md").exists()
 
 
 def test_configuration_validation_reports_disappeared_directory(tmp_path):

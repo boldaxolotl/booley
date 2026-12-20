@@ -1,4 +1,4 @@
-"""Tests for booley.runtime.runtime_context -- the Sandbox context guard (ADR 0028)."""
+"""Tests for booley.runtime.runtime_context -- the Sandbox context guard."""
 
 from __future__ import annotations
 

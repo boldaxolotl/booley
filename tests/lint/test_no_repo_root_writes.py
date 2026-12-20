@@ -46,7 +46,6 @@ _EXPECTED_MOVED_SCRIPTS = frozenset(
     {
         "agent_readiness.py",
         "changed_line_coverage.py",
-        "check_function_length.py",
         "flow_specialist_reference.py",
         "markdown_line_length.py",
         "picorv32_demo_contract.py",

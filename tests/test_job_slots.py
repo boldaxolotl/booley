@@ -1,4 +1,4 @@
-"""Tests for the shared on-disk slot store (ADR 0028 job admission).
+"""Tests for the shared on-disk slot store (job admission).
 
 The store is pure + injectable, so multi-process interleavings are simulated
 deterministically: each simulated process is its own SlotStore over the same

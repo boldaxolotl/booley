@@ -88,7 +88,7 @@ def _phase_for_record(rec: jobrec.JobRecord | None) -> str:
 
     A queued memory claim appends ``: <what it waits for>`` (see ``MemoryWait.describe``).
 
-    Derived from the child's own slot-store claim (ADR 0028): a waiter entry
+    Derived from the child's own slot-store claim: a waiter entry
     means the child process is alive but idling for its class slot. Position
     is 1-based for humans. Falls back to RUNNING when the store or claim is
     unreadable — over-claiming "queued" would stall agents that should poll.
@@ -187,10 +187,11 @@ def _job_report(
     ``run_id``: the report's ``timestamp`` must fall inside
     ``[started_at, run_start + timeout_s + slack]``, where ``run_start`` is
     the observed ``run_started_at`` when the record has one — a job that
-    queued past its own budget (ADR 0028) still writes its report inside the
+    queued past its own budget still writes its report inside the
     window. When a stamp is missing/unparseable we cannot judge: the report
-    is kept (matching the pre-ADR-0027 attach behaviour) but never counts as
-    fresh, so it can be shown yet never *vouches* for the run's outcome.
+    is kept (matching the attach behaviour from before asynchronous submit/poll)
+    but never counts as fresh, so it can be shown yet never *vouches* for the run's
+    outcome.
     """
     repository = repository or JobRepository()
     if rec is None:

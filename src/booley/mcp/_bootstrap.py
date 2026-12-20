@@ -115,7 +115,7 @@ def index_custom_mcp_tools(
             continue
         from booley.mcp.registry import extract_mcp_tool_info
 
-        info = extract_mcp_tool_info(py_file, builtin=False)
+        info = extract_mcp_tool_info(py_file)
         if info and info.name in allowed_names:
             custom_mcp_tool_paths[info.name] = py_file
     return custom_mcp_tool_paths

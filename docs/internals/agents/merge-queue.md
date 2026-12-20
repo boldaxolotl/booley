@@ -23,12 +23,11 @@ pass on it. It posts no status comments: read its state from the
 `dequeued` labels. Only an identity with write permission can post
 `@mergifyio queue` or `@mergifyio dequeue`.
 
-Among PRs labeled `release` or on a `release/` branch, only non-draft,
-same-repo `booley-release[bot]` PRs on `release/<X.Y.Z>` targeting `main` with
-the `release` label, maintainer approval, `booley-release/candidate`,
-`booley-release/approval`, `ci-required`, `confidential-content`, and no
-`booley-release/branch-guard` failure enter the queue, and they enter
-automatically.
+Release PRs need no queue command: `booley-release[bot]` release PRs enter
+automatically once
+[`booley-release/approval` passes](../RELEASES.md#approval-and-changing-release-notes).
+No other PR labeled `release` or on a `release/` branch can be queued;
+`.mergify.yml` holds the exact rule.
 
 ### Priority
 
@@ -218,9 +217,10 @@ covers a cold-cache validation:
 ```bash
 python3 .github/scripts/watch_pr.py \
   --repo OWNER/REPO --pr <number> --mode ci \
-  --expected-head <40-character-sha> --timeout-seconds 7200 \
-  --producer-registration-grace-seconds 300
+  --expected-head <40-character-sha> --timeout-seconds 7200
 ```
+
+`watch_pr.py --help` gives each option's meaning and limits.
 
 For a queued PR, the deadline must also cover the wait behind queue
 predecessors. Two hours is an example, not a completion guarantee: each
@@ -244,8 +244,8 @@ every 60 seconds and queue state every ten minutes. While it waits:
   [Recover missing required checks](#recover-missing-required-checks).
 - Ignore a failing predecessor or batchmate: Mergify advances the queue while
   that PR's owner handles recovery.
-- A `bwave-smoke` or `riscv-image` job that runs the step
-  `Build changed stable runtime base locally` is slow by design: in a
+- A `bwave-smoke` or `riscv-image` job whose `Build standard substrate` step
+  builds the stable runtime base from source is slow by design: in a
   base-input PR's own runs, in a queue candidate that contains a base-input
   PR, and after a base-input merge (see
   [Schedule stable-base input merges](#schedule-stable-base-input-merges)).

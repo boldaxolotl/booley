@@ -8,9 +8,9 @@ sweep before anyone thought to re-run doctor. The stamp closes that gap cheaply.
 On every doctor run in the main checkout that ends with **zero FAILs and zero active WARNs**, doctor
 records a timestamp plus an environment fingerprint into the Main Booley Directory
 at ``<booley_dir>/runtime/doctor_stamp.json`` (beside the developer probe and
-the slot store -- the same ADR 0028 bookkeeping home, bind-mounted into the
-Sandbox, so a host-written stamp is readable in-container and vice
-versa). The init advisory and the health record then check the stamp in
+the slot store -- the same bookkeeping home as Job admission,
+bind-mounted into the Sandbox, so a host-written stamp is readable in-container
+and vice versa). The init advisory and the health record then check the stamp in
 microseconds -- no docker round-trips -- and emit a prominent advisory when
 doctor's blessing has gone stale or the fingerprint no longer matches the
 config on disk.

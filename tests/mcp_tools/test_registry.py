@@ -12,15 +12,15 @@ from pathlib import Path
 
 import pytest
 
-from booley.mcp import catalog
+from booley.mcp import catalog, registry
 from booley.mcp.registry import (
-    BUILTIN_FLOW_PACKAGES,
-    SKIP_MODULES,
     McpToolInfo,
     discover_mcp_inventory,
     discover_mcp_tools,
     extract_mcp_tool_info,
 )
+from tests.builtin_source_guard import forbid_builtin_source_parsing
+from tests.harness.booley_cli_support import endpoint_class
 
 
 def _write_endpoint_file(directory: Path, filename: str, content: str) -> Path:
@@ -114,50 +114,50 @@ SYNTAX_ERROR_SRC = """\
 def test_extract_mcp_tool_info_reads_metadata_without_import(tmp_path, source, expected):
     path = _write_endpoint_file(tmp_path, "endpoint.py", source)
 
-    info = extract_mcp_tool_info(path, builtin=False)
+    info = extract_mcp_tool_info(path)
 
     assert (info and (info.name, info.kind, info.code_modifying)) == expected
     if info is not None:
         assert info.path == str(path)
-        assert extract_mcp_tool_info(path, builtin=True, package="mcp").path == "mcp/endpoint.py"
 
 
 def test_extract_mcp_tool_info_ignores_a_missing_file(tmp_path):
-    assert extract_mcp_tool_info(tmp_path / "ghost.py", builtin=True) is None
+    assert extract_mcp_tool_info(tmp_path / "ghost.py") is None
 
 
-def test_inventory_scans_builtin_flows_tools_and_custom_directory(tmp_path):
-    src = tmp_path / "src"
-    for package in BUILTIN_FLOW_PACKAGES:
-        (src / "flows" / package).mkdir(parents=True)
-        _write_endpoint_file(
-            src / "flows" / package, "flow.py", FLOW_SRC.replace("lint_check", package)
-        )
-    (src / "flows" / "surprise").mkdir()
-    _write_endpoint_file(src / "flows" / "surprise", "flow.py", FLOW_SRC)  # not in the manifest
-    (src / "mcp").mkdir()
-    _write_endpoint_file(src / "mcp", "_internal.py", VALID_MCP_TOOL_SRC)
-    for module in SKIP_MODULES:
-        _write_endpoint_file(src / "mcp", f"{module}.py", VALID_MCP_TOOL_SRC)
-    _write_endpoint_file(src / "mcp", "helper.py", NO_ENDPOINT_CLASS_SRC)
-    _write_endpoint_file(src / "mcp", "broken.py", SYNTAX_ERROR_SRC)
-    _write_endpoint_file(src / "mcp", "z_sim.py", VALID_MCP_TOOL_SRC)
-    _write_endpoint_file(
-        src / "mcp", "a_sim.py", VALID_MCP_TOOL_SRC.replace("run_sim", "alpha_sim")
-    )
-    custom = tmp_path / "custom"
-    custom.mkdir()
-    custom_file = _write_endpoint_file(custom, "mine.py", SPECIALIST_SRC)
+def test_inventory_lists_the_static_registry_then_project_tools(tmp_path, monkeypatch):
+    forbid_builtin_source_parsing(monkeypatch)
+    _write_endpoint_file(tmp_path, "_internal.py", VALID_MCP_TOOL_SRC)
+    _write_endpoint_file(tmp_path, "base.py", VALID_MCP_TOOL_SRC)
+    _write_endpoint_file(tmp_path, "helper.py", NO_ENDPOINT_CLASS_SRC)
+    _write_endpoint_file(tmp_path, "broken.py", SYNTAX_ERROR_SRC)
+    mine = _write_endpoint_file(tmp_path, "mine.py", SPECIALIST_SRC)
 
-    inventory = discover_mcp_inventory(booley_src=src, project_mcp_tools_dir=custom)
+    inventory = discover_mcp_inventory(project_mcp_tools_dir=tmp_path)
 
-    assert [(item.name, item.path) for item in inventory] == [
-        *((package, f"flows/{package}/flow.py") for package in BUILTIN_FLOW_PACKAGES),
-        ("alpha_sim", "mcp/a_sim.py"),
-        ("run_sim", "mcp/z_sim.py"),
-        ("debug_agent", str(custom_file)),
+    # The exposed MCP tool names and their discovery order are a public contract.
+    assert [item.name for item in inventory] == [
+        "sim",
+        "lint",
+        "synth",
+        "fpga",
+        "mutation",
+        "coverage_analyst",
+        "reviewer",
+        "debug_agent",
     ]
-    assert discover_mcp_inventory(booley_src=tmp_path / "none") == []
+    assert inventory[:-1] == list(registry.BUILTIN_ENDPOINTS)
+    assert inventory[-1].path == str(mine)
+
+
+def test_builtin_entry_matches_its_endpoint_class():
+    # The loader fails when no class in the entry's module carries its name.
+    classes = [endpoint_class(entry) for entry in registry.BUILTIN_ENDPOINTS]
+
+    # Comparing whole lists reports every drifted entry, each with its name.
+    assert [(c.name, c.description, c.endpoint_kind, c.code_modifying) for c in classes] == [
+        (e.name, e.description, e.kind, e.code_modifying) for e in registry.BUILTIN_ENDPOINTS
+    ]
 
 
 @pytest.mark.parametrize(
@@ -173,42 +173,18 @@ def test_inventory_scans_builtin_flows_tools_and_custom_directory(tmp_path):
 def test_discover_applies_specialist_and_flow_enablement(
     tmp_path, specialist_config, flow_config, expected
 ):
-    (tmp_path / "mcp").mkdir()
     for filename, source in (
         ("debug.py", SPECIALIST_SRC),
         ("lint.py", FLOW_SRC),
         ("sim.py", VALID_MCP_TOOL_SRC),
     ):
-        _write_endpoint_file(tmp_path / "mcp", filename, source)
+        _write_endpoint_file(tmp_path, filename, source)
     config = {"specialist_config": specialist_config, "flow_config": flow_config}
 
-    names = {item.name for item in discover_mcp_tools(booley_src=tmp_path, **config)}
+    discovered = discover_mcp_tools(project_mcp_tools_dir=tmp_path, **config)
+    names = {item.name for item in discovered} & {"debug_agent", "lint_check", "run_sim"}
 
     assert names == expected
-
-
-# Endpoint infrastructure entries kept defensively even though they carry no
-# discoverable Endpoint subclass today (base defines Endpoint itself, etc.).
-_INFRA_ENTRIES = frozenset({"__init__", "base", "specialist", "registry"})
-
-
-def test_no_redundant_helper_entries():
-    """SKIP_MODULES must not re-grow support-module entries.
-
-    Both discovery paths gate on ``extract_mcp_tool_info()`` (import-free AST
-    check), so a module with no Endpoint subclass is skipped automatically;
-    listing it here would be dead weight that rots as modules are renamed.
-    Every non-infrastructure entry must exist AND actually parse as a endpoint
-    module (i.e. it is a deliberately *hidden* endpoint, the set's one job).
-    """
-    endpoint_dir = Path(__file__).resolve().parents[2] / "src" / "booley" / "specialists"
-    for mod in SKIP_MODULES - _INFRA_ENTRIES:
-        py_file = endpoint_dir / f"{mod}.py"
-        assert py_file.is_file(), f"stale SKIP_MODULES entry: {mod} (no such module)"
-        assert extract_mcp_tool_info(py_file, builtin=True) is not None, (
-            f"redundant SKIP_MODULES entry: {mod} has no Endpoint subclass, so the "
-            "extract_mcp_tool_info() gate already skips it; delete the entry"
-        )
 
 
 def test_endpoints_declare_and_carry_no_criterion_claims():
@@ -237,13 +213,6 @@ def test_endpoints_declare_and_carry_no_criterion_claims():
     ):
         assert not hasattr(cls, "satisfies")
         assert not hasattr(cls, "satisfies_args")
-
-
-def test_mutation_is_a_builtin_flow():
-    assert "mutation" in BUILTIN_FLOW_PACKAGES
-    info = next(item for item in discover_mcp_tools() if item.name == "mutation")
-    assert info.kind == "flow"
-    assert info.path == "flows/mutation/flow.py"
 
 
 def test_no_mutation_tester_endpoint():
@@ -297,29 +266,32 @@ def test_unfiltered_inventory_validates_disabled_specialist_names():
 def test_cached_inventory_preserves_custom_order_exclusions_and_duplicate_metadata(tmp_path):
     from booley.mcp.registry import discover_mcp_inventory
 
-    builtin = tmp_path / "builtin"
-    (builtin / "mcp").mkdir(parents=True)
-    custom = tmp_path / "custom"
-    custom.mkdir()
-    _write_endpoint_file(builtin / "mcp", "direct.py", VALID_MCP_TOOL_SRC)
     for filename, content in (
         ("a_flow.py", FLOW_SRC),
         ("b_specialist.py", SPECIALIST_SRC),
         ("c_direct.py", VALID_MCP_TOOL_SRC),
+        ("d_direct.py", VALID_MCP_TOOL_SRC),
         ("_disabled.py", VALID_MCP_TOOL_CODE_MODIFYING),
         ("base.py", VALID_MCP_TOOL_CODE_MODIFYING),
         ("helper.py", NO_ENDPOINT_CLASS_SRC),
     ):
-        _write_endpoint_file(custom, filename, content)
-    inventory = discover_mcp_inventory(booley_src=builtin, project_mcp_tools_dir=custom)
-    assert [item.name for item in inventory] == ["run_sim", "lint_check", "debug_agent", "run_sim"]
+        _write_endpoint_file(tmp_path, filename, content)
+    builtins = [item.name for item in registry.BUILTIN_ENDPOINTS]
+    inventory = discover_mcp_inventory(project_mcp_tools_dir=tmp_path)
+    assert [item.name for item in inventory] == [
+        *builtins,
+        "lint_check",
+        "debug_agent",
+        "run_sim",
+        "run_sim",
+    ]
     config = {
         "specialist_config": {"debug_agent": {"enabled": False}},
         "flow_config": {"lint_check": {"enabled": False}},
     }
-    expected = discover_mcp_tools(booley_src=builtin, project_mcp_tools_dir=custom, **config)
+    expected = discover_mcp_tools(project_mcp_tools_dir=tmp_path, **config)
     assert discover_mcp_tools(inventory=inventory, **config) == expected
-    assert [item.name for item in expected] == ["run_sim", "run_sim"]
+    assert [item.name for item in expected] == [*builtins, "run_sim", "run_sim"]
     assert discover_mcp_tools(inventory=[]) == []
 
 

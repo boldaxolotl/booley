@@ -88,7 +88,7 @@ def _validate_single_endpoint(
         )
 
     # Check 3: No recognized MCP endpoint subclass
-    info = extract_mcp_tool_info(py_file, builtin=False)
+    info = extract_mcp_tool_info(py_file)
     if info is None:
         return SkippedEndpoint(
             py_file.name,

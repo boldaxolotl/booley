@@ -1,9 +1,9 @@
 """Tests for sandbox.py: the `booley shell` ephemeral-container machinery.
 
-ADR 0028 demolished the per-MCP-tool-call container spawning (DockerRunner.run /
-run_sync, the CLI adapters, DockerSandboxBackend); what survives here is the
-argv builder backing `booley shell`. Tests drive `ephemeral_argv` and its cleanup, plus
-one `docker_mount_path` case.
+Container-only Booley removed the per-MCP-tool-call container spawning
+(DockerRunner.run / run_sync, the CLI adapters, DockerSandboxBackend);
+what survives here is the argv builder backing `booley shell`. Tests drive
+`ephemeral_argv` and its cleanup, plus one `docker_mount_path` case.
 """
 
 from __future__ import annotations
