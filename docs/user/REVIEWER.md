@@ -49,8 +49,8 @@ tokens of the checklist alone.
 A review sees only one side of the RTL/testbench split. A testbench review
 never reads the RTL, so it judges the tests against the spec rather than
 against what the RTL happens to do.
-So bugs where the RTL and the tests share one misreading of the spec still show
-up. An RTL review likewise never reads the testbench.
+This helps catch bugs where the RTL and the tests share one misreading of the
+spec. An RTL review likewise never reads the testbench.
 
 ## Running a review
 

@@ -16,7 +16,8 @@ with AI coding agents to follow it.
     [reviewing changes](#what-the-developer-agent-is-allowed-to-do),
     [editing instructions](#editing-project-instructions),
     [waveforms](#viewing-waveforms)
-4. [Reporting problems and feedback](#when-booley-itself-misbehaves)
+4. [Worktrees](#worktrees)
+5. [Reporting problems and feedback](#when-booley-itself-misbehaves)
 
 Every command is listed in [CLI-REFERENCE.md](CLI-REFERENCE.md).
 
@@ -234,8 +235,8 @@ Each Job has a short handle that carries its kind, as in `J-SIM25`, `J-SYN34`,
 ### Several agents at once
 
 Agents that share a checkout overwrite each other's edits. Start each parallel
-task as its own Booley UI thread on a new worktree: Booley creates and prepares
-the worktree, and the thread's Booley tool calls run in it. Read-only threads,
+task as its own Booley UI thread on a new worktree, and the thread's Booley tool
+calls run in it. Read-only threads,
 such as one that only explains code or runs reviews, can share the main
 checkout. What a worktree gets, and how to prepare one you made
 yourself, is in [Worktrees](#worktrees).
@@ -311,9 +312,8 @@ A **worktree** is a second checkout of your Project where a separate Developer
 Agent can work without touching your files, for example one for each task you
 run in parallel; see [Several agents at once](#several-agents-at-once).
 A Booley UI thread started on a new worktree gets one in `t3-worktrees/` in the
-Main Booley Directory (`.booley/t3-worktrees/` by default). Booley creates it,
-names its branch, prepares it, and deletes it with the last thread that uses
-it. Run the commands below in a container terminal.
+Main Booley Directory (`.booley/t3-worktrees/` by default), on a branch Booley
+names. Run the commands below in a container terminal.
 
 ### Preparing a worktree
 

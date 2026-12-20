@@ -280,9 +280,10 @@ simulation is running. The next run rebuilds.
 A **Specialist** is a helper (an LLM agent) that checks the Developer Agent's
 work for one focused task. Booley runs a Specialist as a separate agent with
 a fresh context. It didn't write the code and doesn't know the reasoning behind
-it, so it judges the code as it is, not as it was meant to be. Booley writes
-its brief from expert-written guides, so the Developer Agent doesn't decide what
-the Specialist sees. Use a Specialist when you want a second opinion on RTL or
+it, so it judges the code as it is, not as it was meant to be. Booley builds
+its brief (the Reviewer's from expert-written guides); the Developer Agent
+chooses the inputs, such as what to review and which spec to use, and can add
+notes of its own. Use a Specialist when you want a second opinion on RTL or
 tests. For a pass/fail verdict from an EDA tool, use a [Flow](#running-a-flow)
 instead. Checking that your tests catch planted bugs needs no LLM, so it is a
 Flow: [mutation testing](FLOW-MUTATION.md).
