@@ -55,6 +55,11 @@ class McpToolInfo:
     # so listing endpoints imports neither pydantic nor the endpoint.
     input_model: str = ""
 
+    @property
+    def module_name(self) -> str:
+        """The module of a built-in entry, whose ``path`` is relative to ``booley``."""
+        return "booley." + self.path.removesuffix(".py").replace("/", ".")
+
 
 # Modules in the Project MCP tools folder that must be excluded from discovery even
 # though (or because) they parse as endpoint modules.
@@ -205,8 +210,7 @@ def builtin_input_model(endpoint_class: type) -> type[BaseModel] | None:
     """
     name = getattr(endpoint_class, "name", None)
     for entry in BUILTIN_ENDPOINTS:
-        own_module = "booley." + entry.path.removesuffix(".py").replace("/", ".")
-        if entry.name == name and own_module == endpoint_class.__module__:
+        if entry.name == name and entry.module_name == endpoint_class.__module__:
             module, _, class_name = entry.input_model.partition(":")
             return getattr(importlib.import_module(module), class_name)
     return None

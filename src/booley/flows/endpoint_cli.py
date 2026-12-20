@@ -214,7 +214,9 @@ def execute_cli(endpoint, argv: list[str] | None = None) -> ExecutionResult:
     return execute_prepared(endpoint, endpoint._prepare_cli_execution(argv))
 
 
-def execute_arguments(endpoint, args: argparse.Namespace, raw_argv: list[str]) -> ExecutionResult:
+def execute_arguments(
+    endpoint: Any, args: argparse.Namespace, raw_argv: list[str]
+) -> ExecutionResult:
     """Run arguments built outside the parser, as the server's child process does."""
     endpoint._raw_argv = raw_argv
     endpoint._args = args
@@ -223,7 +225,9 @@ def execute_arguments(endpoint, args: argparse.Namespace, raw_argv: list[str]) -
     return execute_prepared(endpoint, endpoint_session.prepare_execution(endpoint))
 
 
-def execute_prepared(endpoint, prepared: PreparedExecution | EndpointOutcome) -> ExecutionResult:
+def execute_prepared(
+    endpoint: Any, prepared: PreparedExecution | EndpointOutcome
+) -> ExecutionResult:
     """Run a prepared invocation, or report the outcome that ended preparation."""
     if isinstance(prepared, EndpointOutcome):
         return ExecutionResult(exit_code=prepared.exit_code, outcome=prepared)
@@ -241,7 +245,7 @@ def cli(endpoint) -> None:
     sys.exit(endpoint.main())
 
 
-def configure_cli_logging(endpoint) -> None:
+def configure_cli_logging(endpoint: Any) -> None:
     """Set up INFO console logging for an endpoint process that does not own its own."""
     if getattr(endpoint, "owns_cli_logging", False) is True:
         # Built-ins own their invocation-scoped presentation. Installing INFO

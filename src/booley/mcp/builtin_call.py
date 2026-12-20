@@ -24,11 +24,13 @@ from booley.runtime.job_records import MCP_INPUT_OPTION
 def _builtin_endpoint(name: str) -> tuple[type, Any]:
     """The class and input model of the built-in endpoint *name*."""
     entry = next(entry for entry in BUILTIN_ENDPOINTS if entry.name == name)
-    module = importlib.import_module("booley." + entry.path.removesuffix(".py").replace("/", "."))
+    module = importlib.import_module(entry.module_name)
     endpoint_class = next(
         candidate
         for candidate in vars(module).values()
-        if isinstance(candidate, type) and builtin_input_model(candidate)
+        if isinstance(candidate, type)
+        and getattr(candidate, "name", None) == name
+        and builtin_input_model(candidate)
     )
     return endpoint_class, builtin_input_model(endpoint_class)
 

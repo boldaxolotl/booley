@@ -208,7 +208,7 @@ def builtin_input(arguments: Mapping[str, Any], definition: Mapping[str, Any]) -
         builtin_cli.request_from_input(request_type, validated.model_dump(), work_dir)
     values = {
         key: value
-        for key, value in validated.model_dump(exclude_defaults=True).items()
+        for key, value in validated.model_dump(mode="json", exclude_defaults=True).items()
         if value != []
     }
     if work_dir is not None:
