@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -101,3 +102,10 @@ def call(
     agent: AgentThread | None = None,
 ) -> CallToolResult:
     return asyncio.run(call_tool(name, arguments, checkout, agent))
+
+
+def model_view(result: CallToolResult) -> str:
+    """What a client that shows only ``structuredContent`` when present shows the model."""
+    if result.structured_content is not None:
+        return json.dumps(result.structured_content)
+    return "\n".join(block.text for block in result.content if block.type == "text")

@@ -185,7 +185,7 @@ def test_owned_poll_times_out_with_running_list(monkeypatch, tmp_path):
         return run_a, payload
 
     run_a, payload = asyncio.run(scenario())
-    text = _text(payload)
+    text = mcp_runner_fake.model_view(payload)
     assert payload.structured_content is None
     assert "RUNNING" in text
     assert run_a in text
