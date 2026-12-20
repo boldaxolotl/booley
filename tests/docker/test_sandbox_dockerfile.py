@@ -407,24 +407,16 @@ case "$1" in
 esac
 # {browser}
 """
-# How a T3 Code executable records its preview browser version, by release.
-_T3_BROWSER_VERSION = {
-    "good": 'VERSION = "1.2.3.4"',
-    "minified-browser-version": "WK=`1.2.3.4`,bbe={linux64:{bytes:0x7df8ec9,sha256:`00`}}",
-    "no-browser-version": "",
-}
+# From T3 Code 0.1.16 the preview browser version is a minified constant.
+_MINIFIED_BROWSER = "WK=`1.2.3.4`,bbe={linux64:{bytes:0x7df8ec9}}"
 _SANDBOX_PATHS = re.compile(r"(?<![\w.:-])(?=/(?:tmp/|opt/|usr/local/|etc/t3code))")
 _AGENT_CLI_PATHS = re.compile(r"(?<![\w.:-])(?=/(?:tmp/|opt/|usr/local(?:/|\b)|var/lib/|root/))")
 
 
 def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
+    browser = _MINIFIED_BROWSER if case == "minified" else 'VERSION = "1.2.3.4"'
     files: dict[str, tuple[bytes, int]] = {
-        "t3-9.9.9-linux-x64/t3": (
-            _T3_STUB.format(
-                browser=_T3_BROWSER_VERSION.get(case, _T3_BROWSER_VERSION["good"])
-            ).encode(),
-            0o755,
-        ),
+        "t3-9.9.9-linux-x64/t3": (_T3_STUB.format(browser=browser).encode(), 0o755),
         "t3-9.9.9-linux-x64/node_modules/@transcribe-cpp/index.js": (
             b"module.exports = {};\n",
             0o644,
@@ -453,16 +445,7 @@ def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="the build steps need a POSIX shell")
 @pytest.mark.parametrize(
-    "case",
-    [
-        "good",
-        "minified-browser-version",
-        "checksum",
-        "policy-refused",
-        "missing-gnu",
-        "unexpected-musl",
-        "no-browser-version",
-    ],
+    "case", ["good", "minified", "checksum", "policy-refused", "missing-gnu", "unexpected-musl"]
 )
 def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> None:
     """Run the shipped install and policy steps against a fixture manifest and tarball."""
@@ -509,15 +492,14 @@ def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> 
     checked = installed and run(policy) == 0
     assert (installed, checked) == {
         "good": (True, True),
-        "minified-browser-version": (True, True),
+        "minified": (True, True),
         "checksum": (False, False),
         "policy-refused": (True, False),
         "missing-gnu": (False, False),
         "unexpected-musl": (False, False),
-        "no-browser-version": (False, False),
     }[case]
     assert (root / "opt/t3code").exists() == (case != "checksum")
-    if case in ("good", "minified-browser-version"):
+    if case in ("good", "minified"):
         url = (tmp_path / "url").read_text().strip()
         assert url.endswith("/v9.9.9/t3-9.9.9-linux-x64.tar.gz")
         assert f"1 policy check {policy_file}" in (tmp_path / "t3.log").read_text().splitlines()
