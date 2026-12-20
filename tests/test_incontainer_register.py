@@ -109,7 +109,7 @@ def _t3_code_answers(monkeypatch):
 
     The T3 Code fake replaces the port and descriptor probes and the `subprocess` that the
     MCP server launch fake drives, so only the T3 Code start tests install it, through `_t3_code`.
-    Yields what each stubbed T3 Code start found in the Agent CLI configs.
+    Returns what each stubbed T3 Code start found in the Agent CLI configs.
     """
     found = []
     monkeypatch.setattr(
