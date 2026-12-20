@@ -1047,6 +1047,13 @@ def _assert_durable_campaign(tmp_path: Path, result: EndpointOutcome) -> None:
     assert not any(path.name.endswith(".tmp") for path in manifest_path.parents[1].iterdir())
 
 
+def _assert_logs_kept_unpublished(tmp_path: Path) -> None:
+    """An unpublished run leaves its baseline log in the workspace and no staging folder."""
+    runtime = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
+    assert (runtime / "baseline.log").is_file()
+    assert not list((tmp_path / "reports" / "mutation").glob("*/.campaign.tmp"))
+
+
 # ---------------------------------------------------------------------------
 # Deterministic campaign: real generator, fake builds and simulator runs
 # ---------------------------------------------------------------------------
@@ -1193,7 +1200,7 @@ def test_leftover_lock_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
 def test_a_smaller_count_drops_what_an_earlier_larger_run_left(
     tmp_path: Path, monkeypatch
 ) -> None:
-    _campaign(tmp_path, monkeypatch, count=3, min_detected=0)
+    _campaign(tmp_path, monkeypatch, count=3, min_detected=0, report_dir=False)
     campaign = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
     logs = campaign / "mutant_logs"
     assert sorted(path.name for path in logs.iterdir()) == [f"mutant_{i}.log" for i in (1, 2, 3)]
@@ -1201,7 +1208,7 @@ def test_a_smaller_count_drops_what_an_earlier_larger_run_left(
     stale.mkdir(parents=True)
     (stale / "image").write_bytes(b"stale")
 
-    _, result, _ = _campaign(tmp_path, monkeypatch, count=1, min_detected=0)
+    _, result, _ = _campaign(tmp_path, monkeypatch, count=1, min_detected=0, report_dir=False)
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     assert not stale.exists()
@@ -1489,6 +1496,27 @@ def test_timed_out_mutant_build_ends_the_run_without_a_replacement(
         endpoint.run_with_claims(CampaignClaims())
 
     assert fake.builds == [None, 1]
+    _assert_logs_kept_unpublished(tmp_path)
+
+
+def test_a_run_that_ends_mid_sweep_keeps_its_mutant_logs_in_the_workspace(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        if index == 2:
+            raise subprocess.TimeoutExpired(["make"], 900)
+        return _fake_proc(rc=0)
+
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    _patch_fake_simulation(monkeypatch, build=build)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=2, min_detected=0)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        endpoint.run_with_claims(CampaignClaims())
+
+    runtime = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
+    assert [path.name for path in (runtime / "mutant_logs").iterdir()] == ["mutant_1.log"]
+    _assert_logs_kept_unpublished(tmp_path)
 
 
 @pytest.mark.parametrize("min_detected", [None, 3], ids=["default", "explicit"])
@@ -2193,6 +2221,10 @@ def test_happy_path_publishes_campaign_artifacts(tmp_path: Path, monkeypatch) ->
     campaign = (tmp_path / result.detail["artifacts"]["manifest"]).parent
     assert "# Mutation Specifications" in (campaign / "mutation-specs.md").read_text("utf-8")
     assert "mutation variant: reports/mutation/1/campaign/variants/" in result.report_text
+    # The logs are written into the campaign, never first into the runtime workspace.
+    runtime = tmp_path / "common" / "logs" / ".runtime" / "mutation" / "campaign"
+    assert not (runtime / "mutant_logs").exists()
+    assert not (runtime / "baseline.log").exists()
 
 
 def test_auto_count_publishes_source_size_budget(tmp_path: Path, monkeypatch) -> None:
@@ -3218,6 +3250,7 @@ def test_run_whose_every_candidate_builds_the_baseline_has_nothing_to_score(
     assert "failed_build_specs" not in result.detail.get("artifacts", {})
     assert result.detail["equivalent_dropped"] == [m.id for m in ranked]
     assert fake.runs == [None]  # no Mutant was simulated
+    _assert_logs_kept_unpublished(tmp_path)
 
 
 def test_run_with_mixed_build_failures_and_equivalents_reports_both(
