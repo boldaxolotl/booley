@@ -76,7 +76,10 @@ To choose a Specialist's model, see [`[models]`](#model-selection-models).
 
 ## Jobs & concurrency (`[jobs]`)
 
-Every Flow or Specialist run is a **Job**. Every Job is admitted against a
+Parallel Developer Agents don't know what the others started, so together their
+EDA tools can need more memory than the Sandbox has; the kernel then kills one
+(an OOM kill) and its run is lost. Booley prevents that by admitting work:
+every Flow or Specialist run is a **Job**, and every Job is admitted against a
 **Memory Budget**. Jobs start first come, first served, each once its memory
 reservation fits in what the budget has left; until then it waits instead of
 failing. The first Job that cannot start holds back every Job that arrives
@@ -102,7 +105,8 @@ Sandbox has no limit, so Booley starts from the machine's installed memory;
 
 Booley Flow Jobs reserve what they used on earlier runs
 ([resource history](#job-resource-history)), memory and swap together, plus a
-margin. Specialists reserve a fixed amount, and a Mutation Flow reserves memory
+margin. A Target builds the same way every run, so its last peak predicts the
+next. Specialists reserve a fixed amount, and a Mutation Flow reserves memory
 for each build and simulation. With no record of its own, a Flow Job borrows
 from the same step on the same Target, then anywhere in the Project. ASIC
 synthesis and FPGA

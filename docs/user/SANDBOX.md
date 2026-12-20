@@ -536,7 +536,7 @@ start it from the old image.
 <summary>On Windows</summary>
 
 Run `booley session refresh` after each daylight-saving change. See
-[Windows support](FEATURES.md#windows-support).
+[Windows support](INSTALL.md#windows-support).
 
 </details>
 

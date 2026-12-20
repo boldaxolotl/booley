@@ -729,7 +729,7 @@ such as `.gitkeep`.
 If symlinks cannot be created in the Booley Directory, Booley warns and falls
 back to running attempts one at a time in the shared directory (the Project
 Root or the literal `run_cwd`); see
-[Windows support](FEATURES.md#windows-support).
+[Windows support](INSTALL.md#windows-support).
 
 </details>
 

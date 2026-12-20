@@ -17,8 +17,6 @@ and blog.
 
 ## What it does
 
-The [Features page](https://booley.dev/docs/features/) is the complete feature reference.
-
 ### Agents equipped for hardware work
 
 A general-purpose coding agent knows little about EDA tools, so Booley gives it
@@ -159,7 +157,6 @@ For exact versions, provisioning, trace support, and platform constraints, see
 
 ## Documentation
 
-- [Features](https://booley.dev/docs/features/)
 - [Architecture](https://booley.dev/docs/architecture/)
 - [Setup](https://booley.dev/docs/setup/)
 - [Usage](https://booley.dev/docs/usage/)

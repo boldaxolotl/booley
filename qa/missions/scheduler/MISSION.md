@@ -242,8 +242,9 @@ as ADR 0087 says. Skip this area when no Agent CLI credentials are available.
 Try:
 - With the budget free: `booley specialist reviewer --category rtl --focus
   bugs --scope src/ecc/rtl/ecc_adder.sv` (do not pass a `--timeout` below 10
-  minutes; `docs/user/SPECIALISTS.md` enforces a 10-minute minimum per model
-  call, raising smaller values to `10m`). Its claim reserves `512 MiB` per
+  minutes; the Specialists section of
+  `docs/user/FLOW_REFERENCE.md` enforces a 10-minute minimum per model call,
+  raising smaller values to `10m`). Its claim reserves `512 MiB` per
   concurrent guide call (`1024 MiB` for a two-guide review) as an ordinary
   claim; `booley resources` lists only Target rows and no Target's figures
   change.

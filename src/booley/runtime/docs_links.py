@@ -52,7 +52,6 @@ class UserDoc(NamedTuple):
 # Reading order: the site's docs sidebar and prev/next links follow it. The
 # sidebar groups consecutive docs that share a section.
 USER_DOCS = (
-    UserDoc("FEATURES.md", "features", "Features", "Get started"),
     UserDoc("INSTALL.md", "install", "Install", "Get started"),
     UserDoc("SETUP.md", "setup", "Setup", "Get started"),
     UserDoc("USAGE.md", "usage", "Usage", "Get started"),
@@ -69,13 +68,11 @@ USER_DOCS = (
     UserDoc("FLOW-SYNTH.md", "flow-synth", "ASIC synthesis", "Flows & Specialists"),
     UserDoc("FLOW-FPGA.md", "flow-fpga", "FPGA implementation", "Flows & Specialists"),
     UserDoc("FLOW-MUTATION.md", "flow-mutation", "Mutation testing", "Flows & Specialists"),
-    UserDoc("SPECIALISTS.md", "specialists", "Specialists", "Flows & Specialists"),
-    UserDoc("REVIEWER.md", "reviewer", "Reviewer", "Flows & Specialists", parent="SPECIALISTS.md"),
+    UserDoc("REVIEWER.md", "reviewer", "Reviewer", "Flows & Specialists"),
     UserDoc("CONFIG.md", "config", "Config", "Reference"),
     UserDoc("TARGETS.md", "targets", "Targets", "Reference"),
     UserDoc("TESTS.md", "tests", "tests.toml", "Reference"),
     UserDoc("SANDBOX.md", "sandbox", "Sandbox", "Reference"),
-    UserDoc("WORKTREES.md", "worktrees", "Worktrees", "Reference"),
     UserDoc("CLI-REFERENCE.md", "cli-reference", "CLI reference", "Reference"),
     UserDoc("SUPPORTED-EDA-TOOLS.md", "supported-eda-tools", "Supported EDA tools", "Reference"),
     UserDoc("DOCTOR.md", "doctor", "Doctor", "Help"),
