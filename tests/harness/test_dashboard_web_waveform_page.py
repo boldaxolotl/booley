@@ -1608,7 +1608,8 @@ def test_row_names_select_one_row_a_range_and_a_toggled_set_and_clear(world, tmp
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "pick")
     assert [_picked(v) for v in out["views"][1:]] == [picks for _, picks in steps_and_picks]
     assert out["views"][-2]["rowMenuHidden"] is False and out["rowMenuHidden"] is True
-    assert sum("/api/waveform/window?" in f["url"] for f in out["fetches"]) == 1  # selection fetches nothing
+    # Selecting fetches nothing.
+    assert sum("/api/waveform/window?" in f["url"] for f in out["fetches"]) == 1
 
 
 def test_selected_rows_are_removed_by_keys_and_context_menu_keeping_the_last_row(world, tmp_path):
